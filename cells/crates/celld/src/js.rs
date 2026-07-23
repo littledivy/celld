@@ -23,6 +23,7 @@ pub struct ProxyReq {
     pub scope: String,
     pub url: String,
     pub method: String,
+    pub body: String,
     pub reply: tokio::sync::oneshot::Sender<Result<(u16, String)>>,
 }
 static PROXY_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<ProxyReq>> = OnceLock::new();
@@ -200,7 +201,7 @@ impl Worker {
     /// Run a specific DO instance's fetch, addressed by its scope — the target
     /// of a cross-node proxy hop. Bypasses the Worker's default export (which
     /// would re-route). Called on the owner node via the `/__do/<scope>` endpoint.
-    pub fn dispatch_to(&mut self, scope: &str, url: &str, method: &str) -> Result<(u16, String)> {
+    pub fn dispatch_to(&mut self, scope: &str, url: &str, method: &str, body: &str) -> Result<(u16, String)> {
         let context = self.context.clone();
         let s = &mut v8::HandleScope::with_context(&mut self.isolate, context.clone());
         let context = v8::Local::new(s, context);
@@ -213,14 +214,15 @@ impl Worker {
         let sc = v8::String::new(tc, scope).unwrap();
         let u = v8::String::new(tc, url).unwrap();
         let m = v8::String::new(tc, method).unwrap();
+        let b = v8::String::new(tc, body).unwrap();
         let recv = v8::undefined(tc).into();
-        let ret = f.call(tc, recv, &[sc.into(), u.into(), m.into()])
+        let ret = f.call(tc, recv, &[sc.into(), u.into(), m.into(), b.into()])
             .ok_or_else(|| anyhow!("dispatchTo threw: {}", exc(tc)))?;
         let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p)? } else { ret };
         read_response(tc, ret)
     }
 
-    pub fn fetch(&mut self, url: &str, method: &str) -> Result<(u16, String)> {
+    pub fn fetch(&mut self, url: &str, method: &str, body: &str) -> Result<(u16, String)> {
         let context = self.context.clone();
         let fetch = self.fetch.clone();
         let scope = &mut v8::HandleScope::with_context(&mut self.isolate, context.clone());
@@ -228,12 +230,12 @@ impl Worker {
         let scope = &mut v8::ContextScope::new(scope, context);
         let tc = &mut v8::TryCatch::new(scope);
 
-        let req = make_request(tc, url, method);
+        let req = make_request(tc, url, method, body);
         // env comes from the harness (globalThis.__cell.env)
         let env = harness_env(tc)?;
         let recv = v8::undefined(tc).into();
         let f = v8::Local::new(tc, fetch);
-        let ret = f.call(tc, recv, &[req.into(), env]).ok_or_else(|| anyhow!("fetch threw: {}", exc(tc)))?;
+        let ret = f.call(tc, recv, &[req, env]).ok_or_else(|| anyhow!("fetch threw: {}", exc(tc)))?;
         let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p)? } else { ret };
         read_response(tc, ret)
     }
@@ -298,8 +300,9 @@ fn op_remote_fetch(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgume
     let cell = args.get(0).to_rust_string_lossy(scope);
     let url = args.get(1).to_rust_string_lossy(scope);
     let method = args.get(2).to_rust_string_lossy(scope);
+    let body = args.get(3).to_rust_string_lossy(scope);
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let sent = PROXY_TX.get().map(|t| t.send(ProxyReq { scope: cell, url, method, reply: tx }).is_ok())
+    let sent = PROXY_TX.get().map(|t| t.send(ProxyReq { scope: cell, url, method, body, reply: tx }).is_ok())
         .unwrap_or(false);
     let id = asyncrt::enqueue(async move {
         if !sent { return Err("no proxy channel".into()); }
@@ -487,6 +490,14 @@ fn install_harness(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> 
         async text() { return this._body; }
         async json() { return JSON.parse(this._body); }
       };
+      globalThis.Request = class Request {
+        constructor(url, method, body) {
+          this.url = url; this.method = method || "GET"; this._body = body || "";
+        }
+        async text() { return this._body; }
+        async json() { return JSON.parse(this._body); }
+      };
+      globalThis.__makeRequest = (url, method, body) => new Request(url, method, body);
       globalThis.console = { log(){}, error(){}, warn(){} };
 
       // async-op shims: outbound fetch + timers, driven by the host event loop.
@@ -542,7 +553,7 @@ fn install_harness(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> 
               return { fetch: (req) => inst.fetch(req) };
             }
             return { fetch: async (req) => {
-              const r = JSON.parse(await __remote_fetch(scope, req.url, req.method || "GET"));
+              const r = JSON.parse(await __remote_fetch(scope, req.url, req.method || "GET", req._body || ""));
               return new Response(r.body, { status: r.status });
             }};
           }
@@ -550,9 +561,9 @@ fn install_harness(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> 
       }
       // called on the owner node by the /__do/<scope> endpoint: run one object.
       // Returns the Response; Rust's read_response unwraps it (don't double-wrap).
-      globalThis.__dispatchTo = async (scope, url, method) => {
+      globalThis.__dispatchTo = async (scope, url, method, body) => {
         const inst = _instance(scope);
-        return await inst.fetch({ url, method });
+        return await inst.fetch(__makeRequest(url, method, body));
       };
       // called by celld's scheduler when an alarm is due. Returns a promise.
       globalThis.__fireAlarm = async (scope, retryCount) => {
@@ -633,14 +644,17 @@ fn compile_module<'s>(scope: &mut v8::HandleScope<'s>, name: &str, src: &str) ->
 fn resolve_noop<'s>(_c: v8::Local<'s, v8::Context>, _s: v8::Local<'s, v8::String>,
     _a: v8::Local<'s, v8::FixedArray>, _r: v8::Local<'s, v8::Module>) -> Option<v8::Local<'s, v8::Module>> { None }
 
-fn make_request<'s>(scope: &mut v8::TryCatch<v8::HandleScope<'s>>, url: &str, method: &str) -> v8::Local<'s, v8::Object> {
-    let o = v8::Object::new(scope);
-    for (k, val) in [("url", url), ("method", method)] {
-        let key = v8::String::new(scope, k).unwrap();
-        let v = v8::String::new(scope, val).unwrap();
-        o.set(scope, key.into(), v.into());
-    }
-    o
+fn make_request<'s>(tc: &mut v8::TryCatch<v8::HandleScope<'s>>, url: &str, method: &str, body: &str)
+    -> v8::Local<'s, v8::Value>
+{
+    let g = tc.get_current_context().global(tc);
+    let k = v8::String::new(tc, "__makeRequest").unwrap();
+    let f: v8::Local<v8::Function> = g.get(tc, k.into()).unwrap().try_into().unwrap();
+    let u = v8::String::new(tc, url).unwrap();
+    let m = v8::String::new(tc, method).unwrap();
+    let b = v8::String::new(tc, body).unwrap();
+    let recv = v8::undefined(tc).into();
+    f.call(tc, recv, &[u.into(), m.into(), b.into()]).unwrap()
 }
 
 fn read_response(scope: &mut v8::TryCatch<v8::HandleScope>, ret: v8::Local<v8::Value>) -> Result<(u16, String)> {

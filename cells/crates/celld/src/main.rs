@@ -26,9 +26,9 @@ use tracing::{info, warn};
 
 /// Work handed to the single JS thread.
 enum Job {
-    Fetch { url: String, method: String, reply: tokio::sync::oneshot::Sender<anyhow::Result<(u16, String)>> },
+    Fetch { url: String, method: String, body: String, reply: tokio::sync::oneshot::Sender<anyhow::Result<(u16, String)>> },
     Alarm { scope: String, retry: i64, reply: tokio::sync::oneshot::Sender<anyhow::Result<()>> },
-    DoFetch { scope: String, url: String, method: String, reply: tokio::sync::oneshot::Sender<anyhow::Result<(u16, String)>> },
+    DoFetch { scope: String, url: String, method: String, body: String, reply: tokio::sync::oneshot::Sender<anyhow::Result<(u16, String)>> },
 }
 
 #[derive(Clone)]
@@ -68,8 +68,10 @@ async fn load_deploy(c: &Client, bucket: &str, script: &str) -> anyhow::Result<(
 async fn handle(State(st): State<AppState>, req: axum::extract::Request) -> Response {
     let url = format!("http://cell{}", req.uri());
     let method = req.method().to_string();
+    let body = axum::body::to_bytes(req.into_body(), usize::MAX).await
+        .map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
     let (reply, rx) = tokio::sync::oneshot::channel();
-    if st.tx.send(Job::Fetch { url, method, reply }).is_err() {
+    if st.tx.send(Job::Fetch { url, method, body, reply }).is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, "worker gone").into_response();
     }
     match rx.await {
@@ -94,8 +96,9 @@ async fn do_handle(
     let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
     let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("http://cell/").to_string();
     let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("GET").to_string();
+    let body = v.get("body").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let (reply, rx) = tokio::sync::oneshot::channel();
-    if st.tx.send(Job::DoFetch { scope, url, method, reply }).is_err() {
+    if st.tx.send(Job::DoFetch { scope, url, method, body, reply }).is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, "worker gone").into_response();
     }
     match rx.await {
@@ -111,7 +114,7 @@ async fn proxy_one(
     http: &reqwest::Client, c: &Client, bucket: &str,
     cache: &mut std::collections::HashMap<String, String>, req: &js::ProxyReq,
 ) -> anyhow::Result<(u16, String)> {
-    let body = serde_json::json!({ "url": req.url, "method": req.method }).to_string();
+    let body = serde_json::json!({ "url": req.url, "method": req.method, "body": req.body }).to_string();
     for attempt in 0..2 {
         let addr = match cache.get(&req.scope) {
             Some(a) => a.clone(),
@@ -224,9 +227,9 @@ async fn main() -> anyhow::Result<()> {
         info!("worker loaded; serving fetch");
         for job in rx {
             match job {
-                Job::Fetch { url, method, reply } => { let _ = reply.send(worker.fetch(&url, &method)); }
+                Job::Fetch { url, method, body, reply } => { let _ = reply.send(worker.fetch(&url, &method, &body)); }
                 Job::Alarm { scope, retry, reply } => { let _ = reply.send(worker.fire_alarm(&scope, retry)); }
-                Job::DoFetch { scope, url, method, reply } => { let _ = reply.send(worker.dispatch_to(&scope, &url, &method)); }
+                Job::DoFetch { scope, url, method, body, reply } => { let _ = reply.send(worker.dispatch_to(&scope, &url, &method, &body)); }
             }
         }
     });
