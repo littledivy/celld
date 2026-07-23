@@ -75,9 +75,24 @@ believes ([[object-storage-cas]]). The TTL degrades from a correctness mechanism
 to a liveness hint: it only decides _when_ someone may attempt takeover, and
 being wrong costs a wasted attempt rather than a second writer.
 
-**Still real**: wall-clock skew between nodes remains untested, and litestream's
-own skew-free lease turned out to be dead code
-([`../p0/P0C-FENCING.md`](../p0/P0C-FENCING.md)). This one deserves a DST case.
+**Correction 2026-07-23, same day**: the paragraph above is **too generous to
+v2**. Measured, a fenced node writing to a dead epoch prefix sees **zero
+errors** — every write succeeds into a prefix nobody reads
+([`../p0/P0C-FENCING.md`](../p0/P0C-FENCING.md) Finding 4). So it keeps serving,
+keeps firing alarms and keeps making outbound calls, discovering the truth only
+when its own lease renewal fails.
+
+**That is exactly what v1's local TTL was for.** It bounded the window in which
+a node still touches resources it no longer owns. The epoch removes the need for
+it in the _data_ path and not at all in the _side-effect_ path.
+
+⇒ v2 must reintroduce the self-fence deliberately: **on renewal failure, halt
+the isolate and refuse requests without waiting to be told.** v1 got this right
+for the right reason; the risk is v2 dropping it because "the epoch handles it."
+
+**Still open**: wall-clock skew remains untested, and litestream's own skew-free
+lease is dead code. Skew now matters _more_, because the self-fence is a
+clock-driven mechanism.
 
 ---
 

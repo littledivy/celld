@@ -78,6 +78,64 @@ The design's primary mechanism is validated.
 
 ---
 
+---
+
+## Finding 4 — epoch fencing isolates **state**, but gives the zombie **no signal**
+
+Re-examined the fenced node's log from Finding 3. In the entire time it was
+writing to a dead epoch prefix:
+
+```
+A error lines: 0
+… msg="ltx file uploaded" … level=0 minTXID=…0004 maxTXID=…0004 size=383
+… msg="replica sync" … txid.replica=…0004 txid.db=…0004
+```
+
+**Zero errors.** Every write _succeeds_ — it just lands somewhere nobody reads.
+The zombie has no way to discover it has been fenced, because prefix isolation
+means its writes never fail.
+
+That is fine for data and **not fine for side effects**. A fenced cell keeps:
+
+- serving requests and returning answers that will never be durable,
+- firing alarms,
+- making outbound calls — LLM requests, webhooks, emails, payments.
+
+State is exactly-once. **Side effects are at-least-once for as long as the
+zombie runs**, and nothing in the data path bounds that.
+
+### The only discovery path is the lease
+
+A fenced node learns the truth when its own **lease renewal** fails — bounded by
+the TTL, ~30 s. Until then it is confidently wrong. So the exposure window for
+duplicate side effects is the lease TTL, and it exists by construction rather
+than by bug.
+
+### This retroactively justifies v1's local TTL
+
+[[v1-failure-modes]] class 2 treated v1's dual-TTL scheme as fragility that v2
+demotes to a liveness hint. **That assessment was too generous to v2.** v1's
+_local_ TTL existed precisely to make a node stop touching its resources before
+the global TTL let anyone else in — i.e. to bound exactly this window. The
+fencing epoch removes the need for it in the **data** path and removes it not at
+all in the **side-effect** path.
+
+⇒ **v2 needs a self-fence: on renewal failure, halt the isolate, stop firing
+alarms, and refuse requests — without waiting to be told.** That is v1's local
+TTL, reintroduced deliberately and for a reason we can now state precisely,
+rather than rediscovered under incident pressure.
+
+### Consequence for the headline claim
+
+"Exactly-once" must be qualified in the nameplate:
+
+> **Exactly-once state; at-least-once side effects during a fence window bounded
+> by the lease TTL.**
+
+Anything stronger requires checking ownership _before_ each externally visible
+action, which costs a bucket round trip per side effect. That is a real option
+for a "strict" mode and should be priced, not assumed.
+
 ## What this changes
 
 1. **Epoch-in-prefix is load-bearing and unbacked.** It was described as one of

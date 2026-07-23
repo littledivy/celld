@@ -1304,3 +1304,31 @@
   and negotiated between nodes; when ownership is a record arbitrated by
   compare-and-swap, most of it is not code you write correctly, it is code you
   don't write.
+- 2026-07-23 (cont.) ry: "in light of this - what to derisk next?" Re-read P0-C
+  against the v1 class-5 analysis and found the answer by inspection. **FINDING:
+  epoch fencing isolates STATE but gives the zombie NO SIGNAL.** The fenced
+  node's log from the P0-C zombie test contains **zero error lines** — it logs
+  "ltx file uploaded" and "replica sync" successfully, forever. Prefix isolation
+  means its writes never fail, so it cannot discover it has been fenced. It
+  keeps serving requests, firing alarms, and making outbound calls (LLM
+  requests, webhooks, emails, payments). **State is exactly-once; side effects
+  are at-least-once for as long as the zombie runs.** Its only discovery path is
+  its own lease renewal failing, so the exposure window is the lease TTL (~30 s)
+  and it exists by construction, not by bug. **This retroactively justifies v1's
+  local TTL and corrects my own class-2 assessment from earlier today, which was
+  too generous to v2.** I had written that v2 "demotes TTL from a correctness
+  mechanism to a liveness hint". True for the DATA path only. v1's local TTL
+  existed precisely to make a node stop touching its resources before the global
+  TTL let anyone else in — i.e. to bound exactly this window. The epoch removes
+  the need for it in the data path and not at all in the side-effect path. ⇒
+  **v2 must reintroduce the self-fence deliberately: on renewal failure, halt
+  the isolate, stop firing alarms and refuse requests without waiting to be
+  told.** The risk is v2 dropping it because "the epoch handles it" — v1 got
+  this right for the right reason. **Nameplate wording that follows**:
+  "exactly-once" must be qualified as **exactly-once STATE; at-least-once SIDE
+  EFFECTS during a fence window bounded by the lease TTL**. Anything stronger
+  needs an ownership check before each externally visible action, costing a
+  bucket round trip per side effect — a real option for a "strict" mode that
+  should be priced rather than assumed. Two spec-sheet rows added (self-fence,
+  duplicate-side-effect window). Clock skew now matters MORE, not less, because
+  the self-fence is clock-driven.
