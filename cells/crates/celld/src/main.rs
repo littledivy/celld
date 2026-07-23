@@ -27,6 +27,7 @@ use tracing::{info, warn};
 enum Job {
     Fetch { url: String, method: String, reply: tokio::sync::oneshot::Sender<anyhow::Result<(u16, String)>> },
     Alarm { scope: String, retry: i64, reply: tokio::sync::oneshot::Sender<anyhow::Result<()>> },
+    DoFetch { scope: String, url: String, method: String, reply: tokio::sync::oneshot::Sender<anyhow::Result<(u16, String)>> },
 }
 
 #[derive(Clone)]
@@ -81,6 +82,56 @@ async fn handle(State(st): State<AppState>, req: axum::extract::Request) -> Resp
     }
 }
 
+/// Internal cross-node endpoint: a peer proxies here to run a DO instance we
+/// own. Path carries the scope; body is JSON `{url, method}` (the original
+/// request line). Returns the object's response verbatim.
+async fn do_handle(
+    State(st): State<AppState>,
+    axum::extract::Path(scope): axum::extract::Path<String>,
+    body: String,
+) -> Response {
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+    let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("http://cell/").to_string();
+    let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("GET").to_string();
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    if st.tx.send(Job::DoFetch { scope, url, method, reply }).is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "worker gone").into_response();
+    }
+    match rx.await {
+        Ok(Ok((status, body))) => Response::builder().status(status).body(Body::from(body)).unwrap(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, format!("do error: {e}")).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "no reply").into_response(),
+    }
+}
+
+/// Resolve `scope`'s owner and proxy the fetch there. Caches scope→addr; on a
+/// proxy failure it evicts and re-resolves once (the owner may have moved).
+async fn proxy_one(
+    http: &reqwest::Client, c: &Client, bucket: &str,
+    cache: &mut std::collections::HashMap<String, String>, req: &js::ProxyReq,
+) -> anyhow::Result<(u16, String)> {
+    let body = serde_json::json!({ "url": req.url, "method": req.method }).to_string();
+    for attempt in 0..2 {
+        let addr = match cache.get(&req.scope) {
+            Some(a) => a.clone(),
+            None => match ownership::resolve_owner(c, bucket, &req.scope).await? {
+                Some(a) => { cache.insert(req.scope.clone(), a.clone()); a }
+                None => return Err(anyhow::anyhow!("no owner for {}", req.scope)),
+            },
+        };
+        let url = format!("http://{addr}/__do/{}", req.scope);
+        match http.post(&url).body(body.clone()).send().await {
+            Ok(r) => {
+                let status = r.status().as_u16();
+                return Ok((status, r.text().await.unwrap_or_default()));
+            }
+            Err(e) if attempt == 0 => { cache.remove(&req.scope); warn!(%e, "proxy failed; re-resolving"); }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    unreachable!()
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -98,10 +149,14 @@ async fn main() -> anyhow::Result<()> {
     let node = std::env::var("CELLS_NODE").unwrap_or_else(|_| format!("node-{}", std::process::id()));
     let cell = std::env::var("CELLS_CELL").unwrap_or_else(|_| script.clone());
     let ttl_ms: u64 = std::env::var("CELLS_TTL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
+    let listen = std::env::var("CELLD_ADDR").unwrap_or("0.0.0.0:8080".into());
+    // the address peers proxy to: explicit, else the listen addr with a routable host.
+    let advertise = std::env::var("CELLS_ADVERTISE")
+        .unwrap_or_else(|_| listen.replace("0.0.0.0", "127.0.0.1"));
     let mut node_lease = {
         let mut attempt = 0;
         loop {
-            match ownership::NodeLease::acquire(&c, &bucket, &node, ttl_ms).await {
+            match ownership::NodeLease::acquire(&c, &bucket, &node, &advertise, ttl_ms).await {
                 Ok(l) => break l,
                 Err(e) if attempt < 30 => {
                     attempt += 1;
@@ -154,11 +209,13 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_default();
     let do_classes = manifest.do_classes.clone();
     let db_path_for_thread = db_path.clone();
+    let owned = vec![cell.clone()]; // the cell scope this node hosts locally
+    let node_ = node.clone();
 
     thread::spawn(move || {
         js::Engine::init();
         if let Err(e) = storage::open(&db_path_for_thread) { warn!(%e, "storage open failed"); return; }
-        let mut worker = match js::Worker::load(&src, &do_classes, &bindings) {
+        let mut worker = match js::Worker::load(&src, &do_classes, &bindings, &owned, &node_) {
             Ok(w) => w,
             Err(e) => { warn!(%e, "worker failed to load"); return; }
         };
@@ -167,7 +224,23 @@ async fn main() -> anyhow::Result<()> {
             match job {
                 Job::Fetch { url, method, reply } => { let _ = reply.send(worker.fetch(&url, &method)); }
                 Job::Alarm { scope, retry, reply } => { let _ = reply.send(worker.fire_alarm(&scope, retry)); }
+                Job::DoFetch { scope, url, method, reply } => { let _ = reply.send(worker.dispatch_to(&scope, &url, &method)); }
             }
+        }
+    });
+
+    // cross-node proxy task: the JS thread's __remote_fetch op hands off here.
+    // Resolves the owner from the bucket (cached) and HTTP-proxies the fetch.
+    let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<js::ProxyReq>();
+    js::set_proxy_tx(ptx);
+    let pc = c.clone();
+    let pbucket = bucket.clone();
+    tokio::spawn(async move {
+        let http = reqwest::Client::new();
+        let mut cache = std::collections::HashMap::new();
+        while let Some(req) = prx.recv().await {
+            let res = proxy_one(&http, &pc, &pbucket, &mut cache, &req).await;
+            let _ = req.reply.send(res);
         }
     });
 
@@ -195,10 +268,12 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let app = Router::new().fallback(any(handle)).with_state(AppState { tx: tx.clone() });
-    let addr = std::env::var("CELLD_ADDR").unwrap_or("0.0.0.0:8080".into());
-    let l = tokio::net::TcpListener::bind(&addr).await?;
-    info!("celld serving {script} on {addr}");
+    let app = Router::new()
+        .route("/__do/:scope", any(do_handle))
+        .fallback(any(handle))
+        .with_state(AppState { tx: tx.clone() });
+    let l = tokio::net::TcpListener::bind(&listen).await?;
+    info!("celld serving {script} on {listen} (advertise {advertise})");
     // alarm scheduler: poll the cell's SQLite for a due alarm, dispatch alarm()
     // to the JS thread; on success delete it (unless the handler re-armed), on
     // failure retry with backoff (DO's at-least-once contract). The owner node

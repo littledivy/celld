@@ -8,6 +8,20 @@
 //! `async` by the JS harness.
 use crate::storage;
 use anyhow::{anyhow, Result};
+use std::sync::mpsc::Sender as StdSender;
+use std::sync::OnceLock;
+
+/// A cross-node dispatch: the isolate hit `env.NS.get(id)` for a cell this node
+/// does not own. The blocking op hands this to the tokio runtime, which resolves
+/// the owner and HTTP-proxies the fetch, replying on `reply`.
+pub struct ProxyReq {
+    pub scope: String,
+    pub url: String,
+    pub method: String,
+    pub reply: StdSender<Result<(u16, String)>>,
+}
+static PROXY_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<ProxyReq>> = OnceLock::new();
+pub fn set_proxy_tx(tx: tokio::sync::mpsc::UnboundedSender<ProxyReq>) { let _ = PROXY_TX.set(tx); }
 
 pub struct Engine;
 impl Engine {
@@ -28,7 +42,8 @@ impl Worker {
     /// Compile the worker module, wire the DO harness, and extract the entry
     /// `fetch`. `do_classes` come from the manifest; `bindings` maps a binding
     /// name to a DO class name (from wrangler metadata).
-    pub fn load(src: &str, do_classes: &[String], bindings: &[(String, String)]) -> Result<Worker> {
+    pub fn load(src: &str, do_classes: &[String], bindings: &[(String, String)],
+                owned: &[String], node: &str) -> Result<Worker> {
         let mut isolate = v8::Isolate::new(Default::default());
         let (context, fetch) = {
             let scope = &mut v8::HandleScope::new(&mut isolate);
@@ -58,6 +73,8 @@ impl Worker {
             }
             // build env from bindings and stash it in the harness
             build_env(scope, bindings)?;
+            // tell the harness which cells are local (route the rest cross-node)
+            inject_routing(scope, owned, node)?;
 
             // entry fetch
             let dk = v8::String::new(scope, "default").unwrap();
@@ -93,6 +110,35 @@ impl Worker {
             if p.state() == v8::PromiseState::Rejected { return Err(anyhow!("alarm rejected: {}", exc(tc))); }
         }
         Ok(())
+    }
+
+    /// Run a specific DO instance's fetch, addressed by its scope — the target
+    /// of a cross-node proxy hop. Bypasses the Worker's default export (which
+    /// would re-route). Called on the owner node via the `/__do/<scope>` endpoint.
+    pub fn dispatch_to(&mut self, scope: &str, url: &str, method: &str) -> Result<(u16, String)> {
+        let context = self.context.clone();
+        let s = &mut v8::HandleScope::with_context(&mut self.isolate, context.clone());
+        let context = v8::Local::new(s, context);
+        let s = &mut v8::ContextScope::new(s, context);
+        let tc = &mut v8::TryCatch::new(s);
+        let global = context.global(tc);
+        let key = v8::String::new(tc, "__dispatchTo").unwrap();
+        let f: v8::Local<v8::Function> = global.get(tc, key.into())
+            .ok_or_else(|| anyhow!("no __dispatchTo"))?.try_into().map_err(|_| anyhow!("not fn"))?;
+        let sc = v8::String::new(tc, scope).unwrap();
+        let u = v8::String::new(tc, url).unwrap();
+        let m = v8::String::new(tc, method).unwrap();
+        let recv = v8::undefined(tc).into();
+        let ret = f.call(tc, recv, &[sc.into(), u.into(), m.into()])
+            .ok_or_else(|| anyhow!("dispatchTo threw: {}", exc(tc)))?;
+        let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() {
+            while p.state() == v8::PromiseState::Pending { tc.perform_microtask_checkpoint(); }
+            match p.state() {
+                v8::PromiseState::Fulfilled => p.result(tc),
+                _ => return Err(anyhow!("dispatchTo rejected: {}", exc(tc))),
+            }
+        } else { ret };
+        read_response(tc, ret)
     }
 
     pub fn fetch(&mut self, url: &str, method: &str) -> Result<(u16, String)> {
@@ -154,6 +200,41 @@ fn install_ops(scope: &mut v8::ContextScope<v8::HandleScope>, context: v8::Local
     let f = v8::Function::new(scope, op_alarm_delete).unwrap();
     let k = v8::String::new(scope, "__alarm_delete").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_remote_fetch).unwrap();
+    let k = v8::String::new(scope, "__remote_fetch").unwrap();
+    global.set(scope, k.into(), f.into());
+}
+
+/// Blocking cross-node dispatch: hand the fetch to the tokio proxy task and wait.
+/// Runs on the JS thread (a plain std thread, not tokio), so blocking is legal;
+/// per-cell throughput to remote objects is the cost, addressed by the async-op
+/// layer later. Returns { status, body }.
+fn op_remote_fetch(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let url = args.get(1).to_rust_string_lossy(scope);
+    let method = args.get(2).to_rust_string_lossy(scope);
+    let (rtx, rrx) = std::sync::mpsc::channel();
+    let req = ProxyReq { scope: cell, url, method, reply: rtx };
+    let sent = PROXY_TX.get().map(|tx| tx.send(req).is_ok()).unwrap_or(false);
+    let out = if sent { rrx.recv().unwrap_or_else(|e| Err(anyhow!("proxy reply: {e}"))) }
+              else { Err(anyhow!("no proxy channel")) };
+    match out {
+        Ok((status, body)) => {
+            let o = v8::Object::new(scope);
+            let sk = v8::String::new(scope, "status").unwrap();
+            let sv = v8::Number::new(scope, status as f64);
+            o.set(scope, sk.into(), sv.into());
+            let bk = v8::String::new(scope, "body").unwrap();
+            let bv = v8::String::new(scope, &body).unwrap();
+            o.set(scope, bk.into(), bv.into());
+            rv.set(o.into());
+        }
+        Err(e) => {
+            let msg = v8::String::new(scope, &format!("remote fetch: {e}")).unwrap();
+            let exc = v8::Exception::error(scope, msg);
+            scope.throw_exception(exc);
+        }
+    }
 }
 
 fn op_storage_get(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
@@ -326,16 +407,33 @@ fn install_harness(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> 
           idFromName(name) { return new DurableObjectId(className + ":" + name); },
           idFromString(s) { return new DurableObjectId(s); },
           newUniqueId() { return new DurableObjectId(className + ":" + Math.random().toString(36).slice(2)); },
-          get(id) { const inst = _instance(id.toString()); return { fetch: (req) => inst.fetch(req) }; }
+          get(id) {
+            const scope = id.toString();
+            // owned here → run locally; otherwise proxy to the owning node.
+            if (__cell.owned[scope]) {
+              const inst = _instance(scope);
+              return { fetch: (req) => inst.fetch(req) };
+            }
+            return { fetch: (req) => {
+              const r = __remote_fetch(scope, req.url, req.method || "GET");
+              return new Response(r.body, { status: r.status });
+            }};
+          }
         };
       }
+      // called on the owner node by the /__do/<scope> endpoint: run one object.
+      // Returns the Response; Rust's read_response unwraps it (don't double-wrap).
+      globalThis.__dispatchTo = async (scope, url, method) => {
+        const inst = _instance(scope);
+        return await inst.fetch({ url, method });
+      };
       // called by celld's scheduler when an alarm is due. Returns a promise.
       globalThis.__fireAlarm = async (scope, retryCount) => {
         const inst = _instance(scope);
         if (typeof inst.alarm !== "function") return;
         await inst.alarm({ retryCount, isRetry: retryCount > 0 });
       };
-      globalThis.__cell = { classes: {}, instances: {}, env: {}, makeNamespace };
+      globalThis.__cell = { classes: {}, instances: {}, env: {}, owned: {}, node: "", makeNamespace };
       globalThis.__readResponse = (r) => (r instanceof Response) ? { status: r.status, body: r._body } : { status: 200, body: String(r) };
     "#;
     let code = v8::String::new(scope, boot).unwrap();
@@ -369,6 +467,20 @@ fn build_env(scope: &mut v8::ContextScope<v8::HandleScope>, bindings: &[(String,
     let code = v8::String::new(scope, &src).unwrap();
     let s = v8::Script::compile(scope, code, None).ok_or_else(|| anyhow!("env compile"))?;
     s.run(scope).ok_or_else(|| anyhow!("env run"))?;
+    Ok(())
+}
+
+/// Mark which cell scopes are local to this node and record the node id. Every
+/// other scope routes cross-node via `__remote_fetch`.
+fn inject_routing(scope: &mut v8::ContextScope<v8::HandleScope>, owned: &[String], node: &str) -> Result<()> {
+    let mut src = format!("(() => {{ __cell.node = {node:?};\n");
+    for s in owned {
+        src.push_str(&format!("__cell.owned[{s:?}] = true;\n"));
+    }
+    src.push_str("})();");
+    let code = v8::String::new(scope, &src).unwrap();
+    let s = v8::Script::compile(scope, code, None).ok_or_else(|| anyhow!("routing compile"))?;
+    s.run(scope).ok_or_else(|| anyhow!("routing run"))?;
     Ok(())
 }
 

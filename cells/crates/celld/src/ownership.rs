@@ -22,6 +22,9 @@ fn now_ms() -> u64 {
 pub struct NodeRec {
     pub node: String,
     pub expires_ms: u64,
+    /// Reachable HTTP address (host:port) for cross-node dispatch.
+    #[serde(default)]
+    pub addr: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -35,6 +38,7 @@ pub struct NodeLease {
     c: Client,
     bucket: String,
     node: String,
+    addr: String,
     ttl_ms: u64,
     etag: String,
     last_ok: Instant,
@@ -54,9 +58,9 @@ async fn read<T: for<'de> Deserialize<'de>>(c: &Client, bucket: &str, key: &str)
 
 impl NodeLease {
     /// Acquire (or take over a stale) node lease.
-    pub async fn acquire(c: &Client, bucket: &str, node: &str, ttl_ms: u64) -> anyhow::Result<NodeLease> {
+    pub async fn acquire(c: &Client, bucket: &str, node: &str, addr: &str, ttl_ms: u64) -> anyhow::Result<NodeLease> {
         let key = format!("nodes/{node}.json");
-        let rec = NodeRec { node: node.into(), expires_ms: now_ms() + ttl_ms };
+        let rec = NodeRec { node: node.into(), expires_ms: now_ms() + ttl_ms, addr: addr.into() };
         let body = || ByteStream::from(serde_json::to_vec(&rec).unwrap());
         // create-if-absent, else overwrite our own (nodes are singletons by id)
         let etag = match read::<NodeRec>(c, bucket, &key).await? {
@@ -66,12 +70,13 @@ impl NodeLease {
             Some((_, etag)) => c.put_object().bucket(bucket).key(&key).if_match(&etag).body(body()).send().await
                 .map(|r| r.e_tag().unwrap_or_default().to_string())?,
         };
-        Ok(NodeLease { c: c.clone(), bucket: bucket.into(), node: node.into(), ttl_ms, etag, last_ok: Instant::now() })
+        Ok(NodeLease { c: c.clone(), bucket: bucket.into(), node: node.into(), addr: addr.into(),
+                       ttl_ms, etag, last_ok: Instant::now() })
     }
 
     pub async fn renew(&mut self) -> anyhow::Result<bool> {
         let key = format!("nodes/{}.json", self.node);
-        let rec = NodeRec { node: self.node.clone(), expires_ms: now_ms() + self.ttl_ms };
+        let rec = NodeRec { node: self.node.clone(), expires_ms: now_ms() + self.ttl_ms, addr: self.addr.clone() };
         match self.c.put_object().bucket(&self.bucket).key(&key).if_match(&self.etag)
             .body(ByteStream::from(serde_json::to_vec(&rec)?)).send().await
         {
@@ -124,5 +129,19 @@ pub async fn acquire_cell(
                 Err(_) => Ok(None), // fenced by concurrent takeover
             }
         }
+    }
+}
+
+/// Resolve the reachable address of the node currently owning `cell` — the
+/// cross-node routing lookup. `None` if unowned or the owner's lease is stale.
+/// Two bucket GETs; the caller caches so the warm local path stays at zero ops.
+pub async fn resolve_owner(c: &Client, bucket: &str, cell: &str) -> anyhow::Result<Option<String>> {
+    let own = match read::<Own>(c, bucket, &format!("cells/{cell}/own.json")).await? {
+        Some((o, _)) => o,
+        None => return Ok(None),
+    };
+    match read::<NodeRec>(c, bucket, &format!("nodes/{}.json", own.node)).await? {
+        Some((rec, _)) if rec.expires_ms > now_ms() && !rec.addr.is_empty() => Ok(Some(rec.addr)),
+        _ => Ok(None),
     }
 }
