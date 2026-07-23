@@ -32,9 +32,13 @@ worker, nothing Cloudflare in the loop.
 
 - Durable Object _classes_ (only the default `fetch` handler runs; DO
   addressing, storage, alarms are next).
-- Web API surface: `Response`/`Request` are minimal stubs. The plan is to lift
-  the WPT-conformant implementations (fetch, streams, URL, headers) from ry's
-  `deno3` runtime — same author, no attribution overhead — rather than reinvent.
+- **Web APIs (partial lift, 2026-07-23):** `URL`/`URLSearchParams`,
+  `TextEncoder`/`TextDecoder`, `atob`/`btoa`, and `Headers` are the real
+  WPT-conformant implementations lifted from ry's `deno3` runtime
+  (`crates/celld/prelude/`), backed by three native ops (`$$urlParse` via the
+  `url` crate; base64 for atob/btoa). `Response`/`Request` are still minimal
+  stubs — full streaming bodies need the async op runtime and are the next
+  layer.
 - Ownership/lease integration (the protocol is validated in `../p0/p0d`,`p0f`).
 - Two nodes; spec-sheet validation.
 

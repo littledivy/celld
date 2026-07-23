@@ -36,7 +36,8 @@ impl Worker {
             let scope = &mut v8::ContextScope::new(scope, context);
 
             install_ops(scope, context);
-            install_harness(scope)?;
+            install_prelude(scope)?;   // lifted deno3 Web APIs
+            install_harness(scope)?;   // DO object model + minimal Response
 
             let module = compile_module(scope, "worker.js", src)
                 .ok_or_else(|| anyhow!("compile_module failed"))?;
@@ -111,6 +112,16 @@ fn install_ops(scope: &mut v8::ContextScope<v8::HandleScope>, context: v8::Local
     let f = v8::Function::new(scope, op_storage_delete).unwrap();
     let k = v8::String::new(scope, "__storage_delete").unwrap();
     global.set(scope, k.into(), f.into());
+    // Web-API native ops the lifted deno3 prelude needs.
+    let f = v8::Function::new(scope, op_url_parse).unwrap();
+    let k = v8::String::new(scope, "$$urlParse").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_atob).unwrap();
+    let k = v8::String::new(scope, "$$atob").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_btoa).unwrap();
+    let k = v8::String::new(scope, "$$btoa").unwrap();
+    global.set(scope, k.into(), f.into());
 }
 
 fn op_storage_get(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
@@ -133,7 +144,92 @@ fn op_storage_delete(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgu
     storage::delete(&s, &k);
 }
 
+/// $$urlParse(input, base?) -> {protocol,username,password,host,port,pathname,search,hash,href}
+/// Backed by the WHATWG-conformant `url` crate.
+fn op_url_parse(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let input = args.get(0).to_rust_string_lossy(scope);
+    let base = args.get(1);
+    let parsed = if base.is_undefined() {
+        url::Url::parse(&input)
+    } else {
+        url::Url::options().base_url(url::Url::parse(&base.to_rust_string_lossy(scope)).ok().as_ref())
+            .parse(&input)
+    };
+    let u = match parsed {
+        Ok(u) => u,
+        Err(e) => {
+            let msg = v8::String::new(scope, &format!("Invalid URL: {e}")).unwrap();
+            let exc = v8::Exception::type_error(scope, msg);
+            scope.throw_exception(exc);
+            return;
+        }
+    };
+    let o = v8::Object::new(scope);
+    let mut set = |k: &str, v: &str| {
+        let key = v8::String::new(scope, k).unwrap();
+        let val = v8::String::new(scope, v).unwrap();
+        o.set(scope, key.into(), val.into());
+    };
+    set("protocol", u.scheme());
+    set("username", u.username());
+    set("password", u.password().unwrap_or(""));
+    set("host", u.host_str().unwrap_or(""));
+    set("port", &u.port().map(|p| p.to_string()).unwrap_or_default());
+    set("pathname", u.path());
+    set("search", u.query().unwrap_or(""));
+    set("hash", u.fragment().unwrap_or(""));
+    set("href", u.as_str());
+    rv.set(o.into());
+}
+
+fn op_atob(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    use base64::Engine;
+    let input = args.get(0).to_rust_string_lossy(scope);
+    let cleaned: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    match base64::engine::general_purpose::STANDARD.decode(cleaned) {
+        Ok(bytes) => {
+            // atob returns a binary string (latin1)
+            let s: String = bytes.iter().map(|&b| b as char).collect();
+            rv.set(v8::String::new(scope, &s).unwrap().into());
+        }
+        Err(_) => {
+            let msg = v8::String::new(scope, "Invalid base64").unwrap();
+            let exc = v8::Exception::error(scope, msg);
+            scope.throw_exception(exc);
+        }
+    }
+}
+
+fn op_btoa(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    use base64::Engine;
+    let input = args.get(0).to_rust_string_lossy(scope);
+    let bytes: Vec<u8> = input.chars().map(|c| c as u8).collect();
+    let s = base64::engine::general_purpose::STANDARD.encode(bytes);
+    rv.set(v8::String::new(scope, &s).unwrap().into());
+}
+
 // ---- the JS harness: Web API + the DO object model ----
+
+/// The WPT-conformant Web APIs lifted from deno3 (ry's own runtime): TextEncoder,
+/// URL/URLSearchParams, atob/btoa, Headers. Run once per isolate before the
+/// worker. Full streaming Response/Request bodies are the next layer (they need
+/// the async op runtime).
+fn install_prelude(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> {
+    const PRELUDE: &[(&str, &str)] = &[
+        ("text_encoding.js", include_str!("../prelude/text_encoding.js")),
+        ("url_search_params.js", include_str!("../prelude/url_search_params.js")),
+        ("url.js", include_str!("../prelude/url.js")),
+        ("atob_btoa.js", include_str!("../prelude/atob_btoa.js")),
+        ("headers.js", include_str!("../prelude/headers.js")),
+    ];
+    for (name, src) in PRELUDE {
+        let code = v8::String::new(scope, src).unwrap();
+        let s = v8::Script::compile(scope, code, None)
+            .ok_or_else(|| anyhow!("prelude compile {name}"))?;
+        s.run(scope).ok_or_else(|| anyhow!("prelude run {name}"))?;
+    }
+    Ok(())
+}
 
 fn install_harness(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> {
     let boot = r#"

@@ -102,7 +102,7 @@ a{color:inherit}
 }
 .install code{
   font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace; font-size:14.5px;
-  padding:13px 16px; white-space:nowrap; overflow-x:auto; color:var(--ink);
+  padding:13px 16px; white-space:pre; overflow-x:auto; color:var(--ink);
 }
 .install code .p{color:var(--ink-faint)}
 .install code .a{color:var(--amber)}
@@ -161,8 +161,8 @@ section{padding:52px 0; border-bottom:1px solid var(--line)}
 .gap>div{background:var(--panel); padding:22px 22px}
 .gap h4{margin:0 0 10px; font-size:13px; letter-spacing:.04em; text-transform:uppercase;
         font-family:ui-monospace,Menlo,monospace}
-.gap.them h4{color:var(--ink-faint)}
-.gap.us h4{color:var(--pass)}
+.them-h4{color:var(--ink-faint)}
+.us-h4{color:var(--pass)}
 .gap p{margin:0; font-size:15px; color:var(--ink-soft)}
 .gap .quote{color:var(--ink); font-weight:500}
 @media(max-width:640px){ .gap{grid-template-columns:1fr} }
@@ -256,3 +256,13 @@ footer .wrap{display:flex; flex-wrap:wrap; justify-content:space-between; gap:16
 footer .mono{letter-spacing:.03em}
 footer a{text-decoration:none; border-bottom:1px solid var(--line)}
 footer a:hover{border-color:var(--ink-faint); color:var(--ink)}
+
+/* ---- utilities --------------------------------------------------- */
+.bar-brand{display:flex; gap:9px; align-items:center}
+.bar-right{display:flex; gap:16px; align-items:center}
+.bar-right a{text-decoration:none}
+.c-pass{color:var(--pass)}
+.c-amber{color:var(--amber)}
+section.last{border-bottom:0}
+.mb8{margin-bottom:8px} .mb22{margin-bottom:22px} .mb24{margin-bottom:24px}
+.mt26{margin-top:26px}

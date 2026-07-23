@@ -1,9 +1,35 @@
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 
-// Static marketing site. Vite processes index.html, hashes the CSS/JS assets,
-// and emits a fully static bundle to dist/ that the control plane (or any
-// static host / Deno Deploy) can serve. The page renders without JavaScript;
-// the one script is progressive enhancement (theme toggle + copy button).
+// The page is authored in React (src/App.tsx) but shipped as fully static HTML:
+// no client-side React, no hydration. Vite owns the asset pipeline — it hashes
+// src/style.css and src/enhance.js and emits the index.html template. The React
+// tree is rendered to static markup by prerender.ts (Deno, native JSX) after the
+// Vite build and injected in place of <!--app-html-->.
+//
+// In dev, this plugin does the same injection on the fly (through Vite's SSR
+// module pipeline, so HMR/JSX transform apply) — `deno task dev` shows the real
+// page with hot reload of the template, styles, and copy.
+function ssg(): Plugin {
+  return {
+    name: "cells-ssg",
+    apply: "serve",
+    transformIndexHtml: {
+      order: "pre",
+      async handler(html, ctx) {
+        const { renderToStaticMarkup } = await import("react-dom/server");
+        const { createElement } = await import("react");
+        const mod = await ctx.server!.ssrLoadModule("/src/App.tsx");
+        return html.replace(
+          "<!--app-html-->",
+          renderToStaticMarkup(createElement(mod.default)),
+        );
+      },
+    },
+  };
+}
+
 export default defineConfig({
+  plugins: [ssg()],
+  esbuild: { jsx: "automatic", jsxImportSource: "react" },
   build: { outDir: "dist", emptyOutDir: true },
 });

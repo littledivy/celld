@@ -18,3 +18,5 @@ aws-credential-types.workspace = true
 axum.workspace = true
 v8 = "130"
 rusqlite = { version = "0.31", features = ["bundled"] }
+url = "2"
+base64 = "0.22"
