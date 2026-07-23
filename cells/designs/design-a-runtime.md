@@ -1,0 +1,131 @@
+# Design A — celld: the bucket-native cell runtime
+
+One sentence: a single Rust binary that turns N stateless machines and one
+S3-compatible bucket into a fleet of addressable, exactly-once, durable JS/TS
+actors ("cells"), self-hosted or hosted, with the bucket as the sole source of
+truth for data AND ownership.
+
+## Shape
+
+```
+                 ┌──────────── bucket ────────────┐
+                 │ tenants/<t>/cells/<id>/         │
+                 │   own.json      (CAS, epoch)    │
+                 │   ltx/...       (litestream)    │
+                 │ nodes/<node>.json (lease, TTL)  │
+                 └────────────▲───────────────────┘
+         CAS + LTX only      │      no node↔node coordination
+   ┌─────────────────────────┼─────────────────────────┐
+celld (node 1)          celld (node 2)            celld (node N)
+├ gateway (HTTP/WS)     ...                       ...
+├ lifecycle core (sans-IO state machines)
+├ tenant proc: V8 isolates (deno_core), 1/cell, evictable
+├ local NVMe: <cell>.db (SQLite)
+└ litestream sidecar: directory replication → bucket
+```
+
+## Mechanics
+
+- **Node lease**: one CAS'd object per node, TTL ~30s, heartbeat- renewed. Cost:
+  ~$0.43/node/mo on S3 Standard — economics per [[object-storage-cas]]; per-cell
+  renewal is banned by design.
+- **Cell ownership record** (`own.json`): written ONCE per acquisition via CAS;
+  `{node, epoch, lease_key}`. Liveness derived: owner alive ⟺ its node lease is
+  fresh. Takeover = CAS with epoch+1. Epoch is the fencing token.
+- **Fencing extends to the data path** (SlateDB lesson): the litestream replica
+  path embeds the epoch (`.../ltx/e<epoch>/`), and litestream's own native lease
+  (v0.5.8+) guards the destination as a second, independent layer. A zombie
+  node's writes land in a dead prefix AND lose the replica lease — the bucket
+  enforces what our code merely intends.
+- **Activation**: request hits any node → GET own.json → owner fresh?
+  proxy/redirect : CAS-take (epoch++) → litestream restore (LTX, ~dozen objects)
+  → spawn isolate → serve. No consistent hashing; routing-hint cache is a later
+  optimization, never correctness.
+- **Hibernation** = eviction ([[isolate-multitenancy]]): idle isolate destroyed;
+  SQLite stays on NVMe (warm) and in bucket (cold); ownership retained while
+  node lives. Wake: context from V8 snapshot (<5ms) + open DB.
+  In-memory-state-lost is an explicit, documented contract (DO's lesson).
+  Target: 10k+ hibernated cells per node (a TARGET, never measured — and every
+  cost claim scales with it, [[do-cost-crossover]]).
+- **Release: one mechanism, three triggers** (added 2026-07-22). Dropping
+  ownership is a single code path, already required for clean shutdown, driven
+  by: **time** (`linger` — ∞ sticky / 30-60s / 0 for zero idle footprint,
+  [[idle-economics]]); **pressure** (an overloaded node sheds its LRU cells;
+  coarse load is published in the node lease object it already rewrites every
+  30s — this is the fix for "a new node absorbs no existing load",
+  [[adding-nodes]]); **version** (a cell running the wrong bundle is released at
+  its next safe point, [[deployments]]). Released cells are re-acquired on
+  demand, which under geo-DNS naturally lands them on the nearest node with
+  capacity — locality for free, and the reason consistent hashing would be a
+  regression ([[global-topology]]).
+- **Region homing** (added 2026-07-22): for multi-region, the cell ID carries
+  its region (`tok_…`) and each region has its own bucket. **Acquisition is only
+  legal for cells homed to this node's bucket** — a hard precondition in the
+  activation state machine, because the naive fall-through ("no own.json ⇒
+  acquire") would create a second empty cell in the wrong region and diverge
+  silently ([[global-topology]]).
+- **Deploy** (added 2026-07-22): a versioned bundle written to the bucket
+  (`deploy/<version>/`) plus a CAS'd pointer with rollout state; nodes resolve a
+  cell's target version on activation via a stable hash of the cell ID. Modes:
+  `--now` / `--drain` / `--canary N%`. Red/green is impossible for singletons;
+  this is canary-by-population ([[deployments]]).
+- **Alarms**: each cell's next-wake in its SQLite + mirrored into a per-node
+  wake index; node fires alarms for owned cells. Orphaned due alarms (owner
+  died) found by a periodic bucket scan of ownership records — the ONLY
+  background scan in the system. Workflows = userland TS library over alarms
+  (v1's workflow API ports over).
+- **In-cell API (frozen small)**: `cell.id`, `cell.db` (SQLite),
+  `cell.request/ws` handlers, `cell.alarm`, `fetch` (egress-scoped), timers.
+  Nothing else. Agent "computers" (fs/bash) are userland JS over SQLite
+  ([[agent-tooling-signals]]), not runtime API.
+- **Client SDK (TS)**: `cells.get(id).fetch()/ws()/schedule()`. The stateless
+  tier is the customer's existing app. No static hosting, no Host-header
+  tenancy.
+- **Checkpoint/fork**: `cells fork <id> <new-id>` — LTX PITR + branch.
+  First-class, CLI + SDK. The agent killer feature DO lacks.
+- **Tenancy**: ~~tenant = OS process + cgroup + seccomp; isolates within a
+  tenant share it. Per-tenant bucket prefix = quota/billing unit. Spend caps
+  default-on (anti-$34k).~~ **Superseded 2026-07-22 — single tenant.** Operator
+  and tenant are the same party, so the process/cgroup/seccomp tier, quotas and
+  spend caps are all deleted, and isolate escape leaves the risk register.
+  Isolates are kept for density only. Retain the tenant-prefixed bucket layout
+  anyway (closed but unlocked) ([[product-shape]]).
+- **DST**: lifecycle core is sans-IO over a CAS-KV trait + clock trait;
+  simulator with 412/409 races, ABA ETags, skew, crashes at every await
+  ([[deterministic-sim-testing]]). Public harness; seeds in bug reports.
+
+## What it is NOT (permanent)
+
+No stateless request tier, static hosting, deploy pipeline, image building,
+autoscaler, service mesh, npm-compat-in-cell, gossip. Local dev = same binary,
+same protocol, `file://` store backend passing the same conformance suite
+(answer to MinIO's death).
+
+## Dependencies and risks
+
+- litestream sidecar (Go) for replication: wildcard mode stable, but the restore
+  path has an open data-loss issue cluster ([[litestream-05]]) → always run
+  built-in post-restore integrity check; pin versions; keep LTX-reader-in-Rust
+  as a hedge (litepages exists; spec is small).
+- rusty_v8/deno_core: stable, 4-week Chrome cadence — a patch treadmill we must
+  staff (agents can automate the bumps).
+- ~~V8 isolate ≠ hard boundary: tenant-process + seccomp is the floor; hosted
+  multi-tenant for FREE tiers may need cordons later.~~ **Retired 2026-07-22**
+  by single tenancy ([[product-shape]]).
+- Biggest schedule risk: the isolate host (eviction, WS proxying through
+  hibernation, ~~egress scoping~~) — runtime work, not distributed-systems work.
+  Reduced 2026-07-22: egress scoping and tenant-process supervision leave the
+  critical path entirely.
+- **New risk (2026-07-22)**: `agents`-package compatibility scope is unknown —
+  thin adapter or reimplementation? It gates both the migration promise
+  ([[do-migration]]) and wrangler deploys ([[deployments]]). Highest-value open
+  research item.
+
+## Effort (agent-built)
+
+Crates: `store` (CAS trait + S3/file impls + conformance), `core` (state
+machines), `sim`, `host` (deno_core), `gateway`, `celld` (bin), `sdk` (TS),
+`cli`. Core+sim are pure logic — ideal agent/DST territory. Estimate: core+sim
+weeks; MVP single-node 1-2 months; multi-node + SDK + fork ~3 months of
+agent-driven work with human review on state machines and API surface. Target
+≤15k LoC Rust for everything except tests/sim.

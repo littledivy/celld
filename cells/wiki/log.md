@@ -1,0 +1,1022 @@
+# Log
+
+- 2026-07-16 Ingested: DO incident kdnfshk5vs51, orangecloud DO review,
+  litestream-revamped, litestream-writable-vfs, mtlynch 0.5.0 warning,
+  simonwillison litestream tag, asupersync repo, pi repo, just-bash repo,
+  Sprites design post, rivet.dev. Created seed pages:
+  durable-objects-reliability, litestream-05, fly-sprites, rivet,
+  cells-v1-lessons, agent-tooling-signals, deterministic-sim-testing,
+  design-principles.
+- 2026-07-16 Launched background research: competitor landscape, agent-state
+  market, object-storage CAS foundations, isolate multitenancy + DST.
+- 2026-07-16 Research ingested. Created: competitors, isolate-multitenancy,
+  object-storage-cas, agent-state-market. Rewrote litestream-05 (v0.5.14
+  reality: native leases shipped v0.5.8, VFS write experimental, open
+  restore-issue cluster) and deterministic-sim-testing
+  (turmoil/madsim/Antithesis state; recipe). Notable corrections vs earlier
+  assumptions: MinIO community repo archived Apr 2026 (kills default local-dev
+  story); per-cell lease renewal
+  ~$4.3k/mo @ 10k cells on S3 Standard (per-node leases
+  mandatory); litestream now has its own S3 lease + fencing
+  generation; Rivet = open-core (FDB tier paywalled), ~$500k funding; Letta
+  pivoted away from server-side stateful agents; OpenClaw proves prosumer demand
+  for always-on agents + its security fiasco proves the always-on model is
+  wrong.
+- 2026-07-16 Wrote designs/: design-a-runtime (bucket-native celld),
+  design-b-library (litecell facade), design-c-product (agent home),
+  design-d-dont (null hypothesis), comparison (decision: A staged through B,
+  demoed via C, disciplined by D's kill criteria).
+- 2026-07-16 Wrote DESIGN.md (recommendation: build, starting at M0 = store +
+  core + sim proving exactly-once).
+- 2026-07-16 Taxonomy correction (ry): sandboxes are a different primitive
+  (computer vs identity-with-state), complements/channel rather than
+  competitors; Sprites noted as the boundary case. Updated competitors.md; "cell
+  drives sandbox" flagged as first-class SDK pattern.
+- 2026-07-16 Re-weighted DESIGN.md after taxonomy correction: wedge 4 moltbox
+  demo replaced with cell-drives-sandbox flagship; money section re-targets
+  developer/platform entity fleets over clawhoster prosumers; risk 2 extended
+  with the Sprites squeeze-from-above. Core recommendation (build; M0 first)
+  unchanged.
+- 2026-07-16 API strategy decision (ry): the in-cell API is EXACTLY the
+  Cloudflare DO class contract (S3-compatibility playbook for stateful compute);
+  cells extensions in a separate namespace; workerd-embed vs
+  deno_core-reimplement deferred to an M2 spike. DESIGN.md updated (design
+  section + wedge 2).
+- 2026-07-16 Category correction (ry): Sprites is a Linux sandbox service (same
+  category as Daytona/E2B/exe.dev), not a DO boundary case. competitors.md,
+  fly-sprites.md, DESIGN.md risk 2 updated; economic squeeze note retained as
+  inference.
+- 2026-07-16 Hosted-tier execution assets (ry): prior operating experience with
+  Vultr (compute) and Orb (usage billing). Noted in DESIGN.md money section.
+- 2026-07-16 Deepened DESIGN.md per ry: new "Cold start" section (4-tier
+  activation budget, sticky ownership, alarm pre-warm, WS hibernation, lazy-page
+  mode, storage-class tiering); new "Abuse" section (no-static-hosting and
+  hibernation as structural defenses, default-deny egress allowlists,
+  namespace-bomb quotas, trust ladder); money section rewritten around unit
+  economics (sub-$0.001/cell-month idle vs sandbox VM economics), 4-tier
+  pricing, and abuse/billing machinery convergence at M4/M5.
+- 2026-07-16 Added COGS bounds for active cells to DESIGN.md (ry):
+  residency-vs-churn crossover bound, single-thread per-cell worst case
+  ($10-30/mo cap), BYOB as volatile-cost pass-through, worked personas,
+  awake-density as THE margin sensitivity to measure at M2.
+  object-storage-cas.md: BYOB egress note (recommend R2/Tigris for remote
+  compute; AWS S3 only co-located).
+- 2026-07-16 GTM decision (ry + cofounder): NOT selling compute — Deploy fraud
+  scars (stolen cards, card testing) make self-serve hosted a non-starter;
+  egress allowlists acknowledged insufficient against fraud (a merchant problem,
+  not a runtime problem). DESIGN.md abuse section reframed (operator equipment,
+  not our moat); money section rewritten (OSS artifact primary, invoiced
+  enterprise support, hosting partners take the fraud fight; sales-gated hosted
+  recorded but not recommended); M5 hosted milestone deleted; design-principles
+  #11 added, open tensions resolved; comparison.md step 4 updated.
+- 2026-07-16 Revenue model sharpened (ry: "OSS tool people love, but I need to
+  sell stuff"): added Cells Console as the primary paid product —
+  control-plane-as-product, data plane stays the customer's
+  (Buildkite/Tailscale/Kong-Konnect model): fleet dashboard, PITR/fork browser,
+  restore-drill attestation. Guardrails: never load-bearing, never required.
+  Enterprise support/OEM bundled around it. design-principles #11 stands.
+- 2026-07-16 Wrote designs/console.md: Console = read-mostly lens on the
+  customer's bucket (zero-touch mode needs no celld changes) + opt-in outbound
+  wss; manage-through-the-bucket commands; pillars Verify (signed restore-drill
+  attestations) / Observe / Operate / Govern; OSS boundary = local introspection
+  free, fleet/time/trust paid; two day-one celld requirements (versioned bucket
+  layout as API, bucket-resident config/command objects).
+- 2026-07-16 Business model landed (ry): fine holding the BUCKET, not the
+  compute. Money path 2 rewritten as Cells Cloud = managed state plane (bucket +
+  native console), WarpStream-BYOC x Tailscale shape. "Reselling S3?" objection
+  answered in-doc: product is cell-native semantics (conformant CAS, PITR/fork,
+  server-side compaction, attested drills, hot tiering), not bytes; disciplines:
+  credential-vending never data-path proxy; kill the SKU if it stalls at
+  tokens+markup. Portability stays structural (LTX export). Console standalone
+  remains path 3 for BYO-bucket. Principle #11 amended.
+- 2026-07-16 Neon + Tailscale-mechanics objections (ry) resolved in DESIGN.md
+  money §2: the wedge must attach to compute the customer already runs —
+  embedded/sidecar mode (litecell/@cells + Cells Cloud state) is the volume
+  product and Design B is upgraded from stepping-stone to core adoption
+  mechanics; dedicated celld = graduation path (isolation/density); BYOC-managed
+  tier recorded (customer's cloud account, Console operates; fraud → cloud KYC;
+  design-partner-validated); endpoint-only long tail conceded to
+  partners/Cloudflare. design-b-library.md verdict updated.
+- 2026-07-16 Topology honesty (ry: 10 round-robin Next.js instances):
+  single-writer forces caller→owner reachability. Added Topologies section to
+  design-b-library.md: client/server with small celld tier is the DEFAULT for
+  web apps and REQUIRED for serverless app tiers (embedded impossible there);
+  embedded flat-network scoped to long-lived addressable backends; bucket =
+  discovery, owner cache, one intra-VPC hop. Tailscale-mechanics claim scoped
+  accordingly.
+- 2026-07-16 Routing-layer decision (ry: "control-plane only is too thin; you
+  need to own routing, and that means running compute"): conceded — reachability
+  IS the product. Resolution in DESIGN.md money §2: split compute into EXECUTION
+  (refused forever; fraud resale value, sandbox pager) vs ROUTING (stateless
+  gateways, outbound tunnels from customer nodes; ngrok-class abuse only). Cells
+  Cloud = state plane + routing plane; Temporal Cloud is the proof-of-business
+  precedent (server theirs, workers yours, $5B). Open item flagged: ry must
+  explicitly accept the request-path pager; if not, terminus is pure OSS +
+  support.
+- 2026-07-16 Routing plane REJECTED same day (ry: TLS, custom domains, proxy
+  feature creep, outage=emergency, phishing desk, and customer still runs nodes
+  — no benefit). Temporal analogy flaw identified: Temporal Cloud has no public
+  ingress. Gateway violated principle #4 (client SDK is the ingress; webhooks
+  land on the customer's web tier; WS via npm middleware proxy). Money §2
+  reframed: Cells Cloud sold as THE AGENT-STATE DATABASE (Neon-shaped;
+  customer-runs-compute is normal in the database category); revenue commitment
+  deferred until adoption data (benbjohnson path). M0 unchanged under all
+  scenarios.
+- 2026-07-16 Ingested ryx.dev (~/src/ryx.dev: ssh-managed singleton JS+SQLite
+  cells; ry: ssh interface = party trick for database-shaped resources). Created
+  access-protocols page: protocols must match the resource's mental model —
+  pgwire is the psql of cells; v0 read-only pgwire served from LTX at rest
+  (fleet-wide SQL over hibernated cells); acceptable front door (Neon's pager,
+  no content serving); postlite prior art; Malte Ubl pgwire-over-SQLite = ally
+  signal. Keep from ryx: ssh-key zero-signup auth, pipe-to-deploy UX. DESIGN.md
+  money §2 amended.
+- 2026-07-16 pgwire retracted (ry: only useful if building serverless Postgres).
+  access-protocols.md and DESIGN.md revised: state queryable at rest via native
+  tools — cells sqlite <id> (LTX→temp replica→sqlite3) per cell;
+  DuckDB/LTX-reader or Parquet export for fleet SQL. Interface formulation
+  locked: three surfaces, all existing standards (DO API / SQLite / bucket+LTX
+  layout); client SDK is the only ingress.
+- 2026-07-22 Re-ingested DO incident kdnfshk5vs51 + orangecloud DO review (both
+  first ingested 2026-07-16; neither source changed). **Archived both to raw/**
+  (curl+lynx snapshots) — raw/ had been empty, all prior sources are URL-only.
+  Recovered detail the earlier summary-only ingest lost: incident date confirmed
+  2026-07-16; orangecloud sub-scores (reliability 2, pricing honesty 7, DX 4,
+  trajectory 5 — "not an average", so the indictment is purely operational);
+  author @CherryJimbo; and the key sentence "simply gone until placement
+  recovers, and the customer has nothing useful to act on". Deepened
+  durable-objects-reliability with the full incident record: 7 affected
+  components (adds Containers, Workers Assets), 16:39→18:17 UTC timeline, and
+  the fact that no root cause was ever published. New inferences: (a)
+  undisclosed root cause = illegible failure in Cloudflare's own voice —
+  operator knew in 10 min, customer never does; (b) orangecloud's suggested
+  alternatives (Workflows, Queues) sit on DO, so its own caution list rules them
+  out — no in-platform escape hatch; (c) review is one practitioner's anecdotal
+  account, self-flagged — weight as sentiment, not measurement.
+- 2026-07-22 Query (ry: "DOs are pinned to a region and that makes their
+  reliability not great — how could we avoid that"). Filed as new page
+  regional-pinning. Answer: you cannot avoid pinning — single-writer requires it
+  — so the axes are what/who-chooses/who-recovers. DO pins writer identity to
+  machine location (identity = place, so losing the place loses the identity,
+  vendor-only recovery). Bucket spine unpins the machine (state = LTX in bucket,
+  identity = CAS'd lease, failover = any node anywhere in lease-TTL + restore,
+  migration is the same operation). What remains pinned is the bucket's region,
+  and honestly so: there is no commodity cross-region CAS, async CRR cannot fail
+  over a single-writer log ⇒ durability domain = bucket = one region. Region
+  survival ranked: async mirror + explicit fenced promote (cheap, RPO>0) >
+  globally-strong store (Tigris — delegates the problem, zero design change,
+  OPEN: verify claim + partition behaviour) > per-cell cross-region consensus
+  (violates principle #1, opt-in tier at most). New TODOs: publish the
+  durability-domain contract in DESIGN.md; DST must simulate region loss not
+  just node loss; build deliberate read-only-degraded mode (serve NVMe replica
+  labelled stale, refuse writes — cannot fence without the bucket); benchmark
+  and publish the failover bound as the direct answer to "until placement
+  recovers".
+- 2026-07-22 Query (ry: "I don't necessarily want region survival — I want rock
+  solid reliability and very cheap (serverless) operation, for a multitenant
+  BaaS or an open source thing"). Filed as idle-economics. Surfaced a conflict
+  already latent in the docs: DESIGN.md § Cold start mechanism 1 picks STICKY
+  ownership to make warm the common case, which means idle cells pin running
+  nodes — dense, not scale-to-zero, i.e. the opposite of the cheapness goal, and
+  the cost was nowhere written down. Resolution: `linger` policy knob (∞ sticky
+  / 30-60s / 0 = zero idle footprint, deployable on Cloud Run/Lambda), same
+  binary and bucket layout; ownership release is already a required code path.
+  Reliability dividend: at linger=0 an idle cell has no owner, so node death is
+  not an event for it — failover only ever runs for actively-serving cells.
+  Thesis: cheap and reliable are the same requirement (both minimise what must
+  be running); they diverge only on latency. Irreducible always-on cost = the
+  waker, but it is allowed to be unreliable (alarm state lives in the cell, so
+  waker downtime = late alarms, never lost ones); time-bucketed wake index makes
+  it O(due alarms) at ~$0.22/mo flat. Cost arithmetic: 10k mostly-idle cells ≈
+  $6/mo all in (box + $0.23 storage + ~$0.90 ops); ~$10 per million activations.
+  Also flagged: "multitenant BaaS" splits into state plane (already sanctioned,
+  principle #11) vs compute plane (ruled out 2026-07-16 on fraud) — awaiting
+  ry's disambiguation. Near-zero COGS + no fraud resale value = a free tier is
+  safe for the state plane, which was impossible for compute.
+- 2026-07-22 Query (ry: "open source product, you have to run the compute — can
+  you actually run cheap DOs or only at scale?"). Ingested Cloudflare DO pricing
+  (raw/2026-06-19-cloudflare-do-pricing.md); created do-cost-crossover. Finding:
+  it is not a scale question but a RESIDENCY question — the two cost models are
+  inverses. DO duration meter bills 128MB × wall-clock whenever an object is
+  active or idle-but-unable-to-hibernate; one resident object = 331,776 GB-s/mo
+  vs 400k included ⇒ **~$4.15/mo per always-resident cell**, so 100 resident
+  agents = ~$410/mo vs one small box. But idle/hibernating fleets are nearly
+  free on DO (25 BILLION rows read/mo included, 5 GB storage free): 10k idle
+  cells ≈ $1/mo on DO vs ~$6 self-hosted. **Retracted the idle-economics README
+  headline** ("10k idle cells for $6/mo") as a losing number; the engineering
+  stands, the marketing claim does not. Crossovers: ~2 always-resident cells;
+  ~1,400 hourly-waking cells at 50 rows written/wake (50M rows/mo included, then
+  $1/M). Consequences: DESIGN.md's sticky-ownership default is competitively
+  correct, not just latency-correct (linger=0 competes where DO is free);
+  benchmark to build is 100 live isolates on a $10-20 box, NOT idle density;
+  below crossover do not pitch price at all (pitch control/lock-in/legibility);
+  design-b library shape reframed as the permanent small-scale answer since its
+  floor is $0 for anyone already running a process. Recorded where DO genuinely
+  wins (free reads, no box to operate — the operational floor is its real moat).
+- 2026-07-22 Query (ry: "$5 DigitalOcean box — but can you add a second and a
+  third easily? How do you route to them? can we make that easy?"). Created
+  adding-nodes. Answer: there IS no join — same binary, same --bucket, same
+  --token; nodes/<id>.json carries the address, so the bucket is rendezvous +
+  membership + routing table. No seed list, no quorum (2 nodes is valid, unlike
+  Raft), no failure detector, removal = kill it. Routing preference order: SDK
+  reads own.json and connects direct to owner (one hop, no LB — DO's LB is
+  $12/mo, more than two droplets); any node proxies for non-SDK callers
+  (webhooks, DNS round-robin); real LB never required. Two honest limits
+  documented rather than hidden: (1) nodes must be mutually reachable — same DO
+  VPC free, cross-provider = user brings Tailscale/WireGuard, we do NOT build
+  tunnels (2026-07-16 routing-plane rejection stands); (2) **rebalance gap, a
+  real hole not previously named**: with sticky ownership, starting node 3 does
+  nothing for a loaded fleet because existing cells never move. Fix that keeps
+  principle #1: publish coarse load in the node lease object (already written
+  every 30s, so free) + overloaded node RELEASES its LRU cells rather than
+  handing off; demand re-pins them on a node with capacity. No rebalancer, no
+  node↔node talk. Unifies with linger — same release path, time-trigger vs
+  pressure-trigger. Third limit recorded: serverless containers (Cloud Run
+  linger=0) thrash on hot cells — round-robin LB + no container-to-container
+  reachability means concurrent requests steal ownership instead of proxying;
+  correct but slow, so serverless is for sparse/scheduled workloads only.
+  Ladder: 1 node is complete, 2 = availability, 3+ = capacity but only once
+  shedding exists.
+- 2026-07-22 Ingested Cloudflare Agents SDK "Durable execution with fibers" (ry:
+  "we really need to exactly use their API — it's good stuff"). Snapshot in
+  raw/2026-06-16-cf-agents-durable-execution-fibers.md; created
+  durable-execution-fibers. Agreed on adopting the API verbatim (third standard
+  surface alongside DO API / SQLite / bucket+LTX). Two findings beyond that. (1)
+  The doc is a first-party confession: DOs are evicted by inactivity (~70-140s),
+  a hard 15-min alarm cap, and **"code updates / runtime restarts —
+  non-deterministic, 1-2x per day"**. An outage is an event; this is the
+  documented steady state, and it is a stronger exhibit than the incident page
+  or the orangecloud review because it is Cloudflare's own. Added to
+  durable-objects-reliability. Compounding it: keepAlive() — the prescribed
+  remedy — holds the object resident, which is exactly DO's $4.15/cell/mo
+  duration meter. DO's pricing is optimally hostile to the workload its own
+  Agents SDK exists to serve. (2) **The real work item: stash() promises
+  synchronous durability we do not natively have.** On DO the SQLite write IS
+  the durable write (storage co-located, one machine); for us local SQLite is a
+  cache and LTX replication is async/batched, so a node dying between stash()
+  returning and the next flush loses the checkpoint and recovers from a stale
+  snapshot. Generalises: any DO API promising synchronous durability costs us a
+  ~20-30ms bucket round-trip. Recommendation: default flush-on-stash (correct by
+  default) + explicit `{sync:false}` opt-out, and make the crash-between-stash-
+  and-flush window an M0 DST assertion. Also noted: fibers deliberately reject
+  Temporal-style replay ("the original lambda is gone"), which saves us a replay
+  engine; the alarm recovery path makes the waker load-bearing for fiber
+  recovery, not just user alarms. OPEN: whether adopting the API is a thin
+  adapter or reimplementing the whole `agents` package — determines real scope.
+- 2026-07-22 Install/cluster UX (ry: "curl | sh on a $5 VM; setting up a local
+  or global cluster should be as easy as tailscale — each new VM just joins the
+  pool, you just supply the S3 bucket; more cost effective than Cloudflare at
+  scale"). Revised adding-nodes rather than adding a page. Target UX locked:
+  `curl -fsSL .../install.sh | sh` then `celld up --bucket s3://...`,
+  byte-identical on every VM. Tailscale analogy holds exactly where it matters —
+  Tailscale is easy because a control plane does discovery, and OUR control
+  plane is the bucket the user already supplies. **Dropped the --token flag**:
+  first node generates the cluster secret and writes cluster.json; later nodes
+  read it with the same bucket creds, so bucket credentials are the ONLY
+  credential and nothing is copied between machines (not a downgrade — bucket
+  access is already total access to cell state). Where the analogy breaks: NAT
+  traversal (STUN/DERP), which the routing-plane rejection forbids us building —
+  answer is COMPOSE, not build: public IP / shared VPC works bare, otherwise
+  `celld up --advertise-addr $(tailscale ip -4)`. We do discovery, not
+  connectivity. Global pools work with the same zero-join mechanics but the
+  bucket stays the anchor (cross-region CAS + restore + egress) — global pool
+  yes, global durability no. Binary requirements added: static musl, arch
+  detection, systemd/launchd unit, bucket-bootstrapped secret. Also sharpened
+  do-cost-crossover with the strongest form of the cost argument: **DO bills
+  wall-clock, so you pay 128MB × the time your agent spends BLOCKED on an LLM
+  response** — and fibers/keepAlive exist precisely to hold objects resident
+  across those waits. 100 mostly-blocked resident agents ≈ $410/mo on DO vs a
+  ~€3.79 Hetzner box. Flagged the load-bearing unknown: resident isolates per
+  4GB is arithmetic (deno_core ~2-5MB baseline), not a measurement.
+- 2026-07-22 Four questions from ry (global buckets / conservative numbers /
+  density worst case / consistent hashing). Created global-topology; revised
+  do-cost-crossover. (a) **Cross-region bucket**: the deciding fact is that the
+  warm path does ZERO bucket round trips, so distance is paid on TRANSITIONS not
+  traffic. Estimated activation from a us-west bucket: ~75ms us-west, ~360ms
+  Tokyo, ~495ms eu-west, ~525ms Sydney (3 sequential ops at RTT+15ms). Verdict:
+  fine for long-lived warm cells, disqualifying for cycling cells;
+  flush-on-stash from Sydney is 175ms per checkpoint, so the async opt-out
+  becomes mandatory far from the bucket. (b) **How you get a global network:
+  shard, don't stretch.** DO isn't global either — an object lives in one colo.
+  Equivalent = one bucket per region with the region encoded in the cell ID
+  (tok_/syd_), giving local activation, local durability, independent failure
+  domains, and routing with no registry and no lookup. Cost: cells can't migrate
+  regions — same constraint DO has. This is now the recommended multi-region
+  default; single-bucket-many-regions is a labelled special case. (c)
+  **Consistent hashing: no.** It exists to let nodes COMPUTE ownership without
+  talking; we RECORD it in the bucket, which is why there's no membership
+  protocol or failure detector. Adding it would reintroduce exactly that
+  machinery AND place cells by hash = geographically random, which is actively
+  wrong under geo-DNS. Demand-driven placement gets locality free (nearest node
+  acquires); LRU shedding inherits it. (d) **Conservative numbers, correcting my
+  own overclaim.** The earlier
+  ~$410/mo vs €3.79 comparison stacked 24/7 residency against a 4GB box holding
+  100 agents. Redone with ry's worst-case 30MB/cell (~200 cells per 8GB box):
+  100 agents 24/7 = ~$410 vs ~$15 (~27x); at 8h/day = ~$133 vs ~$15 (**~9x**).
+  ~9x is the quotable number. Separately: DO bills 128MB/object regardless of
+  usage, so at 30MB real you pay 4.3x the memory you use before price enters; at
+  the plausible 3MB that's ~40x. 4-region worked example: 800 resident agents ≈
+  $127/mo self-hosted (Hetzner-class US/EU ~$8, Vultr/DO-class Tokyo+Sydney
+  ~$48 each, R2 ~$15) vs ~$3,313/mo DO 24/7 or ~$1,101 at 8h/day. R2/Tigris
+  mandatory for multi-region — S3 cross-region egress at $0.09/GB would eat it.
+  Recorded what DO buys that we can't match: ~300 PoPs vs 4 regions (São Paulo
+  user is 10-30ms from CF, 150-250ms from us), automatic placement, no box to
+  patch. Pitch is NOT "cheaper global network" but "if a few regions cover your
+  users, resident agents cost ~10-25x less and you keep your state."
+- 2026-07-22 ry: "this is clearly a single tenant thing... I lean open source...
+  ideally control plane of sorts, no compute" + "if you could take your existing
+  DOs and use this, people would find that useful". Created product-shape and
+  do-migration. **Single-tenancy is the largest scope reduction available**: it
+  deletes tenant=process+cgroup+seccomp (principle #7), per-tenant quota
+  prefixes, spend caps, egress-scoped fetch, free-tier cordons, most of
+  DESIGN.md § Abuse, and — most importantly — retires "V8 isolate is not a hard
+  boundary" from the top-five risk list. Isolate escape degrades to "your own
+  code reaches your own data". Isolates are retained for DENSITY, not security;
+  the sandboxing tier evaporates while lease/fencing/LTX/DST/fiber work is
+  untouched. Egress scoping and tenant-process supervision leave the critical
+  path, so the schedule risk in design-a-runtime shrinks. **Revenue shape is now
+  forced, not chosen**: single-tenant ⇒ we can never host cells (that IS
+  multi-tenancy, which is compute, ruled out on fraud) ⇒ control-plane-only.
+  Stronger ground than a policy preference. BUT flagged that ry's own 2026-07-16
+  objection ("control-plane only is too thin") was never answered, only
+  sidestepped by rejecting routing — it stays open, with the Litestream
+  precedent (no business, an acquisition) as the cautionary case. Best candidate
+  identified: **hosted waker** — only always-on component, load- bearing for
+  fiber recovery, runs no customer code, nodes dial OUT (no public ingress, no
+  TLS/phishing surface — the specific objections that killed routing don't
+  apply), and its failure is benign (late alarms, never lost) = a soft pager,
+  not a request-path pager. Recommendation: don't solve revenue now, but design
+  the waker so a hosted variant is drop-in, and always ship a self-hosted one so
+  it can't become hostage-taking. **Migration researched**: DO namespaces CAN be
+  enumerated (GET
+  /accounts/{id}/workers/durable_objects/namespaces/{id}/objects, cursor-
+  paginated, returns hex id + hasStoredData) — that was the load-bearing
+  unknown. But idFromName() is ONE-WAY, so names can't be recovered from the
+  listing, which selects the architecture: **lazy read-through** is primary (a
+  CellExport class the customer deploys in their OWN Worker computes idFromName
+  inside their account and streams the SQLite dump; we never get their CF
+  credentials), with bulk enumeration as a completeness sweep. Cutover is a
+  fencing problem (tombstone the source object at export, record export in LTX)
+  and must be simulated. Inverts DO's lock-in: the state that "is not
+  exportable" is exportable by the customer into their own bucket. TOP OPEN ITEM
+  (blocks the migration promise): is API compatibility a thin adapter over the
+  `agents` package or a reimplementation of it? Still not researched; it bounds
+  the whole compatibility story.
+- 2026-07-22 ry leans toward the hosted control plane; asks about cross-region
+  requests, wrangler-driven deploys, and red/green rollouts. Created
+  deployments; extended global-topology and product-shape. **Cross-region
+  request**: the question exposed that geo-DNS and region-sharding DON'T
+  compose. One bucket/many regions ⇒ nearest node wins, geo-DNS correct.
+  Bucket-per-region ⇒ the cell's home region wins, geo-DNS actively wrong; use
+  per-region endpoints with the SDK routing by ID prefix. Misdirected callers
+  get 307 (SDK/browser) or a proxy hop (clients that won't follow).
+  **Correctness trap recorded**: a node must parse the region prefix and refuse
+  BEFORE the acquisition path, else "no own.json ⇒ CAS-acquire and restore"
+  would look in the wrong regional bucket, find nothing, and silently create a
+  second empty cell with the same name while the real one serves elsewhere. Hard
+  precondition + DST assertion: acquisition is only legal for cells homed to
+  this node's bucket. **wrangler is real**: CF_API_BASE_URL /
+  CLOUDFLARE_API_BASE_URL is a supported system env var, so `wrangler deploy`
+  can target our API subset — a DO user changes an env var and a binding, not
+  their toolchain. Caveat to verify: wrangler-legacy had a known bug class where
+  some paths ignored the override (issue #2090); must be checked across modern
+  wrangler's whole deploy path before it goes in a README. Artifact should land
+  in the BUCKET (versioned bundle + CAS'd pointer), not in the control plane —
+  so deploys work with the control plane down and we never take custody of
+  customer code. **Red/green does not apply and we should stop reaching for
+  it**: you cannot run v1 and v2 of one cell simultaneously — single-writer
+  forbids it. Cloudflare's own answer is to evict everything (the 1-2x/day
+  restarts), which is why fibers exist. Replacement is **canary by cell
+  population**, and the mechanism already exists: release + reacquire, giving
+  ONE mechanism with THREE triggers — time (linger), pressure (shedding),
+  version (deploy). Rollout becomes data: deploy/current.json {version, rollout}
+  CAS'd, target version resolved per cell on activation via stable ID hash.
+  Modes: --now (fleet restart, DO's model), --drain (next natural hibernation;
+  needs a max-age forcing function or code goes stale indefinitely), --canary
+  N%. **The genuinely hard part is schema, not code**: rollback of a migrated
+  SQLite schema across a fleet at mixed versions. No architectural magic;
+  document expand/contract as the supported discipline. But `cells fork` + PITR
+  is a real advantage — rehearse v2 against a fork, diff, then promote.
+  Strongest argument that stateful deploys are SAFER here than on DO. **Metering
+  insight**: part of why control-plane-only felt thin is that a console has no
+  natural billing unit (you end up selling seats). Wake events are countable,
+  correlate with fleet value, and flow through us by construction — so ry's
+  "pricing scales at load" is satisfiable on wakes. This makes the waker the
+  keystone of the control plane, not one option among four.
+- 2026-07-22 Lint/propagation pass (ry: "update the wiki with these thoughts").
+  The week's eight new pages had accumulated conclusions that CONTRADICTED the
+  older top-level docs; propagated them rather than leaving the contradictions
+  in place. design-principles.md: #7 rewritten (single tenant — isolates for
+  density not security, isolate escape retired from the risk register, bucket
+  layout stays tenant-prefixed = closed but unlocked); #2 qualified (nodes are
+  cattle WITHIN a durability domain — cross-bucket acquisition is a correctness
+  bug); #6 corrected (idle-cheapness is table stakes since DO's idle is also
+  free — residency is the wedge); #10 amended (**"deploy tooling" removed from
+  the permanent-no list** — shipping code to cells is unavoidably ours because a
+  cell is code + state; stays thin); #11 strengthened (control-plane-only is now
+  forced by #7, waker as keystone + only natural meter, ry's "too thin"
+  objection recorded as still unanswered). Four open tensions added: agents-
+  package scope (blocking), stash() durability, rebalancing, unmeasured isolate
+  density. DESIGN.md: added a dated amendments block at the top enumerating all
+  nine supersessions with wiki pointers, plus inline flags on § Abuse (largely
+  moot) and § Cold start mechanism 1 (sticky ownership's unwritten idle cost).
+  DESIGN.md body itself is NOT yet rewritten — flagged as such in the block.
+  designs/design-a-runtime.md: added "release: one mechanism, three triggers"
+  (time/pressure/version), region homing with the acquisition precondition,
+  deploy-via-bucket-pointer; struck the tenancy bullet and the isolate-boundary
+  risk; added the agents-package risk; noted the 10k/node figure is a target,
+  never measured.
+- 2026-07-22 Critique pass on the business shape (ry: "do you like the business
+  shape?"). Recorded two problems in product-shape that the enthusiasm of the
+  same page had papered over. (1) **The waker meter contradicts
+  idle-economics**: that page computes the waker at $0.22/mo flat, independent
+  of fleet size — you cannot charge for what you have documented as costing 22
+  cents to self-host, and the OSS build must ship a self-hosted waker, so the
+  substitute is one command away. Everything making the waker attractive (cheap,
+  simple, benign failure, no custody) is what makes it non-monetisable; its
+  essentialness is systemic, not economic. Wake events are countable but are not
+  where customer value sits. Metering therefore NOT solved; deployment
+  orchestration is the better meter candidate (scales with team size, annoying
+  to rebuild) though exposed to "we'll just use CI". (2) **Self-selection**: the
+  shape sells a hosted add-on to a population defined by having chosen
+  self-hosting, on a runtime whose central promise is that self-hosting is
+  trivial — we compete against our own core pitch, where Grafana/Sentry monetise
+  partly BECAUSE operating them well is hard. Assessment recorded: this is a
+  distribution shape with a call option on adoption attached, not a business
+  plan — which is fine and consistent with the standing "defer revenue until
+  adoption data" decision, but should be named as such. Near-term revenue is
+  most likely invoiced migration/support ("get off Cloudflare" is a project, not
+  a product), which is already principle #11 item but ranks higher by near-term
+  dollars than its position suggests.
+- 2026-07-22 ry's concrete architecture: CF_API_BASE_URL=https://cells.dev/
+  wrangler deploy; VMs connect to the control plane on start; celld on port 80
+  plaintext (no TLS); single tenant; deployments travel cells.dev -> VMs ->
+  bucket; Tailscale-style pricing; optionally we host the bucket. Recorded four
+  responses. (a) **CF_API_BASE_URL silently picks the custody model.** wrangler
+  uploads the script body to whatever it points at, so aiming it at cells.dev
+  means the control plane receives customer code by definition — contradicting
+  the no-custody property. The fork is what the var points at: a LOCAL cells
+  shim (localhost:8787, has bucket creds, writes the bundle itself — zero
+  custody, works offline) vs cells.dev (CI-friendly, code transits us).
+  Recommend local shim as default, cells.dev as documented convenience with "we
+  stream, retain nothing". (b) **Deployment direction inverted: nudge, not
+  payload.** Artifact goes to the bucket first; control plane sends a
+  pointer-changed notification over the existing connection; nodes pull.
+  Decisive reason: a VM joining an hour after a deploy was never connected to
+  receive a push, so it must read the bucket anyway — push-through-VMs is a
+  redundant SECOND path carrying the same data that must agree with the first.
+  Also avoids N nodes racing to write the same artifact, and keeps deploys
+  working when cells.dev is down (soft dependency). Nodes still slow-poll the
+  pointer so a missed nudge degrades to "lands later". (c) **Plaintext HTTP is
+  defensible, with three conditions.** It composes with the existing default
+  topology (app tier -> celld tier inside the customer's VPC) and with "bring
+  Tailscale for hard topology" — a mesh VPN supplies the encryption so celld
+  genuinely needs no TLS, a real scope win (no ACME, certs, rotation, SNI).
+  Conditions: (1) state the trust boundary and enforce it — refuse to bind
+  non-private addresses without --insecure-public; (2) **never send a replayable
+  bearer token** over plaintext — use SigV4-style per-request HMAC signing, the
+  one place "no TLS" becomes a real vulnerability rather than a scope decision;
+  (3) don't default to port 80, it needs root/CAP_NET_BIND which fights non-root
+  curl|sh. Control-plane connection is TLS outbound — being a TLS client is
+  free, being a TLS server carries the burden. (d) **Tailscale pricing: right
+  instinct, wrong unit.** Pricing the CONNECTION to the control plane beats the
+  waker meter because it isn't substitutable. But do NOT meter per node:
+  per-node pricing taxes the exact thing we advertise as free ("just add a VM"),
+  potentially doubling the cost of a $5 box — Tailscale prices per USER with
+  device allowances for this reason. Price per user/team or per fleet. Residual:
+  OSS works without us, so cost-sensitive users just don't connect; the question
+  is clean, not solved — is the control plane worth $X/team/month? Needs an
+  equivalent of Tailscale's genuinely-hard NAT traversal; deployment
+  orchestration is the candidate. Also recorded: **the runtime is single-tenant
+  but the control plane is not** — it holds many customers' metadata,
+  connections, deploy history and (on the cells.dev path) code in transit. The
+  multi-tenant security burden moved rather than vanished; conventional SaaS
+  surface, not sandbox escape, but budget it. Hosting the bucket is the one
+  option creating real custody, a real meter (GB-months) AND switching cost —
+  keep on the table precisely because most decline it.
+- 2026-07-22 Pricing, ry's concrete proposal: first 5 nodes free then ~$1/node/
+  month. **Retracted my own "per-node pricing could double the cost of a $5 box"
+  framing** — that assumed a price far above $1; at $1 the markup is 2-25% and
+  sits below the threshold where anyone engineers around it, and 5-free protects
+  the curl|sh story where it lives. Two objections survive, both about the UNIT
+  not the number. (1) **Anti-aligned with our own engineering**: per-node pricing
+  means shipping the density improvement we're proudest of cuts our revenue — at
+  30MB/cell a 1,000-cell fleet needs ~5 nodes, at the plausible 3MB/cell it needs
+  1, so the same customer at the same value pays 80% less because we did our job
+  well. (2) **Doesn't grow with customer success**: 3 nodes/10 cells and 3 nodes/
+  10,000 cells pay identically; Tailscale escapes this by pricing per USER, which
+  tracks org budget, whereas node count for a deliberately-dense runtime tracks
+  only how well we optimised. Concrete check: the 4-region worked example (800
+  resident agents, ~$127/mo of real infra, a serious production fleet) is 4
+  nodes and pays
+  $0 under 5-free — precisely the customer worth charging. Recommended
+  unit: **meter cells, gate the free tier on nodes** — cells are the noun of
+  value customers actually use, countable from the bucket, grow with success, and
+  REWARD density instead of punishing it (e.g. free to ~1k cells, ~$10 per 10k
+  cells/mo). Revenue reality recorded: 5-free + $1/node means almost every fleet
+  pays $0-5, and $50k MRR would need ~50k billable nodes = Tailscale-scale
+  adoption of a self-hosted infra tool — fine as a willingness-to-pay signal
+  that keeps the option alive (consistent with defer-revenue-until-adoption),
+  not fine as the business. Decide which it is before shipping it.
+- 2026-07-22 ry: "$10 per 10,000 cells is on top of their costs — what
+  percentage of their budget is it? I'm trying to build a business and a
+  successful tool." Created pricing. **Computing it retracts my own per-cell
+  recommendation**: $10/10k cells = ~3% of a resident-heavy fleet (~$320/mo) but
+  ~60-100% of an idle-heavy one (10k hibernated cells ≈ $10-18/mo of infra) —
+  and idle-heavy is the stated target workload (DESIGN.md: "idle 97% of the
+  time"). Per-node at $1/5-free is stable at 0-5% across all shapes because a
+  node IS the unit of customer spend. ry's instinct beat my counter-proposal.
+  Refined the density objection: per-node means density gains cut our revenue
+  AND their cost equally, so we stay a constant % (we just can't capture the
+  win); per-cell means their cost drops while our fee stays flat, so we'd grow
+  from 3% to 30% of their bill — capturing the entire density win from the
+  customer, the genuinely unstable direction. **The finding that matters more
+  than the unit: cheapness is both the pitch and the ceiling.** Total
+  addressable spend per customer is $10-320/mo because we deliberately made it
+  so; 3% of that is $0.30-$10. $100k MRR would need ~11,000
+  paying production fleets (infra-%) or ~100,000 billable nodes ($1/node). This
+  is the quantitative form of ry's own "too thin" objection and it is NOT
+  fixable by picking a better infrastructure meter — a tool whose pitch is
+  "spend 10x less" cannot fund itself on a percentage of that spend. **Escape:
+  price the workflow, not the infrastructure — per seat.** Reversal of my
+  earlier "nobody buys seats for infra": a CONSOLE is a dashboard and nobody
+  buys dashboard seats, but DEPLOYMENT is a developer workflow product and those
+  sell seats routinely (Vercel, GitHub, Linear, CircleCI) — different buyer,
+  different budget line. $100k MRR = ~4,000 seats ≈ 800 teams of five, an order
+  of magnitude less adoption than any infra meter, and of a kind that
+  demonstrably exists. Also fixes every alignment problem at once: seats don't
+  punish density, idleness, or curl|sh, and grow with the org rather than with
+  how badly the customer optimised. Recommendation: free forever for individuals
+  (unlimited nodes/cells, single user) to protect adoption; per-seat team tier
+  as the business; don't meter infrastructure at all, and if a usage meter is
+  ever wanted use nodes never cells; keep invoiced migration as near-term
+  revenue.
+- 2026-07-22 ry asked for the same table across different active-cell counts
+  with Cloudflare alongside. Added the scaling table to pricing. Rule derived:
+  **DO ≈ $4.15 x N - $5** for N always-resident objects (331,776 GB-s each vs
+  400k included at $12.50/M). Rows: 100 resident cells = $410 DO vs ~$9
+  self-hosted; 1,000 = $4,142 vs ~$43; 10,000 = $41,467 vs ~$370. Three findings
+  the table makes unavoidable: (1) **value delivered and fee are disconnected by
+  three orders of magnitude** — at 1,000 resident cells the customer avoids
+  $4,099/mo and pays us $0 under 5-free; at 10,000 they avoid $41,097 and pay
+  $8-45. No adjustment to the per-node NUMBER closes a gap that large. (2)
+  **Per-node is gameable by box size** — the same 10,000 cells is 50 small boxes
+  or 13 large ones, so a customer halves the fee by resizing; a meter that moves
+  4x on an unrelated decision isn't a meter. (3) **The DO column is the only
+  number in the table that scales with value** — checkable by both sides, linear
+  in fleet size. Conclusion added: **anchor on the avoided bill, don't meter the
+  infrastructure.** Not metering a % of DO (OSS is free, nothing to meter
+  against) but ANCHORING — set tier prices with explicit reference to the bill
+  being escaped, ~10% of it, leaving the customer a 90% saving. A team tier at
+  $200-500/mo is trivially justified to someone escaping $4,142/mo and absurd to
+  someone escaping $36. Revenue then tracks the DO column rather than a fraction
+  of the infra number we deliberately crushed. Caveats kept on the page: DO
+  figures are duration-only (understated), they assume work that genuinely can't
+  hibernate, and at 1-2 resident cells self-hosting LOSES because a box costs
+  more than DO's free allowance.
+- 2026-07-22 ry: "how many DO users are there? I'm not sure it's that huge. But
+  somehow I still like this idea, it seems doable." Created market-size with
+  measured npm proxies (fetched today): wrangler 15.5M/wk, workers-types 6.6M,
+  partyserver 1.04M, **agents 974k**, vs @langchain/langgraph 2.95M,
+  @openai/agents 1.48M, @mastra/core 1.2M. Recorded prominently that these are
+  NOT user counts — CI re-fetches dominate, ratios are meaningful and absolutes
+  are not, and DO usage isn't measurable on npm at all since a Durable Object is
+  a binding not a package (so `agents` misses DO used for rooms/counters/locks).
+  Read: the Agents-SDK slice is ~6% of wrangler volume, order 10^3 active
+  projects on a conservative CI divisor; filtered by "has a resident/expensive
+  workload" AND "willing to run own VMs" the DO-refugee segment is plausibly low
+  HUNDREDS of teams — at the $200-500/mo anchor that is a $0.5-2M/yr ceiling
+  even winning a large share. **ry's suspicion is correct on the narrow
+  definition.** The reframe that matters: LangGraph alone moves 3x Cloudflare's
+  agents volume and those users have the same problem solved badly (serialize to
+  Postgres by hand, per agent-state-market) having never chosen DO — so the DO
+  API is a DISTRIBUTION STANDARD, not a customer list, exactly the
+  S3-compatibility framing DESIGN.md already uses (Tigris/Backblaze/MinIO don't
+  sell only to AWS refugees). Positioning consequence: the pitch is NOT "leave
+  Cloudflare" but "durable stateful agents that hibernate, wake and survive
+  restarts, with the API you already know" — DO users get a migration, everyone
+  else gets a better answer than Postgres-plus-cron. Also recorded an honest
+  read on "seems doable": doable and large are separable, this is a clear yes on
+  doable (real differentiation, near-zero cost structure, standard already
+  exists, small-team buildable) and unproven on large — which is coherent
+  PROVIDED the goal is optimised for adoption and zero cost structure rather
+  than revenue, i.e. the standing decision. Listed what would actually answer
+  the question: GitHub dependents on cloudflare/agents, job postings, Discord
+  complaint volume, and best of all shipping the migration tool and counting
+  fleets it walks — adoption data beats market estimation.
+- 2026-07-22 ry asked for a test-cluster goals doc, then (mid-turn) for an
+  electronics-style **spec sheet with tolerances written ahead of measurement**,
+  "because a lot of this depends on density". Created both. test-cluster:
+  falsifiable goals with methods and kill conditions. Key structural finding —
+  **three of the highest-value unknowns need ONE box, not four**: resident
+  isolate density (rescales every cost claim), wrangler leak-check (block
+  api.cloudflare.com and assert zero escaping requests across the whole deploy
+  path — the wrangler-legacy bug class), and `agents` package conformance (the
+  blocking open item). Phase 0 = one box; only the cross-region latency table
+  and the failover number actually require the cluster. Phase 1 = 4 x 8GB
+  (us-west bucket + eu-west + tokyo + sydney, ~$112/mo), single-bucket chosen
+  deliberately as the HARDER config since bucket-per-region is really four
+  independent clusters. Goals include the zero-bucket-round-trip warm-path claim
+  (if false, single-bucket topology is dead), failover measurement as the
+  publishable answer to "until placement recovers", partition self-fencing, and
+  30-day cost validation against the pricing arithmetic. spec-sheet:
+  min/typ/max/conditions across absolute maximum ratings, memory, latency,
+  durability/availability, cost, throughput — explicitly PREDICTED with zero
+  measured celld inputs, so a value outside min-max is falsification and
+  triggers named page rewrites. **Density sensitivity table is the
+  centrepiece**: 3MB -> ~2000 cells/box -> ~1000x vs DO; 30MB (predicted) ->
+  ~200 -> ~100x; 100MB (worst case) -> ~60 -> ~30x. **Reassuring finding: even
+  the worst case wins by ~30x, so the cost thesis is NOT fragile to density** —
+  density decides whether the headline is 30x or 1000x, not whether there is
+  one. What density does control is how many boxes a customer buys, hence what
+  any infrastructure-proportional price could ever collect. Also flagged that
+  the published "~9x" is a different, deliberately conservative scenario (100
+  cells at 8h/day on a box sized for 200), not the same quantity as the 24/7
+  full-utilisation ratio — keep conditions attached whenever either is quoted.
+- 2026-07-22 ry: "we haven't yet priced in the S3 costs — presumably there are
+  quite a few S3 requests?" then "to get a model of what a customer might be
+  paying". **A real gap: activations, node leases and the waker were priced, but
+  steady-state LTX replication never was** — and it is the largest bucket line
+  item for an active fleet. Added spec-sheet §6 and a customer bill model to
+  pricing; flagged the correction on do-cost-crossover. Governing mechanic: LTX
+  is PER-DATABASE, so every writing cell has its own object stream (no
+  cross-cell batching), but litestream only writes on change and batches within
+  the sync interval ⇒ PUT volume = min(write rate, 1/sync interval). Cadence
+  table: continuous/10s cap = 259,200 PUTs/cell/mo = $1.30 S3; every 60s =
+  $0.22; every 5 min = $0.043; ~100 writes/day (typical agent turn rate) =
+  $0.015. Add 1.5x typ / 2x max for compaction. Spec row: LTX PUT cost per
+  active cell min $0.0002 / typ $0.02 / **max $2.00** per month.
+  **Number worth remembering: at ~5-minute write cadence bucket ops equal the
+  cost of the box**; above that the bucket dominates, up to ~50x the box for
+  continuously-writing fleets. Two consequences: sync cadence is a
+  cost/durability knob belonging next to `linger`; and flush-on-stash is now a
+  COST decision as well as a latency one (every stash = a PUT), reinforcing the
+  async opt-out.
+  **It does not break the thesis, for a structural reason: our write cost is
+  BOUNDED (batched into one object per sync interval, ~$2/cell/mo ceiling) while
+  DO's rows-written meter grows linearly and without limit.** At 10 rows/s DO
+  costs $5,130 for 200 cells where we cost $260. Customer bill model (five
+  terms: compute + storage + LTX writes + activations
+  - leases/waker) with four personas at R2 rates: hobby 20 cells ~$6 vs DO $5-8
+  (~1x, a wash); small SaaS 1,000 cells/100 resident ~$11 vs $415 (38x); ambient
+  fleet 10,000 cells/500 resident ~$36 vs $2,076 (58x); write-heavy 200 cells at
+  1 row/s ~$367 vs $1,298 (**3.5x** — 95% of our bill is LTX writes). **Key
+    finding: write-heavy is our WEAKEST segment, not our strongest**; all
+    published headline ratios came from residency-dominated fleets and must
+    carry that condition. With the 10%-of-avoided-bill fee attached, customers
+    still save 8.1x / 8.8x / 2.8x — supporting the pitch "you cut infrastructure
+    ~10x, we take a tenth of what you saved, you keep 90%", checkable in a
+    spreadsheet. Recommend telling write-heavy fleets honestly that 2.8x
+    probably isn't worth migrating for; it is also where our own margin is
+    thinnest.
+- 2026-07-22 ry: scaling is central to the value proposition and reimplementing
+  DO looks straightforward given the clear spec, so he wants the expected COST
+  MODEL and latencies verified by measurement — "what's the setup, what numbers,
+  and how". Created measurement-plan. Five methodological decisions carry the
+  value: (1) **count bucket ops at the source, don't read billing dashboards** —
+  billing cycles can't be iterated and dashboards aggregate away attribution;
+  compute synthetic cost from counters x published rates, then reconcile against
+  ONE real month-long invoice (disagreement means a missing op class:
+  compaction, multipart, retries, LIST pagination). (2) **Verify the SHAPE, not
+  a point**: the write-cadence sweep is the highest-value plot in the exercise
+  because the prediction is that PUTs/cell/hour rises then goes FLAT at the sync
+  cap (~360/hr at 10s) — if it flattens, "our cost is bounded while DO's is
+  linear" is proven; **if it keeps rising that structural argument is dead** and
+  pricing persona D gets much worse. (3) **The warm-path claim is a counter, not
+  a stopwatch**: assert bucket_ops delta == 0 across a warm request — binary,
+  immune to timing noise, and it's what makes a Tokyo node on a us-west bucket
+  viable. (4) **Density is a slope (dRSS/dN), not an absolute** — the slope
+  removes celld's base process cost — swept across retained heap size (30MB is
+  meaningless without saying what the cell holds), plus a **leak check after
+  10,000+ hibernate/wake cycles**, since a slow leak doesn't change the headline
+  but destroys it in production. (5) **Validate the Cloudflare side too** —
+  every DO figure here ($4.15/cell, persona D's $1,298) is arithmetic off a
+  pricing page never checked against an invoice; run persona B on real DO for one
+  billing month (~$400) to validate the denominator of every public comparison.
+  Also specified: attribute EVERY bucket op by purpose {node_lease, ownership,
+  ltx_write, ltx_read, compaction, wake_index, deploy} — without it you learn
+  the fleet costs $X and can't say why; per-request wide events with phase
+  decomposition (own_lookup/cas/restore/isolate_spawn/handler) or slow numbers
+  are uninterpretable; cost runs need >=72h for compaction to reach steady state;
+  report cost as normalised rates ($/resident cell-hour, $/activation, $/1000
+  writes) never as totals. Deliverable is a predicted-vs-measured-vs-verdict
+  table; anything outside min-max is falsification, and publishing the failures
+  is itself the credibility play (principle #9) since a public spec sheet with
+  measured tolerances is something Cloudflare structurally won't produce. On
+  ry's "straightforward to reimplement DO": likely true for storage and
+  lifecycle, but the untested part is SEMANTIC compatibility (I/O gate ordering,
+  alarm retries, blockConcurrencyWhile, WS hibernation edges) where subtle
+  differences produce heisenbugs in ported code rather than clean failures — and
+  the measurement for that belief is cheap and already specified as G3: run
+  cloudflare/agents' own test suite against celld and count pass/fail, one box,
+  before the cluster.
+- 2026-07-22 ry: "what are you most unsure about? seems well specified and the
+  economics seem ok". Answered by finding a real error in the economics I had
+  introduced. **CORRECTION: "resident 24/7" was a modelling artifact.** Re-read
+  of Cloudflare's own pricing wording: duration is billed while an object is
+  "actively running or idle in memory but UNABLE TO HIBERNATE", and objects
+  "idle and eligible for hibernation are not billed for duration". So
+  $4.15/cell/month applies only to a cell executing (or holding a
+  non-hibernatable connection) for the ENTIRE month. Real agents are bursty: 100
+  turns/day x 20s = 2,000 s/day = a **2.3% duty cycle**. Redone with duty cycle:
+  persona B 1,000 cells DO ~$91 (not $415) vs ours ~$11 = **~8x** (not 38x);
+  persona C 10,000 cells DO ~$715 (not $2,076) vs ours ~$111 = **~6x** (not
+  58x). **Defensible ratio is ~5-10x** — which lands back on the "~~9x
+  conservative" figure do-cost-crossover originally derived before later pages
+  drifted into 24/7 framing and inflated it. Four consequences recorded: every
+  30-100x figure assumed a workload that essentially doesn't exist (keep only as
+  a labelled upper bound for genuine always-on connections); **LTX writes become
+  the dominant term again** in persona C (~~ $101 of ~$111) because ALL cells
+  write even though few execute concurrently — bucket ops not compute are our
+  main cost at fleet scale; the pricing anchor shrinks with it (10% of persona
+  C's avoided $604 is ~$60/mo not $200 — seat-tier recommendation survives, the
+  numbers under it don't); and **the addressable segment narrows to workloads
+  that genuinely cannot hibernate** (non-hibernatable WebSockets, long in-flight
+  fetches, large in-memory context) since a competent DO developer using the
+  Hibernation API and alarm-driven continuation pays very little. How large that
+  non-hibernatable population is remains UNMEASURED and is the real market
+  question. Also recorded as top remaining uncertainties: (1) **litestream at
+  10k databases per node is an unexamined dependency-scaling assumption** — it
+  was designed for one DB or a handful; wildcard mode over 10,000 SQLite files
+  means 10k watchers, 10k LTX streams and 10k compaction schedules, and the
+  per-node overhead is completely unknown. This is NOT in the measurement plan
+  and should be a Phase 0 item. (2) Isolate density has an architecture risk
+  beyond the number (V8 pointer cage, GC across hundreds of isolates, whether
+  <5ms snapshot-wake holds). (3) The `agents` conformance question has now been
+  flagged five times without being done. (4) Evidence that anyone WANTS to
+  self-host is thin: one review, one incident, OpenClaw, and complaint threads.
+- 2026-07-22 Phase 0 tests specified in advance (ry: "we should specify ahead of
+  time what the test is"). Added measurement-plan §0 with two pre-registered
+  tests, both needing NO celld so they can start before the runtime exists.
+  **P0-A litestream at N databases**: failure modes enumerated rather than just
+  a number — per-DB idle bucket traffic (litestream 0.5 has its own native lease
+  per replica destination; if it renews per-DB on a timer, 10k DBs = 10k
+  renewals, reviving exactly the per-cell lease cost the design banned), FD
+  exhaustion (2-3 per DB vs default ulimit 1024), inotify watch limits (default
+  8192, hit around 3-8k cells), per-DB memory (a fixed tax spec-sheet §2 does
+  NOT currently count), sync herd, O(N) startup. Sweep N=10..50,000. **Highest-
+  value single check in Phase 0: idle bucket ops per DB per hour must be 0** —
+  any non-zero value breaks idle-economics and reintroduces per-cell lease
+  economics. Predictions: RSS/DB 20/100/500 KB (at 500 KB the 10k/node target is
+  dead), FDs 2/3/5, startup 10/30/300 s. If litestream fails at 10k the
+  fallbacks are our own Rust LTX writer (the litepages hedge) or fewer cells per
+  node, which rescales every cost claim. **P0-B isolate architecture, not just
+  size**: three specific walls named — V8 pointer cage (~4GB/process at
+  30MB/cell = ~130 cells/process, BELOW the 200/box the cost model assumes, so
+  multi-process may be mandatory even though single-tenancy made it optional);
+  concurrency model (deno_core JsRuntime is thread-affine, so 200 resident cells
+  may mean 200 threads — **the design does not currently specify how many
+  isolates share a thread and it needs to**); and wake latency under load (the
+  <5ms figure is for an idle process). Sweep N=1..2000 x retained heap x 10k
+  hibernate/wake cycles. Predictions include isolates-per-process 100/130/1000,
+  threads per cell 1, p99 degradation N=200 vs N=1 at most 2x, RSS after cycling
+  <=105% of baseline.
+- 2026-07-22 ry on self-host demand: "yes but it feels right". Revised
+  market-size: **"thin" undersold it** — OpenClaw (369k stars, Mac mini
+  shortages) is revealed preference with money and hardware attached, not survey
+  data, and the broader current (Hetzner turn, 37signals cloud exit, SQLite and
+  local-first revivals) runs the same way. But it cuts both ways: a paid-hosting
+  cottage industry appeared around OpenClaw within weeks, suggesting many
+  self-hosted for lack of an alternative; and 40k+ exposed instances show demand
+  for the capability is not competence to operate it. **Sharpest tension: the
+  population with proven self-host appetite (hobbyists) and the population with
+  budget (teams) may barely overlap** — evidence is strongest exactly where
+  willingness to pay is weakest. Recorded position: treat as a hypothesis with
+  real supporting evidence, not a settled fact and not a hunch; the design does
+  not require resolving it because near-zero cost structure makes being wrong
+  cheap, which is the actual reason it is safe to proceed on instinct. Early
+  signals named: whether the first hundred users are individuals or teams, and
+  migration-tool runs (the only signal combining self-host intent with an
+  existing production fleet).
+- 2026-07-22 ry: "can we make our reliability better than CF's?" Created
+  reliability-vs-cf. Answer: not as a single number, but reliability decomposes
+  and **four of six axes are structural wins**: unplanned disruption rate (their
+  own docs say 1-2 evictions/day from vendor code pushes; a weekly
+  operator-chosen restart is a 10-60x reduction and needs no benchmark — the
+  strongest reliability claim available and one a multi-tenant platform
+  structurally cannot match, since shipping code means evicting); blast radius
+  (one DO incident hit 7 products across 2 continents, whereas a cells fleet's
+  failure domain is one customer's bucket and nodes with no shared data-path
+  component); MTTR (availability is MTBF/(MTBF+MTTR) and their 2026-07-16
+  incident never published a root cause, while ours is own.json + leases + LTX +
+  logs on the customer's disk); and state durability (tie on object storage, but
+  ours is inspectable and exportable). They win decisively on software maturity
+  (5 years of production hours) and operational coverage (someone is awake).
+  **The one axis where being new and small is an advantage: deterministic
+  simulation** — FoundationDB is the existence proof, our state space is
+  unusually simulable, and Cloudflare cannot retrofit it to DO. Honest caveat
+  recorded: for most customers, switching moves reliability risk from
+  Cloudflare's ops team to their own, and better software operated worse is a
+  net regression — an argument for fail-safe defaults and an installer that
+  refuses dangerous configurations, not against the position.
+- 2026-07-22 ry: fail-safe defaults, an installer that refuses dangerous
+  configs, "and auto-updates". Added the two-version-axes section to
+  deployments; noted the tension in reliability-vs-cf; added two rows to
+  spec-sheet §4. **Auto-update is right** — the forcing reason is already in the
+  risk register: rusty_v8/deno_core ride a ~4-week Chrome cadence, so a
+  self-hosted fleet that doesn't update accumulates V8 CVEs, and the people
+  who'd never patch manually are exactly the ones running network-connected
+  agents. **But the trap: updating celld means restarting it, and restarting
+  evicts cells — precisely what we criticise Cloudflare for doing 1-2x/day.** An
+  eager auto-updater would surrender the single strongest reliability claim we
+  have. Resolution is the distinction that made the criticism valid: their
+  problem isn't that they update, it's that the customer can't choose when. So:
+  **update automatically, restart on the operator's terms** — download/verify/
+  stage immediately, apply in a configured window (default weekly, low-traffic
+  hour) or at the next natural drain; a security-critical tier may request an
+  immediate restart and should be rare and loudly labelled. Reuses the same
+  machinery again: **one mechanism (release + reacquire), now FOUR triggers —
+  time (linger), pressure (shedding), app version (deploy), runtime version
+  (update)**. With 2+ nodes this gives rolling runtime updates with zero
+  fleet-wide downtime, which Cloudflare structurally cannot offer because they
+  don't know your fleet and must evict globally. What makes runtime auto-update
+  safe: the frozen tiny in-cell API surface (principle #5) is not just scope
+  discipline, it BOUNDS the blast radius of a runtime upgrade; **signature
+  verification against a pinned public key in the binary** (not merely TLS) plus
+  a transparency log and mirrorable artifacts — an auto-updater is a
+  supply-chain weapon, whoever controls the channel controls every celld in the
+  world; staged rollout reusing the canary machinery; health check with
+  automatic rollback to the previous binary (an auto-update that bricks a fleet
+  is far worse than none); and pinning/disabling must be supported or "no hard
+  dependency on us" is untrue. New spec-sheet rows: unplanned restarts per node
+  per month 0/**1**/4 vs Cloudflare's documented 30-60 evictions per object per
+  month — the 10-60x claim made concrete, and a number the OPERATOR sets;
+  fleet-wide downtime during a runtime update 0/0/0 s via rolling drain. Caution
+  recorded on the reliability page: the disruption claim is only true if we hold
+  to it — the moment celld restarts itself whenever it likes, the 10-60x
+  argument is gone and we've reinvented the thing we're criticising.
+- 2026-07-22 ry: "if we're doing DOs we could also do Workers?" Created
+  runtime-choice; reopened the runtime open-tension in design-principles;
+  clarified principle #10. **We are already doing Workers, partly and
+  unavoidably**: a DO class is an EXPORT of a Worker script, so accepting
+  `wrangler deploy` at all requires accepting a Worker bundle, evaluating the
+  module and instantiating exports — at which point the default fetch handler is
+  right there. Running it is marginal. **The line: run the Worker script, do not
+  become the Workers platform.** Why the platform is a trap: the DO API is
+  bounded and freezable (~a dozen methods, simulable per principle #3) whereas
+  the Workers surface is routing + static assets + KV + R2 + D1 + Queues +
+  service bindings + cron + tail workers
+  - cache + custom domains + TLS — a growing roadmap owned by a competitor, so
+    conformance is a permanent catch-up. Noted the fraud objection (#11) does
+    NOT apply here since under single tenancy the customer runs their own Worker
+    on their own box; the objection is sprawl, the thing that killed v1.
+    **Decisive fact: workerd is already open source and already runs Workers
+    well.** Self-hosted Workers is solved, by the incumbent. What workerd does
+    NOT solve (per competitors) is exactly our thesis — its DO storage is
+    experimental local-disk with no replication and no uniqueness. So competing
+    on running Workers is competing with Cloudflare at their strongest;
+    supplying the durable storage layer workerd lacks is competing where they
+    left a hole in their own OSS runtime. **This reopens the
+    workerd-vs-deno_core tension with a new argument.** For workerd: DO SEMANTIC
+    fidelity by construction (I/O gates, blockConcurrencyWhile, WS hibernation,
+    alarm retries) — which retires precisely the risk I flagged as untested in
+    ry's "straightforward to reimplement" belief, since subtle behavioural
+    differences produce heisenbugs in ported code rather than clean failures;
+    plus Workers compat as a free side effect and very likely high `agents`
+    conformance. Against: C++/Cap'n Proto and FFI from Rust, tracking a
+    competitor's runtime, and — the strongest counter — **the
+    hibernation/density economics the entire cost thesis rides on are unknown
+    under workerd**. Load-bearing unresearched question: **is workerd's DO
+    storage layer cleanly pluggable?** If there's a seam for a bucket-backed
+    leased LTX store, the project gets dramatically smaller; if not, embedding
+    buys much less. Also unknown: can an embedder control isolate lifetime
+    (evict/rehydrate) or does workerd own that policy. **Recommendation: add a
+    workerd arm to P0-B** — running the density/lifecycle harness against both
+    runtimes costs little more than one and converts a long-open architectural
+    bet into a measurement. Scope line recorded: IN = accept a Worker bundle,
+    evaluate the module, run exported DO classes and the default fetch handler.
+    OUT permanently = static assets, custom domains/TLS, KV/D1/Queues/R2 binding
+    emulation, cron beyond our alarms, tail workers, cache API — anything
+    specified by Cloudflare's roadmap rather than a frozen contract.
+- 2026-07-22 ry corrected my workerd framing: "workerd isn't this. this is
+  something you can install somewhat trivially on any machine and suddenly have
+  a fleet of DOs. If we can make it dense enough and don't botch some details -
+  hit the spec sheet - i think it's a very useful tool." **Conceded a category
+  error and corrected runtime-choice.** I had called workerd's existence "the
+  decisive fact" and framed the choice as whether to compete with it. workerd is
+  a runtime you'd have to build everything else around — addressing, ownership,
+  replication, hibernation policy, fleet membership, install. Saying "workerd
+  already exists" to this project is like saying "SQLite already exists" to a
+  database service: **the runtime was never the hard part or the value.** What
+  survives narrowly: if someone's actual need is self-hosted
+  Workers-the-platform, workerd is their answer not ours (a scope argument, not
+  a competitive one), and workerd's experimental local-disk DO storage is a
+  factual gap in a candidate component. Noted that DESIGN.md's own one-sentence
+  framing already said this and the page had drifted from it — "a single Rust
+  binary that turns N stateless machines and one S3-compatible bucket into a
+  fleet of addressable, exactly-once, durable JS/TS actors." Nobody's unmet need
+  is "run JavaScript"; it is a thousand addressable durable stateful things
+  without operating a distributed system. **Consequence: the runtime question is
+  an implementation decision, not a strategic one — pick whichever component
+  hits the spec sheet**, which is exactly what P0-B measures, so the
+  recommendation (workerd arm in P0-B) stands while the reasoning changes. Also
+  added to test-cluster: **"install trivially" has concrete enemies, mostly in
+  Phase 0 and all unglamorous** — ulimit -n 1024 vs ~30k FDs needed at 10k
+  cells, fs.inotify.max_user_watches ~8192, the V8 pointer cage possibly forcing
+  multi-process, non-root install vs binding port 80, systemd/launchd unit
+  generation and static musl build. None are research problems; all are the
+  difference between curl|sh working on a stranger's box and not, and they are
+  what "fail-safe defaults + an installer that refuses dangerous configurations"
+  actually cashes out to.
+- 2026-07-22 ry: the control plane (cells.dev) should be part of the test
+  cluster too — "maybe not the very first" — to validate what it does and **make
+  sure it's not being pinged endlessly**. Added product-shape §"the control
+  plane should read the bucket, not receive telemetry", test-cluster Phase 2
+  (CP-1..CP-6), and spec-sheet §9. **Architectural answer that largely dissolves
+  the chattiness question: everything the console needs is ALREADY in the
+  customer's bucket** — ownership records, node leases and freshness, wake
+  index, LTX metadata, deploy pointer, all written there by design (principle
+  #1). So nodes should push almost nothing and the control plane is just another
+  bucket reader using vended credentials. Three properties follow: chattiness is
+  bounded by design rather than by discipline (keepalive + occasional deploy
+  nudges, not a telemetry stream growing with cell count); console cost scales
+  with page views not fleet size (a customer with a million cells sends us no
+  more than one with ten); and **scoped credentials make the privacy claim
+  verifiable** — vend read access to metadata prefixes only, never LTX data, so
+  "the console shows your fleet without being able to read your agents' memory"
+  becomes testable (CP-4) rather than a promise. Uncomfortable corollary
+  recorded: if the console needs no telemetry and the waker is a bucket LIST
+  anyone can run for $0.22/mo, **the control plane is architecturally thin by
+  construction** — same conclusion the metering analysis reached from the other
+  direction, reinforcing pricing's move to workflow features over
+  infrastructure. Goals: CP-1 chattiness budget measured at idle, noting a
+  persistent connection (~6 KB/hr at 30s keepalive) is CHEAPER than 60s polling
+  (~24 KB/hr with headers) but polling survives NAT with no reconnect logic —
+  measure both, decide on evidence. CP-2 zero-telemetry claim: console renders
+  full fleet state from the bucket alone; any datum needing node telemetry is a
+  finding because each one re-couples the CP to the data path. **CP-3 soft
+  dependency is the highest-value CP test**: block cells.dev and assert zero
+  impact on serving, deploys (local shim -> bucket -> pointer) and alarms
+  (self-hosted waker) — if any fail, the CP is a hard dependency and
+  product-shape's claim is false. CP-4 credential scope: attempt to read LTX
+  with CP credentials, expect denial. CP-5 reconnect storm: measure the JITTER
+  DISTRIBUTION not just recovery — trivial at 4 nodes, fatal at 10,000. CP-6
+  nudge propagation with and without the channel; the gap is the cost of losing
+  the CP and should be minutes not hours.
+- 2026-07-22 Wrote PLAN.md (ry: plan of action, specific languages, hosting
+  providers, exact gating measurements, zero → shipped service with billing and
+  landing page). Eight stages, ~31 weeks, each gated on numbers from spec-sheet
+  rather than judgement. Tech: Rust for store/core/sim/host/gateway/celld/cli
+  (aws-sdk-s3 for native If-Match, rusqlite bundled, axum, static musl via
+  cargo-zigbuild); TypeScript for the client SDK, CellExport worker, and the
+  control plane + console on Deno/Fresh (dogfood, extract the connection
+  terminator to Rust only if idle-connection counts demand it); runtime embed
+  (deno_core vs workerd) explicitly DECIDED BY STAGE 0, not by preference.
+  Providers: Hetzner us-west/eu-west, Vultr tokyo/sydney (no Hetzner APAC), R2
+  as primary bucket with S3/Tigris/GCS/file in the conformance matrix, Deno
+  Deploy for the control plane. **Billing: Stripe Billing at launch, NOT Orb** —
+  Orb earns its keep on usage metering and the pricing analysis landed on seats;
+  add it only if a usage dimension ships. Stage 0 is falsification with no celld
+  written at all: G0.1 litestream idle bucket ops per DB per hour must be ZERO,
+  G0.4 dRSS/dN <= 100MB, G0.5 >= 100 isolates/process, G0.6 <= 110% RSS after
+  10k cycles, G0.7 zero wrangler leaks — one VM, 1-2 weeks, and it can kill or
+  reshape the project. Named failure branches (G0.1 non-zero ⇒ own LTX writer in
+  Rust, +4-6 weeks; density bad ⇒ rewrite the three cost pages before
+  proceeding). Later gates: G1.1 >=10^7 simulated schedules with zero
+  exactly-once violations; G2.1 warm-request bucket ops == 0; G2.6 LTX PUTs flat
+  above the sync cap (decides whether pricing persona D survives); G3.2 zero
+  committed-write loss over 1,000 kills; G4.1 cloudflare/agents suite >= 90%
+  pass (below 75% ⇒ re-scope to the library design); G5.2 cost reconciliation
+  within 5% of invoice; CP-3 blocking cells.dev has zero impact. GTM stage is
+  slim: landing page whose centrepiece is the **public spec sheet with measured
+  tolerances including misses**, plus an interactive cells-vs-DO calculator
+  taking cells/duty-cycle/write-rate — checkable arithmetic as the pitch.
+  Pre-committed kill criteria carried forward from designs/comparison.md.
+- 2026-07-23 **Stage 0 validation started on real hardware** (ry: /loop, "start
+  validating, use rusty_v8 not deno_core, ssh lightrail-crane.exe.xyz, minio for
+  now, proceed without blocking, keep the repo updated"). Host: 2 vCPU / 8 GB /
+  25 GB Ubuntu 24.04 — the spec sheet's reference box. Built `p0/proxy`, a
+  counting S3 reverse proxy that attributes every request by method and purpose
+  (the instrumentation measurement-plan §1 called for). Full results in
+  `p0/RESULTS.md`. **G0.1 FAILED — the largest falsification so far.** Predicted
+  idle bucket ops per DB per hour: 0/0/0. Measured with litestream 0.5.15 and
+  ZERO writes: **540/DB/hr at defaults, 242/DB/hr fully tuned.** The traffic is
+  entirely `GET ?list-type=2&prefix=<db>/<level>/` — litestream polls every LTX
+  level of every database on a timer regardless of whether the DB changed. Also
+  learned `levels` is a GLOBAL config key, not per-replica; a per-replica
+  `levels:` block is silently ignored (setting it globally to 4h/12h/24h roughly
+  halves idle traffic but never reaches zero). Cost: ~176,700 LIST/DB/month =
+  **$0.79-0.88 per idle cell per month**, so 10k idle cells cost **~$8,000/mo
+  against the wiki's claimed $0.23 — off by ~35,000x.** This deletes the
+  idle-cost argument as written; at $0.79/idle cell/month DO is cheaper than us
+  for any hibernating fleet. Recommendation recorded: **own the LTX
+  write/compaction path in Rust** (the litepages hedge already in the risk
+  register, +4-6 weeks) and decide it before Stage 1. Correction propagated to
+  idle-economics and spec-sheet. **Bonus finding, and it corrects the wiki in
+  the good direction: MinIO supports full CAS.** object-storage-cas listed MinIO
+  community as OUT ("exact-ETag only, wildcard rejected as intended"). Measured
+  on RELEASE.2025-09-07, all four cases are correct: If-None-Match:* creates
+  (200) and 412s on existing; If-Match matches (200) and 412s on stale. MinIO is
+  usable for local dev and the conformance suite, which restores the local-dev
+  story the wiki thought was dead. Page corrected. **Environment findings for
+  the installer**: non-root `ulimit -n` is 1024 soft / **4096 hard**, and at the
+  measured ~6.8 FDs per DB that caps a non-root process at **~600 databases** —
+  10k cells needs ~68k FDs, so root plus a systemd `LimitNOFILE` is mandatory
+  rather than optional. inotify watches are 64,173 (higher than the 8,192
+  predicted, so not the first wall) but max_user_instances is 128. Validates the
+  "install trivially has concrete enemies" section of test-cluster.
+- 2026-07-23 Repo restructured for denoland/cells (ry). v1 runtime moved to
+  `old-v1/` via `git mv` (history preserved); the v2 wiki, DESIGN.md, PLAN.md,
+  designs/, raw/ and the new p0/ harness promoted to the repo root; logo moved
+  to `assets/cells.svg`; README rewritten around the design-and-validation
+  status, the DO gap, and the predictions-before-measurement method. Branch
+  `v2-restructure`.

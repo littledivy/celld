@@ -1,0 +1,75 @@
+# Wiki index
+
+Top-level docs: `../DESIGN.md` (what and why, with 2026-07-22 amendments),
+`../PLAN.md` (staged plan of action with numeric gates), `../designs/`
+(candidates + comparison).
+
+## Market / competitors
+
+- [durable-objects-reliability](durable-objects-reliability.md) — DO's
+  operational reputation problem; the market opening.
+- [competitors](competitors.md) — full landscape Jul 2026: sandboxes, actors,
+  durable execution, big-lab runtimes; the open ground.
+- [fly-sprites](fly-sprites.md) — closest commercial cousin; validates
+  bucket-as-spine; hosted-only VMs; pricing.
+- [rivet](rivet.md) — most direct competitor; open-core actors for agents;
+  database-as-spine, not bucket.
+- [agent-state-market](agent-state-market.md) — how agent state is persisted
+  today; OpenClaw signal; complaint-driven design lessons.
+
+## Technical foundations
+
+- [litestream-05](litestream-05.md) — LTX, native leases, wildcard replication,
+  VFS; v0.5.14 state; adopt/avoid/risk positions.
+- [object-storage-cas](object-storage-cas.md) — CAS support matrix;
+  bucket-as-coordinator prior art; fencing; lease economics (per-node
+  imperative).
+- [isolate-multitenancy](isolate-multitenancy.md) — V8 security layering,
+  density numbers, hibernation = eviction; tenant = process.
+- [runtime-choice](runtime-choice.md) — workerd vs deno_core; run the Worker
+  script, don't become the Workers platform.
+- [deterministic-sim-testing](deterministic-sim-testing.md) — DST ecosystem Jul
+  2026; sans-IO requirements; harness as product credibility.
+- [durable-execution-fibers](durable-execution-fibers.md) — CF's fiber API;
+  1-2x/day eviction disclosure; the stash() durability problem.
+- [adding-nodes](adding-nodes.md) — there is no join; bucket as routing table;
+  the rebalance gap.
+- [do-cost-crossover](do-cost-crossover.md) — DO's meters vs a self-hosted box;
+  residency not scale is the axis; ~$4.15/mo per resident cell.
+- [idle-economics](idle-economics.md) — ownership linger, the waker, cost
+  arithmetic; cheap and reliable are the same requirement.
+- [global-topology](global-topology.md) — geo-DNS pools, cross-region bucket
+  latency, shard-don't-stretch, 4-region worked pricing.
+- [reliability-vs-cf](reliability-vs-cf.md) — reliability decomposed; four axes
+  are structural wins, two are theirs.
+- [regional-pinning](regional-pinning.md) — what a cell is bound to; machine vs
+  bucket vs quorum; durability domain = bucket; region-survival options.
+
+## Agent ecosystem
+
+- [agent-tooling-signals](agent-tooling-signals.md) — pi, just-bash; the
+  userland-computer thesis.
+
+## Ours
+
+- [spec-sheet](spec-sheet.md) — predicted min/typ/max with conditions; density
+  sensitivity; written before measurement.
+- [measurement-plan](measurement-plan.md) — instrumentation, the write-cadence
+  sweep, how to verify the cost model rather than demo it.
+- [test-cluster](test-cluster.md) — falsifiable goals, Phase 0 (one box) before
+  the four-region cluster.
+
+- [market-size](market-size.md) — npm proxies; DO refugees are low hundreds of
+  teams; compatibility is distribution, not a market boundary.
+- [pricing](pricing.md) — percentages of customer spend; the cheapness ceiling;
+  price the workflow (seats), not the infrastructure.
+- [product-shape](product-shape.md) — single-tenant deletes the isolate security
+  problem; why control-plane-only is forced; the hosted-waker candidate.
+- [deployments](deployments.md) — wrangler as deploy client; canary by cell
+  population, not red/green; schema is the hard part.
+- [do-migration](do-migration.md) — lazy read-through from existing DOs;
+  enumeration works, idFromName is one-way; the adoption wedge.
+
+- [cells-v1-lessons](cells-v1-lessons.md) — postmortem of v1; five lessons.
+- [design-principles](design-principles.md) — working principles to test
+  candidate designs against.
