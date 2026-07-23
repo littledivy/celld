@@ -6,6 +6,7 @@
 //! deploy channel (wiki/deployments.md: nodes read the CAS pointer on
 //! activation). `--control-plane <url>` is accepted for later; unused for now.
 mod js;
+mod asyncrt;
 mod storage;
 mod ownership;
 mod replication;
@@ -214,6 +215,7 @@ async fn main() -> anyhow::Result<()> {
 
     thread::spawn(move || {
         js::Engine::init();
+        asyncrt::init(); // host async runtime for fetch/timers/proxy on this thread
         if let Err(e) = storage::open(&db_path_for_thread) { warn!(%e, "storage open failed"); return; }
         let mut worker = match js::Worker::load(&src, &do_classes, &bindings, &owned, &node_) {
             Ok(w) => w,

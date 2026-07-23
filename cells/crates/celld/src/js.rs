@@ -6,22 +6,72 @@
 //! `storage` is backed by the cell's SQLite (crate::storage). DO storage is
 //! async in JS, synchronous underneath — the ops are sync Rust, wrapped in
 //! `async` by the JS harness.
+use crate::asyncrt;
+use crate::asyncrt::Completion;
 use crate::storage;
 use anyhow::{anyhow, Result};
-use std::sync::mpsc::Sender as StdSender;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 /// A cross-node dispatch: the isolate hit `env.NS.get(id)` for a cell this node
-/// does not own. The blocking op hands this to the tokio runtime, which resolves
-/// the owner and HTTP-proxies the fetch, replying on `reply`.
+/// does not own. The op hands this to the tokio runtime, which resolves the
+/// owner and HTTP-proxies the fetch, replying on `reply` (an async oneshot the
+/// async-op future awaits — the JS thread is never blocked).
 pub struct ProxyReq {
     pub scope: String,
     pub url: String,
     pub method: String,
-    pub reply: StdSender<Result<(u16, String)>>,
+    pub reply: tokio::sync::oneshot::Sender<Result<(u16, String)>>,
 }
 static PROXY_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<ProxyReq>> = OnceLock::new();
 pub fn set_proxy_tx(tx: tokio::sync::mpsc::UnboundedSender<ProxyReq>) { let _ = PROXY_TX.set(tx); }
+
+thread_local! {
+    // JS promise resolvers awaiting an async op, keyed by the op's id.
+    static PROMISES: RefCell<HashMap<u64, v8::Global<v8::PromiseResolver>>> =
+        RefCell::new(HashMap::new());
+}
+fn promise_store(id: u64, r: v8::Global<v8::PromiseResolver>) {
+    PROMISES.with(|p| { p.borrow_mut().insert(id, r); });
+}
+
+/// Resolve/reject the JS promise for one settled op.
+fn resolve_one(tc: &mut v8::TryCatch<v8::HandleScope>, c: Completion) {
+    let g = match PROMISES.with(|p| p.borrow_mut().remove(&c.id)) { Some(g) => g, None => return };
+    let r = v8::Local::new(tc, g);
+    if c.ok {
+        let v = v8::String::new(tc, &c.value).unwrap();
+        r.resolve(tc, v.into());
+    } else {
+        let msg = v8::String::new(tc, &c.value).unwrap();
+        let e = v8::Exception::error(tc, msg);
+        r.reject(tc, e);
+    }
+}
+
+/// Drive the event loop until `promise` settles: progress host futures, drain
+/// completions to resolve their promises, run microtasks. Replaces the old
+/// busy-loop, which could only settle synchronous promise chains.
+fn run_loop<'s>(tc: &mut v8::TryCatch<v8::HandleScope<'s>>, promise: v8::Local<v8::Promise>)
+    -> Result<v8::Local<'s, v8::Value>>
+{
+    loop {
+        asyncrt::tick();
+        let batch: Vec<Completion> = asyncrt::COMPLETIONS.with(|c| c.borrow_mut().drain(..).collect());
+        for comp in batch { resolve_one(tc, comp); }
+        tc.perform_microtask_checkpoint();
+        match promise.state() {
+            v8::PromiseState::Fulfilled => return Ok(promise.result(tc)),
+            v8::PromiseState::Rejected => return Err(anyhow!("rejected: {}", exc(tc))),
+            v8::PromiseState::Pending => {}
+        }
+        if asyncrt::pending() == 0 {
+            return Err(anyhow!("handler stalled: awaited work that never resolves"));
+        }
+        asyncrt::tick_block(); // park in the IO driver until a future completes
+    }
+}
 
 pub struct Engine;
 impl Engine {
@@ -105,10 +155,7 @@ impl Worker {
         let rc = v8::Number::new(tc, retry as f64);
         let recv = v8::undefined(tc).into();
         let ret = f.call(tc, recv, &[sc.into(), rc.into()]).ok_or_else(|| anyhow!("alarm threw: {}", exc(tc)))?;
-        if let Ok(p) = ret.try_cast::<v8::Promise>() {
-            while p.state() == v8::PromiseState::Pending { tc.perform_microtask_checkpoint(); }
-            if p.state() == v8::PromiseState::Rejected { return Err(anyhow!("alarm rejected: {}", exc(tc))); }
-        }
+        if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p)?; }
         Ok(())
     }
 
@@ -131,13 +178,7 @@ impl Worker {
         let recv = v8::undefined(tc).into();
         let ret = f.call(tc, recv, &[sc.into(), u.into(), m.into()])
             .ok_or_else(|| anyhow!("dispatchTo threw: {}", exc(tc)))?;
-        let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() {
-            while p.state() == v8::PromiseState::Pending { tc.perform_microtask_checkpoint(); }
-            match p.state() {
-                v8::PromiseState::Fulfilled => p.result(tc),
-                _ => return Err(anyhow!("dispatchTo rejected: {}", exc(tc))),
-            }
-        } else { ret };
+        let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p)? } else { ret };
         read_response(tc, ret)
     }
 
@@ -155,14 +196,7 @@ impl Worker {
         let recv = v8::undefined(tc).into();
         let f = v8::Local::new(tc, fetch);
         let ret = f.call(tc, recv, &[req.into(), env]).ok_or_else(|| anyhow!("fetch threw: {}", exc(tc)))?;
-
-        let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() {
-            while p.state() == v8::PromiseState::Pending { tc.perform_microtask_checkpoint(); }
-            match p.state() {
-                v8::PromiseState::Fulfilled => p.result(tc),
-                _ => return Err(anyhow!("fetch rejected: {}", exc(tc))),
-            }
-        } else { ret };
+        let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p)? } else { ret };
         read_response(tc, ret)
     }
 }
@@ -203,38 +237,78 @@ fn install_ops(scope: &mut v8::ContextScope<v8::HandleScope>, context: v8::Local
     let f = v8::Function::new(scope, op_remote_fetch).unwrap();
     let k = v8::String::new(scope, "__remote_fetch").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_fetch).unwrap();
+    let k = v8::String::new(scope, "__op_fetch").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_timer).unwrap();
+    let k = v8::String::new(scope, "__op_timer").unwrap();
+    global.set(scope, k.into(), f.into());
 }
 
-/// Blocking cross-node dispatch: hand the fetch to the tokio proxy task and wait.
-/// Runs on the JS thread (a plain std thread, not tokio), so blocking is legal;
-/// per-cell throughput to remote objects is the cost, addressed by the async-op
-/// layer later. Returns { status, body }.
+/// Create a JS promise for an async op `id` and return it to JS.
+fn promise_for<'s>(scope: &mut v8::HandleScope<'s>, id: u64) -> v8::Local<'s, v8::Value> {
+    let resolver = v8::PromiseResolver::new(scope).unwrap();
+    let promise = resolver.get_promise(scope);
+    promise_store(id, v8::Global::new(scope, resolver));
+    promise.into()
+}
+
+/// Async cross-node dispatch: hand the fetch to the tokio proxy task and await
+/// its reply off-thread — the JS thread is never blocked. Resolves to a JSON
+/// `{status, body}` string the harness turns back into a Response.
 fn op_remote_fetch(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let url = args.get(1).to_rust_string_lossy(scope);
     let method = args.get(2).to_rust_string_lossy(scope);
-    let (rtx, rrx) = std::sync::mpsc::channel();
-    let req = ProxyReq { scope: cell, url, method, reply: rtx };
-    let sent = PROXY_TX.get().map(|tx| tx.send(req).is_ok()).unwrap_or(false);
-    let out = if sent { rrx.recv().unwrap_or_else(|e| Err(anyhow!("proxy reply: {e}"))) }
-              else { Err(anyhow!("no proxy channel")) };
-    match out {
-        Ok((status, body)) => {
-            let o = v8::Object::new(scope);
-            let sk = v8::String::new(scope, "status").unwrap();
-            let sv = v8::Number::new(scope, status as f64);
-            o.set(scope, sk.into(), sv.into());
-            let bk = v8::String::new(scope, "body").unwrap();
-            let bv = v8::String::new(scope, &body).unwrap();
-            o.set(scope, bk.into(), bv.into());
-            rv.set(o.into());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sent = PROXY_TX.get().map(|t| t.send(ProxyReq { scope: cell, url, method, reply: tx }).is_ok())
+        .unwrap_or(false);
+    let id = asyncrt::submit_future(async move {
+        if !sent { return Err("no proxy channel".into()); }
+        match rx.await {
+            Ok(Ok((status, body))) => Ok(serde_json::json!({ "status": status, "body": body }).to_string()),
+            Ok(Err(e)) => Err(format!("{e}")),
+            Err(e) => Err(format!("proxy dropped: {e}")),
         }
-        Err(e) => {
-            let msg = v8::String::new(scope, &format!("remote fetch: {e}")).unwrap();
-            let exc = v8::Exception::error(scope, msg);
-            scope.throw_exception(exc);
+    });
+    let p = promise_for(scope, id);
+    rv.set(p);
+}
+
+/// Outbound `fetch` — the op behind the harness's `fetch()`. Resolves to a JSON
+/// `{status, body}` string. Headers/streaming are the next layer; this covers
+/// the common DO case of calling an external API (e.g. an LLM).
+fn op_fetch(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let method = args.get(0).to_rust_string_lossy(scope);
+    let url = args.get(1).to_rust_string_lossy(scope);
+    let b = args.get(2);
+    let body = if b.is_undefined() || b.is_null() { None } else { Some(b.to_rust_string_lossy(scope)) };
+    let id = asyncrt::submit_future(async move {
+        let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
+        let mut rb = reqwest::Client::new().request(m, &url);
+        if let Some(b) = body { rb = rb.body(b); }
+        match rb.send().await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let text = resp.text().await.unwrap_or_default();
+                Ok(serde_json::json!({ "status": status, "body": text }).to_string())
+            }
+            Err(e) => Err(format!("fetch: {e}")),
         }
-    }
+    });
+    let p = promise_for(scope, id);
+    rv.set(p);
+}
+
+/// Timer op behind `setTimeout`: a promise resolving after `ms`.
+fn op_timer(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let ms = args.get(0).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
+    let id = asyncrt::submit_future(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        Ok(String::new())
+    });
+    let p = promise_for(scope, id);
+    rv.set(p);
 }
 
 fn op_storage_get(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
@@ -374,6 +448,18 @@ fn install_harness(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> 
       };
       globalThis.console = { log(){}, error(){}, warn(){} };
 
+      // async-op shims: outbound fetch + timers, driven by the host event loop.
+      globalThis.fetch = async (url, init) => {
+        const method = (init && init.method) || "GET";
+        const body = init && init.body != null ? String(init.body) : undefined;
+        const r = JSON.parse(await __op_fetch(method, String(url), body));
+        return new Response(r.body, { status: r.status });
+      };
+      globalThis.setTimeout = (cb, ms, ...a) => { __op_timer(ms | 0).then(() => cb(...a)); return 0; };
+      globalThis.clearTimeout = () => {};
+      globalThis.setInterval = () => 0;   // unsupported across hibernation; no-op
+      globalThis.clearInterval = () => {};
+
       class DurableObjectStorage {
         constructor(scope) { this._scope = scope; }
         async get(k) { const v = __storage_get(this._scope, k); return v === undefined ? undefined : JSON.parse(v); }
@@ -414,8 +500,8 @@ fn install_harness(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> 
               const inst = _instance(scope);
               return { fetch: (req) => inst.fetch(req) };
             }
-            return { fetch: (req) => {
-              const r = __remote_fetch(scope, req.url, req.method || "GET");
+            return { fetch: async (req) => {
+              const r = JSON.parse(await __remote_fetch(scope, req.url, req.method || "GET"));
               return new Response(r.body, { status: r.status });
             }};
           }
