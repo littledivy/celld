@@ -64,6 +64,29 @@ celld (node 1)          celld (node 2)            celld (node N)
   demand, which under geo-DNS naturally lands them on the nearest node with
   capacity — locality for free, and the reason consistent hashing would be a
   regression ([[global-topology]]).
+- **Takeover restores by scan, never by epoch arithmetic** (added 2026-07-23,
+  measured): a node claims epoch N+1 in `own.json` _before_ it has written any
+  data at that epoch, so "restore from epoch N" is wrong — a crash between
+  claiming and the first write leaves the claimed prefix empty. **Restore from
+  the highest epoch prefix that actually contains objects** (one LIST per
+  takeover). Recovering data from a `last_durable_epoch` field in `own.json`
+  instead has a write-then-crash race; the scan does not (`p0/P0C-FENCING.md`
+  Finding 5).
+- **Alarms: claim durably before running, at your epoch** (added 2026-07-23,
+  simulated): before an alarm's handler runs, write its completion record with
+  create-if-absent at the current epoch; run only if the claim lands and the
+  epoch is still held. A fenced node's claim is rejected, so its handler never
+  runs. This is the opposite of v1's run-then-reconcile, which double-fired on
+  takeover ([[v1-failure-modes]] class 5). Verified: 270M simulated steps, zero
+  double-fires; v1's ordering fails on the first seed (`p0/P0F-SIMULATION.md`).
+- **WebSocket ownership lives in the gateway, not the isolate** (added
+  2026-07-23): a hibernatable socket must survive isolate eviction, and a
+  destroyed V8 isolate cannot hold a TCP connection. The gateway owns the
+  socket, its ≤2 KB attachment and its tags; on message arrival it wakes the
+  isolate and dispatches to a class-level `webSocketMessage` handler with a
+  proxy socket. On takeover, sockets do not move — drop-and-reconnect (clients
+  already reconnect). This is what makes the reconnect storm demand-paced
+  ([[websocket-hibernation]]).
 - **Region homing** (added 2026-07-22): for multi-region, the cell ID carries
   its region (`tok_…`) and each region has its own bucket. **Acquisition is only
   legal for cells homed to this node's bucket** — a hard precondition in the

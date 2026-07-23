@@ -40,20 +40,20 @@ These are properties of the architecture, not things a maintainer keeps working:
 
 Two recurring costs are permanent. They are small, but they can never lapse.
 
-### 1. The V8 patch treadmill — the hard one
+### 1. The V8 patch treadmill — real but small (revised per ry 2026-07-23)
 
 rusty_v8 rides a **~4-week Chrome cadence** (design-a-runtime risk register). A
 self-hosted fleet running unpatched V8 with network access is the OpenClaw
-security failure ([[market-size]]) arriving through a different door — and the
-90% who would never patch by hand are exactly the ones running network-connected
-agents.
+security failure ([[market-size]]) arriving through a different door.
 
-Auto-update is the mitigation ([[deployments]]), but **auto-update is itself a
-permanent surface you own**: signing keys, a transparency log, staged rollout,
-health-check-with-rollback. That is not much _ongoing_ work, but it is
-_perpetual_ work that can never be neglected — a compromised update channel
-compromises every celld in existence. This is the single largest standing
-obligation in the project and it is unavoidable while the runtime is V8.
+**ry's correction: this is not a heavy burden.** Cutting a new rusty_v8 release
+is already largely automated, so bumping the runtime is routine, not a research
+task. The design response is **auto-update, built in from the start**
+([[deployments]]): download, verify, restart in the operator's window. The one
+permanent piece is the **update channel as a supply-chain surface** — signing
+keys, transparency log, staged rollout, health-check-with-rollback — which must
+never lapse but is build-once infrastructure, not recurring labour. A standing
+obligation, but a light one.
 
 ### 2. Compatibility is someone else's roadmap
 
@@ -76,10 +76,23 @@ the other side ([[pricing]], [[product-shape]]):
 
 The waker is the sharpest instance: simultaneously the most defensible asset
 _and_ non-monetisable, because at $0.22/month to self-host you cannot charge for
-it. The billing model landed on **per-seat tiers anchored on the avoided DO
-bill** — which has genuinely low overhead (no meter, no usage reconciliation, no
-Orb) but is a _sales conversation_, not an automated meter. The price is set in
-a motion; that part does not automate.
+it.
+
+**ry's correction (2026-07-23): the goal is self-serve that scales, not a sales
+motion.** "Ideally people just buy without a conversation and it scales
+appropriately" — two people should run a system serving millions. This reopens
+the [[pricing]] conclusion:
+
+- **Anchoring on the avoided DO bill implies a conversation** — a human sizing
+  the customer's savings. That is exactly the headcount the goal rules out.
+- **Seats are self-serve-friendly but hackable** — a team shares one login.
+- Reconciliation: a **flat, published, self-serve price** (Stripe Checkout, no
+  call) on a unit that grows with usage and resists sharing. Seats are the easy
+  default; a self-serve *cells-under-management* or *connected-nodes* tier
+  scales better and cannot be shared, if made legible enough to publish. Flagged
+  back to [[pricing]], whose per-seat conclusion assumed the sales motion this
+  goal forbids. The constraint is now explicit: **checkout is a button, not a
+  call.**
 
 ### The honest framing
 

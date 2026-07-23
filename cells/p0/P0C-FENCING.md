@@ -136,6 +136,51 @@ Anything stronger requires checking ownership _before_ each externally visible
 action, which costs a bucket round trip per side effect. That is a real option
 for a "strict" mode and should be priced, not assumed.
 
+---
+
+## Finding 5 — a crash during rotation breaks the naive restore, in 3 of 4 windows
+
+Rotation is: **(1)** CAS `own.json` to epoch N+1 → **(2)** restore from `e{N}` →
+**(3)** start replicating to `e{N+1}` → **(4)** serve. Crashing between (1) and
+(3) leaves an _owner of record_ whose own epoch prefix is **empty**.
+
+Node A commits 200 rows at e1, dies. Node B rotates to e2 and crashes at four
+points. Node C then takes over:
+
+| B crashes         | e1 objects | e2 objects | naive: restore from `e{my_epoch-1}` | highest **non-empty** epoch | correct restore |
+| ----------------- | ---------- | ---------- | ----------------------------------- | --------------------------- | --------------- |
+| after CAS         | 3          | **0**      | **RESTORE_FAILED**                  | 1                           | **200** ✓       |
+| during restore    | 4          | **0**      | **RESTORE_FAILED**                  | 1                           | **200** ✓       |
+| after restore     | 4          | **0**      | **RESTORE_FAILED**                  | 1                           | **200** ✓       |
+| after first write | 3          | 3          | 201 ✓                               | 2                           | 201 ✓           |
+
+**The ownership record's epoch does not locate the data.** An epoch can be
+claimed and never written, so "restore from my epoch minus one" fails outright
+in three of the four crash windows — and those three cover the entire interval
+between claiming ownership and completing the first write, which is exactly when
+a node is most likely to die.
+
+### The fix, and why the obvious one is wrong
+
+**Correct rule: restore from the highest epoch prefix that actually contains
+objects.** One `LIST` of the cell's prefix per takeover — negligible, and it
+recovered all 200 rows in every window.
+
+The tempting alternative — record `last_durable_epoch` in `own.json` — has a
+race: a node that writes to `e{N+1}` and then crashes _before_ updating the
+field leaves the record pointing at `e{N}`, and its durable writes are silently
+skipped. The scan has no such window.
+
+This works because **each epoch prefix is self-contained**: on rotation
+litestream snapshots the full restored state into the new prefix (Finding 3
+showed `e2` restoring to 20 rows = 10 pre-takeover + 10 post). Epochs are not a
+chain that must be replayed in order, so the highest non-empty one is always
+sufficient.
+
+⇒ **Add to the activation state machine as a precondition**, and to
+[[deterministic-sim-testing]]: _takeover locates data by scan, never by
+arithmetic on the epoch._
+
 ## What this changes
 
 1. **Epoch-in-prefix is load-bearing and unbacked.** It was described as one of

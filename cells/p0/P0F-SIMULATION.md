@@ -67,6 +67,35 @@ violations**. PLAN.md G1.1 asks for ≥10⁷; this is **20× that**.
 Max fence overshoot is **39 ms at every node count** — it is a property of the
 event gap, not of cluster size, exactly as the mechanism predicts.
 
+### I4 — alarms fire exactly once, and the invariant has teeth
+
+v1 died on alarms (classes 5/6): the recursive-alarm deadlock (#106) and a
+run-then-reconcile order that fired an alarm twice when ownership moved
+mid-flight. Added the alarm protocol to the core and an I4 invariant: **a given
+alarm's externally visible handler runs at most once across the fleet, ever.**
+
+The protocol is **claim-then-run**: before running the handler, write the
+alarm's completion record with create-if-absent _at the current epoch_; only run
+if the claim lands and we still hold the epoch after the round trip. The
+opposite of v1, which ran first and reconciled after.
+
+| ordering                                       | runs    | alarm handlers fired | I4 violations       |
+| ---------------------------------------------- | ------- | -------------------- | ------------------- |
+| **claim-then-run (v2)**                        | 500,000 | ~2.8 M               | **0**               |
+| run-then-reconcile (v1, `--features v1_alarm`) | —       | —                    | **fails on seed 0** |
+
+The v1 variant fails immediately, and the failures are v1's exact bugs:
+`alarm 2 ran: [(3,2),(4,3)]` — two _different nodes_ at different epochs, i.e.
+ownership moved between claiming and running; and `[(2,1),(2,1)]` — the _same
+node_ twice, a retry with no idempotent claim. **This is the proof the invariant
+is not vacuous**: the correct protocol passes 500k runs and the wrong one fails
+in the first.
+
+⇒ Design rule: **claim an alarm durably before running it, at your epoch;** a
+fenced node's claim is rejected, so its handler never runs. Alarms are the
+canonical side effect, and this is how they land inside the exactly-once state
+boundary instead of the at-least-once side-effect window.
+
 ### Two findings from the numbers
 
 **1. Fence overshoot is exactly the inter-event gap.** Max overshoot was 39 ms

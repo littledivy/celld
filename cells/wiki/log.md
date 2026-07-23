@@ -1431,3 +1431,49 @@
   part of the product surface, not only a gate. Explicit non-goals: no
   multi-node integration tests as a correctness gate (keep a small wiring smoke
   test only), no retry logic anywhere, no cargo test at the repo root.
+- 2026-07-23 (cont.) ry: derisk alarms, WebSocket hibernation, and crash during
+  epoch rotation; offered more exe.dev boxes and fake-latency stress (declined
+  the latter — targeted work has covered it). Three findings. **(1) Crash during
+  epoch rotation — a real design gap, now fixed.** Rotation is CAS own.json to
+  N+1 → restore from e{N} → replicate to e{N+1} → serve. A node claims epoch N+1
+  BEFORE writing any data there, so "restore from epoch minus one" is wrong.
+  Measured (p0/P0C-FENCING Finding 5): crash after_cas / during_restore /
+  after_restore all leave e2 EMPTY, and naive restore-from-e2 RESTORE_FAILED in
+  3 of 4 windows — exactly the interval between claiming ownership and the first
+  write, when a node is most likely to die. Fix: **restore from the highest
+  epoch prefix that actually contains objects** (one LIST per takeover) —
+  recovered all 200 rows in every window. The tempting alternative (a
+  last_durable_epoch field in own.json) has a write-then-crash race; the scan
+  has none. Works because each epoch prefix is self-contained (litestream
+  snapshots full state on rotation). Added to design-a-runtime as a
+  precondition. **(2) Alarms fire exactly once — proven, and the invariant has
+  teeth.** Added the alarm protocol to the sans-IO core and an I4 invariant (a
+  handler runs at most once across the fleet, ever). Protocol is
+  **claim-then-run**: write the completion record with create-if-absent AT THE
+  CURRENT EPOCH before running the handler; run only if the claim lands and the
+  epoch is still held. 270M simulated steps (200k×5 + 400k×5 + 100k×9), ~5.7M
+  alarm handlers fired, **zero double-fires.** Proved it's not vacuous with a
+  `v1_alarm` build feature that reproduces v1's run-then-reconcile ordering:
+  **fails on seed 0**, and the failures are v1's exact bugs — [(3,2),(4,3)] two
+  different nodes at different epochs (ownership moved mid-alarm), and
+  [(2,1),(2,1)] same node twice (retry with no idempotent claim). This is the
+  class-5 grave, closed with proof. **(3) WebSocket hibernation is architecture,
+  not a benchmark — and exposed an unstated design decision.** Read the DO
+  contract from partyserver 0.5.8: acceptWebSocket hands the socket to the
+  RUNTIME not the isolate; serializeAttachment stores <=2KB that survives
+  eviction; on message the runtime re-instantiates the DO and calls the
+  CLASS-LEVEL webSocketMessage handler (the open-time closure is gone); the
+  isolate rediscovers sockets via getWebSockets() and deserializeAttachment().
+  **Consequence celld had not accounted for: a hibernatable socket must outlive
+  the isolate, and a destroyed V8 isolate cannot hold a TCP connection — so the
+  socket must live in the GATEWAY, not the cell.** Wrote
+  websocket-hibernation.md; added "WebSocket ownership lives in the gateway" to
+  design-a-runtime. This is also what makes the reconnect storm demand-paced
+  (idle-economics already depended on it without naming the mechanism), and it
+  means a million idle-but-connected sockets cost gateway memory (an fd + <=2KB)
+  not compute — sockets-per-gateway is a new spec-sheet number we don't yet
+  have. Takeover with live sockets = drop-and-reconnect by default (DO clients
+  already reconnect). Also merged in a forked agent's wiki/maintenance-free.md
+  (commit a988b73), which separates what is maintenance-free by construction
+  from the two permanent obligations (the V8/rusty_v8 patch treadmill; DO compat
+  tracking Cloudflare's roadmap) and names the maintenance-vs-revenue tension.

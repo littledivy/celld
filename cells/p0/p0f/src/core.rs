@@ -7,6 +7,10 @@
 //! actions. It cannot deadlock because there is nothing here to await.
 #![allow(dead_code)]
 
+/// Set at build time to reproduce v1's run-then-reconcile alarm ordering, to
+/// prove the exactly-once invariant actually has teeth.
+pub const V1_RUN_FIRST: bool = cfg!(feature = "v1_alarm");
+
 pub type Ms = u64;
 pub type Etag = u64;
 pub type Epoch = u64;
@@ -21,6 +25,12 @@ pub struct Own {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Tick,
+    /// the waker (or a local scan) says this alarm is due
+    AlarmDue { id: u64 },
+    /// the durable record of "this alarm ran" was committed at this epoch
+    AlarmCommitted { id: u64, epoch: Epoch },
+    /// committing the alarm record failed — we were fenced, or the write lost
+    AlarmCommitFailed { id: u64 },
     GetOk { own: Own, etag: Etag },
     GetNotFound,
     GetFailed,
@@ -32,6 +42,12 @@ pub enum Event {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Get,
+    /// Claim the alarm by writing its completion record BEFORE running the
+    /// handler. v1 ran the handler first and reconciled after; that is what
+    /// makes an alarm fire twice when ownership moves mid-flight.
+    ClaimAlarm { id: u64, epoch: Epoch },
+    /// the externally visible part — the thing that must not happen twice
+    RunAlarmHandler { id: u64, epoch: Epoch },
     CasCreate { epoch: Epoch, expires_wall_ms: Ms },
     CasTakeover { etag: Etag, epoch: Epoch, expires_wall_ms: Ms },
     CasRenew { etag: Etag, epoch: Epoch, expires_wall_ms: Ms },
@@ -58,11 +74,14 @@ pub struct Cell {
     pub last_ok_mono: Ms,
     pub ttl: Ms,
     pub inflight: bool,
+    /// alarms this node has claimed but not yet run
+    pub claiming: Vec<u64>,
 }
 
 impl Cell {
     pub fn new(node: u8, ttl: Ms, now_mono: Ms) -> Self {
-        Cell { node, state: State::Idle, serving: false, last_ok_mono: now_mono, ttl, inflight: false }
+        Cell { node, state: State::Idle, serving: false, last_ok_mono: now_mono, ttl,
+               inflight: false, claiming: Vec::new() }
     }
 
     /// The whole protocol. Pure: no I/O, no awaits, no clock reads.
@@ -137,6 +156,35 @@ impl Cell {
             (State::Owned { .. }, Event::CasFailed) => {
                 self.inflight = false; // retry next tick; fence handles the deadline
             }
+            // ---- alarms ----
+            // An alarm may only be claimed while serving, and the claim is a
+            // CAS at our epoch. If we have been fenced the claim fails, so the
+            // handler never runs. Claim-then-run, never run-then-reconcile.
+            (State::Owned { epoch, .. }, Event::AlarmDue { id }) => {
+                if self.serving && !self.claiming.contains(&id) {
+                    if V1_RUN_FIRST {
+                        // v1's order: run the handler on the belief that we own
+                        // the cell, reconcile afterwards. This is the bug.
+                        out.push(Action::RunAlarmHandler { id, epoch });
+                    } else {
+                        self.claiming.push(id);
+                        out.push(Action::ClaimAlarm { id, epoch });
+                    }
+                }
+            }
+            (State::Owned { epoch, .. }, Event::AlarmCommitted { id, epoch: e }) => {
+                self.claiming.retain(|x| *x != id);
+                // only run if the claim landed at the epoch we still hold AND
+                // we are still serving — re-checked after the round trip
+                if e == epoch && self.serving {
+                    out.push(Action::RunAlarmHandler { id, epoch });
+                }
+            }
+            (_, Event::AlarmCommitFailed { id }) => {
+                self.claiming.retain(|x| *x != id); // someone else owns it now
+            }
+            (_, Event::AlarmDue { .. }) => {} // not serving: ignore
+
             (State::Fenced, _) => {}
             _ => {
                 // any other combination is a no-op, but never a block

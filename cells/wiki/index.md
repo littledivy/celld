@@ -32,6 +32,8 @@ Top-level docs: `../DESIGN.md` (what and why, with 2026-07-22 amendments),
   failure, no flaky retries.
 - [deterministic-sim-testing](deterministic-sim-testing.md) — DST ecosystem Jul
   2026; sans-IO requirements; harness as product credibility.
+- [websocket-hibernation](websocket-hibernation.md) — the DO hibernation
+  contract; socket ownership must live in the gateway, not the isolate.
 - [durable-execution-fibers](durable-execution-fibers.md) — CF's fiber API;
   1-2x/day eviction disclosure; the stash() durability problem.
 - [adding-nodes](adding-nodes.md) — there is no join; bucket as routing table;

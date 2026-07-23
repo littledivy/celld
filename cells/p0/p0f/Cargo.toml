@@ -7,5 +7,8 @@ edition = "2021"
 rand = "0.8"
 rand_chacha = "0.3"
 
+[features]
+v1_alarm = []
+
 [profile.release]
 opt-level = 3

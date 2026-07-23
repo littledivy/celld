@@ -15,10 +15,22 @@ struct Bucket {
     next_etag: Etag,
     /// every epoch ever written, to detect reuse
     epochs_written: Vec<(Epoch, u8)>,
+    /// alarm id -> (epoch, node) that durably claimed it. A claim is a
+    /// create-if-absent: the FIRST writer wins and everyone else is rejected.
+    alarm_claims: HashMap<u64, (Epoch, u8)>,
 }
 
 impl Bucket {
-    fn new() -> Self { Bucket { obj: None, next_etag: 1, epochs_written: vec![] } }
+    fn new() -> Self {
+        Bucket { obj: None, next_etag: 1, epochs_written: vec![], alarm_claims: HashMap::new() }
+    }
+
+    /// create-if-absent on the alarm's completion record
+    fn claim_alarm(&mut self, id: u64, epoch: Epoch, node: u8) -> bool {
+        if self.alarm_claims.contains_key(&id) { return false; }
+        self.alarm_claims.insert(id, (epoch, node));
+        true
+    }
 
     fn get(&self) -> Option<(Own, Etag)> { self.obj }
 
@@ -58,6 +70,12 @@ struct Sim {
     now: u64,
     partitioned: Vec<bool>,
     serving_epoch: HashMap<usize, Epoch>,
+    /// I4: every RunAlarmHandler ever emitted. The headline claim is that an
+    /// alarm's externally visible handler runs AT MOST ONCE across the fleet,
+    /// even while ownership is moving — this is where v1 died.
+    alarm_runs: HashMap<u64, Vec<(usize, Epoch)>>,
+    pub alarm_double_fires: u64,
+    pub alarms_run: u64,
     /// the duplicate-side-effect window: how far past TTL a node ever served.
     /// The fence can only fire on an event, so this is bounded by the tick gap
     /// rather than zero — measuring it IS the deliverable (p0/P0D-PROTOCOL §4).
@@ -87,6 +105,9 @@ impl Sim {
             serving_epoch: HashMap::new(),
             max_overshoot: 0,
             concurrent_serving: 0,
+            alarm_runs: HashMap::new(),
+            alarm_double_fires: 0,
+            alarms_run: 0,
         }
     }
 
@@ -128,6 +149,25 @@ impl Sim {
                 }
                 Action::StartServing { epoch } => { self.serving_epoch.insert(n, epoch); continue; }
                 Action::StopServing => { self.serving_epoch.remove(&n); continue; }
+                Action::ClaimAlarm { id, epoch } => {
+                    if drop { Event::AlarmCommitFailed { id } } else {
+                        // the claim is only valid if we still hold the epoch of record
+                        let holds = matches!(self.bucket.obj, Some((o, _)) if o.epoch == epoch && o.node == n as u8);
+                        if holds && self.bucket.claim_alarm(id, epoch, n as u8) {
+                            Event::AlarmCommitted { id, epoch }
+                        } else {
+                            Event::AlarmCommitFailed { id }
+                        }
+                    }
+                }
+                Action::RunAlarmHandler { id, epoch } => {
+                    // THE side effect. Record every occurrence.
+                    let e = self.alarm_runs.entry(id).or_default();
+                    e.push((n, epoch));
+                    self.alarms_run += 1;
+                    if e.len() > 1 { self.alarm_double_fires += 1; }
+                    continue;
+                }
             };
             self.queue.push(Pending { at, node: n, ev });
         }
@@ -180,6 +220,12 @@ impl Sim {
             }
         }
         if worst > self.max_overshoot { self.max_overshoot = worst; }
+        // I4: an alarm handler must never run twice
+        for (id, runs) in &self.alarm_runs {
+            if runs.len() > 1 {
+                return Err(format!("I4 VIOLATED: alarm {} ran {} times: {:?}", id, runs.len(), runs));
+            }
+        }
         Ok(())
     }
 
@@ -216,6 +262,16 @@ impl Sim {
                 self.apply(p.node, acts);
                 self.check()?;
             }
+            // alarms come due at random, delivered to every node that might serve
+            if self.rng.gen_bool(0.05) {
+                let id = self.rng.gen_range(0..8u64);
+                for n in 0..self.cells.len() {
+                    let (now_mono, wall) = (self.mono[n], self.wall(n));
+                    let acts = self.cells[n].on_event(now_mono, wall, Event::AlarmDue { id });
+                    self.apply(n, acts);
+                    self.check()?;
+                }
+            }
             // ticks
             for n in 0..self.cells.len() {
                 let (now_mono, wall) = (self.mono[n], self.wall(n));
@@ -237,12 +293,14 @@ fn main() {
     let mut failures = 0u64;
     let mut worst_overshoot = 0u64;
     let mut dual_serving = 0u64;
+    let mut total_alarms = 0u64;
     let t0 = std::time::Instant::now();
     for seed in 0..runs {
         let mut sim = Sim::new(seed, nodes);
         let r = sim.run(steps);
         if sim.max_overshoot > worst_overshoot { worst_overshoot = sim.max_overshoot; }
         dual_serving += sim.concurrent_serving;
+        total_alarms += sim.alarms_run;
         if let Err(e) = r {
             failures += 1;
             println!("{{\"seed\":{},\"VIOLATION\":\"{}\"}}", seed, e);
@@ -253,9 +311,10 @@ fn main() {
     println!(
         "{{\"runs\":{},\"nodes\":{},\"steps_per_run\":{},\"schedules\":{},\
          \"violations\":{},\"max_fence_overshoot_ms\":{},\"ttl_ms\":{},\
-         \"dual_serving_observations\":{},\"elapsed_s\":{:.1},\"steps_per_s\":{:.0}}}",
+         \"dual_serving_observations\":{},\"alarm_handlers_run\":{},\
+         \"elapsed_s\":{:.1},\"steps_per_s\":{:.0}}}",
         runs, nodes, steps, runs * steps as u64, failures,
-        worst_overshoot, TTL, dual_serving, el,
+        worst_overshoot, TTL, dual_serving, total_alarms, el,
         (runs * steps as u64) as f64 / el
     );
 }
