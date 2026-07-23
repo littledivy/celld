@@ -174,8 +174,13 @@ impl Worker {
             install_prelude(scope)?;   // lifted deno3 Web APIs
             install_harness(scope)?;   // DO object model + minimal Response
 
-            let module = compile_module(scope, "worker.js", src)
-                .ok_or_else(|| anyhow!("compile_module failed"))?;
+            let module = {
+                let tc = &mut v8::TryCatch::new(scope);
+                match compile_module(tc, "worker.js", src) {
+                    Some(m) => m,
+                    None => return Err(anyhow!("compile: {}", exc(tc))),
+                }
+            };
             module.instantiate_module(scope, resolve_noop).ok_or_else(|| anyhow!("instantiate failed"))?;
             let ev = module.evaluate(scope).ok_or_else(|| anyhow!("evaluate none"))?;
             if let Ok(p) = ev.try_cast::<v8::Promise>() {
