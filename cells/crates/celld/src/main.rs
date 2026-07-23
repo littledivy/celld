@@ -7,6 +7,7 @@
 //! activation). `--control-plane <url>` is accepted for later; unused for now.
 mod js;
 mod storage;
+mod ownership;
 
 use aws_sdk_s3::Client;
 use axum::body::Body;
@@ -91,6 +92,23 @@ async fn main() -> anyhow::Result<()> {
     let script = std::env::var("CELLS_SCRIPT").unwrap_or("cells-do-test".into());
 
     let c = s3(&endpoint).await;
+
+    // --- acquire ownership of this cell (exactly-one-writer) ---
+    let node = std::env::var("CELLS_NODE").unwrap_or_else(|_| format!("node-{}", std::process::id()));
+    let cell = std::env::var("CELLS_CELL").unwrap_or_else(|_| script.clone());
+    let ttl_ms: u64 = std::env::var("CELLS_TTL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
+    let mut lease = loop {
+        match ownership::Lease::acquire(&c, &bucket, &cell, &node, ttl_ms).await? {
+            Some(l) => break l,
+            None => {
+                // a healthy owner holds it; wait for its lease to lapse, then contend
+                info!(%cell, "cell owned by another node; waiting for lease to lapse");
+                tokio::time::sleep(std::time::Duration::from_millis(ttl_ms / 2)).await;
+            }
+        }
+    };
+    info!(%node, %cell, epoch = lease.epoch, "acquired ownership");
+
     let (manifest, src) = load_deploy(&c, &bucket, &script).await?;
     info!(script = %script, version = %manifest.version, main = %manifest.main_module,
           do_classes = ?manifest.do_classes, "loaded deploy from bucket");
@@ -123,6 +141,28 @@ async fn main() -> anyhow::Result<()> {
         for job in rx {
             let r = worker.fetch(&job.url, &job.method);
             let _ = job.reply.send(r);
+        }
+    });
+
+    // renew/fence loop — evaluate the fence more often than we renew
+    // (p0/P0D-PROTOCOL.md: overshoot is bounded by the eval interval)
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(ttl_ms / 5));
+        let mut since_renew = std::time::Instant::now();
+        loop {
+            tick.tick().await;
+            if lease.should_fence() {
+                warn!("SELF-FENCE: lease not renewed within TTL — halting to preserve single-writer");
+                std::process::exit(3);
+            }
+            if since_renew.elapsed().as_millis() as u64 >= ttl_ms / 3 {
+                since_renew = std::time::Instant::now();
+                match lease.renew().await {
+                    Ok(true) => {}
+                    Ok(false) => { warn!("FENCED by takeover — halting"); std::process::exit(3); }
+                    Err(e) => warn!(%e, "renew failed (transient); fence will fire if this persists"),
+                }
+            }
         }
     });
 

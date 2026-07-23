@@ -140,7 +140,7 @@ export default function App() {
       <div className="bar">
         <div className="wrap">
           <span className="mono bar-brand">
-            <img src="/cells.svg" alt="" width={16} height={16} style={{ display: "block" }} />
+            <span className="mark small" aria-hidden="true" />
             CELLS · SELF-HOSTED DURABLE OBJECTS
           </span>
           <span className="mono bar-right">
@@ -154,7 +154,11 @@ export default function App() {
       <header className="plate">
         <div className="wrap">
           <p className="eyebrow">Durable Objects, self-hosted</p>
-          <h1 className="partno mono">CELLS<span className="dot">.</span></h1>
+          <div className="brand">
+            <span className="trail" aria-hidden="true" />
+            <span className="mark hero" aria-hidden="true" />
+            <h1 className="partno mono">CELLS<span className="dot">.</span></h1>
+          </div>
           <p className="function">The actor model developers love — running on{" "}
             <b>machines you own</b>.</p>
           <p className="sub">Give any object an address and a private SQLite database. It
