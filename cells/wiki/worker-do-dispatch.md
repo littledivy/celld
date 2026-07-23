@@ -71,10 +71,15 @@ thread**~~ (fixed — the [[async-op-layer]] made `__remote_fetch` await
 off-thread); an unowned id **rejects**
 rather than activating on demand (on-demand activation is unbuilt — the
 readiness probe to `/` hitting `Counter:default` is exactly this); the
-owner cache has **no invalidation beyond one retry on a failed hop** (a
-takeover mid-flight needs epoch-aware invalidation); request/response
-**bodies are not yet forwarded** (the streaming layer). Routing itself —
-the thing that turns N single-cell nodes into a fleet — works.
+owner cache has **no invalidation beyond one retry on a failed hop**
+(takeover mid-flight needs epoch-aware invalidation — but the stale-route
+failure is subsumed by the already-bounded self-fence window, so not
+urgent); ~~request/response **bodies are not forwarded**~~ (**fixed**
+2026-07-23 — `Request` carries the body via `text()`/`json()` and it
+survives the proxy hop, differential-tested vs workerd with a POST-echo
+fixture). Remaining on bodies: **response headers** and **streaming**
+(chunked bodies, the next op family). Routing itself — the thing that
+turns N single-cell nodes into a fleet — works.
 
 ## Consequences for v2 (inference)
 
