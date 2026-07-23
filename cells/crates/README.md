@@ -7,14 +7,15 @@ that de-risked this design is in `../p0/`; the design and its rationale are in
 ## Crates
 
 - **`protocol`** — the bucket contract: `Manifest` and `DeployPointer`. These
-  objects *are* the interface between the control plane and celld.
+  objects _are_ the interface between the control plane and celld.
 - **`control-plane`** (`cells-cp`) — receives `wrangler deploy` (the CF v4 API
   subset), lands a versioned bundle + CAS pointer in the bucket. No auth yet.
   **Logs every unmodelled request** so we catch wrangler API changes — it has
   already caught the `/versions` and `/script-settings` endpoints.
 - **`celld`** — the cell runtime. Uses **rusty_v8 directly** (not deno_core).
-  Reads a deploy from the bucket, compiles the worker as an ES module, dispatches
-  its default-export `fetch`, serves HTTP. One isolate per cell, on its own thread.
+  Reads a deploy from the bucket, compiles the worker as an ES module,
+  dispatches its default-export `fetch`, serves HTTP. One isolate per cell, on
+  its own thread.
 
 ## The proven path (2026-07-23)
 
@@ -29,8 +30,8 @@ worker, nothing Cloudflare in the loop.
 
 ## Not yet (deliberate next steps)
 
-- Durable Object *classes* (only the default `fetch` handler runs; DO addressing,
-  storage, alarms are next).
+- Durable Object _classes_ (only the default `fetch` handler runs; DO
+  addressing, storage, alarms are next).
 - Web API surface: `Response`/`Request` are minimal stubs. The plan is to lift
   deno3's WPT-conformant implementations (fetch, streams, URL, headers) with
   attribution rather than reinvent — deno3 is reference, not a dependency.

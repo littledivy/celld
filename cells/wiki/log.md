@@ -1672,3 +1672,39 @@
   contents + normalised metadata), a retry recomputes the same version and
   re-writes the same idempotent objects. Content-addressing by module content is
   what makes wrangler's retries safe. One requirement seen twice.
+- 2026-07-23 (cont.) ry: start building the real control plane (Rust, receive
+  wrangler deploys, LOG unknown requests to catch future changes, no auth yet)
+  AND the new cell codebase (rusty_v8 directly not deno_core, optionally connect
+  to the CP and receive a deployment, serve a single hello-world request).
+  Referenced ~/src/rusty_v8 (149), ~/src/deno/libs/core, and ~/src/deno3 (a
+  minimal runtime experiment) — clarified deno3 is REFERENCE only (we build our
+  own) but has WPT conformance so we can lift its Web API impls with
+  attribution. **Built the v2 workspace and proved the whole mechanism end to
+  end.** Three crates: protocol (the bucket contract — Manifest, DeployPointer),
+  control-plane (cells-cp), celld. Committed 2998ae8. cells-cp: promotes p0h
+  into real code with both P0H findings baked in — version = hash(module
+  contents sorted + normalised metadata), NOT hash(the non-deterministic
+  upload); idempotent writes so wrangler's retry-on-5xx is safe. Logs every
+  unmodelled request (method/uri/user-agent) and returns a success envelope so a
+  probing client keeps going and we see the whole sequence. celld: rusty_v8 130
+  DIRECTLY (not deno_core, to keep the bare-isolate floor cost from G0.4). Reads
+  the deploy from the bucket, compiles the worker as an ES module
+  (compile_module/instantiate/evaluate — flow cribbed from deno/libs/core
+  ops_builtin.rs), extracts default-export fetch, provides a minimal Response
+  (implemented as an injected JS bootstrap, simpler than hand-building in Rust),
+  dispatches fetch, reads the response back. The isolate is !Send so all JS runs
+  on one dedicated OS thread fed by a channel — the real one-thread-per-cell
+  shape, established now. **PROVEN**: wrangler deploy a hello-world worker →
+  cells-cp → bucket (deploy/hello/<version>/index.js + manifest + current.json)
+  → celld pulls, compiles, serves → `curl` returns **"Hello from cells!
+  url=http://cell/hello/ world"** with the real request URL threaded through,
+  HTTP 200, nothing Cloudflare in the loop. **The unknown-request logging earned
+  its keep on first real use**, catching two endpoints the DO test never hit:
+  POST /workers/scripts/:n/versions (the modern Versions API — a plain non-DO
+  worker uses it; DO migrations force the legacy PUT /scripts/:n path) which was
+  FATAL until handled, and PATCH .../script-settings which wrangler tolerated.
+  Exactly the "catch them in the future" value ry asked for. Added the versions
+  route (same multipart parser, version-shaped response) and it deployed clean.
+  Next per ry: Durable Object classes (only the default fetch runs so far), lift
+  deno3's WPT-conformant Web APIs with attribution, then a second node +
+  spec-sheet validation.
