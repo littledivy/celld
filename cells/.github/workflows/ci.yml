@@ -100,9 +100,11 @@ jobs:
 
     - name: Build
       run: cargo build --verbose
+      working-directory: old-v1
 
     - name: Run cargo test
       run: cargo test --verbose
+      working-directory: old-v1
       env:
         RUST_LOG: info,celld=debug
 
@@ -110,8 +112,9 @@ jobs:
       run: |
         # For proper typing of node:sqlite
         deno cache npm:@types/node
-        deno test
-      working-directory: ./sdk
+        # --allow-env is needed for examples/workflow_test.ts which imports the production cell singleton
+        deno test --allow-env
+      working-directory: ./old-v1/sdk
 
   lint:
     name: Linting and Formatting
@@ -142,21 +145,23 @@ jobs:
 
     - name: Check Rust formatting
       run: cargo fmt --all -- --check
+      working-directory: old-v1
 
     - name: Run clippy
       run: cargo clippy --all-targets --all-features -- -D warnings
+      working-directory: old-v1
 
     - name: Check sdk formatting
       run: deno fmt --check
-      working-directory: ./sdk
+      working-directory: ./old-v1/sdk
 
     - name: Typecheck sdk
       run: |
         # For proper typing of node:sqlite
         deno cache npm:@types/node
         deno check
-      working-directory: ./sdk
+      working-directory: ./old-v1/sdk
 
     - name: Run deno lint for sdk
       run: deno lint
-      working-directory: ./sdk
+      working-directory: ./old-v1/sdk

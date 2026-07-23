@@ -175,7 +175,7 @@ impl TestEnv {
 
   /// Create the same cell hash key format as peer_manager.rs
   fn cell_hash_key(tenant: &str, cell_id: &str) -> String {
-    format!("{}/{}", tenant, cell_id)
+    format!("{tenant}/{cell_id}")
   }
 
   // Start mesh nodes with auto-allocated non-conflicting ports
@@ -268,7 +268,7 @@ impl TestEnv {
     for (i, port) in ports.into_iter().enumerate() {
       let advertise_addr = format!("127.0.0.1:{}", port.public());
       let internal_addr = format!("127.0.0.1:{}", port.internal());
-      let node_name = format!("{}-{}", node_name_prefix, i);
+      let node_name = format!("{node_name_prefix}-{i}");
 
       // Prepare a properly structured temporary directory
       // This creates a temp dir with both sdk/ and data/ to maintain relative imports
@@ -353,7 +353,7 @@ impl TestEnv {
         }
 
         let Ok(res) = client
-          .get(format!("http://127.0.0.1:{}/_health", p))
+          .get(format!("http://127.0.0.1:{p}/_health"))
           .send()
           .await
         else {
@@ -389,12 +389,73 @@ impl TestEnv {
       }
 
       if !ok {
-        panic!(
-          "Server on port {} for node {} failed to start",
-          p, node_name
-        );
+        panic!("Server on port {p} for node {node_name} failed to start");
       }
     }
+  }
+
+  #[allow(dead_code)]
+  pub async fn wait_for_cluster_settle(&self) {
+    const MAX_ATTEMPTS: usize = 15;
+    const RETRY_DELAY_MS: u64 = 1000;
+
+    let expected_peer_count = self.ports.len();
+
+    for attempt in 1..=MAX_ATTEMPTS {
+      if attempt > 1 {
+        tokio::time::sleep(Duration::from_millis(RETRY_DELAY_MS)).await;
+      }
+
+      #[derive(Debug, serde::Deserialize)]
+      struct MeshPeerResponse {
+        count: usize,
+        // There are other fields in actual response, but we omit them as they
+        // are not relevant here
+      }
+
+      let futs = self.ports.iter().map(|port| async move {
+        let url =
+          format!("http://localhost:{}/_internal/mesh/peers", port.internal());
+        let Ok(res) = reqwest::get(&url).await else {
+          warn!(
+            port = port.internal(),
+            "Failed to connect to mesh peers endpoint"
+          );
+          return false;
+        };
+
+        let Ok(body) = res.json::<MeshPeerResponse>().await.inspect_err(|e| {
+          warn!(
+            port = port.internal(),
+            error = ?e,
+            "Failed to parse mesh peers endpoint response"
+          );
+        }) else {
+          return false;
+        };
+
+        body.count == expected_peer_count
+      });
+
+      let settled =
+        futures::future::join_all(futs).await.into_iter().all(|x| x);
+
+      if settled {
+        info!(
+          "Cluster has settled - all nodes see {} peers",
+          expected_peer_count
+        );
+        return;
+      }
+
+      info!(
+        attempt,
+        expected = expected_peer_count,
+        "Cluster has not settled yet"
+      );
+    }
+
+    panic!("Cluster did not settle after {MAX_ATTEMPTS} attempts");
   }
 }
 
@@ -409,17 +470,11 @@ impl Drop for TestEnv {
       for (node_name, (stdout, stderr)) in self.shutdown_node_logs.iter() {
         #[allow(clippy::print_stdout)]
         {
-          println!(
-            "---- terminated node {} stdout ----\n{}",
-            node_name, stdout
-          );
+          println!("---- terminated node {node_name} stdout ----\n{stdout}");
         }
         #[allow(clippy::print_stderr)]
         {
-          eprintln!(
-            "---- terminated node {} stderr ----\n{}",
-            node_name, stderr
-          );
+          eprintln!("---- terminated node {node_name} stderr ----\n{stderr}");
         }
       }
     }
@@ -453,11 +508,11 @@ fn prepare_test_directory() -> io::Result<(TempDir, PathBuf)> {
 
   // Verify source directories exist
   if !src_data_path.exists() {
-    panic!("Source data directory not found at {:?}", src_data_path);
+    panic!("Source data directory not found at {src_data_path:?}");
   }
 
   if !src_sdk_path.exists() {
-    panic!("Source sdk directory not found at {:?}", src_sdk_path);
+    panic!("Source sdk directory not found at {src_sdk_path:?}");
   }
 
   // Create data directory in temp dir

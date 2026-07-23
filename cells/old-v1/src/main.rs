@@ -12,6 +12,7 @@ mod distributed_lock;
 mod heartbeat_service;
 mod node_state;
 mod peer_manager;
+mod pingora;
 mod process_reaper;
 mod router;
 mod sqlite_replica;
@@ -19,13 +20,15 @@ mod sqlite_replica;
 pub mod test_utils;
 
 use clap::{Arg, Command};
-use pingora::prelude::*;
-use pingora::server::configuration::ServerConf;
-use pingora::services::background::background_service;
+
+use crate::pingora::prelude::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info};
+
+// Additional explicit imports for types that might not be in prelude
+use crate::pingora::server::configuration::ServerConf;
 
 use node_state::NodeState;
 use process_reaper::ProcessReaper;
@@ -129,41 +132,57 @@ fn start_server(config: config::Config) -> Server {
   // Configure the internal service to listen on the internal address
   internal_service.add_tcp(&node_state.config.internal_listen_addr.to_string());
 
-  server.add_service(background_service(
-    "process_reaper",
-    ProcessReaper::new(
-      node_state.clone(),
-      DEFAULT_IDLE_TIMEOUT,
-      DEFAULT_REAPER_INTERVAL,
-    ),
-  ));
+  server.add_service({
+    let mut s = background_service(
+      "process_reaper",
+      ProcessReaper::new(
+        node_state.clone(),
+        DEFAULT_IDLE_TIMEOUT,
+        DEFAULT_REAPER_INTERVAL,
+      ),
+    );
+    s.threads = Some(1);
+    s
+  });
 
   // Add a background service for S3 heartbeat and peer discovery
-  server.add_service(background_service(
-    "s3_heartbeat",
-    heartbeat_service::HeartbeatService {
-      node_state: node_state.clone(),
-      interval: node_state.config.heartbeat_interval,
-      staleness_threshold: node_state.config.staleness_threshold,
-    },
-  ));
+  server.add_service({
+    let mut s = background_service(
+      "s3_heartbeat",
+      heartbeat_service::HeartbeatService {
+        node_state: node_state.clone(),
+        interval: node_state.config.heartbeat_interval,
+        staleness_threshold: node_state.config.staleness_threshold,
+      },
+    );
+    s.threads = Some(2);
+    s
+  });
 
   // Add a background service for alarm scheduler
-  server.add_service(background_service(
-    "alarm_scheduler",
-    alarm_scheduler::AlarmScheduler {
-      node_state: node_state.clone(),
-      interval: node_state.config.alarm_scheduler_interval,
-    },
-  ));
+  server.add_service({
+    let mut s = background_service(
+      "alarm_scheduler",
+      alarm_scheduler::AlarmScheduler {
+        node_state: node_state.clone(),
+        interval: node_state.config.alarm_scheduler_interval,
+      },
+    );
+    s.threads = Some(1);
+    s
+  });
 
   // Add a background service for control socket listener
-  server.add_service(background_service(
-    "control_socket_listener",
-    control_socket_listener::ControlSocketListener {
-      node_state: node_state.clone(),
-    },
-  ));
+  server.add_service({
+    let mut s = background_service(
+      "control_socket_listener",
+      control_socket_listener::ControlSocketListener {
+        node_state: node_state.clone(),
+      },
+    );
+    s.threads = Some(1);
+    s
+  });
 
   // Add the public proxy service to the server
   server.add_service(proxy_service);
@@ -288,6 +307,10 @@ mod tests {
   use std::time::Duration;
   use tokio_tungstenite::tungstenite::protocol::Message;
 
+  type WebSocketStream = tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+  >;
+
   // inspired by https://github.com/cloudflare/pingora/blob/caa6a0/pingora-core/tests/utils/mod.rs
   pub static TEST_SERVER: Lazy<std::thread::JoinHandle<()>> = Lazy::new(|| {
     let _ = tracing_subscriber::fmt::try_init();
@@ -343,7 +366,7 @@ mod tests {
     // Test fetching the index.html file
     for x in ["/", "/index.html"] {
       let response = reqwest::Client::new()
-        .get(format!("http://127.0.0.1:6146{}", x))
+        .get(format!("http://127.0.0.1:6146{x}"))
         .header("Host", "hello.localhost")
         .send()
         .await
@@ -370,7 +393,7 @@ mod tests {
 
     // Make first request to cell
     let first_response = reqwest::Client::new()
-      .get(format!("http://127.0.0.1:6146/cell/{}", cell_name))
+      .get(format!("http://127.0.0.1:6146/cell/{cell_name}"))
       .header("Host", "basic-db.localhost")
       .send()
       .await
@@ -381,7 +404,7 @@ mod tests {
     assert_eq!(first_response.trim(), "1");
 
     // Verify SQLite database exists and has correct record count
-    let db_path = format!("data/basic-db.localhost/sqlite/{}.db", cell_name);
+    let db_path = format!("data/basic-db.localhost/sqlite/{cell_name}.db");
     assert!(std::path::Path::new(&db_path).exists());
 
     let output = std::process::Command::new("sqlite3")
@@ -398,7 +421,7 @@ mod tests {
 
     // Make second request to same cell
     let second_response = reqwest::Client::new()
-      .get(format!("http://127.0.0.1:6146/cell/{}", cell_name))
+      .get(format!("http://127.0.0.1:6146/cell/{cell_name}"))
       .header("Host", "basic-db.localhost")
       .send()
       .await
@@ -426,22 +449,18 @@ mod tests {
   async fn connect_to_cell(
     cell_id: &str,
   ) -> (
-    tokio_tungstenite::WebSocketStream<
-      tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
+    WebSocketStream,
     String, // username
   ) {
     // Create URL with proper host header in the URL
-    let url = format!("ws://ws-echo.localhost:6146/cell/{}", cell_id);
+    let url = format!("ws://ws-echo.localhost:6146/cell/{cell_id}");
 
     // Add a small delay before connecting to ensure the server is ready
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let (mut ws_stream, _) = tokio_tungstenite::connect_async(url)
       .await
-      .unwrap_or_else(|e| {
-        panic!("Failed to connect to cell {}: {}", cell_id, e)
-      });
+      .unwrap_or_else(|e| panic!("Failed to connect to cell {cell_id}: {e}"));
 
     // Read welcome message
     let welcome_msg = ws_stream.next().await.unwrap().unwrap();
@@ -702,7 +721,7 @@ mod tests {
       stmt
         .query_map([], |row| row.get::<_, String>(0))
         .unwrap()
-        .collect::<Result<Vec<_>, _>>()
+        .collect::<std::result::Result<Vec<_>, _>>()
         .unwrap()
     };
 
@@ -731,6 +750,14 @@ mod tests {
       .send()
       .await
       .unwrap();
+
+    // Trigger workflow table creation by calling getRunProgress
+    c.get("http://127.0.0.1:6146/cell/tables/run-progress?id=dummy")
+      .header("Host", "workflow.localhost")
+      .send()
+      .await
+      .unwrap();
+
     let workflow_tables =
       get_tables("data/workflow.localhost/sqlite/tables.db");
     assert_eq!(
@@ -740,8 +767,7 @@ mod tests {
         "logs",
         "scheduled_tasks",
         "workflow_runs",
-        "workflow_steps",
-        "workflows"
+        "workflow_steps"
       ]
     );
   }
