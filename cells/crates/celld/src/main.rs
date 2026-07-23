@@ -173,26 +173,35 @@ async fn main() -> anyhow::Result<()> {
     };
     info!(%node, "acquired node lease");
 
-    // --- acquire the cell ONCE (own.json is not renewed per-cell) ---
-    let epoch = loop {
-        match ownership::acquire_cell(&c, &bucket, &cell, &node).await? {
-            Some(e) => break e,
-            None => {
-                info!(%cell, "cell owned by a live node; waiting for its node lease to lapse");
-                tokio::time::sleep(std::time::Duration::from_millis(ttl_ms / 2)).await;
-            }
-        }
-    };
-    info!(%node, %cell, epoch, "acquired cell ownership");
+    // The set of cells this node hosts (comma-sep). One node lease is the only
+    // heartbeat for all of them; the self-fence drops the whole set together.
+    let cells: Vec<String> = std::env::var("CELLS_CELLS").ok()
+        .map(|s| s.split(',').map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty()).collect())
+        .unwrap_or_else(|| vec![cell.clone()]);
 
-    // Restore committed state from the highest non-empty epoch, then replicate
-    // to this epoch's prefix. This is the "restore" term in failover = TTL +
-    // restore, and the epoch-in-prefix is the data-path fence.
+    // One litestream per node in directory-watch mode. For each owned cell:
+    // acquire (own.json, not renewed per-cell), then restore + activate into
+    // the watched tree — the epoch-in-prefix is the data-path fence.
     let litestream = std::env::var("LITESTREAM_BIN").unwrap_or_else(|_| "litestream".into());
     let watch = std::env::var("CELLS_WATCH").unwrap_or_else(|_| "/tmp/celld-watch".into());
     let repl = replication::NodeRepl::start(&litestream, &watch, &bucket, &endpoint)?;
-    let db_path = repl.activate(&c, &litestream, &bucket, &cell, epoch, &endpoint)
-        .await?.to_string_lossy().into_owned();
+    let mut resident: Vec<(String, String)> = Vec::new();
+    for sc in &cells {
+        let epoch = loop {
+            match ownership::acquire_cell(&c, &bucket, sc, &node).await? {
+                Some(e) => break e,
+                None => {
+                    info!(cell = %sc, "owned by a live node; waiting for its lease to lapse");
+                    tokio::time::sleep(std::time::Duration::from_millis(ttl_ms / 2)).await;
+                }
+            }
+        };
+        let db = repl.activate(&c, &litestream, &bucket, sc, epoch, &endpoint)
+            .await?.to_string_lossy().into_owned();
+        info!(%node, cell = %sc, epoch, "acquired + activated");
+        resident.push((sc.clone(), db));
+    }
     let _repl = repl;
 
     let (manifest, src) = load_deploy(&c, &bucket, &script).await?;
@@ -214,19 +223,23 @@ async fn main() -> anyhow::Result<()> {
             .collect())
         .unwrap_or_default();
     let do_classes = manifest.do_classes.clone();
-    let db_path_for_thread = db_path.clone();
-    let owned = vec![cell.clone()]; // the cell scope this node hosts locally
+    let resident_ = resident.clone();
+    let owned: Vec<String> = resident.iter().map(|(s, _)| s.clone()).collect();
     let node_ = node.clone();
 
     thread::spawn(move || {
         js::Engine::init();
         asyncrt::init(); // host async runtime for fetch/timers/proxy on this thread
-        if let Err(e) = storage::open(&db_path_for_thread) { warn!(%e, "storage open failed"); return; }
+        for (sc, db) in &resident_ {
+            if let Err(e) = storage::open(sc, db) {
+                warn!(%e, cell = %sc, "storage open failed"); return;
+            }
+        }
         let mut worker = match js::Worker::load(&src, &do_classes, &bindings, &owned, &node_) {
             Ok(w) => w,
             Err(e) => { warn!(%e, "worker failed to load"); return; }
         };
-        info!("worker loaded; serving fetch");
+        info!(cells = ?owned, "worker loaded; serving fetch");
         for job in rx {
             match job {
                 Job::Fetch { url, method, body, reply } => { let _ = reply.send(worker.fetch(&url, &method, &body)); }
@@ -286,18 +299,22 @@ async fn main() -> anyhow::Result<()> {
     // failure retry with backoff (DO's at-least-once contract). The owner node
     // is the only one running this, so no cross-node double-fire.
     let alarm_tx = tx.clone();
-    let adb = alarmdb::AlarmDb::open(&db_path)?;
+    let adbs: Vec<(String, alarmdb::AlarmDb)> = resident.iter()
+        .map(|(sc, db)| Ok((sc.clone(), alarmdb::AlarmDb::open(db)?)))
+        .collect::<anyhow::Result<_>>()?;
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
         loop {
             tick.tick().await;
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
-            if let Some((scope, retry)) = adb.next_due(now) {
-                let (reply, rx) = tokio::sync::oneshot::channel();
-                if alarm_tx.send(Job::Alarm { scope: scope.clone(), retry, reply }).is_ok() {
-                    match rx.await {
-                        Ok(Ok(())) => { info!(%scope, "alarm fired"); adb.clear_if_due(&scope, now); }
-                        _ => { warn!(%scope, retry, "alarm failed; backing off"); adb.bump(&scope, now); }
+            for (_, adb) in &adbs {
+                if let Some((scope, retry)) = adb.next_due(now) {
+                    let (reply, rx) = tokio::sync::oneshot::channel();
+                    if alarm_tx.send(Job::Alarm { scope: scope.clone(), retry, reply }).is_ok() {
+                        match rx.await {
+                            Ok(Ok(())) => { info!(%scope, "alarm fired"); adb.clear_if_due(&scope, now); }
+                            _ => { warn!(%scope, retry, "alarm failed; backing off"); adb.bump(&scope, now); }
+                        }
                     }
                 }
             }
