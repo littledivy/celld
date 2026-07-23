@@ -77,8 +77,12 @@ celld (node 1)          celld (node 2)            celld (node N)
   create-if-absent at the current epoch; run only if the claim lands and the
   epoch is still held. A fenced node's claim is rejected, so its handler never
   runs. This is the opposite of v1's run-then-reconcile, which double-fired on
-  takeover ([[v1-failure-modes]] class 5). Verified: 270M simulated steps, zero
-  double-fires; v1's ordering fails on the first seed (`p0/P0F-SIMULATION.md`).
+  takeover ([[v1-failure-modes]] class 5). **The guarantee is DO's:
+  at-least-once execution, no cross-node/cross-epoch duplication** — the current
+  owner MAY retry on failure and exposes `retryCount`/`isRetry`, matching the
+  documented contract (`raw/do-docs-2026-07-23/api__alarms.md`). Claim-then-run
+  provides the cross-node bound; per-owner retry sits on top
+  (`p0/P0F-SIMULATION.md`).
 - **WebSocket ownership lives in the gateway, not the isolate** (added
   2026-07-23): a hibernatable socket must survive isolate eviction, and a
   destroyed V8 isolate cannot hold a TCP connection. The gateway owns the

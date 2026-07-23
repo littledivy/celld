@@ -1477,3 +1477,30 @@
   (commit a988b73), which separates what is maintenance-free by construction
   from the two permanent obligations (the V8/rusty_v8 patch treadmill; DO compat
   tracking Cloudflare's roadmap) and names the maintenance-vs-revenue tension.
+- 2026-07-23 (cont.) ry: pull the DO docs into raw/ with dated filenames, spider
+  from durable-objects/llms.txt, relevant pages only. Fetched 28 pages (~530 KB)
+  as Markdown into raw/do-docs-2026-07-23/ with an INDEX.md; curated to the
+  compatibility surface (API contract, semantics, limits, hibernation + alarm
+  examples), skipped webgpu/containers/video/KV/counter/seat-booking/CF-hosted
+  observability. Dated directory so future fetches diff rather than overwrite.
+  **Reading the authoritative docs corrected two of my own claims.** (1)
+  **serializeAttachment limit is 16,384 bytes, not 2 KB.** I had confused it
+  with the setWebSocketAutoResponse request/response pair (2,048 chars each) — a
+  different limit. Fixed in websocket-hibernation.md. (2) **BIGGER: DO alarms
+  are documented at-least-once with retry, NOT exactly-once.** api__alarms.md:
+  "guaranteed at-least-once execution... retried automatically when the alarm()
+  handler throws... exponential backoff starting at 2 s, up to 6 retries", with
+  retryCount/isRetry passed to the handler. My I4 invariant ("runs at most
+  once") was STRICTER than DO's contract, so it was the wrong target — and a
+  ported app may DEPEND on the retry behaviour (idempotent handlers keying on
+  isRetry, or re-arming to survive an outage past 6 retries). Corrected the
+  target: forbid cross-node/cross-epoch duplication (v1's real bug, the
+  [(3,2),(4,3)] signature), but PERMIT and count per-owner retries (the
+  [(2,1),(2,1)] signature our test wrongly flagged). Claim-then-run still
+  provides the cross-node bound; per-owner retry sits on top and exposes
+  retryCount/isRetry. Design rule: alarms live at the exactly-once COORDINATION
+  boundary but deliberately expose at-least-once EXECUTION, because that is the
+  contract customers wrote against. Invariant to be rebuilt before Stage 1. Also
+  captured from the docs for later spec-sheet use: 2 MB max row/BLOB, 100 KB max
+  SQL statement, 30 s CPU per invocation (resets per request/message), 10 GB
+  storage (1 GB free), 32 MiB max WebSocket message, 500 DO classes/account.

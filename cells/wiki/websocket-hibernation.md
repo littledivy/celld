@@ -20,10 +20,10 @@ use of it (`partyserver` 0.5.8, `dist/index.js`):
 1. **`state.acceptWebSocket(ws, tags)`** — hands the socket to the _runtime_,
    not the isolate. The runtime holds the TCP connection. Tags are queryable
    later.
-2. **`ws.serializeAttachment(value)`** — attaches ≤ 2 KB of JSON to the socket,
-   **stored by the runtime**. This is the only per-connection state that
-   survives hibernation. partyserver stashes the connection's id and metadata
-   here.
+2. **`ws.serializeAttachment(value)`** — attaches ≤ 16 KB (structured-clone) of
+   state to the socket, **stored by the runtime**. This is the only
+   per-connection state that survives hibernation. partyserver stashes the
+   connection's id and metadata here.
 3. Isolate is **evicted** while sockets stay open. No handler is running. No
    memory is retained.
 4. A message arrives → runtime **re-instantiates the DO**, calls the class-level
@@ -53,7 +53,7 @@ isolate** ([[adding-nodes]] already puts a gateway there). Concretely celld
 must:
 
 - **own the WebSocket in the gateway**, keep it open across isolate eviction,
-  and hold its attachment (≤ 2 KB) and tags in host memory (or the cell's
+  and hold its attachment (≤ 16 KB) and tags in host memory (or the cell's
   SQLite);
 - on message arrival to a hibernated cell, **wake the isolate and dispatch to a
   class-level `webSocketMessage(ws, msg)`**, presenting a socket handle whose
@@ -90,8 +90,10 @@ and should be pinned by conformance, because they are the failure-prone part:
 2. Send a message → assert the isolate wakes and `webSocketMessage` fires with
    the correct `deserializeAttachment()` value.
 3. `getWebSockets(tag)` returns exactly the live sockets after a wake.
-4. Attachment survives eviction; a > 2 KB attachment is rejected as DO rejects
-   it.
+4. Attachment survives eviction; a > 16,384-byte attachment is rejected, as DO
+   rejects it. (Note: the separate `setWebSocketAutoResponse` request/response
+   pair is limited to 2,048 chars each — a different limit I initially confused
+   with the attachment size.)
 5. `webSocketClose` fires on a woken isolate when a hibernated socket closes.
 6. **The real gate**: run `partyserver`'s own tests and an `AIChatAgent` example
    against celld (PLAN.md G4.1 extended). If partyserver's `Connection`
@@ -105,7 +107,7 @@ and should be pinned by conformance, because they are the failure-prone part:
 - The billing echo: DO's own docs charge for a WebSocket's whole connected
   lifetime _unless_ it hibernates, which is why `accept()` vs
   `acceptWebSocket()` matters ([[do-cost-crossover]]). Our equivalent cost is a
-  held TCP socket in the gateway (cheap: an fd + ≤ 2 KB), **not** a resident
+  held TCP socket in the gateway (cheap: an fd + ≤ 16 KB), **not** a resident
   isolate — so a million idle-but-connected sockets cost us gateway memory, not
   compute. That is a genuine advantage worth measuring: **sockets-per-gateway is
   a spec-sheet number we do not yet have.**

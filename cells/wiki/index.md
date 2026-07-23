@@ -1,5 +1,8 @@
 # Wiki index
 
+Archived sources in `../raw/`; the dated `raw/do-docs-<date>/` snapshots are the
+DO compatibility spec (re-fetch into a new dated dir, never overwrite).
+
 Top-level docs: `../DESIGN.md` (what and why, with 2026-07-22 amendments),
 `../PLAN.md` (staged plan of action with numeric gates), `../designs/`
 (candidates + comparison).

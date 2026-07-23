@@ -92,9 +92,41 @@ is not vacuous**: the correct protocol passes 500k runs and the wrong one fails
 in the first.
 
 ⇒ Design rule: **claim an alarm durably before running it, at your epoch;** a
-fenced node's claim is rejected, so its handler never runs. Alarms are the
-canonical side effect, and this is how they land inside the exactly-once state
-boundary instead of the at-least-once side-effect window.
+fenced node's claim is rejected, so its handler never runs.
+
+### CORRECTION 2026-07-23 — DO's alarm contract is at-least-once, not exactly-once
+
+Read from the authoritative docs (`raw/do-docs-2026-07-23/api__alarms.md`):
+
+> "Alarms have **guaranteed at-least-once execution** and are retried
+> automatically when the `alarm()` handler throws. Retries use exponential
+> backoff starting at 2 s, up to 6 retries." The handler receives `retryCount`
+> and `isRetry`.
+
+So exactly-once is the **wrong** target for DO compatibility — it is _stricter_
+than what DO promises, and a ported app may **depend on the retry behaviour**
+(idempotent handlers that watch `isRetry`, or that re-arm themselves to survive
+a downstream outage past the 6-retry cap).
+
+What the simulation actually proved is still valuable, restated correctly:
+
+- **No two DIFFERENT nodes run the same alarm generation** (the ownership-moved
+  double-fire, v1's real bug) — this must hold.
+- **A single owner may retry** on handler failure, with `retryCount`/`isRetry`
+  visible — this must be _allowed_, and our I4 wrongly forbade it.
+
+The right invariant is therefore **"at most one node runs a given alarm at a
+given epoch; retries by the current owner are permitted and surface
+retryCount"** — matching DO. The claim-then-run mechanism still provides the
+cross-node guarantee; the per-owner retry sits on top of it. The `v1_alarm`
+failure signatures split accordingly: `[(3,2),(4,3)]` (two nodes) is the real
+violation; `[(2,1),(2,1)]` (same node, same epoch) is _allowed_ under DO's
+contract and our test was wrong to flag it.
+
+⇒ **Rebuild the invariant before Stage 1**: forbid cross-node/cross-epoch
+duplication, permit and count owner retries, expose `retryCount`/`isRetry`.
+Alarms live at the exactly-once _coordination_ boundary but deliberately expose
+at-least-once _execution_, because that is the contract customers wrote against.
 
 ### Two findings from the numbers
 
