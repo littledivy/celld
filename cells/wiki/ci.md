@@ -44,6 +44,7 @@ leads: months of intermittent failures and a three-commit bisect series titled
 | **wrangler leak check**                     | **zero** escaping requests with `api.cloudflare.com` blocked, trap verified by canary first (G0.7)                       |
 | Install matrix                              | Debian/Ubuntu/Fedora/Amazon Linux, ≥95% clean-box success (G7.2)                                                         |
 | Restore integrity under chaos               | random kills, known checksums, zero committed-write loss                                                                 |
+| **Gate-liveness** (if concurrency is ours)  | a reentrant/held-gate schedule yields a typed error or bounded resolution, never an unbounded stall ([[do-traps]])       |
 
 ## Tier 3 — release
 

@@ -94,21 +94,37 @@ async fn main() -> anyhow::Result<()> {
 
     let c = s3(&endpoint).await;
 
-    // --- acquire ownership of this cell (exactly-one-writer) ---
+    // --- per-node lease (the only heartbeat) ---
     let node = std::env::var("CELLS_NODE").unwrap_or_else(|_| format!("node-{}", std::process::id()));
     let cell = std::env::var("CELLS_CELL").unwrap_or_else(|_| script.clone());
     let ttl_ms: u64 = std::env::var("CELLS_TTL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
-    let mut lease = loop {
-        match ownership::Lease::acquire(&c, &bucket, &cell, &node, ttl_ms).await? {
-            Some(l) => break l,
+    let mut node_lease = {
+        let mut attempt = 0;
+        loop {
+            match ownership::NodeLease::acquire(&c, &bucket, &node, ttl_ms).await {
+                Ok(l) => break l,
+                Err(e) if attempt < 30 => {
+                    attempt += 1;
+                    warn!(%e, attempt, "node-lease acquire failed; retrying (bucket not ready?)");
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    info!(%node, "acquired node lease");
+
+    // --- acquire the cell ONCE (own.json is not renewed per-cell) ---
+    let epoch = loop {
+        match ownership::acquire_cell(&c, &bucket, &cell, &node).await? {
+            Some(e) => break e,
             None => {
-                // a healthy owner holds it; wait for its lease to lapse, then contend
-                info!(%cell, "cell owned by another node; waiting for lease to lapse");
+                info!(%cell, "cell owned by a live node; waiting for its node lease to lapse");
                 tokio::time::sleep(std::time::Duration::from_millis(ttl_ms / 2)).await;
             }
         }
     };
-    info!(%node, %cell, epoch = lease.epoch, "acquired ownership");
+    info!(%node, %cell, epoch, "acquired cell ownership");
 
     // Restore committed state from the highest non-empty epoch, then replicate
     // to this epoch's prefix. This is the "restore" term in failover = TTL +
@@ -116,7 +132,7 @@ async fn main() -> anyhow::Result<()> {
     let litestream = std::env::var("LITESTREAM_BIN").unwrap_or_else(|_| "litestream".into());
     let db_path = std::env::var("CELLS_DB").unwrap_or_else(|_| format!("/tmp/{cell}.db"));
     let _repl = replication::Replication::start(
-        &c, &litestream, &bucket, &cell, lease.epoch, &db_path, &endpoint).await?;
+        &c, &litestream, &bucket, &cell, epoch, &db_path, &endpoint).await?;
 
     let (manifest, src) = load_deploy(&c, &bucket, &script).await?;
     info!(script = %script, version = %manifest.version, main = %manifest.main_module,
@@ -155,21 +171,23 @@ async fn main() -> anyhow::Result<()> {
 
     // renew/fence loop — evaluate the fence more often than we renew
     // (p0/P0D-PROTOCOL.md: overshoot is bounded by the eval interval)
+    // node-lease heartbeat + self-fence. Evaluate the fence more often than we
+    // renew (overshoot bounded by the eval interval, p0/P0D-PROTOCOL.md).
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(ttl_ms / 5));
         let mut since_renew = std::time::Instant::now();
         loop {
             tick.tick().await;
-            if lease.should_fence() {
-                warn!("SELF-FENCE: lease not renewed within TTL — halting to preserve single-writer");
+            if node_lease.should_fence() {
+                warn!("SELF-FENCE: node lease not renewed within TTL — halting (drops all cells)");
                 std::process::exit(3);
             }
             if since_renew.elapsed().as_millis() as u64 >= ttl_ms / 3 {
                 since_renew = std::time::Instant::now();
-                match lease.renew().await {
+                match node_lease.renew().await {
                     Ok(true) => {}
-                    Ok(false) => { warn!("FENCED by takeover — halting"); std::process::exit(3); }
-                    Err(e) => warn!(%e, "renew failed (transient); fence will fire if this persists"),
+                    Ok(false) => { warn!("node id taken by another process — halting"); std::process::exit(3); }
+                    Err(e) => warn!(%e, "node-lease renew failed (transient); fence fires if it persists"),
                 }
             }
         }

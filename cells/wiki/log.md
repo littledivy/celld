@@ -1781,3 +1781,35 @@
   a robustness gap worth a small backoff fix). Spent this iteration's budget
   partly fighting it; the perf numbers and the lease finding are both solid
   regardless.
+- 2026-07-23 query+write | [[do-traps]] new. Sorted orangecloud's four DO traps
+  into two piles: **legibility** (storage growth, unhealthy-object
+  observability) = structural wins because state+process are the customer's,
+  _conditional on shipping compaction + a console_; **abstraction-inherited**
+  (per-object throughput ceiling, gate deadlocks, Rules-page length) = measure
+  and publish, don't pretend. The I/O-gate deadlock is the one inherited trap we
+  can design out: SQLite-synchronous-first deletes the async-KV input gate; the
+  durable fiber API replaces gates held across external I/O; own the concurrency
+  layer and a held/reentrant gate becomes a typed error + DST invariant, not
+  DO's silent 30 s reset — but moves 2–4 need deno_core, so this is now a P0-B
+  criterion ([[runtime-choice]] Q4) and a nightly gate ([[ci]]). Site section
+  "On someone else's cloud" leans only on the Pile-A + blast-radius arguments.
+- 2026-07-23 (loop cont.) Built the per-node lease — the fix for last
+  iteration's per-cell-lease deviation. ownership.rs rewritten: one
+  nodes/<node>.json lease heartbeat-renewed (the ONLY renewal),
+  cells/<cell>/own.json written ONCE with {node, epoch}, cell liveness =
+  ownership record + owner-node lease freshness, self-fence now per-node and
+  monotonic. **Idle bucket ops per cell = 0 by construction** — own.json has no
+  expiry and no code path renews it (only acquire_cell writes it, once); a node
+  with N idle cells emits only its single node-lease heartbeat, constant in N.
+  **Functionally confirmed against real minio**: celld logged "acquired node
+  lease" then "acquired cell ownership epoch=1". Also added a startup retry
+  (30×500ms) so a transient bucket blip no longer exits celld (the robustness
+  gap flagged last iteration). No spec-sheet issue — this FIXES the deviation,
+  so the loop continues. **Environment blocker**: the exe.dev box
+  (lightrail-crane) has been running my tests 12h+ and became unstable this
+  session — accumulated orphan celld/ litestream processes, ~1800 open fds, and
+  intermittent ssh 255 drops on commands that launch celld. minio stayed healthy
+  (200) but celld occasionally got transient connection-refused (now handled by
+  the retry). Full timed idle-ops=0 measurement deferred to a clean box; the fix
+  is code-certain and acquisition is confirmed working. Box wants a reset (kill
+  orphans / restart).

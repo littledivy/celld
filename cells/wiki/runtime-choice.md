@@ -124,6 +124,12 @@ from an embedding host is unknown.
    does workerd own that policy?
 3. What is workerd's per-isolate memory and startup cost versus deno_core's?
    This is the same measurement as [[measurement-plan]] §0 P0-B, just run twice.
+4. Does embedding workerd expose any seam to observe — let alone redesign — the
+   I/O-gate scheduler, or is its deadlock backstop (a 30 s reset,
+   `api__state.md`) inherited whole? deno_core lets us design the gate
+   deadlock out and make it a tested invariant; workerd inherits DO's footgun
+   with its semantics. This is the sharpest case where semantic fidelity and
+   "we own the failure mode" conflict ([[do-traps]]).
 
 **Recommendation: add a workerd arm to P0-B.** Running the density and lifecycle
 harness against both runtimes costs little more than running it against one, and

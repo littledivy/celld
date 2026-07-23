@@ -33,7 +33,37 @@ cells — per-node leases mandatory"). celld hasn't implemented that model yet; 
 took the simplest first cut (per-cell renewal). So this is an **implementation
 deviation**, and it is the next build.
 
-### Next build (most-risky/most-costly-first): per-node lease
+### RESOLVED — per-node lease built (2026-07-23, next loop iteration)
+
+`crates/celld/src/ownership.rs` rewritten to the per-node model, and the fix is
+verifiable from the code:
+
+- **`own.json` is written exactly ONCE** — `acquire_cell` does a
+  create-if-absent or a single takeover CAS, and **no code path renews it** (it
+  has no expiry field). Grep confirms: the only `put_object` on `own.json` is in
+  `acquire_cell`.
+- The **only heartbeat is `nodes/<node>.json`** — one object per NODE, renewed
+  every ttl/3, shared by all the node's cells.
+- Cell liveness = ownership record exists AND owner node's lease is fresh.
+
+⇒ **Idle bucket ops per cell = 0 by construction.** A node hosting N idle cells
+generates only its single node-lease heartbeat (constant in N), so per-cell idle
+cost → 0 as the design requires. The self-fence is now per-node and monotonic
+(halts the node, dropping all its cells, on node-lease renewal failure).
+
+**Functionally confirmed against real minio**: celld logged
+`acquired node
+lease` then `acquired cell ownership epoch=1`. Also added a
+startup retry (30 × 500ms) on the first bucket op so a transient bucket blip no
+longer exits celld.
+
+Full live idle-ops-over-time re-measurement was blocked by exe.dev environment
+instability this session (accumulated orphan processes + intermittent ssh drops
+after ~2h of testing; the box wants a clean reset). The fix is code-certain and
+acquisition is confirmed; the timed idle-ops=0 measurement is deferred to a
+clean box.
+
+### (original plan, now implemented): per-node lease
 
 - One `nodes/<node>.json` lease per NODE, heartbeat-renewed (the only renewal).
 - `cells/<cell>/own.json` written **ONCE** on acquisition, carrying
