@@ -1136,3 +1136,35 @@
   a sharper argument for owning the LTX write path than the per-DB number was.
   It is also plausibly a fixable upstream bug (shared S3 client, bounded pool),
   worth checking before committing five weeks.
+- 2026-07-23 (cont.) ry: "take a look at litestream's source to see if this is a
+  bug - but it also might reveal other configurations." Did both, and **it
+  corrected my own finding for the second time.** **The FD "leak" is not a
+  leak.** Re-tested with a longer window: FDs go 62 → 57 at t+5s → 57 at t+60s →
+  **7 (baseline) at t+100s**. Go's `IdleConnTimeout: 90s` releases them; my
+  earlier "~1 FD/cycle, no plateau" reading came from sampling at 60s, INSIDE
+  the timeout window. Under churn faster than 90s connections accumulate to a
+  bound of (rate x 90s) rather than growing forever — though the 500-cycle churn
+  test showed growth I still cannot fully account for, recorded as unresolved.
+  **Root cause from source (s3/replica_client.go:365)**: every database builds
+  its OWN http.Client and http.Transport with MaxIdleConns:100,
+  IdleConnTimeout:90s — and `ReplicaClient` has **no Close() method at all**
+  across any backend. Store.UnregisterDB → DB.Close() syncs, calls
+  Replica.Stop(true), closes the SQLite handle and file, and never disposes the
+  replica client, so cleanup depends on GC + the idle timeout rather than being
+  deterministic. **Verdict: a mild real bug, small to fix upstream** — share one
+  transport across replica clients, add ReplicaClient.Close() calling
+  CloseIdleConnections(), call it from DB.Close(). Worth a PR, not a blocker.
+  **Retracted (again): the "lifecycle mismatch" framing was too strong.**
+  Dynamic register/unregister IS viable as the hibernation mechanism; costs are
+  bounded at ~90s of held connections per hibernated cell plus ~200 KB retained
+  per database ever registered. **Owning the LTX write path drops back to an
+  OPTIMISATION**, justified by control and the restore-integrity risk rather
+  than by anything measured here. Note for discipline: I have now overstated
+  this problem twice (first as ~1 MB per cell on disk, then as an unbounded FD
+  leak) — both times by generalising from a measurement taken under the wrong
+  conditions, and both times caught by ry pushing back. Measure the specific
+  claim, not a nearby one. **Other config found in source**: IdleConnTimeout and
+  MaxIdleConns are hard-coded per client and NOT exposed in YAML, so connection
+  behaviour is untunable without a patch; the transport block cites upstream
+  issue #992 about idle CPU from aggressive keepalives; and compaction levels
+  are confirmed global-only from the source side, matching the G0.1 finding.

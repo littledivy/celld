@@ -280,47 +280,78 @@ commands over a control socket, so a hibernating cell could in principle be
 deregistered and a waking one re-registered. That is exactly the lifecycle we
 need.
 
-**But the deregistration does not clean up**, which is the real problem:
+**Deregistration cleans up FDs but not memory** — and I mis-called this twice
+before reading the source, so the corrected version is below.
 
-| step                   | RSS                                    | FDs |
-| ---------------------- | -------------------------------------- | --- |
-| baseline, 0 registered | 30,684 KB                              | 7   |
-| 200 registered         | 62,480 KB (**158 KB/db**)              | 212 |
-| 100 unregistered       | 57,900 KB (**only 45 KB/db returned**) | 207 |
-| all 200 unregistered   | 57,916 KB (**188% of baseline**)       | 207 |
+| step                          | RSS        | FDs                      |
+| ----------------------------- | ---------- | ------------------------ |
+| baseline, 0 registered        | ~30,600 KB | 7                        |
+| 50 registered                 | 41,068 KB  | 62                       |
+| t+5 s after unregistering all | 40,924 KB  | 57                       |
+| t+60 s                        | 40,924 KB  | 57                       |
+| **t+100 s**                   | 40,924 KB  | **7 — back to baseline** |
 
-- Registered cost is **158 KB/db immediately** — much less than the ~1 MB
-  measured earlier via a static config file, where each database had also
-  completed an initial sync. So ~1 MB is the _synced_ cost and 158 KB the
-  _registration_ cost.
-- **Unregistering returns almost nothing.** Memory stays, and FDs stay — 200
-  registrations left 200 FDs, of which 5 came back.
-- Under sustained churn (500 register/unregister cycles over a 50-database pool)
-  RSS grew **+31 KB/cycle** and FDs **+0.94/cycle, linearly, with no plateau** —
-  62 → 532 FDs.
-- The leaked FDs are **sockets**, consistent with an S3 client connection pool
-  per database that is not torn down. They do not time out (still held after 60
-  s idle).
+**FDs are not leaked.** They are released by Go's `IdleConnTimeout: 90s`. My
+earlier "~1 FD leaked per cycle, no plateau" reading came from sampling at 60 s,
+_inside_ the timeout window. Under churn faster than 90 s, connections
+accumulate to a bound set by (creation rate × 90 s) rather than growing forever
+— though the 500-cycle churn test showed continued growth I could not fully
+account for, and that discrepancy is unresolved.
 
-**Unresolved**: repeatedly registering and unregistering _the same_ database 30
-times leaked **nothing**, while churning across a 50-database pool leaked ~1
-FD/cycle. I could not isolate the trigger and am recording the discrepancy
-rather than guessing.
+**Memory is retained**: ~200 KB per database stays after unregister and does not
+come back.
 
-### What this means
+### Root cause, from the source (v0.5.15)
 
-The static "1 MB × total cells" framing was **wrong** — ry was right to push
-back. The accurate statement is worse in a different way:
+`s3/replica_client.go:365` — **every database builds its own `http.Client` and
+its own `http.Transport`**, each with `MaxIdleConns: 100`:
 
-> **litestream assumes a mostly-static set of databases. Cells are inherently
-> churny.** Registering everything permanently is memory-bound (~6k cells on 8
-> GB); registering dynamically leaks FDs and memory until the process must be
-> restarted.
+```go
+httpClient := &http.Client{Timeout: 24 * time.Hour}
+httpClient.Transport = &http.Transport{
+    MaxIdleConns:    100,
+    IdleConnTimeout: 90 * time.Second,
+    ...
+}
+```
 
-That is a **lifecycle mismatch**, not a memory-cost problem, and it is a much
-sharper argument for owning the LTX write path than the per-DB number was. It is
-also plausibly a fixable upstream bug (a shared S3 client with a bounded
-connection pool), which is worth checking before committing five weeks.
+And `ReplicaClient` has **no `Close()` method at all** (confirmed by grep across
+every backend). `Store.UnregisterDB` → `DB.Close()` syncs, calls
+`Replica.Stop(true)`, closes the SQLite handle and file — and never disposes the
+replica client. Cleanup is therefore left to GC plus the 90 s idle timeout
+rather than being deterministic.
+
+### Is it a bug?
+
+**A mild, real one, and small to fix upstream**: a per-database HTTP transport
+is unnecessary — one shared transport across replica clients would do — and
+`ReplicaClient` should expose `Close()` calling `CloseIdleConnections()`, called
+from `DB.Close()`. That converts cleanup from "eventually" to "immediately".
+Worth a PR; it is not a blocker.
+
+### What it means for us — much milder than I first said
+
+**Dynamic register/unregister is viable as the hibernation mechanism.** The
+costs are bounded: up to ~90 s of held connections per hibernated cell, and ~200
+KB of retained memory per database ever registered. Neither is fatal, and both
+improve with the upstream fix.
+
+Retracted: my "litestream assumes a static database set and cells are churny —
+lifecycle mismatch" framing was **too strong**. The lifecycle is supported; it
+is merely untidy. **Owning the LTX write path drops back to an optimisation**,
+justified by control and by the restore-integrity risk
+([`../wiki/litestream-05.md`](../wiki/litestream-05.md)) rather than by any
+measurement taken here.
+
+### Other configuration discovered while reading the source
+
+- `IdleConnTimeout` (90 s) and `MaxIdleConns` (100) are **hard-coded per
+  client**, not exposed in YAML — so connection behaviour cannot be tuned
+  without a patch.
+- The transport settings carry a comment referencing upstream issue #992 about
+  idle CPU from aggressive keepalives, so this area has had attention before.
+- Compaction levels are `[]CompactionLevelConfig{Interval}` — **global only**,
+  confirming the G0.1 finding from the source side.
 
 ## Environment findings that affect the installer
 
