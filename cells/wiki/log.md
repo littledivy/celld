@@ -1708,3 +1708,28 @@
   Next per ry: Durable Object classes (only the default fetch runs so far), lift
   deno3's WPT-conformant Web APIs with attribution, then a second node +
   spec-sheet validation.
+- 2026-07-23 (cont.) ry: "keep going" → built Durable Object support; "no need
+  for attribution from deno3 - all my work" (noted). **Durable Objects now run
+  end to end — the thesis in working code.** Commit 9c3e28b. The engine
+  instantiates the worker's exported DO classes and wires the DO object model in
+  a JS harness: env.COUNTER.idFromName(name).get(id).fetch(req) routes into the
+  class, instantiated once per id, with a `state` whose `storage` is backed by
+  the cell's SQLite (rusqlite, WAL). Storage ops are **synchronous Rust
+  functions exposed to V8** (op_storage_get/put/delete via v8::Function::new),
+  wrapped in `async` by the harness — matching DO's async-API-over-sync-SQLite
+  shape exactly (local SQLite is fast, no thread-hop). Rows are scoped by DO
+  instance key (<class>:<id>) so per-id isolation holds within one process.
+  **PROVEN**: wrangler deploy the Counter DO → cells-cp → bucket → celld →
+  hitting it 4x returns n=1,2,3,4; SQLite holds `Counter:room-42 | n | 4`; after
+  a **SIGKILL + restart celld resumes at n=5** — real Durable Object durability,
+  not in-memory state. A distinct id is a separate storage scope. Build notes
+  for the record: v8 130 ScriptOrigin::new takes 11 args (11th =
+  host_defined_options); native ops must be registered with v8::Function::new
+  (not FunctionTemplate::builder_raw, which wants a C fn) and inlined rather
+  than via a closure (closures capturing &mut scope hit E0501). The ESM
+  compile/instantiate/evaluate flow was cribbed from ~/src/deno/libs/core
+  ops_builtin.rs. Not yet (deliberate): alarms, WS hibernation, real
+  blockConcurrencyWhile, async I/O storage ops (come with lease/replication),
+  and the deno3 Web API lift (Response/Request are minimal stubs). Next: lift
+  the WPT-conformant Web APIs from deno3, then a second node + spec-sheet
+  validation.
