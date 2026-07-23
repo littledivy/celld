@@ -26,6 +26,17 @@ failure mode (one path silently hitting real Cloudflare) is exactly the sort of
 thing that makes a demo fail badly. **Verify against current wrangler across the
 whole deploy path before this appears in any README.**
 
+> **MEASURED 2026-07-23 — the deploy path works end to end**
+> (`p0/P0H-DEPLOY.md`). A ~230-line Rust receiver implementing the 9-endpoint
+> wrangler surface parsed a real `wrangler deploy` (multipart: a `metadata` JSON
+> part with DO classes + migrations, plus one module part per file) and landed a
+> versioned bundle + manifest + CAS'd `current.json` pointer in the bucket. The
+> stored module was the real DO class, byte-identical across redeploys of
+> unchanged code. **One fix found: version must hash module _contents_, not the
+> raw upload** — wrangler's multipart framing is non-deterministic, so hashing
+> the upload churns a new version on every identical redeploy. Not yet tested:
+> multi-module bundles, running the stored module, the localhost-shim variant.
+
 ### `CF_API_BASE_URL` silently chooses the custody model
 
 ry, 2026-07-22: `CF_API_BASE_URL=https://cells.dev/ wrangler deploy`. Note what

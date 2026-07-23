@@ -47,8 +47,12 @@ func main() {
 	})
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-		rec("%s %s (%d bytes)", r.Method, r.URL.Path, len(body))
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+		rec("%s %s (%d bytes) ct=%s", r.Method, r.URL.Path, len(body), r.Header.Get("Content-Type"))
+		if r.Method == "PUT" && strings.Contains(r.URL.Path, "/workers/scripts/") {
+			os.WriteFile("/tmp/upload.body", body, 0644)
+			os.WriteFile("/tmp/upload.ct", []byte(r.Header.Get("Content-Type")), 0644)
+		}
 		p := r.URL.Path
 		switch {
 		case strings.Contains(p, "/memberships"):

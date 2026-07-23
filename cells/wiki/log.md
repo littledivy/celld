@@ -1619,3 +1619,36 @@
   (wrangler deploy, fleet view, region migration soon, manual escape hatch)
   while keeping the lock-in reassurance and making the off-reliability- path
   point a callout.
+- 2026-07-23 (cont.) ry: derisk whether wrangler can actually deploy to a
+  non-Cloudflare endpoint — requires starting to build the control plane's
+  deploy receiver. Built p0/p0h (Rust/axum, ~230 lines) and proved the full path
+  end to end (p0/P0H-DEPLOY.md). **Captured what wrangler actually sends**:
+  multipart PUT to /accounts/{a}/workers/scripts/{name} with a `metadata` JSON
+  part (main_module, bindings incl. durable_object_namespace class_name,
+  migrations.steps[]. new_sqlite_classes, compat date/flags) plus one file part
+  per module (application/javascript+module). Everything celld needs to run a
+  deployment is in the metadata. **The receiver does real work** (vs G0.7's
+  discarding stub): parse multipart → extract DO classes + SQLite classes + main
+  module → write each module to deploy/{name}/{version}/{module} → write a
+  normalised manifest.json → CAS deploy/{name}/current.json {version, prefix,
+  rollout}. **Verified**: wrangler deploy succeeded, the stored index.js
+  contained the real Counter DO (storage.get/put), the manifest had
+  do_classes/sqlite_classes/main_module, the pointer is what a node reads on
+  activation, and nothing Cloudflare touched it. **Finding: version must hash
+  module CONTENTS, not the raw upload.** Deploying identical code twice produced
+  DIFFERENT version hashes (810e9817 vs 1249faef) because I hashed the whole
+  multipart body and wrangler's framing (boundary + likely a build id) is
+  non-deterministic — but the stored index.js bytes were IDENTICAL across both
+  (sha 98f377e4) and differed only on a real code change (572cd406). So
+  content-addressing must be hash(sorted module contents + normalised metadata),
+  else every redeploy of unchanged code churns a new version and defeats
+  idempotent redeploy/dedup. Exactly the kind of thing only the real client
+  surfaces. Recorded for the real impl, not yet fixed in p0h. Establishes:
+  wrangler compatibility is real and complete for the deploy path (change two
+  env vars, existing wrangler deploy lands in our bucket); the
+  bucket-as-deploy-store design works (versioned bundle + CAS pointer, so
+  deploys survive the control plane being down); and the deploy half of the
+  control plane is ~230 lines — most of the work was understanding wrangler's
+  format, now done. Honest edges: the version-hash fix, multi-module bundles,
+  actually RUNNING the stored module (Stage 2 runtime, the real DO-compat
+  proof), the localhost-shim no-custody variant, and migration-tag sequencing.
