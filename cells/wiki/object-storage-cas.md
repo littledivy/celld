@@ -9,6 +9,16 @@ DO Spaces; (2) leases need monotonic fencing epochs AND conditional data-path
 writes, because S3 won't check your token for you; (3) naive per-cell lease
 renewal is ruinously expensive at scale — the design must use per-node leases.
 
+> **Verified against authoritative docs 2026-07-23**
+> (`raw/object-store-cas-2026-07-23/`): AWS 412-on-mismatch / 409-on-concurrent-
+> delete-race and the MD5-ETag ABA hazard **confirmed**; GCS generations are
+> monotonic and ABA-immune with 412 and `if-generation-match:0` for
+> create-if-absent **confirmed** (cleanest backend); R2 supports conditional
+> Put/Get but **conditional DELETE is not in its S3 feature table** — confirming
+> the CAS-to-tombstone release requirement below; Tigris strong global
+> consistency confirmed. The DST fake must inject the ABA case and the S3 409
+> concurrent-delete race.
+
 ## CAS support matrix (as of 2026-07)
 
 Full CAS (If-None-Match create + If-Match overwrite + cond. DELETE): **AWS S3,

@@ -1527,3 +1527,29 @@
   impact, tested nightly), and a maintained "run it yourself" guide keeping
   self-hosting a supported documented path. The friction is aggregate
   operational burden, not manufactured.
+- 2026-07-23 (cont.) ry: "are there other docs you'd like to pull?" Pulled two
+  more authoritative sets, same curated/dated discipline. **Agents SDK runtime
+  docs** → raw/agents-docs-2026-07-23/ (23 pages, ~600 KB): the runtime contract
+  (lifecycle/execution/communication), semantic concepts, limits, testing
+  patterns. Skipped MCP, payments, harnesses/think, channels, codemode, userland
+  tools. This upgrades the earlier grep-based AGENTS-SURVEY from "which APIs" to
+  "what they promise". Cross-check finding: the SDK scheduler SHARPENS the alarm
+  correction — schedule()/scheduleEvery() are **idempotent on (callback name,
+  interval, payload)**, so the layering is at-least-once EXECUTION (raw alarm) +
+  idempotent SCHEDULING (SDK layer). The dedupe is userland TS over our alarm
+  primitive, so a correct primitive lets the SDK layer on unchanged. Recorded in
+  P0F. **Object-store conditional-write semantics** →
+  raw/object-store-cas-2026-07-23/ (AWS S3 + Tigris via lynx; R2 + GCS are JS
+  SPAs captured via WebFetch). These are the edges the simulator flagged as
+  unmodeled. Verified against object-storage-cas.md and added a verification
+  note there: AWS 412-on-mismatch / 409-on-concurrent-delete-race and the
+  MD5-ETag ABA hazard CONFIRMED; GCS generations ABA-immune with 412 and
+  if-generation-match:0 for create-if-absent CONFIRMED (cleanest backend); **R2
+  conditional DELETE is NOT in its S3 feature table** — confirming the
+  CAS-to-tombstone release requirement; Tigris strong global consistency
+  confirmed. Store-trait rules captured in the snapshot INDEX: never trust
+  computed ETags (server-returned only), treat S3 409 as a retryable race,
+  release leases by CAS-to-tombstone on R2, prefer generation-based CAS on GCS;
+  and the DST fake must inject the ABA case and the 409 concurrent-delete race.
+  Deferred by design: workerd (a repo spike, not docs), LTX format spec (only if
+  we commit to owning the write path), wrangler config reference (Stage 4).
