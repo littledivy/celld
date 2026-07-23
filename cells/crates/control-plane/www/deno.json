@@ -1,0 +1,11 @@
+{
+  "tasks": {
+    "dev": "deno run -A npm:vite",
+    "build": "deno run -A npm:vite build",
+    "preview": "deno run -A npm:vite preview"
+  },
+  "nodeModulesDir": "auto",
+  "imports": {
+    "vite": "npm:vite@^7"
+  }
+}

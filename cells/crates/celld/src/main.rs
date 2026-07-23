@@ -6,6 +6,7 @@
 //! deploy channel (wiki/deployments.md: nodes read the CAS pointer on
 //! activation). `--control-plane <url>` is accepted for later; unused for now.
 mod js;
+mod storage;
 
 use aws_sdk_s3::Client;
 use axum::body::Body;
@@ -98,9 +99,23 @@ async fn main() -> anyhow::Result<()> {
     // channel. This is the shape a real cell host takes (one thread per cell,
     // or a small pool), so it is worth establishing now.
     let (tx, rx) = mpsc::channel::<Job>();
+    // binding name -> DO class name, from wrangler metadata
+    let bindings: Vec<(String, String)> = manifest.raw_metadata
+        .get("bindings").and_then(|v| v.as_array())
+        .map(|a| a.iter()
+            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("durable_object_namespace"))
+            .filter_map(|b| Some((
+                b.get("name")?.as_str()?.to_string(),
+                b.get("class_name")?.as_str()?.to_string())))
+            .collect())
+        .unwrap_or_default();
+    let do_classes = manifest.do_classes.clone();
+    let db_path = std::env::var("CELLS_DB").unwrap_or_else(|_| format!("/tmp/{script}.db"));
+
     thread::spawn(move || {
         js::Engine::init();
-        let mut worker = match js::Worker::load(&src) {
+        if let Err(e) = storage::open(&db_path) { warn!(%e, "storage open failed"); return; }
+        let mut worker = match js::Worker::load(&src, &do_classes, &bindings) {
             Ok(w) => w,
             Err(e) => { warn!(%e, "worker failed to load"); return; }
         };

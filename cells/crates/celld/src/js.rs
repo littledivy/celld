@@ -1,18 +1,16 @@
-//! The JS engine: rusty_v8 directly (NOT deno_core — we want the bare-isolate
-//! floor cost, p0/RESULTS.md G0.4). One isolate per cell. This is the minimal
-//! slice: compile the worker as an ES module, find `export default { fetch }`,
-//! provide just enough Web API (Response) to run a hello-world fetch handler,
-//! call it, and read the response body back out.
+//! The JS engine: rusty_v8 directly. One isolate per cell.
 //!
-//! Deliberately NOT yet: Request richness, env/bindings, Durable Object classes,
-//! streaming bodies, async handlers that actually await I/O. Those are the next
-//! steps; this proves the deploy → compile → dispatch → serve path end to end.
+//! This slice runs actual Durable Objects: the worker's default-export `fetch`
+//! receives an `env` whose bindings are DO namespaces; `env.NS.get(id).fetch()`
+//! instantiates the exported DO class (once per id) with a `state` whose
+//! `storage` is backed by the cell's SQLite (crate::storage). DO storage is
+//! async in JS, synchronous underneath — the ops are sync Rust, wrapped in
+//! `async` by the JS harness.
+use crate::storage;
 use anyhow::{anyhow, Result};
 
 pub struct Engine;
-
 impl Engine {
-    /// Call once per process.
     pub fn init() {
         let platform = v8::new_default_platform(0, false).make_shared();
         v8::V8::initialize_platform(platform);
@@ -20,8 +18,6 @@ impl Engine {
     }
 }
 
-/// A loaded worker in its own isolate. `!Send` — pinned to one thread, as a
-/// cell is single-threaded by contract.
 pub struct Worker {
     isolate: v8::OwnedIsolate,
     context: v8::Global<v8::Context>,
@@ -29,46 +25,52 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// Compile the ES module `src` and extract its default-export `fetch`.
-    pub fn load(src: &str) -> Result<Worker> {
+    /// Compile the worker module, wire the DO harness, and extract the entry
+    /// `fetch`. `do_classes` come from the manifest; `bindings` maps a binding
+    /// name to a DO class name (from wrangler metadata).
+    pub fn load(src: &str, do_classes: &[String], bindings: &[(String, String)]) -> Result<Worker> {
         let mut isolate = v8::Isolate::new(Default::default());
         let (context, fetch) = {
             let scope = &mut v8::HandleScope::new(&mut isolate);
             let context = v8::Context::new(scope, Default::default());
             let scope = &mut v8::ContextScope::new(scope, context);
 
-            install_web_api(scope, context)?;
+            install_ops(scope, context);
+            install_harness(scope)?;
 
             let module = compile_module(scope, "worker.js", src)
                 .ok_or_else(|| anyhow!("compile_module failed"))?;
-            module
-                .instantiate_module(scope, resolve_noop)
-                .ok_or_else(|| anyhow!("instantiate failed"))?;
-            let ev = module.evaluate(scope).ok_or_else(|| anyhow!("evaluate returned none"))?;
+            module.instantiate_module(scope, resolve_noop).ok_or_else(|| anyhow!("instantiate failed"))?;
+            let ev = module.evaluate(scope).ok_or_else(|| anyhow!("evaluate none"))?;
             if let Ok(p) = ev.try_cast::<v8::Promise>() {
-                if p.state() == v8::PromiseState::Rejected {
-                    return Err(anyhow!("module top-level rejected"));
-                }
+                if p.state() == v8::PromiseState::Rejected { return Err(anyhow!("top-level rejected")); }
             }
 
-            let ns = module.get_module_namespace();
-            let ns = ns.to_object(scope).ok_or_else(|| anyhow!("namespace not object"))?;
-            let key = v8::String::new(scope, "default").unwrap();
-            let default = ns.get(scope, key.into()).ok_or_else(|| anyhow!("no default export"))?;
-            let default = default.to_object(scope).ok_or_else(|| anyhow!("default not object"))?;
-            let fkey = v8::String::new(scope, "fetch").unwrap();
-            let f = default.get(scope, fkey.into()).ok_or_else(|| anyhow!("no fetch on default"))?;
-            let f: v8::Local<v8::Function> = f.try_into().map_err(|_| anyhow!("fetch not a function"))?;
+            let ns = module.get_module_namespace().to_object(scope).ok_or_else(|| anyhow!("ns"))?;
+
+            // register each exported DO class into the harness registry
+            for cn in do_classes {
+                let key = v8::String::new(scope, cn).unwrap();
+                let cls = ns.get(scope, key.into())
+                    .ok_or_else(|| anyhow!("DO class {cn} not exported"))?;
+                register_class(scope, cn, cls)?;
+            }
+            // build env from bindings and stash it in the harness
+            build_env(scope, bindings)?;
+
+            // entry fetch
+            let dk = v8::String::new(scope, "default").unwrap();
+            let default = ns.get(scope, dk.into()).ok_or_else(|| anyhow!("no default export"))?
+                .to_object(scope).ok_or_else(|| anyhow!("default not object"))?;
+            let fk = v8::String::new(scope, "fetch").unwrap();
+            let f: v8::Local<v8::Function> = default.get(scope, fk.into())
+                .ok_or_else(|| anyhow!("no fetch"))?.try_into().map_err(|_| anyhow!("fetch not fn"))?;
 
             (v8::Global::new(scope, context), v8::Global::new(scope, f))
         };
         Ok(Worker { isolate, context, fetch })
     }
 
-    /// Dispatch one request. `url`/`method` become a minimal Request; the return
-    /// is the Response body as a string. Synchronous handlers only for now; an
-    /// async handler returning a Promise is resolved by pumping the microtask
-    /// queue (no real I/O yet, so it settles immediately).
     pub fn fetch(&mut self, url: &str, method: &str) -> Result<(u16, String)> {
         let context = self.context.clone();
         let fetch = self.fetch.clone();
@@ -78,119 +80,188 @@ impl Worker {
         let tc = &mut v8::TryCatch::new(scope);
 
         let req = make_request(tc, url, method);
-        let env = v8::Object::new(tc); // empty env for now (no bindings)
+        // env comes from the harness (globalThis.__cell.env)
+        let env = harness_env(tc)?;
         let recv = v8::undefined(tc).into();
         let f = v8::Local::new(tc, fetch);
-        let ret = f.call(tc, recv, &[req.into(), env.into()]);
+        let ret = f.call(tc, recv, &[req.into(), env]).ok_or_else(|| anyhow!("fetch threw: {}", exc(tc)))?;
 
-        let ret = match ret {
-            Some(v) => v,
-            None => return Err(anyhow!("fetch threw: {}", exc(tc))),
-        };
-        // resolve if the handler was async
         let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() {
-            while p.state() == v8::PromiseState::Pending {
-                tc.perform_microtask_checkpoint();
-            }
+            while p.state() == v8::PromiseState::Pending { tc.perform_microtask_checkpoint(); }
             match p.state() {
                 v8::PromiseState::Fulfilled => p.result(tc),
-                _ => return Err(anyhow!("fetch promise rejected: {}", exc(tc))),
+                _ => return Err(anyhow!("fetch rejected: {}", exc(tc))),
             }
-        } else {
-            ret
-        };
-
+        } else { ret };
         read_response(tc, ret)
     }
 }
 
-fn compile_module<'s>(
-    scope: &mut v8::HandleScope<'s>,
-    name: &str,
-    src: &str,
-) -> Option<v8::Local<'s, v8::Module>> {
-    let name = v8::String::new(scope, name)?;
-    let source = v8::String::new(scope, src)?;
-    let origin = v8::ScriptOrigin::new(
-        scope,
-        name.into(),
-        0,     // line offset
-        0,     // column offset
-        false, // shared cross-origin
-        0,     // script id
-        None,  // source map url
-        false, // is opaque
-        false, // is wasm
-        true,  // is module
-        None,  // host-defined options
-    );
-    let mut src = v8::script_compiler::Source::new(source, Some(&origin));
-    v8::script_compiler::compile_module(scope, &mut src)
-}
+// ---- native ops exposed to JS ----
 
-fn resolve_noop<'s>(
-    _context: v8::Local<'s, v8::Context>,
-    _specifier: v8::Local<'s, v8::String>,
-    _attrs: v8::Local<'s, v8::FixedArray>,
-    _referrer: v8::Local<'s, v8::Module>,
-) -> Option<v8::Local<'s, v8::Module>> {
-    None // single-module worker; no imports to resolve yet
-}
-
-/// Define a minimal `Response` class and `console` on the global. Enough to run
-/// `return new Response(body, { status })`.
-fn install_web_api(scope: &mut v8::ContextScope<v8::HandleScope>, context: v8::Local<v8::Context>) -> Result<()> {
+fn install_ops(scope: &mut v8::ContextScope<v8::HandleScope>, context: v8::Local<v8::Context>) {
     let global = context.global(scope);
-    // We implement Response in JS itself, injected as a bootstrap script — far
-    // simpler than hand-building the class in Rust, and identical semantics.
+    // register each op explicitly (no closure captures `scope`)
+    let f = v8::Function::new(scope, op_storage_get).unwrap();
+    let k = v8::String::new(scope, "__storage_get").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_put).unwrap();
+    let k = v8::String::new(scope, "__storage_put").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_delete).unwrap();
+    let k = v8::String::new(scope, "__storage_delete").unwrap();
+    global.set(scope, k.into(), f.into());
+}
+
+fn op_storage_get(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let scope_s = args.get(0).to_rust_string_lossy(scope);
+    let key = args.get(1).to_rust_string_lossy(scope);
+    match storage::get(&scope_s, &key) {
+        Some(v) => rv.set(v8::String::new(scope, &v).unwrap().into()),
+        None => rv.set(v8::undefined(scope).into()),
+    }
+}
+fn op_storage_put(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+    let s = args.get(0).to_rust_string_lossy(scope);
+    let k = args.get(1).to_rust_string_lossy(scope);
+    let v = args.get(2).to_rust_string_lossy(scope);
+    storage::put(&s, &k, &v);
+}
+fn op_storage_delete(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+    let s = args.get(0).to_rust_string_lossy(scope);
+    let k = args.get(1).to_rust_string_lossy(scope);
+    storage::delete(&s, &k);
+}
+
+// ---- the JS harness: Web API + the DO object model ----
+
+fn install_harness(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> {
     let boot = r#"
       globalThis.Response = class Response {
         constructor(body, init) {
-          this._body = body === undefined || body === null ? "" : String(body);
+          this._body = body == null ? "" : String(body);
           this.status = (init && init.status) || 200;
           this.headers = (init && init.headers) || {};
         }
         async text() { return this._body; }
+        async json() { return JSON.parse(this._body); }
       };
-      globalThis.console = { log(...a){ /* swallow for now */ } };
-      globalThis.__readResponse = (r) => {
-        if (r instanceof Response) return { status: r.status, body: r._body };
-        return { status: 200, body: String(r) };
-      };
+      globalThis.console = { log(){}, error(){}, warn(){} };
+
+      class DurableObjectStorage {
+        constructor(scope) { this._scope = scope; }
+        async get(k) { const v = __storage_get(this._scope, k); return v === undefined ? undefined : JSON.parse(v); }
+        async put(k, val) { __storage_put(this._scope, k, JSON.stringify(val)); }
+        async delete(k) { __storage_delete(this._scope, k); }
+      }
+      class DurableObjectId {
+        constructor(name) { this._name = name; }
+        toString() { return this._name; }
+      }
+      class DurableObjectState {
+        constructor(scope) { this.storage = new DurableObjectStorage(scope); }
+        blockConcurrencyWhile(f) { return f(); }
+      }
+      function makeNamespace(className) {
+        return {
+          idFromName(name) { return new DurableObjectId(className + ":" + name); },
+          idFromString(s) { return new DurableObjectId(s); },
+          newUniqueId() { return new DurableObjectId(className + ":" + Math.random().toString(36).slice(2)); },
+          get(id) {
+            const scope = id.toString();
+            let inst = __cell.instances[scope];
+            if (!inst) {
+              const cls = __cell.classes[className];
+              if (!cls) throw new Error("no DO class " + className);
+              inst = new cls(new DurableObjectState(scope), __cell.env);
+              __cell.instances[scope] = inst;
+            }
+            return { fetch: (req) => inst.fetch(req) };
+          }
+        };
+      }
+      globalThis.__cell = { classes: {}, instances: {}, env: {}, makeNamespace };
+      globalThis.__readResponse = (r) => (r instanceof Response) ? { status: r.status, body: r._body } : { status: 200, body: String(r) };
     "#;
     let code = v8::String::new(scope, boot).unwrap();
-    let script = v8::Script::compile(scope, code, None).ok_or_else(|| anyhow!("boot compile"))?;
-    script.run(scope).ok_or_else(|| anyhow!("boot run"))?;
-    let _ = global;
+    let s = v8::Script::compile(scope, code, None).ok_or_else(|| anyhow!("boot compile"))?;
+    s.run(scope).ok_or_else(|| anyhow!("boot run"))?;
     Ok(())
 }
 
+fn register_class(scope: &mut v8::ContextScope<v8::HandleScope>, name: &str, cls: v8::Local<v8::Value>) -> Result<()> {
+    let ctx = scope.get_current_context();
+    let global = ctx.global(scope);
+    let ck = v8::String::new(scope, "__cell").unwrap();
+    let cell = global.get(scope, ck.into()).unwrap().to_object(scope).unwrap();
+    let clk = v8::String::new(scope, "classes").unwrap();
+    let classes = cell.get(scope, clk.into()).unwrap().to_object(scope).unwrap();
+    let nk = v8::String::new(scope, name).unwrap();
+    classes.set(scope, nk.into(), cls);
+    Ok(())
+}
+
+fn build_env(scope: &mut v8::ContextScope<v8::HandleScope>, bindings: &[(String, String)]) -> Result<()> {
+    // call the harness: for each binding, env[bindingName] = makeNamespace(className)
+    let src = {
+        let mut lines = String::from("(() => { const e = __cell.env;\n");
+        for (bname, cname) in bindings {
+            lines.push_str(&format!("e[{:?}] = __cell.makeNamespace({:?});\n", bname, cname));
+        }
+        lines.push_str("})();");
+        lines
+    };
+    let code = v8::String::new(scope, &src).unwrap();
+    let s = v8::Script::compile(scope, code, None).ok_or_else(|| anyhow!("env compile"))?;
+    s.run(scope).ok_or_else(|| anyhow!("env run"))?;
+    Ok(())
+}
+
+fn harness_env<'s>(scope: &mut v8::TryCatch<v8::HandleScope<'s>>) -> Result<v8::Local<'s, v8::Value>> {
+    let ctx = scope.get_current_context();
+    let global = ctx.global(scope);
+    let ck = v8::String::new(scope, "__cell").unwrap();
+    let cell = global.get(scope, ck.into()).unwrap().to_object(scope).unwrap();
+    let ek = v8::String::new(scope, "env").unwrap();
+    Ok(cell.get(scope, ek.into()).unwrap())
+}
+
+// ---- module compilation + request/response marshalling ----
+
+fn compile_module<'s>(scope: &mut v8::HandleScope<'s>, name: &str, src: &str) -> Option<v8::Local<'s, v8::Module>> {
+    let name = v8::String::new(scope, name)?;
+    let source = v8::String::new(scope, src)?;
+    let origin = v8::ScriptOrigin::new(scope, name.into(), 0, 0, false, 0, None, false, false, true, None);
+    let mut src = v8::script_compiler::Source::new(source, Some(&origin));
+    v8::script_compiler::compile_module(scope, &mut src)
+}
+
+fn resolve_noop<'s>(_c: v8::Local<'s, v8::Context>, _s: v8::Local<'s, v8::String>,
+    _a: v8::Local<'s, v8::FixedArray>, _r: v8::Local<'s, v8::Module>) -> Option<v8::Local<'s, v8::Module>> { None }
+
 fn make_request<'s>(scope: &mut v8::TryCatch<v8::HandleScope<'s>>, url: &str, method: &str) -> v8::Local<'s, v8::Object> {
     let o = v8::Object::new(scope);
-    let k = v8::String::new(scope, "url").unwrap();
-    let v = v8::String::new(scope, url).unwrap();
-    o.set(scope, k.into(), v.into());
-    let k = v8::String::new(scope, "method").unwrap();
-    let v = v8::String::new(scope, method).unwrap();
-    o.set(scope, k.into(), v.into());
+    for (k, val) in [("url", url), ("method", method)] {
+        let key = v8::String::new(scope, k).unwrap();
+        let v = v8::String::new(scope, val).unwrap();
+        o.set(scope, key.into(), v.into());
+    }
     o
 }
 
 fn read_response(scope: &mut v8::TryCatch<v8::HandleScope>, ret: v8::Local<v8::Value>) -> Result<(u16, String)> {
-    // call globalThis.__readResponse(ret)
     let ctx = scope.get_current_context();
     let global = ctx.global(scope);
     let key = v8::String::new(scope, "__readResponse").unwrap();
-    let f = global.get(scope, key.into()).ok_or_else(|| anyhow!("no __readResponse"))?;
-    let f: v8::Local<v8::Function> = f.try_into().map_err(|_| anyhow!("__readResponse not fn"))?;
+    let f: v8::Local<v8::Function> = global.get(scope, key.into())
+        .ok_or_else(|| anyhow!("no __readResponse"))?.try_into().map_err(|_| anyhow!("not fn"))?;
     let recv = v8::undefined(scope).into();
-    let out = f.call(scope, recv, &[ret]).ok_or_else(|| anyhow!("readResponse threw: {}", exc(scope)))?;
-    let out = out.to_object(scope).ok_or_else(|| anyhow!("readResponse not object"))?;
+    let out = f.call(scope, recv, &[ret]).ok_or_else(|| anyhow!("readResponse threw: {}", exc(scope)))?
+        .to_object(scope).ok_or_else(|| anyhow!("not object"))?;
     let sk = v8::String::new(scope, "status").unwrap();
     let bk = v8::String::new(scope, "body").unwrap();
     let status = out.get(scope, sk.into()).and_then(|v| v.uint32_value(scope)).unwrap_or(200) as u16;
-    let body = out.get(scope, bk.into())
-        .map(|v| v.to_rust_string_lossy(scope)).unwrap_or_default();
+    let body = out.get(scope, bk.into()).map(|v| v.to_rust_string_lossy(scope)).unwrap_or_default();
     Ok((status, body))
 }
 

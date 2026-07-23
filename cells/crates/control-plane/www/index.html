@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Cells — Durable Objects, self-hosted</title>
+  <meta name="description" content="The Durable Objects programming model on machines you own. Addressable, single-writer actors with a private SQLite database, state in your own bucket. Open source, ~9× cheaper than Durable Objects for resident agents." />
+  <link rel="icon" href="/cells.svg" />
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+
+<div class="bar">
+  <div class="wrap">
+    <span class="mono" style="display:flex;gap:9px;align-items:center">
+      <img src="/cells.svg" alt="" width="16" height="16" style="display:block" />
+      CELLS · SELF-HOSTED DURABLE OBJECTS
+    </span>
+    <span class="mono" style="display:flex;gap:16px;align-items:center">
+      <a href="https://github.com/denoland/cells" style="text-decoration:none">GITHUB</a>
+      <button class="theme-btn mono" id="tt" type="button" aria-label="Toggle colour theme">THEME</button>
+    </span>
+  </div>
+</div>
+
+<header class="plate">
+  <div class="wrap">
+    <p class="eyebrow">Durable Objects, self-hosted</p>
+    <h1 class="partno mono">CELLS<span class="dot">.</span></h1>
+    <p class="function">The actor model developers love — running on <b>machines you own</b>.</p>
+    <p class="sub">Give any object an address and a private SQLite database. It hibernates when
+      idle, wakes on a request or an alarm, and its state lives in <b>your</b> bucket in an open
+      format you can read with your own tools. One binary, one bucket. No consensus protocol, no
+      vendor, no surprise bill.</p>
+
+    <div class="install">
+      <code id="cmd"><span class="p">$</span> curl <span class="a">-fsSL</span> cells.dev/install.sh <span class="p">|</span> sh
+&#10;<span class="p">$</span> celld up <span class="a">--bucket</span> s3://my-bucket</code>
+      <button class="copy mono" type="button" data-done="0">COPY</button>
+    </div>
+
+    <div class="cta-row">
+      <a class="btn primary" href="#pricing">Get started</a>
+      <a class="btn" href="https://github.com/denoland/cells"><span class="mono">★</span> Star on GitHub</a>
+      <a class="btn" href="#cost">See the cost story</a>
+    </div>
+
+    <div class="readout">
+      <div class="cell"><div class="v tnum">~9&times;</div><div class="k">cheaper than Durable Objects &nbsp;·&nbsp; resident agents</div></div>
+      <div class="cell"><div class="v tnum">0<small>&nbsp;lost writes</small></div><div class="k">across 205 M simulated failures</div></div>
+      <div class="cell"><div class="v tnum">2<small>&nbsp;commands</small></div><div class="k">to add a node &nbsp;·&nbsp; no join, no quorum</div></div>
+      <div class="cell"><div class="v">MIT</div><div class="k">open source &nbsp;·&nbsp; self-host everything</div></div>
+    </div>
+  </div>
+</header>
+
+<section>
+  <div class="wrap">
+    <div class="shead"><span class="snum">01</span><h2 class="stitle">Why Cells</h2></div>
+    <p class="lead" style="margin-bottom:24px">
+      Cloudflare Durable Objects proved the model, and developers like it. What it lacks is
+      anywhere else to run. Cells is the <b>same programming model</b>, on your own machines,
+      with state in a bucket you control — so you own the uptime, the bill, and the data.</p>
+    <div class="gap them">
+      <div>
+        <h4>On someone else's platform</h4>
+        <p class="quote" style="margin-bottom:9px">Restarted 1&ndash;2&times; a day, whenever the vendor ships.</p>
+        <p>A 2026 outage took seven products offline across two continents with no public root
+          cause. You're billed by the second an object stays resident — including the seconds it
+          spends waiting on a model API. And you can't take your state with you.</p>
+      </div>
+      <div>
+        <h4 style="color:var(--pass)">On Cells</h4>
+        <p class="quote" style="margin-bottom:9px">You choose when anything restarts.</p>
+        <p>The failure domain stops at your bucket and your nodes — nothing shared sits in the
+          data path. When something breaks it's a process on your box plus readable files in your
+          bucket, not a status page. You pay for a machine; keeping a cell resident is free.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="shead"><span class="snum">02</span><h2 class="stitle">How it works</h2></div>
+    <p class="lead" style="margin-bottom:24px">The bucket is the coordinator. There's no
+      membership protocol, no failure detector, no consensus — ownership is just a record,
+      arbitrated by a compare-and-swap on object storage.</p>
+    <div class="flow">
+      <div class="step">
+        <div class="n mono">A</div>
+        <h4>One binary, one bucket</h4>
+        <p>Run <span class="mono">celld</span> on any machine and point it at an S3-compatible
+          bucket — S3, R2, GCS, Tigris, MinIO. That's the whole install. Data and ownership both
+          live there.</p>
+      </div>
+      <div class="step">
+        <div class="n mono">B</div>
+        <h4>There is no join</h4>
+        <p>The second machine is the same two commands. No seed list, no quorum — the bucket is
+          the rendezvous, the membership list, and the routing table, all at once.</p>
+      </div>
+      <div class="step">
+        <div class="n mono">C</div>
+        <h4>Hibernate &amp; wake</h4>
+        <p>Idle cells evict to the bucket and cost only bytes. They wake on a request or an alarm
+          in milliseconds, exactly once, wherever there's capacity — and one writer per ID is
+          guaranteed.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="cost">
+  <div class="wrap">
+    <div class="shead"><span class="snum">03</span><h2 class="stitle">The cost story</h2></div>
+    <p class="lead">Durable Objects bill 128&nbsp;MB &times; wall-clock for every second an object
+      is resident — <b>including every second it spends blocked on a model API.</b> A long-lived
+      agent is resident almost all the time, so that meter runs constantly. Self-hosting has no
+      duration meter at all: you buy a box, and residency is free.</p>
+
+    <div class="tscroll" style="margin-top:24px">
+      <table class="tnum">
+        <caption>Infrastructure cost per month — worked examples</caption>
+        <thead><tr><th>Workload</th><th>Cells, self-hosted</th><th>Durable Objects</th><th>You save</th></tr></thead>
+        <tbody>
+          <tr><td class="param">100 always-on agents</td><td class="num typ">~$15</td><td class="num">~$410</td><td class="num" style="color:var(--pass)">27&times;</td></tr>
+          <tr><td class="param">1,000 resident agents</td><td class="num typ">~$45</td><td class="num">~$4,100</td><td class="num" style="color:var(--pass)">~9&times;</td></tr>
+          <tr><td class="param">800 agents across 4 regions</td><td class="num typ">~$127</td><td class="num">~$1,100&ndash;3,300</td><td class="num" style="color:var(--pass)">9&ndash;26&times;</td></tr>
+          <tr><td class="param">10,000 lightly-used, hibernating cells</td><td class="num typ">~$6</td><td class="num">~$1</td><td class="num cond">DO wins</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="note">
+      <b>Where Durable Objects is cheaper, we say so.</b> A light, cleanly-hibernating fleet fits
+      DO's free tier — you can't beat free with a VPS. The gap opens the moment cells stay
+      <i>resident</i>: long-lived connections, in-memory context, an agent looping on a model.
+      That's the workload Cells is built for, and the one DO prices worst.
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="shead"><span class="snum">04</span><h2 class="stitle">Reliability you can see</h2></div>
+    <p class="lead" style="margin-bottom:22px">Nobody should claim a new system beats a
+      five-year-old one on raw maturity. But reliability isn't one number — and on the axes that
+      are <i>structural</i> rather than a matter of hours logged, self-hosting wins by
+      construction.</p>
+    <div class="tscroll">
+      <table>
+        <thead><tr><th>&nbsp;</th><th>Cells</th><th>Durable Objects</th></tr></thead>
+        <tbody>
+          <tr><td class="param">Unplanned restarts</td><td class="typ" style="color:var(--pass)">You choose the window</td><td class="cond">1&ndash;2&times;/day, on their schedule</td></tr>
+          <tr><td class="param">Blast radius</td><td class="typ" style="color:var(--pass)">Your bucket + your nodes</td><td class="cond">7 products, 2 continents (2026)</td></tr>
+          <tr><td class="param">When it breaks</td><td class="typ" style="color:var(--pass)">Readable files on disk</td><td class="cond">a status page, no root cause</td></tr>
+          <tr><td class="param">Control-plane outage</td><td class="typ" style="color:var(--pass)">Running cells unaffected</td><td class="cond">their control plane down = your outage</td></tr>
+          <tr><td class="param">Correctness evidence</td><td class="typ" style="color:var(--pass)">205 M simulated steps, public</td><td class="cond">closed</td></tr>
+          <tr><td class="param">Production maturity</td><td class="cond">new</td><td class="typ">five years in production</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="shead"><span class="snum">05</span><h2 class="stitle">Open engine, easy operations</h2></div>
+    <p class="lead" style="margin-bottom:24px">The engine is MIT and runs your whole fleet on its
+      own — serving, coordinating, and firing its own alarms with nothing else running. Your state
+      is SQLite in a bucket on your account, readable with <span class="mono">sqlite3</span> or
+      DuckDB while the fleet is live. You're never locked in. The hosted control plane is there to
+      make the operating <i>pleasant</i>.</p>
+    <div class="cards two">
+      <div class="card">
+        <div class="n mono">DEPLOY</div>
+        <h4>Ship from wrangler</h4>
+        <p>Point <span class="mono">wrangler deploy</span> at your fleet. Deploy history,
+          canary-by-population, and one-click rollback across every node.</p>
+      </div>
+      <div class="card">
+        <div class="n mono">OBSERVE</div>
+        <h4>See the whole fleet</h4>
+        <p>Which cells are hot, which alarms are due, which node holds which lease, where a version
+          is lagging — read live from your bucket, held nowhere else.</p>
+      </div>
+      <div class="card">
+        <div class="n mono">SAFE</div>
+        <h4>Can't take you down</h4>
+        <p>The control plane is off the reliability path. If it's unreachable you can't
+          <i>deploy</i> — that's the entire blast radius. Every running cell keeps serving.</p>
+      </div>
+      <div class="card">
+        <div class="n mono">OPEN</div>
+        <h4>Or do it by hand</h4>
+        <p>Every managed action has a documented manual form: a bundle copied to the bucket plus one
+          conditional write. Convenience, never a gate.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="pricing">
+  <div class="wrap">
+    <div class="shead"><span class="snum">06</span><h2 class="stitle">Pricing</h2></div>
+    <p class="lead" style="margin-bottom:8px">The engine is free forever. The hosted control
+      plane is priced on the one number you actually count — <b>cells under management</b> — so a
+      density win lowers your infra bill without raising ours, and an idle fleet stays cheap.</p>
+    <div class="tiers">
+      <div class="tier">
+        <div class="badge">Open source</div>
+        <h3>Engine</h3>
+        <div class="price">$0<small> / forever</small></div>
+        <p class="plabel">Everything you need to run a production fleet, self-hosted.</p>
+        <ul>
+          <li>The <span class="mono">celld</span> engine, MIT licensed</li>
+          <li>Unlimited nodes, unlimited cells</li>
+          <li>Serving, ownership, hibernation &amp; alarms — self-contained</li>
+          <li>State in your bucket, open format, yours to read</li>
+          <li>Manual deploy &amp; operate via maintained docs</li>
+        </ul>
+        <a class="btn" href="https://github.com/denoland/cells">Get the engine</a>
+      </div>
+      <div class="tier hi">
+        <div class="badge">Cells Cloud</div>
+        <h3>Control plane</h3>
+        <div class="price">Free<small> to start</small></div>
+        <p class="plabel">A generous free tier, then a fraction of a cent per cell under management. You keep the bulk of what you save vs Durable Objects.</p>
+        <ul>
+          <li>Deploy from wrangler: history, canary, one-click rollback</li>
+          <li>Live fleet console over your own bucket</li>
+          <li>Off the reliability path — can't take your fleet down</li>
+          <li>Flat, published, self-serve — checkout is a button, not a call</li>
+          <li>Cancel and fall back to the open manual path anytime</li>
+        </ul>
+        <a class="btn primary" href="mailto:hello@cells.dev?subject=Cells%20Cloud%20early%20access">Get early access</a>
+      </div>
+    </div>
+    <div class="note">
+      <b>Pre-launch.</b> The engine is in design and validation; the hosted control plane is
+      onboarding early users. Pricing is per cell under management with a free tier — final
+      numbers land at general availability, and the open self-hosted path is always the $0 floor.
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="shead"><span class="snum">07</span><h2 class="stitle">Bring your existing objects</h2></div>
+    <p class="lead">Your <span class="mono">wrangler.jsonc</span> already describes it. Point
+      <span class="mono">CF_API_BASE_URL</span> at your own endpoint and
+      <span class="mono">wrangler deploy</span> ships a Durable Object to your fleet instead of
+      Cloudflare's — an env var and a binding, not a rewrite. Existing objects migrate lazily, on
+      first touch, from inside your own account.</p>
+    <div class="install" style="margin-top:26px">
+      <code id="cmd2"><span class="p">$</span> CF_API_BASE_URL=<span class="a">https://cells.dev</span> wrangler deploy</code>
+      <button class="copy mono" type="button" data-done="0">COPY</button>
+    </div>
+  </div>
+</section>
+
+<section style="border-bottom:0">
+  <div class="wrap">
+    <div class="shead"><span class="snum">08</span><h2 class="stitle">For the engineers — the spec sheet</h2></div>
+    <p class="lead">The measured and predicted numbers, including the misses. Every value is
+      either <span class="tag meas">MEAS</span> measured on a 2&nbsp;vCPU / 8&nbsp;GB box, or
+      <span class="tag pred">PRED</span> predicted with the tolerance we'll hold it to. A
+      nameplate you can check is worth more than a number you can't.</p>
+    <div class="legend">
+      <span><span class="tag meas">MEAS</span> measured</span>
+      <span><span class="tag pred">PRED</span> predicted, tolerance stated</span>
+    </div>
+
+    <div class="tscroll" style="margin-top:22px">
+      <table class="tnum">
+        <caption>Density, durability &amp; latency</caption>
+        <thead><tr><th>Parameter</th><th>Typ</th><th>Unit</th><th>Status</th></tr></thead>
+        <tbody>
+          <tr><td class="param">RAM per resident cell</td><td class="num typ">1.24</td><td class="cond">MB</td><td><span class="tag meas">MEAS</span></td></tr>
+          <tr><td class="param">Resident cells per 8&nbsp;GB box</td><td class="num typ">2,700</td><td class="cond">cells</td><td><span class="tag meas">MEAS</span></td></tr>
+          <tr><td class="param">Committed-write loss, any scenario</td><td class="num typ">0</td><td class="cond">rows</td><td><span class="tag meas">MEAS</span></td></tr>
+          <tr><td class="param">Data lost on hard kill (&le;&nbsp;1&nbsp;MB/s writes)</td><td class="num typ">0</td><td class="cond">s</td><td><span class="tag meas">MEAS</span></td></tr>
+          <tr><td class="param">Restore a cell (8&nbsp;KB&ndash;62&nbsp;MB)</td><td class="num typ">~1.0</td><td class="cond">s</td><td><span class="tag meas">MEAS</span></td></tr>
+          <tr><td class="param">Wake from hibernation</td><td class="num typ">~5</td><td class="cond">ms</td><td><span class="tag pred">PRED</span></td></tr>
+          <tr><td class="param">Failover (lease TTL + restore)</td><td class="num typ">~32</td><td class="cond">s</td><td><span class="tag pred">PRED</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="note">
+      <b>Consistency, stated exactly.</b> Exactly-once <b>state</b>; at-least-once <b>side
+      effects</b> during a fence window bounded by the lease TTL. Verified across 205,000,000
+      adversarial scheduling steps — reordering, message loss, partitions, clock steps — with
+      zero split-brains and zero lost commits. We intend to publish the spec sheet, misses and all.
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <span class="mono">CELLS · open source · MIT</span>
+    <span class="mono">Design &amp; validation · figures measured 2026-07 on 2&nbsp;vCPU / 8&nbsp;GB</span>
+    <span class="mono"><a href="https://github.com/denoland/cells">github.com/denoland/cells</a></span>
+  </div>
+</footer>
+
+<script type="module" src="/src/enhance.js"></script>
+</body>
+</html>

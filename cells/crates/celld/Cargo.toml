@@ -17,3 +17,4 @@ aws-sdk-s3.workspace = true
 aws-credential-types.workspace = true
 axum.workspace = true
 v8 = "130"
+rusqlite = { version = "0.31", features = ["bundled"] }

@@ -33,8 +33,8 @@ worker, nothing Cloudflare in the loop.
 - Durable Object _classes_ (only the default `fetch` handler runs; DO
   addressing, storage, alarms are next).
 - Web API surface: `Response`/`Request` are minimal stubs. The plan is to lift
-  deno3's WPT-conformant implementations (fetch, streams, URL, headers) with
-  attribution rather than reinvent — deno3 is reference, not a dependency.
+  the WPT-conformant implementations (fetch, streams, URL, headers) from ry's
+  `deno3` runtime — same author, no attribution overhead — rather than reinvent.
 - Ownership/lease integration (the protocol is validated in `../p0/p0d`,`p0f`).
 - Two nodes; spec-sheet validation.
 
