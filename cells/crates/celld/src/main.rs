@@ -8,6 +8,7 @@
 mod js;
 mod storage;
 mod ownership;
+mod replication;
 
 use aws_sdk_s3::Client;
 use axum::body::Body;
@@ -109,6 +110,14 @@ async fn main() -> anyhow::Result<()> {
     };
     info!(%node, %cell, epoch = lease.epoch, "acquired ownership");
 
+    // Restore committed state from the highest non-empty epoch, then replicate
+    // to this epoch's prefix. This is the "restore" term in failover = TTL +
+    // restore, and the epoch-in-prefix is the data-path fence.
+    let litestream = std::env::var("LITESTREAM_BIN").unwrap_or_else(|_| "litestream".into());
+    let db_path = std::env::var("CELLS_DB").unwrap_or_else(|_| format!("/tmp/{cell}.db"));
+    let _repl = replication::Replication::start(
+        &c, &litestream, &bucket, &cell, lease.epoch, &db_path, &endpoint).await?;
+
     let (manifest, src) = load_deploy(&c, &bucket, &script).await?;
     info!(script = %script, version = %manifest.version, main = %manifest.main_module,
           do_classes = ?manifest.do_classes, "loaded deploy from bucket");
@@ -128,11 +137,11 @@ async fn main() -> anyhow::Result<()> {
             .collect())
         .unwrap_or_default();
     let do_classes = manifest.do_classes.clone();
-    let db_path = std::env::var("CELLS_DB").unwrap_or_else(|_| format!("/tmp/{script}.db"));
+    let db_path_for_thread = db_path.clone();
 
     thread::spawn(move || {
         js::Engine::init();
-        if let Err(e) = storage::open(&db_path) { warn!(%e, "storage open failed"); return; }
+        if let Err(e) = storage::open(&db_path_for_thread) { warn!(%e, "storage open failed"); return; }
         let mut worker = match js::Worker::load(&src, &do_classes, &bindings) {
             Ok(w) => w,
             Err(e) => { warn!(%e, "worker failed to load"); return; }
@@ -170,6 +179,8 @@ async fn main() -> anyhow::Result<()> {
     let addr = std::env::var("CELLD_ADDR").unwrap_or("0.0.0.0:8080".into());
     let l = tokio::net::TcpListener::bind(&addr).await?;
     info!("celld serving {script} on {addr}");
+    // _repl must outlive serving; move it into the future's scope
+    let _keep = _repl;
     axum::serve(l, app).await?;
     Ok(())
 }

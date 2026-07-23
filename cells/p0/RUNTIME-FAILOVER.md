@@ -20,7 +20,20 @@ restore, and since restore is small the TTL dominates → _the failover number i
 a policy choice, not a physical limit_ ([[spec-sheet]] §4). At TTL 10s → ~10.7s;
 a customer wanting faster failover sets a shorter TTL.
 
-## Result 2 — state integrity across failover: NOT YET (replication gap)
+## Result 2 — state integrity across failover: **PASS** (after wiring LTX)
+
+**Update 2026-07-23, same session**: wired LTX replication + restore-on-acquire
+(`crates/celld/src/replication.rs`) and re-ran. A counted to **n=5**, its writes
+replicated to `cells/counter/ltx/e1/`, then A was SIGKILLed. **B took over at
+epoch 2, restored from e1 (`from_epoch=1 to_epoch=2`), and resumed at n=6** —
+picking up exactly from A's committed n=5. **Zero committed-write loss on
+failover, in the real runtime.**
+
+This validates the last open failover row: state survives node death, restored
+from the highest non-empty epoch prefix (the p0/P0C Finding 5 rule), with the
+epoch in the prefix acting as the data-path fence.
+
+### (original gap, now closed — kept for the record)
 
 A had incremented to **n=2**; after takeover B served **n=1**. B started from an
 empty local SQLite because **LTX replication is not wired**: each node has its
