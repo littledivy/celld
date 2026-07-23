@@ -7,12 +7,13 @@
 //! async in JS, synchronous underneath — the ops are sync Rust, wrapped in
 //! `async` by the JS harness.
 use crate::asyncrt;
-use crate::asyncrt::Completion;
 use crate::storage;
 use anyhow::{anyhow, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
 
 /// A cross-node dispatch: the isolate hit `env.NS.get(id)` for a cell this node
 /// does not own. The op hands this to the tokio runtime, which resolves the
@@ -39,41 +40,75 @@ fn promise_store(id: u64, r: v8::Global<v8::PromiseResolver>) {
     PROMISES.with(|p| { p.borrow_mut().insert(id, r); });
 }
 
-/// Resolve/reject the JS promise for one settled op.
-fn resolve_one(tc: &mut v8::TryCatch<v8::HandleScope>, c: Completion) {
-    let g = match PROMISES.with(|p| p.borrow_mut().remove(&c.id)) { Some(g) => g, None => return };
+/// Resolve or reject op `id`'s promise with its outcome.
+fn resolve_res(tc: &mut v8::TryCatch<v8::HandleScope>, id: u64, res: Result<String, String>) {
+    let g = match PROMISES.with(|p| p.borrow_mut().remove(&id)) { Some(g) => g, None => return };
     let r = v8::Local::new(tc, g);
-    if c.ok {
-        let v = v8::String::new(tc, &c.value).unwrap();
-        r.resolve(tc, v.into());
-    } else {
-        let msg = v8::String::new(tc, &c.value).unwrap();
-        let e = v8::Exception::error(tc, msg);
-        r.reject(tc, e);
+    match res {
+        Ok(v) => { let s = v8::String::new(tc, &v).unwrap(); r.resolve(tc, s.into()); }
+        Err(e) => { let s = v8::String::new(tc, &e).unwrap(); let ex = v8::Exception::error(tc, s); r.reject(tc, ex); }
     }
 }
 
-/// Drive the event loop until `promise` settles: progress host futures, drain
-/// completions to resolve their promises, run microtasks. Replaces the old
-/// busy-loop, which could only settle synchronous promise chains.
+const HANDLER_BUDGET: Duration = Duration::from_secs(30);
+
+/// Drive until `promise` settles. `run_loop` OWNS the region — a `JoinSet` of
+/// the ops spawned during this handler. Every exit path drops it, aborting any
+/// still-pending op, then purges their resolvers: no task outlives the request,
+/// no bookkeeping leaks (wiki/async-op-hazards.md). A panicked/aborted op
+/// surfaces as a `JoinError` → the promise rejects, never hangs.
 fn run_loop<'s>(tc: &mut v8::TryCatch<v8::HandleScope<'s>>, promise: v8::Local<v8::Promise>)
     -> Result<v8::Local<'s, v8::Value>>
 {
-    loop {
-        asyncrt::tick();
-        let batch: Vec<Completion> = asyncrt::COMPLETIONS.with(|c| c.borrow_mut().drain(..).collect());
-        for comp in batch { resolve_one(tc, comp); }
-        tc.perform_microtask_checkpoint();
+    let mut region: JoinSet<(u64, Result<String, String>)> = JoinSet::new();
+    let mut idmap: HashMap<tokio::task::Id, u64> = HashMap::new();
+    let started = Instant::now();
+    let result = loop {
+        for (id, fut) in asyncrt::drain_spawns() {
+            let h = region.spawn_on(async move { (id, fut.await) }, &asyncrt::handle());
+            idmap.insert(h.id(), id);
+        }
+        tc.perform_microtask_checkpoint(); // fire .then chains; they may enqueue ops
+        for (id, fut) in asyncrt::drain_spawns() {
+            let h = region.spawn_on(async move { (id, fut.await) }, &asyncrt::handle());
+            idmap.insert(h.id(), id);
+        }
         match promise.state() {
-            v8::PromiseState::Fulfilled => return Ok(promise.result(tc)),
-            v8::PromiseState::Rejected => return Err(anyhow!("rejected: {}", exc(tc))),
+            v8::PromiseState::Fulfilled => break Ok(promise.result(tc)),
+            v8::PromiseState::Rejected => break Err(anyhow!("rejected: {}", reject_reason(tc, promise))),
             v8::PromiseState::Pending => {}
         }
-        if asyncrt::pending() == 0 {
-            return Err(anyhow!("handler stalled: awaited work that never resolves"));
+        if region.is_empty() {
+            break Err(anyhow!("handler stalled: awaited work with no pending op"));
         }
-        asyncrt::tick_block(); // park in the IO driver until a future completes
-    }
+        let elapsed = started.elapsed();
+        if elapsed >= HANDLER_BUDGET {
+            break Err(anyhow!("handler exceeded {}s budget", HANDLER_BUDGET.as_secs()));
+        }
+        // block until one op completes (or the remaining budget elapses). The
+        // timeout must be built INSIDE the runtime context, hence the async {}.
+        let joined = asyncrt::block_on(async {
+            tokio::time::timeout(HANDLER_BUDGET - elapsed, region.join_next_with_id()).await
+        });
+        match joined {
+            Ok(Some(Ok((tid, (id, res))))) => { idmap.remove(&tid); resolve_res(tc, id, res); }
+            Ok(Some(Err(je))) => { // op panicked/aborted → reject its promise
+                if let Some(id) = idmap.remove(&je.id()) { resolve_res(tc, id, Err("op aborted".into())); }
+            }
+            Ok(None) => {}          // region drained concurrently; loop re-checks
+            Err(_) => break Err(anyhow!("handler exceeded {}s budget", HANDLER_BUDGET.as_secs())),
+        }
+    };
+    // region close: `region` drops here (aborts survivors); purge resolvers for
+    // anything still pending or enqueued-but-unspawned so PROMISES can't leak.
+    for id in idmap.values() { PROMISES.with(|p| { p.borrow_mut().remove(id); }); }
+    for (id, _) in asyncrt::drain_spawns() { PROMISES.with(|p| { p.borrow_mut().remove(&id); }); }
+    result
+}
+
+/// The rejection reason of a settled-rejected promise, as a string.
+fn reject_reason(tc: &mut v8::TryCatch<v8::HandleScope>, p: v8::Local<v8::Promise>) -> String {
+    p.result(tc).to_rust_string_lossy(tc)
 }
 
 pub struct Engine;
@@ -266,7 +301,7 @@ fn op_remote_fetch(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgume
     let (tx, rx) = tokio::sync::oneshot::channel();
     let sent = PROXY_TX.get().map(|t| t.send(ProxyReq { scope: cell, url, method, reply: tx }).is_ok())
         .unwrap_or(false);
-    let id = asyncrt::submit_future(async move {
+    let id = asyncrt::enqueue(async move {
         if !sent { return Err("no proxy channel".into()); }
         match rx.await {
             Ok(Ok((status, body))) => Ok(serde_json::json!({ "status": status, "body": body }).to_string()),
@@ -287,7 +322,7 @@ fn op_fetch(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mu
     let b = args.get(2);
     let body = if b.is_undefined() || b.is_null() { None } else { Some(b.to_rust_string_lossy(scope)) };
     let client = HTTP.with(|c| c.clone());
-    let id = asyncrt::submit_future(async move {
+    let id = asyncrt::enqueue(async move {
         let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
         // a timeout bounds a black-hole host: the future settles (Err) instead
         // of parking run_loop forever — the hang the Drop guard can't catch.
@@ -309,7 +344,7 @@ fn op_fetch(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mu
 /// Timer op behind `setTimeout`: a promise resolving after `ms`.
 fn op_timer(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let ms = args.get(0).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
-    let id = asyncrt::submit_future(async move {
+    let id = asyncrt::enqueue(async move {
         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
         Ok(String::new())
     });
