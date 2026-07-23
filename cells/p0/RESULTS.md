@@ -135,9 +135,10 @@ The slope is ~1 MB per database — **2× the predicted maximum**. Consequences:
 - FDs/DB of 4-6 against a **4096 non-root hard limit** caps a non-root process
   at ~600-1,000 databases.
 
-This is the strongest remaining argument for owning the LTX write path: the
-memory tax is per-database and structural, where the op cost turned out to be
-merely configuration.
+**Superseded below** — see "Does the per-database cost apply to _active_
+databases only?". The ~1 MB is the cost of a _synced, registered_ database, not
+of a cell sitting on disk, and the real problem turns out to be lifecycle churn
+rather than static memory.
 
 ## G0.4 / G0.5 / G0.6 — isolate density and lifecycle — **ALL PASS**
 
@@ -268,6 +269,58 @@ working implementation of the surface.
 
 This covers `wrangler deploy` only. `wrangler dev`, `tail`, `secret put` and
 `versions` were not exercised and may require more.
+
+## Does the per-database cost apply to _active_ databases only?
+
+ry asked this directly, and the answer changes the shape of the G0.2 problem.
+
+**Yes — the cost is per _registered_ database, not per cell on disk.** And
+litestream 0.5.15 has runtime `register` / `unregister` / `start` / `stop`
+commands over a control socket, so a hibernating cell could in principle be
+deregistered and a waking one re-registered. That is exactly the lifecycle we
+need.
+
+**But the deregistration does not clean up**, which is the real problem:
+
+| step                   | RSS                                    | FDs |
+| ---------------------- | -------------------------------------- | --- |
+| baseline, 0 registered | 30,684 KB                              | 7   |
+| 200 registered         | 62,480 KB (**158 KB/db**)              | 212 |
+| 100 unregistered       | 57,900 KB (**only 45 KB/db returned**) | 207 |
+| all 200 unregistered   | 57,916 KB (**188% of baseline**)       | 207 |
+
+- Registered cost is **158 KB/db immediately** — much less than the ~1 MB
+  measured earlier via a static config file, where each database had also
+  completed an initial sync. So ~1 MB is the _synced_ cost and 158 KB the
+  _registration_ cost.
+- **Unregistering returns almost nothing.** Memory stays, and FDs stay — 200
+  registrations left 200 FDs, of which 5 came back.
+- Under sustained churn (500 register/unregister cycles over a 50-database pool)
+  RSS grew **+31 KB/cycle** and FDs **+0.94/cycle, linearly, with no plateau** —
+  62 → 532 FDs.
+- The leaked FDs are **sockets**, consistent with an S3 client connection pool
+  per database that is not torn down. They do not time out (still held after 60
+  s idle).
+
+**Unresolved**: repeatedly registering and unregistering _the same_ database 30
+times leaked **nothing**, while churning across a 50-database pool leaked ~1
+FD/cycle. I could not isolate the trigger and am recording the discrepancy
+rather than guessing.
+
+### What this means
+
+The static "1 MB × total cells" framing was **wrong** — ry was right to push
+back. The accurate statement is worse in a different way:
+
+> **litestream assumes a mostly-static set of databases. Cells are inherently
+> churny.** Registering everything permanently is memory-bound (~6k cells on 8
+> GB); registering dynamically leaks FDs and memory until the process must be
+> restarted.
+
+That is a **lifecycle mismatch**, not a memory-cost problem, and it is a much
+sharper argument for owning the LTX write path than the per-DB number was. It is
+also plausibly a fixable upstream bug (a shared S3 client with a bounded
+connection pool), which is worth checking before committing five weeks.
 
 ## Environment findings that affect the installer
 

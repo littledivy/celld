@@ -1111,3 +1111,28 @@
   ⇒ **the wrangler shim is a day of work, not a project**, and p0/p0g/cfstub.go
   is already a working implementation of the surface. Caveat: this covers
   `wrangler deploy` only — dev/tail/secret/versions were not exercised.
+- 2026-07-23 (cont.) ry pushed back on "litestream's ~1 MB per database": "but
+  this is just for active databases - right?" **Correct, and my framing was
+  wrong.** Measured: the cost is per REGISTERED database, and litestream 0.5.15
+  has runtime register/unregister/start/stop over a control socket — so a
+  hibernating cell could in principle be deregistered. Registered cost is **158
+  KB/db immediately**, growing toward the ~1 MB measured earlier via static
+  config (that figure was the SYNCED cost, not the registration cost). **But
+  deregistration does not clean up, which is the real problem.** Unregistering
+  200 databases returned only 45 KB of 158 KB each and 5 of 200 FDs; RSS stayed
+  at 188% of baseline with zero registered. Under sustained churn (500
+  register/unregister cycles over a 50-db pool) RSS grew +31 KB/cycle and **FDs
+  +0.94/cycle, linearly with no plateau** (62 → 532). The leaked FDs are
+  sockets, consistent with a per-database S3 client connection pool that is
+  never torn down; they do not time out after 60s idle. **Unresolved and
+  recorded as such**: cycling the SAME database 30 times leaked nothing, while
+  churning across a 50-db pool leaked ~1 FD/cycle. Could not isolate the
+  trigger; recording the discrepancy rather than guessing. **The reframe**: the
+  static "1 MB x total cells" claim is retracted. The accurate problem is that
+  **litestream assumes a mostly-static set of databases and cells are inherently
+  churny** — register everything permanently and you are memory-bound (~6k cells
+  on 8 GB); register dynamically and you leak until the process must be
+  restarted. That is a LIFECYCLE MISMATCH, not a memory-cost problem, and it is
+  a sharper argument for owning the LTX write path than the per-DB number was.
+  It is also plausibly a fixable upstream bug (shared S3 client, bounded pool),
+  worth checking before committing five weeks.
