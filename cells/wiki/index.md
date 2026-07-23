@@ -28,6 +28,8 @@ Top-level docs: `../DESIGN.md` (what and why, with 2026-07-22 amendments),
   density numbers, hibernation = eviction; tenant = process.
 - [runtime-choice](runtime-choice.md) — workerd vs deno_core; run the Worker
   script, don't become the Workers platform.
+- [ci](ci.md) — v2 CI shape: simulator as the gate, guards against invisible
+  failure, no flaky retries.
 - [deterministic-sim-testing](deterministic-sim-testing.md) — DST ecosystem Jul
   2026; sans-IO requirements; harness as product credibility.
 - [durable-execution-fibers](durable-execution-fibers.md) — CF's fiber API;

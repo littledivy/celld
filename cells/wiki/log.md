@@ -1404,3 +1404,30 @@
   and the core omits hibernation, alarms and shedding, each of which is new
   state needing new invariants. **v1-failure-modes scorecard: all six classes
   now addressed.**
+- 2026-07-23 (cont.) ry: "delete CI. we'll reconstruct it later." Deleted all
+  three workflows (ci.yml, bench.yml, publish_docker.yml) — all shaped around
+  the v1 runtime and broken by the restructure — rather than carry patched-up
+  pipelines pointed at archived code. Then wrote wiki/ci.md on what v2 CI must
+  cover. Governing rule recorded: **if a test is nondeterministic it does not
+  belong in CI, it belongs in the simulator where nondeterminism is seeded** —
+  no retries, no flaky_test, no re-run-the-job, because v1 shows where the
+  alternative leads. Three tiers: PR (~10^7 sim steps ≈ 10 s, seed corpus, core
+  purity build-check, MinIO conformance, musl build); nightly (10^8 steps,
+  real-store conformance, agents suite, wrangler leak check with canary-verified
+  trap, install matrix, chaos restore); release (full spec-sheet measurement on
+  DEDICATED hardware). Key sections: the **seed corpus** as the real regression
+  suite (every failure's seed committed and replayed forever, recording the
+  invariant violated); **guards against invisible failure** as the highest-value
+  CI in the project — idle bucket ops == 0 (a future litestream default silently
+  reintroduces ~$8k/mo at 10k cells), warm-request bucket ops == 0,
+  two-writers-impossible, zero committed-write loss, fence within TTL+eval
+  interval, RSS returns after hibernate cycles — all BINARY assertions so they
+  hard-fail on shared runners without noise; and the **noise problem** —
+  performance numbers must track-and-alert on drift rather than hard-fail on
+  shared runners, hard-failing only on dedicated hardware at release, or we
+  recreate the flakiness we are eliminating. Also recorded that **CI output is a
+  public artifact**: the README leads with the spec sheet including misses, so
+  release CI must GENERATE the datasheet rather than have it written — CI is
+  part of the product surface, not only a gate. Explicit non-goals: no
+  multi-node integration tests as a correctness gate (keep a small wiring smoke
+  test only), no retry logic anywhere, no cargo test at the repo root.
