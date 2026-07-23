@@ -129,16 +129,36 @@ now becomes a **promise rejection**, not a hang — asupersync's
    invisible until p99 moves. Use one thread-local client. **FIXED** —
    one thread-local `HTTP` client, cloned per fetch.
 
-## Status (2026-07-23)
+## Status — the region, adopted (2026-07-23)
 
-Fixed this pass: **the live hang** (#0, Drop guard), **#6** (thread-local
-client), and the **black-hole half of #2** (a 30 s `reqwest` timeout, so
-a dead host settles the future instead of parking `run_loop`). Deferred,
-and the right order: **#1** request-scoped `JoinHandle` region (abort
-orphans on `run_loop` exit) → **#2** general handler wall-clock budget →
-**#3** proxy-hop idempotency → **#4** fold the statics into one owned
-struct. **#5** is a doc-the-invariant task. The three CI assertions below
-should land with #1.
+ry asked the sharper question: *can we structurally avoid this class, not
+patch each one?* Yes — and it took one asupersync idea, not its
+machinery: **a task cannot outlive the scope that owns it.** celld's
+natural scope is one handler invocation; `run_loop` is the region. It now
+**owns a `tokio::JoinSet`** of the ops spawned during the handler; every
+exit path drops it (aborting survivors) and purges their resolvers. The
+Drop-guard patch, the global `PENDING` counter, the `COMPLETIONS` queue,
+and `UnsafeSendFut` are **deleted** — the `JoinSet` *is* the pending set,
+`join_next_with_id` *is* the completion stream, a panic *is* a
+`JoinError` → rejection. Net: less code, and the failure modes are gone
+by construction rather than guarded.
+
+Closed **structurally** (impossible, not patched): #0 panic-hang, #1
+orphan tasks, the `PENDING`/`COMPLETIONS` desync, #5 `unsafe Send`.
+Enforcement of **#2** is structural (a 30 s budget via `timeout`; drop
+aborts on expiry) — the number stays policy, publish it as a spec-sheet
+row. **#4** substantially addressed (three globals gone; `PROMISES` +
+one HTTP client remain, both thread-local). **#6** fixed (thread-local
+client). Validated on road-crib: reject-fast (12 ms, with the *real*
+reason now), no leak, routing/timer/HTTPS intact.
+
+**#3 cannot be structural** and stays open: a cross-node proxy that
+commits on the peer, then gets cancelled locally, is a real remote effect
+no local region undoes. asupersync's reserve/commit prevents *local*
+half-sends (worth applying to our proxy channel), but the distributed
+half needs **idempotency keys / explicit at-least-once** — a protocol
+property. Next: idempotency keys on `env.DO.get` hops, then the three CI
+assertions below as binary gates.
 
 ## The meta-lesson, and why this is a CI concern
 

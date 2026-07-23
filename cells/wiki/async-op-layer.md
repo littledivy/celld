@@ -14,20 +14,25 @@ API over HTTPS** — actually run.
 
 ## The mechanism (op → promise → completion → resolve)
 
-1. An **async op** (`__op_fetch`, `__op_timer`, `__remote_fetch`) spawns
-   a future on a per-cell current-thread tokio runtime via
-   `submit_future`, which returns a `u64` id. It creates a
+1. An **async op** (`__op_fetch`, `__op_timer`, `__remote_fetch`)
+   `enqueue`s its future (returning a `u64` id), creates a
    `PromiseResolver`, stores it under that id (`PROMISES`), and returns
-   the **promise** to JS. The op never blocks.
-2. When the future settles it pushes a `Completion{id, ok, value}` to a
-   thread-local queue and notifies the loop.
-3. **`run_loop`** (replacing the busy-loop in `fetch`/`dispatch_to`/
-   `fire_alarm`) drives until the top-level promise settles: `tick()`
-   the runtime, drain completions and resolve/reject their promises, run
-   the microtask checkpoint (which fires `.then` continuations), repeat.
-   When idle with futures still in flight it parks in the tokio IO driver
-   (`tick_block`, 100 ms cap) so sockets and timers make progress without
-   spinning.
+   the **promise** to JS. The op never blocks and never spawns —
+   spawning is the region's job (below).
+2. **`run_loop`** (replacing the busy-loop in `fetch`/`dispatch_to`/
+   `fire_alarm`) **owns the region**: a per-request `tokio::JoinSet`.
+   Each pass it drains newly-enqueued ops into the JoinSet, runs the
+   microtask checkpoint (firing `.then` continuations, which may enqueue
+   more), checks whether the top-level promise settled, and otherwise
+   blocks on `join_next_with_id()` (bounded by the handler budget) to
+   resolve the next completed op. A completed op resolves its promise; a
+   panicked/aborted op arrives as a `JoinError` and *rejects* it.
+3. **Region close**: any exit path drops the JoinSet — aborting every
+   still-pending op — and purges their resolvers. No task outlives the
+   request; no bookkeeping leaks. This is the structural guarantee
+   ([[async-op-hazards]]): the failure class is gone by construction, not
+   patched. The JoinSet *is* the pending set; there is no separate
+   counter or completion queue to desync.
 
 The JS thread stays single-threaded — the input gate is untouched
 ([[spec-sheet]] §single-threaded) — but it is no longer *blocked*: while
