@@ -1020,3 +1020,38 @@
   to `assets/cells.svg`; README rewritten around the design-and-validation
   status, the DO gap, and the predictions-before-measurement method. Branch
   `v2-restructure`.
+- 2026-07-23 (cont.) ry: "measure more - see if we can get the ops down. see if
+  there's a litestream mode." **G0.1 REVERSED: PASS, with configuration.** Found
+  the mechanism in litestream's source — it runs one goroutine PER COMPACTION
+  LEVEL (not per DB), each iterating every open database on a timer, and there
+  are THREE independent timers: compaction levels (30s default), an **L0
+  retention check at 15s**, and snapshots (24h). The 15s L0 check was exactly
+  the residual 242/DB/hr left after tuning `levels`. All three are **GLOBAL**
+  config keys — placing them under `dbs:` or a replica is silently ignored,
+  which is why the first two tuning attempts appeared to do nothing. With
+  `l0-retention: 24h`, `l0-retention-check-interval: 24h`,
+  `levels: [interval:
+  24h]`, `snapshot.interval: 168h` and
+  `sync-interval: 60s`: **measured ZERO bucket operations across 10 DBs over 82s
+  idle**, while a single INSERT still produced exactly its 2 LTX PUTs, and
+  `litestream restore` returned correct rows with `integrity_check = ok`. So the
+  quiet config is not achieved by breaking replication. Progression: 540 (stock)
+  → 242 (levels only) → **0 (all three)**. idle-economics restored to valid,
+  CONDITIONAL on celld generating that config; recommended asserting
+  `idle bucket ops == 0` in CI since a future litestream default could silently
+  reintroduce a five-figure monthly bill. Trade-off recorded and it is mild:
+  long compaction intervals mean L0 segments accumulate, but an IDLE cell
+  accumulates nothing, so the cost lands only on actively-writing cells in
+  proportion to their writes — the correct shape. The residual weakness is that
+  litestream's compaction is timer-based and global rather than adaptive per-DB;
+  owning the LTX write path would fix that, but it is now an **optimisation, not
+  a prerequisite**. **G0.2 FAILED though**: litestream RSS per database measured
+  **~1 MB** (1259 KB at N=100, 1009 KB at N=1000) against a predicted 500 KB
+  max. So 10k hibernated cells needs ~10 GB for litestream alone on an 8 GB box
+  — the 10k/node target is **memory-bound, not disk-bound** as spec-sheet §2
+  assumed; realistic ceiling ~6,000 hibernated cells. Also observed per-DB idle
+  ops FALLING as N grew 10x while total rose, meaning the level monitors iterate
+  serially and polling becomes a queue at scale. This is now the strongest
+  remaining argument for owning the LTX write path: the memory tax is
+  per-database and structural, where the op cost turned out to be merely
+  configuration.
