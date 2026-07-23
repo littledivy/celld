@@ -9,24 +9,36 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
 
-static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub type OpFuture = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
 
 thread_local! {
+    // Per-JS-thread current-thread runtime: the Worker and each cell run on
+    // their own thread, so each needs its own runtime — a shared current-thread
+    // runtime cannot be driven by two threads at once.
+    static RT: RefCell<Option<tokio::runtime::Runtime>> = const { RefCell::new(None) };
     // Ops push (id, future); run_loop drains and spawns them into its region.
     static SPAWNS: RefCell<Vec<(u64, OpFuture)>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn init() {
-    RT.set(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()).ok();
+    RT.with(|r| {
+        if r.borrow().is_none() {
+            *r.borrow_mut() = Some(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all().build().unwrap());
+        }
+    });
 }
 
-pub fn handle() -> tokio::runtime::Handle { RT.get().unwrap().handle().clone() }
-pub fn block_on<F: Future>(f: F) -> F::Output { RT.get().unwrap().block_on(f) }
+pub fn handle() -> tokio::runtime::Handle {
+    RT.with(|r| r.borrow().as_ref().unwrap().handle().clone())
+}
+pub fn block_on<F: Future>(f: F) -> F::Output {
+    RT.with(|r| r.borrow().as_ref().unwrap().block_on(f))
+}
 
 /// Register an async op's future; returns its promise id. NOT spawned here — the
 /// region in `run_loop` owns spawning, so a task is never detached.

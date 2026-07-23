@@ -40,11 +40,6 @@ pub fn close(scope: &str) {
     DBS.with(|d| d.borrow_mut().remove(scope));
 }
 
-/// Whether `scope`'s db is currently open (not hibernated).
-pub fn resident(scope: &str) -> bool {
-    DBS.with(|d| d.borrow().contains_key(scope))
-}
-
 fn with<T>(scope: &str, f: impl FnOnce(&Connection) -> T) -> Option<T> {
     DBS.with(|d| d.borrow().get(scope).map(f))
 }
@@ -83,4 +78,35 @@ pub fn get_alarm(scope: &str) -> Option<i64> {
 pub fn delete_alarm(scope: &str) {
     with(scope, |c| c.execute(
         "DELETE FROM alarms WHERE scope=?1", [scope]));
+}
+
+/// Retry count of `scope`'s alarm if it is due at/before `now_ms` (each cell
+/// thread self-polls its own db between requests — no central scheduler).
+pub fn due_alarm(scope: &str, now_ms: i64) -> Option<i64> {
+    with(scope, |c| c.query_row(
+        "SELECT retry FROM alarms WHERE scope=?1 AND at_ms<=?2",
+        rusqlite::params![scope, now_ms], |r| r.get::<_, i64>(0)).ok()).flatten()
+}
+
+/// Delete the fired alarm unless the handler re-armed it to the future.
+pub fn clear_alarm_if_due(scope: &str, fired_at_ms: i64) {
+    with(scope, |c| c.execute(
+        "DELETE FROM alarms WHERE scope=?1 AND at_ms<=?2",
+        rusqlite::params![scope, fired_at_ms]));
+}
+
+/// Reschedule a failed alarm with exponential backoff (2s,4s,…), up to 6.
+pub fn bump_alarm(scope: &str, now_ms: i64) {
+    with(scope, |c| {
+        let retry: i64 = c.query_row(
+            "SELECT retry FROM alarms WHERE scope=?1", [scope],
+            |r| r.get(0)).unwrap_or(0);
+        if retry >= 6 {
+            let _ = c.execute("DELETE FROM alarms WHERE scope=?1", [scope]);
+        } else {
+            let _ = c.execute(
+                "UPDATE alarms SET at_ms=?2, retry=retry+1 WHERE scope=?1",
+                rusqlite::params![scope, now_ms + 2000 * (1 << retry)]);
+        }
+    });
 }

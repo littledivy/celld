@@ -1,16 +1,14 @@
-//! celld — the cell runtime. This first slice: read a deploy from the bucket
-//! (written by the control plane), load the worker into a rusty_v8 isolate, and
-//! serve its `fetch` handler over HTTP. One worker, one isolate, one thread.
-//!
-//! Optionally connects to nothing external beyond the bucket — the bucket IS the
-//! deploy channel (wiki/deployments.md: nodes read the CAS pointer on
-//! activation). `--control-plane <url>` is accepted for later; unused for now.
+//! celld — the cell runtime. A stateless **Worker pool** (round-robin isolates)
+//! fronts a registry of **per-cell DO isolates**: `env.DO.get(id).fetch()` routes
+//! through the host (`__do_call`), which activates the cell in its own isolate
+//! (local) or proxies to the owning peer (remote). Cells hibernate when idle
+//! (isolate thread exits + replication released) and wake on the next request.
+//! The bucket is the deploy channel; the per-node lease is the only heartbeat.
 mod js;
 mod asyncrt;
 mod storage;
 mod ownership;
 mod replication;
-mod alarmdb;
 
 use aws_sdk_s3::Client;
 use axum::body::Body;
@@ -18,71 +16,205 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use axum::{Router};
+use axum::Router;
 use cells_protocol::{DeployPointer, Manifest};
-use std::sync::mpsc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 use tracing::{info, warn};
 
-/// Work handed to the single JS thread.
-enum Job {
-    Fetch { url: String, method: String, body: String, reply: tokio::sync::oneshot::Sender<anyhow::Result<(u16, String)>> },
-    Alarm { scope: String, retry: i64, reply: tokio::sync::oneshot::Sender<anyhow::Result<()>> },
-    DoFetch { scope: String, url: String, method: String, body: String, reply: tokio::sync::oneshot::Sender<anyhow::Result<(u16, String)>> },
-    // Drop a cell's isolate instance + close its storage (the JS-thread half of
-    // hibernation; the replication half runs on the async side).
-    Hibernate { scope: String, reply: tokio::sync::oneshot::Sender<()> },
-    // On-demand router: open a freshly-activated cell's storage / mark a scope
-    // as living on a peer. Both are the JS-thread half; the routing decision
-    // (acquire/activate vs proxy) is made on the async side by `route_cell`.
-    Activate { scope: String, db_path: String, reply: tokio::sync::oneshot::Sender<()> },
-    MarkRemote { scope: String, reply: tokio::sync::oneshot::Sender<()> },
+/// A request for one Worker isolate (stateless; any isolate serves any request).
+enum WorkerJob {
+    Fetch { url: String, method: String, body: String,
+            reply: tokio::sync::oneshot::Sender<anyhow::Result<(u16, String)>> },
 }
 
-#[derive(Clone)]
-struct AppState {
-    tx: mpsc::Sender<Job>,
+/// A request for one cell's DO isolate. The cell thread also self-polls its own
+/// alarms between jobs, so there is no `Alarm` variant and no central scheduler.
+enum CellJob {
+    Fetch { url: String, method: String, body: String,
+            reply: tokio::sync::oneshot::Sender<anyhow::Result<(u16, String)>> },
+    Shutdown,
+}
+
+struct Cell {
+    tx: mpsc::Sender<CellJob>,
+}
+
+/// Round-robin pool of stateless Worker isolates (scale via `CELLS_WORKERS`).
+struct WorkerPool {
+    txs: Vec<mpsc::Sender<WorkerJob>>,
+    next: AtomicUsize,
+}
+
+impl WorkerPool {
+    fn pick(&self) -> &mpsc::Sender<WorkerJob> {
+        &self.txs[self.next.fetch_add(1, Ordering::Relaxed) % self.txs.len()]
+    }
+}
+
+/// Everything the router needs, shared (Arc) across tasks.
+struct Ctx {
     c: Client,
-    repl: std::sync::Arc<replication::NodeRepl>,
-    epochs: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
+    repl: Arc<replication::NodeRepl>,
+    http: reqwest::Client,
+    registry: Mutex<HashMap<String, Cell>>,
+    epochs: Mutex<HashMap<String, u64>>,
+    owner_cache: Mutex<HashMap<String, String>>,
     bucket: String,
     endpoint: String,
     litestream: String,
     node: String,
     advertise: String,
+    src: String,
+    do_classes: Vec<String>,
+    bindings: Vec<(String, String)>,
 }
 
-/// Where a cell should run. `route_cell` resolves this on a cold-cell miss.
-enum Route { Local(String), Remote }
+#[derive(Clone)]
+struct AppState {
+    workers: Arc<WorkerPool>,
+    cx: Arc<Ctx>,
+}
 
-/// On-demand routing: decide whether `scope` runs on THIS node (acquire/wake +
-/// activate, returning its db path) or on a peer. Reused by the ingress retry
-/// loop; the cross-node `/__do` path activates via `ensure_resident` instead.
-async fn route_cell(st: &AppState, scope: &str) -> anyhow::Result<Route> {
-    if let Some(addr) = ownership::resolve_owner(&st.c, &st.bucket, scope).await? {
-        if addr != st.advertise {
-            return Ok(Route::Remote); // a live peer owns it
+enum CellRoute { Local(mpsc::Sender<CellJob>), Remote(String) }
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap().as_millis() as i64
+}
+
+/// Spawn a stateless Worker isolate on its own thread (holds no cells).
+fn spawn_worker(cx: &Arc<Ctx>) -> mpsc::Sender<WorkerJob> {
+    let (tx, rx) = mpsc::channel::<WorkerJob>();
+    let (src, doc, bind, node) =
+        (cx.src.clone(), cx.do_classes.clone(), cx.bindings.clone(), cx.node.clone());
+    thread::spawn(move || {
+        asyncrt::init();
+        let mut w = match js::Worker::load(&src, &doc, &bind, &[], &node) {
+            Ok(w) => w,
+            Err(e) => { warn!(%e, "worker isolate load failed"); return; }
+        };
+        for WorkerJob::Fetch { url, method, body, reply } in rx {
+            let _ = reply.send(w.fetch(&url, &method, &body));
         }
+    });
+    tx
+}
+
+/// Spawn a cell's DO isolate on its own thread. It serves `dispatch_to` for its
+/// one scope and self-polls its alarm every 500ms between jobs. Thread exit
+/// (Shutdown / channel close) drops the isolate — that IS hibernation.
+fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
+    let (tx, rx) = mpsc::channel::<CellJob>();
+    let (sc, db, src, doc, bind, node) = (scope.to_string(), db_path.to_string(),
+        cx.src.clone(), cx.do_classes.clone(), cx.bindings.clone(), cx.node.clone());
+    thread::spawn(move || {
+        asyncrt::init();
+        if let Err(e) = storage::open(&sc, &db) { warn!(%e, cell = %sc, "storage open"); return; }
+        js::touch(&sc);
+        let mut w = match js::Worker::load(&src, &doc, &bind, &[sc.clone()], &node) {
+            Ok(w) => w,
+            Err(e) => { warn!(%e, cell = %sc, "cell isolate load failed"); return; }
+        };
+        loop {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(CellJob::Fetch { url, method, body, reply }) =>
+                    { let _ = reply.send(w.dispatch_to(&sc, &url, &method, &body)); }
+                Ok(CellJob::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let now = now_ms();
+                    if let Some(retry) = storage::due_alarm(&sc, now) {
+                        match w.fire_alarm(&sc, retry) {
+                            Ok(()) => { info!(cell = %sc, "alarm fired"); storage::clear_alarm_if_due(&sc, now); }
+                            Err(e) => { warn!(%e, cell = %sc, "alarm failed; backing off"); storage::bump_alarm(&sc, now); }
+                        }
+                    }
+                }
+            }
+        }
+        storage::close(&sc);
+    });
+    Cell { tx }
+}
+
+async fn resolve_owner_cached(cx: &Ctx, scope: &str) -> anyhow::Result<Option<String>> {
+    if let Some(a) = cx.owner_cache.lock().unwrap().get(scope).cloned() {
+        return Ok(Some(a));
     }
-    // unowned or ours: claim a FRESH epoch (new prefix) and activate locally.
-    let had = st.epochs.lock().unwrap().get(scope).is_some();
+    let o = ownership::resolve_owner(&cx.c, &cx.bucket, scope).await?;
+    if let Some(a) = &o { cx.owner_cache.lock().unwrap().insert(scope.into(), a.clone()); }
+    Ok(o)
+}
+
+/// Ensure `scope` runs somewhere: resident here → its cell tx; owned by a live
+/// peer → that address; otherwise acquire/wake (fresh epoch) + restore + spawn
+/// its isolate locally. Activation runs OUTSIDE the registry lock.
+async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
+    if let Some(tx) = cx.registry.lock().unwrap().get(scope).map(|c| c.tx.clone()) {
+        return Ok(CellRoute::Local(tx));
+    }
+    if let Some(addr) = resolve_owner_cached(cx, scope).await? {
+        if addr != cx.advertise { return Ok(CellRoute::Remote(addr)); }
+    }
+    // ours (or unowned): claim a FRESH epoch and activate a local isolate
+    let had = cx.epochs.lock().unwrap().get(scope).is_some();
     let epoch = if had {
-        ownership::bump_epoch(&st.c, &st.bucket, scope, &st.node).await?
+        ownership::bump_epoch(&cx.c, &cx.bucket, scope, &cx.node).await?
     } else {
-        match ownership::acquire_cell(&st.c, &st.bucket, scope, &st.node).await? {
+        match ownership::acquire_cell(&cx.c, &cx.bucket, scope, &cx.node).await? {
             Some(e) => e,
-            None => return Ok(Route::Remote), // lost the race to a live node
+            None => { // lost the create race; whoever won owns it (maybe us)
+                let addr = resolve_owner_cached(cx, scope).await?
+                    .unwrap_or_else(|| cx.advertise.clone());
+                return Ok(CellRoute::Remote(addr));
+            }
         }
     };
-    st.epochs.lock().unwrap().insert(scope.to_string(), epoch);
-    let db = st.repl.activate(&st.c, &st.litestream, &st.bucket, scope, epoch, &st.endpoint)
+    cx.epochs.lock().unwrap().insert(scope.to_string(), epoch);
+    let db = cx.repl.activate(&cx.c, &cx.litestream, &cx.bucket, scope, epoch, &cx.endpoint)
         .await?.to_string_lossy().into_owned();
-    Ok(Route::Local(db))
+    let cell = spawn_cell(scope, &db, cx);
+    let tx = cell.tx.clone();
+    let mut reg = cx.registry.lock().unwrap();
+    if let Some(existing) = reg.get(scope) { // concurrent activation won
+        let t = existing.tx.clone();
+        let _ = cell.tx.send(CellJob::Shutdown);
+        return Ok(CellRoute::Local(t));
+    }
+    reg.insert(scope.to_string(), cell);
+    info!(%scope, epoch, "activated cell isolate");
+    Ok(CellRoute::Local(tx))
 }
 
-/// Extract the scope from a `__ACTIVATE__:<scope>` handler rejection, if any.
-fn activate_scope(e: &anyhow::Error) -> Option<String> {
-    e.to_string().split("__ACTIVATE__:").nth(1).map(|s| s.trim().to_string())
+/// Route one DO call: run it in the local cell isolate, or proxy to the owner.
+async fn run_do(cx: &Arc<Ctx>, scope: &str, url: &str, method: &str, body: &str)
+    -> anyhow::Result<(u16, String)>
+{
+    match ensure_cell(cx, scope).await? {
+        CellRoute::Local(tx) => {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.send(CellJob::Fetch { url: url.into(), method: method.into(), body: body.into(), reply })
+                .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
+            rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
+        }
+        CellRoute::Remote(addr) => {
+            let r = proxy(&cx.http, &addr, scope, url, method, body).await;
+            if r.is_err() { cx.owner_cache.lock().unwrap().remove(scope); }
+            r
+        }
+    }
+}
+
+async fn proxy(http: &reqwest::Client, addr: &str, scope: &str, url: &str, method: &str, body: &str)
+    -> anyhow::Result<(u16, String)>
+{
+    let b = serde_json::json!({ "url": url, "method": method, "body": body }).to_string();
+    let r = http.post(format!("http://{addr}/__do/{scope}")).body(b).send().await?;
+    let status = r.status().as_u16();
+    Ok((status, r.text().await.unwrap_or_default()))
 }
 
 async fn s3(endpoint: &str) -> Client {
@@ -114,93 +246,39 @@ async fn load_deploy(c: &Client, bucket: &str, script: &str) -> anyhow::Result<(
     Ok((manifest, src))
 }
 
+/// Ingress: hand the request to any Worker isolate (round-robin). The Worker's
+/// `env.DO.get(id).fetch()` routes to a cell via `__do_call`/`run_do`.
 async fn handle(State(st): State<AppState>, req: axum::extract::Request) -> Response {
     let url = format!("http://cell{}", req.uri());
     let method = req.method().to_string();
     let body = axum::body::to_bytes(req.into_body(), usize::MAX).await
         .map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
-    // On-demand router: the Worker throws `__ACTIVATE__:<scope>` when it
-    // dispatches to a cell that is not resident here. We activate it (or mark
-    // it remote) and retry. One retry per distinct cold cell the request hits.
-    for _ in 0..8 {
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        if st.tx.send(Job::Fetch { url: url.clone(), method: method.clone(), body: body.clone(), reply }).is_err() {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "worker gone").into_response();
-        }
-        match rx.await {
-            Ok(Ok((status, body))) => return Response::builder()
-                .status(status).body(Body::from(body)).unwrap(),
-            Ok(Err(e)) => {
-                let Some(scope) = activate_scope(&e) else {
-                    warn!(%e, "handler error");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, format!("cell error: {e}")).into_response();
-                };
-                let (jtx, jrx) = tokio::sync::oneshot::channel();
-                let job = match route_cell(&st, &scope).await {
-                    Ok(Route::Local(db)) => Job::Activate { scope, db_path: db, reply: jtx },
-                    Ok(Route::Remote) => Job::MarkRemote { scope, reply: jtx },
-                    Err(re) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("route error: {re}")).into_response(),
-                };
-                if st.tx.send(job).is_err() {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, "worker gone").into_response();
-                }
-                let _ = jrx.await; // apply on the JS thread before retrying
-            }
-            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "no reply").into_response(),
-        }
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    if st.workers.pick().send(WorkerJob::Fetch { url, method, body, reply }).is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "worker gone").into_response();
     }
-    (StatusCode::INTERNAL_SERVER_ERROR, "too many activations").into_response()
+    match rx.await {
+        Ok(Ok((status, body))) => Response::builder().status(status).body(Body::from(body)).unwrap(),
+        Ok(Err(e)) => { warn!(%e, "worker error"); (StatusCode::INTERNAL_SERVER_ERROR, format!("worker error: {e}")).into_response() }
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "no reply").into_response(),
+    }
 }
 
-/// Internal cross-node endpoint: a peer proxies here to run a DO instance we
-/// own. Path carries the scope; body is JSON `{url, method}` (the original
-/// request line). Returns the object's response verbatim.
+/// Internal cross-node endpoint: a peer proxies a DO call here. We own (or will
+/// activate) the scope; run it locally via the same `run_do` router.
 async fn do_handle(
     State(st): State<AppState>,
     axum::extract::Path(scope): axum::extract::Path<String>,
     body: String,
 ) -> Response {
     let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
-    let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("http://cell/").to_string();
-    let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("GET").to_string();
-    let body = v.get("body").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    let (reply, rx) = tokio::sync::oneshot::channel();
-    if st.tx.send(Job::DoFetch { scope, url, method, body, reply }).is_err() {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "worker gone").into_response();
+    let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("http://cell/");
+    let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("GET");
+    let body = v.get("body").and_then(|x| x.as_str()).unwrap_or("");
+    match run_do(&st.cx, &scope, url, method, body).await {
+        Ok((status, body)) => Response::builder().status(status).body(Body::from(body)).unwrap(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("do error: {e}")).into_response(),
     }
-    match rx.await {
-        Ok(Ok((status, body))) => Response::builder().status(status).body(Body::from(body)).unwrap(),
-        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, format!("do error: {e}")).into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "no reply").into_response(),
-    }
-}
-
-/// Resolve `scope`'s owner and proxy the fetch there. Caches scope→addr; on a
-/// proxy failure it evicts and re-resolves once (the owner may have moved).
-async fn proxy_one(
-    http: &reqwest::Client, c: &Client, bucket: &str,
-    cache: &mut std::collections::HashMap<String, String>, req: &js::ProxyReq,
-) -> anyhow::Result<(u16, String)> {
-    let body = serde_json::json!({ "url": req.url, "method": req.method, "body": req.body }).to_string();
-    for attempt in 0..2 {
-        let addr = match cache.get(&req.scope) {
-            Some(a) => a.clone(),
-            None => match ownership::resolve_owner(c, bucket, &req.scope).await? {
-                Some(a) => { cache.insert(req.scope.clone(), a.clone()); a }
-                None => return Err(anyhow::anyhow!("no owner for {}", req.scope)),
-            },
-        };
-        let url = format!("http://{addr}/__do/{}", req.scope);
-        match http.post(&url).body(body.clone()).send().await {
-            Ok(r) => {
-                let status = r.status().as_u16();
-                return Ok((status, r.text().await.unwrap_or_default()));
-            }
-            Err(e) if attempt == 0 => { cache.remove(&req.scope); warn!(%e, "proxy failed; re-resolving"); }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    unreachable!()
 }
 
 #[tokio::main]
@@ -213,7 +291,6 @@ async fn main() -> anyhow::Result<()> {
     let endpoint = std::env::var("S3_ENDPOINT").unwrap_or("http://127.0.0.1:9000".into());
     let bucket = std::env::var("CELLS_BUCKET").unwrap_or("cells".into());
     let script = std::env::var("CELLS_SCRIPT").unwrap_or("cells-do-test".into());
-
     let c = s3(&endpoint).await;
 
     // --- per-node lease (the only heartbeat) ---
@@ -221,7 +298,6 @@ async fn main() -> anyhow::Result<()> {
     let cell = std::env::var("CELLS_CELL").unwrap_or_else(|_| script.clone());
     let ttl_ms: u64 = std::env::var("CELLS_TTL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
     let listen = std::env::var("CELLD_ADDR").unwrap_or("0.0.0.0:8080".into());
-    // the address peers proxy to: explicit, else the listen addr with a routable host.
     let advertise = std::env::var("CELLS_ADVERTISE")
         .unwrap_or_else(|_| listen.replace("0.0.0.0", "127.0.0.1"));
     let mut node_lease = {
@@ -232,7 +308,7 @@ async fn main() -> anyhow::Result<()> {
                 Err(e) if attempt < 30 => {
                     attempt += 1;
                     warn!(%e, attempt, "node-lease acquire failed; retrying (bucket not ready?)");
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -240,51 +316,13 @@ async fn main() -> anyhow::Result<()> {
     };
     info!(%node, "acquired node lease");
 
-    // The set of cells this node hosts (comma-sep). One node lease is the only
-    // heartbeat for all of them; the self-fence drops the whole set together.
-    let cells: Vec<String> = std::env::var("CELLS_CELLS").ok()
-        .map(|s| s.split(',').map(|x| x.trim().to_string())
-            .filter(|x| !x.is_empty()).collect())
-        .unwrap_or_else(|| vec![cell.clone()]);
-
-    // One litestream per node in directory-watch mode. For each owned cell:
-    // acquire (own.json, not renewed per-cell), then restore + activate into
-    // the watched tree — the epoch-in-prefix is the data-path fence.
     let litestream = std::env::var("LITESTREAM_BIN").unwrap_or_else(|_| "litestream".into());
     let watch = std::env::var("CELLS_WATCH").unwrap_or_else(|_| "/tmp/celld-watch".into());
-    let repl = std::sync::Arc::new(
-        replication::NodeRepl::start(&litestream, &watch, &bucket, &endpoint)?);
-    let mut resident: Vec<(String, u64, String)> = Vec::new();
-    for sc in &cells {
-        let epoch = loop {
-            match ownership::acquire_cell(&c, &bucket, sc, &node).await? {
-                Some(e) => break e,
-                None => {
-                    info!(cell = %sc, "owned by a live node; waiting for its lease to lapse");
-                    tokio::time::sleep(std::time::Duration::from_millis(ttl_ms / 2)).await;
-                }
-            }
-        };
-        let db = repl.activate(&c, &litestream, &bucket, sc, epoch, &endpoint)
-            .await?.to_string_lossy().into_owned();
-        info!(%node, cell = %sc, epoch, "acquired + activated");
-        resident.push((sc.clone(), epoch, db));
-    }
-    // scope -> current epoch. Each wake bumps it (fresh prefix), so it is shared
-    // mutable state between the wake task (writer) and the sweep (reader).
-    let epochs = std::sync::Arc::new(std::sync::Mutex::new(
-        resident.iter().map(|(s, e, _)| (s.clone(), *e))
-            .collect::<std::collections::HashMap<String, u64>>()));
+    let repl = Arc::new(replication::NodeRepl::start(&litestream, &watch, &bucket, &endpoint)?);
 
     let (manifest, src) = load_deploy(&c, &bucket, &script).await?;
     info!(script = %script, version = %manifest.version, main = %manifest.main_module,
           do_classes = ?manifest.do_classes, "loaded deploy from bucket");
-
-    // The isolate is !Send: run all JS on one dedicated OS thread, fed by a
-    // channel. This is the shape a real cell host takes (one thread per cell,
-    // or a small pool), so it is worth establishing now.
-    let (tx, rx) = mpsc::channel::<Job>();
-    // binding name -> DO class name, from wrangler metadata
     let bindings: Vec<(String, String)> = manifest.raw_metadata
         .get("bindings").and_then(|v| v.as_array())
         .map(|a| a.iter()
@@ -294,96 +332,79 @@ async fn main() -> anyhow::Result<()> {
                 b.get("class_name")?.as_str()?.to_string())))
             .collect())
         .unwrap_or_default();
-    let do_classes = manifest.do_classes.clone();
-    let resident_ = resident.clone();
-    let owned: Vec<String> = resident.iter().map(|(s, _, _)| s.clone()).collect();
-    let node_ = node.clone();
 
-    thread::spawn(move || {
-        js::Engine::init();
-        asyncrt::init(); // host async runtime for fetch/timers/proxy on this thread
-        for (sc, _, db) in &resident_ {
-            if let Err(e) = storage::open(sc, db) {
-                warn!(%e, cell = %sc, "storage open failed"); return;
+    js::Engine::init(); // V8 global init — ONCE per process, before any isolate
+
+    let cx = Arc::new(Ctx {
+        c: c.clone(), repl: repl.clone(), http: reqwest::Client::new(),
+        registry: Mutex::new(HashMap::new()), epochs: Mutex::new(HashMap::new()),
+        owner_cache: Mutex::new(HashMap::new()),
+        bucket: bucket.clone(), endpoint: endpoint.clone(), litestream: litestream.clone(),
+        node: node.clone(), advertise: advertise.clone(),
+        src, do_classes: manifest.do_classes.clone(), bindings,
+    });
+
+    // Worker pool (stateless tier — scale with CELLS_WORKERS).
+    let n_workers: usize = std::env::var("CELLS_WORKERS").ok()
+        .and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(2);
+    let workers = Arc::new(WorkerPool {
+        txs: (0..n_workers).map(|_| spawn_worker(&cx)).collect(),
+        next: AtomicUsize::new(0),
+    });
+    info!(n_workers, "worker pool up");
+
+    // Pre-activate the configured cell set (CELLS_CELLS; empty ⇒ pure on-demand).
+    let cells: Vec<String> = std::env::var("CELLS_CELLS")
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+        .unwrap_or_else(|_| vec![cell.clone()]);
+    for sc in &cells {
+        let epoch = loop {
+            match ownership::acquire_cell(&c, &bucket, sc, &node).await? {
+                Some(e) => break e,
+                None => {
+                    info!(cell = %sc, "owned by a live node; waiting for its lease to lapse");
+                    tokio::time::sleep(Duration::from_millis(ttl_ms / 2)).await;
+                }
             }
-            js::touch(sc); js::mark_resident(sc, true);
-        }
-        let mut worker = match js::Worker::load(&src, &do_classes, &bindings, &owned, &node_) {
-            Ok(w) => w,
-            Err(e) => { warn!(%e, "worker failed to load"); return; }
         };
-        info!(cells = ?owned, "worker loaded; serving fetch");
-        for job in rx {
-            match job {
-                Job::Fetch { url, method, body, reply } => { let _ = reply.send(worker.fetch(&url, &method, &body)); }
-                Job::Alarm { scope, retry, reply } => { let _ = reply.send(worker.fire_alarm(&scope, retry)); }
-                Job::DoFetch { scope, url, method, body, reply } => { let _ = reply.send(worker.dispatch_to(&scope, &url, &method, &body)); }
-                Job::Hibernate { scope, reply } => { worker.evict(&scope); storage::close(&scope); js::mark_resident(&scope, false); let _ = reply.send(()); }
-                Job::Activate { scope, db_path, reply } => { let _ = storage::open(&scope, &db_path); js::touch(&scope); js::mark_resident(&scope, true); let _ = reply.send(()); }
-                Job::MarkRemote { scope, reply } => { worker.mark_remote(&scope); let _ = reply.send(()); }
-            }
-        }
-    });
+        let db = repl.activate(&c, &litestream, &bucket, sc, epoch, &endpoint)
+            .await?.to_string_lossy().into_owned();
+        cx.epochs.lock().unwrap().insert(sc.clone(), epoch);
+        cx.registry.lock().unwrap().insert(sc.clone(), spawn_cell(sc, &db, &cx));
+        info!(%node, cell = %sc, epoch, "acquired + activated");
+    }
 
-    // cross-node proxy task: the JS thread's __remote_fetch op hands off here.
-    // Resolves the owner from the bucket (cached) and HTTP-proxies the fetch.
-    let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<js::ProxyReq>();
-    js::set_proxy_tx(ptx);
-    let pc = c.clone();
-    let pbucket = bucket.clone();
+    // DO-call router: the Worker isolates' `__do_call` op hands off here.
+    let (dtx, mut drx) = tokio::sync::mpsc::unbounded_channel::<js::DoCallReq>();
+    js::set_do_call_tx(dtx);
+    let rcx = cx.clone();
     tokio::spawn(async move {
-        let http = reqwest::Client::new();
-        let mut cache = std::collections::HashMap::new();
-        while let Some(req) = prx.recv().await {
-            let res = proxy_one(&http, &pc, &pbucket, &mut cache, &req).await;
-            let _ = req.reply.send(res);
+        while let Some(req) = drx.recv().await {
+            let cx_ = rcx.clone();
+            tokio::spawn(async move {
+                let res = run_do(&cx_, &req.scope, &req.url, &req.method, &req.body).await;
+                let _ = req.reply.send(res);
+            });
         }
     });
 
-    // wake task: the JS thread's ensure_resident hands a hibernated scope here.
-    // Restore into the (retained) epoch prefix and reply with the db path; the
-    // JS thread reopens storage. litestream re-registers the file on its own.
-    let (atx, mut arx) = tokio::sync::mpsc::unbounded_channel::<js::ActivateReq>();
-    js::set_activate_tx(atx);
-    let (ac, arepl, abucket, aep, alts, anode) =
-        (c.clone(), repl.clone(), bucket.clone(), endpoint.clone(),
-         litestream.clone(), node.clone());
-    let aepochs = epochs.clone();
-    tokio::spawn(async move {
-        while let Some(req) = arx.recv().await {
-            // bump to a fresh epoch so litestream registers a brand-new prefix
-            let ep = match ownership::bump_epoch(&ac, &abucket, &req.scope, &anode).await {
-                Ok(e) => { aepochs.lock().unwrap().insert(req.scope.clone(), e); e }
-                Err(e) => { warn!(%e, scope = %req.scope, "wake: epoch bump failed"); let _ = req.reply.send(Err(e.to_string())); continue; }
-            };
-            let res = arepl.activate(&ac, &alts, &abucket, &req.scope, ep, &aep).await
-                .map(|p| p.to_string_lossy().into_owned())
-                .map_err(|e| e.to_string());
-            if res.is_ok() { info!(scope = %req.scope, epoch = ep, "woke cell"); }
-            let _ = req.reply.send(res);
-        }
-    });
-
-    // eviction sweep: hibernate cells idle past the threshold — drop the isolate
-    // instance + storage (via the JS thread), then release replication. Ownership
-    // is retained, so a later request wakes the cell via the task above. This is
-    // what turns the ~2.5MB/active-db wall into the sheet's hibernated density.
+    // Eviction sweep: hibernate cells idle past the threshold — shut the isolate
+    // thread, release replication. A later request re-activates (fresh epoch).
     let idle_evict_s: u64 = std::env::var("CELLS_IDLE_EVICT_S")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(300);
-    let (sweep_tx, srepl, sepochs) = (tx.clone(), repl.clone(), epochs.clone());
+    let scx = cx.clone();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
             tick.tick().await;
-            let scopes: Vec<(String, u64)> =
-                sepochs.lock().unwrap().iter().map(|(s, e)| (s.clone(), *e)).collect();
-            for (scope, epoch) in scopes {
+            let scopes: Vec<String> = scx.registry.lock().unwrap().keys().cloned().collect();
+            for scope in scopes {
                 let idle = js::idle_secs(&scope).unwrap_or(0);
-                if idle < idle_evict_s || !js::resident_hint(&scope) { continue; }
-                let (reply, rx) = tokio::sync::oneshot::channel();
-                if sweep_tx.send(Job::Hibernate { scope: scope.clone(), reply }).is_err() { break; }
-                let _ = rx.await;
-                if let Err(e) = srepl.hibernate(&scope, epoch).await {
+                if idle < idle_evict_s { continue; }
+                let epoch = scx.epochs.lock().unwrap().get(&scope).copied().unwrap_or(1);
+                let Some(cell) = scx.registry.lock().unwrap().remove(&scope) else { continue };
+                let _ = cell.tx.send(CellJob::Shutdown);
+                if let Err(e) = scx.repl.hibernate(&scope, epoch).await {
                     warn!(%e, %scope, "hibernate replication release failed");
                 }
                 info!(%scope, idle_s = idle, "hibernated (idle)");
@@ -391,12 +412,9 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    // renew/fence loop — evaluate the fence more often than we renew
-    // (p0/P0D-PROTOCOL.md: overshoot is bounded by the eval interval)
-    // node-lease heartbeat + self-fence. Evaluate the fence more often than we
-    // renew (overshoot bounded by the eval interval, p0/P0D-PROTOCOL.md).
+    // node-lease heartbeat + self-fence (evaluate more often than we renew).
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(ttl_ms / 5));
+        let mut tick = tokio::time::interval(Duration::from_millis(ttl_ms / 5));
         let mut since_renew = std::time::Instant::now();
         loop {
             tick.tick().await;
@@ -418,42 +436,10 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/__do/:scope", any(do_handle))
         .fallback(any(handle))
-        .with_state(AppState {
-            tx: tx.clone(), c: c.clone(), repl: repl.clone(), epochs: epochs.clone(),
-            bucket: bucket.clone(), endpoint: endpoint.clone(),
-            litestream: litestream.clone(), node: node.clone(), advertise: advertise.clone(),
-        });
+        .with_state(AppState { workers, cx });
     let l = tokio::net::TcpListener::bind(&listen).await?;
     info!("celld serving {script} on {listen} (advertise {advertise})");
-    // alarm scheduler: poll the cell's SQLite for a due alarm, dispatch alarm()
-    // to the JS thread; on success delete it (unless the handler re-armed), on
-    // failure retry with backoff (DO's at-least-once contract). The owner node
-    // is the only one running this, so no cross-node double-fire.
-    let alarm_tx = tx.clone();
-    let adbs: Vec<(String, alarmdb::AlarmDb)> = resident.iter()
-        .map(|(sc, _, db)| Ok((sc.clone(), alarmdb::AlarmDb::open(db)?)))
-        .collect::<anyhow::Result<_>>()?;
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
-        loop {
-            tick.tick().await;
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
-            for (_, adb) in &adbs {
-                if let Some((scope, retry)) = adb.next_due(now) {
-                    let (reply, rx) = tokio::sync::oneshot::channel();
-                    if alarm_tx.send(Job::Alarm { scope: scope.clone(), retry, reply }).is_ok() {
-                        match rx.await {
-                            Ok(Ok(())) => { info!(%scope, "alarm fired"); adb.clear_if_due(&scope, now); }
-                            _ => { warn!(%scope, retry, "alarm failed; backing off"); adb.bump(&scope, now); }
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    // repl must outlive serving (its Drop kills the node litestream)
-    let _keep = repl;
+    let _keep = repl; // its Drop kills the node litestream
     axum::serve(l, app).await?;
     Ok(())
 }

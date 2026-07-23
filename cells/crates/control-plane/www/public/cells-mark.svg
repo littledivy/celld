@@ -1,6 +1,6 @@
-<svg width="850" height="850" viewBox="0 0 850 850" xmlns="http://www.w3.org/2000/svg" aria-label="Five equal-length horizontal bars stacked with equal gaps, solid at their right edge and fading to transparent toward the left — stylized speed lines reading as motion trailing to the right.">
+<svg width="600" height="450" viewBox="150 200 600 450" xmlns="http://www.w3.org/2000/svg" aria-label="Five equal-length horizontal bars stacked with equal gaps, solid at their right edge and fading to transparent toward the left — stylized speed lines reading as motion trailing to the right.">
   <title>Cells — speed-lines mark</title>
-  <desc>Five equal-length horizontal bars on an 850x850 canvas, snapped to a 50-unit grid. Each bar spans x=150 to x=750 and is 50 units tall with 50-unit gaps; the stack is centred with 200 units of vertical padding. A single left-to-right gradient fades the bars from transparent at the left to solid #577B63 at the right.</desc>
+  <desc>Five equal-length horizontal bars snapped to a 50-unit grid, filling the viewBox. Each bar spans x=150 to x=750 and is 50 units tall with 50-unit gaps. A single left-to-right gradient fades the bars from transparent at the left to solid #577B63 at the right.</desc>
 
   <defs>
     <linearGradient id="fade" gradientUnits="userSpaceOnUse" x1="150" y1="0" x2="750" y2="0">

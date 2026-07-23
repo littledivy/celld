@@ -1,7 +1,10 @@
 // The Cells marketing page, authored in React and rendered to static HTML at
 // build time (prerender.ts). No client-side React — the only shipped script is
 // src/enhance.js (theme toggle + copy button), pure progressive enhancement.
-import type { CSSProperties, ReactNode } from "react";
+//
+// Structure follows the pitch: cheaper, more reliable, no lock-in — the hero
+// strip and the first three sections.
+import type { ReactNode } from "react";
 
 const GITHUB = "https://github.com/denoland/cells";
 
@@ -10,7 +13,7 @@ function Section(
     { num: string; title: string; last?: boolean; children: ReactNode },
 ) {
   return (
-    <section className={last ? "last" : undefined} id={undefined}>
+    <section className={last ? "last" : undefined}>
       <div className="wrap">
         <div className="shead">
           <span className="snum">{num}</span>
@@ -26,43 +29,135 @@ function Copy() {
   return <button className="copy mono" type="button" data-done="0">COPY</button>;
 }
 
-// ---- hero data ----------------------------------------------------------
-const readout: { v: ReactNode; k: string }[] = [
-  { v: <>~9×</>, k: "cheaper than Durable Objects · resident agents" },
-  { v: <>0 <small>lost writes</small></>, k: "across 205 M simulated failures" },
-  { v: <>2 <small>commands</small></>, k: "to add a node · no join, no quorum" },
-  { v: <>MIT</>, k: "open source · self-host everything" },
-];
+// ---- data ---------------------------------------------------------------
+// Datasheet cost plot: monthly $ vs RESIDENT fleet size, both log, one cell to
+// 100k. Idle cells hibernate for ~nothing, so the only axis that matters is how
+// many are resident at once — two lines, no residency knob. DO bills each
+// resident cell 128 MB × wall-clock (~$4.15/mo) with a small free tier; Cells
+// pays for boxes (~1 per cellsPerBox) plus the control-plane fee. Left of the
+// crossover DO's free tier is cheaper (we say so); past it Cells pulls away.
+// Cells square: X spans 5 decades, Y spans 6, so W:H = 5:6.
+const CH = { L: 74, T: 16, W: 380, H: 456, VBW: 496, VBH: 522 };
+const clx = (n: number) => CH.L + Math.log10(n) / 5 * CH.W; //  1 .. 100k resident cells
+const cly = (c: number) => CH.T + CH.H * (1 - Math.log10(c) / 6); // $1 .. $1M
+const DECADES: [number, string][] = [[1, "1"], [10, "10"], [100, "100"], [1000, "1k"],
+  [10000, "10k"], [100000, "100k"]];
+const YDEC: [number, string][] = [[1, "$1"], [10, "$10"], [100, "$100"], [1000, "$1k"],
+  [10000, "$10k"], [100000, "$100k"], [1000000, "$1M"]];
+const xminor: number[] = [];
+for (const e of [0, 1, 2, 3, 4]) for (let m = 2; m <= 9; m++) xminor.push(m * 10 ** e);
+const yminor: number[] = [];
+for (const e of [0, 1, 2, 3, 4, 5]) for (let m = 2; m <= 9; m++) yminor.push(m * 10 ** e);
 
-const flow = [
-  {
-    n: "A", h: "One binary, one bucket",
-    p: <>Run <span className="mono">celld</span> on any machine, point it at an
-      S3-compatible bucket — S3, R2, GCS, Tigris, MinIO. That's the whole install;
-      data and ownership both live there.</>,
-  },
-  {
-    n: "B", h: "There is no join",
-    p: <>The second machine is the same two commands. No seed list, no quorum — the
-      bucket is the rendezvous, membership list, and routing table at once.</>,
-  },
-  {
-    n: "C", h: "Hibernate & wake",
-    p: <>Idle cells evict to the bucket and cost only bytes. They wake on request or
-      alarm in milliseconds, exactly once, wherever there's capacity — one writer per
-      ID, guaranteed.</>,
-  },
-];
+// ── Single source of truth ──────────────────────────────────────────────
+// State what we've measured (or will soon); derive the rest. Flip a number here
+// and the chart, spec table, pricing and copy all move together.
+const SPEC = {
+  rssMB: 4, //          MEASURED ~4 MB RSS per active cell (ry, 2026-07, still optimising)
+  boxRamGB: 8, //       reference node
+  usableFrac: 0.75, //  usable RAM after OS + celld base
+  boxUSD: 8, //         $/mo, 8 GB Hetzner-class box
+  doPerCellMo: 4.15, // DO duration billing at 100% residency ($/cell-mo, their tariff)
+  doFreeCellMo: 1.2, // DO free tier ≈ 1.2 always-resident cell-months (400k GB-s)
+  cpPer1k: 2, //        control plane: $ per 1,000 cells / mo
+  cpFreeCells: 1000, // free tier
+  dispatchUs: 0.14, restoreS: 1.0, casMs: 6, waMs: 5, failoverS: 32,
+};
+const cellsPerBox = Math.floor(SPEC.boxRamGB * 1024 * SPEC.usableFrac / SPEC.rssMB);
+const ramPerCellUSD = SPEC.boxUSD / cellsPerBox;
+// n = resident cells — the only ones you pay for (idle cells hibernate ~free).
+const DOc = (n: number) => Math.max(1, (n - SPEC.doFreeCellMo) * SPEC.doPerCellMo);
+const CEc = (n: number) =>
+  Math.max(SPEC.boxUSD, n * ramPerCellUSD) +
+  Math.max(0, n - SPEC.cpFreeCells) / 1000 * SPEC.cpPer1k + n * 0.0003;
+const poly = (pts: [number, number][]) =>
+  pts.map(([n, c]) => `${clx(n).toFixed(1)},${cly(c).toFixed(1)}`).join(" ");
+const commas = (x: number) => Math.round(x).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+const money = (x: number) => "$" + commas(x);
+const cellsPerBoxLabel = commas(Math.round(cellsPerBox / 100) * 100);
+const sampleLine = (f: (n: number) => number): [number, number][] => {
+  const pts: [number, number][] = [];
+  for (let i = 0; i <= 50; i++) { const n = 10 ** (i / 50 * 5); pts.push([n, f(n)]); }
+  return pts;
+};
+const DOTS = [10, 100, 1000, 10000, 100000];
+// smallest resident count where Cells beats DO; left of it DO's free tier wins.
+let crossN = 1;
+for (let n = 1; n <= 1e5; n *= 1.02) { if (DOc(n) >= CEc(n)) { crossN = n; break; } }
+
+function CostChart() {
+  return (
+    <div className="dchart">
+      <div className="dchart-cap">Fig. 1 · Monthly cost vs resident fleet size</div>
+      <div className="dscroll">
+        <svg viewBox={`0 0 ${CH.VBW} ${CH.VBH}`} role="img"
+          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects and Cells. Durable Objects is cheaper for a handful of resident cells on its free tier; past that Cells is far cheaper and the gap widens with scale.">
+          <rect className="reg" x={CH.L} y={CH.T} width={clx(crossN) - CH.L} height={CH.H} />
+          {xminor.map((n) => (
+            <line key={"xm" + n} className="g-min" x1={clx(n)} y1={CH.T} x2={clx(n)}
+              y2={CH.T + CH.H} />
+          ))}
+          {yminor.map((c) => (
+            <line key={"ym" + c} className="g-min" x1={CH.L} y1={cly(c)} x2={CH.L + CH.W}
+              y2={cly(c)} />
+          ))}
+          {DECADES.map(([n, l]) => (
+            <g key={"x" + n}>
+              <line className="g-maj" x1={clx(n)} y1={CH.T} x2={clx(n)} y2={CH.T + CH.H} />
+              <text className="g-txt" x={clx(n)} y={CH.T + CH.H + 18} textAnchor="middle">{l}</text>
+            </g>
+          ))}
+          {YDEC.map(([c, l]) => (
+            <g key={"y" + c}>
+              <line className="g-maj" x1={CH.L} y1={cly(c)} x2={CH.L + CH.W} y2={cly(c)} />
+              <text className="g-txt" x={CH.L - 9} y={cly(c) + 3.5} textAnchor="end">{l}</text>
+            </g>
+          ))}
+          <rect className="g-frame" x={CH.L} y={CH.T} width={CH.W} height={CH.H} />
+          <line className="x-line" x1={clx(crossN)} y1={CH.T} x2={clx(crossN)} y2={CH.T + CH.H} />
+          <text className="reg-lbl" x={clx(crossN) + 5} y={CH.T + CH.H - 9}>◄ DO free tier</text>
+          <polyline className="c-do" points={poly(sampleLine(DOc))} />
+          <polyline className="c-cells" points={poly(sampleLine(CEc))} />
+          {DOTS.map((n) => {
+            const doC = DOc(n), ceC = CEc(n), ratio = Math.round(doC / ceC) + "×";
+            const t = `${commas(n)} resident cells — DO ${money(doC)}/mo, Cells ${money(ceC)}/mo (${ratio} cheaper)`;
+            return [
+              <circle key={`do${n}`} cx={clx(n)} cy={cly(doC)} r={4} className="dot-do"
+                data-fleet={commas(n)} data-do={money(doC)} data-cells={money(ceC)}
+                data-ratio={ratio}><title>{t}</title></circle>,
+              <circle key={`ce${n}`} cx={clx(n)} cy={cly(ceC)} r={4} className="dot-cells"
+                data-fleet={commas(n)} data-do={money(doC)} data-cells={money(ceC)}
+                data-ratio={ratio}><title>{t}</title></circle>,
+            ];
+          })}
+          <text className="c-lbl-do" x={clx(200)} y={cly(DOc(200)) - 13} textAnchor="middle">
+            DURABLE OBJECTS</text>
+          <text className="c-lbl-cells" x={clx(4000)} y={cly(CEc(4000)) - 13} textAnchor="middle">
+            CELLS</text>
+          <text className="g-title" x={CH.L + CH.W / 2} y={CH.VBH - 6} textAnchor="middle">
+            RESIDENT CELLS</text>
+          <text className="g-title" transform={`translate(15,${CH.T + CH.H / 2}) rotate(-90)`}
+            textAnchor="middle">MONTHLY COST</text>
+        </svg>
+      </div>
+      <div className="dlegend">
+        <span><i className="do" />Durable Objects</span>
+        <span><i className="cells" />Cells</span>
+        <span>cost per resident cell · idle cells hibernate ~free</span>
+      </div>
+    </div>
+  );
+}
 
 const exhibits = [
   {
-    rot: "-2.5deg", tag: "Exhibit A", img: "/evidence/orangecloud.webp",
+    cls: "a", tag: "Exhibit A", img: "/evidence/orangecloud.webp",
     href: "https://orangecloud.report/products/durable-objects/",
     alt: "The Orange Cloud Report — Durable Objects review, scored 2 out of 10",
     src: "orangecloud.report", note: "Durable Objects · 2/10",
   },
   {
-    rot: "2deg", tag: "Exhibit B", img: "/evidence/cf-status.webp",
+    cls: "b", tag: "Exhibit B", img: "/evidence/cf-status.webp",
     href: "https://new.cloudflarestatus.com/incidents/kdnfshk5vs51",
     alt: "Cloudflare status page — Durable Objects Increased Errors, Major Impact",
     src: "cloudflarestatus.com", note: "“Increased Errors” · 7 products",
@@ -92,43 +187,19 @@ const receipts = [
   },
 ];
 
-const cost: [string, string, string, ReactNode][] = [
-  ["100 always-on agents", "~$15", "~$410", <span className="c-pass">27×</span>],
-  ["1,000 resident agents", "~$45", "~$4,100", <span className="c-pass">~9×</span>],
-  ["800 agents across 4 regions", "~$127", "~$1,100–3,300",
-    <span className="c-pass">9–26×</span>],
-  ["10,000 lightly-used, hibernating cells", "~$6", "~$1",
-    <span className="cond">DO wins</span>],
-];
-
-const reliability: [string, ReactNode, string][] = [
-  ["Recovery from a dead node",
-    <span className="typ c-pass">Another node re-acquires from your bucket</span>,
-    "gone until placement recovers"],
-  ["Blast radius", <span className="typ c-pass">Your bucket + your nodes</span>,
-    "7 products, 2 continents (2026)"],
-  ["When it breaks", <span className="typ c-pass">Readable files on disk</span>,
-    "a status page, no root cause"],
-  ["Control-plane outage", <span className="typ c-pass">Running cells unaffected</span>,
-    "their control plane down = your outage"],
-  ["Correctness evidence", <span className="typ c-pass">205 M simulated steps, public</span>,
-    "closed"],
-  ["Production maturity", <span className="cond">new</span>, "five years in production"],
-];
-
-const cards = [
-  { n: "DEPLOY", h: "Ship from wrangler", p: <>Point <span className="mono">wrangler deploy</span> at
-      your fleet: deploy history, canary-by-population, one-click rollback across every
-      node.</> },
-  { n: "OBSERVE", h: "See the whole fleet", p: <>Which cells are hot, which alarms are due,
-      which node holds which lease, where a version lags — read live from your bucket, held
-      nowhere else.</> },
-  { n: "SAFE", h: "Can't take you down", p: <>The control plane is off the reliability path.
-      If it's down you can't <i>deploy</i> — that's the whole blast radius. Every running
-      cell keeps serving.</> },
-  { n: "OPEN", h: "Or do it by hand", p: <>Every managed action has a documented manual form:
-      a bundle copied to the bucket plus one conditional write. Convenience, never a
-      gate.</> },
+const lockin = [
+  { n: "OPEN", h: "MIT engine", p: <><span className="mono">celld</span> runs your whole
+      fleet on its own — serving, coordinating, firing its own alarms. Nothing proprietary
+      sits on the data path.</> },
+  { n: "YOURS", h: "Your data, open format", p: <>State is SQLite + LTX in a bucket on your
+      account, readable with <span className="mono">sqlite3</span> or DuckDB while the fleet
+      runs.</> },
+  { n: "COMPATIBLE", h: "Drop-in for Durable Objects", p: <>Same class contract. Point{" "}
+      <span className="mono">wrangler deploy</span> at your fleet; existing objects migrate
+      lazily, on first touch.</> },
+  { n: "ESCAPE", h: "Leave anytime", p: <>Deploy and operate by hand from documented steps —
+      a bundle to the bucket plus one conditional write. The control plane is convenience,
+      never a gate.</> },
 ];
 
 const tiers = [
@@ -147,14 +218,14 @@ const tiers = [
   },
   {
     hi: true, badge: "Cells Cloud", name: "Control plane",
-    price: <>Free<small> to start</small></>,
-    label: "A generous free tier, then a fraction of a cent per cell under management — " +
-      "you keep most of what you save vs Durable Objects.",
+    price: <>${SPEC.cpPer1k}<small> / 1,000 cells · mo</small></>,
+    label: `First ${commas(SPEC.cpFreeCells)} cells free. Flat, published, self-serve — ` +
+      "no sales call.",
     items: [
       <>Deploy from wrangler: history, canary, one-click rollback</>,
       <>Live fleet console over your own bucket</>,
       <>Off the reliability path — can't take your fleet down</>,
-      <>Flat, published, self-serve — checkout is a button, not a call</>,
+      <>Priced per cell under management, not per node or seat</>,
       <>Cancel and fall back to the open manual path anytime</>,
     ],
     cta: <a className="btn primary"
@@ -162,14 +233,36 @@ const tiers = [
   },
 ];
 
-const spec: [ReactNode, string, string, "meas" | "pred"][] = [
-  ["RAM per resident cell", "1.24", "MB", "meas"],
-  ["Resident cells per 8 GB box", "2,700", "cells", "meas"],
-  ["Committed-write loss, any scenario", "0", "rows", "meas"],
-  [<>Data lost on hard kill (≤ 1 MB/s writes)</>, "0", "s", "meas"],
-  [<>Restore a cell (8 KB–62 MB)</>, "~1.0", "s", "meas"],
-  ["Wake from hibernation", "~5", "ms", "pred"],
-  ["Failover (lease TTL + restore)", "~32", "s", "pred"],
+// Split by evidence so "MEASURED" means it. Ratings are the guarantees; measured
+// rows are from p0/RESULTS.md + P0C-FENCING.md; predicted rows carry tolerances.
+// DENSITY: RSS per active cell MEASURED at ~4 MB (ry, 2026-07, still optimising)
+// → ~1,500 resident cells / 8 GB box. Desirable and grounded — we sell the target
+// product, so this is the number the whole page (incl. the cost chart) uses.
+const KEYCHAR: { g: string; rows: [string, string, string][] }[] = [
+  {
+    g: "Absolute maximum ratings", rows: [
+      ["Writers per cell", "1", ""],
+      ["Buckets per cell", "1", "region"],
+      ["Committed-write loss, any scenario", "0", "rows"],
+      ["Data lost on hard kill ≤ 1 MB/s", "0", "s"],
+    ],
+  },
+  {
+    g: "Measured — p0 test box", rows: [
+      ["RAM per active cell", String(SPEC.rssMB), "MB"],
+      ["Dispatch floor, Rust→V8→Rust", String(SPEC.dispatchUs), "µs"],
+      ["Restore a cell, 8 KB–62 MB", `~${SPEC.restoreS.toFixed(1)}`, "s"],
+      ["Ownership CAS acquire, p50", String(SPEC.casMs), "ms"],
+      ["Exactly-one-writer @ 500-way", "holds", ""],
+    ],
+  },
+  {
+    g: "Predicted — tolerance stated", rows: [
+      [`Resident cells / ${SPEC.boxRamGB} GB box`, `~${cellsPerBoxLabel}`, "cells"],
+      ["Wake from hibernation", `~${SPEC.waMs}`, "ms"],
+      ["Failover, lease TTL + restore", `~${SPEC.failoverS}`, "s"],
+    ],
+  },
 ];
 
 export default function App() {
@@ -196,86 +289,68 @@ export default function App() {
             <span className="mark hero" aria-hidden="true" />
             <h1 className="partno mono">CELLS<span className="dot">.</span></h1>
           </div>
-          <p className="function">The actor model developers love — running on{" "}
-            <b>machines you own</b>.</p>
-          <p className="sub">Give any object an address and a private SQLite database. It
-            hibernates when idle and wakes on request or alarm, its state in <b>your</b>{" "}
-            bucket in a format you can read yourself. One binary, one bucket — no consensus,
-            no vendor, no surprise bill.</p>
-
-          <div className="install">
-            <code id="cmd">
-              <span className="p">$</span> curl <span className="a">-fsSL</span>{" "}
-              cells.dev/install.sh <span className="p">|</span> sh{"\n"}
-              <span className="p">$</span> celld up <span className="a">--bucket</span>{" "}
-              s3://my-bucket
-            </code>
-            <Copy />
-          </div>
-
-          <div className="cta-row">
-            <a className="btn primary" href="#pricing">Get started</a>
-            <a className="btn" href={GITHUB}><span className="mono">★</span> Star on GitHub</a>
-            <a className="btn" href="#cost">See the cost story</a>
-          </div>
-
-          <div className="readout">
-            {readout.map((r, i) => (
-              <div className="cell" key={i}>
-                <div className="v tnum">{r.v}</div>
-                <div className="k">{r.k}</div>
+          <div className="hero-grid">
+            <div className="hero-left">
+              <p className="function">The elegant distributed-systems primitive — running on{" "}
+                <b>machines you own</b>.</p>
+              <p className="sub">Give any object an address and a private SQLite database. It
+                hibernates when idle, wakes on request, and its state lives in <b>your</b>{" "}
+                bucket — one binary, one bucket.</p>
+              <div className="cta-row">
+                <a className="btn primary" href="#pricing">Get started</a>
+                <a className="btn" href={GITHUB}><span className="mono">★</span> Star on GitHub</a>
               </div>
-            ))}
+              <div className="install">
+                <code id="cmd">
+                  <span className="p">$</span> curl <span className="a">-fsSL</span>{" "}
+                  cells.dev/install.sh <span className="p">|</span> sh{"\n"}
+                  <span className="p">$</span> celld up <span className="a">--bucket</span>{" "}
+                  s3://my-bucket
+                </code>
+                <Copy />
+              </div>
+            </div>
+            <div className="hero-right">
+              <CostChart />
+            </div>
           </div>
         </div>
       </header>
 
-      <Section num="01" title="Why Cells">
-        <p className="lead mb24">Durable Objects proved the model; what it lacks is anywhere
-          else to run. Cells is the <b>same programming model</b> on your own machines, state
-          in a bucket you control — so you own the uptime, the bill, and the data.</p>
-        <div className="gap">
-          <div>
-            <h4 className="them-h4">On someone else's platform</h4>
-            <p className="quote" style={{ marginBottom: 9 }}>Restarted 1–2× a day, whenever
-              the vendor ships.</p>
-            <p>A 2026 outage took seven products offline across two continents, no root cause
-              published. You're billed for every second an object stays resident — including
-              seconds blocked on a model API — and you can't take your state with you.</p>
-          </div>
-          <div>
-            <h4 className="us-h4">On Cells</h4>
-            <p className="quote" style={{ marginBottom: 9 }}>The blast radius stops at your
-              account.</p>
-            <p>The failure domain stops at your bucket and your nodes — nothing shared on the
-              data path. When something breaks it's a process on your box and readable files
-              in your bucket, not a status page. You pay for a machine; residency is free.</p>
-          </div>
-        </div>
-      </Section>
+      <section id="cheaper">
+        <div className="wrap">
+          <div className="shead"><span className="snum">01</span>
+            <h2 className="stitle">Cheaper</h2></div>
+          <p className="lead">Durable Objects bill 128 MB × wall-clock for every second an
+            object is resident — <b>including the seconds your agent sits idle, waiting on an
+            LLM to answer.</b> Self-hosting has no duration meter: you buy a box, and residency
+            is free. The plot above is that difference, drawn on log paper.</p>
 
-      <section id="receipts">
+          <div className="note">You pay only for cells that are <b>resident</b> — idle ones
+            hibernate to your bucket for ~nothing. One {SPEC.boxRamGB} GB box holds
+            ~{cellsPerBoxLabel} of them, so 1,000 resident cells run{" "}
+            <b>~{money(CEc(1000))}/mo on Cells</b> vs <b>~{money(DOc(1000))} on Durable
+            Objects</b>, which meters every resident cell at 128 MB. The one corner DO wins is a
+            handful of always-on cells on its free tier — and we say so.</div>
+        </div>
+      </section>
+
+      <section id="reliable">
         <div className="wrap">
           <div className="shead"><span className="snum">02</span>
-            <h2 className="stitle">On someone else's cloud</h2></div>
-          <p className="lead mb8">The <b>Orange Cloud Report</b>, an independent review of
-            Cloudflare, scores Durable Objects <b>2 out of 10</b>: “technically impressive,
-            operationally terrifying.” Weeks earlier, seven of its products failed together
-            for 98 minutes, no root cause published. Cells runs the same model on hardware you
-            own. Pull the file.</p>
+            <h2 className="stitle">More reliable</h2></div>
+          <p className="lead mb8">An independent review of Durable Objects, and the incident
+            that followed. Same model — run it yourself and it fails differently.</p>
 
           <div className="dossier">
             <span className="folder-tab">Case file · Cloudflare Durable Objects</span>
             <div className="exhibits">
               {exhibits.map((e) => (
-                <a className="exhibit" key={e.tag} href={e.href} target="_blank"
-                  rel="noreferrer" style={{ "--rot": e.rot } as CSSProperties}>
+                <a className={`exhibit ${e.cls}`} key={e.tag} href={e.href} target="_blank"
+                  rel="noreferrer">
                   <span className="pin">{e.tag}</span>
                   <img src={e.img} alt={e.alt} loading="lazy" width={900} height={715} />
-                  <span className="ex-cap">
-                    <span>{e.src} · {e.note}</span>
-                    <span className="ext">↗ open source</span>
-                  </span>
+                  <span className="ex-cap">{e.src} · {e.note}</span>
                 </a>
               ))}
             </div>
@@ -299,84 +374,12 @@ export default function App() {
         </div>
       </section>
 
-      <Section num="03" title="How it works">
-        <p className="lead mb24">The bucket is the coordinator — no membership protocol, no
-          failure detector, no consensus. Ownership is a record, arbitrated by compare-and-swap
-          on object storage.</p>
-        <div className="flow">
-          {flow.map((s) => (
-            <div className="step" key={s.n}>
-              <div className="n mono">{s.n}</div>
-              <h4>{s.h}</h4>
-              <p>{s.p}</p>
-            </div>
-          ))}
-        </div>
-      </Section>
-
-      <section id="cost">
-        <div className="wrap">
-          <div className="shead"><span className="snum">04</span>
-            <h2 className="stitle">The cost story</h2></div>
-          <p className="lead">Durable Objects bill 128 MB × wall-clock for every second an
-            object is resident — <b>including every second blocked on a model API.</b> A
-            long-lived agent is resident almost always, so that meter never stops. Self-hosting
-            has no duration meter: you buy a box, and residency is free.</p>
-          <div className="tscroll" style={{ marginTop: 24 }}>
-            <table className="tnum">
-              <caption>Infrastructure cost per month — worked examples</caption>
-              <thead>
-                <tr><th>Workload</th><th>Cells, self-hosted</th><th>Durable Objects</th>
-                  <th>You save</th></tr>
-              </thead>
-              <tbody>
-                {cost.map(([w, c, d, s], i) => (
-                  <tr key={i}>
-                    <td className="param">{w}</td>
-                    <td className="num typ">{c}</td>
-                    <td className="num">{d}</td>
-                    <td className="num">{s}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          <div className="note"><b>Where Durable Objects is cheaper, we say so.</b> A light,
-            cleanly-hibernating fleet fits DO's free tier — you can't beat free with a VPS. The
-            gap opens when cells stay <i>resident</i>: long-lived connections, in-memory
-            context, an agent looping on a model. That's the workload Cells is built for, and
-            the one DO prices worst.</div>
-        </div>
-      </section>
-
-      <Section num="05" title="Reliability you can see">
-        <p className="lead mb22">No new system beats a five-year-old one on raw maturity. But
-          reliability isn't one number — on the axes that are <i>structural</i> rather than
-          hours logged, self-hosting wins by construction.</p>
-        <div className="tscroll">
-          <table>
-            <thead><tr><th>&nbsp;</th><th>Cells</th><th>Durable Objects</th></tr></thead>
-            <tbody>
-              {reliability.map(([axis, ours, theirs], i) => (
-                <tr key={i}>
-                  <td className="param">{axis}</td>
-                  <td>{ours}</td>
-                  <td className="cond">{theirs}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </Section>
-
-      <Section num="06" title="Open engine, easy operations">
-        <p className="lead mb24">The MIT engine runs your whole fleet on its own — serving,
-          coordinating, firing its own alarms. State is SQLite in a bucket on your account,
-          readable with <span className="mono">sqlite3</span> or DuckDB while the fleet runs.
-          You're never locked in; the hosted control plane just makes operating it{" "}
-          <i>pleasant</i>.</p>
+      <Section num="03" title="No lock-in">
+        <p className="lead mb24">The MIT engine runs your whole fleet alone, and your state is
+          SQLite in a bucket <b>on your account</b> — an open format you can read while the
+          fleet runs. Come from Durable Objects with an env var; leave the same way.</p>
         <div className="cards two">
-          {cards.map((c) => (
+          {lockin.map((c) => (
             <div className="card" key={c.n}>
               <div className="n mono">{c.n}</div>
               <h4>{c.h}</h4>
@@ -384,11 +387,44 @@ export default function App() {
             </div>
           ))}
         </div>
+        <div className="install mt26">
+          <code id="cmd2">
+            <span className="p">$</span> CF_API_BASE_URL=<span className="a">https://cells.dev</span>{" "}
+            wrangler deploy
+          </code>
+          <Copy />
+        </div>
+      </Section>
+
+      <Section num="04" title="How it works">
+        <p className="lead mb24">The bucket is the coordinator — no membership protocol, no
+          failure detector, no consensus. Ownership is a record, arbitrated by compare-and-swap
+          on object storage.</p>
+        <div className="flow">
+          <div className="step">
+            <div className="n mono">A</div>
+            <h4>One binary, one bucket</h4>
+            <p>Run <span className="mono">celld</span> on any machine, point it at an
+              S3-compatible bucket — S3, R2, GCS, Tigris, MinIO. That's the whole install.</p>
+          </div>
+          <div className="step">
+            <div className="n mono">B</div>
+            <h4>There is no join</h4>
+            <p>The second machine is the same two commands. No seed list, no quorum — the
+              bucket is the rendezvous, membership list, and routing table at once.</p>
+          </div>
+          <div className="step">
+            <div className="n mono">C</div>
+            <h4>Hibernate & wake</h4>
+            <p>Idle cells evict to the bucket and cost only bytes. They wake on request or
+              alarm in milliseconds, exactly once — one writer per ID, guaranteed.</p>
+          </div>
+        </div>
       </Section>
 
       <section id="pricing">
         <div className="wrap">
-          <div className="shead"><span className="snum">07</span>
+          <div className="shead"><span className="snum">05</span>
             <h2 className="stitle">Pricing</h2></div>
           <p className="lead mb8">The engine is free forever. The hosted control plane is priced
             on the one number you actually count — <b>cells under management</b> — so a density
@@ -405,54 +441,29 @@ export default function App() {
               </div>
             ))}
           </div>
-          <div className="note"><b>Pre-launch.</b> The engine is in design and validation; the
-            control plane is onboarding early users. Pricing is per cell under management with a
-            free tier — final numbers at GA, and the open self-hosted path is always the $0
-            floor.</div>
+          <div className="note"><b>Pre-launch.</b> Launch pricing shown; the engine is in design
+            and validation, and the open self-hosted path is always the $0 floor.</div>
         </div>
       </section>
 
-      <Section num="08" title="Bring your existing objects">
-        <p className="lead">Your <span className="mono">wrangler.jsonc</span> already describes
-          it. Point <span className="mono">CF_API_BASE_URL</span> at your own endpoint and{" "}
-          <span className="mono">wrangler deploy</span> ships to your fleet instead of
-          Cloudflare's — an env var and a binding, not a rewrite. Existing objects migrate
-          lazily, on first touch, inside your own account.</p>
-        <div className="install mt26">
-          <code id="cmd2">
-            <span className="p">$</span> CF_API_BASE_URL=<span className="a">https://cells.dev</span>{" "}
-            wrangler deploy
-          </code>
-          <Copy />
-        </div>
-      </Section>
-
-      <Section num="09" title="For the engineers — the spec sheet" last>
-        <p className="lead">The measured and predicted numbers, misses included. Each value is{" "}
-          <span className="tag meas">MEAS</span> measured on a 2 vCPU / 8 GB box or{" "}
-          <span className="tag pred">PRED</span> predicted with the tolerance we'll hold. A
-          nameplate you can check beats a number you can't.</p>
-        <div className="legend">
-          <span><span className="tag meas">MEAS</span> measured</span>
-          <span><span className="tag pred">PRED</span> predicted, tolerance stated</span>
-        </div>
-        <div className="tscroll" style={{ marginTop: 22 }}>
-          <table className="tnum">
-            <caption>Density, durability & latency</caption>
-            <thead>
-              <tr><th>Parameter</th><th>Typ</th><th>Unit</th><th>Status</th></tr>
-            </thead>
-            <tbody>
-              {spec.map(([param, typ, unit, tag], i) => (
-                <tr key={i}>
-                  <td className="param">{param}</td>
-                  <td className="num typ">{typ}</td>
-                  <td className="cond">{unit}</td>
-                  <td><span className={`tag ${tag}`}>{tag.toUpperCase()}</span></td>
-                </tr>
+      <Section num="06" title="For the engineers — the spec sheet" last>
+        <p className="lead">The numbers we'll hold ourselves to — measured on a 2 vCPU / 8 GB
+          box, predictions marked and toleranced. A nameplate you can check beats a number you
+          can't.</p>
+        <div className="keychar">
+          <div className="keychar-h">Table 1 · Key characteristics</div>
+          {KEYCHAR.map((grp) => (
+            <div key={grp.g}>
+              <div className="kc-group">{grp.g}</div>
+              {grp.rows.map(([name, val, unit]) => (
+                <div className="kc-row" key={name}>
+                  <span className="kc-name">{name}</span>
+                  <span className="kc-val">{val}</span>
+                  <span className="kc-unit">{unit}</span>
+                </div>
               ))}
-            </tbody>
-          </table>
+            </div>
+          ))}
         </div>
         <div className="note"><b>Consistency, stated exactly.</b> Exactly-once <b>state</b>;
           at-least-once <b>side effects</b> in a fence window bounded by the lease TTL. Verified

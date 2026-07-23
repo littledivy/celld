@@ -19,29 +19,15 @@ use tokio::task::JoinSet;
 /// does not own. The op hands this to the tokio runtime, which resolves the
 /// owner and HTTP-proxies the fetch, replying on `reply` (an async oneshot the
 /// async-op future awaits — the JS thread is never blocked).
-pub struct ProxyReq {
+pub struct DoCallReq {
     pub scope: String,
     pub url: String,
     pub method: String,
     pub body: String,
     pub reply: tokio::sync::oneshot::Sender<Result<(u16, String)>>,
 }
-static PROXY_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<ProxyReq>> = OnceLock::new();
-pub fn set_proxy_tx(tx: tokio::sync::mpsc::UnboundedSender<ProxyReq>) { let _ = PROXY_TX.set(tx); }
-
-/// A wake request: a dispatch hit a locally-owned cell whose db was evicted
-/// (hibernated). The async side restores it and replies with the db path; the
-/// JS thread then reopens storage. Blocks the JS thread for the ~50ms restore
-/// — safe because it runs at the dispatch boundary, never inside `run_loop`.
-pub struct ActivateReq {
-    pub scope: String,
-    pub reply: tokio::sync::oneshot::Sender<Result<String, String>>,
-}
-static ACTIVATE_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<ActivateReq>> =
-    OnceLock::new();
-pub fn set_activate_tx(tx: tokio::sync::mpsc::UnboundedSender<ActivateReq>) {
-    let _ = ACTIVATE_TX.set(tx);
-}
+static DO_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<DoCallReq>> = OnceLock::new();
+pub fn set_do_call_tx(tx: tokio::sync::mpsc::UnboundedSender<DoCallReq>) { let _ = DO_CALL_TX.set(tx); }
 
 /// Last-touch per cell (any storage op or dispatch), read by the eviction
 /// sweep. A resident cell idle past the threshold is hibernated.
@@ -55,38 +41,6 @@ pub fn touch(scope: &str) {
 }
 pub fn idle_secs(scope: &str) -> Option<u64> {
     last_use().lock().unwrap().get(scope).map(|t| t.elapsed().as_secs())
-}
-
-/// Cross-thread residency mirror (the JS thread owns the real storage map; the
-/// eviction sweep on the async side reads this to decide what to hibernate).
-static RESIDENT: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-    OnceLock::new();
-fn resident_set() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    RESIDENT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-}
-pub fn mark_resident(scope: &str, yes: bool) {
-    let mut s = resident_set().lock().unwrap();
-    if yes { s.insert(scope.to_string()); } else { s.remove(scope); }
-}
-pub fn resident_hint(scope: &str) -> bool {
-    resident_set().lock().unwrap().contains(scope)
-}
-
-/// Ensure `scope`'s storage is resident before dispatch; wake it if hibernated.
-/// Runs on the JS thread at the dispatch boundary (outside `run_loop`), so the
-/// blocking restore round-trip cannot nest a runtime.
-fn ensure_resident(scope: &str) {
-    touch(scope);
-    if storage::resident(scope) { return; }
-    let Some(tx) = ACTIVATE_TX.get() else { return };
-    let (rtx, rrx) = tokio::sync::oneshot::channel();
-    if tx.send(ActivateReq { scope: scope.to_string(), reply: rtx }).is_err() {
-        return;
-    }
-    match asyncrt::block_on(rrx) {
-        Ok(Ok(db)) => { let _ = storage::open(scope, &db); mark_resident(scope, true); }
-        other => tracing::warn!(scope, ?other, "wake: activation failed"),
-    }
 }
 
 thread_local! {
@@ -262,7 +216,7 @@ impl Worker {
     /// of a cross-node proxy hop. Bypasses the Worker's default export (which
     /// would re-route). Called on the owner node via the `/__do/<scope>` endpoint.
     pub fn dispatch_to(&mut self, scope: &str, url: &str, method: &str, body: &str) -> Result<(u16, String)> {
-        ensure_resident(scope); // wake it if it was hibernated
+        touch(scope); // host guarantees residency before dispatching here
         let context = self.context.clone();
         let s = &mut v8::HandleScope::with_context(&mut self.isolate, context.clone());
         let context = v8::Local::new(s, context);
@@ -287,27 +241,6 @@ impl Worker {
     /// `owned` stays true, so the cell still routes locally and is lazily
     /// recreated on the next dispatch (storage + replication are released on
     /// the Rust side).
-    pub fn evict(&mut self, scope: &str) {
-        self.run_snippet(&format!("delete __cell.instances[{scope:?}];"));
-    }
-
-    /// Mark a scope as living on a peer, so the router proxies future requests
-    /// there instead of re-throwing for activation.
-    pub fn mark_remote(&mut self, scope: &str) {
-        self.run_snippet(&format!("__cell.remote[{scope:?}] = true;"));
-    }
-
-    fn run_snippet(&mut self, src: &str) {
-        let context = self.context.clone();
-        let s = &mut v8::HandleScope::with_context(&mut self.isolate, context.clone());
-        let context = v8::Local::new(s, context);
-        let s = &mut v8::ContextScope::new(s, context);
-        let code = v8::String::new(s, src).unwrap();
-        if let Some(script) = v8::Script::compile(s, code, None) {
-            let _ = script.run(s);
-        }
-    }
-
     pub fn fetch(&mut self, url: &str, method: &str, body: &str) -> Result<(u16, String)> {
         let context = self.context.clone();
         let fetch = self.fetch.clone();
@@ -332,9 +265,6 @@ impl Worker {
 fn install_ops(scope: &mut v8::ContextScope<v8::HandleScope>, context: v8::Local<v8::Context>) {
     let global = context.global(scope);
     // register each op explicitly (no closure captures `scope`)
-    let f = v8::Function::new(scope, op_resident).unwrap();
-    let k = v8::String::new(scope, "__resident").unwrap();
-    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_storage_get).unwrap();
     let k = v8::String::new(scope, "__storage_get").unwrap();
     global.set(scope, k.into(), f.into());
@@ -363,8 +293,8 @@ fn install_ops(scope: &mut v8::ContextScope<v8::HandleScope>, context: v8::Local
     let f = v8::Function::new(scope, op_alarm_delete).unwrap();
     let k = v8::String::new(scope, "__alarm_delete").unwrap();
     global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_remote_fetch).unwrap();
-    let k = v8::String::new(scope, "__remote_fetch").unwrap();
+    let f = v8::Function::new(scope, op_do_call).unwrap();
+    let k = v8::String::new(scope, "__do_call").unwrap();
     global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_fetch).unwrap();
     let k = v8::String::new(scope, "__op_fetch").unwrap();
@@ -385,13 +315,13 @@ fn promise_for<'s>(scope: &mut v8::HandleScope<'s>, id: u64) -> v8::Local<'s, v8
 /// Async cross-node dispatch: hand the fetch to the tokio proxy task and await
 /// its reply off-thread — the JS thread is never blocked. Resolves to a JSON
 /// `{status, body}` string the harness turns back into a Response.
-fn op_remote_fetch(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+fn op_do_call(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let url = args.get(1).to_rust_string_lossy(scope);
     let method = args.get(2).to_rust_string_lossy(scope);
     let body = args.get(3).to_rust_string_lossy(scope);
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let sent = PROXY_TX.get().map(|t| t.send(ProxyReq { scope: cell, url, method, body, reply: tx }).is_ok())
+    let sent = DO_CALL_TX.get().map(|t| t.send(DoCallReq { scope: cell, url, method, body, reply: tx }).is_ok())
         .unwrap_or(false);
     let id = asyncrt::enqueue(async move {
         if !sent { return Err("no proxy channel".into()); }
@@ -444,10 +374,6 @@ fn op_timer(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mu
     rv.set(p);
 }
 
-fn op_resident(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
-    let s = args.get(0).to_rust_string_lossy(scope);
-    rv.set(v8::Boolean::new(scope, storage::resident(&s)).into());
-}
 fn op_storage_get(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let scope_s = args.get(0).to_rust_string_lossy(scope);
     let key = args.get(1).to_rust_string_lossy(scope);
@@ -643,17 +569,13 @@ fn install_harness(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> 
           newUniqueId() { return new DurableObjectId(className + ":" + Math.random().toString(36).slice(2)); },
           get(id) {
             const scope = id.toString();
-            return { fetch: (req) => {
-              // resident here → run locally.
-              if (__resident(scope)) return _instance(scope).fetch(req);
-              // known to live on a peer → proxy there.
-              if (__cell.remote[scope]) return (async () => {
-                const r = JSON.parse(await __remote_fetch(scope, req.url, req.method || "GET", req._body || ""));
-                return new Response(r.body, { status: r.status });
-              })();
-              // cold: unwind to the host, which activates locally (or marks it
-              // remote) and retries this request. See main.rs on-demand router.
-              throw new Error("__ACTIVATE__:" + scope);
+            // Every DO call routes through the host, which activates + runs the
+            // cell in ITS OWN isolate (local) or proxies to the owning peer.
+            // The Worker isolate never runs DO code — no reentrancy, so the
+            // call is a normal await (no throw-retry). See main.rs router.
+            return { fetch: async (req) => {
+              const r = JSON.parse(await __do_call(scope, req.url, req.method || "GET", req._body || ""));
+              return new Response(r.body, { status: r.status });
             }};
           }
         };
@@ -670,7 +592,7 @@ fn install_harness(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> 
         if (typeof inst.alarm !== "function") return;
         await inst.alarm({ retryCount, isRetry: retryCount > 0 });
       };
-      globalThis.__cell = { classes: {}, instances: {}, env: {}, owned: {}, remote: {}, node: "", makeNamespace };
+      globalThis.__cell = { classes: {}, instances: {}, env: {}, owned: {}, node: "", makeNamespace };
       globalThis.__readResponse = (r) => (r instanceof Response) ? { status: r.status, body: r._body } : { status: 200, body: String(r) };
     "#;
     let code = v8::String::new(scope, boot).unwrap();
@@ -708,7 +630,7 @@ fn build_env(scope: &mut v8::ContextScope<v8::HandleScope>, bindings: &[(String,
 }
 
 /// Mark which cell scopes are local to this node and record the node id. Every
-/// other scope routes cross-node via `__remote_fetch`.
+/// other scope routes cross-node via `__do_call`.
 fn inject_routing(scope: &mut v8::ContextScope<v8::HandleScope>, owned: &[String], node: &str) -> Result<()> {
     let mut src = format!("(() => {{ __cell.node = {node:?};\n");
     for s in owned {
