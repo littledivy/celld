@@ -146,9 +146,50 @@ regression (bodytest) still green under the new layer.
   reload (it kills 0.5.15); wake-restore is ~50 ms. LTX-in-Rust is now an
   optional future optimisation to shave the 2.5 MB/active-db, not a
   prerequisite.
-- **Next:** wire `hibernate`/`activate` to an on-demand host (celld hosting
-  N cells, evicting idle ones) — the mechanism that converts the measured
-  2.5 MB/active-db wall into the sheet's 10k *hibernated* cells/node.
+## Multi-cell host + hibernation built + validated, 2026-07-23
+
+celld now hosts **N cells per process** (`CELLS_CELLS`), each its own db file
++ replication prefix + storage connection (`storage.rs` is a
+`scope -> Connection` map). An idle sweep hibernates cells past
+`CELLS_IDLE_EVICT_S`: drop the isolate instance (`Worker::evict`), close the
+db (`storage::close`), release replication (`NodeRepl::hibernate`). A request
+for a hibernated cell wakes it at the `dispatch_to` boundary
+(`ensure_resident` → restore → reopen). Proven on road-crib: one process
+hosting Echo:a/Echo:b, both hibernate when idle, both wake with **exact state
+preserved across two full cycles** (a: 5→6→16, b: 9→10→20, zero loss);
+cross-node body regression still green.
+
+### Two litestream footguns this surfaced (both load-bearing)
+
+1. **Never externally `wal_checkpoint(TRUNCATE)` a litestream-managed db.**
+   The first hibernate impl checkpointed before removing the file — it
+   truncated WAL frames litestream had not yet copied, silently losing the
+   last writes (and throwing "ensure wal exists"). litestream owns the WAL;
+   just wait one sync-interval and remove. See `NodeRepl::hibernate`.
+2. **Every activation must claim a FRESH epoch prefix.** Restoring a db into
+   a watched path whose bucket prefix already holds data makes litestream
+   resume stale replica state and drop subsequent writes (observed: cycle-2
+   restored the pre-wake value). Wake now calls `ownership::bump_epoch`
+   (e1→e2→…) so litestream always registers a brand-new prefix — the same
+   epoch-as-fence mechanic already used for cross-node takeover, now applied
+   to local wake too. **Invariant: activation ⇒ new epoch, always.**
+
+The benign residue: litestream logs an ERROR on the file removal ("close db:
+sync: … -wal: no such file") — its final-flush attempt after the file is
+gone. Harmless: the periodic sync already replicated the state to the epoch
+prefix, and we always restore from the last cleanly-synced epoch.
+
+### Known gaps (build-phase follow-ups)
+
+- **Local-ingress wake:** a request routed to a hibernated cell via the
+  Worker's own `env.DO.get` (inside `run_loop`) does not wake it (can't block
+  there); wake works via the `dispatch_to`/`__do` boundary. The on-demand
+  ingress router (resolve scope before running the Worker) closes this.
+- **Alarm staleness across epoch bumps:** `AlarmDb` handles are opened once at
+  startup against the initial epoch path; a woken cell's new-epoch db is not
+  yet re-attached to the scheduler.
+- **Bucket prefix accumulation:** each wake leaves an old `e<n>` prefix behind
+  — needs periodic GC of superseded epochs.
 
 ## Sources
 
