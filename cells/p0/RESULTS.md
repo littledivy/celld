@@ -220,6 +220,55 @@ by runtime overhead, which is pure waste.** Revised sensitivity:
 | 1 MB                  | ~2.2 MB    | ~2,700                      |
 | 30 MB (ry's estimate) | ~31 MB     | ~190                        |
 
+## G0.7 — wrangler routes its whole deploy path to a custom endpoint — **PASS**
+
+**Predicted: zero escaping requests. Measured: zero.** wrangler **4.113.0**.
+
+The wrangler-legacy bug class ("`CF_API_BASE_URL` not implemented in file
+upload") **does not reproduce** in modern wrangler.
+
+### Method — and the first attempt at it was worthless
+
+An `/etc/hosts` override of `api.cloudflare.com` **did not work**: the resolver
+returned real AAAA records and bypassed the IPv4-only entry, so "no hits on the
+trap" would have proved nothing. Replaced with an iptables rule logging and
+rejecting _all_ non-loopback outbound 80/443, **verified by a canary**
+(`curl
+https://api.cloudflare.com` → logged, rejected) before trusting the
+negative.
+
+With `CLOUDFLARE_API_BASE_URL` / `CF_API_BASE_URL` pointed at a local stub, a
+full `wrangler deploy` of a Durable Object Worker completed — _"Uploaded
+cells-do-test", "Deployed cells-do-test triggers"_ — with **`leak_attempts=0`**.
+
+### The complete API surface a shim must implement
+
+Nine endpoints, of which **exactly one does real work**:
+
+| method   | path (under `/client/v4/accounts/{id}`) | purpose                                                        |
+| -------- | --------------------------------------- | -------------------------------------------------------------- |
+| GET      | `/workers/services/{name}`              | existing service; needs `default_environment.script`           |
+| GET      | `/workers/scripts`                      | list; wrangler calls `.find()` — **must be an array**          |
+| GET      | `/workers/scripts/{name}/secrets`       | **must be an array**                                           |
+| GET      | `/workers/scripts/{name}/deployments`   | `{deployments: []}`                                            |
+| GET      | `/workers/scripts/{name}/settings`      | bindings/migrations diff                                       |
+| **PUT**  | **`/workers/scripts/{name}`**           | **the upload — multipart, 1373 bytes for a trivial DO Worker** |
+| GET      | `/workers/subdomain`                    | `{subdomain}`                                                  |
+| GET/POST | `/workers/scripts/{name}/subdomain`     | enable/disable                                                 |
+
+Every response is the standard envelope
+`{success, errors: [], messages: [], result}`. Three shapes must be arrays or
+wrangler throws (`scripts.find is not a function`, `secrets is not iterable`).
+
+⇒ **The wrangler-compatibility shim is small and bounded** — a day of work, not
+a project. Full stub in [`p0g/cfstub.go`](p0g/cfstub.go); it is already a
+working implementation of the surface.
+
+### Caveat
+
+This covers `wrangler deploy` only. `wrangler dev`, `tail`, `secret put` and
+`versions` were not exercised and may require more.
+
 ## Environment findings that affect the installer
 
 | finding                            | value           | consequence                                                                                                                                                                  |
@@ -239,8 +288,9 @@ These validate the "install trivially has concrete enemies" section of
   Go runtime base — needs the N sweep to get the slope, per
   [`../wiki/measurement-plan.md`](../wiki/measurement-plan.md) §0)
 - N = 100 / 1,000 / 10,000 scaling
-- G0.4–G0.6 isolate density (rusty_v8 harness — not deno_core, per ry)
-- G0.7 wrangler leak test
+- litestream at N=10,000 (RSS makes this memory-bound on an 8 GB box)
+- `agents` package conformance (G3 — needs a runtime to test against)
+- workerd arm of P0-B, for the runtime-choice decision
 
 ## Reproducing
 

@@ -1088,3 +1088,26 @@
   → ~4,900 cells/box; 1 MB → ~2,700; 30 MB → ~190. Consequence: **litestream's
   ~1 MB per database is now the LARGER per-cell tax than V8 itself**, which
   sharpens the argument for owning the LTX write path.
+- 2026-07-23 (cont.) **G0.7 PASSES: wrangler routes its entire deploy path to a
+  custom endpoint.** wrangler 4.113.0 with CLOUDFLARE_API_BASE_URL pointed at a
+  local stub completed a full Durable Object deploy with **zero outbound
+  attempts to any external host**. The wrangler-legacy bug class
+  ("CF_API_BASE_URL not implemented in file upload", issue #2090) **does not
+  reproduce** — the deployments.md caveat can be retired for the deploy path.
+  **Methodological note worth keeping**: the first version of the trap was
+  worthless. An /etc/hosts override of api.cloudflare.com did NOT work because
+  the resolver returned real AAAA records and bypassed the IPv4-only entry, so
+  "no hits" would have proved nothing. Replaced with an iptables rule logging
+  and rejecting all non-loopback outbound 80/443, **verified with a canary
+  before trusting the negative result**. A negative is only worth as much as the
+  proof that the detector works. **The required API surface is 9 endpoints, of
+  which exactly ONE does real work**: GET /workers/services/{name} (needs
+  default_environment.script), GET /workers/scripts (array — wrangler calls
+  .find()), GET /workers/scripts/{name}/secrets (array), /deployments,
+  /settings, **PUT /workers/scripts/{name}** (the multipart upload, 1373 bytes
+  for a trivial DO worker), GET /workers/subdomain, GET+POST
+  /workers/scripts/{name}/subdomain. All use the standard {success, errors,
+  messages, result} envelope; three responses must be arrays or wrangler throws.
+  ⇒ **the wrangler shim is a day of work, not a project**, and p0/p0g/cfstub.go
+  is already a working implementation of the surface. Caveat: this covers
+  `wrangler deploy` only — dev/tail/secret/versions were not exercised.
