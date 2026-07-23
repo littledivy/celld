@@ -139,6 +139,87 @@ This is the strongest remaining argument for owning the LTX write path: the
 memory tax is per-database and structural, where the op cost turned out to be
 merely configuration.
 
+## G0.4 / G0.5 / G0.6 — isolate density and lifecycle — **ALL PASS**
+
+Measured with **rusty_v8 130.0.7 directly — not deno_core**, deliberately: we
+want the floor cost of a bare V8 isolate, not deno_core's extension overhead on
+top of it. Each isolate runs a script that allocates and **touches** a 100 KB
+buffer plus a few hundred small objects, so the heap is genuinely resident.
+
+### G0.4 — dRSS/dN — **PASS, 24× better than predicted**
+
+**Predicted: 3 / 30 / 100 MB. Measured: 1.24 MB.**
+
+| N         | RSS         | KB/isolate | threads |
+| --------- | ----------- | ---------- | ------- |
+| 400       | 511 MB      | 1259       | 2       |
+| 800       | 1008 MB     | 1251       | 2       |
+| 1,200     | 1506 MB     | 1249       | 2       |
+| 1,600     | 2003 MB     | 1247       | 2       |
+| **2,000** | **2500 MB** | **1246**   | **2**   |
+
+Marginal slope over the last 400: **1243 KB/isolate**. Perfectly linear — **no
+pointer-cage wall below 2,000 isolates**, contradicting the predicted
+~130/process ceiling.
+
+### G0.5 — isolates per process — **PASS**
+
+≥ 2,000 in one process on an 8 GB box (~4,900 would fit in 6 GB usable).
+Predicted floor was 100.
+
+### Thread count — prediction was wrong, in our favour
+
+**Predicted 1 thread per resident isolate. Measured 2 threads total, constant
+from N=1 to N=2,000.** Isolates do not each need a thread, so the "200 resident
+cells means 200 threads" concern in
+[`../wiki/measurement-plan.md`](../wiki/measurement-plan.md) §0 is void.
+
+### G0.6 — leak check over 10,000 hibernate/wake cycles — **PASS**
+
+50 resident isolates, 10,000 dispose-and-recreate cycles:
+
+- RSS **flat at 104.1% of baseline** (threshold 110%), completely stable from
+  cycle 4,000 onward — no leak.
+- **1.28 ms per wake** (isolate + context + script). Predicted 2 / 5 / 20 ms —
+  **better than the predicted minimum**, though this excludes SQLite open and
+  LTX restore, which a real wake also pays.
+
+### The rusty_v8 constraint that shapes the implementation
+
+`v8::OwnedIsolate` is **entered on creation**, and its `Drop` asserts the
+isolate is current — so holding N isolates and disposing an arbitrary one (i.e.
+hibernating one cell out of many) **panics** with a naive `Vec<OwnedIsolate>`.
+
+The fix is an explicit discipline: `unsafe { isolate.exit() }` after creation,
+`enter()` around use and before disposal. With that, **arbitrary-order eviction
+works** — verified by evicting 1,000 isolates from the middle of a 2,000-element
+vector without panic.
+
+This is implementation-critical for the hibernation model and is not obvious
+from the API. Note also that eviction returned only ~600 KB of the ~1,250 KB per
+isolate to the OS immediately; the remainder stays in the allocator.
+
+### What this does and does not say
+
+**Does**: the V8 substrate is not the density constraint. At 1.24 MB, runtime
+overhead is ~100× smaller than the 128 MB Durable Objects bills per object
+regardless of use.
+
+**Does not**: this is a bare isolate with a trivial context. A real cell adds
+the DO/agents API surface, a SQLite connection, and — dominating everything —
+its own agent state. ry's 30 MB estimate is best read as _a cell holding ~29 MB
+of application data_, which this measurement neither confirms nor refutes.
+
+The useful reframe: **density is bounded by application state, which the
+customer controls and which is proportional to the value they get, rather than
+by runtime overhead, which is pure waste.** Revised sensitivity:
+
+| per-cell app state    | total/cell | resident cells per 8 GB box |
+| --------------------- | ---------- | --------------------------- |
+| 100 KB                | 1.24 MB    | ~4,900                      |
+| 1 MB                  | ~2.2 MB    | ~2,700                      |
+| 30 MB (ry's estimate) | ~31 MB     | ~190                        |
+
 ## Environment findings that affect the installer
 
 | finding                            | value           | consequence                                                                                                                                                                  |

@@ -1055,3 +1055,36 @@
   remaining argument for owning the LTX write path: the memory tax is
   per-database and structural, where the op cost turned out to be merely
   configuration.
+- 2026-07-23 (cont.) **P0-B measured with rusty_v8 130 directly (not deno_core,
+  per ry) — G0.4/G0.5/G0.6 ALL PASS, several by wide margins.** **G0.4 dRSS/dN =
+  1.24 MB per resident isolate** (100 KB touched heap) against a predicted
+  3/30/100 MB — **24x better than typ and below the predicted minimum**.
+  Perfectly linear to 2,000 isolates (1259 → 1246 KB/isolate across the sweep),
+  so **no pointer-cage wall** — the predicted ~130-per-process ceiling from the
+  4 GB cage does not materialise in this range. **G0.5**: 2,000 isolates in one
+  process on an 8 GB box; ~4,900 would fit in 6 GB usable. **G0.6**: 10,000
+  dispose/recreate cycles left RSS flat at **104.1% of baseline** (threshold
+  110%), stable from cycle 4,000 — no leak. Bonus: **1.28 ms per wake**
+  (isolate + context + script) vs predicted 2/5/20 ms, though that excludes
+  SQLite open and LTX restore which a real wake also pays. **Thread prediction
+  was wrong in our favour: 2 threads total, constant from N=1 to N=2,000** —
+  isolates do not need a thread each, so the "200 resident cells = 200 threads"
+  concern is void and measurement-plan §0 should be corrected.
+  **Implementation-critical rusty_v8 finding**: `OwnedIsolate` is ENTERED on
+  creation and its `Drop` asserts the isolate is current, so holding N isolates
+  and disposing an arbitrary one — exactly the hibernation model — **panics**
+  with a naive `Vec<OwnedIsolate>`. Fix is explicit `unsafe { exit() }` after
+  creation and `enter()` before use/disposal; with that, arbitrary-order
+  eviction works (verified by evicting 1,000 isolates from the middle of a
+  2,000-element vector). Also noted only ~600 KB of the ~1,250 KB per isolate
+  returns to the OS immediately on eviction; the rest stays in the allocator.
+  **Honest scope of the result**: this is a bare isolate with a trivial context.
+  A real cell adds the DO/agents API surface, a SQLite connection, and above all
+  its own agent state. ry's 30 MB estimate is best read as a cell holding ~29 MB
+  of application data, which this neither confirms nor refutes. The useful
+  reframe: **density is bounded by application state — which the customer
+  controls and which is proportional to the value they get — rather than by
+  runtime overhead, which is pure waste.** Revised sensitivity: 100 KB app state
+  → ~4,900 cells/box; 1 MB → ~2,700; 30 MB → ~190. Consequence: **litestream's
+  ~1 MB per database is now the LARGER per-cell tax than V8 itself**, which
+  sharpens the argument for owning the LTX write path.
