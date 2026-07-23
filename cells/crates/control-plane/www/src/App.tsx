@@ -29,6 +29,60 @@ function Copy() {
   return <button className="copy mono" type="button" data-done="0">COPY</button>;
 }
 
+// Datasheet functional-block diagram: two celld nodes coordinating only through
+// one shared bucket (no node-to-node link, no consensus). Static SVG, themed.
+function BlockDiagram() {
+  return (
+    <div className="sch">
+      <div className="sch-cap">Fig. 2 · The bucket is the coordinator</div>
+      <div className="dscroll">
+        <svg viewBox="0 0 920 260" role="img"
+          aria-label="Functional block diagram: two celld nodes each hold live cells and coordinate only through one shared S3 bucket that holds ownership, state and leases. No node-to-node link and no consensus; a request or alarm wakes a cell.">
+          <defs>
+            <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto">
+              <path className="ah-f" d="M0,0 L6.5,3 L0,6 Z" />
+            </marker>
+            <marker id="ahg" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto">
+              <path className="ah-g" d="M0,0 L6.5,3 L0,6 Z" />
+            </marker>
+          </defs>
+          <rect className="sch-box" x="44" y="76" width="200" height="124" rx="6" />
+          <text className="sch-lbl" x="60" y="100">celld — node A</text>
+          <rect className="sch-cell" x="60" y="118" width="22" height="22" rx="3" />
+          <rect className="sch-cell" x="92" y="118" width="22" height="22" rx="3" />
+          <rect className="sch-cell idle" x="124" y="118" width="22" height="22" rx="3" />
+          <text className="sch-sub" x="60" y="176">live cells + SQLite</text>
+
+          <rect className="sch-box" x="676" y="76" width="200" height="124" rx="6" />
+          <text className="sch-lbl" x="692" y="100">celld — node B</text>
+          <rect className="sch-cell" x="692" y="118" width="22" height="22" rx="3" />
+          <rect className="sch-cell idle" x="724" y="118" width="22" height="22" rx="3" />
+          <rect className="sch-cell idle" x="756" y="118" width="22" height="22" rx="3" />
+          <text className="sch-sub" x="692" y="176">live cells + SQLite</text>
+
+          <rect className="sch-bucket" x="390" y="56" width="140" height="164" rx="8" />
+          <text className="sch-lbl" x="460" y="84" textAnchor="middle">S3 BUCKET</text>
+          <text className="sch-sub" x="460" y="110" textAnchor="middle">ownership · CAS</text>
+          <text className="sch-sub" x="460" y="130" textAnchor="middle">state · LTX</text>
+          <text className="sch-sub" x="460" y="150" textAnchor="middle">leases + wakes</text>
+          <rect className="sch-cell idle" x="449" y="168" width="22" height="22" rx="3" />
+          <text className="sch-sub" x="460" y="208" textAnchor="middle">hibernated</text>
+
+          <line className="sch-wire" x1="244" y1="138" x2="386" y2="138"
+            markerStart="url(#ah)" markerEnd="url(#ah)" />
+          <text className="sch-wlbl" x="315" y="130" textAnchor="middle">CAS · LTX</text>
+          <line className="sch-wire" x1="676" y1="138" x2="534" y2="138"
+            markerStart="url(#ah)" markerEnd="url(#ah)" />
+          <text className="sch-wlbl" x="605" y="130" textAnchor="middle">CAS · LTX</text>
+
+          <line className="sch-wire hot" x1="144" y1="32" x2="144" y2="74" markerEnd="url(#ahg)" />
+          <text className="sch-wlbl" x="144" y="24" textAnchor="middle">request / alarm</text>
+        </svg>
+      </div>
+    </div>
+  );
+}
+
 // ---- data ---------------------------------------------------------------
 // Datasheet cost plot: monthly $ vs RESIDENT fleet size, both log, one cell to
 // 100k. Idle cells hibernate for ~nothing, so the only axis that matters is how

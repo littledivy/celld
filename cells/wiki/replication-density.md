@@ -179,7 +179,39 @@ sync: … -wal: no such file") — its final-flush attempt after the file is
 gone. Harmless: the periodic sync already replicated the state to the epoch
 prefix, and we always restore from the last cleanly-synced epoch.
 
-### Density loop CLOSED: hibernation reclaims the RSS (measured)
+### Realistic per-active-cell RAM WITH per-cell isolates (measured 2026-07-23)
+
+Once each active DO got its OWN isolate + thread ([[worker-do-dispatch]]
+per-cell isolates), the per-active-cell cost is no longer just the litestream
+db — it's isolate + thread + storage conn + db. Measured on road-crib, pure
+on-demand, 2 Worker isolates, N=100 cells (`~/specmeasure.sh`):
+
+| state                    | celld RSS | litestream RSS | threads |
+| ------------------------ | --------- | -------------- | ------- |
+| baseline (pool + 1 warm) | 32 MB     | 35 MB          | 7       |
+| **100 active cells**     | **177 MB**| ~142 MB        | 106     |
+| after all hibernate      | 97 MB     | (releases)     | 6       |
+
+- **celld ≈ 1.45 MB per active cell** (177−32 over 100) — a V8 isolate +
+  OS thread + SQLite conn. Plus **litestream ~1–2 MB/db**. ⇒ **~2.5–3.5 MB
+  total per ACTIVE cell.**
+- Active density is RAM-bound at **≈ RAM / 3 MB**: a 2 GB node ~600 active,
+  8 GB ~2500 active. Hibernated cells cost ~0 (bucket bytes) — the 10k/node
+  figure is and remains a *hibernated* number.
+- **Hibernation frees the isolate**: celld 177→97 MB as threads 106→6. But
+  **~0.65 MB/cell does NOT return to the OS after churn** (97 vs 32 baseline
+  after 100 activate→hibernate) — Rust allocator retention, not a leak (the
+  isolates are gone). At high churn this warrants jemalloc with aggressive
+  decay or periodic worker recycling; flagged, not yet addressed.
+- Worker pool base (2 isolates + tokio) ≈ 32 MB; scales ~1.5 MB per extra
+  Worker isolate.
+
+⇒ **Spec:** active cells/node ≈ RAM/3 MB (isolate+db); hibernated ≈ bucket
+bytes only. The active/hibernated split is THE density lever, and per-cell
+isolates roughly doubled the active cost (~1.4 MB db-only → ~2.9 MB with
+isolate) — the price of real DO isolation + concurrency.
+
+## Density loop CLOSED: hibernation reclaims the RSS (measured)
 
 The whole point of hibernation is that an idle cell must cost ~0 RAM, not
 just ~0 bucket ops. Measured on road-crib, one litestream process,
