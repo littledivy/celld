@@ -10,8 +10,12 @@ thousands of cells before RAM is dominated by replication overhead. 10k
 *actively-replicated* cells/node is not feasible. This does **not**
 contradict the spec sheet — which claims 10k *hibernated* cells (parked in
 the bucket, not replicating) — but it makes **hibernation-evicts-replication
-a required mechanism, not an optimisation**, and pushes toward in-process
-LTX replication over the litestream sidecar.
+a required mechanism, not an optimisation**. The mechanism now exists:
+**litestream HEAD (post-0.5.15) adds runtime dynamic db membership**
+(directory-watch + an IPC socket), proven on road-crib below — so
+hibernation-evicts-replication is a few lines against litestream, and the
+in-process **LTX-in-Rust** rewrite drops from "likely necessary" back to an
+optional optimisation.
 
 ## Measured — one litestream process, N databases, MinIO (road-crib)
 
@@ -55,30 +59,74 @@ replication.**
    and never evicts, so it would hit this wall; **eviction is a required
    build-phase mechanism.**
 
-2. **litestream has no clean dynamic db membership.** Activating a cell
-   must *add* its db to the node's replication; hibernating must *remove*
-   it. litestream 0.5.15 replicates from a static config and has no
-   documented hot-reload — so per-node litestream would need a restart per
-   activation (disruptive to every other cell), and per-cell litestream
-   (a process each) is the very thing that doesn't scale. This pushes the
-   **LTX-in-Rust** option — replication.rs already flags it as "the later
-   hedge" — from hedge to **likely necessary**: one in-process replicator
-   with per-cell tasks it can add/remove dynamically, and (plausibly) a
-   shared page-cache/buffer budget far below 2.5 MB/cell.
+2. **Dynamic db membership — ~~blocker~~ SOLVED upstream (litestream
+   HEAD).** Activating a cell must *add* its db to the node's replication;
+   hibernating must *remove* it. **litestream 0.5.15 cannot do this** —
+   static config, and SIGHUP *kills* it (source: `main_notwindows.go`
+   catches only SIGINT/SIGTERM; verified empirically — the process dies on
+   HUP). But **litestream HEAD (post-0.5.15, git 4e3f0c0) adds exactly the
+   missing mechanism** and I proved it on road-crib (see below). This drops
+   **LTX-in-Rust** from "likely necessary" back to **optional hedge** — its
+   dynamic-membership motivation is gone; only the 2.5 MB/active-db shave
+   remains, and that is an optimisation, not a blocker.
+
+## Dynamic membership works on litestream HEAD — measured, road-crib
+
+Two runtime add/remove mechanisms exist post-0.5.15, both driving the same
+new `Store.RegisterDB`/`UnregisterDB` API:
+
+- **Directory-watch** (`cmd/litestream/directory_watcher.go`): a `dbs:`
+  entry with `dir:`/`pattern:`/`recursive: true`/`watch: true` runs an
+  fsnotify watcher (250 ms debounce). A db file appearing under the tree is
+  registered live; its replica URL is the base URL with the file's
+  **relative path appended** (`cloneReplicaConfigWithRelativePath`), so each
+  cell lands in its own prefix automatically. Removing the file unregisters
+  it.
+- **IPC control socket** (`server.go`, enabled via `socket:`): HTTP-over-
+  unix-socket `start`/`stop`/`sync`/`txid` for *already-known* dbs
+  (`FindDB`→`EnableDB`). Good for pause/resume + querying the replicated
+  TXID; not for adding new URLs (that's directory-watch's job).
+
+**Proven (litestream HEAD "development build", MinIO):**
+
+- Started with an empty watched tree. Created `cells/cellA/db.db` at
+  runtime → log `added database to replication`, objects appear at
+  `waketest/cellA/db.db/...`; then `cellB` → same. Dynamic *add* works.
+- Clean hibernate = `wal_checkpoint(TRUNCATE)` then `rm` the file → log
+  `removed database from replication`, no error. (An *abrupt* `rm` of the
+  open WAL instead throws `disk I/O error` on teardown — so eviction must
+  checkpoint-then-remove, not just delete.)
+- **Wake = restore from bucket: 40–62 ms** for a 500-row db (3 trials,
+  data intact). Re-add to replication is automatic on file reappearance
+  (~250 ms debounce). Storage-layer wake is comfortably ms-class; the
+  isolate spin-up is the other half and is measured separately.
+
+⇒ Hibernation-evicts-replication is now a **few lines**, not a rewrite:
+activate = restore db → write into watched tree (auto-replicates);
+hibernate = checkpoint → remove file (auto-unregisters, RSS freed). The
+epoch fence composes: encode the epoch in the watched path
+(`<cell>/e<N>/db.db` → prefix `<cell>/e<N>/db.db`), so a new epoch is a new
+db instance and the old one is dropped.
+
+**Caveat:** this is *unreleased* litestream (dev build off git HEAD). Using
+it means tracking HEAD or waiting for the release that ships directory-watch
++ socket. The feature is upstream-tested (`TestDirectoryMonitor_*`) and
+works on our box, but it is a real "depend on an unreleased feature"
+decision — the alternative being LTX-in-Rust after all.
 
 ## Recommendation
 
 - **Not a spec-sheet contradiction** — the sheet claims hibernated density;
-  loop continues. But add a spec row: *max actively-replicated cells/node
+  loop continues. Add a spec row: *max actively-replicated cells/node
   ≈ RAM / 2.5 MB (litestream) — the active/hibernated split is the real
   density lever.*
-- **Build phase:** design hibernation to evict replication, and evaluate
-  in-process LTX before committing to litestream at scale. Re-measure the
-  per-cell cost of the in-process path — if it lands well under 2.5 MB and
-  supports dynamic membership, both blockers dissolve.
-- **Verify next:** does litestream reload on SIGHUP (would soften blocker
-  2)? And what is the *wake* cost — restore + re-add-to-replication — for
-  the "ms-class wake" claim?
+- **Build phase:** adopt litestream HEAD's directory-watch as the
+  hibernation-evicts-replication mechanism (checkpoint-then-remove on
+  hibernate, restore-then-place on wake). LTX-in-Rust is now an optional
+  future optimisation to shave the 2.5 MB/active-db, not a prerequisite.
+- **Both original verify-next questions answered:** SIGHUP does *not*
+  reload (it kills 0.5.15); wake-restore is ~50 ms. The open follow-up is
+  the *release timing / HEAD-tracking* decision, which is ry's call.
 
 ## Sources
 
