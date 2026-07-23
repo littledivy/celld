@@ -66,8 +66,9 @@ owns `Counter:bob`, one bucket, `router` fixture that dispatches by path):
 - `alice.db` holds only `Counter:alice`, `bob.db` only `Counter:bob` —
   the remote mutation lands on the owner, zero cross-contamination.
 
-Honest edges, each a named next step: the proxy op **blocks the JS
-thread** (the async-op layer removes this); an unowned id **rejects**
+Honest edges, each a named next step: ~~the proxy op **blocks the JS
+thread**~~ (fixed — the [[async-op-layer]] made `__remote_fetch` await
+off-thread); an unowned id **rejects**
 rather than activating on demand (on-demand activation is unbuilt — the
 readiness probe to `/` hitting `Counter:default` is exactly this); the
 owner cache has **no invalidation beyond one retry on a failed hop** (a
