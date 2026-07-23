@@ -67,6 +67,9 @@ Top-level docs: `../DESIGN.md` (what and why, with 2026-07-22 amendments),
   price the workflow (seats), not the infrastructure.
 - [product-shape](product-shape.md) — single-tenant deletes the isolate security
   problem; why control-plane-only is forced; the hosted-waker candidate.
+- [maintenance-free](maintenance-free.md) — what is free by construction vs the
+  two permanent obligations (V8 treadmill, someone else's roadmap); the revenue
+  tension.
 - [deployments](deployments.md) — wrangler as deploy client; canary by cell
   population, not red/green; schema is the hard part.
 - [do-migration](do-migration.md) — lazy read-through from existing DOs;
