@@ -146,6 +146,11 @@ fn reject_reason(tc: &mut v8::TryCatch<v8::HandleScope>, p: v8::Local<v8::Promis
 pub struct Engine;
 impl Engine {
     pub fn init() {
+        // Load FULL ICU data (5MB) before V8 init — the rusty_v8 prebuilt ships
+        // a reduced ICU that lacks regex property-of-strings tables (e.g.
+        // /\p{RGI_Emoji}/v), which real bundles use. Same approach as deno3.
+        static ICU: &[u8] = include_bytes!("../third_party/icudtl.dat");
+        v8::icu::set_common_data_74(ICU).ok();
         let platform = v8::new_default_platform(0, false).make_shared();
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
