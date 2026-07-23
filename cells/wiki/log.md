@@ -1758,3 +1758,26 @@
   comma-joining ("1, 2") — real WPT conformance, not a stub. Commit d6561b5.
   Full streaming Response/Request bodies are the clearly-scoped next layer (need
   the async op runtime). Next: (2) second node + spec-sheet validation.
+- 2026-07-23 (loop cont.) Validated runtime perf + found an implementation
+  deviation (not a spec-sheet error, so the loop continues). p0/RUNTIME-PERF.md.
+  **Warm path VALIDATES the spec sheet, at the good end**: hello worker (pure
+  dispatch, no storage), single cell/thread, bombardier: p50 **0.21 ms** (spec
+  0.2/1/5), p99 **0.50 ms** (spec 0.2/1/3), **90,357 RPS** (spec 20k/60k/150k),
+  0.58× Deno on the same box (spec 0.5/0.8/1.0×). All in range. p50 includes the
+  tokio→mpsc→JS-thread→oneshot round trip (one-thread-per-cell), so it's the
+  channel+HTTP, not V8 (140ns in isolation). **DEVIATION found: celld renews a
+  PER-CELL lease every ttl/3** (own.json), = ~360–1080 idle bucket ops per cell
+  per hour. This contradicts idle-economics' "idle cell costs bytes only" —
+  **but the spec sheet is NOT wrong**: it predicts idle→0 for the DESIGNED model
+  (per-NODE lease + write-once per-cell ownership, object-storage-cas: per-cell
+  renewal is ruinous, per-node mandatory). celld took the simplest first cut. So
+  this is an IMPLEMENTATION deviation, and the loop's stop condition does NOT
+  trigger (the spec's prediction is right for the design; the runtime hasn't
+  caught up). **Next build, most-costly-first: per-node lease** — one
+  nodes/<node>.json heartbeat-renewed, own.json written ONCE with {node,epoch},
+  liveness = ownership record + owner-node lease freshness. Restores the
+  idle-cost nameplate. Environment: the box was flaky (minio crashed/restarted
+  several times; celld exits on startup if the bucket is unreachable — no retry,
+  a robustness gap worth a small backoff fix). Spent this iteration's budget
+  partly fighting it; the perf numbers and the lease finding are both solid
+  regardless.
