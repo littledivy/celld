@@ -47,6 +47,34 @@ stateless so it can run anywhere; the DO is pinned to its owner. This is exactly
 Cloudflare's model — a Worker on the edge dispatching to a DO on its home
 machine.
 
+### Built and validated, 2026-07-23
+
+The seam is now real code, not inference (`crates/celld/src/js.rs`,
+`main.rs`, `ownership.rs`). `makeNamespace().get(id)` branches on a
+node-local `owned` set injected at load: owned → the resident instance;
+otherwise a blocking `__remote_fetch` op hands off to a tokio proxy task
+that resolves the owner (`resolve_owner`: `cells/<id>/own.json` → node →
+`nodes/<node>.json.addr`, cached) and HTTP-POSTs the fetch to the owner's
+`/__do/<scope>` endpoint, which runs the object via `dispatch_to` and
+returns its Response. The node lease now advertises a reachable `addr`.
+
+Measured with two celld processes (node-a owns `Counter:alice`, node-b
+owns `Counter:bob`, one bucket, `router` fixture that dispatches by path):
+
+- `A:/alice` runs locally on A; `A:/bob` **proxies to B** and increments
+  B's cell; `B:/alice` **proxies to A** — sequential, consistent counts.
+- `alice.db` holds only `Counter:alice`, `bob.db` only `Counter:bob` —
+  the remote mutation lands on the owner, zero cross-contamination.
+
+Honest edges, each a named next step: the proxy op **blocks the JS
+thread** (the async-op layer removes this); an unowned id **rejects**
+rather than activating on demand (on-demand activation is unbuilt — the
+readiness probe to `/` hitting `Counter:default` is exactly this); the
+owner cache has **no invalidation beyond one retry on a failed hop** (a
+takeover mid-flight needs epoch-aware invalidation); request/response
+**bodies are not yet forwarded** (the streaming layer). Routing itself —
+the thing that turns N single-cell nodes into a fleet — works.
+
 ## Consequences for v2 (inference)
 
 - **`env.DO.get(id)` is where cross-node routing lands**, not a separate proxy
@@ -69,6 +97,6 @@ machine.
 ry's runtime observation 2026-07-23; the DO API contract
 (`raw/do-docs-2026-07-23/api__base.md`, `api__namespace.md`, `api__stub.md`);
 cross-referenced to [[design-principles]] #4, [[adding-nodes]],
-[[global-topology]]. celld's current single-process dispatch is in
-`crates/celld/src/js.rs`; multi-node routing at the `env.DO.get` seam is
-inference, not yet built.
+[[global-topology]]. Multi-node routing at the `env.DO.get` seam is now
+built and validated (`crates/celld/src/{js,main,ownership}.rs`, two-node
+proxy test, 2026-07-23) — see "Built and validated" above.
