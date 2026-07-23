@@ -189,9 +189,11 @@ async fn main() -> anyhow::Result<()> {
     // to this epoch's prefix. This is the "restore" term in failover = TTL +
     // restore, and the epoch-in-prefix is the data-path fence.
     let litestream = std::env::var("LITESTREAM_BIN").unwrap_or_else(|_| "litestream".into());
-    let db_path = std::env::var("CELLS_DB").unwrap_or_else(|_| format!("/tmp/{cell}.db"));
-    let _repl = replication::Replication::start(
-        &c, &litestream, &bucket, &cell, epoch, &db_path, &endpoint).await?;
+    let watch = std::env::var("CELLS_WATCH").unwrap_or_else(|_| "/tmp/celld-watch".into());
+    let repl = replication::NodeRepl::start(&litestream, &watch, &bucket, &endpoint)?;
+    let db_path = repl.activate(&c, &litestream, &bucket, &cell, epoch, &endpoint)
+        .await?.to_string_lossy().into_owned();
+    let _repl = repl;
 
     let (manifest, src) = load_deploy(&c, &bucket, &script).await?;
     info!(script = %script, version = %manifest.version, main = %manifest.main_module,
