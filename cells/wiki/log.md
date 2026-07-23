@@ -1733,3 +1733,28 @@
   and the deno3 Web API lift (Response/Request are minimal stubs). Next: lift
   the WPT-conformant Web APIs from deno3, then a second node + spec-sheet
   validation.
+- 2026-07-23 (cont.) ry confirmed sync storage is by design (it is — matches DO:
+  local SQLite is synchronous underneath the async JS API; permanent, not a
+  shortcut), and caught me being imprecise about "async I/O storage ops" — there
+  are none coming. Corrected: the storage op path stays synchronous forever;
+  what wraps AROUND the cell later (WAL→bucket replication in the background,
+  cold-start restore from the bucket, the ownership lease + self-fence) is the
+  async machinery, and none of it touches get/put. Then: (1) lift deno3's WPT
+  Web APIs, (2) second node after. **(1) DONE as a first increment.** Assessed
+  the entanglement: request_response.js handles string bodies cleanly
+  (_coerceBody) but references ReadableStream/Blob/ FormData in instanceof
+  checks, so a full Response/Request lift pulls in the whole stream+async-op
+  chain (deno3's async runtime celld lacks) — a real subproject. Did the
+  high-value self-contained subset instead: **URL/URLSearchParams,
+  TextEncoder/TextDecoder, atob/btoa, and Headers**, vendored from deno3 into
+  crates/celld/prelude/ and run as an isolate prelude before the worker.
+  text_encoding.js and url_search_params.js are pure JS (zero ops); url.js needs
+  only $$urlParse (backed by the WHATWG-conformant Rust `url` crate — returns
+  {protocol,username,password,host,port,pathname,search,hash, href}); atob/btoa
+  via base64. Headers lifted self-contained from request_response.js.
+  **PROVEN**: a deployed worker using new URL(request.url),
+  url.searchParams.get("foo"), TextEncoder, btoa/atob round-trip, and a Headers
+  with append returned correct results INCLUDING Headers' spec-correct
+  comma-joining ("1, 2") — real WPT conformance, not a stub. Commit d6561b5.
+  Full streaming Response/Request bodies are the clearly-scoped next layer (need
+  the async op runtime). Next: (2) second node + spec-sheet validation.
