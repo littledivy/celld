@@ -64,16 +64,35 @@ every cost ratio and the entire pricing argument scale inversely with it.
 
 ## 4. Durability and availability characteristics
 
-| parameter                                        | min   | typ    | max   | unit   | conditions                                                                                                                    |
-| ------------------------------------------------ | ----- | ------ | ----- | ------ | ----------------------------------------------------------------------------------------------------------------------------- |
-| **Failover: node death → cell served elsewhere** | 30    | **32** | 60    | s      | bounded by lease TTL + restore; **the published answer to DO's "until placement recovers"** ([[durable-objects-reliability]]) |
-| Self-fence on bucket partition                   | —     | ≤30    | 30    | s      | must stop accepting writes within TTL                                                                                         |
-| RPO, async stash (default)                       | 0     | —      | 10    | s      | = LTX replication lag; DO's own cadence is 16 MB/10 s                                                                         |
-| RPO, flush-on-stash                              | 0     | 0      | 0     | s      | the DO-compatible contract ([[durable-execution-fibers]])                                                                     |
-| Data loss, graceful shutdown                     | 0     | 0      | 0     | —      | final sync + lease release                                                                                                    |
-| Data loss, SIGKILL + async stash                 | 0     | —      | ≤RPO  | —      | the honest cost of the fast path                                                                                              |
-| Committed-write loss, any scenario               | **0** | **0**  | **0** | —      | if measurement ever shows otherwise, stop and fix before anything else                                                        |
-| Control plane unavailable                        | —     | **0**  | 0     | impact | serving unaffected; deploys degrade to CLI ([[deployments]])                                                                  |
+> **Measured inputs 2026-07-23** (`p0/P0C-FENCING.md`, `p0/RESULTS.md`):
+>
+> | parameter                                    | predicted | measured                                   |                             |
+> | -------------------------------------------- | --------- | ------------------------------------------ | --------------------------- |
+> | ownership CAS: one winner per epoch          | required  | **holds at 500-way concurrency**, 0 errors | PASS                        |
+> | ownership CAS: epochs strictly monotonic     | required  | **holds**, 2,500 attempts                  | PASS                        |
+> | zombie leakage past an epoch fence           | 0         | **0**                                      | PASS                        |
+> | committed writes lost across a clean handoff | 0         | **0**                                      | PASS                        |
+> | split-brain **without** fencing              | —         | **silent loss, `integrity_check` ok**      | the failure mode to prevent |
+> | CAS acquire latency (GET+PUT, local MinIO)   | —         | **p50 6.0 ms / p99 14.8 ms / max 140 ms**  |                             |
+> | CAS throughput, contended                    | —         | **~700/s** on 2 vCPU vs MinIO              |                             |
+> | restore, 62 MB db / 11 LTX objects           | —         | **1.35 s**                                 | feeds the failover number   |
+
+| parameter                                        | min       | typ       | max            | unit   | conditions                                                                                                                                                                                                     |
+| ------------------------------------------------ | --------- | --------- | -------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Failover: node death → cell served elsewhere** | 30        | **32**    | 60             | s      | lease TTL + restore. **Restore MEASURED at 0.11–2.43 s** across 8 KB–62 MB, so the TTL dominates entirely ⇒ **the failover number is a policy choice, not a physical limit** ([[durable-objects-reliability]]) |
+| Restore time                                     | 0.1       | **1.0**   | 2.5            | s      | **MEASURED**: tracks LTX _chain shape_, not db size — 62 MB in 1.35 s while an 8 KB db took 2.43 s                                                                                                             |
+| Ownership acquire (1 GET + 1 conditional PUT)    | 6         | —         | 140            | ms     | **MEASURED** local MinIO: p50 6.0 / p99 14.8 / max 140. ~50 ms expected against real S3                                                                                                                        |
+| Contended CAS throughput                         | —         | **700**   | —              | /s     | **MEASURED**, 2 vCPU vs local MinIO                                                                                                                                                                            |
+| Exactly-one-writer under contention              | **holds** | **holds** | **holds**      | —      | **MEASURED**: 5,500 contended attempts at up to 500-way, zero violations of one-winner-per-epoch or epoch monotonicity                                                                                         |
+| Self-fence on bucket partition                   | —         | ≤30       | 30             | s      | must stop accepting writes within TTL                                                                                                                                                                          |
+| **RPO, hard kill, sustained writes**             | **0**     | **0**     | **0**          | s      | **MEASURED** to 1,387 rows/s (~390 KB/s): zero rows lost at sync intervals of 1/2/10 s. litestream drains the WAL continuously; `sync-interval` is a polling ceiling, not a batch window                       |
+| RPO, burst shorter than one sync cycle           | 0         | —         | burst duration | s      | **MEASURED**: 200k rows in 0.9 s then killed → all lost. Replication never started, rather than falling behind                                                                                                 |
+| Drain-rate ceiling (where RPO becomes non-zero)  | >1,387    | ?         | ?              | rows/s | **NOT BRACKETED** — the durability cliff is unmeasured                                                                                                                                                         |
+| RPO, flush-on-stash                              | 0         | 0         | 0              | s      | the DO-compatible contract ([[durable-execution-fibers]])                                                                                                                                                      |
+| Data loss, graceful shutdown                     | 0         | 0         | 0              | —      | final sync + lease release                                                                                                                                                                                     |
+| Data loss, SIGKILL + async stash                 | 0         | —         | ≤RPO           | —      | the honest cost of the fast path                                                                                                                                                                               |
+| Committed-write loss, any scenario               | **0**     | **0**     | **0**          | —      | if measurement ever shows otherwise, stop and fix before anything else                                                                                                                                         |
+| Control plane unavailable                        | —         | **0**     | 0              | impact | serving unaffected; deploys degrade to CLI ([[deployments]])                                                                                                                                                   |
 
 ## 5. Cost characteristics (derived from §2 — hence the sensitivity)
 

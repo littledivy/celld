@@ -1216,3 +1216,43 @@
   the argument for the simulator: concurrent takeover, crash mid-rotation,
   restores spanning an epoch boundary and clock skew are a far larger state
   space and only DST reaches it. Not yet tested and listed: those four cases.
+- 2026-07-23 (cont.) ry: "keep working on derisking experiments... we need to
+  know how it will scale and where the problems are... better error bars on our
+  spec sheet. we're building an engine and it needs a precise nameplate." Worked
+  autonomously on the distributed core. Full results in p0/P0D-PROTOCOL.md;
+  spec-sheet §4 now carries measured values. **(1) The ownership protocol was
+  BUILT and holds under contention.** Wrote the design's protocol directly in
+  Rust against S3 (own.json {node, epoch, lease_expires_ms}; create via
+  If-None-Match:*, take over an expired lease via If-Match:<etag> with epoch+1)
+  and attacked it with an always-expired lease so every racer contends every
+  round. **5,500 contended attempts at 50/200/500-way concurrency: zero
+  invariant violations, zero errors.** One-winner-per-epoch and strict epoch
+  monotonicity both hold at every level. Acquisitions FALL as concurrency rises
+  (2,485 of 2,500 correctly 412 at 500-way) — contention converting into
+  rejection rather than into two owners is the protocol working. Coordination
+  path measured: acquire p50 **6.0 ms** / p99 14.8 / max 140 on local MinIO (~3
+  ms per object-store op), contended throughput **~700 CAS/s** on 2 vCPU.
+  Against real S3 at ~25 ms/op an acquire is ~50 ms — the dominant term in cool
+  activation, paid once per acquisition and never per request. **(2) RPO under
+  hard kill is 0 at realistic rates — better than predicted.** spec-sheet
+  predicted RPO 0/—/10 s. Measured with SIGKILL (no graceful shutdown, no final
+  sync) and monotonic sequence numbers: **zero rows lost** at 49, 460, 500 and
+  1,387 rows/s sustained over 40 s, and at sync intervals of 1, 2 and 10 s.
+  **`sync-interval` is a polling ceiling, not a batch window** — litestream
+  drains the WAL continuously. Attempted to bracket the drain ceiling with 4 KB
+  rows and reached 1,066 KB/s with still zero loss, at which point **the shell
+  writer became the bottleneck, not litestream** — so the honest claim is a
+  floor on the ceiling: RPO = 0 up to at least ~1 MB/s per cell, above which
+  unmeasured. That is far beyond an agent workload (KB per turn). Where it DOES
+  lose: a burst completing faster than the first sync is lost entirely (200k
+  rows in 0.9 s then killed → restored zero) — replication never starting, not
+  falling behind. Nameplate wording recorded: **never say "RPO 0" unqualified**;
+  say 0 below the drain rate, up to one sync interval for a burst that outruns
+  it. **(3) Restore tracks LTX CHAIN SHAPE, not database size.** 62 MB restored
+  in 1.35 s while an 8 KB database took 2.43 s; 1k/10k/100k/500k rows →
+  0.11/2.43/ 0.30/1.35 s, all integrity ok. Good for the failover claim (large
+  cells are not slow to recover), bad for predictability (a deep uncompacted
+  chain is slow regardless of size). **Consequence: failover = lease TTL (30
+  s) + restore (0.1–2.5 s), so the TTL dominates completely and the published
+  failover number is a POLICY CHOICE, not a physical limit** — worth stating
+  that way rather than as an engineering achievement.
