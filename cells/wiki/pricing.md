@@ -281,3 +281,21 @@ Arithmetic over [[do-cost-crossover]] (residency costs, density assumption),
 critique), [[idle-economics]] (idle-fleet costs). VPS prices are approximate
 list rates, 2026-07, unverified this pass. Density of 30 MB/resident cell is
 ry's estimate, still unmeasured — every percentage here scales with it.
+
+## Open: the per-seat conclusion assumed a sales motion (2026-07-23)
+
+ry's maintenance-free constraint ([[maintenance-free]]) reopens this page's
+recommendation. The per-seat tier was chosen anchored on the avoided DO bill —
+but **anchoring implies a human sizing the customer's savings**, i.e. a sales
+conversation, which contradicts "people just buy without a conversation and it
+scales; two people run a system serving millions." Two problems now stand:
+
+1. **Anchoring needs a call** — drop it, publish a flat price.
+2. **Seats are hackable** — a team shares one login; leaky at the scale where
+   revenue matters.
+
+The unresolved question: a **flat, published, self-serve** price (Stripe
+Checkout) on a unit that grows with usage and resists sharing. Seats stay the
+easy default; _cells-under-management_ or _connected-nodes_ scale better and
+can't be shared **if** legible enough to publish without a conversation.
+**Constraint: checkout is a button, not a call.** Still to resolve.

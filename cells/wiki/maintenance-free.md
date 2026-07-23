@@ -88,7 +88,7 @@ the [[pricing]] conclusion:
 - **Seats are self-serve-friendly but hackable** — a team shares one login.
 - Reconciliation: a **flat, published, self-serve price** (Stripe Checkout, no
   call) on a unit that grows with usage and resists sharing. Seats are the easy
-  default; a self-serve *cells-under-management* or *connected-nodes* tier
+  default; a self-serve _cells-under-management_ or _connected-nodes_ tier
   scales better and cannot be shared, if made legible enough to publish. Flagged
   back to [[pricing]], whose per-seat conclusion assumed the sales motion this
   goal forbids. The constraint is now explicit: **checkout is a button, not a
