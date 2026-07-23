@@ -1652,3 +1652,23 @@
   format, now done. Honest edges: the version-hash fix, multi-module bundles,
   actually RUNNING the stored module (Stage 2 runtime, the real DO-compat
   proof), the localhost-shim no-custody variant, and migration-tag sequencing.
+- 2026-07-23 (cont.) ry: "did wrangler make other unexpected requests?" Good
+  catch — the receiver only logged ROUTED endpoints, so I re-ran with a logging
+  proxy capturing every request and re-armed the iptables leak trap around the
+  real receiver (not just the G0.7 stub). **Complete sequence: 9 requests, all
+  local, ZERO leaks** (leak trap: 0 outbound 80/443 attempts). Three things I'd
+  missed: (1) the PUT carries ?excludeScript=true&bindings_inherit=strict —
+  despite the name the module is ALWAYS in the body (modules=1 on first and
+  repeat deploys), it's a server-side diff/versioning hint, harmless since we
+  route on path; (2) **the "triple PUT" I saw earlier was RETRIES, not normal
+  behaviour — it appeared only when the receiver 500'd (my S3 backend was down).
+  wrangler retries the script upload on a 5xx, so the receiver MUST be
+  idempotent**: a retry after a partial write must converge, never leave a
+  corrupt half-deploy; (3) a subdomain GET/POST tail, routed no-ops. **Key
+  connection: the retry finding and the version-hash finding are the same fix.**
+  Idempotent retry REQUIRES content-addressed versions — if version =
+  hash(upload), each retry computes a new version (non-deterministic framing),
+  writes a new prefix, and orphans the partial one; if version = hash(module
+  contents + normalised metadata), a retry recomputes the same version and
+  re-writes the same idempotent objects. Content-addressing by module content is
+  what makes wrangler's retries safe. One requirement seen twice.

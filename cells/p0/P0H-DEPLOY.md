@@ -100,6 +100,57 @@ dedup, "is this already deployed?"). Small fix, and exactly the kind of thing
 that only shows up when you run the real client. Not yet fixed in `p0h` —
 recorded for the real implementation.
 
+## Did wrangler make unexpected requests? (ry asked — good instinct)
+
+My receiver only logged endpoints it had _routes_ for, so I re-ran with a
+logging proxy in front capturing **every** request, and re-armed the iptables
+leak trap (canary-verified) around the real receiver, not just the G0.7 stub.
+
+**Complete sequence, one deploy — nine requests, all local, zero leaks:**
+
+```
+GET  /workers/services/{name}                 ← diff against existing
+GET  /workers/scripts/{name}/secrets
+GET  /workers/scripts/{name}/deployments
+GET  /workers/scripts
+GET  /workers/scripts/{name}/settings
+PUT  /workers/scripts/{name}?excludeScript=true&bindings_inherit=strict   ← the upload
+GET  /workers/subdomain
+GET  /workers/scripts/{name}/subdomain
+POST /workers/scripts/{name}/subdomain        ← enable workers.dev subdomain
+```
+
+Leak trap: **0 outbound attempts** to any non-loopback 80/443 during the deploy.
+
+Three things I'd missed by logging only routed endpoints:
+
+1. **Query params I wasn't inspecting**: the PUT carries
+   `?excludeScript=true&bindings_inherit=strict`. Despite the name,
+   `excludeScript=true` does **not** mean the module is absent — the multipart
+   body **always** carried the module (`modules=1`) across first and repeat
+   deploys. It is a server-side diff/versioning hint, harmless to us because we
+   route on path. Worth knowing, not worth handling.
+
+2. **The "triple PUT" I saw once was retries, not normal behaviour.** It
+   appeared only when the receiver 500'd (my S3 backend was down). **wrangler
+   retries the script upload on a 5xx** — so the receiver **must be
+   idempotent**: a retry after a partial write (some modules stored, pointer not
+   yet CAS'd) must converge, never leave a corrupt half-deploy.
+
+3. The subdomain GET/POST tail (enable `workers.dev`) — routed, no-ops for us.
+
+### The retry finding and the version-hash finding are the same fix
+
+Idempotent retry **requires** content-addressed versions. If
+`version =
+hash(upload)`, each retry computes a _new_ version (non-deterministic
+framing), writes a _new_ prefix, and orphans the partial one — retries pile up
+garbage. If `version = hash(module contents + normalised metadata)`, a retry
+recomputes the _same_ version, re-writes the _same_ idempotent objects, and
+CASes the pointer to the same value. **Content-addressing by module content is
+what makes wrangler's retries safe** — the two findings are one requirement seen
+twice.
+
 ## What this establishes
 
 - **wrangler compatibility is real and complete for the deploy path** — a DO
