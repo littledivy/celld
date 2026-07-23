@@ -208,10 +208,9 @@ line) — trust RSS, not the log line.
 
 ### Known gaps (build-phase follow-ups)
 
-- **Local-ingress wake:** a request routed to a hibernated cell via the
-  Worker's own `env.DO.get` (inside `run_loop`) does not wake it (can't block
-  there); wake works via the `dispatch_to`/`__do` boundary. The on-demand
-  ingress router (resolve scope before running the Worker) closes this.
+- ~~**Local-ingress wake:**~~ **CLOSED 2026-07-23** by the on-demand router
+  (throw-and-retry): a local-ingress request to a hibernated cell now wakes
+  it (verified 7→107). See [[worker-do-dispatch]] "On-demand ingress router".
 - **Alarm staleness across epoch bumps:** `AlarmDb` handles are opened once at
   startup against the initial epoch path; a woken cell's new-epoch db is not
   yet re-attached to the scheduler.

@@ -68,9 +68,8 @@ owns `Counter:bob`, one bucket, `router` fixture that dispatches by path):
 
 Honest edges, each a named next step: ~~the proxy op **blocks the JS
 thread**~~ (fixed — the [[async-op-layer]] made `__remote_fetch` await
-off-thread); an unowned id **rejects**
-rather than activating on demand (on-demand activation is unbuilt — the
-readiness probe to `/` hitting `Counter:default` is exactly this); the
+off-thread); ~~an unowned id **rejects** rather than activating on demand~~
+(**fixed 2026-07-23** — the on-demand router, see below); the
 owner cache has **no invalidation beyond one retry on a failed hop**
 (takeover mid-flight needs epoch-aware invalidation — but the stale-route
 failure is subsumed by the already-bounded self-fence window, so not
@@ -80,6 +79,39 @@ survives the proxy hop, differential-tested vs workerd with a POST-echo
 fixture). Remaining on bodies: **response headers** and **streaming**
 (chunked bodies, the next op family). Routing itself — the thing that
 turns N single-cell nodes into a fleet — works.
+
+### On-demand ingress router, 2026-07-23 (`js.rs`, `main.rs`)
+
+The `env.DO.get(id).fetch()` seam is now genuinely on-demand: a node needs no
+pre-configured cell set (`CELLS_CELLS=""`), and a request for **any** id
+activates the cell on first touch. The mechanism is **throw-and-retry**,
+forced by the single-isolate design: the Worker and its DOs share one
+isolate, so the Worker cannot block mid-request to run an async restore (it
+is inside `run_loop`, a nested runtime would panic). Instead:
+
+1. `get(scope).fetch()` checks `__resident(scope)` (a sync op over the
+   storage map). Resident → run inline. Known-remote (`__cell.remote`) →
+   proxy. Otherwise **`throw "__ACTIVATE__:" + scope`**.
+2. The throw rejects the Worker promise and unwinds to the host. `handle`
+   (async, OUTSIDE `run_loop`) parses the scope and calls `route_cell`:
+   owned-by-a-live-peer → `MarkRemote`; else acquire-or-`bump_epoch` +
+   `NodeRepl::activate` → `Activate` (open storage on the JS thread).
+3. Retry the request. Now the cell is resident (or marked remote) → it
+   serves. One retry per distinct cold cell the request touches.
+
+Validated on road-crib: with `CELLS_CELLS=""`, `/alice` `/bob` `/default`
+each activate on first request; after idle-hibernation, a **local ingress**
+`POST /alice` (not the `/__do` path) wakes+restores it (7→107) — the same
+throw-retry closes the old local-ingress-wake gap. Cross-node proxy
+(`route_cell`→`MarkRemote`→`__remote_fetch`) still green (bodytest).
+
+**Cost — the Worker runs up to twice on a cold cell** (once to discover the
+scope and throw, once to serve). Fine for the common thin-router Worker
+(`return env.NS.get(id).fetch(req)`), but a Worker with side effects BEFORE
+the DO call would double-execute them. The clean fix is one isolate per cell
+(the aspiration in `js.rs` line 1) so the Worker's DO call is a real
+cross-context dispatch that can await activation without unwinding — a later
+build. Until then: keep ingress Workers thin.
 
 ## Consequences for v2 (inference)
 
