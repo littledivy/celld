@@ -95,6 +95,19 @@ held as principles to test candidate designs against. These are OURS
     only is too thin" (2026-07-16) remains formally unanswered; Litestream is
     the cautionary precedent.
 
+12. **Concurrency is owned, never detached** (2026-07-23, from the async-op
+    layer + the asupersync read). Every spawned future belongs to a scope that
+    outlives it and aborts it on close — no fire-and-forget, no obligation
+    tracked by a side-channel counter that can desync from the tasks it counts.
+    The async-op region is the pattern (`run_loop` owns a `JoinSet`; drop aborts
+    survivors) and **every future subsystem follows it**: streaming bodies,
+    WebSocket pumps, `waitUntil`. This is #3 applied to _time_ instead of
+    ownership — a leaked task is a leaked mechanism, and it fails the same
+    invisible way v1 did ([[v1-failure-modes]] class 6, `poll_fn` hangs). The
+    corollary for what a local scope _cannot_ own — a committed cross-node effect
+    — is idempotency made explicit, never a silently-dropped retry
+    ([[async-op-hazards]], [[async-op-layer]]).
+
 ## Open tensions
 
 - Lease-renewal economics at 10k+ active cells: RESOLVED — per-node lease +

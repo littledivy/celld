@@ -88,6 +88,29 @@ test**. They are the highest-value CI in the project.
 Every one of these is a **binary assertion**, not a benchmark — they either hold
 or they do not, so they can hard-fail on shared runners without noise.
 
+### Async-op invariants (added 2026-07-23)
+
+The async-op layer's hang bug ([[async-op-hazards]]) is the canonical
+invisible failure: it passed every functional test and would have parked a
+request forever. The region redesign ([[async-op-layer]], [[design-principles]]
+#12) makes it structural — but "structural today" is not "enforced forever," so
+these become binary gates:
+
+| assertion                                                                   | what it prevents                                                                    |
+| --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| after a handler returns, its region is empty and no `PROMISES` entry from it survives | an op outliving its request — the orphan/obligation leak, v1 class-6 hang            |
+| a panicking / aborted / over-budget op yields a promise **rejection**, never a hang   | the exact invisible failure that started this — a leaked `PENDING` parking the loop  |
+| a duplicated / retried `env.DO.get` proxy hop does **not** double-apply                | the one async hazard that is not structural — a committed cross-node effect (#3)      |
+
+**Coverage gap, named honestly.** The deterministic simulator
+([[deterministic-sim-testing]]) covers the ownership/lease **core**, not the JS
+**event loop** — so these three are not reachable by it today. Closing them
+needs a small failure-injection harness that drives `run_loop` with ops rigged
+to panic, abort, exceed the budget, and complete _after_ the response, checking
+the region invariants each time. That harness is the async-layer equivalent of
+the seed corpus, and it should exist **before** streaming bodies and WebSocket
+hibernation add more futures to own.
+
 ---
 
 ## Spec-sheet enforcement, and the noise problem
