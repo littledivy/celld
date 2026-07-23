@@ -63,6 +63,10 @@ struct Ctx {
     registry: Mutex<HashMap<String, Cell>>,
     epochs: Mutex<HashMap<String, u64>>,
     owner_cache: Mutex<HashMap<String, String>>,
+    // per-scope activation latch: concurrent cold-starts of the SAME cell
+    // serialize on it (one activates, the rest wait then find it resident);
+    // different cells activate concurrently.
+    activating: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     bucket: String,
     endpoint: String,
     litestream: String,
@@ -153,6 +157,15 @@ async fn resolve_owner_cached(cx: &Ctx, scope: &str) -> anyhow::Result<Option<St
 /// peer → that address; otherwise acquire/wake (fresh epoch) + restore + spawn
 /// its isolate locally. Activation runs OUTSIDE the registry lock.
 async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
+    if let Some(tx) = cx.registry.lock().unwrap().get(scope).map(|c| c.tx.clone()) {
+        return Ok(CellRoute::Local(tx));
+    }
+    // serialize activation of THIS scope (no thundering herd of self-proxies)
+    let latch = cx.activating.lock().unwrap()
+        .entry(scope.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone();
+    let _guard = latch.lock().await;
+    // recheck: a prior holder of the latch may have activated it already
     if let Some(tx) = cx.registry.lock().unwrap().get(scope).map(|c| c.tx.clone()) {
         return Ok(CellRoute::Local(tx));
     }
@@ -338,7 +351,7 @@ async fn main() -> anyhow::Result<()> {
     let cx = Arc::new(Ctx {
         c: c.clone(), repl: repl.clone(), http: reqwest::Client::new(),
         registry: Mutex::new(HashMap::new()), epochs: Mutex::new(HashMap::new()),
-        owner_cache: Mutex::new(HashMap::new()),
+        owner_cache: Mutex::new(HashMap::new()), activating: Mutex::new(HashMap::new()),
         bucket: bucket.clone(), endpoint: endpoint.clone(), litestream: litestream.clone(),
         node: node.clone(), advertise: advertise.clone(),
         src, do_classes: manifest.do_classes.clone(), bindings,
