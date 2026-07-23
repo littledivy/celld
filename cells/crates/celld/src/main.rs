@@ -36,8 +36,12 @@ enum WorkerJob {
 enum CellJob {
     Fetch { url: String, method: String, body: String,
             reply: tokio::sync::oneshot::Sender<anyhow::Result<(u16, String)>> },
+    WsMessage { ws_id: u64, msg: String,
+                reply: tokio::sync::oneshot::Sender<anyhow::Result<()>> },
     Shutdown,
 }
+
+static NEXT_WS_ID: AtomicUsize = AtomicUsize::new(1);
 
 struct Cell {
     tx: mpsc::Sender<CellJob>,
@@ -127,6 +131,8 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(CellJob::Fetch { url, method, body, reply }) =>
                     { let _ = reply.send(w.dispatch_to(&sc, &url, &method, &body)); }
+                Ok(CellJob::WsMessage { ws_id, msg, reply }) =>
+                    { let _ = reply.send(w.dispatch_ws(&sc, ws_id, &msg)); }
                 Ok(CellJob::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let now = now_ms();
@@ -294,6 +300,77 @@ async fn do_handle(
     }
 }
 
+/// WebSocket upgrade for `scope`. The socket is held by a host task decoupled
+/// from the cell isolate — so the cell can hibernate while the socket lives,
+/// and an incoming message re-activates it. (Slice: host binds the socket to
+/// the scope directly; the CF `acceptWebSocket`/101 handshake is a later
+/// refinement. Outbound is drained after each inbound message — server-push
+/// without an inbound message is a follow-up needing a split reader/writer.)
+async fn ws_handle(
+    State(st): State<AppState>,
+    axum::extract::Path(scope): axum::extract::Path<String>,
+    incoming: fastwebsockets::upgrade::IncomingUpgrade,
+) -> Response {
+    let (response, fut) = match incoming.upgrade() {
+        Ok(x) => x,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("ws upgrade: {e}")).into_response(),
+    };
+    let cx = st.cx.clone();
+    let ws_id = NEXT_WS_ID.fetch_add(1, Ordering::Relaxed) as u64;
+    tokio::spawn(async move {
+        let ws = match fut.await { Ok(ws) => ws, Err(e) => { warn!(%e, "ws upgrade fut"); return; } };
+        ws_task(cx, scope, ws_id, ws).await;
+    });
+    response.map(axum::body::Body::new)
+}
+
+async fn ws_task<S>(cx: Arc<Ctx>, scope: String, ws_id: u64, ws: fastwebsockets::WebSocket<S>)
+where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
+{
+    use fastwebsockets::{Frame, OpCode};
+    let mut ws = fastwebsockets::FragmentCollector::new(ws);
+    let (otx, mut orx) = tokio::sync::mpsc::unbounded_channel::<js::WsOut>();
+    js::ws_register(ws_id, otx);
+    info!(%scope, ws_id, "ws open");
+    loop {
+        let frame = match ws.read_frame().await { Ok(f) => f, Err(_) => break };
+        match frame.opcode {
+            OpCode::Text | OpCode::Binary => {
+                let msg = String::from_utf8_lossy(&frame.payload).into_owned();
+                if run_ws_message(&cx, &scope, ws_id, msg).await.is_err() { break; }
+                // drain anything the DO's ws.send queued while handling it
+                let mut closed = false;
+                while let Ok(out) = orx.try_recv() {
+                    match out {
+                        js::WsOut::Text(t) => {
+                            if ws.write_frame(Frame::text(t.into_bytes().into())).await.is_err() { closed = true; break; }
+                        }
+                        js::WsOut::Close => { closed = true; break; }
+                    }
+                }
+                if closed { break; }
+            }
+            OpCode::Close => break,
+            _ => {}
+        }
+    }
+    js::ws_unregister(ws_id);
+    info!(%scope, ws_id, "ws closed");
+}
+
+/// Route a WS message into the (re-activated if hibernated) cell isolate.
+async fn run_ws_message(cx: &Arc<Ctx>, scope: &str, ws_id: u64, msg: String) -> anyhow::Result<()> {
+    match ensure_cell(cx, scope).await? {
+        CellRoute::Local(tx) => {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.send(CellJob::WsMessage { ws_id, msg, reply })
+                .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
+            rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
+        }
+        CellRoute::Remote(_) => Ok(()), // WS to a non-owner: out of scope for now
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -447,6 +524,7 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let app = Router::new()
+        .route("/__ws/:scope", any(ws_handle))
         .route("/__do/:scope", any(do_handle))
         .fallback(any(handle))
         .with_state(AppState { workers, cx });

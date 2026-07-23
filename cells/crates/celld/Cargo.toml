@@ -21,3 +21,4 @@ v8 = "130"
 rusqlite = { version = "0.31", features = ["bundled"] }
 url = "2"
 base64 = "0.22"
+fastwebsockets = { version = "0.8", default-features = false, features = ["upgrade", "with_axum"] }

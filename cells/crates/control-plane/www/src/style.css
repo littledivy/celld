@@ -127,7 +127,12 @@ a{color:inherit}
 .hero-left .function{margin-top:0}
 .hero-left .install{margin-top:34px}
 .hero-left .install code{padding:15px 18px}
-@media(max-width:980px){ .hero-grid{grid-template-columns:1fr; gap:28px} }
+@media(max-width:980px){
+  .hero-grid{grid-template-columns:1fr; gap:28px}
+  /* stacked: the chart is full-width but a phone is narrow — let it scroll to a
+     legible min-width instead of shrinking. Desktop (two-col) keeps no min. */
+  .dchart svg{min-width:420px}
+}
 .partno{
   font-family:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
   font-weight:700; letter-spacing:-.02em; line-height:.9;
@@ -350,7 +355,8 @@ tbody tr:hover td{background:var(--sunk)}
      padding:16px 18px 14px; box-shadow:var(--shadow)}
 .sch-cap{font-family:ui-monospace,Menlo,monospace; font-size:12px; letter-spacing:.05em;
          text-transform:uppercase; color:var(--ink-faint); margin:0 0 8px; padding:0 2px}
-.sch svg{display:block; width:100%; min-width:0; height:auto; overflow:visible}
+/* wide schematic: scroll on small screens rather than shrink to illegible */
+.sch svg{display:block; width:100%; min-width:560px; height:auto; overflow:visible}
 .sch-box{fill:var(--sunk); stroke:var(--line); stroke-width:1.4}
 .sch-bucket{fill:var(--acc-bg); stroke:var(--acc); stroke-width:1.6}
 .sch-cell{fill:var(--acc)}

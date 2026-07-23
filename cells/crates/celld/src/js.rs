@@ -29,6 +29,23 @@ pub struct DoCallReq {
 static DO_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<DoCallReq>> = OnceLock::new();
 pub fn set_do_call_tx(tx: tokio::sync::mpsc::UnboundedSender<DoCallReq>) { let _ = DO_CALL_TX.set(tx); }
 
+/// Outbound WebSocket traffic from a DO's `ws.send`/`ws.close`. The host holds
+/// the socket in a task decoupled from the isolate (so the cell can hibernate
+/// while the socket lives); `ws.send` routes here by wsId.
+pub enum WsOut { Text(String), Close }
+static WS_OUT: OnceLock<std::sync::Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<WsOut>>>> =
+    OnceLock::new();
+fn ws_out() -> &'static std::sync::Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<WsOut>>> {
+    WS_OUT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+pub fn ws_register(id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
+    ws_out().lock().unwrap().insert(id, tx);
+}
+pub fn ws_unregister(id: u64) { ws_out().lock().unwrap().remove(&id); }
+fn ws_emit(id: u64, out: WsOut) {
+    if let Some(tx) = ws_out().lock().unwrap().get(&id) { let _ = tx.send(out); }
+}
+
 /// Last-touch per cell (any storage op or dispatch), read by the eviction
 /// sweep. A resident cell idle past the threshold is hibernated.
 static LAST_USE: OnceLock<std::sync::Mutex<HashMap<String, Instant>>> =
@@ -237,10 +254,31 @@ impl Worker {
         read_response(tc, ret)
     }
 
-    /// Hibernate a cell in the isolate: drop its JS instance so V8 can GC it.
-    /// `owned` stays true, so the cell still routes locally and is lazily
-    /// recreated on the next dispatch (storage + replication are released on
-    /// the Rust side).
+    /// Deliver a WebSocket message to the cell's DO (`webSocketMessage`). The
+    /// socket lives in the host; `ws.send` inside the handler routes back out by
+    /// wsId. The isolate may have been hibernated between messages — the host
+    /// re-activates before calling this.
+    pub fn dispatch_ws(&mut self, scope: &str, ws_id: u64, msg: &str) -> Result<()> {
+        touch(scope);
+        let context = self.context.clone();
+        let s = &mut v8::HandleScope::with_context(&mut self.isolate, context.clone());
+        let context = v8::Local::new(s, context);
+        let s = &mut v8::ContextScope::new(s, context);
+        let tc = &mut v8::TryCatch::new(s);
+        let global = context.global(tc);
+        let key = v8::String::new(tc, "__wsMessage").unwrap();
+        let f: v8::Local<v8::Function> = global.get(tc, key.into())
+            .ok_or_else(|| anyhow!("no __wsMessage"))?.try_into().map_err(|_| anyhow!("not fn"))?;
+        let sc = v8::String::new(tc, scope).unwrap();
+        let id = v8::Number::new(tc, ws_id as f64);
+        let m = v8::String::new(tc, msg).unwrap();
+        let recv = v8::undefined(tc).into();
+        let ret = f.call(tc, recv, &[sc.into(), id.into(), m.into()])
+            .ok_or_else(|| anyhow!("wsMessage threw: {}", exc(tc)))?;
+        if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p)?; }
+        Ok(())
+    }
+
     pub fn fetch(&mut self, url: &str, method: &str, body: &str) -> Result<(u16, String)> {
         let context = self.context.clone();
         let fetch = self.fetch.clone();
@@ -265,6 +303,12 @@ impl Worker {
 fn install_ops(scope: &mut v8::ContextScope<v8::HandleScope>, context: v8::Local<v8::Context>) {
     let global = context.global(scope);
     // register each op explicitly (no closure captures `scope`)
+    let f = v8::Function::new(scope, op_ws_send).unwrap();
+    let k = v8::String::new(scope, "__ws_send").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_ws_close).unwrap();
+    let k = v8::String::new(scope, "__ws_close").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_storage_get).unwrap();
     let k = v8::String::new(scope, "__storage_get").unwrap();
     global.set(scope, k.into(), f.into());
@@ -374,6 +418,15 @@ fn op_timer(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mu
     rv.set(p);
 }
 
+fn op_ws_send(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+    let id = args.get(0).to_integer(scope).map(|n| n.value() as u64).unwrap_or(0);
+    let data = args.get(1).to_rust_string_lossy(scope);
+    ws_emit(id, WsOut::Text(data));
+}
+fn op_ws_close(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+    let id = args.get(0).to_integer(scope).map(|n| n.value() as u64).unwrap_or(0);
+    ws_emit(id, WsOut::Close);
+}
 fn op_storage_get(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let scope_s = args.get(0).to_rust_string_lossy(scope);
     let key = args.get(1).to_rust_string_lossy(scope);
@@ -585,6 +638,23 @@ fn install_harness(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> 
       globalThis.__dispatchTo = async (scope, url, method, body) => {
         const inst = _instance(scope);
         return await inst.fetch(__makeRequest(url, method, body));
+      };
+      // WebSocket: the host holds the socket; these deliver events into the DO.
+      // `ws` is a lightweight stub whose send/close route back to the host task
+      // by wsId — so the isolate can be hibernated between messages.
+      globalThis.__wsStub = (wsId) => ({
+        send: (d) => __ws_send(wsId, typeof d === "string" ? d : JSON.stringify(d)),
+        close: () => __ws_close(wsId),
+      });
+      globalThis.__wsMessage = async (scope, wsId, msg) => {
+        const inst = _instance(scope);
+        if (typeof inst.webSocketMessage === "function")
+          await inst.webSocketMessage(__wsStub(wsId), msg);
+      };
+      globalThis.__wsClosed = async (scope, wsId) => {
+        const inst = _instance(scope);
+        if (typeof inst.webSocketClose === "function")
+          await inst.webSocketClose(__wsStub(wsId), 1000, "", true);
       };
       // called by celld's scheduler when an alarm is due. Returns a promise.
       globalThis.__fireAlarm = async (scope, retryCount) => {
