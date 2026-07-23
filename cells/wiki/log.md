@@ -1360,3 +1360,47 @@
   real problem; v2 solves it with a clock that cannot be wrong instead of two
   clocks that must agree. Two spec-sheet rows added (fence latency, fence under
   clock step). Next per ry: the sans-IO core + DST (classes 5 and 6).
+- 2026-07-23 (cont.) ry: "let's handle the two remaining now" (v1 classes 5 and
+  6). Built the sans-IO core and the deterministic simulator; both classes now
+  CLOSED. Full write-up in p0/P0F-SIMULATION.md. **Class 5 closed by
+  construction.** p0f/src/core.rs is **147 lines against v1's 2,175**, with no
+  async, no await, no futures, no I/O, no sockets, **no clock reads** (time is a
+  parameter), no channels, no locks, no Arc, no spawned tasks, and no ownership
+  of processes or replication handles. It is one function: on_event(now_mono,
+  wall, Event) -> Vec<Action>; the caller does the I/O and feeds results back.
+  **It cannot deadlock because there is nothing in it to await** — a property of
+  the type signature, not a discipline to maintain. v1's deadlocks required an
+  actor that both decided ownership AND held the resource; this core cannot hold
+  a resource. The rule "the thing that decides ownership must not also own the
+  process" is now enforced structurally. **Class 6 closed by simulation.
+  205,000,000 scheduling steps across 3/5/9 nodes — zero violations.** Adversary
+  injects, from the seed: 1-60 ms network delays, 6% message drops, event
+  REORDERING, partitions toggling at 2%/step, and wall-clock steps of ±8 s with
+  30% of nodes starting ±5 s skewed. Invariants: I1 no two nodes serve the same
+  epoch (the silent-corruption case from P0C finding 2), I2 epochs never
+  decrease and any change of owner strictly increments, I3 the fence bounds
+  overshoot. PLAN.md G1.1 asks for >=10^7; this is **20x that**, at ~1M
+  steps/second on 2 vCPU. **Two findings from the numbers.** (a) **Max fence
+  overshoot is 39 ms at every node count** against a simulated 40 ms max event
+  gap — the fence fires on the next event, never between events, so **the
+  duplicate-side-effect window is TTL + evaluation interval** and the second
+  term is ours to control (evaluate the fence on a fast timer, not the renewal
+  tick). This independently reproduces the hardware measurement (647 ms
+  overshoot at a 1,000 ms renewal interval) in a separate implementation. (b)
+  **Concurrent serving is common, not exceptional**: two or more nodes served
+  simultaneously at DIFFERENT epochs in 22.7M observations, ~11% of all steps.
+  Data stays safe (I1 never fired) but a design assuming "only one node is ever
+  live" is wrong ~11% of the time under stress — reinforcing the nameplate
+  wording exactly-once state / at-least-once side effects. **The simulator
+  earned its keep immediately by rejecting two of MY OWN invariants**: first
+  that epochs are strictly increasing (renewals legitimately rewrite the same
+  epoch), then that a serving node is never past TTL (the fence cannot fire
+  between events). Both were specification errors found in seconds — the
+  mechanism disagreeing with me before production did. Honest limits recorded:
+  the bucket is modelled (faithful If-None-Match/ If-Match, but not S3's ABA
+  hazard on MD5 ETags, 409-on-concurrent-delete, or read-after-write edges); LTX
+  writes are not modelled so the INTERACTION of ownership and data path under
+  concurrent takeover is still untested; side effects are counted, not modelled;
+  and the core omits hibernation, alarms and shedding, each of which is new
+  state needing new invariants. **v1-failure-modes scorecard: all six classes
+  now addressed.**

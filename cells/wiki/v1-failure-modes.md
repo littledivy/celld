@@ -196,10 +196,11 @@ were the easy cases; the hard ones are unreachable this way.
 | 5 | lock-as-actor owning resources → deadlocks | **ours to repeat**; sans-IO is the discipline that prevents it           |
 | 6 | bugs found via CI flakiness                | **unchanged** unless DST actually ships                                  |
 
-**Three of six are structural wins** — they are properties of "the bucket
-records ownership" rather than things we must get right repeatedly. **Two are
-disciplines** that the design names but that no architecture enforces. **One,
-clock skew, is a genuine open risk** with no test yet.
+**All six are now addressed** (2026-07-23). **Three of six are structural wins**
+— they are properties of "the bucket records ownership" rather than things we
+must get right repeatedly. **Two are disciplines** that the design names but
+that no architecture enforces. **One, clock skew, is a genuine open risk** with
+no test yet.
 
 The 89-commit churn on `distributed_lock.rs` is the strongest available evidence
 for the v2 thesis: that file existed because ownership was _computed and
