@@ -123,6 +123,63 @@ a physical limit. Worth stating that way.
 
 ---
 
+---
+
+## 4. The self-fence — built and measured
+
+[`P0C-FENCING.md`](P0C-FENCING.md) Finding 4 showed a fenced node gets **no
+error signal**: its writes succeed into a dead prefix forever. So it must stop
+itself. Implemented in [`p0d/src/main.rs`](p0d/src/main.rs) (`selffence`): hold
+ownership, renew on a timer, run a workload standing in for
+serving/alarms/outbound calls, and **halt when too long has passed since the
+last _successful_ renewal**.
+
+### Result — bucket unreachable at t=10 s, TTL 5 s, renew 1 s
+
+| event                  | t          | detail                                        |
+| ---------------------- | ---------- | --------------------------------------------- |
+| acquired               | 0 s        | epoch 1                                       |
+| bucket partitioned     | 10 s       |                                               |
+| renewal starts failing | 12.1 s     | ~2 s to notice (connect timeout + tick)       |
+| **SELF_FENCED**        | **14.7 s** | 5,647 ms since last renewal, workload stopped |
+
+**Fence latency after partition: 4.7 s.** Overshoot past the TTL: **647 ms**,
+bounded by the renewal interval — the fence is only evaluated on the tick.
+
+⇒ **Check the fence more often than you renew**, or the overshoot _is_ the
+renewal interval. Cheap to fix and easy to miss.
+
+### The clock question — NTP is not what makes this safe
+
+The fence uses the **monotonic** clock (`Instant`), never wall clock. Elapsed
+time since a local event needs no agreement with any other machine, so NTP
+accuracy is irrelevant to it.
+
+Demonstrated by stepping the system clock **backward 5 minutes** mid-partition:
+
+|                               |                                                            |
+| ----------------------------- | ---------------------------------------------------------- |
+| wall clock stepped back       | 300 s, at t=12 s                                           |
+| **SELF_FENCED**               | **t=16.1 s**, 7,002 ms since last renewal                  |
+| a wall-clock fence would have | computed `now < lease_expires` forever and **never fired** |
+
+**This is the whole answer to "doesn't NTP handle it?"** NTP keeps clocks close
+_when it is working_; it also fails silently, and VMs step clocks on live
+migration, suspend/resume and steal time. A node with a broken clock does not
+know it is broken. Spanner needed GPS and atomic clocks precisely because NTP is
+not sufficient for correctness.
+
+The design rule that follows:
+
+> **Monotonic clock for the self-fence (a local decision). Wall clock only for
+> the expiry stamp written into the shared object (where being wrong costs a
+> wasted takeover attempt, not a second writer).**
+
+With that split, clock skew cannot cause two writers. It can only cause a node
+to attempt takeover early — which the CAS then rejects.
+
+---
+
 ## What still has no error bar
 
 - Drain-rate ceiling: not bracketed from above. The rate at which replication
@@ -131,8 +188,9 @@ a physical limit. Worth stating that way.
   protocol alone, not the epoch rotation happening underneath it.
 - Crash **during** epoch rotation.
 - Restore spanning an epoch boundary.
-- Clock skew between nodes (the lease uses wall-clock; litestream's own
-  skew-free lease is dead code, [`P0C-FENCING.md`](P0C-FENCING.md)).
+- ~~Clock skew between nodes~~ — **RESOLVED above**: the fence is monotonic and
+  survived a 300 s backward wall-clock step. Remaining skew exposure is confined
+  to the takeover _decision_, where the cost is a rejected CAS.
 
 ## Reproducing
 

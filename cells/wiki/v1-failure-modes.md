@@ -90,9 +90,18 @@ it in the _data_ path and not at all in the _side-effect_ path.
 the isolate and refuse requests without waiting to be told.** v1 got this right
 for the right reason; the risk is v2 dropping it because "the epoch handles it."
 
-**Still open**: wall-clock skew remains untested, and litestream's own skew-free
-lease is dead code. Skew now matters _more_, because the self-fence is a
-clock-driven mechanism.
+**RESOLVED 2026-07-23** ([`../p0/P0D-PROTOCOL.md`](../p0/P0D-PROTOCOL.md) §4):
+the self-fence was built and measured. It uses the **monotonic** clock, so it
+fired correctly with the system clock stepped **back 300 seconds** — a
+wall-clock fence would never have fired. Fence latency after a bucket partition
+was 4.7 s at TTL 5 s / renew 1 s, overshooting the TTL by 647 ms (bounded by the
+renewal interval).
+
+**So NTP is not load-bearing.** The rule: monotonic clock for the self-fence (a
+purely local decision needing no agreement); wall clock only for the expiry
+stamp in the shared object, where being wrong costs a rejected CAS rather than a
+second writer. v1's dual TTL was solving a real problem; v2 solves it with a
+clock that cannot be wrong instead of two clocks that must agree.
 
 ---
 

@@ -115,6 +115,100 @@ async fn client(endpoint: &str) -> Client {
     Client::from_conf(s3)
 }
 
+/// The self-fence: a node that loses contact with the bucket must stop touching
+/// the cell BEFORE anyone else may take it, without being told.
+///
+/// Deliberately uses the MONOTONIC clock (`Instant`) for the fence decision, not
+/// wall clock. Elapsed-time-since-last-successful-renewal needs no agreement
+/// with any other machine, so NTP correctness is irrelevant to it. Wall clock is
+/// used only for the expiry stamp written into the shared object, where being
+/// wrong costs a wasted takeover attempt rather than a second writer.
+async fn cmd_selffence(ttl_ms: u64, renew_ms: u64, run_s: u64) {
+    let endpoint = std::env::var("S3_ENDPOINT").unwrap_or("http://127.0.0.1:9500".into());
+    let c = client(&endpoint).await;
+    let key = format!("p0d/fence-{}/own.json", now_ms());
+    let st = Stats {
+        acquired: AtomicU64::new(0), lost_race: AtomicU64::new(0),
+        other_err: AtomicU64::new(0), cas_calls: AtomicU64::new(0),
+    };
+    let epoch = try_acquire(&c, "cells", &key, "nodeA", ttl_ms, &st).await;
+    println!("{{\"event\":\"acquired\",\"epoch\":{:?}}}", epoch);
+
+    // MONOTONIC: the only input to the fence decision.
+    let mut last_ok = Instant::now();
+    let mut etag: Option<String> = None;
+    let started = Instant::now();
+    let side_effects = Arc::new(AtomicU64::new(0));
+    let fenced = Arc::new(AtomicU64::new(0));
+
+    // the "workload" — stands in for serving requests / firing alarms / calling out
+    {
+        let (se, fz) = (side_effects.clone(), fenced.clone());
+        tokio::spawn(async move {
+            loop {
+                if fz.load(Ordering::Relaxed) != 0 { break; }
+                se.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+    }
+
+    let mut first_failure: Option<Instant> = None;
+    loop {
+        tokio::time::sleep(Duration::from_millis(renew_ms)).await;
+        if started.elapsed().as_secs() > run_s { break; }
+
+        // attempt renewal
+        let r = async {
+            let g = c.get_object().bucket("cells").key(&key).send().await.ok()?;
+            let t = g.e_tag()?.to_string();
+            let own = Own { node: "nodeA".into(), epoch: epoch.unwrap_or(1),
+                            lease_expires_ms: now_ms() + ttl_ms };
+            c.put_object().bucket("cells").key(&key)
+                .if_match(&t)
+                .body(ByteStream::from(serde_json::to_vec(&own).unwrap()))
+                .send().await.ok()?;
+            Some(t)
+        }.await;
+
+        match r {
+            Some(t) => {
+                etag = Some(t);
+                last_ok = Instant::now();          // monotonic
+                if first_failure.take().is_some() {
+                    println!("{{\"event\":\"renewal_recovered\",\"t_s\":{:.1}}}",
+                             started.elapsed().as_secs_f64());
+                }
+            }
+            None => {
+                if first_failure.is_none() {
+                    first_failure = Some(Instant::now());
+                    println!("{{\"event\":\"renewal_failing\",\"t_s\":{:.1}}}",
+                             started.elapsed().as_secs_f64());
+                }
+            }
+        }
+
+        // THE FENCE — monotonic elapsed only; no wall clock, no agreement needed
+        if last_ok.elapsed() > Duration::from_millis(ttl_ms) && fenced.load(Ordering::Relaxed) == 0 {
+            let detect_ms = first_failure.map(|f| f.elapsed().as_millis()).unwrap_or(0);
+            fenced.store(1, Ordering::Relaxed);
+            println!(
+                "{{\"event\":\"SELF_FENCED\",\"t_s\":{:.1},\"since_last_renewal_ms\":{},                 \"ms_after_first_failure\":{},\"ttl_ms\":{},                 \"side_effects_before_fence\":{}}}",
+                started.elapsed().as_secs_f64(),
+                last_ok.elapsed().as_millis(), detect_ms, ttl_ms,
+                side_effects.load(Ordering::Relaxed)
+            );
+            break;
+        }
+    }
+    let _ = etag;
+    println!(
+        "{{\"result\":\"done\",\"fenced\":{},\"total_side_effects\":{}}}",
+        fenced.load(Ordering::Relaxed) == 1, side_effects.load(Ordering::Relaxed)
+    );
+}
+
 #[tokio::main]
 async fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -209,7 +303,8 @@ async fn main() {
                 n, pct(0.5), pct(0.9), pct(0.99), lat[lat.len() - 1]
             );
         }
-        _ => eprintln!("usage: p0d race|casrate"),
+        "selffence" => cmd_selffence(p(2, 5000), p(3, 1000), p(4, 60)).await,
+        _ => eprintln!("usage: p0d race|casrate|selffence <ttl_ms> <renew_ms> <run_s>"),
     }
     let _ = Duration::from_secs(0);
 }

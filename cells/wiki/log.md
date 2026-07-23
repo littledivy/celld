@@ -1332,3 +1332,31 @@
   should be priced rather than assumed. Two spec-sheet rows added (self-fence,
   duplicate-side-effect window). Clock skew now matters MORE, not less, because
   the self-fence is clock-driven.
+- 2026-07-23 (cont.) ry: "Re 1 - let's build it and test it. Re 2 - clock skew,
+  NTP handles this right? Re 3 - after 1 lets do that." **Built the self-fence
+  and measured it** (p0d `selffence`, P0D-PROTOCOL §4). Node holds ownership,
+  renews on a timer, runs a workload standing in for serving/alarms/outbound
+  calls, and halts when too long has passed since the last SUCCESSFUL renewal.
+  Bucket partitioned at t=10s, TTL 5s, renew 1s: renewal starts failing at
+  12.1s, **SELF_FENCED at 14.7s** with 5,647 ms since last renewal, workload
+  stopped. **Fence latency after partition 4.7 s; overshoot past TTL 647 ms,
+  bounded by the renewal interval** ⇒ design note: **evaluate the fence more
+  often than you renew**, or the overshoot IS the renew interval. **On NTP: no,
+  and this is the classic trap.** NTP keeps clocks close when it is working; it
+  also fails silently, and VMs step clocks on live migration, suspend/resume and
+  steal time — a node with a broken clock doesn't know it. Spanner needed GPS +
+  atomic clocks precisely because NTP isn't sufficient for correctness. **But
+  the real answer is that we need no clock agreement at all**: the fence uses
+  the MONOTONIC clock (Instant), and elapsed-time-since-a- local-event needs no
+  agreement with any other machine. **Demonstrated by stepping the system clock
+  BACK 300 seconds mid-partition: the fence still fired (t=16.1s, 7,002 ms since
+  last renewal), where a wall-clock fence would have computed now <
+  lease_expires forever and NEVER fired.** Design rule recorded: **monotonic
+  clock for the self-fence (local decision); wall clock only for the expiry
+  stamp written into the shared object, where being wrong costs a rejected CAS
+  rather than a second writer.** With that split, skew cannot produce two
+  writers — only an early takeover attempt that CAS rejects. v1-failure-modes
+  class 2 updated from "still open" to RESOLVED: v1's dual TTL was solving a
+  real problem; v2 solves it with a clock that cannot be wrong instead of two
+  clocks that must agree. Two spec-sheet rows added (fence latency, fence under
+  clock step). Next per ry: the sans-IO core + DST (classes 5 and 6).
