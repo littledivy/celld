@@ -32,11 +32,57 @@ enum Job {
     // Drop a cell's isolate instance + close its storage (the JS-thread half of
     // hibernation; the replication half runs on the async side).
     Hibernate { scope: String, reply: tokio::sync::oneshot::Sender<()> },
+    // On-demand router: open a freshly-activated cell's storage / mark a scope
+    // as living on a peer. Both are the JS-thread half; the routing decision
+    // (acquire/activate vs proxy) is made on the async side by `route_cell`.
+    Activate { scope: String, db_path: String, reply: tokio::sync::oneshot::Sender<()> },
+    MarkRemote { scope: String, reply: tokio::sync::oneshot::Sender<()> },
 }
 
 #[derive(Clone)]
 struct AppState {
     tx: mpsc::Sender<Job>,
+    c: Client,
+    repl: std::sync::Arc<replication::NodeRepl>,
+    epochs: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
+    bucket: String,
+    endpoint: String,
+    litestream: String,
+    node: String,
+    advertise: String,
+}
+
+/// Where a cell should run. `route_cell` resolves this on a cold-cell miss.
+enum Route { Local(String), Remote }
+
+/// On-demand routing: decide whether `scope` runs on THIS node (acquire/wake +
+/// activate, returning its db path) or on a peer. Reused by the ingress retry
+/// loop; the cross-node `/__do` path activates via `ensure_resident` instead.
+async fn route_cell(st: &AppState, scope: &str) -> anyhow::Result<Route> {
+    if let Some(addr) = ownership::resolve_owner(&st.c, &st.bucket, scope).await? {
+        if addr != st.advertise {
+            return Ok(Route::Remote); // a live peer owns it
+        }
+    }
+    // unowned or ours: claim a FRESH epoch (new prefix) and activate locally.
+    let had = st.epochs.lock().unwrap().get(scope).is_some();
+    let epoch = if had {
+        ownership::bump_epoch(&st.c, &st.bucket, scope, &st.node).await?
+    } else {
+        match ownership::acquire_cell(&st.c, &st.bucket, scope, &st.node).await? {
+            Some(e) => e,
+            None => return Ok(Route::Remote), // lost the race to a live node
+        }
+    };
+    st.epochs.lock().unwrap().insert(scope.to_string(), epoch);
+    let db = st.repl.activate(&st.c, &st.litestream, &st.bucket, scope, epoch, &st.endpoint)
+        .await?.to_string_lossy().into_owned();
+    Ok(Route::Local(db))
+}
+
+/// Extract the scope from a `__ACTIVATE__:<scope>` handler rejection, if any.
+fn activate_scope(e: &anyhow::Error) -> Option<String> {
+    e.to_string().split("__ACTIVATE__:").nth(1).map(|s| s.trim().to_string())
 }
 
 async fn s3(endpoint: &str) -> Client {
@@ -73,19 +119,37 @@ async fn handle(State(st): State<AppState>, req: axum::extract::Request) -> Resp
     let method = req.method().to_string();
     let body = axum::body::to_bytes(req.into_body(), usize::MAX).await
         .map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
-    let (reply, rx) = tokio::sync::oneshot::channel();
-    if st.tx.send(Job::Fetch { url, method, body, reply }).is_err() {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "worker gone").into_response();
-    }
-    match rx.await {
-        Ok(Ok((status, body))) => Response::builder()
-            .status(status).body(Body::from(body)).unwrap(),
-        Ok(Err(e)) => {
-            warn!(%e, "handler error");
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("cell error: {e}")).into_response()
+    // On-demand router: the Worker throws `__ACTIVATE__:<scope>` when it
+    // dispatches to a cell that is not resident here. We activate it (or mark
+    // it remote) and retry. One retry per distinct cold cell the request hits.
+    for _ in 0..8 {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        if st.tx.send(Job::Fetch { url: url.clone(), method: method.clone(), body: body.clone(), reply }).is_err() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "worker gone").into_response();
         }
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "no reply").into_response(),
+        match rx.await {
+            Ok(Ok((status, body))) => return Response::builder()
+                .status(status).body(Body::from(body)).unwrap(),
+            Ok(Err(e)) => {
+                let Some(scope) = activate_scope(&e) else {
+                    warn!(%e, "handler error");
+                    return (StatusCode::INTERNAL_SERVER_ERROR, format!("cell error: {e}")).into_response();
+                };
+                let (jtx, jrx) = tokio::sync::oneshot::channel();
+                let job = match route_cell(&st, &scope).await {
+                    Ok(Route::Local(db)) => Job::Activate { scope, db_path: db, reply: jtx },
+                    Ok(Route::Remote) => Job::MarkRemote { scope, reply: jtx },
+                    Err(re) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("route error: {re}")).into_response(),
+                };
+                if st.tx.send(job).is_err() {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "worker gone").into_response();
+                }
+                let _ = jrx.await; // apply on the JS thread before retrying
+            }
+            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "no reply").into_response(),
+        }
     }
+    (StatusCode::INTERNAL_SERVER_ERROR, "too many activations").into_response()
 }
 
 /// Internal cross-node endpoint: a peer proxies here to run a DO instance we
@@ -255,6 +319,8 @@ async fn main() -> anyhow::Result<()> {
                 Job::Alarm { scope, retry, reply } => { let _ = reply.send(worker.fire_alarm(&scope, retry)); }
                 Job::DoFetch { scope, url, method, body, reply } => { let _ = reply.send(worker.dispatch_to(&scope, &url, &method, &body)); }
                 Job::Hibernate { scope, reply } => { worker.evict(&scope); storage::close(&scope); js::mark_resident(&scope, false); let _ = reply.send(()); }
+                Job::Activate { scope, db_path, reply } => { let _ = storage::open(&scope, &db_path); js::touch(&scope); js::mark_resident(&scope, true); let _ = reply.send(()); }
+                Job::MarkRemote { scope, reply } => { worker.mark_remote(&scope); let _ = reply.send(()); }
             }
         }
     });
@@ -352,7 +418,11 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/__do/:scope", any(do_handle))
         .fallback(any(handle))
-        .with_state(AppState { tx: tx.clone() });
+        .with_state(AppState {
+            tx: tx.clone(), c: c.clone(), repl: repl.clone(), epochs: epochs.clone(),
+            bucket: bucket.clone(), endpoint: endpoint.clone(),
+            litestream: litestream.clone(), node: node.clone(), advertise: advertise.clone(),
+        });
     let l = tokio::net::TcpListener::bind(&listen).await?;
     info!("celld serving {script} on {listen} (advertise {advertise})");
     // alarm scheduler: poll the cell's SQLite for a due alarm, dispatch alarm()

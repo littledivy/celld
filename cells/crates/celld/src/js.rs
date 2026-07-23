@@ -288,12 +288,21 @@ impl Worker {
     /// recreated on the next dispatch (storage + replication are released on
     /// the Rust side).
     pub fn evict(&mut self, scope: &str) {
+        self.run_snippet(&format!("delete __cell.instances[{scope:?}];"));
+    }
+
+    /// Mark a scope as living on a peer, so the router proxies future requests
+    /// there instead of re-throwing for activation.
+    pub fn mark_remote(&mut self, scope: &str) {
+        self.run_snippet(&format!("__cell.remote[{scope:?}] = true;"));
+    }
+
+    fn run_snippet(&mut self, src: &str) {
         let context = self.context.clone();
         let s = &mut v8::HandleScope::with_context(&mut self.isolate, context.clone());
         let context = v8::Local::new(s, context);
         let s = &mut v8::ContextScope::new(s, context);
-        let src = format!("delete __cell.instances[{scope:?}];");
-        let code = v8::String::new(s, &src).unwrap();
+        let code = v8::String::new(s, src).unwrap();
         if let Some(script) = v8::Script::compile(s, code, None) {
             let _ = script.run(s);
         }
@@ -323,6 +332,9 @@ impl Worker {
 fn install_ops(scope: &mut v8::ContextScope<v8::HandleScope>, context: v8::Local<v8::Context>) {
     let global = context.global(scope);
     // register each op explicitly (no closure captures `scope`)
+    let f = v8::Function::new(scope, op_resident).unwrap();
+    let k = v8::String::new(scope, "__resident").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_storage_get).unwrap();
     let k = v8::String::new(scope, "__storage_get").unwrap();
     global.set(scope, k.into(), f.into());
@@ -432,6 +444,10 @@ fn op_timer(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mu
     rv.set(p);
 }
 
+fn op_resident(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let s = args.get(0).to_rust_string_lossy(scope);
+    rv.set(v8::Boolean::new(scope, storage::resident(&s)).into());
+}
 fn op_storage_get(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let scope_s = args.get(0).to_rust_string_lossy(scope);
     let key = args.get(1).to_rust_string_lossy(scope);
@@ -627,14 +643,17 @@ fn install_harness(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> 
           newUniqueId() { return new DurableObjectId(className + ":" + Math.random().toString(36).slice(2)); },
           get(id) {
             const scope = id.toString();
-            // owned here → run locally; otherwise proxy to the owning node.
-            if (__cell.owned[scope]) {
-              const inst = _instance(scope);
-              return { fetch: (req) => inst.fetch(req) };
-            }
-            return { fetch: async (req) => {
-              const r = JSON.parse(await __remote_fetch(scope, req.url, req.method || "GET", req._body || ""));
-              return new Response(r.body, { status: r.status });
+            return { fetch: (req) => {
+              // resident here → run locally.
+              if (__resident(scope)) return _instance(scope).fetch(req);
+              // known to live on a peer → proxy there.
+              if (__cell.remote[scope]) return (async () => {
+                const r = JSON.parse(await __remote_fetch(scope, req.url, req.method || "GET", req._body || ""));
+                return new Response(r.body, { status: r.status });
+              })();
+              // cold: unwind to the host, which activates locally (or marks it
+              // remote) and retries this request. See main.rs on-demand router.
+              throw new Error("__ACTIVATE__:" + scope);
             }};
           }
         };
@@ -651,7 +670,7 @@ fn install_harness(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> 
         if (typeof inst.alarm !== "function") return;
         await inst.alarm({ retryCount, isRetry: retryCount > 0 });
       };
-      globalThis.__cell = { classes: {}, instances: {}, env: {}, owned: {}, node: "", makeNamespace };
+      globalThis.__cell = { classes: {}, instances: {}, env: {}, owned: {}, remote: {}, node: "", makeNamespace };
       globalThis.__readResponse = (r) => (r instanceof Response) ? { status: r.status, body: r._body } : { status: 200, body: String(r) };
     "#;
     let code = v8::String::new(scope, boot).unwrap();
