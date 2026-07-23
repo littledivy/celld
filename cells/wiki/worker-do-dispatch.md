@@ -105,7 +105,33 @@ each activate on first request; after idle-hibernation, a **local ingress**
 throw-retry closes the old local-ingress-wake gap. Cross-node proxy
 (`route_cell`→`MarkRemote`→`__remote_fetch`) still green (bodytest).
 
-**Cost — the Worker runs up to twice on a cold cell** (once to discover the
+### Per-cell isolates + Worker pool, 2026-07-23 (the current model)
+
+Replaced the single-isolate design (Worker + all DOs sharing one isolate,
+everything serial) with **one isolate/thread per active cell** + a **pool of
+stateless Worker isolates** (`CELLS_WORKERS`, round-robin). `env.DO.get(id)
+.fetch()` is now a single universal op — `__do_call` → host `run_do` → the
+cell's own isolate (local) or a proxy to the owner (remote). Because the
+Worker and the DO are on different threads, the Worker simply *awaits* the DO
+call; the throw-retry hack is gone. Each cell thread also self-polls its own
+alarm between jobs (no central scheduler; fixes on-demand-cell alarms).
+
+**True concurrency validated** (road-crib, `conc` fixture, 1s DO sleep):
+- 10 requests to **10 different cells → 1032 ms** (parallel — they run in
+  their own isolates on their own threads).
+- 10 requests to the **same cell → 10043 ms** (serial — single-writer
+  preserved, the DO contract).
+
+So the architecture delivers real DO semantics: cross-cell parallelism,
+per-cell single-writer serialization. Hibernation now drops the whole
+isolate+thread (not just the db) — see [[replication-density]] for the
+measured per-active-cell RAM (~2.9 MB) this costs.
+
+Known edge: **concurrent cold-start of the SAME cell** thunders — the losers
+of the `acquire_cell` race self-proxy until the winner's isolate registers
+(the test pre-warms to avoid it). Harden with a per-scope activation latch.
+
+**Historical cost (single-isolate era) — the Worker ran up to twice on a cold cell** (once to discover the
 scope and throw, once to serve). Fine for the common thin-router Worker
 (`return env.NS.get(id).fetch(req)`), but a Worker with side effects BEFORE
 the DO call would double-execute them. The clean fix is one isolate per cell

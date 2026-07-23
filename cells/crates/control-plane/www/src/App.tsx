@@ -341,7 +341,7 @@ export default function App() {
           <p className="eyebrow">Durable Objects, self-hosted</p>
           <div className="brand">
             <span className="mark hero" aria-hidden="true" />
-            <h1 className="partno mono">CELLS<span className="dot">.</span></h1>
+            <h1 className="partno mono">CELLS</h1>
           </div>
           <div className="hero-grid">
             <div className="hero-left">
@@ -357,9 +357,7 @@ export default function App() {
               <div className="install">
                 <code id="cmd">
                   <span className="p">$</span> curl <span className="a">-fsSL</span>{" "}
-                  cells.dev/install.sh <span className="p">|</span> sh{"\n"}
-                  <span className="p">$</span> celld up <span className="a">--bucket</span>{" "}
-                  s3://my-bucket
+                  cells.dev/install.sh <span className="p">|</span> sh
                 </code>
                 <Copy />
               </div>
@@ -454,7 +452,8 @@ export default function App() {
         <p className="lead mb24">The bucket is the coordinator — no membership protocol, no
           failure detector, no consensus. Ownership is a record, arbitrated by compare-and-swap
           on object storage.</p>
-        <div className="flow">
+        <BlockDiagram />
+        <div className="flow" style={{ marginTop: 26 }}>
           <div className="step">
             <div className="n mono">A</div>
             <h4>One binary, one bucket</h4>
