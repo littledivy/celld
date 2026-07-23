@@ -121,5 +121,44 @@ Cloudflare Durable Objects WebSocket Hibernation API; `partyserver` 0.5.8
 `dist/index.js` (the `serializeAttachment`/`deserializeAttachment`/
 `getWebSockets`/`acceptWebSocket` usage, read 2026-07-23); cross-referenced to
 [[design-a-runtime]], [[idle-economics]], [[do-cost-crossover]],
-[[do-migration]]. The celld mechanism is inference; nothing here is yet built or
-measured.
+[[do-migration]].
+
+## Built + validated + measured, 2026-07-23 (`js.rs`, `main.rs`)
+
+The core mechanism is now real (first slice, `fastwebsockets`): **the socket is
+held by a host `ws_task` decoupled from the cell isolate**, exactly as the
+contract demands. `/__ws/:scope` upgrades; the task registers an outbound
+channel by wsId (`js::ws_register`) and loops on `read_frame`. An inbound
+message calls `run_ws_message` → `ensure_cell` (re-activating a hibernated cell)
+→ `dispatch_ws` → the DO's `webSocketMessage(ws, msg)`; `ws.send` routes back
+out by wsId (`__ws_send` → the task). The isolate is free to hibernate between
+messages; the socket lives on.
+
+**Validated (road-crib, `wsecho` fixture):**
+- echo + persistent count round-trips through `webSocketMessage`/`ws.send`.
+- **hibernation while connected:** held ONE socket open, the cell hibernated
+  (`hibernated (idle) idle_s=4`, isolate + thread + replication released), then
+  a message on the SAME socket re-activated it (epoch 1→2) with **count
+  preserved from the bucket (1→2)**. The socket outlived the isolate — the
+  contract's hard requirement, proven.
+
+**Measured density — the number this was for:**
+| state | celld RSS |
+| ----- | --------- |
+| baseline | 32 MB |
+| **1000 idle WS connections** | **51 MB** |
+
+⇒ **~19 KB RSS per idle hibernatable WS connection** (async tokio task, not a
+thread — thread count stayed at 6; ~1 fd each). That is **~150× cheaper than an
+active cell** (~2.9 MB, [[replication-density]]). A node holds idle connections
+in the **hundreds of thousands**, bound by fds / kernel socket memory (raise
+`ulimit -n`), NOT celld RAM. This is the chat-room / live-update workload DOs
+exist for, and celld now does it.
+
+**Not yet built (follow-ups):** the CF-faithful `acceptWebSocket`/101 handshake
+(this slice binds the socket to the scope via `/__ws/:scope` directly);
+`serializeAttachment` (per-socket ≤16KB state — we preserve DO *storage* across
+hibernation, not yet per-socket attachments); tags/`getWebSockets`;
+server-initiated push without an inbound message (needs a split reader/writer —
+outbound is currently drained after each inbound); cross-node WS (a WS to a
+non-owner is refused, not proxied).
