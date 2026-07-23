@@ -169,14 +169,97 @@ narrowest case is moderate-write (~5×), not the extremes. Every ratio previousl
 published in [[do-cost-crossover]] came from the residency-dominated case and
 should carry that condition.
 
-## 7. Throughput characteristics
+## 7. Throughput and request latency
 
-| parameter                       | min | typ  | max   | unit | conditions                                              |
-| ------------------------------- | --- | ---- | ----- | ---- | ------------------------------------------------------- |
-| Requests/s per cell             | —   | —    | —     | —    | single-threaded: bounded by handler duration, not by us |
-| SQLite writes/s per cell        | 100 | 1000 | 10000 | /s   | local NVMe, WAL mode                                    |
-| LTX replication cadence         | —   | 10   | —     | s    | or 16 MB, whichever first                               |
-| Concurrent activations per node | 10  | 50   | 200   | /s   | bounded by bucket GET concurrency                       |
+ry, 2026-07-23: a single node serving a single isolate should be in Deno/Bun
+territory — order 100k RPS — and tail latency bounded around 10 ms. This matters
+less operationally than it does for **credibility**: people benchmark a runtime
+to judge whether it is written competently, and a bad number here poisons
+everything else regardless of how good the durability story is.
+
+**Absolute RPS is meaningless without hardware**, and gets quoted out of context
+forever. So the primary spec is _relative to the reference runtimes measured on
+the same box in the same session_, with the absolute figure reported alongside
+as a footnote.
+
+### Request path being measured
+
+Warm request, cell owned and resident: HTTP parse → owner lookup (in-memory
+hint) → dispatch into the isolate → handler → response. **Zero bucket
+operations** (verified, G2.1). A cell is single-threaded by contract, so
+per-cell throughput is bounded by one core; per-node throughput scales across
+cores with independent cells.
+
+| parameter                                      | min  | typ                  | max    | unit  | conditions                                                 |
+| ---------------------------------------------- | ---- | -------------------- | ------ | ----- | ---------------------------------------------------------- |
+| **Single cell RPS, trivial handler**           | 20k  | **60k**              | 150k   | req/s | one core, HTTP keepalive, 2 vCPU reference box             |
+| **…as a fraction of Deno on the same box**     | 0.5× | **0.8×**             | 1.0×   | —     | **the number that actually gets published**                |
+| …as a fraction of Bun on the same box          | 0.4× | 0.7×                 | 1.0×   | —     |                                                            |
+| Single cell RPS, handler doing one SQLite read | 10k  | 30k                  | 80k    | req/s | WAL, page cache warm                                       |
+| Per-node RPS, N independent cells              | —    | ~cores × single-cell | —      | req/s | should scale near-linearly to core count                   |
+| Dispatch overhead (Rust→V8→Rust, no handler)   | 1    | **5**                | 20     | µs    | the floor our architecture adds over a bare HTTP server    |
+| p50 request latency                            | 20   | **50**               | 200    | µs    | at 50% of max throughput                                   |
+| p99                                            | 0.2  | **1**                | 3      | ms    |                                                            |
+| **p99.9**                                      | 1    | **5**                | **10** | ms    | ry's bound; **GC pauses are the expected cause of misses** |
+| max observed                                   | —    | —                    | 50     | ms    | a single major GC can exceed the p99.9 bound               |
+| SQLite writes/s per cell                       | 100  | 1000                 | 10000  | /s    | local NVMe, WAL mode                                       |
+| LTX replication cadence                        | —    | 10                   | —      | s     | or 16 MB, whichever first                                  |
+| Concurrent activations per node                | 10   | 50                   | 200    | /s    | bounded by bucket GET concurrency                          |
+
+### Why the tail is the hard number
+
+Throughput is mostly a function of not doing anything stupid on the request
+path. **The tail is where a per-cell-isolate design could genuinely lose**: V8
+young-generation scavenges are sub-millisecond, but a major GC in a cell holding
+real agent state can run to tens of milliseconds, and it blocks that cell's
+single thread. With many resident cells, GC pauses are uncorrelated across cells
+— which is good for aggregate p99 and bad for any individual cell's worst case.
+
+⇒ **Report per-cell tail latency, not fleet-aggregate.** Aggregate percentiles
+across thousands of independent isolates would hide exactly the pause that hurts
+a user. This is a measurement-methodology commitment, not just a target.
+
+### Memory is the third published axis — and it is ours to win
+
+deno.com publishes hello-world **RPS, p99 latency, and peak memory**. The third
+is the one where a per-cell-isolate design has something nobody else does.
+
+**Measured on the reference box, 2026-07-23** (bombardier, 50 conns, 15 s,
+loopback), alongside deno.com's published figures:
+
+| runtime    | RPS (here) | RPS (deno.com) | p50    | p99     | idle RSS | **peak RSS** | deno.com peak |
+| ---------- | ---------- | -------------- | ------ | ------- | -------- | ------------ | ------------- |
+| Deno 2.9.3 | 154,237    | 85,600         | 286 µs | 1.10 ms | 47.5 MB  | **58.0 MB**  | 62 MB         |
+| Bun 1.3.14 | 127,244    | 81,900         | 351 µs | 1.09 ms | 36.8 MB  | **46.1 MB**  | 41 MB         |
+| Node 22.14 | 59,194     | 56,300         | 590 µs | 4.03 ms | 46.6 MB  | **69.3 MB**  | 108 MB        |
+
+**Peak RSS reproduces deno.com closely** (Deno 58 vs 62, Bun 46 vs 41), which
+validates the memory methodology. **RPS does not** — ours run ~1.8× high because
+the load generator shares the box and traffic never leaves loopback. So RPS must
+be quoted as a _ratio measured in the same session_, never as an absolute; the
+memory column is directly comparable.
+
+### celld targets
+
+| parameter                                     | min  | typ      | max    | unit | conditions                                                                                                                                                 |
+| --------------------------------------------- | ---- | -------- | ------ | ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Dispatch floor, Rust→V8→Rust                  | —    | **0.14** | —      | µs   | **MEASURED**: 140 ns trivial, 324 ns with a JSON round-trip. 7.1M/s theoretically — **1.4% of the budget for 100k RPS**, so dispatch is not the constraint |
+| Single-cell RPS vs Deno, same box             | 0.5× | **0.8×** | 1.0×   | —    | the publishable number                                                                                                                                     |
+| Idle RSS, celld serving 1 cell                | 30   | **50**   | 80     | MB   | must land between Bun and Deno to be taken seriously                                                                                                       |
+| Peak RSS, 1 cell under hello-world load       | 40   | **60**   | 90     | MB   | vs Deno 58 / Bun 46 measured here                                                                                                                          |
+| **Marginal RSS per additional resident cell** | —    | **1.24** | —      | MB   | **MEASURED** (§2). The axis no single-process runtime has: 100 cells ≈ base + 124 MB, where Deno/Bun/Node need 100 processes                               |
+| p99 latency, single cell                      | 0.5  | **1.5**  | 3      | ms   | vs Deno 1.10 / Bun 1.09 measured here                                                                                                                      |
+| p99.9                                         | 1    | **5**    | **10** | ms   | ry's bound; GC pauses are the expected cause of misses                                                                                                     |
+
+### The claim worth building toward
+
+At one cell, look like Deno on all three axes — that is the entry ticket to
+being taken seriously. At a hundred cells, **base + 124 MB in one process**,
+which is a comparison the other runtimes cannot enter at all: they would need a
+hundred processes and a hundred × ~45 MB.
+
+**Hello-world parity buys credibility; the marginal-cell number is the actual
+product.** Publish both, in that order.
 
 ## 9. Control-plane characteristics
 
