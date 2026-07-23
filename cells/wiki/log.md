@@ -1168,3 +1168,21 @@
   behaviour is untunable without a patch; the transport block cites upstream
   issue #992 about idle CPU from aggressive keepalives; and compaction levels
   are confirmed global-only from the source side, matching the G0.1 finding.
+- 2026-07-23 (cont.) Started the `agents` compatibility survey, then ry: "sorry
+  we don't need to explore this right yet." Stopping there. Partial result
+  committed as p0/AGENTS-SURVEY.md rather than discarded, since it does answer
+  the long-open question: `cloudflare/agents` 0.19.0 is 319 files / 128,898
+  lines, but the Durable Objects platform surface it consumes is **~25 APIs** —
+  storage (incl. sql.exec, transactionSync), alarms, idFromName/idFromString/
+  newUniqueId, blockConcurrencyWhile/waitUntil/abort, the WebSocket hibernation
+  set (all inside partyserver 0.5.8: acceptWebSocket, serialize/
+  deserializeAttachment, getWebSockets, webSocketMessage/Close/Error), and the
+  `cloudflare:workers` module (env, exports, RpcTarget, WorkflowEntrypoint,
+  DurableObject). **Verdict: thin adapter** — the 129k lines are userland TS
+  that runs on top; implement the ~25 and the package runs unmodified. Caveat
+  recorded: "thin" is not "easy", because the list contains exactly the
+  semantically subtle APIs (input gates, WS attachment survival across eviction,
+  alarm retry, transactionSync) that fail as heisenbugs rather than clean errors
+  — so G4.1 (running their suite against a real implementation) remains the
+  actual gate. Not surveyed: other monorepo packages (ai-chat, codemode,
+  hono-agents) which may add surface.
