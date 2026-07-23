@@ -1186,3 +1186,33 @@
   — so G4.1 (running their suite against a real implementation) remains the
   actual gate. Not surveyed: other monorepo packages (ai-chat, codemode,
   hono-agents) which may add surface.
+- 2026-07-23 (cont.) ry: "what's the next worry? what do we need to derisk? it's
+  the distributed setup that needs validation." Ran P0-C — the split-writer and
+  fencing tests. Full write-up in p0/P0C-FENCING.md. Three findings. **(1)
+  litestream's native lease is DEAD CODE in the daemon.** design-a-runtime
+  claimed "litestream's own native lease (v0.5.8+) guards the destination as a
+  second, independent layer" — false as of v0.5.15. `Leaser` is referenced only
+  by leaser.go, s3/leaser.go and s3/leaser_test.go; `NewLeaser()` is called ONLY
+  from its own test; nothing in replica.go/db.go/cmd/ constructs one; there is
+  no YAML key; `DefaultLeasePath = "lock.json"` exists but is never written.
+  **There is no second layer** — epoch-in-prefix is the ONLY fencing mechanism
+  and has no backstop. Corrected in design-a-runtime and litestream-05. **(2)
+  Without fencing, split-brain loses committed data SILENTLY.** Two nodes each
+  with a local copy replicating to the SAME prefix: neither process refused,
+  zero errors in either log, LTX interleaved with TXIDs out of order (…005
+  written before …004), and the restore returned **10 rows all from B, none from
+  A — A's 10 committed writes gone — while PRAGMA integrity_check returned ok**.
+  Not detectably corrupt; silently and confidently wrong. This is the
+  regional-pinning cross-region-acquisition failure mode, reproduced locally in
+  two minutes. **(3) Epoch-in-prefix fencing WORKS.** A owns at e1, B takes
+  over, restores from e1, resumes at e2, while A keeps writing as a zombie.
+  Restore of e2: 20 rows = 10 committed-pre-takeover + 10 post-takeover,
+  **ZOMBIE leakage 0**, integrity ok. The zombie is fully isolated in a dead
+  prefix and no committed write is lost across the handoff. The design's primary
+  mechanism is validated. Consequences: epoch-in-prefix is load-bearing and
+  unbacked, so the ownership record's epoch is a correctness-critical field
+  rather than an optimisation, and a rotation bug produces finding (2) — silent
+  loss that passes integrity_check. Both results took minutes by hand, which is
+  the argument for the simulator: concurrent takeover, crash mid-rotation,
+  restores spanning an epoch boundary and clock skew are a far larger state
+  space and only DST reaches it. Not yet tested and listed: those four cases.

@@ -33,10 +33,16 @@ celld (node 1)          celld (node 2)            celld (node N)
   `{node, epoch, lease_key}`. Liveness derived: owner alive ⟺ its node lease is
   fresh. Takeover = CAS with epoch+1. Epoch is the fencing token.
 - **Fencing extends to the data path** (SlateDB lesson): the litestream replica
-  path embeds the epoch (`.../ltx/e<epoch>/`), and litestream's own native lease
-  (v0.5.8+) guards the destination as a second, independent layer. A zombie
-  node's writes land in a dead prefix AND lose the replica lease — the bucket
-  enforces what our code merely intends.
+  path embeds the epoch (`.../ltx/e<epoch>/`). ~~litestream's own native lease
+  (v0.5.8+) guards the destination as a second, independent layer.~~ **CORRECTED
+  2026-07-23 by measurement (`p0/P0C-FENCING.md`): litestream's Leaser is dead
+  code in the daemon** — `NewLeaser()` is called only from its own test, nothing
+  in `replica.go`/`db.go`/`cmd/` constructs one, and there is no YAML key to
+  enable it. **There is no second layer.** Epoch-in-prefix is the ONLY fencing
+  mechanism and is therefore correctness-critical: measured, two writers sharing
+  a prefix silently lose one writer's committed data while passing
+  `integrity_check`; with epoch prefixes the zombie is fully isolated and no
+  committed write is lost.
 - **Activation**: request hits any node → GET own.json → owner fresh?
   proxy/redirect : CAS-take (epoch++) → litestream restore (LTX, ~dozen objects)
   → spawn isolate → serve. No consistent hashing; routing-hint cache is a later

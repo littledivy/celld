@@ -1,4 +1,10 @@
-# Litestream 0.5.x: LTX, leases, VFS (state as of July 2026)
+# Litestream 0.5
+
+> **MEASURED CORRECTION 2026-07-23 (`p0/P0C-FENCING.md`)**: the native S3 lease
+> shipped in v0.5.8 is **not wired into the `replicate` daemon** as of v0.5.15.
+> `NewLeaser()` is called only from its own test file; there is no config key.
+> Any design that treats it as a second fencing layer is relying on code that
+> never runs..x: LTX, leases, VFS (state as of July 2026)
 
 **Summary.** Litestream's 0.5.x line (latest v0.5.14, 2026-07-06) changes the
 build-vs-buy math for Cells v2. Shipped and relevant: LTX format with compaction
