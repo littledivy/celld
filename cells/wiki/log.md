@@ -1793,17 +1793,18 @@
   DO's silent 30 s reset — but moves 2–4 need deno_core, so this is now a P0-B
   criterion ([[runtime-choice]] Q4) and a nightly gate ([[ci]]). Site section
   "On someone else's cloud" leans only on the Pile-A + blast-radius arguments.
-  Follow-ups (ry): **OTel is the delivery mechanism for Pile-A legibility** and a
-  *second* deno_core argument — Deno ships native OTel, workerd doesn't; it also
-  moves RSS/latency, so P0-B needs an OTel-on arm and [[spec-sheet]] must say
-  which numbers include it. **The control plane is the viewing surface**: two
-  planes split by custody — bucket-derived fleet state (console reads the bucket,
-  cheap) and app-level OTel (stays on the customer's collector by default) — so
-  the legibility win *is* what the paid console sells ([[product-shape]],
-  [[pricing]]). Promoted both to an explicit deno_core amendment in DESIGN.md's
-  runtime bullet. **Decision: no hosted OTel collector** — app telemetry stays on
-  the customer's collector; the console reads bucket state and never becomes a
-  telemetry sink, preserving the no-custody separation.
+  Follow-ups (ry): **OTel is the delivery mechanism for Pile-A legibility** and
+  a _second_ deno_core argument — Deno ships native OTel, workerd doesn't; it
+  also moves RSS/latency, so P0-B needs an OTel-on arm and [[spec-sheet]] must
+  say which numbers include it. **The control plane is the viewing surface**:
+  two planes split by custody — bucket-derived fleet state (console reads the
+  bucket, cheap) and app-level OTel (stays on the customer's collector by
+  default) — so the legibility win _is_ what the paid console sells
+  ([[product-shape]], [[pricing]]). Promoted both to an explicit deno_core
+  amendment in DESIGN.md's runtime bullet. **Decision: no hosted OTel
+  collector** — app telemetry stays on the customer's collector; the console
+  reads bucket state and never becomes a telemetry sink, preserving the
+  no-custody separation.
 - 2026-07-23 (loop cont.) Built the per-node lease — the fix for last
   iteration's per-cell-lease deviation. ownership.rs rewritten: one
   nodes/<node>.json lease heartbeat-renewed (the ONLY renewal),
@@ -1824,3 +1825,29 @@
   the retry). Full timed idle-ops=0 measurement deferred to a clean box; the fix
   is code-certain and acquisition is confirmed working. Box wants a reset (kill
   orphans / restart).
+- 2026-07-23 (loop cont.) **Alarms work in the runtime** — the capability where
+  v1 died (recursive-alarm deadlock, run-then-reconcile double-fire). Built on
+  the fresh box road-crib (the old box was exhausted). Wired: ctx.storage
+  setAlarm/getAlarm/deleteAlarm backed by SQLite (an `alarms` table); a tokio
+  scheduler (own connection via alarmdb.rs, since storage is thread-local to the
+  JS thread) that polls next_due every 500ms and dispatches a Job::Alarm to the
+  JS thread; the JS harness's __fireAlarm(scope, retryCount) instantiates the DO
+  class and calls its alarm({retryCount, isRetry}); on success clear_if_due
+  (delete unless the handler re-armed to the future), on failure bump with
+  exponential backoff (2s×2^retry, up to 6) — DO's at-least-once contract.
+  **PROVEN**: deploy the alarm fixture (Agent DO), /arm sets an alarm 2s out,
+  the scheduler fires alarm() which increments `fires` 0→1 with lastRetry=0, and
+  the alarm is cleared (pending_alarms=0). SQLite: Agent:a1|fires|1. celld log:
+  "alarm fired scope=Agent:a1". This is claim-then-run's owner-side: the owner
+  node runs the scheduler for its cells, so single-node exactly-once holds by
+  construction. Cross-node exactly-once (takeover mid-alarm) is validated in
+  simulation (p0f) but not yet runtime-tested — honest gap. Also this iteration:
+  answered ry's architecture questions — DOs are reachable ONLY through env, so
+  the stateless Worker fetch (default export) is the DO dispatch entrypoint and
+  is OURS to run (env.DO.get is the multi-node routing seam); wrote
+  wiki/worker-do-dispatch.md refining principle #4. And committed the test
+  workers as proper repo fixtures (crates/celld/tests/fixtures/) — they had been
+  ephemeral on the box. And noted: one wrangler config = one Worker, but
+  environments ([env.X]) deploy as separately-named scripts, so the deploy path
+  should eventually key on (script, environment) not just script. No spec-sheet
+  issue — alarms validate. Loop continues.

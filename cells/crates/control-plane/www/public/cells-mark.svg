@@ -1,12 +1,19 @@
-<svg width="850" height="850" viewBox="0 0 850 850" xmlns="http://www.w3.org/2000/svg" aria-label="Five horizontal bars stacked with equal gaps, right-aligned, their left ends stepping progressively leftward down the stack to form a diagonal leading edge — a stylized set of speed lines reading as motion toward the right.">
+<svg width="850" height="850" viewBox="0 0 850 850" xmlns="http://www.w3.org/2000/svg" aria-label="Five equal-length horizontal bars stacked with equal gaps, solid at their right edge and fading to transparent toward the left — stylized speed lines reading as motion trailing to the right.">
   <title>Cells — speed-lines mark</title>
-  <desc>Five horizontal bars on an 850x850 canvas, snapped to a 50-unit grid. Each bar is 50 units tall with 50-unit gaps, all sharing a right edge at x=750. Left edges step 50 units per bar from top to bottom, forming a diagonal leading edge. The stack is centred with 200 units of vertical padding. Fill #577B63.</desc>
+  <desc>Five equal-length horizontal bars on an 850x850 canvas, snapped to a 50-unit grid. Each bar spans x=150 to x=750 and is 50 units tall with 50-unit gaps; the stack is centred with 200 units of vertical padding. A single left-to-right gradient fades the bars from transparent at the left to solid #577B63 at the right.</desc>
 
-  <g fill="#577B63">
-    <rect x="450" y="200" width="300" height="50" />
-    <rect x="400" y="300" width="350" height="50" />
-    <rect x="350" y="400" width="400" height="50" />
-    <rect x="300" y="500" width="450" height="50" />
-    <rect x="250" y="600" width="500" height="50" />
+  <defs>
+    <linearGradient id="fade" gradientUnits="userSpaceOnUse" x1="150" y1="0" x2="750" y2="0">
+      <stop offset="0" stop-color="#577B63" stop-opacity="0" />
+      <stop offset="1" stop-color="#577B63" stop-opacity="1" />
+    </linearGradient>
+  </defs>
+
+  <g fill="url(#fade)">
+    <rect x="150" y="200" width="600" height="50" />
+    <rect x="150" y="300" width="600" height="50" />
+    <rect x="150" y="400" width="600" height="50" />
+    <rect x="150" y="500" width="600" height="50" />
+    <rect x="150" y="600" width="600" height="50" />
   </g>
 </svg>
