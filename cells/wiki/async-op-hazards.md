@@ -52,6 +52,11 @@ returns. This is precisely
 obligation leaks" invariant. It is invisible to every happy-path test —
 exactly the shape [[ci]] calls the highest-value CI to guard.
 
+**FIXED 2026-07-23** (`asyncrt.rs`, commit after `5988060`): the
+obligation is now a `Drop` guard; validated on road-crib — a fetch to a
+refused port rejects in 12 ms (not a hang) and the *next* request
+succeeds, proving `PENDING` returned to zero. See "Status" below.
+
 **Fix (structural, ~15 lines): make the obligation a `Drop` guard.**
 The decrement and the "did it finish?" check must run on *every* exit
 path, not just the normal one:
@@ -121,7 +126,19 @@ now becomes a **promise rejection**, not a hang — asupersync's
 
 6. **`reqwest::Client::new()` per call** (`op_fetch`) rebuilds the TLS
    stack every outbound request — no connection pooling, FD churn,
-   invisible until p99 moves. Use one thread-local client.
+   invisible until p99 moves. Use one thread-local client. **FIXED** —
+   one thread-local `HTTP` client, cloned per fetch.
+
+## Status (2026-07-23)
+
+Fixed this pass: **the live hang** (#0, Drop guard), **#6** (thread-local
+client), and the **black-hole half of #2** (a 30 s `reqwest` timeout, so
+a dead host settles the future instead of parking `run_loop`). Deferred,
+and the right order: **#1** request-scoped `JoinHandle` region (abort
+orphans on `run_loop` exit) → **#2** general handler wall-clock budget →
+**#3** proxy-hop idempotency → **#4** fold the statics into one owned
+struct. **#5** is a doc-the-invariant task. The three CI assertions below
+should land with #1.
 
 ## The meta-lesson, and why this is a CI concern
 
