@@ -1,0 +1,25 @@
+# Cells v2 — Rust workspace.
+# v1 lives in old-v1/ (its own package) and the p0/ falsification harness has
+# its own throwaway Cargo.tomls; both are excluded from this workspace.
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+exclude = ["old-v1", "p0"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+aws-config = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-s3 = "1"
+aws-credential-types = "1"
+axum = { version = "0.7", features = ["multipart"] }
+sha2 = "0.10"
