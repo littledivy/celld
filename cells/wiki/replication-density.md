@@ -114,19 +114,41 @@ it means tracking HEAD or waiting for the release that ships directory-watch
 works on our box, but it is a real "depend on an unreleased feature"
 decision — the alternative being LTX-in-Rust after all.
 
+## Built + validated, 2026-07-23 (`crates/celld/src/replication.rs`)
+
+Decision (ry): **adopt litestream HEAD** — we ship the litestream binary in
+our own container, so "unreleased" just means pinning a known-good commit,
+which we do for every dep. The per-cell sidecar is replaced by **one
+litestream process per node in directory-watch mode** (`NodeRepl`):
+- `NodeRepl::start` writes a `dir:`-based quiet config and spawns the single
+  watcher over `<watch>`.
+- `activate(cell, epoch)` restores the highest non-empty epoch to a temp
+  file and atomically renames it into `<watch>/<cell>/ltx/e<epoch>/
+  db.sqlite`; litestream registers it live. Returns the db path.
+- `hibernate(cell, epoch)` `wal_checkpoint(TRUNCATE)`s, waits > sync-interval
+  for the final flush, then removes the file; litestream unregisters it and
+  frees the ~2.5 MB. (Built; not yet wired to a trigger — that lands with
+  the on-demand / multi-cell host.)
+
+Proven through celld on road-crib: fresh activate replicates; **cold wake**
+(wipe local tree, same-node restart) restores state (sum 8→9); **cross-node
+takeover** after TTL lapse bumps e1→e2, restores across the fence, serves
+correct state (sum 8→12) and replicates the new epoch. Cross-node body
+regression (bodytest) still green under the new layer.
+
 ## Recommendation
 
 - **Not a spec-sheet contradiction** — the sheet claims hibernated density;
   loop continues. Add a spec row: *max actively-replicated cells/node
   ≈ RAM / 2.5 MB (litestream) — the active/hibernated split is the real
   density lever.*
-- **Build phase:** adopt litestream HEAD's directory-watch as the
-  hibernation-evicts-replication mechanism (checkpoint-then-remove on
-  hibernate, restore-then-place on wake). LTX-in-Rust is now an optional
-  future optimisation to shave the 2.5 MB/active-db, not a prerequisite.
 - **Both original verify-next questions answered:** SIGHUP does *not*
-  reload (it kills 0.5.15); wake-restore is ~50 ms. The open follow-up is
-  the *release timing / HEAD-tracking* decision, which is ry's call.
+  reload (it kills 0.5.15); wake-restore is ~50 ms. LTX-in-Rust is now an
+  optional future optimisation to shave the 2.5 MB/active-db, not a
+  prerequisite.
+- **Next:** wire `hibernate`/`activate` to an on-demand host (celld hosting
+  N cells, evicting idle ones) — the mechanism that converts the measured
+  2.5 MB/active-db wall into the sheet's 10k *hibernated* cells/node.
 
 ## Sources
 
