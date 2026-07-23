@@ -179,6 +179,33 @@ sync: … -wal: no such file") — its final-flush attempt after the file is
 gone. Harmless: the periodic sync already replicated the state to the epoch
 prefix, and we always restore from the last cleanly-synced epoch.
 
+### Density loop CLOSED: hibernation reclaims the RSS (measured)
+
+The whole point of hibernation is that an idle cell must cost ~0 RAM, not
+just ~0 bucket ops. Measured on road-crib, one litestream process,
+directory-watch, 100 dbs (20 writes each):
+
+| state                    | litestream RSS |
+| ------------------------ | -------------- |
+| baseline (0 dbs)         | 30 MB          |
+| **100 active dbs**       | **234 MB** (~2 MB/db) |
+| after paced file removal | **54 MB** (~baseline) |
+
+Removing the db files individually (paced, as `NodeRepl::hibernate` does)
+**reclaims ~180 MB of the 204 MB** the 100 active dbs cost — litestream
+releases the per-db RSS on unregister. So the active/hibernated split is
+real at the RAM level: a node can cycle through many cells, holding RSS only
+for the currently-active set. This is the measurement the 10k-hibernated-
+cells/node claim needed.
+
+Caveat — **bulk removal is missed**: `rm -rf` of whole cell *directories*
+(vs individual files) fires fsnotify events litestream drops, so it never
+unregisters and RSS stays pinned (measured: 163→138 MB, no release). Evict
+one db file at a time, paced — never bulk-delete a subtree. And litestream's
+"removed database" log is unreliable (21/100 logged despite RSS proving ~all
+released, because the `-wal`-missing error path releases without the clean
+line) — trust RSS, not the log line.
+
 ### Known gaps (build-phase follow-ups)
 
 - **Local-ingress wake:** a request routed to a hibernated cell via the
