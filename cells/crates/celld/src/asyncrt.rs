@@ -43,6 +43,22 @@ pub fn init() {
     WAKE.get_or_init(tokio::sync::Notify::new);
 }
 
+/// Runs the bookkeeping on EVERY exit path of an op future — normal, panic, or
+/// abort — via `Drop`. Without this, a panicked/cancelled op skips the
+/// decrement, leaks `PENDING`, and parks `run_loop` forever: v1's class-6 hang
+/// (wiki/async-op-hazards.md). The guard turns that into a promise rejection.
+struct Obligation { id: u64, done: bool }
+impl Drop for Obligation {
+    fn drop(&mut self) {
+        PENDING.with(|p| { let mut v = p.borrow_mut(); *v = v.saturating_sub(1); });
+        if !self.done {
+            COMPLETIONS.with(|c| c.borrow_mut().push(
+                Completion { id: self.id, ok: false, value: "op aborted".into() }));
+        }
+        if let Some(n) = WAKE.get() { n.notify_one(); }
+    }
+}
+
 /// Spawn an async op; returns its promise id. On completion the result is
 /// queued for the event loop and the loop is woken.
 pub fn submit_future(fut: impl Future<Output = Result<String, String>> + 'static) -> u64 {
@@ -50,10 +66,10 @@ pub fn submit_future(fut: impl Future<Output = Result<String, String>> + 'static
     PENDING.with(|p| *p.borrow_mut() += 1);
     let _g = RT.get().unwrap().enter();
     tokio::spawn(UnsafeSendFut(async move {
+        let mut ob = Obligation { id, done: false };
         let (ok, s) = match fut.await { Ok(v) => (true, v), Err(e) => (false, e) };
-        PENDING.with(|p| { let mut v = p.borrow_mut(); *v = v.saturating_sub(1); });
         COMPLETIONS.with(|c| c.borrow_mut().push(Completion { id, ok, value: s }));
-        WAKE.get().unwrap().notify_one();
+        ob.done = true; // real completion queued; the guard now only wakes
     }));
     id
 }

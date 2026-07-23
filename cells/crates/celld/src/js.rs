@@ -31,6 +31,9 @@ thread_local! {
     // JS promise resolvers awaiting an async op, keyed by the op's id.
     static PROMISES: RefCell<HashMap<u64, v8::Global<v8::PromiseResolver>>> =
         RefCell::new(HashMap::new());
+    // One outbound HTTP client per JS thread — building it per fetch rebuilds
+    // the TLS stack every call (async-op-hazards.md).
+    static HTTP: reqwest::Client = reqwest::Client::new();
 }
 fn promise_store(id: u64, r: v8::Global<v8::PromiseResolver>) {
     PROMISES.with(|p| { p.borrow_mut().insert(id, r); });
@@ -283,9 +286,12 @@ fn op_fetch(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mu
     let url = args.get(1).to_rust_string_lossy(scope);
     let b = args.get(2);
     let body = if b.is_undefined() || b.is_null() { None } else { Some(b.to_rust_string_lossy(scope)) };
+    let client = HTTP.with(|c| c.clone());
     let id = asyncrt::submit_future(async move {
         let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
-        let mut rb = reqwest::Client::new().request(m, &url);
+        // a timeout bounds a black-hole host: the future settles (Err) instead
+        // of parking run_loop forever — the hang the Drop guard can't catch.
+        let mut rb = client.request(m, &url).timeout(std::time::Duration::from_secs(30));
         if let Some(b) = body { rb = rb.body(b); }
         match rb.send().await {
             Ok(resp) => {
