@@ -70,6 +70,8 @@ Top-level docs: `../DESIGN.md` (what and why, with 2026-07-22 amendments),
 - [do-migration](do-migration.md) — lazy read-through from existing DOs;
   enumeration works, idFromName is one-way; the adoption wedge.
 
+- [v1-failure-modes](v1-failure-modes.md) — the 89-commit lock file; six failure
+  classes from v1's history scored against v2.
 - [cells-v1-lessons](cells-v1-lessons.md) — postmortem of v1; five lessons.
 - [design-principles](design-principles.md) — working principles to test
   candidate designs against.

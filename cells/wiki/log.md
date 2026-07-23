@@ -1256,3 +1256,51 @@
   s) + restore (0.1–2.5 s), so the TTL dominates completely and the published
   failover number is a POLICY CHOICE, not a physical limit** — worth stating
   that way rather than as an engineering achievement.
+- 2026-07-23 (cont.) ry: "I'm quite concerned about issues we struggled with in
+  the original celld — between multiple instances deciding on who is the leader,
+  who owns the cell... lots of failure modes related to network latency. Take a
+  look through the git commit log and classify these, then think about them in
+  terms of this new design." Mined 197 v1 commits; created v1-failure-modes.
+  **The headline evidence: `distributed_lock.rs` was modified in 89 of 197
+  commits — 45% of the project's entire history** — reaching 2,175 lines with a
+  4-state machine, 16 message types, dual TTLs and a hand-rolled actor loop.
+  Alongside it: cluster_membership.rs (573 lines, 29 commits), a
+  `wait_for_cluster_settle` test helper, `flaky_test` macro adoption, and a
+  three-commit bisect series literally titled "(heartbeat, alarm, process) =
+  (poll_fn, poll_fn, poll_fn) -> hang". Six failure classes identified. **THE
+  DEEP ONE (class 1): v1's takeover was DELETE-THEN-CREATE, not
+  compare-and-swap.** try_acquire did PUT if_none_match:* → 412 → GET → check
+  expiry → **unconditional DELETE** → PUT if_none_match:* again. The delete is
+  unconditional, so a node that read a lock as expired and then paused (GC,
+  scheduler, slow round trip) **can delete a lock the legitimate owner just
+  renewed**, then claim it — two owners. That is exactly ry's "failure modes
+  related to network latency": the bug isn't in the logic, it's in the gap
+  between reading and acting, which latency widens. **v2 makes this structurally
+  impossible** — takeover is a single PUT if_match:<etag>, no delete, no window,
+  read-decide-act collapsed into one atomic op; measured at 500-way concurrency
+  with zero violations. Class 2, dual TTL: v1 needed local AND global TTLs
+  (issue #47/PR #87) so a node with failing renewals released resources before
+  the global TTL let someone else in — two clocks that must stay ordered under
+  delay; renew_ttl took four params including two Pin<&mut Sleep>. v2 REDUCES
+  this: correctness rests on the fencing epoch, not time, so TTL degrades from
+  correctness to liveness hint. Clock skew remains genuinely untested. Class 3,
+  consistent-hash relocation (PR #43): a node joining/leaving MOVED HEALTHY
+  CELLS. **Deleted** in v2 — ownership is recorded, not computed. Class 4,
+  cluster membership convergence: **deleted** — liveness is lease freshness read
+  from the bucket; nothing to settle. Class 5, **the lock became an actor owning
+  live resources** (a Deno process and litestream replication), with 16 message
+  types including alarm handling → recursive-alarm deadlock (#106/#107, 587
+  lines changed), another deadlock worked around by "use multiple worker
+  threads" (#117), and timeouts sprayed across acquire/release/heartbeat. **This
+  class is NOT fixed by the bucket and v2 can absolutely rebuild it.** Distilled
+  into a principle and added to design-principles #3: **the thing that decides
+  ownership must not also own the process** — sans-IO is what enforces it and is
+  the discipline most easily lost. Class 6, bugs discovered via CI flakiness:
+  unchanged unless DST actually ships. Scorecard: 3 of 6 structural wins
+  (properties of "the bucket records ownership" rather than things to get right
+  repeatedly), 2 disciplines the architecture names but cannot enforce, 1
+  genuine open risk (clock skew). The 89-commit churn is the strongest available
+  evidence for the v2 thesis: that file existed because ownership was computed
+  and negotiated between nodes; when ownership is a record arbitrated by
+  compare-and-swap, most of it is not code you write correctly, it is code you
+  don't write.

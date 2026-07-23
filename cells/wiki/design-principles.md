@@ -21,7 +21,13 @@ held as principles to test candidate designs against. These are OURS
    a correctness bug (it silently creates a second empty cell), not a slow path
    ([[global-topology]]).
 3. **Every deleted mechanism is a mechanism you don't simulate.** Scope-cut and
-   testability are the same axis ([[deterministic-sim-testing]]).
+   testability are the same axis ([[deterministic-sim-testing]]). **Evidence
+   2026-07-23**: v1's `distributed_lock.rs` was touched in **89 of 197 commits**
+   and reached 2,175 lines with 16 message types; its deadlocks (#106, #117)
+   came from coupling coordination to resource lifecycle in one async actor. ⇒
+   **the thing that decides ownership must not also own the process**
+   ([[v1-failure-modes]] class 5) — the sans-IO core is what enforces this, and
+   it is the discipline most easily lost.
 4. **The stateless tier is not our problem.** No static hosting, no Host-header
    tenancy, no Workers clone. Client SDK from any existing app is the ingress
    story. Alarms stay in the runtime; workflows are a userland library on
