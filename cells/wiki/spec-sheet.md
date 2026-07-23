@@ -207,7 +207,11 @@ Warm request, cell owned and resident: HTTP parse → owner lookup (in-memory
 hint) → dispatch into the isolate → handler → response. **Zero bucket
 operations** (verified, G2.1). A cell is single-threaded by contract, so
 per-cell throughput is bounded by one core; per-node throughput scales across
-cores with independent cells.
+cores with independent cells. The single-threaded contract is **measured, not
+assumed**: 300 concurrent requests (60-way) against one counter cell doing a
+read-modify-write left `n == request count` with zero lost updates — the mpsc-
+serialized JS thread provides DO's input gate by construction (road-crib,
+2026-07-23).
 
 | parameter                                      | min  | typ                  | max    | unit  | conditions                                                 |
 | ---------------------------------------------- | ---- | -------------------- | ------ | ----- | ---------------------------------------------------------- |
