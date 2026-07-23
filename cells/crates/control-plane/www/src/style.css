@@ -72,11 +72,11 @@ a{color:inherit}
    dark and darkens in light with the accent. */
 .mark{
   display:inline-block; background:var(--acc); filter:var(--glow-mark);
-  -webkit-mask:url(/cells.svg) center/contain no-repeat;
-  mask:url(/cells.svg) center/contain no-repeat;
+  -webkit-mask:url(/cells-mark.svg) center/contain no-repeat;
+  mask:url(/cells-mark.svg) center/contain no-repeat;
 }
-.mark.small{width:15px; height:15px; vertical-align:-2px; filter:none}
-.mark.hero{width:clamp(52px,9vw,88px); aspect-ratio:1}
+.mark.small{width:22px; height:22px; vertical-align:-6px; filter:none}
+.mark.hero{width:clamp(72px,12vw,118px); aspect-ratio:1}
 
 /* ---- top status bar --------------------------------------------- */
 .bar{
@@ -108,13 +108,7 @@ a{color:inherit}
   font-size:12px; letter-spacing:.22em; text-transform:uppercase;
   color:var(--acc); margin:0 0 20px; font-weight:600;
 }
-.brand{display:flex; align-items:center; gap:22px}
-.trail{
-  flex:none; width:120px; height:72px;
-  background:repeating-linear-gradient(180deg, var(--acc) 0 4px, transparent 4px 12px);
-  -webkit-mask:linear-gradient(90deg, transparent, #000); mask:linear-gradient(90deg, transparent, #000);
-  opacity:.55;
-}
+.brand{display:flex; align-items:center; gap:20px}
 .partno{
   font-family:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
   font-weight:700; letter-spacing:-.02em; line-height:.9;
@@ -175,7 +169,6 @@ a{color:inherit}
 .readout .v small{font-size:14px; color:var(--ink-soft); font-weight:500}
 .readout .k{font-size:12.5px; color:var(--ink-faint); margin-top:6px; letter-spacing:.02em}
 @media(max-width:640px){ .readout{grid-template-columns:repeat(2,1fr)} }
-@media(max-width:520px){ .trail{display:none} }
 
 /* ---- sections ---------------------------------------------------- */
 section{padding:52px 0; border-bottom:1px solid var(--line)}

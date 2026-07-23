@@ -72,6 +72,29 @@ impl Worker {
         Ok(Worker { isolate, context, fetch })
     }
 
+    /// Fire the DO's alarm() handler for `scope`. Returns Ok on success, Err if
+    /// the handler threw (caller retries per the at-least-once contract).
+    pub fn fire_alarm(&mut self, scope: &str, retry: i64) -> Result<()> {
+        let context = self.context.clone();
+        let s = &mut v8::HandleScope::with_context(&mut self.isolate, context.clone());
+        let context = v8::Local::new(s, context);
+        let s = &mut v8::ContextScope::new(s, context);
+        let tc = &mut v8::TryCatch::new(s);
+        let global = context.global(tc);
+        let key = v8::String::new(tc, "__fireAlarm").unwrap();
+        let f: v8::Local<v8::Function> = global.get(tc, key.into())
+            .ok_or_else(|| anyhow!("no __fireAlarm"))?.try_into().map_err(|_| anyhow!("not fn"))?;
+        let sc = v8::String::new(tc, scope).unwrap();
+        let rc = v8::Number::new(tc, retry as f64);
+        let recv = v8::undefined(tc).into();
+        let ret = f.call(tc, recv, &[sc.into(), rc.into()]).ok_or_else(|| anyhow!("alarm threw: {}", exc(tc)))?;
+        if let Ok(p) = ret.try_cast::<v8::Promise>() {
+            while p.state() == v8::PromiseState::Pending { tc.perform_microtask_checkpoint(); }
+            if p.state() == v8::PromiseState::Rejected { return Err(anyhow!("alarm rejected: {}", exc(tc))); }
+        }
+        Ok(())
+    }
+
     pub fn fetch(&mut self, url: &str, method: &str) -> Result<(u16, String)> {
         let context = self.context.clone();
         let fetch = self.fetch.clone();
@@ -121,6 +144,15 @@ fn install_ops(scope: &mut v8::ContextScope<v8::HandleScope>, context: v8::Local
     global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_btoa).unwrap();
     let k = v8::String::new(scope, "$$btoa").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_alarm_set).unwrap();
+    let k = v8::String::new(scope, "__alarm_set").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_alarm_get).unwrap();
+    let k = v8::String::new(scope, "__alarm_get").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_alarm_delete).unwrap();
+    let k = v8::String::new(scope, "__alarm_delete").unwrap();
     global.set(scope, k.into(), f.into());
 }
 
@@ -200,6 +232,23 @@ fn op_atob(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut
     }
 }
 
+fn op_alarm_set(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+    let s = args.get(0).to_rust_string_lossy(scope);
+    let at = args.get(1).number_value(scope).unwrap_or(0.0) as i64;
+    storage::set_alarm(&s, at);
+}
+fn op_alarm_get(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let s = args.get(0).to_rust_string_lossy(scope);
+    match storage::get_alarm(&s) {
+        Some(at) => rv.set(v8::Number::new(scope, at as f64).into()),
+        None => rv.set(v8::null(scope).into()),
+    }
+}
+fn op_alarm_delete(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+    let s = args.get(0).to_rust_string_lossy(scope);
+    storage::delete_alarm(&s);
+}
+
 fn op_btoa(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     use base64::Engine;
     let input = args.get(0).to_rust_string_lossy(scope);
@@ -249,6 +298,9 @@ fn install_harness(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> 
         async get(k) { const v = __storage_get(this._scope, k); return v === undefined ? undefined : JSON.parse(v); }
         async put(k, val) { __storage_put(this._scope, k, JSON.stringify(val)); }
         async delete(k) { __storage_delete(this._scope, k); }
+        async setAlarm(t) { __alarm_set(this._scope, t instanceof Date ? t.getTime() : Number(t)); }
+        async getAlarm() { const v = __alarm_get(this._scope); return v === null ? null : v; }
+        async deleteAlarm() { __alarm_delete(this._scope); }
       }
       class DurableObjectId {
         constructor(name) { this._name = name; }
@@ -258,24 +310,31 @@ fn install_harness(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> 
         constructor(scope) { this.storage = new DurableObjectStorage(scope); }
         blockConcurrencyWhile(f) { return f(); }
       }
+      function _instance(scope) {
+        let inst = __cell.instances[scope];
+        if (!inst) {
+          const className = scope.split(":")[0];
+          const cls = __cell.classes[className];
+          if (!cls) throw new Error("no DO class " + className);
+          inst = new cls(new DurableObjectState(scope), __cell.env);
+          __cell.instances[scope] = inst;
+        }
+        return inst;
+      }
       function makeNamespace(className) {
         return {
           idFromName(name) { return new DurableObjectId(className + ":" + name); },
           idFromString(s) { return new DurableObjectId(s); },
           newUniqueId() { return new DurableObjectId(className + ":" + Math.random().toString(36).slice(2)); },
-          get(id) {
-            const scope = id.toString();
-            let inst = __cell.instances[scope];
-            if (!inst) {
-              const cls = __cell.classes[className];
-              if (!cls) throw new Error("no DO class " + className);
-              inst = new cls(new DurableObjectState(scope), __cell.env);
-              __cell.instances[scope] = inst;
-            }
-            return { fetch: (req) => inst.fetch(req) };
-          }
+          get(id) { const inst = _instance(id.toString()); return { fetch: (req) => inst.fetch(req) }; }
         };
       }
+      // called by celld's scheduler when an alarm is due. Returns a promise.
+      globalThis.__fireAlarm = async (scope, retryCount) => {
+        const inst = _instance(scope);
+        if (typeof inst.alarm !== "function") return;
+        await inst.alarm({ retryCount, isRetry: retryCount > 0 });
+      };
       globalThis.__cell = { classes: {}, instances: {}, env: {}, makeNamespace };
       globalThis.__readResponse = (r) => (r instanceof Response) ? { status: r.status, body: r._body } : { status: 200, body: String(r) };
     "#;

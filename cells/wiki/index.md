@@ -11,9 +11,9 @@ Top-level docs: `../DESIGN.md` (what and why, with 2026-07-22 amendments),
 
 - [durable-objects-reliability](durable-objects-reliability.md) — DO's
   operational reputation problem; the market opening.
-- [do-traps](do-traps.md) — orangecloud's four traps sorted into legibility
-  wins (ours to earn) vs abstraction-inherited; designing the I/O-gate deadlock
-  out, and why that hinges on the runtime choice.
+- [do-traps](do-traps.md) — orangecloud's four traps sorted into legibility wins
+  (ours to earn) vs abstraction-inherited; designing the I/O-gate deadlock out,
+  and why that hinges on the runtime choice.
 - [competitors](competitors.md) — full landscape Jul 2026: sandboxes, actors,
   durable execution, big-lab runtimes; the open ground.
 - [fly-sprites](fly-sprites.md) — closest commercial cousin; validates
@@ -80,6 +80,8 @@ Top-level docs: `../DESIGN.md` (what and why, with 2026-07-22 amendments),
   tension.
 - [deployments](deployments.md) — wrangler as deploy client; canary by cell
   population, not red/green; schema is the hard part.
+- [worker-do-dispatch](worker-do-dispatch.md) — the stateless Worker is the DO
+  dispatch entrypoint; env.DO.get(id) is the routing seam.
 - [do-migration](do-migration.md) — lazy read-through from existing DOs;
   enumeration works, idFromName is one-way; the adoption wedge.
 

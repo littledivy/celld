@@ -40,6 +40,36 @@ readable from the bucket and the host ([[product-shape]], [[test-cluster]] CP-4)
 "You can tell a healthy cell from a sick one" is a testable property, not a
 promise.
 
+**OpenTelemetry is the delivery mechanism, and it is a second deno_core
+argument.** The legibility promise is only real if per-cell traces, metrics and
+logs are *exported* — to the customer's own OTLP collector, since we hold no
+telemetry ([[product-shape]]). deno_core inherits Deno's **native OTel** (spans,
+metrics, `console` → logs, auto-instrumented `fetch`/SQLite, configured by
+`OTEL_*` env), so a cell is observable out of the box and the wiring is a solved
+problem; workerd would need its own tracing story bolted on. This adds to the
+gate-deadlock argument below: two distinct legibility wins ride on owning the
+runtime ([[runtime-choice]]). **The caveat is that it moves our numbers** —
+span creation, context propagation and buffered exports cost per-request latency
+and per-cell RSS, so the density and warm-path figures in [[spec-sheet]] were
+measured *without* it. P0-B must measure OTel-on as its own arm, and the spec
+sheet must state which numbers include it ([[measurement-plan]]).
+
+**The control plane is the viewing surface — and where these wins become the
+product.** Two observability planes, split by custody: (1) *fleet state* — lease
+freshness, LTX lag, alarms due, per-cell size, stuck fibers — which the console
+derives by *reading the customer's bucket*, near-zero COGS, scaling with page
+views not fleet size ([[product-shape]]); (2) *app-level OTel* — per-cell traces,
+metrics and logs — which stays pointed at the customer's own collector by
+default, preserving no-custody and keeping the console cheap. Both are exactly
+the observability DO withholds, so the legibility win is not only a reliability
+talking point: it is the substance of what the paid control plane sells
+([[pricing]]). **Decision (ry, 2026-07-23): no hosted OTel collector.** App-level
+telemetry stays on the customer's own collector, full stop — a hosted collector
+would put app data in our custody, and that separation is load-bearing (it is
+the same line that keeps the console cheap and the no-custody promise verifiable,
+[[product-shape]]). The console shows fleet state read from the bucket; it never
+becomes a telemetry sink.
+
 **The catch — these are wins we have to build.** The state is legible *by
 construction*; the obligation is to surface it. If we ship no LTX compaction and
 define no per-cell health signals, we reproduce DO's opacity exactly. Pile A is

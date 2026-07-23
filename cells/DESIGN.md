@@ -135,6 +135,18 @@ failure over promised perfection.
   deno_core (small, Rust, ours; but gate/hibernation fidelity becomes our
   grind). Criteria: embed cost, build sanity, conformance-suite fidelity. M0/M1
   are API-independent and proceed regardless.
+  **Amendment 2026-07-23 (→ wiki/do-traps.md): two legibility criteria now
+  weigh for deno_core, beyond the original three.** (a) *Gate legibility* — DO's
+  only I/O-gate-deadlock backstop is a 30 s object reset; owning concurrency
+  (deno_core) lets us design the deadlock out and assert its absence as a DST
+  invariant (wiki/ci.md), where embedding workerd inherits the footgun whole.
+  (b) *Built-in OpenTelemetry* — the Pile-A observability promise needs per-cell
+  traces/metrics/logs exported to the customer's collector; deno_core inherits
+  Deno's native OTel, workerd needs a separate tracing story. Both raise the bar
+  for what workerd's exact semantic fidelity has to be worth. Neither is decided
+  before P0-B measures — and **OTel-on must be a measured arm**, since span
+  creation and buffered export move RSS and warm-path latency
+  (wiki/measurement-plan.md, wiki/spec-sheet.md).
 - **Fork/PITR first-class**: `cells fork agent:x agent:x-experiment` — LTX gives
   it nearly free; DO cannot match it (30-day PITR, no fork). The single most
   demo-able agent feature.

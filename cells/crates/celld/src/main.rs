@@ -9,6 +9,7 @@ mod js;
 mod storage;
 mod ownership;
 mod replication;
+mod alarmdb;
 
 use aws_sdk_s3::Client;
 use axum::body::Body;
@@ -22,11 +23,10 @@ use std::sync::mpsc;
 use std::thread;
 use tracing::{info, warn};
 
-/// A request handed to the JS thread, with a channel to send the reply back.
-struct Job {
-    url: String,
-    method: String,
-    reply: tokio::sync::oneshot::Sender<anyhow::Result<(u16, String)>>,
+/// Work handed to the single JS thread.
+enum Job {
+    Fetch { url: String, method: String, reply: tokio::sync::oneshot::Sender<anyhow::Result<(u16, String)>> },
+    Alarm { scope: String, retry: i64, reply: tokio::sync::oneshot::Sender<anyhow::Result<()>> },
 }
 
 #[derive(Clone)]
@@ -67,7 +67,7 @@ async fn handle(State(st): State<AppState>, req: axum::extract::Request) -> Resp
     let url = format!("http://cell{}", req.uri());
     let method = req.method().to_string();
     let (reply, rx) = tokio::sync::oneshot::channel();
-    if st.tx.send(Job { url, method, reply }).is_err() {
+    if st.tx.send(Job::Fetch { url, method, reply }).is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, "worker gone").into_response();
     }
     match rx.await {
@@ -164,8 +164,10 @@ async fn main() -> anyhow::Result<()> {
         };
         info!("worker loaded; serving fetch");
         for job in rx {
-            let r = worker.fetch(&job.url, &job.method);
-            let _ = job.reply.send(r);
+            match job {
+                Job::Fetch { url, method, reply } => { let _ = reply.send(worker.fetch(&url, &method)); }
+                Job::Alarm { scope, retry, reply } => { let _ = reply.send(worker.fire_alarm(&scope, retry)); }
+            }
         }
     });
 
@@ -193,10 +195,33 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let app = Router::new().fallback(any(handle)).with_state(AppState { tx });
+    let app = Router::new().fallback(any(handle)).with_state(AppState { tx: tx.clone() });
     let addr = std::env::var("CELLD_ADDR").unwrap_or("0.0.0.0:8080".into());
     let l = tokio::net::TcpListener::bind(&addr).await?;
     info!("celld serving {script} on {addr}");
+    // alarm scheduler: poll the cell's SQLite for a due alarm, dispatch alarm()
+    // to the JS thread; on success delete it (unless the handler re-armed), on
+    // failure retry with backoff (DO's at-least-once contract). The owner node
+    // is the only one running this, so no cross-node double-fire.
+    let alarm_tx = tx.clone();
+    let adb = alarmdb::AlarmDb::open(&db_path)?;
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
+        loop {
+            tick.tick().await;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+            if let Some((scope, retry)) = adb.next_due(now) {
+                let (reply, rx) = tokio::sync::oneshot::channel();
+                if alarm_tx.send(Job::Alarm { scope: scope.clone(), retry, reply }).is_ok() {
+                    match rx.await {
+                        Ok(Ok(())) => { info!(%scope, "alarm fired"); adb.clear_if_due(&scope, now); }
+                        _ => { warn!(%scope, retry, "alarm failed; backing off"); adb.bump(&scope, now); }
+                    }
+                }
+            }
+        }
+    });
+
     // _repl must outlive serving; move it into the future's scope
     let _keep = _repl;
     axum::serve(l, app).await?;

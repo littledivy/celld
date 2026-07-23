@@ -1793,6 +1793,17 @@
   DO's silent 30 s reset — but moves 2–4 need deno_core, so this is now a P0-B
   criterion ([[runtime-choice]] Q4) and a nightly gate ([[ci]]). Site section
   "On someone else's cloud" leans only on the Pile-A + blast-radius arguments.
+  Follow-ups (ry): **OTel is the delivery mechanism for Pile-A legibility** and a
+  *second* deno_core argument — Deno ships native OTel, workerd doesn't; it also
+  moves RSS/latency, so P0-B needs an OTel-on arm and [[spec-sheet]] must say
+  which numbers include it. **The control plane is the viewing surface**: two
+  planes split by custody — bucket-derived fleet state (console reads the bucket,
+  cheap) and app-level OTel (stays on the customer's collector by default) — so
+  the legibility win *is* what the paid console sells ([[product-shape]],
+  [[pricing]]). Promoted both to an explicit deno_core amendment in DESIGN.md's
+  runtime bullet. **Decision: no hosted OTel collector** — app telemetry stays on
+  the customer's collector; the console reads bucket state and never becomes a
+  telemetry sink, preserving the no-custody separation.
 - 2026-07-23 (loop cont.) Built the per-node lease — the fix for last
   iteration's per-cell-lease deviation. ownership.rs rewritten: one
   nodes/<node>.json lease heartbeat-renewed (the ONLY renewal),

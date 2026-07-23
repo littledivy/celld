@@ -73,27 +73,23 @@ const exhibits = [
 const receipts = [
   {
     n: "PLACEMENT", h: "No shared machine to lose",
-    p: <>The review's core complaint: a Durable Object lives on one machine, so bad
-      hardware takes a whole set offline — “simply gone until placement recovers,” with
-      nothing to act on. A cell's identity isn't fused to a machine. Ownership is a lease
-      in your bucket, granted by compare-and-swap; lose a node and another acquires the
-      lease and restores the cell from the bucket in seconds. Recovery is your fleet
-      reading your storage — no vendor placement to wait on.</>,
+    p: <>A cell's identity isn't fused to a machine. Ownership is a lease in your bucket,
+      granted by compare-and-swap — lose a node and another acquires the lease and restores
+      the cell from the bucket in seconds. Recovery is your own fleet reading your own
+      storage, not a vendor restoring a placement you can't see.</>,
   },
   {
     n: "BLAST RADIUS", h: "Nothing shared to take you down",
-    p: <>That outage degraded seven Cloudflare products at once — AI Search, D1, Workflows,
-      Containers among them — because they all sit on the same multi-tenant DO layer. Your
-      fleet shares no such layer with anyone. Single tenant, your bucket, your nodes: the
-      vendor's bad day, or another customer's, can't become yours.</>,
+    p: <>Your fleet is single-tenant: your bucket, your nodes, no layer shared with other
+      customers or other products. There is no common component whose bad day becomes
+      yours — the failure domain stops at your account, by construction.</>,
   },
   {
     n: "LEGIBILITY", h: "A failure you can read",
-    p: <>The status page said “identified,” then repeated “we are continuing to see service
-      recovery” for 98 minutes and never published a cause. When a cell misbehaves the
-      evidence is on your disk: the ownership record, the SQLite and LTX files, the node's
-      logs. You answer “what happened to my cell” with sqlite3 and grep — not by refreshing
-      a page that declines to say.</>,
+    p: <>When a cell misbehaves the evidence is on your disk: the ownership record, the
+      SQLite and LTX files, the node's logs, and per-cell traces exported to your own
+      collector. You answer “what happened to my cell” with sqlite3 and grep — not by
+      refreshing a status page that declines to say.</>,
   },
 ];
 
@@ -198,7 +194,6 @@ export default function App() {
         <div className="wrap">
           <p className="eyebrow">Durable Objects, self-hosted</p>
           <div className="brand">
-            <span className="trail" aria-hidden="true" />
             <span className="mark hero" aria-hidden="true" />
             <h1 className="partno mono">CELLS<span className="dot">.</span></h1>
           </div>
@@ -270,8 +265,8 @@ export default function App() {
           <p className="lead mb8">The <b>Orange Cloud Report</b> — an independent review of the
             orange cloud, Cloudflare — scores Durable Objects <b>2 out of 10</b>: “technically
             impressive, operationally terrifying.” Weeks earlier, seven of its products failed
-            together for 98 minutes with no root cause ever published. Cells is the{" "}
-            <b>green cloud</b>: the same model, on hardware you own. Pull the file.</p>
+            together for 98 minutes with no root cause ever published. Cells runs the same
+            model on hardware you own. Pull the file.</p>
 
           <div className="dossier">
             <span className="folder-tab">Case file · Cloudflare Durable Objects</span>
@@ -290,8 +285,8 @@ export default function App() {
             </div>
           </div>
 
-          <p className="lead mb24" style={{ marginTop: 32 }}><b>Why the Green Cloud doesn't fail
-            this way.</b></p>
+          <p className="lead mb24" style={{ marginTop: 32 }}><b>Why Cells doesn't fail this
+            way.</b></p>
           <div className="cards">
             {receipts.map((c) => (
               <div className="card" key={c.n}>
@@ -301,10 +296,10 @@ export default function App() {
               </div>
             ))}
           </div>
-          <div className="note">We won't promise zero incidents — nobody honest can. We promise
-            the two things this one lacked: a blast radius that stops at your account, and a
-            failure you can inspect. Both are checked by a simulation harness we publish, not
-            asserted on a status page.</div>
+          <div className="note">We won't promise zero incidents — nobody honest can. What we
+            promise is structural: a blast radius that stops at your account, and a failure you
+            can inspect. Both are checked by a simulation harness we publish, not asserted on a
+            status page.</div>
         </div>
       </section>
 
