@@ -1504,3 +1504,26 @@
   captured from the docs for later spec-sheet use: 2 MB max row/BLOB, 100 KB max
   SQL statement, 30 s CPU per invocation (resets per request/message), 10 GB
   storage (1 GB free), 32 MiB max WebSocket message, 500 DO classes/account.
+- 2026-07-23 (cont.) ry: "ideally you could run your cells without the control
+  plane but it's really cumbersome and annoying." Recognised this as the
+  **Tailscale/headscale model** and the resolution to the "too thin to charge
+  for" tension open across product-shape, pricing and maintenance-free. Recorded
+  in product-shape (new section), pricing (resolution direction), maintenance-
+  free (the checkout-is-a-button open item). The framing: **the control plane is
+  sold on convenience aggregation, not custody or capability.** Each piece is
+  self-hostable from the bucket (waker = ~$0.22/mo LIST, console reads the
+  bucket, deploys via the bucket pointer) so nothing is withheld and the
+  no-lock-in promise stays honest; but operating the whole coordination surface
+  yourself — waker cron, watching bucket state for stuck fibers/expired leases,
+  the deploy pipeline, the fleet view — is real ongoing work, and paying removes
+  it. Prices per-user self-serve like Tailscale: no meter (so no density/idle
+  penalty, not gameable by box size), grows with the org, a button not a call.
+  **The line that keeps it honest, not a dark pattern**: the self-hosted path
+  must be cumbersome because operating a distributed coordinator IS cumbersome,
+  NEVER because friction was inserted to force the upgrade — Tailscale doesn't
+  sabotage headscale. Cripple the OSS to sell hosted and the community that gave
+  you distribution turns on you (Docker Desktop / Redis / Terraform pattern).
+  Two enforcing commitments: CP-3 stays green in CI (block cells.dev → zero
+  impact, tested nightly), and a maintained "run it yourself" guide keeping
+  self-hosting a supported documented path. The friction is aggregate
+  operational burden, not manufactured.

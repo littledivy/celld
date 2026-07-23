@@ -299,3 +299,15 @@ Checkout) on a unit that grows with usage and resists sharing. Seats stay the
 easy default; _cells-under-management_ or _connected-nodes_ scale better and
 can't be shared **if** legible enough to publish without a conversation.
 **Constraint: checkout is a button, not a call.** Still to resolve.
+
+## Resolution direction: the Tailscale model (2026-07-23)
+
+ry's "cumbersome without the control plane" framing ([[product-shape]]) points
+the self-serve question at a known-good answer: **price the control plane like
+Tailscale prices its coordinator.** Self-hostable (headscale exists), but most
+pay because operating it yourself is real work; flat published per-user/team
+price; self-serve checkout, no call. This satisfies every constraint that sank
+the earlier candidates — it does not meter infrastructure (so it does not punish
+density or idleness, and is not gameable by box size), it grows with the
+customer's org, and it is a button not a conversation. The open detail is only
+the unit (per-user vs per-team vs per-fleet), not the model.

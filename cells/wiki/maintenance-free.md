@@ -92,7 +92,9 @@ the [[pricing]] conclusion:
   scales better and cannot be shared, if made legible enough to publish. Flagged
   back to [[pricing]], whose per-seat conclusion assumed the sales motion this
   goal forbids. The constraint is now explicit: **checkout is a button, not a
-  call.**
+  call** — and the [[product-shape]] "convenience not custody" framing (the
+  Tailscale/headscale model) is the resolution: self-hostable, but most pay a
+  flat published price to avoid operating it, self-serve, no conversation.
 
 ### The honest framing
 

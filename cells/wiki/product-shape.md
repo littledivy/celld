@@ -119,6 +119,47 @@ telemetry, and the waker is a bucket LIST anyone can run for $0.22/month, then
 conclusion the metering analysis reached from the other direction, and another
 reason [[pricing]] lands on workflow features rather than infrastructure.
 
+## The control plane is sold on convenience, not custody (2026-07-23)
+
+ry: "ideally you could run your cells without the control plane but it's really
+cumbersome and annoying." This is the **Tailscale / headscale** model, and it is
+the resolution to the "too thin to charge for" problem running through this page
+and [[pricing]].
+
+You _can_ self-host the entire control plane, exactly as you can run headscale
+instead of Tailscale's coordinator. Each piece is reproducible from the bucket:
+the waker is a per-minute `LIST` (~$0.22/mo, [[idle-economics]]), the console
+reads the bucket, deploys work through the bucket pointer ([[deployments]]).
+Nothing is withheld — which is what keeps the no-lock-in promise honest.
+
+**But operating the whole coordination surface yourself is real, ongoing work:**
+the waker cron, watching bucket state for stuck fibers and expired leases,
+wiring the deploy pipeline, assembling the fleet view. The hosted plane does
+that work for you. That is what the customer pays for — **convenience
+aggregation, not access and not custody.** It is exactly what Tailscale sells,
+and it prices per-user, self-serve, no conversation — the shape
+[[maintenance-free]] requires (checkout is a button, not a call).
+
+### The line that keeps this honest, not a dark pattern
+
+**The self-hosted path must be cumbersome because operating a distributed
+coordinator is genuinely cumbersome — never because friction was inserted to
+force the upgrade.** Tailscale does not sabotage headscale; headscale is simply
+more to run. The moment the OSS is crippled to sell the hosted version, the
+community that provided the distribution turns on it (the Docker Desktop / Redis
+/ Terraform pattern). Two commitments enforce the line:
+
+1. **CP-3 stays green in CI** ([[ci]]): block cells.dev, and serving, deploys
+   and alarms are unaffected — a tested property, run every night.
+2. **A maintained "run it yourself" guide.** Self-hosting is a supported,
+   documented path, kept as easy as each primitive allows. The friction is the
+   _aggregate operational burden_, which we do not paper over and do not
+   manufacture.
+
+⇒ The control plane's moat is not a capability the OSS lacks. It is the same
+moat Tailscale has: assembling and babysitting the pieces yourself is enough
+work that most teams would rather pay a flat, published price and move on.
+
 ## The objection that is still open
 
 On 2026-07-16 ry judged that "control-plane only is too thin; you need to own
