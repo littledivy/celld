@@ -106,6 +106,38 @@ hundred users are individuals or teams; whether GitHub issues come from people
 clearly running their own infrastructure; and migration-tool runs, which are the
 only signal that combines self-host intent with an existing production fleet.
 
+## Positioning: "Workers, self-hosted" is the wider funnel (ry, 2026-07-23)
+
+ry, watching the runtime take shape: "should our marketing focus so heavily on
+DO exclusively? This is essentially a full Cloudflare Workers clone. People
+might find that capability more interesting." Correct observation, and it names
+a real tension — resolved, not by picking one, but by which does what:
+
+- **The DO framing is the moat and the differentiator.** Durable, single-writer,
+  addressable state is the hard part, the thing workerd lacks
+  ([[runtime-choice]]), and where the demand is (agents). It is what makes us
+  _not a workerd clone_. Dev focus stays here (ry: "critical to get DO right").
+- **The Workers framing is the wider funnel.** We already run the whole Worker
+  (the stateless `fetch` is ours — [[worker-do-dispatch]]), and the Workers
+  ecosystem is ~15M wrangler dl/week vs ~1M for `agents`. "Your Cloudflare
+  Workers, self-hosted" reaches far more people than "DO refugees" (low hundreds
+  of teams, above).
+
+**But do not claim "full Workers clone" — it overclaims and picks the wrong
+fight.** We deliberately do _not_ do KV/R2/D1/Queues/static-assets/service-
+bindings ([[design-principles]] #10), and workerd already runs Workers well, so
+"Workers platform" competes with Cloudflare at their strongest on feature
+completeness we chose not to have. The honest, wide-yet-defensible line:
+
+> **Run your Cloudflare Workers and Durable Objects on your own machines.**
+> Workers-compatible on-ramp (your existing `wrangler deploy`), durable state as
+> the reason to come.
+
+Lead the funnel with Workers compatibility (the on-ramp everyone already knows);
+lead the _value_ with durable state + agents (the moat). Same product, two
+altitudes. Recorded so the landing-page work ([[product-shape]]) uses the wider
+hook without overclaiming the platform.
+
 ## The honest read on "it seems doable"
 
 Doable and large are separate questions, and this project can be a clear yes on

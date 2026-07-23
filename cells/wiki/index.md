@@ -32,6 +32,8 @@ Top-level docs: `../DESIGN.md` (what and why, with 2026-07-22 amendments),
   imperative).
 - [isolate-multitenancy](isolate-multitenancy.md) — V8 security layering,
   density numbers, hibernation = eviction; tenant = process.
+- [scope-beyond-do](scope-beyond-do.md) — DO-shaped features (D1, Workflows) are
+  in reach; different primitives (R2, KV) are out.
 - [runtime-choice](runtime-choice.md) — workerd vs deno_core; run the Worker
   script, don't become the Workers platform.
 - [ci](ci.md) — v2 CI shape: simulator as the gate, guards against invisible
@@ -78,6 +80,8 @@ Top-level docs: `../DESIGN.md` (what and why, with 2026-07-22 amendments),
 - [maintenance-free](maintenance-free.md) — what is free by construction vs the
   two permanent obligations (V8 treadmill, someone else's roadmap); the revenue
   tension.
+- [environments](environments.md) — staging/prod/previews as isolated state
+  universes; promotion is a pointer flip.
 - [deployments](deployments.md) — wrangler as deploy client; canary by cell
   population, not red/green; schema is the hard part.
 - [worker-do-dispatch](worker-do-dispatch.md) — the stateless Worker is the DO

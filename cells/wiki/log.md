@@ -1851,3 +1851,40 @@
   environments ([env.X]) deploy as separately-named scripts, so the deploy path
   should eventually key on (script, environment) not just script. No spec-sheet
   issue — alarms validate. Loop continues.
+- 2026-07-23 (cont.) ry, watching the runtime: "should marketing focus so
+  heavily on DO? This is essentially a full Cloudflare Workers clone — people
+  might find that more interesting" (but keep DEV focus on DO), plus scope
+  calls: D1 is built on DO and easily implementable; R2 definitely out; Cache
+  probably out initially. Two wiki updates + a positioning note. **Environments
+  (wiki/environments.md)**: one wrangler config = one Worker with [env.X]
+  blocks; `wrangler deploy -e staging` deploys a separately-named script whose
+  DOs are a distinct namespace. For a STATEFUL runtime the one rule is
+  **environments isolate state** — staging's Counter:room-42 must be a different
+  cell from production's, or staging traffic corrupts prod. So the env becomes
+  part of cell identity: deploy/<script>/<env>/, cells/<env>/<cell>/own.json +
+  ltx (node lease stays per-node). Three uses: safe staging (separate prefix),
+  ephemeral preview/PR envs (spin up = write under a new prefix; teardown =
+  delete prefix), and **promotion as a pointer flip** — content-addressing means
+  the same code has the same version hash in every env, so promote = repoint
+  production/current.json at the version tested in staging (test-what- you-ship
+  by construction, composes with canary-by-population). Deploy contract should
+  gain `environment`; flagged fetching the environments reference doc (not in
+  the archived set) to confirm how wrangler transmits -e. **Scope refinement
+  (wiki/scope-beyond-do.md + principle #10 update)**: the test is "is it
+  DO-shaped?" IN reach (reuses the single-writer+SQLite+replication core as a
+  binding): **D1** (Cloudflare's D1 IS a DO with SQLite; we already have
+  per-cell SQLite, so D1 = a SQL binding over a cell — genuinely easy),
+  Workflows (userland over alarms/fibers), Queues (DO-backed, on demand). OUT
+  (different primitive): **R2** definitively (blob storage, what we're built on,
+  resale ruled out by #11), KV (global edge cache, not DO-based), Cache API
+  (edge HTTP cache — deferred/out initially, maybe a compat stub). Platform
+  features (static assets, service bindings, TLS, cron beyond alarms) stay
+  permanent-no. Scope = "DOs and what's built on DOs" — wider than DOs exactly,
+  narrower than all of Cloudflare. #10's no-list split by primitive not product.
+  **Positioning note (market-size.md)**: the DO framing is the moat/
+  differentiator (dev focus stays there); the WORKERS framing is the wider
+  funnel (we already run the whole Worker; 15M wrangler dl/wk vs 1M agents).
+  Line: "run your Cloudflare Workers and Durable Objects on your own machines" —
+  Workers- compatible on-ramp, durable state as the reason. Do NOT claim "full
+  Workers clone" (overclaims, picks the workerd fight on feature completeness we
+  chose not to have). Same product, two altitudes.

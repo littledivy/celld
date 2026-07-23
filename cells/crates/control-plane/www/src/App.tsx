@@ -37,21 +37,20 @@ const readout: { v: ReactNode; k: string }[] = [
 const flow = [
   {
     n: "A", h: "One binary, one bucket",
-    p: <>Run <span className="mono">celld</span> on any machine and point it at an
-      S3-compatible bucket — S3, R2, GCS, Tigris, MinIO. That's the whole install.
-      Data and ownership both live there.</>,
+    p: <>Run <span className="mono">celld</span> on any machine, point it at an
+      S3-compatible bucket — S3, R2, GCS, Tigris, MinIO. That's the whole install;
+      data and ownership both live there.</>,
   },
   {
     n: "B", h: "There is no join",
     p: <>The second machine is the same two commands. No seed list, no quorum — the
-      bucket is the rendezvous, the membership list, and the routing table, all at
-      once.</>,
+      bucket is the rendezvous, membership list, and routing table at once.</>,
   },
   {
     n: "C", h: "Hibernate & wake",
-    p: <>Idle cells evict to the bucket and cost only bytes. They wake on a request or
-      an alarm in milliseconds, exactly once, wherever there's capacity — one writer
-      per ID, guaranteed.</>,
+    p: <>Idle cells evict to the bucket and cost only bytes. They wake on request or
+      alarm in milliseconds, exactly once, wherever there's capacity — one writer per
+      ID, guaranteed.</>,
   },
 ];
 
@@ -73,23 +72,23 @@ const exhibits = [
 const receipts = [
   {
     n: "PLACEMENT", h: "No shared machine to lose",
-    p: <>A cell's identity isn't fused to a machine. Ownership is a lease in your bucket,
-      granted by compare-and-swap — lose a node and another acquires the lease and restores
-      the cell from the bucket in seconds. Recovery is your own fleet reading your own
-      storage, not a vendor restoring a placement you can't see.</>,
+    p: <>A cell's identity isn't fused to a machine — ownership is a lease in your bucket,
+      granted by compare-and-swap. Lose a node and another acquires the lease and restores
+      the cell in seconds: your fleet reading your storage, not a vendor restoring a
+      placement you can't see.</>,
   },
   {
     n: "BLAST RADIUS", h: "Nothing shared to take you down",
     p: <>Your fleet is single-tenant: your bucket, your nodes, no layer shared with other
-      customers or other products. There is no common component whose bad day becomes
-      yours — the failure domain stops at your account, by construction.</>,
+      customers or products. No common component whose bad day becomes yours — the failure
+      domain stops at your account, by construction.</>,
   },
   {
     n: "LEGIBILITY", h: "A failure you can read",
-    p: <>When a cell misbehaves the evidence is on your disk: the ownership record, the
-      SQLite and LTX files, the node's logs, and per-cell traces exported to your own
-      collector. You answer “what happened to my cell” with sqlite3 and grep — not by
-      refreshing a status page that declines to say.</>,
+    p: <>When a cell misbehaves the evidence is on your disk — the ownership record, the
+      SQLite and LTX files, logs, and per-cell traces to your own collector. You answer
+      “what happened to my cell” with sqlite3 and grep, not a status page that declines to
+      say.</>,
   },
 ];
 
@@ -119,14 +118,14 @@ const reliability: [string, ReactNode, string][] = [
 
 const cards = [
   { n: "DEPLOY", h: "Ship from wrangler", p: <>Point <span className="mono">wrangler deploy</span> at
-      your fleet. Deploy history, canary-by-population, and one-click rollback across
-      every node.</> },
+      your fleet: deploy history, canary-by-population, one-click rollback across every
+      node.</> },
   { n: "OBSERVE", h: "See the whole fleet", p: <>Which cells are hot, which alarms are due,
-      which node holds which lease, where a version is lagging — read live from your
-      bucket, held nowhere else.</> },
+      which node holds which lease, where a version lags — read live from your bucket, held
+      nowhere else.</> },
   { n: "SAFE", h: "Can't take you down", p: <>The control plane is off the reliability path.
-      If it's unreachable you can't <i>deploy</i> — that's the entire blast radius. Every
-      running cell keeps serving.</> },
+      If it's down you can't <i>deploy</i> — that's the whole blast radius. Every running
+      cell keeps serving.</> },
   { n: "OPEN", h: "Or do it by hand", p: <>Every managed action has a documented manual form:
       a bundle copied to the bucket plus one conditional write. Convenience, never a
       gate.</> },
@@ -149,8 +148,8 @@ const tiers = [
   {
     hi: true, badge: "Cells Cloud", name: "Control plane",
     price: <>Free<small> to start</small></>,
-    label: "A generous free tier, then a fraction of a cent per cell under management. " +
-      "You keep the bulk of what you save vs Durable Objects.",
+    label: "A generous free tier, then a fraction of a cent per cell under management — " +
+      "you keep most of what you save vs Durable Objects.",
     items: [
       <>Deploy from wrangler: history, canary, one-click rollback</>,
       <>Live fleet console over your own bucket</>,
@@ -200,9 +199,9 @@ export default function App() {
           <p className="function">The actor model developers love — running on{" "}
             <b>machines you own</b>.</p>
           <p className="sub">Give any object an address and a private SQLite database. It
-            hibernates when idle, wakes on a request or an alarm, and its state lives in{" "}
-            <b>your</b> bucket in an open format you can read with your own tools. One
-            binary, one bucket. No consensus protocol, no vendor, no surprise bill.</p>
+            hibernates when idle and wakes on request or alarm, its state in <b>your</b>{" "}
+            bucket in a format you can read yourself. One binary, one bucket — no consensus,
+            no vendor, no surprise bill.</p>
 
           <div className="install">
             <code id="cmd">
@@ -232,28 +231,25 @@ export default function App() {
       </header>
 
       <Section num="01" title="Why Cells">
-        <p className="lead mb24">Cloudflare Durable Objects proved the model, and developers
-          like it. What it lacks is anywhere else to run. Cells is the <b>same programming
-          model</b>, on your own machines, with state in a bucket you control — so you own
-          the uptime, the bill, and the data.</p>
+        <p className="lead mb24">Durable Objects proved the model; what it lacks is anywhere
+          else to run. Cells is the <b>same programming model</b> on your own machines, state
+          in a bucket you control — so you own the uptime, the bill, and the data.</p>
         <div className="gap">
           <div>
             <h4 className="them-h4">On someone else's platform</h4>
             <p className="quote" style={{ marginBottom: 9 }}>Restarted 1–2× a day, whenever
               the vendor ships.</p>
-            <p>A 2026 outage took seven products offline across two continents with no public
-              root cause. You're billed by the second an object stays resident — including the
-              seconds it spends waiting on a model API. And you can't take your state with
-              you.</p>
+            <p>A 2026 outage took seven products offline across two continents, no root cause
+              published. You're billed for every second an object stays resident — including
+              seconds blocked on a model API — and you can't take your state with you.</p>
           </div>
           <div>
             <h4 className="us-h4">On Cells</h4>
             <p className="quote" style={{ marginBottom: 9 }}>The blast radius stops at your
               account.</p>
-            <p>The failure domain stops at your bucket and your nodes — nothing shared sits in
-              the data path. When something breaks it's a process on your box plus readable
-              files in your bucket, not a status page. You pay for a machine; keeping a cell
-              resident is free.</p>
+            <p>The failure domain stops at your bucket and your nodes — nothing shared on the
+              data path. When something breaks it's a process on your box and readable files
+              in your bucket, not a status page. You pay for a machine; residency is free.</p>
           </div>
         </div>
       </Section>
@@ -262,11 +258,11 @@ export default function App() {
         <div className="wrap">
           <div className="shead"><span className="snum">02</span>
             <h2 className="stitle">On someone else's cloud</h2></div>
-          <p className="lead mb8">The <b>Orange Cloud Report</b> — an independent review of the
-            orange cloud, Cloudflare — scores Durable Objects <b>2 out of 10</b>: “technically
-            impressive, operationally terrifying.” Weeks earlier, seven of its products failed
-            together for 98 minutes with no root cause ever published. Cells runs the same
-            model on hardware you own. Pull the file.</p>
+          <p className="lead mb8">The <b>Orange Cloud Report</b>, an independent review of
+            Cloudflare, scores Durable Objects <b>2 out of 10</b>: “technically impressive,
+            operationally terrifying.” Weeks earlier, seven of its products failed together
+            for 98 minutes, no root cause published. Cells runs the same model on hardware you
+            own. Pull the file.</p>
 
           <div className="dossier">
             <span className="folder-tab">Case file · Cloudflare Durable Objects</span>
@@ -296,17 +292,17 @@ export default function App() {
               </div>
             ))}
           </div>
-          <div className="note">We won't promise zero incidents — nobody honest can. What we
-            promise is structural: a blast radius that stops at your account, and a failure you
-            can inspect. Both are checked by a simulation harness we publish, not asserted on a
+          <div className="note">We won't promise zero incidents. What we promise is
+            structural: a blast radius that stops at your account, and a failure you can
+            inspect — both checked by a simulation harness we publish, not asserted on a
             status page.</div>
         </div>
       </section>
 
       <Section num="03" title="How it works">
-        <p className="lead mb24">The bucket is the coordinator. There's no membership protocol,
-          no failure detector, no consensus — ownership is just a record, arbitrated by a
-          compare-and-swap on object storage.</p>
+        <p className="lead mb24">The bucket is the coordinator — no membership protocol, no
+          failure detector, no consensus. Ownership is a record, arbitrated by compare-and-swap
+          on object storage.</p>
         <div className="flow">
           {flow.map((s) => (
             <div className="step" key={s.n}>
@@ -323,10 +319,9 @@ export default function App() {
           <div className="shead"><span className="snum">04</span>
             <h2 className="stitle">The cost story</h2></div>
           <p className="lead">Durable Objects bill 128 MB × wall-clock for every second an
-            object is resident — <b>including every second it spends blocked on a model
-            API.</b> A long-lived agent is resident almost all the time, so that meter runs
-            constantly. Self-hosting has no duration meter at all: you buy a box, and residency
-            is free.</p>
+            object is resident — <b>including every second blocked on a model API.</b> A
+            long-lived agent is resident almost always, so that meter never stops. Self-hosting
+            has no duration meter: you buy a box, and residency is free.</p>
           <div className="tscroll" style={{ marginTop: 24 }}>
             <table className="tnum">
               <caption>Infrastructure cost per month — worked examples</caption>
@@ -347,18 +342,17 @@ export default function App() {
             </table>
           </div>
           <div className="note"><b>Where Durable Objects is cheaper, we say so.</b> A light,
-            cleanly-hibernating fleet fits DO's free tier — you can't beat free with a VPS.
-            The gap opens the moment cells stay <i>resident</i>: long-lived connections,
-            in-memory context, an agent looping on a model. That's the workload Cells is built
-            for, and the one DO prices worst.</div>
+            cleanly-hibernating fleet fits DO's free tier — you can't beat free with a VPS. The
+            gap opens when cells stay <i>resident</i>: long-lived connections, in-memory
+            context, an agent looping on a model. That's the workload Cells is built for, and
+            the one DO prices worst.</div>
         </div>
       </section>
 
       <Section num="05" title="Reliability you can see">
-        <p className="lead mb22">Nobody should claim a new system beats a five-year-old one on
-          raw maturity. But reliability isn't one number — and on the axes that are{" "}
-          <i>structural</i> rather than a matter of hours logged, self-hosting wins by
-          construction.</p>
+        <p className="lead mb22">No new system beats a five-year-old one on raw maturity. But
+          reliability isn't one number — on the axes that are <i>structural</i> rather than
+          hours logged, self-hosting wins by construction.</p>
         <div className="tscroll">
           <table>
             <thead><tr><th>&nbsp;</th><th>Cells</th><th>Durable Objects</th></tr></thead>
@@ -376,11 +370,11 @@ export default function App() {
       </Section>
 
       <Section num="06" title="Open engine, easy operations">
-        <p className="lead mb24">The engine is MIT and runs your whole fleet on its own —
-          serving, coordinating, and firing its own alarms with nothing else running. Your
-          state is SQLite in a bucket on your account, readable with{" "}
-          <span className="mono">sqlite3</span> or DuckDB while the fleet is live. You're never
-          locked in. The hosted control plane is there to make the operating <i>pleasant</i>.</p>
+        <p className="lead mb24">The MIT engine runs your whole fleet on its own — serving,
+          coordinating, firing its own alarms. State is SQLite in a bucket on your account,
+          readable with <span className="mono">sqlite3</span> or DuckDB while the fleet runs.
+          You're never locked in; the hosted control plane just makes operating it{" "}
+          <i>pleasant</i>.</p>
         <div className="cards two">
           {cards.map((c) => (
             <div className="card" key={c.n}>
@@ -398,7 +392,7 @@ export default function App() {
             <h2 className="stitle">Pricing</h2></div>
           <p className="lead mb8">The engine is free forever. The hosted control plane is priced
             on the one number you actually count — <b>cells under management</b> — so a density
-            win lowers your infra bill without raising ours, and an idle fleet stays cheap.</p>
+            win lowers your bill, not ours, and an idle fleet stays cheap.</p>
           <div className="tiers">
             {tiers.map((t) => (
               <div className={t.hi ? "tier hi" : "tier"} key={t.name}>
@@ -412,18 +406,18 @@ export default function App() {
             ))}
           </div>
           <div className="note"><b>Pre-launch.</b> The engine is in design and validation; the
-            hosted control plane is onboarding early users. Pricing is per cell under management
-            with a free tier — final numbers land at general availability, and the open
-            self-hosted path is always the $0 floor.</div>
+            control plane is onboarding early users. Pricing is per cell under management with a
+            free tier — final numbers at GA, and the open self-hosted path is always the $0
+            floor.</div>
         </div>
       </section>
 
       <Section num="08" title="Bring your existing objects">
         <p className="lead">Your <span className="mono">wrangler.jsonc</span> already describes
           it. Point <span className="mono">CF_API_BASE_URL</span> at your own endpoint and{" "}
-          <span className="mono">wrangler deploy</span> ships a Durable Object to your fleet
-          instead of Cloudflare's — an env var and a binding, not a rewrite. Existing objects
-          migrate lazily, on first touch, from inside your own account.</p>
+          <span className="mono">wrangler deploy</span> ships to your fleet instead of
+          Cloudflare's — an env var and a binding, not a rewrite. Existing objects migrate
+          lazily, on first touch, inside your own account.</p>
         <div className="install mt26">
           <code id="cmd2">
             <span className="p">$</span> CF_API_BASE_URL=<span className="a">https://cells.dev</span>{" "}
@@ -434,10 +428,10 @@ export default function App() {
       </Section>
 
       <Section num="09" title="For the engineers — the spec sheet" last>
-        <p className="lead">The measured and predicted numbers, including the misses. Every
-          value is either <span className="tag meas">MEAS</span> measured on a 2 vCPU / 8 GB
-          box, or <span className="tag pred">PRED</span> predicted with the tolerance we'll
-          hold it to. A nameplate you can check is worth more than a number you can't.</p>
+        <p className="lead">The measured and predicted numbers, misses included. Each value is{" "}
+          <span className="tag meas">MEAS</span> measured on a 2 vCPU / 8 GB box or{" "}
+          <span className="tag pred">PRED</span> predicted with the tolerance we'll hold. A
+          nameplate you can check beats a number you can't.</p>
         <div className="legend">
           <span><span className="tag meas">MEAS</span> measured</span>
           <span><span className="tag pred">PRED</span> predicted, tolerance stated</span>
@@ -461,10 +455,9 @@ export default function App() {
           </table>
         </div>
         <div className="note"><b>Consistency, stated exactly.</b> Exactly-once <b>state</b>;
-          at-least-once <b>side effects</b> during a fence window bounded by the lease TTL.
-          Verified across 205,000,000 adversarial scheduling steps — reordering, message loss,
-          partitions, clock steps — with zero split-brains and zero lost commits. We intend to
-          publish the spec sheet, misses and all.</div>
+          at-least-once <b>side effects</b> in a fence window bounded by the lease TTL. Verified
+          across 205,000,000 adversarial scheduling steps — reordering, message loss,
+          partitions, clock steps — with zero split-brains and zero lost commits.</div>
       </Section>
 
       <footer>
