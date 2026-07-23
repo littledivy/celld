@@ -29,6 +29,9 @@ enum Job {
     Fetch { url: String, method: String, body: String, reply: tokio::sync::oneshot::Sender<anyhow::Result<(u16, String)>> },
     Alarm { scope: String, retry: i64, reply: tokio::sync::oneshot::Sender<anyhow::Result<()>> },
     DoFetch { scope: String, url: String, method: String, body: String, reply: tokio::sync::oneshot::Sender<anyhow::Result<(u16, String)>> },
+    // Drop a cell's isolate instance + close its storage (the JS-thread half of
+    // hibernation; the replication half runs on the async side).
+    Hibernate { scope: String, reply: tokio::sync::oneshot::Sender<()> },
 }
 
 #[derive(Clone)]
@@ -185,8 +188,9 @@ async fn main() -> anyhow::Result<()> {
     // the watched tree — the epoch-in-prefix is the data-path fence.
     let litestream = std::env::var("LITESTREAM_BIN").unwrap_or_else(|_| "litestream".into());
     let watch = std::env::var("CELLS_WATCH").unwrap_or_else(|_| "/tmp/celld-watch".into());
-    let repl = replication::NodeRepl::start(&litestream, &watch, &bucket, &endpoint)?;
-    let mut resident: Vec<(String, String)> = Vec::new();
+    let repl = std::sync::Arc::new(
+        replication::NodeRepl::start(&litestream, &watch, &bucket, &endpoint)?);
+    let mut resident: Vec<(String, u64, String)> = Vec::new();
     for sc in &cells {
         let epoch = loop {
             match ownership::acquire_cell(&c, &bucket, sc, &node).await? {
@@ -200,9 +204,13 @@ async fn main() -> anyhow::Result<()> {
         let db = repl.activate(&c, &litestream, &bucket, sc, epoch, &endpoint)
             .await?.to_string_lossy().into_owned();
         info!(%node, cell = %sc, epoch, "acquired + activated");
-        resident.push((sc.clone(), db));
+        resident.push((sc.clone(), epoch, db));
     }
-    let _repl = repl;
+    // scope -> current epoch. Each wake bumps it (fresh prefix), so it is shared
+    // mutable state between the wake task (writer) and the sweep (reader).
+    let epochs = std::sync::Arc::new(std::sync::Mutex::new(
+        resident.iter().map(|(s, e, _)| (s.clone(), *e))
+            .collect::<std::collections::HashMap<String, u64>>()));
 
     let (manifest, src) = load_deploy(&c, &bucket, &script).await?;
     info!(script = %script, version = %manifest.version, main = %manifest.main_module,
@@ -224,16 +232,17 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_default();
     let do_classes = manifest.do_classes.clone();
     let resident_ = resident.clone();
-    let owned: Vec<String> = resident.iter().map(|(s, _)| s.clone()).collect();
+    let owned: Vec<String> = resident.iter().map(|(s, _, _)| s.clone()).collect();
     let node_ = node.clone();
 
     thread::spawn(move || {
         js::Engine::init();
         asyncrt::init(); // host async runtime for fetch/timers/proxy on this thread
-        for (sc, db) in &resident_ {
+        for (sc, _, db) in &resident_ {
             if let Err(e) = storage::open(sc, db) {
                 warn!(%e, cell = %sc, "storage open failed"); return;
             }
+            js::touch(sc); js::mark_resident(sc, true);
         }
         let mut worker = match js::Worker::load(&src, &do_classes, &bindings, &owned, &node_) {
             Ok(w) => w,
@@ -245,6 +254,7 @@ async fn main() -> anyhow::Result<()> {
                 Job::Fetch { url, method, body, reply } => { let _ = reply.send(worker.fetch(&url, &method, &body)); }
                 Job::Alarm { scope, retry, reply } => { let _ = reply.send(worker.fire_alarm(&scope, retry)); }
                 Job::DoFetch { scope, url, method, body, reply } => { let _ = reply.send(worker.dispatch_to(&scope, &url, &method, &body)); }
+                Job::Hibernate { scope, reply } => { worker.evict(&scope); storage::close(&scope); js::mark_resident(&scope, false); let _ = reply.send(()); }
             }
         }
     });
@@ -261,6 +271,57 @@ async fn main() -> anyhow::Result<()> {
         while let Some(req) = prx.recv().await {
             let res = proxy_one(&http, &pc, &pbucket, &mut cache, &req).await;
             let _ = req.reply.send(res);
+        }
+    });
+
+    // wake task: the JS thread's ensure_resident hands a hibernated scope here.
+    // Restore into the (retained) epoch prefix and reply with the db path; the
+    // JS thread reopens storage. litestream re-registers the file on its own.
+    let (atx, mut arx) = tokio::sync::mpsc::unbounded_channel::<js::ActivateReq>();
+    js::set_activate_tx(atx);
+    let (ac, arepl, abucket, aep, alts, anode) =
+        (c.clone(), repl.clone(), bucket.clone(), endpoint.clone(),
+         litestream.clone(), node.clone());
+    let aepochs = epochs.clone();
+    tokio::spawn(async move {
+        while let Some(req) = arx.recv().await {
+            // bump to a fresh epoch so litestream registers a brand-new prefix
+            let ep = match ownership::bump_epoch(&ac, &abucket, &req.scope, &anode).await {
+                Ok(e) => { aepochs.lock().unwrap().insert(req.scope.clone(), e); e }
+                Err(e) => { warn!(%e, scope = %req.scope, "wake: epoch bump failed"); let _ = req.reply.send(Err(e.to_string())); continue; }
+            };
+            let res = arepl.activate(&ac, &alts, &abucket, &req.scope, ep, &aep).await
+                .map(|p| p.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string());
+            if res.is_ok() { info!(scope = %req.scope, epoch = ep, "woke cell"); }
+            let _ = req.reply.send(res);
+        }
+    });
+
+    // eviction sweep: hibernate cells idle past the threshold — drop the isolate
+    // instance + storage (via the JS thread), then release replication. Ownership
+    // is retained, so a later request wakes the cell via the task above. This is
+    // what turns the ~2.5MB/active-db wall into the sheet's hibernated density.
+    let idle_evict_s: u64 = std::env::var("CELLS_IDLE_EVICT_S")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+    let (sweep_tx, srepl, sepochs) = (tx.clone(), repl.clone(), epochs.clone());
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            tick.tick().await;
+            let scopes: Vec<(String, u64)> =
+                sepochs.lock().unwrap().iter().map(|(s, e)| (s.clone(), *e)).collect();
+            for (scope, epoch) in scopes {
+                let idle = js::idle_secs(&scope).unwrap_or(0);
+                if idle < idle_evict_s || !js::resident_hint(&scope) { continue; }
+                let (reply, rx) = tokio::sync::oneshot::channel();
+                if sweep_tx.send(Job::Hibernate { scope: scope.clone(), reply }).is_err() { break; }
+                let _ = rx.await;
+                if let Err(e) = srepl.hibernate(&scope, epoch).await {
+                    warn!(%e, %scope, "hibernate replication release failed");
+                }
+                info!(%scope, idle_s = idle, "hibernated (idle)");
+            }
         }
     });
 
@@ -300,7 +361,7 @@ async fn main() -> anyhow::Result<()> {
     // is the only one running this, so no cross-node double-fire.
     let alarm_tx = tx.clone();
     let adbs: Vec<(String, alarmdb::AlarmDb)> = resident.iter()
-        .map(|(sc, db)| Ok((sc.clone(), alarmdb::AlarmDb::open(db)?)))
+        .map(|(sc, _, db)| Ok((sc.clone(), alarmdb::AlarmDb::open(db)?)))
         .collect::<anyhow::Result<_>>()?;
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
@@ -321,8 +382,8 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    // _repl must outlive serving; move it into the future's scope
-    let _keep = _repl;
+    // repl must outlive serving (its Drop kills the node litestream)
+    let _keep = repl;
     axum::serve(l, app).await?;
     Ok(())
 }

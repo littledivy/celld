@@ -144,17 +144,18 @@ dbs:
         Ok(dst)
     }
 
-    /// Hibernate a cell: fold the WAL into the main db, let litestream flush
-    /// the final txns, then remove the file so litestream unregisters it and
-    /// releases its RSS. The caller MUST have closed its own db handle first
-    /// (isolate torn down) — otherwise the checkpoint contends.
-    pub fn hibernate(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+    /// Hibernate a cell: let litestream copy the final WAL frames, then remove
+    /// the file so litestream unregisters it and releases its RSS. The caller
+    /// MUST have closed its own db handle first (isolate torn down).
+    ///
+    /// Crucially we do NOT checkpoint: litestream owns the WAL, and an external
+    /// `wal_checkpoint(TRUNCATE)` truncates frames it has not yet copied — the
+    /// classic footgun that loses the last writes. Cells hibernate only after
+    /// idle_evict seconds, so the periodic sync (1s) has long since captured
+    /// them; the wait below is belt-and-suspenders for a fresh write.
+    pub async fn hibernate(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
         let db = self.db_path(cell, epoch);
-        {
-            let c = Connection::open(&db)?;
-            c.pragma_update(None, "wal_checkpoint", "TRUNCATE")?;
-        }
-        std::thread::sleep(Duration::from_millis(1500)); // > sync-interval
+        tokio::time::sleep(Duration::from_millis(1500)).await; // > sync-interval
         for suf in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suf}", db.display()));
         }

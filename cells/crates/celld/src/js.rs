@@ -29,6 +29,66 @@ pub struct ProxyReq {
 static PROXY_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<ProxyReq>> = OnceLock::new();
 pub fn set_proxy_tx(tx: tokio::sync::mpsc::UnboundedSender<ProxyReq>) { let _ = PROXY_TX.set(tx); }
 
+/// A wake request: a dispatch hit a locally-owned cell whose db was evicted
+/// (hibernated). The async side restores it and replies with the db path; the
+/// JS thread then reopens storage. Blocks the JS thread for the ~50ms restore
+/// — safe because it runs at the dispatch boundary, never inside `run_loop`.
+pub struct ActivateReq {
+    pub scope: String,
+    pub reply: tokio::sync::oneshot::Sender<Result<String, String>>,
+}
+static ACTIVATE_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<ActivateReq>> =
+    OnceLock::new();
+pub fn set_activate_tx(tx: tokio::sync::mpsc::UnboundedSender<ActivateReq>) {
+    let _ = ACTIVATE_TX.set(tx);
+}
+
+/// Last-touch per cell (any storage op or dispatch), read by the eviction
+/// sweep. A resident cell idle past the threshold is hibernated.
+static LAST_USE: OnceLock<std::sync::Mutex<HashMap<String, Instant>>> =
+    OnceLock::new();
+fn last_use() -> &'static std::sync::Mutex<HashMap<String, Instant>> {
+    LAST_USE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+pub fn touch(scope: &str) {
+    last_use().lock().unwrap().insert(scope.to_string(), Instant::now());
+}
+pub fn idle_secs(scope: &str) -> Option<u64> {
+    last_use().lock().unwrap().get(scope).map(|t| t.elapsed().as_secs())
+}
+
+/// Cross-thread residency mirror (the JS thread owns the real storage map; the
+/// eviction sweep on the async side reads this to decide what to hibernate).
+static RESIDENT: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    OnceLock::new();
+fn resident_set() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    RESIDENT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+pub fn mark_resident(scope: &str, yes: bool) {
+    let mut s = resident_set().lock().unwrap();
+    if yes { s.insert(scope.to_string()); } else { s.remove(scope); }
+}
+pub fn resident_hint(scope: &str) -> bool {
+    resident_set().lock().unwrap().contains(scope)
+}
+
+/// Ensure `scope`'s storage is resident before dispatch; wake it if hibernated.
+/// Runs on the JS thread at the dispatch boundary (outside `run_loop`), so the
+/// blocking restore round-trip cannot nest a runtime.
+fn ensure_resident(scope: &str) {
+    touch(scope);
+    if storage::resident(scope) { return; }
+    let Some(tx) = ACTIVATE_TX.get() else { return };
+    let (rtx, rrx) = tokio::sync::oneshot::channel();
+    if tx.send(ActivateReq { scope: scope.to_string(), reply: rtx }).is_err() {
+        return;
+    }
+    match asyncrt::block_on(rrx) {
+        Ok(Ok(db)) => { let _ = storage::open(scope, &db); mark_resident(scope, true); }
+        other => tracing::warn!(scope, ?other, "wake: activation failed"),
+    }
+}
+
 thread_local! {
     // JS promise resolvers awaiting an async op, keyed by the op's id.
     static PROMISES: RefCell<HashMap<u64, v8::Global<v8::PromiseResolver>>> =
@@ -202,6 +262,7 @@ impl Worker {
     /// of a cross-node proxy hop. Bypasses the Worker's default export (which
     /// would re-route). Called on the owner node via the `/__do/<scope>` endpoint.
     pub fn dispatch_to(&mut self, scope: &str, url: &str, method: &str, body: &str) -> Result<(u16, String)> {
+        ensure_resident(scope); // wake it if it was hibernated
         let context = self.context.clone();
         let s = &mut v8::HandleScope::with_context(&mut self.isolate, context.clone());
         let context = v8::Local::new(s, context);
@@ -220,6 +281,22 @@ impl Worker {
             .ok_or_else(|| anyhow!("dispatchTo threw: {}", exc(tc)))?;
         let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p)? } else { ret };
         read_response(tc, ret)
+    }
+
+    /// Hibernate a cell in the isolate: drop its JS instance so V8 can GC it.
+    /// `owned` stays true, so the cell still routes locally and is lazily
+    /// recreated on the next dispatch (storage + replication are released on
+    /// the Rust side).
+    pub fn evict(&mut self, scope: &str) {
+        let context = self.context.clone();
+        let s = &mut v8::HandleScope::with_context(&mut self.isolate, context.clone());
+        let context = v8::Local::new(s, context);
+        let s = &mut v8::ContextScope::new(s, context);
+        let src = format!("delete __cell.instances[{scope:?}];");
+        let code = v8::String::new(s, &src).unwrap();
+        if let Some(script) = v8::Script::compile(s, code, None) {
+            let _ = script.run(s);
+        }
     }
 
     pub fn fetch(&mut self, url: &str, method: &str, body: &str) -> Result<(u16, String)> {
@@ -358,6 +435,7 @@ fn op_timer(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mu
 fn op_storage_get(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let scope_s = args.get(0).to_rust_string_lossy(scope);
     let key = args.get(1).to_rust_string_lossy(scope);
+    touch(&scope_s);
     match storage::get(&scope_s, &key) {
         Some(v) => rv.set(v8::String::new(scope, &v).unwrap().into()),
         None => rv.set(v8::undefined(scope).into()),
@@ -367,11 +445,13 @@ fn op_storage_put(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgumen
     let s = args.get(0).to_rust_string_lossy(scope);
     let k = args.get(1).to_rust_string_lossy(scope);
     let v = args.get(2).to_rust_string_lossy(scope);
+    touch(&s);
     storage::put(&s, &k, &v);
 }
 fn op_storage_delete(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let s = args.get(0).to_rust_string_lossy(scope);
     let k = args.get(1).to_rust_string_lossy(scope);
+    touch(&s);
     storage::delete(&s, &k);
 }
 

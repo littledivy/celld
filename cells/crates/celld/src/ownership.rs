@@ -132,6 +132,25 @@ pub async fn acquire_cell(
     }
 }
 
+/// Advance our own cell to a fresh epoch (a new data-path prefix). Used on
+/// local wake: litestream must see a brand-new db file at a never-used prefix,
+/// or it resumes stale replica state at the old prefix and drops writes. CAS on
+/// own.json keyed by our current etag; must still be ours.
+pub async fn bump_epoch(
+    c: &Client, bucket: &str, cell: &str, node: &str,
+) -> anyhow::Result<u64> {
+    let key = format!("cells/{cell}/own.json");
+    let (cur, etag) = read::<Own>(c, bucket, &key).await?
+        .ok_or_else(|| anyhow::anyhow!("bump_epoch: no own.json for {cell}"))?;
+    if cur.node != node {
+        anyhow::bail!("bump_epoch: {cell} now owned by {}", cur.node);
+    }
+    let next = Own { node: node.into(), epoch: cur.epoch + 1 };
+    c.put_object().bucket(bucket).key(&key).if_match(&etag)
+        .body(ByteStream::from(serde_json::to_vec(&next)?)).send().await?;
+    Ok(next.epoch)
+}
+
 /// Resolve the reachable address of the node currently owning `cell` — the
 /// cross-node routing lookup. `None` if unowned or the owner's lease is stale.
 /// Two bucket GETs; the caller caches so the warm local path stays at zero ops.

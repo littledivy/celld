@@ -40,6 +40,11 @@ pub fn close(scope: &str) {
     DBS.with(|d| d.borrow_mut().remove(scope));
 }
 
+/// Whether `scope`'s db is currently open (not hibernated).
+pub fn resident(scope: &str) -> bool {
+    DBS.with(|d| d.borrow().contains_key(scope))
+}
+
 fn with<T>(scope: &str, f: impl FnOnce(&Connection) -> T) -> Option<T> {
     DBS.with(|d| d.borrow().get(scope).map(f))
 }
