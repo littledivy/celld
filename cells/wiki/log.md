@@ -1553,3 +1553,37 @@
   and the DST fake must inject the ABA case and the 409 concurrent-delete race.
   Deferred by design: workerd (a repo spike, not docs), LTX format spec (only if
   we commit to owning the write path), wrangler config reference (Stage 4).
+- 2026-07-23 (cont.) ry two points: (1) "keep the control plane closed source
+  and give documentation for how to do deployments manually"; (2) "I don't
+  understand the waker exactly — seems good if serverless, but unclear why it's
+  necessary." **(2) The waker was over-elevated across the wiki — corrected.**
+  Alarms are a FUNCTION INSIDE celld, not a service: a running node knows the
+  next-alarm time for its owned cells (mirrored from each cell's SQLite into a
+  per-node wake index), sets a timer, activates the cell when due — purely
+  local. Orphaned alarms (owner died) are found by any surviving node's
+  ownership scan. **A standing fleet needs NO separate waker; celld fires its
+  own alarms.** A dedicated waker is needed only for scale-to-zero / serverless
+  deployments with no always-on node — and there a platform scheduler (Cloud
+  Scheduler, EventBridge, cron) usually substitutes. Retracted: "the only
+  always-on component" and "the natural billing meter" — in a standing fleet the
+  always-on component is celld itself. Corrected idle-economics, product-shape,
+  spec-sheet. This also kills the last defense of the waker-as-keystone thesis,
+  which was already the weakest thread. **(1) Control plane goes CLOSED source;
+  manual operation is the escape hatch.** Supersedes the same-day
+  headscale/self-hostable framing (98714cf). Two layers: the ENGINE (celld) is
+  open, MIT, complete alone (serving, ownership, fencing, hibernation, alarms)
+  with state as LTX+SQLite in the customer's bucket; the CONTROL PLANE (console,
+  deploy orchestration, serverless waker) is closed and hosted, holds no data,
+  off the serving path. **The escape hatch is documentation, not a second
+  binary**: manual deploy is `aws s3 cp bundle` + one conditional PUT on the
+  version pointer; manual ops is reading the bucket. Beats a self-hostable OSS
+  control plane on three counts: less to maintain (no control-plane binary to
+  build/sign/release/support — the maintenance-free goal), actually chargeable
+  ("do it by hand with docs" is real work, no $0.22/mo undercut), still honest
+  on lock-in (engine + data stay open; closed part holds nothing). The
+  GitLab/Sentry open-core shape. Honest line unchanged: the manual path must
+  genuinely work and stay documented, enforced by CP-3 green in CI + a
+  maintained manual-ops guide, or "closed convenience" becomes "pay to operate
+  at all" (Docker Desktop / Redis / Terraform trust-burn). The Tailscale PRICING
+  shape survives (flat, self-serve, no call); the self-hostable- coordinator
+  half is dropped.

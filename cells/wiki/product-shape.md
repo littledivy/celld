@@ -58,16 +58,13 @@ from.
 
 Ranked by how defensible each is:
 
-1. **Hosted waker.** The only always-on component ([[idle-economics]]), now also
-   load-bearing for fiber recovery ([[durable-execution-fibers]]). It runs no
-   customer code — it wakes cells; the customer's own nodes execute. Customer
-   nodes dial _out_ to it, so there is no public ingress, no TLS termination for
-   customer domains, and no phishing desk — the specific objections that killed
-   the routing plane on 2026-07-16 do not apply. Crucially its failure mode is
-   benign: alarm state lives in the customer's bucket, so a waker outage means
-   _late_ alarms, never lost ones. **A soft pager, not a request-path pager** —
-   which is exactly the distinction ry used to reject routing. This is the
-   strongest candidate and it should be evaluated properly.
+1. **Deploy orchestration + console** (the primary product). Deploy history,
+   fleet-wide rollback, canary-by-population, version-skew visibility, and the
+   fleet view over the customer's bucket ([[deployments]]). This is the
+   convenience worth paying for; the manual alternative is docs. **(Corrected
+   2026-07-23: the "hosted waker" previously listed first is NOT the keystone —
+   a standing fleet needs no waker, celld fires its own alarms. The hosted waker
+   is a narrow serverless-only convenience, [[idle-economics]].)**
 2. **Fleet console, read-only over the customer's bucket.** Which cells exist,
    which are hot, cost attribution, alarms due, fibers stuck in `interrupted`,
    nodes with expired leases, restore-integrity results. Near-zero COGS, no
@@ -83,14 +80,12 @@ Ranked by how defensible each is:
    product — it _does_ something rather than displaying something.
 5. **Invoiced enterprise support.** Already the standing plan.
 
-**The metering problem, and its answer.** Part of why control-plane-only felt
-thin is that a console has **no natural billing unit** — you end up selling
-seats, which nobody wants to buy for infrastructure. The waker fixes this:
-**wake events are countable, correlate with fleet value, and flow through us by
-construction.** Cells under management is a second candidate. ry's condition
-("as long as the pricing scales at load") is satisfiable on wakes, not on seats
-— which is a further argument for the waker being the keystone rather than one
-option among four.
+**The metering problem, and its answer (revised 2026-07-23).** An earlier
+version proposed the waker as the natural billing meter. Retracted — the waker
+is not a standing-fleet component at all. The billing answer is the closed
+convenience layer priced flat and self-serve, Tailscale-style ([[pricing]]): not
+metered on infrastructure (so not gameable, no density/idle penalty), grows with
+the org, checkout is a button.
 
 ## The control plane should read the bucket, not receive telemetry
 
@@ -119,12 +114,61 @@ telemetry, and the waker is a bucket LIST anyone can run for $0.22/month, then
 conclusion the metering analysis reached from the other direction, and another
 reason [[pricing]] lands on workflow features rather than infrastructure.
 
-## The control plane is sold on convenience, not custody (2026-07-23)
+## The control plane is CLOSED; manual operation is the escape hatch (2026-07-23)
+
+> **Supersedes the "self-hostable control plane / headscale" framing added
+> earlier the same day.** ry decided: **keep the control plane closed source,
+> and document how to deploy and operate by hand instead.** This is cleaner than
+> a self-hostable OSS control plane — see below. The _pricing_ half of the
+> Tailscale analogy survives (flat, self-serve, no call); the _self-hostable_
+> half is dropped.
+
+Two layers, drawn deliberately:
+
+- **The engine (`celld`) is open, MIT, and complete on its own** — serving,
+  ownership, fencing, hibernation, and **alarms (celld fires its own; there is
+  no separate waker for a standing fleet, [[idle-economics]])**. State is LTX +
+  SQLite in the customer's bucket. A DO user can run a full production fleet
+  with the engine alone.
+- **The control plane (console, deploy orchestration, serverless waker) is
+  closed and hosted.** It holds no data and is not on the serving path.
+
+**The escape hatch is documentation, not a second binary.** Deploying by hand is
+`aws s3 cp bundle` + one conditional PUT on the version pointer
+([[deployments]]); operating by hand is reading the bucket. We ship that as a
+maintained guide. So the customer is never locked in — the engine and data are
+open and a manual path is documented — but the _convenience_ of a console and
+one-click operations is a paid, proprietary layer.
+
+Why this beats a self-hostable OSS control plane:
+
+1. **Less to maintain** — no control-plane binary to build, sign, release and
+   support. Squarely the [[maintenance-free]] goal.
+2. **Actually chargeable** — "do it by hand with our docs" is genuinely more
+   work than a hosted console, so there is no "$0.22/mo to self-host" undercut.
+3. **Still honest on lock-in** — the lock-in that matters (engine, data) stays
+   open; the closed part holds nothing and touches nothing on the data path.
+
+**The line that keeps it honest, not a dark pattern:** the manual path must
+genuinely work and stay documented. The moment "closed convenience layer"
+becomes "you must pay to operate it at all," the open-core trust is gone (the
+Docker Desktop / Redis / Terraform pattern). Two commitments enforce it: **CP-3
+stays green in CI** ([[ci]]) — serving, deploys and alarms work with cells.dev
+blocked — and a **maintained manual-operations guide**.
+
+⇒ The moat is not a capability the engine lacks. It is that assembling and
+running the operations layer by hand is enough work that most teams pay a flat,
+published price and move on — the Tailscale _pricing_ shape (self-serve, no
+call), without the self-hostable coordinator.
+
+## Superseded: the headscale framing
 
 ry: "ideally you could run your cells without the control plane but it's really
-cumbersome and annoying." This is the **Tailscale / headscale** model, and it is
-the resolution to the "too thin to charge for" problem running through this page
-and [[pricing]].
+cumbersome and annoying." Originally read as the **Tailscale / headscale** model
+(self-hostable control plane). Revised the same day to closed control plane +
+manual docs (above) — headscale-style self-hosting is dropped; the resolution to
+the "too thin to charge for" problem is now the closed convenience layer, not a
+self-hostable one.
 
 You _can_ self-host the entire control plane, exactly as you can run headscale
 instead of Tailscale's coordinator. Each piece is reproducible from the bucket:

@@ -96,13 +96,13 @@ every cost ratio and the entire pricing argument scale inversely with it.
 
 ## 5. Cost characteristics (derived from §2 — hence the sensitivity)
 
-| parameter                    | min     | typ      | max   | unit   | conditions                                      |
-| ---------------------------- | ------- | -------- | ----- | ------ | ----------------------------------------------- |
-| $ / resident cell / month    | 0.004   | **0.04** | 0.13  | USD    | 8 GB box at $8, at min/typ/max density          |
-| $ / hibernated cell / month  | 0.00002 | 0.0001   | 0.001 | USD    | bucket storage dominated                        |
-| $ / million activations      | 5       | 10       | 20    | USD    | 1 CAS PUT + ~12 GETs                            |
-| Waker cost                   | 0.2     | 0.22     | 0.3   | USD/mo | one LIST/min, flat, fleet-size independent      |
-| DO equivalent, resident cell | —       | **4.15** | —     | USD/mo | 331,776 GB-s × $12.50/M ([[do-cost-crossover]]) |
+| parameter                    | min     | typ      | max   | unit   | conditions                                                                                                                                       |
+| ---------------------------- | ------- | -------- | ----- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| $ / resident cell / month    | 0.004   | **0.04** | 0.13  | USD    | 8 GB box at $8, at min/typ/max density                                                                                                           |
+| $ / hibernated cell / month  | 0.00002 | 0.0001   | 0.001 | USD    | bucket storage dominated                                                                                                                         |
+| $ / million activations      | 5       | 10       | 20    | USD    | 1 CAS PUT + ~12 GETs                                                                                                                             |
+| Waker cost (serverless only) | 0.2     | 0.22     | 0.3   | USD/mo | one LIST/min, flat. **Standing fleets need no waker — celld fires its own alarms ([[idle-economics]]); this line applies only to scale-to-zero** |
+| DO equivalent, resident cell | —       | **4.15** | —     | USD/mo | 331,776 GB-s × $12.50/M ([[do-cost-crossover]])                                                                                                  |
 
 ### Density sensitivity — why this section is the whole argument
 
@@ -282,18 +282,18 @@ product.** Publish both, in that order.
 
 ## 9. Control-plane characteristics
 
-| parameter                          | min        | typ                   | max    | unit   | conditions                                                                           |
-| ---------------------------------- | ---------- | --------------------- | ------ | ------ | ------------------------------------------------------------------------------------ |
-| Node→CP bytes/hour, idle           | 2          | **6**                 | 50     | KB     | 30 s keepalive, no deploys, no console open                                          |
-| Node→CP requests/day, idle         | 1          | 1                     | 1,440  | count  | 1 = persistent connection; 1,440 = 60 s polling fallback                             |
-| Node telemetry required by console | **0**      | **0**                 | 0      | fields | console renders from the bucket ([[product-shape]]); any non-zero value is a finding |
-| CP→bucket reads                    | —          | per page view         | —      | —      | must not scale with fleet size                                                       |
-| Impact of CP unreachable: serving  | **0**      | **0**                 | 0      | —      | hard requirement                                                                     |
-| Impact of CP unreachable: deploys  | —          | degraded to CLI       | —      | —      | local shim → bucket path                                                             |
-| Impact of CP unreachable: alarms   | —          | 0 (self-hosted waker) | late   | —      | never lost                                                                           |
-| Deploy nudge → all nodes serving   | 1          | 10                    | 60     | s      | with nudge channel                                                                   |
-| Same, poll-only backstop           | —          | 60                    | 300    | s      | the cost of losing the CP                                                            |
-| CP credential read of LTX data     | **denied** | **denied**            | denied | —      | scoped vending; CP-4                                                                 |
+| parameter                          | min        | typ                     | max                    | unit   | conditions                                                                           |
+| ---------------------------------- | ---------- | ----------------------- | ---------------------- | ------ | ------------------------------------------------------------------------------------ |
+| Node→CP bytes/hour, idle           | 2          | **6**                   | 50                     | KB     | 30 s keepalive, no deploys, no console open                                          |
+| Node→CP requests/day, idle         | 1          | 1                       | 1,440                  | count  | 1 = persistent connection; 1,440 = 60 s polling fallback                             |
+| Node telemetry required by console | **0**      | **0**                   | 0                      | fields | console renders from the bucket ([[product-shape]]); any non-zero value is a finding |
+| CP→bucket reads                    | —          | per page view           | —                      | —      | must not scale with fleet size                                                       |
+| Impact of CP unreachable: serving  | **0**      | **0**                   | 0                      | —      | hard requirement                                                                     |
+| Impact of CP unreachable: deploys  | —          | degraded to CLI         | —                      | —      | local shim → bucket path                                                             |
+| Impact of CP unreachable: alarms   | —          | 0 (celld fires its own) | late (serverless only) | —      | standing fleet: unaffected; serverless: late, never lost                             |
+| Deploy nudge → all nodes serving   | 1          | 10                      | 60                     | s      | with nudge channel                                                                   |
+| Same, poll-only backstop           | —          | 60                      | 300                    | s      | the cost of losing the CP                                                            |
+| CP credential read of LTX data     | **denied** | **denied**              | denied                 | —      | scoped vending; CP-4                                                                 |
 
 ## 8. Notes
 

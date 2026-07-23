@@ -50,7 +50,24 @@ and it should be in M2, not deferred.
 - The blast radius of losing a node is bounded by _concurrently active_ cells,
   not by cells resident. For an ambient-agent fleet that ratio is enormous.
 
-## The irreducible cost: the waker
+## The waker is NOT irreducible — corrected 2026-07-23
+
+> **ry, 2026-07-23: "I don't understand the waker exactly — seems good if you're
+> deploying somewhere serverless, but unclear why it's necessary." Correct, and
+> the section below over-elevated it.** Alarms are a **function inside celld**,
+> not a service. A running node knows the next-alarm time for every cell it owns
+> (mirrored from each cell's SQLite into a per-node wake index), sets a timer,
+> and activates the cell when due — purely local, no external component. If the
+> owner dies with alarms pending, any surviving node finds them on its ownership
+> scan and takes over. **A standing fleet (the normal self-hosted case) needs no
+> separate waker; celld fires its own alarms.** A dedicated waker is needed ONLY
+> for scale-to-zero / serverless deployments where no node is always on — and
+> there a platform scheduler (Cloud Scheduler, EventBridge, cron) usually
+> substitutes for it. The "only always-on component" and "natural billing meter"
+> claims below are retracted: in a standing fleet the always-on component is
+> celld itself.
+
+## The waker (serverless-only convenience)
 
 Alarms are the only thing that forces something to be always-on;
 [[design-b-library]] already identified this as what unravels a library into a
