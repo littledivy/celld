@@ -1587,3 +1587,35 @@
   at all" (Docker Desktop / Redis / Terraform trust-burn). The Tailscale PRICING
   shape survives (flat, self-serve, no call); the self-hostable- coordinator
   half is dropped.
+- 2026-07-23 (cont.) ry, four points on positioning and pricing. **Pricing
+  REVERSED to per-cell (ry: "probably number of cells — our previous version"),
+  and my earlier objection was a category error.** I had analysed per-cell as an
+  INFRA METER (price ∝ RAM a cell uses), under which idle cells overpay and
+  density wins transfer to us. But per-cell UNDER MANAGEMENT by the control
+  plane is a VALUE metric (like Linear per-user), and re-analysed correctly the
+  density objection INVERTS to alignment: better density → same 10k cells on
+  fewer boxes → their infra drops (their win) → still 10k cells → same fee →
+  they can afford MORE cells → more revenue. Per-cell rewards density rather
+  than capturing it; less gameable than per-node (can't resize to cheat); the
+  noun customers actually use; self-serve and flat (Tailscale pricing SHAPE
+  survives, unit becomes cells); matches v1's real operating evidence. Two
+  surviving caveats: free allowance (first N cells; manual/OSS path is the $0
+  floor) and keep the price low in absolute terms (fractions of a cent, like v1)
+  because idle-heavy fleets are DO's near-free ground. Decision recorded in
+  pricing.md, superseding the per-seat conclusion. **Control plane is OFF THE
+  RELIABILITY PATH — promoted to a headline.** ry: if it goes down it just means
+  no deployments, it cannot take down existing cells. Every running cell keeps
+  serving/coordinating/firing alarms through the bucket; the whole blast radius
+  of a cells.dev outage is "you can't deploy". A managed platform's
+  control-plane outage IS the customer's outage; ours structurally can't be
+  (CP-3). Added as a reliability-table row on the landing page and a headline
+  point in product-shape. **Region migration = future control-plane
+  capability.** In the per-region- bucket model, moving a cell across regions is
+  drain + copy LTX to target bucket + re-home the region-prefixed ID — tedious
+  by hand, one hosted operation. Noted in global-topology and product-shape
+  (control-plane value list), and as a "SOON" tile on the page. **Landing page
+  reframed** (§6): from defensive "yours to run, yours to leave" to ry's
+  positive "the engine is open, management is easy" — sells the control plane
+  (wrangler deploy, fleet view, region migration soon, manual escape hatch)
+  while keeping the lock-in reassurance and making the off-reliability- path
+  point a callout.

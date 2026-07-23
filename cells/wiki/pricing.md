@@ -311,3 +311,45 @@ the earlier candidates — it does not meter infrastructure (so it does not puni
 density or idleness, and is not gameable by box size), it grows with the
 customer's org, and it is a button not a conversation. The open detail is only
 the unit (per-user vs per-team vs per-fleet), not the model.
+
+## DECISION 2026-07-23: price per cell under management (supersedes per-seat)
+
+ry: "pricing is probably number of cells — our previous version." This overrules
+the per-seat recommendation above, and on reflection the per-seat detour rested
+on a **category error in this page's earlier per-cell critique**.
+
+The earlier objection analysed per-cell as an **infrastructure meter** (price ∝
+the RAM a cell uses): under that frame an idle cell unfairly pays like a
+resident one, and a density win silently transfers from customer to us. But
+**per-cell _under management by the control plane_ is a value metric, not an
+infra meter** — like Linear charging per user whether or not they log in.
+Re-analysed correctly:
+
+- **Density inverts from adversarial to aligned.** Better density → the customer
+  packs the same 10k cells on fewer boxes → _their_ infra bill drops (their win)
+  → they still have 10k cells → they pay us the same → **and can now afford more
+  cells → more revenue.** Per-cell rewards density; it does not capture it.
+- **Less gameable than per-node** — you cannot resize a box to cheat a cell
+  count. Fragmenting across buckets to under-report only fragments the
+  customer's own fleet view; self-defeating.
+- **It is the noun of value** — customers count agents, not seats or nodes.
+- **Self-serve and scales**, satisfying [[maintenance-free]]: connect the fleet,
+  the control plane counts cells from the bucket, a flat published per-cell
+  price applies, checkout is a button. The Tailscale _pricing shape_ survives;
+  the _unit_ is cells, not seats.
+- **Matches v1**, which priced per cell — real operating evidence.
+
+**Two caveats that survive:**
+
+1. **Free allowance** (first N cells free). Evaluation and hobbyists pay
+   nothing, and the manual / OSS path ([[product-shape]]) is always the $0
+   floor.
+2. **Keep the per-cell price low in absolute terms** — fractions of a cent, as
+   v1 did. Idle-heavy fleets are exactly where DO is near-free
+   ([[do-cost-crossover]]); if managing 100k mostly-idle agents costs more than
+   it saves, the customer self-hosts operations. The price is for the management
+   convenience, not the infrastructure, and must read as cheap even on an
+   all-idle fleet.
+
+⇒ **Unit: cells under management. Shape: flat, published, self-serve, with a
+free tier.** The per-seat conclusion earlier on this page is superseded.

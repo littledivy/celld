@@ -73,7 +73,10 @@ the Tokyo bucket, served by Tokyo nodes; `syd_...` in Sydney. Then:
 
 Cost: a cell cannot migrate between regions (its state is in another bucket).
 That is a real constraint, and it is the same constraint DO has. Migration =
-export/import, an explicit operation, not a transparent one.
+export/import, an explicit operation, not a transparent one. **This is a natural
+future control-plane capability** (ry, 2026-07-23): drain the cell, copy its LTX
+to the target region's bucket, re-home the region-prefixed ID — tedious by hand,
+one operation hosted ([[product-shape]]).
 
 **Recommendation: one bucket per region is the default for multi-region; one
 bucket for many regions is a valid special case for warm, long-lived,

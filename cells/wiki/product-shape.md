@@ -98,12 +98,18 @@ deploy pointer. All of it is written there by design ([[design-principles]] #1).
 ⇒ **Nodes should push almost nothing.** The control plane is just another reader
 of the bucket, using vended credentials. Three properties worth having follow:
 
-1. **Chattiness is bounded by design, not by discipline.** Node→control-plane
+1. **Off the reliability path entirely.** If the control plane is down, you
+   cannot _deploy_ — that is the whole blast radius. Every running cell keeps
+   serving, coordinating through the bucket, and firing its own alarms. A
+   managed platform's control plane going down _is_ the customer's outage; ours
+   structurally cannot be (CP-3, [[ci]]). This is a headline reliability claim,
+   not a footnote.
+2. **Chattiness is bounded by design, not by discipline.** Node→control-plane
    traffic is a keepalive plus occasional deploy nudges, not a telemetry stream
    that grows with cell count.
-2. **Console cost scales with page views, not fleet size.** A customer with a
+3. **Console cost scales with page views, not fleet size.** A customer with a
    million cells generates no more traffic to us than one with ten.
-3. **Scoped credentials make a privacy claim verifiable**: vend read access to
+4. **Scoped credentials make a privacy claim verifiable**: vend read access to
    the _metadata_ prefixes only, never the LTX data. Then "the console shows you
    your fleet without being able to read your agents' memory" is a testable
    property rather than a promise ([[test-cluster]] CP-4).
