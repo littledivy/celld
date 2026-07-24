@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import type { BrowserClaim, FleetSummary } from "../src/activation.ts";
 import type { SessionUser } from "../src/auth.ts";
-import { connectPage, consolePage } from "../src/html.ts";
+import { connectPage, consolePage, consoleView } from "../src/html.ts";
 
 const user: SessionUser = {
   id: "user-1",
@@ -59,4 +59,56 @@ Deno.test("new fleets show storage and node progress before an installation exis
   assert.match(page, /provisioning/);
   assert.match(page, /Waiting for celld/);
   assert.match(page, /This does not mean the fleet is down/);
+});
+
+Deno.test("fleet views keep presence and bucket authority distinct", () => {
+  const fleet: FleetSummary = {
+    id: "fleet-1",
+    name: "My fleet",
+    apiTokenVersion: 1,
+    storage: {
+      status: "ready",
+      bucket: "fleet-bucket",
+      endpoint: "https://example.r2.cloudflarestorage.com",
+    },
+    presenceAvailable: true,
+    nodes: [{
+      nodeSessionId: "node-session-1",
+      installationId: "installation-1",
+      environmentId: "environment-1",
+      advertise: "127.0.0.1:8080",
+      listen: "127.0.0.1:8080",
+      version: "0.0.0",
+      connectedAt: 1,
+      updatedAt: 2,
+      serving: true,
+      ownedCells: 1,
+    }],
+    environments: [{
+      id: "environment-1",
+      slug: "prod",
+      instances: [{
+        id: "installation-1",
+        name: "Demo laptop",
+        version: "0.0.0",
+        platform: "darwin-arm64",
+        connectedAt: 1,
+        lastSeenAt: 2,
+        credentialStatus: "active",
+      }],
+      deployments: [],
+    }],
+  };
+
+  const nodes = consolePage(user, fleet, "deploy-token", false, "nodes");
+  assert.match(nodes, /Peer reachability needs a direct signed probe/);
+  assert.match(nodes, /Read from bucket for routing/);
+  assert.doesNotMatch(nodes, /Nodes \(planned\)/);
+
+  const storage = consolePage(user, fleet, "deploy-token", false, "storage");
+  assert.match(storage, /s3:\/\/fleet-bucket/);
+  assert.match(storage, /CMCP provisioning and this page can be unavailable/);
+
+  assert.equal(consoleView("installations"), "installations");
+  assert.equal(consoleView("unknown"), "overview");
 });

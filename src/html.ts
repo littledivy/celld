@@ -1,11 +1,28 @@
 import { type BrowserClaim, browserClaimPath, type FleetSummary } from "./activation.ts";
 import type { SessionUser } from "./auth.ts";
 
+export type ConsoleView =
+  | "overview"
+  | "nodes"
+  | "deployments"
+  | "storage"
+  | "installations";
+
+export function consoleView(value: string | null): ConsoleView {
+  return value === "nodes" ||
+      value === "deployments" ||
+      value === "storage" ||
+      value === "installations"
+    ? value
+    : "overview";
+}
+
 export function consolePage(
   user: SessionUser | null,
   fleet: FleetSummary | null = null,
   deployToken: string | null = null,
   connected = false,
+  view: ConsoleView = "overview",
 ): string {
   if (!user) {
     return shell(
@@ -20,7 +37,7 @@ export function consolePage(
     );
   }
 
-  const content = fleet ? fleetView(fleet, deployToken!, connected) : onboarding(connected);
+  const content = fleet ? fleetView(fleet, deployToken!, connected, view) : onboarding(connected);
   return shell("Managed Control Plane", user, content);
 }
 
@@ -128,6 +145,7 @@ function fleetView(
   fleet: FleetSummary,
   deployToken: string,
   connected: boolean,
+  view: ConsoleView,
 ): string {
   const environments = fleet.environments.map((environment) => {
     const nodes = fleet.nodes.filter((node) => node.environmentId === environment.id);
@@ -205,6 +223,16 @@ function fleetView(
     </article>`;
   }).join("");
 
+  const body = view === "overview"
+    ? `${fleetOverview(fleet)}${environments}`
+    : view === "nodes"
+    ? nodesView(fleet)
+    : view === "deployments"
+    ? deploymentsView(fleet)
+    : view === "storage"
+    ? storageView(fleet)
+    : installationsView(fleet);
+
   return `<div class="stack">
     ${
     connected
@@ -215,34 +243,160 @@ function fleetView(
       <p class="eyebrow">FLEET</p>
       <h1>${escapeHtml(fleet.name)}</h1>
       <p class="lede">Your servers and traffic. Bucket operations remain direct; the managed control plane stays off the data path.</p>
-      <nav class="fleet-nav" aria-label="Fleet sections">
-        <strong>Overview</strong><span>Nodes (planned)</span><span>Deployments</span>
-        <span>Storage</span><span>Installations</span>
-      </nav>
-      <dl class="details storage-summary">
-        <div><dt>Storage</dt><dd>${escapeHtml(fleet.storage.status)}</dd></div>
-        <div><dt>Bucket</dt><dd>${
+      ${fleetNavigation(view)}
+    </section>
+    ${body}
+  </div>`;
+}
+
+function fleetNavigation(view: ConsoleView): string {
+  const items: Array<[ConsoleView, string]> = [
+    ["overview", "Overview"],
+    ["nodes", "Nodes"],
+    ["deployments", "Deployments"],
+    ["storage", "Storage"],
+    ["installations", "Installations"],
+  ];
+  return `<nav class="fleet-nav" aria-label="Fleet sections">${
+    items.map(([target, label]) =>
+      target === view
+        ? `<strong aria-current="page">${label}</strong>`
+        : `<a href="/control?view=${target}">${label}</a>`
+    ).join("")
+  }</nav>`;
+}
+
+function fleetOverview(fleet: FleetSummary): string {
+  return `<section>
+    <p class="eyebrow">OVERVIEW</p>
+    <dl class="details storage-summary">
+      <div><dt>Storage</dt><dd>${escapeHtml(fleet.storage.status)}</dd></div>
+      <div><dt>Bucket</dt><dd>${
     escapeHtml(fleet.storage.bucket ? `s3://${fleet.storage.bucket}` : "Not provisioned")
   }</dd></div>
-      </dl>
-      <ol class="steps compact-steps">
-        <li><strong>Fleet selected</strong><span>Complete</span></li>
-        <li><strong>R2 bucket</strong><span>${
+    </dl>
+    <ol class="steps compact-steps">
+      <li><strong>Fleet selected</strong><span>Complete</span></li>
+      <li><strong>R2 bucket</strong><span>${
     escapeHtml(fleet.storage.status === "ready" ? "Provisioned" : fleet.storage.status)
   }</span></li>
-        <li><strong>Installation</strong><span>${
+      <li><strong>Installation</strong><span>${
     fleet.environments.some((environment) => environment.instances.length)
       ? "Enrolled"
       : "Waiting for celld"
   }</span></li>
-        <li><strong>Nodes</strong><span>${
+      <li><strong>Nodes</strong><span>${
     fleet.nodes.length ? `${fleet.nodes.length} connected` : "Waiting for celld"
   }</span></li>
-      </ol>
-      <div class="terminal compact"><code>celld</code></div>
-    </section>
-    ${environments}
-  </div>`;
+    </ol>
+    <div class="terminal compact"><code>celld</code></div>
+  </section>`;
+}
+
+function nodesView(fleet: FleetSummary): string {
+  const installationName = new Map(
+    fleet.environments.flatMap((environment) =>
+      environment.instances.map((installation) =>
+        [
+          installation.id,
+          installation.name ?? installation.id,
+        ] as const
+      )
+    ),
+  );
+  const rows = fleet.nodes.map((node) => `
+    <div class="authority-row">
+      <div><strong>${escapeHtml(node.nodeSessionId)}</strong>
+        <small>${
+    escapeHtml(installationName.get(node.installationId) ?? node.installationId)
+  }</small>
+      </div>
+      <span class="good">Connected</span>
+      <span>Not probed</span>
+      <span>${node.serving ? "Reported serving" : "Not reported serving"}</span>
+      <span>Read from bucket for routing</span>
+      <time>${escapeHtml(formatDate(node.updatedAt))}</time>
+    </div>`).join("");
+  return `<section>
+    <p class="eyebrow">NODES · ADVISORY</p>
+    <h2>Runtime node sessions</h2>
+    <p class="lede">These rows come from outbound control sockets. They do not grant ownership and cannot prove that a peer address is reachable.</p>
+    <div class="authority-table">
+      <div class="authority-head">
+        <span>Node</span><span>CMCP</span><span>Peer</span><span>Serving</span>
+        <span>Lease / owner</span><span>Updated</span>
+      </div>
+      ${
+    rows ||
+    `<p class="empty">${
+      fleet.presenceAvailable
+        ? "No node sessions are connected. This does not mean the fleet is down."
+        : "Control connection status unavailable; serving status unknown."
+    }</p>`
+  }
+    </div>
+    <p class="hint">Peer reachability needs a direct signed probe. Lease and owner truth remain in the fleet bucket and are intentionally not inferred here.</p>
+  </section>`;
+}
+
+function deploymentsView(fleet: FleetSummary): string {
+  return fleet.environments.map((environment) =>
+    `<section>
+    <p class="eyebrow">DEPLOYMENTS · ${escapeHtml(environment.slug.toUpperCase())}</p>
+    <h2>${escapeHtml(environment.slug)}</h2>
+    ${deploymentHistory(environment.deployments)}
+  </section>`
+  ).join("") ||
+    `<section><p class="empty">No environments or deployments yet.</p></section>`;
+}
+
+function storageView(fleet: FleetSummary): string {
+  return `<section>
+    <p class="eyebrow">STORAGE</p>
+    <h2>Fleet bucket</h2>
+    <dl class="details">
+      <div><dt>Status</dt><dd>${escapeHtml(fleet.storage.status)}</dd></div>
+      <div><dt>Bucket</dt><dd>${
+    escapeHtml(fleet.storage.bucket ? `s3://${fleet.storage.bucket}` : "Not provisioned")
+  }</dd></div>
+      <div><dt>Endpoint</dt><dd>${
+    escapeHtml(fleet.storage.endpoint ?? "Not provisioned")
+  }</dd></div>
+      <div><dt>Authority</dt><dd>leases, ownership, deployments, and durable cell data</dd></div>
+    </dl>
+    <p class="lede">celld talks directly to this bucket. CMCP provisioning and this page can be unavailable without entering the serving path.</p>
+    <p class="hint">Usage, export, and BYO-bucket migration controls arrive with the bounded free-tier accounting gate.</p>
+  </section>`;
+}
+
+function installationsView(fleet: FleetSummary): string {
+  const rows = fleet.environments.flatMap((environment) =>
+    environment.instances.map((installation) => {
+      const activeNodes = fleet.nodes.filter((node) =>
+        node.installationId === installation.id
+      ).length;
+      return `<div class="installation-card">
+        <div><strong>${escapeHtml(installation.name ?? installation.id)}</strong>
+          <small>${escapeHtml(environment.slug)} · ${
+        escapeHtml(
+          [installation.platform, installation.version].filter(Boolean).join(" · ") || "celld",
+        )
+      }</small></div>
+        <dl class="details">
+          <div><dt>Credential</dt><dd>${escapeHtml(installation.credentialStatus)}</dd></div>
+          <div><dt>Node sessions</dt><dd>${activeNodes} connected</dd></div>
+          <div><dt>Enrolled</dt><dd>${escapeHtml(formatDate(installation.connectedAt))}</dd></div>
+        </dl>
+        <p class="hint">Rotation and revocation controls remain disabled until the acknowledged replacement and blast-radius tests pass.</p>
+      </div>`;
+    })
+  ).join("");
+  return `<section>
+    <p class="eyebrow">INSTALLATIONS</p>
+    <h2>Durable machine enrollments</h2>
+    <p class="lede">An installation owns one scoped credential. Each running celld process beneath it is a separate ephemeral node session.</p>
+    ${rows || `<p class="empty">No enrolled installations.</p>`}
+  </section>`;
 }
 
 function deploymentHistory(
@@ -360,7 +514,23 @@ function shell(title: string, user: SessionUser | null, content: string): string
     .fleet-nav { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 24px 0 8px;
       padding: 12px 0; border-block: 1px solid var(--line); color: var(--muted); }
     .fleet-nav strong { color: var(--ink); }
+    .fleet-nav a { color: var(--muted); text-decoration: none; }
+    .fleet-nav a:hover { color: var(--accent); text-decoration: underline; }
     .storage-summary { margin-top: 20px; }
+    .authority-head, .authority-row { display: grid;
+      grid-template-columns: minmax(180px, 1.4fr) repeat(4, minmax(110px, 1fr)) minmax(120px, .8fr);
+      gap: 12px; min-width: 850px; padding: 12px 0; align-items: center; }
+    .authority-head { margin-top: 26px; border-bottom: 2px solid var(--line);
+      color: var(--muted); font-size: 11px; font-weight: 800; text-transform: uppercase; }
+    .authority-row { border-bottom: 1px solid var(--line); }
+    .authority-row div { display: grid; } .authority-row small, .authority-row time {
+      color: var(--muted); }
+    .authority-row .good { color: #176332; }
+    .authority-table { overflow-x: auto; }
+    .installation-card { margin-top: 22px; padding-top: 20px; border-top: 1px solid var(--line); }
+    .installation-card > div { display: grid; }
+    .installation-card small { color: var(--muted); }
+    .installation-card .details { margin: 14px 0; }
     .deploy-box, .deployments { margin-top: 30px; padding-top: 26px; border-top: 1px solid var(--line); }
     .deploy-box > p:not(.eyebrow) { color: var(--muted); }
     .deployment { display: grid; grid-template-columns: 88px 1fr auto; gap: 12px;

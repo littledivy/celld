@@ -11,7 +11,7 @@ import {
 } from "./activation.ts";
 import { handleAgentRequest } from "./agent.ts";
 import { mintDeployToken } from "./deploy_auth.ts";
-import { connectPage, consolePage } from "./html.ts";
+import { connectPage, consolePage, consoleView } from "./html.ts";
 import { json } from "./http.ts";
 import { handleReleaseRequest } from "./releases.ts";
 import { handleWranglerRequest } from "./wrangler.ts";
@@ -99,7 +99,13 @@ async function route(request: Request, env: Env): Promise<Response> {
       ? await mintDeployToken(user.id, fleet.id, fleet.apiTokenVersion, env.SESSION_SECRET)
       : null;
     return html(
-      consolePage(user, fleet, deployToken, url.searchParams.get("connected") === "1"),
+      consolePage(
+        user,
+        fleet,
+        deployToken,
+        url.searchParams.get("connected") === "1",
+        consoleView(url.searchParams.get("view")),
+      ),
     );
   }
 

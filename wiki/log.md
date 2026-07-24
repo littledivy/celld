@@ -2408,3 +2408,12 @@
   distinct loopback ports, load their deployment directly from the bucket,
   and serve the same Worker. This covers startup and the local demo shape; the
   ownership/failover semantic matrix remains open.
+- 2026-07-24 (Dashboard authority views) Replaced the placeholder fleet
+  navigation with Overview, Nodes, Deployments, Storage, and Installations
+  views. Nodes renders CMCP connection, direct-peer probe state, reported
+  serving, and bucket authority as separate fields. Unknown presence remains
+  “serving status unknown,” and unprobed peer reachability is never inferred.
+  Storage explains that celld talks to the bucket directly. Installations
+  separates durable enrollment/credential state from ephemeral node sessions;
+  rotation and revocation remain visibly disabled until their replacement and
+  blast-radius tests exist.

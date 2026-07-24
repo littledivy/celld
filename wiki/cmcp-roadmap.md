@@ -528,13 +528,15 @@ operation is proven.
   bucket-lease health.
 - [x] Distinguish “connected outbound to CMCP” from “directly reachable by
   fleet peers”; do not infer the latter from the former.
-- [ ] Build the Overview and Nodes screens with separate CMCP-connection,
+- [x] Build the Overview and Nodes screens with separate CMCP-connection,
   direct-peer-reachability, reported-serving, and bucket-authority fields.
 - [ ] Add an advisory activity stream for acquire, proxy, disconnect, lease
   expiry, restore, and epoch observations; no dashboard action or missing event
   may drive the ownership state machine.
-- [ ] Add an Installations screen with credential status, active node sessions,
-  rotation, and revocation with explicit blast-radius confirmation.
+- [x] Add an Installations screen with credential status and active node
+  sessions.
+- [ ] Add installation rotation and revocation controls with explicit
+  blast-radius confirmation.
 - [x] Fall back to the bucket for deployment discovery and routing information
   whenever push/presence is unavailable. Routing never consumes presence, and
   startup loads an existing deployment directly from the bucket.
