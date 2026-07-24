@@ -309,6 +309,30 @@ fn workerd_actor_kv_full_surface_runs_through_raw_v8() {
 }
 
 #[test]
+fn workerd_importable_exports_surface_runs_through_raw_v8() {
+    // importable-exports-test: `cloudflare:workers` `exports` exposes the
+    // module's own exports. The three DO classes appear as namespaces and the
+    // plain `marker` export by value; `default` (the fetch entrypoint) is
+    // omitted; the surface persists across `scheduler.wait()`. Namespace RPC
+    // itself is covered by actor-stub-test.
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    assert_eq!(
+        rpc(&mut worker, &database.scope, "exerciseExports"),
+        json!({
+            "keys": ["FailingInitializationDO", "RuntimeStorageDO", "WebSocketHibernationDO", "marker"],
+            "persistedAfterWait": ["FailingInitializationDO", "RuntimeStorageDO", "WebSocketHibernationDO", "marker"],
+            "hasNamespace": true,
+            "idIsHex64": true,
+            "idStable": true,
+            "marker": { "hello": "world" },
+            "defaultOmitted": true,
+        }),
+    );
+}
+
+#[test]
 fn workerd_sync_kv_contract_runs_through_raw_v8() {
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);

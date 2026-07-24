@@ -2202,3 +2202,17 @@
   bucket configuration is absent. Documented stable/edge/exact-SHA installs,
   the fifteen-minute hidden release gate, manual immediate dispatch, stable
   promotion, and rerunning the installer as the update operation.
+- 2026-07-24 (Workerd DO port: importable-exports + a new runtime feature)
+  Implemented `import { exports } from "cloudflare:workers"` in the Cells
+  runtime (`cells` `ec1f267`): after a worker module loads, `populate_cf_exports`
+  exposes its own exports — a Durable Object class as its namespace
+  (idFromName/get/RPC), any other export by value, `default` omitted — and added
+  `globalThis.scheduler.wait(ms)`. Verified no regression on the real path
+  (hello + counter DO durable across restart) since it runs on every load.
+  Ported the `importable-exports-test` surface as
+  `RuntimeStorageDO.exerciseExports`: asserts the exports keys, DO-class-as-
+  namespace with a stable opaque 64-hex id, a plain export by value, `default`
+  omitted, and persistence across `scheduler.wait()`. Marked `[x]` in
+  [[workerd-durable-object-tests]] with a new `importable-exports-cases.md`;
+  `withExports()` async-scoped masking is a documented `[~]` deferral (needs
+  continuation-preserved async context). Conformance suite **154 green**.

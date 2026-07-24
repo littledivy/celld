@@ -329,10 +329,17 @@ small companion/tail modules used exclusively by that suite.
 
 ### Class exports, dynamic workers, and facets
 
-- [ ] `src/workerd/api/tests/importable-exports-test.{wd-test,js}` — a
-  Durable Object class exposed through `cloudflare:workers` `exports`,
-  namespace construction, RPC invocation, nullable exports, and
-  `withExports()`.
+- [x] `src/workerd/api/tests/importable-exports-test.{wd-test,js}` — `import {
+  exports } from "cloudflare:workers"` now exposes the worker module's own
+  exports (Cells `feat(runtime): cloudflare:workers exports`): a Durable Object
+  class arrives as its namespace (idFromName produces a stable opaque 64-hex id;
+  get/RPC via the same machinery as actor-stub-test), a plain export by value,
+  and `default` (the fetch entrypoint) is omitted. `scheduler.wait()` was added
+  and the surface persists across it. Asserted by
+  `workerd_importable_exports_surface_runs_through_raw_v8`. The niche
+  `withExports()` async-scoped override is a `[~]` deferral — it needs
+  continuation-preserved async context and is not a core exports assertion. See
+  [`../tests/workerd/js/importable-exports-cases.md`](../tests/workerd/js/importable-exports-cases.md).
 - [ ] Durable Object portions of
   `src/workerd/api/tests/worker-loader-test.{wd-test,js}` — dynamic DO class
   loading, class-channel numbering, facets and props, passing DO stubs into

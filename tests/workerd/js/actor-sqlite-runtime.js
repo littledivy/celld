@@ -16,6 +16,13 @@
 //   src/workerd/api/tests/actor-block-concurrency-depth-test.js
 //   commit 191a27f941300dd8956f2afeb66c10a651108c0b
 
+// importable-exports-test: the worker's own exports are reachable through
+// `cloudflare:workers` `exports`; a plain export appears by value, a Durable
+// Object class as its namespace.
+import { exports } from "cloudflare:workers";
+
+export const marker = { hello: "world" };
+
 let runtimeStorageInstanceCount = 0;
 
 export class RuntimeStorageDO {
@@ -690,6 +697,29 @@ export class RuntimeStorageDO {
       forward,
       reverse,
       prefix,
+    };
+  }
+
+  // importable-exports-test: `exports` exposes the module's own exports — DO
+  // classes as namespaces (idFromName/get/RPC), other exports by value. RPC
+  // through the namespace is covered by actor-stub-test; here we assert the
+  // exports surface and that a DO class arrives as a working namespace. Also
+  // exercises scheduler.wait() and that exports persist across the async gap.
+  async exerciseExports() {
+    const before = Object.keys(exports).sort();
+    const ns = exports.RuntimeStorageDO;
+    const id = ns.idFromName("test").toString();
+    await scheduler.wait(1);
+    const after = Object.keys(exports).sort();
+    return {
+      keys: before,
+      persistedAfterWait: after,
+      hasNamespace: typeof ns.idFromName === "function" &&
+        typeof ns.get === "function",
+      idIsHex64: /^[0-9a-f]{64}$/.test(id),
+      idStable: ns.idFromName("test").toString() === id,
+      marker: exports.marker,
+      defaultOmitted: exports.default === undefined,
     };
   }
 
