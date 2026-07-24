@@ -3573,6 +3573,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           this._scope = scope;
           this.storage = new DurableObjectStorage(scope);
           this._gate = Promise.resolve();
+          this._blockDepth = 0;
           const separator = scope.indexOf(":");
           const className = separator < 0 ? scope : scope.slice(0, separator);
           const value = separator < 0 ? scope : scope.slice(separator + 1);
@@ -3581,9 +3582,29 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           );
         }
         blockConcurrencyWhile(f) {
-          const next = this._gate.then(() => f());
+          if (typeof f !== "function")
+            throw new TypeError("blockConcurrencyWhile() requires a function");
+          if (this._blockDepth >= 64)
+            throw new Error(
+              "blockConcurrencyWhile() calls are nested too deeply.",
+            );
+          if (this._blockDepth > 0) return this._runConcurrencyBlock(f);
+          const next = this._gate.then(() => this._runConcurrencyBlock(f));
           this._gate = next;
           return next;
+        }
+        _runConcurrencyBlock(f) {
+          this._blockDepth++;
+          let result;
+          try {
+            result = f();
+          } catch (error) {
+            this._blockDepth--;
+            throw error;
+          }
+          return Promise.resolve(result).finally(() => {
+            this._blockDepth--;
+          });
         }
         _ready() { return this._gate; }
         getWebSockets(tag) {
@@ -4352,6 +4373,9 @@ mod smoke_tests {
               await this.ctx.storage.put({});
               if (await this.ctx.storage.delete([]) !== 0)
                 throw new Error("empty delete count");
+              value = await this.ctx.blockConcurrencyWhile(() =>
+                this.ctx.blockConcurrencyWhile(() => value)
+              );
               const sql = this.ctx.storage.sql;
               sql.exec("CREATE TABLE IF NOT EXISTS smoke(value INTEGER)");
               sql.exec("INSERT INTO smoke VALUES (?)", value);
