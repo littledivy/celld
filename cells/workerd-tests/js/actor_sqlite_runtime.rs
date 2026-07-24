@@ -453,6 +453,57 @@ fn workerd_sql_database_size_tracks_used_sqlite_pages() {
 }
 
 #[test]
+fn workerd_sql_ingest_executes_only_complete_statements() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    let result = rpc(&mut worker, &database.scope, "exerciseSqlIngest");
+    assert_eq!(
+        result["remainders"],
+        json!([
+            "    ",
+            "",
+            " SELECT 456",
+            " SELECT 45",
+            " SELECT ",
+            " SELECT",
+            " SELEC",
+            " S",
+            " ",
+            "",
+            "SELECT 123",
+        ]),
+    );
+    assert_eq!(
+        result["partial"],
+        json!({
+            "remainder": " INSERT INTO sql_ingest_rows VALUES (3, 'three')",
+            "rowsWritten": 2,
+            "statementCount": 2,
+        }),
+    );
+    assert_eq!(result["trailingComment"], " -- trailing comment");
+    assert!(result["syntaxErrors"]
+        .as_array()
+        .is_some_and(|errors| errors.iter().all(|error| error
+            .as_str()
+            .is_some_and(|error| error.to_ascii_lowercase().contains("syntax error")))));
+    assert_eq!(result["streamRemainder"], "");
+    assert_eq!(result["streamRowsWritten"], 3);
+    assert_eq!(result["streamStatementCount"], 3);
+    assert_eq!(
+        result["rows"],
+        json!([
+            {"value": 1, "label": "one"},
+            {"value": 2, "label": "two"},
+            {"value": 4, "label": "😳"},
+            {"value": 5, "label": "🫠"},
+            {"value": 6, "label": "🔥😎🔥"},
+        ]),
+    );
+}
+
+#[test]
 fn workerd_sql_authorizer_protects_transaction_and_process_boundaries() {
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);

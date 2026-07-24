@@ -53,10 +53,13 @@ Upstream:
 
 ## Remaining upstream groups
 
-- [ ] partial/streaming ingestion and syntax remainders.
+- [x] `ingest()` executes only SQLite-complete statement prefixes, preserves
+  exact incomplete/comment remainders, reports per-call statement/write
+  counts, rejects complete syntax errors, and preserves multibyte text across
+  incrementally decoded input chunks.
 - [ ] duplicate column names and cursor lifetime/GC regressions.
 - [ ] SQLite compound-query and other resource limits.
 - [ ] FTS5/FTS5Vocab and complex-query coverage.
 - [ ] bookmarks/sessions and I/O instrumentation.
 - [ ] foreign keys, check constraints, and critical-error rollback.
-- [ ] streaming request ingestion.
+- [ ] streaming request-body plumbing into `ingest()`.

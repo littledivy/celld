@@ -516,6 +516,81 @@ export class RuntimeStorageDO {
     };
   }
 
+  exerciseSqlIngest() {
+    const sql = this.ctx.storage.sql;
+    const inputs = [
+      "SELECT 123; SELECT 456;    ",
+      "SELECT 123; SELECT 456;",
+      "SELECT 123; SELECT 456",
+      "SELECT 123; SELECT 45",
+      "SELECT 123; SELECT ",
+      "SELECT 123; SELECT",
+      "SELECT 123; SELEC",
+      "SELECT 123; S",
+      "SELECT 123; ",
+      "SELECT 123;",
+      "SELECT 123",
+    ];
+    const remainders = inputs.map((input) => sql.ingest(input).remainder);
+
+    sql.exec("CREATE TABLE sql_ingest_rows(value INTEGER, label TEXT)");
+    const partial = sql.ingest(
+      "INSERT INTO sql_ingest_rows VALUES (1, 'one');" +
+      " INSERT INTO sql_ingest_rows VALUES (2, 'two');" +
+      " INSERT INTO sql_ingest_rows VALUES (3, 'three')",
+    );
+
+    const trailingComment = sql.ingest(
+      "SELECT 123; SELECT 456; -- trailing comment",
+    ).remainder;
+    const syntaxErrors = [
+      "SELECT * bunk;",
+      "INSER INTO xyz VALUES ('a'),('b');",
+      "INSERT INTO xyz VALUES ('a')('b');",
+    ].map((input) => {
+      try {
+        sql.ingest(input);
+        return "";
+      } catch (error) {
+        return error.message;
+      }
+    });
+
+    const streamInput =
+      "INSERT INTO sql_ingest_rows VALUES (4, '😳');" +
+      "INSERT INTO sql_ingest_rows VALUES (5, '🫠');" +
+      "INSERT INTO sql_ingest_rows VALUES (6, '🔥😎🔥');";
+    const bytes = new TextEncoder().encode(streamInput);
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let streamRowsWritten = 0;
+    let streamStatementCount = 0;
+    for (let offset = 0; offset < bytes.length; offset += 3) {
+      buffer += decoder.decode(bytes.slice(offset, offset + 3), { stream: true });
+      const result = sql.ingest(buffer);
+      buffer = result.remainder;
+      streamRowsWritten += result.rowsWritten;
+      streamStatementCount += result.statementCount;
+    }
+    buffer += decoder.decode();
+    const final = sql.ingest(buffer);
+    streamRowsWritten += final.rowsWritten;
+    streamStatementCount += final.statementCount;
+
+    return {
+      remainders,
+      partial,
+      trailingComment,
+      syntaxErrors,
+      streamRemainder: final.remainder,
+      streamRowsWritten,
+      streamStatementCount,
+      rows: sql.exec(
+        "SELECT value, label FROM sql_ingest_rows ORDER BY value",
+      ).toArray(),
+    };
+  }
+
   exerciseSqlDatabaseSize() {
     const sql = this.ctx.storage.sql;
     const before = sql.databaseSize;

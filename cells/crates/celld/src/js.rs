@@ -937,6 +937,9 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_sql_exec).unwrap();
     let k = v8::String::new(scope, "__sql_exec").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_sql_ingest).unwrap();
+    let k = v8::String::new(scope, "__sql_ingest").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_sql_cursor_start).unwrap();
     let k = v8::String::new(scope, "__sql_cursor_start").unwrap();
     global.set(scope, k.into(), f.into());
@@ -2289,6 +2292,24 @@ fn op_sql_exec(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mu
     };
     rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
 }
+fn op_sql_ingest(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let input = args.get(1).to_rust_string_lossy(scope);
+    touch(&cell);
+    let out = match storage::sql_ingest(&cell, &input) {
+        Ok((remainder, rows_written, statement_count)) => serde_json::json!({
+            "remainder": remainder,
+            "rowsWritten": rows_written,
+            "statementCount": statement_count,
+        }),
+        Err(error) => serde_json::json!({ "error": error }),
+    };
+    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+}
 fn op_sql_cursor_start(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -3143,6 +3164,11 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           return new SqlCursor(JSON.parse(__sql_cursor_start(
             this._scope, query, JSON.stringify(binds.map(encode)),
           )));
+        }
+        ingest(input) {
+          const result = JSON.parse(__sql_ingest(this._scope, String(input)));
+          if (result.error) throw new Error("SQL error: " + result.error);
+          return result;
         }
         get databaseSize() { return __sql_database_size(this._scope); }
       }

@@ -452,6 +452,100 @@ pub fn sql_exec(
     run.unwrap_or_else(|| Err(format!("no db for {scope}")))
 }
 
+/// Execute every complete statement at the front of `input`, returning the
+/// untouched suffix beginning with the first incomplete statement. SQLite's
+/// own parser determines statement boundaries, including trigger bodies and
+/// semicolons inside strings. Rows are stepped and discarded without crossing
+/// the V8 boundary.
+pub fn sql_ingest(scope: &str, input: &str) -> Result<(String, u64, u64), String> {
+    let sql = CString::new(input).map_err(|error| error.to_string())?;
+    let result = with(scope, |connection| -> anyhow::Result<_> {
+        // SAFETY: `sql` remains alive for the entire loop. Every prepared
+        // statement is finalized on all paths, and SQLite's tail points within
+        // the same NUL-terminated allocation.
+        unsafe {
+            let database = connection.handle();
+            let start = sql.as_ptr();
+            let mut source = start;
+            let changes_before = total_changes_for_handle(database);
+            let mut statement_count = 0_u64;
+
+            loop {
+                let offset = source.offset_from(start) as usize;
+                let remainder = input
+                    .get(offset..)
+                    .ok_or_else(|| anyhow::anyhow!("SQLite returned an invalid SQL tail"))?;
+                let mut statement = std::ptr::null_mut();
+                let mut tail = std::ptr::null();
+                let prepare = rusqlite::ffi::sqlite3_prepare_v2(
+                    database,
+                    source,
+                    -1,
+                    &mut statement,
+                    &mut tail,
+                );
+                if prepare != rusqlite::ffi::SQLITE_OK {
+                    if !statement.is_null() {
+                        rusqlite::ffi::sqlite3_finalize(statement);
+                    }
+                    if rusqlite::ffi::sqlite3_complete(source) == 0 {
+                        return Ok((
+                            remainder.to_string(),
+                            total_changes_for_handle(database)
+                                .saturating_sub(changes_before),
+                            statement_count,
+                        ));
+                    }
+                    return Err(sqlite_failure(database, "prepare ingested SQL"));
+                }
+                if statement.is_null() {
+                    return Ok((
+                        remainder.to_string(),
+                        total_changes_for_handle(database).saturating_sub(changes_before),
+                        statement_count,
+                    ));
+                }
+                if tail.is_null() || tail < source {
+                    rusqlite::ffi::sqlite3_finalize(statement);
+                    return Err(anyhow::anyhow!("SQLite returned an invalid SQL tail"));
+                }
+
+                let consumed_length = tail.offset_from(source) as usize;
+                let consumed = CString::new(std::slice::from_raw_parts(
+                    source.cast::<u8>(),
+                    consumed_length,
+                ))?;
+                if rusqlite::ffi::sqlite3_complete(consumed.as_ptr()) == 0 {
+                    rusqlite::ffi::sqlite3_finalize(statement);
+                    return Ok((
+                        remainder.to_string(),
+                        total_changes_for_handle(database).saturating_sub(changes_before),
+                        statement_count,
+                    ));
+                }
+
+                loop {
+                    match rusqlite::ffi::sqlite3_step(statement) {
+                        rusqlite::ffi::SQLITE_ROW => {}
+                        rusqlite::ffi::SQLITE_DONE => break,
+                        _ => {
+                            let error = sqlite_failure(database, "step ingested SQL");
+                            rusqlite::ffi::sqlite3_finalize(statement);
+                            return Err(error);
+                        }
+                    }
+                }
+                rusqlite::ffi::sqlite3_finalize(statement);
+                statement_count += 1;
+                source = tail;
+            }
+        }
+    });
+    result
+        .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+        .map_err(|error| error.to_string())
+}
+
 unsafe fn sql_cursor_columns(
     statement: *mut rusqlite::ffi::sqlite3_stmt,
 ) -> Vec<String> {
