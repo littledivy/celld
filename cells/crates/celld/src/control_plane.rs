@@ -604,12 +604,19 @@ async fn presence_session(
         %advertise,
         "node session connected to the Managed Control Plane"
     );
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+    let heartbeat_period = std::env::var("CELLS_PRESENCE_HEARTBEAT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| (50..=30_000).contains(value))
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(30));
+    let mut heartbeat = tokio::time::interval(heartbeat_period);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = heartbeat.tick() => {
                 let lease = lease_manager.metrics().await;
+                let activity = crate::advisory_activity().snapshot();
                 let message = serde_json::json!({
                     "serving": runtime_ready.load(Ordering::Relaxed),
                     "owned_cells": owned_cells.load(Ordering::Relaxed),
@@ -619,6 +626,13 @@ async fn presence_session(
                         "active_ms": lease.active_ms,
                         "class_a_writes": lease.class_a_writes,
                         "class_b_reads": lease.class_b_reads,
+                    },
+                    "activity": {
+                        "acquired": activity.acquired,
+                        "proxied": activity.proxied,
+                        "expired_owner_leases": activity.expired_owner_leases,
+                        "restored": activity.restored,
+                        "advanced_epochs": activity.advanced_epochs,
                     },
                 });
                 socket

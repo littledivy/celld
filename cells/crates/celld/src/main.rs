@@ -28,7 +28,7 @@ use cells_protocol::{DeployPointer, Manifest};
 use js::CellJob;
 use rand::RngCore;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -59,6 +59,59 @@ struct CellActivity {
 
 struct CellActivityGuard {
     activity: Arc<CellActivity>,
+}
+
+#[derive(Default)]
+struct AdvisoryActivity {
+    acquired: AtomicU64,
+    proxied: AtomicU64,
+    expired_owner_leases: AtomicU64,
+    restored: AtomicU64,
+    advanced_epochs: AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+struct AdvisoryActivitySnapshot {
+    acquired: u64,
+    proxied: u64,
+    expired_owner_leases: u64,
+    restored: u64,
+    advanced_epochs: u64,
+}
+
+impl AdvisoryActivity {
+    fn record_acquisition(&self, epoch: u64, replaced_stale_owner: bool) {
+        self.acquired.fetch_add(1, Ordering::Relaxed);
+        if replaced_stale_owner {
+            self.expired_owner_leases.fetch_add(1, Ordering::Relaxed);
+        }
+        if epoch > 1 {
+            self.advanced_epochs.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_restore(&self) {
+        self.restored.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_proxy(&self) {
+        self.proxied.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> AdvisoryActivitySnapshot {
+        AdvisoryActivitySnapshot {
+            acquired: self.acquired.load(Ordering::Relaxed),
+            proxied: self.proxied.load(Ordering::Relaxed),
+            expired_owner_leases: self.expired_owner_leases.load(Ordering::Relaxed),
+            restored: self.restored.load(Ordering::Relaxed),
+            advanced_epochs: self.advanced_epochs.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn advisory_activity() -> &'static AdvisoryActivity {
+    static ACTIVITY: std::sync::OnceLock<AdvisoryActivity> = std::sync::OnceLock::new();
+    ACTIVITY.get_or_init(AdvisoryActivity::default)
 }
 
 impl CellActivity {
@@ -1064,13 +1117,15 @@ async fn proxy(http: &reqwest::Client, addr: &str, scope: &str, name: Option<&st
             None,
         )
     };
-    Ok(js::HttpResponse {
+    let response = js::HttpResponse {
         status,
         body,
         stream,
         headers,
         ws,
-    })
+    };
+    advisory_activity().record_proxy();
+    Ok(response)
 }
 
 async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str, args: &str)
@@ -2230,7 +2285,9 @@ async fn async_main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod compatibility_tests {
-    use super::{delete_all_deletes_alarm, websocket_close_details, CellActivity};
+    use super::{
+        delete_all_deletes_alarm, websocket_close_details, AdvisoryActivity, CellActivity,
+    };
     use serde_json::json;
 
     #[test]
@@ -2250,6 +2307,23 @@ mod compatibility_tests {
             "compatibility_date": "2027-01-01",
             "compatibility_flags": ["delete_all_preserves_alarm"],
         })));
+    }
+
+    #[test]
+    fn advisory_activity_is_cumulative_and_separate_from_authority() {
+        let activity = AdvisoryActivity::default();
+        activity.record_acquisition(1, false);
+        activity.record_acquisition(3, true);
+        activity.record_restore();
+        activity.record_proxy();
+        activity.record_proxy();
+
+        let snapshot = activity.snapshot();
+        assert_eq!(snapshot.acquired, 2);
+        assert_eq!(snapshot.proxied, 2);
+        assert_eq!(snapshot.expired_owner_leases, 1);
+        assert_eq!(snapshot.restored, 1);
+        assert_eq!(snapshot.advanced_epochs, 1);
     }
 
     #[test]

@@ -187,6 +187,7 @@ dbs:
             let out = command.output()?;
             if out.status.success() {
                 std::fs::rename(&tmp, &dst)?;
+                crate::advisory_activity().record_restore();
                 info!(cell, from = src, to = epoch, "restored + activated");
             } else {
                 let _ = std::fs::remove_file(&tmp);

@@ -432,7 +432,10 @@ pub async fn acquire_cell(
                 .send()
                 .await
             {
-                Ok(_) => Ok(Some(1)),
+                Ok(_) => {
+                    crate::advisory_activity().record_acquisition(1, false);
+                    Ok(Some(1))
+                }
                 Err(_) => Ok(None), // lost create race
             }
         }
@@ -451,7 +454,10 @@ pub async fn acquire_cell(
                     .send()
                     .await
                 {
-                    Ok(_) => Ok(Some(next.epoch)),
+                    Ok(_) => {
+                        crate::advisory_activity().record_acquisition(next.epoch, false);
+                        Ok(Some(next.epoch))
+                    }
                     Err(_) => Ok(None), // concurrent activation advanced it
                 };
             }
@@ -478,7 +484,10 @@ pub async fn acquire_cell(
                 .send()
                 .await
             {
-                Ok(_) => Ok(Some(next.epoch)),
+                Ok(_) => {
+                    crate::advisory_activity().record_acquisition(next.epoch, true);
+                    Ok(Some(next.epoch))
+                }
                 Err(_) => Ok(None), // fenced by concurrent takeover
             }
         }
