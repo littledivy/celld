@@ -1,9 +1,7 @@
 # Cells v2 — Rust workspace.
-# v1 lives in old-v1/ as its own package and is excluded from this workspace.
 [workspace]
 resolver = "2"
 members = ["crates/*"]
-exclude = ["old-v1"]
 
 [workspace.package]
 version = "0.0.0"

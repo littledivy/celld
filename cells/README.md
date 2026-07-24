@@ -19,7 +19,6 @@ also contains a small Wrangler-compatible deploy endpoint.
 - `crates/celld/` — the runtime.
 - `crates/control-plane/` — the local Wrangler deploy endpoint.
 - `crates/protocol/` — shared object-storage formats.
-- `old-v1/` — the archived first implementation.
 
 ## Build and test
 

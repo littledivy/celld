@@ -1,5 +1,0 @@
-{
-  "imports": {
-    "@ry/cells": "../../sdk/mod.ts"
-  }
-}
