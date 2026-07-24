@@ -44,6 +44,54 @@ fn with<T>(scope: &str, f: impl FnOnce(&Connection) -> T) -> Option<T> {
     DBS.with(|d| d.borrow().get(scope).map(f))
 }
 
+fn json_to_sql(v: &serde_json::Value) -> rusqlite::types::Value {
+    use rusqlite::types::Value;
+    match v {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Integer(*b as i64),
+        serde_json::Value::Number(n) if n.is_i64() => Value::Integer(n.as_i64().unwrap()),
+        serde_json::Value::Number(n) => Value::Real(n.as_f64().unwrap_or(0.0)),
+        serde_json::Value::String(s) => Value::Text(s.clone()),
+        _ => Value::Null,
+    }
+}
+
+fn vref_to_json(v: rusqlite::types::ValueRef) -> serde_json::Value {
+    use rusqlite::types::ValueRef;
+    match v {
+        ValueRef::Null => serde_json::Value::Null,
+        ValueRef::Integer(i) => serde_json::json!(i),
+        ValueRef::Real(f) => serde_json::json!(f),
+        ValueRef::Text(t) => serde_json::Value::String(String::from_utf8_lossy(t).into_owned()),
+        ValueRef::Blob(b) => serde_json::json!(b),
+    }
+}
+
+/// Run one SQL statement on the cell's own SQLite (the DO `ctx.storage.sql`
+/// API). Returns column names + rows; stepping executes DDL/DML side effects.
+#[allow(clippy::type_complexity)]
+pub fn sql_exec(scope: &str, query: &str, binds: &[serde_json::Value])
+    -> Result<(Vec<String>, Vec<Vec<serde_json::Value>>), String>
+{
+    let run = with(scope, |c| {
+        let mut stmt = c.prepare(query).map_err(|e| e.to_string())?;
+        let cols: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+        let n = cols.len();
+        let params = rusqlite::params_from_iter(binds.iter().map(json_to_sql));
+        let mut rows = stmt.query(params).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let mut r = Vec::with_capacity(n);
+            for i in 0..n {
+                r.push(vref_to_json(row.get_ref(i).map_err(|e| e.to_string())?));
+            }
+            out.push(r);
+        }
+        Ok((cols, out))
+    });
+    run.unwrap_or_else(|| Err(format!("no db for {scope}")))
+}
+
 pub fn get(scope: &str, key: &str) -> Option<String> {
     with(scope, |c| c.query_row(
         "SELECT v FROM kv WHERE scope=?1 AND k=?2",

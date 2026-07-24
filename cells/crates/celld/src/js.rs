@@ -148,9 +148,15 @@ fn run_loop<'s>(tc: &mut v8::PinScope<'s, '_>, promise: v8::Local<v8::Promise>)
     result
 }
 
-/// The rejection reason of a settled-rejected promise, as a string.
+/// The rejection reason of a settled-rejected promise, with a little stack.
 fn reject_reason(tc: &mut v8::PinScope, p: v8::Local<v8::Promise>) -> String {
-    p.result(tc).to_rust_string_lossy(tc)
+    let r = p.result(tc);
+    let msg = r.to_rust_string_lossy(tc);
+    let stk = r.to_object(tc)
+        .and_then(|o| { let k = v8::String::new(tc, "stack")?; o.get(tc, k.into()) })
+        .map(|s| s.to_rust_string_lossy(tc)).unwrap_or_default();
+    let tail = stk.lines().skip(1).take(3).map(|l| l.trim()).collect::<Vec<_>>().join(" <- ");
+    if tail.is_empty() { msg } else { format!("{msg} [{tail}]") }
 }
 
 pub struct Engine;
@@ -345,6 +351,12 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_storage_get).unwrap();
     let k = v8::String::new(scope, "__storage_get").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_sql_exec).unwrap();
+    let k = v8::String::new(scope, "__sql_exec").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_log).unwrap();
+    let k = v8::String::new(scope, "__log").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_storage_put).unwrap();
     let k = v8::String::new(scope, "__storage_put").unwrap();
     global.set(scope, k.into(), f.into());
@@ -476,6 +488,25 @@ fn op_storage_put(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
     touch(&s);
     storage::put(&s, &k, &v);
 }
+fn op_log(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
+    let msg: Vec<String> = (0..args.length())
+        .map(|i| args.get(i).to_rust_string_lossy(scope)).collect();
+    tracing::info!(target: "cell_console", "{}", msg.join(" "));
+}
+/// `ctx.storage.sql.exec(query, ...binds)` — args: scope, query, binds(JSON).
+/// Returns a JSON `{columns, rows}` (or `{error}`) the harness wraps as a cursor.
+fn op_sql_exec(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+    let sc = args.get(0).to_rust_string_lossy(scope);
+    let query = args.get(1).to_rust_string_lossy(scope);
+    let binds: Vec<serde_json::Value> =
+        serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)).unwrap_or_default();
+    touch(&sc);
+    let out = match storage::sql_exec(&sc, &query, &binds) {
+        Ok((columns, rows)) => serde_json::json!({ "columns": columns, "rows": rows }),
+        Err(e) => serde_json::json!({ "error": e }),
+    };
+    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+}
 fn op_storage_delete(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let s = args.get(0).to_rust_string_lossy(scope);
     let k = args.get(1).to_rust_string_lossy(scope);
@@ -599,14 +630,29 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         async json() { return JSON.parse(this._body); }
       };
       globalThis.Request = class Request {
-        constructor(url, method, body) {
+        constructor(url, method, body, headers) {
           this.url = url; this.method = method || "GET"; this._body = body || "";
+          const h = headers || {};
+          this.headers = {
+            get: (k) => h[String(k).toLowerCase()] ?? null,
+            has: (k) => String(k).toLowerCase() in h,
+            entries: () => Object.entries(h), forEach(f) { for (const [k, v] of Object.entries(h)) f(v, k); },
+          };
         }
         async text() { return this._body; }
         async json() { return JSON.parse(this._body); }
+        clone() { return new Request(this.url, this.method, this._body); }
       };
       globalThis.__makeRequest = (url, method, body) => new Request(url, method, body);
-      globalThis.console = { log(){}, error(){}, warn(){} };
+      const __fmt = (a) => a.map((x) => {
+        if (typeof x === "string") return x;
+        try { return JSON.stringify(x); } catch { return String(x); }
+      }).join(" ");
+      globalThis.console = {
+        log: (...a) => __log(__fmt(a)), info: (...a) => __log(__fmt(a)),
+        error: (...a) => __log("ERROR " + __fmt(a)), warn: (...a) => __log("WARN " + __fmt(a)),
+        debug() {}, trace() {}, group() {}, groupEnd() {}, table() {},
+      };
 
       // async-op shims: outbound fetch + timers, driven by the host event loop.
       globalThis.fetch = async (url, init) => {
@@ -620,21 +666,52 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       globalThis.setInterval = () => 0;   // unsupported across hibernation; no-op
       globalThis.clearInterval = () => {};
 
-      class DurableObjectStorage {
+      // A `SqlStorageCursor` over one exec's result (Cloudflare DO SQL API).
+      class SqlCursor {
+        constructor(res) {
+          if (res.error) throw new Error("SQL error: " + res.error);
+          this.columns = res.columns; this._rows = res.rows;
+          this.rowsRead = res.rows.length; this.rowsWritten = 0;
+        }
+        _obj(r) { const o = {}; for (let i = 0; i < this.columns.length; i++) o[this.columns[i]] = r[i]; return o; }
+        toArray() { return this._rows.map((r) => this._obj(r)); }
+        one() {
+          if (this._rows.length !== 1) throw new Error("exec expected one row, got " + this._rows.length);
+          return this._obj(this._rows[0]);
+        }
+        *raw() { for (const r of this._rows) yield r; }
+        get columnNames() { return this.columns; }
+        next() { const v = this._rows.shift(); return v ? { done: false, value: this._obj(v) } : { done: true }; }
+        [Symbol.iterator]() { return this.toArray()[Symbol.iterator](); }
+      }
+      class SqlStorage {
         constructor(scope) { this._scope = scope; }
+        exec(query, ...binds) {
+          return new SqlCursor(JSON.parse(__sql_exec(this._scope, query, JSON.stringify(binds))));
+        }
+        get databaseSize() { return 0; }
+      }
+      class DurableObjectStorage {
+        constructor(scope) { this._scope = scope; this.sql = new SqlStorage(scope); }
         async get(k) { const v = __storage_get(this._scope, k); return v === undefined ? undefined : JSON.parse(v); }
         async put(k, val) { __storage_put(this._scope, k, JSON.stringify(val)); }
         async delete(k) { __storage_delete(this._scope, k); }
         async setAlarm(t) { __alarm_set(this._scope, t instanceof Date ? t.getTime() : Number(t)); }
         async getAlarm() { const v = __alarm_get(this._scope); return v === null ? null : v; }
         async deleteAlarm() { __alarm_delete(this._scope); }
+        transactionSync(f) { return f(); }
+        async transaction(f) { return await f(this); }
       }
       class DurableObjectId {
         constructor(name) { this._name = name; }
         toString() { return this._name; }
       }
       class DurableObjectState {
-        constructor(scope) { this.storage = new DurableObjectStorage(scope); }
+        constructor(scope) {
+          this.storage = new DurableObjectStorage(scope);
+          const name = scope.includes(":") ? scope.slice(scope.indexOf(":") + 1) : scope;
+          this.id = { name, toString: () => scope, equals: (o) => String(o) === scope };
+        }
         blockConcurrencyWhile(f) { return f(); }
       }
       function _instance(scope) {
