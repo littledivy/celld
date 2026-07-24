@@ -10,6 +10,13 @@ Core docs: [DESIGN](DESIGN.md) (what and why, with 2026-07-22 amendments),
 [full remeasurement](p0/REMEASURE-2026-07-24.md); their executable harnesses
 live in `../tests/p0/`.
 
+**Managed product plan:** [CMCP](cmcp.md) — the complete `curl | sh` →
+argument-free `celld` onboarding flow, automatic per-fleet R2 provisioning,
+advisory presence, outage-independent serving, standalone parity, free-tier
+shape, paid managed-storage metering, and the required dual-path tests.
+[CMCP roadmap](cmcp-roadmap.md) turns that design into shippable milestones
+with status checklists and exit gates.
+
 **Start here for development / handoff:** [dev-environment](dev-environment.md)
 — the build box (road-crib), edit→build→test loop, and where the current
 full-Dactyl compatibility example stands. Before broad changes, read this
@@ -52,10 +59,16 @@ boundary and the fast-path performance rule.
 - [object-storage-cas](object-storage-cas.md) — CAS support matrix;
   bucket-as-coordinator prior art; fencing; lease economics (per-node
   imperative).
-- [hosted-coordination](hosted-coordination.md) — design draft for replacing
-  hosted R2 node renewals and two-second deploy polling with one hibernating DO
-  WebSocket; ~$0.01/connected-node-month target, explicit hosted/OSS divergence,
-  failure model, alternatives, and validation gates.
+- [cmcp](cmcp.md) — Cells Managed Control Plane product/architecture plan:
+  onboarding, provisioning, credentials, presence, failure semantics, managed
+  R2 billing, and production test matrix.
+- [cmcp-roadmap](cmcp-roadmap.md) — implementation order from the shared local
+  configuration through managed provisioning, offline-proof, presence, lazy
+  leases, bounded free storage, and paid managed R2.
+- [hosted-coordination](hosted-coordination.md) — design draft for a
+  non-authoritative hibernating DO control channel, authoritative lazy R2
+  leases, one dedicated managed bucket per fleet, free-tier economics, and
+  outage-independence gates.
 - [isolate-multitenancy](isolate-multitenancy.md) — V8 security layering,
   density numbers, hibernation = eviction; tenant = process.
 - [scope-beyond-do](scope-beyond-do.md) — DO-shaped features (D1, Workflows) are
@@ -73,6 +86,10 @@ boundary and the fast-path performance rule.
   install/update commands, default control-plane authentication, the
   `--no-control-plane` standalone path, required bucket configuration, and the
   private release/promotion runbook.
+- [service-bindings](service-bindings.md) — research + staged plan for
+  `[[services]]`: the gap is that `Ctx` is single-Worker; tiers from self-
+  binding to same-node multi-script to cross-node, with density and dispatch
+  costs.
 - [workerd-tests](workerd-tests.md) — suite-level Apache-2.0 port checklist
   across five families: Durable Objects, Web-platform APIs, WPT, `node:`
   compatibility, and server/config behavior. Runs through `cargo test` from a
