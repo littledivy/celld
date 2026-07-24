@@ -111,8 +111,86 @@ fn is_reserved_sql_name(name: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("_cf_"))
 }
 
+fn valid_sql_boolean(value: &str) -> bool {
+    let value = value.trim();
+    let value = if value.len() >= 2
+        && ((value.starts_with('\'') && value.ends_with('\''))
+            || (value.starts_with('"') && value.ends_with('"')))
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    };
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0"
+    )
+}
+
+fn valid_sql_i32(value: &str) -> bool {
+    value.parse::<i32>().is_ok()
+        || value
+            .strip_prefix("0x")
+            .or_else(|| value.strip_prefix("0X"))
+            .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+            .is_some_and(|number| number <= i32::MAX as u32)
+}
+
+fn allowed_sql_pragma(name: &str, value: Option<&str>) -> bool {
+    let name = name.to_ascii_lowercase();
+    match name.as_str() {
+        "data_version" | "table_list" => value.is_none(),
+        "case_sensitive_like"
+        | "foreign_keys"
+        | "defer_foreign_keys"
+        | "ignore_check_constraints"
+        | "legacy_alter_table"
+        | "recursive_triggers"
+        | "reverse_unordered_selects" => value.is_none_or(valid_sql_boolean),
+        "table_info" | "table_xinfo" | "foreign_key_list" | "index_info" | "index_list"
+        | "index_xinfo" => value.is_some_and(|name| !is_reserved_sql_name(name)),
+        "foreign_key_check" => value.is_none_or(|name| !is_reserved_sql_name(name)),
+        "quick_check" => value.is_none_or(|value| {
+            value.parse::<u32>().is_ok() || !is_reserved_sql_name(value)
+        }),
+        "optimize" => value.is_none_or(valid_sql_i32),
+        _ => false,
+    }
+}
+
 fn authorize_sql(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization {
     use rusqlite::hooks::{AuthAction, Authorization};
+
+    let prohibited = match context.action {
+        AuthAction::Transaction { .. }
+        | AuthAction::Savepoint { .. }
+        | AuthAction::Attach { .. }
+        | AuthAction::Detach { .. }
+        | AuthAction::CreateTempIndex { .. }
+        | AuthAction::CreateTempTable { .. }
+        | AuthAction::CreateTempTrigger { .. }
+        | AuthAction::CreateTempView { .. }
+        | AuthAction::DropTempIndex { .. }
+        | AuthAction::DropTempTable { .. }
+        | AuthAction::DropTempTrigger { .. }
+        | AuthAction::DropTempView { .. } => true,
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value,
+        } => !allowed_sql_pragma(pragma_name, pragma_value),
+        AuthAction::CreateVtable { module_name, .. } => {
+            !module_name.eq_ignore_ascii_case("fts5")
+                && !module_name.eq_ignore_ascii_case("fts5vocab")
+        }
+        AuthAction::Function { function_name } => matches!(
+            function_name.to_ascii_lowercase().as_str(),
+            "load_extension" | "sqlite_version" | "sqlite_source_id"
+        ),
+        _ => false,
+    };
+    if prohibited {
+        return Authorization::Deny;
+    }
 
     let reserved = match context.action {
         AuthAction::Unknown { arg1, arg2, .. } => {
@@ -195,6 +273,27 @@ fn authorize_sql(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::
     }
 }
 
+fn without_sql_authorizer<T>(connection: &Connection, callback: impl FnOnce() -> T) -> T {
+    use rusqlite::hooks::{AuthContext, Authorization};
+
+    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    let result = callback();
+    connection.authorizer(Some(authorize_sql));
+    result
+}
+
+fn without_sql_authorizer_mut<T>(
+    connection: &mut Connection,
+    callback: impl FnOnce(&mut Connection) -> T,
+) -> T {
+    use rusqlite::hooks::{AuthContext, Authorization};
+
+    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    let result = callback(connection);
+    connection.authorizer(Some(authorize_sql));
+    result
+}
+
 /// Open (or replace) the connection for `scope`'s db file.
 pub fn open(scope: &str, path: &str) -> anyhow::Result<()> {
     let c = Connection::open(path)?;
@@ -230,19 +329,22 @@ fn with_batch_savepoint<T>(
     connection: &Connection,
     callback: impl FnOnce(&Connection) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let sequence = NEXT_BATCH_SAVEPOINT.fetch_add(1, Ordering::Relaxed);
-    let name = format!("cells_batch_{sequence}");
-    connection.execute_batch(&format!("SAVEPOINT {name};"))?;
-    match callback(connection) {
-        Ok(value) => {
-            connection.execute_batch(&format!("RELEASE {name};"))?;
-            Ok(value)
+    without_sql_authorizer(connection, || {
+        let sequence = NEXT_BATCH_SAVEPOINT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("cells_batch_{sequence}");
+        connection.execute_batch(&format!("SAVEPOINT {name};"))?;
+        match callback(connection) {
+            Ok(value) => {
+                connection.execute_batch(&format!("RELEASE {name};"))?;
+                Ok(value)
+            }
+            Err(error) => {
+                let _ =
+                    connection.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name};"));
+                Err(error)
+            }
         }
-        Err(error) => {
-            let _ = connection.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name};"));
-            Err(error)
-        }
-    }
+    })
 }
 
 fn json_to_sql(v: &serde_json::Value) -> rusqlite::types::Value {
@@ -581,16 +683,64 @@ pub fn sql_cursor_close(cursor_id: u64) {
 
 pub fn sql_database_size(scope: &str) -> Result<u64, String> {
     with(scope, |connection| {
-        connection
-            .query_row(
-                "SELECT (page_count - freelist_count) * page_size \
-                 FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size()",
-                [],
-                |row| row.get::<_, u64>(0),
-            )
-            .map_err(|error| error.to_string())
+        without_sql_authorizer(connection, || {
+            connection
+                .query_row(
+                    "SELECT (page_count - freelist_count) * page_size \
+                     FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size()",
+                    [],
+                    |row| row.get::<_, u64>(0),
+                )
+                .map_err(|error| error.to_string())
+        })
     })
     .unwrap_or_else(|| Err(format!("no db for {scope}")))
+}
+
+pub fn transaction_control(
+    scope: &str,
+    action: &str,
+    nested: bool,
+    savepoint: &str,
+) -> Result<(), String> {
+    if nested
+        && !savepoint
+            .strip_prefix("cells_tx_")
+            .is_some_and(|suffix| suffix.parse::<u64>().is_ok())
+    {
+        return Err("invalid storage transaction savepoint".to_string());
+    }
+    with(scope, |connection| {
+        without_sql_authorizer(connection, || {
+            let query = match (action, nested) {
+                ("start", false) => "BEGIN IMMEDIATE".to_string(),
+                ("start", true) => format!("SAVEPOINT {savepoint}"),
+                ("commit", false) => "COMMIT".to_string(),
+                ("commit", true) => format!("RELEASE {savepoint}"),
+                ("rollback", false) => "ROLLBACK".to_string(),
+                ("rollback", true) => {
+                    format!("ROLLBACK TO {savepoint}; RELEASE {savepoint}")
+                }
+                _ => return Err("invalid storage transaction action".to_string()),
+            };
+            connection
+                .execute_batch(&query)
+                .map_err(|error| error.to_string())
+        })
+    })
+    .unwrap_or_else(|| Err(format!("no db for {scope}")))
+}
+
+#[cfg(test)]
+pub fn set_query_only_for_test(scope: &str, enabled: bool) -> anyhow::Result<()> {
+    with(scope, |connection| {
+        without_sql_authorizer(connection, || {
+            connection
+                .pragma_update(None, "query_only", enabled)
+                .map_err(Into::into)
+        })
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
 pub fn get(scope: &str, key: &str) -> Option<String> {
@@ -681,7 +831,7 @@ pub fn put_serialized(scope: &str, key: &str, value: &[u8]) -> anyhow::Result<()
 
 /// Atomically apply a multi-key put.
 pub fn put_many(scope: &str, entries: &[(String, String)]) -> anyhow::Result<()> {
-    with_mut(scope, |c| {
+    with_mut(scope, |c| without_sql_authorizer_mut(c, |c| {
         if !c.is_autocommit() {
             return with_batch_savepoint(c, |c| {
                 let mut statement = c.prepare(
@@ -706,7 +856,7 @@ pub fn put_many(scope: &str, entries: &[(String, String)]) -> anyhow::Result<()>
         }
         transaction.commit()?;
         Ok(())
-    })
+    }))
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
@@ -714,7 +864,7 @@ pub fn put_many_serialized(
     scope: &str,
     entries: &[(String, Vec<u8>)],
 ) -> anyhow::Result<()> {
-    with_mut(scope, |c| {
+    with_mut(scope, |c| without_sql_authorizer_mut(c, |c| {
         let write = |c: &Connection| -> anyhow::Result<()> {
             let mut statement = c.prepare(
                 "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
@@ -732,7 +882,7 @@ pub fn put_many_serialized(
         write(&transaction)?;
         transaction.commit()?;
         Ok(())
-    })
+    }))
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
@@ -747,7 +897,7 @@ pub fn delete(scope: &str, key: &str) -> bool {
 
 /// Atomically delete multiple keys and return the number that existed.
 pub fn delete_many(scope: &str, keys: &[String]) -> anyhow::Result<usize> {
-    with_mut(scope, |c| {
+    with_mut(scope, |c| without_sql_authorizer_mut(c, |c| {
         if !c.is_autocommit() {
             return with_batch_savepoint(c, |c| {
                 let mut statement = c.prepare("DELETE FROM kv WHERE scope=?1 AND k=?2")?;
@@ -768,7 +918,7 @@ pub fn delete_many(scope: &str, keys: &[String]) -> anyhow::Result<usize> {
         }
         transaction.commit()?;
         Ok(deleted)
-    })
+    }))
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
@@ -1206,7 +1356,7 @@ pub fn transaction<T>(
     scope: &str,
     callback: impl FnOnce(&KvTransaction<'_>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    with_mut(scope, |connection| {
+    with_mut(scope, |connection| without_sql_authorizer_mut(connection, |connection| {
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let transaction = KvTransaction {
@@ -1216,7 +1366,7 @@ pub fn transaction<T>(
         let value = callback(&transaction)?;
         transaction.transaction.commit()?;
         Ok(value)
-    })
+    }))
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
@@ -1271,24 +1421,26 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(statement);
-        c.execute_batch("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;")?;
-        let result = (|| -> anyhow::Result<()> {
-            for table in tables {
-                if table == "cell_metadata" || (!delete_alarm && table == "alarms") {
-                    continue;
+        without_sql_authorizer(c, || {
+            c.execute_batch("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;")?;
+            let result = (|| -> anyhow::Result<()> {
+                for table in tables {
+                    if table == "cell_metadata" || (!delete_alarm && table == "alarms") {
+                        continue;
+                    }
+                    let quoted = table.replace('"', "\"\"");
+                    c.execute_batch(&format!("DROP TABLE IF EXISTS \"{quoted}\";"))?;
                 }
-                let quoted = table.replace('"', "\"\"");
-                c.execute_batch(&format!("DROP TABLE IF EXISTS \"{quoted}\";"))?;
+                c.execute_batch("COMMIT;")?;
+                schema(c)?;
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = c.execute_batch("ROLLBACK;");
             }
-            c.execute_batch("COMMIT;")?;
-            schema(c)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = c.execute_batch("ROLLBACK;");
-        }
-        let _ = c.execute_batch("PRAGMA foreign_keys=ON;");
-        result
+            let _ = c.execute_batch("PRAGMA foreign_keys=ON;");
+            result
+        })
     })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }

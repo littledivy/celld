@@ -453,6 +453,30 @@ fn workerd_sql_database_size_tracks_used_sqlite_pages() {
 }
 
 #[test]
+fn workerd_sql_authorizer_protects_transaction_and_process_boundaries() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    let result = rpc(&mut worker, &database.scope, "exerciseSqlAuthorization");
+    assert_eq!(
+        result["denied"],
+        json!([true, true, true, true, true, true, true, true, true]),
+    );
+    assert!(result["denialMessages"]
+        .as_array()
+        .is_some_and(|messages| messages.iter().all(|message| message
+            .as_str()
+            .is_some_and(|message| message.to_ascii_lowercase().contains("not authorized")))));
+    assert_eq!(result["dataVersionIsNumber"], true);
+    assert_eq!(result["tableInfoName"], "value");
+    assert_eq!(result["quickCheck"], "ok");
+    assert_eq!(result["abs"], 123);
+    assert_eq!(result["validBoolean"], 1);
+    assert_eq!(result["optimizeAllowed"], true);
+    assert_eq!(result["analyzeAllowed"], true);
+}
+
+#[test]
 fn native_sql_cursors_finalize_on_exhaustion_and_cell_close() {
     let database = TestDatabase::new();
     storage::sql_exec(

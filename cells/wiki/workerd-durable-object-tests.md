@@ -163,7 +163,9 @@ small companion/tail modules used exclusively by that suite.
   now pass through raw V8. Single-statement results stream through owned native
   SQLite cursors with bounded memory, interleaving, and lifecycle coverage;
   multi-statement execution uses SQLite parser tails and streams its final
-  statement without materializing prefix results. See
+  statement without materializing prefix results. User transaction control,
+  dangerous pragmas, attached/temp databases, and unsafe virtual-table modules
+  are blocked at SQLite's authorizer boundary. See
   [`../workerd-tests/js/sql-test-cases.md`](../workerd-tests/js/sql-test-cases.md).
 - [x] `src/workerd/api/tests/sql-restrict-names-test.{wd-test,js}` — SQLite's
   authorizer rejects reserved `_cf_` tables, views, indexes, triggers, and

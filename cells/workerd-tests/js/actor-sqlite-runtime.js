@@ -531,6 +531,82 @@ export class RuntimeStorageDO {
     };
   }
 
+  exerciseSqlAuthorization() {
+    const sql = this.ctx.storage.sql;
+    const attempt = (statement, cleanup = null) => {
+      try {
+        sql.exec(statement).toArray();
+        if (cleanup) sql.exec(cleanup).toArray();
+        return { blocked: false, message: "" };
+      } catch (error) {
+        return { blocked: true, message: error.message };
+      }
+    };
+
+    const transaction = attempt("BEGIN TRANSACTION", "ROLLBACK");
+    const savepoint = attempt("SAVEPOINT user_savepoint", "RELEASE user_savepoint");
+    const hardHeapLimit = attempt("PRAGMA hard_heap_limit = 1024");
+    const pageSizeWrite = attempt("PRAGMA page_size = 8192");
+    const invalidBoolean = attempt("PRAGMA defer_foreign_keys = abcd");
+    const attach = attempt("ATTACH ':memory:' AS other", "DETACH other");
+    const tempTable = attempt(
+      "CREATE TEMP TABLE user_temp(value INTEGER)",
+      "DROP TABLE user_temp",
+    );
+    const invalidVtable = attempt(
+      "CREATE VIRTUAL TABLE invalid_module USING fts5abcd(value)",
+    );
+    const sqliteVersion = attempt("SELECT sqlite_version()");
+
+    sql.exec("CREATE TABLE sql_authorized_table(value INTEGER)");
+    const dataVersion = sql.exec("PRAGMA data_version").one().data_version;
+    const tableInfo = sql.exec(
+      "PRAGMA table_info(sql_authorized_table)",
+    ).toArray();
+    const quickCheck = sql.exec("PRAGMA quick_check").one().quick_check;
+    const abs = sql.exec("SELECT abs(-123) AS value").one().value;
+    sql.exec("PRAGMA defer_foreign_keys = 'yes'");
+    const validBoolean = sql.exec(
+      "PRAGMA defer_foreign_keys",
+    ).one().defer_foreign_keys;
+    const optimizeAllowed = Array.isArray(
+      sql.exec("PRAGMA optimize(0x7fffffff)").toArray(),
+    );
+    const analyzeAllowed = Array.isArray(sql.exec("ANALYZE").toArray());
+
+    return {
+      denied: [
+        transaction,
+        savepoint,
+        hardHeapLimit,
+        pageSizeWrite,
+        invalidBoolean,
+        attach,
+        tempTable,
+        invalidVtable,
+        sqliteVersion,
+      ].map(({ blocked }) => blocked),
+      denialMessages: [
+        transaction,
+        savepoint,
+        hardHeapLimit,
+        pageSizeWrite,
+        invalidBoolean,
+        attach,
+        tempTable,
+        invalidVtable,
+        sqliteVersion,
+      ].map(({ message }) => message),
+      dataVersionIsNumber: typeof dataVersion === "number",
+      tableInfoName: tableInfo[0].name,
+      quickCheck,
+      abs,
+      validBoolean,
+      optimizeAllowed,
+      analyzeAllowed,
+    };
+  }
+
   async exerciseNestedTransactions() {
     const storage = this.ctx.storage;
 

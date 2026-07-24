@@ -41,12 +41,21 @@ Upstream:
   remain open.
 - [x] `databaseSize` reports logical used SQLite bytes and tracks page
   allocation/reclamation without scanning user tables.
+- [x] user SQL cannot start transactions or savepoints; storage transactions
+  use a separate host-only control path.
+- [x] process/file-affecting pragmas such as `hard_heap_limit` and `page_size`
+  are denied, while Workerd's read-only/object/boolean pragma signatures are
+  allowlisted and validated.
+- [x] attached databases, temporary schema objects, unknown virtual-table
+  modules, and public SQLite introspection/extension functions are denied.
+- [x] FTS5/FTS5Vocab virtual tables, ordinary scalar functions, `data_version`,
+  `table_info`, `quick_check`, and valid boolean pragmas remain available.
 
 ## Remaining upstream groups
 
 - [ ] partial/streaming ingestion and syntax remainders.
 - [ ] duplicate column names and cursor lifetime/GC regressions.
-- [ ] pragma allowlists, SQLite functions, limits, and transaction rejection.
+- [ ] SQLite compound-query and other resource limits.
 - [ ] FTS5/FTS5Vocab and complex-query coverage.
 - [ ] bookmarks/sessions and I/O instrumentation.
 - [ ] foreign keys, check constraints, and critical-error rollback.

@@ -949,6 +949,9 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_sql_database_size).unwrap();
     let k = v8::String::new(scope, "__sql_database_size").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_transaction_control).unwrap();
+    let k = v8::String::new(scope, "__storage_transaction_control").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_log).unwrap();
     let k = v8::String::new(scope, "__log").unwrap();
     global.set(scope, k.into(), f.into());
@@ -2343,6 +2346,20 @@ fn op_sql_database_size(
         Err(error) => throw_storage_error(scope, "sql.databaseSize", error),
     }
 }
+fn op_storage_transaction_control(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let action = args.get(1).to_rust_string_lossy(scope);
+    let nested = args.get(2).boolean_value(scope);
+    let savepoint = args.get(3).to_rust_string_lossy(scope);
+    touch(&cell);
+    if let Err(error) = storage::transaction_control(&cell, &action, nested, &savepoint) {
+        throw_storage_error(scope, "transaction", error);
+    }
+}
 fn op_storage_delete(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -3245,20 +3262,20 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         _transactionStart() {
           const root = this._transactionRoot;
           const savepoint = "cells_tx_" + (++root._transactionSerial);
-          if (this._transactionDepth === 0) this.sql.exec("BEGIN IMMEDIATE");
-          else this.sql.exec("SAVEPOINT " + savepoint);
+          __storage_transaction_control(
+            this._scope, "start", this._transactionDepth > 0, savepoint,
+          );
           return savepoint;
         }
         _transactionCommit(savepoint) {
-          if (this._transactionDepth === 0) this.sql.exec("COMMIT");
-          else this.sql.exec("RELEASE " + savepoint);
+          __storage_transaction_control(
+            this._scope, "commit", this._transactionDepth > 0, savepoint,
+          );
         }
         _transactionRollback(savepoint) {
-          if (this._transactionDepth === 0) this.sql.exec("ROLLBACK");
-          else {
-            this.sql.exec("ROLLBACK TO " + savepoint);
-            this.sql.exec("RELEASE " + savepoint);
-          }
+          __storage_transaction_control(
+            this._scope, "rollback", this._transactionDepth > 0, savepoint,
+          );
         }
         _transactionView() {
           return new DurableObjectStorage(
