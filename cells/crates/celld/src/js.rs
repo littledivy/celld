@@ -2907,6 +2907,66 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         }
         get databaseSize() { return 0; }
       }
+      function __readStoredValue(scope, key, read) {
+        try {
+          return read();
+        } catch (error) {
+          const message = String(error && error.message || error);
+          if (!message.toLowerCase().includes("deserialize cloned data"))
+            throw error;
+          const contextual = new Error(
+            "actor storage deserialization failed; actorId = " +
+            scope + "; key = " + key + "; " + message,
+          );
+          contextual.cause = error;
+          throw contextual;
+        }
+      }
+      class SyncKvListIterator {
+        constructor(root, generation, entries) {
+          this._root = root;
+          this._generation = generation;
+          this._entries = entries;
+        }
+        [Symbol.iterator]() { return this; }
+        next() {
+          if (this._generation !== this._root._syncKvListGeneration) {
+            throw new Error(
+              "kv.list() iterator was invalidated because a new call to kv.list() was started. " +
+              "Only one kv.list() iterator can exist at a time.",
+            );
+          }
+          return this._entries.next();
+        }
+      }
+      class SyncKvStorage {
+        constructor(storage) {
+          this._storage = storage;
+          this._root = storage._transactionRoot;
+        }
+        get(key) {
+          key = String(key);
+          return __readStoredValue(
+            this._storage._scope, key,
+            () => __storage_get(this._storage._scope, key),
+          );
+        }
+        put(key, value) {
+          __storage_put(this._storage._scope, String(key), value);
+        }
+        delete(key) {
+          return __storage_delete(this._storage._scope, String(key));
+        }
+        list(options = {}) {
+          const generation = ++this._root._syncKvListGeneration;
+          const entries = __storage_list(
+            this._storage._scope, JSON.stringify(options),
+          );
+          return new SyncKvListIterator(
+            this._root, generation, entries.entries(),
+          );
+        }
+      }
       class DurableObjectStorage {
         constructor(scope, transactionRoot = null, transactionDepth = 0) {
           this._scope = scope;
@@ -2916,24 +2976,17 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           if (!transactionRoot) {
             this._transactionSerial = 0;
             this._transactionTail = Promise.resolve();
+            this._syncKvListGeneration = 0;
           }
+          this._kv = new SyncKvStorage(this);
         }
+        get kv() { return this._kv; }
         async get(k) {
-          try {
+          const key = Array.isArray(k) ? JSON.stringify(k) : String(k);
+          return __readStoredValue(this._scope, key, () => {
             if (Array.isArray(k)) return __storage_get_many(this._scope, k);
             return __storage_get(this._scope, k);
-          } catch (error) {
-            const message = String(error && error.message || error);
-            if (!message.toLowerCase().includes("deserialize cloned data"))
-              throw error;
-            const key = Array.isArray(k) ? JSON.stringify(k) : String(k);
-            const contextual = new Error(
-              "actor storage deserialization failed; actorId = " +
-              this._scope + "; key = " + key + "; " + message,
-            );
-            contextual.cause = error;
-            throw contextual;
-          }
+          });
         }
         async put(k, val) {
           if (typeof k === "string") {

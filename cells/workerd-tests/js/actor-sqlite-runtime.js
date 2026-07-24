@@ -5,6 +5,7 @@
 //   src/workerd/api/actor-state-test.c++
 //   src/workerd/api/actor-state-iocontext-test.c++
 //   src/workerd/api/tests/actor-kv-test.js
+//   src/workerd/api/tests/sync-kv-test.js
 //   src/workerd/server/actor-id-impl-test.c++
 //   src/workerd/api/tests/actor-stub-test.js
 //   src/workerd/api/tests/actor-alarms-name-test.js
@@ -167,6 +168,72 @@ export class RuntimeStorageDO {
     };
   }
 
+  exerciseSyncKv() {
+    const storage = this.ctx.storage;
+    const kv = storage.kv;
+    const missing = kv.get("foo");
+    kv.put("foo", 123);
+    kv.put("bar", "abc");
+    const forward = [...kv.list()];
+    const reverse = [...kv.list({ reverse: true })];
+
+    const invalidated = kv.list();
+    const current = kv.list();
+    let invalidationMessage = "";
+    try {
+      [...invalidated];
+    } catch (error) {
+      invalidationMessage = error.message;
+    }
+    const currentEntries = [...current];
+
+    kv.put("baz", false);
+    const prefix = [...kv.list({ prefix: "ba" })];
+    const limited = [...kv.list({ limit: 1 })];
+    const reverseLimited = [...kv.list({ limit: 1, reverse: true })];
+    const range = [...kv.list({ start: "b", end: "c" })];
+    const exclusiveEnd = [...kv.list({ start: "b", end: "baz" })];
+    const inclusiveStart = [...kv.list({ start: "bar", end: "c" })];
+    const startAfter = [...kv.list({ startAfter: "bar", end: "c" })];
+    const absentDelete = kv.delete("qux");
+    const presentDelete = kv.delete("bar");
+
+    try {
+      storage.transactionSync((transaction) => {
+        transaction.kv.put("rolled-back", { answer: 42 });
+        throw new Error("roll back sync kv");
+      });
+    } catch (error) {
+      if (error.message !== "roll back sync kv") throw error;
+    }
+
+    kv.put("clone", { map: new Map([["answer", 42]]) });
+    const clone = kv.get("clone");
+    clone.map.set("after-get", true);
+
+    return {
+      missing: missing ?? null,
+      foo: kv.get("foo"),
+      forward,
+      reverse,
+      invalidationMessage,
+      current: currentEntries,
+      prefix,
+      limited,
+      reverseLimited,
+      range,
+      exclusiveEnd,
+      inclusiveStart,
+      startAfter,
+      absentDelete,
+      presentDelete,
+      final: [...kv.list()],
+      rolledBack: kv.get("rolled-back") ?? null,
+      cloneAnswer: kv.get("clone").map.get("answer"),
+      cloneIsolated: !kv.get("clone").map.has("after-get"),
+    };
+  }
+
   async exerciseNestedTransactions() {
     const storage = this.ctx.storage;
 
@@ -289,6 +356,18 @@ export class RuntimeStorageDO {
   async readCorruptValue() {
     try {
       await this.ctx.storage.get("corrupt");
+      return { threw: false, message: "" };
+    } catch (error) {
+      return {
+        threw: true,
+        message: String(error && error.message || error),
+      };
+    }
+  }
+
+  readCorruptSyncValue() {
+    try {
+      this.ctx.storage.kv.get("corrupt");
       return { threw: false, message: "" };
     } catch (error) {
       return {

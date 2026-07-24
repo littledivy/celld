@@ -206,6 +206,41 @@ fn workerd_storage_contract_runs_through_raw_v8() {
 }
 
 #[test]
+fn workerd_sync_kv_contract_runs_through_raw_v8() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    assert_eq!(
+        rpc(&mut worker, &database.scope, "exerciseSyncKv"),
+        json!({
+            "missing": null,
+            "foo": 123,
+            "forward": [["bar", "abc"], ["foo", 123]],
+            "reverse": [["foo", 123], ["bar", "abc"]],
+            "invalidationMessage":
+                "kv.list() iterator was invalidated because a new call to kv.list() was started. \
+                 Only one kv.list() iterator can exist at a time.",
+            "current": [["bar", "abc"], ["foo", 123]],
+            "prefix": [["bar", "abc"], ["baz", false]],
+            "limited": [["bar", "abc"]],
+            "reverseLimited": [["foo", 123]],
+            "range": [["bar", "abc"], ["baz", false]],
+            "exclusiveEnd": [["bar", "abc"]],
+            "inclusiveStart": [["bar", "abc"], ["baz", false]],
+            "startAfter": [["baz", false]],
+            "absentDelete": false,
+            "presentDelete": true,
+            "final": [["baz", false], ["clone", {
+                "map": {},
+            }], ["foo", 123]],
+            "rolledBack": null,
+            "cloneAnswer": 42,
+            "cloneIsolated": true,
+        }),
+    );
+}
+
+#[test]
 fn workerd_durable_object_ids_and_stubs_match_namespace_contract() {
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);
@@ -445,6 +480,12 @@ fn workerd_storage_deserialization_errors_include_actor_and_key() {
     let message = result["message"].as_str().expect("error message");
     assert!(message.contains(&database.scope), "{message}");
     assert!(message.contains("corrupt"), "{message}");
+
+    let sync_result = rpc(&mut worker, &database.scope, "readCorruptSyncValue");
+    assert_eq!(sync_result["threw"], true);
+    let sync_message = sync_result["message"].as_str().expect("sync error message");
+    assert!(sync_message.contains(&database.scope), "{sync_message}");
+    assert!(sync_message.contains("corrupt"), "{sync_message}");
 }
 
 #[test]

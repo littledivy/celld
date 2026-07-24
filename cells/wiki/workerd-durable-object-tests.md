@@ -141,10 +141,15 @@ small companion/tail modules used exclusively by that suite.
   multi-key forms, `deleteAll()`, alarms, transactions, `sync()`, and emitted
   instrumentation spans. The storage API portion now passes through the
   raw-V8 test harness; instrumentation and the upstream runner shape remain.
-- [ ] `src/workerd/api/tests/sync-kv-test.{wd-test,js}` with
-  `sync-kv-instrumentation-test.js` — synchronous `ctx.storage.kv`, ordered
-  forward/reverse iteration and ranges, atomic rollback after critical errors,
-  and KV tracing metadata.
+- [x] `src/workerd/api/tests/sync-kv-test.{wd-test,js}` — synchronous
+  structured-clone get/put/delete, ordered forward/reverse iteration and
+  ranges, one-live-iterator invalidation, and transaction rollback pass through
+  raw V8. The current one-query/one-crossing list path eagerly materializes its
+  result; the bounded-memory native cursor remains a performance follow-up.
+  See
+  [`../workerd-tests/js/sync-kv-cases.md`](../workerd-tests/js/sync-kv-cases.md).
+- [ ] `src/workerd/api/tests/sync-kv-instrumentation-test.js` — Workerd's
+  streaming-tail KV spans and tags remain an observability gap.
 - [ ] `src/workerd/api/tests/stub-storage-test.{wd-test,js}` — storing and
   retrieving service stubs and Durable Object classes in DO KV, including
   use through facets and `ctx.props`.
