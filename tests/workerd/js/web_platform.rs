@@ -21,22 +21,20 @@ static NEXT_SUITE: AtomicU64 = AtomicU64::new(1);
 /// harness namespace itself has no `test`, so only upstream groups run.
 const RUNNER: &str = r#"
 import { exports as __selfExports } from "cloudflare:workers";
+const __groups = () => Object.keys(__selfExports).filter((name) => {
+  const group = __selfExports[name];
+  return group && typeof group.test === "function";
+});
 export class SuiteDO {
   constructor(ctx) { this.ctx = ctx; }
-  async run() {
-    const out = {};
-    for (const name of Object.keys(__selfExports)) {
-      const group = __selfExports[name];
-      if (!group || typeof group.test !== "function") continue;
-      try {
-        await group.test(null, {}, {});
-        out[name] = "pass";
-      } catch (error) {
-        const message = (error && error.message) || String(error);
-        out[name] = "FAIL: " + message;
-      }
+  groups() { return __groups(); }
+  async runGroup(name) {
+    try {
+      await __selfExports[name].test(null, {}, {});
+      return "pass";
+    } catch (error) {
+      return "FAIL: " + ((error && error.message) || String(error));
     }
-    return out;
   }
 }
 export default { fetch() { return new Response("ok"); } };
@@ -48,13 +46,39 @@ export default { fetch() { return new Response("ok"); } };
 /// would report green while testing nothing, which is how `node:assert`
 /// itself hid before it was implemented. Extend this as modules land.
 const REAL_MODULES: &[&str] = &[
-    "node:assert",
-    "node:assert/strict",
-    "node:timers/promises",
-    "node:test",
-    "node:events",
-    "node:util",
+    "assert",
+    "assert/strict",
+    "timers/promises",
+    "test",
+    "events",
+    "util",
 ];
+
+/// Refuse to run a suite that imports a module Cells only stubs. Bare and
+/// `node:`-prefixed specifiers are both checked: Workerd suites use each form,
+/// and a bare `util` would otherwise slip past.
+fn reject_stubbed_imports(source: &str) {
+    for line in source.lines() {
+        let line = line.trim_start();
+        if !line.starts_with("import") {
+            continue;
+        }
+        let Some(rest) = line.split(" from ").nth(1) else { continue };
+        let spec = rest.trim().trim_matches(|c| c == '\'' || c == '"' || c == ';');
+        // Relative imports and cloudflare: builtins are not node modules.
+        if spec.starts_with('.') || spec.starts_with("cloudflare:") {
+            continue;
+        }
+        let bare = spec.strip_prefix("node:").unwrap_or(spec);
+        if REAL_MODULES.contains(&bare) {
+            continue;
+        }
+        panic!(
+            "suite imports {spec}, which Cells only stubs — assertions from a \
+             stubbed module silently succeed. Implement it before porting.",
+        );
+    }
+}
 
 /// Some suites are shaped `export default { test() {…} }` rather than named
 /// groups. `exports` deliberately omits `default`, and the appended runner
@@ -76,25 +100,6 @@ fn hoist_default_export(source: &str) -> String {
     out
 }
 
-/// Refuse to run a suite that imports a module Cells only stubs.
-fn reject_stubbed_imports(source: &str) {
-    for line in source.lines() {
-        let line = line.trim_start();
-        if !line.starts_with("import") {
-            continue;
-        }
-        let Some(rest) = line.split(" from ").nth(1) else { continue };
-        let spec = rest.trim().trim_matches(|c| c == '\'' || c == '"' || c == ';');
-        if !spec.starts_with("node:") || REAL_MODULES.contains(&spec) {
-            continue;
-        }
-        panic!(
-            "suite imports {spec}, which Cells only stubs — assertions from a \
-             stubbed module silently succeed. Implement it before porting.",
-        );
-    }
-}
-
 /// Load one vendored suite and run every exported group.
 fn run_suite(source: &str) -> serde_json::Map<String, serde_json::Value> {
     reject_stubbed_imports(source);
@@ -110,26 +115,57 @@ fn run_suite(source: &str) -> serde_json::Map<String, serde_json::Value> {
         .expect("open suite database");
 
     let script = format!("{}\n{RUNNER}", hoist_default_export(source));
-    let mut worker = Worker::load(
-        &script,
-        "web-platform-suite",
-        &["SuiteDO".to_string()],
-        &[("NS".to_string(), "SuiteDO".to_string())],
-        &[],
-        None,
-        &[],
-        std::slice::from_ref(&scope),
-        "test-node",
-        &[],
-        false,
-    )
-    .expect("load web-platform suite");
+    let load = || {
+        Worker::load(
+            &script,
+            "web-platform-suite",
+            &["SuiteDO".to_string()],
+            &[("NS".to_string(), "SuiteDO".to_string())],
+            &[],
+            None,
+            &[],
+            std::slice::from_ref(&scope),
+            "test-node",
+            &[],
+            false,
+        )
+        .expect("load web-platform suite")
+    };
+    // Held in an Option so a failed group can drop its isolate *before* the
+    // replacement is created: V8 requires isolates to be dropped in reverse
+    // order of creation.
+    let mut worker = Some(load());
     let (_sender, receiver) = std::sync::mpsc::channel();
-    let raw = worker
-        .dispatch_rpc(&scope, "run", "[]", &receiver)
-        .expect("run web-platform suite");
-    let value: serde_json::Value =
-        serde_json::from_str(&raw).expect("suite result is JSON");
+    let names: Vec<String> = serde_json::from_str(
+        &worker
+            .as_mut()
+            .unwrap()
+            .dispatch_rpc(&scope, "groups", "[]", &receiver)
+            .expect("list suite groups"),
+    )
+    .expect("group list is JSON");
+
+    // One dispatch per group. A group that stalls or aborts the actor would
+    // otherwise take the whole suite with it and hide which one failed; on
+    // failure the worker is reloaded so later groups still run.
+    let mut results = serde_json::Map::new();
+    for name in names {
+        let args = serde_json::to_string(&[&name]).unwrap();
+        let dispatched = worker
+            .as_mut()
+            .unwrap()
+            .dispatch_rpc(&scope, "runGroup", &args, &receiver);
+        let status = match dispatched {
+            Ok(raw) => serde_json::from_str(&raw)
+                .unwrap_or(serde_json::Value::String(raw)),
+            Err(error) => {
+                worker.take();
+                worker = Some(load());
+                serde_json::Value::String(format!("FAIL: {error:#}"))
+            }
+        };
+        results.insert(name, status);
+    }
 
     drop(worker);
     storage::close(&scope);
@@ -138,7 +174,7 @@ fn run_suite(source: &str) -> serde_json::Map<String, serde_json::Value> {
     let _ = std::fs::remove_file(format!("{path}-wal"));
     let _ = std::fs::remove_file(format!("{path}-shm"));
 
-    value.as_object().expect("suite result is an object").clone()
+    results
 }
 
 /// Assert every group in `expected_pass` passed, and that the groups Cells is
@@ -253,6 +289,88 @@ fn workerd_blob_suite_runs_through_raw_v8() {
 /// `test2` fetches through `env.subrequest`; the harness runs suites with
 /// no service bindings. See `blob-cases.md`.
 const BLOB_KNOWN_FAILURES: &[&str] = &["test2"];
+
+#[test]
+fn workerd_fetch_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("fetch-test.js"));
+    // `fetchGen` needs Request/Response bodies built from (async) iterables,
+    // arrays of views and boxed strings; Cells stringifies them today.
+    check_suite(&results, &["fetchGen"]);
+}
+
+#[test]
+fn workerd_transform_streams_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("transform-streams-test.js"));
+    check_suite(&results, TRANSFORM_STREAMS_KNOWN_FAILURES);
+}
+
+/// Most need `IdentityTransformStream`, a Cloudflare stream extension Cells
+/// does not implement. The `sizeCallback*` pair are real errored-promise
+/// bugs. See `streams-cases.md`.
+const TRANSFORM_STREAMS_KNOWN_FAILURES: &[&str] = &[
+    "asyncErrorDuringFlush",
+    "asyncErrorDuringStart",
+    "asyncErrorDuringTransform",
+    "defaultIdentityTransform",
+    "delayTransform",
+    "differentTypesTransform",
+    "simpleTransform",
+    "sizeCallbackErrorAndThrowDoesNotUAF",
+    "sizeCallbackErrorDoesNotUAF",
+    "syncErrorDuringFlush",
+    "syncErrorDuringStart",
+    "syncErrorDuringTransform",
+    "transformCrashRegression",
+    "transformRoundtrip",
+    "writeBackpressure",
+];
+
+#[test]
+fn workerd_streams_js_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("streams-js-test.js"));
+    check_suite(&results, STREAMS_JS_KNOWN_FAILURES);
+}
+
+/// Cells has no BYOB/byte-stream support (no `ReadableByteStreamController`,
+/// reader mode 'byob' rejected), plus a set of real spec bugs in default
+/// stream and WritableStream semantics. See `streams-cases.md`.
+const STREAMS_JS_KNOWN_FAILURES: &[&str] = &[
+    "asyncIteratorGc",
+    "byobreaderRegression",
+    "highWaterMarkValidated",
+    "hwmDefault",
+    "jsStreamsObjectsNotConstructable",
+    "newReadableStreamControllerType",
+    "newReadableStreamSyncAlgorithmErrorsHandled",
+    "newWritableStreamAbortError",
+    "newWritableStreamCloseError",
+    "newWritableStreamStartError",
+    "queuingStrategies",
+    "readableGetDesiredSize",
+    "readableStreamAutoAllocateChunkSize",
+    "readableStreamByteRespond",
+    "readableStreamByteRespondWithNewView",
+    "readableStreamBytesEnqueueSubarray",
+    "readableStreamBytesMismatchedSizes",
+    "readableStreamBytesMismatchedViewTypes",
+    "readableStreamCancelReads",
+    "readableStreamDefaultClosePromise",
+    "readableStreamDefaultNoByob",
+    "readableStreamDefaultTee",
+    "readableStreamReferencesHold",
+    "readableStreamReleaseLock",
+    "sizeAlgorithmCalled",
+    "userStreamsGlobalsExist",
+    "writableStreamAbortedTwice",
+    "writableStreamAbortTiming",
+    "writableStreamAbortWhileWriting",
+    "writableStreamAbortWriteClosePending",
+    "writableStreamCloseThrowRejectsPromises",
+    "writableStreamPromisesResolvedInOrder",
+    "writableStreamReleaseLockWhileAborting",
+    "writableStreamWriterWithPendingAbort",
+    "writerDoubleClose",
+];
 
 /// `urlPattern*` need the `URLPattern` global, which Cells does not implement.
 /// `urlConstructorTests` runs the whole WPT URL corpus and stops at the first
