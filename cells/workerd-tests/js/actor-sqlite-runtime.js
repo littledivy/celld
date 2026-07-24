@@ -8,6 +8,7 @@
 //   src/workerd/api/tests/sync-kv-test.js
 //   src/workerd/api/tests/sql-restrict-names-test.js
 //   src/workerd/api/tests/sql-resizable-arraybuffer-test.js
+//   src/workerd/api/tests/sql-test.js
 //   src/workerd/server/actor-id-impl-test.c++
 //   src/workerd/api/tests/actor-stub-test.js
 //   src/workerd/api/tests/actor-alarms-name-test.js
@@ -315,6 +316,99 @@ export class RuntimeStorageDO {
       ),
       ordinaryLength: ordinaryBlob.length,
       ordinaryBytesMatch: ordinaryBlob.every((byte) => byte === 0xaa),
+    };
+  }
+
+  exerciseSqlCursorBasics() {
+    const sql = this.ctx.storage.sql;
+
+    const numberRows = [...sql.exec("SELECT 123")];
+    const rawCursor = sql.exec("SELECT 123");
+    const rawRows = [...rawCursor.raw()];
+    const singleBinding = sql.exec("SELECT ?", 456).one()["?"];
+    const multipleBindings = sql.exec("SELECT ? + ?", 123, 456).one()["? + ?"];
+
+    const blobCursor = sql.exec("SELECT x'ff' AS blob");
+    const blobValue = blobCursor.one().blob;
+
+    const manual = sql.exec(`
+      SELECT 1 AS value
+      UNION ALL SELECT 'foo' AS value
+      UNION ALL SELECT 3 AS value
+    `);
+    const manualRows = [
+      manual.next(),
+      manual.next(),
+      manual.next(),
+      manual.next(),
+    ];
+
+    const arrayCursor = sql.exec(
+      "SELECT 1 AS value UNION ALL SELECT 2 AS value",
+    );
+    const arrayRows = arrayCursor.toArray();
+    const remainingAfterArray = [...arrayCursor].length;
+
+    const oneCursor = sql.exec("SELECT 123 AS foo, 'abc' AS bar");
+    const oneRow = oneCursor.one();
+    const remainingAfterOne = [...oneCursor].length;
+
+    let multipleError = "";
+    try {
+      sql.exec("SELECT 1 AS value UNION ALL SELECT 2 AS value").one();
+    } catch (error) {
+      multipleError = error.message;
+    }
+    sql.exec("CREATE TABLE sql_cursor_empty (value INTEGER)");
+    let emptyError = "";
+    try {
+      sql.exec("SELECT * FROM sql_cursor_empty").one();
+    } catch (error) {
+      emptyError = error.message;
+    }
+    sql.exec("DROP TABLE sql_cursor_empty");
+
+    return {
+      numberRows,
+      rawRows,
+      rawRemaining: [...rawCursor].length,
+      singleBinding,
+      multipleBindings,
+      blobIsArrayBuffer: blobValue instanceof ArrayBuffer,
+      blobBytes: Array.from(new Uint8Array(blobValue)),
+      manualRows,
+      arrayRows,
+      remainingAfterArray,
+      oneRow,
+      remainingAfterOne,
+      multipleError,
+      emptyError,
+    };
+  }
+
+  exerciseSqlCursorCounters() {
+    const sql = this.ctx.storage.sql;
+    sql.exec("CREATE TABLE sql_cursor_counts (value INTEGER)");
+    const insert = sql.exec(
+      "INSERT INTO sql_cursor_counts VALUES (1), (2), (3)",
+    );
+    const select = sql.exec(
+      "SELECT value FROM sql_cursor_counts ORDER BY value",
+    );
+    const rowsRead = [select.rowsRead];
+    select.next();
+    rowsRead.push(select.rowsRead);
+    select.next();
+    rowsRead.push(select.rowsRead);
+    select.next();
+    rowsRead.push(select.rowsRead);
+    select.next();
+    rowsRead.push(select.rowsRead);
+
+    return {
+      insertRowsWritten: insert.rowsWritten,
+      selectRowsWritten: select.rowsWritten,
+      rowsRead,
     };
   }
 

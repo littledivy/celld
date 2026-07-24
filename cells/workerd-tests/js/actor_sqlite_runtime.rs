@@ -330,6 +330,54 @@ fn workerd_sql_copies_resizable_array_buffer_bindings_before_cursor_reads() {
 }
 
 #[test]
+fn workerd_sql_cursor_basics_match_object_raw_and_one_contracts() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    assert_eq!(
+        rpc(&mut worker, &database.scope, "exerciseSqlCursorBasics"),
+        json!({
+            "numberRows": [{"123": 123}],
+            "rawRows": [[123]],
+            "rawRemaining": 0,
+            "singleBinding": 456,
+            "multipleBindings": 579,
+            "blobIsArrayBuffer": true,
+            "blobBytes": [255],
+            "manualRows": [
+                {"done": false, "value": {"value": 1}},
+                {"done": false, "value": {"value": "foo"}},
+                {"done": false, "value": {"value": 3}},
+                {"done": true},
+            ],
+            "arrayRows": [{"value": 1}, {"value": 2}],
+            "remainingAfterArray": 0,
+            "oneRow": {"foo": 123, "bar": "abc"},
+            "remainingAfterOne": 0,
+            "multipleError":
+                "Expected exactly one result from SQL query, but got multiple results",
+            "emptyError":
+                "Expected exactly one result from SQL query, but got no results",
+        }),
+    );
+}
+
+#[test]
+fn workerd_sql_cursor_counters_are_per_statement_and_advance_with_iteration() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    assert_eq!(
+        rpc(&mut worker, &database.scope, "exerciseSqlCursorCounters"),
+        json!({
+            "insertRowsWritten": 3,
+            "selectRowsWritten": 0,
+            "rowsRead": [1, 2, 3, 3, 3],
+        }),
+    );
+}
+
+#[test]
 fn reserved_sql_objects_cannot_be_read_mutated_or_dropped() {
     let database = TestDatabase::new();
     storage::close(&database.scope);

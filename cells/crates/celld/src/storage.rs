@@ -259,6 +259,12 @@ fn vref_to_json(v: rusqlite::types::ValueRef) -> serde_json::Value {
     }
 }
 
+fn total_changes(connection: &Connection) -> u64 {
+    // SAFETY: `handle()` belongs to this live connection and SQLite only reads
+    // its monotonically increasing completed-write counter.
+    unsafe { rusqlite::ffi::sqlite3_total_changes64(connection.handle()) as u64 }
+}
+
 pub enum StoredValue {
     LegacyJson(String),
     V8(Vec<u8>),
@@ -285,9 +291,14 @@ pub fn sql_exec(
     binds: &[serde_json::Value],
 ) -> Result<(Vec<String>, Vec<Vec<serde_json::Value>>, u64), String> {
     let run = with(scope, |c| {
+        let changes_before = total_changes(c);
         if binds.is_empty() && query.matches(';').count() > 1 {
             c.execute_batch(query).map_err(|e| e.to_string())?;
-            return Ok((Vec::new(), Vec::new(), c.changes()));
+            return Ok((
+                Vec::new(),
+                Vec::new(),
+                total_changes(c).saturating_sub(changes_before),
+            ));
         }
         let mut stmt = c.prepare(query).map_err(|e| e.to_string())?;
         let cols: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
@@ -302,7 +313,13 @@ pub fn sql_exec(
             }
             out.push(r);
         }
-        Ok((cols, out, c.changes()))
+        drop(rows);
+        drop(stmt);
+        Ok((
+            cols,
+            out,
+            total_changes(c).saturating_sub(changes_before),
+        ))
     });
     run.unwrap_or_else(|| Err(format!("no db for {scope}")))
 }

@@ -2935,22 +2935,48 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           if (res.error) throw new Error("SQL error: " + res.error);
           const decode = (value) => value && typeof value === "object" &&
             Array.isArray(value.__celld_bytes)
-            ? Uint8Array.from(value.__celld_bytes)
+            ? Uint8Array.from(value.__celld_bytes).buffer
             : value;
           this.columns = res.columns;
           this._rows = res.rows.map((row) => row.map(decode));
-          this.rowsRead = res.rows.length; this.rowsWritten = Number(res.rowsWritten || 0);
+          this._rowCount = this._rows.length;
+          this._index = 0;
+          // Workerd's cursor has already stepped one row ahead when returned.
+          this.rowsRead = Math.min(1, this._rowCount);
+          this.rowsWritten = Number(res.rowsWritten || 0);
         }
         _obj(r) { const o = {}; for (let i = 0; i < this.columns.length; i++) o[this.columns[i]] = r[i]; return o; }
-        toArray() { return this._rows.map((r) => this._obj(r)); }
-        one() {
-          if (this._rows.length !== 1) throw new Error("exec expected one row, got " + this._rows.length);
-          return this._obj(this._rows[0]);
+        _nextRaw() {
+          if (this._index >= this._rowCount) return { done: true };
+          const index = this._index++;
+          const value = this._rows[index];
+          // Release consumed rows even if the cursor itself remains reachable.
+          this._rows[index] = null;
+          this.rowsRead = Math.min(this._index + 1, this._rowCount);
+          return { done: false, value };
         }
-        *raw() { for (const r of this._rows) yield r; }
+        toArray() { return Array.from(this); }
+        one() {
+          const first = this.next();
+          if (first.done)
+            throw new Error("Expected exactly one result from SQL query, but got no results");
+          if (!this.next().done)
+            throw new Error("Expected exactly one result from SQL query, but got multiple results");
+          return first.value;
+        }
+        *raw() {
+          while (true) {
+            const result = this._nextRaw();
+            if (result.done) return;
+            yield result.value;
+          }
+        }
         get columnNames() { return this.columns; }
-        next() { const v = this._rows.shift(); return v ? { done: false, value: this._obj(v) } : { done: true }; }
-        [Symbol.iterator]() { return this.toArray()[Symbol.iterator](); }
+        next() {
+          const result = this._nextRaw();
+          return result.done ? result : { done: false, value: this._obj(result.value) };
+        }
+        [Symbol.iterator]() { return this; }
       }
       class SqlStorage {
         constructor(scope) { this._scope = scope; }

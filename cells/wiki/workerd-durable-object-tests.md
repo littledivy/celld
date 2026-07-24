@@ -158,7 +158,10 @@ small companion/tail modules used exclusively by that suite.
   the main JS SQL conformance/regression suite: result types, cursors, raw
   rows, parameters/blobs, schema and transactions, ingest/prepare, foreign
   keys, limits, bookmarks/sessions, storage integration, critical errors,
-  use-after-free regressions, and instrumentation.
+  use-after-free regressions, and instrumentation. Basic object/raw/blob cursor
+  behavior, consumptive O(1) iteration, `one()`, and per-cursor row counters
+  now pass through raw V8; native SQL result streaming remains open. See
+  [`../workerd-tests/js/sql-test-cases.md`](../workerd-tests/js/sql-test-cases.md).
 - [x] `src/workerd/api/tests/sql-restrict-names-test.{wd-test,js}` — SQLite's
   authorizer rejects reserved `_cf_` tables, views, indexes, triggers, and
   virtual tables case-insensitively, including quoted names and access to
