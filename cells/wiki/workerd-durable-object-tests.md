@@ -58,11 +58,11 @@ rather than being executed directly.
   [`../workerd-tests/cpp-ports/actor-cache-cases.md`](../workerd-tests/cpp-ports/actor-cache-cases.md).
   Run by `cargo test -p celld`.
 - [ ] `src/workerd/io/actor-sqlite-test.c++` (3,262 lines; 97 cases) — port in
-  progress: 16 direct Rust tests and 10 raw-`rusty_v8` integration tests cover
-  the portable behavior through upstream case 52, including JS KV/list
-  operations, nested transactions, compatibility-controlled `deleteAll()`,
-  and alarm-handler transaction cleanup. Case-level coverage, pending
-  prerequisites, and Workerd-only scheduler skips are tracked in
+  progress: 19 direct Rust tests and 11 raw-`rusty_v8` integration tests cover
+  its portable behavior, including JS KV/list operations, nested transactions,
+  compatibility-controlled `deleteAll()`, alarm-handler transaction cleanup,
+  and counted versus infrastructure retry limits. All 97 upstream cases are
+  classified; Workerd-only scheduler/output-gate skips are tracked in
   [`../workerd-tests/cpp-ports/actor-sqlite-cases.md`](../workerd-tests/cpp-ports/actor-sqlite-cases.md).
   Remaining areas include persistence ordering, nested rollback,
   `allowUnconfirmed`, output gates, `sync()`, and alarm abandonment.

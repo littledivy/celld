@@ -244,6 +244,35 @@ fn workerd_deferred_alarm_transactions_run_through_raw_v8() {
     assert_eq!(storage::get_alarm(&database.scope), Some(3000));
 }
 
+#[test]
+fn workerd_user_alarm_failures_count_toward_retry_limit() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+    let (_sender, receiver) = std::sync::mpsc::channel();
+    let args = serde_json::to_string(&json!(["fail"])).unwrap();
+
+    worker
+        .dispatch_rpc(&database.scope, "configureAlarm", &args, &receiver)
+        .expect("configure failing alarm");
+    for _ in 0..=6 {
+        let (scheduled_at, retry) =
+            storage::due_alarm_entry(&database.scope, i64::MAX).expect("alarm scheduled");
+        storage::begin_alarm_handler(&database.scope, scheduled_at);
+        let error = worker
+            .fire_alarm(&database.scope, retry, &receiver)
+            .expect_err("alarm handler rejects");
+        assert!(error.counts_against_limit());
+        storage::finish_alarm_handler_with_retry_policy(
+            &database.scope,
+            false,
+            scheduled_at,
+            error.counts_against_limit(),
+        );
+    }
+
+    assert_eq!(storage::get_alarm(&database.scope), None);
+}
+
 fn assert_delete_all_during_alarm(delete_all_deletes_alarm: bool) {
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, delete_all_deletes_alarm);

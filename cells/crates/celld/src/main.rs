@@ -223,8 +223,19 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                                 storage::finish_alarm_handler(&sc, true, now);
                             }
                             Err(e) => {
-                                warn!(%e, cell = %sc, "alarm failed; backing off");
-                                storage::finish_alarm_handler(&sc, false, now);
+                                let counts_against_limit = e.counts_against_limit();
+                                warn!(
+                                    %e,
+                                    cell = %sc,
+                                    counts_against_limit,
+                                    "alarm failed; backing off",
+                                );
+                                storage::finish_alarm_handler_with_retry_policy(
+                                    &sc,
+                                    false,
+                                    now,
+                                    counts_against_limit,
+                                );
                             }
                         }
                     }

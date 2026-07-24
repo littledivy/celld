@@ -559,6 +559,44 @@ pub struct Worker {
     fetch: v8::Global<v8::Function>,
 }
 
+#[derive(Debug)]
+pub struct AlarmRunError {
+    source: anyhow::Error,
+    counts_against_limit: bool,
+}
+
+impl AlarmRunError {
+    fn infrastructure(source: anyhow::Error) -> Self {
+        Self {
+            source,
+            counts_against_limit: false,
+        }
+    }
+
+    fn user(source: anyhow::Error) -> Self {
+        Self {
+            source,
+            counts_against_limit: true,
+        }
+    }
+
+    pub fn counts_against_limit(&self) -> bool {
+        self.counts_against_limit
+    }
+}
+
+impl std::fmt::Display for AlarmRunError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(formatter)
+    }
+}
+
+impl std::error::Error for AlarmRunError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.source()
+    }
+}
+
 impl Worker {
     /// Compile the worker module, wire the DO harness, and extract the entry
     /// `fetch`. `do_classes` come from the manifest; `bindings` maps a binding
@@ -629,7 +667,8 @@ impl Worker {
     /// Fire the DO's alarm() handler for `scope`. Returns Ok on success, Err if
     /// the handler threw (caller retries per the at-least-once contract).
     pub fn fire_alarm(&mut self, scope: &str, retry: i64,
-                      rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<()> {
+                      rx: &std::sync::mpsc::Receiver<CellJob>)
+                      -> std::result::Result<(), AlarmRunError> {
         let context_g = self.context.clone();
         v8::scope!(let hs, &mut self.isolate);
         let context = v8::Local::new(hs, context_g);
@@ -639,16 +678,18 @@ impl Worker {
         let global = context.global(tc);
         let key = v8::String::new(tc, "__fireAlarm").unwrap();
         let f: v8::Local<v8::Function> = global.get(tc, key.into())
-            .ok_or_else(|| anyhow!("no __fireAlarm"))?.try_into().map_err(|_| anyhow!("not fn"))?;
+            .ok_or_else(|| AlarmRunError::infrastructure(anyhow!("no __fireAlarm")))?
+            .try_into()
+            .map_err(|_| AlarmRunError::infrastructure(anyhow!("__fireAlarm is not a function")))?;
         let sc = v8::String::new(tc, scope).unwrap();
         let rc = v8::Number::new(tc, retry as f64);
         let recv = v8::undefined(tc).into();
-        begin_event_context(tc)?;
+        begin_event_context(tc).map_err(AlarmRunError::infrastructure)?;
         let Some(ret) = f.call(tc, recv, &[sc.into(), rc.into()]) else {
             let _ = end_event_context(tc);
-            return Err(anyhow!("alarm threw: {}", exc!(tc)));
+            return Err(AlarmRunError::user(anyhow!("alarm threw: {}", exc!(tc))));
         };
-        run_event_value(tc, ret, Some(rx))?;
+        run_event_value(tc, ret, Some(rx)).map_err(AlarmRunError::user)?;
         Ok(())
     }
 

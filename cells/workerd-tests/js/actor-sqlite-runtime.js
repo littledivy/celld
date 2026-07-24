@@ -230,7 +230,11 @@ export class RuntimeStorageDO {
   async alarm() {
     const storage = this.ctx.storage;
     const observed = await storage.getAlarm();
-    if (await storage.get("alarmMode") === "rearm") {
+    const mode = await storage.get("alarmMode");
+    if (mode === "fail") {
+      throw new Error("user alarm failure");
+    }
+    if (mode === "rearm") {
       await storage.setAlarm(654321);
     }
     await storage.put("alarmObserved", observed === null ? "null" : observed);

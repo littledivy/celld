@@ -35,20 +35,27 @@ fn schema(c: &Connection) -> anyhow::Result<()> {
     c.execute(
         "CREATE TABLE IF NOT EXISTS alarms \
          (scope TEXT PRIMARY KEY, at_ms INTEGER, retry INTEGER DEFAULT 0, \
+          counted_retry INTEGER NOT NULL DEFAULT 0, \
           generation INTEGER NOT NULL DEFAULT 0)",
         [],
     )?;
-    let has_generation = {
+    let alarm_columns = {
         let mut statement = c.prepare("PRAGMA table_info(alarms)")?;
         let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
-        columns
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .iter()
-            .any(|column| column == "generation")
+        columns.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    if !has_generation {
+    if !alarm_columns.iter().any(|column| column == "generation") {
         c.execute(
             "ALTER TABLE alarms ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !alarm_columns
+        .iter()
+        .any(|column| column == "counted_retry")
+    {
+        c.execute(
+            "ALTER TABLE alarms ADD COLUMN counted_retry INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
@@ -441,9 +448,10 @@ impl KvTransaction<'_> {
 
     pub fn set_alarm(&self, at_ms: i64) -> anyhow::Result<()> {
         self.transaction.execute(
-            "INSERT INTO alarms(scope,at_ms,retry,generation) VALUES(?1,?2,0,random()) \
+            "INSERT INTO alarms(scope,at_ms,retry,counted_retry,generation) \
+             VALUES(?1,?2,0,0,random()) \
              ON CONFLICT(scope) DO UPDATE SET \
-               at_ms=excluded.at_ms, retry=0, generation=random()",
+               at_ms=excluded.at_ms, retry=0, counted_retry=0, generation=random()",
             rusqlite::params![self.scope, at_ms],
         )?;
         Ok(())
@@ -538,9 +546,10 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
 pub fn set_alarm(scope: &str, at_ms: i64) {
     with(scope, |c| {
         c.execute(
-            "INSERT INTO alarms(scope,at_ms,retry,generation) VALUES(?1,?2,0,random()) \
+            "INSERT INTO alarms(scope,at_ms,retry,counted_retry,generation) \
+             VALUES(?1,?2,0,0,random()) \
              ON CONFLICT(scope) DO UPDATE SET \
-               at_ms=excluded.at_ms, retry=0, generation=random()",
+               at_ms=excluded.at_ms, retry=0, counted_retry=0, generation=random()",
             rusqlite::params![scope, at_ms],
         )
     });
@@ -617,6 +626,15 @@ pub fn begin_alarm_handler(scope: &str, fired_at_ms: i64) {
 /// a failed handler reschedules it. Any alarm explicitly changed by the
 /// handler wins over automatic cleanup or retry.
 pub fn finish_alarm_handler(scope: &str, succeeded: bool, now_ms: i64) {
+    finish_alarm_handler_with_retry_policy(scope, succeeded, now_ms, true);
+}
+
+pub fn finish_alarm_handler_with_retry_policy(
+    scope: &str,
+    succeeded: bool,
+    now_ms: i64,
+    retry_counts_against_limit: bool,
+) {
     let active = ACTIVE_ALARMS.with(|alarms| alarms.borrow_mut().remove(scope));
     let Some(active) = active else {
         return;
@@ -633,7 +651,7 @@ pub fn finish_alarm_handler(scope: &str, succeeded: bool, now_ms: i64) {
             )
         });
     } else {
-        bump_alarm(scope, now_ms);
+        bump_alarm_with_policy(scope, now_ms, retry_counts_against_limit);
     }
 }
 
@@ -647,20 +665,27 @@ pub fn clear_alarm_if_due(scope: &str, fired_at_ms: i64) {
     });
 }
 
-/// Reschedule a failed alarm with exponential backoff (2s,4s,…), up to 6.
-pub fn bump_alarm(scope: &str, now_ms: i64) {
+pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bool) {
     with(scope, |c| {
-        let retry: i64 = c
-            .query_row("SELECT retry FROM alarms WHERE scope=?1", [scope], |r| {
-                r.get(0)
-            })
-            .unwrap_or(0);
-        if retry >= 6 {
+        let (retry, counted_retry): (i64, i64) = c
+            .query_row(
+                "SELECT retry,counted_retry FROM alarms WHERE scope=?1",
+                [scope],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+        if counts_against_limit && counted_retry >= 6 {
             let _ = c.execute("DELETE FROM alarms WHERE scope=?1", [scope]);
         } else {
+            let backoff_shift = retry.clamp(0, 6) as u32;
             let _ = c.execute(
-                "UPDATE alarms SET at_ms=?2, retry=retry+1 WHERE scope=?1",
-                rusqlite::params![scope, now_ms + 2000 * (1 << retry)],
+                "UPDATE alarms SET at_ms=?2, retry=retry+1, \
+                   counted_retry=counted_retry+?3 WHERE scope=?1",
+                rusqlite::params![
+                    scope,
+                    now_ms.saturating_add(2000 * (1_i64 << backoff_shift)),
+                    i64::from(counts_against_limit),
+                ],
             );
         }
     });
