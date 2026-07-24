@@ -362,6 +362,40 @@ fn required_env(name: &str) -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::anyhow!("{name} is required to start celld"))
 }
 
+/// Durable Object namespace bindings from the deployed metadata.
+fn worker_do_bindings(manifest: &Manifest) -> Vec<(String, String)> {
+    manifest.raw_metadata
+        .get("bindings").and_then(|v| v.as_array())
+        .map(|a| a.iter()
+            .filter(|b| b.get("type").and_then(|t| t.as_str())
+                == Some("durable_object_namespace"))
+            .filter_map(|b| Some((
+                b.get("name")?.as_str()?.to_string(),
+                b.get("class_name")?.as_str()?.to_string())))
+        .collect())
+        .unwrap_or_default()
+}
+
+/// R2 bucket bindings from the deployed metadata.
+fn worker_r2_bindings(manifest: &Manifest) -> Vec<String> {
+    manifest.raw_metadata
+        .get("bindings").and_then(|v| v.as_array())
+        .map(|a| a.iter()
+            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("r2_bucket"))
+            .filter_map(|b| b.get("name")?.as_str().map(str::to_string))
+        .collect())
+        .unwrap_or_default()
+}
+
+/// The AI binding from the deployed metadata, if any.
+fn worker_ai_binding(manifest: &Manifest) -> Option<String> {
+    manifest.raw_metadata
+        .get("bindings").and_then(|v| v.as_array())
+        .and_then(|a| a.iter()
+            .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("ai"))
+            .and_then(|b| b.get("name")?.as_str().map(str::to_string)))
+}
+
 /// `[[services]]` from the deployed metadata: (binding name, target script).
 /// Wrangler emits these as bindings of type "service" with a `service` field.
 fn worker_services(
@@ -1406,22 +1440,8 @@ async fn async_main() -> anyhow::Result<()> {
     let litestream = std::env::var("LITESTREAM_BIN").unwrap_or_else(|_| "litestream".into());
     let watch = std::env::var("CELLS_WATCH").unwrap_or_else(|_| "/tmp/celld-watch".into());
     let repl = Arc::new(replication::NodeRepl::start(&litestream, &watch, &bucket, &endpoint)?);
-    let bindings: Vec<(String, String)> = manifest.raw_metadata
-        .get("bindings").and_then(|v| v.as_array())
-        .map(|a| a.iter()
-            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("durable_object_namespace"))
-            .filter_map(|b| Some((
-                b.get("name")?.as_str()?.to_string(),
-                b.get("class_name")?.as_str()?.to_string())))
-        .collect())
-        .unwrap_or_default();
-    let mut r2_bindings: Vec<String> = manifest.raw_metadata
-        .get("bindings").and_then(|v| v.as_array())
-        .map(|a| a.iter()
-            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("r2_bucket"))
-            .filter_map(|b| b.get("name")?.as_str().map(str::to_string))
-        .collect())
-        .unwrap_or_default();
+    let bindings = worker_do_bindings(&manifest);
+    let mut r2_bindings = worker_r2_bindings(&manifest);
     if let Ok(names) = std::env::var("CELLS_R2_BINDINGS") {
         for name in names.split(',').map(str::trim).filter(|name| !name.is_empty()) {
             if !r2_bindings.iter().any(|binding| binding == name) {
@@ -1429,11 +1449,7 @@ async fn async_main() -> anyhow::Result<()> {
             }
         }
     }
-    let ai_binding = manifest.raw_metadata
-        .get("bindings").and_then(|v| v.as_array())
-        .and_then(|a| a.iter()
-            .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("ai"))
-            .and_then(|b| b.get("name")?.as_str().map(str::to_string)))
+    let ai_binding = worker_ai_binding(&manifest)
         .or_else(|| std::env::var("CELLS_AI_BINDING").ok())
         .or_else(|| std::env::var_os("CELLS_AI_URL").map(|_| "AI".to_string()));
     let vars = worker_vars(&manifest);
@@ -1498,23 +1514,41 @@ async fn async_main() -> anyhow::Result<()> {
         info!(%node, cell = %sc, epoch, "acquired + activated");
     }
 
-    // Service-binding router. Each distinct target script is loaded from the
-    // same bucket and gets its own small pool in this process, so
+    // Service-binding co-hosting. Every script reachable through [[services]]
+    // is loaded from the same bucket and gets its own pool in this process, so
     // `env.NAME.fetch()` is a local isolate call rather than a network hop.
-    // One level only: a target's own service bindings are not resolved yet.
+    // Resolution is breadth-first over the whole graph: a target's own service
+    // bindings are resolved too, otherwise `env.OTHER` inside it would be
+    // silently undefined. `visited` breaks cycles (A->B->A is legal at runtime
+    // — it is just a nested fetch — but must not loop while loading) and
+    // CELLS_MAX_COHOSTED bounds how many isolates one manifest can pull in.
+    let max_cohosted: usize = std::env::var("CELLS_MAX_COHOSTED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
     let mut service_pools: HashMap<String, Arc<WorkerPool>> = HashMap::new();
-    for target in services
+    let mut visited: std::collections::BTreeSet<String> =
+        [manifest.script_name.clone()].into_iter().collect();
+    let mut queue: std::collections::VecDeque<String> = services
         .iter()
-        .map(|(_, script, _)| script)
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        if *target == manifest.script_name {
+        .map(|(_, script, _)| script.clone())
+        .collect();
+    while let Some(target) = queue.pop_front() {
+        if target == manifest.script_name {
             // A self-binding needs no second config; reuse the primary pool.
-            service_pools.insert(target.clone(), workers.clone());
+            service_pools.insert(target, workers.clone());
+            continue;
+        }
+        if !visited.insert(target.clone()) {
+            continue; // already co-hosted, or currently being loaded
+        }
+        if service_pools.len() >= max_cohosted {
+            warn!(script = %target, max = max_cohosted,
+                "service binding co-hosting limit reached; calls will fail");
             continue;
         }
         let (target_manifest, target_src, target_text) =
-            match load_deploy(&c, &bucket, target).await {
+            match load_deploy(&c, &bucket, &target).await {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     warn!(%error, script = %target,
@@ -1522,25 +1556,33 @@ async fn async_main() -> anyhow::Result<()> {
                     continue;
                 }
             };
+        // A co-hosted target keeps its own bindings. Handing it empty vectors
+        // would silently strip its Durable Object namespaces and R2 buckets,
+        // so `env.NS` inside it would be undefined.
+        let target_services = worker_services(&target_manifest);
+        for (_, next, _) in &target_services {
+            queue.push_back(next.clone());
+        }
         let target_config = Arc::new(js::WorkerConfig::new(
             target_src,
             target_manifest.script_name.clone(),
             target_manifest.do_classes.clone(),
-            Vec::new(),
-            Vec::new(),
-            None,
+            worker_do_bindings(&target_manifest),
+            worker_r2_bindings(&target_manifest),
+            worker_ai_binding(&target_manifest),
             worker_vars(&target_manifest),
             node.clone(),
             target_text,
             crate::delete_all_deletes_alarm(&target_manifest.raw_metadata),
-        ));
+        ).with_services(target_services));
         let pool = Arc::new(WorkerPool {
             txs: (0..2).map(|_| spawn_worker_with(target_config.clone())).collect(),
             next: AtomicUsize::new(0),
         });
         info!(script = %target, "co-hosted service binding target");
-        service_pools.insert(target.clone(), pool);
+        service_pools.insert(target, pool);
     }
+
     // Entrypoint RPC over a service binding, routed to the same pools.
     let (rtx, mut rrx) = tokio::sync::mpsc::unbounded_channel::<js::SvcRpcReq>();
     js::set_svc_rpc_tx(rtx);
