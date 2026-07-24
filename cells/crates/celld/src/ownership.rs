@@ -12,10 +12,16 @@ use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client;
 use serde::{Deserialize, Serialize};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tracing::{info, warn};
 
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -44,7 +50,37 @@ pub struct NodeLease {
     last_ok: Instant,
 }
 
-async fn read<T: for<'de> Deserialize<'de>>(c: &Client, bucket: &str, key: &str) -> anyhow::Result<Option<(T, String)>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseLifecycleMode {
+    Continuous,
+    Shadow,
+    Lazy,
+}
+
+pub struct NodeLeaseManager {
+    c: Client,
+    bucket: String,
+    node: String,
+    addr: String,
+    ttl_ms: u64,
+    linger: Duration,
+    mode: LeaseLifecycleMode,
+    active_cells: AtomicUsize,
+    last_inactive: Mutex<Instant>,
+    shadow_release_reported: AtomicBool,
+    lease: tokio::sync::Mutex<Option<NodeLease>>,
+}
+
+pub struct ActivationPermit {
+    manager: Arc<NodeLeaseManager>,
+    committed: bool,
+}
+
+async fn read<T: for<'de> Deserialize<'de>>(
+    c: &Client,
+    bucket: &str,
+    key: &str,
+) -> anyhow::Result<Option<(T, String)>> {
     match c.get_object().bucket(bucket).key(key).send().await {
         Ok(o) => {
             let etag = o.e_tag().unwrap_or_default().to_string();
@@ -58,29 +94,75 @@ async fn read<T: for<'de> Deserialize<'de>>(c: &Client, bucket: &str, key: &str)
 
 impl NodeLease {
     /// Acquire (or take over a stale) node lease.
-    pub async fn acquire(c: &Client, bucket: &str, node: &str, addr: &str, ttl_ms: u64) -> anyhow::Result<NodeLease> {
+    pub async fn acquire(
+        c: &Client,
+        bucket: &str,
+        node: &str,
+        addr: &str,
+        ttl_ms: u64,
+    ) -> anyhow::Result<NodeLease> {
         let key = format!("nodes/{node}.json");
-        let rec = NodeRec { node: node.into(), expires_ms: now_ms() + ttl_ms, addr: addr.into() };
+        let rec = NodeRec {
+            node: node.into(),
+            expires_ms: now_ms() + ttl_ms,
+            addr: addr.into(),
+        };
         let body = || ByteStream::from(serde_json::to_vec(&rec).unwrap());
         // create-if-absent, else overwrite our own (nodes are singletons by id)
         let etag = match read::<NodeRec>(c, bucket, &key).await? {
-            None => c.put_object().bucket(bucket).key(&key).if_none_match("*").body(body()).send().await
+            None => c
+                .put_object()
+                .bucket(bucket)
+                .key(&key)
+                .if_none_match("*")
+                .body(body())
+                .send()
+                .await
                 .map(|r| r.e_tag().unwrap_or_default().to_string())
                 .map_err(|_| anyhow::anyhow!("node lease create race"))?,
-            Some((_, etag)) => c.put_object().bucket(bucket).key(&key).if_match(&etag).body(body()).send().await
+            Some((_, etag)) => c
+                .put_object()
+                .bucket(bucket)
+                .key(&key)
+                .if_match(&etag)
+                .body(body())
+                .send()
+                .await
                 .map(|r| r.e_tag().unwrap_or_default().to_string())?,
         };
-        Ok(NodeLease { c: c.clone(), bucket: bucket.into(), node: node.into(), addr: addr.into(),
-                       ttl_ms, etag, last_ok: Instant::now() })
+        Ok(NodeLease {
+            c: c.clone(),
+            bucket: bucket.into(),
+            node: node.into(),
+            addr: addr.into(),
+            ttl_ms,
+            etag,
+            last_ok: Instant::now(),
+        })
     }
 
     pub async fn renew(&mut self) -> anyhow::Result<bool> {
         let key = format!("nodes/{}.json", self.node);
-        let rec = NodeRec { node: self.node.clone(), expires_ms: now_ms() + self.ttl_ms, addr: self.addr.clone() };
-        match self.c.put_object().bucket(&self.bucket).key(&key).if_match(&self.etag)
-            .body(ByteStream::from(serde_json::to_vec(&rec)?)).send().await
+        let rec = NodeRec {
+            node: self.node.clone(),
+            expires_ms: now_ms() + self.ttl_ms,
+            addr: self.addr.clone(),
+        };
+        match self
+            .c
+            .put_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .if_match(&self.etag)
+            .body(ByteStream::from(serde_json::to_vec(&rec)?))
+            .send()
+            .await
         {
-            Ok(r) => { self.etag = r.e_tag().unwrap_or_default().into(); self.last_ok = Instant::now(); Ok(true) }
+            Ok(r) => {
+                self.etag = r.e_tag().unwrap_or_default().into();
+                self.last_ok = Instant::now();
+                Ok(true)
+            }
             Err(SdkError::ServiceError(e)) if e.raw().status().as_u16() == 412 => Ok(false), // someone else took our id
             Err(e) => Err(e.into()),
         }
@@ -92,6 +174,154 @@ impl NodeLease {
     }
 }
 
+impl NodeLeaseManager {
+    pub async fn start(
+        c: &Client,
+        bucket: &str,
+        node: &str,
+        addr: &str,
+        ttl_ms: u64,
+        linger_ms: u64,
+        mode: LeaseLifecycleMode,
+    ) -> anyhow::Result<Arc<Self>> {
+        let manager = Arc::new(Self {
+            c: c.clone(),
+            bucket: bucket.to_string(),
+            node: node.to_string(),
+            addr: addr.to_string(),
+            ttl_ms,
+            linger: Duration::from_millis(linger_ms),
+            mode,
+            active_cells: AtomicUsize::new(0),
+            last_inactive: Mutex::new(Instant::now()),
+            shadow_release_reported: AtomicBool::new(false),
+            lease: tokio::sync::Mutex::new(None),
+        });
+        if mode != LeaseLifecycleMode::Lazy {
+            manager.ensure_lease().await?;
+        }
+        tokio::spawn(manager.clone().renewal_loop());
+        Ok(manager)
+    }
+
+    /// Reserve the node lease before attempting cell ownership. Dropping an
+    /// uncommitted permit rolls the reservation back; committing it keeps one
+    /// active-cell reference until hibernation completes durably.
+    pub async fn begin_activation(self: &Arc<Self>) -> anyhow::Result<ActivationPermit> {
+        self.active_cells.fetch_add(1, Ordering::SeqCst);
+        self.shadow_release_reported.store(false, Ordering::Relaxed);
+        if let Err(error) = self.ensure_lease().await {
+            self.release_reference();
+            return Err(error);
+        }
+        Ok(ActivationPermit {
+            manager: self.clone(),
+            committed: false,
+        })
+    }
+
+    pub fn release_cell(&self) {
+        self.release_reference();
+    }
+
+    async fn ensure_lease(&self) -> anyhow::Result<()> {
+        let mut lease = self.lease.lock().await;
+        if lease.is_none() {
+            *lease = Some(
+                NodeLease::acquire(&self.c, &self.bucket, &self.node, &self.addr, self.ttl_ms)
+                    .await?,
+            );
+            info!(
+                node = %self.node,
+                mode = ?self.mode,
+                "acquired node lease"
+            );
+        }
+        Ok(())
+    }
+
+    fn release_reference(&self) {
+        let previous = self.active_cells.fetch_sub(1, Ordering::SeqCst);
+        assert!(previous > 0, "node lease active-cell reference underflow");
+        if previous == 1 {
+            *self.last_inactive.lock().unwrap() = Instant::now();
+        }
+    }
+
+    async fn renewal_loop(self: Arc<Self>) {
+        let interval_ms = (self.ttl_ms / 5).max(50);
+        let mut tick = tokio::time::interval(Duration::from_millis(interval_ms));
+        let mut since_renew = Instant::now();
+        loop {
+            tick.tick().await;
+            let active = self.active_cells.load(Ordering::SeqCst);
+            let idle_long_enough =
+                active == 0 && self.last_inactive.lock().unwrap().elapsed() >= self.linger;
+            if self.mode == LeaseLifecycleMode::Shadow && idle_long_enough {
+                if !self.shadow_release_reported.swap(true, Ordering::Relaxed) {
+                    info!(
+                        event = "node_lease_shadow_release",
+                        node = %self.node,
+                        "lazy lease shadow mode would stop renewal"
+                    );
+                }
+            }
+
+            let mut lease = self.lease.lock().await;
+            let Some(current) = lease.as_mut() else {
+                continue;
+            };
+            if self.mode == LeaseLifecycleMode::Lazy && idle_long_enough {
+                info!(
+                    event = "node_lease_released",
+                    node = %self.node,
+                    "no locally owned cells; stopping node lease renewal"
+                );
+                lease.take();
+                continue;
+            }
+            if current.should_fence() {
+                if active > 0 || self.mode != LeaseLifecycleMode::Lazy {
+                    warn!("SELF-FENCE: node lease not renewed within TTL — halting");
+                    std::process::exit(3);
+                }
+                lease.take();
+                continue;
+            }
+            if since_renew.elapsed().as_millis() as u64 >= self.ttl_ms / 3 {
+                since_renew = Instant::now();
+                match current.renew().await {
+                    Ok(true) => {}
+                    Ok(false) if active > 0 || self.mode != LeaseLifecycleMode::Lazy => {
+                        warn!("node id taken by another process — halting");
+                        std::process::exit(3);
+                    }
+                    Ok(false) => {
+                        lease.take();
+                    }
+                    Err(error) => {
+                        warn!(%error, "node-lease renew failed; fence fires if it persists")
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl ActivationPermit {
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for ActivationPermit {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.manager.release_reference();
+        }
+    }
+}
+
 /// Acquire a cell for a NEW activation on `node`. Writes `own.json` once on
 /// first acquisition and advances its epoch on every subsequent activation,
 /// including process restarts that reuse the same node ID. Litestream must
@@ -100,14 +330,26 @@ impl NodeLease {
 ///
 /// Returns the fresh epoch if acquired, or None if a live peer owns the cell.
 pub async fn acquire_cell(
-    c: &Client, bucket: &str, cell: &str, node: &str,
+    c: &Client,
+    bucket: &str,
+    cell: &str,
+    node: &str,
 ) -> anyhow::Result<Option<u64>> {
     let key = format!("cells/{cell}/own.json");
     match read::<Own>(c, bucket, &key).await? {
         None => {
-            let own = Own { node: node.into(), epoch: 1 };
-            match c.put_object().bucket(bucket).key(&key).if_none_match("*")
-                .body(ByteStream::from(serde_json::to_vec(&own)?)).send().await
+            let own = Own {
+                node: node.into(),
+                epoch: 1,
+            };
+            match c
+                .put_object()
+                .bucket(bucket)
+                .key(&key)
+                .if_none_match("*")
+                .body(ByteStream::from(serde_json::to_vec(&own)?))
+                .send()
+                .await
             {
                 Ok(_) => Ok(Some(1)),
                 Err(_) => Ok(None), // lost create race
@@ -115,26 +357,45 @@ pub async fn acquire_cell(
         }
         Some((cur, etag)) => {
             if cur.node == node {
-                let next = Own { node: node.into(), epoch: cur.epoch + 1 };
-                return match c.put_object().bucket(bucket).key(&key).if_match(&etag)
-                    .body(ByteStream::from(serde_json::to_vec(&next)?)).send().await
+                let next = Own {
+                    node: node.into(),
+                    epoch: cur.epoch + 1,
+                };
+                return match c
+                    .put_object()
+                    .bucket(bucket)
+                    .key(&key)
+                    .if_match(&etag)
+                    .body(ByteStream::from(serde_json::to_vec(&next)?))
+                    .send()
+                    .await
                 {
                     Ok(_) => Ok(Some(next.epoch)),
                     Err(_) => Ok(None), // concurrent activation advanced it
                 };
             }
             // owned by another node — is that node still alive?
-            let owner_live = match read::<NodeRec>(c, bucket, &format!("nodes/{}.json", cur.node)).await? {
-                Some((rec, _)) => rec.expires_ms > now_ms(),
-                None => false,
-            };
+            let owner_live =
+                match read::<NodeRec>(c, bucket, &format!("nodes/{}.json", cur.node)).await? {
+                    Some((rec, _)) => rec.expires_ms > now_ms(),
+                    None => false,
+                };
             if owner_live {
                 return Ok(None); // live owner; back off
             }
             // stale owner — take over, epoch++
-            let next = Own { node: node.into(), epoch: cur.epoch + 1 };
-            match c.put_object().bucket(bucket).key(&key).if_match(&etag)
-                .body(ByteStream::from(serde_json::to_vec(&next)?)).send().await
+            let next = Own {
+                node: node.into(),
+                epoch: cur.epoch + 1,
+            };
+            match c
+                .put_object()
+                .bucket(bucket)
+                .key(&key)
+                .if_match(&etag)
+                .body(ByteStream::from(serde_json::to_vec(&next)?))
+                .send()
+                .await
             {
                 Ok(_) => Ok(Some(next.epoch)),
                 Err(_) => Ok(None), // fenced by concurrent takeover

@@ -22,37 +22,73 @@ pub struct NodeRepl {
     child: Option<Child>,
 }
 
+#[derive(Clone)]
+pub struct StorageCredentials {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+}
+
 fn ep_host(endpoint: &str) -> &str {
-    endpoint.trim_start_matches("http://").trim_start_matches("https://")
+    endpoint
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
 }
 
 /// Restore URL for a specific epoch: the per-cell prefix a directory-watch
 /// replica writes to (base `s3://<bucket>/cells` + relPath `<cell>/ltx/eN/
 /// db.sqlite`).
-fn restore_url(bucket: &str, cell: &str, epoch: u64, endpoint: &str) -> String {
-    let ep = ep_host(endpoint);
-    format!(
-        "s3://{bucket}/cells/{cell}/ltx/e{epoch}/db.sqlite\
-         ?endpoint={ep}&region=us-east-1&force-path-style=true"
+fn storage_url(base: String, endpoint: Option<&str>, region: &str) -> String {
+    match endpoint {
+        Some(endpoint) => format!(
+            "{base}?endpoint={}&region={region}&force-path-style=true",
+            ep_host(endpoint)
+        ),
+        None => format!("{base}?region={region}"),
+    }
+}
+
+fn restore_url(
+    bucket: &str,
+    cell: &str,
+    epoch: u64,
+    endpoint: Option<&str>,
+    region: &str,
+) -> String {
+    storage_url(
+        format!("s3://{bucket}/cells/{cell}/ltx/e{epoch}/db.sqlite"),
+        endpoint,
+        region,
     )
 }
 
 /// Highest epoch prefix under `cells/<cell>/ltx/` that contains objects.
-async fn highest_nonempty_epoch(
-    c: &Client, bucket: &str, cell: &str,
-) -> Option<u64> {
+async fn highest_nonempty_epoch(c: &Client, bucket: &str, cell: &str) -> Option<u64> {
     let base = format!("cells/{cell}/ltx/");
-    let resp = c.list_objects_v2().bucket(bucket).prefix(&base)
-        .delimiter("/").send().await.ok()?;
+    let resp = c
+        .list_objects_v2()
+        .bucket(bucket)
+        .prefix(&base)
+        .delimiter("/")
+        .send()
+        .await
+        .ok()?;
     let mut best: Option<u64> = None;
     for p in resp.common_prefixes() {
-        if let Some(e) = p.prefix()
+        if let Some(e) = p
+            .prefix()
             .and_then(|s| s.trim_end_matches('/').rsplit("/e").next())
             .and_then(|n| n.parse::<u64>().ok())
         {
             let sub = format!("{base}e{e}/");
-            let n = c.list_objects_v2().bucket(bucket).prefix(&sub)
-                .max_keys(1).send().await.ok()?;
+            let n = c
+                .list_objects_v2()
+                .bucket(bucket)
+                .prefix(&sub)
+                .max_keys(1)
+                .send()
+                .await
+                .ok()?;
             if n.key_count().unwrap_or(0) > 0 {
                 best = Some(best.map_or(e, |b| b.max(e)));
             }
@@ -66,19 +102,21 @@ impl NodeRepl {
     /// It replicates every `*.sqlite` under `watch` and tracks membership as
     /// files come and go. Quiet levels (G0.1: zero idle bucket ops).
     pub fn start(
-        litestream: &str, watch: &str, bucket: &str, endpoint: &str,
+        litestream: &str,
+        watch: &str,
+        bucket: &str,
+        endpoint: Option<&str>,
+        region: &str,
+        credentials: Option<&StorageCredentials>,
     ) -> anyhow::Result<NodeRepl> {
         let watch = PathBuf::from(watch);
         std::fs::create_dir_all(&watch)?;
-        let ep = ep_host(endpoint);
         let cfg = watch.join("node.litestream.yml");
-        let url = format!(
-            "s3://{bucket}/cells?endpoint={ep}\
-             &region=us-east-1&force-path-style=true");
-        std::fs::write(&cfg, format!(
-            r#"access-key-id: minioadmin
-secret-access-key: minioadmin
-l0-retention: 24h
+        let url = storage_url(format!("s3://{bucket}/cells"), endpoint, region);
+        std::fs::write(
+            &cfg,
+            format!(
+                r#"l0-retention: 24h
 l0-retention-check-interval: 24h
 levels:
   - interval: 24h
@@ -93,18 +131,28 @@ dbs:
       url: {url}
       sync-interval: 1s
 "#,
-            watch.display(),
-        ))?;
-        let child = Command::new(litestream)
-            .args(["replicate", "-config"]).arg(&cfg)
-            .env("AWS_REGION", "us-east-1")
-            .spawn()?;
+                watch.display(),
+            ),
+        )?;
+        let mut command = Command::new(litestream);
+        command
+            .args(["replicate", "-config"])
+            .arg(&cfg)
+            .env("AWS_REGION", region);
+        apply_credentials(&mut command, credentials);
+        let child = command.spawn()?;
         info!(watch = %watch.display(), "node litestream watching");
-        Ok(NodeRepl { watch, child: Some(child) })
+        Ok(NodeRepl {
+            watch,
+            child: Some(child),
+        })
     }
 
     fn db_path(&self, cell: &str, epoch: u64) -> PathBuf {
-        self.watch.join(cell).join("ltx").join(format!("e{epoch}"))
+        self.watch
+            .join(cell)
+            .join("ltx")
+            .join(format!("e{epoch}"))
             .join("db.sqlite")
     }
 
@@ -114,20 +162,29 @@ dbs:
     /// and is renamed in atomically, so the watcher only ever sees a complete
     /// db.
     pub async fn activate(
-        &self, c: &Client, litestream: &str, bucket: &str, cell: &str,
-        epoch: u64, endpoint: &str,
+        &self,
+        c: &Client,
+        litestream: &str,
+        bucket: &str,
+        cell: &str,
+        epoch: u64,
+        endpoint: Option<&str>,
+        region: &str,
+        credentials: Option<&StorageCredentials>,
     ) -> anyhow::Result<PathBuf> {
         let dst = self.db_path(cell, epoch);
         std::fs::create_dir_all(dst.parent().unwrap())?;
         let tmp = dst.with_extension("restoring");
         if let Some(src) = highest_nonempty_epoch(c, bucket, cell).await {
-            let url = restore_url(bucket, cell, src, endpoint);
-            let out = Command::new(litestream)
-                .args(["restore", "-o"]).arg(&tmp).arg(&url)
-                .env("AWS_ACCESS_KEY_ID", "minioadmin")
-                .env("AWS_SECRET_ACCESS_KEY", "minioadmin")
-                .env("AWS_REGION", "us-east-1")
-                .output()?;
+            let url = restore_url(bucket, cell, src, endpoint, region);
+            let mut command = Command::new(litestream);
+            command
+                .args(["restore", "-o"])
+                .arg(&tmp)
+                .arg(&url)
+                .env("AWS_REGION", region);
+            apply_credentials(&mut command, credentials);
+            let out = command.output()?;
             if out.status.success() {
                 std::fs::rename(&tmp, &dst)?;
                 info!(cell, from = src, to = epoch, "restored + activated");
@@ -162,6 +219,20 @@ dbs:
         }
         info!(cell, epoch, "hibernated (replication released)");
         Ok(())
+    }
+}
+
+fn apply_credentials(command: &mut Command, credentials: Option<&StorageCredentials>) {
+    let Some(credentials) = credentials else {
+        return;
+    };
+    command
+        .env("AWS_ACCESS_KEY_ID", &credentials.access_key_id)
+        .env("AWS_SECRET_ACCESS_KEY", &credentials.secret_access_key);
+    if let Some(session_token) = credentials.session_token.as_deref() {
+        command.env("AWS_SESSION_TOKEN", session_token);
+    } else {
+        command.env_remove("AWS_SESSION_TOKEN");
     }
 }
 

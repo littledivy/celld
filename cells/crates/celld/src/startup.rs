@@ -1,0 +1,516 @@
+use anyhow::{anyhow, Context};
+use std::collections::HashMap;
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use tokio::net::TcpListener;
+
+const DEFAULT_REGION: &str = "us-east-1";
+const AUTO_LISTEN_START: u16 = 8080;
+const AUTO_LISTEN_END: u16 = 8099;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CredentialSource {
+    StandardAwsChain,
+    ManagedInstallation,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Listen {
+    AutoLoopback,
+    Explicit(String),
+}
+
+impl fmt::Debug for Listen {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AutoLoopback => formatter.write_str("AutoLoopback"),
+            Self::Explicit(address) => formatter.debug_tuple("Explicit").field(address).finish(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct RuntimeSettings {
+    pub control_plane: bool,
+    pub bucket: Option<String>,
+    pub endpoint: Option<String>,
+    pub region: String,
+    pub credential_source: CredentialSource,
+    pub script: Option<String>,
+    pub listen: Listen,
+    pub advertise: Option<String>,
+    pub managed_identity: Option<String>,
+}
+
+// Keep this implementation explicit so adding a secret-bearing field cannot
+// accidentally expose it through a derived Debug implementation.
+impl fmt::Debug for RuntimeSettings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RuntimeSettings")
+            .field("control_plane", &self.control_plane)
+            .field("bucket", &self.bucket)
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("credential_source", &self.credential_source)
+            .field("script", &self.script)
+            .field("listen", &self.listen)
+            .field("advertise", &self.advertise)
+            .field("managed_identity", &self.managed_identity)
+            .finish()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    Run(RuntimeSettings),
+    Help,
+    Connect(Vec<String>),
+}
+
+#[derive(Debug)]
+pub struct BoundListener {
+    pub listener: TcpListener,
+    pub listen: SocketAddr,
+    pub advertise: SocketAddr,
+}
+
+pub fn action_from_process() -> anyhow::Result<Action> {
+    let environment = std::env::vars().collect::<HashMap<_, _>>();
+    parse_action(std::env::args().skip(1), &environment)
+}
+
+fn parse_action(
+    arguments: impl IntoIterator<Item = String>,
+    environment: &HashMap<String, String>,
+) -> anyhow::Result<Action> {
+    let arguments = arguments.into_iter().collect::<Vec<_>>();
+    if matches!(arguments.first().map(String::as_str), Some("connect")) {
+        return Ok(Action::Connect(arguments[1..].to_vec()));
+    }
+    if matches!(
+        arguments.first().map(String::as_str),
+        Some("--help" | "-h" | "help")
+    ) {
+        if arguments.len() != 1 {
+            return Err(anyhow!("unexpected argument after help: {}", arguments[1]));
+        }
+        return Ok(Action::Help);
+    }
+
+    let env = |name: &str| {
+        environment
+            .get(name)
+            .map(String::as_str)
+            .filter(|value| !value.trim().is_empty())
+    };
+    let mut control_plane =
+        !env("CELLD_CLOUD").is_some_and(|value| value.eq_ignore_ascii_case("off"));
+    let mut bucket = env("CELLS_BUCKET").map(parse_bucket).transpose()?;
+    let mut endpoint = env("S3_ENDPOINT").map(normalize_endpoint).transpose()?;
+    let mut region = env("AWS_REGION")
+        .or_else(|| env("AWS_DEFAULT_REGION"))
+        .unwrap_or(DEFAULT_REGION)
+        .to_string();
+    let mut script = env("CELLS_SCRIPT").map(str::to_string);
+    let mut listen = env("CELLD_ADDR").map(str::to_string);
+    let mut advertise = env("CELLS_ADVERTISE").map(str::to_string);
+
+    let mut args = arguments.into_iter();
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "--no-control-plane" | "--no-control-pane" => control_plane = false,
+            "--bucket" => {
+                bucket = Some(parse_bucket(
+                    &args.next().context("--bucket requires a value")?,
+                )?)
+            }
+            "--endpoint" => {
+                endpoint = Some(normalize_endpoint(
+                    &args.next().context("--endpoint requires a value")?,
+                )?)
+            }
+            "--region" => {
+                region = args.next().context("--region requires a value")?;
+            }
+            "--script" => {
+                script = Some(args.next().context("--script requires a value")?);
+            }
+            "--listen" => {
+                listen = Some(args.next().context("--listen requires a value")?);
+            }
+            "--advertise" => {
+                advertise = Some(args.next().context("--advertise requires a value")?);
+            }
+            _ => {
+                return Err(anyhow!(
+                    "unknown command or option: {argument}; run `celld --help` for usage"
+                ))
+            }
+        }
+    }
+
+    if region.trim().is_empty()
+        || !region
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-')
+    {
+        return Err(anyhow!(
+            "region must contain only ASCII letters, numbers, and hyphens"
+        ));
+    }
+    if script
+        .as_deref()
+        .is_some_and(|value| value.trim().is_empty())
+    {
+        return Err(anyhow!("script cannot be empty"));
+    }
+    if !control_plane {
+        if bucket.is_none() {
+            return Err(anyhow!(
+                "--no-control-plane requires --bucket (or CELLS_BUCKET)"
+            ));
+        }
+        if script.is_none() {
+            return Err(anyhow!(
+                "--no-control-plane requires --script (or CELLS_SCRIPT)"
+            ));
+        }
+    }
+
+    let listen = match listen {
+        Some(address) => Listen::Explicit(address),
+        None if control_plane => Listen::AutoLoopback,
+        None => Listen::Explicit("127.0.0.1:8080".to_string()),
+    };
+    if let Some(address) = advertise.as_deref() {
+        validate_advertise(address)?;
+    }
+
+    Ok(Action::Run(RuntimeSettings {
+        control_plane,
+        bucket,
+        endpoint,
+        region,
+        credential_source: if control_plane {
+            CredentialSource::ManagedInstallation
+        } else {
+            CredentialSource::StandardAwsChain
+        },
+        script,
+        listen,
+        advertise,
+        managed_identity: None,
+    }))
+}
+
+pub async fn bind_listener(settings: &RuntimeSettings) -> anyhow::Result<BoundListener> {
+    let (listener, listen) = match &settings.listen {
+        Listen::Explicit(address) => {
+            let address = parse_socket_address(address, "--listen")?;
+            let listener = TcpListener::bind(address)
+                .await
+                .with_context(|| format!("bind --listen {address}"))?;
+            let listen = listener.local_addr().context("read bound listen address")?;
+            (listener, listen)
+        }
+        Listen::AutoLoopback => {
+            let mut last_error = None;
+            let mut bound = None;
+            for port in AUTO_LISTEN_START..=AUTO_LISTEN_END {
+                let address = SocketAddr::from(([127, 0, 0, 1], port));
+                match TcpListener::bind(address).await {
+                    Ok(listener) => {
+                        bound = Some((listener, address));
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                        last_error = Some(error);
+                    }
+                    Err(error) => {
+                        return Err(error).with_context(|| format!("bind {address}"));
+                    }
+                }
+            }
+            bound.ok_or_else(|| {
+                anyhow!(
+                    "no free managed demo port in 127.0.0.1:{AUTO_LISTEN_START}-{AUTO_LISTEN_END}: {}",
+                    last_error
+                        .map(|error| error.to_string())
+                        .unwrap_or_else(|| "range exhausted".to_string())
+                )
+            })?
+        }
+    };
+
+    let advertise = if let Some(address) = settings.advertise.as_deref() {
+        parse_socket_address(address, "--advertise")?
+    } else if listen.ip().is_unspecified() {
+        return Err(anyhow!(
+            "--advertise is required when --listen uses an unspecified address ({listen})"
+        ));
+    } else {
+        listen
+    };
+    validate_advertise(&advertise.to_string())?;
+
+    Ok(BoundListener {
+        listener,
+        listen,
+        advertise,
+    })
+}
+
+fn parse_bucket(value: &str) -> anyhow::Result<String> {
+    let value = value.trim();
+    let name = if let Some(name) = value.strip_prefix("s3://") {
+        name
+    } else if value.contains("://") {
+        return Err(anyhow!("bucket must be a name or s3:// URL"));
+    } else {
+        value
+    };
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('?')
+        || name.contains('#')
+        || name.chars().any(char::is_whitespace)
+    {
+        return Err(anyhow!(
+            "bucket must identify one bucket without a path, query, or fragment"
+        ));
+    }
+    Ok(name.to_string())
+}
+
+fn normalize_endpoint(value: &str) -> anyhow::Result<String> {
+    let value = value.trim_end_matches('/');
+    let url = url::Url::parse(value).context("invalid S3 endpoint URL")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(anyhow!(
+            "S3 endpoint must be an HTTP(S) origin without a query or fragment"
+        ));
+    }
+    Ok(value.to_string())
+}
+
+fn parse_socket_address(value: &str, option: &str) -> anyhow::Result<SocketAddr> {
+    value
+        .parse()
+        .with_context(|| format!("{option} must be an IP socket address such as 127.0.0.1:8080"))
+}
+
+fn validate_advertise(value: &str) -> anyhow::Result<()> {
+    let address = parse_socket_address(value, "--advertise")?;
+    if address.ip().is_unspecified() || address.ip().is_multicast() {
+        return Err(anyhow!(
+            "--advertise must be a concrete unicast address, not {address}"
+        ));
+    }
+    if matches!(address.ip(), IpAddr::V4(ip) if ip.is_broadcast()) {
+        return Err(anyhow!("--advertise cannot use the IPv4 broadcast address"));
+    }
+    Ok(())
+}
+
+pub fn print_help() {
+    println!(
+        "celld — self-hosted Durable Objects\n\n\
+USAGE:\n  celld [OPTIONS]\n  celld connect [OPTIONS]\n\n\
+OPTIONS:\n  --no-control-plane     Run standalone (requires --bucket and --script)\n  --bucket s3://NAME     Fleet storage bucket\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region (default: AWS_REGION or us-east-1)\n  --script NAME          Deployment to load from the bucket\n  --listen IP:PORT       Listener; explicit conflicts fail\n  --advertise IP:PORT    Address peers can reach (required for 0.0.0.0/::)\n  -h, --help             Show this help\n\n\
+With no arguments, celld uses the Managed Control Plane and binds the first\n\
+free loopback port beginning at 8080. Run `celld connect --help` for\n\
+enrollment options."
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_action, Action, CredentialSource, Listen, RuntimeSettings};
+    use std::collections::HashMap;
+
+    fn env(values: &[(&str, &str)]) -> HashMap<String, String> {
+        values
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    fn run(action: Action) -> RuntimeSettings {
+        match action {
+            Action::Run(settings) => settings,
+            other => panic!("expected run action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn managed_start_is_the_default_and_uses_auto_loopback() {
+        let settings = run(parse_action(Vec::new(), &HashMap::new()).unwrap());
+        assert!(settings.control_plane);
+        assert_eq!(settings.listen, Listen::AutoLoopback);
+        assert_eq!(
+            settings.credential_source,
+            CredentialSource::ManagedInstallation
+        );
+    }
+
+    #[test]
+    fn standalone_requires_bucket_and_script() {
+        assert!(
+            parse_action(vec!["--no-control-plane".to_string()], &HashMap::new())
+                .unwrap_err()
+                .to_string()
+                .contains("--bucket")
+        );
+        assert!(parse_action(
+            vec![
+                "--no-control-plane".to_string(),
+                "--bucket".to_string(),
+                "s3://fleet".to_string(),
+            ],
+            &HashMap::new(),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("--script"));
+    }
+
+    #[test]
+    fn command_line_overrides_compatibility_environment() {
+        let settings = run(parse_action(
+            vec![
+                "--no-control-plane".to_string(),
+                "--bucket".to_string(),
+                "s3://cli-bucket".to_string(),
+                "--endpoint".to_string(),
+                "https://cli.example.com/".to_string(),
+                "--script".to_string(),
+                "cli-script".to_string(),
+                "--listen".to_string(),
+                "127.0.0.1:9000".to_string(),
+            ],
+            &env(&[
+                ("CELLS_BUCKET", "env-bucket"),
+                ("S3_ENDPOINT", "https://env.example.com"),
+                ("CELLS_SCRIPT", "env-script"),
+                ("CELLD_ADDR", "127.0.0.1:8000"),
+            ]),
+        )
+        .unwrap());
+        assert_eq!(settings.bucket.as_deref(), Some("cli-bucket"));
+        assert_eq!(
+            settings.endpoint.as_deref(),
+            Some("https://cli.example.com")
+        );
+        assert_eq!(settings.script.as_deref(), Some("cli-script"));
+        assert_eq!(
+            settings.listen,
+            Listen::Explicit("127.0.0.1:9000".to_string())
+        );
+        assert_eq!(
+            settings.credential_source,
+            CredentialSource::StandardAwsChain
+        );
+    }
+
+    #[test]
+    fn compatibility_environment_still_starts_standalone() {
+        let settings = run(parse_action(
+            Vec::new(),
+            &env(&[
+                ("CELLD_CLOUD", "off"),
+                ("CELLS_BUCKET", "fleet"),
+                ("CELLS_SCRIPT", "hello"),
+                ("CELLD_ADDR", "127.0.0.1:8123"),
+            ]),
+        )
+        .unwrap());
+        assert!(!settings.control_plane);
+        assert_eq!(settings.bucket.as_deref(), Some("fleet"));
+    }
+
+    #[test]
+    fn unknown_arguments_and_malformed_values_fail() {
+        assert!(parse_action(vec!["--wat".to_string()], &HashMap::new()).is_err());
+        assert!(parse_action(
+            vec!["--bucket".to_string(), "s3://bucket/path".to_string()],
+            &HashMap::new(),
+        )
+        .is_err());
+        assert!(parse_action(
+            vec!["--advertise".to_string(), "0.0.0.0:8080".to_string()],
+            &HashMap::new(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn connect_arguments_are_kept_separate_from_runtime_arguments() {
+        assert_eq!(
+            parse_action(
+                vec![
+                    "connect".to_string(),
+                    "--env".to_string(),
+                    "preview".to_string()
+                ],
+                &HashMap::new(),
+            )
+            .unwrap(),
+            Action::Connect(vec!["--env".to_string(), "preview".to_string()])
+        );
+    }
+
+    #[test]
+    fn debug_output_contains_configuration_but_no_credential_values() {
+        let settings = run(parse_action(
+            vec![
+                "--no-control-plane".to_string(),
+                "--bucket".to_string(),
+                "fleet".to_string(),
+                "--script".to_string(),
+                "hello".to_string(),
+            ],
+            &HashMap::new(),
+        )
+        .unwrap());
+        let output = format!("{settings:?}");
+        assert!(output.contains("StandardAwsChain"));
+        assert!(!output.contains("access_key"));
+        assert!(!output.contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn auto_loopback_reserves_distinct_ports_for_two_processes() {
+        let settings = run(parse_action(Vec::new(), &HashMap::new()).unwrap());
+        let first = super::bind_listener(&settings).await.unwrap();
+        let second = super::bind_listener(&settings).await.unwrap();
+        assert!(first.listen.ip().is_loopback());
+        assert!(second.listen.ip().is_loopback());
+        assert_ne!(first.listen, second.listen);
+        assert_eq!(second.listen.port(), first.listen.port() + 1);
+        assert_eq!(first.advertise, first.listen);
+        assert_eq!(second.advertise, second.listen);
+    }
+
+    #[tokio::test]
+    async fn explicit_listen_conflict_fails_without_scanning() {
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = occupied.local_addr().unwrap();
+        let mut settings = run(parse_action(Vec::new(), &HashMap::new()).unwrap());
+        settings.listen = Listen::Explicit(address.to_string());
+        let error = super::bind_listener(&settings).await.unwrap_err();
+        assert!(error.to_string().contains("bind --listen"));
+    }
+
+    #[tokio::test]
+    async fn unspecified_listener_requires_an_advertised_address() {
+        let mut settings = run(parse_action(Vec::new(), &HashMap::new()).unwrap());
+        settings.listen = Listen::Explicit("0.0.0.0:0".to_string());
+        let error = super::bind_listener(&settings).await.unwrap_err();
+        assert!(error.to_string().contains("--advertise is required"));
+    }
+}

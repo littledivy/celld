@@ -2,11 +2,13 @@ use anyhow::{anyhow, Context};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client as S3Client;
 use cells_protocol::{DeployPointer, Manifest};
+use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -23,12 +25,39 @@ struct ConnectOptions {
 
 #[derive(Clone, Deserialize, Serialize)]
 struct CloudConfig {
-    instance_id: String,
-    instance_token: Option<String>,
+    #[serde(default = "installation_schema_version")]
+    version: u32,
+    #[serde(alias = "instance_id")]
+    installation_id: String,
+    #[serde(alias = "instance_token")]
+    installation_token: Option<String>,
     fleet_id: Option<String>,
     environment_id: Option<String>,
     control_url: String,
     environment: String,
+    #[serde(default)]
+    script_name: Option<String>,
+    #[serde(default)]
+    storage: Option<ManagedStorageConfig>,
+    #[serde(default)]
+    pending_claim: Option<PendingClaim>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct PendingClaim {
+    verification_uri_complete: String,
+    expires_at_ms: u64,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct ManagedStorageConfig {
+    pub bucket: String,
+    pub endpoint: String,
+    pub region: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    #[serde(default)]
+    pub session_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -59,6 +88,13 @@ struct PollClaimResponse {
     instance_token: Option<String>,
     fleet_id: Option<String>,
     environment_id: Option<String>,
+    bucket: Option<String>,
+    endpoint: Option<String>,
+    region: Option<String>,
+    access_key_id: Option<String>,
+    secret_access_key: Option<String>,
+    session_token: Option<String>,
+    script_name: Option<String>,
     interval: Option<u64>,
 }
 
@@ -97,70 +133,16 @@ struct CompleteCommandRequest<'a> {
     error: Option<&'a str>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Command {
-    Run { control_plane: bool },
-    Help,
-    Connect(ConnectOptions),
-    ConnectHelp,
+struct AppliedDeployment {
+    id: String,
+    script_name: String,
 }
 
-pub enum Startup {
-    Exit,
-    Run { control_plane: bool },
-}
-
-pub async fn handle_command() -> anyhow::Result<Startup> {
-    match parse_command(
-        std::env::args().skip(1),
-        control_plane_enabled_from_env(),
-        options_from_env()?,
-    )? {
-        Command::Run { control_plane } => Ok(Startup::Run { control_plane }),
-        Command::Help => {
-            print_help();
-            Ok(Startup::Exit)
-        }
-        Command::ConnectHelp => {
-            print_connect_help();
-            Ok(Startup::Exit)
-        }
-        Command::Connect(options) => {
-            connect(options, true).await?;
-            Ok(Startup::Exit)
-        }
-    }
-}
-
-fn parse_command(
+pub async fn handle_connect_command(
     arguments: impl IntoIterator<Item = String>,
-    control_plane: bool,
-    mut options: ConnectOptions,
-) -> anyhow::Result<Command> {
+) -> anyhow::Result<()> {
+    let mut options = options_from_env()?;
     let mut args = arguments.into_iter();
-    let Some(command) = args.next() else {
-        return Ok(Command::Run { control_plane });
-    };
-    if command == "--help" || command == "-h" {
-        if let Some(argument) = args.next() {
-            return Err(anyhow!("unexpected argument after {command}: {argument}"));
-        }
-        return Ok(Command::Help);
-    }
-    if command == "--no-control-plane" || command == "--no-control-pane" {
-        if let Some(argument) = args.next() {
-            return Err(anyhow!("unexpected argument after {command}: {argument}"));
-        }
-        return Ok(Command::Run {
-            control_plane: false,
-        });
-    }
-    if command != "connect" {
-        return Err(anyhow!(
-            "unknown command or option: {command}; run `celld --help` for usage"
-        ));
-    }
-
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--env" => {
@@ -176,13 +158,14 @@ fn parse_command(
                         "unexpected argument after connect --help: {argument}"
                     ));
                 }
-                return Ok(Command::ConnectHelp);
+                print_connect_help();
+                return Ok(());
             }
             _ => return Err(anyhow!("unknown connect option: {argument}")),
         }
     }
     validate_environment(&options.environment)?;
-    Ok(Command::Connect(options))
+    connect(options, true).await
 }
 
 pub async fn connect_on_startup() -> anyhow::Result<()> {
@@ -191,8 +174,166 @@ pub async fn connect_on_startup() -> anyhow::Result<()> {
     connect(options, true).await
 }
 
-fn control_plane_enabled_from_env() -> bool {
-    !std::env::var("CELLD_CLOUD").is_ok_and(|value| value.eq_ignore_ascii_case("off"))
+pub fn managed_storage() -> anyhow::Result<ManagedStorageConfig> {
+    connected_config()?
+        .and_then(|config| config.storage)
+        .context("managed installation record has no storage credentials")
+}
+
+pub fn managed_script_name() -> anyhow::Result<Option<String>> {
+    Ok(connected_config()?.and_then(|config| config.script_name))
+}
+
+pub fn start_presence_agent(
+    s3: S3Client,
+    bucket: String,
+    node_session_id: String,
+    advertise: String,
+    listen: String,
+    runtime_ready: Arc<AtomicBool>,
+    owned_cells: Arc<AtomicUsize>,
+) -> bool {
+    let config = match connected_config() {
+        Ok(Some(config)) => config,
+        Ok(None) => return false,
+        Err(error) => {
+            warn!(event = "control_plane_presence_configuration_error", %error);
+            return false;
+        }
+    };
+    tokio::spawn(async move {
+        let mut consecutive_failures = 0_u32;
+        loop {
+            let started = Instant::now();
+            let result = presence_session(
+                &config,
+                &s3,
+                &bucket,
+                &node_session_id,
+                &advertise,
+                &listen,
+                &runtime_ready,
+                &owned_cells,
+            )
+            .await;
+            if started.elapsed() >= Duration::from_secs(30) {
+                consecutive_failures = 0;
+            }
+            match result {
+                Ok(()) => {}
+                Err(error) if consecutive_failures == 0 => {
+                    info!(
+                        event = "control_plane_presence_unavailable",
+                        %error,
+                        "Managed Control Plane presence unavailable; bucket-backed serving continues"
+                    );
+                }
+                Err(_) => {}
+            }
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            let exponent = consecutive_failures.saturating_sub(1).min(5);
+            let seconds = 2_u64.saturating_mul(1_u64 << exponent).min(60);
+            let jitter_ms = (rand::random::<u16>() as u64) % 1000;
+            tokio::time::sleep(Duration::from_millis(seconds * 1000 + jitter_ms)).await;
+        }
+    });
+    true
+}
+
+async fn presence_session(
+    config: &CloudConfig,
+    s3: &S3Client,
+    bucket: &str,
+    node_session_id: &str,
+    advertise: &str,
+    listen: &str,
+    runtime_ready: &AtomicBool,
+    owned_cells: &AtomicUsize,
+) -> anyhow::Result<()> {
+    let token = config
+        .installation_token
+        .as_deref()
+        .context("managed installation has no token")?;
+    let mut url = url::Url::parse(&config.control_url)?;
+    url.set_scheme(if url.scheme() == "https" { "wss" } else { "ws" })
+        .map_err(|_| anyhow!("invalid Managed Control Plane WebSocket scheme"))?;
+    url.set_path("/api/agent/presence");
+    url.query_pairs_mut()
+        .append_pair("node_session_id", node_session_id)
+        .append_pair("advertise", advertise)
+        .append_pair("listen", listen);
+    let host = match url.port() {
+        Some(port) => format!(
+            "{}:{port}",
+            url.host_str().context("control URL has no host")?
+        ),
+        None => url
+            .host_str()
+            .context("control URL has no host")?
+            .to_string(),
+    };
+    let request = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(url.as_str())
+        .header("Authorization", format!("Bearer {token}"))
+        .header("X-Cells-Version", env!("CARGO_PKG_VERSION"))
+        .header("Host", host)
+        .body(())?;
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .context("connect Managed Control Plane presence")?;
+    info!(
+        event = "control_plane_presence_connected",
+        %node_session_id,
+        %advertise,
+        "node session connected to the Managed Control Plane"
+    );
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                let message = serde_json::json!({
+                    "serving": runtime_ready.load(Ordering::Relaxed),
+                    "owned_cells": owned_cells.load(Ordering::Relaxed),
+                });
+                socket
+                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                        message.to_string().into(),
+                    ))
+                    .await?;
+            }
+            message = socket.next() => {
+                match message {
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(payload))) => {
+                        socket.send(
+                            tokio_tungstenite::tungstenite::Message::Pong(payload)
+                        ).await?;
+                    }
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                        if serde_json::from_str::<serde_json::Value>(&text)
+                            .ok()
+                            .and_then(|value| value.get("type").and_then(|kind| kind.as_str()).map(str::to_string))
+                            .as_deref() == Some("deployment")
+                        {
+                            let client = reqwest::Client::builder()
+                                .timeout(Duration::from_secs(30))
+                                .build()?;
+                            if poll_and_apply(&client, config, s3, bucket).await?.is_some()
+                                && runtime_ready.load(Ordering::SeqCst)
+                            {
+                                std::process::exit(75);
+                            }
+                        }
+                    }
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => {
+                        return Err(anyhow!("Managed Control Plane closed presence"));
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => return Err(error.into()),
+                }
+            }
+        }
+    }
 }
 
 pub fn start_deploy_agent(s3: S3Client, bucket: String, runtime_ready: Arc<AtomicBool>) -> bool {
@@ -215,30 +356,120 @@ pub fn start_deploy_agent(s3: S3Client, bucket: String, runtime_ready: Arc<Atomi
                 return;
             }
         };
+        let mut consecutive_failures = 0_u32;
         loop {
+            let mut delay = Duration::from_secs(60);
             match poll_and_apply(&client, &config, &s3, &bucket).await {
-                Ok(Some(deployment_id)) => {
+                Ok(Some(applied)) => {
+                    if consecutive_failures > 0 {
+                        info!(
+                            event = "control_plane_agent_reconnected",
+                            failures = consecutive_failures,
+                            "Managed Control Plane connection restored"
+                        );
+                    }
+                    consecutive_failures = 0;
                     if runtime_ready.load(Ordering::SeqCst)
                         && !std::env::var("CELLD_CLOUD_RESTART_ON_DEPLOY")
                             .is_ok_and(|value| value.eq_ignore_ascii_case("off"))
                     {
                         info!(
                             event = "control_plane_restart_for_deploy",
-                            %deployment_id,
+                            deployment_id = %applied.id,
+                            script_name = %applied.script_name,
                             "deployment applied; restarting celld to load it"
                         );
                         std::process::exit(75);
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if consecutive_failures > 0 {
+                        info!(
+                            event = "control_plane_agent_reconnected",
+                            failures = consecutive_failures,
+                            "Managed Control Plane connection restored"
+                        );
+                    }
+                    consecutive_failures = 0;
+                }
                 Err(error) => {
-                    warn!(event = "control_plane_agent_poll_failed", %error);
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    if consecutive_failures == 1 {
+                        info!(
+                            event = "control_plane_agent_unavailable",
+                            %error,
+                            "Managed Control Plane unavailable; bucket-backed serving continues"
+                        );
+                    }
+                    let exponent = consecutive_failures.saturating_sub(1).min(5);
+                    let seconds = 2_u64.saturating_mul(1_u64 << exponent).min(60);
+                    let jitter_ms = (rand::random::<u16>() as u64) % 1000;
+                    delay = Duration::from_millis(seconds * 1000 + jitter_ms);
                 }
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(delay).await;
         }
     });
     true
+}
+
+pub async fn wait_for_initial_deployment(s3: &S3Client, bucket: &str) -> anyhow::Result<String> {
+    let config = connected_config()?.context("managed installation is not connected")?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    println!("Waiting for the first Managed Control Plane deployment...");
+    loop {
+        if let Some(script_name) = discover_single_deployment(s3, bucket).await? {
+            persist_script_name(script_name.clone()).await?;
+            return Ok(script_name);
+        }
+        if let Some(applied) = poll_and_apply(&client, &config, s3, bucket).await? {
+            persist_script_name(applied.script_name.clone()).await?;
+            return Ok(applied.script_name);
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+async fn discover_single_deployment(s3: &S3Client, bucket: &str) -> anyhow::Result<Option<String>> {
+    let response = s3
+        .list_objects_v2()
+        .bucket(bucket)
+        .prefix("deploy/")
+        .send()
+        .await
+        .context("discover managed deployment")?;
+    let mut scripts = response
+        .contents()
+        .iter()
+        .filter_map(|object| object.key())
+        .filter_map(|key| {
+            key.strip_prefix("deploy/")
+                .and_then(|key| key.strip_suffix("/current.json"))
+        })
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    scripts.sort();
+    scripts.dedup();
+    match scripts.as_slice() {
+        [] => Ok(None),
+        [script_name] => Ok(Some(script_name.clone())),
+        _ => Err(anyhow!(
+            "managed environment contains multiple deployments; start with --script NAME"
+        )),
+    }
+}
+
+async fn persist_script_name(script_name: String) -> anyhow::Result<()> {
+    let path = config_path()?;
+    let _lock = acquire_enrollment_lock(&path).await?;
+    let contents =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let mut config: CloudConfig =
+        serde_json::from_str(&contents).with_context(|| format!("decode {}", path.display()))?;
+    config.script_name = Some(script_name);
+    save_config(&path, &config)
 }
 
 fn connected_config() -> anyhow::Result<Option<CloudConfig>> {
@@ -250,7 +481,7 @@ fn connected_config() -> anyhow::Result<Option<CloudConfig>> {
         std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let config: CloudConfig =
         serde_json::from_str(&contents).with_context(|| format!("decode {}", path.display()))?;
-    if config.instance_token.is_some() {
+    if config.installation_token.is_some() {
         Ok(Some(config))
     } else {
         Ok(None)
@@ -262,9 +493,9 @@ async fn poll_and_apply(
     config: &CloudConfig,
     s3: &S3Client,
     bucket: &str,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<AppliedDeployment>> {
     let token = config
-        .instance_token
+        .installation_token
         .as_deref()
         .context("cloud config has no instance token")?;
     let response = client
@@ -313,7 +544,10 @@ async fn poll_and_apply(
         return Err(anyhow!("deployment completion returned {status}: {body}"));
     }
     result?;
-    Ok(Some(command.id))
+    Ok(Some(AppliedDeployment {
+        id: command.id,
+        script_name: command.deployment.script_name,
+    }))
 }
 
 async fn apply_deployment(
@@ -400,23 +634,28 @@ async fn put_bucket_object(
 
 async fn connect(options: ConnectOptions, wait: bool) -> anyhow::Result<()> {
     let path = config_path()?;
+    let _lock = match try_acquire_enrollment_lock(&path).await? {
+        Some(lock) => lock,
+        None => wait_for_shared_enrollment(&path).await?,
+    };
     let mut config = load_or_create_config(&path, &options)?;
-    if config.instance_token.is_some() && !options.force {
+    if config.installation_token.is_some() && config.storage.is_some() && !options.force {
         info!(
             event = "control_plane_already_connected",
-            instance_id = %config.instance_id,
+            installation_id = %config.installation_id,
             environment = %config.environment,
             control_url = %config.control_url,
-            "celld is already connected to Cells Cloud"
+            "celld is already connected to the Managed Control Plane"
         );
         return Ok(());
     }
 
     config.control_url = normalized_control_url(&options.control_url)?;
     config.environment = options.environment.clone();
-    config.instance_token = None;
+    config.installation_token = None;
     config.fleet_id = None;
     config.environment_id = None;
+    config.pending_claim = None;
     save_config(&path, &config)?;
 
     let client = reqwest::Client::builder()
@@ -427,7 +666,7 @@ async fn connect(options: ConnectOptions, wait: bool) -> anyhow::Result<()> {
     let response = client
         .post(claim_url)
         .json(&CreateClaimRequest {
-            instance_id: &config.instance_id,
+            instance_id: &config.installation_id,
             instance_name: &instance_name,
             environment: &config.environment,
             version: env!("CARGO_PKG_VERSION"),
@@ -442,17 +681,22 @@ async fn connect(options: ConnectOptions, wait: bool) -> anyhow::Result<()> {
         return Err(anyhow!("activation endpoint returned {status}: {body}"));
     }
     let claim: CreateClaimResponse = response.json().await.context("decode activation link")?;
+    config.pending_claim = Some(PendingClaim {
+        verification_uri_complete: claim.verification_uri_complete.clone(),
+        expires_at_ms: current_time_ms().saturating_add(claim.expires_in.saturating_mul(1000)),
+    });
+    save_config(&path, &config)?;
 
     info!(
         event = "control_plane_claim_pending",
-        instance_id = %config.instance_id,
+        installation_id = %config.installation_id,
         environment = %config.environment,
         verification_url = %claim.verification_uri_complete,
         expires_in_seconds = claim.expires_in,
         "authenticate to connect this celld instance"
     );
     println!(
-        "\nConnect this celld instance to Cells Cloud:\n\n  {}\n\nEnvironment: {}\n",
+        "\nConnect this celld instance to the Managed Control Plane:\n\n  {}\n\nEnvironment: {}\n",
         claim.verification_uri_complete, config.environment
     );
 
@@ -504,7 +748,7 @@ async fn wait_for_approval(
         if result.status != "connected" {
             return Err(anyhow!("unexpected activation status: {}", result.status));
         }
-        config.instance_token = Some(
+        config.installation_token = Some(
             result
                 .instance_token
                 .context("activation response omitted instance token")?,
@@ -519,16 +763,39 @@ async fn wait_for_approval(
                 .environment_id
                 .context("activation response omitted environment")?,
         );
+        config.script_name = result.script_name;
+        config.storage = Some(ManagedStorageConfig {
+            bucket: result
+                .bucket
+                .context("activation response omitted bucket")?,
+            endpoint: result
+                .endpoint
+                .context("activation response omitted bucket endpoint")?,
+            region: result
+                .region
+                .context("activation response omitted bucket region")?,
+            access_key_id: result
+                .access_key_id
+                .context("activation response omitted storage access key")?,
+            secret_access_key: result
+                .secret_access_key
+                .context("activation response omitted storage secret key")?,
+            session_token: result.session_token,
+        });
+        config.pending_claim = None;
         save_config(&path, &config)?;
         info!(
             event = "control_plane_connected",
-            instance_id = %config.instance_id,
+            installation_id = %config.installation_id,
             fleet_id = %config.fleet_id.as_deref().unwrap_or_default(),
             environment_id = %config.environment_id.as_deref().unwrap_or_default(),
             environment = %config.environment,
-            "celld connected to Cells Cloud"
+            "celld connected to the Managed Control Plane"
         );
-        println!("Connected to Cells Cloud ({})", config.environment);
+        println!(
+            "Connected to the Managed Control Plane ({})",
+            config.environment
+        );
         return Ok(());
     }
     Err(anyhow!("activation link expired"))
@@ -564,12 +831,16 @@ fn load_or_create_config(path: &Path, options: &ConnectOptions) -> anyhow::Resul
             .with_context(|| format!("decode {}", path.display()));
     }
     let config = CloudConfig {
-        instance_id: random_instance_id(),
-        instance_token: None,
+        version: installation_schema_version(),
+        installation_id: random_instance_id(),
+        installation_token: None,
         fleet_id: None,
         environment_id: None,
         control_url: normalized_control_url(&options.control_url)?,
         environment: options.environment.clone(),
+        script_name: None,
+        storage: None,
+        pending_claim: None,
     };
     save_config(path, &config)?;
     Ok(config)
@@ -608,6 +879,88 @@ fn random_instance_id() -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     format!("inst_{suffix}")
+}
+
+fn installation_schema_version() -> u32 {
+    1
+}
+
+struct EnrollmentLock {
+    _file: File,
+}
+
+async fn try_acquire_enrollment_lock(config: &Path) -> anyhow::Result<Option<EnrollmentLock>> {
+    let (file, lock_path) = open_enrollment_lock(config).await?;
+    tokio::task::spawn_blocking(move || match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some(EnrollmentLock { _file: file })),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("lock {}", lock_path.display())),
+    })
+    .await
+    .context("join enrollment try-lock task")?
+}
+
+async fn acquire_enrollment_lock(config: &Path) -> anyhow::Result<EnrollmentLock> {
+    let (file, lock_path) = open_enrollment_lock(config).await?;
+    tokio::task::spawn_blocking(move || {
+        fs2::FileExt::lock_exclusive(&file)
+            .with_context(|| format!("lock {}", lock_path.display()))?;
+        Ok(EnrollmentLock { _file: file })
+    })
+    .await
+    .context("join enrollment lock task")?
+}
+
+async fn open_enrollment_lock(config: &Path) -> anyhow::Result<(File, PathBuf)> {
+    let lock_path = config.with_extension("lock");
+    let parent = lock_path
+        .parent()
+        .context("managed installation lock has no parent directory")?
+        .to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&parent).with_context(|| format!("create {}", parent.display()))?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock_path)
+            .with_context(|| format!("open {}", lock_path.display()))?;
+        Ok((file, lock_path))
+    })
+    .await
+    .context("join enrollment lock open task")?
+}
+
+async fn wait_for_shared_enrollment(path: &Path) -> anyhow::Result<EnrollmentLock> {
+    loop {
+        if let Ok(contents) = std::fs::read_to_string(path) {
+            if let Ok(config) = serde_json::from_str::<CloudConfig>(&contents) {
+                if config.installation_token.is_some() && config.storage.is_some() {
+                    return acquire_enrollment_lock(path).await;
+                }
+                if let Some(pending) = config.pending_claim {
+                    if pending.expires_at_ms > current_time_ms() {
+                        println!(
+                            "\nConnect this celld installation to the Managed Control Plane:\n\n  {}\n\nEnvironment: {}\n",
+                            pending.verification_uri_complete, config.environment
+                        );
+                        return acquire_enrollment_lock(path).await;
+                    }
+                }
+            }
+        }
+        if let Some(lock) = try_acquire_enrollment_lock(path).await? {
+            return Ok(lock);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn current_time_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn normalized_control_url(value: &str) -> anyhow::Result<String> {
@@ -652,58 +1005,17 @@ fn instance_name() -> String {
         .unwrap_or_else(|_| "celld".to_string())
 }
 
-fn print_help() {
-    println!(
-        "celld — self-hosted Durable Objects\n\nUSAGE:\n  celld [--no-control-plane]\n  celld connect [OPTIONS]\n\nOPTIONS:\n  --no-control-plane  Start without connecting to Cells Cloud\n\nRun `celld connect --help` for enrollment options."
-    );
-}
-
 fn print_connect_help() {
     println!(
-        "Connect this celld installation to Cells Cloud.\n\nUSAGE:\n  celld connect [--env prod] [--control-url https://celld.dev] [--force]"
+        "Connect this celld installation to the Managed Control Plane.\n\nUSAGE:\n  celld connect [--env prod] [--control-url https://celld.dev] [--force]"
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        normalized_control_url, parse_command, validate_environment, Command, ConnectOptions,
+        normalized_control_url, try_acquire_enrollment_lock, validate_environment, CloudConfig,
     };
-
-    fn options() -> ConnectOptions {
-        ConnectOptions {
-            control_url: "https://celld.dev".into(),
-            environment: "prod".into(),
-            force: false,
-        }
-    }
-
-    #[test]
-    fn startup_connects_to_control_plane_by_default() {
-        assert_eq!(
-            parse_command(Vec::new(), true, options()).unwrap(),
-            Command::Run {
-                control_plane: true
-            }
-        );
-        assert_eq!(
-            parse_command(vec!["--no-control-plane".into()], true, options()).unwrap(),
-            Command::Run {
-                control_plane: false
-            }
-        );
-    }
-
-    #[test]
-    fn unknown_startup_options_fail_instead_of_starting_the_runtime() {
-        assert!(parse_command(vec!["connectt".into()], true, options()).is_err());
-        assert!(parse_command(
-            vec!["--no-control-plane".into(), "extra".into()],
-            true,
-            options()
-        )
-        .is_err());
-    }
 
     #[test]
     fn environment_names_are_safe_slugs() {
@@ -722,5 +1034,43 @@ mod tests {
         assert!(normalized_control_url("http://localhost:5173").is_ok());
         assert!(normalized_control_url("http://celld.dev").is_err());
         assert!(normalized_control_url("https://celld.dev/path").is_err());
+    }
+
+    #[test]
+    fn legacy_instance_record_decodes_as_an_installation_record() {
+        let config: CloudConfig = serde_json::from_value(serde_json::json!({
+            "instance_id": "inst_12345678",
+            "instance_token": "token",
+            "fleet_id": "fleet",
+            "environment_id": "environment",
+            "control_url": "https://celld.dev",
+            "environment": "prod"
+        }))
+        .unwrap();
+        assert_eq!(config.version, 1);
+        assert_eq!(config.installation_id, "inst_12345678");
+        assert_eq!(config.installation_token.as_deref(), Some("token"));
+        assert!(config.storage.is_none());
+    }
+
+    #[tokio::test]
+    async fn enrollment_lock_serializes_processes_and_recovers_on_drop() {
+        let directory =
+            std::env::temp_dir().join(format!("celld-lock-test-{}", super::random_instance_id()));
+        let config = directory.join("cloud.json");
+        let first = try_acquire_enrollment_lock(&config)
+            .await
+            .unwrap()
+            .expect("first lock");
+        assert!(try_acquire_enrollment_lock(&config)
+            .await
+            .unwrap()
+            .is_none());
+        drop(first);
+        assert!(try_acquire_enrollment_lock(&config)
+            .await
+            .unwrap()
+            .is_some());
+        let _ = std::fs::remove_dir_all(directory);
     }
 }
