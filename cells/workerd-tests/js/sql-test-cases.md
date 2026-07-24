@@ -71,5 +71,8 @@ Upstream:
 - [x] FTS5/FTS5Vocab search and trigger coverage.
 - [ ] remaining complex-query coverage.
 - [ ] bookmarks/sessions and I/O instrumentation.
-- [ ] foreign keys, check constraints, and critical-error rollback.
+- [x] check constraints, `ignore_check_constraints`, `quick_check`, default
+  foreign-key enforcement, deferred valid/invalid transaction commits,
+  temporary enforcement disablement, and `foreign_key_check`.
+- [ ] critical `SQLITE_FULL` error poisoning and rollback/reset behavior.
 - [ ] streaming request-body plumbing into `ingest()`.

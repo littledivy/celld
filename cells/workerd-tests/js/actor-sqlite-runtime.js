@@ -772,6 +772,101 @@ export class RuntimeStorageDO {
     };
   }
 
+  exerciseSqlConstraints() {
+    const storage = this.ctx.storage;
+    const sql = storage.sql;
+    sql.exec(`
+      CREATE TABLE sql_checks(
+        metadata TEXT,
+        checked_col TEXT CHECK(checked_col IN ('A','B'))
+      )
+    `);
+    sql.exec("INSERT INTO sql_checks(checked_col) VALUES ('A')");
+    let checkError = "";
+    try {
+      sql.exec("INSERT INTO sql_checks(checked_col) VALUES ('C')");
+    } catch (error) {
+      checkError = error.message;
+    }
+
+    sql.exec("PRAGMA ignore_check_constraints = ON");
+    sql.exec("INSERT INTO sql_checks(checked_col) VALUES ('C')");
+    sql.exec(`
+      ALTER TABLE sql_checks
+      ADD COLUMN required_col TEXT CHECK(required_col IS NOT NULL)
+    `);
+    sql.exec("PRAGMA ignore_check_constraints = OFF");
+    let alterCheckError = "";
+    try {
+      sql.exec(`
+        ALTER TABLE sql_checks
+        ADD COLUMN valid_col TEXT DEFAULT 'E'
+          CHECK(valid_col IN ('E','F'))
+      `);
+    } catch (error) {
+      alterCheckError = error.message;
+    }
+    const quickCheck = sql.exec("PRAGMA quick_check").toArray();
+
+    const foreignKeysEnabled = sql.exec(
+      "PRAGMA foreign_keys",
+    ).one().foreign_keys;
+    sql.exec(`
+      CREATE TABLE sql_fk_users(id INTEGER PRIMARY KEY, name TEXT);
+      CREATE TABLE sql_fk_posts(
+        id INTEGER PRIMARY KEY,
+        user_id INTEGER REFERENCES sql_fk_users(id),
+        content TEXT
+      );
+    `);
+    let immediateForeignKeyError = "";
+    try {
+      sql.exec(
+        "INSERT INTO sql_fk_posts VALUES (1, 1, 'immediate orphan')",
+      );
+    } catch (error) {
+      immediateForeignKeyError = error.message;
+    }
+
+    storage.transactionSync(() => {
+      sql.exec("PRAGMA defer_foreign_keys = ON");
+      sql.exec("INSERT INTO sql_fk_posts VALUES (1, 1, 'valid deferred')");
+      sql.exec("INSERT INTO sql_fk_users VALUES (1, 'Alice')");
+    });
+
+    let deferredCommitError = "";
+    try {
+      storage.transactionSync(() => {
+        sql.exec("PRAGMA defer_foreign_keys = ON");
+        sql.exec("INSERT INTO sql_fk_posts VALUES (2, 2, 'invalid deferred')");
+      });
+    } catch (error) {
+      deferredCommitError = error.message;
+    }
+    const rowsAfterFailedCommit = sql.exec(
+      "SELECT id FROM sql_fk_posts ORDER BY id",
+    ).toArray().map((row) => row.id);
+
+    sql.exec("PRAGMA foreign_keys = OFF");
+    sql.exec("INSERT INTO sql_fk_posts VALUES (3, 3, 'temporarily orphaned')");
+    const violations = sql.exec("PRAGMA foreign_key_check").toArray();
+    sql.exec("INSERT INTO sql_fk_users VALUES (3, 'Carol')");
+    const repairedViolations = sql.exec("PRAGMA foreign_key_check").toArray();
+    sql.exec("PRAGMA foreign_keys = ON");
+
+    return {
+      checkError,
+      alterCheckError,
+      quickCheck,
+      foreignKeysEnabled,
+      immediateForeignKeyError,
+      deferredCommitError,
+      rowsAfterFailedCommit,
+      violations,
+      repairedViolations,
+    };
+  }
+
   exerciseSqlDatabaseSize() {
     const sql = this.ctx.storage.sql;
     const before = sql.databaseSize;

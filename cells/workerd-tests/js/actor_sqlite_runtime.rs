@@ -591,6 +591,45 @@ fn workerd_sql_fts5_search_helpers_vocab_and_triggers_match() {
 }
 
 #[test]
+fn workerd_sql_check_and_foreign_key_constraints_are_transactional() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    let result = rpc(&mut worker, &database.scope, "exerciseSqlConstraints");
+    assert!(result["checkError"]
+        .as_str()
+        .is_some_and(|error| error.contains("CHECK constraint failed")));
+    assert!(result["alterCheckError"]
+        .as_str()
+        .is_some_and(|error| error.contains("CHECK constraint failed")));
+    assert_eq!(
+        result["quickCheck"],
+        json!([
+            {"quick_check": "CHECK constraint failed in sql_checks"},
+            {"quick_check": "CHECK constraint failed in sql_checks"},
+        ]),
+    );
+    assert_eq!(result["foreignKeysEnabled"], 1);
+    assert!(result["immediateForeignKeyError"]
+        .as_str()
+        .is_some_and(|error| error.contains("FOREIGN KEY constraint failed")));
+    assert!(result["deferredCommitError"]
+        .as_str()
+        .is_some_and(|error| error.contains("FOREIGN KEY constraint failed")));
+    assert_eq!(result["rowsAfterFailedCommit"], json!([1]));
+    assert_eq!(
+        result["violations"],
+        json!([{
+            "table": "sql_fk_posts",
+            "rowid": 3,
+            "parent": "sql_fk_users",
+            "fkid": 0,
+        }]),
+    );
+    assert_eq!(result["repairedViolations"], json!([]));
+}
+
+#[test]
 fn workerd_sql_authorizer_protects_transaction_and_process_boundaries() {
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);
