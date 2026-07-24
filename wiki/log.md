@@ -2350,3 +2350,61 @@
   Control Plane boundaries and tested demo, including shipped/beta/planned
   labeling. Added in-place upgrade and bounded funnel instrumentation to the
   free/paid milestones.
+- 2026-07-24 (CMCP implementation vertical slice) Implemented the shared
+  managed/standalone startup settings in `cells`: explicit bucket, endpoint,
+  region, script, listen, and advertise flags; standard AWS credentials;
+  bind-before-side-effects loopback port selection; random node-session IDs;
+  per-session runtime directories; and one-shot bucket/deployment validation.
+  Replaced implicit MinIO credentials and the noisy node-lease retry loop.
+  Added an installation-scoped enrollment lock and shared pending browser URL
+  so two simultaneous bare commands require one approval but retain distinct
+  runtime identities.
+- 2026-07-24 (Managed storage and presence implementation) Added D1 managed
+  storage/provisioning/audit records and a separately deployed, non-public
+  provisioner Worker. It creates deterministic per-fleet R2 buckets and
+  installation-scoped R2 API credentials without persisting the returned
+  secret in D1; retries reconcile a same-operation credential before issuing a
+  replacement. The versioned owner-only local installation record now feeds
+  both the AWS SDK and Litestream. Added one hibernating presence DO per fleet,
+  authenticated node-session WebSockets, deployment push with durable
+  low-frequency polling fallback, and dashboard language that separates
+  installation enrollment, advisory CMCP connection, reported serving, and
+  bucket authority.
+- 2026-07-24 (Managed Control Plane landing correction) Removed the former
+  unshipped per-resident-cell control-plane price line and rewrote the managed
+  tier around self-hosted compute, managed setup, a no-card private beta,
+  complete standalone/BYO escape paths, and explicit available/beta/planned
+  labels. The cost chart now compares only actual runtime infrastructure
+  rather than inventing a CMCP rate card.
+- 2026-07-24 (CMCP upstream reconciliation and alpha guardrails) Rebased the
+  managed startup, installation, credential, presence, replication, and lease
+  lifecycle work onto the current public runtime rather than the stale active
+  checkout. The reconciled tree passes 185 public/private Rust conformance
+  tests, clippy, and the 300,000-step deterministic ownership schedule with no
+  invariant violations. Added a per-operation provisioner DO as a
+  control-plane-only mutex against concurrent credential creation and made
+  managed-storage approval fail closed behind an explicit operator allowlist.
+  Marked only the implemented, feature-gated portions of lazy leases complete;
+  alarm/WebSocket/crash matrices and operation-count rollout gates remain open.
+- 2026-07-24 (CMCP priority clarification) Made self-hosted customer compute an
+  invariant in every product mode, with the Managed Control Plane as the
+  default companion that requires an explicit `--no-control-plane` opt-out.
+  Added release-checkpoint landing work: promote the two-terminal demo only
+  after its offline/failover gate passes, then publish free and paid benefits
+  only when their limits and billing are actually enforced.
+- 2026-07-24 (Managed credential handoff) Replaced rotate-on-retry credential
+  delivery with an explicit acknowledged handoff. The isolated per-operation
+  object durably stages the provider's one-time secret; ambiguous response
+  retries return the same credential, and `celld` acknowledges only after its
+  owner-only installation record is atomically saved. Acknowledgment erases
+  the staged secret, is idempotent after a lost ACK response, and an alarm
+  revokes abandoned credentials. Added a deterministic regression test for
+  the full lost-response/retry/ACK sequence.
+- 2026-07-24 (Runtime mode black-box gate) Added a required process-level mode
+  matrix to the private release suite. It observes network requests to prove
+  `--no-control-plane` validates its bucket without contacting the configured
+  control origin, then starts two argument-free processes from one cached
+  managed installation while the control origin returns errors. Both choose
+  distinct loopback ports, load their deployment directly from the bucket,
+  and serve the same Worker. This covers startup and the local demo shape; the
+  ownership/failover semantic matrix remains open.

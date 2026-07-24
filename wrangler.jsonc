@@ -13,7 +13,8 @@
     "required": [
       "GOOGLE_CLIENT_ID",
       "GOOGLE_CLIENT_SECRET",
-      "SESSION_SECRET"
+      "SESSION_SECRET",
+      "MANAGED_STORAGE_ALLOWLIST"
     ]
   },
   "d1_databases": [
@@ -29,6 +30,26 @@
       "binding": "ARTIFACTS",
       "bucket_name": "cells-cloud-deployments",
       "preview_bucket_name": "cells-cloud-deployments-preview"
+    }
+  ],
+  "services": [
+    {
+      "binding": "PROVISIONER",
+      "service": "celld-provisioner"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "FLEET_PRESENCE",
+        "class_name": "FleetPresence"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["FleetPresence"]
     }
   ],
   "assets": {

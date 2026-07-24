@@ -1,6 +1,6 @@
-# Cells Cloud
+# Cells Managed Control Plane (CMCP)
 
-This is the closed-source hosted control plane for Cells. It runs on Cloudflare Workers.
+This is the closed-source Cells Managed Control Plane (CMCP). It runs on Cloudflare Workers.
 
 Use `deno task check` and `deno task test`.
 

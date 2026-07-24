@@ -15,6 +15,7 @@ import { connectPage, consolePage } from "./html.ts";
 import { json } from "./http.ts";
 import { handleReleaseRequest } from "./releases.ts";
 import { handleWranglerRequest } from "./wrangler.ts";
+export { FleetPresence } from "./presence.ts";
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {

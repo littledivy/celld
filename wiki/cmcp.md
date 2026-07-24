@@ -25,7 +25,7 @@ To connect this celld instance to a managed fleet, open:
 
 Or run without the Managed Control Plane:
 
-  celld --no-control-plane --bucket s3://your-bucket
+  celld --no-control-plane --bucket s3://your-bucket --script your-worker
 ```
 
 Opening the link authenticates the operator, creates or selects a managed
@@ -85,19 +85,20 @@ operations.
 
 `celld` with no arguments:
 
-1. looks for the local machine/user installation enrollment;
-2. if absent, coordinates through a short-lived local enrollment lock so
+1. reserves the first free loopback listener in a bounded range beginning at
+   `127.0.0.1:8080`, before enrollment, bucket, replication, or lease work;
+2. looks for the local machine/user installation enrollment;
+3. if absent, coordinates through a short-lived local enrollment lock so
    concurrent processes share one device claim;
-3. prints the `/control/auth/<code>` URL and standalone command;
-4. waits for browser approval;
-5. receives fleet, environment, bucket, endpoint, and installation-scoped
+4. prints the `/control/auth/<code>` URL and standalone command;
+5. waits for browser approval;
+6. receives fleet, environment, bucket, endpoint, and installation-scoped
    credentials;
-6. writes the managed installation record with owner-only permissions;
-7. binds the first free loopback port in a bounded range beginning at
-   `127.0.0.1:8080`;
+7. writes the managed installation record with owner-only permissions;
 8. creates a fresh random node-session identity and local runtime directory;
-9. waits for or loads the first deployment;
-10. starts serving.
+9. validates bucket access, then waits for or loads the first deployment;
+10. starts replication and the authoritative lease lifecycle;
+11. starts advisory CMCP presence/deployment delivery and serves.
 
 The browser should let an authenticated user select an existing fleet or create
 one. A free account receives one fleet and one managed bucket by default.
@@ -128,7 +129,9 @@ the bounded local range is exhausted, zero-argument mode also fails clearly.
 The minimum intended surface is:
 
 ```sh
-celld --no-control-plane --bucket s3://your-bucket
+celld --no-control-plane \
+  --bucket s3://your-bucket \
+  --script your-worker
 ```
 
 For AWS S3, region and credentials should come from the standard AWS credential
@@ -138,13 +141,14 @@ the explicit `--endpoint` option:
 ```sh
 celld --no-control-plane \
   --bucket s3://your-bucket \
-  --endpoint https://objects.example.com
+  --endpoint https://objects.example.com \
+  --script your-worker
 ```
 
 Standalone flags are not automatically saved into a general celld
-configuration file. The exact deploy/script selector still needs a clean CLI
-design. Environment variables remain compatibility inputs, not the intended
-first-run interface. Missing bucket, endpoint, credentials, or deploy
+configuration file. `--script NAME` selects the bucket deployment. Environment
+variables remain compatibility inputs, not the intended first-run interface.
+Missing bucket, credentials, or deploy
 configuration must produce one specific startup error rather than a retry
 loop.
 
@@ -158,10 +162,23 @@ The browser approval transaction should:
 4. create a long-lived R2 API token scoped to object read/write for that bucket
    and this enrolled installation;
 5. derive the S3 access-key ID and secret from the token response;
-6. return the bucket endpoint and credentials once to the waiting `celld`;
-7. record token identity for rotation and revocation without retaining the
-   returned secret in normal application storage;
-8. mark the installation enrolled.
+6. durably stage the one-time credential inside the isolated operation object
+   and return the same handoff on every ambiguous-response retry;
+7. have `celld` atomically save the owner-only installation record, then
+   acknowledge the handoff;
+8. erase the staged secret after acknowledgement, while retaining only token
+   identity for rotation and revocation;
+9. revoke an unacknowledged credential when the bounded handoff expires;
+10. mark the installation enrolled.
+
+Provisioning is restricted to an operator allowlist until usage accounting and
+abuse limits are implemented. The isolated provisioner serializes each
+installation operation through a Durable Object so simultaneous claim polls
+cannot both create credentials. It also provides the short-lived durable
+handoff required because the provider discloses a new token secret only once.
+The secret is never written to D1 or logs. This object is only a
+control-plane enrollment mechanism. Bucket state, runtime leases, ownership,
+fencing, and serving never consult it.
 
 The bucket belongs to the fleet; storage credentials belong to enrolled
 installations. Processes owned by one local OS user share that installation

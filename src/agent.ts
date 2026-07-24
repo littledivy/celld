@@ -2,6 +2,7 @@
 
 import { sha256 } from "./crypto.ts";
 import { json } from "./http.ts";
+import { acknowledgeManagedStorage } from "./provisioning.ts";
 
 const COMMAND_LEASE_MS = 5 * 60 * 1000;
 
@@ -33,8 +34,17 @@ export async function handleAgentRequest(
     "UPDATE instances SET last_seen_at = ? WHERE id = ?",
   ).bind(Date.now(), principal.instanceId).run();
 
+  if (request.method === "GET" && url.pathname === "/api/agent/presence") {
+    return connectPresence(request, env, principal);
+  }
   if (request.method === "POST" && url.pathname === "/api/agent/heartbeat") {
     return heartbeat(env, principal);
+  }
+  if (
+    request.method === "POST" &&
+    url.pathname === "/api/agent/credentials/ack"
+  ) {
+    return acknowledgeCredential(request, env, principal);
   }
   if (request.method === "POST" && url.pathname === "/api/agent/commands/next") {
     return nextCommand(request, env, principal);
@@ -63,6 +73,69 @@ export async function handleAgentRequest(
   }
 
   return json({ error: "not_found" }, { status: 404 });
+}
+
+async function acknowledgeCredential(
+  request: Request,
+  env: Env,
+  principal: AgentPrincipal,
+): Promise<Response> {
+  let body: { handoff_id?: unknown };
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "invalid_json" }, { status: 400 });
+  }
+  const handoffId = typeof body.handoff_id === "string" &&
+      /^[A-Za-z0-9_-]{8,240}$/.test(body.handoff_id)
+    ? body.handoff_id
+    : null;
+  if (!handoffId) return json({ error: "invalid_handoff_id" }, { status: 400 });
+  try {
+    await acknowledgeManagedStorage(
+      env,
+      principal.fleetId,
+      principal.instanceId,
+      handoffId,
+    );
+  } catch (error) {
+    console.error("Managed storage credential acknowledgement failed", {
+      installation_id: principal.instanceId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return json({ error: "credential_acknowledgement_failed" }, { status: 502 });
+  }
+  return json({ ok: true });
+}
+
+async function connectPresence(
+  request: Request,
+  env: Env,
+  principal: AgentPrincipal,
+): Promise<Response> {
+  if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+    return json({ error: "upgrade_required" }, { status: 426 });
+  }
+  const nodeSessionId = new URL(request.url).searchParams.get("node_session_id");
+  const advertise = new URL(request.url).searchParams.get("advertise");
+  const listen = new URL(request.url).searchParams.get("listen");
+  if (
+    !nodeSessionId || !/^[A-Za-z0-9_-]{8,100}$/.test(nodeSessionId) ||
+    !advertise || advertise.length > 200 ||
+    !listen || listen.length > 200
+  ) {
+    return json({ error: "invalid_node_session" }, { status: 400 });
+  }
+  const stub = env.FLEET_PRESENCE.get(env.FLEET_PRESENCE.idFromName(principal.fleetId));
+  const headers = new Headers(request.headers);
+  headers.delete("Authorization");
+  headers.set("X-Cells-Node-Session", nodeSessionId);
+  headers.set("X-Cells-Installation", principal.instanceId);
+  headers.set("X-Cells-Environment", principal.environmentId);
+  headers.set("X-Cells-Advertise", advertise);
+  headers.set("X-Cells-Listen", listen);
+  headers.set("X-Cells-Version", request.headers.get("X-Cells-Version") ?? "unknown");
+  return await stub.fetch("https://presence.internal/connect", { headers });
 }
 
 async function agentPrincipal(request: Request, env: Env): Promise<AgentPrincipal | null> {

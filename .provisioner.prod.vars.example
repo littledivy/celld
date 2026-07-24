@@ -1,0 +1,3 @@
+CLOUDFLARE_ACCOUNT_ID=replace-with-32-character-account-id
+CLOUDFLARE_PROVISIONER_TOKEN=replace-with-r2-and-account-token-provisioner-token
+R2_BUCKET_WRITE_PERMISSION_ID=replace-with-current-r2-bucket-item-write-permission-group-id

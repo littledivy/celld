@@ -1,9 +1,10 @@
 # Private runtime verification
 
-This directory owns Cells Cloud's executable private runtime verification assets.
+This directory owns CMCP's executable private runtime verification assets.
 
 - `workerd-tests/` contains the Workerd-derived Durable Object conformance corpus.
 - `p0/` contains the deterministic simulator and falsification harnesses.
+- `cmcp/` contains black-box managed/standalone runtime-mode and outage tests.
 - `../wiki/` contains their design, coverage, and results writing.
 - `../raw/` contains the wiki's immutable source material.
 

@@ -4,8 +4,8 @@
 are three separate operations. The installer only verifies and atomically
 replaces the `celld` executable. Running `celld` with no arguments naturally
 offers the hosted **Managed Control Plane**, called Cells Managed Control Plane
-(CMCP) in internal design documents, which will provision managed storage after
-browser approval. `celld --no-control-plane --bucket ...` is the explicit
+(CMCP) in internal design documents, which can provision managed storage after
+browser approval for allowlisted alpha users. `celld --no-control-plane --bucket ...` is the explicit
 standalone path. The full target contract and current gaps are in [[cmcp]].
 
 ## Target user flow
@@ -119,8 +119,8 @@ The target ordering is deliberate:
 4. merge managed storage into the same normalized runtime settings;
 5. create a unique node-session identity and local runtime directory;
 6. validate bucket settings and credentials;
-7. only then start the S3 client, deploy agent, node lease, replication, and
-   serving loop.
+7. only then start replication, the authoritative lease lifecycle, advisory
+   CMCP agents, and the serving loop.
 
 The `--no-control-plane` flag skips enrollment and presence, never bucket
 validation.
@@ -130,7 +130,12 @@ validation.
 As of 2026-07-24:
 
 - browser enrollment provisions a deterministic per-fleet R2 bucket through a
-  separate non-public Worker and returns one installation-scoped credential;
+  separate non-public Worker and returns one installation-scoped credential.
+  Provisioning is operator-allowlisted and same-operation calls are serialized
+  to prevent concurrent credential creation. Ambiguous responses return the
+  same staged credential until `celld` atomically saves and acknowledges it;
+  acknowledgement removes the staged secret, while abandoned handoffs expire
+  and revoke the unused token;
 - the owner-only, versioned installation record contains fleet, environment,
   bucket, endpoint, deployment selector, installation token, and storage
   credential;
@@ -144,8 +149,10 @@ As of 2026-07-24:
   that socket, with a durable low-frequency D1 poll as fallback;
 - cached managed starts read the deployment and storage directly from the
   bucket before the advisory CMCP tasks start;
-- the node lease starts when a deployment loads rather than lazily on first
-  cell ownership.
+- the explicit lease lifecycle manager is always used. Continuous leases remain
+  the default; `CELLS_LAZY_NODE_LEASE=shadow` records proposed idle releases,
+  and `CELLS_LAZY_NODE_LEASE=on` enables the experimental acquire-before-first-
+  ownership/release-after-last-hibernation path.
 
 Real-R2 provisioning, credential rotation/revocation, outage-parity, and the
 two-process failover scenario still need to pass their release gates before

@@ -1,0 +1,31 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "celld-provisioner",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-24",
+  "workers_dev": false,
+  "secrets": {
+    "required": [
+      "CLOUDFLARE_ACCOUNT_ID",
+      "CLOUDFLARE_PROVISIONER_TOKEN",
+      "R2_BUCKET_WRITE_PERMISSION_ID"
+    ]
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "PROVISIONING_OPERATIONS",
+        "class_name": "ProvisioningOperation"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ProvisioningOperation"]
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}

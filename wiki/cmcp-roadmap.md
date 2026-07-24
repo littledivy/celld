@@ -122,13 +122,14 @@ These priorities decide ambiguous product and implementation choices:
    behavior share one runtime implementation and one release gate. CMCP may
    improve operations and discovery latency, never ownership semantics or the
    serving hot path.
-2. **Compute is self-hosted by default and always.** CMCP manages a fleet
-   running on the user's machines; Cells does not quietly become a hosted
-   compute product.
-3. **CMCP is the default companion.** Argument-free `celld` offers and uses
-   managed enrollment. A user explicitly opts out with
-   `--no-control-plane`; CMCP is not a feature they must discover and enable
-   later.
+2. **Self-hosted compute is the deployment model in every scenario.** Managed
+   and standalone users both run `celld` and customer traffic on their own
+   machines and networks. CMCP is a companion to self-hosting, not a hosted
+   compute mode or a future migration away from it.
+3. **CMCP is the default companion and requires an explicit opt-out.**
+   Argument-free `celld` offers and uses managed enrollment. A user explicitly
+   opts out with `--no-control-plane`; CMCP is not a feature they must discover
+   and enable later.
 4. **Standalone is complete, not deliberately inconvenient.** Every managed
    capability has a documented standalone/manual boundary where practical.
    CMCP wins by automating work, integrating the pieces, and presenting them
@@ -262,8 +263,13 @@ not an acceptance criterion.
 - [x] User-facing `--bucket` and `--endpoint` configuration.
 - [x] Managed R2 bucket and credential provisioning implementation. Real-R2
   release validation remains an exit gate.
+- [x] Provisioning operations serialized per installation so simultaneous
+  claim polls cannot create credentials concurrently.
 - [x] Multiple argument-free nodes from one managed installation enrollment.
-- [ ] Continuous managed/standalone outage-parity tests.
+- [x] Required black-box managed/standalone startup-mode matrix: standalone
+  makes zero control-plane requests, and two cached managed nodes cold-start
+  and serve from the bucket while CMCP returns errors. Full semantic parity
+  remains a Milestone 4 gate.
 - [x] Per-fleet push/presence WebSocket implementation. Outage and load gates
   remain before broad rollout.
 - [ ] Lazy authoritative node leases.
@@ -271,6 +277,9 @@ not an acceptance criterion.
 - [x] Landing-page Managed Control Plane benefits updated from the former
   “Cells Cloud” story to the actual self-hosted-compute, managed-convenience
   product.
+- [ ] Keep the landing page synchronized with each release checkpoint:
+  the two-terminal demo becomes the primary quick start when checkpoint C
+  passes, and free/paid benefits become public only when checkpoints E/F pass.
 
 ## Milestone 1 — one runtime settings path
 
@@ -346,7 +355,7 @@ become independent runtime nodes.
 - [ ] Extend claim approval so it waits for or starts provisioning.
 - [x] Replace the dashboard's ambiguous instance presentation with the durable
   installation concept while preserving a safe migration for current rows.
-- [ ] Show provisioning as explicit browser states:
+- [x] Show provisioning as explicit browser states:
   - fleet selected/created;
   - R2 bucket provisioned;
   - installation enrolled;
@@ -354,11 +363,17 @@ become independent runtime nodes.
   - one or more nodes connected.
 - [x] If two processes share the first claim, transition from one installation
   approval to two connected nodes without a second approval.
-- [x] Extend claim consumption to return:
+- [ ] Extend claim consumption to return the full installation payload. The
+  payload is implemented; ambiguous-response and exact-once credential
+  recovery still need the real-API failure matrix:
   - fleet and environment identity;
   - bucket and endpoint;
   - the newly created installation bucket credential exactly once;
   - the CMCP installation credential.
+- [x] Make one-time credential delivery retry-safe: the isolated operation
+  object stages one handoff, repeated polls receive the identical credential,
+  `celld` acknowledges only after its atomic local save, and abandoned
+  handoffs revoke the unused token.
 - [x] Define a versioned managed installation record containing fleet,
   environment, installation ID, control URL, bucket endpoint, and scoped
   credentials.
@@ -384,7 +399,9 @@ become independent runtime nodes.
   logs.
 - [ ] Add explicit rotation, revocation, disconnect, and abandoned-provision
   cleanup paths.
-- [ ] Initially restrict provisioning to an operator allowlist.
+- [x] Initially restrict provisioning to an operator allowlist. Production
+  fails closed when the allowlist secret is absent; local development may use
+  `*`.
 - [x] Rewrite the landing-page managed-product section and remove the former
   “Cells Cloud” framing. It must explain:
   - the runtime and customer traffic remain on the user's machines/network;
@@ -396,6 +413,10 @@ become independent runtime nodes.
 - [x] Clearly label shipped, beta, and planned benefits. Do not advertise
   automatic R2 provisioning, presence, or outage guarantees as shipped until
   their corresponding gates pass.
+- [ ] At checkpoint C, promote the tested two-terminal flow to the landing-page
+  primary demo. At checkpoints E and F, replace private-beta copy with the
+  actual free allowance and paid benefits; do not pre-announce limits or
+  pricing that the product does not yet enforce.
 
 ### Exit gate
 
@@ -436,7 +457,7 @@ Establish the availability boundary before adding more managed behavior.
   - managed but control plane unavailable;
   - bucket unavailable;
   - credential revoked.
-- [ ] Ensure loss of CMCP presence renders “serving status unknown,” never
+- [x] Ensure loss of CMCP presence renders “serving status unknown,” never
   “fleet down.” A dashboard reconstruction after an outage must not invent a
   fleet outage for the missing interval.
 - [ ] Document backup, export, rotation, and recovery of the local
@@ -466,7 +487,7 @@ Turn the architectural boundary into an executable contract.
 - [ ] Run the same ownership, fencing, alarms, replication, crash recovery,
   WebSocket, and Workerd-derived compatibility suites against both storage
   origins.
-- [ ] Add packet-level assertions that `--no-control-plane` never contacts
+- [x] Add packet-level assertions that `--no-control-plane` never contacts
   celld.dev.
 - [ ] Test a routable two-node VPC/mesh path and an unreachable-NAT path. An
   unreachable live owner must return a typed routing failure, never trigger
@@ -475,6 +496,7 @@ Turn the architectural boundary into an executable contract.
   partial provisioning, simultaneous first starts, repeated local nodes,
   second-machine enrollment, credential rotation, and revoked-credential
   cases.
+  - [x] Cached cold-offline start and two repeated local node processes.
 - [ ] Model managed presence as delayed, missing, duplicated, and incorrect in
   the private deterministic simulator.
 - [ ] Assert that no presence input can change ownership or fencing outcomes.
@@ -513,8 +535,9 @@ operation is proven.
   may drive the ownership state machine.
 - [ ] Add an Installations screen with credential status, active node sessions,
   rotation, and revocation with explicit blast-radius confirmation.
-- [ ] Fall back to the bucket for deployment discovery and routing information
-  whenever push/presence is unavailable.
+- [x] Fall back to the bucket for deployment discovery and routing information
+  whenever push/presence is unavailable. Routing never consumes presence, and
+  startup loads an existing deployment directly from the bucket.
 - [ ] Run presence in shadow mode first and compare its hints with bucket
   truth; never act on a disagreement.
 - [ ] Verify that the fleet socket adds no request-path work and no task per
@@ -534,18 +557,19 @@ Remove open-ended idle R2 write cost without moving safety into CMCP.
 
 ### Work
 
-- [ ] Refactor the node lease into an explicit lifecycle manager.
-- [ ] Acquire the lease before the node may own or serve its first cell.
-- [ ] Reference-count or otherwise track locally owned cells.
-- [ ] Release the lease after the final cell is durably hibernated/released and
+- [x] Refactor the node lease into an explicit lifecycle manager.
+- [x] Acquire the lease before the node may own or serve its first cell.
+- [x] Reference-count or otherwise track locally owned cells.
+- [x] Release the lease after the final cell is durably hibernated/released and
   the configured linger expires.
 - [ ] Default the free managed tier to short or zero ownership linger.
 - [ ] Ensure alarms, WebSockets, in-flight requests, restore, and replication
   prevent premature release.
 - [ ] Measure active lease hours and R2 operations per managed fleet.
-- [ ] Ship the lifecycle manager behind an off-by-default switch; first record
+- [x] Ship the lifecycle manager behind an off-by-default switch; first record
   proposed acquire/release decisions in shadow mode while the existing lease
-  remains continuously held.
+  remains continuously held. `CELLS_LAZY_NODE_LEASE=shadow` observes and
+  `CELLS_LAZY_NODE_LEASE=on` enables the experimental lazy path.
 - [ ] Add every shadow disagreement to the simulator corpus before enabling
   lazy release.
 

@@ -9,25 +9,19 @@ export function consolePage(
 ): string {
   if (!user) {
     return shell(
-      "Cells Cloud",
+      "Managed Control Plane",
       null,
       `<section class="hero-card">
-        <p class="eyebrow">CELLS CLOUD</p>
+        <p class="eyebrow">MANAGED CONTROL PLANE</p>
         <h1>Your Durable Objects.<br>Your machines.</h1>
-        <p class="lede">Sign in to connect and operate your fleet. Cells Cloud stays off the serving path.</p>
+        <p class="lede">Sign in to connect and operate your fleet. The managed control plane stays off the serving path.</p>
         <a class="button" href="/auth/google?return_to=%2Fcontrol">Continue with Google</a>
       </section>`,
     );
   }
 
-  const instanceCount = fleet?.environments.reduce(
-    (count, environment) => count + environment.instances.length,
-    0,
-  ) ?? 0;
-  const content = instanceCount
-    ? fleetView(fleet!, deployToken!, connected)
-    : onboarding(connected);
-  return shell("Cells Cloud", user, content);
+  const content = fleet ? fleetView(fleet, deployToken!, connected) : onboarding(connected);
+  return shell("Managed Control Plane", user, content);
 }
 
 export function connectPage(
@@ -36,34 +30,47 @@ export function connectPage(
 ): string {
   if (!claim) {
     return shell(
-      "Activation not found · Cells Cloud",
+      "Activation not found · Managed Control Plane",
       user,
       messageCard("ACTIVATION", "This activation link is not valid.", "Run `celld connect` again."),
     );
   }
   if (claim.expiresAt <= Date.now() && claim.status === "pending") {
     return shell(
-      "Activation expired · Cells Cloud",
+      "Activation expired · Managed Control Plane",
       user,
       messageCard("ACTIVATION", "This activation link expired.", "Run `celld connect` again."),
     );
   }
-  if (claim.status !== "pending") {
+  if (claim.status === "consumed") {
     return shell(
-      "Instance connected · Cells Cloud",
+      "Installation connected · Managed Control Plane",
       user,
       messageCard(
         "CONNECTED",
-        "This celld instance is connected.",
+        "This celld installation is enrolled.",
         "You can close this tab and return to your terminal.",
         user ? `<a class="button" href="/control">Open control panel</a>` : "",
+      ),
+    );
+  }
+  if (claim.status === "approved") {
+    return shell(
+      "Installation provisioning · Managed Control Plane",
+      user,
+      messageCard(
+        "PROVISIONING",
+        "Fleet selected. Managed storage and the installation credential are being prepared.",
+        "Keep celld running. This page will update when the installation has received its credentials.",
+        `<a class="button" href="${browserClaimPath(claim.browserCode)}">Check status</a>
+         <script>setTimeout(() => location.reload(), 2000)</script>`,
       ),
     );
   }
 
   const details = `
     <dl class="details">
-      <div><dt>Instance</dt><dd>${escapeHtml(claim.instanceName ?? claim.instanceId)}</dd></div>
+      <div><dt>Installation</dt><dd>${escapeHtml(claim.instanceName ?? claim.instanceId)}</dd></div>
       ${claim.platform ? `<div><dt>Platform</dt><dd>${escapeHtml(claim.platform)}</dd></div>` : ""}
       ${claim.version ? `<div><dt>Version</dt><dd>${escapeHtml(claim.version)}</dd></div>` : ""}
     </dl>`;
@@ -74,7 +81,7 @@ export function connectPage(
         <div class="field-row">
           <input id="environment" name="environment" required maxlength="32"
             pattern="[a-z][a-z0-9-]{0,31}" value="${escapeAttribute(claim.requestedEnvironment)}">
-          <button type="submit">Connect instance</button>
+          <button type="submit">Enroll installation</button>
         </div>
         <p class="hint">Lowercase letters, numbers, and hyphens. Defaults to <code>prod</code>.</p>
       </form>`
@@ -83,11 +90,11 @@ export function connectPage(
     }">Continue with Google</a>`;
 
   return shell(
-    "Connect celld · Cells Cloud",
+    "Connect celld · Managed Control Plane",
     user,
     `<section>
       <p class="eyebrow">CONNECT CELLD</p>
-      <h1>${user ? "Add this instance to your fleet" : "Authenticate to connect this instance"}</h1>
+      <h1>${user ? "Add this installation to your fleet" : "Authenticate this installation"}</h1>
       <p class="lede">The one-time link proves that you control the celld process waiting in your terminal.</p>
       ${details}
       ${action}
@@ -101,18 +108,19 @@ function onboarding(connected: boolean): string {
     connected ? `<div class="notice">Approved. Waiting for celld to finish connecting.</div>` : ""
   }
     <p class="eyebrow">GET STARTED</p>
-    <h1>Connect your first celld instance</h1>
-    <p class="lede">Install the engine on a machine with access to your bucket. The command opens a one-time activation link; sign in here and add it to <code>prod</code> or another environment.</p>
+    <h1>Enroll your first celld installation</h1>
+    <p class="lede">Install the engine, run <code>celld</code>, then open its one-time activation link. The managed control plane can provision the bucket and add the instance to <code>prod</code> or another environment.</p>
     <div class="terminal">
       <div><span></span><span></span><span></span></div>
       <code>curl -fsSL https://celld.dev/install.sh | sh</code>
     </div>
     <ol class="steps">
-      <li><strong>Install</strong><span>The script builds the current celld prototype and starts enrollment.</span></li>
+      <li><strong>Install</strong><span>The script verifies and installs celld without executing it.</span></li>
+      <li><strong>Start</strong><span>Run <code>celld</code> to print the one-time activation link.</span></li>
       <li><strong>Authenticate</strong><span>Open the one-time celld.dev link printed in your terminal.</span></li>
-      <li><strong>Connect</strong><span>Choose an environment—<code>prod</code> is the default—and approve.</span></li>
+      <li><strong>Connect</strong><span>Choose a fleet and environment; managed storage is provisioned when needed.</span></li>
     </ol>
-    <p class="hint">Already installed? Run <code>celld connect --env prod</code>.</p>
+    <p class="hint">Already installed? Run <code>celld</code>.</p>
   </section>`;
 }
 
@@ -121,55 +129,117 @@ function fleetView(
   deployToken: string,
   connected: boolean,
 ): string {
-  const environments = fleet.environments.map((environment) => `
+  const environments = fleet.environments.map((environment) => {
+    const nodes = fleet.nodes.filter((node) => node.environmentId === environment.id);
+    const nodeList = nodes.length
+      ? `<div class="node-list">${
+        nodes.map((node) => `
+          <div class="node">
+            <span class="status" title="Managed Control Plane socket connected"></span>
+            <div><strong>${escapeHtml(node.nodeSessionId)}</strong>
+              <small>${escapeHtml(node.advertise)} · ${
+          node.serving ? "reported serving" : "connected"
+        } · ${
+          node.ownedCells
+            ? `reports ${node.ownedCells} owned cell${node.ownedCells === 1 ? "" : "s"}`
+            : "idle · no reported cells"
+        }</small>
+            </div>
+            <time>${escapeHtml(formatDate(node.updatedAt))}</time>
+          </div>`).join("")
+      }</div>`
+      : `<p class="empty">${
+        fleet.presenceAvailable
+          ? "No nodes are connected to the Managed Control Plane. This does not mean the fleet is down."
+          : "Control connection status unavailable; serving status unknown."
+      }</p>`;
+    return `
     <article class="environment">
       <div class="environment-head">
         <div><p class="eyebrow">ENVIRONMENT</p><h2>${escapeHtml(environment.slug)}</h2></div>
-        <span class="badge">${environment.instances.length} instance${
-    environment.instances.length === 1 ? "" : "s"
-  }</span>
+        <span class="badge">${environment.instances.length} installation${
+      environment.instances.length === 1 ? "" : "s"
+    }</span>
+      </div>
+      <div class="nodes">
+        <p class="eyebrow">NODE SESSIONS · ADVISORY</p>
+        ${nodeList}
+        <p class="hint">Connected is control-channel presence. Lease and cell ownership remain authoritative only in the fleet bucket.</p>
       </div>
       ${
-    environment.instances.length
-      ? `<div class="instance-list">${
-        environment.instances.map((instance) => `
+      environment.instances.length
+        ? `<div class="instance-list">${
+          environment.instances.map((instance) => `
           <div class="instance">
-            <span class="status" title="Connected"></span>
+            <span class="status enrolled" title="Installation enrolled; node presence is separate"></span>
             <div><strong>${escapeHtml(instance.name ?? instance.id)}</strong>
               <small>${
-          escapeHtml([instance.platform, instance.version].filter(Boolean).join(" · ") || "celld")
-        }</small>
+            escapeHtml(
+              [
+                instance.platform,
+                instance.version,
+                `credential ${instance.credentialStatus}`,
+              ].filter(Boolean).join(" · ") || "celld",
+            )
+          }</small>
             </div>
-            <time>${escapeHtml(formatDate(instance.connectedAt))}</time>
+            <time title="Last Managed Control Plane contact; not authoritative health">${
+            escapeHtml(formatDate(instance.lastSeenAt))
+          }</time>
           </div>`).join("")
-      }</div>`
-      : `<p class="empty">No connected instances.</p>`
-  }
+        }</div>`
+        : `<p class="empty">No enrolled installations.</p>`
+    }
       <div class="deploy-box">
         <p class="eyebrow">WRANGLER DEPLOY</p>
         <p>Add this environment to <code>wrangler.toml</code>:</p>
         <div class="terminal compact block"><code>account_id = "${
-    escapeHtml(environment.id)
-  }"</code></div>
-        <p>Then deploy through Cells Cloud:</p>
+      escapeHtml(environment.id)
+    }"</code></div>
+        <p>Then deploy through the managed control plane:</p>
         <div class="terminal compact block"><code>CLOUDFLARE_API_TOKEN='${
-    escapeHtml(deployToken)
-  }' CF_API_BASE_URL=https://celld.dev/client/v4 wrangler deploy</code></div>
+      escapeHtml(deployToken)
+    }' CF_API_BASE_URL=https://celld.dev/client/v4 wrangler deploy</code></div>
       </div>
       ${deploymentHistory(environment.deployments)}
-    </article>`).join("");
+    </article>`;
+  }).join("");
 
   return `<div class="stack">
     ${
     connected
-      ? `<div class="notice">Instance approved. It will appear here when the terminal completes enrollment.</div>`
+      ? `<div class="notice">Installation approved. Managed storage is provisioning; the terminal will continue when enrollment is complete.</div>`
       : ""
   }
     <section class="fleet-head">
       <p class="eyebrow">FLEET</p>
       <h1>${escapeHtml(fleet.name)}</h1>
-      <p class="lede">Your servers, storage, and traffic. Cells Cloud remains off the data path.</p>
-      <div class="terminal compact"><code>celld connect --env prod</code></div>
+      <p class="lede">Your servers and traffic. Bucket operations remain direct; the managed control plane stays off the data path.</p>
+      <nav class="fleet-nav" aria-label="Fleet sections">
+        <strong>Overview</strong><span>Nodes (planned)</span><span>Deployments</span>
+        <span>Storage</span><span>Installations</span>
+      </nav>
+      <dl class="details storage-summary">
+        <div><dt>Storage</dt><dd>${escapeHtml(fleet.storage.status)}</dd></div>
+        <div><dt>Bucket</dt><dd>${
+    escapeHtml(fleet.storage.bucket ? `s3://${fleet.storage.bucket}` : "Not provisioned")
+  }</dd></div>
+      </dl>
+      <ol class="steps compact-steps">
+        <li><strong>Fleet selected</strong><span>Complete</span></li>
+        <li><strong>R2 bucket</strong><span>${
+    escapeHtml(fleet.storage.status === "ready" ? "Provisioned" : fleet.storage.status)
+  }</span></li>
+        <li><strong>Installation</strong><span>${
+    fleet.environments.some((environment) => environment.instances.length)
+      ? "Enrolled"
+      : "Waiting for celld"
+  }</span></li>
+        <li><strong>Nodes</strong><span>${
+    fleet.nodes.length ? `${fleet.nodes.length} connected` : "Waiting for celld"
+  }</span></li>
+      </ol>
+      <div class="terminal compact"><code>celld</code></div>
     </section>
     ${environments}
   </div>`;
@@ -278,12 +348,19 @@ function shell(title: string, user: SessionUser | null, content: string): string
     .environment-head { display: flex; justify-content: space-between; align-items: center; }
     .environment-head .eyebrow { margin-bottom: 7px; } .environment-head h2 { margin: 0; }
     .badge { padding: 4px 8px; border: 1px solid var(--line); color: var(--muted); font-size: 12px; }
-    .instance-list { margin-top: 24px; border-top: 1px solid var(--line); }
-    .instance { display: grid; grid-template-columns: 12px 1fr auto; gap: 12px; align-items: center;
+    .nodes { margin-top: 28px; }
+    .node-list, .instance-list { margin-top: 16px; border-top: 1px solid var(--line); }
+    .node, .instance { display: grid; grid-template-columns: 12px 1fr auto; gap: 12px; align-items: center;
       padding: 16px 0; border-bottom: 1px solid var(--line); }
-    .instance div { display: grid; } .instance small, .instance time { color: var(--muted); }
+    .node div, .instance div { display: grid; }
+    .node small, .node time, .instance small, .instance time { color: var(--muted); }
     .status { width: 9px; height: 9px; border-radius: 50%; background: #31a35d;
       box-shadow: 0 0 0 3px #31a35d22; }
+    .status.enrolled { background: #718077; box-shadow: 0 0 0 3px #71807722; }
+    .fleet-nav { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 24px 0 8px;
+      padding: 12px 0; border-block: 1px solid var(--line); color: var(--muted); }
+    .fleet-nav strong { color: var(--ink); }
+    .storage-summary { margin-top: 20px; }
     .deploy-box, .deployments { margin-top: 30px; padding-top: 26px; border-top: 1px solid var(--line); }
     .deploy-box > p:not(.eyebrow) { color: var(--muted); }
     .deployment { display: grid; grid-template-columns: 88px 1fr auto; gap: 12px;
@@ -299,7 +376,8 @@ function shell(title: string, user: SessionUser | null, content: string): string
       header { padding: 12px 16px; } .account > div { display: none; } main { padding: 32px 14px; }
       .steps li { grid-template-columns: 24px 1fr; } .steps li span { grid-column: 2; }
       .field-row { display: block; } .field-row input, .field-row button { width: 100%; }
-      .instance { grid-template-columns: 12px 1fr; } .instance time { grid-column: 2; }
+      .node, .instance { grid-template-columns: 12px 1fr; }
+      .node time, .instance time { grid-column: 2; }
       .deployment { grid-template-columns: 88px 1fr; } .deployment time { grid-column: 2; }
     }
   </style>

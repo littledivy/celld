@@ -29,7 +29,6 @@ if (chart) {
       `<div class="h">${d.fleet} resident cells</div>` +
       `<div class="r">Durable Objects <b>${d.do}/mo</b></div>` +
       `<div class="r">Cells <b>${d.cells}/mo</b></div>` +
-      `<div class="r">+ control plane <b>${d.cellscp}/mo</b></div>` +
       `<div class="save">${d.ratio} cheaper</div>`;
     const cr = dot.getBoundingClientRect();
     const pr = chart.getBoundingClientRect();

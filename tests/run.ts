@@ -54,6 +54,20 @@ async function conformance() {
     ],
     { cwd: cellsRepo, env: privateTestEnv },
   );
+  await run("cargo", ["build", "-p", "celld", "--locked"], {
+    cwd: cellsRepo,
+    env: privateTestEnv,
+  });
+  await run(
+    "deno",
+    [
+      "run",
+      "-A",
+      `${runtimeRoot}/cmcp/runtime_modes.ts`,
+      `${cellsRepo}/target/debug/celld`,
+    ],
+    { cwd: cellsRepo, env: privateTestEnv },
+  );
 }
 
 async function simulator(deep: boolean) {

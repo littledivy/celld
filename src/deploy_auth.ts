@@ -68,7 +68,7 @@ export async function deployPrincipal(
 export function unauthorized(): Response {
   return json({
     success: false,
-    errors: [{ code: 9109, message: "Invalid Cells Cloud API token" }],
+    errors: [{ code: 9109, message: "Invalid managed control-plane API token" }],
     messages: [],
     result: null,
   }, { status: 401 });

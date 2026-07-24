@@ -8,6 +8,9 @@ interface __BaseEnv_Env {
 	GOOGLE_CLIENT_ID: string;
 	GOOGLE_CLIENT_SECRET: string;
 	SESSION_SECRET: string;
+	MANAGED_STORAGE_ALLOWLIST: string;
+	PROVISIONER: Fetcher;
+	FLEET_PRESENCE: DurableObjectNamespace<import("./src/presence").FleetPresence>;
 }
 declare namespace Cloudflare {
 	interface GlobalProps {

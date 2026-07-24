@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { browserClaimCode, browserClaimPath } from "../src/activation.ts";
+import { browserClaimCode, browserClaimPath, managedStorageAllowed } from "../src/activation.ts";
 import { signPayload, verifyPayload } from "../src/crypto.ts";
 import { normalizeReturnTo, parseCookies } from "../src/http.ts";
 import { normalizeEnvironment } from "../src/validation.ts";
@@ -58,4 +58,13 @@ Deno.test("activation links use one-time path codes", () => {
   assert.equal(browserClaimCode("/control/auth/short"), null);
   assert.equal(browserClaimCode(`/control/auth/${code}/extra`), null);
   assert.equal(browserClaimCode("/control/connect"), null);
+});
+
+Deno.test("managed storage alpha requires an explicit account allowlist", () => {
+  const user = { id: "user-123", email: "Person@Example.com" };
+  assert.equal(managedStorageAllowed(user, undefined), false);
+  assert.equal(managedStorageAllowed(user, "other@example.com"), false);
+  assert.equal(managedStorageAllowed(user, "person@example.com"), true);
+  assert.equal(managedStorageAllowed(user, "USER-123"), true);
+  assert.equal(managedStorageAllowed(user, "*"), true);
 });

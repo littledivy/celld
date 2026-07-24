@@ -3,6 +3,7 @@
 import type { SessionUser } from "./auth.ts";
 import { randomToken, sha256, signPayload } from "./crypto.ts";
 import { json } from "./http.ts";
+import { provisionManagedStorage } from "./provisioning.ts";
 import { normalizeEnvironment } from "./validation.ts";
 
 const CLAIM_TTL_MS = 10 * 60 * 1000;
@@ -64,6 +65,24 @@ export interface FleetSummary {
   id: string;
   name: string;
   apiTokenVersion: number;
+  storage: {
+    status: string;
+    bucket: string | null;
+    endpoint: string | null;
+  };
+  presenceAvailable: boolean;
+  nodes: Array<{
+    nodeSessionId: string;
+    installationId: string;
+    environmentId: string;
+    advertise: string;
+    listen: string;
+    version: string;
+    connectedAt: number;
+    updatedAt: number;
+    serving: boolean;
+    ownedCells: number;
+  }>;
   environments: Array<{
     id: string;
     slug: string;
@@ -74,6 +93,7 @@ export interface FleetSummary {
       platform: string | null;
       connectedAt: number;
       lastSeenAt: number;
+      credentialStatus: string;
     }>;
     deployments: Array<{
       id: string;
@@ -177,13 +197,14 @@ export async function pollInstanceClaim(request: Request, env: Env): Promise<Res
   }
 
   const token = await instanceToken(claim, env.SESSION_SECRET);
+  const storage = await provisionManagedStorage(env, claim.fleet_id, claim.instance_id);
   const now = Date.now();
   await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO instances (
          id, fleet_id, environment_id, name, version, platform, token_hash,
-         created_at, connected_at, last_seen_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         credential_id, created_at, connected_at, last_seen_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          fleet_id = excluded.fleet_id,
          environment_id = excluded.environment_id,
@@ -191,6 +212,8 @@ export async function pollInstanceClaim(request: Request, env: Env): Promise<Res
          version = excluded.version,
          platform = excluded.platform,
          token_hash = excluded.token_hash,
+         credential_id = excluded.credential_id,
+         credential_status = 'active',
          connected_at = excluded.connected_at,
          last_seen_at = excluded.last_seen_at`,
     ).bind(
@@ -201,6 +224,7 @@ export async function pollInstanceClaim(request: Request, env: Env): Promise<Res
       claim.version,
       claim.platform,
       await sha256(token),
+      storage.credentialId,
       claim.approved_at,
       now,
       now,
@@ -210,6 +234,11 @@ export async function pollInstanceClaim(request: Request, env: Env): Promise<Res
           SET status = 'consumed', consumed_at = COALESCE(consumed_at, ?)
         WHERE id = ?`,
     ).bind(now, claim.id),
+    env.DB.prepare(
+      `UPDATE provisioning_attempts
+          SET installation_id = ?
+        WHERE operation_id = ?`,
+    ).bind(claim.instance_id, storage.handoffId),
   ]);
 
   logEvent("instance_claim_consumed", {
@@ -221,10 +250,16 @@ export async function pollInstanceClaim(request: Request, env: Env): Promise<Res
 
   return json({
     status: "connected",
+    credential_handoff_id: storage.handoffId,
     instance_token: token,
     instance_id: claim.instance_id,
     fleet_id: claim.fleet_id,
     environment_id: claim.environment_id,
+    bucket: storage.bucket,
+    endpoint: storage.endpoint,
+    region: storage.region,
+    access_key_id: storage.accessKeyId,
+    secret_access_key: storage.secretAccessKey,
   });
 }
 
@@ -266,6 +301,16 @@ export async function approveInstanceClaim(
   user: SessionUser,
 ): Promise<Response> {
   if (!sameOrigin(request)) return new Response("Invalid request origin.", { status: 403 });
+  if (!managedStorageAllowed(user, env.MANAGED_STORAGE_ALLOWLIST)) {
+    logEvent("managed_storage_allowlist_denied", {
+      user_id: user.id,
+      email: user.email,
+    });
+    return new Response(
+      "Managed storage is currently an invited alpha. This account is not enabled yet.",
+      { status: 403 },
+    );
+  }
 
   const form = await request.formData();
   const browserCode = stringValue(form.get("code"), 100);
@@ -339,17 +384,42 @@ export async function approveInstanceClaim(
   return Response.redirect(new URL("/control?connected=1", request.url).toString(), 303);
 }
 
+export function managedStorageAllowed(
+  user: Pick<SessionUser, "id" | "email">,
+  allowlist: string | undefined,
+): boolean {
+  const entries = new Set(
+    (allowlist ?? "")
+      .split(",")
+      .map((entry) => entry.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  return entries.has("*") ||
+    entries.has(user.id.toLowerCase()) ||
+    entries.has(user.email.toLowerCase());
+}
+
 export async function fleetForUser(env: Env, userId: string): Promise<FleetSummary | null> {
   const fleet = await env.DB.prepare(
-    "SELECT id, name, api_token_version FROM fleets WHERE owner_user_id = ?",
-  ).bind(userId).first<{ id: string; name: string; api_token_version: number }>();
+    `SELECT id, name, api_token_version, storage_status, bucket_name, bucket_endpoint
+       FROM fleets WHERE owner_user_id = ?`,
+  ).bind(userId).first<{
+    id: string;
+    name: string;
+    api_token_version: number;
+    storage_status: string;
+    bucket_name: string | null;
+    bucket_endpoint: string | null;
+  }>();
   if (!fleet) return null;
+  const presence = await fleetPresence(env, fleet.id);
 
   const environments = await env.DB.prepare(
     "SELECT id, slug FROM environments WHERE fleet_id = ? ORDER BY slug",
   ).bind(fleet.id).all<{ id: string; slug: string }>();
   const instances = await env.DB.prepare(
-    `SELECT id, environment_id, name, version, platform, connected_at, last_seen_at
+    `SELECT id, environment_id, name, version, platform, connected_at, last_seen_at,
+            credential_status
        FROM instances
       WHERE fleet_id = ?
       ORDER BY connected_at DESC`,
@@ -361,6 +431,7 @@ export async function fleetForUser(env: Env, userId: string): Promise<FleetSumma
     platform: string | null;
     connected_at: number;
     last_seen_at: number;
+    credential_status: string;
   }>();
   const deployments = await env.DB.prepare(
     `SELECT id, environment_id, script_name, version, status, created_at, completed_at, error
@@ -383,6 +454,13 @@ export async function fleetForUser(env: Env, userId: string): Promise<FleetSumma
     id: fleet.id,
     name: fleet.name,
     apiTokenVersion: fleet.api_token_version,
+    storage: {
+      status: fleet.storage_status,
+      bucket: fleet.bucket_name,
+      endpoint: fleet.bucket_endpoint,
+    },
+    presenceAvailable: presence.available,
+    nodes: presence.nodes,
     environments: environments.results.map((environment) => ({
       id: environment.id,
       slug: environment.slug,
@@ -395,6 +473,7 @@ export async function fleetForUser(env: Env, userId: string): Promise<FleetSumma
           platform: instance.platform,
           connectedAt: instance.connected_at,
           lastSeenAt: instance.last_seen_at,
+          credentialStatus: instance.credential_status,
         })),
       deployments: deployments.results
         .filter((deployment) => deployment.environment_id === environment.id)
@@ -409,6 +488,24 @@ export async function fleetForUser(env: Env, userId: string): Promise<FleetSumma
         })),
     })),
   };
+}
+
+async function fleetPresence(
+  env: Env,
+  fleetId: string,
+): Promise<{ available: boolean; nodes: FleetSummary["nodes"] }> {
+  try {
+    const stub = env.FLEET_PRESENCE.get(env.FLEET_PRESENCE.idFromName(fleetId));
+    const response = await stub.fetch("https://presence.internal/snapshot");
+    if (!response.ok) return { available: false, nodes: [] };
+    const body = await response.json<{ nodes?: FleetSummary["nodes"] }>();
+    return {
+      available: true,
+      nodes: Array.isArray(body.nodes) ? body.nodes : [],
+    };
+  } catch {
+    return { available: false, nodes: [] };
+  }
 }
 
 function instanceToken(claim: ClaimRow, secret: string): Promise<string> {

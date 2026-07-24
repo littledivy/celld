@@ -103,7 +103,7 @@ echo
 echo "Start celld with:"
 echo "  $celld_bin"
 echo
-echo "Run without Cells Cloud with:"
+echo "Run without the Managed Control Plane with:"
 echo "  $celld_bin --no-control-plane"
 
 case ":${PATH:-}:" in

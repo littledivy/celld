@@ -266,6 +266,28 @@ async function uploadScript(
     modules: modules.length,
     bytes: modules.reduce((sum, module) => sum + module.bytes.byteLength, 0),
   });
+  try {
+    const presence = env.FLEET_PRESENCE.get(
+      env.FLEET_PRESENCE.idFromName(principal.fleetId),
+    );
+    await presence.fetch("https://presence.internal/deployment", {
+      method: "POST",
+      body: JSON.stringify({
+        type: "deployment",
+        deployment_id: deploymentId,
+        environment_id: environment.id,
+        script_name: scriptName,
+        version,
+      }),
+    });
+  } catch (error) {
+    // The D1 command is durable. Push only reduces latency and must never make
+    // deployment acceptance depend on the advisory Durable Object.
+    logEvent("deployment_push_unavailable", {
+      deployment_id: deploymentId,
+      error: error instanceof Error ? error.message.slice(0, 200) : "unknown",
+    });
+  }
 
   return uploadEnvelope({
     id: deploymentId,
