@@ -634,6 +634,14 @@ async fn put_bucket_object(
 
 async fn connect(options: ConnectOptions, wait: bool) -> anyhow::Result<()> {
     let path = config_path()?;
+    connect_at_path(path, options, wait).await
+}
+
+async fn connect_at_path(
+    path: PathBuf,
+    options: ConnectOptions,
+    wait: bool,
+) -> anyhow::Result<()> {
     let _lock = match try_acquire_enrollment_lock(&path).await? {
         Some(lock) => lock,
         None => wait_for_shared_enrollment(&path).await?,
@@ -1072,6 +1080,49 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn completed_installation_start_does_not_contact_control_plane() {
+        let directory = std::env::temp_dir().join(super::random_instance_id());
+        let path = directory.join("cloud.json");
+        let config = super::CloudConfig {
+            version: super::installation_schema_version(),
+            installation_id: "inst_offline_start".to_string(),
+            installation_token: Some("installation-secret".to_string()),
+            fleet_id: Some("fleet-offline".to_string()),
+            environment_id: Some("environment-offline".to_string()),
+            control_url: "http://127.0.0.1:1".to_string(),
+            environment: "prod".to_string(),
+            script_name: Some("hello".to_string()),
+            storage: Some(super::ManagedStorageConfig {
+                bucket: "fleet-bucket".to_string(),
+                endpoint: "https://example.r2.cloudflarestorage.com".to_string(),
+                region: "auto".to_string(),
+                access_key_id: "access-key".to_string(),
+                secret_access_key: "storage-secret".to_string(),
+                session_token: None,
+            }),
+            pending_claim: None,
+        };
+        super::save_config(&path, &config).unwrap();
+
+        super::connect_at_path(
+            path.clone(),
+            super::ConnectOptions {
+                control_url: "http://127.0.0.1:1".to_string(),
+                environment: "prod".to_string(),
+                force: false,
+            },
+            true,
+        )
+        .await
+        .expect("cached installation starts without contacting the unavailable endpoint");
+
+        let stored: super::CloudConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored.installation_token.as_deref(), Some("installation-secret"));
         let _ = std::fs::remove_dir_all(directory);
     }
 }
