@@ -447,7 +447,7 @@ Surface Cells implements today (globals in `crates/celld/src/js.rs` plus the
 
 ### Status
 
-14 suites vendored, 13 running green (177 tests in the crate overall);
+14 suites vendored, 13 running green (196 tests in the crate overall);
 `request-signal-enabled` is landed but `#[ignore]`d. The harness is
 `tests/workerd/js/web_platform.rs`.
 
@@ -474,11 +474,15 @@ Runtime gaps these ports found, in rough value order:
 - [ ] **BYOB / byte streams** — `ReadableByteStreamController` is undefined and
   reader mode `'byob'` is rejected outright. ~11 groups in `streams-js-test`;
   the single largest hole in Cells' streams.
-- [ ] **`IdentityTransformStream`** — 13 of 15 `transform-streams-test` groups.
+- [ ] **`CompressionStream` / `DecompressionStream`** — stubbed as empty
+  classes; the last `transform-streams-test` group needs gzip round-tripping.
+  The `__zlib` op already exists, so this is a prelude gap.
 - [ ] **WritableStream semantics** — abort timing, abort-while-writing,
   double-close, promise ordering, release-lock-while-aborting (~9 groups).
 - [ ] **Default-stream details** — `highWaterMark` default and validation,
-  queuing strategies, `desiredSize`, `tee` (which stalls rather than failing).
+  `desiredSize`, `tee` (which stalls rather than failing). `TransformStream`
+  now honours both queuing strategies; a bare `ReadableStream` still does not
+  validate its own.
 - [ ] **WHATWG legacy decoders** — windows-1252, Big5, GBK/GB18030,
   ISO-2022-JP, x-user-defined, IBM866. 15 `encoding-test` groups. Each carries
   an index table; worth scoping against real bundles first, since
@@ -493,6 +497,21 @@ Runtime gaps these ports found, in rough value order:
   `WorkerEntrypoint` RPC ([[service-bindings]]).
 - [ ] **`urlConstructorTests`** — gates on the Rust `url` crate dropping the
   host from a file URL with a Windows drive letter. Cases behind it unknown.
+
+
+Landed since this list was written:
+
+- [x] **`IdentityTransformStream` / `FixedLengthStream`** — 12 groups wanted
+  only the constructor to exist; both are implemented for real rather than
+  stubbed. First entry in `LAZY_GLOBALS`, so a bundle that never names them
+  pays nothing ([[streams-cases]]).
+- [x] **Transformer `start()` errors and queuing strategies** — a throwing
+  `start()` escaped the constructor instead of erroring both sides, and
+  `TransformStream` ignored the writable and readable strategies entirely.
+- [x] **Runtime internals leaked into `globalThis` enumeration** — walking the
+  globals and constructing what it found reached `__actor_abort` and killed
+  the actor. Host ops are `DONT_ENUM` now and the JS-side `__`/`$$` globals
+  are hidden.
 
 Harness/porting work left:
 

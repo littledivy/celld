@@ -31,6 +31,35 @@ work described in [[service-bindings]].
   but rejects anything outside the known set, reporting the original casing
   (`Invalid HTTP method string: patchy`). Cells upper-cased anything.
 
+- [x] **`IdentityTransformStream` and `FixedLengthStream` were missing.**
+  Cloudflare's byte pass-through transforms, which predate the standard
+  `TransformStream` constructor and are still what a Wrangler bundle reaches
+  for when it wants an unbuffered body pipe. Twelve groups only needed the
+  constructor to exist — they assert `!(transform instanceof
+  IdentityTransformStream)` — but a stub would have been a lie, so both are
+  implemented: the writable side takes `ArrayBuffer`/`ArrayBufferView` only,
+  the readable side emits `Uint8Array`, and `FixedLengthStream` enforces its
+  expected length in both directions. BYOB reads on the readable side are
+  still missing, along with the `Content-Length` a `FixedLengthStream` body
+  should imply.
+- [x] **A transformer `start()` that threw escaped the constructor.** Per
+  spec a throw — sync or async — errors both sides and rejects every queued
+  write; Cells let it propagate out of `new TransformStream(...)`. The start
+  result now feeds the writable's own start gate, which already had the
+  machinery to reject the queue.
+- [x] **`TransformStream` ignored both queuing strategies.** It accepted only
+  a transformer, so `desiredSize` and backpressure were whatever the
+  underlying streams defaulted to, and a strategy `size()` callback never
+  ran. Passed through now, with the readable side defaulting to a
+  `highWaterMark` of 0 per spec rather than a bare `ReadableStream`'s 1.
+- [x] **Walking `globalThis` could kill the actor.** `for (const k in
+  globalThis) new globalThis[k]()` reached `__actor_abort` and terminated
+  execution — and, once that was fixed, tripped over internals holding
+  `undefined`. Runtime plumbing is now non-enumerable: host ops are defined
+  `DONT_ENUM`, and the last harness script hides the `__`/`$$` globals the
+  JS side declared. A bundle enumerating the globals sees the Web platform
+  and nothing else.
+
 ## Not implemented
 
 `fetch-test`:
@@ -38,13 +67,11 @@ work described in [[service-bindings]].
 - [~] `fetchGen` — `Request`/`Response` bodies built from async iterables, sync
   iterables, arrays of views, or boxed strings. Cells stringifies them.
 
-`transform-streams-test` (15 groups): all but two need
-**`IdentityTransformStream`**, a Cloudflare stream extension Cells does not
-implement. The exceptions are real bugs:
+`transform-streams-test` (15 groups): 14 pass.
 
-- [~] `sizeCallbackErrorDoesNotUAF`, `sizeCallbackErrorAndThrowDoesNotUAF` — a
-  promise that must reject fulfills when the queuing strategy's size callback
-  throws.
+- [~] `transformRoundtrip` — needs `CompressionStream`/`DecompressionStream`,
+  which Cells stubs as empty classes. The `__zlib` op already exists, so this
+  is a prelude gap rather than a missing capability.
 
 `streams-js-test` (35 groups) clusters into:
 
@@ -72,3 +99,17 @@ against ~4212 us for the previous iteration.
 The HTTP method check was also hoisted to a single `Set` created once per
 isolate rather than an array literal allocated and scanned on every `Request`
 construction, which is the request hot path.
+
+Adding `IdentityTransformStream` cost nothing per isolate: it is the first
+entry in `LAZY_GLOBALS`, a table whose sources compile only when something
+reads one of the names they define (V8's `SetLazyDataProperty` then replaces
+the accessor with the value, so the script never compiles twice). Isolate load
+measured 4412-4557 us against a 4568 us control on the same tree — inside the
+noise. `install_ops` moved from 75 hand-written triples to a macro over a
+name/op list at the same time, which removed 140 lines and made every op
+non-enumerable for free.
+
+`cargo test -p celld isolate_load_cost -- --ignored --nocapture` is the
+measurement, kept in-tree so the next addition to the prelude has a number to
+answer to. Run it as a controlled A/B on one tree, never as a before/after
+across a session: machine drift is larger than most changes worth measuring.

@@ -396,26 +396,9 @@ fn workerd_transform_streams_suite_runs_through_raw_v8() {
     check_suite(&results, TRANSFORM_STREAMS_KNOWN_FAILURES);
 }
 
-/// Most need `IdentityTransformStream`, a Cloudflare stream extension Cells
-/// does not implement. The `sizeCallback*` pair are real errored-promise
-/// bugs. See `streams-cases.md`.
-const TRANSFORM_STREAMS_KNOWN_FAILURES: &[&str] = &[
-    "asyncErrorDuringFlush",
-    "asyncErrorDuringStart",
-    "asyncErrorDuringTransform",
-    "defaultIdentityTransform",
-    "delayTransform",
-    "differentTypesTransform",
-    "simpleTransform",
-    "sizeCallbackErrorAndThrowDoesNotUAF",
-    "sizeCallbackErrorDoesNotUAF",
-    "syncErrorDuringFlush",
-    "syncErrorDuringStart",
-    "syncErrorDuringTransform",
-    "transformCrashRegression",
-    "transformRoundtrip",
-    "writeBackpressure",
-];
+/// Needs `CompressionStream`/`DecompressionStream`, which Cells stubs as
+/// empty classes. See `streams-cases.md`.
+const TRANSFORM_STREAMS_KNOWN_FAILURES: &[&str] = &["transformRoundtrip"];
 
 #[test]
 fn workerd_streams_js_suite_runs_through_raw_v8() {
