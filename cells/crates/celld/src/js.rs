@@ -1332,6 +1332,7 @@ impl Worker {
                 register_class(scope, cn, cls)?;
             }
             inject_namespace_keys(scope, script_name, do_classes)?;
+            populate_cf_exports(scope, ns, do_classes)?;
             // build env from bindings and stash it in the harness
             build_env(scope, bindings, r2_bindings, ai_binding, vars)?;
             // tell the harness which cells are local (route the rest cross-node)
@@ -5742,6 +5743,10 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       if (!globalThis.navigator) globalThis.navigator = { userAgent: "Cloudflare-Workers" };
       if (!globalThis.queueMicrotask)
         globalThis.queueMicrotask = (f) => Promise.resolve().then(f);
+      if (!globalThis.scheduler)
+        globalThis.scheduler = {
+          wait: (ms) => new Promise((resolve) => setTimeout(resolve, Number(ms) || 0)),
+        };
       if (!globalThis.structuredClone) {
         globalThis.structuredClone = (value) => {
           const seen = new Map();
@@ -6037,6 +6042,58 @@ fn register_class(scope: &mut v8::PinScope, name: &str, cls: v8::Local<v8::Value
     let classes = cell.get(scope, clk.into()).unwrap().to_object(scope).unwrap();
     let nk = v8::String::new(scope, name).unwrap();
     classes.set(scope, nk.into(), cls);
+    Ok(())
+}
+
+/// Populate `cloudflare:workers` `exports` with the worker module's own exports:
+/// a Durable Object class is exposed as its namespace (idFromName/get/RPC), any
+/// other export by value. `default` is omitted (it is the fetch entrypoint, not
+/// an importable export). Mirrors Workerd's `import { exports }` surface.
+fn populate_cf_exports(
+    scope: &mut v8::PinScope,
+    ns: v8::Local<v8::Object>,
+    do_classes: &[String],
+) -> Result<()> {
+    let context = scope.get_current_context();
+    let global = context.global(scope);
+    let cf = global
+        .get(scope, v8::String::new(scope, "__cf").unwrap().into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing __cf runtime state"))?;
+    let exports = cf
+        .get(scope, v8::String::new(scope, "exports").unwrap().into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing __cf.exports"))?;
+    let cell = global
+        .get(scope, v8::String::new(scope, "__cell").unwrap().into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing __cell runtime state"))?;
+    let make_ns: v8::Local<v8::Function> = cell
+        .get(scope, v8::String::new(scope, "makeNamespace").unwrap().into())
+        .and_then(|value| value.try_into().ok())
+        .ok_or_else(|| anyhow!("missing __cell.makeNamespace"))?;
+    let do_set: std::collections::HashSet<&str> =
+        do_classes.iter().map(String::as_str).collect();
+    let names = ns
+        .get_own_property_names(scope, Default::default())
+        .ok_or_else(|| anyhow!("no module export names"))?;
+    for index in 0..names.length() {
+        let name_value = names.get_index(scope, index).unwrap();
+        let name = name_value.to_rust_string_lossy(scope);
+        if name == "default" {
+            continue;
+        }
+        let export_value = if do_set.contains(name.as_str()) {
+            let arg = v8::String::new(scope, &name).unwrap().into();
+            make_ns
+                .call(scope, cell.into(), &[arg])
+                .ok_or_else(|| anyhow!("makeNamespace({name}) failed"))?
+        } else {
+            ns.get(scope, name_value).ok_or_else(|| anyhow!("export {name}"))?
+        };
+        let key = v8::String::new(scope, &name).unwrap();
+        exports.set(scope, key.into(), export_value);
+    }
     Ok(())
 }
 
