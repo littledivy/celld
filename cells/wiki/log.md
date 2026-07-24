@@ -1955,3 +1955,20 @@
   `workerd-tests/` tree and must execute through `cargo test`; generic
   Workerd-specific SQLite wrappers, D1 API mocks, and container-client tests
   are explicitly separated from this port.
+- 2026-07-24 (Dactyl streaming + restart closure) Closed the current-example
+  fidelity gate. Lifted deno3's readable streams, added host-backed response
+  bodies and `tee()`, and passed final Worker body chunks directly into Axum.
+  **PROVEN on Dactyl's real `/api/llm/chat/completions` path:** headers/first
+  SSE bytes at ~245 ms, second upstream chunk at ~4.25 s, a ~4.00 s incremental
+  lead. Added event-scoped Worker/DO `waitUntil`; top-level responses publish
+  before background completion, while DO events retain handler-started I/O
+  used by PartyServer's fire-and-forget attach handshake. Regressions passed
+  for AgentDO snapshot/ping, missing-project close, RelayDO, a normal model
+  turn, bash+gzip tool turn, HMAC webhook verification, and Workers AI → R2
+  image storage (the synthetic image turn stored the expected 20-byte asset;
+  Dactyl's separate final app-validation flag was false). Also fixed a
+  restart-fencing hole: same-node activations now CAS to a fresh epoch, and
+  restore errors fail closed rather than creating empty state. A same-node
+  restart advanced epochs and restored the project. `cargo test -p celld`
+  passes on road-crib (the crate currently has no Rust unit tests). Next work
+  starts slowly from the Workerd DO test inventory.

@@ -32,8 +32,8 @@ the runtime.
 ## Edit → build → test loop
 
 1. Edit locally in `~/src/cells/crates/celld/src/`.
-2. Sync: `rsync -az ~/src/cells/crates road-crib.exe.xyz:~/cells-v2/`
-   (target is `~/cells-v2`; Cargo.lock is untracked, so no commit churn).
+2. Sync the changed paths to `road-crib.exe.xyz:~/cells-v2/` (include the
+   workspace `Cargo.toml` and `Cargo.lock` when dependencies change).
 3. Build on box: `ssh road-crib.exe.xyz 'cd ~/cells-v2 && ~/.cargo/bin/cargo
    build -p celld --release'`. Binary: `~/cells-v2/target/release/celld`
    (~20s incremental).
@@ -97,19 +97,32 @@ manual deploy (`CELLS_R2_*`, `CELLS_AI_URL`, `CELLS_ASSETS_DIR`,
 `CELLS_VARS_FILE`). The test instance is a manual MinIO upload, so a later pass
 must prove the same behavior from control-plane-produced metadata.
 
-**Pickup point:** a response-stream refactor now lets `fetch()` resolve after
-headers and exposes host body chunks through a JS `ReadableStream`. The normal
-model, WebSocket, crypto, Workers AI, and byte-exact proxy regressions pass
-after that change, but a deliberately delayed SSE timing probe timed out.
-Incremental delivery is therefore **not proven** and is the first issue to
-debug. The top-level Axum response path also still materializes the final body,
-so client-facing Worker responses are not yet streamed faithfully.
+**Streaming is proven end to end.** Outbound `fetch()` resolves after headers,
+its host body is exposed through the deno3 `ReadableStream` implementation,
+and a host-native `tee()` supports Dactyl's simultaneous client stream and
+usage scanner. Final Worker responses move through a bounded channel into
+Axum rather than being materialized. On the real
+`/api/llm/chat/completions` route, a delayed upstream produced headers and the
+first SSE chunk at about 245 ms and the second at 4.25 s: a 4.00 s observed
+lead.
+
+Worker and Durable Object events now have scoped `waitUntil()` tracking.
+Top-level responses are published before background work finishes; DO events
+also drain handler-started I/O, which PartyServer and Dactyl use from
+synchronous callbacks. A regression caught and fixed the latter distinction:
+otherwise AgentDO's fire-and-forget attach handshake was aborted before its
+snapshot.
+
+Restart durability was tightened at the same time. Every activation claims a
+fresh fencing epoch even when a restarted process reuses its node ID, and a
+failed Litestream restore now fails closed instead of opening an empty
+database. A same-node restart advanced the tested cells through fresh epochs
+and restored project state.
 
 Other honest gaps: aborting a signal does not cancel a host fetch; cross-node
 WebSocket message/close routing is incomplete; `setInterval`, generic Node
-streams, multipart FormData serialization, arbitrary binary ingress, and
-background `waitUntil` semantics are partial; R2 list/multipart is absent
-(Dactyl does not currently use it).
+streams, multipart FormData serialization, and arbitrary binary ingress are
+partial; R2 list/multipart is absent (Dactyl does not currently use it).
 
 ## Reuse the raw-rusty_v8 work in `~/src/deno3`
 
@@ -118,8 +131,9 @@ web-platform behavior implemented as small JS modules over typed Rust host
 ops. Do not reproduce that surface ad hoc in celld. Lift and adapt, in roughly
 this order:
 
-1. `src/js/crypto.js` plus its ops and conformance tests;
-2. streams and writable streams;
+1. `src/js/crypto.js` plus its ops and conformance tests — lifted;
+2. streams — the readable-stream implementation is lifted; writable streams
+   remain;
 3. Request/Response/Headers and fetch body handling;
 4. Blob/File/FormData, events/DOMException, text encoding, and URL APIs.
 

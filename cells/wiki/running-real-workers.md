@@ -138,14 +138,20 @@ hibernatable WebSockets, Litestream restore, exact static assets, binary
 outbound fetch, R2 asset storage, Workers AI, and the crypto paths used by
 webhooks and install-key persistence.
 
-The remaining fidelity gate is streaming. Normal model and proxy regressions
-pass after making outbound `fetch()` return once headers arrive, but the
-delayed-SSE timing probe did not observe a terminal result. The code must not
-be called faithful until incremental upstream consumption is proven and the
-top-level HTTP response path can pass Worker response chunks to Axum without
-materializing the body.
+Streaming now works end to end. Outbound `fetch()` resolves after headers and
+uses the lifted deno3 readable-stream implementation; a host-native `tee()`
+supports Dactyl's client/usage-scan split; and final Worker bodies flow through
+a bounded channel into Axum. The real `/api/llm/chat/completions` route,
+against an upstream that delayed its second SSE chunk by four seconds,
+delivered headers/first bytes at about 245 ms and the second chunk at 4.25 s.
 
-For the web-platform layer, use `~/src/deno3/src/js/{crypto,streams,
+The same event-lifecycle pass added scoped `ExecutionContext.waitUntil()` and
+`DurableObjectState.waitUntil()`. Top-level responses publish before
+background work settles. Durable Object events additionally drain I/O started
+by synchronous callbacks, matching the behavior PartyServer relies on for
+Dactyl's asynchronous attach handshake.
+
+For the remaining web-platform layer, use `~/src/deno3/src/js/{crypto,streams,
 writable_stream,request_response,fetch,blob,event_target,text_encoding,url,
 url_search_params}.js` and their host ops/tests as the starting point. Both
 projects use raw `rusty_v8`; this is reuse, not adoption of `deno_core`.
