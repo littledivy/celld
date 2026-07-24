@@ -45,7 +45,7 @@ To connect this celld instance to a managed fleet, open:
 
 Or run without the Managed Control Plane:
 
-  celld --no-control-plane --bucket s3://your-bucket
+  celld --no-control-plane --bucket s3://your-bucket --script your-worker
 ```
 
 The process waits for approval. The browser authenticates the operator, selects
@@ -62,7 +62,7 @@ local runtime directory, and prints the selected address.
 CMCP remains optional and off the serving/data path. Run standalone with:
 
 ```sh
-celld --no-control-plane --bucket s3://your-bucket
+celld --no-control-plane --bucket s3://your-bucket --script your-worker
 ```
 
 An alternate S3-compatible service also needs its endpoint:
@@ -70,7 +70,8 @@ An alternate S3-compatible service also needs its endpoint:
 ```sh
 celld --no-control-plane \
   --bucket s3://your-bucket \
-  --endpoint https://objects.example.com
+  --endpoint https://objects.example.com \
+  --script your-worker
 ```
 
 `CELLD_CLOUD=off` is the current legacy environment equivalent for service
@@ -94,26 +95,28 @@ creates a random node-session identity, lease, presence session, loopback port,
 and local runtime directory. A lock serializes enrollment and credential
 rotation only; it does not prevent a second runtime node.
 
-In standalone mode, the operator supplies the bucket and applicable AWS/S3
-credential chain. The current implementation still takes:
+In standalone mode, the operator supplies the bucket, deployment selector, and
+applicable standard AWS/S3 credential chain:
 
 ```sh
-export S3_ENDPOINT=https://...
-export CELLS_BUCKET=...
-export CELLS_SCRIPT=...
+celld --no-control-plane \
+  --bucket s3://your-bucket \
+  --endpoint https://objects.example.com \
+  --script your-worker
 ```
 
-and the applicable AWS/S3 credentials. Missing required runtime configuration
-is a startup error. `celld` must fail once with the missing setting; it must not
-enter a node-lease retry loop against implicit MinIO/test defaults.
+The older `S3_ENDPOINT`, `CELLS_BUCKET`, `CELLS_SCRIPT`, `CELLD_ADDR`, and
+`CELLS_ADVERTISE` environment variables remain compatibility inputs. CLI flags
+win over environment values. Missing configuration is a single startup error;
+there is no implicit MinIO credential or node-lease retry loop.
 
 The target ordering is deliberate:
 
-1. load an existing managed installation record, if present;
-2. otherwise offer browser enrollment and the standalone flags;
-3. normalize the managed record or standalone flags into the same runtime
-   settings;
-4. bind or validate the requested listen address;
+1. parse flags and compatibility environment variables into runtime settings;
+2. bind and retain the requested listener (or the first free managed loopback
+   port) before any remote or bucket side effect;
+3. load an existing managed installation record, or offer browser enrollment;
+4. merge managed storage into the same normalized runtime settings;
 5. create a unique node-session identity and local runtime directory;
 6. validate bucket settings and credentials;
 7. only then start the S3 client, deploy agent, node lease, replication, and
@@ -122,21 +125,31 @@ The target ordering is deliberate:
 The `--no-control-plane` flag skips enrollment and presence, never bucket
 validation.
 
-## Current implementation gaps
+## Current implementation state
 
 As of 2026-07-24:
 
-- browser enrollment records fleet identity but does not provision and return
-  R2 credentials;
-- runtime bucket configuration still comes from environment variables;
-- `--bucket` and `--endpoint` are not implemented;
-- deployment commands use a two-second poll rather than the planned
-  hibernating WebSocket;
+- browser enrollment provisions a deterministic per-fleet R2 bucket through a
+  separate non-public Worker and returns one installation-scoped credential;
+- the owner-only, versioned installation record contains fleet, environment,
+  bucket, endpoint, deployment selector, installation token, and storage
+  credential;
+- simultaneous first starts share the browser URL and enrollment lock, then
+  continue with distinct ports, random node-session IDs, presence sockets, and
+  local runtime directories;
+- `--bucket`, `--endpoint`, `--region`, `--script`, `--listen`, and
+  `--advertise` feed the standalone path, using the standard AWS credential
+  chain;
+- one hibernating presence DO exists per fleet. Deployment notifications use
+  that socket, with a durable low-frequency D1 poll as fallback;
+- cached managed starts read the deployment and storage directly from the
+  bucket before the advisory CMCP tasks start;
 - the node lease starts when a deployment loads rather than lazily on first
   cell ownership.
 
-Until those land, the target command examples above describe the intended
-contract, not the released binary's complete behavior.
+Real-R2 provisioning, credential rotation/revocation, outage-parity, and the
+two-process failover scenario still need to pass their release gates before
+the private-beta path is promoted as stable.
 
 ## Selecting a release
 

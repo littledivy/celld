@@ -81,14 +81,28 @@ tension is real because **each co-hosted script needs its own isolate(s)**, and
 cells-per-box is a headline number ([[spec-sheet]]). Current shape — one level,
 two isolates per target — is a deliberate floor. Measure before widening.
 
-### The resident fast path
+### The resident fast path — done for self-bindings
 
-Today every `env.NAME.fetch()` crosses to a pool thread. The DO work showed the
-in-isolate path is 2.5–5.4x faster than the cross-thread hop
-([[http-performance]]), and the same applies here: when the target is the same
-script as the caller, or already resident on the calling thread, it should be
-invoked directly rather than parked on an async op. This is the highest-value
-follow-up and is pure optimisation — no semantic change.
+A binding whose target is *this same script* now calls the handler directly in
+the calling isolate, skipping the op and the pool-thread hop entirely. It runs
+inside its own `__beginEvent`/`__endEvent` pair, so the target's `waitUntil`
+does not attach to the caller's event, and a depth counter refuses runaway
+self-recursion at 8 rather than exhausting the stack.
+
+Safe precisely because the target is the same script: module state is shared
+either way, so running in the caller's isolate changes nothing observable. A
+*cross-script* target still crosses to its own pool, and must — it is a
+different module.
+
+Costs nothing at load: ~4441 us against a 4422 us control, five rounds of 60,
+which is inside the noise. The throughput win is structural (an op park plus a
+thread handoff removed); the DO precedent measured 2.5–5.4x for the same shape
+([[http-performance]]), but that multiple has not been measured for services
+and is not claimed.
+
+Still open: a *cross-script* target that happens to be resident on the calling
+thread could also be called directly, which needs the router to know thread
+affinity.
 
 ### WorkerEntrypoint RPC
 

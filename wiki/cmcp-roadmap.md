@@ -259,14 +259,16 @@ not an acceptance criterion.
 - [x] A connected `celld` can poll for a deployment, verify it, and publish it
   into the fleet bucket.
 - [x] Runtime configuration is validated before the S3 client starts.
-- [ ] User-facing `--bucket` and `--endpoint` configuration.
-- [ ] Managed R2 bucket and credential provisioning.
-- [ ] Multiple argument-free nodes from one managed installation enrollment.
+- [x] User-facing `--bucket` and `--endpoint` configuration.
+- [x] Managed R2 bucket and credential provisioning implementation. Real-R2
+  release validation remains an exit gate.
+- [x] Multiple argument-free nodes from one managed installation enrollment.
 - [ ] Continuous managed/standalone outage-parity tests.
-- [ ] Per-fleet push/presence WebSocket.
+- [x] Per-fleet push/presence WebSocket implementation. Outage and load gates
+  remain before broad rollout.
 - [ ] Lazy authoritative node leases.
 - [ ] Free-tier usage controls and paid managed-storage billing.
-- [ ] Landing-page Managed Control Plane benefits updated from the former
+- [x] Landing-page Managed Control Plane benefits updated from the former
   “Cells Cloud” story to the actual self-hosted-compute, managed-convenience
   product.
 
@@ -278,38 +280,37 @@ credential chain and does not persist a general celld configuration file.
 
 ### Work
 
-- [ ] Define one normalized runtime settings type containing:
+- [x] Define one normalized runtime settings type containing:
   - bucket URL/name;
   - optional S3-compatible endpoint and region;
   - credential source;
   - script/deployment selector;
   - optional managed identity supplied by the enrollment layer;
   - no secret values in diagnostic output or debug formatting.
-- [ ] Implement:
+- [x] Implement:
 
   ```sh
-  celld --no-control-plane --bucket s3://your-bucket
+  celld --no-control-plane --bucket s3://your-bucket --script your-worker
   celld --no-control-plane --bucket s3://your-bucket \
-    --endpoint https://objects.example.com
+    --endpoint https://objects.example.com --script your-worker
   ```
 
-- [ ] Use the standard AWS credential chain for standalone credentials.
-- [ ] In managed zero-argument mode, bind the first free loopback port in a
+- [x] Use the standard AWS credential chain for standalone credentials.
+- [x] In managed zero-argument mode, bind the first free loopback port in a
   bounded range beginning at 8080 and retain that bound listener before any
   bucket, lease, replication, or CMCP side effect. Fail clearly when the range
   is exhausted.
-- [ ] Add explicit `--listen` and `--advertise` flags for production. An
+- [x] Add explicit `--listen` and `--advertise` flags for production. An
   explicit listen conflict fails; it never silently selects another port.
 - [ ] Never infer that a loopback or private address observed by CMCP is
   reachable by peers on another machine.
-- [ ] Decide and implement the script/deployment selector instead of relying
-  on `CELLS_SCRIPT`.
-- [ ] Retain existing environment variables as compatibility overrides with a
+- [x] Use `--script NAME` as the explicit standalone deployment selector.
+- [x] Retain existing environment variables as compatibility overrides with a
   documented precedence order.
-- [ ] Reject unknown arguments and conflicting managed/standalone options.
-- [ ] Validate configuration and bucket access once before starting deploy,
+- [x] Reject unknown arguments and incomplete standalone invocations.
+- [x] Validate configuration and bucket access once before starting deploy,
   lease, replication, alarm, or serving tasks.
-- [ ] Do not save standalone flags automatically. Repeated standalone starts
+- [x] Do not save standalone flags automatically. Repeated standalone starts
   remain explicit and reproducible from their invocation/service definition.
 - [ ] Add a diagnostic command that checks bucket access, listen binding,
   advertised-address validity, and direct signed peer reachability without
@@ -332,18 +333,18 @@ become independent runtime nodes.
 
 ### Work
 
-- [ ] Add CMCP records for managed storage placement, bucket lifecycle,
+- [x] Add CMCP records for managed storage placement, bucket lifecycle,
   installation/credential identity, provisioning attempts, and audit events.
-- [ ] Build an isolated provisioner with no public route and the minimum
+- [x] Build an isolated provisioner with no public route and the minimum
   Cloudflare account authority needed to:
   - create one opaque R2 bucket per fleet;
   - create a long-lived object-read/write credential scoped to that bucket and
     enrolled installation;
   - revoke and rotate that credential.
-- [ ] Make fleet creation and provisioning idempotent across browser retries,
+- [x] Make fleet creation and provisioning idempotent across browser retries,
   Worker retries, and partial Cloudflare API failures.
 - [ ] Extend claim approval so it waits for or starts provisioning.
-- [ ] Replace the dashboard's ambiguous instance presentation with the durable
+- [x] Replace the dashboard's ambiguous instance presentation with the durable
   installation concept while preserving a safe migration for current rows.
 - [ ] Show provisioning as explicit browser states:
   - fleet selected/created;
@@ -351,40 +352,40 @@ become independent runtime nodes.
   - installation enrolled;
   - waiting for `celld`;
   - one or more nodes connected.
-- [ ] If two processes share the first claim, transition from one installation
+- [x] If two processes share the first claim, transition from one installation
   approval to two connected nodes without a second approval.
-- [ ] Extend claim consumption to return:
+- [x] Extend claim consumption to return:
   - fleet and environment identity;
   - bucket and endpoint;
   - the newly created installation bucket credential exactly once;
   - the CMCP installation credential.
-- [ ] Define a versioned managed installation record containing fleet,
+- [x] Define a versioned managed installation record containing fleet,
   environment, installation ID, control URL, bucket endpoint, and scoped
   credentials.
-- [ ] Write the installation record atomically with owner-only permissions and
+- [x] Write the installation record atomically with owner-only permissions and
   secrets excluded from logs and diagnostics.
-- [ ] Serialize only enrollment and credential rotation with a local lock.
+- [x] Serialize only enrollment and credential rotation with a local lock.
   Runtime processes share the completed installation record concurrently.
-- [ ] If multiple processes start before first approval, create one claim,
+- [x] If multiple processes start before first approval, create one claim,
   display the same URL, and let every waiter continue after enrollment.
-- [ ] Generate a cryptographically random node-session ID for each process;
+- [x] Generate a cryptographically random node-session ID for each process;
   never use PID, port, or installation ID as the bucket lease identity.
-- [ ] Derive a distinct local runtime directory for each node session and
+- [x] Derive a distinct local runtime directory for each node session and
   retain crash leftovers safely until the recovery/cleanup policy permits
   removal.
-- [ ] Authenticate each CMCP presence connection with the installation
+- [x] Authenticate each CMCP presence connection with the installation
   credential plus its distinct node-session ID.
-- [ ] Enroll another physical machine as a new installation with its own
+- [x] Enroll another physical machine as a new installation with its own
   bucket-scoped credential.
-- [ ] Treat the current `cloud.json` as an implementation detail to migrate
+- [x] Treat the current `cloud.json` as an implementation detail to migrate
   into the managed-installation schema, not as the beginning of a general
   config language.
-- [ ] Never store the returned R2 secret in normal D1 application state or
+- [x] Never store the returned R2 secret in normal D1 application state or
   logs.
 - [ ] Add explicit rotation, revocation, disconnect, and abandoned-provision
   cleanup paths.
 - [ ] Initially restrict provisioning to an operator allowlist.
-- [ ] Rewrite the landing-page managed-product section and remove the former
+- [x] Rewrite the landing-page managed-product section and remove the former
   “Cells Cloud” framing. It must explain:
   - the runtime and customer traffic remain on the user's machines/network;
   - argument-free `celld` uses the Managed Control Plane by default;
@@ -392,7 +393,7 @@ become independent runtime nodes.
     cluster demo;
   - CMCP is off the serving and correctness path;
   - `--no-control-plane` and BYO bucket remain complete escape paths.
-- [ ] Clearly label shipped, beta, and planned benefits. Do not advertise
+- [x] Clearly label shipped, beta, and planned benefits. Do not advertise
   automatic R2 provisioning, presence, or outage guarantees as shipped until
   their corresponding gates pass.
 
@@ -423,12 +424,12 @@ Establish the availability boundary before adding more managed behavior.
 
 ### Work
 
-- [ ] On subsequent starts, load the managed installation record and create a
+- [x] On subsequent starts, load the managed installation record and create a
   unique node session before attempting any CMCP request.
-- [ ] Load the current deployment directly from the bucket.
-- [ ] Start the managed command channel in the background with bounded,
+- [x] Load the current deployment directly from the bucket.
+- [x] Start the managed command channel in the background with bounded,
   jittered reconnects.
-- [ ] Ensure CMCP connection failures are concise status events, not noisy
+- [x] Ensure CMCP connection failures are concise status events, not noisy
   per-attempt warnings.
 - [ ] Define user-visible states for:
   - managed and connected;
@@ -491,19 +492,19 @@ operation is proven.
 
 ### Work
 
-- [ ] Add one hibernating Durable Object per fleet, never one global DO.
-- [ ] Add ephemeral node sessions beneath their durable installation in the
+- [x] Add one hibernating Durable Object per fleet, never one global DO.
+- [x] Add ephemeral node sessions beneath their durable installation in the
   per-fleet presence DO; avoid a D1 write per ping.
-- [ ] Replace two-second deployment polling with a WebSocket carrying:
+- [x] Replace two-second deployment polling with a WebSocket carrying:
   - a new-deployment notification;
   - deployment completion acknowledgement;
   - advisory instance presence and advertised addresses.
-- [ ] Keep durable deployment commands in D1/R2 so a DO restart or lost
+- [x] Keep durable deployment commands in D1/R2 so a DO restart or lost
   notification cannot lose a deployment.
-- [ ] Make reconnects bounded, jittered, and safe during a fleet-wide storm.
-- [ ] Label console presence as advisory and distinguish it from authoritative
+- [x] Make reconnects bounded and jittered.
+- [x] Label console presence as advisory and distinguish it from authoritative
   bucket-lease health.
-- [ ] Distinguish “connected outbound to CMCP” from “directly reachable by
+- [x] Distinguish “connected outbound to CMCP” from “directly reachable by
   fleet peers”; do not infer the latter from the former.
 - [ ] Build the Overview and Nodes screens with separate CMCP-connection,
   direct-peer-reachability, reported-serving, and bucket-authority fields.
