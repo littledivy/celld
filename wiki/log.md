@@ -3149,3 +3149,25 @@
   now has document width equal to viewport width with a centered 900-pixel
   dashboard. The roadmap keeps explicit client capability negotiation open so
   authentication alone can never again be presented as usable enrollment.
+- 2026-07-24 (Alarm wake research) Wrote [[alarms]]: the consolidated
+  contract, current-state, economics, design, and roadmap page for
+  wake-on-alarm. Key findings: the eviction sweep pins alarm-bearing cells
+  resident (never lost, always paid), which understates published economics
+  for alarm-driven personas 4-40x and inverts the duty-cycle argument against
+  us by up to ~50x; node death with armed alarms violates at-least-once
+  today (no orphan scan exists) — a conformance bug independent of cost; the
+  wiki carried two incompatible waker designs (O(1) time-bucketed index vs
+  O(N) ownership scan) — resolved in favor of the time-bucketed index; DO's
+  own docs confirm a pending alarm does not prevent DO hibernation, so the
+  pin is exactly the meter-dodging behavior we reject. Amended invariant:
+  zero idle bucket ops per cell plus O(1) per fleet per wake tick, only
+  while hibernated alarms are pending. Fire-late is legal, fire-early is
+  not, so coarse ticks and pre-warm are both conformant. Four-phase
+  roadmap (shadow entries → tier-2 owner timer → tier-3 leased waker →
+  default-on + claim reconciliation); corrections ledger enumerates the
+  stale claims in DESIGN.md, design-principles #11, idle-economics (the
+  void-blockquote is itself stale), spec-sheet, pricing, product-shape,
+  do-cost-crossover, PLAN, roadmap M6, and eight landing-page strings
+  (App.tsx:578 "exactly once" is the highest-risk public string). Deleted
+  dead alarmdb.rs and fixed the wrong hibernate-checkpoints header in the
+  engine repo.

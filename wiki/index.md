@@ -128,6 +128,8 @@ boundary and the fast-path performance rule.
   residency not scale is the axis; ~$4.15/mo per resident cell.
 - [idle-economics](idle-economics.md) — ownership linger, the waker, cost
   arithmetic; cheap and reliable are the same requirement.
+- [alarms](alarms.md) — wake-on-alarm for hibernated cells: DO contract,
+  three-tier design, economics, roadmap, corrections ledger.
 - [global-topology](global-topology.md) — geo-DNS pools, cross-region bucket
   latency, shard-don't-stretch, 4-region worked pricing.
 - [reliability-vs-cf](reliability-vs-cf.md) — reliability decomposed; four axes

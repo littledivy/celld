@@ -226,9 +226,10 @@ contract and is tested with SQLite/replication-native tests.
   private handshake between Workerd's AlarmManager and ActorCache. Cells clears
   a successfully fired alarm through its scheduler instead.
 - [~] `ActorCache alarm preserved after ALARM_RETRY_MAX_TRIES uncounted (internal) failures`
-  — Workerd distinguishes infrastructure failures that do
-  not count toward its retry limit. Cells currently has one alarm failure class
-  and no corresponding uncounted-failure signal.
+  — Cells now has the user/infrastructure split (`AlarmRunError`, js.rs) and
+  `uncounted_failures_do_not_abandon_alarm` covers it in actor_sqlite.rs; this
+  ActorCache-layer variant remains untranslated because the cache layering it
+  exercises is workerd-internal.
 - [x] `ActorCache abandonAlarm is a no-op when a newer alarm has replaced the abandoned one`
   — translated to Cells' scheduler boundary:
   `clear_alarm_if_due(old_time)` cannot delete a newer re-armed alarm.
