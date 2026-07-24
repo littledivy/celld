@@ -4221,6 +4221,10 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           return new TextDecoder().decode(await this._consume());
         }
         async json() { return JSON.parse(await this.text()); }
+        async formData() {
+          return __parseFormData(
+            await this.text(), this.headers.get('content-type'));
+        }
         async arrayBuffer() {
           this.bodyUsed = true;
           return (await this._consume()).slice().buffer;
@@ -4261,6 +4265,10 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         }
         async text() { this.bodyUsed = true; return this._body; }
         async json() { return JSON.parse(await this.text()); }
+        async formData() {
+          return __parseFormData(
+            await this.text(), this.headers.get('content-type'));
+        }
         async arrayBuffer() {
           this.bodyUsed = true;
           return this._bodyBytes.slice().buffer;
@@ -5540,16 +5548,109 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         };
       }
       if (!globalThis.FormData) {
+      // Body -> FormData for multipart/form-data and
+      // application/x-www-form-urlencoded. Kept out of the class so V8 only
+      // pre-parses it; the body is compiled on first actual formData() call.
+      globalThis.__parseFormData = (text, contentType) => {
+        const ct = String(contentType || "");
+        if (/^\s*application\/x-www-form-urlencoded/i.test(ct)) {
+          const form = new FormData();
+          for (const [key, value] of new URLSearchParams(text))
+            form.append(key, value);
+          return form;
+        }
+        if (!/^\s*multipart\/form-data/i.test(ct))
+          throw new TypeError(
+            "Unrecognized Content-Type header value. FormData can only " +
+            "parse the following MIME types: multipart/form-data, " +
+            "application/x-www-form-urlencoded");
+        const found = /boundary\s*=\s*(?:"([^"]*)"|([^;]+))/i.exec(ct);
+        if (!found)
+          throw new TypeError(
+            "No boundary was found in the multipart/form-data " +
+            "Content-Type header.");
+        const boundary = (found[1] !== undefined ? found[1] : found[2]).trim();
+        const form = new FormData();
+        const delimiter = "--" + boundary;
+        // Parts are delimited by the boundary; the preamble before the first
+        // delimiter and the epilogue after the closing one are ignored.
+        const chunks = text.split(delimiter);
+        for (let i = 1; i < chunks.length; i++) {
+          let chunk = chunks[i];
+          if (chunk.startsWith("--")) break; // closing delimiter
+          chunk = chunk.replace(/^\r?\n/, "");
+          const split = /\r?\n\r?\n/.exec(chunk);
+          if (!split) continue;
+          const rawHeaders = chunk.slice(0, split.index);
+          // Trim the CRLF that belongs to the following delimiter.
+          const body = chunk
+            .slice(split.index + split[0].length)
+            .replace(/\r?\n$/, "");
+          let disposition = null;
+          let type = "";
+          for (const line of rawHeaders.split(/\r?\n/)) {
+            const colon = line.indexOf(":");
+            if (colon < 0) continue;
+            const name = line.slice(0, colon).trim().toLowerCase();
+            const value = line.slice(colon + 1).trim();
+            if (name === "content-disposition") disposition = value;
+            else if (name === "content-type") type = value;
+          }
+          if (disposition === null)
+            throw new TypeError(
+              "Content-Disposition header is required for each FormData " +
+              "part.");
+          const kind = disposition.split(";")[0].trim();
+          if (kind.toLowerCase() !== "form-data")
+            throw new TypeError(
+              "Content-Disposition header for FormData part must have the " +
+              "value \"form-data\", possibly followed by parameters. Got: " +
+              "\"" + kind + "\"");
+          const param = (key) => {
+            const m = new RegExp(
+              key + "\\s*=\\s*(?:\"((?:[^\"\\\\]|\\\\.)*)\"|([^;]*))", "i",
+            ).exec(disposition);
+            if (!m) return undefined;
+            const raw = m[1] !== undefined ? m[1] : (m[2] || "").trim();
+            if (/\\$/.test(raw.replace(/\\\\/g, "")))
+              throw new TypeError(
+                "Name or filename can't end with backslash");
+            return raw.replace(/\\(.)/g, "$1");
+          };
+          const name = param("name");
+          if (name === undefined)
+            throw new TypeError(
+              "Content-Disposition header for FormData part must have a " +
+              "name parameter.");
+          const filename = param("filename");
+          if (filename === undefined) form.append(name, body);
+          else
+            form.append(
+              name, new File([body], filename, { type: type || "" }));
+        }
+        return form;
+      };
         globalThis.FormData = class FormData {
           constructor() { this._entries = []; }
           append(name, value, filename) {
             if (filename !== undefined && value instanceof Blob && !(value instanceof File))
               value = new File([value], filename, { type: value.type });
+            // Non-Blob values are converted to strings per the spec.
+            else if (!(value instanceof Blob)) value = String(value);
             this._entries.push([String(name), value]);
           }
           set(name, value, filename) {
-            this.delete(name);
-            this.append(name, value, filename);
+            if (filename !== undefined && value instanceof Blob && !(value instanceof File))
+              value = new File([value], filename, { type: value.type });
+            else if (!(value instanceof Blob)) value = String(value);
+            const key = String(name);
+            // Spec: replace the first match in place, keeping its position,
+            // and drop any later matches.
+            const first = this._entries.findIndex(([k]) => k === key);
+            if (first < 0) { this._entries.push([key, value]); return; }
+            this._entries[first] = [key, value];
+            for (let i = this._entries.length - 1; i > first; i--)
+              if (this._entries[i][0] === key) this._entries.splice(i, 1);
           }
           get(name) {
             const row = this._entries.find(([key]) => key === String(name));
@@ -5561,14 +5662,38 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           has(name) { return this._entries.some(([key]) => key === String(name)); }
           delete(name) {
             const key = String(name);
-            this._entries = this._entries.filter(([entry]) => entry !== key);
+            // Splice in place: the iterators below read the live list, so the
+            // array identity must survive a delete during iteration.
+            for (let i = this._entries.length - 1; i >= 0; i--)
+              if (this._entries[i][0] === key) this._entries.splice(i, 1);
           }
-          entries() { return this._entries[Symbol.iterator](); }
-          keys() { return this._entries.map(([key]) => key)[Symbol.iterator](); }
-          values() { return this._entries.map(([, value]) => value)[Symbol.iterator](); }
+          // Iteration is live: the iterator holds an index and re-reads the
+          // entry list, so entries appended during iteration are visited and
+          // an exhausted iterator resumes if entries are added later. A
+          // generator cannot do this — once it returns it is done forever.
+          _iterate(pick) {
+            const self = this;
+            let index = 0;
+            const iterator = {
+              next() {
+                if (index >= self._entries.length)
+                  return { value: undefined, done: true };
+                return { value: pick(self._entries[index++]), done: false };
+              },
+              [Symbol.iterator]() { return iterator; },
+            };
+            return iterator;
+          }
+          entries() { return this._iterate((e) => [e[0], e[1]]); }
+          keys() { return this._iterate((e) => e[0]); }
+          values() { return this._iterate((e) => e[1]); }
           [Symbol.iterator]() { return this.entries(); }
           forEach(callback, thisArg) {
-            for (const [key, value] of this._entries)
+            if (typeof callback !== "function")
+              throw new TypeError(
+                "Failed to execute 'forEach' on 'FormData': parameter 1 is " +
+                "not of type 'Function'.");
+            for (const [key, value] of this.entries())
               callback.call(thisArg, value, key, this);
           }
         };
@@ -5774,7 +5899,10 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       };
       if (!globalThis.performance)
         globalThis.performance = { now: () => Date.now(), timeOrigin: 0, mark() {}, measure() {} };
-      if (!globalThis.navigator) globalThis.navigator = { userAgent: "Cloudflare-Workers" };
+      if (!globalThis.navigator) globalThis.navigator = {
+        userAgent: "Cloudflare-Workers", hardwareConcurrency: 1,
+        language: "en", languages: ["en"],
+      };
       if (!globalThis.queueMicrotask)
         globalThis.queueMicrotask = (f) => Promise.resolve().then(f);
       if (!globalThis.scheduler)
@@ -6645,5 +6773,7 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>,
     }
     Ok(HttpResponse { status, body, stream, headers, ws })
 }
+
+
 
 
