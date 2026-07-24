@@ -142,6 +142,9 @@ pub enum CellJob {
     WsClosed {
         scope: String,
         ws_id: u64,
+        code: u16,
+        reason: String,
+        was_clean: bool,
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
     Shutdown,
@@ -155,17 +158,44 @@ static WS_OUT: OnceLock<std::sync::Mutex<HashMap<u64, tokio::sync::mpsc::Unbound
     OnceLock::new();
 struct WsMeta {
     scope: String,
+    hibernatable: bool,
     tags: Vec<String>,
     attachment: Option<String>,
     pending: Vec<WsOut>,
 }
 static WS_META: OnceLock<std::sync::Mutex<HashMap<u64, WsMeta>>> = OnceLock::new();
+static REGULAR_WS_COUNTS: OnceLock<std::sync::Mutex<HashMap<String, usize>>> = OnceLock::new();
 static NEXT_WS_ID: AtomicU64 = AtomicU64::new(1);
 fn ws_out() -> &'static std::sync::Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<WsOut>>> {
     WS_OUT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 fn ws_meta() -> &'static std::sync::Mutex<HashMap<u64, WsMeta>> {
     WS_META.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+fn regular_ws_counts() -> &'static std::sync::Mutex<HashMap<String, usize>> {
+    REGULAR_WS_COUNTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+fn increment_regular_ws(scope: &str) {
+    *regular_ws_counts()
+        .lock()
+        .unwrap()
+        .entry(scope.to_string())
+        .or_default() += 1;
+}
+fn decrement_regular_ws(scope: &str) {
+    let mut counts = regular_ws_counts().lock().unwrap();
+    let Some(count) = counts.get_mut(scope) else { return };
+    *count = count.saturating_sub(1);
+    if *count == 0 {
+        counts.remove(scope);
+    }
+}
+pub fn has_regular_websocket(scope: &str) -> bool {
+    regular_ws_counts()
+        .lock()
+        .unwrap()
+        .get(scope)
+        .is_some_and(|count| *count > 0)
 }
 pub fn ws_next_id() -> u64 { NEXT_WS_ID.fetch_add(1, Ordering::Relaxed) }
 pub fn ws_register(id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
@@ -176,7 +206,10 @@ pub fn ws_register(id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
 }
 pub fn ws_unregister(id: u64) {
     ws_out().lock().unwrap().remove(&id);
-    ws_meta().lock().unwrap().remove(&id);
+    let meta = ws_meta().lock().unwrap().remove(&id);
+    if let Some(meta) = meta.filter(|meta| !meta.hibernatable) {
+        decrement_regular_ws(&meta.scope);
+    }
 }
 fn ws_emit(id: u64, out: WsOut) {
     if let Some(tx) = ws_out().lock().unwrap().get(&id) {
@@ -501,8 +534,16 @@ fn service_reentrant(tc: &mut v8::PinScope,
             let result = call_dispatch_ws(tc, &scope, ws_id, &msg, rx);
             let _ = reply.send(result);
         }
-        CellJob::WsClosed { scope, ws_id, reply } => {
-            let result = call_dispatch_ws_closed(tc, &scope, ws_id, rx);
+        CellJob::WsClosed {
+            scope,
+            ws_id,
+            code,
+            reason,
+            was_clean,
+            reply,
+        } => {
+            let result =
+                call_dispatch_ws_closed(tc, &scope, ws_id, code, &reason, was_clean, rx);
             let _ = reply.send(result);
         }
         // Reentrant worker-fetch does not arise for sync handlers (resolves in
@@ -593,6 +634,7 @@ fn call_dispatch_ws(tc: &mut v8::PinScope, scope: &str, ws_id: u64, msg: &str,
 }
 
 fn call_dispatch_ws_closed(tc: &mut v8::PinScope, scope: &str, ws_id: u64,
+                           code: u16, reason: &str, was_clean: bool,
                            rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<()> {
     let context = tc.get_current_context();
     let global = context.global(tc);
@@ -601,9 +643,22 @@ fn call_dispatch_ws_closed(tc: &mut v8::PinScope, scope: &str, ws_id: u64,
         .ok_or_else(|| anyhow!("no __wsClosed"))?.try_into().map_err(|_| anyhow!("not fn"))?;
     let sc = v8::String::new(tc, scope).unwrap();
     let id = v8::Number::new(tc, ws_id as f64);
+    let code = v8::Number::new(tc, f64::from(code));
+    let reason = v8::String::new(tc, reason).unwrap();
+    let was_clean = v8::Boolean::new(tc, was_clean);
     let recv = v8::undefined(tc).into();
     begin_event_context(tc)?;
-    let Some(ret) = f.call(tc, recv, &[sc.into(), id.into()]) else {
+    let Some(ret) = f.call(
+        tc,
+        recv,
+        &[
+            sc.into(),
+            id.into(),
+            code.into(),
+            reason.into(),
+            was_clean.into(),
+        ],
+    ) else {
         let _ = end_event_context(tc);
         return Err(anyhow!("wsClosed threw"));
     };
@@ -998,6 +1053,7 @@ impl Worker {
     }
 
     pub fn dispatch_ws_closed(&mut self, scope: &str, ws_id: u64,
+                              code: u16, reason: &str, was_clean: bool,
                               rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<()> {
         touch(scope);
         let context_g = self.context.clone();
@@ -1012,9 +1068,22 @@ impl Worker {
             .ok_or_else(|| anyhow!("no __wsClosed"))?.try_into().map_err(|_| anyhow!("not fn"))?;
         let sc = v8::String::new(tc, scope).unwrap();
         let id = v8::Number::new(tc, ws_id as f64);
+        let code = v8::Number::new(tc, f64::from(code));
+        let reason = v8::String::new(tc, reason).unwrap();
+        let was_clean = v8::Boolean::new(tc, was_clean);
         let recv = v8::undefined(tc).into();
         begin_event_context(tc)?;
-        let Some(ret) = f.call(tc, recv, &[sc.into(), id.into()]) else {
+        let Some(ret) = f.call(
+            tc,
+            recv,
+            &[
+                sc.into(),
+                id.into(),
+                code.into(),
+                reason.into(),
+                was_clean.into(),
+            ],
+        ) else {
             let _ = end_event_context(tc);
             return Err(anyhow!("wsClosed threw: {}", exc!(tc)));
         };
@@ -1197,6 +1266,9 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_ws_accept).unwrap();
     let k = v8::String::new(scope, "__ws_accept").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_ws_accept_regular).unwrap();
+    let k = v8::String::new(scope, "__ws_accept_regular").unwrap();
     global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_ws_list).unwrap();
     let k = v8::String::new(scope, "__ws_list").unwrap();
@@ -2452,16 +2524,53 @@ fn op_ws_accept(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
     let cell = args.get(1).to_rust_string_lossy(scope);
     let tags: Vec<String> = serde_json::from_str(&args.get(2).to_rust_string_lossy(scope))
         .unwrap_or_default();
-    ws_meta().lock().unwrap().entry(id).and_modify(|meta| {
-        meta.scope = cell.clone();
-        meta.tags = tags.clone();
-    }).or_insert(WsMeta {
-        scope: cell.clone(),
-        tags,
-        attachment: None,
-        pending: Vec::new(),
-    });
+    let replaced_regular_scope = {
+        let mut sockets = ws_meta().lock().unwrap();
+        let replaced_regular_scope = sockets
+            .get(&id)
+            .filter(|meta| !meta.hibernatable)
+            .map(|meta| meta.scope.clone());
+        sockets.entry(id).and_modify(|meta| {
+            meta.scope = cell.clone();
+            meta.hibernatable = true;
+            meta.tags = tags.clone();
+        }).or_insert(WsMeta {
+            scope: cell.clone(),
+            hibernatable: true,
+            tags,
+            attachment: None,
+            pending: Vec::new(),
+        });
+        replaced_regular_scope
+    };
+    if let Some(scope) = replaced_regular_scope {
+        decrement_regular_ws(&scope);
+    }
     tracing::info!(ws_id = id, scope = %cell, "accepted hibernatable WebSocket");
+}
+fn op_ws_accept_regular(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+                        _rv: v8::ReturnValue<v8::Value>) {
+    let id = args.get(0).to_integer(scope).map(|n| n.value() as u64).unwrap_or(0);
+    let cell = args.get(1).to_rust_string_lossy(scope);
+    let inserted = {
+        let mut sockets = ws_meta().lock().unwrap();
+        if let std::collections::hash_map::Entry::Vacant(entry) = sockets.entry(id) {
+            entry.insert(WsMeta {
+                scope: cell.clone(),
+                hibernatable: false,
+                tags: Vec::new(),
+                attachment: None,
+                pending: Vec::new(),
+            });
+            true
+        } else {
+            false
+        }
+    };
+    if inserted {
+        increment_regular_ws(&cell);
+    }
+    tracing::info!(ws_id = id, scope = %cell, "accepted regular WebSocket");
 }
 fn op_ws_list(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
               mut rv: v8::ReturnValue<v8::Value>) {
@@ -2473,7 +2582,7 @@ fn op_ws_list(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
         Some(tag.to_rust_string_lossy(scope))
     };
     let rows = ws_meta().lock().unwrap().iter()
-        .filter(|(_, meta)| meta.scope == cell &&
+        .filter(|(_, meta)| meta.hibernatable && meta.scope == cell &&
             tag.as_ref().is_none_or(|tag| meta.tags.contains(tag)))
         .map(|(id, meta)| serde_json::json!({
             "id": id,
@@ -4003,12 +4112,16 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         acceptWebSocket(ws, tags = []) {
           ws._target = { id: ws._id, scope: this._scope };
           if (ws._peer) ws._peer._target = ws._target;
+          ws._hibernatable = true;
+          if (ws._peer) ws._peer._hibernatable = true;
           ws._tags = Array.from(tags, String);
           __ws_accept(ws._id, this._scope, JSON.stringify(ws._tags));
           __sockets.set(ws._id, ws);
         }
         _socket(id) {
-          return this.getWebSockets().find((ws) => ws._id === id) || __wsStub(id);
+          return __sockets.get(Number(id)) ||
+            this.getWebSockets().find((ws) => ws._id === id) ||
+            __wsStub(id);
         }
         waitUntil(promise) {
           globalThis.__registerWaitUntil(promise);
@@ -4137,7 +4250,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           response.webSocket._target = target;
           if (socket) {
             socket._target = target;
-            __ws_accept(socket._id, scope, "[]");
+            if (!socket._hibernatable)
+              __ws_accept_regular(socket._id, scope);
             __sockets.set(socket._id, socket);
             socket._flushPending();
           }
@@ -4155,19 +4269,25 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       // `ws` is a lightweight stub whose send/close route back to the host task
       // by wsId — so the isolate can be hibernated between messages.
       globalThis.__wsStub = (wsId) => ({
+        _hibernatable: true,
         send: (d) => __ws_send(wsId, typeof d === "string" ? d : JSON.stringify(d)),
         close: (code = 1000, reason = "") => __ws_close(wsId, code, reason),
       });
       globalThis.__wsMessage = async (scope, wsId, msg) => {
         const inst = await _readyInstance(scope);
         const socket = inst.__celldState._socket(wsId);
-        if (typeof inst.webSocketMessage === "function")
+        if (!socket._hibernatable && typeof socket._dispatchMessage === "function")
+          socket._dispatchMessage(msg);
+        else if (typeof inst.webSocketMessage === "function")
           await inst.webSocketMessage(socket, msg);
       };
-      globalThis.__wsClosed = async (scope, wsId) => {
+      globalThis.__wsClosed = async (scope, wsId, code, reason, wasClean) => {
         const inst = await _readyInstance(scope);
-        if (typeof inst.webSocketClose === "function")
-          await inst.webSocketClose(inst.__celldState._socket(wsId), 1000, "", true);
+        const socket = inst.__celldState._socket(wsId);
+        if (!socket._hibernatable && typeof socket._dispatchClose === "function")
+          socket._dispatchClose(code, reason, wasClean);
+        else if (typeof inst.webSocketClose === "function")
+          await inst.webSocketClose(socket, code, reason, wasClean);
       };
       // called by celld's scheduler when an alarm is due. Returns a promise.
       globalThis.__fireAlarm = async (scope, retryCount) => {
@@ -4304,6 +4424,26 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             const handler = this["on" + event.type];
             if (typeof handler === "function") handler.call(this, event);
             return !event.defaultPrevented;
+          }
+        };
+      }
+      if (!globalThis.MessageEvent) {
+        globalThis.MessageEvent = class MessageEvent extends Event {
+          constructor(type, init = {}) {
+            super(type, init);
+            this.data = init.data;
+            this.origin = String(init.origin || "");
+            this.lastEventId = String(init.lastEventId || "");
+          }
+        };
+      }
+      if (!globalThis.CloseEvent) {
+        globalThis.CloseEvent = class CloseEvent extends Event {
+          constructor(type, init = {}) {
+            super(type, init);
+            this.code = Number(init.code || 0);
+            this.reason = String(init.reason || "");
+            this.wasClean = !!init.wasClean;
           }
         };
       }
@@ -4545,16 +4685,18 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         if (!globalThis[n]) globalThis[n] = class {};
       }
       globalThis.__sockets = new Map();
-      globalThis.WebSocket = class WebSocket {
+      globalThis.WebSocket = class WebSocket extends EventTarget {
         static READY_STATE_CONNECTING = 0;
         static READY_STATE_OPEN = 1;
         static READY_STATE_CLOSING = 2;
         static READY_STATE_CLOSED = 3;
         constructor(id) {
+          super();
           this._id = Number(id);
           this._attachment = undefined;
           this._target = null;
           this._accepted = false;
+          this._hibernatable = false;
           this._pending = [];
           this.readyState = 1;
         }
@@ -4587,8 +4729,13 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           __ws_attachment_set(this._id, JSON.stringify(value));
         }
         deserializeAttachment() { return this._attachment; }
-        addEventListener() {}
-        removeEventListener() {}
+        _dispatchMessage(data) {
+          this.dispatchEvent(new MessageEvent("message", { data }));
+        }
+        _dispatchClose(code, reason, wasClean) {
+          this.readyState = WebSocket.READY_STATE_CLOSED;
+          this.dispatchEvent(new CloseEvent("close", { code, reason, wasClean }));
+        }
       };
       globalThis.__makeSocket = (id) => new WebSocket(id);
       globalThis.__socketFromRow = (row) => {
@@ -4598,6 +4745,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           __sockets.set(Number(row.id), ws);
         }
         ws._tags = row.tags || [];
+        ws._hibernatable = true;
         if (row.attachment != null) {
           try { ws._attachment = JSON.parse(row.attachment); } catch { ws._attachment = undefined; }
         }

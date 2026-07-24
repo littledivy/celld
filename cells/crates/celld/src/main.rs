@@ -493,8 +493,23 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                 }
                 Ok(CellJob::WsMessage { scope, ws_id, msg, reply }) =>
                     { let _ = reply.send(w.dispatch_ws(&scope, ws_id, &msg, &rx)); }
-                Ok(CellJob::WsClosed { scope, ws_id, reply }) =>
-                    { let _ = reply.send(w.dispatch_ws_closed(&scope, ws_id, &rx)); }
+                Ok(CellJob::WsClosed {
+                    scope,
+                    ws_id,
+                    code,
+                    reason,
+                    was_clean,
+                    reply,
+                }) => {
+                    let _ = reply.send(w.dispatch_ws_closed(
+                        &scope,
+                        ws_id,
+                        code,
+                        &reason,
+                        was_clean,
+                        &rx,
+                    ));
+                }
                 Ok(CellJob::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let now = now_ms();
@@ -885,11 +900,18 @@ async fn ws_task<S>(cx: Arc<Ctx>, scope: String, ws_id: u64, ws: fastwebsockets:
 where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
 {
     use fastwebsockets::OpCode;
+    let mut ws = ws;
+    // A DO close handler may choose the response close code/reason. The
+    // library's automatic echo would race and mask that application response.
+    ws.set_auto_close(false);
     let mut ws = fastwebsockets::FragmentCollector::new(ws);
     let (otx, mut orx) = tokio::sync::mpsc::unbounded_channel::<js::WsOut>();
     js::ws_register(ws_id, otx);
     info!(%scope, ws_id, "ws open");
     let mut closed = false;
+    let mut close_code = 1006;
+    let mut close_reason = String::new();
+    let mut close_was_clean = false;
     loop {
         tokio::select! {
             frame = ws.read_frame() => {
@@ -918,7 +940,11 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
                             }
                         }
                     }
-                    OpCode::Close => break,
+                    OpCode::Close => {
+                        (close_code, close_reason, close_was_clean) =
+                            websocket_close_details(&frame.payload);
+                        break;
+                    }
                     _ => {}
                 }
             }
@@ -929,11 +955,47 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
         }
         if closed { break; }
     }
-    if let Err(e) = run_ws_closed(&cx, &scope, ws_id).await {
+    if let Err(e) = run_ws_closed(
+        &cx,
+        &scope,
+        ws_id,
+        close_code,
+        close_reason.clone(),
+        close_was_clean,
+    ).await {
         warn!(%e, %scope, ws_id, "ws close dispatch failed");
+    }
+    let mut handler_sent_close = false;
+    while let Ok(out) = orx.try_recv() {
+        handler_sent_close |= matches!(out, js::WsOut::Close(_, _));
+        if !write_ws_out(&mut ws, out).await {
+            break;
+        }
+    }
+    if close_was_clean && !handler_sent_close {
+        let response_code = if close_code == 1005 { 1000 } else { close_code };
+        let _ = write_ws_out(
+            &mut ws,
+            js::WsOut::Close(response_code, close_reason),
+        ).await;
     }
     js::ws_unregister(ws_id);
     info!(%scope, ws_id, "ws closed");
+}
+
+fn websocket_close_details(payload: &[u8]) -> (u16, String, bool) {
+    match payload {
+        [] => (1005, String::new(), true),
+        [_] => (1002, String::new(), false),
+        [first, second, reason @ ..] => match std::str::from_utf8(reason) {
+            Ok(reason) => (
+                u16::from_be_bytes([*first, *second]),
+                reason.to_string(),
+                true,
+            ),
+            Err(_) => (1007, String::new(), false),
+        },
+    }
 }
 
 async fn write_ws_out<S>(
@@ -964,11 +1026,25 @@ async fn run_ws_message(cx: &Arc<Ctx>, scope: &str, ws_id: u64, msg: String) -> 
     }
 }
 
-async fn run_ws_closed(cx: &Arc<Ctx>, scope: &str, ws_id: u64) -> anyhow::Result<()> {
+async fn run_ws_closed(
+    cx: &Arc<Ctx>,
+    scope: &str,
+    ws_id: u64,
+    code: u16,
+    reason: String,
+    was_clean: bool,
+) -> anyhow::Result<()> {
     match ensure_cell(cx, scope).await? {
         CellRoute::Local(tx) => {
             let (reply, rx) = tokio::sync::oneshot::channel();
-            tx.send(CellJob::WsClosed { scope: scope.into(), ws_id, reply })
+            tx.send(CellJob::WsClosed {
+                scope: scope.into(),
+                ws_id,
+                code,
+                reason,
+                was_clean,
+                reply,
+            })
                 .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
             rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
         }
@@ -1155,6 +1231,10 @@ async fn async_main() -> anyhow::Result<()> {
             for scope in scopes {
                 let idle = js::idle_secs(&scope).unwrap_or(0);
                 if idle < idle_evict_s { continue; }
+                // Regular WebSockets retain JS listener closures and therefore
+                // pin the actor. Hibernatable sockets live in host metadata and
+                // intentionally do not block isolate eviction.
+                if js::has_regular_websocket(&scope) { continue; }
                 let epoch = scx.epochs.lock().unwrap().get(&scope).copied().unwrap_or(1);
                 let Some(cell) = scx.registry.lock().unwrap().remove(&scope) else { continue };
                 let _ = cell.tx.send(CellJob::Shutdown);
@@ -1220,7 +1300,7 @@ async fn async_main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod compatibility_tests {
-    use super::delete_all_deletes_alarm;
+    use super::{delete_all_deletes_alarm, websocket_close_details};
     use serde_json::json;
 
     #[test]
@@ -1240,5 +1320,25 @@ mod compatibility_tests {
             "compatibility_date": "2027-01-01",
             "compatibility_flags": ["delete_all_preserves_alarm"],
         })));
+    }
+
+    #[test]
+    fn websocket_close_details_preserve_peer_code_reason_and_cleanliness() {
+        assert_eq!(
+            websocket_close_details(&[0x03, 0xe8, b'b', b'y', b'e']),
+            (1000, "bye".to_string(), true),
+        );
+        assert_eq!(
+            websocket_close_details(&[]),
+            (1005, String::new(), true),
+        );
+        assert_eq!(
+            websocket_close_details(&[0x03]),
+            (1002, String::new(), false),
+        );
+        assert_eq!(
+            websocket_close_details(&[0x03, 0xe8, 0xff]),
+            (1007, String::new(), false),
+        );
     }
 }
