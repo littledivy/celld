@@ -1363,12 +1363,19 @@ fn op_do_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut
             Ok(Ok(response)) => {
                 let response = response.into_buffered().await
                     .map_err(|error| format!("DO response stream: {error}"))?;
-                Ok(serde_json::json!({
+                // A text body crosses as a JS string (cheap, lossless); binary
+                // falls back to a byte array. Avoids serializing a Vec<u8> as a
+                // JSON number array — the dominant cost for real DO responses.
+                let mut obj = serde_json::json!({
                     "status": response.status,
-                    "bodyBytes": response.body,
                     "headers": response.headers,
                     "wsTarget": response.ws,
-                }).to_string())
+                });
+                match std::str::from_utf8(&response.body) {
+                    Ok(s) => obj["body"] = serde_json::Value::String(s.to_string()),
+                    Err(_) => obj["bodyBytes"] = serde_json::json!(response.body),
+                }
+                Ok(obj.to_string())
             }
             Ok(Err(e)) => Err(format!("{e}")),
             Err(e) => Err(format!("proxy dropped: {e}")),
@@ -3850,7 +3857,10 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
                   scope, id.name ?? null, req.url, req.method, req._body,
                   JSON.stringify(Array.from(req.headers)),
                 ));
-                return new Response(Uint8Array.from(r.bodyBytes || []), {
+                // Text body arrives as a string; binary as a byte array.
+                const body = r.body !== undefined
+                  ? r.body : Uint8Array.from(r.bodyBytes || []);
+                return new Response(body, {
                   status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
                 });
               };
