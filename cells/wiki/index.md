@@ -24,6 +24,10 @@ Top-level docs: `../DESIGN.md` (what and why, with 2026-07-22 amendments),
   today; OpenClaw signal; complaint-driven design lessons.
 
 ## Technical foundations
+- [running-real-workers](running-real-workers.md) — compat sprint: v8-150+
+  aligned ICU, ES module resolution (cloudflare:workers/node stubs/text
+  modules), the DO SqlStorage API, and real Cloudflare Agents migrating its
+  full schema on celld.
 
 - [litestream-05](litestream-05.md) — LTX, native leases, wildcard replication,
   VFS; v0.5.14 state; adopt/avoid/risk positions.

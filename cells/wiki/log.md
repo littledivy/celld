@@ -1888,3 +1888,30 @@
   Workers- compatible on-ramp, durable state as the reason. Do NOT claim "full
   Workers clone" (overclaims, picks the workerd fight on feature completeness we
   chose not to have). Same product, two altitudes.
+
+- 2026-07-23/24 Built (celld runtime): a very large build+derisk stretch.
+  Replication: replaced the per-cell litestream sidecar with one per-node
+  process in **directory-watch** mode (litestream HEAD's dynamic membership),
+  and built **hibernation-evicts-replication** (activate=restore+place file,
+  hibernate=checkpoint-free wait+remove). Measured: live replication ~2.5MB/db;
+  hibernation reclaims it (100 dbs 234→54MB); per-cell isolate ~1.45MB → **~2.9
+  MB per ACTIVE cell** (isolate+db), hibernated ≈ bucket bytes. See
+  replication-density.md. Two litestream footguns: never external-checkpoint a
+  managed db (loses WAL frames); every activation must claim a FRESH epoch
+  prefix (else litestream resumes stale state and drops writes); never bulk
+  `rm -rf` a watched subtree (fsnotify misses it). Host: went from one cell/
+  process to a **Worker pool + per-cell DO isolates** with **on-demand
+  activation** (throw-retry earlier, then unified `__do_call` routing), a
+  per-scope activation latch (no thundering herd), and **true concurrency**
+  validated (10 cells 1.03s parallel; same cell 10s serial). Alarms self-polled
+  per cell thread. See worker-do-dispatch.md. **Hibernatable WebSockets** via
+  fastwebsockets — socket held by a host task decoupled from the isolate;
+  survives isolate hibernation, wakes on message; **~19KB/idle connection**
+  (~150x cheaper than an active cell → hundreds of thousands/node). See
+  websocket-hibernation.md. Then a **compat sprint** on a real uploaded worker:
+  upgraded rusty_v8 130→150 (scope-API rewrite) with aligned full ICU-77;
+  built **ES module resolution** (cloudflare:workers real DurableObject, node:*
+  stubs, text modules, web-API globals); built the **DO SqlStorage API**
+  (ctx.storage.sql). Validated against real **Cloudflare Agents**: a minimal
+  agents worker loads and migrates its entire 13-table schema on celld's SQL.
+  Remaining: a partyserver async-init stall. See running-real-workers.md.
