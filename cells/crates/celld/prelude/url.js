@@ -31,6 +31,37 @@
 (function () {
     const _urlParse = $$urlParse;
 
+    // WHATWG special schemes and their default ports. A port equal to its
+    // scheme's default is not serialized, so both the `protocol` and `port`
+    // setters clear it.
+    const _DEFAULT_PORTS = {
+        'ftp:': '21',
+        'http:': '80',
+        'https:': '443',
+        'ws:': '80',
+        'wss:': '443',
+    };
+
+    // The WHATWG query percent-encode set: C0 controls, space, " # < >,
+    // DEL, and anything above ASCII (as UTF-8). `%` is deliberately left
+    // alone so already-encoded input is not double-encoded.
+    const _encodeQuery = (s) => {
+        let out = '';
+        for (const ch of s) {
+            const c = ch.codePointAt(0);
+            if (c <= 0x20 || c === 0x22 || c === 0x23 ||
+                c === 0x3C || c === 0x3E || c === 0x7F) {
+                out += '%' +
+                    c.toString(16).toUpperCase().padStart(2, '0');
+            } else if (c > 0x7E) {
+                out += encodeURIComponent(ch);
+            } else {
+                out += ch;
+            }
+        }
+        return out;
+    };
+
     globalThis.URL = class URL {
         #protocol = '';
         #username = '';
@@ -74,6 +105,9 @@
             // Spec: trailing ':' is part of the property.
             if (!v.endsWith(':')) v += ':';
             this.#protocol = v;
+            // A port that is the new scheme's default is dropped.
+            if (this.#port && _DEFAULT_PORTS[v] === this.#port)
+                this.#port = '';
             this._rebuildHref();
         }
 
@@ -102,7 +136,10 @@
                 this.#port = '';
             } else {
                 this.#hostname = v.slice(0, colon);
-                this.#port = v.slice(colon + 1);
+                const port = v.slice(colon + 1);
+                // As in the port setter, a scheme-default port is dropped.
+                this.#port =
+                    _DEFAULT_PORTS[this.#protocol] === port ? '' : port;
             }
             this._rebuildHref();
         }
@@ -120,7 +157,9 @@
             // ignored (matches browser behaviour).
             v = String(v);
             if (v === '') this.#port = '';
-            else if (/^\d+$/.test(v)) this.#port = v;
+            else if (/^\d+$/.test(v))
+                this.#port =
+                    _DEFAULT_PORTS[this.#protocol] === v ? '' : v;
             this._rebuildHref();
         }
 
@@ -137,9 +176,8 @@
         get search() { return this.#search; }
         set search(v) {
             v = String(v).replace(/[\t\n\r]/g, '');
-            if (v === '') this.#search = '';
-            else if (!v.startsWith('?')) this.#search = '?' + v;
-            else this.#search = v;
+            if (v.startsWith('?')) v = v.slice(1);
+            this.#search = v === '' ? '' : '?' + _encodeQuery(v);
             if (this.#searchParams) {
                 this.#searchParams._initFromSearch(
                     this.#search);

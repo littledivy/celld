@@ -63,10 +63,14 @@ const _toUSVString = (s) => {
   return out;
 };
 
-// Encode per application/x-www-form-urlencoded:
-// percent-encode, then space → +.
+// Encode per application/x-www-form-urlencoded: the only unescaped bytes are
+// ASCII alphanumerics and * - . _ (space becomes +). encodeURIComponent also
+// leaves ! ' ( ) ~ alone, so those are escaped explicitly.
 const _uspEncode = (s) =>
-  encodeURIComponent(s).replace(/%20/g, '+');
+  encodeURIComponent(s)
+    .replace(/%20/g, '+')
+    .replace(/[!'()~]/g, (c) =>
+      '%' + c.charCodeAt(0).toString(16).toUpperCase());
 
 const _parseString = (s) => {
   const params = [];
@@ -96,7 +100,11 @@ class URLSearchParams {
       const s = init.startsWith('?')
         ? init.slice(1) : init;
       this.#params = _parseString(s);
-    } else if (typeof init === 'object') {
+      // WebIDL `object` includes callables, so a class or function is a
+      // valid record init (e.g. `new URLSearchParams(DOMException)`
+      // enumerates its constants).
+    } else if (typeof init === 'object' ||
+               typeof init === 'function') {
       // Check for iterable (Symbol.iterator) first.
       if (typeof init[Symbol.iterator]
             === 'function') {
