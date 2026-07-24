@@ -43,6 +43,75 @@ enum WorkerJob {
 
 struct Cell {
     tx: mpsc::Sender<CellJob>,
+    activity: Arc<CellActivity>,
+    next_alarm_ms: Arc<std::sync::atomic::AtomicI64>,
+}
+
+const CELL_CLOSING: usize = 1;
+const CELL_ACTIVITY_UNIT: usize = 2;
+
+struct CellActivity {
+    state: AtomicUsize,
+}
+
+struct CellActivityGuard {
+    activity: Arc<CellActivity>,
+}
+
+impl CellActivity {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: AtomicUsize::new(0),
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<CellActivityGuard> {
+        let mut state = self.state.load(Ordering::Acquire);
+        loop {
+            if state & CELL_CLOSING != 0 {
+                return None;
+            }
+            match self.state.compare_exchange_weak(
+                state,
+                state + CELL_ACTIVITY_UNIT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(CellActivityGuard {
+                        activity: self.clone(),
+                    });
+                }
+                Err(current) => state = current,
+            }
+        }
+    }
+
+    fn begin_close(&self) -> bool {
+        self.state
+            .compare_exchange(0, CELL_CLOSING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+impl Drop for CellActivityGuard {
+    fn drop(&mut self) {
+        let previous = self
+            .activity
+            .state
+            .fetch_sub(CELL_ACTIVITY_UNIT, Ordering::AcqRel);
+        debug_assert_eq!(previous & CELL_CLOSING, 0);
+        debug_assert!(previous >= CELL_ACTIVITY_UNIT);
+    }
+}
+
+impl Cell {
+    fn route(&self) -> Option<CellRoute> {
+        Some(CellRoute::Local {
+            tx: self.tx.clone(),
+            _activity: self.activity.try_acquire()?,
+        })
+    }
 }
 
 /// Round-robin pool of stateless Worker isolates (scale via `CELLS_WORKERS`).
@@ -343,6 +412,8 @@ struct Ctx {
     worker_config: Arc<js::WorkerConfig>,
     owned_cells: Arc<AtomicUsize>,
     lease_manager: Arc<ownership::NodeLeaseManager>,
+    lazy_leases: bool,
+    websocket_counts: Mutex<HashMap<String, usize>>,
 }
 
 #[derive(Clone)]
@@ -351,12 +422,50 @@ struct AppState {
     cx: Arc<Ctx>,
 }
 
-enum CellRoute { Local(mpsc::Sender<CellJob>), Remote(String) }
+enum CellRoute {
+    Local {
+        tx: mpsc::Sender<CellJob>,
+        _activity: CellActivityGuard,
+    },
+    Remote(String),
+}
 
 const REMOTE_ABORT_TTL: Duration = Duration::from_secs(600);
 
 fn prune_remote_aborts(aborts: &mut HashMap<js::RequestId, std::time::Instant>) {
     aborts.retain(|_, created| created.elapsed() < REMOTE_ABORT_TTL);
+}
+
+struct HostWebSocketGuard {
+    cx: Arc<Ctx>,
+    scope: String,
+}
+
+impl HostWebSocketGuard {
+    fn new(cx: Arc<Ctx>, scope: &str) -> Self {
+        *cx.websocket_counts
+            .lock()
+            .unwrap()
+            .entry(scope.to_string())
+            .or_default() += 1;
+        Self {
+            cx,
+            scope: scope.to_string(),
+        }
+    }
+}
+
+impl Drop for HostWebSocketGuard {
+    fn drop(&mut self) {
+        let mut counts = self.cx.websocket_counts.lock().unwrap();
+        let Some(count) = counts.get_mut(&self.scope) else {
+            return;
+        };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            counts.remove(&self.scope);
+        }
+    }
 }
 
 fn now_ms() -> i64 {
@@ -541,6 +650,10 @@ fn spawn_worker_with(config: Arc<js::WorkerConfig>) -> mpsc::Sender<WorkerJob> {
 /// (Shutdown / channel close) drops the isolate — that IS hibernation.
 fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
     let (tx, rx) = mpsc::channel::<CellJob>();
+    let activity = CellActivity::new();
+    let thread_activity = activity.clone();
+    let next_alarm_ms = Arc::new(std::sync::atomic::AtomicI64::new(-1));
+    let thread_next_alarm_ms = next_alarm_ms.clone();
     let (sc, db, config) = (
         scope.to_string(),
         db_path.to_string(),
@@ -567,72 +680,110 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                 return;
             }
         }
+        thread_next_alarm_ms.store(storage::get_alarm(&sc).unwrap_or(-1), Ordering::Release);
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(CellJob::Fetch {
-                    request_id,
-                    scope,
-                    name,
-                    url,
-                    method,
-                    body,
-                    headers,
-                    reply,
-                }) => {
-                    if let Some(name) = name {
-                        if let Err(error) = w.set_id_name(&scope, &name) {
-                            let _ = reply.send(Err(error));
-                            continue;
+                Ok(CellJob::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Ok(job) => {
+                    let Some(_activity) = thread_activity.try_acquire() else {
+                        break;
+                    };
+                    match job {
+                        CellJob::Fetch {
+                            request_id,
+                            scope,
+                            name,
+                            url,
+                            method,
+                            body,
+                            headers,
+                            reply,
+                        } => {
+                            if let Some(name) = name {
+                                if let Err(error) = w.set_id_name(&scope, &name) {
+                                    let _ = reply.send(Err(error));
+                                    thread_next_alarm_ms.store(
+                                        storage::get_alarm(&sc).unwrap_or(-1),
+                                        Ordering::Release,
+                                    );
+                                    continue;
+                                }
+                            }
+                            w.dispatch_to_and_reply(
+                                &scope,
+                                &url,
+                                &method,
+                                &body,
+                                &headers,
+                                &rx,
+                                request_id,
+                                reply,
+                            );
                         }
+                        CellJob::WorkerFetch {
+                            url,
+                            method,
+                            body,
+                            headers,
+                            reply,
+                        } => {
+                            if let Err(error) = w.worker_fetch_and_reply(
+                                &url, &method, &body, &headers, &rx, reply,
+                            ) {
+                                warn!(%error, cell = %sc, "cell worker isolate reload failed");
+                                break;
+                            }
+                        }
+                        CellJob::AbortFetch { .. } => {}
+                        CellJob::Rpc {
+                            scope,
+                            name,
+                            method,
+                            args,
+                            reply,
+                        } => {
+                            let result = name
+                                .as_deref()
+                                .map_or(Ok(()), |name| w.set_id_name(&scope, name))
+                                .and_then(|()| w.dispatch_rpc(&scope, &method, &args, &rx));
+                            let _ = reply.send(result);
+                        }
+                        CellJob::WsMessage {
+                            scope,
+                            ws_id,
+                            msg,
+                            reply,
+                        } => {
+                            let _ = reply.send(w.dispatch_ws(&scope, ws_id, &msg, &rx));
+                        }
+                        CellJob::WsClosed {
+                            scope,
+                            ws_id,
+                            code,
+                            reason,
+                            was_clean,
+                            reply,
+                        } => {
+                            let _ = reply.send(w.dispatch_ws_closed(
+                                &scope,
+                                ws_id,
+                                code,
+                                &reason,
+                                was_clean,
+                                &rx,
+                            ));
+                        }
+                        CellJob::Shutdown => unreachable!("shutdown handled before activity pin"),
                     }
-                    w.dispatch_to_and_reply(
-                        &scope,
-                        &url,
-                        &method,
-                        &body,
-                        &headers,
-                        &rx,
-                        request_id,
-                        reply,
+                    thread_next_alarm_ms.store(
+                        storage::get_alarm(&sc).unwrap_or(-1),
+                        Ordering::Release,
                     );
                 }
-                Ok(CellJob::WorkerFetch { url, method, body, headers, reply }) => {
-                    if let Err(error) =
-                        w.worker_fetch_and_reply(&url, &method, &body, &headers, &rx, reply)
-                    {
-                        warn!(%error, cell = %sc, "cell worker isolate reload failed");
-                        break;
-                    }
-                }
-                Ok(CellJob::AbortFetch { .. }) => {}
-                Ok(CellJob::Rpc { scope, name, method, args, reply }) => {
-                    let result = name
-                        .as_deref()
-                        .map_or(Ok(()), |name| w.set_id_name(&scope, name))
-                        .and_then(|()| w.dispatch_rpc(&scope, &method, &args, &rx));
-                    let _ = reply.send(result);
-                }
-                Ok(CellJob::WsMessage { scope, ws_id, msg, reply }) =>
-                    { let _ = reply.send(w.dispatch_ws(&scope, ws_id, &msg, &rx)); }
-                Ok(CellJob::WsClosed {
-                    scope,
-                    ws_id,
-                    code,
-                    reason,
-                    was_clean,
-                    reply,
-                }) => {
-                    let _ = reply.send(w.dispatch_ws_closed(
-                        &scope,
-                        ws_id,
-                        code,
-                        &reason,
-                        was_clean,
-                        &rx,
-                    ));
-                }
-                Ok(CellJob::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let Some(_activity) = thread_activity.try_acquire() else {
+                        break;
+                    };
                     let now = now_ms();
                     if let Some((scheduled_at, retry)) = storage::due_alarm_entry(&sc, now) {
                         storage::begin_alarm_handler(&sc, scheduled_at);
@@ -658,12 +809,20 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                             }
                         }
                     }
+                    thread_next_alarm_ms.store(
+                        storage::get_alarm(&sc).unwrap_or(-1),
+                        Ordering::Release,
+                    );
                 }
             }
         }
         storage::close(&sc);
     });
-    Cell { tx }
+    Cell {
+        tx,
+        activity,
+        next_alarm_ms,
+    }
 }
 
 async fn resolve_owner_cached(cx: &Ctx, scope: &str) -> anyhow::Result<Option<String>> {
@@ -679,8 +838,14 @@ async fn resolve_owner_cached(cx: &Ctx, scope: &str) -> anyhow::Result<Option<St
 /// peer → that address; otherwise acquire/wake (fresh epoch) + restore + spawn
 /// its isolate locally. Activation runs OUTSIDE the registry lock.
 async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
-    if let Some(tx) = cx.registry.lock().unwrap().get(scope).map(|c| c.tx.clone()) {
-        return Ok(CellRoute::Local(tx));
+    if let Some(route) = cx
+        .registry
+        .lock()
+        .unwrap()
+        .get(scope)
+        .and_then(Cell::route)
+    {
+        return Ok(route);
     }
     // serialize activation of THIS scope (no thundering herd of self-proxies)
     let latch = cx.activating.lock().unwrap()
@@ -688,8 +853,14 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone();
     let _guard = latch.lock().await;
     // recheck: a prior holder of the latch may have activated it already
-    if let Some(tx) = cx.registry.lock().unwrap().get(scope).map(|c| c.tx.clone()) {
-        return Ok(CellRoute::Local(tx));
+    if let Some(route) = cx
+        .registry
+        .lock()
+        .unwrap()
+        .get(scope)
+        .and_then(Cell::route)
+    {
+        return Ok(route);
     }
     if let Some(addr) = resolve_owner_cached(cx, scope).await? {
         if addr != cx.advertise { return Ok(CellRoute::Remote(addr)); }
@@ -725,18 +896,22 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
         .to_string_lossy()
         .into_owned();
     let cell = spawn_cell(scope, &db, cx);
-    let tx = cell.tx.clone();
     let mut reg = cx.registry.lock().unwrap();
     if let Some(existing) = reg.get(scope) { // concurrent activation won
-        let t = existing.tx.clone();
+        let route = existing
+            .route()
+            .context("resident cell began closing during serialized activation")?;
         let _ = cell.tx.send(CellJob::Shutdown);
-        return Ok(CellRoute::Local(t));
+        return Ok(route);
     }
+    let route = cell
+        .route()
+        .context("new cell began closing before registry insertion")?;
     reg.insert(scope.to_string(), cell);
     lease_permit.commit();
     cx.owned_cells.fetch_add(1, Ordering::Relaxed);
     info!(%scope, epoch, "activated cell isolate");
-    Ok(CellRoute::Local(tx))
+    Ok(route)
 }
 
 /// Route one DO call: run it in the local cell isolate, or proxy to the owner.
@@ -752,7 +927,7 @@ async fn run_do_cancellable(
     cancel: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> anyhow::Result<js::HttpResponse> {
     match ensure_cell(cx, scope).await? {
-        CellRoute::Local(tx) => {
+        CellRoute::Local { tx, _activity } => {
             let (reply, rx) = tokio::sync::oneshot::channel();
             let send_fetch = || {
                 tx.send(CellJob::Fetch {
@@ -897,7 +1072,7 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str, a
     -> anyhow::Result<String>
 {
     match ensure_cell(cx, scope).await? {
-        CellRoute::Local(tx) => {
+        CellRoute::Local { tx, _activity } => {
             let (reply, rx) = tokio::sync::oneshot::channel();
             tx.send(CellJob::Rpc {
                 scope: scope.into(), name: name.map(str::to_owned), method: method.into(),
@@ -1195,7 +1370,7 @@ async fn abort_do_handle(
     // relay the abort to the same current owner that receives the proxy.
     st.cx.owner_cache.lock().unwrap().remove(&scope);
     match ensure_cell(&st.cx, &scope).await {
-        Ok(CellRoute::Local(tx)) => {
+        Ok(CellRoute::Local { tx, .. }) => {
             let _ = tx.send(CellJob::AbortFetch { request_id });
         }
         Ok(CellRoute::Remote(addr)) => {
@@ -1255,6 +1430,7 @@ async fn ws_task<S>(cx: Arc<Ctx>, scope: String, ws_id: u64, ws: fastwebsockets:
 where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
 {
     use fastwebsockets::OpCode;
+    let _host_websocket = HostWebSocketGuard::new(cx.clone(), &scope);
     let mut ws = ws;
     // A DO close handler may choose the response close code/reason. The
     // library's automatic echo would race and mask that application response.
@@ -1371,7 +1547,7 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
 /// Route a WS message into the (re-activated if hibernated) cell isolate.
 async fn run_ws_message(cx: &Arc<Ctx>, scope: &str, ws_id: u64, msg: String) -> anyhow::Result<()> {
     match ensure_cell(cx, scope).await? {
-        CellRoute::Local(tx) => {
+        CellRoute::Local { tx, _activity } => {
             let (reply, rx) = tokio::sync::oneshot::channel();
             tx.send(CellJob::WsMessage { scope: scope.into(), ws_id, msg, reply })
                 .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
@@ -1390,7 +1566,7 @@ async fn run_ws_closed(
     was_clean: bool,
 ) -> anyhow::Result<()> {
     match ensure_cell(cx, scope).await? {
-        CellRoute::Local(tx) => {
+        CellRoute::Local { tx, _activity } => {
             let (reply, rx) = tokio::sync::oneshot::channel();
             tx.send(CellJob::WsClosed {
                 scope: scope.into(),
@@ -1584,6 +1760,8 @@ async fn async_main() -> anyhow::Result<()> {
         worker_config,
         owned_cells: owned_cells.clone(),
         lease_manager: lease_manager.clone(),
+        lazy_leases: lease_mode == ownership::LeaseLifecycleMode::Lazy,
+        websocket_counts: Mutex::new(HashMap::new()),
     });
 
     // Worker pool (stateless tier — scale with CELLS_WORKERS).
@@ -1831,12 +2009,45 @@ async fn async_main() -> anyhow::Result<()> {
             for scope in scopes {
                 let idle = js::idle_secs(&scope).unwrap_or(0);
                 if idle < idle_evict_s { continue; }
-                // Regular WebSockets retain JS listener closures and therefore
-                // pin the actor. Hibernatable sockets live in host metadata and
-                // intentionally do not block isolate eviction.
+                // Regular WebSockets retain JS listener closures and pin the
+                // actor. Hibernatable sockets normally live in host metadata
+                // and allow isolate eviction.
                 if js::has_regular_websocket(&scope) { continue; }
+                // Until hibernatable sockets can forward across owners, a lazy
+                // node lease must stay attached to the host process holding
+                // the transport. Continuous mode retains existing hibernation.
+                if scx.lazy_leases
+                    && scx
+                        .websocket_counts
+                        .lock()
+                        .unwrap()
+                        .get(&scope)
+                        .is_some_and(|count| *count > 0)
+                {
+                    continue;
+                }
                 let epoch = scx.epochs.lock().unwrap().get(&scope).copied().unwrap_or(1);
-                let Some(cell) = scx.registry.lock().unwrap().remove(&scope) else { continue };
+                let cell = {
+                    let mut registry = scx.registry.lock().unwrap();
+                    let Some(cell) = registry.get(&scope) else {
+                        continue;
+                    };
+                    // The current scheduler is resident. Keep any actor with a
+                    // pending alarm resident until the alarm fires; otherwise
+                    // hibernation would discard the only wakeup source.
+                    if cell.next_alarm_ms.load(Ordering::Acquire) >= 0 {
+                        continue;
+                    }
+                    // Atomically exclude queued, running, waitUntil, RPC, and
+                    // WebSocket events before removing the routing entry.
+                    if !cell.activity.begin_close() {
+                        continue;
+                    }
+                    registry
+                        .remove(&scope)
+                        .expect("cell inspected under the same registry lock")
+                };
+                scx.owner_cache.lock().unwrap().remove(&scope);
                 let _ = cell.tx.send(CellJob::Shutdown);
                 if let Err(e) = scx.repl.hibernate(&scope, epoch).await {
                     warn!(%e, %scope, "hibernate replication release failed");
@@ -1899,7 +2110,7 @@ async fn async_main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod compatibility_tests {
-    use super::{delete_all_deletes_alarm, websocket_close_details};
+    use super::{delete_all_deletes_alarm, websocket_close_details, CellActivity};
     use serde_json::json;
 
     #[test]
@@ -1939,5 +2150,19 @@ mod compatibility_tests {
             websocket_close_details(&[0x03, 0xe8, 0xff]),
             (1007, String::new(), false),
         );
+    }
+
+    #[test]
+    fn cell_close_excludes_queued_and_running_events() {
+        let activity = CellActivity::new();
+        let queued = activity.try_acquire().expect("queue pin");
+        assert!(!activity.begin_close());
+        let running = activity.try_acquire().expect("handler pin");
+        drop(queued);
+        assert!(!activity.begin_close());
+        drop(running);
+        assert!(activity.begin_close());
+        assert!(activity.try_acquire().is_none());
+        assert!(!activity.begin_close());
     }
 }
