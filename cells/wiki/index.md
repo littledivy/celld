@@ -51,6 +51,10 @@ Cloudflare-Agents compatibility example stands.
   platform.
 - [ci](ci.md) — v2 CI shape: simulator as the gate, guards against invisible
   failure, no flaky retries.
+- [workerd-durable-object-tests](workerd-durable-object-tests.md) — suite-level
+  Apache-2.0 port checklist for Workerd's C++, JS, and Python Durable Object
+  tests; intended to run through `cargo test` from a provenance-siloed
+  `workerd-tests/` tree.
 - [deterministic-sim-testing](deterministic-sim-testing.md) — DST ecosystem Jul
   2026; sans-IO requirements; harness as product credibility.
 - [websocket-hibernation](websocket-hibernation.md) — the DO hibernation

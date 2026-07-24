@@ -1945,3 +1945,13 @@
   then replace the improvised web-standard shims by lifting the tested raw-V8
   implementations in `~/src/deno3` (Web Crypto first, followed by streams,
   Request/Response/fetch, Blob/FormData, events, encoding, and URL).
+- 2026-07-24 (Workerd DO test inventory) Added
+  `workerd-durable-object-tests.md`, pinned to upstream Workerd commit
+  `191a27f941300dd8956f2afeb66c10a651108c0b`. The checklist covers the core
+  C++ actor cache/SQLite/state/ID suites, additional mixed C++ DO cases, all 22
+  API `.wd-test` configurations that declare Durable Object namespaces,
+  additional Node process-exit and unsafe lifecycle suites, and both Python DO
+  suites. Ported artifacts will live under a clearly attributed
+  `workerd-tests/` tree and must execute through `cargo test`; generic
+  Workerd-specific SQLite wrappers, D1 API mocks, and container-client tests
+  are explicitly separated from this port.

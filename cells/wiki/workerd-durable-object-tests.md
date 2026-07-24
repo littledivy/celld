@@ -1,0 +1,243 @@
+# Workerd Durable Object test port
+
+This is the suite-level index and port checklist for Durable Object tests from
+Cloudflare's Workerd. The intended destination is a top-level
+`workerd-tests/` directory, visibly separate from Cells-native tests. All
+ported tests must run as part of `cargo test`.
+
+## Status
+
+- `[ ]` not yet ported
+- `[x]` ported with equivalent behavior and passing under `cargo test`
+- `[~]` intentionally skipped; the entry must retain its reason
+
+An item is not complete merely because its source was copied. It becomes
+complete when the relevant assertions run against Cells. Large C++ suites may
+be split into multiple Rust modules while retaining one suite-level status
+here.
+
+## Provenance and license
+
+- Upstream: `cloudflare/workerd`
+- Checkout inventoried: `191a27f941300dd8956f2afeb66c10a651108c0b`
+- Local source checkout: `~/src/workerd`
+- Upstream root license: Apache License 2.0
+- Preserve upstream copyright and SPDX/license headers in copied files.
+- Label translations as derived from Workerd and record the upstream path and
+  commit in the translated file.
+- Record substantive Cells-specific changes. Do not imply that translated
+  Rust tests are authored or maintained by Cloudflare.
+
+The planned layout is:
+
+```text
+workerd-tests/
+  README.md                 # provenance, license, runner instructions
+  cpp-ports/                # Rust translations of C++ behavior tests
+  js/                       # copied/derived JS cases and Cells manifests
+  python/                   # Python cases, if/when Cells supports them
+```
+
+The exact runner remains to be designed. The preferred shape is a Rust
+integration-test harness that discovers explicit JS case manifests, creates
+isolated temporary Durable Object storage, loads each Worker into the real
+Cells runtime, invokes Workerd-style exported `test()` handlers, and reports
+ordinary Rust test failures. Workerd `.wd-test` files are Cap'n Proto runtime
+configurations, so they will normally become Cells test manifests rather than
+being executed directly.
+
+## C++ suites to translate to Rust
+
+### Core storage and state
+
+- [ ] `src/workerd/io/actor-cache-test.c++` (5,986 lines; 118 cases) — Actor
+  storage cache semantics: single/multi-key reads and writes, batching,
+  coalescing, ordering, retry and hard failure, output gates, forward/reverse
+  range listing, negative cache entries, LRU/pressure eviction, transactions,
+  `deleteAll()`, alarms, flush waiting, and shutdown.
+- [ ] `src/workerd/io/actor-sqlite-test.c++` (3,262 lines; 97 cases) —
+  SQLite-backed actor storage: transactional multi-operations, alarm
+  scheduling and deletion ordering, nested transaction rollback, confirmed
+  versus `allowUnconfirmed` writes, output-gate failure, `sync()`, and alarm
+  abandonment/retry behavior.
+- [ ] `src/workerd/api/actor-state-test.c++` — V8 storage serialization version
+  stability and compatibility with historical serialized values through V15.
+- [ ] `src/workerd/api/actor-state-iocontext-test.c++` — construction of actor
+  I/O context metadata with no actor, a string actor ID, or an ActorId object.
+- [ ] `src/workerd/api/sql-toarray-oom-test.c++` — SQL cursor `toArray()`
+  behavior in healthy, over-heap-limit, and empty-result isolates.
+- [ ] `src/workerd/util/sqlite-kv-test.c++` — lower-level synchronous SQLite KV
+  behavior used by DO storage: basic and large keys, multi-put atomicity,
+  rollback on error, and unconfirmed writes.
+
+### IDs, dispatch, routing, and capabilities
+
+- [ ] `src/workerd/server/actor-id-impl-test.c++` — Durable Object ID equality,
+  parsing/validation, jurisdiction handling, and `idFromString()`.
+- [ ] Durable Object cases in `src/workerd/server/server-test.c++` — server
+  configuration and dispatch, absent/invalid class exports, in-memory/on-disk
+  persistence, names, simultaneous cold-start split-brain prevention, broken
+  object lifetime, alarms, eviction, WebSockets/hibernation, facets, and debug
+  routing. Port the DO cases, not the unrelated HTTP/cache/disk server tests.
+- [ ] `src/workerd/io/worker-getexportedhandler-test.c++` — rejecting Durable
+  Object classes and missing entrypoints when resolving ordinary exported
+  handlers through static and dynamic dispatch.
+- [ ] Actor-class and actor-channel cases in
+  `src/workerd/server/channel-token-test.c++` — encoding, decoding, type
+  separation, persistence flags, nested capabilities, and asynchronous token
+  production for DO RPC/storage channels.
+- [ ] Durable Object assertion in `src/workerd/api/api-rtti-test.c++` — the
+  generated API type graph exposes `DurableObjectId`. This may become a small
+  JS/API-surface assertion rather than a Rust translation.
+
+### Deliberate non-targets
+
+- [~] Generic suites `src/workerd/util/sqlite-test.c++`,
+  `sqlite-metadata-test.c++`, and `sqlite-metering-test.c++` — these primarily
+  test Workerd's own SQLite wrapper, VFS, allocator, observer, and regulator,
+  not the Durable Object contract. Cells' SQLite implementation needs
+  Cells-native tests for the equivalent failure and durability properties.
+
+## JS integration suites
+
+Each entry covers its `.wd-test` configuration and named `.js` source, plus
+small companion/tail modules used exclusively by that suite.
+
+### Alarms
+
+- [ ] `src/workerd/api/tests/actor-alarms-test.{wd-test,js}` — scheduling and
+  firing an alarm, scheduled-time ordering, handler visibility, and automatic
+  clearing after the handler.
+- [ ] `src/workerd/api/tests/actor-alarms-delete-test.{wd-test,js}` —
+  `deleteAlarm()` inside and outside an active alarm handler.
+- [ ] `src/workerd/api/tests/actor-alarms-name-test.{wd-test,js}` — a
+  name-derived `ctx.id.name` survives eviction and is visible to the later
+  alarm invocation.
+- [ ] `src/workerd/api/tests/delete-all-deletes-alarm-test.{wd-test,js}` —
+  compatibility-controlled `deleteAll()` behavior: either delete or preserve
+  the alarm while always deleting KV state.
+
+### KV and SQL storage
+
+- [ ] `src/workerd/api/tests/actor-kv-test.{wd-test,js}` with
+  `actor-kv-test-tail.js` — asynchronous KV get/put/delete/list,
+  multi-key forms, `deleteAll()`, alarms, transactions, `sync()`, and emitted
+  instrumentation spans.
+- [ ] `src/workerd/api/tests/sync-kv-test.{wd-test,js}` with
+  `sync-kv-instrumentation-test.js` — synchronous `ctx.storage.kv`, ordered
+  forward/reverse iteration and ranges, atomic rollback after critical errors,
+  and KV tracing metadata.
+- [ ] `src/workerd/api/tests/stub-storage-test.{wd-test,js}` — storing and
+  retrieving service stubs and Durable Object classes in DO KV, including
+  use through facets and `ctx.props`.
+- [ ] `src/workerd/api/tests/sql-test.{wd-test,js}` with `sql-test-tail.js` —
+  the main JS SQL conformance/regression suite: result types, cursors, raw
+  rows, parameters/blobs, schema and transactions, ingest/prepare, foreign
+  keys, limits, bookmarks/sessions, storage integration, critical errors,
+  use-after-free regressions, and instrumentation.
+- [ ] `src/workerd/api/tests/sql-restrict-names-test.{wd-test,js}` — reject
+  reserved `_cf_` schema names case-insensitively while permitting ordinary
+  tables and virtual tables.
+- [ ] `src/workerd/api/tests/sql-resizable-arraybuffer-test.{wd-test,js}` —
+  regression coverage for resizable ArrayBuffer and view values bound as SQL
+  blobs, including resize/detach safety and ordinary buffers.
+
+### Stubs and RPC
+
+- [ ] `src/workerd/api/tests/actor-stub-test.{wd-test,js}` — namespace ID
+  construction, stub identity/properties, fetch dispatch, and validation of
+  invalid IDs and inputs.
+- [ ] `src/workerd/api/tests/persistent-stubs-test.{wd-test,js}` — persistence,
+  restoration, redirection, disposal, and failure behavior for RPC stubs and
+  DO facets stored in Durable Object storage.
+- [ ] `src/workerd/api/tests/js-rpc-test.{wd-test,js}` — broad JS RPC behavior,
+  including calls to Durable Object classes that do and do not extend the DO
+  base class, structured cloning, stubs/targets, streaming, errors, disposal,
+  properties, and `ctx.props`.
+- [ ] `src/workerd/api/tests/js-rpc-socket-test.wd-test` with
+  `js-rpc-test.js` — run the same JS RPC surface across real socket
+  connections, including Durable Object namespace calls.
+- [ ] `src/workerd/api/tests/js-rpc-flag.{wd-test,js}` — compatibility mode
+  allowing RPC on a class that does not extend `DurableObject`, while retaining
+  deprecated stub HTTP helper methods.
+
+### Concurrency, WebSockets, lifecycle, and observability
+
+- [ ] `src/workerd/api/tests/actor-block-concurrency-depth-test.{wd-test,js}` —
+  nested `blockConcurrencyWhile()` depth and legal reentrancy limits.
+- [ ] `src/workerd/api/tests/websocket-hibernation.wd-test` with
+  `websocket-hibernation.js` — regular versus hibernatable DO sockets,
+  message delivery, close handling, and closing from a close handler.
+- [ ] `src/workerd/api/tests/queue-do-uaf-test.{wd-test,js}` — regression for a
+  queued Durable Object request outliving the request/I/O context that created
+  it.
+- [ ] `src/workerd/api/tests/request-signal-enabled.{wd-test,js}` — request and
+  RPC AbortSignal propagation, using a DO to persist and inspect cancellation
+  observations across execution contexts.
+- [ ] `src/workerd/api/tests/tail-worker-test.wd-test` and its DO-related
+  sources — trace trees and event metadata for DO fetches, alarms,
+  hibernatable WebSocket events, storage spans, and JS-RPC subrequests. Port
+  only the DO portions of this mixed suite.
+- [ ] `src/workerd/api/node/tests/process-exit-test.{wd-test,js}` — a
+  `process.exit()` inside a DO breaks the current stub, repeated calls through
+  that stub remain broken without reconstructing the object, and constructing
+  a replacement stub permits a fresh instance.
+- [ ] `src/workerd/server/tests/unsafe-module/unsafe-module-test.{wd-test,js}` —
+  explicit abort, delete, and eviction of all DOs; durable versus ephemeral and
+  `preventEviction` behavior; storage and alarm cleanup; facet-tree eviction;
+  and hibernatable WebSocket handling during eviction. Translate the lifecycle
+  contracts to public/internal Cells test controls rather than exposing
+  Workerd's private `workerd:unsafe` API.
+
+### Class exports, dynamic workers, and facets
+
+- [ ] `src/workerd/api/tests/importable-exports-test.{wd-test,js}` — a
+  Durable Object class exposed through `cloudflare:workers` `exports`,
+  namespace construction, RPC invocation, nullable exports, and
+  `withExports()`.
+- [ ] Durable Object portions of
+  `src/workerd/api/tests/worker-loader-test.{wd-test,js}` — dynamic DO class
+  loading, class-channel numbering, facets and props, passing DO stubs into
+  dynamic workers, tail rendezvous, abort/teardown UAF regression, and storage
+  retained by helper DOs. Skip unrelated dynamic-worker cases when splitting
+  the upstream mixed suite.
+
+## Python integration suites
+
+Python support is not presently part of the Cells runtime. Keep these visible
+rather than silently dropping them; mark them `[~]` only if Python Workers are
+explicitly ruled out of scope.
+
+- [ ] `src/workerd/server/tests/python/durable-object/` — Python DO
+  construction, environment/context, in-memory instance state, persistent KV,
+  alarms, `blockConcurrencyWhile()`, fetch wrapping, RPC arguments and
+  mutation, mixins, and JSPI calls.
+- [ ] `src/workerd/server/tests/python/durable-object-websocket/` — a JS
+  client upgrades through a Python Worker to a Python DO, then exercises
+  hibernatable WebSocket message and close handlers.
+
+## Inventory boundary
+
+The 22 JS entries/configurations above are every
+`src/workerd/api/tests/*.wd-test` file in the inventoried checkout that declares
+`durableObjectNamespaces`. A repository-wide search found the additional Node
+`process-exit` and server `unsafe-module` DO suites listed above, the two Python
+suites, and the non-target configurations below. The C++ search also found
+mixed suites whose DO subsets are listed explicitly above.
+
+- [~] `src/cloudflare/internal/test/d1/d1-api-test.wd-test`,
+  `d1-api-test-with-sessions.wd-test`, and `python-d1-api-test.wd-test` — these
+  use `D1MockDO` as a test transport, but their assertions cover the D1 binding
+  API rather than the Durable Object contract. Track these in a future D1
+  compatibility plan.
+- [~] `src/workerd/server/tests/container-client/` — containers are attached to
+  DO instances, but the suite tests Workerd's Docker/container API and requires
+  its local container engine. Container support is outside the present Cells
+  runtime scope.
+
+Broader tests such as generic JS-RPC parameter ownership/timing, module-registry
+exports, compatibility-flag enumeration, and generic SQLite/VFS behavior may
+exercise infrastructure that DOs use, but are not themselves DO contract
+tests. They should enter Cells' ordinary runtime test plan rather than this
+provenance-siloed port unless later investigation identifies a specific DO
+assertion.
