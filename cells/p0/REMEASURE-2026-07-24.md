@@ -121,11 +121,23 @@ idle window:
 - **Node-lease PUTs are constant in N** (30/120 s at TTL 10 s regardless of 10 vs
   50 cells; 10/120 s at TTL 30 s = renew every ttl/3). The per-node lease model
   holds: **idle coordination cost does not scale with cell count.** ✓
-- **LTX PUTs scale ~1:1 with cells** (~1 per cell per 2 min) even though idle
-  cells are not writing. celld ships the quiet **levels** (l0/levels/snapshot all
-  ≥24 h, G0.1) but with **`sync-interval: 1s`**, not G0.1's 60 s. This is a
-  **deviation from "idle cell costs bytes only"** ([[idle-economics]]).
-  Persistence-vs-settling and the sync-interval fix are the open §6 items.
+- **LTX PUTs are a one-time settling tail, NOT recurring.** The count did not
+  scale with the observation window — **11 PUTs at both 120 s and 240 s** (it
+  would double if recurring). It scales with N (~1/cell) because each cell's
+  activation write settles once, then stops. celld ships the quiet **levels**
+  (l0/levels/snapshot all ≥24 h, G0.1) with `sync-interval: 1s`. **Steady-state
+  idle cell → ~0 bucket ops**, so "idle cell costs bytes only"
+  ([[idle-economics]]) **holds**. The earlier "idle LTX scales with N" read was
+  an artifact of a single window length; the two-window control resolves it.
+
+| N  | TTL   | window | node-lease PUTs | LTX PUTs |
+| -- | ----- | ------ | --------------- | -------- |
+| 10 | 10 s  | 120 s  | 30              | 11       |
+| 10 | 10 s  | 240 s  | **60**          | **11**   |
+| 50 | 10 s  | 120 s  | 30              | 51       |
+
+Node-lease doubles with window (recurring, per-node); LTX flat with window
+(one-time, per-cell).
 
 ## §7 Throughput
 

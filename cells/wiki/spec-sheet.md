@@ -27,10 +27,12 @@ TTL 30 s, single tenant.
 >    hello serves 54k, but routing *through* a DO cell — the path the product
 >    uses — is capped by the tokio→mpsc→cell-thread hop. Dispatch floor is 154 ns,
 >    so the loss is channel + serialization, not V8.
-> 2. **Idle LTX PUTs still scale with cell count** (§6). The per-node lease is
->    correctly constant in N, but celld ships litestream with `sync-interval: 1s`,
->    so idle cells each emit ~1 LTX PUT / 2 min — the idle-economics nameplate is
->    unmet until this is fixed.
+> 2. ~~Idle LTX PUTs scale with cell count~~ — **RESOLVED on measurement** (§6):
+>    the LTX residual did NOT scale with the observation window (11 PUTs at both
+>    120 s and 240 s), so it is a one-time activation-settling tail, not a
+>    recurring idle cost. Steady-state idle cell → **~0 bucket ops**, and the only
+>    recurring idle op is the per-node lease (constant in N). The idle-economics
+>    nameplate **holds**.
 
 ## 1. Absolute maximum ratings
 
@@ -167,11 +169,13 @@ S3 Standard PUT $5/M, GET $0.40/M; R2 Class A $4.50/M, Class B $0.36/M.
 
 Add **1.5× typ / 2× max** for compaction (level rewrites are additional PUTs).
 
-| parameter                                     | min      | typ      | max      | unit   | conditions                                                                                               |
-| --------------------------------------------- | -------- | -------- | -------- | ------ | -------------------------------------------------------------------------------------------------------- |
-| LTX PUT cost / active cell                    | 0.0002   | **0.02** | **2.00** | USD/mo | min = a few writes/day; typ = ~100 syncs/day agent; max = continuous writes at 10 s cadence + compaction |
-| GET cost / activation                         | 0.000005 | 0.00001  | 0.00002  | USD    | ~12 objects                                                                                              |
-| Bucket ops / compute cost ratio, 200-cell box | 0.02     | 0.5      | **50**   | ×      | at min/typ/max write cadence against an $8 box                                                           |
+| parameter                                     | min      | typ      | max      | unit   | measured when    | conditions                                                                                               |
+| --------------------------------------------- | -------- | -------- | -------- | ------ | ---------------- | -------------------------------------------------------------------------------------------------------- |
+| **Idle bucket ops / cell / hour** (recurring) | **0**    | **0**    | **0**    | ops    | 2026-07-24 05:24 | **MEASURED ~0**: LTX PUTs did NOT scale with window (11 at both 120 s and 240 s), so the per-cell idle residual is a one-time activation-settling tail, not recurring. Steady-state idle cell → 0 bucket ops ✓ |
+| **Idle node-lease PUTs / hour** (per NODE)    | —        | **900**  | —        | ops    | 2026-07-24 05:24 | **MEASURED**: 60 PUTs / 240 s at TTL 10 s = renew every ttl/3; **constant in cell count** (30/120 s at both N=10 and N=50). Per-node, not per-cell — TTL 30 s → 300/hr |
+| LTX PUT cost / active cell                    | 0.0002   | **0.02** | **2.00** | USD/mo |                  | min = a few writes/day; typ = ~100 syncs/day agent; max = continuous writes at 10 s cadence + compaction. celld currently ships `sync-interval: 1s` (a knob, not yet tuned per §6 policy) |
+| GET cost / activation                         | 0.000005 | 0.00001  | 0.00002  | USD    |                  | ~12 objects (not itemised this pass; activation GET count not isolated)                                  |
+| Bucket ops / compute cost ratio, 200-cell box | 0.02     | 0.5      | **50**   | ×      |                  | at min/typ/max write cadence against an $8 box                                                           |
 
 ### The number worth remembering
 
@@ -232,21 +236,21 @@ read-modify-write left `n == request count` with zero lost updates — the mpsc-
 serialized JS thread provides DO's input gate by construction (road-crib,
 2026-07-23).
 
-| parameter                                      | min  | typ                  | max    | unit  | conditions                                                 |
-| ---------------------------------------------- | ---- | -------------------- | ------ | ----- | ---------------------------------------------------------- |
-| **Single cell RPS, trivial handler**           | 20k  | **60k**              | 150k   | req/s | one core, HTTP keepalive, 2 vCPU reference box             |
-| **…as a fraction of Deno on the same box**     | 0.5× | **0.8×**             | 1.0×   | —     | **the number that actually gets published**                |
-| …as a fraction of Bun on the same box          | 0.4× | 0.7×                 | 1.0×   | —     |                                                            |
-| Single cell RPS, handler doing one SQLite read | 10k  | 30k                  | 80k    | req/s | WAL, page cache warm                                       |
-| Per-node RPS, N independent cells              | —    | ~cores × single-cell | —      | req/s | should scale near-linearly to core count                   |
-| Dispatch overhead (Rust→V8→Rust, no handler)   | 1    | **5**                | 20     | µs    | the floor our architecture adds over a bare HTTP server    |
-| p50 request latency                            | 20   | **50**               | 200    | µs    | at 50% of max throughput                                   |
-| p99                                            | 0.2  | **1**                | 3      | ms    |                                                            |
-| **p99.9**                                      | 1    | **5**                | **10** | ms    | ry's bound; **GC pauses are the expected cause of misses** |
-| max observed                                   | —    | —                    | 50     | ms    | a single major GC can exceed the p99.9 bound               |
-| SQLite writes/s per cell                       | 100  | 1000                 | 10000  | /s    | local NVMe, WAL mode                                       |
-| LTX replication cadence                        | —    | 10                   | —      | s     | or 16 MB, whichever first                                  |
-| Concurrent activations per node                | 10   | 50                   | 200    | /s    | bounded by bucket GET concurrency                          |
+| parameter                                      | min  | typ                  | max    | unit  | measured when    | conditions                                                 |
+| ---------------------------------------------- | ---- | -------------------- | ------ | ----- | ---------------- | ---------------------------------------------------------- |
+| **Single cell RPS, trivial handler**           | 20k  | **60k**              | 150k   | req/s | 2026-07-24 04:06 | **★ MUST FIX — MEASURED 12.2k through a DO cell**, far below typ. Warm hello (worker tier, no DO) hits 54.5k; the DO path is ~4.5× slower and it is the path the product uses |
+| **…as a fraction of Deno on the same box**     | 0.5× | **0.8×**             | 1.0×   | —     | 2026-07-24 04:06 | **MEASURED 0.37× (hello) / 0.08× (through DO)** vs Deno 147k. This is the published number and it currently misses |
+| …as a fraction of Bun on the same box          | 0.4× | 0.7×                 | 1.0×   | —     | 2026-07-24 04:06 | **MEASURED 0.42× (hello)** vs Bun 131k                     |
+| Single cell RPS, handler doing one SQLite read | 10k  | 30k                  | 80k    | req/s | 2026-07-24 04:06 | **MEASURED 10.3k** through a DO cell (cellread), WAL, page cache warm |
+| Per-node RPS, N independent cells              | —    | ~cores × single-cell | —      | req/s |                  | should scale near-linearly to core count — not measured    |
+| Dispatch overhead (Rust→V8→Rust, no handler)   | 1    | **5**                | 20     | µs    | 2026-07-24 04:11 | **MEASURED 0.154 µs** trivial / 0.328 µs JSON — well under the floor; dispatch is NOT the constraint (the mpsc hop is) |
+| p50 request latency                            | 20   | **50**               | 200    | µs    | 2026-07-24 04:06 | **MEASURED 420 µs** (hello) / **1.14 ms** (through DO) at ~50% of max throughput |
+| p99                                            | 0.2  | **1**                | 3      | ms    | 2026-07-24 04:06 | **MEASURED 1.5 ms** (hello) / **7.0 ms** (through DO)      |
+| **p99.9**                                      | 1    | **5**                | **10** | ms    | 2026-07-24 04:06 | **MEASURED 3.5 ms** (hello) / **16.6 ms** (through DO — over ry's bound); GC + channel hop |
+| max observed                                   | —    | —                    | 50     | ms    | 2026-07-24 04:06 | **MEASURED 9.7 ms** (hello) / 33 ms (through DO)           |
+| SQLite writes/s per cell                       | 100  | 1000                 | 10000  | /s    |                  | local NVMe, WAL mode — not isolated this pass               |
+| LTX replication cadence                        | —    | 10                   | —      | s     |                  | celld ships `sync-interval: 1s` (see §6 MUST FIX)          |
+| Concurrent activations per node                | 10   | 50                   | 200    | /s    | 2026-07-24 04:50 | **MEASURED ~70/s** (50 new cells in 0.70 s), above typ     |
 
 ### Why the tail is the hard number
 
@@ -266,32 +270,33 @@ a user. This is a measurement-methodology commitment, not just a target.
 deno.com publishes hello-world **RPS, p99 latency, and peak memory**. The third
 is the one where a per-cell-isolate design has something nobody else does.
 
-**Measured on the reference box, 2026-07-23** (bombardier, 50 conns, 15 s,
-loopback), alongside deno.com's published figures:
+**Remeasured on the clean box, 2026-07-24 04:01** (bombardier, 50 conns, 15 s,
+loopback), alongside deno.com's published figures. Reproduces the 2026-07-23
+session closely:
 
 | runtime    | RPS (here) | RPS (deno.com) | p50    | p99     | idle RSS | **peak RSS** | deno.com peak |
 | ---------- | ---------- | -------------- | ------ | ------- | -------- | ------------ | ------------- |
-| Deno 2.9.3 | 154,237    | 85,600         | 286 µs | 1.10 ms | 47.5 MB  | **58.0 MB**  | 62 MB         |
-| Bun 1.3.14 | 127,244    | 81,900         | 351 µs | 1.09 ms | 36.8 MB  | **46.1 MB**  | 41 MB         |
-| Node 22.14 | 59,194     | 56,300         | 590 µs | 4.03 ms | 46.6 MB  | **69.3 MB**  | 108 MB        |
+| Deno 2.9.4 | 147,232    | 85,600         | 300 µs | 1.28 ms | 47.7 MB  | **60.2 MB**  | 62 MB         |
+| Bun 1.3.14 | 131,161    | 81,900         | 338 µs | 1.36 ms | 36.7 MB  | **45.9 MB**  | 41 MB         |
+| Node 22.23 | 82,039     | 56,300         | 519 µs | 1.51 ms | 47.5 MB  | **83.2 MB**  | 108 MB        |
 
-**Peak RSS reproduces deno.com closely** (Deno 58 vs 62, Bun 46 vs 41), which
-validates the memory methodology. **RPS does not** — ours run ~1.8× high because
+**Peak RSS reproduces deno.com closely** (Deno 60 vs 62, Bun 46 vs 41), which
+validates the memory methodology. **RPS does not** — ours run ~1.7× high because
 the load generator shares the box and traffic never leaves loopback. So RPS must
 be quoted as a _ratio measured in the same session_, never as an absolute; the
 memory column is directly comparable.
 
 ### celld targets
 
-| parameter                                     | min  | typ      | max    | unit | conditions                                                                                                                                                 |
-| --------------------------------------------- | ---- | -------- | ------ | ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Dispatch floor, Rust→V8→Rust                  | —    | **0.14** | —      | µs   | **MEASURED**: 140 ns trivial, 324 ns with a JSON round-trip. 7.1M/s theoretically — **1.4% of the budget for 100k RPS**, so dispatch is not the constraint |
-| Single-cell RPS vs Deno, same box             | 0.5× | **0.8×** | 1.0×   | —    | the publishable number                                                                                                                                     |
-| Idle RSS, celld serving 1 cell                | 30   | **50**   | 80     | MB   | must land between Bun and Deno to be taken seriously                                                                                                       |
-| Peak RSS, 1 cell under hello-world load       | 40   | **60**   | 90     | MB   | vs Deno 58 / Bun 46 measured here                                                                                                                          |
-| **Marginal RSS per additional resident cell** | —    | **1.24** | —      | MB   | **MEASURED** (§2). The axis no single-process runtime has: 100 cells ≈ base + 124 MB, where Deno/Bun/Node need 100 processes                               |
-| p99 latency, single cell                      | 0.5  | **1.5**  | 3      | ms   | vs Deno 1.10 / Bun 1.09 measured here                                                                                                                      |
-| p99.9                                         | 1    | **5**    | **10** | ms   | ry's bound; GC pauses are the expected cause of misses                                                                                                     |
+| parameter                                     | min  | typ      | max    | unit | measured when    | conditions                                                                                                                                                 |
+| --------------------------------------------- | ---- | -------- | ------ | ---- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Dispatch floor, Rust→V8→Rust                  | —    | **0.14** | —      | µs   | 2026-07-24 04:11 | **MEASURED**: 154 ns trivial, 328 ns with a JSON round-trip. **1.4% of the budget for 100k RPS**, so dispatch is not the constraint — the mpsc hop is       |
+| Single-cell RPS vs Deno, same box             | 0.5× | **0.8×** | 1.0×   | —    | 2026-07-24 04:06 | **★ MUST FIX**: hello 0.37×, **through a DO cell 0.08×** — the publishable number and it currently misses                                                  |
+| Idle RSS, celld serving 1 cell                | 30   | **50**   | 80     | MB   | 2026-07-24 04:06 | **MEASURED 39 MB** — between Bun and Deno, as targeted                                                                                                     |
+| Peak RSS, 1 cell under hello-world load       | 40   | **60**   | 90     | MB   | 2026-07-24 04:06 | **MEASURED 60 MB** — vs Deno 60 / Bun 46 measured here                                                                                                     |
+| **Marginal RSS per additional resident cell** | —    | **1.24** | —      | MB   | 2026-07-24 04:13 | bare V8 is 1.24 MB, but the **real runtime marginal is 3.32 MB/cell** (§2: +litestream +per-cell thread). Still the axis no single-process runtime has     |
+| p99 latency, single cell                      | 0.5  | **1.5**  | 3      | ms   | 2026-07-24 04:06 | **MEASURED 1.5 ms** (hello) / 7.0 ms (through DO) vs Deno 1.28 / Bun 1.36 here                                                                             |
+| p99.9                                         | 1    | **5**    | **10** | ms   | 2026-07-24 04:06 | **MEASURED 3.5 ms** (hello) / 16.6 ms (through DO — over bound); GC + channel hop                                                                          |
 
 ### The claim worth building toward
 
