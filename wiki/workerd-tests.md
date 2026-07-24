@@ -445,6 +445,28 @@ Surface Cells implements today (globals in `crates/celld/src/js.rs` plus the
 | WebSocket | `WebSocket`, `WebSocketPair` | `websocket-constructor-test.js`, `websocket-client-error-test.js`, `websocket-allow-half-open-test.js` |
 | Misc globals | `structuredClone`, `atob`/`btoa`, `performance`, `navigator`, `queueMicrotask`, `scheduler`, `setTimeout`/`setInterval` | `structuredclone-error-serialize-test.js`, `navigator-test.js`, `scheduler-test.js`, `settimeout-test.js` |
 
+### Ported so far
+
+Harness: `tests/workerd/js/web_platform.rs`. Vendored suites are used verbatim;
+an appended runner enumerates their exports through `cloudflare:workers`
+`exports` and runs each `{ test() }` group. Known failures are listed rather
+than skipped, and the harness fails if one starts passing.
+
+- [x] `encoding-test.js` — 19 groups, 4 passing. Found an incomplete UTF-8 /
+  UTF-16 label alias set (fixed). The other 15 need WHATWG legacy decoders.
+  See [`../tests/workerd/js/encoding-cases.md`](../tests/workerd/js/encoding-cases.md).
+- [x] `url-test.js` — 20 groups, 16 passing. Found five real spec bugs, all in
+  the JS accessor layer: scheme-default ports never dropped by the `protocol` /
+  `port` / `host` setters, a `search` setter that did not percent-encode,
+  `URLSearchParams` rejecting callable record inits, `DOMException` missing all
+  25 WebIDL legacy constants, and an under-escaping form-urlencoded serializer.
+  `URLPattern` and the WPT constructor corpus remain. See
+  [`../tests/workerd/js/url-cases.md`](../tests/workerd/js/url-cases.md).
+
+Prerequisite for this whole family: `node:assert`. It previously resolved to
+the `__nodeStub` pass-through, under which every assertion silently succeeded —
+these suites would have reported green while testing nothing.
+
 Known gaps this family will expose:
 
 - [ ] `CompressionStream`/`DecompressionStream` — only a `__zlibModule` shim

@@ -129,6 +129,26 @@ fn workerd_encoding_suite_runs_through_raw_v8() {
     check_suite(&results, ENCODING_KNOWN_FAILURES);
 }
 
+#[test]
+fn workerd_url_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("url-test.js"));
+    check_suite(&results, URL_KNOWN_FAILURES);
+}
+
+/// `urlPattern*` need the `URLPattern` global, which Cells does not implement.
+/// `urlConstructorTests` runs the whole WPT URL corpus and stops at the first
+/// mismatch: input `C|/` against base `file://host/dir/file` should keep the
+/// host (`file://host/C:/`) but the Rust `url` crate drops it to
+/// `file:///C:/`. That is parser-level, not the JS layer, and Windows drive
+/// letters are not meaningful to a server-side Workers runtime. See
+/// `url-cases.md`.
+const URL_KNOWN_FAILURES: &[&str] = &[
+    "urlConstructorTests",
+    "urlPatternBasics",
+    "urlPatternExecWithNestedRegexGroups",
+    "urlPatternFun",
+];
+
 /// Cells implements only utf-8/utf-16le/utf-16be. Every group below needs a
 /// WHATWG *legacy* decoder (windows-1252, big5, gbk/gb18030, iso-2022-jp,
 /// x-user-defined, ibm866, …), which is a decoder-table feature rather than a
