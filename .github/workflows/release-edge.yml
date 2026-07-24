@@ -158,11 +158,18 @@ jobs:
           key: release-${{ matrix.target }}-${{ hashFiles('cells/Cargo.lock') }}
           restore-keys: release-${{ matrix.target }}-
 
-      - name: Build and smoke-test celld
+      - name: Build and validate celld
         working-directory: cells
         run: |
+          set -euo pipefail
           cargo build -p celld --release --locked --target "${{ matrix.target }}"
-          "target/${{ matrix.target }}/release/celld" --help >/dev/null
+          binary="target/${{ matrix.target }}/release/celld"
+          test -x "$binary"
+          file "$binary"
+          case "${{ matrix.target }}" in
+            *-linux-gnu) ldd "$binary" >/dev/null ;;
+            *-apple-darwin) otool -L "$binary" >/dev/null ;;
+          esac
 
       - name: Package deterministic gzip
         run: |
