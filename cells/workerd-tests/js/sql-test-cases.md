@@ -20,9 +20,15 @@ Upstream:
 - [x] `rowsRead` advances with Workerd's one-row-ahead cursor semantics.
 - [x] `rowsWritten` is scoped to the current statement instead of leaking the
   previous statement's change count.
-- [ ] native SQLite results are still eagerly materialized before the cursor is
-  returned; a native statement-backed cursor is needed for bounded-memory
-  scans.
+- [x] single-statement queries retain an owned native SQLite statement and copy
+  one row across the V8 boundary per step, so scans use bounded native memory.
+- [x] a failure stepping a later row is deferred until that row is consumed
+  instead of making `sql.exec()` eagerly fail.
+- [x] multiple live SQL cursors can be interleaved on one actor connection.
+- [x] exhaustion and cell close finalize native statements.
+- [ ] garbage-collection finalization is implemented, but the upstream
+  cursor-lifetime/UAF stress case is not yet ported.
+- [ ] multi-statement `exec()` still uses the legacy eager batch path.
 
 ## Remaining upstream groups
 

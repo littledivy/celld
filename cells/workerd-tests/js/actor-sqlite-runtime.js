@@ -412,6 +412,49 @@ export class RuntimeStorageDO {
     };
   }
 
+  exerciseSqlCursorLaziness() {
+    const sql = this.ctx.storage.sql;
+    let created = false;
+    let first = null;
+    let secondError = "";
+    let creationError = "";
+    try {
+      const cursor = sql.exec(`
+        SELECT 1 AS value
+        UNION ALL
+        SELECT json_extract('not-json', '$') AS value
+      `);
+      created = true;
+      first = cursor.next().value;
+      try {
+        cursor.next();
+      } catch (error) {
+        secondError = error.message;
+      }
+    } catch (error) {
+      creationError = error.message;
+    }
+    return { created, first, secondError, creationError };
+  }
+
+  exerciseSqlCursorInterleaving() {
+    const sql = this.ctx.storage.sql;
+    sql.exec("CREATE TABLE sql_outer (value INTEGER)");
+    sql.exec("INSERT INTO sql_outer VALUES (1), (2)");
+    sql.exec("CREATE TABLE sql_inner (value TEXT)");
+    sql.exec("INSERT INTO sql_inner VALUES ('a'), ('b')");
+
+    const joined = [];
+    const outer = sql.exec("SELECT value FROM sql_outer ORDER BY value");
+    for (const outerRow of outer) {
+      const inner = sql.exec("SELECT value FROM sql_inner ORDER BY value");
+      for (const innerRow of inner) {
+        joined.push([outerRow.value, innerRow.value]);
+      }
+    }
+    return { joined, outerRowsRead: outer.rowsRead };
+  }
+
   async exerciseNestedTransactions() {
     const storage = this.ctx.storage;
 

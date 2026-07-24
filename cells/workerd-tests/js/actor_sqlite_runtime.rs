@@ -378,6 +378,79 @@ fn workerd_sql_cursor_counters_are_per_statement_and_advance_with_iteration() {
 }
 
 #[test]
+fn workerd_sql_cursor_steps_rows_lazily_across_the_v8_boundary() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    let result = rpc(&mut worker, &database.scope, "exerciseSqlCursorLaziness");
+    assert_eq!(result["created"], true);
+    assert_eq!(result["first"], json!({"value": 1}));
+    assert_eq!(result["creationError"], "");
+    assert!(
+        result["secondError"]
+            .as_str()
+            .is_some_and(|message| message.contains("malformed JSON")),
+        "{result}",
+    );
+}
+
+#[test]
+fn workerd_sql_cursors_can_be_interleaved_on_one_actor_connection() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    assert_eq!(
+        rpc(&mut worker, &database.scope, "exerciseSqlCursorInterleaving"),
+        json!({
+            "joined": [[1, "a"], [1, "b"], [2, "a"], [2, "b"]],
+            "outerRowsRead": 2,
+        }),
+    );
+}
+
+#[test]
+fn native_sql_cursors_finalize_on_exhaustion_and_cell_close() {
+    let database = TestDatabase::new();
+    storage::sql_exec(
+        &database.scope,
+        "CREATE TABLE cursor_lifecycle(value INTEGER); \
+         INSERT INTO cursor_lifecycle VALUES (1), (2);",
+        &[],
+    )
+    .expect("seed cursor rows");
+
+    let (cursor, columns, first, _) =
+        storage::sql_cursor_start(
+            &database.scope,
+            "SELECT value FROM cursor_lifecycle ORDER BY value",
+            &[],
+        )
+        .expect("start cursor");
+    assert_ne!(cursor, 0);
+    assert_eq!(columns, vec!["value"]);
+    assert_eq!(first, Some(vec![json!(1)]));
+    assert_eq!(
+        storage::sql_cursor_next(cursor).expect("second row").0,
+        Some(vec![json!(2)]),
+    );
+    assert_eq!(
+        storage::sql_cursor_next(cursor).expect("cursor exhaustion").0,
+        None,
+    );
+    assert!(storage::sql_cursor_next(cursor).is_err());
+
+    let (abandoned, _, _, _) =
+        storage::sql_cursor_start(
+            &database.scope,
+            "SELECT value FROM cursor_lifecycle",
+            &[],
+        )
+        .expect("start abandoned cursor");
+    storage::close(&database.scope);
+    assert!(storage::sql_cursor_next(abandoned).is_err());
+}
+
+#[test]
 fn reserved_sql_objects_cannot_be_read_mutated_or_dropped() {
     let database = TestDatabase::new();
     storage::close(&database.scope);

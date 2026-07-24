@@ -20,6 +20,8 @@ thread_local! {
         RefCell::new(HashMap::new());
     static SYNC_LIST_CURSORS: RefCell<HashMap<u64, SyncListCursor>> =
         RefCell::new(HashMap::new());
+    static SQL_CURSORS: RefCell<HashMap<u64, SqlCursor>> =
+        RefCell::new(HashMap::new());
 }
 
 #[derive(Clone, Copy)]
@@ -34,11 +36,28 @@ struct SyncListCursor {
     statement: *mut rusqlite::ffi::sqlite3_stmt,
 }
 
+struct SqlCursor {
+    scope: String,
+    database: *mut rusqlite::ffi::sqlite3,
+    statement: *mut rusqlite::ffi::sqlite3_stmt,
+    changes_before: u64,
+}
+
 impl Drop for SyncListCursor {
     fn drop(&mut self) {
         // SAFETY: the statement is prepared by sync_list_start(), stored in
         // exactly one cursor, and finalized before its owning connection is
         // removed from DBS.
+        unsafe {
+            rusqlite::ffi::sqlite3_finalize(self.statement);
+        }
+    }
+}
+
+impl Drop for SqlCursor {
+    fn drop(&mut self) {
+        // SAFETY: the statement is owned by this cursor and all cursors are
+        // dropped before their connection leaves DBS.
         unsafe {
             rusqlite::ffi::sqlite3_finalize(self.statement);
         }
@@ -182,6 +201,7 @@ pub fn open(scope: &str, path: &str) -> anyhow::Result<()> {
     schema(&c)?;
     c.authorizer(Some(authorize_sql));
     close_sync_list_cursors(scope);
+    close_sql_cursors(scope);
     DBS.with(|d| d.borrow_mut().insert(scope.to_string(), c));
     Ok(())
 }
@@ -189,6 +209,7 @@ pub fn open(scope: &str, path: &str) -> anyhow::Result<()> {
 /// Drop `scope`'s connection (hibernate) so litestream can release the file.
 pub fn close(scope: &str) {
     close_sync_list_cursors(scope);
+    close_sql_cursors(scope);
     DBS.with(|d| d.borrow_mut().remove(scope));
     ACTIVE_ALARMS.with(|alarms| alarms.borrow_mut().remove(scope));
 }
@@ -203,6 +224,7 @@ fn with_mut<T>(scope: &str, f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
 
 static NEXT_BATCH_SAVEPOINT: AtomicU64 = AtomicU64::new(1);
 static NEXT_SYNC_LIST_CURSOR: AtomicU64 = AtomicU64::new(1);
+static NEXT_SQL_CURSOR: AtomicU64 = AtomicU64::new(1);
 
 fn with_batch_savepoint<T>(
     connection: &Connection,
@@ -262,7 +284,11 @@ fn vref_to_json(v: rusqlite::types::ValueRef) -> serde_json::Value {
 fn total_changes(connection: &Connection) -> u64 {
     // SAFETY: `handle()` belongs to this live connection and SQLite only reads
     // its monotonically increasing completed-write counter.
-    unsafe { rusqlite::ffi::sqlite3_total_changes64(connection.handle()) as u64 }
+    unsafe { total_changes_for_handle(connection.handle()) }
+}
+
+unsafe fn total_changes_for_handle(database: *mut rusqlite::ffi::sqlite3) -> u64 {
+    rusqlite::ffi::sqlite3_total_changes64(database) as u64
 }
 
 pub enum StoredValue {
@@ -322,6 +348,194 @@ pub fn sql_exec(
         ))
     });
     run.unwrap_or_else(|| Err(format!("no db for {scope}")))
+}
+
+unsafe fn sql_cursor_columns(
+    statement: *mut rusqlite::ffi::sqlite3_stmt,
+) -> Vec<String> {
+    let count = rusqlite::ffi::sqlite3_column_count(statement);
+    (0..count)
+        .map(|index| {
+            let name = rusqlite::ffi::sqlite3_column_name(statement, index);
+            if name.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(name).to_string_lossy().into_owned()
+            }
+        })
+        .collect()
+}
+
+unsafe fn sql_cursor_row(
+    statement: *mut rusqlite::ffi::sqlite3_stmt,
+) -> Vec<serde_json::Value> {
+    let count = rusqlite::ffi::sqlite3_column_count(statement);
+    (0..count)
+        .map(|index| match rusqlite::ffi::sqlite3_column_type(statement, index) {
+            rusqlite::ffi::SQLITE_INTEGER => {
+                serde_json::json!(rusqlite::ffi::sqlite3_column_int64(statement, index))
+            }
+            rusqlite::ffi::SQLITE_FLOAT => {
+                serde_json::json!(rusqlite::ffi::sqlite3_column_double(statement, index))
+            }
+            rusqlite::ffi::SQLITE_TEXT => {
+                let length =
+                    rusqlite::ffi::sqlite3_column_bytes(statement, index) as usize;
+                let pointer = rusqlite::ffi::sqlite3_column_text(statement, index);
+                let value = if length == 0 {
+                    String::new()
+                } else {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(pointer, length))
+                        .into_owned()
+                };
+                serde_json::Value::String(value)
+            }
+            rusqlite::ffi::SQLITE_BLOB => {
+                let length =
+                    rusqlite::ffi::sqlite3_column_bytes(statement, index) as usize;
+                let pointer: *const u8 =
+                    rusqlite::ffi::sqlite3_column_blob(statement, index).cast();
+                let bytes = if length == 0 {
+                    Vec::new()
+                } else {
+                    std::slice::from_raw_parts(pointer, length).to_vec()
+                };
+                serde_json::json!({ "__celld_bytes": bytes })
+            }
+            _ => serde_json::Value::Null,
+        })
+        .collect()
+}
+
+/// Prepare and step a SQL statement once. The returned cursor owns the native
+/// statement and yields at most one copied row per subsequent call.
+#[allow(clippy::type_complexity)]
+pub fn sql_cursor_start(
+    scope: &str,
+    query: &str,
+    binds: &[serde_json::Value],
+) -> Result<(u64, Vec<String>, Option<Vec<serde_json::Value>>, u64), String> {
+    let query = CString::new(query).map_err(|error| error.to_string())?;
+    let result = with(scope, |connection| -> anyhow::Result<_> {
+        // SAFETY: the connection remains in DBS until close(), which drops all
+        // SQL cursors first. SQLite receives transient copies of every bind.
+        unsafe {
+            let database = connection.handle();
+            let changes_before = total_changes_for_handle(database);
+            let mut statement = std::ptr::null_mut();
+            let prepare = rusqlite::ffi::sqlite3_prepare_v2(
+                database,
+                query.as_ptr(),
+                -1,
+                &mut statement,
+                std::ptr::null_mut(),
+            );
+            if prepare != rusqlite::ffi::SQLITE_OK {
+                return Err(sqlite_failure(database, "prepare SQL cursor"));
+            }
+            if statement.is_null() {
+                return Err(anyhow::anyhow!("SQL code did not contain a statement"));
+            }
+            let expected = rusqlite::ffi::sqlite3_bind_parameter_count(statement) as usize;
+            if expected != binds.len() {
+                rusqlite::ffi::sqlite3_finalize(statement);
+                return Err(anyhow::anyhow!(
+                    "Wrong number of parameter bindings for SQL query."
+                ));
+            }
+            for (offset, value) in binds.iter().map(json_to_sql).enumerate() {
+                if let Err(error) =
+                    bind_cursor_value(database, statement, offset as i32 + 1, &value)
+                {
+                    rusqlite::ffi::sqlite3_finalize(statement);
+                    return Err(error);
+                }
+            }
+            let columns = sql_cursor_columns(statement);
+            match rusqlite::ffi::sqlite3_step(statement) {
+                rusqlite::ffi::SQLITE_ROW => {
+                    let row = sql_cursor_row(statement);
+                    Ok((database, statement, changes_before, columns, Some(row), 0))
+                }
+                rusqlite::ffi::SQLITE_DONE => {
+                    let rows_written =
+                        total_changes_for_handle(database).saturating_sub(changes_before);
+                    rusqlite::ffi::sqlite3_finalize(statement);
+                    Ok((
+                        database,
+                        std::ptr::null_mut(),
+                        changes_before,
+                        columns,
+                        None,
+                        rows_written,
+                    ))
+                }
+                _ => {
+                    let error = sqlite_failure(database, "step SQL cursor");
+                    rusqlite::ffi::sqlite3_finalize(statement);
+                    Err(error)
+                }
+            }
+        }
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+    .map_err(|error| error.to_string())?;
+
+    let (database, statement, changes_before, columns, row, rows_written) = result;
+    if statement.is_null() {
+        return Ok((0, columns, row, rows_written));
+    }
+    let id = NEXT_SQL_CURSOR.fetch_add(1, Ordering::Relaxed);
+    SQL_CURSORS.with(|cursors| {
+        cursors.borrow_mut().insert(
+            id,
+            SqlCursor {
+                scope: scope.to_string(),
+                database,
+                statement,
+                changes_before,
+            },
+        );
+    });
+    Ok((id, columns, row, rows_written))
+}
+
+pub fn sql_cursor_next(
+    cursor_id: u64,
+) -> Result<(Option<Vec<serde_json::Value>>, u64), String> {
+    SQL_CURSORS.with(|cursors| {
+        let mut cursors = cursors.borrow_mut();
+        let cursor = cursors
+            .get_mut(&cursor_id)
+            .ok_or_else(|| "SQL cursor is no longer active".to_string())?;
+        // SAFETY: the cursor owns its statement on a connection that remains
+        // live until the cursor is removed.
+        match unsafe { rusqlite::ffi::sqlite3_step(cursor.statement) } {
+            rusqlite::ffi::SQLITE_ROW => {
+                let row = unsafe { sql_cursor_row(cursor.statement) };
+                Ok((Some(row), 0))
+            }
+            rusqlite::ffi::SQLITE_DONE => {
+                let rows_written = unsafe {
+                    total_changes_for_handle(cursor.database)
+                        .saturating_sub(cursor.changes_before)
+                };
+                cursors.remove(&cursor_id);
+                Ok((None, rows_written))
+            }
+            _ => {
+                let error = sqlite_failure(cursor.database, "step SQL cursor").to_string();
+                cursors.remove(&cursor_id);
+                Err(error)
+            }
+        }
+    })
+}
+
+pub fn sql_cursor_close(cursor_id: u64) {
+    SQL_CURSORS.with(|cursors| {
+        cursors.borrow_mut().remove(&cursor_id);
+    });
 }
 
 pub fn get(scope: &str, key: &str) -> Option<String> {
@@ -648,6 +862,14 @@ unsafe fn bind_cursor_value(
 
 fn close_sync_list_cursors(scope: &str) {
     SYNC_LIST_CURSORS.with(|cursors| {
+        cursors
+            .borrow_mut()
+            .retain(|_, cursor| cursor.scope != scope);
+    });
+}
+
+fn close_sql_cursors(scope: &str) {
+    SQL_CURSORS.with(|cursors| {
         cursors
             .borrow_mut()
             .retain(|_, cursor| cursor.scope != scope);

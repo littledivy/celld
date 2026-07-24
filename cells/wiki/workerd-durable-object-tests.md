@@ -160,7 +160,9 @@ small companion/tail modules used exclusively by that suite.
   keys, limits, bookmarks/sessions, storage integration, critical errors,
   use-after-free regressions, and instrumentation. Basic object/raw/blob cursor
   behavior, consumptive O(1) iteration, `one()`, and per-cursor row counters
-  now pass through raw V8; native SQL result streaming remains open. See
+  now pass through raw V8. Single-statement results stream through owned native
+  SQLite cursors with bounded memory, interleaving, and lifecycle coverage;
+  multi-statement execution still uses the eager batch path. See
   [`../workerd-tests/js/sql-test-cases.md`](../workerd-tests/js/sql-test-cases.md).
 - [x] `src/workerd/api/tests/sql-restrict-names-test.{wd-test,js}` — SQLite's
   authorizer rejects reserved `_cf_` tables, views, indexes, triggers, and

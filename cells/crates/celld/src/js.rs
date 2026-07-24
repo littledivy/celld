@@ -937,6 +937,15 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_sql_exec).unwrap();
     let k = v8::String::new(scope, "__sql_exec").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_sql_cursor_start).unwrap();
+    let k = v8::String::new(scope, "__sql_cursor_start").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_sql_cursor_next).unwrap();
+    let k = v8::String::new(scope, "__sql_cursor_next").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_sql_cursor_close).unwrap();
+    let k = v8::String::new(scope, "__sql_cursor_close").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_log).unwrap();
     let k = v8::String::new(scope, "__log").unwrap();
     global.set(scope, k.into(), f.into());
@@ -2274,6 +2283,63 @@ fn op_sql_exec(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mu
     };
     rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
 }
+fn op_sql_cursor_start(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let query = args.get(1).to_rust_string_lossy(scope);
+    let binds: Vec<serde_json::Value> =
+        serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)).unwrap_or_default();
+    touch(&cell);
+    let out = if query.matches(';').count() > 1 {
+        match storage::sql_exec(&cell, &query, &binds) {
+            Ok((columns, rows, rows_written)) => serde_json::json!({
+                "native": false,
+                "columns": columns,
+                "rows": rows,
+                "rowsWritten": rows_written,
+            }),
+            Err(error) => serde_json::json!({ "error": error }),
+        }
+    } else {
+        match storage::sql_cursor_start(&cell, &query, &binds) {
+            Ok((cursor, columns, row, rows_written)) => serde_json::json!({
+                "native": true,
+                "cursorId": cursor,
+                "columns": columns,
+                "row": row,
+                "rowsWritten": rows_written,
+            }),
+            Err(error) => serde_json::json!({ "error": error }),
+        }
+    };
+    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+}
+fn op_sql_cursor_next(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cursor = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let out = match storage::sql_cursor_next(cursor) {
+        Ok((row, rows_written)) => serde_json::json!({
+            "row": row,
+            "rowsWritten": rows_written,
+        }),
+        Err(error) => serde_json::json!({ "error": error }),
+    };
+    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+}
+fn op_sql_cursor_close(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cursor = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    storage::sql_cursor_close(cursor);
+}
 fn op_storage_delete(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -2929,24 +2995,83 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       globalThis.setInterval = () => 0;   // unsupported across hibernation; no-op
       globalThis.clearInterval = () => {};
 
+      const __sqlCursorFinalizer = typeof FinalizationRegistry === "function"
+        ? new FinalizationRegistry((cursorId) => __sql_cursor_close(cursorId))
+        : null;
+
       // A `SqlStorageCursor` over one exec's result (Cloudflare DO SQL API).
       class SqlCursor {
         constructor(res) {
           if (res.error) throw new Error("SQL error: " + res.error);
-          const decode = (value) => value && typeof value === "object" &&
+          this._decode = (value) => value && typeof value === "object" &&
             Array.isArray(value.__celld_bytes)
             ? Uint8Array.from(value.__celld_bytes).buffer
             : value;
           this.columns = res.columns;
-          this._rows = res.rows.map((row) => row.map(decode));
-          this._rowCount = this._rows.length;
-          this._index = 0;
-          // Workerd's cursor has already stepped one row ahead when returned.
-          this.rowsRead = Math.min(1, this._rowCount);
           this.rowsWritten = Number(res.rowsWritten || 0);
+          this._deferredError = null;
+          if (res.native) {
+            this._native = true;
+            this._cursorId = Number(res.cursorId || 0);
+            this._prefetched = res.row === null
+              ? null
+              : res.row.map(this._decode);
+            this.rowsRead = this._prefetched === null ? 0 : 1;
+            this._finalizerToken = null;
+            if (this._cursorId && __sqlCursorFinalizer) {
+              this._finalizerToken = {};
+              __sqlCursorFinalizer.register(
+                this, this._cursorId, this._finalizerToken,
+              );
+            }
+          } else {
+            this._native = false;
+            this._rows = res.rows.map((row) => row.map(this._decode));
+            this._rowCount = this._rows.length;
+            this._index = 0;
+            this.rowsRead = Math.min(1, this._rowCount);
+          }
         }
         _obj(r) { const o = {}; for (let i = 0; i < this.columns.length; i++) o[this.columns[i]] = r[i]; return o; }
+        _finishNative() {
+          if (this._finalizerToken && __sqlCursorFinalizer)
+            __sqlCursorFinalizer.unregister(this._finalizerToken);
+          this._finalizerToken = null;
+          this._cursorId = 0;
+        }
+        _advanceNative() {
+          if (!this._cursorId) {
+            this._prefetched = null;
+            return;
+          }
+          const result = JSON.parse(__sql_cursor_next(this._cursorId));
+          if (result.error) {
+            this._deferredError = new Error("SQL error: " + result.error);
+            this._prefetched = null;
+            this._finishNative();
+            return;
+          }
+          this.rowsWritten = Number(result.rowsWritten || this.rowsWritten);
+          if (result.row === null) {
+            this._prefetched = null;
+            this._finishNative();
+          } else {
+            this._prefetched = result.row.map(this._decode);
+            this.rowsRead++;
+          }
+        }
         _nextRaw() {
+          if (this._native) {
+            if (this._deferredError) {
+              const error = this._deferredError;
+              this._deferredError = null;
+              throw error;
+            }
+            if (this._prefetched === null) return { done: true };
+            const value = this._prefetched;
+            this._advanceNative();
+            return { done: false, value };
+          }
           if (this._index >= this._rowCount) return { done: true };
           const index = this._index++;
           const value = this._rows[index];
@@ -2990,7 +3115,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               ) };
             return value;
           };
-          return new SqlCursor(JSON.parse(__sql_exec(
+          return new SqlCursor(JSON.parse(__sql_cursor_start(
             this._scope, query, JSON.stringify(binds.map(encode)),
           )));
         }
