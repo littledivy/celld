@@ -3171,3 +3171,18 @@
   (App.tsx:578 "exactly once" is the highest-risk public string). Deleted
   dead alarmdb.rs and fixed the wrong hibernate-checkpoints header in the
   engine repo.
+- 2026-07-24 (Alarm design refined by two questions) Reframed the alarm
+  orphan hole from crash to node replacement: the exit-75 live-update
+  restart is a clean shutdown after which activation is request-driven, so
+  today every deploy suspends every armed alarm until first touch — routine
+  operations, not disaster. Two design changes in [[alarms]]: Phase 1 wake
+  entries are also flushed on clean shutdown (drain path), and Phase 2 gains
+  a boot-time orphan scan (one LIST of due wake buckets at startup) so
+  restarts and fleet replacement resume alarm delivery before the Phase 3
+  continuous waker exists. Also recorded the no-centralized-alarm-database
+  decision with its invariant: alarm truth must stay inside the cell's
+  transaction domain (setAlarm transactionality is only possible there); a
+  fleet-central DB recreates ownership/fencing/replication one level up and
+  is a shared-fate hot spot; the centralized thing is the index, as
+  ownerless advisory bucket objects. A per-node durable index (the deleted
+  alarmdb.rs shape) is strictly dominated.

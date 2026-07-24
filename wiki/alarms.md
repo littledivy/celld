@@ -64,12 +64,16 @@ From `raw/do-docs-2026-07-23/` (anchors in parentheses):
   (3.32 MB marginal + an OS thread + a node lease pinned awake), and a lazy
   node holding one can never release its lease
   ([[cmcp-roadmap]] M6 "Connected · idle · no lease required" is unreachable).
-- **The crash hole (conformance bug, P0).** Nothing scans for orphaned
+- **The orphan hole (conformance bug, P0).** Nothing scans for orphaned
   alarms. `own.json` holds only `{node, epoch}`; the alarm row lives inside
   the replicated SQLite, unreadable without a full restore. Owner dies with
   an alarm armed → the alarm fires only when the next request happens to
   activate the cell — possibly never. This violates at-least-once today,
-  regardless of the residency stopgap.
+  regardless of the residency stopgap. **And it is not a crash case: the
+  exit-75 live-update restart is a clean shutdown after which activation is
+  still request-driven, so every deploy suspends every armed alarm in the
+  fleet until first touch.** Node replacement is routine operations, not
+  disaster.
 - **Assets already in hand** (why the fix is small):
   - `Cell.next_alarm_ms` — lock-free, transaction-aware mirror of the
     committed alarm time, maintained by `storage::publish_alarm` with zero
@@ -192,6 +196,38 @@ fleet's RPO**, no new durability class.
   loses — the durable state is the cell's SQLite and the index, never the
   waker.
 
+### Decision: no centralized alarm database
+
+Recorded because `alarmdb.rs` proposed it once and the idea will resurface.
+Split the question: truth vs delivery index.
+
+- **Truth stays in each cell's own SQLite — invariant.** `setAlarm` must
+  commit atomically with the cell's storage writes, and a mutation inside a
+  rolled-back transaction must roll back with it (ported workerd behavior:
+  `alarm_write_is_transactional_with_storage_ops`,
+  `rolled_back_alarm_change_does_not_cancel_handler_cleanup`). That is only
+  possible inside the cell's transaction domain. Any external copy is a
+  dual-write with inconsistency windows. **No future design may move alarm
+  truth out of the cell's database.**
+- **A fleet-central alarm DB recreates the cell problem one level up**: it
+  needs an owner, fencing, replication, and restore; it is a write hot-spot
+  on every alarm mutation (cf. the 27.8% per-event-read regression); it is a
+  split-brain surface with fleet-wide stakes; and it is a shared component
+  whose corruption loses every schedule — the exact failure shape
+  [[reliability-vs-cf]] argues against. It also dies with the fleet in the
+  node-replacement case unless bucket-replicated, at which point it is the
+  same machinery with more failure modes and less transactionality.
+- **The index is centralized — as ownerless bucket objects, not a
+  database.** Derived and advisory (stale/duplicate entries are harmless;
+  correctness comes from claim-then-run against per-cell truth), owned by no
+  one, O(due) via time-bucketed keys, no compaction or schema, readable by
+  the console for free. Workerd's own layering agrees: truth in actor
+  storage, delivery via a reconciled alarm-manager layer (several of our
+  ported-test skips exist because that layer is workerd-internal).
+- A per-node durable index (the `alarmdb.rs` shape) is strictly dominated:
+  the in-memory heap covers node-alive with zero I/O, and node-dead is the
+  one case node-local storage cannot help with.
+
 **Pre-warm falls out for free.** The index is readable ahead of the deadline,
 so DESIGN.md:190-193's "restore BEFORE the deadline" is a waker scheduling
 choice (activate at T-restore-budget), legal because early *wake* is not
@@ -218,11 +254,14 @@ test green; five-number http-performance report before/after any request-path
 change.
 
 **Phase 1 — durable wake entries (shadow).** Write `wake/` entries at
-hibernation decision time and on the sweep tick for changed `next_alarm_ms`,
-but keep the residency pin. Log would-have-hibernated. New falsification
-check: every pinned cell's entry matches bucket truth after crash/restart.
+hibernation decision time, on the sweep tick for changed `next_alarm_ms`,
+and — because deploys are the common orphan case — **flushed for every armed
+resident cell on clean shutdown (the exit-75 restart path)**, but keep the
+residency pin. Log would-have-hibernated. New falsification check: every
+pinned cell's entry matches bucket truth after crash/restart/deploy.
 Exit: shadow disagreements = 0 over the sim corpus and a real churn run;
-counting proxy shows O(changed alarms) PUTs, zero on quiet fleets.
+counting proxy shows O(changed alarms) PUTs, zero on quiet fleets; a
+drain-then-restart cycle leaves no armed cell without an entry.
 
 **Phase 2 — tier-2 wake, pin lifted behind a flag.** `CELLS_ALARM_WAKE=on`:
 eviction hibernates alarm-bearing cells (entry write fail-closed), node timer
@@ -231,8 +270,13 @@ heap wakes them; add the "activate without dispatch" entry point to
 window. Test enablement: the alarm fixture cannot currently exercise this
 (2 s alarm vs 300 s evict) — run workerd alarm suites and the fixture with
 `CELLS_IDLE_EVICT_S` ≈ 1 so arm → hibernate → wake → fire is the tested
-path, plus a restart-loses-heap → tier-3-recovers case marked expected-fail
-until Phase 3. Exit: all four alarm suites green under forced hibernation;
+path. **Include a boot-time orphan scan**: on startup a node LISTs the due
+and current wake buckets once and claims any orphaned entries — one LIST,
+no continuous role — so restarts and full fleet replacement resume alarm
+delivery at Phase 2, before the Phase 3 waker exists. Tested: deploy-cycle
+(exit 75) with an armed alarm fires on the restarted fleet within
+boot + activation. Continuous-tick, partition, and fencing cases remain
+Phase 3. Exit: all four alarm suites green under forced hibernation;
 `workerd_alarm_*` precision assertions hold (never early); no RPS change on
 the fixed-host gate; REMEASURE gains an alarm-precision distribution row.
 
@@ -326,6 +370,10 @@ cmcp-roadmap.md:605-610 (the two accurate statements of the stopgap).
 - **[[test-cluster]]:175, [[../wiki/designs/console]]:41-48,
   [[../wiki/designs/design-b-library]]:19-25** — waker/wake-index features
   described in present tense; retag as Phase-3.
+- **[[adding-nodes]]:160,171** — shed cells "re-acquired on next demand, by
+  whichever node the next request or alarm reaches" and "`linger=0` works
+  for alarm-driven … cells": both assume tier-3. ([[installation-and-updates]]
+  :208-211 is already accurate — it names the pin and the missing feature.)
 - **[[deterministic-sim-testing]]** — no alarm/wake states in the
   state-machine list; add them with Phase 3.
 
