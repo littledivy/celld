@@ -11,8 +11,8 @@ use crate::storage;
 use anyhow::{anyhow, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use v8::{ValueDeserializerHelper, ValueSerializerHelper};
@@ -591,6 +591,45 @@ pub struct Worker {
     isolate: v8::OwnedIsolate,
     context: v8::Global<v8::Context>,
     fetch: v8::Global<v8::Function>,
+    original_heap_limit: usize,
+}
+
+const DEFAULT_V8_HEAP_LIMIT_BYTES: usize = 128 * 1024 * 1024;
+const V8_HEAP_EMERGENCY_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+struct HeapLimitState {
+    excessively_exceeded: AtomicBool,
+}
+
+extern "C" fn near_heap_limit(
+    data: *mut std::ffi::c_void,
+    current_heap_limit: usize,
+    _initial_heap_limit: usize,
+) -> usize {
+    // SAFETY: `data` points into the Arc stored in the isolate slot. Worker::drop
+    // removes this callback before the isolate (and its slots) are destroyed.
+    let state = unsafe { &*(data as *const HeapLimitState) };
+    state.excessively_exceeded.store(true, Ordering::Relaxed);
+    // V8 fatally aborts the process if a near-limit callback does not extend
+    // the limit. This reserve lets JS observe condemnation and unwind.
+    current_heap_limit.saturating_add(V8_HEAP_EMERGENCY_BYTES)
+}
+
+fn v8_heap_limit_bytes() -> usize {
+    std::env::var("CELLS_V8_HEAP_LIMIT_MB")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .and_then(|megabytes| megabytes.checked_mul(1024 * 1024))
+        .filter(|bytes| *bytes > 0)
+        .unwrap_or(DEFAULT_V8_HEAP_LIMIT_BYTES)
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.isolate
+            .remove_near_heap_limit_callback(near_heap_limit, self.original_heap_limit);
+    }
 }
 
 #[derive(Debug)]
@@ -640,7 +679,14 @@ impl Worker {
                 r2_bindings: &[String], ai_binding: Option<&str>,
                 vars: &[(String, String)], owned: &[String], node: &str,
                 text: &[(String, String)], delete_all_deletes_alarm: bool) -> Result<Worker> {
-        let mut isolate = v8::Isolate::new(Default::default());
+        let params = v8::CreateParams::default().heap_limits(0, v8_heap_limit_bytes());
+        let mut isolate = v8::Isolate::new(params);
+        let original_heap_limit = isolate.get_heap_statistics().heap_size_limit();
+        let heap_limit_state = Arc::new(HeapLimitState::default());
+        let heap_limit_state_ptr =
+            Arc::as_ptr(&heap_limit_state) as *mut HeapLimitState as *mut std::ffi::c_void;
+        isolate.set_slot(heap_limit_state);
+        isolate.add_near_heap_limit_callback(near_heap_limit, heap_limit_state_ptr);
         let (context, fetch) = {
             v8::scope!(let hs, &mut isolate);
             let context = v8::Context::new(hs, Default::default());
@@ -697,7 +743,12 @@ impl Worker {
 
             (v8::Global::new(scope, context), v8::Global::new(scope, f))
         };
-        Ok(Worker { isolate, context, fetch })
+        Ok(Worker {
+            isolate,
+            context,
+            fetch,
+            original_heap_limit,
+        })
     }
 
     /// Restore an idFromName() actor's human-readable identity before its
@@ -952,10 +1003,18 @@ impl Worker {
 
 fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let global = context.global(scope);
+    let f = v8::Function::new(scope, op_heap_limit_excessively_exceeded).unwrap();
+    let k = v8::String::new(scope, "__heap_limit_excessively_exceeded").unwrap();
+    global.set(scope, k.into(), f.into());
     #[cfg(all(test, feature = "private-tests"))]
     {
         let f = v8::Function::new(scope, op_test_gc).unwrap();
         let k = v8::String::new(scope, "__test_gc").unwrap();
+        global.set(scope, k.into(), f.into());
+        let f =
+            v8::Function::new(scope, op_test_set_heap_limit_excessively_exceeded).unwrap();
+        let k =
+            v8::String::new(scope, "__test_set_heap_limit_excessively_exceeded").unwrap();
         global.set(scope, k.into(), f.into());
     }
     // register each op explicitly (no closure captures `scope`)
@@ -2331,6 +2390,28 @@ fn op_log(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8
         .map(|i| args.get(i).to_rust_string_lossy(scope)).collect();
     tracing::info!(target: "cell_console", "{}", msg.join(" "));
 }
+fn op_heap_limit_excessively_exceeded(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let exceeded = scope
+        .get_slot::<Arc<HeapLimitState>>()
+        .is_some_and(|state| state.excessively_exceeded.load(Ordering::Relaxed));
+    rv.set(v8::Boolean::new(scope, exceeded).into());
+}
+#[cfg(all(test, feature = "private-tests"))]
+fn op_test_set_heap_limit_excessively_exceeded(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    if let Some(state) = scope.get_slot::<Arc<HeapLimitState>>() {
+        state
+            .excessively_exceeded
+            .store(args.get(0).boolean_value(scope), Ordering::Relaxed);
+    }
+}
 #[cfg(all(test, feature = "private-tests"))]
 fn op_test_gc(
     scope: &mut v8::PinScope,
@@ -3199,7 +3280,16 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           this.rowsRead = Math.min(this._index + 1, this._rowCount);
           return { done: false, value };
         }
-        toArray() { return Array.from(this); }
+        toArray() {
+          const rows = [];
+          while (true) {
+            const result = this.next();
+            if (result.done) return rows;
+            rows.push(result.value);
+            if (__heap_limit_excessively_exceeded())
+              throw new Error("result set is too large to fit in memory");
+          }
+        }
         one() {
           const first = this.next();
           if (first.done)
