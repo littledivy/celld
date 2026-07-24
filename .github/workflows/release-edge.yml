@@ -28,13 +28,21 @@ jobs:
       sha: ${{ steps.release.outputs.sha }}
       needed: ${{ steps.release.outputs.needed }}
     steps:
+      - name: Check out current runtime main
+        uses: actions/checkout@v6
+        with:
+          repository: denoland/cells
+          ssh-key: ${{ secrets.CELLS_DEPLOY_KEY }}
+          path: cells
+          fetch-depth: 1
+
       - id: release
         name: Resolve exact commit
         env:
           REQUESTED_SHA: ${{ inputs.sha }}
         run: |
           set -euo pipefail
-          main_sha=$(git ls-remote https://github.com/denoland/cells.git refs/heads/main | awk '{print $1}')
+          main_sha=$(git -C cells rev-parse HEAD)
           if [[ ! "$main_sha" =~ ^[0-9a-f]{40}$ ]]; then
             echo "could not resolve denoland/cells main" >&2
             exit 1
@@ -70,6 +78,7 @@ jobs:
           repository: denoland/cells
           ref: ${{ needs.prepare.outputs.sha }}
           path: cells
+          ssh-key: ${{ secrets.CELLS_DEPLOY_KEY }}
 
       - name: Install Rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
@@ -131,6 +140,7 @@ jobs:
           repository: denoland/cells
           ref: ${{ needs.prepare.outputs.sha }}
           path: cells
+          ssh-key: ${{ secrets.CELLS_DEPLOY_KEY }}
 
       - name: Install Rust target
         run: |
@@ -194,6 +204,14 @@ jobs:
         with:
           deno-version: v2.x
 
+      - name: Check out current runtime main
+        uses: actions/checkout@v6
+        with:
+          repository: denoland/cells
+          ssh-key: ${{ secrets.CELLS_DEPLOY_KEY }}
+          path: cells-main
+          fetch-depth: 1
+
       - name: Finalize checksums and manifest
         run: deno run --allow-read --allow-write scripts/release_manifest.ts release-out "${{ needs.prepare.outputs.sha }}"
 
@@ -202,7 +220,7 @@ jobs:
           RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
         run: |
           set -euo pipefail
-          current=$(git ls-remote https://github.com/denoland/cells.git refs/heads/main | awk '{print $1}')
+          current=$(git -C cells-main rev-parse HEAD)
           if [[ "$current" != "$RELEASE_SHA" ]]; then
             echo "denoland/cells main advanced to $current; refusing to publish stale $RELEASE_SHA" >&2
             exit 1
