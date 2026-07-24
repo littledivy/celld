@@ -31,6 +31,9 @@ use tracing::{info, warn};
 enum WorkerJob {
     Fetch { url: String, method: String, body: String, headers: Vec<(String, String)>,
             reply: tokio::sync::oneshot::Sender<anyhow::Result<js::HttpResponse>> },
+    /// A service binding with `entrypoint = "Name"` calling one of its methods.
+    Rpc { entrypoint: String, method: String, args: String,
+          reply: tokio::sync::oneshot::Sender<anyhow::Result<String>> },
 }
 
 struct Cell {
@@ -361,7 +364,9 @@ fn required_env(name: &str) -> anyhow::Result<String> {
 
 /// `[[services]]` from the deployed metadata: (binding name, target script).
 /// Wrangler emits these as bindings of type "service" with a `service` field.
-fn worker_services(manifest: &Manifest) -> Vec<(String, String)> {
+fn worker_services(
+    manifest: &Manifest,
+) -> Vec<(String, String, Option<String>)> {
     let mut out = Vec::new();
     if let Some(bindings) = manifest.raw_metadata.get("bindings").and_then(|v| v.as_array()) {
         for binding in bindings {
@@ -374,7 +379,11 @@ fn worker_services(manifest: &Manifest) -> Vec<(String, String)> {
             ) else {
                 continue;
             };
-            out.push((name.to_string(), service.to_string()));
+            let entrypoint = binding
+                .get("entrypoint")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            out.push((name.to_string(), service.to_string(), entrypoint));
         }
     }
     out
@@ -462,10 +471,20 @@ fn spawn_worker_with(config: Arc<js::WorkerConfig>) -> mpsc::Sender<WorkerJob> {
             Ok(w) => w,
             Err(e) => { warn!(%e, "worker isolate load failed"); return; }
         };
-        for WorkerJob::Fetch { url, method, body, headers, reply } in rx {
-            if let Err(error) = w.fetch_and_reply(&url, &method, &body, &headers, reply) {
-                warn!(%error, "worker isolate reload failed");
-                break;
+        for job in rx {
+            match job {
+                WorkerJob::Fetch { url, method, body, headers, reply } => {
+                    if let Err(error) =
+                        w.fetch_and_reply(&url, &method, &body, &headers, reply)
+                    {
+                        warn!(%error, "worker isolate reload failed");
+                        break;
+                    }
+                }
+                WorkerJob::Rpc { entrypoint, method, args, reply } => {
+                    let _ = reply.send(
+                        w.dispatch_entrypoint_rpc(&entrypoint, &method, &args));
+                }
             }
         }
     });
@@ -1484,7 +1503,11 @@ async fn async_main() -> anyhow::Result<()> {
     // `env.NAME.fetch()` is a local isolate call rather than a network hop.
     // One level only: a target's own service bindings are not resolved yet.
     let mut service_pools: HashMap<String, Arc<WorkerPool>> = HashMap::new();
-    for target in services.iter().map(|(_, script)| script).collect::<std::collections::BTreeSet<_>>() {
+    for target in services
+        .iter()
+        .map(|(_, script, _)| script)
+        .collect::<std::collections::BTreeSet<_>>()
+    {
         if *target == manifest.script_name {
             // A self-binding needs no second config; reuse the primary pool.
             service_pools.insert(target.clone(), workers.clone());
@@ -1518,6 +1541,34 @@ async fn async_main() -> anyhow::Result<()> {
         info!(script = %target, "co-hosted service binding target");
         service_pools.insert(target.clone(), pool);
     }
+    // Entrypoint RPC over a service binding, routed to the same pools.
+    let (rtx, mut rrx) = tokio::sync::mpsc::unbounded_channel::<js::SvcRpcReq>();
+    js::set_svc_rpc_tx(rtx);
+    let rpc_pools = service_pools.clone();
+    tokio::spawn(async move {
+        while let Some(req) = rrx.recv().await {
+            let Some(pool) = rpc_pools.get(&req.script).cloned() else {
+                let _ = req.reply.send(Err(anyhow::anyhow!(
+                    "no service binding target for script {}", req.script)));
+                continue;
+            };
+            let (reply, result) = tokio::sync::oneshot::channel();
+            if pool.pick().send(WorkerJob::Rpc {
+                entrypoint: req.entrypoint, method: req.method,
+                args: req.args, reply,
+            }).is_err() {
+                let _ = req.reply.send(Err(anyhow::anyhow!("service worker gone")));
+                continue;
+            }
+            tokio::spawn(async move {
+                let _ = req.reply.send(match result.await {
+                    Ok(value) => value,
+                    Err(error) => Err(anyhow::anyhow!("service dropped: {error}")),
+                });
+            });
+        }
+    });
+
     let (stx, mut srx) = tokio::sync::mpsc::unbounded_channel::<js::SvcCallReq>();
     js::set_svc_call_tx(stx);
     tokio::spawn(async move {

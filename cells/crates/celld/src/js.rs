@@ -60,6 +60,20 @@ pub struct SvcCallReq {
 }
 static SVC_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<SvcCallReq>> =
     OnceLock::new();
+
+/// An RPC call on a named `WorkerEntrypoint` of another script.
+pub struct SvcRpcReq {
+    pub script: String,
+    pub entrypoint: String,
+    pub method: String,
+    pub args: String,
+    pub reply: tokio::sync::oneshot::Sender<Result<String>>,
+}
+static SVC_RPC_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<SvcRpcReq>> =
+    OnceLock::new();
+pub fn set_svc_rpc_tx(tx: tokio::sync::mpsc::UnboundedSender<SvcRpcReq>) {
+    let _ = SVC_RPC_TX.set(tx);
+}
 pub fn set_svc_call_tx(tx: tokio::sync::mpsc::UnboundedSender<SvcCallReq>) {
     let _ = SVC_CALL_TX.set(tx);
 }
@@ -1068,9 +1082,9 @@ pub struct WorkerConfig {
     node: String,
     text: Vec<(String, String)>,
     delete_all_deletes_alarm: bool,
-    /// `[[services]]`: (binding name, target script). The target runs in this
-    /// process; see [[service-bindings]].
-    services: Vec<(String, String)>,
+    /// `[[services]]`: (binding name, target script, optional entrypoint).
+    /// The target runs in this process; see [[service-bindings]].
+    services: Vec<(String, String, Option<String>)>,
 }
 
 impl WorkerConfig {
@@ -1102,14 +1116,19 @@ impl WorkerConfig {
     }
 
     /// Declare the service bindings this Worker may call.
-    pub fn with_services(mut self, services: Vec<(String, String)>) -> Self {
+    pub fn with_services(
+        mut self,
+        services: Vec<(String, String, Option<String>)>,
+    ) -> Self {
         self.services = services;
         self
     }
 
     pub fn script_name(&self) -> &str { &self.script_name }
 
-    pub fn services(&self) -> &[(String, String)] { &self.services }
+    pub fn services(&self) -> &[(String, String, Option<String>)] {
+        &self.services
+    }
 }
 
 pub struct Worker {
@@ -1370,6 +1389,7 @@ impl Worker {
             }
             inject_namespace_keys(scope, script_name, do_classes)?;
             populate_cf_exports(scope, ns, do_classes)?;
+            register_entrypoints(scope, ns)?;
             // build env from bindings and stash it in the harness
             build_env(scope, bindings, r2_bindings, ai_binding, vars,
                       &config.services)?;
@@ -1565,6 +1585,45 @@ impl Worker {
             return Err(anyhow!(error));
         }
         let ret = ret?;
+        Ok(ret.to_rust_string_lossy(tc))
+    }
+
+    /// Invoke `method` on the named `WorkerEntrypoint`. The service-binding
+    /// counterpart of `dispatch_rpc`: no actor scope, so no cell receiver and
+    /// no SQL critical-error check.
+    pub fn dispatch_entrypoint_rpc(
+        &mut self,
+        entrypoint: &str,
+        method: &str,
+        args: &str,
+    ) -> Result<String> {
+        let context_g = self.context.clone();
+        v8::scope!(let hs, &mut self.isolate);
+        let context = v8::Local::new(hs, context_g);
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        let global = context.global(tc);
+        let key = v8::String::new(tc, "__dispatchEntrypointRpc").unwrap();
+        let f: v8::Local<v8::Function> = global
+            .get(tc, key.into())
+            .ok_or_else(|| anyhow!("no __dispatchEntrypointRpc"))?
+            .try_into()
+            .map_err(|_| anyhow!("not fn"))?;
+        let entrypoint = v8::String::new(tc, entrypoint).unwrap();
+        let method = v8::String::new(tc, method).unwrap();
+        let args = v8::String::new(tc, args).unwrap();
+        let recv = v8::undefined(tc).into();
+        begin_event_context(tc)?;
+        let Some(ret) = f.call(
+            tc,
+            recv,
+            &[entrypoint.into(), method.into(), args.into()],
+        ) else {
+            let _ = end_event_context(tc);
+            return Err(anyhow!("entrypoint RPC threw: {}", exc!(tc)));
+        };
+        let ret = run_event_value(tc, ret, None, None, None)?;
         Ok(ret.to_rust_string_lossy(tc))
     }
 
@@ -1984,6 +2043,9 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_svc_call_cancellable).unwrap();
     let k = v8::String::new(scope, "__svc_call_cancellable").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_svc_rpc).unwrap();
+    let k = v8::String::new(scope, "__svc_rpc").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_do_call_cancellable).unwrap();
     let k = v8::String::new(scope, "__do_call_cancellable").unwrap();
     global.set(scope, k.into(), f.into());
@@ -2090,6 +2152,43 @@ fn promise_for<'s>(scope: &mut v8::PinScope<'s, '_>, id: u64) -> v8::Local<'s, v
 /// Async cross-node dispatch: hand the fetch to the tokio proxy task and await
 /// its reply off-thread — the JS thread is never blocked. Resolves to a JSON
 /// `{status, body, headers}` string the harness turns back into a Response.
+/// `__svc_rpc(script, entrypoint, method, argsJson)` -> Promise<json>.
+fn op_svc_rpc(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let script = args.get(0).to_rust_string_lossy(scope);
+    let entrypoint = args.get(1).to_rust_string_lossy(scope);
+    let method = args.get(2).to_rust_string_lossy(scope);
+    let call_args = args.get(3).to_rust_string_lossy(scope);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sent = SVC_RPC_TX
+        .get()
+        .map(|t| {
+            t.send(SvcRpcReq {
+                script,
+                entrypoint,
+                method,
+                args: call_args,
+                reply: tx,
+            })
+            .is_ok()
+        })
+        .unwrap_or(false);
+    let id = asyncrt::enqueue(async move {
+        if !sent {
+            return Err("no service binding channel".into());
+        }
+        match rx.await {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(error)) => Err(format!("{error}")),
+            Err(error) => Err(format!("service dropped: {error}")),
+        }
+    });
+    rv.set(promise_for(scope, id));
+}
+
 /// `__svc_call(script, url, method, body, headersJson)` -> Promise<json>.
 /// The service-binding equivalent of `__do_call`: no scope to resolve and no
 /// cancellation token, just a handoff to the target script's pool.
@@ -5199,7 +5298,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       };
       // `[[services]]` binding: a Fetcher pointed at another Worker in this
       // process. No identity to resolve, so it goes straight to __svc_call.
-      globalThis.__makeServiceBinding = (script) => ({
+      globalThis.__makeServiceBinding = (script, entrypoint = null) => {
+        const target = {
         async fetch(input, init) {
           const req = new Request(input, init);
           const signal = req._signalForSubrequests;
@@ -5236,7 +5336,26 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               : Uint8Array.from(r.bodyBytes || []);
           return new Response(body, { status: r.status, headers: r.headers });
         },
-      });
+        };
+        if (entrypoint === null) return target;
+        // With `entrypoint = "Name"`, any property other than fetch is an RPC
+        // method on that class. A Proxy avoids materialising method wrappers
+        // for a surface we cannot enumerate ahead of time.
+        return new Proxy(target, { get: (base, prop) => {
+          if (prop === "then") return undefined; // a stub is not a thenable
+          if (Reflect.has(base, prop)) return Reflect.get(base, prop);
+          if (typeof prop !== "string") return undefined;
+          return async (...args) => {
+            const argsJson = JSON.stringify(args);
+            // Same-script target: dispatch in this isolate.
+            if (script === __cell.script)
+              return JSON.parse(
+                await __dispatchEntrypointRpc(entrypoint, prop, argsJson));
+            return JSON.parse(
+              await __svc_rpc(script, entrypoint, prop, argsJson));
+          };
+        }});
+      };
       function makeNamespace(className) {
         const namespaceKey = __cell.namespaceKeys[className];
         if (typeof namespaceKey !== "string")
@@ -5462,6 +5581,26 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             __actorEventStack.pop();
         }
       };
+      // Invoke a method on a named WorkerEntrypoint. Instances are cached per
+      // entrypoint: the class is stateless across calls the way a Worker is,
+      // so re-constructing per call would only add allocation.
+      const __entrypointInstances = new Map();
+      globalThis.__dispatchEntrypointRpc = async (name, method, argsJson) => {
+        const cls = __cell.entrypoints[name];
+        if (typeof cls !== "function")
+          throw new TypeError(
+            `Worker has no entrypoint named ${JSON.stringify(name)}`);
+        let inst = __entrypointInstances.get(name);
+        if (inst === undefined) {
+          inst = new cls(__beginEvent(), __cell.env);
+          __entrypointInstances.set(name, inst);
+        }
+        const fn = inst[method];
+        if (typeof fn !== "function")
+          throw new TypeError(method + " is not a function");
+        const result = await fn.apply(inst, JSON.parse(argsJson));
+        return JSON.stringify(result) ?? "null";
+      };
       // WebSocket: the host holds the socket; these deliver events into the DO.
       // `ws` is a lightweight stub whose send/close route back to the host task
       // by wsId — so the isolate can be hibernated between messages.
@@ -5511,6 +5650,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         }
       };
       globalThis.__cell = {
+        entrypoints: {},
         classes: {},
         instances: {},
         env: {},
@@ -5528,6 +5668,10 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           constructor(ctx, env) { this.ctx = ctx; this.env = env; }
         },
         RpcTarget: class RpcTarget {},
+        // Named entrypoint for `[[services]]` with `entrypoint = "Name"`.
+        WorkerEntrypoint: class WorkerEntrypoint {
+          constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+        },
         exports: {},
         get env() { return globalThis.__cell.env; },
       };
@@ -6591,6 +6735,94 @@ mod smoke_tests {
         let _ = std::fs::remove_file(format!("{path}-shm"));
     }
 
+    /// `entrypoint = "Name"` turns the binding into an RPC stub over that
+    /// class. Real arguments and return values, not an HTTP round trip.
+    #[test]
+    fn service_binding_entrypoint_rpc() {
+        init_engine_for_tests();
+        asyncrt::init();
+        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+        let scope = format!("EntryDO:{sequence}");
+        let path = std::env::temp_dir().join(format!(
+            "cells-entry-{}-{sequence}.sqlite",
+            std::process::id(),
+        ));
+        storage::open(&scope, path.to_str().expect("temporary path is UTF-8"))
+            .expect("open entrypoint database");
+        let script = r#"
+          import { WorkerEntrypoint } from "cloudflare:workers";
+          export class Greeter extends WorkerEntrypoint {
+            greet(name, punctuation) {
+              return { hello: name + punctuation, hasEnv: !!this.env };
+            }
+            async slow(value) { return value * 2; }
+            notAFunction = 5;
+          }
+          export class EntryDO {
+            constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+            async probe() {
+              const out = {};
+              out.greet = await this.env.AUTH.greet("world", "!");
+              out.slow = await this.env.AUTH.slow(21);
+              // fetch() stays available alongside the RPC methods.
+              out.hasFetch = typeof this.env.AUTH.fetch === "function";
+              // A stub must never look like a promise.
+              out.notThenable = this.env.AUTH.then === undefined;
+              try {
+                await this.env.AUTH.missing();
+                out.missing = "resolved";
+              } catch (error) {
+                out.missing = String(error && error.message);
+              }
+              return out;
+            }
+          }
+          export default { fetch() { return new Response("ok"); } };
+        "#;
+        let config = std::sync::Arc::new(
+            WorkerConfig::new(
+                script.to_string(),
+                "entry-script".to_string(),
+                vec!["EntryDO".to_string()],
+                vec![("NS".to_string(), "EntryDO".to_string())],
+                Vec::new(),
+                None,
+                Vec::new(),
+                "test-node".to_string(),
+                Vec::new(),
+                false,
+            )
+            .with_services(vec![(
+                "AUTH".to_string(),
+                "entry-script".to_string(),
+                Some("Greeter".to_string()),
+            )]),
+        );
+        let mut worker =
+            Worker::load_config(config, std::slice::from_ref(&scope))
+                .expect("load entrypoint worker");
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        let got: serde_json::Value = serde_json::from_str(
+            &worker
+                .dispatch_rpc(&scope, "probe", "[]", &receiver)
+                .expect("dispatch probe"),
+        )
+        .expect("probe result is JSON");
+        assert_eq!(got["greet"]["hello"], "world!");
+        assert_eq!(got["greet"]["hasEnv"], true);
+        assert_eq!(got["slow"], 42);
+        assert_eq!(got["hasFetch"], true);
+        assert_eq!(got["notThenable"], true);
+        assert_eq!(got["missing"], "missing is not a function");
+
+        drop(worker);
+        storage::close(&scope);
+        let _ = std::fs::remove_file(&path);
+        let path = path.to_string_lossy();
+        let _ = std::fs::remove_file(format!("{path}-wal"));
+        let _ = std::fs::remove_file(format!("{path}-shm"));
+    }
+
     /// A binding targeting this same script runs the handler in this isolate
     /// rather than crossing to a pool thread. Proven by module state the
     /// caller can observe: a pool thread would be a different isolate and
@@ -6656,6 +6888,7 @@ mod smoke_tests {
             .with_services(vec![(
                 "SELF".to_string(),
                 "self-svc-script".to_string(),
+                None,
             )]),
         );
         let mut worker =
@@ -6757,6 +6990,7 @@ mod smoke_tests {
             .with_services(vec![(
                 "AUTH".to_string(),
                 "auth-worker".to_string(),
+                None,
             )]),
         );
         let mut worker =
@@ -7069,7 +7303,7 @@ fn inject_compatibility_flags(
 fn build_env(scope: &mut v8::PinScope, bindings: &[(String, String)],
              r2_bindings: &[String], ai_binding: Option<&str>,
              vars: &[(String, String)],
-             services: &[(String, String)]) -> Result<()> {
+             services: &[(String, String, Option<String>)]) -> Result<()> {
     // call the harness: for each binding, env[bindingName] = makeNamespace(className)
     let src = {
         let mut lines = String::from("(() => { const e = __cell.env;\n");
@@ -7087,9 +7321,14 @@ fn build_env(scope: &mut v8::PinScope, bindings: &[(String, String)],
         if let (Some(name), Ok(url)) = (ai_binding, std::env::var("CELLS_AI_URL")) {
             lines.push_str(&format!("e[{:?}] = __makeAiBinding({:?});\n", name, url));
         }
-        for (binding, script) in services {
+        for (binding, script, entrypoint) in services {
+            let entrypoint = match entrypoint {
+                Some(name) => format!("{name:?}"),
+                None => "null".to_string(),
+            };
             lines.push_str(&format!(
-                "e[{:?}] = __makeServiceBinding({:?});\n", binding, script));
+                "e[{:?}] = __makeServiceBinding({:?}, {});\n",
+                binding, script, entrypoint));
         }
         for (name, value) in vars {
             lines.push_str(&format!("e[{:?}] = {:?};\n", name, value));
@@ -7103,6 +7342,58 @@ fn build_env(scope: &mut v8::PinScope, bindings: &[(String, String)],
     let code = v8::String::new(scope, &src).unwrap();
     let s = v8::Script::compile(scope, code, None).ok_or_else(|| anyhow!("env compile"))?;
     s.run(scope).ok_or_else(|| anyhow!("env run"))?;
+    Ok(())
+}
+
+/// Record every exported class deriving from `WorkerEntrypoint` in
+/// `__cell.entrypoints`, so a service binding with `entrypoint = "Name"` can
+/// resolve it. Runs once per load; the check is a prototype walk, not a
+/// call into user code.
+fn register_entrypoints(
+    scope: &mut v8::PinScope,
+    ns: v8::Local<v8::Object>,
+) -> Result<()> {
+    let context = scope.get_current_context();
+    let global = context.global(scope);
+    let cell_key = v8::String::new(scope, "__cell").unwrap();
+    let cell = global
+        .get(scope, cell_key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing __cell runtime state"))?;
+    let key = v8::String::new(scope, "entrypoints").unwrap();
+    let entrypoints = cell
+        .get(scope, key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing entrypoint registry"))?;
+    let cf_key = v8::String::new(scope, "__cf").unwrap();
+    let base = global
+        .get(scope, cf_key.into())
+        .and_then(|value| value.to_object(scope))
+        .and_then(|cf| {
+            let key = v8::String::new(scope, "WorkerEntrypoint")?;
+            cf.get(scope, key.into())
+        })
+        .ok_or_else(|| anyhow!("missing WorkerEntrypoint base"))?;
+    let Some(names) = ns.get_own_property_names(scope, Default::default())
+    else {
+        return Ok(());
+    };
+    for index in 0..names.length() {
+        let Some(name) = names.get_index(scope, index) else { continue };
+        let Some(value) = ns.get(scope, name) else { continue };
+        if !value.is_function() {
+            continue;
+        }
+        // Walk the prototype chain rather than calling anything.
+        let mut proto = value.to_object(scope).and_then(|o| o.get_prototype(scope));
+        while let Some(current) = proto {
+            if current == base {
+                entrypoints.set(scope, name, value);
+                break;
+            }
+            proto = current.to_object(scope).and_then(|o| o.get_prototype(scope));
+        }
+    }
     Ok(())
 }
 
@@ -7321,7 +7612,9 @@ fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String
     for n in names {
         if n == "default" {
             out.push_str(&format!("export default {base};\n"));
-        } else if cf && matches!(n.as_str(), "DurableObject" | "RpcTarget" | "env" | "exports") {
+        } else if cf && matches!(n.as_str(),
+                "DurableObject" | "RpcTarget" | "WorkerEntrypoint" | "env"
+                    | "exports") {
             out.push_str(&format!("export const {n} = globalThis.__cf.{n};\n"));
         } else if real {
             out.push_str(&format!("export const {n} = {base}.{n};\n"));
@@ -7441,6 +7734,7 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>,
     }
     Ok(HttpResponse { status, body, stream, headers, ws })
 }
+
 
 
 
