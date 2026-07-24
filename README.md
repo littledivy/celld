@@ -59,9 +59,11 @@ deno task dev
 Open <http://localhost:5173> for the marketing page or <http://localhost:5173/control> for the
 control plane. The Cloudflare Vite plugin runs both from one development server.
 
-The installer is served at `/install.sh`, verifies published binary checksums when a build exists
-for the host, then runs `celld connect --env prod`. Set `CELLD_NO_CONNECT=1` to install without
-starting enrollment.
+The installer is served at `/install.sh`, selects a prebuilt Linux or macOS binary, verifies its
+published checksum, then runs `celld connect --env prod`. Set `CELLD_NO_CONNECT=1` to install
+without starting enrollment, `CELLD_CHANNEL=edge` for the latest privately verified `main`, or
+`CELLD_VERSION=<full-commit-sha>` to pin an immutable release. The private Actions-to-R2 release
+train and first-release bootstrap are documented in [`wiki/releases.md`](wiki/releases.md).
 
 ## Deployment path
 

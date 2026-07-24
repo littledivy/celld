@@ -62,6 +62,9 @@ boundary and the fast-path performance rule.
   platform.
 - [ci](ci.md) — v2 CI shape: simulator as the gate, guards against invisible
   failure, no flaky retries.
+- [releases](releases.md) — private trusted-main gate, four-platform native
+  builds, immutable R2 release layout, `edge`/`stable` promotion, installer,
+  credentials, and first-release bootstrap.
 - [workerd-durable-object-tests](workerd-durable-object-tests.md) — suite-level
   Apache-2.0 port checklist for Workerd's C++, JS, and Python Durable Object
   tests; intended to run through `cargo test` from a provenance-siloed

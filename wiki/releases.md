@@ -1,0 +1,176 @@
+# Private release process
+
+**Summary.** Users install prebuilt `celld` binaries; the installer never asks
+them to compile Rust or V8. The private `celld.dev` repository is the release
+authority: it tests an exact `denoland/cells` `main` commit with the hidden
+Workerd-derived corpus and deterministic simulator, builds four native
+platform artifacts, and publishes them to R2. GitHub Releases are not required.
+
+## Contract
+
+- A public commit is releasable only after the private gate passes.
+- Test source, simulator source, logs, and intermediate artifacts remain in the
+  private repository and private Actions run.
+- Release objects are addressed by the complete tested commit SHA and are
+  immutable.
+- `edge` and `stable` are the only mutable objects. They contain one complete
+  commit SHA plus a newline and are updated last.
+- Stable promotion reuses the already-tested bytes. It never rebuilds.
+- The public `cells` repository remains independently buildable and testable;
+  releases add a private compatibility gate rather than a private runtime
+  dependency.
+
+## R2 layout
+
+Objects use the existing `ARTIFACTS` bucket and its `public/` namespace:
+
+```text
+public/releases/<commit>/celld-aarch64-apple-darwin.gz
+public/releases/<commit>/celld-x86_64-apple-darwin.gz
+public/releases/<commit>/celld-aarch64-unknown-linux-gnu.gz
+public/releases/<commit>/celld-x86_64-unknown-linux-gnu.gz
+public/releases/<commit>/SHA256SUMS
+public/releases/<commit>/release.json
+public/releases/channels/edge
+public/releases/channels/stable
+```
+
+The Worker exposes those keys as `https://celld.dev/releases/...`.
+SHA-addressed objects receive a one-year immutable cache policy. Channel
+pointers receive `no-store`. `release.json` is uploaded last within a release
+and acts as its completeness marker; the channel pointer is advanced only
+afterward.
+
+`release.json` records schema version, commit, publication time, URL, SHA-256,
+and byte length for every target. `SHA256SUMS` is what the dependency-free POSIX
+installer verifies.
+
+## Workflows
+
+### Private release gate
+
+`.github/workflows/release-edge.yml` polls public `main` every fifteen minutes
+and can also be dispatched manually. It:
+
+1. resolves the exact current `denoland/cells` `main` SHA;
+2. stops immediately if `edge` already names that SHA;
+3. checks out the public commit and private repository side by side;
+4. runs `deno task check`, `deno task test`, the public Rust workspace tests,
+   the private conformance corpus, strict private Clippy, and the deterministic
+   simulator;
+5. builds and smoke-tests `celld --help` on native Linux x86-64, Linux ARM64,
+   macOS Apple Silicon, and macOS Intel runners;
+6. packages deterministic gzip envelopes, recomputes all checksums centrally,
+   and writes `release.json`;
+7. uploads the immutable release to R2 and advances `edge`.
+
+Only commits already on trusted `main` enter this workflow. Do not run the
+private corpus against arbitrary pull-request code: code under test can read
+its filesystem and could exfiltrate the tests.
+
+### Stable promotion
+
+`.github/workflows/promote-release.yml` accepts an exact previously published
+commit SHA. It verifies that the R2 completeness marker exists, then changes
+only `public/releases/channels/stable`. Put an approval rule on the
+`stable-release` GitHub environment if stable promotion should require a human
+click.
+
+## GitHub configuration
+
+Configure these secrets in the private repository:
+
+| Name | Value |
+| --- | --- |
+| `R2_ENDPOINT` | Account S3 endpoint, for example `https://<account>.r2.cloudflarestorage.com` |
+| `R2_ACCESS_KEY_ID` | R2 S3 API-token access key |
+| `R2_SECRET_ACCESS_KEY` | R2 S3 API-token secret |
+
+Set the optional repository variable `R2_BUCKET`; it defaults to
+`cells-cloud-deployments`. Scope the R2 token to object read/write on this
+bucket. The public repository receives no R2 credential and needs no permission
+to the private repository.
+
+The upload job uses the `releases` GitHub environment. Stable promotion uses
+`stable-release`. Environment secrets are optional because repository secrets
+work, but the environments provide a place to add deployment history,
+restrictions, or approval.
+
+## First release bootstrap
+
+The first channel objects must exist before the new installer is deployed:
+
+1. configure the private repository and R2 credentials;
+2. run `Private release gate` and wait for it to advance `edge`;
+3. inspect
+   `public/releases/<sha>/release.json` and promote that SHA with
+   `Promote stable release`;
+4. deploy `celld.dev`, which publishes the nested release handler and updated
+   `/install.sh`;
+5. verify:
+
+```sh
+curl -fsSL https://celld.dev/releases/channels/stable
+curl -fsSL https://celld.dev/install.sh | CELLD_NO_CONNECT=1 sh
+```
+
+The release handler retains the original single-file URL, so deploying it does
+not break the already-published Linux installer.
+
+## Installer behavior
+
+`landing/public/install.sh` is POSIX shell and selects:
+
+| Host | Artifact target |
+| --- | --- |
+| Linux x86-64 | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | `aarch64-unknown-linux-gnu` |
+| macOS Apple Silicon | `aarch64-apple-darwin` |
+| macOS Intel | `x86_64-apple-darwin` |
+
+The default is `stable`. Operators can select the tested tip or pin an exact
+release:
+
+```sh
+curl -fsSL https://celld.dev/install.sh | CELLD_CHANNEL=edge sh
+curl -fsSL https://celld.dev/install.sh | CELLD_VERSION=<full-commit-sha> sh
+curl -fsSL https://celld.dev/install.sh | CELLD_NO_CONNECT=1 sh
+```
+
+The installer downloads `SHA256SUMS` and the selected gzip into a temporary
+directory, verifies the archive before decompression, then atomically replaces
+`~/.local/bin/celld`. It invokes the installed binary by absolute path for
+enrollment, so a missing `~/.local/bin` PATH entry does not break the first run.
+
+## Failure semantics
+
+- A failed private test or platform build publishes nothing.
+- A failed upload cannot advance a channel.
+- A partial new SHA stays unreachable because `release.json` is absent and no
+  channel points to it.
+- Re-publishing a SHA compares `SHA256SUMS`; different bytes fail rather than
+  overwrite the release identity.
+- Stable promotion fails if `release.json` does not exist.
+- Release runs serialize so the fifteen-minute schedule cannot repeatedly
+  cancel a long native build. Before publication, the workflow verifies that
+  the tested SHA is still public `main`; a stale build cannot advance `edge`.
+  The next queued run then selects the newer commit.
+
+SHA-256 currently protects against corruption and accidental mismatch while
+trusting `celld.dev` and the private R2 publisher. It does not protect against
+compromise of both the installer origin and release credentials. Signed
+manifests with a public key embedded in the installer remain required before
+unattended automatic runtime upgrades become the default.
+
+## Local verification
+
+```sh
+deno task check
+deno task test
+bash -n scripts/package-release.sh scripts/publish-release.sh
+sh -n landing/public/install.sh tests/install_test.sh tests/publish_release_test.sh
+```
+
+`deno task test` includes all four installer target selections, successful
+checksum verification, checksum rejection, release-path validation, manifest
+construction, immutable R2 re-upload checks, and channel-update ordering.

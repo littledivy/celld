@@ -2150,3 +2150,19 @@
   guard perf in CI). Cross-referenced from [[spec-sheet]] §7 and the index.
   Prior body-marshaling wins (2–4× on every response) landed earlier the same
   day (`cells` `1817670`, `f2cbbe9`).
+- 2026-07-24 (Private R2 release train) Implemented [[releases]] without
+  requiring GitHub release permission or user-side compilation. A private
+  scheduled workflow resolves the exact public `main` SHA, runs control-plane
+  checks, public workspace tests, the hidden Workerd-derived corpus, strict
+  private Clippy, and the deterministic simulator, then builds and smoke-tests
+  native Linux x86-64/ARM64 and macOS Apple Silicon/Intel binaries. Successful
+  bytes are gzip-packaged, centrally hashed, and stored immutably under the
+  commit SHA in R2; `edge` advances only after the completeness marker, and a
+  separate approval-friendly workflow promotes the same bytes to `stable`
+  without rebuilding. `/install.sh` now selects all four targets, supports
+  stable/edge/exact-SHA installs, verifies `SHA256SUMS`, and atomically installs
+  the binary. The Worker gives immutable objects long caching and channel
+  pointers `no-store`, while retaining the original single-file release path
+  through bootstrap. Ten Deno tests and the four-host shell installer matrix
+  are green locally. Signed manifests remain an explicit prerequisite for
+  unattended automatic upgrades.

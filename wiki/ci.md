@@ -12,27 +12,29 @@ sheet**, so the datasheet is generated evidence rather than a claim.
 
 ## Implemented baseline (2026-07-24)
 
-`.github/workflows/ci.yml` now runs on every pull request, every push to
-`main`, and manual dispatch. It uses the pinned Rust 1.97.1 toolchain and:
+Public and private CI have deliberately different jobs:
 
-1. fetches exactly `Cargo.lock`;
-2. runs clippy across every v2 workspace target with warnings denied; and
-3. runs the complete v2 workspace test suite, including the Workerd-derived
-   Durable Object tests compiled into `celld`.
+- `cells/.github/workflows/ci.yml` runs on pull requests and pushes to `main`.
+  It uses Rust 1.97.1, fetches exactly `Cargo.lock`, runs strict workspace
+  Clippy, and runs the public workspace tests. It has no access to private
+  source or credentials.
+- `celld.dev/.github/workflows/release-edge.yml` polls trusted public `main`.
+  For each new exact SHA it runs the private Workerd-derived conformance corpus
+  and deterministic simulator in this private repository, then builds four
+  native release binaries and publishes them only if every gate succeeds
+  ([[releases]]).
 
-The workflow has read-only repository permissions, cancels superseded runs on
-the same ref, and caches Cargo downloads without caching the multi-gigabyte
-`target/` tree. Clippy temporarily allows `dead_code` (the Workerd port has
-prerequisite APIs that are test-only until their JS surface lands) and
-`too_many_arguments` (the current raw-V8 loader/dispatch boundary).
+Both workflows cache Cargo downloads without caching the multi-gigabyte
+`target/` tree. The hidden tests run only after code reaches trusted `main`;
+running arbitrary pull-request code beside the private corpus would make the
+test source readable to that code.
 
-This is the green baseline, not the finished Tier 1 design. The deterministic
-simulator is not yet wired because its alarm invariant still needs the
-at-least-once correction documented in `p0/P0F-SIMULATION.md`. MinIO bucket
-conformance and a static musl build do not yet have runnable v2 harnesses.
-`rustfmt --check` is also deferred until the existing Rust tree receives one
-mechanical baseline-format commit; enabling it today would fail on pre-existing
-formatting rather than regressions.
+This is the green baseline, not the finished Tier 1 design. MinIO and real-store
+bucket conformance do not yet have a single release-gate harness. A static musl
+build also remains an unproved target; the initial Linux release artifacts are
+native GNU builds on Ubuntu 22.04 runners. `rustfmt --check` is deferred until
+the existing Rust tree receives one mechanical baseline-format commit; enabling
+it today would fail on pre-existing formatting rather than regressions.
 
 ## The governing rule
 
@@ -46,7 +48,7 @@ leads: months of intermittent failures and a three-commit bisect series titled
 
 ---
 
-## Tier 1 — every PR, target < 10 minutes
+## Tier 1 — every trusted main commit, target < 10 minutes
 
 | check                           | gate                                        | why                                                                                                                        |
 | ------------------------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
@@ -155,17 +157,19 @@ A single non-zero idle bucket op should block everything.
 
 ---
 
-## CI output is a public artifact
+## Release output is public; falsification remains private
 
 The README leads with the spec sheet, _including the misses_, as the credibility
 play — a vendor publishing its own failure modes is making a claim a status page
-cannot ([[reliability-vs-cf]]).
+cannot ([[reliability-vs-cf]]). That does not require publishing the private
+Workerd corpus or deterministic simulator.
 
 That only works if the numbers are **generated**, not written. Release CI should
-emit the datasheet — predicted vs measured vs verdict — and publish it. When a
-measurement lands outside tolerance, the published sheet says so and the wiki
-page named in the spec gets corrected. **CI is part of the product surface, not
-only a gate.**
+eventually emit the datasheet — predicted vs measured vs verdict — as a public
+derived artifact while keeping its harness, seeds, and detailed logs private.
+When a measurement lands outside tolerance, the published sheet says so and the
+wiki page named in the spec gets corrected. The public surface is the result and
+the released bytes, not the private falsification machinery.
 
 ---
 
@@ -201,5 +205,4 @@ Shaped by [[v1-failure-modes]] (especially class 6), the measured results in
 `p0/` (G0.1, G0.6, G0.7, P0C, P0D, P0F), [[spec-sheet]], PLAN.md stage gates,
 and [[deterministic-sim-testing]]. v1's CI was deleted 2026-07-23 rather than
 patched, because it was shaped around a runtime that is now reference material.
-
 

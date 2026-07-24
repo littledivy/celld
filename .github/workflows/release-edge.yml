@@ -1,0 +1,212 @@
+name: Private release gate
+
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Exact denoland/cells main SHA; blank selects current main
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: private-release-edge
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: 1.97.1
+
+jobs:
+  prepare:
+    name: Select public main
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.release.outputs.sha }}
+      needed: ${{ steps.release.outputs.needed }}
+    steps:
+      - id: release
+        name: Resolve exact commit
+        env:
+          REQUESTED_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          main_sha=$(git ls-remote https://github.com/denoland/cells.git refs/heads/main | awk '{print $1}')
+          if [[ ! "$main_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "could not resolve denoland/cells main" >&2
+            exit 1
+          fi
+          if [[ -n "${REQUESTED_SHA:-}" && "$REQUESTED_SHA" != "$main_sha" ]]; then
+            echo "requested SHA must be the current denoland/cells main ($main_sha)" >&2
+            exit 1
+          fi
+          current=$(curl -fsSL https://celld.dev/releases/channels/edge 2>/dev/null || true)
+          echo "sha=$main_sha" >> "$GITHUB_OUTPUT"
+          if [[ "$current" == "$main_sha" ]]; then
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "$main_sha is already the edge release"
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  gate:
+    name: Hidden conformance and simulation
+    needs: prepare
+    if: needs.prepare.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out private test corpus
+        uses: actions/checkout@v6
+        with:
+          path: celld.dev
+
+      - name: Check out exact public commit
+        uses: actions/checkout@v6
+        with:
+          repository: denoland/cells
+          ref: ${{ needs.prepare.outputs.sha }}
+          path: cells
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+
+      - name: Install Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Cache Cargo downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: private-gate-${{ runner.os }}-${{ hashFiles('cells/Cargo.lock') }}
+          restore-keys: private-gate-${{ runner.os }}-
+
+      - name: Verify control plane and private runtime corpus
+        working-directory: celld.dev
+        env:
+          CELLS_REPO: ${{ github.workspace }}/cells
+        run: |
+          deno task check
+          deno task test
+          cargo test --workspace --locked --manifest-path "$CELLS_REPO/Cargo.toml"
+          deno task test:private
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: [prepare, gate]
+    if: needs.prepare.outputs.needed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - name: Check out release tooling
+        uses: actions/checkout@v6
+        with:
+          path: celld.dev
+
+      - name: Check out exact public commit
+        uses: actions/checkout@v6
+        with:
+          repository: denoland/cells
+          ref: ${{ needs.prepare.outputs.sha }}
+          path: cells
+
+      - name: Install Rust target
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup target add --toolchain "$RUSTUP_TOOLCHAIN" "${{ matrix.target }}"
+
+      - name: Cache Cargo downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: release-${{ matrix.target }}-${{ hashFiles('cells/Cargo.lock') }}
+          restore-keys: release-${{ matrix.target }}-
+
+      - name: Build and smoke-test celld
+        working-directory: cells
+        run: |
+          cargo build -p celld --release --locked --target "${{ matrix.target }}"
+          "target/${{ matrix.target }}/release/celld" --help >/dev/null
+
+      - name: Package deterministic gzip
+        run: |
+          celld.dev/scripts/package-release.sh \
+            "cells/target/${{ matrix.target }}/release/celld" \
+            "${{ matrix.target }}" \
+            release-out
+
+      - name: Preserve private build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: celld-${{ matrix.target }}
+          path: release-out/*.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish immutable R2 release
+    needs: [prepare, build]
+    if: needs.prepare.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    environment: releases
+    env:
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      R2_BUCKET: ${{ vars.R2_BUCKET || 'cells-cloud-deployments' }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+    steps:
+      - name: Check out release tooling
+        uses: actions/checkout@v6
+
+      - name: Download platform binaries
+        uses: actions/download-artifact@v5
+        with:
+          path: release-out
+          merge-multiple: true
+
+      - name: Install Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Finalize checksums and manifest
+        run: deno run --allow-read --allow-write scripts/release_manifest.ts release-out "${{ needs.prepare.outputs.sha }}"
+
+      - name: Confirm the tested commit is still public main
+        env:
+          RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          current=$(git ls-remote https://github.com/denoland/cells.git refs/heads/main | awk '{print $1}')
+          if [[ "$current" != "$RELEASE_SHA" ]]; then
+            echo "denoland/cells main advanced to $current; refusing to publish stale $RELEASE_SHA" >&2
+            exit 1
+          fi
+
+      - name: Upload release and advance edge
+        run: scripts/publish-release.sh upload "${{ needs.prepare.outputs.sha }}" release-out edge

@@ -1,0 +1,79 @@
+const releaseTargets = [
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-unknown-linux-gnu",
+] as const;
+
+export type ReleaseTarget = (typeof releaseTargets)[number];
+
+interface ReleaseArtifact {
+  target: ReleaseTarget;
+  name: string;
+  url: string;
+  sha256: string;
+  size: number;
+}
+
+export interface ReleaseManifest {
+  schema: 1;
+  commit: string;
+  published_at: string;
+  artifacts: ReleaseArtifact[];
+}
+
+export function validateCommit(commit: string): string {
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) {
+    throw new Error(`invalid commit SHA: ${commit}`);
+  }
+  return commit;
+}
+
+export async function createReleaseFiles(
+  directory: string,
+  commit: string,
+  publishedAt = new Date().toISOString(),
+): Promise<ReleaseManifest> {
+  validateCommit(commit);
+  const artifacts: ReleaseArtifact[] = [];
+
+  for (const target of releaseTargets) {
+    const name = `celld-${target}.gz`;
+    const bytes = await Deno.readFile(`${directory}/${name}`);
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    artifacts.push({
+      target,
+      name,
+      url: `https://celld.dev/releases/${commit}/${name}`,
+      sha256: hex(new Uint8Array(digest)),
+      size: bytes.byteLength,
+    });
+  }
+
+  const manifest: ReleaseManifest = {
+    schema: 1,
+    commit,
+    published_at: publishedAt,
+    artifacts,
+  };
+  const checksums = artifacts.map((artifact) => `${artifact.sha256}  ${artifact.name}`).join("\n") +
+    "\n";
+  await Deno.writeTextFile(`${directory}/SHA256SUMS`, checksums);
+  await Deno.writeTextFile(
+    `${directory}/release.json`,
+    `${JSON.stringify(manifest, null, 2)}\n`,
+  );
+  return manifest;
+}
+
+function hex(bytes: Uint8Array): string {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+if (import.meta.main) {
+  if (Deno.args.length !== 2) {
+    console.error("usage: release_manifest.ts <artifact-directory> <commit-sha>");
+    Deno.exit(2);
+  }
+  await createReleaseFiles(Deno.args[0], Deno.args[1]);
+}

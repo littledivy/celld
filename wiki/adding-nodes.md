@@ -14,7 +14,7 @@ no existing load** — a real gap with a small fix, named below.
 ## The target UX (ry, 2026-07-22): "as easy as Tailscale"
 
 ```sh
-curl -fsSL https://celld.dev/install.sh | sh     # static musl binary + service unit
+curl -fsSL https://celld.dev/install.sh | sh     # prebuilt binary; no local compilation
 celld up --bucket s3://my-bucket                 # creds from env / ~/.aws
 ```
 
@@ -227,5 +227,4 @@ Inference over [[design-a-runtime]] (activation/proxy path, node leases),
 fencing), and the 2026-07-16 topology/routing-plane decisions in `wiki/log.md`.
 DigitalOcean list prices (droplets from ~$4–6/mo, VPC free, load balancer
 $12/mo) as of 2026-07, not re-verified this pass.
-
 
