@@ -1946,7 +1946,7 @@
   implementations in `~/src/deno3` (Web Crypto first, followed by streams,
   Request/Response/fetch, Blob/FormData, events, encoding, and URL).
 - 2026-07-24 (Workerd DO test inventory) Added
-  `workerd-durable-object-tests.md`, pinned to upstream Workerd commit
+  `workerd-tests.md`, pinned to upstream Workerd commit
   `191a27f941300dd8956f2afeb66c10a651108c0b`. The checklist covers the core
   C++ actor cache/SQLite/state/ID suites, additional mixed C++ DO cases, all 22
   API `.wd-test` configurations that declare Durable Object namespaces,
@@ -2173,7 +2173,7 @@
   `deleteAll()`, then observe KV is always cleared while the alarm is
   preserved (flag off) or deleted (flag on) — and tightened the two Rust tests
   to assert the full observation. Marked `[x]` in
-  [[workerd-durable-object-tests]] with a new
+  [[workerd-tests]] with a new
   `delete-all-deletes-alarm-cases.md` ledger; the upstream throwing-`alarm()`
   sentinel and two-service `.wd-test` split are Workerd harness mechanics (the
   RPC-driven harness cannot spuriously fire the alarm) and are recorded as
@@ -2186,7 +2186,7 @@
   `delete`, `list`, `deleteAll`, alarm set/get/delete, a value-returning
   synchronous `transaction()`, and `sync()` — and asserting **every** result
   (upstream only smoke-checks the calls succeed). Passed first try, confirming
-  the surface composes. Marked `[x]` in [[workerd-durable-object-tests]] with a
+  the surface composes. Marked `[x]` in [[workerd-tests]] with a
   new `actor-kv-cases.md` ledger; the `actor-kv-test-tail.js` instrumentation
   spans are recorded as a `[~]` observability gap (same one tracked for
   sync-kv-instrumentation). Full conformance suite green at **153 tests**.
@@ -2213,6 +2213,6 @@
   `RuntimeStorageDO.exerciseExports`: asserts the exports keys, DO-class-as-
   namespace with a stable opaque 64-hex id, a plain export by value, `default`
   omitted, and persistence across `scheduler.wait()`. Marked `[x]` in
-  [[workerd-durable-object-tests]] with a new `importable-exports-cases.md`;
+  [[workerd-tests]] with a new `importable-exports-cases.md`;
   `withExports()` async-scoped masking is a documented `[~]` deferral (needs
   continuation-preserved async context). Conformance suite **154 green**.

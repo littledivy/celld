@@ -1,8 +1,28 @@
-# Workerd Durable Object test port
+# Workerd test port
 
-This is the suite-level index and port checklist for Durable Object tests from
-Cloudflare's Workerd. The destination is the `tests/workerd/` directory, visibly separate from Cells-native tests. All
-ported tests must run as part of `cargo test`.
+The suite-level index and port checklist for Cloudflare Workerd's tests that
+matter to Cells. The destination is the `tests/workerd/` directory, visibly
+separate from Cells-native tests. All ported tests must run as part of `cargo
+test`.
+
+Cells is a Workers/Durable-Objects runtime, so Workerd's tests are our closest
+external conformance corpus. This page tracks five families:
+
+1. [Durable Objects](#durable-objects) — the DO contract (storage, IDs,
+   dispatch, alarms, RPC, lifecycle). The original scope of this page; most
+   progress lives here.
+2. [Web-platform APIs](#web-platform-apis) — `src/workerd/api/tests/*.js`
+   for the standard globals Cells ships (streams, URL, encoding, fetch,
+   crypto, events/abort, WebSocket, Blob/FormData).
+3. [Web Platform Tests (WPT)](#web-platform-tests-wpt) — the upstream
+   conformance suite. We want our own runner rather than hand-porting; see the
+   plan for borrowing from Workerd's `src/wpt` and Deno's WPT tooling.
+4. [`node:` compatibility](#node-compatibility) — the Node built-ins Workerd
+   implements under `nodejs_compat`. Wrangler bundles depend on these, so they
+   are in scope, not out of it. Cells stubs most today.
+5. [Server / configuration behavior](#server--configuration-behavior) —
+   `wrangler.toml`/`.wd-test`-level semantics: compatibility dates, bindings,
+   entrypoints, routing and 404s, header injection, outbound.
 
 ## Status
 
@@ -11,9 +31,8 @@ ported tests must run as part of `cargo test`.
 - `[~]` intentionally skipped; the entry must retain its reason
 
 An item is not complete merely because its source was copied. It becomes
-complete when the relevant assertions run against Cells. Large C++ suites may
-be split into multiple Rust modules while retaining one suite-level status
-here.
+complete when the relevant assertions run against Cells. Large suites may be
+split into multiple Rust modules while retaining one suite-level status here.
 
 ## Provenance and license
 
@@ -45,6 +64,13 @@ real Cells runtime, invokes Workerd-style exported `test()` handlers, and
 reports ordinary Rust test failures. Workerd `.wd-test` files are Cap'n Proto
 runtime configurations, so they will normally become Cells test manifests
 rather than being executed directly.
+
+## Durable Objects
+
+The DO contract is the deepest family and the reason this page exists. It spans
+the three groups below — C++ behavior suites translated to Rust, JS integration
+suites run through the raw-V8 harness, and Python suites (pending runtime
+support). Provenance and layout rules above apply to all of them.
 
 ## C++ suites to translate to Rust
 
@@ -369,7 +395,7 @@ explicitly ruled out of scope.
   client upgrades through a Python Worker to a Python DO, then exercises
   hibernatable WebSocket message and close handlers.
 
-## Inventory boundary
+## Durable Object inventory boundary
 
 The 22 JS entries/configurations above are every
 `src/workerd/api/tests/*.wd-test` file in the inventoried checkout that declares
@@ -394,3 +420,159 @@ exercise infrastructure that DOs use, but are not themselves DO contract
 tests. They should enter Cells' ordinary runtime test plan rather than this
 provenance-siloed port unless later investigation identifies a specific DO
 assertion.
+
+## Web-platform APIs
+
+Cells ships the standard Workers globals, so Workerd's non-DO
+`src/workerd/api/tests/*.js` are direct conformance tests for code we already
+have. These run a plain Worker with an exported `test()` handler — no Durable
+Object — so they need a non-DO variant of the raw-V8 JS harness (the DO harness
+activates `RuntimeStorageDO`; here we just want a module Worker and its
+`test()`).
+
+Surface Cells implements today (globals in `crates/celld/src/js.rs` plus the
+`crates/celld/prelude/*.js` modules):
+
+| Area | Cells surface | Workerd tests to port |
+| --- | --- | --- |
+| Streams | `ReadableStream`, `WritableStream`, `TransformStream`, BYOB/byte, queuing strategies | `streams-test.js`, `streams-js-test.js`, `transform-streams-test.js`, `streams-byob-*`, `streams-backpressure-test.js`, `pipe-streams-test.js` |
+| Encoding | `TextEncoder`/`Decoder`(`Stream`) | `encoding-test.js`, `encoding-streams-test.js`, `textdecoder-utf16-odd-offset-test.js` |
+| URL | `URL`, `URLSearchParams` | `url-test.js` (and WPT `url`) |
+| Fetch/HTTP | `fetch`, `Request`, `Response`, `Headers` | `fetch-test.js`, `fetch-redirect-test.js`, `http-test.js`, `http-standard-test.js`, `request-clone-test.js`, `response-*-test.js`, `data-url-fetch-test.js` |
+| Blob/forms | `Blob`, `File`, `FormData` | `blob-test.js`, `blob2-test.js`, `form-data-test.js`, `form-data-legacy-test.js` |
+| Events/abort | `Event`, `EventTarget`, `MessageEvent`, `CloseEvent`, `AbortController`, `AbortSignal`, `DOMException` | `events-test.js`, `abortsignal-test.js`, `abortable-fetch-test.js`, `reporterror-test.js` |
+| WebCrypto | `crypto`, `SubtleCrypto`, `CryptoKey` | `crypto-extras-test.js`, `crypto-impl-asymmetric-test.js`, `crypto-streams-test.js` (and WPT `WebCryptoAPI`) |
+| WebSocket | `WebSocket`, `WebSocketPair` | `websocket-constructor-test.js`, `websocket-client-error-test.js`, `websocket-allow-half-open-test.js` |
+| Misc globals | `structuredClone`, `atob`/`btoa`, `performance`, `navigator`, `queueMicrotask`, `scheduler`, `setTimeout`/`setInterval` | `structuredclone-error-serialize-test.js`, `navigator-test.js`, `scheduler-test.js`, `settimeout-test.js` |
+
+Known gaps this family will expose:
+
+- [ ] `CompressionStream`/`DecompressionStream` — only a `__zlibModule` shim
+  exists; `compression-streams-test.js` (and WPT `compression`) should fail
+  until implemented.
+- [ ] `URLPattern` — not in the current global surface; tracked under WPT
+  `urlpattern`.
+- [ ] `EventSource`, `HTMLRewriter` — Workerd has `eventsource-test.js` /
+  `htmlrewriter-test.js`; `HTMLRewriter` is a Cloudflare extension, `EventSource`
+  is standard. Mark scope explicitly when reached.
+
+## Web Platform Tests (WPT)
+
+The standard-Web-API tests above are Workerd's own hand-written cases. The
+authoritative corpus is upstream [web-platform-tests](https://github.com/web-platform-tests/wpt).
+Rather than hand-port assertions, Cells should run WPT directly against its
+runtime and track a checked-in expectations file — the same discipline Deno and
+Workerd use.
+
+Two reference implementations to borrow from:
+
+- **Workerd `~/src/workerd/src/wpt/`** — a TypeScript harness
+  (`harness/{harness,test,assertions,utils,globals,common}.ts`) that reimplements
+  the WPT `testharness.js` API (`test`/`async_test`/`promise_test`/`assert_*`)
+  inside a Workers global scope (no `window`/DOM), plus per-suite wrappers
+  (`WebCryptoAPI-test.ts`, `encoding-test.ts`, `url-test.ts`, `streams-test.ts`,
+  `fetch/api-test.ts`, `dom/abort-test.ts`, `dom/events-test.ts`,
+  `urlpattern-test.ts`, `websockets-test.ts`, `compression-test.ts`,
+  `webidl-test.ts`). Upstream `.js` is vendored via `patches/wpt/`. This is the
+  best model for **how to adapt WPT to a Workers-shaped runtime**.
+- **Deno `~/src/deno3/tests/wpt/`** — vendors the official WPT repo under
+  `suite/` and runs it through a runner (`run.sh`) against an expectations
+  manifest that records which subtests pass, reporting per-subtest and failing on
+  regressions. This is the best model for **runner mechanics and expectations
+  management**.
+
+Cells plan (to build):
+
+- [ ] A thin JS `testharness` shim — port Workerd's `harness/*.ts` to plain JS,
+  or reimplement the ~6 `assert_*` families and `test`/`promise_test`/`async_test`
+  collecting results into a reporting global. No DOM.
+- [ ] A Rust harness that loads the shim + one upstream WPT file into a plain
+  module isolate (the non-DO seam above), drains async tests, and collects
+  subtest results.
+- [ ] A checked-in expectations file (pass/fail/skip per subtest) diffed each
+  run; `cargo test` fails on regressions. Pin the WPT commit like we pin the
+  Workerd commit.
+- [ ] Seed suites, in Cells-implemented order: `url`, `encoding`,
+  `WebCryptoAPI`, `streams`, `dom/abort`, `dom/events`, `fetch/api`,
+  `compression` (surfaces the `CompressionStream` gap), `urlpattern`.
+
+Why our own rather than reusing either: Workerd's harness is TS + Bazel + capnp;
+Deno's is Python `wptrunner`. Neither drops into `cargo test` cleanly. A small
+Rust+JS harness matches the existing raw-V8 test seam and the DO harness we
+already run.
+
+## `node:` compatibility
+
+Workerd implements a subset of Node built-ins under `nodejs_compat`, and
+Wrangler-produced bundles import them — so these are **in scope**, not a
+non-target. Cells stubs most of the surface today.
+
+Cells state (`crates/celld/src/js.rs`):
+
+- Real: `Buffer` (the `nodejs_compat` contract), `process` shim
+  (`versions.node = 20`, `argv`, `cwd`).
+- Partial: `node:crypto` (`__cryptoModule` / `__crypto_*`).
+- Shim: `node:fs` (`__fs`), `node:async_hooks` (`__asyncHooks`), `node:zlib`
+  (`__zlibModule`).
+- Everything else → `__nodeStub`, a callable/constructable pass-through `Proxy`
+  that no-ops so evaluation never crashes on an unsupported `node:*` API.
+
+Hazard: `__nodeStub` makes an unsupported import **silently no-op** rather than
+error. A bundle calling e.g. `node:util`.`promisify` gets a returning-itself
+proxy, not a failure — so breakage surfaces as wrong behavior downstream, not at
+import. Porting Workerd's node tests turns these silent gaps into explicit
+red/green.
+
+Workerd's node surface (from `src/workerd/api/node/tests/`): `buffer`,
+`crypto` (`cipher`, `dh`, `hash`, `hkdf`, `hmac`, `keys`, `pbkdf2`, `scrypt`,
+`sign`, `spkac`, `x509`, `random`), `events`, `stream`, `util`, `assert`,
+`async_hooks`, `path`, `dns`, `net`, `tls`, `dgram`, `zlib`, `string_decoder`,
+`url`, `querystring`, `os`, `timers`, `diagnostics_channel`, `console`.
+
+Priority for Wrangler compat (what real bundles actually import):
+
+- [ ] `node:buffer` — `buffer-nodejs-test.js` (validate the existing `Buffer`).
+- [ ] `node:crypto` — the `crypto_*-test.js` set (validate/extend the partial
+  impl).
+- [ ] `node:events` — `EventEmitter`; not implemented.
+- [ ] `node:stream` — Node streams; not implemented.
+- [ ] `node:util` — `promisify`, `inspect`, `TextEncoder` re-export; not
+  implemented.
+- [ ] `node:async_hooks` — `AsyncLocalStorage` (`als-test.js`, `bound-als-test.js`);
+  currently a shim, and Cloudflare Agents depend on it.
+- [ ] `node:path`, `node:assert` — small, high-frequency; not implemented.
+
+Out of scope unless a concrete bundle needs them: `dns`, `net`, `tls`, `dgram`
+(no raw sockets in the Cells model), `child_process`, `cluster`, `os` beyond
+constants.
+
+## Server / configuration behavior
+
+The `wrangler.toml`-level semantics: how the runtime interprets configuration,
+routes requests, injects headers, and handles the not-found case. Workerd
+expresses these as `.wd-test`/`.capnp` service configs; Cells consumes
+`wrangler.toml`/`.jsonc` directly, so most of these become **Cells-native**
+config tests whose expected shape is defined by Workerd's `server-test.c++`
+`Server:` cases (the non-DO ones). Unlike the families above, these need a
+full-server harness (ingress + config + activation), closer to the `p0`
+simulator seam than the single-isolate raw-V8 harness.
+
+- [ ] Compatibility dates/flags — `Server: compatibility dates`, `... are
+  required`, plus `compat-flag-{enabled,disabled}-test.js`, `compat-flags-test.js`.
+- [ ] Bindings — `Server: value bindings`, `WebCrypto bindings`, `capability
+  bindings`, `cyclic bindings`.
+- [ ] Entrypoints — `Server: named entrypoints`, `invalid entrypoint`,
+  `referencing non-extant default entrypoint is not an error`, `referencing DO
+  class as entrypoint is not an error`, `configuring a DO namespace with no
+  class export is not an error`.
+- [ ] **Routing & 404** — the case the runtime hits when no route/handler
+  matches. Workerd shapes: a Worker returning `new Response(..., {status: 404})`;
+  static/disk-service file-not-found → `HTTP/1.1 404 Not Found`; a request to an
+  unconfigured address; `Worker "<name>" not found`. The Cells `wrangler.toml`
+  no-match / no-`fetch`-handler behavior is a Cells-native target modeled on
+  these.
+- [ ] Header injection — `Server: inject headers on incoming request/response`,
+  `forwardedProtoHeader`, `cfBlobHeader`.
+- [ ] Outbound/proxy — `subrequest to default outbound`, `override
+  globalOutbound`, `connect() ...`, `serve proxy requests`, `drain incoming HTTP
+  connections`, `network outbound with allow/deny`.

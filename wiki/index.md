@@ -69,10 +69,10 @@ boundary and the fast-path performance rule.
   install/update commands, default control-plane authentication, the
   `--no-control-plane` standalone path, required bucket configuration, and the
   private release/promotion runbook.
-- [workerd-durable-object-tests](workerd-durable-object-tests.md) — suite-level
-  Apache-2.0 port checklist for Workerd's C++, JS, and Python Durable Object
-  tests; intended to run through `cargo test` from a provenance-siloed
-  `tests/workerd/` tree.
+- [workerd-tests](workerd-tests.md) — suite-level Apache-2.0 port checklist
+  across five families: Durable Objects, Web-platform APIs, WPT, `node:`
+  compatibility, and server/config behavior. Runs through `cargo test` from a
+  provenance-siloed `tests/workerd/` tree.
 - [deterministic-sim-testing](deterministic-sim-testing.md) — DST ecosystem Jul
   2026; sans-IO requirements; harness as product credibility.
 - [websocket-hibernation](websocket-hibernation.md) — the DO hibernation

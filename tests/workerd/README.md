@@ -9,7 +9,7 @@ Durable Object suites. It is intentionally separate from Cells-native tests.
 - Pinned upstream commit:
   `191a27f941300dd8956f2afeb66c10a651108c0b`
 - Upstream license: Apache License 2.0
-- Port checklist: [`../wiki/workerd-durable-object-tests.md`](../wiki/workerd-durable-object-tests.md)
+- Port checklist: [`../wiki/workerd-tests.md`](../wiki/workerd-tests.md)
 
 Translated files retain an Apache-2.0 SPDX header and identify their upstream
 source. The translations and Cells-specific adaptations are maintained by the

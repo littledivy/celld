@@ -117,7 +117,7 @@ held as principles to test candidate designs against. These are OURS
     behavioral regression comes first; performance-sensitive changes also get
     an allocation, scheduling, or stress check appropriate to the risk. This
     is how compatibility work remains additive instead of quietly taxing every
-    request ([[async-op-layer]], [[workerd-durable-object-tests]]).
+    request ([[async-op-layer]], [[workerd-tests]]).
 
 14. **Public engine, private falsification corpus.** `cells` is the
     independently buildable open-source runtime. Workerd-derived conformance
