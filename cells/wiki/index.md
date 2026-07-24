@@ -7,6 +7,10 @@ Top-level docs: `../DESIGN.md` (what and why, with 2026-07-22 amendments),
 `../PLAN.md` (staged plan of action with numeric gates), `../designs/`
 (candidates + comparison).
 
+**Start here for development / handoff:** [dev-environment](dev-environment.md)
+— the build box (road-crib), edit→build→test loop, and where the current
+Cloudflare-Agents compat example stalls (the pickup point).
+
 ## Market / competitors
 
 - [durable-objects-reliability](durable-objects-reliability.md) — DO's
