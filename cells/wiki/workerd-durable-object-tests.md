@@ -164,9 +164,12 @@ small companion/tail modules used exclusively by that suite.
   virtual tables case-insensitively, including quoted names and access to
   pre-existing objects, while permitting ordinary FTS5 tables. See
   [`../workerd-tests/js/sql-restrict-names-cases.md`](../workerd-tests/js/sql-restrict-names-cases.md).
-- [ ] `src/workerd/api/tests/sql-resizable-arraybuffer-test.{wd-test,js}` —
-  regression coverage for resizable ArrayBuffer and view values bound as SQL
-  blobs, including resize/detach safety and ordinary buffers.
+- [x] `src/workerd/api/tests/sql-resizable-arraybuffer-test.{wd-test,js}` —
+  resizable ArrayBuffers and byte-range views are snapshotted when bound as SQL
+  blobs, so shrinking their backing storage before cursor consumption preserves
+  the original bytes; ordinary ArrayBuffers remain supported. The upstream
+  suite does not exercise detached buffers. See
+  [`../workerd-tests/js/sql-resizable-arraybuffer-cases.md`](../workerd-tests/js/sql-resizable-arraybuffer-cases.md).
 
 ### Stubs and RPC
 

@@ -7,6 +7,7 @@
 //   src/workerd/api/tests/actor-kv-test.js
 //   src/workerd/api/tests/sync-kv-test.js
 //   src/workerd/api/tests/sql-restrict-names-test.js
+//   src/workerd/api/tests/sql-resizable-arraybuffer-test.js
 //   src/workerd/server/actor-id-impl-test.c++
 //   src/workerd/api/tests/actor-stub-test.js
 //   src/workerd/api/tests/actor-alarms-name-test.js
@@ -277,6 +278,44 @@ export class RuntimeStorageDO {
     sql.exec("CREATE VIRTUAL TABLE my_fts USING fts5(content)");
     sql.exec("DROP TABLE my_fts");
     return { blocked, ordinaryVirtualTableWorked: true };
+  }
+
+  exerciseSqlResizableArrayBufferBindings() {
+    const sql = this.ctx.storage.sql;
+
+    const rab = new ArrayBuffer(64, { maxByteLength: 256 });
+    const rabView = new Uint8Array(rab);
+    for (let i = 0; i < rabView.length; i++) {
+      rabView[i] = i & 0xff;
+    }
+    const rabCursor = sql.exec("SELECT ? AS x", rab);
+    rab.resize(0);
+    const rabBlob = new Uint8Array(rabCursor.one().x);
+
+    const viewRab = new ArrayBuffer(128, { maxByteLength: 512 });
+    const fullView = new Uint8Array(viewRab);
+    for (let i = 0; i < fullView.length; i++) {
+      fullView[i] = (i * 3) & 0xff;
+    }
+    const subView = new Uint8Array(viewRab, 16, 32);
+    const viewCursor = sql.exec("SELECT ? AS x", subView);
+    viewRab.resize(0);
+    const viewBlob = new Uint8Array(viewCursor.one().x);
+
+    const ordinary = new ArrayBuffer(8);
+    new Uint8Array(ordinary).fill(0xaa);
+    const ordinaryBlob = new Uint8Array(sql.exec("SELECT ? AS x", ordinary).one().x);
+
+    return {
+      rabLength: rabBlob.length,
+      rabBytesMatch: rabBlob.every((byte, index) => byte === (index & 0xff)),
+      viewLength: viewBlob.length,
+      viewBytesMatch: viewBlob.every(
+        (byte, index) => byte === (((index + 16) * 3) & 0xff),
+      ),
+      ordinaryLength: ordinaryBlob.length,
+      ordinaryBytesMatch: ordinaryBlob.every((byte) => byte === 0xaa),
+    };
   }
 
   async exerciseNestedTransactions() {

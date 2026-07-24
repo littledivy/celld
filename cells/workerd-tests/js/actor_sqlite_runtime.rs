@@ -308,6 +308,28 @@ fn workerd_sql_restricts_reserved_names_case_insensitively() {
 }
 
 #[test]
+fn workerd_sql_copies_resizable_array_buffer_bindings_before_cursor_reads() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    assert_eq!(
+        rpc(
+            &mut worker,
+            &database.scope,
+            "exerciseSqlResizableArrayBufferBindings",
+        ),
+        json!({
+            "rabLength": 64,
+            "rabBytesMatch": true,
+            "viewLength": 32,
+            "viewBytesMatch": true,
+            "ordinaryLength": 8,
+            "ordinaryBytesMatch": true,
+        }),
+    );
+}
+
+#[test]
 fn reserved_sql_objects_cannot_be_read_mutated_or_dropped() {
     let database = TestDatabase::new();
     storage::close(&database.scope);
