@@ -64,6 +64,11 @@ impl fmt::Debug for RuntimeSettings {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Run(RuntimeSettings),
+    Diagnose {
+        settings: RuntimeSettings,
+        peers: Vec<String>,
+    },
+    DiagnoseHelp,
     Help,
     Connect(Vec<String>),
     Credentials(Vec<String>),
@@ -86,7 +91,7 @@ fn parse_action(
     arguments: impl IntoIterator<Item = String>,
     environment: &HashMap<String, String>,
 ) -> anyhow::Result<Action> {
-    let arguments = arguments.into_iter().collect::<Vec<_>>();
+    let mut arguments = arguments.into_iter().collect::<Vec<_>>();
     if matches!(arguments.first().map(String::as_str), Some("connect")) {
         return Ok(Action::Connect(arguments[1..].to_vec()));
     }
@@ -95,6 +100,22 @@ fn parse_action(
     }
     if matches!(arguments.first().map(String::as_str), Some("disconnect")) {
         return Ok(Action::Disconnect(arguments[1..].to_vec()));
+    }
+    let diagnose = matches!(arguments.first().map(String::as_str), Some("diagnose"));
+    if diagnose {
+        arguments.remove(0);
+        if matches!(
+            arguments.first().map(String::as_str),
+            Some("--help" | "-h" | "help")
+        ) {
+            if arguments.len() != 1 {
+                return Err(anyhow!(
+                    "unexpected argument after diagnose help: {}",
+                    arguments[1]
+                ));
+            }
+            return Ok(Action::DiagnoseHelp);
+        }
     }
     if matches!(
         arguments.first().map(String::as_str),
@@ -123,6 +144,7 @@ fn parse_action(
     let mut script = env("CELLS_SCRIPT").map(str::to_string);
     let mut listen = env("CELLD_ADDR").map(str::to_string);
     let mut advertise = env("CELLS_ADVERTISE").map(str::to_string);
+    let mut peers = Vec::new();
 
     let mut args = arguments.into_iter();
     while let Some(argument) = args.next() {
@@ -149,6 +171,11 @@ fn parse_action(
             }
             "--advertise" => {
                 advertise = Some(args.next().context("--advertise requires a value")?);
+            }
+            "--peer" if diagnose => {
+                let peer = args.next().context("--peer requires a node-session ID")?;
+                validate_peer_id(&peer)?;
+                peers.push(peer);
             }
             _ => {
                 return Err(anyhow!(
@@ -179,7 +206,7 @@ fn parse_action(
                 "--no-control-plane requires --bucket (or CELLS_BUCKET)"
             ));
         }
-        if script.is_none() {
+        if !diagnose && script.is_none() {
             return Err(anyhow!(
                 "--no-control-plane requires --script (or CELLS_SCRIPT)"
             ));
@@ -195,7 +222,7 @@ fn parse_action(
         validate_advertise(address)?;
     }
 
-    Ok(Action::Run(RuntimeSettings {
+    let settings = RuntimeSettings {
         control_plane,
         bucket,
         endpoint,
@@ -209,7 +236,12 @@ fn parse_action(
         listen,
         advertise,
         managed_identity: None,
-    }))
+    };
+    if diagnose {
+        Ok(Action::Diagnose { settings, peers })
+    } else {
+        Ok(Action::Run(settings))
+    }
 }
 
 pub async fn bind_listener(settings: &RuntimeSettings) -> anyhow::Result<BoundListener> {
@@ -314,6 +346,9 @@ fn parse_socket_address(value: &str, option: &str) -> anyhow::Result<SocketAddr>
 
 fn validate_advertise(value: &str) -> anyhow::Result<()> {
     let address = parse_socket_address(value, "--advertise")?;
+    if address.port() == 0 {
+        return Err(anyhow!("--advertise must use a nonzero port"));
+    }
     if address.ip().is_unspecified() || address.ip().is_multicast() {
         return Err(anyhow!(
             "--advertise must be a concrete unicast address, not {address}"
@@ -325,14 +360,40 @@ fn validate_advertise(value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validate_peer_id(value: &str) -> anyhow::Result<()> {
+    if value.is_empty()
+        || value.len() > 200
+        || value.contains('/')
+        || value.contains('?')
+        || value.contains('#')
+        || value.chars().any(char::is_whitespace)
+    {
+        return Err(anyhow!(
+            "--peer must be one node-session ID without a path or whitespace"
+        ));
+    }
+    Ok(())
+}
+
 pub fn print_help() {
     println!(
         "celld — self-hosted Durable Objects\n\n\
-USAGE:\n  celld [OPTIONS]\n  celld connect [OPTIONS]\n  celld credentials refresh\n  celld disconnect --yes\n\n\
+USAGE:\n  celld [OPTIONS]\n  celld connect [OPTIONS]\n  celld diagnose [OPTIONS] [--peer NODE_ID]...\n  celld credentials refresh\n  celld disconnect --yes\n\n\
 OPTIONS:\n  --no-control-plane     Run standalone (requires --bucket and --script)\n  --bucket s3://NAME     Fleet storage bucket\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region (default: AWS_REGION or us-east-1)\n  --script NAME          Deployment to load from the bucket\n  --listen IP:PORT       Listener; explicit conflicts fail\n  --advertise IP:PORT    Address peers can reach (required for 0.0.0.0/::)\n  -h, --help             Show this help\n\n\
 With no arguments, celld uses the Managed Control Plane and binds the first\n\
 free loopback port beginning at 8080. Run `celld connect --help` for\n\
 enrollment options."
+    );
+}
+
+pub fn print_diagnose_help() {
+    println!(
+        "celld diagnose — non-mutating fleet connectivity checks\n\n\
+USAGE:\n  celld diagnose [OPTIONS] [--peer NODE_ID]...\n\n\
+OPTIONS:\n  --no-control-plane     Use a standalone/BYO bucket\n  --bucket s3://NAME     Fleet storage bucket\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region\n  --listen IP:PORT       Verify that this listener can be bound\n  --advertise IP:PORT    Validate the address peers should use\n  --peer NODE_ID         Verify one live node with a signed direct probe; repeatable\n  -h, --help             Show this help\n\n\
+Managed diagnostics use the existing local enrollment and never start one.\n\
+The command reads bucket/node records and opens direct probes; it does not\n\
+acquire a node lease or change cell ownership."
     );
 }
 
@@ -385,6 +446,31 @@ mod tests {
         .unwrap_err()
         .to_string()
         .contains("--script"));
+    }
+
+    #[test]
+    fn standalone_diagnostics_require_a_bucket_but_not_a_script() {
+        let action = parse_action(
+            vec![
+                "diagnose".to_string(),
+                "--no-control-plane".to_string(),
+                "--bucket".to_string(),
+                "s3://fleet".to_string(),
+                "--peer".to_string(),
+                "node_one".to_string(),
+                "--peer".to_string(),
+                "node_two".to_string(),
+            ],
+            &HashMap::new(),
+        )
+        .unwrap();
+        let Action::Diagnose { settings, peers } = action else {
+            panic!("expected diagnose action");
+        };
+        assert!(!settings.control_plane);
+        assert_eq!(settings.bucket.as_deref(), Some("fleet"));
+        assert_eq!(settings.script, None);
+        assert_eq!(peers, ["node_one", "node_two"]);
     }
 
     #[test]
@@ -451,6 +537,25 @@ mod tests {
         .is_err());
         assert!(parse_action(
             vec!["--advertise".to_string(), "0.0.0.0:8080".to_string()],
+            &HashMap::new(),
+        )
+        .is_err());
+        assert!(parse_action(
+            vec!["--advertise".to_string(), "127.0.0.1:0".to_string()],
+            &HashMap::new(),
+        )
+        .is_err());
+        assert!(parse_action(
+            vec![
+                "diagnose".to_string(),
+                "--peer".to_string(),
+                "../node".to_string(),
+            ],
+            &HashMap::new(),
+        )
+        .is_err());
+        assert!(parse_action(
+            vec!["--peer".to_string(), "node".to_string()],
             &HashMap::new(),
         )
         .is_err());

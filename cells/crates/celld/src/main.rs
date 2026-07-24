@@ -8,6 +8,7 @@ mod js;
 mod asyncrt;
 mod storage;
 mod ownership;
+mod peer_probe;
 mod replication;
 mod control_plane;
 mod startup;
@@ -1156,6 +1157,73 @@ async fn validate_bucket(c: &Client, bucket: &str, managed: bool) -> anyhow::Res
     }
 }
 
+async fn run_diagnostics(
+    settings: startup::RuntimeSettings,
+    peers: Vec<String>,
+) -> anyhow::Result<()> {
+    let bound = startup::bind_listener(&settings).await?;
+    println!("ok listen {}", bound.listen);
+    println!(
+        "ok advertise {} ({}; direct reachability is not inferred)",
+        bound.advertise,
+        advertise_scope(bound.advertise.ip())
+    );
+    let _listener = bound.listener;
+
+    let managed_storage = if settings.control_plane {
+        Some(control_plane::managed_storage().context(
+            "managed diagnostics require an existing enrollment; run `celld` to enroll first",
+        )?)
+    } else {
+        None
+    };
+    let bucket = managed_storage
+        .as_ref()
+        .map(|storage| storage.bucket.clone())
+        .or(settings.bucket)
+        .context("no storage bucket is configured")?;
+    let endpoint = managed_storage
+        .as_ref()
+        .map(|storage| storage.endpoint.clone())
+        .or(settings.endpoint);
+    let region = managed_storage
+        .as_ref()
+        .map(|storage| storage.region.clone())
+        .unwrap_or(settings.region);
+    let client = s3(endpoint.as_deref(), &region, managed_storage.as_ref()).await;
+    validate_bucket(&client, &bucket, settings.control_plane).await?;
+    println!("ok bucket s3://{bucket}");
+
+    if peers.is_empty() {
+        println!("skip peer (pass --peer NODE_ID to run a signed direct probe)");
+        return Ok(());
+    }
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("build peer diagnostic client")?;
+    for peer in peers {
+        let node = ownership::diagnostic_node(&client, &bucket, &peer).await?;
+        peer_probe::probe(&http, &node).await?;
+        println!("ok peer {} at {} (signed direct probe)", node.node, node.addr);
+    }
+    Ok(())
+}
+
+fn advertise_scope(address: std::net::IpAddr) -> &'static str {
+    match address {
+        std::net::IpAddr::V4(address) if address.is_loopback() => "same host only",
+        std::net::IpAddr::V4(address) if address.is_private() => "private network",
+        std::net::IpAddr::V4(address) if address.is_link_local() => "local link only",
+        std::net::IpAddr::V6(address) if address.is_loopback() => "same host only",
+        std::net::IpAddr::V6(address) if address.is_unique_local() => "private network",
+        std::net::IpAddr::V6(address) if address.is_unicast_link_local() => "local link only",
+        _ => "operator-routed network",
+    }
+}
+
 fn random_node_session_id() -> String {
     let mut bytes = [0_u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
@@ -1316,6 +1384,26 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
         }
         Ok(Err(e)) => { warn!(%e, "worker error"); (StatusCode::INTERNAL_SERVER_ERROR, format!("worker error: {e}")).into_response() }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "no reply").into_response(),
+    }
+}
+
+async fn peer_probe_handle(
+    State(st): State<AppState>,
+    request: axum::extract::Request,
+) -> Response {
+    if request.method() != axum::http::Method::GET {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let Some(challenge) = request
+        .headers()
+        .get("x-cells-probe-challenge")
+        .and_then(|value| value.to_str().ok())
+    else {
+        return (StatusCode::BAD_REQUEST, "missing probe challenge").into_response();
+    };
+    match peer_probe::respond(&st.cx.node, &st.cx.advertise, challenge) {
+        Ok(response) => axum::Json(response).into_response(),
+        Err(_) => (StatusCode::BAD_REQUEST, "invalid probe challenge").into_response(),
     }
 }
 
@@ -1621,6 +1709,14 @@ async fn async_main() -> anyhow::Result<()> {
             startup::print_help();
             return Ok(());
         }
+        startup::Action::DiagnoseHelp => {
+            startup::print_diagnose_help();
+            return Ok(());
+        }
+        startup::Action::Diagnose { settings, peers } => {
+            run_diagnostics(settings, peers).await?;
+            return Ok(());
+        }
         startup::Action::Connect(arguments) => {
             control_plane::handle_connect_command(arguments).await?;
             return Ok(());
@@ -1697,6 +1793,7 @@ async fn async_main() -> anyhow::Result<()> {
 
     // --- per-node lease (the only heartbeat) ---
     let node = std::env::var("CELLS_NODE").unwrap_or_else(|_| random_node_session_id());
+    let probe_public_key = peer_probe::install_signer()?;
     let ttl_ms: u64 = std::env::var("CELLS_TTL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
     let lease_mode = match std::env::var("CELLS_LAZY_NODE_LEASE").as_deref() {
         Ok("on") => ownership::LeaseLifecycleMode::Lazy,
@@ -1712,6 +1809,7 @@ async fn async_main() -> anyhow::Result<()> {
         &bucket,
         &node,
         &advertise,
+        &probe_public_key,
         ttl_ms,
         lease_linger_ms,
         lease_mode,
@@ -2102,6 +2200,7 @@ async fn async_main() -> anyhow::Result<()> {
     }
 
     let app = Router::new()
+        .route("/__celld/probe", any(peer_probe_handle))
         .route("/__ws/:scope", any(ws_handle))
         .route("/__do/:scope", any(do_handle))
         .route("/__abort/:scope/:request_id", any(abort_do_handle))

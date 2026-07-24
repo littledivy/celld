@@ -31,6 +31,9 @@ pub struct NodeRec {
     /// Reachable HTTP address (host:port) for cross-node dispatch.
     #[serde(default)]
     pub addr: String,
+    /// Ed25519 public key for direct, challenge-bound reachability probes.
+    #[serde(default)]
+    pub probe_public_key: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -45,6 +48,7 @@ pub struct NodeLease {
     bucket: String,
     node: String,
     addr: String,
+    probe_public_key: String,
     ttl_ms: u64,
     etag: String,
     last_ok: Instant,
@@ -62,6 +66,7 @@ pub struct NodeLeaseManager {
     bucket: String,
     node: String,
     addr: String,
+    probe_public_key: String,
     ttl_ms: u64,
     linger: Duration,
     mode: LeaseLifecycleMode,
@@ -112,6 +117,7 @@ impl NodeLease {
         bucket: &str,
         node: &str,
         addr: &str,
+        probe_public_key: &str,
         ttl_ms: u64,
         class_a_writes: &AtomicU64,
         class_b_reads: &AtomicU64,
@@ -121,6 +127,7 @@ impl NodeLease {
             node: node.into(),
             expires_ms: now_ms() + ttl_ms,
             addr: addr.into(),
+            probe_public_key: probe_public_key.into(),
         };
         let body = || ByteStream::from(serde_json::to_vec(&rec).unwrap());
         // create-if-absent, else overwrite our own (nodes are singletons by id)
@@ -155,6 +162,7 @@ impl NodeLease {
             bucket: bucket.into(),
             node: node.into(),
             addr: addr.into(),
+            probe_public_key: probe_public_key.into(),
             ttl_ms,
             etag,
             last_ok: Instant::now(),
@@ -167,6 +175,7 @@ impl NodeLease {
             node: self.node.clone(),
             expires_ms: now_ms() + self.ttl_ms,
             addr: self.addr.clone(),
+            probe_public_key: self.probe_public_key.clone(),
         };
         class_a_writes.fetch_add(1, Ordering::Relaxed);
         match self
@@ -201,6 +210,7 @@ impl NodeLeaseManager {
         bucket: &str,
         node: &str,
         addr: &str,
+        probe_public_key: &str,
         ttl_ms: u64,
         linger_ms: u64,
         mode: LeaseLifecycleMode,
@@ -210,6 +220,7 @@ impl NodeLeaseManager {
             bucket: bucket.to_string(),
             node: node.to_string(),
             addr: addr.to_string(),
+            probe_public_key: probe_public_key.to_string(),
             ttl_ms,
             linger: Duration::from_millis(linger_ms),
             mode,
@@ -258,6 +269,7 @@ impl NodeLeaseManager {
                     &self.bucket,
                     &self.node,
                     &self.addr,
+                    &self.probe_public_key,
                     self.ttl_ms,
                     &self.class_a_writes,
                     &self.class_b_reads,
@@ -485,4 +497,25 @@ pub async fn resolve_owner(c: &Client, bucket: &str, cell: &str) -> anyhow::Resu
         Some((rec, _)) if rec.expires_ms > now_ms() && !rec.addr.is_empty() => Ok(Some(rec.addr)),
         _ => Ok(None),
     }
+}
+
+/// Read one live node lease for a non-mutating direct reachability diagnostic.
+pub async fn diagnostic_node(c: &Client, bucket: &str, node: &str) -> anyhow::Result<NodeRec> {
+    let key = format!("nodes/{node}.json");
+    let Some((record, _)) = read::<NodeRec>(c, bucket, &key).await? else {
+        return Err(anyhow::anyhow!("node {node} has no lease in s3://{bucket}"));
+    };
+    if record.node != node {
+        return Err(anyhow::anyhow!(
+            "node lease {key} identifies unexpected node {:?}",
+            record.node
+        ));
+    }
+    if record.expires_ms <= now_ms() {
+        return Err(anyhow::anyhow!("node {node} lease is expired"));
+    }
+    if record.addr.is_empty() {
+        return Err(anyhow::anyhow!("node {node} lease has no advertised address"));
+    }
+    Ok(record)
 }
