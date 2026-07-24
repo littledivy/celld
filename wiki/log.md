@@ -2556,9 +2556,11 @@
   standalone/managed-online/managed-offline Worker fixture from a stateless
   response to a SQLite-backed Durable Object counter. Every mode must publish
   a new authoritative ownership record and return `1, 2` across two requests
-  to its isolated object. This proves configuration-path parity for namespace
-  dispatch, acquisition, and in-process storage without claiming replication,
-  restart, alarm, or fault-matrix coverage.
+  to its isolated object. The object then arms an alarm and every mode must
+  observe the handler's committed storage update. This proves
+  configuration-path parity for namespace dispatch, acquisition, in-process
+  storage, and the resident alarm path without claiming replication, restart,
+  or full fault-matrix coverage.
 - 2026-07-24 (R2 binding scope enforced in the runtime) Removed celld's
   filesystem-backed R2 shim; the runtime now matches the standing scope call
   ([[scope-beyond-do]]: R2 out, definitively). The shim stored objects in a

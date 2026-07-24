@@ -506,6 +506,28 @@ async function assertCounterSequence(port: number, name: string): Promise<void> 
   }
 }
 
+async function assertAlarmFires(port: number, name: string): Promise<void> {
+  const query = `name=${encodeURIComponent(name)}`;
+  const armed = await fetch(`http://127.0.0.1:${port}/arm?${query}`, {
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(armed.status, 200);
+  assert.equal(await armed.text(), "armed");
+
+  // The resident scheduler checks alarms on its 500 ms idle receive timeout.
+  // Do not keep the actor busy with status requests and starve that boundary.
+  await new Promise((resolve) => setTimeout(resolve, 750));
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const status = await fetch(`http://127.0.0.1:${port}/alarm-status?${query}`, {
+      signal: AbortSignal.timeout(1_000),
+    });
+    if (await status.text() === "1") return;
+    await new Promise((resolve) => setTimeout(resolve, 550));
+  }
+  throw new Error(`${name} alarm did not commit its storage update`);
+}
+
 async function waitForJson(
   port: number,
   path = "/",
@@ -539,16 +561,29 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
       constructor(state) {
         this.storage = state.storage;
       }
-      async fetch() {
+      async fetch(request) {
+        const url = new URL(request.url);
+        if (url.pathname === "/arm") {
+          await this.storage.put("alarm-count", 0);
+          await this.storage.setAlarm(Date.now() + 100);
+          return new Response("armed");
+        }
+        if (url.pathname === "/alarm-status") {
+          return new Response(String(await this.storage.get("alarm-count") ?? 0));
+        }
         const value = (await this.storage.get("value") ?? 0) + 1;
         await this.storage.put("value", value);
         return new Response(String(value));
+      }
+      async alarm() {
+        const value = await this.storage.get("alarm-count") ?? 0;
+        await this.storage.put("alarm-count", value + 1);
       }
     }
     export default {
       fetch(request, env) {
         const url = new URL(request.url);
-        if (url.pathname === "/counter") {
+        if (["/counter", "/arm", "/alarm-status"].includes(url.pathname)) {
           const id = env.COUNTER.idFromName(url.searchParams.get("name") ?? "default");
           return env.COUNTER.get(id).fetch(request);
         }
@@ -685,6 +720,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     await waitForBody(standalonePort, expectedBody);
     const standaloneOwnership = ownershipRecordCount();
     await assertCounterSequence(standalonePort, "standalone");
+    await assertAlarmFires(standalonePort, "standalone");
     assert.equal(ownershipRecordCount(), standaloneOwnership + 1);
     standalone.kill("SIGTERM");
     await standalone.status;
@@ -709,6 +745,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     await waitForBody(onlinePort, expectedBody);
     const onlineOwnership = ownershipRecordCount();
     await assertCounterSequence(onlinePort, "managed-online");
+    await assertAlarmFires(onlinePort, "managed-online");
     assert.equal(ownershipRecordCount(), onlineOwnership + 1);
     const presenceDeadline = Date.now() + 5_000;
     while (
@@ -794,6 +831,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     await waitForBody(offlinePort, expectedBody);
     const offlineOwnership = ownershipRecordCount();
     await assertCounterSequence(offlinePort, "managed-offline");
+    await assertAlarmFires(offlinePort, "managed-offline");
     assert.equal(ownershipRecordCount(), offlineOwnership + 1);
     assert.ok(
       offlineRequests.length > 0,
