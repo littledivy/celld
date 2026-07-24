@@ -1613,6 +1613,142 @@ async function twoCachedManagedNodesStartWhileControlIsUnavailable(): Promise<vo
   }
 }
 
+async function warmManagedRestartUsesSavedEnrollment(): Promise<void> {
+  const expectedBody = `managed-warm-restart-${crypto.randomUUID()}`;
+  const source = `export default { fetch() { return new Response(${
+    JSON.stringify(expectedBody)
+  }); } };`;
+  const bucket = managedBucket(source);
+  const controlRequests: RecordedRequest[] = [];
+  let presenceConnections = 0;
+  const control = localServer((request) => {
+    const pathname = new URL(request.url).pathname;
+    controlRequests.push({
+      method: request.method,
+      pathname,
+    });
+    assert.equal(
+      request.headers.get("Authorization"),
+      "Bearer warm-installation-secret",
+    );
+    if (
+      pathname === "/api/agent/presence" &&
+      request.headers.get("Upgrade")?.toLowerCase() === "websocket"
+    ) {
+      const { socket, response } = Deno.upgradeWebSocket(request);
+      socket.onopen = () => presenceConnections++;
+      return response;
+    }
+    if (
+      pathname === "/api/agent/commands/next" &&
+      request.method === "POST"
+    ) {
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({ error: "not_found" }, { status: 404 });
+  });
+  const configDirectory = await Deno.makeTempDir({
+    prefix: "cells-managed-warm-config-",
+  });
+  const runtimeDirectory = await Deno.makeTempDir({
+    prefix: "cells-managed-warm-runtime-",
+  });
+  await Deno.writeTextFile(
+    `${configDirectory}/cloud.json`,
+    JSON.stringify({
+      version: 1,
+      installation_id: "inst_warm_restart",
+      installation_token: "warm-installation-secret",
+      credential_version: 1,
+      fleet_id: "fleet-warm-restart",
+      environment_id: "environment-warm-restart",
+      control_url: origin(control),
+      environment: "prod",
+      script_name: "hello",
+      storage: {
+        bucket: "managed-test",
+        endpoint: origin(bucket.server),
+        region: "auto",
+        access_key_id: "managed-access",
+        secret_access_key: "managed-secret",
+      },
+    }),
+  );
+  const environment = {
+    CELLD_CONFIG_DIR: configDirectory,
+    TMPDIR: runtimeDirectory,
+    LITESTREAM_BIN: "true",
+    CELLS_WORKERS: "1",
+    CELLS_TTL_MS: "60000",
+    CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+    AWS_EC2_METADATA_DISABLED: "true",
+    RUST_LOG: "error",
+  };
+  const children: Deno.ChildProcess[] = [];
+  const nodeKeys = () =>
+    new Set(
+      bucket.keys().filter((key) => key.startsWith("nodes/") && key.endsWith(".json")),
+    );
+
+  try {
+    const beforeFirst = await listeningDemoPorts();
+    const first = new Deno.Command(binary, {
+      env: environment,
+      stdout: "null",
+      stderr: "inherit",
+    }).spawn();
+    children.push(first);
+    const firstPort = await waitForNewDemoPort(beforeFirst);
+    await waitForBody(firstPort, expectedBody);
+    const firstNodeKeys = nodeKeys();
+    assert.equal(firstNodeKeys.size, 1);
+    first.kill("SIGTERM");
+    await first.status;
+
+    const beforeSecond = await listeningDemoPorts();
+    const second = new Deno.Command(binary, {
+      env: environment,
+      stdout: "null",
+      stderr: "inherit",
+    }).spawn();
+    children.push(second);
+    const secondPort = await waitForNewDemoPort(beforeSecond);
+    await waitForBody(secondPort, expectedBody);
+    const secondNodeKeys = nodeKeys();
+    assert.ok(
+      [...secondNodeKeys].some((key) => !firstNodeKeys.has(key)),
+      "a managed restart must create a fresh node-session identity",
+    );
+
+    const presenceDeadline = Date.now() + 5_000;
+    while (presenceConnections < 2 && Date.now() < presenceDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(
+      presenceConnections >= 2,
+      "both warm starts must reconnect the advisory managed channel",
+    );
+    assert.equal(
+      controlRequests.some((request) => request.pathname.startsWith("/api/instances/claims")),
+      false,
+      "a warm start must never return to browser enrollment",
+    );
+    assert.ok(
+      bucket.requests.filter((request) =>
+        request.method === "GET" &&
+        request.pathname.endsWith("/deploy/hello/current.json")
+      ).length >= 2,
+      "each start must load the authoritative deployment from the bucket",
+    );
+  } finally {
+    await stop(
+      children,
+      [control, bucket.server],
+      [configDirectory, runtimeDirectory],
+    );
+  }
+}
+
 async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
   const objectBody = `routable-owner-${crypto.randomUUID()}`;
   const source = `
@@ -1911,6 +2047,7 @@ await sameWorkerServesAcrossRuntimeModes();
 await managedStartupFailureStatesAreSpecific();
 await revokedControlCredentialDoesNotStopServing();
 await twoCachedManagedNodesStartWhileControlIsUnavailable();
+await warmManagedRestartUsesSavedEnrollment();
 await liveOwnerRoutingDoesNotCauseTakeover();
 await lazyIdleNodeStopsAuthoritativeLeaseWrites();
 console.log("CMCP/standalone runtime mode matrix passed");

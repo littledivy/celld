@@ -580,6 +580,10 @@ Turn the architectural boundary into an executable contract.
     the saved installation, and a distinct HTTP 410 expired-claim failure that
     leaves no installation/storage credential.
   - [x] Cached cold-offline start and two repeated local node processes.
+  - [x] A warm managed restart now reuses the same saved installation and
+    local runtime root without touching enrollment endpoints. Both processes
+    load the deployment from the bucket and connect advisory presence, while
+    the restarted process publishes a fresh node-session identity.
   - [x] Two simultaneous first-start `celld connect` processes sharing one
     installation directory now create and poll exactly one claim, display the
     same approval URL, receive one credential handoff, and converge on one

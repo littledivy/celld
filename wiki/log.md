@@ -2580,6 +2580,11 @@
   bucket-scoped credentials while joining the same fleet/environment. Each
   handoff acknowledgement is authenticated only by its matching installation
   credential.
+- 2026-07-24 (Warm managed restart) Added a sequential two-process restart
+  gate using one completed installation record and one local runtime root.
+  Both starts load the deployment from the authoritative bucket and reconnect
+  advisory presence, neither touches the browser-enrollment API, and the
+  second process publishes a node-session lease under a fresh random identity.
 - 2026-07-24 (R2 binding scope enforced in the runtime) Removed celld's
   filesystem-backed R2 shim; the runtime now matches the standing scope call
   ([[scope-beyond-do]]: R2 out, definitively). The shim stored objects in a
