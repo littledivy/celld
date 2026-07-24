@@ -226,6 +226,175 @@ async function credentialLifecycleCommands(): Promise<void> {
   }
 }
 
+async function freshEnrollmentAndExpiredClaims(): Promise<void> {
+  const connectedRequests: Array<{
+    pathname: string;
+    body: Record<string, unknown>;
+  }> = [];
+  let connectedPolls = 0;
+  const connectedControl = localServer(async (request) => {
+    const pathname = new URL(request.url).pathname;
+    const body = await request.json().catch(() => ({})) as Record<string, unknown>;
+    connectedRequests.push({ pathname, body });
+    if (pathname === "/api/instances/claims") {
+      assert.equal(body.environment, "prod");
+      assert.equal(typeof body.instance_id, "string");
+      assert.ok(String(body.instance_id).length > 10);
+      return Response.json({
+        device_code: "fresh-device-code",
+        verification_uri_complete: "https://celld.dev/control/auth/fresh",
+        expires_in: 10,
+        interval: 1,
+      });
+    }
+    if (pathname === "/api/instances/claims/token") {
+      assert.deepEqual(body, { device_code: "fresh-device-code" });
+      connectedPolls++;
+      if (connectedPolls === 1) {
+        return Response.json({ status: "pending", interval: 1 });
+      }
+      return Response.json({
+        status: "connected",
+        credential_handoff_id: "fresh-handoff",
+        credential_version: 1,
+        instance_token: "fresh-control-token",
+        fleet_id: "fleet-fresh",
+        environment_id: "environment-fresh",
+        bucket: "managed-test",
+        endpoint: "http://127.0.0.1:9000",
+        region: "auto",
+        access_key_id: "fresh-access-key",
+        secret_access_key: "fresh-storage-secret",
+        session_token: "fresh-session-token",
+        script_name: "hello",
+      });
+    }
+    if (pathname === "/api/agent/credentials/ack") {
+      assert.equal(
+        request.headers.get("Authorization"),
+        "Bearer fresh-control-token",
+      );
+      assert.deepEqual(body, { handoff_id: "fresh-handoff" });
+      return Response.json({ ok: true });
+    }
+    return Response.json({ error: "not_found" }, { status: 404 });
+  });
+
+  const expiredRequests: string[] = [];
+  const expiredControl = localServer(async (request) => {
+    const pathname = new URL(request.url).pathname;
+    expiredRequests.push(pathname);
+    if (pathname === "/api/instances/claims") {
+      return Response.json({
+        device_code: "expired-device-code",
+        verification_uri_complete: "https://celld.dev/control/auth/expired",
+        expires_in: 5,
+        interval: 1,
+      });
+    }
+    if (pathname === "/api/instances/claims/token") {
+      assert.deepEqual(await request.json(), {
+        device_code: "expired-device-code",
+      });
+      return Response.json({ error: "expired" }, { status: 410 });
+    }
+    return Response.json({ error: "not_found" }, { status: 404 });
+  });
+
+  const connectedDirectory = await Deno.makeTempDir({ prefix: "cells-fresh-enrollment-" });
+  const expiredDirectory = await Deno.makeTempDir({ prefix: "cells-expired-enrollment-" });
+  const connect = (directory: string, controlUrl: string) =>
+    new Deno.Command(binary, {
+      args: [
+        "connect",
+        "--control-url",
+        controlUrl,
+        "--env",
+        "prod",
+      ],
+      env: {
+        CELLD_CONFIG_DIR: directory,
+        RUST_LOG: "error",
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+
+  try {
+    const connected = await connect(connectedDirectory, origin(connectedControl));
+    const connectedOutput = [
+      new TextDecoder().decode(connected.stdout),
+      new TextDecoder().decode(connected.stderr),
+    ].join("\n");
+    assert.equal(connected.success, true, connectedOutput);
+    assert.match(connectedOutput, /https:\/\/celld\.dev\/control\/auth\/fresh/);
+    assert.match(connectedOutput, /Connected to the Managed Control Plane/);
+    assert.deepEqual(
+      connectedRequests.map((request) => request.pathname),
+      [
+        "/api/instances/claims",
+        "/api/instances/claims/token",
+        "/api/instances/claims/token",
+        "/api/agent/credentials/ack",
+      ],
+    );
+    const saved = JSON.parse(
+      await Deno.readTextFile(`${connectedDirectory}/cloud.json`),
+    );
+    assert.equal(saved.installation_token, "fresh-control-token");
+    assert.equal(saved.credential_version, 1);
+    assert.equal(saved.fleet_id, "fleet-fresh");
+    assert.equal(saved.environment_id, "environment-fresh");
+    assert.equal(saved.script_name, "hello");
+    assert.equal(saved.storage.bucket, "managed-test");
+    assert.equal(saved.storage.access_key_id, "fresh-access-key");
+    assert.equal(saved.storage.secret_access_key, "fresh-storage-secret");
+    assert.equal(saved.storage.session_token, "fresh-session-token");
+    assert.equal(saved.credential_handoff_id, null);
+    assert.equal(saved.pending_claim, null);
+
+    const requestCount = connectedRequests.length;
+    const repeated = await connect(connectedDirectory, origin(connectedControl));
+    assert.equal(
+      repeated.success,
+      true,
+      new TextDecoder().decode(repeated.stderr),
+    );
+    assert.equal(
+      connectedRequests.length,
+      requestCount,
+      "an enrolled installation must not create or poll another claim",
+    );
+
+    const expired = await connect(expiredDirectory, origin(expiredControl));
+    const expiredOutput = [
+      new TextDecoder().decode(expired.stdout),
+      new TextDecoder().decode(expired.stderr),
+    ].join("\n");
+    assert.equal(expired.success, false);
+    assert.match(expiredOutput, /activation link expired/);
+    assert.deepEqual(expiredRequests, [
+      "/api/instances/claims",
+      "/api/instances/claims/token",
+    ]);
+    const expiredConfig = JSON.parse(
+      await Deno.readTextFile(`${expiredDirectory}/cloud.json`),
+    );
+    assert.equal(expiredConfig.installation_token, null);
+    assert.equal(expiredConfig.storage, null);
+    assert.equal(
+      expiredConfig.pending_claim.verification_uri_complete,
+      "https://celld.dev/control/auth/expired",
+    );
+  } finally {
+    await stop(
+      [],
+      [connectedControl, expiredControl],
+      [connectedDirectory, expiredDirectory],
+    );
+  }
+}
+
 async function standaloneNeverContactsControlPlane(): Promise<void> {
   const controlRequests: RecordedRequest[] = [];
   const bucketRequests: RecordedRequest[] = [];
@@ -1463,6 +1632,7 @@ async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
 }
 
 await standaloneNeverContactsControlPlane();
+await freshEnrollmentAndExpiredClaims();
 await credentialLifecycleCommands();
 await sameWorkerServesAcrossRuntimeModes();
 await managedStartupFailureStatesAreSpecific();

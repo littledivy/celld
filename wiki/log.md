@@ -2562,6 +2562,13 @@
   for namespace dispatch, acquisition, in-process storage, the resident alarm
   path, and basic socket transport without claiming replication, restart,
   hibernation, or full fault-matrix coverage.
+- 2026-07-24 (Fresh enrollment process gate) Added a real `celld connect`
+  process flow that creates a claim, observes provisioning pending, consumes
+  the complete installation/storage payload, acknowledges the handoff only
+  after the atomic local save, and reuses that installation without another
+  network request. A separate HTTP 410 claim fails specifically as expired and
+  leaves no installation or storage credential. Provider-real ambiguous
+  response injection and simultaneous first starts remain open.
 - 2026-07-24 (R2 binding scope enforced in the runtime) Removed celld's
   filesystem-backed R2 shim; the runtime now matches the standing scope call
   ([[scope-beyond-do]]: R2 out, definitively). The shim stored objects in a

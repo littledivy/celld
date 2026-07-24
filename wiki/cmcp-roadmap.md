@@ -408,6 +408,11 @@ become independent runtime nodes.
   - bucket and endpoint;
   - the newly created installation bucket credential exactly once;
   - the CMCP installation credential.
+  - [x] The local process matrix exercises a provisioning-pending poll followed
+    by the complete payload, verifies every saved identity/storage field,
+    requires one post-save handoff acknowledgement, and proves a repeated
+    `celld connect` makes no claim or poll request. Provider-real ambiguous
+    response injection remains the reason this parent item is open.
 - [x] Make one-time credential delivery retry-safe: the isolated operation
   object stages one handoff, repeated polls receive the identical credential,
   and `celld` acknowledges only after its atomic local save. D1 atomically
@@ -570,6 +575,10 @@ Turn the architectural boundary into an executable contract.
   partial provisioning, simultaneous first starts, repeated local nodes,
   second-machine enrollment, credential rotation, and revoked-credential
   cases.
+  - [x] Fresh process enrollment now covers a provisioning-pending response,
+    complete credential delivery and acknowledgement, network-free reuse of
+    the saved installation, and a distinct HTTP 410 expired-claim failure that
+    leaves no installation/storage credential.
   - [x] Cached cold-offline start and two repeated local node processes.
   - [x] Process-level two-phase credential rotation, explicit disconnect, and
     revoked-credential failure. The gate verifies the on-disk replacement,
