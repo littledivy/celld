@@ -1290,6 +1290,9 @@ impl Worker {
             install_ops(scope, context);
             install_prelude(scope)?;   // lifted deno3 Web APIs
             install_harness(scope)?;   // DO object model + minimal Response
+            // A global, so it must exist before the module evaluates: bundles
+            // read Cloudflare.compatibilityFlags at module scope.
+            inject_compatibility_flags(scope, config.delete_all_deletes_alarm)?;
             inject_storage_compatibility(scope, delete_all_deletes_alarm)?;
 
             let module = match compile_module(scope, "worker.js", src) {
@@ -4239,12 +4242,26 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           });
         }
       };
+      // Hoisted: this would otherwise allocate an array and scan it on
+      // every Request construction, which is the HTTP hot path.
+      const __HTTP_METHODS = new Set(
+        ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]);
       globalThis.Request = class Request {
         constructor(input, init = {}) {
           const prior = input instanceof Request ? input : null;
           const suppliedSignal = init.signal !== undefined;
           this.url = prior ? prior.url : String(input);
-          this.method = String(init.method === undefined ? (prior ? prior.method : "GET") : init.method).toUpperCase();
+          {
+            // Workers upper-cases every method (the
+            // upper_case_all_http_methods flag) but rejects anything outside
+            // the known set, reporting the original casing.
+            const raw = String(init.method === undefined
+              ? (prior ? prior.method : "GET") : init.method);
+            const upper = raw.toUpperCase();
+            if (!__HTTP_METHODS.has(upper))
+              throw new TypeError(`Invalid HTTP method string: ${raw}`);
+            this.method = upper;
+          }
           this._bodyBytes = Object.prototype.hasOwnProperty.call(init, "body")
             ? __bodyBytes(init.body)
             : (prior ? prior._bodyBytes.slice() : new Uint8Array());
@@ -6621,6 +6638,35 @@ fn inject_namespace_keys(
     Ok(())
 }
 
+/// `globalThis.Cloudflare.compatibilityFlags`. Only flags Cells actually
+/// honours are listed; a flag Cells does not model is absent (falsy) rather
+/// than reported as enabled.
+///
+/// Built through the V8 object API rather than by compiling a snippet: this
+/// runs on every isolate load, and a separate `Script::compile` there cost
+/// ~100us per worker.
+fn inject_compatibility_flags(
+    scope: &mut v8::PinScope,
+    delete_all_deletes_alarm: bool,
+) -> Result<()> {
+    let context = scope.get_current_context();
+    let global = context.global(scope);
+    let flags = v8::Object::new(scope);
+    let mut set_flag = |scope: &mut v8::PinScope, name: &str, value: bool| {
+        let key = v8::String::new(scope, name).unwrap();
+        let value = v8::Boolean::new(scope, value);
+        flags.set(scope, key.into(), value.into());
+    };
+    set_flag(scope, "upper_case_all_http_methods", true);
+    set_flag(scope, "delete_all_deletes_alarm", delete_all_deletes_alarm);
+    let cloudflare = v8::Object::new(scope);
+    let key = v8::String::new(scope, "compatibilityFlags").unwrap();
+    cloudflare.set(scope, key.into(), flags.into());
+    let key = v8::String::new(scope, "Cloudflare").unwrap();
+    global.set(scope, key.into(), cloudflare.into());
+    Ok(())
+}
+
 fn build_env(scope: &mut v8::PinScope, bindings: &[(String, String)],
              r2_bindings: &[String], ai_binding: Option<&str>,
              vars: &[(String, String)]) -> Result<()> {
@@ -6991,6 +7037,8 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>,
     }
     Ok(HttpResponse { status, body, stream, headers, ws })
 }
+
+
 
 
 
