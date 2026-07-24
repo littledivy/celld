@@ -112,6 +112,17 @@ static HTTP_STREAMS: OnceLock<std::sync::Mutex<HashMap<u64, (Instant, HttpStream
 fn http_streams() -> &'static std::sync::Mutex<HashMap<u64, (Instant, HttpStreamSource)>> {
     HTTP_STREAMS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
+struct ResponseStreamWriter {
+    created: Instant,
+    writer: tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>,
+    finished: tokio::sync::watch::Sender<bool>,
+}
+static RESPONSE_STREAM_WRITERS:
+    OnceLock<std::sync::Mutex<HashMap<u64, ResponseStreamWriter>>> = OnceLock::new();
+fn response_stream_writers(
+) -> &'static std::sync::Mutex<HashMap<u64, ResponseStreamWriter>> {
+    RESPONSE_STREAM_WRITERS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
 
 pub type HttpChunkReceiver = tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>;
 
@@ -129,17 +140,6 @@ pub struct HttpResponse {
     pub stream: Option<HttpChunkReceiver>,
     pub headers: Vec<(String, String)>,
     pub ws: Option<WsTarget>,
-}
-
-impl HttpResponse {
-    async fn into_buffered(mut self) -> Result<Self> {
-        if let Some(mut stream) = self.stream.take() {
-            while let Some(chunk) = stream.recv().await {
-                self.body.extend(chunk.map_err(anyhow::Error::msg)?);
-            }
-        }
-        Ok(self)
-    }
 }
 
 /// Jobs accepted by one resident cell isolate. While a handler awaits an
@@ -360,6 +360,7 @@ where
     // wakeup. Reentrant events invalidate it because they may change the alarm.
     let mut next_alarm_at: Option<Option<i64>> = None;
     let result = loop {
+        let mut published_this_turn = false;
         if !request_cancelled && take_request_cancellation(request_id) {
             request_cancelled = true;
             background = end_event_context(tc)?;
@@ -381,6 +382,7 @@ where
                 v8::PromiseState::Fulfilled => {
                     let callback = on_fulfilled.take().expect("handler callback used once");
                     let (value, wait_until) = callback(tc, promise.result(tc))?;
+                    published_this_turn = wait_until.is_some();
                     output = Some(value);
                     background = wait_until;
                 }
@@ -411,6 +413,7 @@ where
                     v8::PromiseState::Fulfilled => {
                         let callback = on_fulfilled.take().expect("handler callback used once");
                         let (value, wait_until) = callback(tc, promise.result(tc))?;
+                        published_this_turn = wait_until.is_some();
                         output = Some(value);
                         background = wait_until;
                     }
@@ -420,6 +423,20 @@ where
                 }
             }
         }
+        }
+        // Response marshalling can start a bounded JS-to-host body pump and
+        // register it with waitUntil. Drive the pump once and move its native
+        // ops into this event region before checking whether the region is
+        // empty. Pending handlers pay only the branch above.
+        if published_this_turn {
+            tc.perform_microtask_checkpoint();
+            if let Some(error) = take_execution_termination(tc) {
+                break Err(error);
+            }
+            for (id, fut) in asyncrt::drain_spawns() {
+                let h = region.spawn_on(async move { (id, fut.await) }, &asyncrt::op_handle());
+                idmap.insert(h.id(), id);
+            }
         }
         if request_cancelled || output.is_some() {
             let event_done = match background {
@@ -608,13 +625,13 @@ fn complete_fetch_event<'s>(
     let mut reply = Some(reply);
     let result = promise.and_then(|promise| {
         run_loop_then(tc, promise, cell_rx, critical_scope, request_id, false, |tc, value| {
-            let wait_until = end_event_context(tc)?;
             if let Some(error) =
                 critical_scope.and_then(storage::sql_critical_error)
             {
                 return Err(anyhow!(error));
             }
             let response = read_response(tc, value, cell_rx)?;
+            let wait_until = end_event_context(tc)?;
             if let Some(reply) = reply.take() {
                 let _ = reply.send(Ok(response));
             }
@@ -1915,6 +1932,18 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_http_stream_tee).unwrap();
     let k = v8::String::new(scope, "__http_stream_tee").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_response_stream_create).unwrap();
+    let k = v8::String::new(scope, "__response_stream_create").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_response_stream_write).unwrap();
+    let k = v8::String::new(scope, "__response_stream_write").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_response_stream_closed).unwrap();
+    let k = v8::String::new(scope, "__response_stream_closed").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_response_stream_close).unwrap();
+    let k = v8::String::new(scope, "__response_stream_close").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_timer).unwrap();
     let k = v8::String::new(scope, "__op_timer").unwrap();
     global.set(scope, k.into(), f.into());
@@ -2044,9 +2073,7 @@ fn op_do_call_impl(
         let _cancel_guard = cancel_guard;
         if !sent { return Err("no proxy channel".into()); }
         match rx.await {
-            Ok(Ok(response)) => {
-                let response = response.into_buffered().await
-                    .map_err(|error| format!("DO response stream: {error}"))?;
+            Ok(Ok(mut response)) => {
                 // A text body crosses as a JS string (cheap, lossless); binary
                 // falls back to a byte array. Avoids serializing a Vec<u8> as a
                 // JSON number array — the dominant cost for real DO responses.
@@ -2055,9 +2082,22 @@ fn op_do_call_impl(
                     "headers": response.headers,
                     "wsTarget": response.ws,
                 });
-                match std::str::from_utf8(&response.body) {
-                    Ok(s) => obj["body"] = serde_json::Value::String(s.to_string()),
-                    Err(_) => obj["bodyBytes"] = serde_json::json!(response.body),
+                if let Some(stream) = response.stream.take() {
+                    let stream_id = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+                    let mut streams = http_streams().lock().unwrap();
+                    streams.retain(
+                        |_, (created, _)| created.elapsed() < Duration::from_secs(60),
+                    );
+                    streams.insert(
+                        stream_id,
+                        (Instant::now(), HttpStreamSource::Receiver(stream)),
+                    );
+                    obj["streamId"] = serde_json::json!(stream_id);
+                } else {
+                    match std::str::from_utf8(&response.body) {
+                        Ok(s) => obj["body"] = serde_json::Value::String(s.to_string()),
+                        Err(_) => obj["bodyBytes"] = serde_json::json!(response.body),
+                    }
                 }
                 Ok(obj.to_string())
             }
@@ -2266,12 +2306,15 @@ fn op_http_stream_read(scope: &mut v8::PinScope, args: v8::FunctionCallbackArgum
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let source = http_streams().lock().unwrap().remove(&stream_id);
     let id = asyncrt::enqueue(async move {
-        let Some((created, mut source)) = source else {
+        let Some((_created, mut source)) = source else {
             return Ok(serde_json::json!({ "done": true }).to_string());
         };
         match next_http_stream_chunk(&mut source).await {
             Ok(Some(bytes)) => {
-                http_streams().lock().unwrap().insert(stream_id, (created, source));
+                http_streams()
+                    .lock()
+                    .unwrap()
+                    .insert(stream_id, (Instant::now(), source));
                 Ok(serde_json::json!({ "done": false, "bytes": bytes }).to_string())
             }
             Ok(None) => Ok(serde_json::json!({ "done": true }).to_string()),
@@ -2302,6 +2345,120 @@ fn op_http_stream_cancel(scope: &mut v8::PinScope, args: v8::FunctionCallbackArg
                          _rv: v8::ReturnValue<v8::Value>) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     http_streams().lock().unwrap().remove(&stream_id);
+}
+
+fn op_response_stream_create(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+    let (writer, receiver) = tokio::sync::mpsc::channel(1);
+    let (finished, _) = tokio::sync::watch::channel(false);
+    let now = Instant::now();
+    {
+        let mut streams = http_streams().lock().unwrap();
+        streams.retain(|_, (created, _)| created.elapsed() < Duration::from_secs(60));
+        streams.insert(
+            stream_id,
+            (now, HttpStreamSource::Receiver(receiver)),
+        );
+    }
+    let mut writers = response_stream_writers().lock().unwrap();
+    writers.retain(|_, stream| stream.created.elapsed() < Duration::from_secs(60));
+    writers.insert(stream_id, ResponseStreamWriter { created: now, writer, finished });
+    rv.set(v8::Number::new(scope, stream_id as f64).into());
+}
+
+fn op_response_stream_write(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let bytes = args
+        .get(1)
+        .try_cast::<v8::ArrayBufferView>()
+        .ok()
+        .map(|view| {
+            let mut bytes = vec![0; view.byte_length()];
+            view.copy_contents(&mut bytes);
+            bytes
+        });
+    let writer = response_stream_writers()
+        .lock()
+        .unwrap()
+        .get_mut(&stream_id)
+        .map(|stream| {
+            stream.created = Instant::now();
+            stream.writer.clone()
+        });
+    let id = asyncrt::enqueue(async move {
+        let Some(bytes) = bytes else {
+            return Err("response stream chunks must be ArrayBuffer views".into());
+        };
+        let Some(writer) = writer else {
+            return Err("response stream consumer canceled".into());
+        };
+        if writer.send(Ok(bytes)).await.is_err() {
+            response_stream_writers().lock().unwrap().remove(&stream_id);
+            return Err("response stream consumer canceled".into());
+        }
+        Ok(String::new())
+    });
+    rv.set(promise_for(scope, id));
+}
+
+fn op_response_stream_closed(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let (writer, mut finished) = response_stream_writers()
+        .lock()
+        .unwrap()
+        .get(&stream_id)
+        .map(|stream| (stream.writer.clone(), stream.finished.subscribe()))
+        .unzip();
+    let id = asyncrt::enqueue(async move {
+        let cancelled = match (writer, finished.as_mut()) {
+            (Some(writer), Some(finished)) => tokio::select! {
+                _ = writer.closed() => true,
+                result = finished.changed() => result.is_err(),
+            },
+            _ => false,
+        };
+        Ok(if cancelled { "cancelled" } else { "finished" }.into())
+    });
+    rv.set(promise_for(scope, id));
+}
+
+fn op_response_stream_close(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let error = args.get(1).to_rust_string_lossy(scope);
+    let stream = response_stream_writers()
+        .lock()
+        .unwrap()
+        .remove(&stream_id);
+    let id = asyncrt::enqueue(async move {
+        if let Some(stream) = stream {
+            let _ = stream.finished.send(true);
+            if !error.is_empty() {
+                let _ = stream.writer.send(Err(error)).await;
+            }
+        }
+        Ok(String::new())
+    });
+    rv.set(promise_for(scope, id));
+}
+
+pub fn reqwest_response_stream(response: reqwest::Response) -> HttpChunkReceiver {
+    pump_http_stream(HttpStreamSource::Response(response))
 }
 
 /// Timer op behind `setTimeout`: a promise resolving after `ms`.
@@ -3990,15 +4147,17 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       }
       globalThis.Response = class Response {
         constructor(body, init = {}) {
-          const remote = body && typeof body.__celldStreamId === "number";
-          this._bodyBytes = remote ? null : __bodyBytes(body);
-          this._body = remote ? null : new TextDecoder().decode(this._bodyBytes);
+          const streaming = body instanceof ReadableStream;
+          this._bodyBytes = streaming ? null : __bodyBytes(body);
+          this._body = streaming
+            ? null
+            : new TextDecoder().decode(this._bodyBytes);
           // Hono rebuilds a response after middleware with
           // `new Response(response.body, response)`. A full ReadableStream body
           // comes later; preserve the payload across that standard clone shape.
           this.body = body == null
             ? null
-            : remote
+            : streaming
               ? body
               : new CelldBodyStream(this._bodyBytes);
           this.status = init.status === undefined ? 200 : Number(init.status);
@@ -4915,8 +5074,11 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
                   );
                 }));
                 // Text body arrives as a string; binary as a byte array.
-                const body = r.body !== undefined
-                  ? r.body : Uint8Array.from(r.bodyBytes || []);
+                const body = r.streamId !== undefined
+                  ? new CelldHttpBodyStream(r.streamId)
+                  : r.body !== undefined
+                    ? r.body
+                    : Uint8Array.from(r.bodyBytes || []);
                 return new Response(body, {
                   status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
                 });
@@ -4942,10 +5104,11 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       globalThis.__dispatchTo = async (
         scope, url, method, body, headersJson, requestId = null,
       ) => {
-        const requestController = requestId === null
-          ? null
-          : new AbortController();
-        if (requestController !== null)
+        // Request already allocates a default controller for an absent signal.
+        // Retain that same single allocation so a streamed response can report
+        // reader cancellation after the handler has returned.
+        const requestController = new AbortController();
+        if (requestId !== null)
           __incomingRequestControllers.set(String(requestId), requestController);
         __actorEventStack.push(scope);
         try {
@@ -4955,9 +5118,14 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             method,
             body,
             headersJson,
-            requestController?.signal,
+            requestController.signal,
             true,
           ));
+          if (response instanceof Response) {
+            Object.defineProperty(response, "__celldRequestController", {
+              value: requestController,
+            });
+          }
           if (response instanceof Response && response.status === 101 &&
               response.webSocket && !response.webSocket._target) {
             const socket = response.webSocket._peer;
@@ -4973,7 +5141,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           }
           return response;
         } finally {
-          if (requestController !== null)
+          if (requestId !== null)
             __incomingRequestControllers.delete(String(requestId));
           if (__actorEventStack[__actorEventStack.length - 1] === scope)
             __actorEventStack.pop();
@@ -5612,7 +5780,57 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         if (["readFileSync", "readdirSync", "statSync", "lstatSync", "realpathSync", "readlinkSync"].includes(p)) return __enoent;
         return globalThis.__nodeStub;
       }});
-      globalThis.__readResponse = async (r) => {
+      const __bridgeResponseStream = (body, requestController) => {
+        const streamId = __response_stream_create();
+        const pump = (async () => {
+          const reader = body.getReader();
+          const consumerClosed = __response_stream_closed(streamId)
+            .then((status) => status === "cancelled"
+              ? { consumerClosed: true }
+              : new Promise(() => {}));
+          const cancelProducer = async () => {
+            const reason = new Error("The client has disconnected");
+            if (requestController && !requestController.signal.aborted)
+              requestController.abort(reason);
+            try {
+              await reader.cancel(reason);
+            } catch {}
+            await __response_stream_close(streamId, "");
+          };
+          try {
+            for (;;) {
+              const result = await Promise.race([
+                reader.read().then((read) => ({ read })),
+                consumerClosed,
+              ]);
+              if (result.consumerClosed) {
+                await cancelProducer();
+                return;
+              }
+              if (result.read.done) {
+                await __response_stream_close(streamId, "");
+                return;
+              }
+              const bytes = __bodyBytes(result.read.value);
+              for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
+                await __response_stream_write(
+                  streamId,
+                  bytes.subarray(offset, offset + 64 * 1024),
+                );
+              }
+            }
+          } catch (error) {
+            if (String(error).includes("response stream consumer canceled")) {
+              await cancelProducer();
+              return;
+            }
+            await __response_stream_close(streamId, String(error));
+          }
+        })();
+        globalThis.__registerWaitUntil(pump);
+        return streamId;
+      };
+      globalThis.__readResponse = (r) => {
         if (!(r instanceof Response)) {
           return {
             status: 200,
@@ -5622,9 +5840,13 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             wsTargetJson: "null",
           };
         }
-        const bodyStreamId = r._bodyBytes === null &&
-          typeof r.body?.__celldStreamId === "number"
-          ? r.body.__celldStreamId
+        const bodyStreamId = r._bodyBytes === null
+          ? typeof r.body?.__celldStreamId === "number"
+            ? r.body.__celldStreamId
+            : __bridgeResponseStream(
+              r.body,
+              r.__celldRequestController,
+            )
           : 0;
         if (bodyStreamId) {
           return {
@@ -5637,7 +5859,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             ),
           };
         }
-        const bytes = r._bodyBytes === null ? await r._consume() : r._bodyBytes;
+        const bytes = r._bodyBytes;
         return {
           status: r.status,
           bodyBytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),

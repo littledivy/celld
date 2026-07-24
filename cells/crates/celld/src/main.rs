@@ -747,17 +747,29 @@ async fn proxy(http: &reqwest::Client, addr: &str, scope: &str, name: Option<&st
     }).to_string();
     let r = http.post(format!("http://{addr}/__do/{scope}")).body(b).send().await?;
     let status = r.status().as_u16();
+    let streamed = r
+        .headers()
+        .get("x-celld-body-stream")
+        .is_some_and(|value| value == "1");
     let headers = r.headers().iter().map(|(name, value)| (
         name.as_str().to_string(),
         value.to_str().unwrap_or_default().to_string(),
-    )).collect();
+    )).filter(|(name, _)| name != "x-celld-body-stream").collect();
     let ws = r.headers().get("x-celld-ws-target")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| serde_json::from_str(value).ok());
+    let (body, stream) = if streamed {
+        (Vec::new(), Some(js::reqwest_response_stream(r)))
+    } else {
+        (
+            r.bytes().await.map(|body| body.to_vec()).unwrap_or_default(),
+            None,
+        )
+    };
     Ok(js::HttpResponse {
         status,
-        body: r.bytes().await.map(|body| body.to_vec()).unwrap_or_default(),
-        stream: None,
+        body,
+        stream,
         headers,
         ws,
     })
@@ -981,7 +993,17 @@ async fn do_handle(
     )
     .await
     {
-        Ok(result) => http_response(result),
+        Ok(result) => {
+            let streamed = result.stream.is_some();
+            let mut response = http_response(result);
+            if streamed {
+                response.headers_mut().insert(
+                    axum::http::HeaderName::from_static("x-celld-body-stream"),
+                    axum::http::HeaderValue::from_static("1"),
+                );
+            }
+            response
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("do error: {e}")).into_response(),
     }
 }
