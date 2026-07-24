@@ -30,6 +30,7 @@ use tracing::{info, warn};
 /// A request for one Worker isolate (stateless; any isolate serves any request).
 enum WorkerJob {
     Fetch { url: String, method: String, body: String, headers: Vec<(String, String)>,
+            request_id: Option<js::RequestId>,
             reply: tokio::sync::oneshot::Sender<anyhow::Result<js::HttpResponse>> },
     /// A service binding with `entrypoint = "Name"` calling one of its methods.
     Rpc { entrypoint: String, method: String, args: String,
@@ -507,9 +508,11 @@ fn spawn_worker_with(config: Arc<js::WorkerConfig>) -> mpsc::Sender<WorkerJob> {
         };
         for job in rx {
             match job {
-                WorkerJob::Fetch { url, method, body, headers, reply } => {
-                    if let Err(error) =
-                        w.fetch_and_reply(&url, &method, &body, &headers, reply)
+                WorkerJob::Fetch {
+                    url, method, body, headers, request_id, reply,
+                } => {
+                    if let Err(error) = w.fetch_and_reply_id(
+                        &url, &method, &body, &headers, request_id, reply)
                     {
                         warn!(%error, "worker isolate reload failed");
                         break;
@@ -1033,7 +1036,9 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
     let sent = match cell_tx {
         Some(tx) => tx.send(CellJob::WorkerFetch { url, method, body, headers, reply })
             .map_err(|_| ()),
-        None => st.workers.pick().send(WorkerJob::Fetch { url, method, body, headers, reply })
+        None => st.workers.pick().send(WorkerJob::Fetch {
+            url, method, body, headers, request_id: None, reply,
+        })
             .map_err(|_| ()),
     };
     if sent.is_err() {
@@ -1621,9 +1626,11 @@ async fn async_main() -> anyhow::Result<()> {
                 continue;
             };
             let (reply, result) = tokio::sync::oneshot::channel();
+            // An id makes the target's request abortable from this thread.
+            let request_id = js::next_request_id();
             if pool.pick().send(WorkerJob::Fetch {
                 url: req.url, method: req.method, body: req.body,
-                headers: req.headers, reply,
+                headers: req.headers, request_id: Some(request_id), reply,
             }).is_err() {
                 let _ = req.reply.send(Err(anyhow::anyhow!("service worker gone")));
                 continue;
@@ -1641,8 +1648,12 @@ async fn async_main() -> anyhow::Result<()> {
                             Err(error) => Err(anyhow::anyhow!(
                                 "service dropped: {error}")),
                         },
-                        _ = cancel => Err(anyhow::anyhow!(
-                            "The client has disconnected")),
+                        _ = cancel => {
+                            // Reaches the target's request.signal, so a
+                            // hanging handler stops rather than running on.
+                            js::abort_request(request_id);
+                            Err(anyhow::anyhow!("The client has disconnected"))
+                        },
                     },
                     None => match result.await {
                         Ok(response) => response,

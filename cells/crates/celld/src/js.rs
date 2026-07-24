@@ -81,6 +81,9 @@ pub fn set_do_call_tx(tx: tokio::sync::mpsc::UnboundedSender<DoCallReq>) { let _
 
 pub type RequestId = u128;
 
+/// Allocate an id for a service-binding call so it can be aborted mid-flight.
+pub fn next_request_id() -> RequestId { next_do_request_id() }
+
 static NEXT_DO_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 static DO_REQUEST_PROCESS_PREFIX: OnceLock<u64> = OnceLock::new();
 static DO_CALL_CANCELS:
@@ -365,9 +368,45 @@ fn handler_budget() -> Duration {
     ))
 }
 
+/// Aborts raised on another thread — a service-binding caller disconnecting
+/// while the target runs in a worker pool. Durable Object aborts arrive as a
+/// reentrant `CellJob::AbortFetch` instead, since a cell thread can service
+/// its own channel; a pool worker is blocked inside its handler, so the abort
+/// has to be visible from wherever the loop happens to be.
+///
+/// The counter keeps the common path to one relaxed atomic load per loop turn:
+/// with nothing pending, the mutex is never taken.
+static PENDING_ABORTS: OnceLock<std::sync::Mutex<std::collections::HashSet<RequestId>>> =
+    OnceLock::new();
+static PENDING_ABORT_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn pending_aborts() -> &'static std::sync::Mutex<std::collections::HashSet<RequestId>> {
+    PENDING_ABORTS.get_or_init(Default::default)
+}
+
+/// Mark an in-flight request cancelled from any thread.
+pub fn abort_request(request_id: RequestId) {
+    if pending_aborts().lock().unwrap().insert(request_id) {
+        PENDING_ABORT_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn take_pending_abort(request_id: RequestId) -> bool {
+    if PENDING_ABORT_COUNT.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    if pending_aborts().lock().unwrap().remove(&request_id) {
+        PENDING_ABORT_COUNT.fetch_sub(1, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
 fn take_request_cancellation(request_id: Option<RequestId>) -> bool {
     request_id.is_some_and(|request_id| {
         CANCELLED_REQUESTS.with(|requests| requests.borrow_mut().remove(&request_id))
+            || take_pending_abort(request_id)
     })
 }
 
@@ -415,6 +454,9 @@ where
         let mut published_this_turn = false;
         if !request_cancelled && take_request_cancellation(request_id) {
             request_cancelled = true;
+            if let Some(id) = request_id {
+                let _ = abort_incoming_request(tc, id);
+            }
             background = end_event_context(tc)?;
         }
         for (id, fut) in asyncrt::drain_spawns() {
@@ -451,6 +493,9 @@ where
             }
             if !request_cancelled && take_request_cancellation(request_id) {
                 request_cancelled = true;
+                if let Some(id) = request_id {
+                    let _ = abort_incoming_request(tc, id);
+                }
                 background = end_event_context(tc)?;
             }
             if serviced_event {
@@ -569,7 +614,11 @@ where
         // block until one op completes (or the remaining budget elapses). The
         // timeout must be built INSIDE the runtime context, hence the async {}.
         let remaining = budget - elapsed;
-        let mut wait = if cell_rx.is_some() {
+        // An abortable request (a service-binding call carrying an id) has to
+        // notice a cancellation raised on another thread, so its wait is
+        // bounded the same way an actor's is. An ordinary ingress fetch has no
+        // id and keeps the uncapped wait, so it pays nothing for this.
+        let mut wait = if cell_rx.is_some() || request_id.is_some() {
             remaining.min(Duration::from_millis(10))
         } else {
             remaining
@@ -1712,7 +1761,22 @@ impl Worker {
         headers: &[(String, String)],
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     ) -> Result<()> {
-        self.fetch_and_reply_inner(url, method, body, headers, reply);
+        self.fetch_and_reply_id(url, method, body, headers, None, reply)
+    }
+
+    /// As `fetch_and_reply`, but the request's signal is registered under
+    /// `request_id` so a service-binding caller that disconnects reaches the
+    /// target's `request.signal` mid-flight.
+    pub fn fetch_and_reply_id(
+        &mut self,
+        url: &str,
+        method: &str,
+        body: &str,
+        headers: &[(String, String)],
+        request_id: Option<RequestId>,
+        reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
+    ) -> Result<()> {
+        self.fetch_and_reply_inner(url, method, body, headers, request_id, reply);
         self.reload_after_process_exit()
     }
 
@@ -1722,6 +1786,7 @@ impl Worker {
         method: &str,
         body: &str,
         headers: &[(String, String)],
+        request_id: Option<RequestId>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     ) {
         let context_g = self.context.clone();
@@ -1732,7 +1797,11 @@ impl Worker {
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
 
-        let req = match make_request(tc, url, method, body, headers) {
+        let built = match request_id {
+            Some(id) => make_incoming_request(tc, url, method, body, headers, id),
+            None => make_request(tc, url, method, body, headers),
+        };
+        let req = match built {
             Ok(req) => req,
             Err(error) => {
                 let _ = reply.send(Err(error));
@@ -1763,7 +1832,7 @@ impl Worker {
             let _ = reply.send(Err(error));
             return;
         };
-        complete_fetch_event(tc, ret, None, None, None, reply);
+        complete_fetch_event(tc, ret, None, None, request_id, reply);
     }
 
     /// Cooperative dispatch: start the worker `fetch` and hand control back
@@ -5522,6 +5591,18 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       };
       // called on the owner node by the /__do/<scope> endpoint: run one object.
       // Returns the Response; Rust's read_response unwraps it (don't double-wrap).
+      // A top-level (non-actor) request whose signal can be aborted by id, so a
+      // service-binding caller disconnecting reaches the target's
+      // `request.signal`.
+      globalThis.__makeIncomingRequest = (
+        url, method, body, headersJson, requestId,
+      ) => {
+        const controller = new AbortController();
+        if (requestId !== null && requestId !== undefined)
+          __incomingRequestControllers.set(String(requestId), controller);
+        return __makeRequest(
+          url, method, body, headersJson, controller.signal, true);
+      };
       globalThis.__dispatchTo = async (
         scope, url, method, body, headersJson, requestId = null, inline = false,
       ) => {
@@ -6735,6 +6816,57 @@ mod smoke_tests {
         let _ = std::fs::remove_file(format!("{path}-shm"));
     }
 
+    /// A service-binding caller that disconnects must reach the *target's*
+    /// `request.signal`, so a hanging handler stops instead of running to
+    /// completion. Proven by timing: the handler would otherwise sit on a five
+    /// second timer.
+    #[test]
+    fn service_target_request_aborts_mid_flight() {
+        init_engine_for_tests();
+        asyncrt::init();
+        let script = r#"
+          export default {
+            async fetch(request) {
+              await new Promise((resolve) => {
+                request.signal.addEventListener("abort", resolve, { once: true });
+                setTimeout(resolve, 5000);
+              });
+              return new Response(request.signal.aborted ? "aborted" : "timeout");
+            },
+          };
+        "#;
+        let mut worker = Worker::load(
+            script, "abort-script", &[], &[], &[], None, &[], &[], "test-node",
+            &[], false,
+        )
+        .expect("load abort worker");
+
+        let request_id = next_request_id();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            abort_request(request_id);
+        });
+
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let started = std::time::Instant::now();
+        worker
+            .fetch_and_reply_id(
+                "https://internal/hang", "GET", "", &[], Some(request_id), reply,
+            )
+            .expect("dispatch hanging fetch");
+        let outcome = result.blocking_recv().expect("reply channel");
+        let elapsed = started.elapsed();
+
+        // Well under the handler's own 5s timer: the abort, not the timeout,
+        // ended it.
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "abort did not reach the target: took {elapsed:?}",
+        );
+        // The run loop reports the cancellation rather than a response.
+        assert!(outcome.is_err(), "cancelled request should not reply normally");
+    }
+
     /// `entrypoint = "Name"` turns the binding into an RPC stub over that
     /// class. Real arguments and return values, not an HTTP round trip.
     #[test]
@@ -7659,6 +7791,35 @@ fn resolve_external<'s>(
     let m = MODREG.with(|r| r.borrow().get(&spec).map(|g| v8::Local::new(scope, g)));
     if m.is_none() { tracing::warn!(%spec, "resolve: no stub for specifier"); }
     m
+}
+
+/// Like `make_request`, but the request's signal is registered under
+/// `request_id` so another thread can abort it mid-flight.
+fn make_incoming_request<'s>(
+    tc: &mut v8::PinScope<'s, '_>,
+    url: &str,
+    method: &str,
+    body: &str,
+    headers: &[(String, String)],
+    request_id: RequestId,
+) -> Result<v8::Local<'s, v8::Value>> {
+    let global = tc.get_current_context().global(tc);
+    let key = v8::String::new(tc, "__makeIncomingRequest").unwrap();
+    let f: v8::Local<v8::Function> = global
+        .get(tc, key.into())
+        .ok_or_else(|| anyhow!("no __makeIncomingRequest"))?
+        .try_into()
+        .map_err(|_| anyhow!("not fn"))?;
+    let url = v8::String::new(tc, url).unwrap();
+    let method = v8::String::new(tc, method).unwrap();
+    let body = v8::String::new(tc, body).unwrap();
+    let headers = v8::String::new(
+        tc, &serde_json::to_string(headers).unwrap_or_else(|_| "[]".into())).unwrap();
+    let id = v8::String::new(tc, &request_id.to_string()).unwrap();
+    let recv = v8::undefined(tc).into();
+    f.call(tc, recv, &[url.into(), method.into(), body.into(), headers.into(),
+        id.into()])
+        .ok_or_else(|| anyhow!("__makeIncomingRequest threw"))
 }
 
 fn make_request<'s>(tc: &mut v8::PinScope<'s, '_>, url: &str, method: &str, body: &str,
