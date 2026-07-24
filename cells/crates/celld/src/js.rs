@@ -15,6 +15,16 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
+/// The pending exception text from a TryCatch scope (a macro so it needs no
+/// bound on the crate-private scope traits).
+macro_rules! exc {
+    ($tc:expr) => {
+        $tc.exception()
+            .map(|e| e.to_rust_string_lossy(&*$tc))
+            .unwrap_or_else(|| "<none>".into())
+    };
+}
+
 /// A cross-node dispatch: the isolate hit `env.NS.get(id)` for a cell this node
 /// does not own. The op hands this to the tokio runtime, which resolves the
 /// owner and HTTP-proxies the fetch, replying on `reply` (an async oneshot the
@@ -73,7 +83,7 @@ fn promise_store(id: u64, r: v8::Global<v8::PromiseResolver>) {
 }
 
 /// Resolve or reject op `id`'s promise with its outcome.
-fn resolve_res(tc: &mut v8::TryCatch<v8::HandleScope>, id: u64, res: Result<String, String>) {
+fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<String, String>) {
     let g = match PROMISES.with(|p| p.borrow_mut().remove(&id)) { Some(g) => g, None => return };
     let r = v8::Local::new(tc, g);
     match res {
@@ -89,7 +99,7 @@ const HANDLER_BUDGET: Duration = Duration::from_secs(30);
 /// still-pending op, then purges their resolvers: no task outlives the request,
 /// no bookkeeping leaks (wiki/async-op-hazards.md). A panicked/aborted op
 /// surfaces as a `JoinError` → the promise rejects, never hangs.
-fn run_loop<'s>(tc: &mut v8::TryCatch<v8::HandleScope<'s>>, promise: v8::Local<v8::Promise>)
+fn run_loop<'s>(tc: &mut v8::PinScope<'s, '_>, promise: v8::Local<v8::Promise>)
     -> Result<v8::Local<'s, v8::Value>>
 {
     let mut region: JoinSet<(u64, Result<String, String>)> = JoinSet::new();
@@ -139,18 +149,19 @@ fn run_loop<'s>(tc: &mut v8::TryCatch<v8::HandleScope<'s>>, promise: v8::Local<v
 }
 
 /// The rejection reason of a settled-rejected promise, as a string.
-fn reject_reason(tc: &mut v8::TryCatch<v8::HandleScope>, p: v8::Local<v8::Promise>) -> String {
+fn reject_reason(tc: &mut v8::PinScope, p: v8::Local<v8::Promise>) -> String {
     p.result(tc).to_rust_string_lossy(tc)
 }
 
 pub struct Engine;
 impl Engine {
     pub fn init() {
-        // Load FULL ICU data (5MB) before V8 init — the rusty_v8 prebuilt ships
-        // a reduced ICU that lacks regex property-of-strings tables (e.g.
-        // /\p{RGI_Emoji}/v), which real bundles use. Same approach as deno3.
-        static ICU: &[u8] = include_bytes!("../third_party/icudtl.dat");
-        v8::icu::set_common_data_74(ICU).ok();
+        // Load FULL, 16-byte-aligned ICU data (matching v8-150's ICU 77) before
+        // V8 init — the rusty_v8 prebuilt ships a reduced ICU that lacks regex
+        // property-of-strings tables (e.g. /\p{RGI_Emoji}/v) real bundles use.
+        if let Err(e) = v8::icu::set_common_data_77(deno_core_icudata::ICU_DATA) {
+            tracing::warn!(code = e, "ICU set_common_data_77 failed");
+        }
         let platform = v8::new_default_platform(0, false).make_shared();
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
@@ -171,20 +182,19 @@ impl Worker {
                 owned: &[String], node: &str) -> Result<Worker> {
         let mut isolate = v8::Isolate::new(Default::default());
         let (context, fetch) = {
-            let scope = &mut v8::HandleScope::new(&mut isolate);
-            let context = v8::Context::new(scope, Default::default());
-            let scope = &mut v8::ContextScope::new(scope, context);
+            v8::scope!(let hs, &mut isolate);
+            let context = v8::Context::new(hs, Default::default());
+            let cs = &mut v8::ContextScope::new(hs, context);
+            let tc = std::pin::pin!(v8::TryCatch::new(cs));
+            let scope = &mut tc.init();
 
             install_ops(scope, context);
             install_prelude(scope)?;   // lifted deno3 Web APIs
             install_harness(scope)?;   // DO object model + minimal Response
 
-            let module = {
-                let tc = &mut v8::TryCatch::new(scope);
-                match compile_module(tc, "worker.js", src) {
-                    Some(m) => m,
-                    None => return Err(anyhow!("compile: {}", exc(tc))),
-                }
+            let module = match compile_module(scope, "worker.js", src) {
+                Some(m) => m,
+                None => return Err(anyhow!("compile: {}", exc!(scope))),
             };
             module.instantiate_module(scope, resolve_noop).ok_or_else(|| anyhow!("instantiate failed"))?;
             let ev = module.evaluate(scope).ok_or_else(|| anyhow!("evaluate none"))?;
@@ -222,11 +232,12 @@ impl Worker {
     /// Fire the DO's alarm() handler for `scope`. Returns Ok on success, Err if
     /// the handler threw (caller retries per the at-least-once contract).
     pub fn fire_alarm(&mut self, scope: &str, retry: i64) -> Result<()> {
-        let context = self.context.clone();
-        let s = &mut v8::HandleScope::with_context(&mut self.isolate, context.clone());
-        let context = v8::Local::new(s, context);
-        let s = &mut v8::ContextScope::new(s, context);
-        let tc = &mut v8::TryCatch::new(s);
+        let context_g = self.context.clone();
+        v8::scope!(let hs, &mut self.isolate);
+        let context = v8::Local::new(hs, context_g);
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
         let global = context.global(tc);
         let key = v8::String::new(tc, "__fireAlarm").unwrap();
         let f: v8::Local<v8::Function> = global.get(tc, key.into())
@@ -234,7 +245,7 @@ impl Worker {
         let sc = v8::String::new(tc, scope).unwrap();
         let rc = v8::Number::new(tc, retry as f64);
         let recv = v8::undefined(tc).into();
-        let ret = f.call(tc, recv, &[sc.into(), rc.into()]).ok_or_else(|| anyhow!("alarm threw: {}", exc(tc)))?;
+        let ret = f.call(tc, recv, &[sc.into(), rc.into()]).ok_or_else(|| anyhow!("alarm threw: {}", exc!(tc)))?;
         if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p)?; }
         Ok(())
     }
@@ -244,11 +255,12 @@ impl Worker {
     /// would re-route). Called on the owner node via the `/__do/<scope>` endpoint.
     pub fn dispatch_to(&mut self, scope: &str, url: &str, method: &str, body: &str) -> Result<(u16, String)> {
         touch(scope); // host guarantees residency before dispatching here
-        let context = self.context.clone();
-        let s = &mut v8::HandleScope::with_context(&mut self.isolate, context.clone());
-        let context = v8::Local::new(s, context);
-        let s = &mut v8::ContextScope::new(s, context);
-        let tc = &mut v8::TryCatch::new(s);
+        let context_g = self.context.clone();
+        v8::scope!(let hs, &mut self.isolate);
+        let context = v8::Local::new(hs, context_g);
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
         let global = context.global(tc);
         let key = v8::String::new(tc, "__dispatchTo").unwrap();
         let f: v8::Local<v8::Function> = global.get(tc, key.into())
@@ -259,7 +271,7 @@ impl Worker {
         let b = v8::String::new(tc, body).unwrap();
         let recv = v8::undefined(tc).into();
         let ret = f.call(tc, recv, &[sc.into(), u.into(), m.into(), b.into()])
-            .ok_or_else(|| anyhow!("dispatchTo threw: {}", exc(tc)))?;
+            .ok_or_else(|| anyhow!("dispatchTo threw: {}", exc!(tc)))?;
         let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p)? } else { ret };
         read_response(tc, ret)
     }
@@ -270,11 +282,12 @@ impl Worker {
     /// re-activates before calling this.
     pub fn dispatch_ws(&mut self, scope: &str, ws_id: u64, msg: &str) -> Result<()> {
         touch(scope);
-        let context = self.context.clone();
-        let s = &mut v8::HandleScope::with_context(&mut self.isolate, context.clone());
-        let context = v8::Local::new(s, context);
-        let s = &mut v8::ContextScope::new(s, context);
-        let tc = &mut v8::TryCatch::new(s);
+        let context_g = self.context.clone();
+        v8::scope!(let hs, &mut self.isolate);
+        let context = v8::Local::new(hs, context_g);
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
         let global = context.global(tc);
         let key = v8::String::new(tc, "__wsMessage").unwrap();
         let f: v8::Local<v8::Function> = global.get(tc, key.into())
@@ -284,25 +297,26 @@ impl Worker {
         let m = v8::String::new(tc, msg).unwrap();
         let recv = v8::undefined(tc).into();
         let ret = f.call(tc, recv, &[sc.into(), id.into(), m.into()])
-            .ok_or_else(|| anyhow!("wsMessage threw: {}", exc(tc)))?;
+            .ok_or_else(|| anyhow!("wsMessage threw: {}", exc!(tc)))?;
         if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p)?; }
         Ok(())
     }
 
     pub fn fetch(&mut self, url: &str, method: &str, body: &str) -> Result<(u16, String)> {
-        let context = self.context.clone();
+        let context_g = self.context.clone();
         let fetch = self.fetch.clone();
-        let scope = &mut v8::HandleScope::with_context(&mut self.isolate, context.clone());
-        let context = v8::Local::new(scope, context);
-        let scope = &mut v8::ContextScope::new(scope, context);
-        let tc = &mut v8::TryCatch::new(scope);
+        v8::scope!(let hs, &mut self.isolate);
+        let context = v8::Local::new(hs, context_g);
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
 
         let req = make_request(tc, url, method, body);
         // env comes from the harness (globalThis.__cell.env)
         let env = harness_env(tc)?;
         let recv = v8::undefined(tc).into();
         let f = v8::Local::new(tc, fetch);
-        let ret = f.call(tc, recv, &[req, env]).ok_or_else(|| anyhow!("fetch threw: {}", exc(tc)))?;
+        let ret = f.call(tc, recv, &[req, env]).ok_or_else(|| anyhow!("fetch threw: {}", exc!(tc)))?;
         let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p)? } else { ret };
         read_response(tc, ret)
     }
@@ -310,7 +324,7 @@ impl Worker {
 
 // ---- native ops exposed to JS ----
 
-fn install_ops(scope: &mut v8::ContextScope<v8::HandleScope>, context: v8::Local<v8::Context>) {
+fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let global = context.global(scope);
     // register each op explicitly (no closure captures `scope`)
     let f = v8::Function::new(scope, op_ws_send).unwrap();
@@ -359,7 +373,7 @@ fn install_ops(scope: &mut v8::ContextScope<v8::HandleScope>, context: v8::Local
 }
 
 /// Create a JS promise for an async op `id` and return it to JS.
-fn promise_for<'s>(scope: &mut v8::HandleScope<'s>, id: u64) -> v8::Local<'s, v8::Value> {
+fn promise_for<'s>(scope: &mut v8::PinScope<'s, '_>, id: u64) -> v8::Local<'s, v8::Value> {
     let resolver = v8::PromiseResolver::new(scope).unwrap();
     let promise = resolver.get_promise(scope);
     promise_store(id, v8::Global::new(scope, resolver));
@@ -369,7 +383,7 @@ fn promise_for<'s>(scope: &mut v8::HandleScope<'s>, id: u64) -> v8::Local<'s, v8
 /// Async cross-node dispatch: hand the fetch to the tokio proxy task and await
 /// its reply off-thread — the JS thread is never blocked. Resolves to a JSON
 /// `{status, body}` string the harness turns back into a Response.
-fn op_do_call(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+fn op_do_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let url = args.get(1).to_rust_string_lossy(scope);
     let method = args.get(2).to_rust_string_lossy(scope);
@@ -392,7 +406,7 @@ fn op_do_call(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, 
 /// Outbound `fetch` — the op behind the harness's `fetch()`. Resolves to a JSON
 /// `{status, body}` string. Headers/streaming are the next layer; this covers
 /// the common DO case of calling an external API (e.g. an LLM).
-fn op_fetch(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+fn op_fetch(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     let method = args.get(0).to_rust_string_lossy(scope);
     let url = args.get(1).to_rust_string_lossy(scope);
     let b = args.get(2);
@@ -418,7 +432,7 @@ fn op_fetch(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mu
 }
 
 /// Timer op behind `setTimeout`: a promise resolving after `ms`.
-fn op_timer(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+fn op_timer(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     let ms = args.get(0).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
     let id = asyncrt::enqueue(async move {
         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
@@ -428,16 +442,16 @@ fn op_timer(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mu
     rv.set(p);
 }
 
-fn op_ws_send(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+fn op_ws_send(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let id = args.get(0).to_integer(scope).map(|n| n.value() as u64).unwrap_or(0);
     let data = args.get(1).to_rust_string_lossy(scope);
     ws_emit(id, WsOut::Text(data));
 }
-fn op_ws_close(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+fn op_ws_close(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let id = args.get(0).to_integer(scope).map(|n| n.value() as u64).unwrap_or(0);
     ws_emit(id, WsOut::Close);
 }
-fn op_storage_get(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+fn op_storage_get(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     let scope_s = args.get(0).to_rust_string_lossy(scope);
     let key = args.get(1).to_rust_string_lossy(scope);
     touch(&scope_s);
@@ -446,14 +460,14 @@ fn op_storage_get(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgumen
         None => rv.set(v8::undefined(scope).into()),
     }
 }
-fn op_storage_put(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+fn op_storage_put(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let s = args.get(0).to_rust_string_lossy(scope);
     let k = args.get(1).to_rust_string_lossy(scope);
     let v = args.get(2).to_rust_string_lossy(scope);
     touch(&s);
     storage::put(&s, &k, &v);
 }
-fn op_storage_delete(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+fn op_storage_delete(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let s = args.get(0).to_rust_string_lossy(scope);
     let k = args.get(1).to_rust_string_lossy(scope);
     touch(&s);
@@ -462,7 +476,7 @@ fn op_storage_delete(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgu
 
 /// $$urlParse(input, base?) -> {protocol,username,password,host,port,pathname,search,hash,href}
 /// Backed by the WHATWG-conformant `url` crate.
-fn op_url_parse(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+fn op_url_parse(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     let input = args.get(0).to_rust_string_lossy(scope);
     let base = args.get(1);
     let parsed = if base.is_undefined() {
@@ -481,7 +495,7 @@ fn op_url_parse(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments
         }
     };
     let o = v8::Object::new(scope);
-    let mut set = |k: &str, v: &str| {
+    let set = |k: &str, v: &str| {
         let key = v8::String::new(scope, k).unwrap();
         let val = v8::String::new(scope, v).unwrap();
         o.set(scope, key.into(), val.into());
@@ -498,7 +512,7 @@ fn op_url_parse(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments
     rv.set(o.into());
 }
 
-fn op_atob(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+fn op_atob(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     use base64::Engine;
     let input = args.get(0).to_rust_string_lossy(scope);
     let cleaned: String = input.chars().filter(|c| !c.is_whitespace()).collect();
@@ -516,24 +530,24 @@ fn op_atob(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut
     }
 }
 
-fn op_alarm_set(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+fn op_alarm_set(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let s = args.get(0).to_rust_string_lossy(scope);
     let at = args.get(1).number_value(scope).unwrap_or(0.0) as i64;
     storage::set_alarm(&s, at);
 }
-fn op_alarm_get(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+fn op_alarm_get(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     let s = args.get(0).to_rust_string_lossy(scope);
     match storage::get_alarm(&s) {
         Some(at) => rv.set(v8::Number::new(scope, at as f64).into()),
         None => rv.set(v8::null(scope).into()),
     }
 }
-fn op_alarm_delete(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+fn op_alarm_delete(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let s = args.get(0).to_rust_string_lossy(scope);
     storage::delete_alarm(&s);
 }
 
-fn op_btoa(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+fn op_btoa(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     use base64::Engine;
     let input = args.get(0).to_rust_string_lossy(scope);
     let bytes: Vec<u8> = input.chars().map(|c| c as u8).collect();
@@ -547,7 +561,7 @@ fn op_btoa(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut
 /// URL/URLSearchParams, atob/btoa, Headers. Run once per isolate before the
 /// worker. Full streaming Response/Request bodies are the next layer (they need
 /// the async op runtime).
-fn install_prelude(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> {
+fn install_prelude(scope: &mut v8::PinScope) -> Result<()> {
     const PRELUDE: &[(&str, &str)] = &[
         ("text_encoding.js", include_str!("../prelude/text_encoding.js")),
         ("url_search_params.js", include_str!("../prelude/url_search_params.js")),
@@ -564,7 +578,7 @@ fn install_prelude(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> 
     Ok(())
 }
 
-fn install_harness(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> {
+fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
     let boot = r#"
       globalThis.Response = class Response {
         constructor(body, init) {
@@ -681,7 +695,7 @@ fn install_harness(scope: &mut v8::ContextScope<v8::HandleScope>) -> Result<()> 
     Ok(())
 }
 
-fn register_class(scope: &mut v8::ContextScope<v8::HandleScope>, name: &str, cls: v8::Local<v8::Value>) -> Result<()> {
+fn register_class(scope: &mut v8::PinScope, name: &str, cls: v8::Local<v8::Value>) -> Result<()> {
     let ctx = scope.get_current_context();
     let global = ctx.global(scope);
     let ck = v8::String::new(scope, "__cell").unwrap();
@@ -693,7 +707,7 @@ fn register_class(scope: &mut v8::ContextScope<v8::HandleScope>, name: &str, cls
     Ok(())
 }
 
-fn build_env(scope: &mut v8::ContextScope<v8::HandleScope>, bindings: &[(String, String)]) -> Result<()> {
+fn build_env(scope: &mut v8::PinScope, bindings: &[(String, String)]) -> Result<()> {
     // call the harness: for each binding, env[bindingName] = makeNamespace(className)
     let src = {
         let mut lines = String::from("(() => { const e = __cell.env;\n");
@@ -711,7 +725,7 @@ fn build_env(scope: &mut v8::ContextScope<v8::HandleScope>, bindings: &[(String,
 
 /// Mark which cell scopes are local to this node and record the node id. Every
 /// other scope routes cross-node via `__do_call`.
-fn inject_routing(scope: &mut v8::ContextScope<v8::HandleScope>, owned: &[String], node: &str) -> Result<()> {
+fn inject_routing(scope: &mut v8::PinScope, owned: &[String], node: &str) -> Result<()> {
     let mut src = format!("(() => {{ __cell.node = {node:?};\n");
     for s in owned {
         src.push_str(&format!("__cell.owned[{s:?}] = true;\n"));
@@ -723,7 +737,7 @@ fn inject_routing(scope: &mut v8::ContextScope<v8::HandleScope>, owned: &[String
     Ok(())
 }
 
-fn harness_env<'s>(scope: &mut v8::TryCatch<v8::HandleScope<'s>>) -> Result<v8::Local<'s, v8::Value>> {
+fn harness_env<'s>(scope: &mut v8::PinScope<'s, '_>) -> Result<v8::Local<'s, v8::Value>> {
     let ctx = scope.get_current_context();
     let global = ctx.global(scope);
     let ck = v8::String::new(scope, "__cell").unwrap();
@@ -734,7 +748,7 @@ fn harness_env<'s>(scope: &mut v8::TryCatch<v8::HandleScope<'s>>) -> Result<v8::
 
 // ---- module compilation + request/response marshalling ----
 
-fn compile_module<'s>(scope: &mut v8::HandleScope<'s>, name: &str, src: &str) -> Option<v8::Local<'s, v8::Module>> {
+fn compile_module<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str, src: &str) -> Option<v8::Local<'s, v8::Module>> {
     let name = v8::String::new(scope, name)?;
     let source = v8::String::new(scope, src)?;
     let origin = v8::ScriptOrigin::new(scope, name.into(), 0, 0, false, 0, None, false, false, true, None);
@@ -745,7 +759,7 @@ fn compile_module<'s>(scope: &mut v8::HandleScope<'s>, name: &str, src: &str) ->
 fn resolve_noop<'s>(_c: v8::Local<'s, v8::Context>, _s: v8::Local<'s, v8::String>,
     _a: v8::Local<'s, v8::FixedArray>, _r: v8::Local<'s, v8::Module>) -> Option<v8::Local<'s, v8::Module>> { None }
 
-fn make_request<'s>(tc: &mut v8::TryCatch<v8::HandleScope<'s>>, url: &str, method: &str, body: &str)
+fn make_request<'s>(tc: &mut v8::PinScope<'s, '_>, url: &str, method: &str, body: &str)
     -> v8::Local<'s, v8::Value>
 {
     let g = tc.get_current_context().global(tc);
@@ -758,14 +772,14 @@ fn make_request<'s>(tc: &mut v8::TryCatch<v8::HandleScope<'s>>, url: &str, metho
     f.call(tc, recv, &[u.into(), m.into(), b.into()]).unwrap()
 }
 
-fn read_response(scope: &mut v8::TryCatch<v8::HandleScope>, ret: v8::Local<v8::Value>) -> Result<(u16, String)> {
+fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<(u16, String)> {
     let ctx = scope.get_current_context();
     let global = ctx.global(scope);
     let key = v8::String::new(scope, "__readResponse").unwrap();
     let f: v8::Local<v8::Function> = global.get(scope, key.into())
         .ok_or_else(|| anyhow!("no __readResponse"))?.try_into().map_err(|_| anyhow!("not fn"))?;
     let recv = v8::undefined(scope).into();
-    let out = f.call(scope, recv, &[ret]).ok_or_else(|| anyhow!("readResponse threw: {}", exc(scope)))?
+    let out = f.call(scope, recv, &[ret]).ok_or_else(|| anyhow!("readResponse threw"))?
         .to_object(scope).ok_or_else(|| anyhow!("not object"))?;
     let sk = v8::String::new(scope, "status").unwrap();
     let bk = v8::String::new(scope, "body").unwrap();
@@ -774,6 +788,3 @@ fn read_response(scope: &mut v8::TryCatch<v8::HandleScope>, ret: v8::Local<v8::V
     Ok((status, body))
 }
 
-fn exc(scope: &mut v8::TryCatch<v8::HandleScope>) -> String {
-    scope.exception().map(|e| e.to_rust_string_lossy(scope)).unwrap_or_else(|| "<none>".into())
-}

@@ -17,8 +17,9 @@ aws-sdk-s3.workspace = true
 aws-credential-types.workspace = true
 axum.workspace = true
 reqwest.workspace = true
-v8 = "130"
+v8 = "150"
 rusqlite = { version = "0.31", features = ["bundled"] }
 url = "2"
 base64 = "0.22"
 fastwebsockets = { version = "0.8", default-features = false, features = ["upgrade", "with_axum"] }
+deno_core_icudata = "0.77"
