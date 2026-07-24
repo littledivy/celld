@@ -171,15 +171,33 @@ async function connectPresence(
     return json({ error: "invalid_node_session" }, { status: 400 });
   }
   const stub = env.FLEET_PRESENCE.get(env.FLEET_PRESENCE.idFromName(principal.fleetId));
-  const headers = new Headers(request.headers);
+  const headers = presenceHeaders(
+    request.headers,
+    principal,
+    nodeSessionId,
+    advertise,
+    listen,
+  );
+  return await stub.fetch("https://presence.internal/connect", { headers });
+}
+
+export function presenceHeaders(
+  source: Headers,
+  principal: AgentPrincipal,
+  nodeSessionId: string,
+  advertise: string,
+  listen: string,
+): Headers {
+  const headers = new Headers(source);
   headers.delete("Authorization");
+  headers.set("X-Cells-Fleet", principal.fleetId);
   headers.set("X-Cells-Node-Session", nodeSessionId);
   headers.set("X-Cells-Installation", principal.instanceId);
   headers.set("X-Cells-Environment", principal.environmentId);
   headers.set("X-Cells-Advertise", advertise);
   headers.set("X-Cells-Listen", listen);
-  headers.set("X-Cells-Version", request.headers.get("X-Cells-Version") ?? "unknown");
-  return await stub.fetch("https://presence.internal/connect", { headers });
+  headers.set("X-Cells-Version", source.get("X-Cells-Version") ?? "unknown");
+  return headers;
 }
 
 export async function agentPrincipal(

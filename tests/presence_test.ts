@@ -1,0 +1,239 @@
+import assert from "node:assert/strict";
+import { presenceHeaders } from "../src/agent.ts";
+import {
+  FleetPresence,
+  leaseSampleWindowStart,
+  type NodeSession,
+  persistLeaseSamples,
+} from "../src/presence.ts";
+
+class FakeStatement {
+  values: unknown[] = [];
+
+  constructor(readonly sql: string) {}
+
+  bind(...values: unknown[]): FakeStatement {
+    this.values = values;
+    return this;
+  }
+}
+
+class FakeDb {
+  readonly batches: FakeStatement[][] = [];
+
+  prepare(sql: string): FakeStatement {
+    return new FakeStatement(sql);
+  }
+
+  batch(statements: FakeStatement[]): Promise<D1Result[]> {
+    this.batches.push(statements);
+    return Promise.resolve([]);
+  }
+}
+
+class FailingDb extends FakeDb {
+  override batch(_statements: FakeStatement[]): Promise<D1Result[]> {
+    return Promise.reject(new Error("D1 unavailable"));
+  }
+}
+
+class FakeSocket {
+  attachment: NodeSession;
+  sent: string[] = [];
+  closed = false;
+
+  constructor(attachment: NodeSession) {
+    this.attachment = attachment;
+  }
+
+  serializeAttachment(value: NodeSession): void {
+    this.attachment = value;
+  }
+
+  deserializeAttachment(): NodeSession {
+    return this.attachment;
+  }
+
+  send(value: string): void {
+    this.sent.push(value);
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+}
+
+function node(overrides: Partial<NodeSession> = {}): NodeSession {
+  return {
+    fleetId: "fleet-presence-test",
+    nodeSessionId: "node-session-test",
+    installationId: "installation-test",
+    environmentId: "environment-test",
+    advertise: "127.0.0.1:8080",
+    listen: "127.0.0.1:8080",
+    version: "test",
+    connectedAt: 1,
+    updatedAt: 1,
+    serving: true,
+    ownedCells: 1,
+    leaseActive: true,
+    leaseActiveCells: 1,
+    leaseActiveMs: 1_000,
+    leaseClassAWrites: 2,
+    leaseClassBReads: 3,
+    ...overrides,
+  };
+}
+
+Deno.test("lease samples are replay-safe cumulative fleet windows", async () => {
+  const db = new FakeDb();
+  const observedAt = Date.UTC(2026, 6, 24, 15, 7);
+  await persistLeaseSamples(
+    db as unknown as D1Database,
+    [
+      node(),
+      node({
+        nodeSessionId: "node-session-two",
+        leaseActiveMs: 2_000,
+        leaseClassAWrites: 5,
+        leaseClassBReads: 8,
+      }),
+    ],
+    observedAt,
+  );
+
+  assert.equal(
+    leaseSampleWindowStart(observedAt),
+    Date.UTC(2026, 6, 24, 15, 5),
+  );
+  assert.equal(db.batches.length, 1);
+  assert.equal(db.batches[0].length, 2);
+  assert.deepEqual(db.batches[0][0].values, [
+    "fleet-presence-test",
+    "environment-test",
+    "installation-test",
+    "node-session-test",
+    Date.UTC(2026, 6, 24, 15, 5),
+    Date.UTC(2026, 6, 24, 15, 10),
+    1,
+    1,
+    1_000,
+    2,
+    3,
+    observedAt,
+  ]);
+  assert.match(
+    db.batches[0][0].sql,
+    /ON CONFLICT\(fleet_id, node_session_id, window_start\) DO UPDATE/,
+  );
+  assert.match(db.batches[0][0].sql, /lease_active_ms = MAX\(/);
+  assert.match(db.batches[0][0].sql, /class_a_writes = MAX\(/);
+  assert.match(db.batches[0][0].sql, /class_b_reads = MAX\(/);
+});
+
+Deno.test("presence attribution comes from the authenticated agent", () => {
+  const source = new Headers({
+    "Authorization": "Bearer secret",
+    "X-Cells-Fleet": "spoofed-fleet",
+    "X-Cells-Version": "1.2.3",
+  });
+  const headers = presenceHeaders(
+    source,
+    {
+      instanceId: "installation-test",
+      fleetId: "authenticated-fleet",
+      environmentId: "environment-test",
+    },
+    "node-session-test",
+    "127.0.0.1:8080",
+    "127.0.0.1:8080",
+  );
+  assert.equal(headers.get("Authorization"), null);
+  assert.equal(headers.get("X-Cells-Fleet"), "authenticated-fleet");
+  assert.equal(headers.get("X-Cells-Installation"), "installation-test");
+  assert.equal(headers.get("X-Cells-Environment"), "environment-test");
+  assert.equal(headers.get("X-Cells-Node-Session"), "node-session-test");
+  assert.equal(headers.get("X-Cells-Version"), "1.2.3");
+});
+
+Deno.test("presence persists once per window plus a final disconnect sample", async () => {
+  const db = new FakeDb();
+  const socket = new FakeSocket(node());
+  const state = {
+    getWebSockets: () => [socket as unknown as WebSocket],
+  };
+  let now = Date.UTC(2026, 6, 24, 15, 7);
+  const presence = new FleetPresence(
+    state as unknown as DurableObjectState,
+    { DB: db as unknown as D1Database } as Env,
+    () => now,
+  );
+
+  await presence.webSocketMessage(
+    socket as unknown as WebSocket,
+    JSON.stringify({
+      serving: true,
+      owned_cells: 2,
+      lease: {
+        active: true,
+        active_cells: 2,
+        active_ms: 2_000,
+        class_a_writes: 4,
+        class_b_reads: 6,
+      },
+    }),
+  );
+  assert.equal(db.batches.length, 1);
+
+  await presence.webSocketMessage(
+    socket as unknown as WebSocket,
+    JSON.stringify({
+      lease: {
+        active_ms: 3_000,
+        class_a_writes: 5,
+        class_b_reads: 7,
+      },
+    }),
+  );
+  assert.equal(
+    db.batches.length,
+    1,
+    "ordinary presence pings in one window must not write D1",
+  );
+
+  now += 5 * 60 * 1000;
+  await presence.webSocketMessage(
+    socket as unknown as WebSocket,
+    JSON.stringify({
+      lease: {
+        active_ms: 4_000,
+        class_a_writes: 6,
+        class_b_reads: 8,
+      },
+    }),
+  );
+  assert.equal(db.batches.length, 2);
+
+  await presence.webSocketClose(socket as unknown as WebSocket);
+  assert.equal(db.batches.length, 3);
+  assert.equal(socket.closed, true);
+});
+
+Deno.test("lease-series failure does not fail presence or disconnect cleanup", async () => {
+  const socket = new FakeSocket(node());
+  const state = {
+    getWebSockets: () => [socket as unknown as WebSocket],
+  };
+  const presence = new FleetPresence(
+    state as unknown as DurableObjectState,
+    { DB: new FailingDb() as unknown as D1Database } as Env,
+  );
+
+  await presence.webSocketMessage(
+    socket as unknown as WebSocket,
+    JSON.stringify({ lease: { active_ms: 2_000 } }),
+  );
+  assert.ok(socket.sent.length > 0, "presence must still broadcast its advisory snapshot");
+  await presence.webSocketClose(socket as unknown as WebSocket);
+  assert.equal(socket.closed, true);
+});

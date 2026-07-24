@@ -1,6 +1,7 @@
 /// <reference path="../worker-configuration.d.ts" />
 
-interface NodeSession {
+export interface NodeSession {
+  fleetId: string;
   nodeSessionId: string;
   installationId: string;
   environmentId: string;
@@ -30,10 +31,15 @@ interface PresenceMessage {
   };
 }
 
+const LEASE_SAMPLE_WINDOW_MS = 5 * 60 * 1000;
+
 export class FleetPresence {
+  private lastPersistedWindowStart: number | null = null;
+
   constructor(
     private readonly state: DurableObjectState,
-    _env: Env,
+    private readonly env: Env,
+    private readonly clock: () => number = Date.now,
   ) {}
 
   async fetch(request: Request): Promise<Response> {
@@ -63,7 +69,7 @@ export class FleetPresence {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): void {
+  async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (typeof message !== "string" || message.length > 4096) return;
     const current = socket.deserializeAttachment() as NodeSession | null;
     if (!current) return;
@@ -104,18 +110,23 @@ export class FleetPresence {
           current.leaseClassBReads ?? 0,
           Number.MAX_SAFE_INTEGER,
         ),
-        updatedAt: Date.now(),
+        updatedAt: this.clock(),
       } satisfies NodeSession,
     );
     this.broadcastSnapshot();
+    await this.persistCurrentWindow();
   }
 
-  webSocketClose(socket: WebSocket): void {
+  async webSocketClose(socket: WebSocket): Promise<void> {
+    const node = socket.deserializeAttachment() as NodeSession | null;
+    await this.persistLeaseSamples(node ? [node] : []);
     socket.close();
     this.broadcastSnapshot();
   }
 
-  webSocketError(socket: WebSocket): void {
+  async webSocketError(socket: WebSocket): Promise<void> {
+    const node = socket.deserializeAttachment() as NodeSession | null;
+    await this.persistLeaseSamples(node ? [node] : []);
     socket.close(1011, "presence transport error");
     this.broadcastSnapshot();
   }
@@ -149,9 +160,37 @@ export class FleetPresence {
       }
     }
   }
+
+  private async persistCurrentWindow(): Promise<void> {
+    const now = this.clock();
+    const windowStart = leaseSampleWindowStart(now);
+    if (this.lastPersistedWindowStart === windowStart) return;
+    this.lastPersistedWindowStart = windowStart;
+    try {
+      await persistLeaseSamples(this.env.DB, this.snapshot(), now);
+    } catch (error) {
+      if (this.lastPersistedWindowStart === windowStart) {
+        this.lastPersistedWindowStart = null;
+      }
+      console.error("Could not persist advisory lease metrics", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  private async persistLeaseSamples(nodes: NodeSession[]): Promise<void> {
+    try {
+      await persistLeaseSamples(this.env.DB, nodes, this.clock());
+    } catch (error) {
+      console.error("Could not persist final advisory lease metrics", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
 }
 
 function decodeNode(headers: Headers): NodeSession {
+  const fleetId = requiredHeader(headers, "X-Cells-Fleet", 100);
   const nodeSessionId = requiredHeader(headers, "X-Cells-Node-Session", 100);
   const installationId = requiredHeader(headers, "X-Cells-Installation", 100);
   const environmentId = requiredHeader(headers, "X-Cells-Environment", 100);
@@ -160,6 +199,7 @@ function decodeNode(headers: Headers): NodeSession {
   const version = requiredHeader(headers, "X-Cells-Version", 80);
   const now = Date.now();
   return {
+    fleetId,
     nodeSessionId,
     installationId,
     environmentId,
@@ -176,6 +216,75 @@ function decodeNode(headers: Headers): NodeSession {
     leaseClassAWrites: 0,
     leaseClassBReads: 0,
   };
+}
+
+export function leaseSampleWindowStart(now: number): number {
+  if (!Number.isSafeInteger(now) || now < 0) {
+    throw new Error("lease sample time must be a non-negative integer");
+  }
+  return Math.floor(now / LEASE_SAMPLE_WINDOW_MS) * LEASE_SAMPLE_WINDOW_MS;
+}
+
+export async function persistLeaseSamples(
+  db: D1Database,
+  nodes: NodeSession[],
+  observedAt: number,
+): Promise<void> {
+  if (nodes.length === 0) return;
+  const windowStart = leaseSampleWindowStart(observedAt);
+  const windowEnd = windowStart + LEASE_SAMPLE_WINDOW_MS;
+  await db.batch(nodes.map((node) =>
+    db.prepare(
+      `INSERT INTO node_lease_samples (
+         fleet_id, environment_id, installation_id, node_session_id,
+         window_start, window_end, reported_active, reported_active_cells,
+         lease_active_ms, class_a_writes, class_b_reads, observed_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(fleet_id, node_session_id, window_start) DO UPDATE SET
+         environment_id = excluded.environment_id,
+         installation_id = excluded.installation_id,
+         window_end = excluded.window_end,
+         reported_active = CASE
+           WHEN excluded.observed_at >= node_lease_samples.observed_at
+             THEN excluded.reported_active
+           ELSE node_lease_samples.reported_active
+         END,
+         reported_active_cells = CASE
+           WHEN excluded.observed_at >= node_lease_samples.observed_at
+             THEN excluded.reported_active_cells
+           ELSE node_lease_samples.reported_active_cells
+         END,
+         lease_active_ms = MAX(
+           node_lease_samples.lease_active_ms,
+           excluded.lease_active_ms
+         ),
+         class_a_writes = MAX(
+           node_lease_samples.class_a_writes,
+           excluded.class_a_writes
+         ),
+         class_b_reads = MAX(
+           node_lease_samples.class_b_reads,
+           excluded.class_b_reads
+         ),
+         observed_at = MAX(
+           node_lease_samples.observed_at,
+           excluded.observed_at
+         )`,
+    ).bind(
+      node.fleetId,
+      node.environmentId,
+      node.installationId,
+      node.nodeSessionId,
+      windowStart,
+      windowEnd,
+      node.leaseActive ? 1 : 0,
+      node.leaseActiveCells,
+      node.leaseActiveMs,
+      node.leaseClassAWrites,
+      node.leaseClassBReads,
+      observedAt,
+    )
+  ));
 }
 
 function boundedCounter(value: unknown, fallback: number, maximum: number): number {

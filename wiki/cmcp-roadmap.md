@@ -605,8 +605,12 @@ Remove open-ended idle R2 write cost without moving safety into CMCP.
 - [x] Instrument each node's active lease time plus node-lease Class A writes
   and Class B reads, report them over the existing advisory fleet socket, and
   expose them on Nodes without adding request-path telemetry.
-- [ ] Aggregate and persist the per-node lease measurements into a
-  replay-safe per-fleet operational series.
+- [x] Aggregate and persist the per-node lease measurements into a
+  replay-safe per-fleet operational series. The per-fleet presence DO writes
+  five-minute cumulative samples keyed by fleet, node session, and window.
+  Monotonic `MAX` upserts make duplicate/restarted flushes replay-safe; normal
+  pings add no D1 write, while a final disconnect flush limits tail loss. The
+  series is advisory and cannot affect leases or ownership.
 - [x] Ship the lifecycle manager behind an off-by-default switch; first record
   proposed acquire/release decisions in shadow mode while the existing lease
   remains continuously held. `CELLS_LAZY_NODE_LEASE=shadow` observes and

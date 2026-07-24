@@ -2510,3 +2510,14 @@
   catch-up and partial failure, and migration `0007_r2_metering_cursor.sql`
   passes against the complete local database. Live R2 schema/lag measurement
   and reconciliation against a billing source remain release gates.
+- 2026-07-24 (Lease-cost operational series) Persisted the cumulative
+  node-lease counters already carried by each fleet's advisory socket into
+  five-minute D1 samples keyed by fleet, node session, and window. Monotonic
+  `MAX` upserts make DO restart, duplicate flush, and disconnect replay safe.
+  Presence messages within the same window cause no additional D1 write; a
+  final close/error flush captures the tail. The agent injects the
+  authenticated fleet identity before forwarding the socket, so clients cannot
+  choose attribution. Four deterministic tests cover attribution, counter
+  bindings, replay SQL, throttling, rollover, and final flush; migration
+  `0008_node_lease_samples.sql` passes locally. These samples remain advisory
+  and have no path back into bucket leases or cell ownership.
