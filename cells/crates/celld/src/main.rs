@@ -473,13 +473,6 @@ fn now_ms() -> i64 {
         .unwrap().as_millis() as i64
 }
 
-fn required_env(name: &str) -> anyhow::Result<String> {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("{name} is required to start celld"))
-}
-
 /// Durable Object namespace bindings from the deployed metadata.
 fn worker_do_bindings(manifest: &Manifest) -> Vec<(String, String)> {
     manifest.raw_metadata
