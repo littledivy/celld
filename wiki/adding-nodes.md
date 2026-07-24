@@ -221,6 +221,22 @@ region. Global pool: yes. Global durability: no, and do not imply it.
   partitioned node self-fences on lease loss, and two nodes racing to acquire
   the same released cell ([[deterministic-sim-testing]]).
 
+### Direct reachability diagnostic
+
+`celld diagnose --peer NODE_ID` distinguishes an advertised address from a
+verified peer. It validates the local listener, advertise address, and bucket;
+reads the selected live node lease; connects directly to its recorded address;
+and verifies a fresh Ed25519 challenge against the public key in that lease.
+The command never acquires a lease or writes cell ownership. Managed mode uses
+the cached installation and does not require CMCP to be reachable. Standalone
+mode accepts the ordinary `--no-control-plane --bucket ... [--endpoint ...]`
+flags and standard AWS credential chain.
+
+Loopback is reported as same-host-only, RFC1918/ULA as private-network scope,
+and neither is promoted to “peer reachable” without a successful direct probe.
+An idle lazy-lease node has no authoritative node record and therefore cannot
+be verified by this bucket-rooted probe until it owns a cell.
+
 ## Sources
 
 Inference over [[design-a-runtime]] (activation/proxy path, node leases),

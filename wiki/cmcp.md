@@ -299,6 +299,27 @@ For two physical machines on the same home LAN, use their LAN addresses instead
 of loopback and allow the celld port through the host firewall. For machines on
 different NATed networks, use their Tailscale/WireGuard addresses.
 
+Use the node-session ID shown on the Managed Control Plane Nodes page to verify
+the entire path without joining or changing ownership:
+
+```sh
+# Existing managed enrollment.
+celld diagnose --peer node_0123456789abcdef
+
+# Standalone/BYO bucket. AWS credentials use the normal credential chain.
+celld diagnose --no-control-plane --bucket s3://your-bucket \
+  --listen 127.0.0.1:0 --peer node_0123456789abcdef
+```
+
+The command temporarily binds the requested listener, validates the advertised
+address and bucket, reads the peer's live node lease, then sends a fresh direct
+challenge to the lease address. Each running node publishes an ephemeral
+Ed25519 public key in its authoritative lease and signs a domain-separated
+response. A valid signature proves that the process reached directly is the
+node authorized by that lease; CMCP presence alone never produces a successful
+peer result. The diagnostic performs no lease or ownership write. An idle node
+with lazy leases has no authoritative lease to probe until it activates a cell.
+
 The outbound CMCP WebSocket works through ordinary NAT, but **CMCP presence is
 not NAT traversal**. Seeing a node in the console does not prove another node
 can dial it. CMCP must label those states separately.

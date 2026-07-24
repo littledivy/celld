@@ -303,6 +303,7 @@ function managedBucket(
   server: Deno.HttpServer;
   requests: RecordedRequest[];
   readText(key: string): string | undefined;
+  keys(): string[];
 } {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
@@ -410,6 +411,9 @@ function managedBucket(
     readText(key: string): string | undefined {
       const object = objects.get(key);
       return object === undefined ? undefined : decoder.decode(object.body);
+    },
+    keys(): string[] {
+      return [...objects.keys()].sort();
     },
   };
 }
@@ -553,6 +557,9 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
   const standaloneRuntime = await Deno.makeTempDir({ prefix: "cells-parity-standalone-" });
   const onlineConfig = await Deno.makeTempDir({ prefix: "cells-parity-online-config-" });
   const onlineRuntime = await Deno.makeTempDir({ prefix: "cells-parity-online-runtime-" });
+  const onlineDiagnosticRuntime = await Deno.makeTempDir({
+    prefix: "cells-parity-online-diagnostic-",
+  });
   const offlineConfig = await Deno.makeTempDir({ prefix: "cells-parity-offline-config-" });
   const offlineRuntime = await Deno.makeTempDir({ prefix: "cells-parity-offline-runtime-" });
   const children: Deno.ChildProcess[] = [];
@@ -663,6 +670,48 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
         JSON.stringify(onlineRequests)
       }`,
     );
+    const onlineNodeKey = bucket.keys().find((key) => {
+      if (!key.startsWith("nodes/") || !key.endsWith(".json")) return false;
+      const record = bucket.readText(key);
+      return record !== undefined &&
+        JSON.parse(record).addr === `127.0.0.1:${onlinePort}`;
+    });
+    assert.ok(onlineNodeKey, "managed node must publish its authoritative lease");
+    const onlineNode = onlineNodeKey.slice("nodes/".length, -".json".length);
+    const controlRequestsBeforeDiagnostic = onlineRequests.length;
+    const diagnosed = await new Deno.Command(binary, {
+      args: [
+        "diagnose",
+        "--listen",
+        "127.0.0.1:0",
+        "--peer",
+        onlineNode,
+      ],
+      env: {
+        CELLD_CONFIG_DIR: onlineConfig,
+        TMPDIR: onlineDiagnosticRuntime,
+        AWS_EC2_METADATA_DISABLED: "true",
+        RUST_LOG: "error",
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    const diagnosticOutput = [
+      new TextDecoder().decode(diagnosed.stdout),
+      new TextDecoder().decode(diagnosed.stderr),
+    ].join("\n");
+    assert.equal(diagnosed.success, true, diagnosticOutput);
+    assert.match(
+      diagnosticOutput,
+      new RegExp(
+        `ok peer ${onlineNode} at 127\\.0\\.0\\.1:${onlinePort} \\(signed direct probe\\)`,
+      ),
+    );
+    assert.equal(
+      onlineRequests.length,
+      controlRequestsBeforeDiagnostic,
+      "managed diagnostics must use the cached installation and stay off CMCP",
+    );
     online.kill("SIGTERM");
     await online.status;
     const onlineLogText = await onlineLogs;
@@ -714,6 +763,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
         standaloneRuntime,
         onlineConfig,
         onlineRuntime,
+        onlineDiagnosticRuntime,
         offlineConfig,
         offlineRuntime,
       ],
@@ -1097,6 +1147,39 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       routable,
       { ok: true, body: objectBody },
       "a routable peer must proxy to the live owner",
+    );
+
+    const diagnosed = await new Deno.Command(binary, {
+      args: [
+        "diagnose",
+        "--no-control-plane",
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        "127.0.0.1:0",
+        "--peer",
+        ownerNode,
+      ],
+      env: commonEnvironment,
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    const diagnosticOutput = [
+      new TextDecoder().decode(diagnosed.stdout),
+      new TextDecoder().decode(diagnosed.stderr),
+    ].join("\n");
+    assert.equal(diagnosed.success, true, diagnosticOutput);
+    assert.match(diagnosticOutput, /ok bucket s3:\/\/managed-test/);
+    assert.match(
+      diagnosticOutput,
+      new RegExp(`ok peer ${ownerNode} at 127\\.0\\.0\\.1:${portA} \\(signed direct probe\\)`),
+    );
+    assert.equal(
+      bucket.readText(ownershipKey),
+      ownershipBefore,
+      "connectivity diagnostics must not change cell ownership",
     );
 
     owner.kill("SIGKILL");

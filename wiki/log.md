@@ -2530,6 +2530,22 @@
   access reports the revocation and continues serving. This preserves the
   outage boundary while giving the CLI and future diagnostics a stable
   vocabulary.
+- 2026-07-24 (Signed peer diagnostics) Added `celld diagnose` on the shared
+  managed/standalone settings path. Each process generates an ephemeral
+  Ed25519 key and publishes only its public key in the authoritative node
+  lease. A requested peer must answer a fresh domain-separated challenge at
+  the lease address, binding node ID, address, and nonce; presence is never
+  treated as proof. The command validates listener binding, advertise scope,
+  and bucket access but starts no replication, node lease, or ownership work.
+  The black-box matrix verifies managed diagnostics make zero CMCP requests,
+  standalone diagnostics use the BYO bucket path, and cell ownership is
+  byte-identical before and after the probe. Public commit `13c511a` passed
+  workspace tests, strict Clippy, 202 private runtime tests, the three-mode
+  process matrix, and 300,000 simulator schedules without a violation.
+  Fixed-host interleaved measurements found candidate RPS deltas of +1.8%
+  (hello), +1.6% (direct DO), +6.8% (small JSON), and +0.6% (large JSON), with
+  zero candidate bucket operations during load. The per-process signer lives
+  outside the hot runtime context; only the explicit probe route accesses it.
 - 2026-07-24 (R2 binding scope enforced in the runtime) Removed celld's
   filesystem-backed R2 shim; the runtime now matches the standing scope call
   ([[scope-beyond-do]]: R2 out, definitively). The shim stored objects in a

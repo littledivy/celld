@@ -197,6 +197,10 @@ As of 2026-07-24:
 - `--bucket`, `--endpoint`, `--region`, `--script`, `--listen`, and
   `--advertise` feed the standalone path, using the standard AWS credential
   chain;
+- `celld diagnose [--peer NODE_ID]` reuses the same managed or standalone
+  storage settings to validate the listener, advertise scope, bucket, and
+  direct signed peer identity without starting replication, acquiring a node
+  lease, or changing cell ownership;
 - one hibernating presence DO exists per fleet. Deployment notifications use
   that socket, with a durable low-frequency D1 poll as fallback;
 - cached managed starts read the deployment and storage directly from the

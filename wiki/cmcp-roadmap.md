@@ -311,8 +311,11 @@ credential chain and does not persist a general celld configuration file.
   is exhausted.
 - [x] Add explicit `--listen` and `--advertise` flags for production. An
   explicit listen conflict fails; it never silently selects another port.
-- [ ] Never infer that a loopback or private address observed by CMCP is
-  reachable by peers on another machine.
+- [x] Never infer that a loopback or private address observed by CMCP is
+  reachable by peers on another machine. Presence stores and displays the
+  address as advisory data with peer status `Not probed`; runtime routing reads
+  owner addresses only from authoritative bucket leases. Diagnostics label
+  loopback/private scope explicitly and require a direct signed challenge.
 - [x] Use `--script NAME` as the explicit standalone deployment selector.
 - [x] Retain existing environment variables as compatibility overrides with a
   documented precedence order.
@@ -321,9 +324,15 @@ credential chain and does not persist a general celld configuration file.
   lease, replication, alarm, or serving tasks.
 - [x] Do not save standalone flags automatically. Repeated standalone starts
   remain explicit and reproducible from their invocation/service definition.
-- [ ] Add a diagnostic command that checks bucket access, listen binding,
+- [x] Add a diagnostic command that checks bucket access, listen binding,
   advertised-address validity, and direct signed peer reachability without
-  changing ownership.
+  changing ownership. `celld diagnose` uses an existing managed enrollment, or
+  the normal `--no-control-plane --bucket ...` flags, without requiring a
+  deployment selector. Repeated `--peer NODE_ID` probes read the live node
+  lease, connect directly to its advertised address, and verify a fresh
+  Ed25519 challenge against the public key in that lease. The process matrix
+  covers managed and standalone diagnostics, zero managed control requests,
+  and byte-identical cell ownership before and after the probe.
 
 ### Exit gate
 
@@ -334,6 +343,33 @@ credential chain and does not persist a general celld configuration file.
 - CLI parsing, precedence, conflict handling, and redaction have unit tests.
 - A single node behind NAT can enroll and serve local/LAN requests without an
   inbound CMCP connection.
+
+### Signed-peer diagnostic gate record
+
+Public `cells` commit `13c511a` passed the 2026-07-24 gate. The fixed host used
+Deno 2.9.4 and Bun 1.3.14 anchors of 152.4k and 123.6k RPS. Results below are
+the median of interleaved baseline/candidate runs against public parent
+`a1695d2`; hello and large JSON use 30-second samples, and the other paths use
+15-second samples with 20 connections.
+
+| path | parent → candidate RPS | candidate / Deno · Bun | p50 · p99 · max | idle · peak RSS | bucket ops during load |
+| --- | --- | --- | --- | --- | --- |
+| hello | 56.0k → 57.0k (+1.8%) | 37.4% · 46.1% | 0.311 · 1.04 · 9.03 ms | 38.6 · 59.7 MB | 0 |
+| direct Durable Object | 32.2k → 32.8k (+1.6%) | 21.5% · 26.5% | 0.518 · 1.71 · 8.90 ms | 43.2 · 62.6 MB | 0 |
+| small JSON | 20.0k → 21.3k (+6.8%) | 14.0% · 17.2% | 0.819 · 2.23 · 18.67 ms | 52.1 · 64.3 MB | 0 |
+| large JSON | 3.57k → 3.59k (+0.6%) | 2.36% · 2.91% | 5.08 · 9.65 · 40.81 ms | 55.6 · 67.0 MB | 0 |
+
+The node-lease payload gained one public key but no new operation or cadence.
+The private matrix still proves zero lazy-idle node-lease writes, acquisition
+before the first active request is served, and no renewal after final-cell
+hibernation. The exact commit also passed public workspace tests and strict
+Clippy, 202 private runtime tests (two explicitly ignored), the three-mode
+process matrix, and 300,000 simulator schedules with zero violations.
+
+Feature state: the command runs only when an operator invokes `celld diagnose`;
+its probe neither supplies routing hints nor changes lease or ownership state.
+Rollback is a revert of `13c511a`. Older readers ignore the added lease field,
+and an older node simply cannot satisfy a signed diagnostic until upgraded.
 
 ## Milestone 2 — managed provisioning vertical slice
 
