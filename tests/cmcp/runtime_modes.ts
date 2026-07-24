@@ -59,6 +59,171 @@ async function waitForExit(
   }
 }
 
+async function credentialLifecycleCommands(): Promise<void> {
+  const requests: Array<{
+    pathname: string;
+    authorization: string | null;
+    body: Record<string, unknown>;
+  }> = [];
+  const control = localServer(async (request) => {
+    const pathname = new URL(request.url).pathname;
+    const authorization = request.headers.get("Authorization");
+    const body = await request.json().catch(() => ({})) as Record<string, unknown>;
+    requests.push({ pathname, authorization, body });
+    if (pathname === "/api/agent/credentials/next") {
+      if (authorization === "Bearer revoked-control-token") {
+        return Response.json({ error: "unauthorized" }, { status: 401 });
+      }
+      assert.equal(authorization, "Bearer old-control-token");
+      return Response.json({
+        status: "rotation_pending",
+        credential_handoff_id: "rotate_process_integration_v2",
+        credential_version: 2,
+        instance_token: "new-control-token",
+        bucket: "managed-test",
+        endpoint: "http://127.0.0.1:9000",
+        region: "auto",
+        access_key_id: "new-access-key",
+        secret_access_key: "new-storage-secret",
+      });
+    }
+    if (pathname === "/api/agent/credentials/ack") {
+      assert.equal(authorization, "Bearer new-control-token");
+      assert.deepEqual(body, {
+        handoff_id: "rotate_process_integration_v2",
+      });
+      return Response.json({ ok: true });
+    }
+    if (pathname === "/api/agent/credentials/revoke") {
+      assert.equal(authorization, "Bearer new-control-token");
+      assert.deepEqual(body, {
+        installation_id: "inst_process_lifecycle",
+      });
+      return Response.json({ ok: true });
+    }
+    return Response.json({ error: "not_found" }, { status: 404 });
+  });
+  const configDirectory = await Deno.makeTempDir({ prefix: "cells-credential-lifecycle-" });
+  const revokedDirectory = await Deno.makeTempDir({ prefix: "cells-revoked-credential-" });
+  const baseConfig = {
+    version: 1,
+    credential_version: 1,
+    fleet_id: "fleet-process-integration",
+    environment_id: "environment-process-integration",
+    control_url: origin(control),
+    environment: "prod",
+    script_name: "hello",
+    storage: {
+      bucket: "managed-test",
+      endpoint: "http://127.0.0.1:9000",
+      region: "auto",
+      access_key_id: "old-access-key",
+      secret_access_key: "old-storage-secret",
+    },
+  };
+  await Deno.writeTextFile(
+    `${configDirectory}/cloud.json`,
+    JSON.stringify({
+      ...baseConfig,
+      installation_id: "inst_process_lifecycle",
+      installation_token: "old-control-token",
+    }),
+  );
+  await Deno.writeTextFile(
+    `${revokedDirectory}/cloud.json`,
+    JSON.stringify({
+      ...baseConfig,
+      installation_id: "inst_revoked_process",
+      installation_token: "revoked-control-token",
+    }),
+  );
+
+  try {
+    const refreshed = await new Deno.Command(binary, {
+      args: ["credentials", "refresh"],
+      env: {
+        CELLD_CONFIG_DIR: configDirectory,
+        RUST_LOG: "error",
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(
+      refreshed.success,
+      true,
+      new TextDecoder().decode(refreshed.stderr),
+    );
+    const config = JSON.parse(
+      await Deno.readTextFile(`${configDirectory}/cloud.json`),
+    );
+    assert.equal(config.credential_version, 2);
+    assert.equal(config.installation_token, "new-control-token");
+    assert.equal(config.storage.access_key_id, "new-access-key");
+    assert.equal(config.storage.secret_access_key, "new-storage-secret");
+    assert.equal(config.credential_handoff_id, null);
+    assert.equal(config.previous_credential, null);
+
+    const disconnected = await new Deno.Command(binary, {
+      args: ["disconnect", "--yes"],
+      env: {
+        CELLD_CONFIG_DIR: configDirectory,
+        RUST_LOG: "error",
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(
+      disconnected.success,
+      true,
+      new TextDecoder().decode(disconnected.stderr),
+    );
+    await assert.rejects(
+      Deno.stat(`${configDirectory}/cloud.json`),
+      Deno.errors.NotFound,
+    );
+    const archives = [];
+    for await (const entry of Deno.readDir(configDirectory)) {
+      if (entry.name.startsWith("cloud.json.disconnected-")) {
+        archives.push(entry.name);
+      }
+    }
+    assert.equal(archives.length, 1);
+
+    const revoked = await new Deno.Command(binary, {
+      args: ["credentials", "refresh"],
+      env: {
+        CELLD_CONFIG_DIR: revokedDirectory,
+        RUST_LOG: "error",
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(revoked.success, false);
+    assert.match(
+      new TextDecoder().decode(revoked.stderr),
+      /installation credential is revoked/,
+    );
+    assert.equal(
+      JSON.parse(await Deno.readTextFile(`${revokedDirectory}/cloud.json`))
+        .installation_token,
+      "revoked-control-token",
+      "a rejected refresh must not destroy the local recovery record",
+    );
+
+    assert.deepEqual(
+      requests.map((request) => request.pathname),
+      [
+        "/api/agent/credentials/next",
+        "/api/agent/credentials/ack",
+        "/api/agent/credentials/revoke",
+        "/api/agent/credentials/next",
+      ],
+    );
+  } finally {
+    await stop([], [control], [configDirectory, revokedDirectory]);
+  }
+}
+
 async function standaloneNeverContactsControlPlane(): Promise<void> {
   const controlRequests: RecordedRequest[] = [];
   const bucketRequests: RecordedRequest[] = [];
@@ -295,6 +460,215 @@ async function waitForNewDemoPort(existing: Set<number>): Promise<number> {
   throw new Error("managed node did not open a new demo port");
 }
 
+async function waitForBody(port: number, expectedBody: string): Promise<void> {
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/`, {
+        signal: AbortSignal.timeout(200),
+      });
+      if (await response.text() === expectedBody) return;
+    } catch {
+      // Startup has not bound and loaded the deployment yet.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`runtime on port ${port} did not serve the expected Worker`);
+}
+
+function availableLoopbackPort(): number {
+  const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  const port = (listener.addr as Deno.NetAddr).port;
+  listener.close();
+  return port;
+}
+
+async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
+  const expectedBody = `mode-parity-${crypto.randomUUID()}`;
+  const source = `export default { fetch() { return new Response(${
+    JSON.stringify(expectedBody)
+  }); } };`;
+  const bucket = managedBucket(source);
+  const offlineRequests: RecordedRequest[] = [];
+  const offlineControl = localServer((request) => {
+    offlineRequests.push({
+      method: request.method,
+      pathname: new URL(request.url).pathname,
+    });
+    return new Response(null, { status: 503 });
+  });
+  let onlinePresenceConnections = 0;
+  const onlineRequests: RecordedRequest[] = [];
+  const onlineControl = localServer((request) => {
+    const pathname = new URL(request.url).pathname;
+    onlineRequests.push({ method: request.method, pathname });
+    assert.equal(
+      request.headers.get("Authorization"),
+      "Bearer installation-secret",
+    );
+    if (
+      pathname === "/api/agent/presence" &&
+      request.headers.get("Upgrade")?.toLowerCase() === "websocket"
+    ) {
+      const { socket, response } = Deno.upgradeWebSocket(request);
+      socket.onopen = () => onlinePresenceConnections++;
+      return response;
+    }
+    if (
+      pathname === "/api/agent/commands/next" &&
+      request.method === "POST"
+    ) {
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({ error: "not_found" }, { status: 404 });
+  });
+  const standaloneRuntime = await Deno.makeTempDir({ prefix: "cells-parity-standalone-" });
+  const onlineConfig = await Deno.makeTempDir({ prefix: "cells-parity-online-config-" });
+  const onlineRuntime = await Deno.makeTempDir({ prefix: "cells-parity-online-runtime-" });
+  const offlineConfig = await Deno.makeTempDir({ prefix: "cells-parity-offline-config-" });
+  const offlineRuntime = await Deno.makeTempDir({ prefix: "cells-parity-offline-runtime-" });
+  const children: Deno.ChildProcess[] = [];
+
+  const writeManagedConfig = async (
+    directory: string,
+    installationId: string,
+    controlUrl: string,
+  ) => {
+    await Deno.writeTextFile(
+      `${directory}/cloud.json`,
+      JSON.stringify({
+        version: 1,
+        installation_id: installationId,
+        installation_token: "installation-secret",
+        credential_version: 1,
+        fleet_id: "fleet-parity-integration",
+        environment_id: "environment-parity-integration",
+        control_url: controlUrl,
+        environment: "prod",
+        script_name: "hello",
+        storage: {
+          bucket: "managed-test",
+          endpoint: origin(bucket.server),
+          region: "auto",
+          access_key_id: "managed-access",
+          secret_access_key: "managed-secret",
+        },
+      }),
+    );
+  };
+  await writeManagedConfig(
+    onlineConfig,
+    "inst_parity_online",
+    origin(onlineControl),
+  );
+  await writeManagedConfig(
+    offlineConfig,
+    "inst_parity_offline",
+    origin(offlineControl),
+  );
+
+  const commonEnvironment = {
+    LITESTREAM_BIN: "true",
+    CELLS_WORKERS: "1",
+    CELLS_TTL_MS: "60000",
+    CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+    AWS_EC2_METADATA_DISABLED: "true",
+    RUST_LOG: "error",
+  };
+  try {
+    const standalonePort = availableLoopbackPort();
+    const standalone = new Deno.Command(binary, {
+      args: [
+        "--no-control-plane",
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--script",
+        "hello",
+        "--listen",
+        `127.0.0.1:${standalonePort}`,
+      ],
+      env: {
+        ...commonEnvironment,
+        TMPDIR: standaloneRuntime,
+        AWS_ACCESS_KEY_ID: "standalone-access",
+        AWS_SECRET_ACCESS_KEY: "standalone-secret",
+        AWS_REGION: "auto",
+      },
+      stdout: "null",
+      stderr: "inherit",
+    }).spawn();
+    children.push(standalone);
+    await waitForBody(standalonePort, expectedBody);
+    standalone.kill("SIGTERM");
+    await standalone.status;
+
+    const beforeOnline = await listeningDemoPorts();
+    const online = new Deno.Command(binary, {
+      env: {
+        ...commonEnvironment,
+        CELLD_CONFIG_DIR: onlineConfig,
+        TMPDIR: onlineRuntime,
+      },
+      stdout: "null",
+      stderr: "inherit",
+    }).spawn();
+    children.push(online);
+    const onlinePort = await waitForNewDemoPort(beforeOnline);
+    await waitForBody(onlinePort, expectedBody);
+    const presenceDeadline = Date.now() + 5_000;
+    while (
+      onlinePresenceConnections === 0 &&
+      Date.now() < presenceDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(
+      onlinePresenceConnections > 0,
+      `managed-online mode must establish its advisory presence connection; requests=${
+        JSON.stringify(onlineRequests)
+      }`,
+    );
+    online.kill("SIGTERM");
+    await online.status;
+
+    const beforeOffline = await listeningDemoPorts();
+    const offline = new Deno.Command(binary, {
+      env: {
+        ...commonEnvironment,
+        CELLD_CONFIG_DIR: offlineConfig,
+        TMPDIR: offlineRuntime,
+      },
+      stdout: "null",
+      stderr: "inherit",
+    }).spawn();
+    children.push(offline);
+    const offlinePort = await waitForNewDemoPort(beforeOffline);
+    await waitForBody(offlinePort, expectedBody);
+    assert.ok(
+      offlineRequests.length > 0,
+      "managed-offline mode must attempt but not depend on CMCP",
+    );
+    assert.ok(
+      onlineRequests.some((request) => request.pathname === "/api/agent/presence"),
+      "managed-online mode must exercise the advisory channel",
+    );
+  } finally {
+    await stop(
+      children,
+      [offlineControl, onlineControl, bucket.server],
+      [
+        standaloneRuntime,
+        onlineConfig,
+        onlineRuntime,
+        offlineConfig,
+        offlineRuntime,
+      ],
+    );
+  }
+}
+
 async function twoCachedManagedNodesStartWhileControlIsUnavailable(): Promise<void> {
   const uniqueBody = `managed-offline-${crypto.randomUUID()}`;
   const source = `export default { fetch() { return new Response(${
@@ -503,6 +877,8 @@ async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
 }
 
 await standaloneNeverContactsControlPlane();
+await credentialLifecycleCommands();
+await sameWorkerServesAcrossRuntimeModes();
 await twoCachedManagedNodesStartWhileControlIsUnavailable();
 await lazyIdleNodeStopsAuthoritativeLeaseWrites();
 console.log("CMCP/standalone runtime mode matrix passed");

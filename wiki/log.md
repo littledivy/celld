@@ -2478,3 +2478,16 @@
   proves delivery/cleanup exclusion, rotation retry, provider-finalization
   failure, revocation, and audit idempotency. Provider-real failure injection
   and the full runtime parity matrix remain open release gates.
+- 2026-07-24 (CMCP three-mode process gate) Extended the required black-box
+  harness with one Worker and bucket fixture executed through standalone,
+  managed-online, and managed-offline configuration. All three must serve the
+  identical deployment; standalone still makes zero control requests,
+  managed-offline serves after advisory failures, and managed-online must open
+  a real presence WebSocket. The new gate found that celld's hand-built
+  WebSocket request omitted the mandatory handshake headers, so presence had
+  never reached the Worker even while deployment polling succeeded. The public
+  client now builds the handshake through tungstenite's request constructor,
+  with a focused header regression. The same process gate also exercises
+  credential refresh, acknowledgement, disconnect, archive, and revoked-token
+  failure. Full ownership/alarm/replication/crash/WebSocket semantic
+  parameterization remains open.

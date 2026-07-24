@@ -494,6 +494,11 @@ Turn the architectural boundary into an executable contract.
   - standalone/BYO bucket;
   - CMCP-provisioned bucket with CMCP reachable;
   - CMCP-provisioned bucket with CMCP blocked.
+  - [x] One shared process-level Worker/bucket fixture now starts and serves
+    through all three configuration modes. Managed-online must complete a real
+    advisory WebSocket handshake; managed-offline must attempt CMCP yet serve
+    the identical Worker directly from the bucket. The deeper semantic suites
+    below still need the same parameterization.
 - [ ] Run the same ownership, fencing, alarms, replication, crash recovery,
   WebSocket, and Workerd-derived compatibility suites against both storage
   origins.
@@ -507,6 +512,10 @@ Turn the architectural boundary into an executable contract.
   second-machine enrollment, credential rotation, and revoked-credential
   cases.
   - [x] Cached cold-offline start and two repeated local node processes.
+  - [x] Process-level two-phase credential rotation, explicit disconnect, and
+    revoked-credential failure. The gate verifies the on-disk replacement,
+    provider acknowledgement, revoke-before-archive sequence, and that a
+    rejected refresh preserves the local recovery record.
 - [x] Model managed presence as delayed, missing, duplicated, and incorrect in
   the private deterministic simulator.
 - [x] Assert that no presence input can change ownership or fencing outcomes.
