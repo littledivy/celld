@@ -35,6 +35,26 @@ fn cancellation_request_ids_are_unique_and_lossless_across_the_js_http_boundary(
     assert_eq!(request_id_string(first).len(), 32);
 }
 
+/// Resolve a route for `scope`: exact match, then a per-class wildcard
+/// (`Class:*`) for callers that cannot know the hashed id ahead of time, then
+/// the global wildcard. Shared by the fetch and RPC routers — they had
+/// diverged, so a class-wildcard route worked for `fetch()` but not for an
+/// RPC method on the same object.
+fn resolve_test_route(
+    routes: &HashMap<String, std::sync::mpsc::Sender<CellJob>>,
+    scope: &str,
+) -> Option<std::sync::mpsc::Sender<CellJob>> {
+    if let Some(route) = routes.get(scope) {
+        return Some(route.clone());
+    }
+    if let Some((class, _)) = scope.split_once(':') {
+        if let Some(route) = routes.get(&format!("{class}:*")) {
+            return Some(route.clone());
+        }
+    }
+    routes.get("*").cloned()
+}
+
 pub(super) fn install_test_routes() {
     INSTALL_TEST_ROUTES.call_once(|| {
         let (do_sender, mut do_receiver) =
@@ -43,18 +63,7 @@ pub(super) fn install_test_routes() {
         std::thread::spawn(move || {
             while let Some(request) = do_receiver.blocking_recv() {
                 let routes = test_routes().lock().unwrap();
-                // Exact scope, then a per-class wildcard (`Class:*`) for
-                // callers that cannot know the hashed id ahead of time, then
-                // the global wildcard.
-                let class_route = request
-                    .scope
-                    .split_once(':')
-                    .map(|(class, _)| format!("{class}:*"));
-                let route = routes
-                    .get(&request.scope)
-                    .or_else(|| class_route.as_ref().and_then(|k| routes.get(k)))
-                    .or_else(|| routes.get("*"))
-                    .cloned();
+                let route = resolve_test_route(&routes, &request.scope);
                 drop(routes);
                 let Some(route) = route else {
                     let _ = request
@@ -91,10 +100,7 @@ pub(super) fn install_test_routes() {
         std::thread::spawn(move || {
             while let Some(request) = rpc_receiver.blocking_recv() {
                 let routes = test_routes().lock().unwrap();
-                let route = routes
-                    .get(&request.scope)
-                    .or_else(|| routes.get("*"))
-                    .cloned();
+                let route = resolve_test_route(&routes, &request.scope);
                 drop(routes);
                 let Some(route) = route else {
                     let _ = request

@@ -31,6 +31,12 @@ const __groups = () => Object.keys(__selfExports).filter((name) => {
 export class SuiteDO {
   constructor(ctx) { this.ctx = ctx; }
   groups() { return __groups(); }
+  // The actor scope a binding+name resolves to, so the harness can open that
+  // Durable Object's database on the isolate's own thread (the registry is
+  // thread-local, so opening it anywhere else is invisible).
+  doScope(binding, name) {
+    return __cell.env[binding].idFromName(name)._scope();
+  }
   async runGroup(name) {
     try {
       // The real env and an execution context: suites reach for bindings and
@@ -118,6 +124,9 @@ struct SuiteBindings {
     /// `[[services]]` as (binding, target script, entrypoint). Suites bind
     /// themselves, so the target script is always the suite's own.
     services: Vec<(String, String, Option<String>)>,
+    /// (binding, id name) pairs the suite instantiates, so their databases can
+    /// be opened before the groups run.
+    do_instances: Vec<(String, String)>,
 }
 
 /// Load one vendored suite and run every exported group.
@@ -185,6 +194,28 @@ fn run_suite_with(
         }
     }
     let receiver = route_receiver;
+    let mut suite_databases: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for (binding, id_name) in &extra.do_instances {
+        let args = serde_json::to_string(&[binding, id_name]).unwrap();
+        let raw = worker
+            .as_mut()
+            .unwrap()
+            .dispatch_rpc(&scope, "doScope", &args, &receiver)
+            .expect("resolve suite actor scope");
+        let actor_scope: String =
+            serde_json::from_str(&raw).expect("actor scope is JSON");
+        let actor_path = std::env::temp_dir().join(format!(
+            "cells-suite-do-{}-{sequence}-{binding}.sqlite",
+            std::process::id(),
+        ));
+        storage::open(
+            &actor_scope,
+            actor_path.to_str().expect("temporary path is UTF-8"),
+        )
+        .expect("open suite actor database");
+        suite_databases.push((actor_scope, actor_path));
+    }
+
     let names: Vec<String> = serde_json::from_str(
         &worker
             .as_mut()
@@ -224,6 +255,10 @@ fn run_suite_with(
         for class in &extra.do_classes {
             routes.remove(&format!("{class}:*"));
         }
+    }
+    for (actor_scope, actor_path) in &suite_databases {
+        storage::close(actor_scope);
+        let _ = std::fs::remove_file(actor_path);
     }
     storage::close(&scope);
     let _ = std::fs::remove_file(&path);
