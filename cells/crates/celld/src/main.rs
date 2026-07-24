@@ -430,10 +430,25 @@ enum CellRoute {
     Remote(String),
 }
 
+const DURABLE_OBJECT_ROUTING_ERROR_MARKER: &str = "__CELLS_DO_ROUTING_ERROR__:";
 const REMOTE_ABORT_TTL: Duration = Duration::from_secs(600);
 
 fn prune_remote_aborts(aborts: &mut HashMap<js::RequestId, std::time::Instant>) {
     aborts.retain(|_, created| created.elapsed() < REMOTE_ABORT_TTL);
+}
+
+fn owner_unreachable(
+    scope: &str,
+    owner: &str,
+    source: reqwest::Error,
+) -> anyhow::Error {
+    let detail = serde_json::json!({
+        "scope": scope,
+        "owner": owner,
+    });
+    anyhow::Error::new(source).context(format!(
+        "{DURABLE_OBJECT_ROUTING_ERROR_MARKER}{detail}",
+    ))
 }
 
 struct HostWebSocketGuard {
@@ -1020,7 +1035,12 @@ async fn proxy(http: &reqwest::Client, addr: &str, scope: &str, name: Option<&st
         "headers": headers,
         "requestId": request_id,
     }).to_string();
-    let r = http.post(format!("http://{addr}/__do/{scope}")).body(b).send().await?;
+    let r = http
+        .post(format!("http://{addr}/__do/{scope}"))
+        .body(b)
+        .send()
+        .await
+        .map_err(|error| owner_unreachable(scope, addr, error))?;
     let status = r.status().as_u16();
     let streamed = r
         .headers()
@@ -1072,7 +1092,8 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str, a
             });
             let r = cx.http.post(format!("http://{addr}/__rpc/{scope}"))
                 .header("content-type", "application/json")
-                .body(body.to_string()).send().await?;
+                .body(body.to_string()).send().await
+                .map_err(|error| owner_unreachable(scope, &addr, error))?;
             if !r.status().is_success() {
                 cx.owner_cache.lock().unwrap().remove(scope);
                 anyhow::bail!("{}", r.text().await.unwrap_or_else(|_| "remote RPC failed".into()));
@@ -1740,7 +1761,12 @@ async fn async_main() -> anyhow::Result<()> {
         delete_all_deletes_alarm,
     ).with_services(services.clone()));
     let cx = Arc::new(Ctx {
-        c: c.clone(), repl: repl.clone(), http: reqwest::Client::new(),
+        c: c.clone(),
+        repl: repl.clone(),
+        http: reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .build()
+            .context("build peer HTTP client")?,
         registry: Mutex::new(HashMap::new()), epochs: Mutex::new(HashMap::new()),
         owner_cache: Mutex::new(HashMap::new()), remote_aborts: Mutex::new(HashMap::new()),
         activating: Mutex::new(HashMap::new()),

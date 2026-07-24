@@ -5194,6 +5194,30 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         }
         _scope() { return this._className + ":" + this._value; }
       }
+      globalThis.DurableObjectRoutingError = class DurableObjectRoutingError
+        extends Error {
+        constructor(detail = {}) {
+          super("The Durable Object owner is currently unreachable");
+          this.name = "DurableObjectRoutingError";
+          this.code = "owner_unreachable";
+          this.retryable = true;
+          if (typeof detail.scope === "string") this.scope = detail.scope;
+          if (typeof detail.owner === "string") this.owner = detail.owner;
+        }
+      };
+      const __durableObjectRoutingError = (error) => {
+        const marker = "__CELLS_DO_ROUTING_ERROR__:";
+        const message = String(error && error.message || error);
+        const offset = message.indexOf(marker);
+        if (offset < 0) return null;
+        try {
+          return new DurableObjectRoutingError(
+            JSON.parse(message.slice(offset + marker.length)),
+          );
+        } catch {
+          return new DurableObjectRoutingError();
+        }
+      };
       class DurableObjectState {
         constructor(scope) {
           this._scope = scope;
@@ -5487,6 +5511,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               try {
                 return await operation();
               } catch (error) {
+                const routingError = __durableObjectRoutingError(error);
+                if (routingError !== null) throw routingError;
                 const message = String(error && error.message || error);
                 const marker = [abortMarker, processExitMarker]
                   .find((candidate) => message.includes(candidate));
@@ -6835,6 +6861,81 @@ mod smoke_tests {
         let _ = std::fs::remove_file(format!("{path}-shm"));
     }
 
+    #[test]
+    fn raw_v8_durable_object_routing_error_surface() {
+        init_engine_for_tests();
+        asyncrt::init();
+        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+        let scope = format!("RoutingErrorDO:{sequence}");
+        let path = std::env::temp_dir().join(format!(
+            "cells-public-routing-error-{}-{sequence}.sqlite",
+            std::process::id(),
+        ));
+        storage::open(&scope, path.to_str().expect("temporary path is UTF-8"))
+            .expect("open routing-error database");
+        let script = r#"
+          export class RoutingErrorDO {
+            probe() {
+              const marker = "__CELLS_DO_ROUTING_ERROR__:";
+              const error = __durableObjectRoutingError(new Error(
+                marker + JSON.stringify({
+                  scope: "RoutingErrorDO:abc",
+                  owner: "10.0.0.1:8080",
+                }),
+              ));
+              return {
+                instance: error instanceof DurableObjectRoutingError,
+                name: error.name,
+                code: error.code,
+                retryable: error.retryable,
+                message: error.message,
+                scope: error.scope,
+                owner: error.owner,
+              };
+            }
+          }
+          export default { fetch() { return new Response("ok"); } };
+        "#;
+        let mut worker = Worker::load(
+            script,
+            "routing-error-script",
+            &["RoutingErrorDO".to_string()],
+            &[("NS".to_string(), "RoutingErrorDO".to_string())],
+            &[],
+            None,
+            &[],
+            std::slice::from_ref(&scope),
+            "test-node",
+            &[],
+            false,
+        )
+        .expect("load routing-error worker");
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        let got: serde_json::Value = serde_json::from_str(
+            &worker
+                .dispatch_rpc(&scope, "probe", "[]", &receiver)
+                .expect("dispatch routing-error probe"),
+        )
+        .expect("routing-error probe is JSON");
+        assert_eq!(got["instance"], true);
+        assert_eq!(got["name"], "DurableObjectRoutingError");
+        assert_eq!(got["code"], "owner_unreachable");
+        assert_eq!(got["retryable"], true);
+        assert_eq!(
+            got["message"],
+            "The Durable Object owner is currently unreachable",
+        );
+        assert_eq!(got["scope"], "RoutingErrorDO:abc");
+        assert_eq!(got["owner"], "10.0.0.1:8080");
+
+        drop(worker);
+        storage::close(&scope);
+        let _ = std::fs::remove_file(&path);
+        let path = path.to_string_lossy();
+        let _ = std::fs::remove_file(format!("{path}-wal"));
+        let _ = std::fs::remove_file(format!("{path}-shm"));
+    }
+
     /// A service-binding caller that disconnects must reach the *target's*
     /// `request.signal`, so a hanging handler stops instead of running to
     /// completion. Proven by timing: the handler would otherwise sit on a five
@@ -7920,8 +8021,6 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>,
     }
     Ok(HttpResponse { status, body, stream, headers, ws })
 }
-
-
 
 
 
