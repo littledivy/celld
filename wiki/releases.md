@@ -112,7 +112,7 @@ The first channel objects must exist before the new installer is deployed:
 
 ```sh
 curl -fsSL https://celld.dev/releases/channels/stable
-curl -fsSL https://celld.dev/install.sh | CELLD_NO_CONNECT=1 sh
+curl -fsSL https://celld.dev/install.sh | sh
 ```
 
 The release handler retains the original single-file URL, so deploying it does
