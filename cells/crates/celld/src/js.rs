@@ -3736,11 +3736,25 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             result = f();
           } catch (error) {
             this._blockDepth--;
+            this._resetAfterConcurrencyFailure();
             throw error;
           }
-          return Promise.resolve(result).finally(() => {
-            this._blockDepth--;
-          });
+          return Promise.resolve(result).then(
+            (value) => {
+              this._blockDepth--;
+              return value;
+            },
+            (error) => {
+              this._blockDepth--;
+              this._resetAfterConcurrencyFailure();
+              throw error;
+            },
+          );
+        }
+        _resetAfterConcurrencyFailure() {
+          const instance = __cell.instances[this._scope];
+          if (instance && instance.__celldState === this)
+            delete __cell.instances[this._scope];
         }
         _ready() { return this._gate; }
         getWebSockets(tag) {
