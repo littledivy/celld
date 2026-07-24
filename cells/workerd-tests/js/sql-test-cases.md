@@ -62,7 +62,9 @@ Upstream:
   counts, rejects complete syntax errors, and preserves multibyte text across
   incrementally decoded input chunks.
 - [x] duplicate column names and cursor lifetime/GC regressions.
-- [ ] SQLite compound-query and other resource limits.
+- [x] the Workerd `SQLITE_LIMIT_COMPOUND_SELECT` boundary accepts five terms
+  and rejects six; Cells installs the limit once when opening each connection.
+- [ ] broader SQLite resource budgets not exercised by this upstream suite.
 - [ ] FTS5/FTS5Vocab and complex-query coverage.
 - [ ] bookmarks/sessions and I/O instrumentation.
 - [ ] foreign keys, check constraints, and critical-error rollback.

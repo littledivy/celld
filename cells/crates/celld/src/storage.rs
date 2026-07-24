@@ -298,6 +298,17 @@ fn without_sql_authorizer_mut<T>(
 pub fn open(scope: &str, path: &str) -> anyhow::Result<()> {
     let c = Connection::open(path)?;
     schema(&c)?;
+    // Match Workerd's deliberately small compound-query budget. Applying the
+    // SQLite connection limit once here avoids parsing or counting UNION terms
+    // in the request path.
+    // SAFETY: `c` owns a live SQLite connection for the duration of this call.
+    unsafe {
+        rusqlite::ffi::sqlite3_limit(
+            c.handle(),
+            rusqlite::ffi::SQLITE_LIMIT_COMPOUND_SELECT,
+            5,
+        );
+    }
     c.authorizer(Some(authorize_sql));
     close_sync_list_cursors(scope);
     close_sql_cursors(scope);

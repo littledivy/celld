@@ -659,6 +659,27 @@ export class RuntimeStorageDO {
     };
   }
 
+  exerciseSqlCompoundSelectLimit() {
+    const sql = this.ctx.storage.sql;
+    const withinLimit = sql.exec(
+      "SELECT 1 AS value " +
+      "UNION ALL SELECT 2 " +
+      "UNION ALL SELECT 3 " +
+      "UNION ALL SELECT 4 " +
+      "UNION ALL SELECT 5",
+    ).toArray().map((row) => row.value);
+    let overLimitError = "";
+    try {
+      sql.exec(
+        "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 " +
+        "UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6",
+      );
+    } catch (error) {
+      overLimitError = error.message;
+    }
+    return { withinLimit, overLimitError };
+  }
+
   exerciseSqlDatabaseSize() {
     const sql = this.ctx.storage.sql;
     const before = sql.databaseSize;

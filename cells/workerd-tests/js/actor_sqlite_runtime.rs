@@ -545,6 +545,22 @@ fn workerd_sql_cursor_survives_parent_storage_collection() {
 }
 
 #[test]
+fn workerd_sql_enforces_compound_select_resource_limit() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    let result = rpc(
+        &mut worker,
+        &database.scope,
+        "exerciseSqlCompoundSelectLimit",
+    );
+    assert_eq!(result["withinLimit"], json!([1, 2, 3, 4, 5]));
+    assert!(result["overLimitError"]
+        .as_str()
+        .is_some_and(|error| error.contains("too many terms in compound SELECT")));
+}
+
+#[test]
 fn workerd_sql_authorizer_protects_transaction_and_process_boundaries() {
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);
