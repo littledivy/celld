@@ -2,6 +2,7 @@
 //
 // Derived from the storage behaviors exercised by Cloudflare Workerd:
 //   src/workerd/io/actor-sqlite-test.c++
+//   src/workerd/api/actor-state-test.c++
 //   src/workerd/api/tests/actor-kv-test.js
 //   commit 191a27f941300dd8956f2afeb66c10a651108c0b
 
@@ -117,6 +118,53 @@ export class RuntimeStorageDO {
       badDelete: await storage.get("badDelete"),
       after: await storage.get("after"),
     };
+  }
+
+  async exerciseStructuredCloneValues() {
+    const storage = this.ctx.storage;
+    const value = {
+      date: new Date("2026-07-23T12:34:56.789Z"),
+      map: new Map([["answer", 42]]),
+      set: new Set(["a", "b"]),
+      bytes: new Uint8Array([0, 1, 127, 255]),
+      big: 9007199254740993n,
+      pattern: /cells/gi,
+    };
+    value.self = value;
+
+    await storage.put("structured", value);
+    value.map.set("mutatedAfterPut", true);
+    value.bytes[0] = 99;
+
+    const first = await storage.get("structured");
+    first.map.set("mutatedAfterGet", true);
+    first.bytes[1] = 99;
+    const second = await storage.get("structured");
+
+    return {
+      date: second.date.toISOString(),
+      map: second.map.get("answer"),
+      mapWasCloned: !second.map.has("mutatedAfterPut") &&
+        !second.map.has("mutatedAfterGet"),
+      set: Array.from(second.set).join(","),
+      bytes: Array.from(second.bytes).join(","),
+      big: second.big.toString(),
+      pattern: `${second.pattern.source}/${second.pattern.flags}`,
+      cycle: second.self === second,
+    };
+  }
+
+  async readHistoricalSerializedBooleans() {
+    return Promise.all([
+      this.ctx.storage.get("wire-v0"),
+      this.ctx.storage.get("wire-v13"),
+      this.ctx.storage.get("wire-v14"),
+      this.ctx.storage.get("wire-v15"),
+    ]);
+  }
+
+  async readLegacyJsonValue() {
+    return this.ctx.storage.get("legacy-json");
   }
 
   async exerciseDeleteAll() {

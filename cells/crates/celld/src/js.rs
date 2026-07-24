@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
+use v8::{ValueDeserializerHelper, ValueSerializerHelper};
 
 /// The pending exception text from a TryCatch scope (a macro so it needs no
 /// bound on the crate-private scope traits).
@@ -1949,9 +1950,14 @@ fn op_storage_get(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
     let scope_s = args.get(0).to_rust_string_lossy(scope);
     let key = args.get(1).to_rust_string_lossy(scope);
     touch(&scope_s);
-    match storage::get(&scope_s, &key) {
-        Some(v) => rv.set(v8::String::new(scope, &v).unwrap().into()),
-        None => rv.set(v8::undefined(scope).into()),
+    match storage::get_stored(&scope_s, &key) {
+        Ok(Some(value)) => {
+            if let Some(value) = deserialize_storage_value(scope, value) {
+                rv.set(value);
+            }
+        }
+        Ok(None) => rv.set(v8::undefined(scope).into()),
+        Err(error) => throw_storage_error(scope, "get", error),
     }
 }
 fn op_storage_get_many(
@@ -1960,9 +1966,7 @@ fn op_storage_get_many(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
-    let keys = match serde_json::from_str::<Vec<String>>(
-        &args.get(1).to_rust_string_lossy(scope),
-    ) {
+    let keys = match storage_string_array(scope, args.get(1)) {
         Ok(keys) => keys,
         Err(error) => {
             throw_storage_error(scope, "get", error);
@@ -1970,10 +1974,11 @@ fn op_storage_get_many(
         }
     };
     touch(&cell);
-    match storage::get_many(&cell, &keys) {
+    match storage::get_many_stored(&cell, &keys) {
         Ok(entries) => {
-            let json = serde_json::to_string(&entries).unwrap();
-            rv.set(v8::String::new(scope, &json).unwrap().into());
+            if let Some(map) = storage_entries_map(scope, entries) {
+                rv.set(map.into());
+            }
         }
         Err(error) => throw_storage_error(scope, "get", error),
     }
@@ -1981,9 +1986,13 @@ fn op_storage_get_many(
 fn op_storage_put(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let s = args.get(0).to_rust_string_lossy(scope);
     let k = args.get(1).to_rust_string_lossy(scope);
-    let v = args.get(2).to_rust_string_lossy(scope);
+    let Some(value) = serialize_storage_value(scope, args.get(2)) else {
+        return;
+    };
     touch(&s);
-    storage::put(&s, &k, &v);
+    if let Err(error) = storage::put_serialized(&s, &k, &value) {
+        throw_storage_error(scope, "put", error);
+    }
 }
 fn op_storage_put_many(
     scope: &mut v8::PinScope,
@@ -1991,17 +2000,32 @@ fn op_storage_put_many(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
-    let entries = match serde_json::from_str::<Vec<(String, String)>>(
-        &args.get(1).to_rust_string_lossy(scope),
-    ) {
-        Ok(entries) => entries,
-        Err(error) => {
-            throw_storage_error(scope, "put", error);
-            return;
-        }
+    let Ok(entries) = v8::Local::<v8::Array>::try_from(args.get(1)) else {
+        throw_storage_error(scope, "put", "entries must be an array");
+        return;
     };
+    let mut serialized = Vec::with_capacity(entries.length() as usize);
+    for index in 0..entries.length() {
+        let Some(entry) = entries.get_index(scope, index) else {
+            return;
+        };
+        let Ok(entry) = v8::Local::<v8::Array>::try_from(entry) else {
+            throw_storage_error(scope, "put", "entry must be a key/value pair");
+            return;
+        };
+        let Some(key) = entry.get_index(scope, 0) else {
+            return;
+        };
+        let Some(value) = entry.get_index(scope, 1) else {
+            return;
+        };
+        let Some(value) = serialize_storage_value(scope, value) else {
+            return;
+        };
+        serialized.push((key.to_rust_string_lossy(scope), value));
+    }
     touch(&cell);
-    if let Err(error) = storage::put_many(&cell, &entries) {
+    if let Err(error) = storage::put_many_serialized(&cell, &serialized) {
         throw_storage_error(scope, "put", error);
     }
 }
@@ -2043,9 +2067,7 @@ fn op_storage_delete_many(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
-    let keys = match serde_json::from_str::<Vec<String>>(
-        &args.get(1).to_rust_string_lossy(scope),
-    ) {
+    let keys = match storage_string_array(scope, args.get(1)) {
         Ok(keys) => keys,
         Err(error) => {
             throw_storage_error(scope, "delete", error);
@@ -2086,7 +2108,7 @@ fn op_storage_list(
         }
     };
     touch(&cell);
-    match storage::list_with_options(
+    match storage::list_stored_with_options(
         &cell,
         options.start.as_deref(),
         options.end.as_deref(),
@@ -2096,11 +2118,96 @@ fn op_storage_list(
         options.reverse,
     ) {
         Ok(entries) => {
-            let json = serde_json::to_string(&entries).unwrap();
-            rv.set(v8::String::new(scope, &json).unwrap().into());
+            if let Some(map) = storage_entries_map(scope, entries) {
+                rv.set(map.into());
+            }
         }
         Err(error) => throw_storage_error(scope, "list", error),
     }
+}
+
+struct StorageValueDelegate;
+
+impl v8::ValueSerializerImpl for StorageValueDelegate {
+    fn throw_data_clone_error(
+        &self,
+        scope: &mut v8::PinScope,
+        message: v8::Local<v8::String>,
+    ) {
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
+    }
+}
+
+impl v8::ValueDeserializerImpl for StorageValueDelegate {}
+
+fn serialize_storage_value(
+    scope: &mut v8::PinScope,
+    value: v8::Local<v8::Value>,
+) -> Option<Vec<u8>> {
+    let context = scope.get_current_context();
+    let serializer = v8::ValueSerializer::new(scope, Box::new(StorageValueDelegate));
+    serializer.write_header();
+    if !serializer.write_value(context, value).unwrap_or(false) {
+        return None;
+    }
+    let mut bytes = serializer.release();
+    // Workerd pins persisted actor values to V8 wire version 15 so rolling
+    // upgrades remain readable by older processes. V8 150 writes version 16;
+    // for Cells' supported (sub-4GiB) ArrayBuffers its varint encoding is
+    // byte-compatible, so retain the Workerd on-disk version tag.
+    if bytes.starts_with(&[0xff, 0x10]) {
+        bytes[1] = 0x0f;
+    }
+    Some(bytes)
+}
+
+fn deserialize_storage_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: storage::StoredValue,
+) -> Option<v8::Local<'s, v8::Value>> {
+    match value {
+        storage::StoredValue::LegacyJson(json) => {
+            let json = v8::String::new(scope, &json)?;
+            v8::json::parse(scope, json)
+        }
+        storage::StoredValue::V8(bytes) => {
+            let context = scope.get_current_context();
+            let deserializer =
+                v8::ValueDeserializer::new(scope, Box::new(StorageValueDelegate), &bytes);
+            deserializer.set_supports_legacy_wire_format(true);
+            if !deserializer.read_header(context).unwrap_or(false) {
+                return None;
+            }
+            deserializer.read_value(context)
+        }
+    }
+}
+
+fn storage_string_array(
+    scope: &mut v8::PinScope,
+    value: v8::Local<v8::Value>,
+) -> std::result::Result<Vec<String>, &'static str> {
+    let array = v8::Local::<v8::Array>::try_from(value).map_err(|_| "keys must be an array")?;
+    let mut keys = Vec::with_capacity(array.length() as usize);
+    for index in 0..array.length() {
+        let value = array.get_index(scope, index).ok_or("missing key")?;
+        keys.push(value.to_rust_string_lossy(scope));
+    }
+    Ok(keys)
+}
+
+fn storage_entries_map<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    entries: Vec<(String, storage::StoredValue)>,
+) -> Option<v8::Local<'s, v8::Map>> {
+    let map = v8::Map::new(scope);
+    for (key, value) in entries {
+        let key = v8::String::new(scope, &key)?;
+        let value = deserialize_storage_value(scope, value)?;
+        map.set(scope, key.into(), value)?;
+    }
+    Some(map)
 }
 
 fn throw_storage_error(
@@ -2593,36 +2700,28 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             this._transactionTail = Promise.resolve();
           }
         }
-        _encode(value) {
-          const encoded = JSON.stringify(value);
-          if (encoded === undefined) throw new TypeError("storage values must be serializable");
-          return encoded;
-        }
         async get(k) {
-          if (Array.isArray(k)) {
-            const rows = JSON.parse(__storage_get_many(this._scope, JSON.stringify(k)));
-            return new Map(rows.map(([key, value]) => [key, JSON.parse(value)]));
-          }
-          const value = __storage_get(this._scope, k);
-          return value === undefined ? undefined : JSON.parse(value);
+          if (Array.isArray(k)) return __storage_get_many(this._scope, k);
+          return __storage_get(this._scope, k);
         }
         async put(k, val) {
           if (typeof k === "string") {
-            __storage_put(this._scope, k, this._encode(val));
+            __storage_put(this._scope, k, val);
             return;
           }
           const source = k instanceof Map ? Array.from(k) : Object.entries(k);
-          const entries = source.map(([key, value]) => [String(key), this._encode(value)]);
-          __storage_put_many(this._scope, JSON.stringify(entries));
+          __storage_put_many(
+            this._scope,
+            source.map(([key, value]) => [String(key), value]),
+          );
         }
         async delete(k) {
           if (Array.isArray(k))
-            return __storage_delete_many(this._scope, JSON.stringify(k));
+            return __storage_delete_many(this._scope, k);
           return __storage_delete(this._scope, k);
         }
         async list(options = {}) {
-          const rows = JSON.parse(__storage_list(this._scope, JSON.stringify(options)));
-          return new Map(rows.map(([key, value]) => [key, JSON.parse(value)]));
+          return __storage_list(this._scope, JSON.stringify(options));
         }
         async deleteAll() {
           __storage_delete_all(this._scope, __cell.deleteAllDeletesAlarm);

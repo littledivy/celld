@@ -114,6 +114,79 @@ fn workerd_storage_contract_runs_through_raw_v8() {
 }
 
 #[test]
+fn workerd_storage_uses_structured_clone_values() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    assert_eq!(
+        rpc(
+            &mut worker,
+            &database.scope,
+            "exerciseStructuredCloneValues",
+        ),
+        json!({
+            "date": "2026-07-23T12:34:56.789Z",
+            "map": 42,
+            "mapWasCloned": true,
+            "set": "a,b",
+            "bytes": "0,1,127,255",
+            "big": "9007199254740993",
+            "pattern": "cells/gi",
+            "cycle": true,
+        }),
+    );
+
+    let storage::StoredValue::V8(bytes) = storage::get_stored(&database.scope, "structured")
+        .unwrap()
+        .expect("stored structured-clone value")
+    else {
+        panic!("structured-clone values must use SQLite BLOB storage");
+    };
+    assert_eq!(&bytes[..2], &[0xff, 0x0f]);
+}
+
+#[test]
+fn workerd_storage_reads_v8_wire_formats_through_version_15() {
+    let database = TestDatabase::new();
+    for (key, bytes) in [
+        ("wire-v0", &[0x54][..]),
+        ("wire-v13", &[0xff, 0x0d, 0x54][..]),
+        ("wire-v14", &[0xff, 0x0e, 0x54][..]),
+        ("wire-v15", &[0xff, 0x0f, 0x54][..]),
+    ] {
+        storage::put_serialized(&database.scope, key, bytes).unwrap();
+    }
+    let mut worker = test_worker(&database.scope, false);
+
+    assert_eq!(
+        rpc(
+            &mut worker,
+            &database.scope,
+            "readHistoricalSerializedBooleans",
+        ),
+        json!([true, true, true, true]),
+    );
+}
+
+#[test]
+fn workerd_storage_reads_cells_legacy_json_rows() {
+    let database = TestDatabase::new();
+    storage::put(
+        &database.scope,
+        "legacy-json",
+        r#"{"kept":"across-upgrade"}"#,
+    );
+    let mut worker = test_worker(&database.scope, false);
+
+    assert_eq!(
+        rpc(&mut worker, &database.scope, "readLegacyJsonValue"),
+        json!({
+            "kept": "across-upgrade",
+        }),
+    );
+}
+
+#[test]
 fn workerd_delete_all_preserves_alarm_by_default_through_raw_v8() {
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);

@@ -141,6 +141,21 @@ fn vref_to_json(v: rusqlite::types::ValueRef) -> serde_json::Value {
     }
 }
 
+pub enum StoredValue {
+    LegacyJson(String),
+    V8(Vec<u8>),
+}
+
+fn stored_value(value: rusqlite::types::ValueRef<'_>) -> StoredValue {
+    match value {
+        rusqlite::types::ValueRef::Blob(bytes) => StoredValue::V8(bytes.to_vec()),
+        rusqlite::types::ValueRef::Text(bytes) => {
+            StoredValue::LegacyJson(String::from_utf8_lossy(bytes).into_owned())
+        }
+        value => StoredValue::LegacyJson(vref_to_json(value).to_string()),
+    }
+}
+
 /// Run SQL on the cell's own SQLite (the DO `ctx.storage.sql` API). Cloudflare
 /// accepts schema batches in one `exec()` call, so execute multi-statement,
 /// parameter-free input as a batch. Queries and parameterized statements still
@@ -185,9 +200,37 @@ pub fn get(scope: &str, key: &str) -> Option<String> {
     })?
 }
 
+pub fn get_stored(scope: &str, key: &str) -> anyhow::Result<Option<StoredValue>> {
+    with(scope, |c| {
+        c.query_row(
+            "SELECT v FROM kv WHERE scope=?1 AND k=?2",
+            [scope, key],
+            |row| Ok(stored_value(row.get_ref(0)?)),
+        )
+        .optional()
+        .map_err(Into::into)
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+}
+
 /// Fetch multiple keys in storage order, omitting absent keys. Duplicate input
 /// keys are coalesced, matching Durable Object storage's map-like result.
 pub fn get_many(scope: &str, keys: &[String]) -> anyhow::Result<Vec<(String, String)>> {
+    get_many_stored(scope, keys)?
+        .into_iter()
+        .map(|(key, value)| match value {
+            StoredValue::LegacyJson(value) => Ok((key, value)),
+            StoredValue::V8(_) => Err(anyhow::anyhow!(
+                "structured-clone value cannot be read as legacy JSON",
+            )),
+        })
+        .collect()
+}
+
+pub fn get_many_stored(
+    scope: &str,
+    keys: &[String],
+) -> anyhow::Result<Vec<(String, StoredValue)>> {
     let mut keys = keys.to_vec();
     keys.sort();
     keys.dedup();
@@ -196,7 +239,9 @@ pub fn get_many(scope: &str, keys: &[String]) -> anyhow::Result<Vec<(String, Str
         let mut values = Vec::new();
         for key in keys {
             if let Some(value) = statement
-                .query_row(rusqlite::params![scope, key], |row| row.get::<_, String>(0))
+                .query_row(rusqlite::params![scope, key], |row| {
+                    Ok(stored_value(row.get_ref(0)?))
+                })
                 .optional()?
             {
                 values.push((key, value));
@@ -215,6 +260,19 @@ pub fn put(scope: &str, key: &str, val: &str) {
             [scope, key, val],
         )
     });
+}
+
+pub fn put_serialized(scope: &str, key: &str, value: &[u8]) -> anyhow::Result<()> {
+    with(scope, |c| {
+        c.execute(
+            "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
+             ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
+            rusqlite::params![scope, key, value],
+        )
+        .map(|_| ())
+        .map_err(Into::into)
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
 /// Atomically apply a multi-key put.
@@ -242,6 +300,32 @@ pub fn put_many(scope: &str, entries: &[(String, String)]) -> anyhow::Result<()>
                 statement.execute(rusqlite::params![scope, key, value])?;
             }
         }
+        transaction.commit()?;
+        Ok(())
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+}
+
+pub fn put_many_serialized(
+    scope: &str,
+    entries: &[(String, Vec<u8>)],
+) -> anyhow::Result<()> {
+    with_mut(scope, |c| {
+        let write = |c: &Connection| -> anyhow::Result<()> {
+            let mut statement = c.prepare(
+                "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
+                 ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
+            )?;
+            for (key, value) in entries {
+                statement.execute(rusqlite::params![scope, key, value])?;
+            }
+            Ok(())
+        };
+        if !c.is_autocommit() {
+            return with_batch_savepoint(c, write);
+        }
+        let transaction = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        write(&transaction)?;
         transaction.commit()?;
         Ok(())
     })
@@ -306,6 +390,26 @@ pub fn list_with_options(
     limit: Option<usize>,
     reverse: bool,
 ) -> anyhow::Result<Vec<(String, String)>> {
+    list_stored_with_options(scope, begin, end, start_after, prefix, limit, reverse)?
+        .into_iter()
+        .map(|(key, value)| match value {
+            StoredValue::LegacyJson(value) => Ok((key, value)),
+            StoredValue::V8(_) => Err(anyhow::anyhow!(
+                "structured-clone value cannot be read as legacy JSON",
+            )),
+        })
+        .collect()
+}
+
+pub fn list_stored_with_options(
+    scope: &str,
+    begin: Option<&str>,
+    end: Option<&str>,
+    start_after: Option<&str>,
+    prefix: Option<&str>,
+    limit: Option<usize>,
+    reverse: bool,
+) -> anyhow::Result<Vec<(String, StoredValue)>> {
     with(scope, |c| {
         use rusqlite::types::Value;
 
@@ -338,7 +442,7 @@ pub fn list_with_options(
         ));
         let mut statement = c.prepare(&query)?;
         let rows = statement.query_map(rusqlite::params_from_iter(parameters), |row| {
-            Ok((row.get(0)?, row.get(1)?))
+            Ok((row.get(0)?, stored_value(row.get_ref(1)?)))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     })

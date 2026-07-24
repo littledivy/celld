@@ -66,8 +66,11 @@ rather than being executed directly.
   [`../workerd-tests/cpp-ports/actor-sqlite-cases.md`](../workerd-tests/cpp-ports/actor-sqlite-cases.md).
   Remaining areas include persistence ordering, nested rollback,
   `allowUnconfirmed`, output gates, `sync()`, and alarm abandonment.
-- [ ] `src/workerd/api/actor-state-test.c++` — V8 storage serialization version
-  stability and compatibility with historical serialized values through V15.
+- [x] `src/workerd/api/actor-state-test.c++` — raw-V8 storage now uses V8
+  structured-clone BLOBs, asserts the current `FF 0F` wire header, and reads
+  headerless plus V13–V15 historical values. The upstream private real-data
+  corpus is an explicit conditional skip in
+  [`../workerd-tests/cpp-ports/actor-state-cases.md`](../workerd-tests/cpp-ports/actor-state-cases.md).
 - [ ] `src/workerd/api/actor-state-iocontext-test.c++` — construction of actor
   I/O context metadata with no actor, a string actor ID, or an ActorId object.
 - [ ] `src/workerd/api/sql-toarray-oom-test.c++` — SQL cursor `toArray()`
