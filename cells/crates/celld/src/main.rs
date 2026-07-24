@@ -2101,6 +2101,7 @@ async fn async_main() -> anyhow::Result<()> {
             listen.clone(),
             runtime_ready,
             owned_cells,
+            lease_manager,
         );
     }
     info!("celld serving {script} on {listen} (advertise {advertise})");

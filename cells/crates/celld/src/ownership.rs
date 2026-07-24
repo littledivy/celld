@@ -12,7 +12,7 @@ use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
@@ -69,6 +69,19 @@ pub struct NodeLeaseManager {
     last_inactive: Mutex<Instant>,
     shadow_release_reported: AtomicBool,
     lease: tokio::sync::Mutex<Option<NodeLease>>,
+    lease_started: Mutex<Option<Instant>>,
+    completed_lease_ms: AtomicU64,
+    class_a_writes: AtomicU64,
+    class_b_reads: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaseMetrics {
+    pub active: bool,
+    pub active_cells: usize,
+    pub active_ms: u64,
+    pub class_a_writes: u64,
+    pub class_b_reads: u64,
 }
 
 pub struct ActivationPermit {
@@ -100,6 +113,8 @@ impl NodeLease {
         node: &str,
         addr: &str,
         ttl_ms: u64,
+        class_a_writes: &AtomicU64,
+        class_b_reads: &AtomicU64,
     ) -> anyhow::Result<NodeLease> {
         let key = format!("nodes/{node}.json");
         let rec = NodeRec {
@@ -109,26 +124,31 @@ impl NodeLease {
         };
         let body = || ByteStream::from(serde_json::to_vec(&rec).unwrap());
         // create-if-absent, else overwrite our own (nodes are singletons by id)
+        class_b_reads.fetch_add(1, Ordering::Relaxed);
         let etag = match read::<NodeRec>(c, bucket, &key).await? {
-            None => c
-                .put_object()
-                .bucket(bucket)
-                .key(&key)
-                .if_none_match("*")
-                .body(body())
-                .send()
-                .await
-                .map(|r| r.e_tag().unwrap_or_default().to_string())
-                .map_err(|_| anyhow::anyhow!("node lease create race"))?,
-            Some((_, etag)) => c
-                .put_object()
-                .bucket(bucket)
-                .key(&key)
-                .if_match(&etag)
-                .body(body())
-                .send()
-                .await
-                .map(|r| r.e_tag().unwrap_or_default().to_string())?,
+            None => {
+                class_a_writes.fetch_add(1, Ordering::Relaxed);
+                c.put_object()
+                    .bucket(bucket)
+                    .key(&key)
+                    .if_none_match("*")
+                    .body(body())
+                    .send()
+                    .await
+                    .map(|r| r.e_tag().unwrap_or_default().to_string())
+                    .map_err(|_| anyhow::anyhow!("node lease create race"))?
+            }
+            Some((_, etag)) => {
+                class_a_writes.fetch_add(1, Ordering::Relaxed);
+                c.put_object()
+                    .bucket(bucket)
+                    .key(&key)
+                    .if_match(&etag)
+                    .body(body())
+                    .send()
+                    .await
+                    .map(|r| r.e_tag().unwrap_or_default().to_string())?
+            }
         };
         Ok(NodeLease {
             c: c.clone(),
@@ -141,13 +161,14 @@ impl NodeLease {
         })
     }
 
-    pub async fn renew(&mut self) -> anyhow::Result<bool> {
+    pub async fn renew(&mut self, class_a_writes: &AtomicU64) -> anyhow::Result<bool> {
         let key = format!("nodes/{}.json", self.node);
         let rec = NodeRec {
             node: self.node.clone(),
             expires_ms: now_ms() + self.ttl_ms,
             addr: self.addr.clone(),
         };
+        class_a_writes.fetch_add(1, Ordering::Relaxed);
         match self
             .c
             .put_object()
@@ -196,6 +217,10 @@ impl NodeLeaseManager {
             last_inactive: Mutex::new(Instant::now()),
             shadow_release_reported: AtomicBool::new(false),
             lease: tokio::sync::Mutex::new(None),
+            lease_started: Mutex::new(None),
+            completed_lease_ms: AtomicU64::new(0),
+            class_a_writes: AtomicU64::new(0),
+            class_b_reads: AtomicU64::new(0),
         });
         if mode != LeaseLifecycleMode::Lazy {
             manager.ensure_lease().await?;
@@ -228,9 +253,18 @@ impl NodeLeaseManager {
         let mut lease = self.lease.lock().await;
         if lease.is_none() {
             *lease = Some(
-                NodeLease::acquire(&self.c, &self.bucket, &self.node, &self.addr, self.ttl_ms)
-                    .await?,
+                NodeLease::acquire(
+                    &self.c,
+                    &self.bucket,
+                    &self.node,
+                    &self.addr,
+                    self.ttl_ms,
+                    &self.class_a_writes,
+                    &self.class_b_reads,
+                )
+                .await?,
             );
+            *self.lease_started.lock().unwrap() = Some(Instant::now());
             info!(
                 node = %self.node,
                 mode = ?self.mode,
@@ -246,6 +280,37 @@ impl NodeLeaseManager {
         if previous == 1 {
             *self.last_inactive.lock().unwrap() = Instant::now();
         }
+    }
+
+    pub async fn metrics(&self) -> LeaseMetrics {
+        let active = self.lease.lock().await.is_some();
+        let current_ms = self
+            .lease_started
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|started| started.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        LeaseMetrics {
+            active,
+            active_cells: self.active_cells.load(Ordering::Relaxed),
+            active_ms: self
+                .completed_lease_ms
+                .load(Ordering::Relaxed)
+                .saturating_add(current_ms),
+            class_a_writes: self.class_a_writes.load(Ordering::Relaxed),
+            class_b_reads: self.class_b_reads.load(Ordering::Relaxed),
+        }
+    }
+
+    fn record_lease_end(&self) {
+        let Some(started) = self.lease_started.lock().unwrap().take() else {
+            return;
+        };
+        self.completed_lease_ms.fetch_add(
+            started.elapsed().as_millis() as u64,
+            Ordering::Relaxed,
+        );
     }
 
     async fn renewal_loop(self: Arc<Self>) {
@@ -279,6 +344,7 @@ impl NodeLeaseManager {
                     "no locally owned cells; stopping node lease renewal"
                 );
                 lease.take();
+                self.record_lease_end();
                 continue;
             }
             if current.should_fence() {
@@ -287,11 +353,12 @@ impl NodeLeaseManager {
                     std::process::exit(3);
                 }
                 lease.take();
+                self.record_lease_end();
                 continue;
             }
             if since_renew.elapsed().as_millis() as u64 >= self.ttl_ms / 3 {
                 since_renew = Instant::now();
-                match current.renew().await {
+                match current.renew(&self.class_a_writes).await {
                     Ok(true) => {}
                     Ok(false) if active > 0 || self.mode != LeaseLifecycleMode::Lazy => {
                         warn!("node id taken by another process — halting");
@@ -299,6 +366,7 @@ impl NodeLeaseManager {
                     }
                     Ok(false) => {
                         lease.take();
+                        self.record_lease_end();
                     }
                     Err(error) => {
                         warn!(%error, "node-lease renew failed; fence fires if it persists")
