@@ -257,14 +257,15 @@ impl NodeLeaseManager {
             let active = self.active_cells.load(Ordering::SeqCst);
             let idle_long_enough =
                 active == 0 && self.last_inactive.lock().unwrap().elapsed() >= self.linger;
-            if self.mode == LeaseLifecycleMode::Shadow && idle_long_enough {
-                if !self.shadow_release_reported.swap(true, Ordering::Relaxed) {
-                    info!(
-                        event = "node_lease_shadow_release",
-                        node = %self.node,
-                        "lazy lease shadow mode would stop renewal"
-                    );
-                }
+            if self.mode == LeaseLifecycleMode::Shadow
+                && idle_long_enough
+                && !self.shadow_release_reported.swap(true, Ordering::Relaxed)
+            {
+                info!(
+                    event = "node_lease_shadow_release",
+                    node = %self.node,
+                    "lazy lease shadow mode would stop renewal"
+                );
             }
 
             let mut lease = self.lease.lock().await;

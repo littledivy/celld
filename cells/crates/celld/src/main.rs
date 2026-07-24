@@ -10,7 +10,9 @@ mod storage;
 mod ownership;
 mod replication;
 mod control_plane;
+mod startup;
 
+use anyhow::Context;
 use aws_sdk_s3::Client;
 use axum::body::Body;
 use axum::extract::State;
@@ -20,6 +22,7 @@ use axum::routing::any;
 use axum::Router;
 use cells_protocol::{DeployPointer, Manifest};
 use js::CellJob;
+use rand::RngCore;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -330,11 +333,15 @@ struct Ctx {
     // different cells activate concurrently.
     activating: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     bucket: String,
-    endpoint: String,
+    endpoint: Option<String>,
+    region: String,
+    storage_credentials: Option<replication::StorageCredentials>,
     litestream: String,
     node: String,
     advertise: String,
     worker_config: Arc<js::WorkerConfig>,
+    owned_cells: Arc<AtomicUsize>,
+    lease_manager: Arc<ownership::NodeLeaseManager>,
 }
 
 #[derive(Clone)]
@@ -688,6 +695,7 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
     }
     // Ours (or unowned): every activation, including a same-node process
     // restart, atomically claims a fresh epoch before creating its db file.
+    let lease_permit = cx.lease_manager.begin_activation().await?;
     let epoch = match ownership::acquire_cell(
         &cx.c, &cx.bucket, scope, &cx.node,
     ).await? {
@@ -700,8 +708,21 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
         }
     };
     cx.epochs.lock().unwrap().insert(scope.to_string(), epoch);
-    let db = cx.repl.activate(&cx.c, &cx.litestream, &cx.bucket, scope, epoch, &cx.endpoint)
-        .await?.to_string_lossy().into_owned();
+    let db = cx
+        .repl
+        .activate(
+            &cx.c,
+            &cx.litestream,
+            &cx.bucket,
+            scope,
+            epoch,
+            cx.endpoint.as_deref(),
+            &cx.region,
+            cx.storage_credentials.as_ref(),
+        )
+        .await?
+        .to_string_lossy()
+        .into_owned();
     let cell = spawn_cell(scope, &db, cx);
     let tx = cell.tx.clone();
     let mut reg = cx.registry.lock().unwrap();
@@ -711,6 +732,8 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
         return Ok(CellRoute::Local(t));
     }
     reg.insert(scope.to_string(), cell);
+    lease_permit.commit();
+    cx.owned_cells.fetch_add(1, Ordering::Relaxed);
     info!(%scope, epoch, "activated cell isolate");
     Ok(CellRoute::Local(tx))
 }
@@ -901,17 +924,49 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str, a
     }
 }
 
-async fn s3(endpoint: &str) -> Client {
-    let cfg = aws_config::from_env()
-        .endpoint_url(endpoint)
-        .region(aws_config::Region::new("us-east-1"))
-        .credentials_provider(aws_credential_types::Credentials::new(
-            std::env::var("AWS_ACCESS_KEY_ID").unwrap_or("minioadmin".into()),
-            std::env::var("AWS_SECRET_ACCESS_KEY").unwrap_or("minioadmin".into()),
-            None, None, "static"))
-        .load().await;
-    let c = aws_sdk_s3::config::Builder::from(&cfg).force_path_style(true).build();
-    Client::from_conf(c)
+async fn s3(
+    endpoint: Option<&str>,
+    region: &str,
+    managed: Option<&control_plane::ManagedStorageConfig>,
+) -> Client {
+    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(aws_config::Region::new(region.to_string()));
+    if let Some(endpoint) = endpoint {
+        loader = loader.endpoint_url(endpoint);
+    }
+    if let Some(managed) = managed {
+        loader = loader.credentials_provider(aws_credential_types::Credentials::new(
+            managed.access_key_id.clone(),
+            managed.secret_access_key.clone(),
+            managed.session_token.clone(),
+            None,
+            "managed-installation",
+        ));
+    }
+    let shared = loader.load().await;
+    let config = aws_sdk_s3::config::Builder::from(&shared)
+        .force_path_style(endpoint.is_some())
+        .build();
+    Client::from_conf(config)
+}
+
+async fn validate_bucket(c: &Client, bucket: &str) -> anyhow::Result<()> {
+    c.head_bucket()
+        .bucket(bucket)
+        .send()
+        .await
+        .with_context(|| format!("cannot access s3://{bucket} using the configured credentials"))?;
+    Ok(())
+}
+
+fn random_node_session_id() -> String {
+    let mut bytes = [0_u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let suffix = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("node_{suffix}")
 }
 
 async fn get_string(c: &Client, bucket: &str, key: &str) -> anyhow::Result<String> {
@@ -1363,88 +1418,119 @@ async fn async_main() -> anyhow::Result<()> {
             .unwrap_or_else(|_| "info,celld=debug".into()))
         .init();
     asyncrt::set_host_handle(tokio::runtime::Handle::current());
-    let control_plane_enabled = match control_plane::handle_command().await? {
-        control_plane::Startup::Exit => return Ok(()),
-        control_plane::Startup::Run { control_plane } => control_plane,
-    };
-    if control_plane_enabled {
-        control_plane::connect_on_startup().await?;
-    }
-
-    let endpoint = required_env("S3_ENDPOINT")?;
-    let bucket = required_env("CELLS_BUCKET")?;
-    let script = required_env("CELLS_SCRIPT")?;
-    let c = s3(&endpoint).await;
-    let runtime_ready = Arc::new(AtomicBool::new(false));
-    let cloud_agent = control_plane_enabled && control_plane::start_deploy_agent(
-        c.clone(), bucket.clone(), runtime_ready.clone());
-    let (manifest, src, text) = {
-        let mut attempt = 0;
-        loop {
-            match load_deploy(&c, &bucket, &script).await {
-                Ok(deploy) => break deploy,
-                Err(error) if cloud_agent => {
-                    attempt += 1;
-                    if attempt == 1 || attempt % 30 == 0 {
-                        warn!(%error, attempt,
-                              "waiting for the first Cells Cloud deployment");
-                    }
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-                Err(error) => return Err(error),
-            }
+    let settings = match startup::action_from_process()? {
+        startup::Action::Help => {
+            startup::print_help();
+            return Ok(());
         }
+        startup::Action::Connect(arguments) => {
+            control_plane::handle_connect_command(arguments).await?;
+            return Ok(());
+        }
+        startup::Action::Run(settings) => settings,
     };
+    // Reserve the listener before enrollment, bucket access, replication, or
+    // ownership side effects. Two bare local starts therefore deterministically
+    // choose distinct ports.
+    let bound = startup::bind_listener(&settings).await?;
+    let listen = bound.listen.to_string();
+    let advertise = bound.advertise.to_string();
+    let listener = bound.listener;
+
+    let managed_storage = if settings.control_plane {
+        control_plane::connect_on_startup().await?;
+        Some(control_plane::managed_storage()?)
+    } else {
+        None
+    };
+
+    let bucket = managed_storage
+        .as_ref()
+        .map(|storage| storage.bucket.clone())
+        .or_else(|| settings.bucket.clone())
+        .context("no storage bucket is configured")?;
+    let script = if settings.control_plane {
+        settings
+            .script
+            .clone()
+            .or(control_plane::managed_script_name()?)
+    } else {
+        settings.script.clone()
+    };
+    let endpoint = managed_storage
+        .as_ref()
+        .map(|storage| storage.endpoint.clone())
+        .or_else(|| settings.endpoint.clone());
+    let region = managed_storage
+        .as_ref()
+        .map(|storage| storage.region.clone())
+        .unwrap_or_else(|| settings.region.clone());
+    let storage_credentials = managed_storage.as_ref().map(|storage| {
+        replication::StorageCredentials {
+            access_key_id: storage.access_key_id.clone(),
+            secret_access_key: storage.secret_access_key.clone(),
+            session_token: storage.session_token.clone(),
+        }
+    });
+    let c = s3(endpoint.as_deref(), &region, managed_storage.as_ref()).await;
+    validate_bucket(&c, &bucket).await?;
+    let script = match script {
+        Some(script) => script,
+        None if settings.control_plane => {
+            control_plane::wait_for_initial_deployment(&c, &bucket).await?
+        }
+        None => return Err(anyhow::anyhow!("no deployment selector is configured")),
+    };
+    let (manifest, src, text) = load_deploy(&c, &bucket, &script)
+        .await
+        .with_context(|| format!("load deployment {script:?} from s3://{bucket}"))?;
+
+    let runtime_ready = Arc::new(AtomicBool::new(false));
+    if settings.control_plane {
+        control_plane::start_deploy_agent(c.clone(), bucket.clone(), runtime_ready.clone());
+    }
     info!(script = %script, version = %manifest.version, main = %manifest.main_module,
           do_classes = ?manifest.do_classes, text_modules = text.len(), "loaded deploy from bucket");
 
     // --- per-node lease (the only heartbeat) ---
-    let node = std::env::var("CELLS_NODE").unwrap_or_else(|_| format!("node-{}", std::process::id()));
-    let cell = std::env::var("CELLS_CELL").unwrap_or_else(|_| script.clone());
+    let node = std::env::var("CELLS_NODE").unwrap_or_else(|_| random_node_session_id());
     let ttl_ms: u64 = std::env::var("CELLS_TTL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
-    let listen = std::env::var("CELLD_ADDR").unwrap_or("0.0.0.0:8080".into());
-    let advertise = std::env::var("CELLS_ADVERTISE")
-        .unwrap_or_else(|_| listen.replace("0.0.0.0", "127.0.0.1"));
-    let mut node_lease = {
-        let mut attempt = 0;
-        loop {
-            match ownership::NodeLease::acquire(&c, &bucket, &node, &advertise, ttl_ms).await {
-                Ok(l) => break l,
-                Err(e) if attempt < 30 => {
-                    attempt += 1;
-                    warn!(%e, attempt, "node-lease acquire failed; retrying (bucket not ready?)");
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-                Err(e) => return Err(e),
-            }
-        }
+    let lease_mode = match std::env::var("CELLS_LAZY_NODE_LEASE").as_deref() {
+        Ok("on") => ownership::LeaseLifecycleMode::Lazy,
+        Ok("shadow") => ownership::LeaseLifecycleMode::Shadow,
+        _ => ownership::LeaseLifecycleMode::Continuous,
     };
-    info!(%node, "acquired node lease");
-    // Start renewing immediately: restore or waiting for a prior cell owner can
-    // legitimately take longer than the lease TTL.
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(ttl_ms / 5));
-        let mut since_renew = std::time::Instant::now();
-        loop {
-            tick.tick().await;
-            if node_lease.should_fence() {
-                warn!("SELF-FENCE: node lease not renewed within TTL — halting (drops all cells)");
-                std::process::exit(3);
-            }
-            if since_renew.elapsed().as_millis() as u64 >= ttl_ms / 3 {
-                since_renew = std::time::Instant::now();
-                match node_lease.renew().await {
-                    Ok(true) => {}
-                    Ok(false) => { warn!("node id taken by another process — halting"); std::process::exit(3); }
-                    Err(e) => warn!(%e, "node-lease renew failed (transient); fence fires if it persists"),
-                }
-            }
-        }
-    });
+    let lease_linger_ms = std::env::var("CELLS_LEASE_LINGER_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(if settings.control_plane { 0 } else { ttl_ms });
+    let lease_manager = ownership::NodeLeaseManager::start(
+        &c,
+        &bucket,
+        &node,
+        &advertise,
+        ttl_ms,
+        lease_linger_ms,
+        lease_mode,
+    )
+    .await?;
 
     let litestream = std::env::var("LITESTREAM_BIN").unwrap_or_else(|_| "litestream".into());
-    let watch = std::env::var("CELLS_WATCH").unwrap_or_else(|_| "/tmp/celld-watch".into());
-    let repl = Arc::new(replication::NodeRepl::start(&litestream, &watch, &bucket, &endpoint)?);
+    let watch = std::env::var("CELLS_WATCH").unwrap_or_else(|_| {
+        std::env::temp_dir()
+            .join("celld")
+            .join(&node)
+            .to_string_lossy()
+            .into_owned()
+    });
+    let repl = Arc::new(replication::NodeRepl::start(
+        &litestream,
+        &watch,
+        &bucket,
+        endpoint.as_deref(),
+        &region,
+        storage_credentials.as_ref(),
+    )?);
     let bindings = worker_do_bindings(&manifest);
     let mut r2_bindings = worker_r2_bindings(&manifest);
     if let Ok(names) = std::env::var("CELLS_R2_BINDINGS") {
@@ -1459,6 +1545,7 @@ async fn async_main() -> anyhow::Result<()> {
         .or_else(|| std::env::var_os("CELLS_AI_URL").map(|_| "AI".to_string()));
     let vars = worker_vars(&manifest);
     let delete_all_deletes_alarm = delete_all_deletes_alarm(&manifest.raw_metadata);
+    let owned_cells = Arc::new(AtomicUsize::new(0));
     info!(vars = vars.len(), "loaded worker variable bindings");
 
     js::Engine::init(); // V8 global init — ONCE per process, before any isolate
@@ -1484,9 +1571,12 @@ async fn async_main() -> anyhow::Result<()> {
         registry: Mutex::new(HashMap::new()), epochs: Mutex::new(HashMap::new()),
         owner_cache: Mutex::new(HashMap::new()), remote_aborts: Mutex::new(HashMap::new()),
         activating: Mutex::new(HashMap::new()),
-        bucket: bucket.clone(), endpoint: endpoint.clone(), litestream: litestream.clone(),
+        bucket: bucket.clone(), endpoint: endpoint.clone(), region: region.clone(),
+        storage_credentials: storage_credentials.clone(), litestream: litestream.clone(),
         node: node.clone(), advertise: advertise.clone(),
         worker_config,
+        owned_cells: owned_cells.clone(),
+        lease_manager: lease_manager.clone(),
     });
 
     // Worker pool (stateless tier — scale with CELLS_WORKERS).
@@ -1498,11 +1588,24 @@ async fn async_main() -> anyhow::Result<()> {
     });
     info!(n_workers, "worker pool up");
 
+    if settings.control_plane {
+        control_plane::start_presence_agent(
+            c.clone(),
+            bucket.clone(),
+            node.clone(),
+            advertise.clone(),
+            listen.clone(),
+            runtime_ready.clone(),
+            owned_cells.clone(),
+        );
+    }
+
     // Pre-activate the configured cell set (CELLS_CELLS; empty ⇒ pure on-demand).
     let cells: Vec<String> = std::env::var("CELLS_CELLS")
         .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
-        .unwrap_or_else(|_| vec![cell.clone()]);
+        .unwrap_or_default();
     for sc in &cells {
+        let lease_permit = lease_manager.begin_activation().await?;
         let epoch = loop {
             match ownership::acquire_cell(&c, &bucket, sc, &node).await? {
                 Some(e) => break e,
@@ -1512,10 +1615,24 @@ async fn async_main() -> anyhow::Result<()> {
                 }
             }
         };
-        let db = repl.activate(&c, &litestream, &bucket, sc, epoch, &endpoint)
-            .await?.to_string_lossy().into_owned();
+        let db = repl
+            .activate(
+                &c,
+                &litestream,
+                &bucket,
+                sc,
+                epoch,
+                endpoint.as_deref(),
+                &region,
+                storage_credentials.as_ref(),
+            )
+            .await?
+            .to_string_lossy()
+            .into_owned();
         cx.epochs.lock().unwrap().insert(sc.clone(), epoch);
         cx.registry.lock().unwrap().insert(sc.clone(), spawn_cell(sc, &db, &cx));
+        lease_permit.commit();
+        cx.owned_cells.fetch_add(1, Ordering::Relaxed);
         info!(%node, cell = %sc, epoch, "acquired + activated");
     }
 
@@ -1728,6 +1845,9 @@ async fn async_main() -> anyhow::Result<()> {
                 let _ = cell.tx.send(CellJob::Shutdown);
                 if let Err(e) = scx.repl.hibernate(&scope, epoch).await {
                     warn!(%e, %scope, "hibernate replication release failed");
+                } else {
+                    scx.lease_manager.release_cell();
+                    scx.owned_cells.fetch_sub(1, Ordering::Relaxed);
                 }
                 info!(%scope, idle_s = idle, "hibernated (idle)");
             }
@@ -1760,10 +1880,9 @@ async fn async_main() -> anyhow::Result<()> {
         .route("/__rpc/:scope", any(rpc_handle))
         .fallback(any(handle))
         .with_state(AppState { workers, cx });
-    let l = tokio::net::TcpListener::bind(&listen).await?;
     runtime_ready.store(true, Ordering::SeqCst);
     info!("celld serving {script} on {listen} (advertise {advertise})");
-    axum::serve(l, app).await?;
+    axum::serve(listener, app).await?;
     Ok(())
 }
 

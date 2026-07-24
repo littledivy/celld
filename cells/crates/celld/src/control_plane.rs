@@ -923,6 +923,7 @@ async fn open_enrollment_lock(config: &Path) -> anyhow::Result<(File, PathBuf)> 
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&lock_path)
             .with_context(|| format!("open {}", lock_path.display()))?;
         Ok((file, lock_path))
