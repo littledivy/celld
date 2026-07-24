@@ -5377,6 +5377,12 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           // this isolate. Skip the op + pool-thread hop and call it directly,
           // inside its own event so the target's waitUntil does not attach to
           // the caller's. Cross-script targets still need their own isolate.
+          if (script === __cell.script && entrypoint !== null)
+            return await __dispatchEntrypointFetch(entrypoint, req);
+          if (entrypoint !== null)
+            throw new Error(
+              "Cross-script service bindings with an entrypoint do not " +
+              "support fetch() yet; only same-script targets do.");
           if (script === __cell.script && typeof __cell.selfFetch === "function") {
             if (__cell.svcDepth >= 8)
               throw new Error(
@@ -5666,7 +5672,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       // entrypoint: the class is stateless across calls the way a Worker is,
       // so re-constructing per call would only add allocation.
       const __entrypointInstances = new Map();
-      globalThis.__dispatchEntrypointRpc = async (name, method, argsJson) => {
+      const __entrypointInstance = (name) => {
         const cls = __cell.entrypoints[name];
         if (typeof cls !== "function")
           throw new TypeError(
@@ -5676,6 +5682,19 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           inst = new cls(__beginEvent(), __cell.env);
           __entrypointInstances.set(name, inst);
         }
+        return inst;
+      };
+      // `env.NAME.fetch()` where NAME is bound with `entrypoint = "..."` goes
+      // to that class's fetch, not the module's default export.
+      globalThis.__dispatchEntrypointFetch = async (name, request) => {
+        const inst = __entrypointInstance(name);
+        if (typeof inst.fetch !== "function")
+          throw new TypeError(
+            `Entrypoint ${JSON.stringify(name)} has no fetch handler`);
+        return await inst.fetch(request);
+      };
+      globalThis.__dispatchEntrypointRpc = async (name, method, argsJson) => {
+        const inst = __entrypointInstance(name);
         const fn = inst[method];
         if (typeof fn !== "function")
           throw new TypeError(method + " is not a function");
@@ -6884,6 +6903,7 @@ mod smoke_tests {
         let script = r#"
           import { WorkerEntrypoint } from "cloudflare:workers";
           export class Greeter extends WorkerEntrypoint {
+            fetch() { return new Response("from Greeter"); }
             greet(name, punctuation) {
               return { hello: name + punctuation, hasEnv: !!this.env };
             }
@@ -6894,6 +6914,10 @@ mod smoke_tests {
             constructor(ctx, env) { this.ctx = ctx; this.env = env; }
             async probe() {
               const out = {};
+              // fetch() on an entrypoint-bound binding must reach the
+              // entrypoint's own handler, not the module default export.
+              out.entrypointFetch =
+                await (await this.env.AUTH.fetch("https://internal/")).text();
               out.greet = await this.env.AUTH.greet("world", "!");
               out.slow = await this.env.AUTH.slow(21);
               // fetch() stays available alongside the RPC methods.
@@ -6940,6 +6964,7 @@ mod smoke_tests {
                 .expect("dispatch probe"),
         )
         .expect("probe result is JSON");
+        assert_eq!(got["entrypointFetch"], "from Greeter");
         assert_eq!(got["greet"]["hello"], "world!");
         assert_eq!(got["greet"]["hasEnv"], true);
         assert_eq!(got["slow"], 42);
