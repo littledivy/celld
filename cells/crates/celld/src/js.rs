@@ -733,6 +733,27 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_crypto_operation).unwrap();
     let k = v8::String::new(scope, "__crypto_operation").unwrap();
     global.set(scope, k.into(), f.into());
+    // Typed-array Web Crypto ops lifted from deno3. These avoid the JSON byte
+    // marshalling retained by __crypto_* for node:crypto and Cells-only
+    // algorithms.
+    let f = v8::Function::new(scope, op_webcrypto_random).unwrap();
+    let k = v8::String::new(scope, "$$randomValues").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_webcrypto_digest).unwrap();
+    let k = v8::String::new(scope, "$$digest").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_webcrypto_hmac_sign).unwrap();
+    let k = v8::String::new(scope, "$$hmacSign").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_webcrypto_hmac_verify).unwrap();
+    let k = v8::String::new(scope, "$$hmacVerify").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_webcrypto_aes_encrypt).unwrap();
+    let k = v8::String::new(scope, "$$aesEncrypt").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_webcrypto_aes_decrypt).unwrap();
+    let k = v8::String::new(scope, "$$aesDecrypt").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_zlib).unwrap();
     let k = v8::String::new(scope, "__zlib").unwrap();
     global.set(scope, k.into(), f.into());
@@ -1091,6 +1112,192 @@ fn op_crypto_operation(scope: &mut v8::PinScope, args: v8::FunctionCallbackArgum
             scope.throw_exception(exception);
         }
     }
+}
+
+fn webcrypto_view_bytes(value: v8::Local<v8::Value>) -> Option<Vec<u8>> {
+    let view = v8::Local::<v8::ArrayBufferView>::try_from(value).ok()?;
+    let mut bytes = vec![0_u8; view.byte_length()];
+    view.copy_contents(&mut bytes);
+    Some(bytes)
+}
+
+fn webcrypto_return_bytes(
+    scope: &mut v8::PinScope,
+    mut rv: v8::ReturnValue<v8::Value>,
+    bytes: &[u8],
+) {
+    let buffer = v8::ArrayBuffer::new(scope, bytes.len());
+    if !bytes.is_empty() {
+        let store = buffer.get_backing_store();
+        let destination = unsafe {
+            std::slice::from_raw_parts_mut(
+                store.data().unwrap().as_ptr() as *mut u8,
+                bytes.len(),
+            )
+        };
+        destination.copy_from_slice(bytes);
+    }
+    let view = v8::Uint8Array::new(scope, buffer, 0, bytes.len()).unwrap();
+    rv.set(view.into());
+}
+
+/// Fill an existing integer typed array in-place. JS performs the WebCrypto
+/// type and 65,536-byte quota checks before entering this deno3-shaped op.
+fn op_webcrypto_random(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(args.get(0)) else {
+        return;
+    };
+    let Some(buffer) = view.buffer(scope) else { return };
+    let store = buffer.get_backing_store();
+    let offset = view.byte_offset();
+    let len = view.byte_length();
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(
+            store[offset..offset + len].as_ptr() as *mut u8,
+            len,
+        )
+    };
+    if getrandom::fill(bytes).is_err() {
+        let message = v8::String::new(scope, "secure random generation failed").unwrap();
+        let exception = v8::Exception::error(scope, message);
+        scope.throw_exception(exception);
+    }
+}
+
+/// WebCrypto digest: (algorithm, ArrayBufferView) -> Uint8Array.
+fn op_webcrypto_digest(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    use sha2::Digest;
+    let algorithm = args.get(0).to_rust_string_lossy(scope).to_ascii_uppercase();
+    let Some(bytes) = webcrypto_view_bytes(args.get(1)) else { return };
+    let digest = match algorithm.as_str() {
+        "SHA-1" => sha1::Sha1::digest(&bytes).to_vec(),
+        "SHA-256" => sha2::Sha256::digest(&bytes).to_vec(),
+        "SHA-384" => sha2::Sha384::digest(&bytes).to_vec(),
+        "SHA-512" => sha2::Sha512::digest(&bytes).to_vec(),
+        _ => return,
+    };
+    webcrypto_return_bytes(scope, rv, &digest);
+}
+
+fn op_webcrypto_hmac_sign(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    use hmac::Mac;
+    let algorithm = args.get(0).to_rust_string_lossy(scope).to_ascii_uppercase();
+    let Some(key) = webcrypto_view_bytes(args.get(1)) else { return };
+    let Some(data) = webcrypto_view_bytes(args.get(2)) else { return };
+    macro_rules! sign {
+        ($digest:ty) => {{
+            let Ok(mut mac) =
+                <hmac::Hmac<$digest> as hmac::Mac>::new_from_slice(&key)
+            else {
+                return;
+            };
+            mac.update(&data);
+            mac.finalize().into_bytes().to_vec()
+        }};
+    }
+    let signature = match algorithm.as_str() {
+        "SHA-1" => sign!(sha1::Sha1),
+        "SHA-256" => sign!(sha2::Sha256),
+        "SHA-384" => sign!(sha2::Sha384),
+        "SHA-512" => sign!(sha2::Sha512),
+        _ => return,
+    };
+    webcrypto_return_bytes(scope, rv, &signature);
+}
+
+fn op_webcrypto_hmac_verify(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    use hmac::Mac;
+    let algorithm = args.get(0).to_rust_string_lossy(scope).to_ascii_uppercase();
+    let Some(key) = webcrypto_view_bytes(args.get(1)) else { return };
+    let Some(signature) = webcrypto_view_bytes(args.get(2)) else { return };
+    let Some(data) = webcrypto_view_bytes(args.get(3)) else { return };
+    macro_rules! verify {
+        ($digest:ty) => {{
+            let Ok(mut mac) =
+                <hmac::Hmac<$digest> as hmac::Mac>::new_from_slice(&key)
+            else {
+                return;
+            };
+            mac.update(&data);
+            mac.verify_slice(&signature).is_ok()
+        }};
+    }
+    let valid = match algorithm.as_str() {
+        "SHA-1" => verify!(sha1::Sha1),
+        "SHA-256" => verify!(sha2::Sha256),
+        "SHA-384" => verify!(sha2::Sha384),
+        "SHA-512" => verify!(sha2::Sha512),
+        _ => return,
+    };
+    rv.set(v8::Boolean::new(scope, valid).into());
+}
+
+fn op_webcrypto_aes_encrypt(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    use aes_gcm::aead::{Aead, KeyInit};
+    let Some(key) = webcrypto_view_bytes(args.get(0)) else { return };
+    let Some(iv) = webcrypto_view_bytes(args.get(1)) else { return };
+    let Some(data) = webcrypto_view_bytes(args.get(2)) else { return };
+    if iv.len() != 12 { return }
+    let nonce = aes_gcm::Nonce::from_slice(&iv);
+    let encrypted = match key.len() {
+        16 => {
+            let Ok(cipher) = aes_gcm::Aes128Gcm::new_from_slice(&key) else { return };
+            cipher.encrypt(nonce, data.as_ref())
+        }
+        32 => {
+            let Ok(cipher) = aes_gcm::Aes256Gcm::new_from_slice(&key) else { return };
+            cipher.encrypt(nonce, data.as_ref())
+        }
+        _ => return,
+    };
+    let Ok(encrypted) = encrypted else { return };
+    webcrypto_return_bytes(scope, rv, &encrypted);
+}
+
+fn op_webcrypto_aes_decrypt(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    use aes_gcm::aead::{Aead, KeyInit};
+    let Some(key) = webcrypto_view_bytes(args.get(0)) else { return };
+    let Some(iv) = webcrypto_view_bytes(args.get(1)) else { return };
+    let Some(data) = webcrypto_view_bytes(args.get(2)) else { return };
+    if iv.len() != 12 { return }
+    let nonce = aes_gcm::Nonce::from_slice(&iv);
+    let decrypted = match key.len() {
+        16 => {
+            let Ok(cipher) = aes_gcm::Aes128Gcm::new_from_slice(&key) else { return };
+            cipher.decrypt(nonce, data.as_ref())
+        }
+        32 => {
+            let Ok(cipher) = aes_gcm::Aes256Gcm::new_from_slice(&key) else { return };
+            cipher.decrypt(nonce, data.as_ref())
+        }
+        _ => return,
+    };
+    let Ok(decrypted) = decrypted else { return };
+    webcrypto_return_bytes(scope, rv, &decrypted);
 }
 
 fn op_zlib(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
@@ -1510,8 +1717,7 @@ fn op_btoa(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
 
 /// The WPT-conformant Web APIs lifted from deno3 (ry's own runtime): TextEncoder,
 /// URL/URLSearchParams, atob/btoa, Headers. Run once per isolate before the
-/// worker. Full streaming Response/Request bodies are the next layer (they need
-/// the async op runtime).
+/// Cells/Cloudflare-specific harness.
 fn install_prelude(scope: &mut v8::PinScope) -> Result<()> {
     const PRELUDE: &[(&str, &str)] = &[
         ("text_encoding.js", include_str!("../prelude/text_encoding.js")),
@@ -2511,162 +2717,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           return clone(value);
         };
       }
-      const __cryptoBytes = (data) => {
-        if (data instanceof ArrayBuffer) return new Uint8Array(data);
-        if (ArrayBuffer.isView(data))
-          return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-        throw new TypeError("expected an ArrayBuffer or view");
-      };
-      const __algorithmName = (algorithm) =>
-        String(typeof algorithm === "string" ? algorithm : algorithm?.name || "").toUpperCase();
-      const __cryptoCall = (operation, input) =>
-        JSON.parse(__crypto_operation(operation, JSON.stringify(input)));
-      const __makeCryptoKey = (type, algorithm, extractable, usages, material) => ({
-        type,
-        algorithm,
-        extractable: Boolean(extractable),
-        usages: Array.from(usages || []),
-        __celldMaterial: material,
-        get [Symbol.toStringTag]() { return "CryptoKey"; },
-      });
-      globalThis.crypto = {
-        getRandomValues(view) {
-          if (!ArrayBuffer.isView(view)) throw new TypeError("expected a typed array");
-          if (view.byteLength > 65536) throw new DOMException("Quota exceeded", "QuotaExceededError");
-          const bytes = JSON.parse(__crypto_random(view.byteLength));
-          new Uint8Array(view.buffer, view.byteOffset, view.byteLength).set(bytes);
-          return view;
-        },
-        randomUUID() {
-          const bytes = JSON.parse(__crypto_random(16));
-          bytes[6] = (bytes[6] & 15) | 64;
-          bytes[8] = (bytes[8] & 63) | 128;
-          const hex = bytes.map((b) => b.toString(16).padStart(2, "0")).join("");
-          return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
-        },
-        subtle: {
-          async digest(algorithm, data) {
-            const name = typeof algorithm === "string" ? algorithm : algorithm.name;
-            const out = JSON.parse(__crypto_digest(name, JSON.stringify(Array.from(__cryptoBytes(data)))));
-            return Uint8Array.from(out).buffer;
-          },
-          async importKey(format, keyData, algorithm, extractable, usages) {
-            const name = __algorithmName(algorithm);
-            if (format === "raw" && (name === "HMAC" || name === "AES-GCM")) {
-              const hash = typeof algorithm?.hash === "string"
-                ? algorithm.hash : algorithm?.hash?.name;
-              return __makeCryptoKey("secret", {
-                name,
-                ...(hash ? { hash: { name: hash } } : {}),
-                length: __cryptoBytes(keyData).byteLength * 8,
-              }, extractable, usages, { bytes: Array.from(__cryptoBytes(keyData)) });
-            }
-            if (format === "pkcs8" && (name === "ED25519" || name === "ECDSA")) {
-              return __makeCryptoKey("private", algorithm, extractable, usages, {
-                bytes: Array.from(__cryptoBytes(keyData)),
-              });
-            }
-            if (format === "jwk" && name === "RSA-OAEP") {
-              return __makeCryptoKey(
-                keyData.d ? "private" : "public",
-                algorithm,
-                extractable,
-                usages,
-                { jwk: structuredClone(keyData) },
-              );
-            }
-            throw new DOMException("Unsupported key import", "NotSupportedError");
-          },
-          async exportKey(format, key) {
-            if (format === "jwk" && key?.__celldMaterial?.jwk)
-              return structuredClone(key.__celldMaterial.jwk);
-            throw new DOMException("Unsupported key export", "NotSupportedError");
-          },
-          async generateKey(algorithm, extractable, usages) {
-            if (__algorithmName(algorithm) !== "RSA-OAEP")
-              throw new DOMException("Unsupported key generation", "NotSupportedError");
-            const pair = __cryptoCall("rsa-generate", {});
-            return {
-              publicKey: __makeCryptoKey(
-                "public", algorithm, extractable,
-                usages.filter((usage) => usage === "encrypt"), { jwk: pair.publicKey },
-              ),
-              privateKey: __makeCryptoKey(
-                "private", algorithm, extractable,
-                usages.filter((usage) => usage === "decrypt"), { jwk: pair.privateKey },
-              ),
-            };
-          },
-          async sign(algorithm, key, data) {
-            const name = __algorithmName(algorithm || key?.algorithm);
-            const input = {
-              key: key?.__celldMaterial?.bytes,
-              data: Array.from(__cryptoBytes(data)),
-            };
-            let operation;
-            if (name === "HMAC") {
-              operation = "hmac-sign";
-              input.hash = key.algorithm?.hash?.name || "SHA-256";
-            } else if (name === "ED25519") operation = "ed25519-sign";
-            else if (name === "ECDSA") operation = "p256-sign";
-            else throw new DOMException("Unsupported signature", "NotSupportedError");
-            return Uint8Array.from(__cryptoCall(operation, input).bytes).buffer;
-          },
-          async encrypt(algorithm, key, data) {
-            if (__algorithmName(algorithm) !== "AES-GCM")
-              throw new DOMException("Unsupported encryption", "NotSupportedError");
-            const result = __cryptoCall("aes-gcm-encrypt", {
-              key: key?.__celldMaterial?.bytes,
-              iv: Array.from(__cryptoBytes(algorithm.iv)),
-              data: Array.from(__cryptoBytes(data)),
-            });
-            return Uint8Array.from(result.bytes).buffer;
-          },
-          async decrypt(algorithm, key, data) {
-            const name = __algorithmName(algorithm);
-            const operation = name === "AES-GCM"
-              ? "aes-gcm-decrypt"
-              : name === "RSA-OAEP"
-                ? "rsa-oaep-decrypt"
-                : null;
-            if (!operation)
-              throw new DOMException("Unsupported decryption", "NotSupportedError");
-            const result = __cryptoCall(operation, {
-              key: key?.__celldMaterial?.bytes,
-              jwk: key?.__celldMaterial?.jwk,
-              iv: algorithm.iv ? Array.from(__cryptoBytes(algorithm.iv)) : undefined,
-              data: Array.from(__cryptoBytes(data)),
-            });
-            return Uint8Array.from(result.bytes).buffer;
-          },
-        },
-      };
-      globalThis.__cryptoModule = {
-        createHash(algorithm) {
-          const chunks = [];
-          return {
-            update(data, encoding) {
-              chunks.push(NodeBuffer.from(data, encoding));
-              return this;
-            },
-            digest(encoding) {
-              const bytes = NodeBuffer.concat(chunks);
-              const out = NodeBuffer.from(JSON.parse(__crypto_digest(
-                String(algorithm), JSON.stringify(Array.from(bytes)),
-              )));
-              return encoding === undefined ? out : out.toString(encoding);
-            },
-          };
-        },
-        randomUUID: () => globalThis.crypto.randomUUID(),
-        randomBytes(size) {
-          const out = NodeBuffer.alloc(Number(size));
-          globalThis.crypto.getRandomValues(out);
-          return out;
-        },
-        getHashes: () => ["sha1", "sha256", "sha384", "sha512"],
-        webcrypto: globalThis.crypto,
-      };
+      // Web Crypto is installed after the rest of the harness so the lifted
+      // deno3 module can use DOMException, structuredClone, and NodeBuffer.
       const __zlibSync = (mode, data) => NodeBuffer.from(JSON.parse(__zlib(
         mode,
         JSON.stringify(Array.from(NodeBuffer.from(data))),
@@ -2729,6 +2781,10 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
     let code = v8::String::new(scope, boot).unwrap();
     let s = v8::Script::compile(scope, code, None).ok_or_else(|| anyhow!("boot compile"))?;
     s.run(scope).ok_or_else(|| anyhow!("boot run"))?;
+    let crypto = v8::String::new(scope, include_str!("../prelude/crypto.js")).unwrap();
+    let script = v8::Script::compile(scope, crypto, None)
+        .ok_or_else(|| anyhow!("crypto prelude compile"))?;
+    script.run(scope).ok_or_else(|| anyhow!("crypto prelude run"))?;
     Ok(())
 }
 
