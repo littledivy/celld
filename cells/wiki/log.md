@@ -1995,3 +1995,22 @@
   Cargo downloads are cached; repository permissions are read-only and
   superseded runs cancel. Documented why simulator, MinIO, musl, and rustfmt
   gates remain pending instead of adding jobs that cannot pass honestly.
+- 2026-07-24 (Spec-sheet full remeasurement) Re-ran every value in
+  `spec-sheet.md` on a clean box (`knight-spin.exe.xyz`, 2 vCPU / 8 GB, kernel
+  6.12.93), driving the **real celld runtime** rather than only the p0
+  harnesses, and added a **"Measured when"** column (UTC; blank = unmeasured) to
+  every spec table. Raw results + method in
+  [`../p0/REMEASURE-2026-07-24.md`](../p0/REMEASURE-2026-07-24.md). §§2–4, 6, 7,
+  9 measured; §5 stays derived from §2. Headlines: resident-cell floor **3.32
+  MB** (celld 2.02 + litestream 1.30), ~2.7× the bare-V8 marginal (1.24 MB);
+  restore 0.06–0.72 s (8 KB–62 MB); CAS acquire p50 4.08 ms / 703 per s
+  contended; exactly-one-writer holds at 500-way; self-fence 4.80 s; RPO 0
+  sustained; epoch-fence zombie leakage 0. Two **★ MUST FIX**: (1) DO-routed
+  single-cell RPS is **~12k vs the 60k prediction** (the tokio→mpsc→cell-thread
+  hop, not V8 — dispatch floor 154 ns), the number the product actually
+  publishes; (2) hibernation frees the cell thread but barely reclaims RSS, so
+  the 10k-hibernated/node target is RAM-bound (~6k realistic on 8 GB). One
+  earlier worry **dissolved on measurement**: idle LTX PUTs do not recur (11 at
+  both 120 s and 240 s windows) — steady-state idle cell → ~0 bucket ops, so
+  [[idle-economics]] "idle cell costs bytes only" holds; the only recurring idle
+  op is the per-node lease, constant in cell count.

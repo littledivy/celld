@@ -1,10 +1,12 @@
-# celld spec sheet (predicted — v0, 2026-07-22)
+# celld spec sheet (v0 predicted 2026-07-22, remeasured 2026-07-24)
 
-**How to read this.** Every value below is **PREDICTED, not measured.** It is
-written before the test cluster ([[test-cluster]]) deliberately, so that
-measurement can contradict it — a value landing outside min–max is a design
-assumption being wrong, not a number to quietly update. Each section names the
-wiki pages that must be rewritten if it does.
+**How to read this.** The min/typ/max columns are the **original 2026-07-22
+predictions**, kept verbatim so measurement can contradict them — a value landing
+outside min–max is a design assumption being wrong, not a number to quietly
+update. The **"Measured when"** column carries the measured result inline (in the
+conditions cell) with its UTC timestamp; a **blank means not yet measured**. Each
+section names the wiki pages that must be rewritten where a measurement falsifies
+the prediction.
 
 Unless otherwise noted, test conditions are: 8 GB / 2 vCPU box (Hetzner-class),
 R2 bucket in the same region, 1 MB cell SQLite, trivial request handler, lease
@@ -117,21 +119,26 @@ measurement *does* pin down: the marginal cost of an empty cell is ~3.3 MB, not
 
 ## 5. Cost characteristics (derived from §2 — hence the sensitivity)
 
-| parameter                    | min     | typ      | max   | unit   | conditions                                                                                                                                       |
-| ---------------------------- | ------- | -------- | ----- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| $ / resident cell / month    | 0.004   | **0.04** | 0.13  | USD    | 8 GB box at $8, at min/typ/max density                                                                                                           |
-| $ / hibernated cell / month  | 0.00002 | 0.0001   | 0.001 | USD    | bucket storage dominated                                                                                                                         |
-| $ / million activations      | 5       | 10       | 20    | USD    | 1 CAS PUT + ~12 GETs                                                                                                                             |
-| Waker cost (serverless only) | 0.2     | 0.22     | 0.3   | USD/mo | one LIST/min, flat. **Standing fleets need no waker — celld fires its own alarms ([[idle-economics]]); this line applies only to scale-to-zero** |
-| DO equivalent, resident cell | —       | **4.15** | —     | USD/mo | 331,776 GB-s × $12.50/M ([[do-cost-crossover]])                                                                                                  |
+Cost rows are **derived from §2 density** (blank "measured when" = a computed
+figure, not a direct measurement). The one measured input they now rest on is the
+3.32 MB/cell runtime floor (§2).
+
+| parameter                    | min     | typ      | max   | unit   | measured when | conditions                                                                                                                                       |
+| ---------------------------- | ------- | -------- | ----- | ------ | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| $ / resident cell / month    | 0.004   | **0.04** | 0.13  | USD    |               | 8 GB box at $8, at min/typ/max density (derived from §2)                                                                                         |
+| $ / hibernated cell / month  | 0.00002 | 0.0001   | 0.001 | USD    |               | bucket storage dominated (derived)                                                                                                              |
+| $ / million activations      | 5       | 10       | 20    | USD    |               | 1 CAS PUT + ~12 GETs (derived; GET count not itemised this pass)                                                                                |
+| Waker cost (serverless only) | 0.2     | 0.22     | 0.3   | USD/mo |               | one LIST/min, flat. **Standing fleets need no waker — celld fires its own alarms ([[idle-economics]]); this line applies only to scale-to-zero** |
+| DO equivalent, resident cell | —       | **4.15** | —     | USD/mo |               | 331,776 GB-s × $12.50/M ([[do-cost-crossover]])                                                                                                  |
 
 ### Density sensitivity — why this section is the whole argument
 
-| resident RSS          | cells / 8 GB box | $/cell/mo | ratio vs DO (24/7) | consequence                                         |
-| --------------------- | ---------------- | --------- | ------------------ | --------------------------------------------------- |
-| 3 MB (optimised)      | ~2000            | $0.004    | **~1000×**         | cost argument is overwhelming; pricing anchor rises |
-| **30 MB (predicted)** | **~200**         | **$0.04** | **~100×**          | current published claims hold with margin           |
-| 100 MB (worst case)   | ~60              | $0.13     | ~30×               | still decisive, ~9× conservative claim survives     |
+| resident RSS               | cells / 8 GB box | $/cell/mo | ratio vs DO (24/7) | consequence                                         |
+| -------------------------- | ---------------- | --------- | ------------------ | --------------------------------------------------- |
+| 3 MB (optimised)           | ~2000            | $0.004    | **~1000×**         | cost argument is overwhelming; pricing anchor rises |
+| **3.32 MB (MEASURED floor, empty cell)** | **~1,800** | **$0.004** | **~900×** | 2026-07-24: the runtime floor — a cell holding no app state |
+| **30 MB (predicted, cell + agent state)** | **~200** | **$0.04** | **~100×**    | current published claims hold with margin           |
+| 100 MB (worst case)        | ~60              | $0.13     | ~30×               | still decisive, ~9× conservative claim survives     |
 
 **The reassuring finding: even the worst case wins by ~30×.** The cost thesis in
 [[do-cost-crossover]] is not fragile to density — density changes whether the
@@ -157,6 +164,10 @@ writes when the DB changed, and it batches within a sync interval. So per-cell
 PUT volume is `min(write rate, 1/sync interval)`.
 
 S3 Standard PUT $5/M, GET $0.40/M; R2 Class A $4.50/M, Class B $0.36/M.
+
+Write-cadence costs are **derived** (PUT rate × S3 price), not measured; the
+measured inputs behind them are §6's idle-ops (0/cell recurring) and the observed
+`sync-interval: 1s` default.
 
 | write cadence                             | PUTs / cell / month | S3 cost / cell / month |
 | ----------------------------------------- | ------------------- | ---------------------- |
@@ -310,26 +321,38 @@ product.** Publish both, in that order.
 
 ## 9. Control-plane characteristics
 
-| parameter                          | min        | typ                     | max                    | unit   | conditions                                                                           |
-| ---------------------------------- | ---------- | ----------------------- | ---------------------- | ------ | ------------------------------------------------------------------------------------ |
-| Node→CP bytes/hour, idle           | 2          | **6**                   | 50                     | KB     | 30 s keepalive, no deploys, no console open                                          |
-| Node→CP requests/day, idle         | 1          | 1                       | 1,440                  | count  | 1 = persistent connection; 1,440 = 60 s polling fallback                             |
-| Node telemetry required by console | **0**      | **0**                   | 0                      | fields | console renders from the bucket ([[product-shape]]); any non-zero value is a finding |
-| CP→bucket reads                    | —          | per page view           | —                      | —      | must not scale with fleet size                                                       |
-| Impact of CP unreachable: serving  | **0**      | **0**                   | 0                      | —      | hard requirement                                                                     |
-| Impact of CP unreachable: deploys  | —          | degraded to CLI         | —                      | —      | local shim → bucket path                                                             |
-| Impact of CP unreachable: alarms   | —          | 0 (celld fires its own) | late (serverless only) | —      | standing fleet: unaffected; serverless: late, never lost                             |
-| Deploy nudge → all nodes serving   | 1          | 10                      | 60                     | s      | with nudge channel                                                                   |
-| Same, poll-only backstop           | —          | 60                      | 300                    | s      | the cost of losing the CP                                                            |
-| CP credential read of LTX data     | **denied** | **denied**              | denied                 | —      | scoped vending; CP-4                                                                 |
+**Measured 2026-07-24 05:26**: over 60 s idle, celld's **only** established
+outbound connections are to the bucket (`:9500`, 24/24 samples); it listens only
+on its own ingress (`:8080`). **celld's source contains no control-plane calls
+at all** — its only outbound HTTP is to the S3 endpoint and to peer nodes for
+cross-node DO dispatch. So the node→CP rows are **0 by architecture, not by
+tuning**: there is no CP client to generate idle traffic.
+
+| parameter                          | min        | typ                     | max                    | unit   | measured when    | conditions                                                                           |
+| ---------------------------------- | ---------- | ----------------------- | ---------------------- | ------ | ---------------- | ------------------------------------------------------------------------------------ |
+| Node→CP bytes/hour, idle           | 2          | **6**                   | 50                     | KB     | 2026-07-24 05:26 | **MEASURED 0** — celld has no CP connection; only bucket + peer traffic exist        |
+| Node→CP requests/day, idle         | 1          | 1                       | 1,440                  | count  | 2026-07-24 05:26 | **MEASURED 0** — no CP client in celld; the bucket is the deploy channel             |
+| Node telemetry required by console | **0**      | **0**                   | 0                      | fields | 2026-07-24 05:26 | **MEASURED 0**: console renders from the bucket ([[product-shape]]); confirmed no node→CP path |
+| CP→bucket reads                    | —          | per page view           | —                      | —      |                  | must not scale with fleet size — CP not exercised this pass                          |
+| Impact of CP unreachable: serving  | **0**      | **0**                   | 0                      | —      | 2026-07-24 05:26 | **MEASURED 0**: celld never contacts a CP, so an unreachable CP cannot affect serving |
+| Impact of CP unreachable: deploys  | —          | degraded to CLI         | —                      | —      |                  | local shim → bucket path (p0h proved the wrangler→bucket deploy path, not retested here) |
+| Impact of CP unreachable: alarms   | —          | 0 (celld fires its own) | late (serverless only) | —      | 2026-07-24 04:15 | celld self-polls alarms (`recv_timeout` 500 ms) — no CP dependency, verified in code + run |
+| Deploy nudge → all nodes serving   | 1          | 10                      | 60                     | s      |                  | with nudge channel — nudge not implemented; deploys converge via bucket poll         |
+| Same, poll-only backstop           | —          | 60                      | 300                    | s      |                  | the cost of losing the CP — not measured                                             |
+| CP credential read of LTX data     | **denied** | **denied**              | denied                 | —      |                  | scoped vending; CP-4 — not exercised this pass                                       |
 
 ## 8. Notes
 
-1. All values predicted 2026-07-22 with **zero** measured inputs from a running
-   celld; the only measured facts in this wiki are external (DO pricing, npm,
-   the incident record).
-2. The single most valuable measurement is **§2 resident cell RSS** — it needs
-   one box, not a cluster ([[test-cluster]] Phase 0).
+1. Predictions were made 2026-07-22 with zero running-celld inputs. **§§2–4, 6,
+   7, 9 were remeasured 2026-07-24** against the real runtime on a clean box
+   (`p0/REMEASURE-2026-07-24.md`); §5 stays derived from §2. Still unmeasured:
+   cross-region latencies, the `curl|sh` install time, the drain-rate cliff (the
+   writer can't outrun litestream), and the CP-side rows.
+2. **Two ★ MUST FIX findings**: (a) DO-routed single-cell RPS is ~12k vs the 60k
+   prediction — the tokio→mpsc→cell-thread hop, not V8 (dispatch floor 154 ns);
+   (b) hibernation frees the cell thread but **barely reclaims RSS** (litestream
+   retention), so the 10k-hibernated-cells/node target is RAM-bound, ~6k
+   realistic on 8 GB, until the per-node litestream model tightens.
 3. Where a measured value lands outside min–max, treat it as falsification:
    record it in [[test-cluster]], correct the named pages, and note the
    correction in `wiki/log.md`.
@@ -338,5 +361,7 @@ product.** Publish both, in that order.
 
 Predictions derived from [[do-cost-crossover]], [[idle-economics]],
 [[global-topology]], [[object-storage-cas]], [[durable-execution-fibers]],
-DESIGN.md § Cold start, and ry's 30 MB density estimate (2026-07-22). Nothing
-here is measured.
+DESIGN.md § Cold start, and ry's 30 MB density estimate (2026-07-22). Measured
+inputs (2026-07-24) in [`../p0/REMEASURE-2026-07-24.md`](../p0/REMEASURE-2026-07-24.md);
+earlier harness measurements in `p0/RESULTS.md`, `p0/P0C-FENCING.md`,
+`p0/P0D-PROTOCOL.md`, `p0/RUNTIME-PERF.md`.
