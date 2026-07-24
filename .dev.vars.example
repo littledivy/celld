@@ -2,3 +2,5 @@ GOOGLE_CLIENT_ID=replace-me.apps.googleusercontent.com
 GOOGLE_CLIENT_SECRET=replace-me
 SESSION_SECRET=replace-with-at-least-32-random-bytes
 MANAGED_STORAGE_ALLOWLIST=*
+CLOUDFLARE_ACCOUNT_ID=replace-with-32-character-account-id
+CLOUDFLARE_ANALYTICS_TOKEN=replace-with-account-analytics-read-token

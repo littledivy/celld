@@ -108,6 +108,40 @@ Reference (same box/session): Deno hello ~147k, so hello ≈ 0.38× Deno; DO
 trivial now ≈ 0.29× Deno vs 0.08× before. RSS sits between Bun (~46) and Deno
 (~60), as targeted.
 
+### CMCP lifecycle regression gate (`c5cda0e`, 2026-07-24)
+
+The lazy-lease safety work initially added one SQLite `getAlarm()` after every
+cell event. The fixed-host gate caught the result: direct DO throughput fell
+from 33.9k to 24.5k RPS in an interleaved run, a 27.8% regression, even though
+the ordinary request did not touch alarms.
+
+Commit `c5cda0e` replaces those reads with transaction-aware alarm mutation
+publication. The owning cell reads once at startup; `setAlarm()`,
+`deleteAlarm()`, handler cleanup/retry, and alarm-deleting `deleteAll()` publish
+new state. A transaction publishes only after its outer commit or rollback,
+and a transaction that never changes an alarm adds no query.
+
+The exact committed build measured:
+
+| path | RPS | p50 | p99 | max | idle/peak RSS | bucket ops during load |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| hello | 55.5k | 321 µs | 1.06 ms | 5.63 ms | 38 / 60 MB | 0 |
+| DO trivial | 32.7k | 520 µs | 1.65 ms | 11.46 ms | 42 / 62 MB | 0 |
+| DO small JSON | 20.1k | 829 µs | 2.80 ms | 17.40 ms | 47 / 64 MB | 0 |
+| DO large JSON | 3.79k | 4.86 ms | 8.09 ms | 17.55 ms | 55 / 66 MB | 0 |
+
+Same-session hello anchors were Deno 151.0k, Bun 130.1k, and Node 79.5k RPS.
+The four rows are respectively 0.37×/0.43×, 0.22×/0.25×, 0.13×/0.15×, and
+0.025×/0.029× the Deno/Bun anchors. Repeated pre-fence/patched pairs crossed in
+both directions (30.2k/32.4k in one pair), so the residual difference is within
+host variation rather than attributable to the activity fence. The private
+gate passed 189 conformance tests, the managed/standalone process matrix, and
+300,000 simulator schedules.
+
+Harness: `tests/p0/perf/bench-runtime.sh` in the private repository. It accepts
+an exact binary, uses a process-scoped temporary directory and cleanup, reports
+the full latency/RSS set, and diffs bucket operation counters across the load.
+
 ## Learnings (the ones that keep recurring)
 
 1. **Measure before shipping — the reasoning "same pattern → same win" is

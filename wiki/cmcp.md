@@ -438,12 +438,30 @@ GraphQL API:
 
 CMCP should ingest these into an idempotent usage ledger:
 
-1. query closed time windows per bucket;
+1. query closed time windows account-wide, grouped by bucket, so fleet count
+   does not multiply provider requests;
 2. persist the source window, dimensions, values, and query watermark;
 3. make re-fetching a window idempotent;
 4. expose the same ledger to the customer;
-5. send summarized usage to the billing provider;
-6. reconcile the ledger against the Cloudflare invoice.
+5. use it for delayed free-allowance enforcement and anomaly detection;
+6. reconcile it against a provider billing source before using it to charge
+   customers.
+
+Cloudflare explicitly says GraphQL Analytics measures overall observed
+consumption and is not the provider's billing-usage source. It can include
+traffic that the invoice excludes. CMCP therefore must not silently turn these
+groups into customer charges. Paid managed R2 needs either a supported billing
+usage source or a separately defined, customer-visible Cells usage metric with
+an accuracy envelope and invoice reconciliation. Until that gate exists, this
+ledger is operational metering, not billing authority.
+
+The first collector implementation runs hourly, queries the last 12 closed
+hourly windows, preserves raw action/status groups, and replaces each
+fleet/window transactionally. Unknown action types remain unclassified rather
+than becoming free. It rejects malformed or possibly truncated 10,000-group
+responses and records partial runs visibly. The two R2 datasets retain 31 days
+of history. Real-account schema/lag measurement, a durable cursor for outages
+longer than the rolling lookback, and invoice comparison remain open gates.
 
 Exact pass-through billing is not clean. Cloudflare's free tier and million-unit
 rounding apply at account scope, while customers are isolated by bucket. CMCP
@@ -472,7 +490,10 @@ hard parts are:
 - delinquent-account read/export policy;
 - clearly separating R2 charges from the CMCP subscription.
 
-Source: [R2 metrics and analytics](https://developers.cloudflare.com/r2/platform/metrics-analytics/).
+Sources:
+[R2 metrics and analytics](https://developers.cloudflare.com/r2/platform/metrics-analytics/)
+and the
+[GraphQL Analytics API billing limitation](https://developers.cloudflare.com/analytics/graphql-api/).
 
 ## Failure matrix
 

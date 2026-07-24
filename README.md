@@ -57,6 +57,8 @@ cp .dev.vars.example .dev.vars
 openssl rand -base64 48
 # Keep MANAGED_STORAGE_ALLOWLIST=* for local development. Production uses a
 # comma-separated list of invited Google emails or internal user IDs.
+# CLOUDFLARE_ANALYTICS_TOKEN needs account Analytics Read permission. It is
+# separate from the isolated provisioner's account/R2 token.
 
 deno task db:migrate:local
 deno task dev
@@ -108,8 +110,9 @@ deno task wrangler secret bulk .provisioner.prod.vars \
   --config provisioner/wrangler.jsonc
 deno task wrangler deploy --config provisioner/wrangler.jsonc
 deno task db:migrate:remote
-# .prod.vars must include MANAGED_STORAGE_ALLOWLIST. Omit "*" in production;
-# list only invited emails/user IDs until free-tier accounting is ready.
+# .prod.vars must include MANAGED_STORAGE_ALLOWLIST, CLOUDFLARE_ACCOUNT_ID,
+# and CLOUDFLARE_ANALYTICS_TOKEN. Omit "*" from the production allowlist; list
+# only invited emails/user IDs until free-tier accounting is ready.
 deno task wrangler secret bulk .prod.vars
 deno task deploy
 ```
@@ -118,3 +121,11 @@ The public Worker has a service binding to the provisioner but cannot read its C
 credentials. The configuration also includes the `celld.dev` custom domain, production D1, and one
 hibernating `FleetPresence` Durable Object namespace keyed by fleet ID. Managed bucket enrollment
 fails closed unless the authenticated account appears in `MANAGED_STORAGE_ALLOWLIST`.
+
+The public Worker runs an hourly R2 analytics ingest at minute 7. It re-reads the last 12 closed
+hourly windows, replaces each D1 window transactionally, and keeps raw action/status groups
+alongside the current Class A/Class B/free classification. Unknown provider actions remain
+explicitly unclassified; they are never silently treated as free. The source datasets are
+`r2OperationsAdaptiveGroups` and `r2StorageAdaptiveGroups`. Cloudflare documents these analytics as
+observed consumption rather than provider billing usage, so this ledger is for allowance and abuse
+controls until real-account lag, longer-outage backfill, and invoice reconciliation gates pass.

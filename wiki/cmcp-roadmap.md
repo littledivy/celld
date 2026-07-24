@@ -602,6 +602,12 @@ the first cell request, at least one acquisition write before that request is
 served, and no further renewal writes after the final cell hibernates. This is
 necessary but not sufficient to enable the mode by default.
 
+The fixed-host request-path gate also caught and removed an accidental
+per-event alarm query introduced with the lifecycle fence. Public commit
+`c5cda0e` restored direct DO throughput from 24.5k to 32.7k RPS in the measured
+sequence, with 520 µs p50, 1.65 ms p99, 42/62 MB idle/peak RSS, and zero bucket
+operations during load. Full lazy-mode fault injection and soak remain open.
+
 ## Milestone 7 — bounded free managed storage
 
 Open managed provisioning beyond an allowlist with a quantified maximum loss.
@@ -617,8 +623,11 @@ Open managed provisioning beyond an allowlist with a quantified maximum loss.
 - [ ] Ingest per-bucket R2 storage and operation analytics into an idempotent
   usage ledger. The hourly account-wide GraphQL ingester, fixed-window D1
   schema, replay/upsert behavior, raw action preservation, and strict unknown
-  classification are implemented; real-account delay/backfill validation is
-  still required before this item is complete.
+  classification are implemented and covered by ten deterministic tests.
+  Local migrations pass. Real-account schema/lag validation, a durable
+  longer-than-12-hour backfill cursor, and comparison with a provider billing
+  source are still required before this item is complete. Cloudflare says
+  GraphQL Analytics is observed consumption, not billing authority.
 - [ ] Measure analytics delay and calculate the maximum unbilled abuse window.
 - [ ] Add verified-account requirements, anomaly alerts, rate limits, and
   deterministic suspension/revocation policy.

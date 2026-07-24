@@ -2444,3 +2444,23 @@
   epoch, serving, alarm, pending-event, and fence fingerprint. The ordinary
   300,000-step gate delivered 31,076 hints with 15,654 disagreements and zero
   authority divergence or invariant violations.
+- 2026-07-24 (CMCP request-path regression gate) The fixed-host benchmark
+  caught a 27.8% direct-DO regression from reading SQLite alarm state after
+  every cell event. Public commit `c5cda0e` replaced it with
+  transaction-aware mutation publication: unrelated requests and storage
+  transactions add no alarm query, while commits and rollbacks expose only
+  durable state. The exact build recovered to 32.7k RPS, 520 µs p50, 1.65 ms
+  p99, 42/62 MB idle/peak RSS, and zero bucket operations during load. The
+  isolated gate passed 189 conformance tests, the managed/standalone process
+  matrix, and 300,000 simulator schedules.
+- 2026-07-24 (R2 operational metering foundation) Added hourly account-wide
+  ingestion of `r2OperationsAdaptiveGroups` and
+  `r2StorageAdaptiveGroups` into replay-safe fleet/hour D1 windows. Raw
+  action/status groups survive classification changes; unknown actions fail
+  closed as unclassified; duplicate bucket attribution, malformed data, and
+  possibly truncated provider windows are rejected. Ten deterministic tests
+  cover classification, fixed windows, replay replacement, the scheduled
+  multi-fleet flow, and visible partial failures; all local migrations pass.
+  Recorded Cloudflare's explicit limitation that GraphQL Analytics is observed
+  consumption rather than billing usage. Real-account lag/schema validation,
+  durable backfill beyond 12 hours, and invoice reconciliation remain gates.

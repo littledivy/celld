@@ -7,14 +7,17 @@
   "workers_dev": true,
   "preview_urls": true,
   "vars": {
-    "APP_ORIGIN": "https://celld.dev"
+    "APP_ORIGIN": "https://celld.dev",
+    "R2_ANALYTICS_LOOKBACK_HOURS": "12"
   },
   "secrets": {
     "required": [
       "GOOGLE_CLIENT_ID",
       "GOOGLE_CLIENT_SECRET",
       "SESSION_SECRET",
-      "MANAGED_STORAGE_ALLOWLIST"
+      "MANAGED_STORAGE_ALLOWLIST",
+      "CLOUDFLARE_ACCOUNT_ID",
+      "CLOUDFLARE_ANALYTICS_TOKEN"
     ]
   },
   "d1_databases": [
@@ -63,5 +66,8 @@
   ],
   "observability": {
     "enabled": true
+  },
+  "triggers": {
+    "crons": ["7 * * * *"]
   }
 }

@@ -13,6 +13,7 @@ import { handleAgentRequest } from "./agent.ts";
 import { mintDeployToken } from "./deploy_auth.ts";
 import { connectPage, consolePage, consoleView } from "./html.ts";
 import { json } from "./http.ts";
+import { ingestRecentR2Usage } from "./metering.ts";
 import { handleReleaseRequest } from "./releases.ts";
 import { handleWranglerRequest } from "./wrangler.ts";
 export { FleetPresence } from "./presence.ts";
@@ -25,6 +26,9 @@ export default {
       console.error(error);
       return json({ error: "internal_error" }, { status: 500 });
     }
+  },
+  scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
+    ctx.waitUntil(ingestRecentR2Usage(env, controller.scheduledTime));
   },
 };
 
