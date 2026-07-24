@@ -9,7 +9,7 @@ const MAX_MODULE_BYTES = 25 * 1024 * 1024;
 interface UploadModule {
   name: string;
   contentType: string | null;
-  bytes: Uint8Array;
+  bytes: Uint8Array<ArrayBuffer>;
   sha256: string;
 }
 
@@ -464,7 +464,7 @@ async function deploymentVersion(
   return (await sha256Hex(combined)).slice(0, 16);
 }
 
-async function sha256Hex(bytes: Uint8Array): Promise<string> {
+async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   return [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }

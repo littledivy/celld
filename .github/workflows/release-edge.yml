@@ -19,6 +19,7 @@ concurrency:
 
 env:
   RUSTUP_TOOLCHAIN: 1.97.1
+  DENO_VERSION: 2.9.4
 
 jobs:
   prepare:
@@ -86,7 +87,7 @@ jobs:
       - name: Install Deno
         uses: denoland/setup-deno@v2
         with:
-          deno-version: v2.x
+          deno-version: ${{ env.DENO_VERSION }}
 
       - name: Cache Cargo downloads
         uses: actions/cache@v5
@@ -202,7 +203,7 @@ jobs:
       - name: Install Deno
         uses: denoland/setup-deno@v2
         with:
-          deno-version: v2.x
+          deno-version: ${{ env.DENO_VERSION }}
 
       - name: Check out current runtime main
         uses: actions/checkout@v6

@@ -1,5 +1,8 @@
 {
   "nodeModulesDir": "auto",
+  "compilerOptions": {
+    "skipLibCheck": true
+  },
   "fmt": {
     "exclude": [
       "landing",
