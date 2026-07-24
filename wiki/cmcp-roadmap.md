@@ -615,7 +615,10 @@ Open managed provisioning beyond an allowlist with a quantified maximum loss.
   - no uptime SLA;
   - export/BYO migration path.
 - [ ] Ingest per-bucket R2 storage and operation analytics into an idempotent
-  usage ledger.
+  usage ledger. The hourly account-wide GraphQL ingester, fixed-window D1
+  schema, replay/upsert behavior, raw action preservation, and strict unknown
+  classification are implemented; real-account delay/backfill validation is
+  still required before this item is complete.
 - [ ] Measure analytics delay and calculate the maximum unbilled abuse window.
 - [ ] Add verified-account requirements, anomaly alerts, rate limits, and
   deterministic suspension/revocation policy.

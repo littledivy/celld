@@ -65,21 +65,24 @@ was machine drift, and only the A/B separated the two.
 
 ## Not yet built
 
-### Transitive targets
+### Transitive targets and co-hosting policy — done
 
-Only one level is resolved: a co-hosted target's own service bindings are not
-followed. Doing so needs cycle detection at load (A→B→A is legal at runtime —
-it is just a nested fetch — but must not loop while loading) and a depth or
-count cap so one manifest cannot pull an unbounded set of Workers into the
-process.
+Resolution is breadth-first over the whole service graph, so a target's own
+bindings work; leaving it at one level meant `env.OTHER` inside a target was
+silently undefined. A visited set breaks cycles — A→B→A is legal at runtime,
+it is just a nested fetch, but must not loop while loading — and
+`CELLS_MAX_COHOSTED` (default 8) bounds how many isolates one manifest can pull
+into the process, since each co-hosted script needs its own and cells-per-box
+is a headline number ([[spec-sheet]]).
 
-### Co-hosting policy
+Policy settled as automatic-with-a-cap rather than an explicit script list:
+it matches Wrangler semantics, and the cap gives the predictability the
+explicit list would have bought.
 
-Following `services` transitively is automatic and matches Wrangler semantics;
-an explicit `CELLS_SCRIPTS` list is predictable and bounds density. The
-tension is real because **each co-hosted script needs its own isolate(s)**, and
-cells-per-box is a headline number ([[spec-sheet]]). Current shape — one level,
-two isolates per target — is a deliberate floor. Measure before widening.
+A co-hosted target also keeps its own Durable Object, R2 and AI bindings. The
+first cut handed it empty vectors, so `env.NS` inside it was undefined even
+though its DO classes were registered; the derivations are now shared helpers
+used by the primary and every target so the two cannot drift again.
 
 ### The resident fast path — done for self-bindings
 
@@ -150,20 +153,18 @@ large to co-host, or one pinned elsewhere), not the primary path.
   its own DO classes but not R2/AI bindings. Its DO namespace keys already
   isolate correctly, since they include the script name
   (`cells:v1:<len>:<script>:<class>`) — the one piece that needed no work.
-- **Target-side abort.** Cancellation is currently caller-side only: the
-  caller unblocks and the router stops waiting, but the *target* isolate is
-  not told to abort, so its `request.signal` never fires and it runs to
-  completion. That is wasted compute, and for a hanging or streaming handler
-  it holds the isolate. Propagating it needs a request id on `WorkerJob::Fetch`
-  and an abort the pool worker can service mid-request, which is how the
-  Durable Object path does it (`__abortIncomingRequest`).
+- **Target-side abort — done.** A disconnecting caller now reaches the
+  target's `request.signal`. A Durable Object abort arrives as a reentrant
+  `CellJob::AbortFetch`, which works because a cell thread services its own
+  channel; a pool worker is blocked inside its handler, so the abort travels
+  through a cross-thread pending-abort registry guarded by a relaxed atomic
+  counter — one load per loop turn, and the mutex is never taken when nothing
+  is pending.
 
-  This is directly test-visible: `request-signal-enabled` binds
-  `env.Server` and `env.OtherServer` as *service* bindings and asserts a
-  hanging call aborts the target while a legitimate subrequest is left alone.
-  So the gap will surface as a failing group rather than silently, which is
-  the right shape for it — but it should be closed before that suite is
-  claimed.
+  The subtle part: the run loop blocked for the whole handler budget whenever
+  there was no cell receiver, so a worker fetch could never notice the abort.
+  The wait is bounded only for requests carrying an id, so an ordinary ingress
+  fetch keeps the uncapped wait and pays nothing.
 
 ## Testing
 
