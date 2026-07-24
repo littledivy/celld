@@ -680,7 +680,7 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                 return;
             }
         }
-        thread_next_alarm_ms.store(storage::get_alarm(&sc).unwrap_or(-1), Ordering::Release);
+        storage::watch_alarm(&sc, thread_next_alarm_ms);
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(CellJob::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -702,10 +702,6 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                             if let Some(name) = name {
                                 if let Err(error) = w.set_id_name(&scope, &name) {
                                     let _ = reply.send(Err(error));
-                                    thread_next_alarm_ms.store(
-                                        storage::get_alarm(&sc).unwrap_or(-1),
-                                        Ordering::Release,
-                                    );
                                     continue;
                                 }
                             }
@@ -775,10 +771,6 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                         }
                         CellJob::Shutdown => unreachable!("shutdown handled before activity pin"),
                     }
-                    thread_next_alarm_ms.store(
-                        storage::get_alarm(&sc).unwrap_or(-1),
-                        Ordering::Release,
-                    );
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let Some(_activity) = thread_activity.try_acquire() else {
@@ -809,13 +801,10 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                             }
                         }
                     }
-                    thread_next_alarm_ms.store(
-                        storage::get_alarm(&sc).unwrap_or(-1),
-                        Ordering::Release,
-                    );
                 }
             }
         }
+        storage::unwatch_alarm(&sc);
         storage::close(&sc);
     });
     Cell {

@@ -9,9 +9,9 @@
 //! db now holds exactly one cell.
 use rusqlite::{Connection, OptionalExtension};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 
 thread_local! {
@@ -19,6 +19,10 @@ thread_local! {
         RefCell::new(HashMap::new());
     static ACTIVE_ALARMS: RefCell<HashMap<String, ActiveAlarm>> =
         RefCell::new(HashMap::new());
+    static ALARM_WATCHERS: RefCell<HashMap<String, Arc<AtomicI64>>> =
+        RefCell::new(HashMap::new());
+    static ALARM_DIRTY_TRANSACTIONS: RefCell<HashSet<String>> =
+        RefCell::new(HashSet::new());
     static SYNC_LIST_CURSORS: RefCell<HashMap<u64, SyncListCursor>> =
         RefCell::new(HashMap::new());
     static SQL_CURSORS: RefCell<HashMap<u64, SqlCursor>> =
@@ -378,6 +382,9 @@ pub fn close(scope: &str) {
     SQL_CRITICAL_ERRORS.with(|errors| errors.borrow_mut().remove(scope));
     DBS.with(|d| d.borrow_mut().remove(scope));
     ACTIVE_ALARMS.with(|alarms| alarms.borrow_mut().remove(scope));
+    ALARM_DIRTY_TRANSACTIONS.with(|dirty| {
+        dirty.borrow_mut().remove(scope);
+    });
 }
 
 fn with<T>(scope: &str, f: impl FnOnce(&Connection) -> T) -> Option<T> {
@@ -1149,7 +1156,7 @@ pub fn transaction_control(
     savepoint: &str,
 ) -> Result<(), String> {
     if let Some(error) = sql_critical_error(scope) {
-        return match action {
+        let result = match action {
             "rollback" => Ok(()),
             "rollback_explicit" => Err(error),
             "commit" => {
@@ -1157,6 +1164,10 @@ pub fn transaction_control(
             }
             _ => Err(error),
         };
+        if result.is_ok() && !nested && action == "rollback" {
+            publish_alarm_if_transaction_dirty(scope);
+        }
+        return result;
     }
     if nested
         && !savepoint
@@ -1165,7 +1176,7 @@ pub fn transaction_control(
     {
         return Err("invalid storage transaction savepoint".to_string());
     }
-    with(scope, |connection| {
+    let result = with(scope, |connection| {
         without_sql_authorizer(connection, || {
             let query = match (action, nested) {
                 ("start", false) => "BEGIN IMMEDIATE".to_string(),
@@ -1187,7 +1198,14 @@ pub fn transaction_control(
                 .map_err(|error| error.to_string())
         })
     })
-    .unwrap_or_else(|| Err(format!("no db for {scope}")))
+    .unwrap_or_else(|| Err(format!("no db for {scope}")));
+    if result.is_ok()
+        && !nested
+        && matches!(action, "commit" | "rollback" | "rollback_explicit")
+    {
+        publish_alarm_if_transaction_dirty(scope);
+    }
+    result
 }
 
 #[cfg(all(test, feature = "private-tests"))]
@@ -1973,7 +1991,7 @@ pub fn get_actor_name(scope: &str) -> anyhow::Result<Option<String>> {
 /// ActorCache exposes this distinction internally; compatibility flags decide
 /// which form the public JS deleteAll() operation selects.
 pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<()> {
-    with(scope, |c| -> anyhow::Result<()> {
+    let result = with(scope, |c| -> anyhow::Result<()> {
         let mut statement = c.prepare(
             "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
         )?;
@@ -2002,7 +2020,11 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
             result
         })
     })
-    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")));
+    if result.is_ok() && delete_alarm {
+        publish_alarm(scope);
+    }
+    result
 }
 
 pub fn set_alarm(scope: &str, at_ms: i64) {
@@ -2015,6 +2037,7 @@ pub fn set_alarm(scope: &str, at_ms: i64) {
             rusqlite::params![scope, at_ms],
         )
     });
+    publish_alarm(scope);
 }
 
 pub fn get_alarm(scope: &str) -> Option<i64> {
@@ -2036,6 +2059,73 @@ pub fn delete_alarm(scope: &str) {
     with(scope, |c| {
         c.execute("DELETE FROM alarms WHERE scope=?1", [scope])
     });
+    publish_alarm(scope);
+}
+
+/// Publish alarm mutations to the owning cell thread's eviction state.
+///
+/// The observer keeps the ordinary request path free of SQLite reads: alarm
+/// state changes only when an exceptional alarm operation mutates the table.
+pub fn watch_alarm(scope: &str, watcher: Arc<AtomicI64>) {
+    watcher.store(
+        alarm_state(scope).map_or(-1, |(at_ms, _)| at_ms),
+        Ordering::Release,
+    );
+    ALARM_WATCHERS.with(|watchers| {
+        watchers.borrow_mut().insert(scope.to_string(), watcher);
+    });
+}
+
+pub fn unwatch_alarm(scope: &str) {
+    ALARM_WATCHERS.with(|watchers| {
+        watchers.borrow_mut().remove(scope);
+    });
+}
+
+fn publish_alarm(scope: &str) {
+    // A storage transaction may call setAlarm()/deleteAlarm() several times
+    // before committing or may roll them back. Publish only committed state;
+    // the outer transaction boundary reconciles the watcher after either
+    // commit or rollback.
+    let state = with(scope, |connection| {
+        if connection.is_autocommit() {
+            Ok(connection
+                .query_row(
+                    "SELECT at_ms FROM alarms WHERE scope=?1",
+                    [scope],
+                    |row| row.get::<_, i64>(0),
+                )
+                .ok()
+                .unwrap_or(-1))
+        } else {
+            Err(())
+        }
+    });
+    let at_ms = match state {
+        Some(Ok(at_ms)) => at_ms,
+        Some(Err(())) => {
+            ALARM_DIRTY_TRANSACTIONS.with(|dirty| {
+                dirty.borrow_mut().insert(scope.to_string());
+            });
+            return;
+        }
+        None => return,
+    };
+    ALARM_DIRTY_TRANSACTIONS.with(|dirty| {
+        dirty.borrow_mut().remove(scope);
+    });
+    ALARM_WATCHERS.with(|watchers| {
+        if let Some(watcher) = watchers.borrow().get(scope) {
+            watcher.store(at_ms, Ordering::Release);
+        }
+    });
+}
+
+fn publish_alarm_if_transaction_dirty(scope: &str) {
+    let dirty = ALARM_DIRTY_TRANSACTIONS.with(|scopes| scopes.borrow().contains(scope));
+    if dirty {
+        publish_alarm(scope);
+    }
 }
 
 /// Retry count of `scope`'s alarm if it is due at/before `now_ms` (each cell
@@ -2122,6 +2212,7 @@ pub fn finish_alarm_handler_with_retry_policy(
                 rusqlite::params![scope, active.fired_at_ms],
             )
         });
+        publish_alarm(scope);
     } else {
         bump_alarm_with_policy(scope, now_ms, retry_counts_against_limit);
     }
@@ -2136,6 +2227,7 @@ pub fn clear_alarm_if_due(scope: &str, fired_at_ms: i64) {
             rusqlite::params![scope, fired_at_ms],
         )
     });
+    publish_alarm(scope);
 }
 
 pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bool) {
@@ -2162,6 +2254,7 @@ pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bo
             );
         }
     });
+    publish_alarm(scope);
 }
 
 #[cfg(test)]
@@ -2200,6 +2293,90 @@ mod smoke_tests {
         assert_ne!(cursor, 0);
         assert_eq!(sql_cursor_next(cursor).expect("finish cursor").0, None);
 
+        close(&scope);
+        let _ = std::fs::remove_file(&path);
+        let path = path.to_string_lossy();
+        let _ = std::fs::remove_file(format!("{path}-wal"));
+        let _ = std::fs::remove_file(format!("{path}-shm"));
+    }
+
+    #[test]
+    fn alarm_watcher_tracks_only_alarm_mutations() {
+        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+        let scope = format!("public-alarm-watcher-{sequence}");
+        let path = std::env::temp_dir().join(format!(
+            "cells-public-alarm-watcher-{}-{sequence}.sqlite",
+            std::process::id(),
+        ));
+        open(&scope, path.to_str().expect("temporary path is UTF-8"))
+            .expect("open alarm watcher database");
+
+        let watcher = Arc::new(AtomicI64::new(i64::MIN));
+        watch_alarm(&scope, watcher.clone());
+        assert_eq!(watcher.load(Ordering::Acquire), -1);
+
+        watcher.store(i64::MIN, Ordering::Release);
+        transaction_control(&scope, "start", false, "").expect("start transaction");
+        put(&scope, "transaction-unrelated", r#"{"value":1}"#);
+        transaction_control(&scope, "commit", false, "").expect("commit transaction");
+        assert_eq!(watcher.load(Ordering::Acquire), i64::MIN);
+
+        set_alarm(&scope, 1234);
+        assert_eq!(watcher.load(Ordering::Acquire), 1234);
+
+        put(&scope, "unrelated", r#"{"value":1}"#);
+        assert_eq!(watcher.load(Ordering::Acquire), 1234);
+
+        delete_alarm(&scope);
+        assert_eq!(watcher.load(Ordering::Acquire), -1);
+
+        set_alarm(&scope, 5678);
+        delete_all_with_alarm(&scope, true).expect("delete all with alarm");
+        assert_eq!(watcher.load(Ordering::Acquire), -1);
+
+        unwatch_alarm(&scope);
+        close(&scope);
+        let _ = std::fs::remove_file(&path);
+        let path = path.to_string_lossy();
+        let _ = std::fs::remove_file(format!("{path}-wal"));
+        let _ = std::fs::remove_file(format!("{path}-shm"));
+    }
+
+    #[test]
+    fn alarm_watcher_publishes_only_committed_transaction_state() {
+        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+        let scope = format!("public-alarm-watcher-transaction-{sequence}");
+        let path = std::env::temp_dir().join(format!(
+            "cells-public-alarm-watcher-transaction-{}-{sequence}.sqlite",
+            std::process::id(),
+        ));
+        open(&scope, path.to_str().expect("temporary path is UTF-8"))
+            .expect("open alarm watcher database");
+
+        set_alarm(&scope, 100);
+        let watcher = Arc::new(AtomicI64::new(i64::MIN));
+        watch_alarm(&scope, watcher.clone());
+        assert_eq!(watcher.load(Ordering::Acquire), 100);
+
+        transaction_control(&scope, "start", false, "").expect("start transaction");
+        delete_alarm(&scope);
+        assert_eq!(watcher.load(Ordering::Acquire), 100);
+        transaction_control(&scope, "rollback", false, "").expect("roll back transaction");
+        assert_eq!(watcher.load(Ordering::Acquire), 100);
+
+        transaction_control(&scope, "start", false, "").expect("start transaction");
+        set_alarm(&scope, 200);
+        assert_eq!(watcher.load(Ordering::Acquire), 100);
+        transaction_control(&scope, "commit", false, "").expect("commit transaction");
+        assert_eq!(watcher.load(Ordering::Acquire), 200);
+
+        transaction_control(&scope, "start", false, "").expect("start transaction");
+        delete_alarm(&scope);
+        assert_eq!(watcher.load(Ordering::Acquire), 200);
+        transaction_control(&scope, "commit", false, "").expect("commit transaction");
+        assert_eq!(watcher.load(Ordering::Acquire), -1);
+
+        unwatch_alarm(&scope);
         close(&scope);
         let _ = std::fs::remove_file(&path);
         let path = path.to_string_lossy();
