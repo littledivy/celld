@@ -26,7 +26,9 @@ The prototype embeds raw `rusty_v8`, runs unmodified Wrangler uploads, and has
 been exercised with Cloudflare Agents and the full Dactyl Worker. Working paths
 include per-object SQLite storage, alarms, on-demand activation, multi-node
 routing, Litestream restore, hibernatable WebSockets, streaming responses,
-`waitUntil`, Web Crypto, R2 bindings, and Workers AI bindings.
+`waitUntil`, Web Crypto, and Workers AI bindings. R2 binding emulation is
+deliberately out of scope ([[scope-beyond-do]]); declared bindings load but
+throw on use.
 
 `cargo test` currently includes ports of Workerd's ActorCache and ActorSqlite
 storage semantics. `cargo build` and `cargo test` pass on the pinned toolchain.

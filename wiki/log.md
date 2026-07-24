@@ -2530,3 +2530,19 @@
   access reports the revocation and continues serving. This preserves the
   outage boundary while giving the CLI and future diagnostics a stable
   vocabulary.
+- 2026-07-24 (R2 binding scope enforced in the runtime) Removed celld's
+  filesystem-backed R2 shim; the runtime now matches the standing scope call
+  ([[scope-beyond-do]]: R2 out, definitively). The shim stored objects in a
+  node-local directory — not the fleet bucket, not replicated, not shared
+  across nodes — so it was durable-looking storage that silently violated
+  bucket-as-authority. Declared `r2_buckets` bindings still load, but every
+  method (including `list` and multipart, which the shim never had) throws
+  `R2 is not implemented in celld`. `setInterval` likewise now throws instead
+  of returning 0: unimplemented surface must fail loudly, not silently.
+  Consequence accepted knowingly: Dactyl's R2 paths (tool-loop image storage)
+  now fail on road-crib; the Dactyl compat target needs re-verification to
+  enumerate what this takes down. The `__nodeStub` permissive Proxy for
+  unimplemented `node:*` modules remains the largest silent-failure surface
+  and is the next candidate for the same treatment. Also removed the unused
+  local `crates/control-plane` deploy endpoint and the archived `old-v1/`
+  implementation from the public repo.
