@@ -2574,6 +2574,12 @@
   directory. The release matrix requires exactly one claim, one shared
   approval URL visible to both waiters, one credential handoff and
   acknowledgement, and one complete atomically saved installation record.
+- 2026-07-24 (Second-machine enrollment isolation) Added two independent
+  first-enrollment processes with separate local configuration directories.
+  They must receive distinct installation IDs, CMCP credentials, and
+  bucket-scoped credentials while joining the same fleet/environment. Each
+  handoff acknowledgement is authenticated only by its matching installation
+  credential.
 - 2026-07-24 (R2 binding scope enforced in the runtime) Removed celld's
   filesystem-backed R2 shim; the runtime now matches the standing scope call
   ([[scope-beyond-do]]: R2 out, definitively). The shim stored objects in a

@@ -513,6 +513,159 @@ async function simultaneousFirstEnrollment(): Promise<void> {
   }
 }
 
+async function secondMachineEnrollment(): Promise<void> {
+  interface MachineClaim {
+    deviceCode: string;
+    handoffId: string;
+    controlToken: string;
+    accessKeyId: string;
+    storageSecret: string;
+  }
+
+  const claimsByInstallation = new Map<string, MachineClaim>();
+  const claimsByDeviceCode = new Map<string, MachineClaim>();
+  const requests: Array<{
+    pathname: string;
+    authorization: string | null;
+    body: Record<string, unknown>;
+  }> = [];
+  const control = localServer(async (request) => {
+    const pathname = new URL(request.url).pathname;
+    const authorization = request.headers.get("Authorization");
+    const body = await request.json().catch(() => ({})) as Record<string, unknown>;
+    requests.push({ pathname, authorization, body });
+
+    if (pathname === "/api/instances/claims") {
+      const installationId = String(body.instance_id);
+      assert.equal(body.environment, "prod");
+      assert.equal(claimsByInstallation.has(installationId), false);
+      const ordinal = claimsByInstallation.size + 1;
+      const claim = {
+        deviceCode: `machine-${ordinal}-device-code`,
+        handoffId: `machine-${ordinal}-handoff`,
+        controlToken: `machine-${ordinal}-control-token`,
+        accessKeyId: `machine-${ordinal}-access-key`,
+        storageSecret: `machine-${ordinal}-storage-secret`,
+      };
+      claimsByInstallation.set(installationId, claim);
+      claimsByDeviceCode.set(claim.deviceCode, claim);
+      return Response.json({
+        device_code: claim.deviceCode,
+        verification_uri_complete: `https://celld.dev/control/auth/machine-${ordinal}`,
+        expires_in: 10,
+        interval: 1,
+      });
+    }
+
+    if (pathname === "/api/instances/claims/token") {
+      const claim = claimsByDeviceCode.get(String(body.device_code));
+      assert.ok(claim, "poll must use a device code issued to this machine");
+      return Response.json({
+        status: "connected",
+        credential_handoff_id: claim.handoffId,
+        credential_version: 1,
+        instance_token: claim.controlToken,
+        fleet_id: "fleet-two-machines",
+        environment_id: "environment-two-machines",
+        bucket: "managed-test",
+        endpoint: "http://127.0.0.1:9000",
+        region: "auto",
+        access_key_id: claim.accessKeyId,
+        secret_access_key: claim.storageSecret,
+        session_token: null,
+        script_name: "hello",
+      });
+    }
+
+    if (pathname === "/api/agent/credentials/ack") {
+      const claim = [...claimsByInstallation.values()].find((candidate) =>
+        authorization === `Bearer ${candidate.controlToken}`
+      );
+      assert.ok(claim, "handoff acknowledgement must use the machine credential");
+      assert.deepEqual(body, { handoff_id: claim.handoffId });
+      return Response.json({ ok: true });
+    }
+
+    return Response.json({ error: "not_found" }, { status: 404 });
+  });
+  const directories = await Promise.all([
+    Deno.makeTempDir({ prefix: "cells-machine-one-" }),
+    Deno.makeTempDir({ prefix: "cells-machine-two-" }),
+  ]);
+  const connect = (directory: string) =>
+    new Deno.Command(binary, {
+      args: [
+        "connect",
+        "--control-url",
+        origin(control),
+        "--env",
+        "prod",
+      ],
+      env: {
+        CELLD_CONFIG_DIR: directory,
+        RUST_LOG: "error",
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+
+  try {
+    const results = await Promise.all(directories.map(connect));
+    for (const result of results) {
+      assert.equal(
+        result.success,
+        true,
+        new TextDecoder().decode(result.stderr),
+      );
+    }
+
+    assert.equal(claimsByInstallation.size, 2);
+    assert.equal(claimsByDeviceCode.size, 2);
+    assert.equal(
+      requests.filter((request) => request.pathname === "/api/instances/claims").length,
+      2,
+    );
+    assert.equal(
+      requests.filter((request) => request.pathname === "/api/instances/claims/token").length,
+      2,
+    );
+    assert.equal(
+      requests.filter((request) => request.pathname === "/api/agent/credentials/ack").length,
+      2,
+    );
+
+    const saved = await Promise.all(
+      directories.map(async (directory) =>
+        JSON.parse(await Deno.readTextFile(`${directory}/cloud.json`))
+      ),
+    );
+    assert.notEqual(saved[0].installation_id, saved[1].installation_id);
+    assert.equal(
+      claimsByInstallation.has(saved[0].installation_id),
+      true,
+    );
+    assert.equal(
+      claimsByInstallation.has(saved[1].installation_id),
+      true,
+    );
+    assert.equal(saved[0].fleet_id, "fleet-two-machines");
+    assert.equal(saved[1].fleet_id, "fleet-two-machines");
+    assert.equal(saved[0].environment_id, "environment-two-machines");
+    assert.equal(saved[1].environment_id, "environment-two-machines");
+    assert.notEqual(saved[0].installation_token, saved[1].installation_token);
+    assert.notEqual(
+      saved[0].storage.access_key_id,
+      saved[1].storage.access_key_id,
+    );
+    assert.notEqual(
+      saved[0].storage.secret_access_key,
+      saved[1].storage.secret_access_key,
+    );
+  } finally {
+    await stop([], [control], directories);
+  }
+}
+
 async function standaloneNeverContactsControlPlane(): Promise<void> {
   const controlRequests: RecordedRequest[] = [];
   const bucketRequests: RecordedRequest[] = [];
@@ -1752,6 +1905,7 @@ async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
 await standaloneNeverContactsControlPlane();
 await freshEnrollmentAndExpiredClaims();
 await simultaneousFirstEnrollment();
+await secondMachineEnrollment();
 await credentialLifecycleCommands();
 await sameWorkerServesAcrossRuntimeModes();
 await managedStartupFailureStatesAreSpecific();
