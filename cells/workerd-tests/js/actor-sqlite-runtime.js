@@ -1,0 +1,898 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Derived from the storage behaviors exercised by Cloudflare Workerd:
+//   src/workerd/io/actor-sqlite-test.c++
+//   src/workerd/api/actor-state-test.c++
+//   src/workerd/api/actor-state-iocontext-test.c++
+//   src/workerd/api/tests/actor-kv-test.js
+//   src/workerd/api/tests/sync-kv-test.js
+//   src/workerd/api/tests/sql-restrict-names-test.js
+//   src/workerd/api/tests/sql-resizable-arraybuffer-test.js
+//   src/workerd/api/tests/sql-test.js
+//   src/workerd/server/actor-id-impl-test.c++
+//   src/workerd/api/tests/actor-stub-test.js
+//   src/workerd/api/tests/actor-alarms-name-test.js
+//   commit 191a27f941300dd8956f2afeb66c10a651108c0b
+
+export class RuntimeStorageDO {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+    this.check = true;
+  }
+
+  exerciseIds() {
+    const namespace = this.env.NS;
+    const named = namespace.idFromName("foo");
+    const roundTripped = namespace.idFromString(named.toString());
+    const uniqueA = namespace.newUniqueId();
+    const uniqueB = namespace.newUniqueId();
+    let invalidLength = false;
+    let invalidMac = false;
+    let unsupportedJurisdiction = false;
+    try {
+      namespace.idFromString("not-an-id");
+    } catch {
+      invalidLength = true;
+    }
+    try {
+      namespace.idFromString("00".repeat(32));
+    } catch {
+      invalidMac = true;
+    }
+    try {
+      namespace.jurisdiction("eu");
+    } catch {
+      unsupportedJurisdiction = true;
+    }
+    const namedStub = namespace.get(named);
+
+    return {
+      id: named.toString(),
+      name: named.name,
+      jurisdiction: named.jurisdiction ?? null,
+      roundTripName: roundTripped.name ?? null,
+      roundTripEquals: roundTripped.equals(named),
+      unique: !uniqueA.equals(uniqueB),
+      invalidLength,
+      invalidMac,
+      unsupportedJurisdiction,
+      nullJurisdiction: namespace.jurisdiction(null) === namespace,
+      getByNameIdentity: namespace.getByName("foo") === namedStub,
+      stubName: namedStub.name,
+      stubIdIdentity: namedStub.id === named,
+    };
+  }
+
+  namespaceIdentity(candidate) {
+    const namespace = this.env.NS;
+    const id = namespace.idFromName("foo").toString();
+    let acceptsCandidate = true;
+    try {
+      namespace.idFromString(candidate);
+    } catch {
+      acceptsCandidate = false;
+    }
+    return { id, acceptsCandidate };
+  }
+
+  async exerciseStub() {
+    const namespace = this.env.NS;
+    const id = namespace.idFromName("stub-target");
+    const stub = namespace.get(id, { locationHint: "wnam" });
+    const byName = namespace.getByName("stub-target");
+    const keys = Object.keys(stub).sort();
+    const response = await stub.fetch("http://example.test/");
+    let rejected = false;
+    try {
+      await stub.throw();
+    } catch {
+      rejected = true;
+    }
+    const jurisdictionNull = namespace.get(
+      namespace.jurisdiction(null).newUniqueId(),
+    );
+    const optionNull = namespace.get(
+      namespace.newUniqueId({ jurisdiction: null }),
+    );
+    stub.baz = () => "called baz";
+
+    return {
+      keys,
+      name: stub.name,
+      idIdentity: stub.id === id,
+      stableIdentity: stub === byName,
+      foo: await stub.foo(),
+      thisCheck: await stub.thisCheck(),
+      fetch: await response.text(),
+      rejected,
+      nullishJurisdiction:
+        await jurisdictionNull.foo() === "foo from remote" &&
+        await optionNull.foo() === "foo from remote",
+      baz: stub.baz(),
+      keysAfterExtension: Object.keys(stub).sort(),
+    };
+  }
+
+  stubTargetId() {
+    return this.env.NS.idFromName("stub-target").toString();
+  }
+
+  async fetch() {
+    return new Response("OK");
+  }
+
+  async foo() {
+    return "foo from remote";
+  }
+
+  thisCheck() {
+    return this.check === true;
+  }
+
+  async throw() {
+    throw 1;
+  }
+
+  async exerciseKv() {
+    const storage = this.ctx.storage;
+
+    await storage.put("single", "one");
+    const single = await storage.get("single");
+    const firstDelete = await storage.delete("single");
+    const secondDelete = await storage.delete("single");
+
+    await storage.put({ c: 3, a: 1, b: 2, pre1: 11, pre2: 12, z: 26 });
+    const many = Array.from(await storage.get(["c", "missing", "a"]));
+    const deleted = await storage.delete(["a", "missing"]);
+    const forward = Array.from(await storage.list({
+      start: "b",
+      end: "z",
+      limit: 2,
+    }));
+    const reverse = Array.from(await storage.list({
+      start: "b",
+      end: "z",
+      reverse: true,
+      limit: 2,
+    }));
+    const prefix = Array.from(await storage.list({ prefix: "pre" }));
+    await storage.sync();
+
+    return {
+      single,
+      firstDelete,
+      secondDelete,
+      many,
+      deleted,
+      forward,
+      reverse,
+      prefix,
+    };
+  }
+
+  exerciseSyncKv() {
+    const storage = this.ctx.storage;
+    const kv = storage.kv;
+    const missing = kv.get("foo");
+    kv.put("foo", 123);
+    kv.put("bar", "abc");
+    const forward = [...kv.list()];
+    const reverse = [...kv.list({ reverse: true })];
+
+    const invalidated = kv.list();
+    const current = kv.list();
+    let invalidationMessage = "";
+    try {
+      [...invalidated];
+    } catch (error) {
+      invalidationMessage = error.message;
+    }
+    const currentEntries = [...current];
+
+    kv.put("baz", false);
+    const prefix = [...kv.list({ prefix: "ba" })];
+    const limited = [...kv.list({ limit: 1 })];
+    const reverseLimited = [...kv.list({ limit: 1, reverse: true })];
+    const range = [...kv.list({ start: "b", end: "c" })];
+    const exclusiveEnd = [...kv.list({ start: "b", end: "baz" })];
+    const inclusiveStart = [...kv.list({ start: "bar", end: "c" })];
+    const startAfter = [...kv.list({ startAfter: "bar", end: "c" })];
+    const absentDelete = kv.delete("qux");
+    const presentDelete = kv.delete("bar");
+
+    try {
+      storage.transactionSync((transaction) => {
+        transaction.kv.put("rolled-back", { answer: 42 });
+        throw new Error("roll back sync kv");
+      });
+    } catch (error) {
+      if (error.message !== "roll back sync kv") throw error;
+    }
+
+    kv.put("clone", { map: new Map([["answer", 42]]) });
+    const clone = kv.get("clone");
+    clone.map.set("after-get", true);
+
+    return {
+      missing: missing ?? null,
+      foo: kv.get("foo"),
+      forward,
+      reverse,
+      invalidationMessage,
+      current: currentEntries,
+      prefix,
+      limited,
+      reverseLimited,
+      range,
+      exclusiveEnd,
+      inclusiveStart,
+      startAfter,
+      absentDelete,
+      presentDelete,
+      final: [...kv.list()],
+      rolledBack: kv.get("rolled-back") ?? null,
+      cloneAnswer: kv.get("clone").map.get("answer"),
+      cloneIsolated: !kv.get("clone").map.has("after-get"),
+    };
+  }
+
+  exerciseSyncKvLazyList() {
+    const kv = this.ctx.storage.kv;
+    kv.put("lazy:a", "first");
+    let created = false;
+    let first = null;
+    let secondError = "";
+    let creationError = "";
+    try {
+      const iterator = kv.list({ prefix: "lazy:" });
+      created = true;
+      first = iterator.next().value;
+      try {
+        iterator.next();
+      } catch (error) {
+        secondError = error.message;
+      }
+    } catch (error) {
+      creationError = error.message;
+    }
+    return { created, first, secondError, creationError };
+  }
+
+  exerciseSqlReservedNames() {
+    const sql = this.ctx.storage.sql;
+    const statements = [
+      "CREATE TABLE _CF_test (name TEXT)",
+      "CREATE TABLE _Cf_other (name TEXT)",
+      "CREATE TABLE \"_cF_quoted\" (name TEXT)",
+      "CREATE VIRTUAL TABLE _cf_fts_test USING fts5(content)",
+      "CREATE VIRTUAL TABLE _CF_fts_other USING fts5(content)",
+    ];
+    const blocked = statements.map((statement) => {
+      try {
+        sql.exec(statement);
+        return false;
+      } catch (error) {
+        return /not authorized/i.test(error.message);
+      }
+    });
+    sql.exec("CREATE VIRTUAL TABLE my_fts USING fts5(content)");
+    sql.exec("DROP TABLE my_fts");
+    return { blocked, ordinaryVirtualTableWorked: true };
+  }
+
+  exerciseSqlResizableArrayBufferBindings() {
+    const sql = this.ctx.storage.sql;
+
+    const rab = new ArrayBuffer(64, { maxByteLength: 256 });
+    const rabView = new Uint8Array(rab);
+    for (let i = 0; i < rabView.length; i++) {
+      rabView[i] = i & 0xff;
+    }
+    const rabCursor = sql.exec("SELECT ? AS x", rab);
+    rab.resize(0);
+    const rabBlob = new Uint8Array(rabCursor.one().x);
+
+    const viewRab = new ArrayBuffer(128, { maxByteLength: 512 });
+    const fullView = new Uint8Array(viewRab);
+    for (let i = 0; i < fullView.length; i++) {
+      fullView[i] = (i * 3) & 0xff;
+    }
+    const subView = new Uint8Array(viewRab, 16, 32);
+    const viewCursor = sql.exec("SELECT ? AS x", subView);
+    viewRab.resize(0);
+    const viewBlob = new Uint8Array(viewCursor.one().x);
+
+    const ordinary = new ArrayBuffer(8);
+    new Uint8Array(ordinary).fill(0xaa);
+    const ordinaryBlob = new Uint8Array(sql.exec("SELECT ? AS x", ordinary).one().x);
+
+    return {
+      rabLength: rabBlob.length,
+      rabBytesMatch: rabBlob.every((byte, index) => byte === (index & 0xff)),
+      viewLength: viewBlob.length,
+      viewBytesMatch: viewBlob.every(
+        (byte, index) => byte === (((index + 16) * 3) & 0xff),
+      ),
+      ordinaryLength: ordinaryBlob.length,
+      ordinaryBytesMatch: ordinaryBlob.every((byte) => byte === 0xaa),
+    };
+  }
+
+  exerciseSqlCursorBasics() {
+    const sql = this.ctx.storage.sql;
+
+    const numberRows = [...sql.exec("SELECT 123")];
+    const rawCursor = sql.exec("SELECT 123");
+    const rawRows = [...rawCursor.raw()];
+    const singleBinding = sql.exec("SELECT ?", 456).one()["?"];
+    const multipleBindings = sql.exec("SELECT ? + ?", 123, 456).one()["? + ?"];
+
+    const blobCursor = sql.exec("SELECT x'ff' AS blob");
+    const blobValue = blobCursor.one().blob;
+
+    const manual = sql.exec(`
+      SELECT 1 AS value
+      UNION ALL SELECT 'foo' AS value
+      UNION ALL SELECT 3 AS value
+    `);
+    const manualRows = [
+      manual.next(),
+      manual.next(),
+      manual.next(),
+      manual.next(),
+    ];
+
+    const arrayCursor = sql.exec(
+      "SELECT 1 AS value UNION ALL SELECT 2 AS value",
+    );
+    const arrayRows = arrayCursor.toArray();
+    const remainingAfterArray = [...arrayCursor].length;
+
+    const oneCursor = sql.exec("SELECT 123 AS foo, 'abc' AS bar");
+    const oneRow = oneCursor.one();
+    const remainingAfterOne = [...oneCursor].length;
+
+    let multipleError = "";
+    try {
+      sql.exec("SELECT 1 AS value UNION ALL SELECT 2 AS value").one();
+    } catch (error) {
+      multipleError = error.message;
+    }
+    sql.exec("CREATE TABLE sql_cursor_empty (value INTEGER)");
+    let emptyError = "";
+    try {
+      sql.exec("SELECT * FROM sql_cursor_empty").one();
+    } catch (error) {
+      emptyError = error.message;
+    }
+    sql.exec("DROP TABLE sql_cursor_empty");
+
+    return {
+      numberRows,
+      rawRows,
+      rawRemaining: [...rawCursor].length,
+      singleBinding,
+      multipleBindings,
+      blobIsArrayBuffer: blobValue instanceof ArrayBuffer,
+      blobBytes: Array.from(new Uint8Array(blobValue)),
+      manualRows,
+      arrayRows,
+      remainingAfterArray,
+      oneRow,
+      remainingAfterOne,
+      multipleError,
+      emptyError,
+    };
+  }
+
+  exerciseSqlCursorCounters() {
+    const sql = this.ctx.storage.sql;
+    sql.exec("CREATE TABLE sql_cursor_counts (value INTEGER)");
+    const insert = sql.exec(
+      "INSERT INTO sql_cursor_counts VALUES (1), (2), (3)",
+    );
+    const select = sql.exec(
+      "SELECT value FROM sql_cursor_counts ORDER BY value",
+    );
+    const rowsRead = [select.rowsRead];
+    select.next();
+    rowsRead.push(select.rowsRead);
+    select.next();
+    rowsRead.push(select.rowsRead);
+    select.next();
+    rowsRead.push(select.rowsRead);
+    select.next();
+    rowsRead.push(select.rowsRead);
+
+    return {
+      insertRowsWritten: insert.rowsWritten,
+      selectRowsWritten: select.rowsWritten,
+      rowsRead,
+    };
+  }
+
+  exerciseSqlCursorLaziness() {
+    const sql = this.ctx.storage.sql;
+    let created = false;
+    let first = null;
+    let secondError = "";
+    let creationError = "";
+    try {
+      const cursor = sql.exec(`
+        SELECT 1 AS value
+        UNION ALL
+        SELECT json_extract('not-json', '$') AS value
+      `);
+      created = true;
+      first = cursor.next().value;
+      try {
+        cursor.next();
+      } catch (error) {
+        secondError = error.message;
+      }
+    } catch (error) {
+      creationError = error.message;
+    }
+    return { created, first, secondError, creationError };
+  }
+
+  exerciseSqlCursorInterleaving() {
+    const sql = this.ctx.storage.sql;
+    sql.exec("CREATE TABLE sql_outer (value INTEGER)");
+    sql.exec("INSERT INTO sql_outer VALUES (1), (2)");
+    sql.exec("CREATE TABLE sql_inner (value TEXT)");
+    sql.exec("INSERT INTO sql_inner VALUES ('a'), ('b')");
+
+    const joined = [];
+    const outer = sql.exec("SELECT value FROM sql_outer ORDER BY value");
+    for (const outerRow of outer) {
+      const inner = sql.exec("SELECT value FROM sql_inner ORDER BY value");
+      for (const innerRow of inner) {
+        joined.push([outerRow.value, innerRow.value]);
+      }
+    }
+    return { joined, outerRowsRead: outer.rowsRead };
+  }
+
+  exerciseSqlPreparedBasics() {
+    const sql = this.ctx.storage.sql;
+    const prepared = sql.prepare("SELECT 789");
+    const first = prepared();
+    const second = prepared();
+    const secondRows = [...second];
+    const firstRows = [...first];
+
+    const withBinding = sql.prepare("SELECT ? AS value");
+    const boundRows = [...withBinding(456)];
+    let bindingError = "";
+    try {
+      withBinding();
+    } catch (error) {
+      bindingError = error.message;
+    }
+
+    const whitespaceRows = [
+      ...sql.prepare("SELECT 1;\n")(),
+    ];
+
+    return {
+      firstRows,
+      secondRows,
+      boundRows,
+      bindingError,
+      whitespaceRows,
+    };
+  }
+
+  exerciseSqlMultiStatement() {
+    const sql = this.ctx.storage.sql;
+    const cursor = sql.exec(`
+      CREATE TABLE sql_multi (value INTEGER, name TEXT);
+      CREATE INDEX sql_multi_name ON sql_multi(name);
+      INSERT INTO sql_multi VALUES (123, 'abc');
+      INSERT INTO sql_multi VALUES (456, 'def');
+      SELECT value FROM sql_multi WHERE name = 'abc';
+    `);
+    const preparedRows = [
+      ...sql.prepare("SELECT 1 AS value; SELECT 2 AS value;")(),
+    ];
+    const boundRows = [
+      ...sql.exec("SELECT 1; SELECT ? AS value", 9),
+    ];
+    let trailingCommentError = "";
+    try {
+      sql.exec("SELECT 1; SELECT 2; -- trailing comment");
+    } catch (error) {
+      trailingCommentError = error.message;
+    }
+
+    return {
+      rows: [...cursor],
+      rowsWritten: cursor.rowsWritten,
+      preparedRows,
+      boundRows,
+      trailingCommentError,
+    };
+  }
+
+  exerciseSqlDatabaseSize() {
+    const sql = this.ctx.storage.sql;
+    const before = sql.databaseSize;
+    sql.exec("CREATE TABLE sql_size_page (value TEXT)");
+    const afterCreate = sql.databaseSize;
+    sql.exec("DROP TABLE sql_size_page");
+    const afterDrop = sql.databaseSize;
+    return {
+      beforePositive: before > 0,
+      grewByPage: afterCreate > before,
+      reclaimed: afterDrop === before,
+      growth: afterCreate - before,
+    };
+  }
+
+  exerciseSqlAuthorization() {
+    const sql = this.ctx.storage.sql;
+    const attempt = (statement, cleanup = null) => {
+      try {
+        sql.exec(statement).toArray();
+        if (cleanup) sql.exec(cleanup).toArray();
+        return { blocked: false, message: "" };
+      } catch (error) {
+        return { blocked: true, message: error.message };
+      }
+    };
+
+    const transaction = attempt("BEGIN TRANSACTION", "ROLLBACK");
+    const savepoint = attempt("SAVEPOINT user_savepoint", "RELEASE user_savepoint");
+    const hardHeapLimit = attempt("PRAGMA hard_heap_limit = 1024");
+    const pageSizeWrite = attempt("PRAGMA page_size = 8192");
+    const invalidBoolean = attempt("PRAGMA defer_foreign_keys = abcd");
+    const attach = attempt("ATTACH ':memory:' AS other", "DETACH other");
+    const tempTable = attempt(
+      "CREATE TEMP TABLE user_temp(value INTEGER)",
+      "DROP TABLE user_temp",
+    );
+    const invalidVtable = attempt(
+      "CREATE VIRTUAL TABLE invalid_module USING fts5abcd(value)",
+    );
+    const sqliteVersion = attempt("SELECT sqlite_version()");
+
+    sql.exec("CREATE TABLE sql_authorized_table(value INTEGER)");
+    const dataVersion = sql.exec("PRAGMA data_version").one().data_version;
+    const tableInfo = sql.exec(
+      "PRAGMA table_info(sql_authorized_table)",
+    ).toArray();
+    const quickCheck = sql.exec("PRAGMA quick_check").one().quick_check;
+    const abs = sql.exec("SELECT abs(-123) AS value").one().value;
+    sql.exec("PRAGMA defer_foreign_keys = 'yes'");
+    const validBoolean = sql.exec(
+      "PRAGMA defer_foreign_keys",
+    ).one().defer_foreign_keys;
+    const optimizeAllowed = Array.isArray(
+      sql.exec("PRAGMA optimize(0x7fffffff)").toArray(),
+    );
+    const analyzeAllowed = Array.isArray(sql.exec("ANALYZE").toArray());
+
+    return {
+      denied: [
+        transaction,
+        savepoint,
+        hardHeapLimit,
+        pageSizeWrite,
+        invalidBoolean,
+        attach,
+        tempTable,
+        invalidVtable,
+        sqliteVersion,
+      ].map(({ blocked }) => blocked),
+      denialMessages: [
+        transaction,
+        savepoint,
+        hardHeapLimit,
+        pageSizeWrite,
+        invalidBoolean,
+        attach,
+        tempTable,
+        invalidVtable,
+        sqliteVersion,
+      ].map(({ message }) => message),
+      dataVersionIsNumber: typeof dataVersion === "number",
+      tableInfoName: tableInfo[0].name,
+      quickCheck,
+      abs,
+      validBoolean,
+      optimizeAllowed,
+      analyzeAllowed,
+    };
+  }
+
+  async exerciseNestedTransactions() {
+    const storage = this.ctx.storage;
+
+    await storage.transaction(async (outer) => {
+      await outer.put("outer", 1);
+      await outer.transaction(async (inner) => {
+        await inner.put("nested", 2);
+      });
+      try {
+        await outer.transaction(async (inner) => {
+          await inner.put("rolledBack", 3);
+          throw new Error("roll back child");
+        });
+      } catch (error) {
+        if (error.message !== "roll back child") throw error;
+      }
+      await outer.put("after", 4);
+    });
+
+    return {
+      outer: await storage.get("outer"),
+      nested: await storage.get("nested"),
+      rolledBack: await storage.get("rolledBack"),
+      after: await storage.get("after"),
+    };
+  }
+
+  async exerciseBatchAtomicityInsideTransaction() {
+    const storage = this.ctx.storage;
+    storage.sql.exec(`
+      CREATE TRIGGER reject_bad_runtime_key
+      BEFORE INSERT ON kv WHEN NEW.k='bad'
+      BEGIN SELECT RAISE(ABORT, 'rejected runtime test key'); END;
+    `);
+    await storage.put({
+      goodDelete: "must stay",
+      badDelete: "must stay",
+    });
+    storage.sql.exec(`
+      CREATE TRIGGER reject_bad_runtime_delete
+      BEFORE DELETE ON kv WHEN OLD.k='badDelete'
+      BEGIN SELECT RAISE(ABORT, 'rejected runtime test delete'); END;
+    `);
+    let threw = false;
+    let deleteThrew = false;
+    await storage.transaction(async (transaction) => {
+      try {
+        await transaction.put({
+          good: "must roll back",
+          bad: "must fail",
+        });
+      } catch {
+        threw = true;
+      }
+      try {
+        await transaction.delete(["goodDelete", "badDelete"]);
+      } catch {
+        deleteThrew = true;
+      }
+      await transaction.put("after", "kept");
+    });
+    return {
+      threw,
+      deleteThrew,
+      good: (await storage.get("good")) ?? null,
+      bad: (await storage.get("bad")) ?? null,
+      goodDelete: await storage.get("goodDelete"),
+      badDelete: await storage.get("badDelete"),
+      after: await storage.get("after"),
+    };
+  }
+
+  async exerciseStructuredCloneValues() {
+    const storage = this.ctx.storage;
+    const value = {
+      date: new Date("2026-07-23T12:34:56.789Z"),
+      map: new Map([["answer", 42]]),
+      set: new Set(["a", "b"]),
+      bytes: new Uint8Array([0, 1, 127, 255]),
+      big: 9007199254740993n,
+      pattern: /cells/gi,
+    };
+    value.self = value;
+
+    await storage.put("structured", value);
+    value.map.set("mutatedAfterPut", true);
+    value.bytes[0] = 99;
+
+    const first = await storage.get("structured");
+    first.map.set("mutatedAfterGet", true);
+    first.bytes[1] = 99;
+    const second = await storage.get("structured");
+
+    return {
+      date: second.date.toISOString(),
+      map: second.map.get("answer"),
+      mapWasCloned: !second.map.has("mutatedAfterPut") &&
+        !second.map.has("mutatedAfterGet"),
+      set: Array.from(second.set).join(","),
+      bytes: Array.from(second.bytes).join(","),
+      big: second.big.toString(),
+      pattern: `${second.pattern.source}/${second.pattern.flags}`,
+      cycle: second.self === second,
+    };
+  }
+
+  async readHistoricalSerializedBooleans() {
+    return Promise.all([
+      this.ctx.storage.get("wire-v0"),
+      this.ctx.storage.get("wire-v13"),
+      this.ctx.storage.get("wire-v14"),
+      this.ctx.storage.get("wire-v15"),
+    ]);
+  }
+
+  async readLegacyJsonValue() {
+    return this.ctx.storage.get("legacy-json");
+  }
+
+  async readCorruptValue() {
+    try {
+      await this.ctx.storage.get("corrupt");
+      return { threw: false, message: "" };
+    } catch (error) {
+      return {
+        threw: true,
+        message: String(error && error.message || error),
+      };
+    }
+  }
+
+  readCorruptSyncValue() {
+    try {
+      this.ctx.storage.kv.get("corrupt");
+      return { threw: false, message: "" };
+    } catch (error) {
+      return {
+        threw: true,
+        message: String(error && error.message || error),
+      };
+    }
+  }
+
+  async readContextId() {
+    return {
+      id: this.ctx.id.toString(),
+      name: this.ctx.id.name,
+    };
+  }
+
+  async exerciseDeleteAll() {
+    const storage = this.ctx.storage;
+    await storage.put("discarded", 1);
+    await storage.setAlarm(123456);
+    await storage.deleteAll();
+    return {
+      value: await storage.get("discarded"),
+      alarm: await storage.getAlarm(),
+    };
+  }
+
+  async exerciseRepeatedDeleteAllWithoutAlarm() {
+    const storage = this.ctx.storage;
+    await storage.deleteAlarm();
+    await storage.put("discarded", 1);
+    await storage.deleteAll();
+    await storage.deleteAll();
+    return {
+      value: await storage.get("discarded"),
+      alarm: await storage.getAlarm(),
+    };
+  }
+
+  async deleteAllDuringAlarm() {
+    const storage = this.ctx.storage;
+    await storage.put("discardedDuringAlarm", 1);
+    await storage.deleteAll();
+    return {
+      value: await storage.get("discardedDuringAlarm"),
+      alarm: await storage.getAlarm(),
+    };
+  }
+
+  async exerciseAlarmTransactions() {
+    const storage = this.ctx.storage;
+    await storage.setAlarm(2000);
+    try {
+      await storage.transaction(async (transaction) => {
+        await transaction.setAlarm(1000);
+        throw new Error("roll back alarm");
+      });
+    } catch (error) {
+      if (error.message !== "roll back alarm") throw error;
+    }
+    const rolledBack = await storage.getAlarm();
+
+    let nestedRollback;
+    await storage.transaction(async (outer) => {
+      await outer.setAlarm(3000);
+      try {
+        await outer.transaction(async (inner) => {
+          await inner.setAlarm(4000);
+          throw new Error("roll back nested alarm");
+        });
+      } catch (error) {
+        if (error.message !== "roll back nested alarm") throw error;
+      }
+      nestedRollback = await outer.getAlarm();
+    });
+
+    return {
+      rolledBack,
+      nestedRollback,
+      committed: await storage.getAlarm(),
+    };
+  }
+
+  async exerciseDeferredAlarmTransactions() {
+    const storage = this.ctx.storage;
+    const duringHandler = await storage.getAlarm();
+
+    try {
+      await storage.transaction(async (transaction) => {
+        await transaction.setAlarm(2000);
+        throw new Error("roll back deferred alarm");
+      });
+    } catch (error) {
+      if (error.message !== "roll back deferred alarm") throw error;
+    }
+    const rootRollback = await storage.getAlarm();
+
+    let nestedRollback;
+    await storage.transaction(async (outer) => {
+      try {
+        await outer.transaction(async (inner) => {
+          await inner.setAlarm(4000);
+          throw new Error("roll back nested deferred alarm");
+        });
+      } catch (error) {
+        if (error.message !== "roll back nested deferred alarm") throw error;
+      }
+      nestedRollback = await outer.getAlarm();
+      await outer.setAlarm(3000);
+    });
+
+    return {
+      duringHandler,
+      rootRollback,
+      nestedRollback,
+      committed: await storage.getAlarm(),
+    };
+  }
+
+  async configureAlarm(mode = "consume") {
+    await this.ctx.storage.put("alarmMode", mode);
+    await this.ctx.storage.setAlarm(123456);
+  }
+
+  async alarm() {
+    const storage = this.ctx.storage;
+    const observed = await storage.getAlarm();
+    const mode = await storage.get("alarmMode");
+    if (mode === "fail") {
+      throw new Error("user alarm failure");
+    }
+    if (mode === "rearm") {
+      await storage.setAlarm(654321);
+    }
+    await storage.put("alarmObserved", observed === null ? "null" : observed);
+    await storage.put("alarmIdName", this.ctx.id.name ?? "<undefined>");
+  }
+
+  async readAlarmObservation() {
+    return {
+      observed: await this.ctx.storage.get("alarmObserved"),
+      alarm: await this.ctx.storage.getAlarm(),
+    };
+  }
+
+  async readAlarmIdName() {
+    return this.ctx.storage.get("alarmIdName");
+  }
+}
+
+export default {
+  async fetch() {
+    return new Response("ok");
+  },
+};

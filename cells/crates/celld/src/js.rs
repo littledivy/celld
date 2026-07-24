@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
+use v8::{ValueDeserializerHelper, ValueSerializerHelper};
 
 /// The pending exception text from a TryCatch scope (a macro so it needs no
 /// bound on the crate-private scope traits).
@@ -32,6 +33,7 @@ macro_rules! exc {
 /// async-op future awaits — the JS thread is never blocked).
 pub struct DoCallReq {
     pub scope: String,
+    pub name: Option<String>,
     pub url: String,
     pub method: String,
     pub body: String,
@@ -46,6 +48,7 @@ pub fn set_do_call_tx(tx: tokio::sync::mpsc::UnboundedSender<DoCallReq>) { let _
 /// to fetch calls.
 pub struct RpcCallReq {
     pub scope: String,
+    pub name: Option<String>,
     pub method: String,
     pub args: String,
     pub reply: tokio::sync::oneshot::Sender<Result<String>>,
@@ -105,6 +108,7 @@ impl HttpResponse {
 pub enum CellJob {
     Fetch {
         scope: String,
+        name: Option<String>,
         url: String,
         method: String,
         body: String,
@@ -113,6 +117,7 @@ pub enum CellJob {
     },
     Rpc {
         scope: String,
+        name: Option<String>,
         method: String,
         args: String,
         reply: tokio::sync::oneshot::Sender<Result<String>>,
@@ -195,6 +200,7 @@ thread_local! {
     static HTTP: reqwest::Client = reqwest::Client::new();
     static HTTP_MANUAL: reqwest::Client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    static DO_ID_KEYS: RefCell<HashMap<String, [u8; 32]>> = RefCell::new(HashMap::new());
 }
 fn promise_store(id: u64, r: v8::Global<v8::PromiseResolver>) {
     PROMISES.with(|p| { p.borrow_mut().insert(id, r); });
@@ -424,12 +430,14 @@ fn service_reentrant(tc: &mut v8::PinScope,
         Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(false),
     };
     match job {
-        CellJob::Fetch { scope, url, method, body, headers, reply } => {
-            let result = call_dispatch_to(tc, &scope, &url, &method, &body, &headers, rx);
+        CellJob::Fetch { scope, name, url, method, body, headers, reply } => {
+            let result = register_actor_name(tc, &scope, name.as_deref())
+                .and_then(|()| call_dispatch_to(tc, &scope, &url, &method, &body, &headers, rx));
             let _ = reply.send(result);
         }
-        CellJob::Rpc { scope, method, args, reply } => {
-            let result = call_dispatch_rpc(tc, &scope, &method, &args, rx);
+        CellJob::Rpc { scope, name, method, args, reply } => {
+            let result = register_actor_name(tc, &scope, name.as_deref())
+                .and_then(|()| call_dispatch_rpc(tc, &scope, &method, &args, rx));
             let _ = reply.send(result);
         }
         CellJob::WsMessage { scope, ws_id, msg, reply } => {
@@ -559,14 +567,53 @@ pub struct Worker {
     fetch: v8::Global<v8::Function>,
 }
 
+#[derive(Debug)]
+pub struct AlarmRunError {
+    source: anyhow::Error,
+    counts_against_limit: bool,
+}
+
+impl AlarmRunError {
+    fn infrastructure(source: anyhow::Error) -> Self {
+        Self {
+            source,
+            counts_against_limit: false,
+        }
+    }
+
+    fn user(source: anyhow::Error) -> Self {
+        Self {
+            source,
+            counts_against_limit: true,
+        }
+    }
+
+    pub fn counts_against_limit(&self) -> bool {
+        self.counts_against_limit
+    }
+}
+
+impl std::fmt::Display for AlarmRunError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(formatter)
+    }
+}
+
+impl std::error::Error for AlarmRunError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.source()
+    }
+}
+
 impl Worker {
     /// Compile the worker module, wire the DO harness, and extract the entry
     /// `fetch`. `do_classes` come from the manifest; `bindings` maps a binding
     /// name to a DO class name (from wrangler metadata).
-    pub fn load(src: &str, do_classes: &[String], bindings: &[(String, String)],
+    pub fn load(src: &str, script_name: &str, do_classes: &[String],
+                bindings: &[(String, String)],
                 r2_bindings: &[String], ai_binding: Option<&str>,
                 vars: &[(String, String)], owned: &[String], node: &str,
-                text: &[(String, String)]) -> Result<Worker> {
+                text: &[(String, String)], delete_all_deletes_alarm: bool) -> Result<Worker> {
         let mut isolate = v8::Isolate::new(Default::default());
         let (context, fetch) = {
             v8::scope!(let hs, &mut isolate);
@@ -578,6 +625,7 @@ impl Worker {
             install_ops(scope, context);
             install_prelude(scope)?;   // lifted deno3 Web APIs
             install_harness(scope)?;   // DO object model + minimal Response
+            inject_storage_compatibility(scope, delete_all_deletes_alarm)?;
 
             let module = match compile_module(scope, "worker.js", src) {
                 Some(m) => m,
@@ -607,6 +655,7 @@ impl Worker {
                     .ok_or_else(|| anyhow!("DO class {cn} not exported"))?;
                 register_class(scope, cn, cls)?;
             }
+            inject_namespace_keys(scope, script_name, do_classes)?;
             // build env from bindings and stash it in the harness
             build_env(scope, bindings, r2_bindings, ai_binding, vars)?;
             // tell the harness which cells are local (route the rest cross-node)
@@ -625,10 +674,23 @@ impl Worker {
         Ok(Worker { isolate, context, fetch })
     }
 
+    /// Restore an idFromName() actor's human-readable identity before its
+    /// constructor runs. The host calls this on activation and before a named
+    /// request is dispatched.
+    pub fn set_id_name(&mut self, scope: &str, name: &str) -> Result<()> {
+        let context_g = self.context.clone();
+        v8::scope!(let hs, &mut self.isolate);
+        let context = v8::Local::new(hs, context_g);
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        register_actor_name(&mut tc.init(), scope, Some(name))
+    }
+
     /// Fire the DO's alarm() handler for `scope`. Returns Ok on success, Err if
     /// the handler threw (caller retries per the at-least-once contract).
     pub fn fire_alarm(&mut self, scope: &str, retry: i64,
-                      rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<()> {
+                      rx: &std::sync::mpsc::Receiver<CellJob>)
+                      -> std::result::Result<(), AlarmRunError> {
         let context_g = self.context.clone();
         v8::scope!(let hs, &mut self.isolate);
         let context = v8::Local::new(hs, context_g);
@@ -638,16 +700,18 @@ impl Worker {
         let global = context.global(tc);
         let key = v8::String::new(tc, "__fireAlarm").unwrap();
         let f: v8::Local<v8::Function> = global.get(tc, key.into())
-            .ok_or_else(|| anyhow!("no __fireAlarm"))?.try_into().map_err(|_| anyhow!("not fn"))?;
+            .ok_or_else(|| AlarmRunError::infrastructure(anyhow!("no __fireAlarm")))?
+            .try_into()
+            .map_err(|_| AlarmRunError::infrastructure(anyhow!("__fireAlarm is not a function")))?;
         let sc = v8::String::new(tc, scope).unwrap();
         let rc = v8::Number::new(tc, retry as f64);
         let recv = v8::undefined(tc).into();
-        begin_event_context(tc)?;
+        begin_event_context(tc).map_err(AlarmRunError::infrastructure)?;
         let Some(ret) = f.call(tc, recv, &[sc.into(), rc.into()]) else {
             let _ = end_event_context(tc);
-            return Err(anyhow!("alarm threw: {}", exc!(tc)));
+            return Err(AlarmRunError::user(anyhow!("alarm threw: {}", exc!(tc))));
         };
-        run_event_value(tc, ret, Some(rx))?;
+        run_event_value(tc, ret, Some(rx)).map_err(AlarmRunError::user)?;
         Ok(())
     }
 
@@ -867,8 +931,26 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_storage_get).unwrap();
     let k = v8::String::new(scope, "__storage_get").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_get_many).unwrap();
+    let k = v8::String::new(scope, "__storage_get_many").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_sql_exec).unwrap();
     let k = v8::String::new(scope, "__sql_exec").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_sql_cursor_start).unwrap();
+    let k = v8::String::new(scope, "__sql_cursor_start").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_sql_cursor_next).unwrap();
+    let k = v8::String::new(scope, "__sql_cursor_next").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_sql_cursor_close).unwrap();
+    let k = v8::String::new(scope, "__sql_cursor_close").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_sql_database_size).unwrap();
+    let k = v8::String::new(scope, "__sql_database_size").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_transaction_control).unwrap();
+    let k = v8::String::new(scope, "__storage_transaction_control").unwrap();
     global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_log).unwrap();
     let k = v8::String::new(scope, "__log").unwrap();
@@ -876,8 +958,23 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_storage_put).unwrap();
     let k = v8::String::new(scope, "__storage_put").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_put_many).unwrap();
+    let k = v8::String::new(scope, "__storage_put_many").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_storage_delete).unwrap();
     let k = v8::String::new(scope, "__storage_delete").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_delete_many).unwrap();
+    let k = v8::String::new(scope, "__storage_delete_many").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_list).unwrap();
+    let k = v8::String::new(scope, "__storage_list").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_sync_list_start).unwrap();
+    let k = v8::String::new(scope, "__storage_sync_list_start").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_sync_list_next).unwrap();
+    let k = v8::String::new(scope, "__storage_sync_list_next").unwrap();
     global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_storage_delete_all).unwrap();
     let k = v8::String::new(scope, "__storage_delete_all").unwrap();
@@ -903,6 +1000,9 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_do_call).unwrap();
     let k = v8::String::new(scope, "__do_call").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_do_id).unwrap();
+    let k = v8::String::new(scope, "__do_id").unwrap();
     global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_rpc_call).unwrap();
     let k = v8::String::new(scope, "__rpc_call").unwrap();
@@ -991,14 +1091,17 @@ fn promise_for<'s>(scope: &mut v8::PinScope<'s, '_>, id: u64) -> v8::Local<'s, v
 /// `{status, body, headers}` string the harness turns back into a Response.
 fn op_do_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     let cell = args.get(0).to_rust_string_lossy(scope);
-    let url = args.get(1).to_rust_string_lossy(scope);
-    let method = args.get(2).to_rust_string_lossy(scope);
-    let body = args.get(3).to_rust_string_lossy(scope);
-    let headers = serde_json::from_str(&args.get(4).to_rust_string_lossy(scope))
+    let name_value = args.get(1);
+    let name = (!name_value.is_null_or_undefined())
+        .then(|| name_value.to_rust_string_lossy(scope));
+    let url = args.get(2).to_rust_string_lossy(scope);
+    let method = args.get(3).to_rust_string_lossy(scope);
+    let body = args.get(4).to_rust_string_lossy(scope);
+    let headers = serde_json::from_str(&args.get(5).to_rust_string_lossy(scope))
         .unwrap_or_default();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let sent = DO_CALL_TX.get().map(|t| t.send(DoCallReq {
-        scope: cell, url, method, body, headers, reply: tx,
+        scope: cell, name, url, method, body, headers, reply: tx,
     }).is_ok())
         .unwrap_or(false);
     let id = asyncrt::enqueue(async move {
@@ -1024,11 +1127,14 @@ fn op_do_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut
 
 fn op_rpc_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     let cell = args.get(0).to_rust_string_lossy(scope);
-    let method = args.get(1).to_rust_string_lossy(scope);
-    let args = args.get(2).to_rust_string_lossy(scope);
+    let name_value = args.get(1);
+    let name = (!name_value.is_null_or_undefined())
+        .then(|| name_value.to_rust_string_lossy(scope));
+    let method = args.get(2).to_rust_string_lossy(scope);
+    let args = args.get(3).to_rust_string_lossy(scope);
     let (tx, rx) = tokio::sync::oneshot::channel();
     let sent = RPC_CALL_TX.get().map(|t| t.send(RpcCallReq {
-        scope: cell, method, args, reply: tx,
+        scope: cell, name, method, args, reply: tx,
     }).is_ok()).unwrap_or(false);
     let id = asyncrt::enqueue(async move {
         if !sent { return Err("no RPC channel".into()); }
@@ -1273,6 +1379,194 @@ fn op_crypto_random(scope: &mut v8::PinScope, args: v8::FunctionCallbackArgument
     }
     let json = serde_json::to_string(&bytes).unwrap();
     rv.set(v8::String::new(scope, &json).unwrap().into());
+}
+
+fn durable_object_id_key(namespace_key: &str) -> [u8; 32] {
+    DO_ID_KEYS.with(|keys| {
+        if let Some(key) = keys.borrow().get(namespace_key) {
+            return *key;
+        }
+        use sha2::Digest;
+        let key: [u8; 32] = sha2::Sha256::digest(namespace_key.as_bytes()).into();
+        keys.borrow_mut().insert(namespace_key.to_string(), key);
+        key
+    })
+}
+
+fn durable_object_id_hmac(key: &[u8; 32], input: &[u8]) -> hmac::Hmac<sha2::Sha256> {
+    use hmac::Mac;
+    let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(key)
+        .expect("SHA-256 accepts any HMAC key");
+    mac.update(input);
+    mac
+}
+
+fn durable_object_id_for_name(namespace_key: &str, name: &str) -> [u8; 32] {
+    use hmac::Mac;
+
+    let key = durable_object_id_key(namespace_key);
+    let mut id = [0_u8; 32];
+    let digest = durable_object_id_hmac(&key, name.as_bytes())
+        .finalize()
+        .into_bytes();
+    id[..16].copy_from_slice(&digest[..16]);
+    let digest = durable_object_id_hmac(&key, &id[..16])
+        .finalize()
+        .into_bytes();
+    id[16..].copy_from_slice(&digest[..16]);
+    id
+}
+
+fn durable_object_id_hex(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(64);
+    for byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
+fn decode_durable_object_id(value: &str) -> Option<[u8; 32]> {
+    if value.len() != 64 {
+        return None;
+    }
+    let mut output = [0_u8; 32];
+    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        let nibble = |byte| match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        };
+        output[index] = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(output)
+}
+
+fn throw_durable_object_id_error(scope: &mut v8::PinScope, message: &str) {
+    let message = v8::String::new(scope, message).unwrap();
+    let exception = v8::Exception::type_error(scope, message);
+    scope.throw_exception(exception);
+}
+
+fn register_actor_name(
+    scope: &mut v8::PinScope,
+    actor_scope: &str,
+    name: Option<&str>,
+) -> Result<()> {
+    let Some(name) = name else {
+        return Ok(());
+    };
+    let context = scope.get_current_context();
+    let global = context.global(scope);
+    let cell_key = v8::String::new(scope, "__cell").unwrap();
+    let cell = global
+        .get(scope, cell_key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing __cell runtime state"))?;
+    let names_key = v8::String::new(scope, "idNames").unwrap();
+    let names = cell
+        .get(scope, names_key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing Durable Object name registry"))?;
+    let actor_scope_key = v8::String::new(scope, actor_scope).unwrap();
+    if let Some(existing) = names.get(scope, actor_scope_key.into()) {
+        if !existing.is_undefined() {
+            if existing.to_rust_string_lossy(scope) == name {
+                return Ok(());
+            }
+            anyhow::bail!("actor name conflicts with active identity for {actor_scope}");
+        }
+    }
+
+    let (class_name, id) = actor_scope
+        .split_once(':')
+        .ok_or_else(|| anyhow!("named Durable Object scope has no class separator"))?;
+    let namespace_keys_key = v8::String::new(scope, "namespaceKeys").unwrap();
+    let namespace_keys = cell
+        .get(scope, namespace_keys_key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing Durable Object namespace registry"))?;
+    let class_name_key = v8::String::new(scope, class_name).unwrap();
+    let namespace_key = namespace_keys
+        .get(scope, class_name_key.into())
+        .filter(|value| value.is_string())
+        .ok_or_else(|| anyhow!("missing namespace key for Durable Object class {class_name}"))?
+        .to_rust_string_lossy(scope);
+    let expected = durable_object_id_hex(&durable_object_id_for_name(&namespace_key, name));
+    if id != expected {
+        anyhow::bail!("actor name does not match Durable Object ID for {actor_scope}");
+    }
+    storage::set_actor_name(actor_scope, name)?;
+
+    let name_value = v8::String::new(scope, name).unwrap();
+    if !names
+        .set(scope, actor_scope_key.into(), name_value.into())
+        .unwrap_or(false)
+    {
+        anyhow::bail!("could not register Durable Object name");
+    }
+    Ok(())
+}
+
+fn op_do_id(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    use hmac::Mac;
+
+    let namespace_key = args.get(0).to_rust_string_lossy(scope);
+    let operation = args.get(1).to_rust_string_lossy(scope);
+    let input = args.get(2).to_rust_string_lossy(scope);
+    let key = durable_object_id_key(&namespace_key);
+    let mut id = [0_u8; 32];
+
+    match operation.as_str() {
+        "name" => {
+            id = durable_object_id_for_name(&namespace_key, &input);
+            rv.set(v8::String::new(scope, &durable_object_id_hex(&id)).unwrap().into());
+            return;
+        }
+        "unique" => {
+            if getrandom::fill(&mut id[..16]).is_err() {
+                throw_durable_object_id_error(scope, "secure random generation failed");
+                return;
+            }
+        }
+        "validate" => {
+            let Some(decoded) = decode_durable_object_id(&input) else {
+                throw_durable_object_id_error(
+                    scope,
+                    "Invalid Durable Object ID: must be 64 hex digits",
+                );
+                return;
+            };
+            if durable_object_id_hmac(&key, &decoded[..16])
+                .verify_truncated_left(&decoded[16..])
+                .is_err()
+            {
+                throw_durable_object_id_error(
+                    scope,
+                    "Durable Object ID is not valid for this namespace",
+                );
+                return;
+            }
+            rv.set(v8::String::new(scope, &input.to_ascii_lowercase()).unwrap().into());
+            return;
+        }
+        _ => {
+            throw_durable_object_id_error(scope, "unknown Durable Object ID operation");
+            return;
+        }
+    }
+
+    let digest = durable_object_id_hmac(&key, &id[..16])
+        .finalize()
+        .into_bytes();
+    id[16..].copy_from_slice(&digest[..16]);
+    rv.set(v8::String::new(scope, &durable_object_id_hex(&id)).unwrap().into());
 }
 
 fn op_crypto_digest(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
@@ -1895,17 +2189,84 @@ fn op_storage_get(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
     let scope_s = args.get(0).to_rust_string_lossy(scope);
     let key = args.get(1).to_rust_string_lossy(scope);
     touch(&scope_s);
-    match storage::get(&scope_s, &key) {
-        Some(v) => rv.set(v8::String::new(scope, &v).unwrap().into()),
-        None => rv.set(v8::undefined(scope).into()),
+    match storage::get_stored(&scope_s, &key) {
+        Ok(Some(value)) => {
+            if let Some(value) = deserialize_storage_value(scope, value) {
+                rv.set(value);
+            }
+        }
+        Ok(None) => rv.set(v8::undefined(scope).into()),
+        Err(error) => throw_storage_error(scope, "get", error),
+    }
+}
+fn op_storage_get_many(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let keys = match storage_string_array(scope, args.get(1)) {
+        Ok(keys) => keys,
+        Err(error) => {
+            throw_storage_error(scope, "get", error);
+            return;
+        }
+    };
+    touch(&cell);
+    match storage::get_many_stored(&cell, &keys) {
+        Ok(entries) => {
+            if let Some(map) = storage_entries_map(scope, entries) {
+                rv.set(map.into());
+            }
+        }
+        Err(error) => throw_storage_error(scope, "get", error),
     }
 }
 fn op_storage_put(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let s = args.get(0).to_rust_string_lossy(scope);
     let k = args.get(1).to_rust_string_lossy(scope);
-    let v = args.get(2).to_rust_string_lossy(scope);
+    let Some(value) = serialize_storage_value(scope, args.get(2)) else {
+        return;
+    };
     touch(&s);
-    storage::put(&s, &k, &v);
+    if let Err(error) = storage::put_serialized(&s, &k, &value) {
+        throw_storage_error(scope, "put", error);
+    }
+}
+fn op_storage_put_many(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let Ok(entries) = v8::Local::<v8::Array>::try_from(args.get(1)) else {
+        throw_storage_error(scope, "put", "entries must be an array");
+        return;
+    };
+    let mut serialized = Vec::with_capacity(entries.length() as usize);
+    for index in 0..entries.length() {
+        let Some(entry) = entries.get_index(scope, index) else {
+            return;
+        };
+        let Ok(entry) = v8::Local::<v8::Array>::try_from(entry) else {
+            throw_storage_error(scope, "put", "entry must be a key/value pair");
+            return;
+        };
+        let Some(key) = entry.get_index(scope, 0) else {
+            return;
+        };
+        let Some(value) = entry.get_index(scope, 1) else {
+            return;
+        };
+        let Some(value) = serialize_storage_value(scope, value) else {
+            return;
+        };
+        serialized.push((key.to_rust_string_lossy(scope), value));
+    }
+    touch(&cell);
+    if let Err(error) = storage::put_many_serialized(&cell, &serialized) {
+        throw_storage_error(scope, "put", error);
+    }
 }
 fn op_log(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let msg: Vec<String> = (0..args.length())
@@ -1928,17 +2289,309 @@ fn op_sql_exec(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mu
     };
     rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
 }
-fn op_storage_delete(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
+fn op_sql_cursor_start(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let query = args.get(1).to_rust_string_lossy(scope);
+    let binds: Vec<serde_json::Value> =
+        serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)).unwrap_or_default();
+    touch(&cell);
+    let out = match storage::sql_cursor_start(&cell, &query, &binds) {
+        Ok((cursor, columns, row, rows_written)) => serde_json::json!({
+            "native": true,
+            "cursorId": cursor,
+            "columns": columns,
+            "row": row,
+            "rowsWritten": rows_written,
+        }),
+        Err(error) => serde_json::json!({ "error": error }),
+    };
+    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+}
+fn op_sql_cursor_next(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cursor = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let out = match storage::sql_cursor_next(cursor) {
+        Ok((row, rows_written)) => serde_json::json!({
+            "row": row,
+            "rowsWritten": rows_written,
+        }),
+        Err(error) => serde_json::json!({ "error": error }),
+    };
+    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+}
+fn op_sql_cursor_close(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cursor = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    storage::sql_cursor_close(cursor);
+}
+fn op_sql_database_size(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    touch(&cell);
+    match storage::sql_database_size(&cell) {
+        Ok(bytes) => rv.set(v8::Number::new(scope, bytes as f64).into()),
+        Err(error) => throw_storage_error(scope, "sql.databaseSize", error),
+    }
+}
+fn op_storage_transaction_control(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let action = args.get(1).to_rust_string_lossy(scope);
+    let nested = args.get(2).boolean_value(scope);
+    let savepoint = args.get(3).to_rust_string_lossy(scope);
+    touch(&cell);
+    if let Err(error) = storage::transaction_control(&cell, &action, nested, &savepoint) {
+        throw_storage_error(scope, "transaction", error);
+    }
+}
+fn op_storage_delete(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
     let s = args.get(0).to_rust_string_lossy(scope);
     let k = args.get(1).to_rust_string_lossy(scope);
     touch(&s);
-    storage::delete(&s, &k);
+    let deleted = storage::delete(&s, &k);
+    rv.set(v8::Boolean::new(scope, deleted).into());
+}
+fn op_storage_delete_many(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let keys = match storage_string_array(scope, args.get(1)) {
+        Ok(keys) => keys,
+        Err(error) => {
+            throw_storage_error(scope, "delete", error);
+            return;
+        }
+    };
+    touch(&cell);
+    match storage::delete_many(&cell, &keys) {
+        Ok(deleted) => rv.set(v8::Number::new(scope, deleted as f64).into()),
+        Err(error) => throw_storage_error(scope, "delete", error),
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct StorageListOptions {
+    start: Option<String>,
+    end: Option<String>,
+    start_after: Option<String>,
+    prefix: Option<String>,
+    limit: Option<usize>,
+    reverse: bool,
+}
+
+fn op_storage_list(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let options = match serde_json::from_str::<StorageListOptions>(
+        &args.get(1).to_rust_string_lossy(scope),
+    ) {
+        Ok(options) => options,
+        Err(error) => {
+            throw_storage_error(scope, "list", error);
+            return;
+        }
+    };
+    touch(&cell);
+    match storage::list_stored_with_options(
+        &cell,
+        options.start.as_deref(),
+        options.end.as_deref(),
+        options.start_after.as_deref(),
+        options.prefix.as_deref(),
+        options.limit,
+        options.reverse,
+    ) {
+        Ok(entries) => {
+            if let Some(map) = storage_entries_map(scope, entries) {
+                rv.set(map.into());
+            }
+        }
+        Err(error) => throw_storage_error(scope, "list", error),
+    }
+}
+
+fn op_storage_sync_list_start(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let options = match serde_json::from_str::<StorageListOptions>(
+        &args.get(1).to_rust_string_lossy(scope),
+    ) {
+        Ok(options) => options,
+        Err(error) => {
+            throw_storage_error(scope, "kv.list", error);
+            return;
+        }
+    };
+    touch(&cell);
+    match storage::sync_list_start(
+        &cell,
+        options.start.as_deref(),
+        options.end.as_deref(),
+        options.start_after.as_deref(),
+        options.prefix.as_deref(),
+        options.limit,
+        options.reverse,
+    ) {
+        Ok(cursor) => rv.set(v8::Number::new(scope, cursor as f64).into()),
+        Err(error) => throw_storage_error(scope, "kv.list", error),
+    }
+}
+
+fn op_storage_sync_list_next(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cursor = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    match storage::sync_list_next(cursor) {
+        Ok(Some((key, value))) => {
+            let Some(decoded) = deserialize_storage_value(scope, value) else {
+                throw_storage_error(
+                    scope,
+                    "kv.list",
+                    format!("deserialization failed for key {key}"),
+                );
+                return;
+            };
+            let pair = v8::Array::new(scope, 2);
+            let key = v8::String::new(scope, &key).unwrap();
+            pair.set_index(scope, 0, key.into());
+            pair.set_index(scope, 1, decoded);
+            rv.set(pair.into());
+        }
+        Ok(None) => rv.set(v8::null(scope).into()),
+        Err(error) => throw_storage_error(scope, "kv.list", error),
+    }
+}
+
+struct StorageValueDelegate;
+
+impl v8::ValueSerializerImpl for StorageValueDelegate {
+    fn throw_data_clone_error(
+        &self,
+        scope: &mut v8::PinScope,
+        message: v8::Local<v8::String>,
+    ) {
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
+    }
+}
+
+impl v8::ValueDeserializerImpl for StorageValueDelegate {}
+
+fn serialize_storage_value(
+    scope: &mut v8::PinScope,
+    value: v8::Local<v8::Value>,
+) -> Option<Vec<u8>> {
+    let context = scope.get_current_context();
+    let serializer = v8::ValueSerializer::new(scope, Box::new(StorageValueDelegate));
+    serializer.write_header();
+    if !serializer.write_value(context, value).unwrap_or(false) {
+        return None;
+    }
+    let mut bytes = serializer.release();
+    // Workerd pins persisted actor values to V8 wire version 15 so rolling
+    // upgrades remain readable by older processes. V8 150 writes version 16;
+    // for Cells' supported (sub-4GiB) ArrayBuffers its varint encoding is
+    // byte-compatible, so retain the Workerd on-disk version tag.
+    if bytes.starts_with(&[0xff, 0x10]) {
+        bytes[1] = 0x0f;
+    }
+    Some(bytes)
+}
+
+fn deserialize_storage_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: storage::StoredValue,
+) -> Option<v8::Local<'s, v8::Value>> {
+    match value {
+        storage::StoredValue::LegacyJson(json) => {
+            let json = v8::String::new(scope, &json)?;
+            v8::json::parse(scope, json)
+        }
+        storage::StoredValue::V8(bytes) => {
+            let context = scope.get_current_context();
+            let deserializer =
+                v8::ValueDeserializer::new(scope, Box::new(StorageValueDelegate), &bytes);
+            deserializer.set_supports_legacy_wire_format(true);
+            if !deserializer.read_header(context).unwrap_or(false) {
+                return None;
+            }
+            deserializer.read_value(context)
+        }
+    }
+}
+
+fn storage_string_array(
+    scope: &mut v8::PinScope,
+    value: v8::Local<v8::Value>,
+) -> std::result::Result<Vec<String>, &'static str> {
+    let array = v8::Local::<v8::Array>::try_from(value).map_err(|_| "keys must be an array")?;
+    let mut keys = Vec::with_capacity(array.length() as usize);
+    for index in 0..array.length() {
+        let value = array.get_index(scope, index).ok_or("missing key")?;
+        keys.push(value.to_rust_string_lossy(scope));
+    }
+    Ok(keys)
+}
+
+fn storage_entries_map<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    entries: Vec<(String, storage::StoredValue)>,
+) -> Option<v8::Local<'s, v8::Map>> {
+    let map = v8::Map::new(scope);
+    for (key, value) in entries {
+        let key = v8::String::new(scope, &key)?;
+        let value = deserialize_storage_value(scope, value)?;
+        map.set(scope, key.into(), value)?;
+    }
+    Some(map)
+}
+
+fn throw_storage_error(
+    scope: &mut v8::PinScope,
+    operation: &str,
+    error: impl std::fmt::Display,
+) {
+    let message = v8::String::new(scope, &format!("storage.{operation}: {error}")).unwrap();
+    let exception = v8::Exception::error(scope, message);
+    scope.throw_exception(exception);
 }
 fn op_storage_delete_all(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
                          _rv: v8::ReturnValue<v8::Value>) {
     let cell = args.get(0).to_rust_string_lossy(scope);
+    let delete_alarm = args.get(1).boolean_value(scope);
     touch(&cell);
-    if let Err(error) = storage::delete_all(&cell) {
+    if let Err(error) = storage::delete_all_with_alarm(&cell, delete_alarm) {
         let message = v8::String::new(scope, &format!("deleteAll: {error}")).unwrap();
         let exception = v8::Exception::error(scope, message);
         scope.throw_exception(exception);
@@ -2362,31 +3015,121 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       globalThis.setInterval = () => 0;   // unsupported across hibernation; no-op
       globalThis.clearInterval = () => {};
 
+      const __sqlCursorFinalizer = typeof FinalizationRegistry === "function"
+        ? new FinalizationRegistry((cursorId) => __sql_cursor_close(cursorId))
+        : null;
+
       // A `SqlStorageCursor` over one exec's result (Cloudflare DO SQL API).
       class SqlCursor {
         constructor(res) {
           if (res.error) throw new Error("SQL error: " + res.error);
-          const decode = (value) => value && typeof value === "object" &&
+          this._decode = (value) => value && typeof value === "object" &&
             Array.isArray(value.__celld_bytes)
-            ? Uint8Array.from(value.__celld_bytes)
+            ? Uint8Array.from(value.__celld_bytes).buffer
             : value;
           this.columns = res.columns;
-          this._rows = res.rows.map((row) => row.map(decode));
-          this.rowsRead = res.rows.length; this.rowsWritten = Number(res.rowsWritten || 0);
+          this.rowsWritten = Number(res.rowsWritten || 0);
+          this._deferredError = null;
+          if (res.native) {
+            this._native = true;
+            this._cursorId = Number(res.cursorId || 0);
+            this._prefetched = res.row === null
+              ? null
+              : res.row.map(this._decode);
+            this.rowsRead = this._prefetched === null ? 0 : 1;
+            this._finalizerToken = null;
+            if (this._cursorId && __sqlCursorFinalizer) {
+              this._finalizerToken = {};
+              __sqlCursorFinalizer.register(
+                this, this._cursorId, this._finalizerToken,
+              );
+            }
+          } else {
+            this._native = false;
+            this._rows = res.rows.map((row) => row.map(this._decode));
+            this._rowCount = this._rows.length;
+            this._index = 0;
+            this.rowsRead = Math.min(1, this._rowCount);
+          }
         }
         _obj(r) { const o = {}; for (let i = 0; i < this.columns.length; i++) o[this.columns[i]] = r[i]; return o; }
-        toArray() { return this._rows.map((r) => this._obj(r)); }
-        one() {
-          if (this._rows.length !== 1) throw new Error("exec expected one row, got " + this._rows.length);
-          return this._obj(this._rows[0]);
+        _finishNative() {
+          if (this._finalizerToken && __sqlCursorFinalizer)
+            __sqlCursorFinalizer.unregister(this._finalizerToken);
+          this._finalizerToken = null;
+          this._cursorId = 0;
         }
-        *raw() { for (const r of this._rows) yield r; }
+        _advanceNative() {
+          if (!this._cursorId) {
+            this._prefetched = null;
+            return;
+          }
+          const result = JSON.parse(__sql_cursor_next(this._cursorId));
+          if (result.error) {
+            this._deferredError = new Error("SQL error: " + result.error);
+            this._prefetched = null;
+            this._finishNative();
+            return;
+          }
+          this.rowsWritten = Number(result.rowsWritten || this.rowsWritten);
+          if (result.row === null) {
+            this._prefetched = null;
+            this._finishNative();
+          } else {
+            this._prefetched = result.row.map(this._decode);
+            this.rowsRead++;
+          }
+        }
+        _nextRaw() {
+          if (this._native) {
+            if (this._deferredError) {
+              const error = this._deferredError;
+              this._deferredError = null;
+              throw error;
+            }
+            if (this._prefetched === null) return { done: true };
+            const value = this._prefetched;
+            this._advanceNative();
+            return { done: false, value };
+          }
+          if (this._index >= this._rowCount) return { done: true };
+          const index = this._index++;
+          const value = this._rows[index];
+          // Release consumed rows even if the cursor itself remains reachable.
+          this._rows[index] = null;
+          this.rowsRead = Math.min(this._index + 1, this._rowCount);
+          return { done: false, value };
+        }
+        toArray() { return Array.from(this); }
+        one() {
+          const first = this.next();
+          if (first.done)
+            throw new Error("Expected exactly one result from SQL query, but got no results");
+          if (!this.next().done)
+            throw new Error("Expected exactly one result from SQL query, but got multiple results");
+          return first.value;
+        }
+        *raw() {
+          while (true) {
+            const result = this._nextRaw();
+            if (result.done) return;
+            yield result.value;
+          }
+        }
         get columnNames() { return this.columns; }
-        next() { const v = this._rows.shift(); return v ? { done: false, value: this._obj(v) } : { done: true }; }
-        [Symbol.iterator]() { return this.toArray()[Symbol.iterator](); }
+        next() {
+          const result = this._nextRaw();
+          return result.done ? result : { done: false, value: this._obj(result.value) };
+        }
+        [Symbol.iterator]() { return this; }
       }
       class SqlStorage {
         constructor(scope) { this._scope = scope; }
+        prepare(query) {
+          const storage = this;
+          const source = String(query);
+          return (...binds) => storage.exec(source, ...binds);
+        }
         exec(query, ...binds) {
           const encode = (value) => {
             if (value instanceof ArrayBuffer)
@@ -2397,55 +3140,210 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               ) };
             return value;
           };
-          return new SqlCursor(JSON.parse(__sql_exec(
+          return new SqlCursor(JSON.parse(__sql_cursor_start(
             this._scope, query, JSON.stringify(binds.map(encode)),
           )));
         }
-        get databaseSize() { return 0; }
+        get databaseSize() { return __sql_database_size(this._scope); }
+      }
+      function __readStoredValue(scope, key, read) {
+        try {
+          return read();
+        } catch (error) {
+          const message = String(error && error.message || error);
+          if (!message.toLowerCase().includes("deserialize cloned data"))
+            throw error;
+          const contextual = new Error(
+            "actor storage deserialization failed; actorId = " +
+            scope + "; key = " + key + "; " + message,
+          );
+          contextual.cause = error;
+          throw contextual;
+        }
+      }
+      class SyncKvListIterator {
+        constructor(root, generation, cursor) {
+          this._root = root;
+          this._generation = generation;
+          this._cursor = cursor;
+        }
+        [Symbol.iterator]() { return this; }
+        next() {
+          if (this._generation !== this._root._syncKvListGeneration) {
+            throw new Error(
+              "kv.list() iterator was invalidated because a new call to kv.list() was started. " +
+              "Only one kv.list() iterator can exist at a time.",
+            );
+          }
+          const value = __storage_sync_list_next(this._cursor);
+          return value === null
+            ? { done: true, value: undefined }
+            : { done: false, value };
+        }
+      }
+      class SyncKvStorage {
+        constructor(storage) {
+          this._storage = storage;
+          this._root = storage._transactionRoot;
+        }
+        get(key) {
+          key = String(key);
+          return __readStoredValue(
+            this._storage._scope, key,
+            () => __storage_get(this._storage._scope, key),
+          );
+        }
+        put(key, value) {
+          __storage_put(this._storage._scope, String(key), value);
+        }
+        delete(key) {
+          return __storage_delete(this._storage._scope, String(key));
+        }
+        list(options = {}) {
+          const generation = ++this._root._syncKvListGeneration;
+          const cursor = __storage_sync_list_start(
+            this._storage._scope, JSON.stringify(options),
+          );
+          return new SyncKvListIterator(
+            this._root, generation, cursor,
+          );
+        }
       }
       class DurableObjectStorage {
-        constructor(scope) { this._scope = scope; this.sql = new SqlStorage(scope); }
-        async get(k) { const v = __storage_get(this._scope, k); return v === undefined ? undefined : JSON.parse(v); }
-        async put(k, val) { __storage_put(this._scope, k, JSON.stringify(val)); }
-        async delete(k) { __storage_delete(this._scope, k); }
-        async deleteAll() { __storage_delete_all(this._scope); }
+        constructor(scope, transactionRoot = null, transactionDepth = 0) {
+          this._scope = scope;
+          this.sql = new SqlStorage(scope);
+          this._transactionRoot = transactionRoot || this;
+          this._transactionDepth = transactionDepth;
+          if (!transactionRoot) {
+            this._transactionSerial = 0;
+            this._transactionTail = Promise.resolve();
+            this._syncKvListGeneration = 0;
+          }
+          this._kv = new SyncKvStorage(this);
+        }
+        get kv() { return this._kv; }
+        async get(k) {
+          const key = Array.isArray(k) ? JSON.stringify(k) : String(k);
+          return __readStoredValue(this._scope, key, () => {
+            if (Array.isArray(k)) return __storage_get_many(this._scope, k);
+            return __storage_get(this._scope, k);
+          });
+        }
+        async put(k, val) {
+          if (typeof k === "string") {
+            __storage_put(this._scope, k, val);
+            return;
+          }
+          const source = k instanceof Map ? Array.from(k) : Object.entries(k);
+          __storage_put_many(
+            this._scope,
+            source.map(([key, value]) => [String(key), value]),
+          );
+        }
+        async delete(k) {
+          if (Array.isArray(k))
+            return __storage_delete_many(this._scope, k);
+          return __storage_delete(this._scope, k);
+        }
+        async list(options = {}) {
+          return __storage_list(this._scope, JSON.stringify(options));
+        }
+        async deleteAll() {
+          __storage_delete_all(this._scope, __cell.deleteAllDeletesAlarm);
+        }
+        async sync() {
+          // SQLite ops are synchronous and committed before the host call
+          // returns, so there is no pending output gate to drain.
+        }
         async setAlarm(t) { __alarm_set(this._scope, t instanceof Date ? t.getTime() : Number(t)); }
         async getAlarm() { const v = __alarm_get(this._scope); return v === null ? null : v; }
         async deleteAlarm() { __alarm_delete(this._scope); }
+        _transactionStart() {
+          const root = this._transactionRoot;
+          const savepoint = "cells_tx_" + (++root._transactionSerial);
+          __storage_transaction_control(
+            this._scope, "start", this._transactionDepth > 0, savepoint,
+          );
+          return savepoint;
+        }
+        _transactionCommit(savepoint) {
+          __storage_transaction_control(
+            this._scope, "commit", this._transactionDepth > 0, savepoint,
+          );
+        }
+        _transactionRollback(savepoint) {
+          __storage_transaction_control(
+            this._scope, "rollback", this._transactionDepth > 0, savepoint,
+          );
+        }
+        _transactionView() {
+          return new DurableObjectStorage(
+            this._scope, this._transactionRoot, this._transactionDepth + 1,
+          );
+        }
         transactionSync(f) {
-          this.sql.exec("BEGIN IMMEDIATE");
+          const savepoint = this._transactionStart();
           try {
-            const value = f();
-            this.sql.exec("COMMIT");
+            const value = f(this._transactionView());
+            this._transactionCommit(savepoint);
             return value;
           } catch (error) {
-            try { this.sql.exec("ROLLBACK"); } catch {}
+            try { this._transactionRollback(savepoint); } catch {}
+            throw error;
+          }
+        }
+        async _runTransaction(f) {
+          const savepoint = this._transactionStart();
+          try {
+            const value = await f(this._transactionView());
+            this._transactionCommit(savepoint);
+            return value;
+          } catch (error) {
+            try { this._transactionRollback(savepoint); } catch {}
             throw error;
           }
         }
         async transaction(f) {
-          this.sql.exec("BEGIN IMMEDIATE");
+          if (this._transactionDepth > 0) return this._runTransaction(f);
+          const root = this._transactionRoot;
+          const previous = root._transactionTail;
+          let release;
+          root._transactionTail = new Promise((resolve) => { release = resolve; });
+          await previous;
           try {
-            const value = await f(this);
-            this.sql.exec("COMMIT");
-            return value;
-          } catch (error) {
-            try { this.sql.exec("ROLLBACK"); } catch {}
-            throw error;
+            return await this._runTransaction(f);
+          } finally {
+            release();
           }
         }
       }
       class DurableObjectId {
-        constructor(name) { this._name = name; }
-        toString() { return this._name; }
+        constructor(className, value, name = undefined) {
+          Object.defineProperties(this, {
+            _className: { value: className },
+            _value: { value },
+          });
+          this.name = name;
+          this.jurisdiction = undefined;
+        }
+        toString() { return this._value; }
+        equals(other) {
+          return other instanceof DurableObjectId && other._value === this._value;
+        }
+        _scope() { return this._className + ":" + this._value; }
       }
       class DurableObjectState {
         constructor(scope) {
           this._scope = scope;
           this.storage = new DurableObjectStorage(scope);
           this._gate = Promise.resolve();
-          const name = scope.includes(":") ? scope.slice(scope.indexOf(":") + 1) : scope;
-          this.id = { name, toString: () => scope, equals: (o) => String(o) === scope };
+          const separator = scope.indexOf(":");
+          const className = separator < 0 ? scope : scope.slice(0, separator);
+          const value = separator < 0 ? scope : scope.slice(separator + 1);
+          this.id = new DurableObjectId(
+            className, value, __cell.idNames[scope],
+          );
         }
         blockConcurrencyWhile(f) {
           const next = this._gate.then(() => f());
@@ -2489,32 +3387,69 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         return inst;
       }
       function makeNamespace(className) {
-        return {
-          idFromName(name) { return new DurableObjectId(className + ":" + name); },
-          idFromString(s) { return new DurableObjectId(s); },
-          newUniqueId() { return new DurableObjectId(className + ":" + Math.random().toString(36).slice(2)); },
+        const namespaceKey = __cell.namespaceKeys[className];
+        if (typeof namespaceKey !== "string")
+          throw new Error("no Durable Object namespace key for " + className);
+        const namespace = {
+          idFromName(name) {
+            name = String(name);
+            return new DurableObjectId(
+              className, __do_id(namespaceKey, "name", name), name,
+            );
+          },
+          idFromString(value) {
+            return new DurableObjectId(
+              className, __do_id(namespaceKey, "validate", String(value)),
+            );
+          },
+          newUniqueId(options = {}) {
+            const jurisdiction = options == null ? undefined : options.jurisdiction;
+            if (jurisdiction != null)
+              throw new Error("Jurisdiction restrictions are not implemented");
+            return new DurableObjectId(
+              className, __do_id(namespaceKey, "unique", ""),
+            );
+          },
+          jurisdiction(value) {
+            if (value == null) return namespace;
+            throw new Error("Jurisdiction restrictions are not implemented");
+          },
+          getByName(name, options) {
+            return namespace.get(namespace.idFromName(name), options);
+          },
           get(id) {
-            const scope = id.toString();
+            if (!(id instanceof DurableObjectId) || id._className !== className)
+              throw new TypeError("Durable Object ID is not valid for this namespace");
+            const scope = id._scope();
+            if (id.name !== undefined) __cell.idNames[scope] = id.name;
+            const existing = __cell.stubs[scope];
+            if (existing) return existing;
             // Fetch and native RPC use the same host routing/activation seam.
             // Never expose `.then`: a DO stub is not itself a promise.
-            return new Proxy({}, { get: (_target, prop) => {
+            const target = { id, name: id.name };
+            const stub = new Proxy(target, { get: (_target, prop) => {
               if (prop === "then") return undefined;
+              if (Reflect.has(_target, prop)) return Reflect.get(_target, prop);
               if (prop === "fetch") return async (input, init) => {
                 const req = input instanceof Request ? new Request(input, init) : new Request(input, init);
                 const r = JSON.parse(await __do_call(
-                  scope, req.url, req.method, req._body,
+                  scope, id.name ?? null, req.url, req.method, req._body,
                   JSON.stringify(Array.from(req.headers)),
                 ));
                 return new Response(Uint8Array.from(r.bodyBytes || []), {
                   status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
                 });
               };
-              if (prop === "id") return id;
               if (typeof prop !== "string") return undefined;
-              return async (...args) => JSON.parse(await __rpc_call(scope, prop, JSON.stringify(args)));
+              return async (...args) => JSON.parse(await __rpc_call(
+                scope, id.name ?? null, prop, JSON.stringify(args),
+              ));
             }});
+            __cell.stubs[scope] = stub;
+            return stub;
           }
         };
+        return namespace;
       }
       // called on the owner node by the /__do/<scope> endpoint: run one object.
       // Returns the Response; Rust's read_response unwraps it (don't double-wrap).
@@ -2566,7 +3501,18 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         if (typeof inst.alarm !== "function") return;
         await inst.alarm({ retryCount, isRetry: retryCount > 0 });
       };
-      globalThis.__cell = { classes: {}, instances: {}, env: {}, owned: {}, node: "", makeNamespace };
+      globalThis.__cell = {
+        classes: {},
+        instances: {},
+        env: {},
+        owned: {},
+        stubs: {},
+        idNames: {},
+        namespaceKeys: {},
+        node: "",
+        deleteAllDeletesAlarm: false,
+        makeNamespace,
+      };
       // `cloudflare:workers` module surface. The DO base class sets ctx/env the
       // way `class X extends DurableObject` expects; env aliases the cell env.
       globalThis.__cf = {
@@ -3136,6 +4082,16 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+fn init_engine_for_tests() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(Engine::init);
+}
+
+#[cfg(test)]
+#[path = "../../../workerd-tests/js/actor_sqlite_runtime.rs"]
+mod workerd_actor_sqlite_runtime_tests;
+
 fn register_class(scope: &mut v8::PinScope, name: &str, cls: v8::Local<v8::Value>) -> Result<()> {
     let ctx = scope.get_current_context();
     let global = ctx.global(scope);
@@ -3145,6 +4101,40 @@ fn register_class(scope: &mut v8::PinScope, name: &str, cls: v8::Local<v8::Value
     let classes = cell.get(scope, clk.into()).unwrap().to_object(scope).unwrap();
     let nk = v8::String::new(scope, name).unwrap();
     classes.set(scope, nk.into(), cls);
+    Ok(())
+}
+
+fn inject_namespace_keys(
+    scope: &mut v8::PinScope,
+    script_name: &str,
+    do_classes: &[String],
+) -> Result<()> {
+    let context = scope.get_current_context();
+    let global = context.global(scope);
+    let cell_key = v8::String::new(scope, "__cell").unwrap();
+    let cell = global
+        .get(scope, cell_key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing __cell runtime state"))?;
+    let keys_key = v8::String::new(scope, "namespaceKeys").unwrap();
+    let keys = cell
+        .get(scope, keys_key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing Durable Object namespace registry"))?;
+    for class_name in do_classes {
+        let class_key = v8::String::new(scope, class_name).unwrap();
+        let namespace_key = format!(
+            "cells:v1:{}:{script_name}:{class_name}",
+            script_name.len(),
+        );
+        let namespace_key = v8::String::new(scope, &namespace_key).unwrap();
+        if !keys
+            .set(scope, class_key.into(), namespace_key.into())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("could not register namespace key for {class_name}");
+        }
+    }
     Ok(())
 }
 
@@ -3194,6 +4184,22 @@ fn inject_routing(scope: &mut v8::PinScope, owned: &[String], node: &str) -> Res
     let code = v8::String::new(scope, &src).unwrap();
     let s = v8::Script::compile(scope, code, None).ok_or_else(|| anyhow!("routing compile"))?;
     s.run(scope).ok_or_else(|| anyhow!("routing run"))?;
+    Ok(())
+}
+
+fn inject_storage_compatibility(
+    scope: &mut v8::PinScope,
+    delete_all_deletes_alarm: bool,
+) -> Result<()> {
+    let source = format!(
+        "__cell.deleteAllDeletesAlarm = {delete_all_deletes_alarm};",
+    );
+    let code = v8::String::new(scope, &source).unwrap();
+    let script =
+        v8::Script::compile(scope, code, None).ok_or_else(|| anyhow!("compatibility compile"))?;
+    script
+        .run(scope)
+        .ok_or_else(|| anyhow!("compatibility run"))?;
     Ok(())
 }
 

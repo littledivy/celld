@@ -7,8 +7,9 @@
 // Cells-specific translation. See actor-sqlite-cases.md.
 
 use super::{
-    begin_alarm_handler, close, delete_alarm, due_alarm, finish_alarm_handler, get, get_alarm,
-    get_many, open, put, put_many, set_alarm, sql_exec, transaction,
+    begin_alarm_handler, close, delete_alarm, due_alarm, due_alarm_entry, finish_alarm_handler,
+    finish_alarm_handler_with_retry_policy, get, get_alarm, get_many, open, put, put_many,
+    set_alarm, sql_exec, transaction,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -228,6 +229,50 @@ fn failed_handler_preserves_alarm_for_retry() {
     assert_eq!(get_alarm(scope), Some(2_010));
     assert_eq!(due_alarm(scope, 2_009), None);
     assert_eq!(due_alarm(scope, 2_010), Some(1));
+}
+
+#[test]
+fn counted_failures_abandon_original_alarm_after_retry_limit() {
+    let database = TestDatabase::new();
+    let scope = database.scope();
+    set_alarm(scope, 1);
+
+    for expected_retry in 0..=6 {
+        let (scheduled_at, retry) =
+            due_alarm_entry(scope, i64::MAX).expect("alarm remains scheduled");
+        assert_eq!(retry, expected_retry);
+        begin_alarm_handler(scope, scheduled_at);
+        finish_alarm_handler(scope, false, scheduled_at);
+    }
+
+    assert_eq!(get_alarm(scope), None);
+}
+
+#[test]
+fn abandoning_absent_alarm_is_a_no_op() {
+    let database = TestDatabase::new();
+    let scope = database.scope();
+
+    begin_alarm_handler(scope, 1);
+    finish_alarm_handler(scope, false, 1);
+
+    assert_eq!(get_alarm(scope), None);
+}
+
+#[test]
+fn uncounted_failures_do_not_abandon_alarm() {
+    let database = TestDatabase::new();
+    let scope = database.scope();
+    set_alarm(scope, 1);
+
+    for _ in 0..100 {
+        let (scheduled_at, _) =
+            due_alarm_entry(scope, i64::MAX).expect("uncounted failure preserves alarm");
+        begin_alarm_handler(scope, scheduled_at);
+        finish_alarm_handler_with_retry_policy(scope, false, scheduled_at, false);
+    }
+
+    assert!(get_alarm(scope).is_some());
 }
 
 #[test]

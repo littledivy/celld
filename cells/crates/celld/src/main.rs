@@ -66,12 +66,14 @@ struct Ctx {
     node: String,
     advertise: String,
     src: String,
+    script_name: String,
     do_classes: Vec<String>,
     bindings: Vec<(String, String)>,
     r2_bindings: Vec<String>,
     ai_binding: Option<String>,
     vars: Vec<(String, String)>,
     text: Vec<(String, String)>,
+    delete_all_deletes_alarm: bool,
 }
 
 #[derive(Clone)]
@@ -131,17 +133,42 @@ fn worker_vars(manifest: &Manifest) -> Vec<(String, String)> {
     vars
 }
 
+fn delete_all_deletes_alarm(metadata: &serde_json::Value) -> bool {
+    let flags = metadata
+        .get("compatibility_flags")
+        .and_then(|value| value.as_array());
+    let has_flag = |name: &str| {
+        flags.is_some_and(|flags| {
+            flags
+                .iter()
+                .any(|flag| flag.as_str().is_some_and(|flag| flag == name))
+        })
+    };
+    if has_flag("delete_all_deletes_alarm") {
+        return true;
+    }
+    if has_flag("delete_all_preserves_alarm") {
+        return false;
+    }
+    metadata
+        .get("compatibility_date")
+        .and_then(|value| value.as_str())
+        .is_some_and(|date| date >= "2026-02-24")
+}
+
 /// Spawn a stateless Worker isolate on its own thread (holds no cells).
 fn spawn_worker(cx: &Arc<Ctx>) -> mpsc::Sender<WorkerJob> {
     let (tx, rx) = mpsc::channel::<WorkerJob>();
-    let (src, doc, bind, r2, ai, vars, node, text) = (
-        cx.src.clone(), cx.do_classes.clone(), cx.bindings.clone(), cx.r2_bindings.clone(),
-        cx.ai_binding.clone(), cx.vars.clone(), cx.node.clone(), cx.text.clone(),
+    let (src, script_name, doc, bind, r2, ai, vars, node, text, delete_all_deletes_alarm) = (
+        cx.src.clone(), cx.script_name.clone(), cx.do_classes.clone(), cx.bindings.clone(),
+        cx.r2_bindings.clone(), cx.ai_binding.clone(), cx.vars.clone(), cx.node.clone(),
+        cx.text.clone(), cx.delete_all_deletes_alarm,
     );
     thread::spawn(move || {
         asyncrt::init();
         let mut w = match js::Worker::load(
-            &src, &doc, &bind, &r2, ai.as_deref(), &vars, &[], &node, &text,
+            &src, &script_name, &doc, &bind, &r2, ai.as_deref(), &vars, &[], &node, &text,
+            delete_all_deletes_alarm,
         ) {
             Ok(w) => w,
             Err(e) => { warn!(%e, "worker isolate load failed"); return; }
@@ -158,29 +185,57 @@ fn spawn_worker(cx: &Arc<Ctx>) -> mpsc::Sender<WorkerJob> {
 /// (Shutdown / channel close) drops the isolate — that IS hibernation.
 fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
     let (tx, rx) = mpsc::channel::<CellJob>();
-    let (sc, db, src, doc, bind, r2, ai, vars, node, text) = (
-        scope.to_string(), db_path.to_string(), cx.src.clone(), cx.do_classes.clone(),
-        cx.bindings.clone(), cx.r2_bindings.clone(), cx.ai_binding.clone(), cx.vars.clone(),
-        cx.node.clone(), cx.text.clone(),
+    let (sc, db, src, script_name, doc, bind, r2, ai, vars, node, text,
+         delete_all_deletes_alarm) = (
+        scope.to_string(), db_path.to_string(), cx.src.clone(), cx.script_name.clone(),
+        cx.do_classes.clone(), cx.bindings.clone(), cx.r2_bindings.clone(),
+        cx.ai_binding.clone(), cx.vars.clone(), cx.node.clone(), cx.text.clone(),
+        cx.delete_all_deletes_alarm,
     );
     thread::spawn(move || {
         asyncrt::init();
         if let Err(e) = storage::open(&sc, &db) { warn!(%e, cell = %sc, "storage open"); return; }
         js::touch(&sc);
         let mut w = match js::Worker::load(
-            &src, &doc, &bind, &r2, ai.as_deref(), &vars, std::slice::from_ref(&sc), &node, &text,
+            &src, &script_name, &doc, &bind, &r2, ai.as_deref(), &vars,
+            std::slice::from_ref(&sc), &node, &text, delete_all_deletes_alarm,
         ) {
             Ok(w) => w,
             Err(e) => { warn!(%e, cell = %sc, "cell isolate load failed"); return; }
         };
+        match storage::get_actor_name(&sc) {
+            Ok(Some(name)) => {
+                if let Err(e) = w.set_id_name(&sc, &name) {
+                    warn!(%e, cell = %sc, "restore actor name");
+                    return;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(%e, cell = %sc, "read actor name");
+                return;
+            }
+        }
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(CellJob::Fetch { scope, url, method, body, headers, reply }) =>
+                Ok(CellJob::Fetch { scope, name, url, method, body, headers, reply }) => {
+                    if let Some(name) = name {
+                        if let Err(error) = w.set_id_name(&scope, &name) {
+                            let _ = reply.send(Err(error));
+                            continue;
+                        }
+                    }
                     w.dispatch_to_and_reply(
                         &scope, &url, &method, &body, &headers, &rx, reply,
-                    ),
-                Ok(CellJob::Rpc { scope, method, args, reply }) =>
-                    { let _ = reply.send(w.dispatch_rpc(&scope, &method, &args, &rx)); }
+                    );
+                }
+                Ok(CellJob::Rpc { scope, name, method, args, reply }) => {
+                    let result = name
+                        .as_deref()
+                        .map_or(Ok(()), |name| w.set_id_name(&scope, name))
+                        .and_then(|()| w.dispatch_rpc(&scope, &method, &args, &rx));
+                    let _ = reply.send(result);
+                }
                 Ok(CellJob::WsMessage { scope, ws_id, msg, reply }) =>
                     { let _ = reply.send(w.dispatch_ws(&scope, ws_id, &msg, &rx)); }
                 Ok(CellJob::WsClosed { scope, ws_id, reply }) =>
@@ -196,8 +251,19 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                                 storage::finish_alarm_handler(&sc, true, now);
                             }
                             Err(e) => {
-                                warn!(%e, cell = %sc, "alarm failed; backing off");
-                                storage::finish_alarm_handler(&sc, false, now);
+                                let counts_against_limit = e.counts_against_limit();
+                                warn!(
+                                    %e,
+                                    cell = %sc,
+                                    counts_against_limit,
+                                    "alarm failed; backing off",
+                                );
+                                storage::finish_alarm_handler_with_retry_policy(
+                                    &sc,
+                                    false,
+                                    now,
+                                    counts_against_limit,
+                                );
                             }
                         }
                     }
@@ -267,32 +333,34 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
 }
 
 /// Route one DO call: run it in the local cell isolate, or proxy to the owner.
-async fn run_do(cx: &Arc<Ctx>, scope: &str, url: &str, method: &str, body: &str,
+async fn run_do(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, url: &str, method: &str, body: &str,
                 headers: &[(String, String)]) -> anyhow::Result<js::HttpResponse>
 {
     match ensure_cell(cx, scope).await? {
         CellRoute::Local(tx) => {
             let (reply, rx) = tokio::sync::oneshot::channel();
             tx.send(CellJob::Fetch {
-                scope: scope.into(), url: url.into(), method: method.into(), body: body.into(),
+                scope: scope.into(), name: name.map(str::to_owned), url: url.into(),
+                method: method.into(), body: body.into(),
                 headers: headers.to_vec(), reply,
             })
                 .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
             rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
         }
         CellRoute::Remote(addr) => {
-            let r = proxy(&cx.http, &addr, scope, url, method, body, headers).await;
+            let r = proxy(&cx.http, &addr, scope, name, url, method, body, headers).await;
             if r.is_err() { cx.owner_cache.lock().unwrap().remove(scope); }
             r
         }
     }
 }
 
-async fn proxy(http: &reqwest::Client, addr: &str, scope: &str, url: &str, method: &str,
+async fn proxy(http: &reqwest::Client, addr: &str, scope: &str, name: Option<&str>,
+               url: &str, method: &str,
                body: &str, headers: &[(String, String)]) -> anyhow::Result<js::HttpResponse>
 {
     let b = serde_json::json!({
-        "url": url, "method": method, "body": body, "headers": headers,
+        "name": name, "url": url, "method": method, "body": body, "headers": headers,
     }).to_string();
     let r = http.post(format!("http://{addr}/__do/{scope}")).body(b).send().await?;
     let status = r.status().as_u16();
@@ -312,20 +380,22 @@ async fn proxy(http: &reqwest::Client, addr: &str, scope: &str, url: &str, metho
     })
 }
 
-async fn run_rpc(cx: &Arc<Ctx>, scope: &str, method: &str, args: &str)
+async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str, args: &str)
     -> anyhow::Result<String>
 {
     match ensure_cell(cx, scope).await? {
         CellRoute::Local(tx) => {
             let (reply, rx) = tokio::sync::oneshot::channel();
             tx.send(CellJob::Rpc {
-                scope: scope.into(), method: method.into(), args: args.into(), reply,
+                scope: scope.into(), name: name.map(str::to_owned), method: method.into(),
+                args: args.into(), reply,
             })
                 .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
             rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
         }
         CellRoute::Remote(addr) => {
             let body = serde_json::json!({
+                "name": name,
                 "method": method,
                 "args": serde_json::from_str::<serde_json::Value>(args)
                     .unwrap_or_else(|_| serde_json::json!([])),
@@ -488,12 +558,13 @@ async fn do_handle(
 ) -> Response {
     let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
     let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("http://cell/");
+    let name = v.get("name").and_then(|x| x.as_str());
     let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("GET");
     let body = v.get("body").and_then(|x| x.as_str()).unwrap_or("");
     let headers: Vec<(String, String)> = serde_json::from_value(
         v.get("headers").cloned().unwrap_or_else(|| serde_json::json!([])),
     ).unwrap_or_default();
-    match run_do(&st.cx, &scope, url, method, body, &headers).await {
+    match run_do(&st.cx, &scope, name, url, method, body, &headers).await {
         Ok(result) => http_response(result),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("do error: {e}")).into_response(),
     }
@@ -505,9 +576,10 @@ async fn rpc_handle(
     body: String,
 ) -> Response {
     let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+    let name = v.get("name").and_then(|x| x.as_str());
     let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("");
     let args = v.get("args").cloned().unwrap_or_else(|| serde_json::json!([])).to_string();
-    match run_rpc(&st.cx, &scope, method, &args).await {
+    match run_rpc(&st.cx, &scope, name, method, &args).await {
         Ok(value) => Response::builder().status(StatusCode::OK).body(Body::from(value)).unwrap(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("rpc error: {e}")).into_response(),
     }
@@ -706,6 +778,7 @@ async fn main() -> anyhow::Result<()> {
         .or_else(|| std::env::var("CELLS_AI_BINDING").ok())
         .or_else(|| std::env::var_os("CELLS_AI_URL").map(|_| "AI".to_string()));
     let vars = worker_vars(&manifest);
+    let delete_all_deletes_alarm = delete_all_deletes_alarm(&manifest.raw_metadata);
     info!(vars = vars.len(), "loaded worker variable bindings");
 
     js::Engine::init(); // V8 global init — ONCE per process, before any isolate
@@ -716,8 +789,9 @@ async fn main() -> anyhow::Result<()> {
         owner_cache: Mutex::new(HashMap::new()), activating: Mutex::new(HashMap::new()),
         bucket: bucket.clone(), endpoint: endpoint.clone(), litestream: litestream.clone(),
         node: node.clone(), advertise: advertise.clone(),
-        src, do_classes: manifest.do_classes.clone(), bindings, r2_bindings, ai_binding,
-        vars, text,
+        src, script_name: manifest.script_name.clone(), do_classes: manifest.do_classes.clone(),
+        bindings, r2_bindings, ai_binding,
+        vars, text, delete_all_deletes_alarm,
     });
 
     // Worker pool (stateless tier — scale with CELLS_WORKERS).
@@ -759,7 +833,8 @@ async fn main() -> anyhow::Result<()> {
             let cx_ = rcx.clone();
             tokio::spawn(async move {
                 let res = run_do(
-                    &cx_, &req.scope, &req.url, &req.method, &req.body, &req.headers,
+                    &cx_, &req.scope, req.name.as_deref(), &req.url, &req.method, &req.body,
+                    &req.headers,
                 ).await;
                 let _ = req.reply.send(res);
             });
@@ -773,7 +848,9 @@ async fn main() -> anyhow::Result<()> {
         while let Some(req) = rrx.recv().await {
             let cx_ = rpcx.clone();
             tokio::spawn(async move {
-                let res = run_rpc(&cx_, &req.scope, &req.method, &req.args).await;
+                let res = run_rpc(
+                    &cx_, &req.scope, req.name.as_deref(), &req.method, &req.args,
+                ).await;
                 let _ = req.reply.send(res);
             });
         }
@@ -835,4 +912,29 @@ async fn main() -> anyhow::Result<()> {
     let _keep = repl; // its Drop kills the node litestream
     axum::serve(l, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::delete_all_deletes_alarm;
+    use serde_json::json;
+
+    #[test]
+    fn delete_all_alarm_behavior_follows_date_and_explicit_flags() {
+        assert!(!delete_all_deletes_alarm(&json!({})));
+        assert!(!delete_all_deletes_alarm(
+            &json!({ "compatibility_date": "2026-02-23" }),
+        ));
+        assert!(delete_all_deletes_alarm(
+            &json!({ "compatibility_date": "2026-02-24" }),
+        ));
+        assert!(delete_all_deletes_alarm(&json!({
+            "compatibility_date": "2025-01-01",
+            "compatibility_flags": ["delete_all_deletes_alarm"],
+        })));
+        assert!(!delete_all_deletes_alarm(&json!({
+            "compatibility_date": "2027-01-01",
+            "compatibility_flags": ["delete_all_preserves_alarm"],
+        })));
+    }
 }

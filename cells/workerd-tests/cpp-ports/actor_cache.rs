@@ -11,7 +11,8 @@
 
 use super::{
     clear_alarm_if_due, close, delete_alarm, delete_all_with_alarm, delete_many, due_alarm, get,
-    get_alarm, get_many, list, open, put, put_many, set_alarm, sql_exec, transaction,
+    get_alarm, get_many, list, open, put, put_many, set_alarm, set_query_only_for_test, sql_exec,
+    transaction,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1142,14 +1143,14 @@ fn actor_cache_delete_all_failure_with_delete_alarm_preserves_alarm() {
     let scope = database.scope();
     put(scope, "foo", "bar");
     set_alarm(scope, 1);
-    sql_exec(scope, "PRAGMA query_only=ON", &[]).unwrap();
+    set_query_only_for_test(scope, true).unwrap();
 
     let result = delete_all_with_alarm(scope, true);
 
     assert!(result.is_err());
     assert_eq!(get(scope, "foo").as_deref(), Some("bar"));
     assert_eq!(get_alarm(scope), Some(1));
-    sql_exec(scope, "PRAGMA query_only=OFF", &[]).unwrap();
+    set_query_only_for_test(scope, false).unwrap();
 }
 
 #[test]

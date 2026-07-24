@@ -1,0 +1,62 @@
+# Main SQL case ledger
+
+Upstream:
+
+- `src/workerd/api/tests/sql-test.js`
+- `src/workerd/api/tests/sql-test-tail.js`
+- `src/workerd/api/tests/sql-test.wd-test`
+- Apache-2.0
+
+## Results and cursors
+
+- [x] numeric and string columns are exposed as object rows.
+- [x] `raw()` exposes positional row arrays and consumes the cursor.
+- [x] blob columns are exposed as `ArrayBuffer`.
+- [x] scalar and multiple positional bindings execute through SQLite.
+- [x] multi-row cursors support O(1) `next()` iteration.
+- [x] `toArray()`, `one()`, object iteration, and raw iteration consume the
+  cursor.
+- [x] `one()` distinguishes empty and multiple-result errors.
+- [x] `rowsRead` advances with Workerd's one-row-ahead cursor semantics.
+- [x] `rowsWritten` is scoped to the current statement instead of leaking the
+  previous statement's change count.
+- [x] single-statement queries retain an owned native SQLite statement and copy
+  one row across the V8 boundary per step, so scans use bounded native memory.
+- [x] a failure stepping a later row is deferred until that row is consumed
+  instead of making `sql.exec()` eagerly fail.
+- [x] multiple live SQL cursors can be interleaved on one actor connection.
+- [x] exhaustion and cell close finalize native statements.
+- [ ] garbage-collection finalization is implemented, but the upstream
+  cursor-lifetime/UAF stress case is not yet ported.
+- [x] multi-statement `exec()` delegates statement boundaries to SQLite,
+  executes prefix statements without materializing their rows, and streams the
+  final statement.
+- [x] final-statement bindings, trailing-comment rejection, trigger bodies,
+  and trailing whitespace use SQLite's parser tail rather than semicolon
+  splitting.
+- [x] prepared callables are reusable, accept bindings, tolerate trailing
+  whitespace, and return independent overlapping native cursors.
+- [x] prepared multi-statement input returns the final statement's cursor.
+- [ ] native parse caching, schema invalidation, and cache instrumentation
+  remain open.
+- [x] `databaseSize` reports logical used SQLite bytes and tracks page
+  allocation/reclamation without scanning user tables.
+- [x] user SQL cannot start transactions or savepoints; storage transactions
+  use a separate host-only control path.
+- [x] process/file-affecting pragmas such as `hard_heap_limit` and `page_size`
+  are denied, while Workerd's read-only/object/boolean pragma signatures are
+  allowlisted and validated.
+- [x] attached databases, temporary schema objects, unknown virtual-table
+  modules, and public SQLite introspection/extension functions are denied.
+- [x] FTS5/FTS5Vocab virtual tables, ordinary scalar functions, `data_version`,
+  `table_info`, `quick_check`, and valid boolean pragmas remain available.
+
+## Remaining upstream groups
+
+- [ ] partial/streaming ingestion and syntax remainders.
+- [ ] duplicate column names and cursor lifetime/GC regressions.
+- [ ] SQLite compound-query and other resource limits.
+- [ ] FTS5/FTS5Vocab and complex-query coverage.
+- [ ] bookmarks/sessions and I/O instrumentation.
+- [ ] foreign keys, check constraints, and critical-error rollback.
+- [ ] streaming request ingestion.

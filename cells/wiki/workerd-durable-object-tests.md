@@ -57,17 +57,23 @@ rather than being executed directly.
   case-level skip reasons in
   [`../workerd-tests/cpp-ports/actor-cache-cases.md`](../workerd-tests/cpp-ports/actor-cache-cases.md).
   Run by `cargo test -p celld`.
-- [ ] `src/workerd/io/actor-sqlite-test.c++` (3,262 lines; 97 cases) — port in
-  progress: the initial atomic-write and alarm-handler tranche has 16 passing
-  Rust tests. Case-level coverage, pending prerequisites, and Workerd-only
-  scheduler skips are tracked in
+- [x] `src/workerd/io/actor-sqlite-test.c++` (3,262 lines; 97 cases) — 19
+  direct Rust tests and raw-`rusty_v8` integration tests cover every portable
+  behavior, including JS KV/list operations, nested transactions,
+  compatibility-controlled `deleteAll()`, alarm-handler transaction cleanup,
+  and counted versus infrastructure retry limits. All 97 upstream cases are
+  classified; Workerd-only scheduler/output-gate cases have explicit reasons in
   [`../workerd-tests/cpp-ports/actor-sqlite-cases.md`](../workerd-tests/cpp-ports/actor-sqlite-cases.md).
-  Remaining areas include persistence ordering, nested rollback,
-  `allowUnconfirmed`, output gates, `sync()`, and alarm abandonment.
-- [ ] `src/workerd/api/actor-state-test.c++` — V8 storage serialization version
-  stability and compatibility with historical serialized values through V15.
-- [ ] `src/workerd/api/actor-state-iocontext-test.c++` — construction of actor
-  I/O context metadata with no actor, a string actor ID, or an ActorId object.
+- [x] `src/workerd/api/actor-state-test.c++` — raw-V8 storage now uses V8
+  structured-clone BLOBs, asserts the current `FF 0F` wire header, and reads
+  headerless plus V13–V15 historical values. The upstream private real-data
+  corpus is an explicit conditional skip in
+  [`../workerd-tests/cpp-ports/actor-state-cases.md`](../workerd-tests/cpp-ports/actor-state-cases.md).
+- [x] `src/workerd/api/actor-state-iocontext-test.c++` — corrupt structured
+  clone reads now report the canonical actor scope and storage key. Workerd's
+  string and ActorId-object inputs collapse to the same authenticated Cells
+  scope; its no-actor storage context cannot occur. See
+  [`../workerd-tests/cpp-ports/actor-state-iocontext-cases.md`](../workerd-tests/cpp-ports/actor-state-iocontext-cases.md).
 - [ ] `src/workerd/api/sql-toarray-oom-test.c++` — SQL cursor `toArray()`
   behavior in healthy, over-heap-limit, and empty-result isolates.
 - [ ] `src/workerd/util/sqlite-kv-test.c++` — lower-level synchronous SQLite KV
@@ -76,8 +82,13 @@ rather than being executed directly.
 
 ### IDs, dispatch, routing, and capabilities
 
-- [ ] `src/workerd/server/actor-id-impl-test.c++` — Durable Object ID equality,
-  parsing/validation, jurisdiction handling, and `idFromString()`.
+- [x] `src/workerd/server/actor-id-impl-test.c++` — both upstream cases pass
+  through the raw-V8 namespace surface: equality ignores optional names,
+  `idFromString()` drops names, malformed IDs and invalid HMACs are rejected,
+  and valid IDs round-trip. Cells' namespace key is stable across a script's
+  redeploys and isolates equal class names in different scripts. Its lifecycle
+  extension persists authenticated names across restart and alarms; see
+  [`../workerd-tests/cpp-ports/actor-id-impl-cases.md`](../workerd-tests/cpp-ports/actor-id-impl-cases.md).
 - [ ] Durable Object cases in `src/workerd/server/server-test.c++` — server
   configuration and dispatch, absent/invalid class exports, in-memory/on-disk
   persistence, names, simultaneous cold-start split-brain prevention, broken
@@ -114,23 +125,32 @@ small companion/tail modules used exclusively by that suite.
   clearing after the handler.
 - [ ] `src/workerd/api/tests/actor-alarms-delete-test.{wd-test,js}` —
   `deleteAlarm()` inside and outside an active alarm handler.
-- [ ] `src/workerd/api/tests/actor-alarms-name-test.{wd-test,js}` — a
-  name-derived `ctx.id.name` survives eviction and is visible to the later
-  alarm invocation.
+- [x] `src/workerd/api/tests/actor-alarms-name-test.{wd-test,js}` — a
+  name-derived `ctx.id.name` survives user `deleteAll()`, SQLite close/reopen,
+  and a fresh V8 isolate, then is asserted inside the later alarm invocation.
 - [ ] `src/workerd/api/tests/delete-all-deletes-alarm-test.{wd-test,js}` —
   compatibility-controlled `deleteAll()` behavior: either delete or preserve
-  the alarm while always deleting KV state.
+  the alarm while always deleting KV state. Its core behavior now passes
+  through the raw-V8 test harness; the upstream suite remains open until its
+  fixture/configuration is ported in full.
 
 ### KV and SQL storage
 
 - [ ] `src/workerd/api/tests/actor-kv-test.{wd-test,js}` with
   `actor-kv-test-tail.js` — asynchronous KV get/put/delete/list,
   multi-key forms, `deleteAll()`, alarms, transactions, `sync()`, and emitted
-  instrumentation spans.
-- [ ] `src/workerd/api/tests/sync-kv-test.{wd-test,js}` with
-  `sync-kv-instrumentation-test.js` — synchronous `ctx.storage.kv`, ordered
-  forward/reverse iteration and ranges, atomic rollback after critical errors,
-  and KV tracing metadata.
+  instrumentation spans. The storage API portion now passes through the
+  raw-V8 test harness; instrumentation and the upstream runner shape remain.
+- [x] `src/workerd/api/tests/sync-kv-test.{wd-test,js}` — synchronous
+  structured-clone get/put/delete, ordered forward/reverse iteration and
+  ranges, one-live-iterator invalidation, and transaction rollback pass through
+  raw V8. Lists retain one owned SQLite statement per cell and deserialize one
+  row per iterator step; replacement, exhaustion, and cell close finalize the
+  cursor, keeping unbounded scans bounded in memory.
+  See
+  [`../workerd-tests/js/sync-kv-cases.md`](../workerd-tests/js/sync-kv-cases.md).
+- [ ] `src/workerd/api/tests/sync-kv-instrumentation-test.js` — Workerd's
+  streaming-tail KV spans and tags remain an observability gap.
 - [ ] `src/workerd/api/tests/stub-storage-test.{wd-test,js}` — storing and
   retrieving service stubs and Durable Object classes in DO KV, including
   use through facets and `ctx.props`.
@@ -138,19 +158,34 @@ small companion/tail modules used exclusively by that suite.
   the main JS SQL conformance/regression suite: result types, cursors, raw
   rows, parameters/blobs, schema and transactions, ingest/prepare, foreign
   keys, limits, bookmarks/sessions, storage integration, critical errors,
-  use-after-free regressions, and instrumentation.
-- [ ] `src/workerd/api/tests/sql-restrict-names-test.{wd-test,js}` — reject
-  reserved `_cf_` schema names case-insensitively while permitting ordinary
-  tables and virtual tables.
-- [ ] `src/workerd/api/tests/sql-resizable-arraybuffer-test.{wd-test,js}` —
-  regression coverage for resizable ArrayBuffer and view values bound as SQL
-  blobs, including resize/detach safety and ordinary buffers.
+  use-after-free regressions, and instrumentation. Basic object/raw/blob cursor
+  behavior, consumptive O(1) iteration, `one()`, and per-cursor row counters
+  now pass through raw V8. Single-statement results stream through owned native
+  SQLite cursors with bounded memory, interleaving, and lifecycle coverage;
+  multi-statement execution uses SQLite parser tails and streams its final
+  statement without materializing prefix results. User transaction control,
+  dangerous pragmas, attached/temp databases, and unsafe virtual-table modules
+  are blocked at SQLite's authorizer boundary. See
+  [`../workerd-tests/js/sql-test-cases.md`](../workerd-tests/js/sql-test-cases.md).
+- [x] `src/workerd/api/tests/sql-restrict-names-test.{wd-test,js}` — SQLite's
+  authorizer rejects reserved `_cf_` tables, views, indexes, triggers, and
+  virtual tables case-insensitively, including quoted names and access to
+  pre-existing objects, while permitting ordinary FTS5 tables. See
+  [`../workerd-tests/js/sql-restrict-names-cases.md`](../workerd-tests/js/sql-restrict-names-cases.md).
+- [x] `src/workerd/api/tests/sql-resizable-arraybuffer-test.{wd-test,js}` —
+  resizable ArrayBuffers and byte-range views are snapshotted when bound as SQL
+  blobs, so shrinking their backing storage before cursor consumption preserves
+  the original bytes; ordinary ArrayBuffers remain supported. The upstream
+  suite does not exercise detached buffers. See
+  [`../workerd-tests/js/sql-resizable-arraybuffer-cases.md`](../workerd-tests/js/sql-resizable-arraybuffer-cases.md).
 
 ### Stubs and RPC
 
-- [ ] `src/workerd/api/tests/actor-stub-test.{wd-test,js}` — namespace ID
-  construction, stub identity/properties, fetch dispatch, and validation of
-  invalid IDs and inputs.
+- [x] `src/workerd/api/tests/actor-stub-test.{wd-test,js}` — namespace ID
+  construction and validation, stable stub identity/properties, nullish
+  jurisdiction handling, fetch and dynamic RPC dispatch, receiver binding,
+  remote rejection, and user-defined stub methods pass through a reentrant
+  raw-V8 routing harness under `cargo test`.
 - [ ] `src/workerd/api/tests/persistent-stubs-test.{wd-test,js}` — persistence,
   restoration, redirection, disposal, and failure behavior for RPC stubs and
   DO facets stored in Durable Object storage.
