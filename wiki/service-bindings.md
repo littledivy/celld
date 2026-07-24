@@ -104,14 +104,28 @@ Still open: a *cross-script* target that happens to be resident on the calling
 thread could also be called directly, which needs the router to know thread
 affinity.
 
-### WorkerEntrypoint RPC
+### WorkerEntrypoint RPC — done
 
-`entrypoint = "AuthService"` makes `env.AUTH.method(args)` a JS-RPC call
-against a `WorkerEntrypoint` subclass rather than an HTTP-shaped `fetch()`.
-Cells has the RPC machinery for Durable Objects (`__rpc_call` /
-`__dispatchRpc`) but no `WorkerEntrypoint` class, so this needs the class, its
-export discovery, and an `__svc_rpc` op alongside `__svc_call`. Separable from
-`fetch()`, and a chunk of `js-rpc-test` depends on it.
+`entrypoint = "AuthService"` makes `env.AUTH.method(args)` a real RPC call
+against that class, alongside the binding's `fetch()`.
+
+`cloudflare:workers` exports a `WorkerEntrypoint` base class, and
+`register_entrypoints` records every exported class deriving from it into
+`__cell.entrypoints` at load — a prototype walk, not a call into user code.
+`__dispatchEntrypointRpc` resolves the class, caches one instance per
+entrypoint (stateless across calls the way a Worker is, so re-constructing per
+call would only add allocation) and invokes the method. The caller-side stub is
+a Proxy: `fetch()` stays a Fetcher and any other property becomes an RPC
+callable, with `then` never exposed so a stub cannot be mistaken for a promise.
+A same-script target dispatches in the calling isolate; a cross-script target
+goes through `__svc_rpc` to a `WorkerJob::Rpc` arm on the target's pool.
+
+Costs ~20 us per isolate load against an origin/main control, inside the noise.
+
+Still open: arguments and return values cross as JSON, so the lossy-marshalling
+limits noted for Durable Object RPC apply here too — `undefined` becomes
+`null`, and `Date`/`Map`/`Set`/`BigInt`/typed arrays do not survive. Capability
+passing (returning a stub from an RPC method) is not supported.
 
 ### Cross-node (Tier 3)
 
