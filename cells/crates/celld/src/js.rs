@@ -43,6 +43,23 @@ pub struct DoCallReq {
     pub reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
 }
 static DO_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<DoCallReq>> = OnceLock::new();
+
+/// A service-binding call: `env.NAME.fetch()`. Unlike a Durable Object call
+/// there is no identity to resolve — any isolate running `script` will do — so
+/// the runtime hands this straight to that script's worker pool.
+pub struct SvcCallReq {
+    pub script: String,
+    pub url: String,
+    pub method: String,
+    pub body: String,
+    pub headers: Vec<(String, String)>,
+    pub reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
+}
+static SVC_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<SvcCallReq>> =
+    OnceLock::new();
+pub fn set_svc_call_tx(tx: tokio::sync::mpsc::UnboundedSender<SvcCallReq>) {
+    let _ = SVC_CALL_TX.set(tx);
+}
 pub fn set_do_call_tx(tx: tokio::sync::mpsc::UnboundedSender<DoCallReq>) { let _ = DO_CALL_TX.set(tx); }
 
 pub type RequestId = u128;
@@ -1048,6 +1065,9 @@ pub struct WorkerConfig {
     node: String,
     text: Vec<(String, String)>,
     delete_all_deletes_alarm: bool,
+    /// `[[services]]`: (binding name, target script). The target runs in this
+    /// process; see [[service-bindings]].
+    services: Vec<(String, String)>,
 }
 
 impl WorkerConfig {
@@ -1074,8 +1094,19 @@ impl WorkerConfig {
             node,
             text,
             delete_all_deletes_alarm,
+            services: Vec::new(),
         }
     }
+
+    /// Declare the service bindings this Worker may call.
+    pub fn with_services(mut self, services: Vec<(String, String)>) -> Self {
+        self.services = services;
+        self
+    }
+
+    pub fn script_name(&self) -> &str { &self.script_name }
+
+    pub fn services(&self) -> &[(String, String)] { &self.services }
 }
 
 pub struct Worker {
@@ -1337,7 +1368,8 @@ impl Worker {
             inject_namespace_keys(scope, script_name, do_classes)?;
             populate_cf_exports(scope, ns, do_classes)?;
             // build env from bindings and stash it in the harness
-            build_env(scope, bindings, r2_bindings, ai_binding, vars)?;
+            build_env(scope, bindings, r2_bindings, ai_binding, vars,
+                      &config.services)?;
             // tell the harness which cells are local (route the rest cross-node)
             inject_routing(scope, owned.as_ref(), node)?;
 
@@ -1930,6 +1962,9 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_do_call).unwrap();
     let k = v8::String::new(scope, "__do_call").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_svc_call).unwrap();
+    let k = v8::String::new(scope, "__svc_call").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_do_call_cancellable).unwrap();
     let k = v8::String::new(scope, "__do_call_cancellable").unwrap();
     global.set(scope, k.into(), f.into());
@@ -2036,6 +2071,72 @@ fn promise_for<'s>(scope: &mut v8::PinScope<'s, '_>, id: u64) -> v8::Local<'s, v
 /// Async cross-node dispatch: hand the fetch to the tokio proxy task and await
 /// its reply off-thread — the JS thread is never blocked. Resolves to a JSON
 /// `{status, body, headers}` string the harness turns back into a Response.
+/// `__svc_call(script, url, method, body, headersJson)` -> Promise<json>.
+/// The service-binding equivalent of `__do_call`: no scope to resolve and no
+/// cancellation token, just a handoff to the target script's pool.
+fn op_svc_call(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let script = args.get(0).to_rust_string_lossy(scope);
+    let url = args.get(1).to_rust_string_lossy(scope);
+    let method = args.get(2).to_rust_string_lossy(scope);
+    let body = args.get(3).to_rust_string_lossy(scope);
+    let headers = serde_json::from_str(&args.get(4).to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sent = SVC_CALL_TX
+        .get()
+        .map(|t| {
+            t.send(SvcCallReq {
+                script,
+                url,
+                method,
+                body,
+                headers,
+                reply: tx,
+            })
+            .is_ok()
+        })
+        .unwrap_or(false);
+    let id = asyncrt::enqueue(async move {
+        if !sent {
+            return Err("no service binding channel".into());
+        }
+        match rx.await {
+            Ok(Ok(mut response)) => {
+                let mut obj = serde_json::json!({
+                    "status": response.status,
+                    "headers": response.headers,
+                });
+                // Same body encoding as __do_call: text crosses as a JS
+                // string, binary as bytes, streams by id.
+                if let Some(stream) = response.stream.take() {
+                    let stream_id =
+                        NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+                    register_http_stream(
+                        stream_id, HttpStreamSource::Receiver(stream));
+                    obj["streamId"] = serde_json::json!(stream_id);
+                } else {
+                    match std::str::from_utf8(&response.body) {
+                        Ok(text) => {
+                            obj["body"] = serde_json::Value::String(text.into())
+                        }
+                        Err(_) => {
+                            obj["bodyBytes"] = serde_json::json!(response.body)
+                        }
+                    }
+                }
+                Ok(obj.to_string())
+            }
+            Ok(Err(error)) => Err(format!("{error}")),
+            Err(error) => Err(format!("service dropped: {error}")),
+        }
+    });
+    rv.set(promise_for(scope, id));
+}
+
 fn op_do_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     op_do_call_impl(scope, args, &mut rv, false);
 }
@@ -5033,6 +5134,23 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           );
         });
       };
+      // `[[services]]` binding: a Fetcher pointed at another Worker in this
+      // process. No identity to resolve, so it goes straight to __svc_call.
+      globalThis.__makeServiceBinding = (script) => ({
+        async fetch(input, init) {
+          const req = new Request(input, init);
+          const r = JSON.parse(await __svc_call(
+            script, req.url, req.method, req._body,
+            JSON.stringify(Array.from(req.headers)),
+          ));
+          const body = r.streamId !== undefined
+            ? new CelldHttpBodyStream(r.streamId)
+            : r.body !== undefined
+              ? r.body
+              : Uint8Array.from(r.bodyBytes || []);
+          return new Response(body, { status: r.status, headers: r.headers });
+        },
+      });
       function makeNamespace(className) {
         const namespaceKey = __cell.namespaceKeys[className];
         if (typeof namespaceKey !== "string")
@@ -6387,6 +6505,82 @@ mod smoke_tests {
         let _ = std::fs::remove_file(format!("{path}-shm"));
     }
 
+    /// A service binding surfaces on `env` as a Fetcher. The dispatch itself
+    /// needs the router in `main`, so this asserts the binding's shape and
+    /// that an unrouted call rejects rather than silently resolving — the
+    /// failure mode that would make a missing target look like success.
+    #[test]
+    fn service_binding_surfaces_on_env() {
+        init_engine_for_tests();
+        asyncrt::init();
+        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+        let scope = format!("SvcDO:{sequence}");
+        let path = std::env::temp_dir().join(format!(
+            "cells-svc-{}-{sequence}.sqlite",
+            std::process::id(),
+        ));
+        storage::open(&scope, path.to_str().expect("temporary path is UTF-8"))
+            .expect("open service binding database");
+        let script = r#"
+          export class SvcDO {
+            constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+            async probe() {
+              const binding = this.env.AUTH;
+              const shape = {
+                present: binding !== undefined,
+                hasFetch: typeof binding.fetch === "function",
+              };
+              try {
+                await binding.fetch("https://internal/verify");
+                shape.call = "resolved";
+              } catch (error) {
+                shape.call = "rejected";
+              }
+              return shape;
+            }
+          }
+          export default { fetch() { return new Response("ok"); } };
+        "#;
+        let config = std::sync::Arc::new(
+            WorkerConfig::new(
+                script.to_string(),
+                "svc-script".to_string(),
+                vec!["SvcDO".to_string()],
+                vec![("NS".to_string(), "SvcDO".to_string())],
+                Vec::new(),
+                None,
+                Vec::new(),
+                "test-node".to_string(),
+                Vec::new(),
+                false,
+            )
+            .with_services(vec![(
+                "AUTH".to_string(),
+                "auth-worker".to_string(),
+            )]),
+        );
+        let mut worker =
+            Worker::load_config(config, std::slice::from_ref(&scope))
+                .expect("load service binding worker");
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        let raw = worker
+            .dispatch_rpc(&scope, "probe", "[]", &receiver)
+            .expect("dispatch probe");
+        let got: serde_json::Value =
+            serde_json::from_str(&raw).expect("probe result is JSON");
+        assert_eq!(got["present"], true);
+        assert_eq!(got["hasFetch"], true);
+        // No router is installed in this test, so the call must reject.
+        assert_eq!(got["call"], "rejected");
+
+        drop(worker);
+        storage::close(&scope);
+        let _ = std::fs::remove_file(&path);
+        let path = path.to_string_lossy();
+        let _ = std::fs::remove_file(format!("{path}-wal"));
+        let _ = std::fs::remove_file(format!("{path}-shm"));
+    }
+
     /// `node:assert` must actually throw. Before it was implemented, the
     /// module resolved to the `__nodeStub` pass-through proxy, so every
     /// assertion silently succeeded — any conformance suite importing it
@@ -6652,7 +6846,7 @@ fn inject_compatibility_flags(
     let context = scope.get_current_context();
     let global = context.global(scope);
     let flags = v8::Object::new(scope);
-    let mut set_flag = |scope: &mut v8::PinScope, name: &str, value: bool| {
+    let set_flag = |scope: &mut v8::PinScope, name: &str, value: bool| {
         let key = v8::String::new(scope, name).unwrap();
         let value = v8::Boolean::new(scope, value);
         flags.set(scope, key.into(), value.into());
@@ -6669,7 +6863,8 @@ fn inject_compatibility_flags(
 
 fn build_env(scope: &mut v8::PinScope, bindings: &[(String, String)],
              r2_bindings: &[String], ai_binding: Option<&str>,
-             vars: &[(String, String)]) -> Result<()> {
+             vars: &[(String, String)],
+             services: &[(String, String)]) -> Result<()> {
     // call the harness: for each binding, env[bindingName] = makeNamespace(className)
     let src = {
         let mut lines = String::from("(() => { const e = __cell.env;\n");
@@ -6686,6 +6881,10 @@ fn build_env(scope: &mut v8::PinScope, bindings: &[(String, String)],
         }
         if let (Some(name), Ok(url)) = (ai_binding, std::env::var("CELLS_AI_URL")) {
             lines.push_str(&format!("e[{:?}] = __makeAiBinding({:?});\n", name, url));
+        }
+        for (binding, script) in services {
+            lines.push_str(&format!(
+                "e[{:?}] = __makeServiceBinding({:?});\n", binding, script));
         }
         for (name, value) in vars {
             lines.push_str(&format!("e[{:?}] = {:?};\n", name, value));
@@ -7037,6 +7236,7 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>,
     }
     Ok(HttpResponse { status, body, stream, headers, ws })
 }
+
 
 
 

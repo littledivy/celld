@@ -359,6 +359,27 @@ fn required_env(name: &str) -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::anyhow!("{name} is required to start celld"))
 }
 
+/// `[[services]]` from the deployed metadata: (binding name, target script).
+/// Wrangler emits these as bindings of type "service" with a `service` field.
+fn worker_services(manifest: &Manifest) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(bindings) = manifest.raw_metadata.get("bindings").and_then(|v| v.as_array()) {
+        for binding in bindings {
+            if binding.get("type").and_then(|t| t.as_str()) != Some("service") {
+                continue;
+            }
+            let (Some(name), Some(service)) = (
+                binding.get("name").and_then(|v| v.as_str()),
+                binding.get("service").and_then(|v| v.as_str()),
+            ) else {
+                continue;
+            };
+            out.push((name.to_string(), service.to_string()));
+        }
+    }
+    out
+}
+
 fn worker_vars(manifest: &Manifest) -> Vec<(String, String)> {
     let mut vars = HashMap::new();
     if let Some(bindings) = manifest.raw_metadata.get("bindings").and_then(|v| v.as_array()) {
@@ -428,8 +449,13 @@ fn delete_all_deletes_alarm(metadata: &serde_json::Value) -> bool {
 
 /// Spawn a stateless Worker isolate on its own thread (holds no cells).
 fn spawn_worker(cx: &Arc<Ctx>) -> mpsc::Sender<WorkerJob> {
+    spawn_worker_with(cx.worker_config.clone())
+}
+
+/// A stateless Worker isolate for `config`. Used for the primary Worker and
+/// for each co-hosted service-binding target.
+fn spawn_worker_with(config: Arc<js::WorkerConfig>) -> mpsc::Sender<WorkerJob> {
     let (tx, rx) = mpsc::channel::<WorkerJob>();
-    let config = cx.worker_config.clone();
     thread::spawn(move || {
         asyncrt::init();
         let mut w = match js::Worker::load_config(config, &[]) {
@@ -1397,6 +1423,10 @@ async fn async_main() -> anyhow::Result<()> {
 
     js::Engine::init(); // V8 global init — ONCE per process, before any isolate
 
+    let services = worker_services(&manifest);
+    if !services.is_empty() {
+        info!(services = services.len(), "loaded service bindings");
+    }
     let worker_config = Arc::new(js::WorkerConfig::new(
         src,
         manifest.script_name.clone(),
@@ -1408,7 +1438,7 @@ async fn async_main() -> anyhow::Result<()> {
         node.clone(),
         text,
         delete_all_deletes_alarm,
-    ));
+    ).with_services(services.clone()));
     let cx = Arc::new(Ctx {
         c: c.clone(), repl: repl.clone(), http: reqwest::Client::new(),
         registry: Mutex::new(HashMap::new()), epochs: Mutex::new(HashMap::new()),
@@ -1448,6 +1478,71 @@ async fn async_main() -> anyhow::Result<()> {
         cx.registry.lock().unwrap().insert(sc.clone(), spawn_cell(sc, &db, &cx));
         info!(%node, cell = %sc, epoch, "acquired + activated");
     }
+
+    // Service-binding router. Each distinct target script is loaded from the
+    // same bucket and gets its own small pool in this process, so
+    // `env.NAME.fetch()` is a local isolate call rather than a network hop.
+    // One level only: a target's own service bindings are not resolved yet.
+    let mut service_pools: HashMap<String, Arc<WorkerPool>> = HashMap::new();
+    for target in services.iter().map(|(_, script)| script).collect::<std::collections::BTreeSet<_>>() {
+        if *target == manifest.script_name {
+            // A self-binding needs no second config; reuse the primary pool.
+            service_pools.insert(target.clone(), workers.clone());
+            continue;
+        }
+        let (target_manifest, target_src, target_text) =
+            match load_deploy(&c, &bucket, target).await {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    warn!(%error, script = %target,
+                        "service binding target failed to load; calls will fail");
+                    continue;
+                }
+            };
+        let target_config = Arc::new(js::WorkerConfig::new(
+            target_src,
+            target_manifest.script_name.clone(),
+            target_manifest.do_classes.clone(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            worker_vars(&target_manifest),
+            node.clone(),
+            target_text,
+            crate::delete_all_deletes_alarm(&target_manifest.raw_metadata),
+        ));
+        let pool = Arc::new(WorkerPool {
+            txs: (0..2).map(|_| spawn_worker_with(target_config.clone())).collect(),
+            next: AtomicUsize::new(0),
+        });
+        info!(script = %target, "co-hosted service binding target");
+        service_pools.insert(target.clone(), pool);
+    }
+    let (stx, mut srx) = tokio::sync::mpsc::unbounded_channel::<js::SvcCallReq>();
+    js::set_svc_call_tx(stx);
+    tokio::spawn(async move {
+        while let Some(req) = srx.recv().await {
+            let Some(pool) = service_pools.get(&req.script).cloned() else {
+                let _ = req.reply.send(Err(anyhow::anyhow!(
+                    "no service binding target for script {}", req.script)));
+                continue;
+            };
+            let (reply, result) = tokio::sync::oneshot::channel();
+            if pool.pick().send(WorkerJob::Fetch {
+                url: req.url, method: req.method, body: req.body,
+                headers: req.headers, reply,
+            }).is_err() {
+                let _ = req.reply.send(Err(anyhow::anyhow!("service worker gone")));
+                continue;
+            }
+            tokio::spawn(async move {
+                let _ = req.reply.send(match result.await {
+                    Ok(response) => response,
+                    Err(error) => Err(anyhow::anyhow!("service dropped: {error}")),
+                });
+            });
+        }
+    });
 
     // DO-call router: the Worker isolates' `__do_call` op hands off here.
     let (dtx, mut drx) = tokio::sync::mpsc::unbounded_channel::<js::DoCallReq>();
