@@ -35,7 +35,7 @@
     "build:landing": "deno task --cwd landing build",
     "dev": "deno task --cwd landing dev",
     "check": "deno fmt --check && deno lint && deno check src/index.ts src/release_route.ts tests/auth_test.ts tests/releases_test.ts tests/release_manifest_test.ts scripts/release_manifest.ts tests/run.ts",
-    "test": "deno test --allow-read --allow-write && sh tests/install_test.sh && sh tests/publish_release_test.sh",
+    "test": "deno test --allow-read --allow-write --ignore=tests/credentials_test.ts && deno test -A tests/credentials_test.ts && sh tests/install_test.sh && sh tests/publish_release_test.sh",
     "test:runtime": "deno run -A tests/run.ts conformance",
     "test:sim": "deno run -A tests/run.ts sim",
     "test:sim:deep": "deno run -A tests/run.ts sim:deep",

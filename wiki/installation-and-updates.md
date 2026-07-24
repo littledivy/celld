@@ -95,6 +95,53 @@ creates a random node-session identity, lease, presence session, loopback port,
 and local runtime directory. A lock serializes enrollment and credential
 rotation only; it does not prevent a second runtime node.
 
+### Managed installation record
+
+The managed record is an opaque secret-bearing file, not a general
+configuration language. Its location is:
+
+1. `$CELLD_CONFIG_DIR/cloud.json` when `CELLD_CONFIG_DIR` is set;
+2. `$XDG_CONFIG_HOME/celld/cloud.json` when `XDG_CONFIG_HOME` is set;
+3. otherwise `~/.config/celld/cloud.json`.
+
+`celld` writes it atomically with owner-only permissions. It contains the
+long-lived installation token and bucket credential, so backups need the same
+protection as a password. Stop every local `celld` process sharing the
+installation before copying or restoring it. Do not clone the record to
+another machine; enroll that machine as a separate installation with its own
+revocation boundary. Restoring a backup does not restore cell data—the fleet
+bucket is the durable data source—and an archived or remotely revoked record
+cannot make its credentials valid again.
+
+Rotation is explicit:
+
+1. choose **Rotate credential** for the installation in the control panel;
+2. stop every `celld` process sharing that installation;
+3. run `celld credentials refresh`;
+4. restart the local processes.
+
+The refresh saves the replacement and a rollback copy before acknowledging
+delivery. The old CMCP and bucket credentials remain valid until that
+acknowledgement succeeds. If the command reports a pending acknowledgement,
+rerun it; the same saved handoff is finalized rather than creating another
+credential.
+
+To retire the installation, stop its processes and run:
+
+```sh
+celld disconnect --yes
+```
+
+The command revokes the current and any staged credential before renaming the
+local record to a timestamped `cloud.json.disconnected-*` archive. Other
+installations in the fleet are unaffected. If the active record is lost or
+corrupt, revoke the old installation from the control panel and run bare
+`celld` to enroll a new one; CMCP cannot redisclose the old R2 secret.
+
+Configuration backup is not a data export. Managed-R2 bucket export and
+in-place migration to a BYO bucket remain release-gated roadmap work. Until
+that ships, do not describe copying `cloud.json` as an exit path.
+
 In standalone mode, the operator supplies the bucket, deployment selector, and
 applicable standard AWS/S3 credential chain:
 
@@ -134,11 +181,16 @@ As of 2026-07-24:
   Provisioning is operator-allowlisted and same-operation calls are serialized
   to prevent concurrent credential creation. Ambiguous responses return the
   same staged credential until `celld` atomically saves and acknowledges it;
-  acknowledgement removes the staged secret, while abandoned handoffs expire
-  and revoke the unused token;
+  acknowledgement removes the staged secret. Browser approval starts
+  provisioning, and a scheduled cleanup revokes only staged handoffs for which
+  D1 proves agent delivery never began. Once delivery starts, no timeout may
+  revoke a credential that might already be saved locally;
 - the owner-only, versioned installation record contains fleet, environment,
   bucket, endpoint, deployment selector, installation token, and storage
   credential;
+- dashboard controls and `celld credentials refresh` implement two-phase,
+  retry-safe credential rotation. `celld disconnect --yes` revokes the
+  installation and archives its local record;
 - simultaneous first starts share the browser URL and enrollment lock, then
   continue with distinct ports, random node-session IDs, presence sockets, and
   local runtime directories;
@@ -158,9 +210,9 @@ As of 2026-07-24:
   WebSockets, preferring correctness over idle savings until distributed alarm
   wakeups and cross-owner socket forwarding exist.
 
-Real-R2 provisioning, credential rotation/revocation, outage-parity, and the
-two-process failover scenario still need to pass their release gates before
-the private-beta path is promoted as stable.
+Real-R2 provisioning and credential lifecycle still need their provider
+failure matrix. Outage parity and the two-process failover scenario also remain
+release gates before the private-beta path is promoted as stable.
 
 ## Selecting a release
 

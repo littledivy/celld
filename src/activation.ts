@@ -3,12 +3,18 @@
 import type { SessionUser } from "./auth.ts";
 import { randomToken, sha256, signPayload } from "./crypto.ts";
 import { json } from "./http.ts";
-import { provisionManagedStorage } from "./provisioning.ts";
+import {
+  cancelManagedStorageRotation,
+  provisioningOperationId,
+  provisionManagedStorage,
+} from "./provisioning.ts";
 import { normalizeEnvironment } from "./validation.ts";
 
 const CLAIM_TTL_MS = 10 * 60 * 1000;
 const POLL_INTERVAL_SECONDS = 2;
 const INSTANCE_TOKEN_TTL_MS = 10 * 365 * 24 * 60 * 60 * 1000;
+const ABANDONED_PROVISIONING_MS = 24 * 60 * 60 * 1000;
+const CLEANUP_RETRY_MS = 15 * 60 * 1000;
 const INSTANCE_ID_PATTERN = /^[A-Za-z0-9_-]{8,100}$/;
 const BROWSER_CODE_PATTERN = /^[A-Za-z0-9_-]{12,100}$/;
 
@@ -48,6 +54,8 @@ interface ClaimRow {
   environment_id: string | null;
   expires_at: number;
   approved_at: number | null;
+  credential_delivery_started_at: number | null;
+  provisioning_cleanup_started_at: number | null;
 }
 
 export interface BrowserClaim {
@@ -99,6 +107,9 @@ export interface FleetSummary {
       connectedAt: number;
       lastSeenAt: number;
       credentialStatus: string;
+      credentialVersion: number;
+      credentialError: string | null;
+      rotationStartedAt: number | null;
     }>;
     deployments: Array<{
       id: string;
@@ -183,7 +194,8 @@ export async function pollInstanceClaim(request: Request, env: Env): Promise<Res
 
   const claim = await env.DB.prepare(
     `SELECT id, instance_id, instance_name, requested_environment, version, platform,
-            status, user_id, fleet_id, environment_id, expires_at, approved_at
+            status, user_id, fleet_id, environment_id, expires_at, approved_at,
+            credential_delivery_started_at, provisioning_cleanup_started_at
        FROM instance_claims
       WHERE device_code_hash = ?`,
   ).bind(await sha256(deviceCode)).first<ClaimRow>();
@@ -199,6 +211,22 @@ export async function pollInstanceClaim(request: Request, env: Env): Promise<Res
     !claim.user_id || !claim.fleet_id || !claim.environment_id || !claim.approved_at
   ) {
     throw new Error(`Approved claim ${claim.id} is missing ownership`);
+  }
+
+  // This claim and abandoned-provision cleanup race through D1. Cleanup may
+  // revoke a staged token only before any agent has attempted to receive it.
+  // After this marker lands, a lost response may still have reached celld's
+  // atomic local save, so no timer is allowed to revoke the credential.
+  const delivery = await env.DB.prepare(
+    `UPDATE instance_claims
+        SET credential_delivery_started_at =
+              COALESCE(credential_delivery_started_at, ?)
+      WHERE id = ?
+        AND status IN ('approved', 'consumed')
+        AND provisioning_cleanup_started_at IS NULL`,
+  ).bind(Date.now(), claim.id).run();
+  if (!delivery.meta.changes) {
+    return json({ status: "abandoned" }, { status: 410 });
   }
 
   const token = await instanceToken(claim, env.SESSION_SECRET);
@@ -256,6 +284,7 @@ export async function pollInstanceClaim(request: Request, env: Env): Promise<Res
   return json({
     status: "connected",
     credential_handoff_id: storage.handoffId,
+    credential_version: 1,
     instance_token: token,
     instance_id: claim.instance_id,
     fleet_id: claim.fleet_id,
@@ -386,7 +415,118 @@ export async function approveInstanceClaim(
     environment_id: targetEnvironment.id,
     environment,
   });
+
+  // Start the bucket/credential operation while the browser is present. The
+  // agent poll repeats this deterministic operation, so a Worker failure or
+  // browser retry cannot create a second live credential. The secret remains
+  // staged in the isolated provisioner until celld asks for it.
+  try {
+    await provisionManagedStorage(env, fleet.id, claim.instance_id);
+  } catch {
+    logEvent("managed_storage_provisioning_deferred", {
+      claim_id: claim.id,
+      instance_id: claim.instance_id,
+      fleet_id: fleet.id,
+    });
+  }
   return Response.redirect(new URL("/control?connected=1", request.url).toString(), 303);
+}
+
+export async function cleanupAbandonedProvisioning(
+  env: Env,
+  now = Date.now(),
+): Promise<{ cleaned: number; failed: number }> {
+  const cutoff = now - ABANDONED_PROVISIONING_MS;
+  const retryBefore = now - CLEANUP_RETRY_MS;
+  const candidates = await env.DB.prepare(
+    `SELECT id, fleet_id, instance_id
+       FROM instance_claims
+      WHERE status = 'approved'
+        AND fleet_id IS NOT NULL
+        AND approved_at <= ?
+        AND credential_delivery_started_at IS NULL
+        AND provisioning_cleanup_completed_at IS NULL
+        AND (
+          provisioning_cleanup_started_at IS NULL OR
+          provisioning_cleanup_started_at <= ?
+        )
+      ORDER BY approved_at
+      LIMIT 100`,
+  ).bind(cutoff, retryBefore).all<{
+    id: string;
+    fleet_id: string;
+    instance_id: string;
+  }>();
+
+  let cleaned = 0;
+  let failed = 0;
+  for (const candidate of candidates.results) {
+    const claimed = await env.DB.prepare(
+      `UPDATE instance_claims
+          SET provisioning_cleanup_started_at = ?
+        WHERE id = ? AND fleet_id = ? AND status = 'approved'
+          AND credential_delivery_started_at IS NULL
+          AND provisioning_cleanup_completed_at IS NULL
+          AND (
+            provisioning_cleanup_started_at IS NULL OR
+            provisioning_cleanup_started_at <= ?
+          )`,
+    ).bind(
+      now,
+      candidate.id,
+      candidate.fleet_id,
+      retryBefore,
+    ).run();
+    if (!claimed.meta.changes) continue;
+
+    try {
+      const operationId = provisioningOperationId(
+        candidate.fleet_id,
+        candidate.instance_id,
+      );
+      const cancellation = await cancelManagedStorageRotation(
+        env,
+        operationId,
+        candidate.fleet_id,
+        candidate.instance_id,
+      );
+      if (cancellation !== "cancelled") {
+        throw new Error("delivered provisioning handoff cannot be abandoned automatically");
+      }
+      const completed = await env.DB.prepare(
+        `UPDATE instance_claims
+            SET provisioning_cleanup_completed_at = ?
+          WHERE id = ? AND fleet_id = ? AND status = 'approved'
+            AND credential_delivery_started_at IS NULL
+            AND provisioning_cleanup_started_at = ?
+            AND provisioning_cleanup_completed_at IS NULL`,
+      ).bind(now, candidate.id, candidate.fleet_id, now).run();
+      if (!completed.meta.changes) {
+        throw new Error("provisioning cleanup lost its D1 claim");
+      }
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO audit_events (
+           id, fleet_id, installation_id, event, details_json, created_at
+         ) VALUES (?, ?, NULL, 'managed_storage_provisioning_abandoned', ?, ?)`,
+      ).bind(
+        `provisioning_abandoned_${candidate.id}`,
+        candidate.fleet_id,
+        JSON.stringify({
+          claim_id: candidate.id,
+          installation_id: candidate.instance_id,
+        }),
+        now,
+      ).run();
+      cleaned++;
+    } catch {
+      failed++;
+    }
+  }
+
+  if (failed) {
+    throw new Error(`provisioning cleanup failed for ${failed} claim(s)`);
+  }
+  return { cleaned, failed };
 }
 
 export function managedStorageAllowed(
@@ -424,7 +564,7 @@ export async function fleetForUser(env: Env, userId: string): Promise<FleetSumma
   ).bind(fleet.id).all<{ id: string; slug: string }>();
   const instances = await env.DB.prepare(
     `SELECT id, environment_id, name, version, platform, connected_at, last_seen_at,
-            credential_status
+            credential_status, credential_version, credential_error, rotation_started_at
        FROM instances
       WHERE fleet_id = ?
       ORDER BY connected_at DESC`,
@@ -437,6 +577,9 @@ export async function fleetForUser(env: Env, userId: string): Promise<FleetSumma
     connected_at: number;
     last_seen_at: number;
     credential_status: string;
+    credential_version: number;
+    credential_error: string | null;
+    rotation_started_at: number | null;
   }>();
   const deployments = await env.DB.prepare(
     `SELECT id, environment_id, script_name, version, status, created_at, completed_at, error
@@ -479,6 +622,9 @@ export async function fleetForUser(env: Env, userId: string): Promise<FleetSumma
           connectedAt: instance.connected_at,
           lastSeenAt: instance.last_seen_at,
           credentialStatus: instance.credential_status,
+          credentialVersion: instance.credential_version,
+          credentialError: instance.credential_error,
+          rotationStartedAt: instance.rotation_started_at,
         })),
       deployments: deployments.results
         .filter((deployment) => deployment.environment_id === environment.id)

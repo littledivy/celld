@@ -3,6 +3,9 @@
   "specifiers": {
     "jsr:@std/assert@*": "1.0.19",
     "jsr:@std/internal@^1.0.12": "1.0.12",
+    "npm:esbuild@*": "0.28.1",
+    "npm:miniflare@*": "4.20260721.0",
+    "npm:miniflare@4.20260721.0": "4.20260721.0",
     "npm:wrangler@4.113.0": "4.113.0"
   },
   "jsr": {

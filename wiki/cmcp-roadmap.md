@@ -352,7 +352,9 @@ become independent runtime nodes.
   - revoke and rotate that credential.
 - [x] Make fleet creation and provisioning idempotent across browser retries,
   Worker retries, and partial Cloudflare API failures.
-- [ ] Extend claim approval so it waits for or starts provisioning.
+- [x] Extend claim approval so it waits for or starts provisioning. Browser
+  approval starts the deterministic provisioner operation; agent polling
+  safely retries it after a Worker or browser failure.
 - [x] Replace the dashboard's ambiguous instance presentation with the durable
   installation concept while preserving a safe migration for current rows.
 - [x] Show provisioning as explicit browser states:
@@ -372,8 +374,10 @@ become independent runtime nodes.
   - the CMCP installation credential.
 - [x] Make one-time credential delivery retry-safe: the isolated operation
   object stages one handoff, repeated polls receive the identical credential,
-  `celld` acknowledges only after its atomic local save, and abandoned
-  handoffs revoke the unused token.
+  and `celld` acknowledges only after its atomic local save. D1 atomically
+  races first delivery against cleanup: an abandoned handoff is revoked only
+  when delivery never began. Once delivery starts, a timer cannot distinguish
+  a lost response from a durable local save and therefore never revokes it.
 - [x] Define a versioned managed installation record containing fleet,
   environment, installation ID, control URL, bucket endpoint, and scoped
   credentials.
@@ -397,8 +401,12 @@ become independent runtime nodes.
   config language.
 - [x] Never store the returned R2 secret in normal D1 application state or
   logs.
-- [ ] Add explicit rotation, revocation, disconnect, and abandoned-provision
-  cleanup paths.
+- [x] Add explicit rotation, revocation, disconnect, and abandoned-provision
+  cleanup paths. Rotation retains the old credential through atomic local save
+  and provider finalization; dashboard and agent revocation are idempotent;
+  `celld disconnect --yes` revokes before archiving the local record; scheduled
+  cleanup cancels only initial or rotation handoffs D1 proves were never
+  delivered.
 - [x] Initially restrict provisioning to an operator allowlist. Production
   fails closed when the allowlist secret is absent; local development may use
   `*`.
@@ -460,8 +468,10 @@ Establish the availability boundary before adding more managed behavior.
 - [x] Ensure loss of CMCP presence renders “serving status unknown,” never
   “fleet down.” A dashboard reconstruction after an outage must not invent a
   fleet outage for the missing interval.
-- [ ] Document backup, export, rotation, and recovery of the local
-  configuration.
+- [x] Document backup, export, rotation, and recovery of the local
+  configuration. The documentation distinguishes the secret-bearing
+  installation record from bucket data and explicitly records that managed-R2
+  export/BYO migration is not shipped yet.
 
 ### Exit gate
 
@@ -537,8 +547,10 @@ operation is proven.
   may drive the ownership state machine.
 - [x] Add an Installations screen with credential status and active node
   sessions.
-- [ ] Add installation rotation and revocation controls with explicit
-  blast-radius confirmation.
+- [x] Add installation rotation and revocation controls with explicit
+  blast-radius confirmation. Both require the exact installation ID;
+  revocation explains that all local processes sharing the installation lose
+  access while other installations remain unaffected.
 - [x] Fall back to the bucket for deployment discovery and routing information
   whenever push/presence is unavailable. Routing never consumes presence, and
   startup loads an existing deployment directly from the bucket.

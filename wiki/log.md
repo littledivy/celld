@@ -2464,3 +2464,17 @@
   Recorded Cloudflare's explicit limitation that GraphQL Analytics is observed
   consumption rather than billing usage. Real-account lag/schema validation,
   durable backfill beyond 12 hours, and invoice reconciliation remain gates.
+- 2026-07-24 (Managed credential lifecycle) Added two-phase installation
+  credential rotation, exact-ID dashboard revocation, agent self-revocation,
+  and `celld credentials refresh` / `celld disconnect --yes`. Replacement
+  credentials are saved locally before provider finalization; lost
+  acknowledgements retain both control tokens and a rollback copy until an
+  idempotent retry succeeds. Corrected the earlier handoff design: time alone
+  cannot prove a credential was not saved after an ambiguous response, so
+  Durable Object alarms never revoke a delivered handoff. Browser approval now
+  starts deterministic provisioning, and D1 atomically races first delivery
+  against scheduled cleanup; only a handoff that `celld` never attempted to
+  receive is auto-cancelled. Miniflare exercises the real migration chain and
+  proves delivery/cleanup exclusion, rotation retry, provider-finalization
+  failure, revocation, and audit idempotency. Provider-real failure injection
+  and the full runtime parity matrix remain open release gates.

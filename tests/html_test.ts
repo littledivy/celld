@@ -100,6 +100,9 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
         connectedAt: 1,
         lastSeenAt: 2,
         credentialStatus: "active",
+        credentialVersion: 1,
+        credentialError: null,
+        rotationStartedAt: null,
       }],
       deployments: [],
     }],
@@ -117,4 +120,71 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
 
   assert.equal(consoleView("installations"), "installations");
   assert.equal(consoleView("unknown"), "overview");
+});
+
+Deno.test("installation controls state the shared-credential blast radius", () => {
+  const fleet: FleetSummary = {
+    id: "fleet-1",
+    name: "My fleet",
+    apiTokenVersion: 1,
+    storage: {
+      status: "ready",
+      bucket: "fleet-bucket",
+      endpoint: "https://example.r2.cloudflarestorage.com",
+    },
+    presenceAvailable: true,
+    nodes: [{
+      nodeSessionId: "node-session-1",
+      installationId: "installation-1",
+      environmentId: "environment-1",
+      advertise: "127.0.0.1:8080",
+      listen: "127.0.0.1:8080",
+      version: "0.0.0",
+      connectedAt: 1,
+      updatedAt: 2,
+      serving: true,
+      ownedCells: 0,
+      leaseActive: false,
+      leaseActiveCells: 0,
+      leaseActiveMs: 0,
+      leaseClassAWrites: 0,
+      leaseClassBReads: 0,
+    }],
+    environments: [{
+      id: "environment-1",
+      slug: "prod",
+      instances: [{
+        id: "installation-1",
+        name: "Demo laptop",
+        version: "0.0.0",
+        platform: "darwin-arm64",
+        connectedAt: 1,
+        lastSeenAt: 2,
+        credentialStatus: "active",
+        credentialVersion: 3,
+        credentialError: null,
+        rotationStartedAt: null,
+      }],
+      deployments: [],
+    }],
+  };
+
+  const active = consolePage(user, fleet, "deploy-token", false, "installations");
+  assert.match(active, /Type <code>installation-1<\/code> to rotate/);
+  assert.match(active, /Revocation affects every local process sharing this installation/);
+  assert.match(active, /1 node session currently report connected/);
+  assert.match(active, /Other installations in the fleet keep their own credentials/);
+  assert.match(active, /Version<\/dt><dd>3/);
+
+  fleet.environments[0].instances[0].credentialStatus = "rotating";
+  fleet.environments[0].instances[0].rotationStartedAt = 1;
+  const rotating = consolePage(user, fleet, "deploy-token", false, "installations");
+  assert.match(rotating, /celld credentials refresh/);
+  assert.match(rotating, /old credential remains valid until/);
+  assert.doesNotMatch(rotating, />Rotate credential</);
+
+  fleet.environments[0].instances[0].credentialStatus = "revoked";
+  const revoked = consolePage(user, fleet, "deploy-token", false, "installations");
+  assert.match(revoked, /This installation is revoked/);
+  assert.doesNotMatch(revoked, /Revoke installation<\/summary>/);
 });

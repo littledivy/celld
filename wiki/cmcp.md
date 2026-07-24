@@ -168,7 +168,8 @@ The browser approval transaction should:
    acknowledge the handoff;
 8. erase the staged secret after acknowledgement, while retaining only token
    identity for rotation and revocation;
-9. revoke an unacknowledged credential when the bounded handoff expires;
+9. revoke a staged credential after a bounded delay only when D1 proves that
+   `celld` never began delivery;
 10. mark the installation enrolled.
 
 Provisioning is restricted to an operator allowlist until usage accounting and
@@ -179,6 +180,16 @@ handoff required because the provider discloses a new token secret only once.
 The secret is never written to D1 or logs. This object is only a
 control-plane enrollment mechanism. Bucket state, runtime leases, ownership,
 fencing, and serving never consult it.
+
+Credential delivery has an unavoidable ambiguous-response boundary. D1
+atomically races the first agent delivery attempt against abandoned-provision
+cleanup. If cleanup wins, the provisioner revokes the staged credential and
+the claim can no longer be consumed. If delivery wins, CMCP must assume the
+response may have reached `celld` and been saved even when its acknowledgement
+was lost. No timer may revoke that credential after delivery starts. Repeated
+polls return the same handoff, and explicit rotation, installation revocation,
+or disconnect performs any later cleanup. This conservative leak boundary is
+preferable to turning an acknowledgement-path failure into a fleet outage.
 
 The bucket belongs to the fleet; storage credentials belong to enrolled
 installations. Processes owned by one local OS user share that installation
@@ -202,6 +213,17 @@ owner-only file permissions, no log output, atomic replacement during
 rotation, and an explicit disconnect/revoke operation. A local lock serializes
 enrollment and credential rotation only; it is not held for the runtime
 lifetime and does not prevent multiple local nodes.
+
+Credential rotation is two-phase. The dashboard stages one replacement while
+the existing storage and CMCP credentials remain valid. After all processes
+sharing the installation are stopped, `celld credentials refresh` fetches the
+replacement, atomically saves both the replacement and a rollback copy, then
+acknowledges it. Only that acknowledgement revokes the old provider
+credential. A lost acknowledgement is retryable from the saved marker; CMCP
+accepts both control tokens until finalization. `celld disconnect --yes`
+revokes the current and any staged provider credential before recoverably
+archiving the local installation record. Revoking one installation does not
+affect other installations in the fleet.
 
 Sources:
 

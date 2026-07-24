@@ -1,12 +1,16 @@
 /// <reference path="../worker-configuration.d.ts" />
 
 import { sha256 } from "./crypto.ts";
+import {
+  acknowledgeCredentialHandoff,
+  nextCredentialRotation,
+  revokeAgentInstallation,
+} from "./credentials.ts";
 import { json } from "./http.ts";
-import { acknowledgeManagedStorage } from "./provisioning.ts";
 
 const COMMAND_LEASE_MS = 5 * 60 * 1000;
 
-interface AgentPrincipal {
+export interface AgentPrincipal {
   instanceId: string;
   fleetId: string;
   environmentId: string;
@@ -28,11 +32,18 @@ export async function handleAgentRequest(
   const url = new URL(request.url);
   if (!url.pathname.startsWith("/api/agent/")) return null;
 
-  const principal = await agentPrincipal(request, env);
+  const revocationRequest = request.method === "POST" &&
+    url.pathname === "/api/agent/credentials/revoke";
+  // A revoked token remains usable only for an idempotent retry of the exact
+  // revoke operation. This closes the lost-response window without restoring
+  // access to presence, commands, deployment artifacts, or credential APIs.
+  const principal = await agentPrincipal(request, env, revocationRequest);
   if (!principal) return json({ error: "unauthorized" }, { status: 401 });
-  await env.DB.prepare(
-    "UPDATE instances SET last_seen_at = ? WHERE id = ?",
-  ).bind(Date.now(), principal.instanceId).run();
+  if (!revocationRequest) {
+    await env.DB.prepare(
+      "UPDATE instances SET last_seen_at = ? WHERE id = ?",
+    ).bind(Date.now(), principal.instanceId).run();
+  }
 
   if (request.method === "GET" && url.pathname === "/api/agent/presence") {
     return connectPresence(request, env, principal);
@@ -45,6 +56,18 @@ export async function handleAgentRequest(
     url.pathname === "/api/agent/credentials/ack"
   ) {
     return acknowledgeCredential(request, env, principal);
+  }
+  if (
+    request.method === "POST" &&
+    url.pathname === "/api/agent/credentials/next"
+  ) {
+    return nextCredentialRotation(env, principal);
+  }
+  if (
+    request.method === "POST" &&
+    url.pathname === "/api/agent/credentials/revoke"
+  ) {
+    return revokeCredential(request, env, principal);
   }
   if (request.method === "POST" && url.pathname === "/api/agent/commands/next") {
     return nextCommand(request, env, principal);
@@ -75,6 +98,32 @@ export async function handleAgentRequest(
   return json({ error: "not_found" }, { status: 404 });
 }
 
+async function revokeCredential(
+  request: Request,
+  env: Env,
+  principal: AgentPrincipal,
+): Promise<Response> {
+  let body: { installation_id?: unknown };
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "invalid_json" }, { status: 400 });
+  }
+  if (body.installation_id !== principal.instanceId) {
+    return json({ error: "installation_confirmation_mismatch" }, { status: 400 });
+  }
+  try {
+    await revokeAgentInstallation(env, principal);
+  } catch (error) {
+    console.error("Managed installation credential revocation failed", {
+      installation_id: principal.instanceId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return json({ error: "credential_revocation_failed" }, { status: 502 });
+  }
+  return json({ ok: true });
+}
+
 async function acknowledgeCredential(
   request: Request,
   env: Env,
@@ -92,12 +141,7 @@ async function acknowledgeCredential(
     : null;
   if (!handoffId) return json({ error: "invalid_handoff_id" }, { status: 400 });
   try {
-    await acknowledgeManagedStorage(
-      env,
-      principal.fleetId,
-      principal.instanceId,
-      handoffId,
-    );
+    await acknowledgeCredentialHandoff(env, principal, handoffId);
   } catch (error) {
     console.error("Managed storage credential acknowledgement failed", {
       installation_id: principal.instanceId,
@@ -138,14 +182,20 @@ async function connectPresence(
   return await stub.fetch("https://presence.internal/connect", { headers });
 }
 
-async function agentPrincipal(request: Request, env: Env): Promise<AgentPrincipal | null> {
+export async function agentPrincipal(
+  request: Request,
+  env: Env,
+  includeRevoked = false,
+): Promise<AgentPrincipal | null> {
   const token = request.headers.get("Authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
   if (!token) return null;
+  const tokenHash = await sha256(token);
   return await env.DB.prepare(
     `SELECT id AS instanceId, fleet_id AS fleetId, environment_id AS environmentId
        FROM instances
-      WHERE token_hash = ?`,
-  ).bind(await sha256(token)).first<AgentPrincipal>();
+      WHERE (? = 1 OR credential_status != 'revoked')
+        AND (token_hash = ? OR pending_token_hash = ?)`,
+  ).bind(includeRevoked ? 1 : 0, tokenHash, tokenHash).first<AgentPrincipal>();
 }
 
 async function heartbeat(env: Env, principal: AgentPrincipal): Promise<Response> {

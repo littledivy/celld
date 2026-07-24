@@ -161,6 +161,98 @@ export async function acknowledgeManagedStorage(
   ).bind(crypto.randomUUID(), fleetId, installationId, Date.now()).run();
 }
 
+export async function rotateManagedStorage(
+  env: Env,
+  operationId: string,
+  fleetId: string,
+  installationId: string,
+  previousCredentialId: string,
+): Promise<ManagedStorageCredential> {
+  const response = await env.PROVISIONER.fetch("https://provisioner.internal/rotate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      operation_id: operationId,
+      fleet_id: fleetId,
+      installation_id: installationId,
+      credential_id: previousCredentialId,
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(`credential rotation returned HTTP ${response.status}`);
+  }
+  return decodeCredential(await response.json<ProvisionerResponse>());
+}
+
+export async function finalizeManagedStorageRotation(
+  env: Env,
+  operationId: string,
+  fleetId: string,
+  installationId: string,
+): Promise<void> {
+  const response = await env.PROVISIONER.fetch("https://provisioner.internal/finalize", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      operation_id: operationId,
+      fleet_id: fleetId,
+      installation_id: installationId,
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(`credential rotation finalization returned HTTP ${response.status}`);
+  }
+}
+
+export async function cancelManagedStorageRotation(
+  env: Env,
+  operationId: string,
+  fleetId: string,
+  installationId: string,
+): Promise<"cancelled" | "already_acknowledged"> {
+  const response = await env.PROVISIONER.fetch("https://provisioner.internal/cancel", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      operation_id: operationId,
+      fleet_id: fleetId,
+      installation_id: installationId,
+    }),
+  });
+  if (response.ok) return "cancelled";
+  if (response.status === 409) {
+    const body = await response.json<{ error?: unknown }>().catch(
+      (): { error?: unknown } => ({}),
+    );
+    if (body.error === "credential_handoff_already_acknowledged") {
+      return "already_acknowledged";
+    }
+  }
+  throw new Error(`credential rotation cancellation returned HTTP ${response.status}`);
+}
+
+export async function revokeManagedStorageCredential(
+  env: Env,
+  operationId: string,
+  fleetId: string,
+  installationId: string,
+  credentialId: string,
+): Promise<void> {
+  const response = await env.PROVISIONER.fetch("https://provisioner.internal/revoke", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      operation_id: operationId,
+      fleet_id: fleetId,
+      installation_id: installationId,
+      credential_id: credentialId,
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(`credential revocation returned HTTP ${response.status}`);
+  }
+}
+
 export function provisioningOperationId(fleetId: string, installationId: string): string {
   return `provision_${fleetId.replaceAll("-", "")}_${installationId.replaceAll("-", "")}`;
 }

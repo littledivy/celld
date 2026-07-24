@@ -1,3 +1,5 @@
+/// <reference path="../../worker-configuration.d.ts" />
+
 interface ProvisionerCredentials {
   CLOUDFLARE_ACCOUNT_ID: string;
   CLOUDFLARE_PROVISIONER_TOKEN: string;
@@ -12,6 +14,7 @@ interface ProvisionRequest {
   operation_id?: unknown;
   fleet_id?: unknown;
   installation_id?: unknown;
+  credential_id?: unknown;
 }
 
 interface CloudflareEnvelope<T> {
@@ -28,8 +31,6 @@ interface AccountToken {
 
 const ID_PATTERN = /^[A-Za-z0-9_-]{8,100}$/;
 const API_ROOT = "https://api.cloudflare.com/client/v4";
-const HANDOFF_TTL_MS = 24 * 60 * 60 * 1000;
-
 interface ProvisionedCredential {
   bucket: string;
   endpoint: string;
@@ -46,6 +47,7 @@ interface PendingHandoff {
   installationId: string;
   createdAt: number;
   credential: ProvisionedCredential;
+  previousCredentialId?: string;
 }
 
 interface AcknowledgedHandoff {
@@ -69,9 +71,18 @@ interface HandoffStorage {
 export default {
   async fetch(request: Request, env: ProvisionerEnv): Promise<Response> {
     const pathname = new URL(request.url).pathname;
+    const routes = new Map([
+      ["/provision", "/execute"],
+      ["/rotate", "/rotate"],
+      ["/ack", "/ack"],
+      ["/finalize", "/finalize"],
+      ["/cancel", "/cancel"],
+      ["/revoke", "/revoke"],
+    ]);
+    const target = routes.get(pathname);
     if (
       request.method !== "POST" ||
-      (pathname !== "/provision" && pathname !== "/ack")
+      !target
     ) {
       return Response.json({ error: "not_found" }, { status: 404 });
     }
@@ -79,15 +90,17 @@ export default {
     const operationId = validId(body?.operation_id);
     const fleetId = validId(body?.fleet_id);
     const installationId = validId(body?.installation_id);
-    if (!operationId || !fleetId || !installationId) {
+    const credentialId = validId(body?.credential_id);
+    if (
+      !operationId || !fleetId || !installationId ||
+      ((pathname === "/rotate" || pathname === "/revoke") && !credentialId)
+    ) {
       return Response.json({ error: "invalid_request" }, { status: 400 });
     }
 
     const operation = env.PROVISIONING_OPERATIONS.getByName(operationId);
     return operation.fetch(
-      pathname === "/provision"
-        ? "https://provisioner.internal/execute"
-        : "https://provisioner.internal/ack",
+      `https://provisioner.internal${target}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -95,6 +108,7 @@ export default {
           operation_id: operationId,
           fleet_id: fleetId,
           installation_id: installationId,
+          credential_id: credentialId,
         }),
       },
     );
@@ -111,9 +125,10 @@ export class ProvisioningOperation {
 
   async fetch(request: Request): Promise<Response> {
     const pathname = new URL(request.url).pathname;
+    const paths = new Set(["/execute", "/rotate", "/ack", "/finalize", "/cancel", "/revoke"]);
     if (
       request.method !== "POST" ||
-      (pathname !== "/execute" && pathname !== "/ack")
+      !paths.has(pathname)
     ) {
       return Response.json({ error: "not_found" }, { status: 404 });
     }
@@ -121,7 +136,11 @@ export class ProvisioningOperation {
     const operationId = validId(body?.operation_id);
     const fleetId = validId(body?.fleet_id);
     const installationId = validId(body?.installation_id);
-    if (!operationId || !fleetId || !installationId) {
+    const credentialId = validId(body?.credential_id);
+    if (
+      !operationId || !fleetId || !installationId ||
+      ((pathname === "/rotate" || pathname === "/revoke") && !credentialId)
+    ) {
       return Response.json({ error: "invalid_request" }, { status: 400 });
     }
 
@@ -136,6 +155,28 @@ export class ProvisioningOperation {
     await previous;
     try {
       const operation = { operationId, fleetId, installationId };
+      if (pathname === "/revoke") {
+        await revokeCredential(this.env, credentialId!, fetch);
+        return Response.json({ ok: true });
+      }
+      if (pathname === "/finalize") {
+        const result = await finalizeHandoff(
+          this.state.storage,
+          this.env,
+          operation,
+          fetch,
+        );
+        return Response.json(result.body, { status: result.status });
+      }
+      if (pathname === "/cancel") {
+        const result = await cancelHandoff(
+          this.state.storage,
+          this.env,
+          operation,
+          fetch,
+        );
+        return Response.json(result.body, { status: result.status });
+      }
       if (pathname === "/ack") {
         const result = await acknowledgeHandoff(this.state.storage, operation);
         return Response.json(result.body, { status: result.status });
@@ -145,6 +186,7 @@ export class ProvisioningOperation {
         this.env,
         operation,
         fetch,
+        pathname === "/rotate" ? credentialId! : undefined,
       );
       return Response.json(result.body, { status: result.status });
     } finally {
@@ -153,13 +195,18 @@ export class ProvisioningOperation {
   }
 
   async alarm(): Promise<void> {
-    const expired = await expireHandoff(this.state.storage, this.env, fetch);
-    if (expired) {
+    // Older deployments armed a 24-hour alarm. A handoff response may already
+    // have been durably saved by celld even when its ACK was lost, so time
+    // alone is not proof that revocation is safe. D1 now claims cleanup only
+    // for rotations the agent endpoint has never delivered.
+    const pending = await this.state.storage.get<Handoff>("handoff");
+    await this.state.storage.deleteAlarm();
+    if (pending?.state === "pending") {
       console.log(JSON.stringify({
-        event: "managed_storage_handoff_expired",
-        operation_id: expired.operationId,
-        fleet_id: expired.fleetId,
-        installation_id: expired.installationId,
+        event: "managed_storage_handoff_still_pending",
+        operation_id: pending.operationId,
+        fleet_id: pending.fleetId,
+        installation_id: pending.installationId,
       }));
     }
   }
@@ -170,11 +217,18 @@ export async function provisionHandoff(
   env: ProvisionerCredentials,
   request: { operationId: string; fleetId: string; installationId: string },
   requestFetch: typeof fetch,
+  previousCredentialId?: string,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const existing = await storage.get<Handoff>("handoff");
   if (existing) {
     if (!sameOperation(existing, request)) {
       return { status: 409, body: { error: "operation_identity_mismatch" } };
+    }
+    if (
+      existing.state === "pending" &&
+      existing.previousCredentialId !== previousCredentialId
+    ) {
+      return { status: 409, body: { error: "previous_credential_mismatch" } };
     }
     if (existing.state === "acknowledged") {
       return { status: 409, body: { error: "credential_handoff_already_acknowledged" } };
@@ -196,9 +250,9 @@ export async function provisionHandoff(
     installationId: request.installationId,
     createdAt: Date.now(),
     credential,
+    previousCredentialId,
   };
   await storage.put("handoff", handoff);
-  await storage.setAlarm(handoff.createdAt + HANDOFF_TTL_MS);
   return {
     status: 200,
     body: { ...credential, handoff_id: request.operationId },
@@ -231,18 +285,59 @@ export async function acknowledgeHandoff(
   return { status: 200, body: { ok: true } };
 }
 
-export async function expireHandoff(
+export async function finalizeHandoff(
   storage: HandoffStorage,
   env: ProvisionerCredentials,
+  request: { operationId: string; fleetId: string; installationId: string },
   requestFetch: typeof fetch,
-): Promise<PendingHandoff | null> {
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const existing = await storage.get<Handoff>("handoff");
+  if (!existing) {
+    return { status: 404, body: { error: "credential_handoff_not_found" } };
+  }
+  if (!sameOperation(existing, request)) {
+    return { status: 409, body: { error: "operation_identity_mismatch" } };
+  }
+  if (existing.state === "acknowledged") {
+    return { status: 200, body: { ok: true, already_acknowledged: true } };
+  }
+  if (existing.previousCredentialId) {
+    await deleteTokenIfPresent(env, existing.previousCredentialId, requestFetch);
+  }
+  return acknowledgeHandoff(storage, request);
+}
+
+export async function cancelHandoff(
+  storage: HandoffStorage,
+  env: ProvisionerCredentials,
+  request: { operationId: string; fleetId: string; installationId: string },
+  requestFetch: typeof fetch,
+): Promise<{ status: number; body: Record<string, unknown> }> {
   const handoff = await storage.get<Handoff>("handoff");
-  if (!handoff || handoff.state !== "pending") return null;
+  if (!handoff) {
+    // Cancellation is idempotent after an ambiguous response.
+    return { status: 200, body: { ok: true, already_cancelled: true } };
+  }
+  if (!sameOperation(handoff, request)) {
+    return { status: 409, body: { error: "operation_identity_mismatch" } };
+  }
+  if (handoff.state === "acknowledged") {
+    return { status: 409, body: { error: "credential_handoff_already_acknowledged" } };
+  }
   // Delete the durable credential before forgetting its only revocation ID.
-  // If the provider call fails, throwing leaves the handoff for alarm retry.
-  await deleteToken(env, handoff.credential.credential_id, requestFetch);
+  // If the provider call fails, throwing leaves the handoff for caller retry.
+  await deleteTokenIfPresent(env, handoff.credential.credential_id, requestFetch);
   await storage.delete("handoff");
-  return handoff;
+  await storage.deleteAlarm();
+  return { status: 200, body: { ok: true } };
+}
+
+export function revokeCredential(
+  env: ProvisionerCredentials,
+  credentialId: string,
+  requestFetch: typeof fetch,
+): Promise<void> {
+  return deleteTokenIfPresent(env, credentialId, requestFetch);
 }
 
 function sameOperation(
@@ -365,6 +460,21 @@ async function deleteToken(
     { method: "DELETE" },
     requestFetch,
   );
+}
+
+async function deleteTokenIfPresent(
+  env: ProvisionerCredentials,
+  tokenId: string,
+  requestFetch: typeof fetch,
+): Promise<void> {
+  const path = `/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/tokens/${encodeURIComponent(tokenId)}`;
+  const response = await cfFetch(env, path, { method: "DELETE" }, requestFetch);
+  if (response.status === 404) return;
+  if (!response.ok) await throwCloudflare(response, path);
+  const envelope = await response.json() as CloudflareEnvelope<unknown>;
+  if (!envelope.success) {
+    throw new Error(`Cloudflare API rejected ${path}: ${formatErrors(envelope.errors)}`);
+  }
 }
 
 async function cloudflare<T>(

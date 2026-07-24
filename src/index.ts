@@ -5,12 +5,18 @@ import {
   approveInstanceClaim,
   browserClaim,
   browserClaimCode,
+  cleanupAbandonedProvisioning,
   createInstanceClaim,
   fleetForUser,
   pollInstanceClaim,
 } from "./activation.ts";
 import { handleAgentRequest } from "./agent.ts";
 import { mintDeployToken } from "./deploy_auth.ts";
+import {
+  beginCredentialRotation,
+  cleanupAbandonedCredentialRotations,
+  revokeInstallation,
+} from "./credentials.ts";
 import { connectPage, consolePage, consoleView } from "./html.ts";
 import { json } from "./http.ts";
 import { ingestRecentR2Usage } from "./metering.ts";
@@ -28,7 +34,13 @@ export default {
     }
   },
   scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
-    ctx.waitUntil(ingestRecentR2Usage(env, controller.scheduledTime));
+    ctx.waitUntil(
+      Promise.all([
+        ingestRecentR2Usage(env, controller.scheduledTime),
+        cleanupAbandonedProvisioning(env, controller.scheduledTime),
+        cleanupAbandonedCredentialRotations(env, controller.scheduledTime),
+      ]).then(() => undefined),
+    );
   },
 };
 
@@ -111,6 +123,26 @@ async function route(request: Request, env: Env): Promise<Response> {
         consoleView(url.searchParams.get("view")),
       ),
     );
+  }
+
+  const installationAction = url.pathname.match(
+    /^\/control\/installations\/([A-Za-z0-9_-]{8,100})\/(rotate|revoke)$/,
+  );
+  if (request.method === "POST" && installationAction) {
+    const user = await currentUser(request, env);
+    if (!user) {
+      return Response.redirect(
+        new URL(
+          `/auth/google?return_to=${encodeURIComponent("/control?view=installations")}`,
+          request.url,
+        ).toString(),
+        303,
+      );
+    }
+    const installationId = installationAction[1];
+    return installationAction[2] === "rotate"
+      ? await beginCredentialRotation(request, env, user, installationId)
+      : await revokeInstallation(request, env, user, installationId);
   }
 
   return json({ error: "not_found" }, { status: 404 });

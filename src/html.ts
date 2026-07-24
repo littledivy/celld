@@ -390,10 +390,11 @@ function installationsView(fleet: FleetSummary): string {
       }</small></div>
         <dl class="details">
           <div><dt>Credential</dt><dd>${escapeHtml(installation.credentialStatus)}</dd></div>
+          <div><dt>Version</dt><dd>${installation.credentialVersion}</dd></div>
           <div><dt>Node sessions</dt><dd>${activeNodes} connected</dd></div>
           <div><dt>Enrolled</dt><dd>${escapeHtml(formatDate(installation.connectedAt))}</dd></div>
         </dl>
-        <p class="hint">Rotation and revocation controls remain disabled until the acknowledged replacement and blast-radius tests pass.</p>
+        ${installationCredentialControls(installation, activeNodes)}
       </div>`;
     })
   ).join("");
@@ -403,6 +404,55 @@ function installationsView(fleet: FleetSummary): string {
     <p class="lede">An installation owns one scoped credential. Each running celld process beneath it is a separate ephemeral node session.</p>
     ${rows || `<p class="empty">No enrolled installations.</p>`}
   </section>`;
+}
+
+function installationCredentialControls(
+  installation: FleetSummary["environments"][number]["instances"][number],
+  activeNodes: number,
+): string {
+  if (installation.credentialStatus === "revoked") {
+    return `<div class="notice warning">This installation is revoked. Its local processes can no longer authenticate to CMCP or use its managed bucket credential.</div>`;
+  }
+  const error = installation.credentialError
+    ? `<div class="notice warning">Last credential operation failed: ${
+      escapeHtml(installation.credentialError)
+    }</div>`
+    : "";
+  const rotation = installation.credentialStatus === "rotating"
+    ? `<div class="notice">
+        A replacement credential is staged. Stop every celld process sharing this installation,
+        then run <code>celld credentials refresh</code>. The old credential remains valid until
+        the replacement is saved and acknowledged.
+      </div>`
+    : `<form method="post" action="/control/installations/${
+      encodeURIComponent(installation.id)
+    }/rotate" class="credential-action">
+        <label>Type <code>${escapeHtml(installation.id)}</code> to rotate</label>
+        <div class="field-row">
+          <input name="confirmation" required autocomplete="off"
+            aria-label="Installation ID confirmation for rotation">
+          <button type="submit">Rotate credential</button>
+        </div>
+      </form>`;
+  const sessions = activeNodes
+    ? `${activeNodes} node session${activeNodes === 1 ? "" : "s"} currently report connected. `
+    : "";
+  return `${error}${rotation}
+    <details class="danger-zone">
+      <summary>Revoke installation</summary>
+      <p class="hint">${sessions}Revocation affects every local process sharing this installation.
+        Other installations in the fleet keep their own credentials.</p>
+      <form method="post" action="/control/installations/${
+    encodeURIComponent(installation.id)
+  }/revoke" class="credential-action">
+        <label>Type <code>${escapeHtml(installation.id)}</code> to revoke</label>
+        <div class="field-row">
+          <input name="confirmation" required autocomplete="off"
+            aria-label="Installation ID confirmation for revocation">
+          <button type="submit">Revoke installation</button>
+        </div>
+      </form>
+    </details>`;
 }
 
 function deploymentHistory(
