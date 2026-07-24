@@ -6,6 +6,7 @@
 //   src/workerd/api/actor-state-iocontext-test.c++
 //   src/workerd/api/tests/actor-kv-test.js
 //   src/workerd/api/tests/sync-kv-test.js
+//   src/workerd/api/tests/sql-restrict-names-test.js
 //   src/workerd/server/actor-id-impl-test.c++
 //   src/workerd/api/tests/actor-stub-test.js
 //   src/workerd/api/tests/actor-alarms-name-test.js
@@ -254,6 +255,28 @@ export class RuntimeStorageDO {
       creationError = error.message;
     }
     return { created, first, secondError, creationError };
+  }
+
+  exerciseSqlReservedNames() {
+    const sql = this.ctx.storage.sql;
+    const statements = [
+      "CREATE TABLE _CF_test (name TEXT)",
+      "CREATE TABLE _Cf_other (name TEXT)",
+      "CREATE TABLE \"_cF_quoted\" (name TEXT)",
+      "CREATE VIRTUAL TABLE _cf_fts_test USING fts5(content)",
+      "CREATE VIRTUAL TABLE _CF_fts_other USING fts5(content)",
+    ];
+    const blocked = statements.map((statement) => {
+      try {
+        sql.exec(statement);
+        return false;
+      } catch (error) {
+        return /not authorized/i.test(error.message);
+      }
+    });
+    sql.exec("CREATE VIRTUAL TABLE my_fts USING fts5(content)");
+    sql.exec("DROP TABLE my_fts");
+    return { blocked, ordinaryVirtualTableWorked: true };
   }
 
   async exerciseNestedTransactions() {

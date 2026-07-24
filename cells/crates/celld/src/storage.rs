@@ -87,10 +87,100 @@ fn schema(c: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn is_reserved_sql_name(name: &str) -> bool {
+    name.get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("_cf_"))
+}
+
+fn authorize_sql(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization {
+    use rusqlite::hooks::{AuthAction, Authorization};
+
+    let reserved = match context.action {
+        AuthAction::Unknown { arg1, arg2, .. } => {
+            arg1.is_some_and(is_reserved_sql_name) || arg2.is_some_and(is_reserved_sql_name)
+        }
+        AuthAction::CreateIndex {
+            index_name,
+            table_name,
+        }
+        | AuthAction::CreateTempIndex {
+            index_name,
+            table_name,
+        }
+        | AuthAction::DropIndex {
+            index_name,
+            table_name,
+        }
+        | AuthAction::DropTempIndex {
+            index_name,
+            table_name,
+        } => is_reserved_sql_name(index_name) || is_reserved_sql_name(table_name),
+        AuthAction::CreateTrigger {
+            trigger_name,
+            table_name,
+        }
+        | AuthAction::CreateTempTrigger {
+            trigger_name,
+            table_name,
+        }
+        | AuthAction::DropTrigger {
+            trigger_name,
+            table_name,
+        }
+        | AuthAction::DropTempTrigger {
+            trigger_name,
+            table_name,
+        } => is_reserved_sql_name(trigger_name) || is_reserved_sql_name(table_name),
+        AuthAction::CreateTable { table_name }
+        | AuthAction::CreateTempTable { table_name }
+        | AuthAction::Delete { table_name }
+        | AuthAction::DropTable { table_name }
+        | AuthAction::DropTempTable { table_name }
+        | AuthAction::Insert { table_name }
+        | AuthAction::Analyze { table_name } => is_reserved_sql_name(table_name),
+        AuthAction::CreateView { view_name }
+        | AuthAction::CreateTempView { view_name }
+        | AuthAction::DropView { view_name }
+        | AuthAction::DropTempView { view_name } => is_reserved_sql_name(view_name),
+        AuthAction::Read {
+            table_name,
+            column_name,
+        }
+        | AuthAction::Update {
+            table_name,
+            column_name,
+        } => is_reserved_sql_name(table_name) || is_reserved_sql_name(column_name),
+        AuthAction::AlterTable {
+            database_name,
+            table_name,
+        } => is_reserved_sql_name(database_name) || is_reserved_sql_name(table_name),
+        AuthAction::CreateVtable {
+            table_name,
+            module_name: _,
+        }
+        | AuthAction::DropVtable {
+            table_name,
+            module_name: _,
+        } => is_reserved_sql_name(table_name),
+        AuthAction::Reindex { index_name } => is_reserved_sql_name(index_name),
+        _ => false,
+    } || context
+        .database_name
+        .is_some_and(is_reserved_sql_name)
+        || context.accessor.is_some_and(is_reserved_sql_name);
+
+    if reserved {
+        Authorization::Deny
+    } else {
+        Authorization::Allow
+    }
+}
+
 /// Open (or replace) the connection for `scope`'s db file.
 pub fn open(scope: &str, path: &str) -> anyhow::Result<()> {
     let c = Connection::open(path)?;
     schema(&c)?;
+    c.authorizer(Some(authorize_sql));
     close_sync_list_cursors(scope);
     DBS.with(|d| d.borrow_mut().insert(scope.to_string(), c));
     Ok(())

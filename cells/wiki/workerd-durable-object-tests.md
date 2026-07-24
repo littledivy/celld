@@ -159,9 +159,11 @@ small companion/tail modules used exclusively by that suite.
   rows, parameters/blobs, schema and transactions, ingest/prepare, foreign
   keys, limits, bookmarks/sessions, storage integration, critical errors,
   use-after-free regressions, and instrumentation.
-- [ ] `src/workerd/api/tests/sql-restrict-names-test.{wd-test,js}` — reject
-  reserved `_cf_` schema names case-insensitively while permitting ordinary
-  tables and virtual tables.
+- [x] `src/workerd/api/tests/sql-restrict-names-test.{wd-test,js}` — SQLite's
+  authorizer rejects reserved `_cf_` tables, views, indexes, triggers, and
+  virtual tables case-insensitively, including quoted names and access to
+  pre-existing objects, while permitting ordinary FTS5 tables. See
+  [`../workerd-tests/js/sql-restrict-names-cases.md`](../workerd-tests/js/sql-restrict-names-cases.md).
 - [ ] `src/workerd/api/tests/sql-resizable-arraybuffer-test.{wd-test,js}` —
   regression coverage for resizable ArrayBuffer and view values bound as SQL
   blobs, including resize/detach safety and ordinary buffers.

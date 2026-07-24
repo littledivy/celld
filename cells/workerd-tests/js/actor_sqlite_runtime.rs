@@ -294,6 +294,56 @@ fn sync_kv_native_cursor_is_invalidated_and_finalized_with_its_cell() {
 }
 
 #[test]
+fn workerd_sql_restricts_reserved_names_case_insensitively() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    assert_eq!(
+        rpc(&mut worker, &database.scope, "exerciseSqlReservedNames"),
+        json!({
+            "blocked": [true, true, true, true, true],
+            "ordinaryVirtualTableWorked": true,
+        }),
+    );
+}
+
+#[test]
+fn reserved_sql_objects_cannot_be_read_mutated_or_dropped() {
+    let database = TestDatabase::new();
+    storage::close(&database.scope);
+    let connection = rusqlite::Connection::open(&database.path).expect("open seed database");
+    connection
+        .execute_batch(
+            "CREATE TABLE _cf_secret(value TEXT); \
+             INSERT INTO _cf_secret VALUES ('hidden');",
+        )
+        .expect("seed reserved table before installing runtime authorizer");
+    drop(connection);
+    storage::open(
+        &database.scope,
+        database.path.to_str().expect("temporary path is UTF-8"),
+    )
+    .expect("reopen with runtime authorizer");
+
+    for query in [
+        "SELECT * FROM _cf_secret",
+        "INSERT INTO _cf_secret VALUES ('other')",
+        "UPDATE _cf_secret SET value='changed'",
+        "DELETE FROM _cf_secret",
+        "ALTER TABLE _cf_secret RENAME TO exposed",
+        "DROP TABLE _cf_secret",
+    ] {
+        let error = storage::sql_exec(&database.scope, query, &[])
+            .expect_err("reserved object access must be rejected");
+        let error_lower = error.to_ascii_lowercase();
+        assert!(
+            error_lower.contains("not authorized") || error_lower.contains("prohibited"),
+            "{error}",
+        );
+    }
+}
+
+#[test]
 fn workerd_durable_object_ids_and_stubs_match_namespace_contract() {
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);

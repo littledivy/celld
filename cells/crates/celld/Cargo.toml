@@ -19,7 +19,7 @@ aws-credential-types.workspace = true
 axum.workspace = true
 reqwest.workspace = true
 v8 = "150"
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.31", features = ["bundled", "hooks"] }
 url = "2"
 base64 = "0.22"
 fastwebsockets = { version = "0.8", default-features = false, features = ["upgrade", "with_axum"] }
