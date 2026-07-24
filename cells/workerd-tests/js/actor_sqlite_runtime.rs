@@ -4,13 +4,82 @@
 // The JavaScript fixture runs through the real raw-rusty_v8 runtime and native
 // storage ops, rather than calling Rust storage helpers directly.
 
-use super::{init_engine_for_tests, Worker};
+use super::{init_engine_for_tests, CellJob, DoCallReq, RpcCallReq, Worker};
 use crate::{asyncrt, storage};
 use serde_json::json;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, Once, OnceLock};
 
 static NEXT_DATABASE: AtomicU64 = AtomicU64::new(1);
+static TEST_ROUTES: OnceLock<Mutex<HashMap<String, std::sync::mpsc::Sender<CellJob>>>> =
+    OnceLock::new();
+static INSTALL_TEST_ROUTES: Once = Once::new();
+
+fn test_routes() -> &'static Mutex<HashMap<String, std::sync::mpsc::Sender<CellJob>>> {
+    TEST_ROUTES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn install_test_routes() {
+    INSTALL_TEST_ROUTES.call_once(|| {
+        let (do_sender, mut do_receiver) =
+            tokio::sync::mpsc::unbounded_channel::<DoCallReq>();
+        super::set_do_call_tx(do_sender);
+        std::thread::spawn(move || {
+            while let Some(request) = do_receiver.blocking_recv() {
+                let routes = test_routes().lock().unwrap();
+                let route = routes
+                    .get(&request.scope)
+                    .or_else(|| routes.get("*"))
+                    .cloned();
+                drop(routes);
+                let Some(route) = route else {
+                    let _ = request
+                        .reply
+                        .send(Err(anyhow::anyhow!("no test route for {}", request.scope)));
+                    continue;
+                };
+                let _ = route.send(CellJob::Fetch {
+                    scope: request.scope,
+                    name: request.name,
+                    url: request.url,
+                    method: request.method,
+                    body: request.body,
+                    headers: request.headers,
+                    reply: request.reply,
+                });
+            }
+        });
+
+        let (rpc_sender, mut rpc_receiver) =
+            tokio::sync::mpsc::unbounded_channel::<RpcCallReq>();
+        super::set_rpc_call_tx(rpc_sender);
+        std::thread::spawn(move || {
+            while let Some(request) = rpc_receiver.blocking_recv() {
+                let routes = test_routes().lock().unwrap();
+                let route = routes
+                    .get(&request.scope)
+                    .or_else(|| routes.get("*"))
+                    .cloned();
+                drop(routes);
+                let Some(route) = route else {
+                    let _ = request
+                        .reply
+                        .send(Err(anyhow::anyhow!("no test route for {}", request.scope)));
+                    continue;
+                };
+                let _ = route.send(CellJob::Rpc {
+                    scope: request.scope,
+                    name: request.name,
+                    method: request.method,
+                    args: request.args,
+                    reply: request.reply,
+                });
+            }
+        });
+    });
+}
 
 struct TestDatabase {
     scope: String,
@@ -66,8 +135,17 @@ fn test_worker(scope: &str, delete_all_deletes_alarm: bool) -> Worker {
 
 fn rpc(worker: &mut Worker, scope: &str, method: &str) -> serde_json::Value {
     let (_sender, receiver) = std::sync::mpsc::channel();
+    rpc_with_receiver(worker, scope, method, &receiver)
+}
+
+fn rpc_with_receiver(
+    worker: &mut Worker,
+    scope: &str,
+    method: &str,
+    receiver: &std::sync::mpsc::Receiver<CellJob>,
+) -> serde_json::Value {
     let result = worker
-        .dispatch_rpc(scope, method, "[]", &receiver)
+        .dispatch_rpc(scope, method, "[]", receiver)
         .unwrap_or_else(|error| panic!("{method} failed: {error:#}"));
     serde_json::from_str(&result).expect("RPC result is JSON")
 }
@@ -146,6 +224,46 @@ fn workerd_durable_object_ids_and_stubs_match_namespace_contract() {
             "stubIdIdentity": true,
         }),
     );
+}
+
+#[test]
+fn workerd_durable_object_stub_dispatch_matches_remote_contract() {
+    install_test_routes();
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+    let target_id = rpc(&mut worker, &database.scope, "stubTargetId")
+        .as_str()
+        .expect("stub target ID")
+        .to_string();
+    let target_scope = format!("RuntimeStorageDO:{target_id}");
+    let _target_database = TestDatabase::for_scope(target_scope.clone());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut routes = test_routes().lock().unwrap();
+    routes.insert(target_scope.clone(), sender.clone());
+    routes.insert("*".to_string(), sender);
+    drop(routes);
+
+    assert_eq!(
+        rpc_with_receiver(&mut worker, &database.scope, "exerciseStub", &receiver),
+        json!({
+            "keys": ["id", "name"],
+            "name": "stub-target",
+            "idIdentity": true,
+            "stableIdentity": true,
+            "foo": "foo from remote",
+            "thisCheck": true,
+            "fetch": "OK",
+            "rejected": true,
+            "nullishJurisdiction": true,
+            "baz": "called baz",
+            "keysAfterExtension": ["baz", "id", "name"],
+        }),
+    );
+
+    drop(receiver);
+    let mut routes = test_routes().lock().unwrap();
+    routes.remove(&target_scope);
+    routes.remove("*");
 }
 
 #[test]

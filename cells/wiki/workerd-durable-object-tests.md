@@ -158,11 +158,11 @@ small companion/tail modules used exclusively by that suite.
 
 ### Stubs and RPC
 
-- [ ] `src/workerd/api/tests/actor-stub-test.{wd-test,js}` — namespace ID
-  construction, stub identity/properties, fetch dispatch, and validation of
-  invalid IDs and inputs. The ID, namespace, stable stub identity, and
-  property assertions now pass through raw V8; stub fetch/RPC/error behavior
-  remains to port.
+- [x] `src/workerd/api/tests/actor-stub-test.{wd-test,js}` — namespace ID
+  construction and validation, stable stub identity/properties, nullish
+  jurisdiction handling, fetch and dynamic RPC dispatch, receiver binding,
+  remote rejection, and user-defined stub methods pass through a reentrant
+  raw-V8 routing harness under `cargo test`.
 - [ ] `src/workerd/api/tests/persistent-stubs-test.{wd-test,js}` — persistence,
   restoration, redirection, disposal, and failure behavior for RPC stubs and
   DO facets stored in Durable Object storage.

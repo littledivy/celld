@@ -13,6 +13,7 @@ export class RuntimeStorageDO {
   constructor(ctx, env) {
     this.ctx = ctx;
     this.env = env;
+    this.check = true;
   }
 
   exerciseIds() {
@@ -56,6 +57,64 @@ export class RuntimeStorageDO {
       stubName: namedStub.name,
       stubIdIdentity: namedStub.id === named,
     };
+  }
+
+  async exerciseStub() {
+    const namespace = this.env.NS;
+    const id = namespace.idFromName("stub-target");
+    const stub = namespace.get(id, { locationHint: "wnam" });
+    const byName = namespace.getByName("stub-target");
+    const keys = Object.keys(stub).sort();
+    const response = await stub.fetch("http://example.test/");
+    let rejected = false;
+    try {
+      await stub.throw();
+    } catch {
+      rejected = true;
+    }
+    const jurisdictionNull = namespace.get(
+      namespace.jurisdiction(null).newUniqueId(),
+    );
+    const optionNull = namespace.get(
+      namespace.newUniqueId({ jurisdiction: null }),
+    );
+    stub.baz = () => "called baz";
+
+    return {
+      keys,
+      name: stub.name,
+      idIdentity: stub.id === id,
+      stableIdentity: stub === byName,
+      foo: await stub.foo(),
+      thisCheck: await stub.thisCheck(),
+      fetch: await response.text(),
+      rejected,
+      nullishJurisdiction:
+        await jurisdictionNull.foo() === "foo from remote" &&
+        await optionNull.foo() === "foo from remote",
+      baz: stub.baz(),
+      keysAfterExtension: Object.keys(stub).sort(),
+    };
+  }
+
+  stubTargetId() {
+    return this.env.NS.idFromName("stub-target").toString();
+  }
+
+  async fetch() {
+    return new Response("OK");
+  }
+
+  async foo() {
+    return "foo from remote";
+  }
+
+  thisCheck() {
+    return this.check === true;
+  }
+
+  async throw() {
+    throw 1;
   }
 
   async exerciseKv() {
