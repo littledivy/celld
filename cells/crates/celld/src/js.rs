@@ -107,10 +107,28 @@ enum HttpStreamSource {
     Response(reqwest::Response),
     Receiver(tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>),
 }
-static HTTP_STREAMS: OnceLock<std::sync::Mutex<HashMap<u64, (Instant, HttpStreamSource)>>> =
+struct HttpStreamEntry {
+    created: Instant,
+    source: Option<HttpStreamSource>,
+    cancelled: tokio::sync::watch::Sender<bool>,
+}
+static HTTP_STREAMS: OnceLock<std::sync::Mutex<HashMap<u64, HttpStreamEntry>>> =
     OnceLock::new();
-fn http_streams() -> &'static std::sync::Mutex<HashMap<u64, (Instant, HttpStreamSource)>> {
+fn http_streams() -> &'static std::sync::Mutex<HashMap<u64, HttpStreamEntry>> {
     HTTP_STREAMS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+fn register_http_stream(stream_id: u64, source: HttpStreamSource) {
+    let (cancelled, _) = tokio::sync::watch::channel(false);
+    let mut streams = http_streams().lock().unwrap();
+    streams.retain(|_, stream| stream.created.elapsed() < Duration::from_secs(60));
+    streams.insert(
+        stream_id,
+        HttpStreamEntry {
+            created: Instant::now(),
+            source: Some(source),
+            cancelled,
+        },
+    );
 }
 struct ResponseStreamWriter {
     created: Instant,
@@ -2084,14 +2102,7 @@ fn op_do_call_impl(
                 });
                 if let Some(stream) = response.stream.take() {
                     let stream_id = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
-                    let mut streams = http_streams().lock().unwrap();
-                    streams.retain(
-                        |_, (created, _)| created.elapsed() < Duration::from_secs(60),
-                    );
-                    streams.insert(
-                        stream_id,
-                        (Instant::now(), HttpStreamSource::Receiver(stream)),
-                    );
+                    register_http_stream(stream_id, HttpStreamSource::Receiver(stream));
                     obj["streamId"] = serde_json::json!(stream_id);
                 } else {
                     match std::str::from_utf8(&response.body) {
@@ -2199,12 +2210,7 @@ fn op_fetch(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut r
                     ))
                     .collect::<Vec<_>>();
                 let stream_id = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
-                let mut streams = http_streams().lock().unwrap();
-                streams.retain(|_, (created, _)| created.elapsed() < Duration::from_secs(60));
-                streams.insert(
-                    stream_id,
-                    (Instant::now(), HttpStreamSource::Response(resp)),
-                );
+                register_http_stream(stream_id, HttpStreamSource::Response(resp));
                 Ok(serde_json::json!({
                     "status": status, "streamId": stream_id, "headers": headers,
                 }).to_string())
@@ -2270,17 +2276,8 @@ fn tee_http_stream(mut source: HttpStreamSource) -> (u64, u64) {
     let (tx2, rx2) = tokio::sync::mpsc::channel(16);
     let id1 = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
     let id2 = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
-    {
-        let mut streams = http_streams().lock().unwrap();
-        streams.insert(
-            id1,
-            (Instant::now(), HttpStreamSource::Receiver(rx1)),
-        );
-        streams.insert(
-            id2,
-            (Instant::now(), HttpStreamSource::Receiver(rx2)),
-        );
-    }
+    register_http_stream(id1, HttpStreamSource::Receiver(rx1));
+    register_http_stream(id2, HttpStreamSource::Receiver(rx2));
     asyncrt::op_handle().spawn(async move {
         loop {
             match next_http_stream_chunk(&mut source).await {
@@ -2304,21 +2301,40 @@ fn tee_http_stream(mut source: HttpStreamSource) -> (u64, u64) {
 fn op_http_stream_read(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
                        mut rv: v8::ReturnValue<v8::Value>) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let source = http_streams().lock().unwrap().remove(&stream_id);
+    let source = http_streams()
+        .lock()
+        .unwrap()
+        .get_mut(&stream_id)
+        .and_then(|stream| {
+            stream.source.take().map(|source| {
+                (source, stream.cancelled.subscribe())
+            })
+        });
     let id = asyncrt::enqueue(async move {
-        let Some((_created, mut source)) = source else {
+        let Some((mut source, mut cancelled)) = source else {
             return Ok(serde_json::json!({ "done": true }).to_string());
         };
-        match next_http_stream_chunk(&mut source).await {
-            Ok(Some(bytes)) => {
-                http_streams()
-                    .lock()
-                    .unwrap()
-                    .insert(stream_id, (Instant::now(), source));
+        let next = tokio::select! {
+            result = next_http_stream_chunk(&mut source) => Some(result),
+            _ = cancelled.changed() => None,
+        };
+        match next {
+            None => Ok(serde_json::json!({ "done": true }).to_string()),
+            Some(Ok(Some(bytes))) => {
+                if let Some(stream) = http_streams().lock().unwrap().get_mut(&stream_id) {
+                    stream.created = Instant::now();
+                    stream.source = Some(source);
+                }
                 Ok(serde_json::json!({ "done": false, "bytes": bytes }).to_string())
             }
-            Ok(None) => Ok(serde_json::json!({ "done": true }).to_string()),
-            Err(error) => Err(error),
+            Some(Ok(None)) => {
+                http_streams().lock().unwrap().remove(&stream_id);
+                Ok(serde_json::json!({ "done": true }).to_string())
+            }
+            Some(Err(error)) => {
+                http_streams().lock().unwrap().remove(&stream_id);
+                Err(error)
+            }
         }
     });
     rv.set(promise_for(scope, id));
@@ -2330,7 +2346,12 @@ fn op_http_stream_tee(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let Some((_, source)) = http_streams().lock().unwrap().remove(&stream_id) else {
+    let source = http_streams()
+        .lock()
+        .unwrap()
+        .remove(&stream_id)
+        .and_then(|stream| stream.source);
+    let Some(source) = source else {
         let message = v8::String::new(scope, "response stream is no longer available").unwrap();
         let exception = v8::Exception::type_error(scope, message);
         scope.throw_exception(exception);
@@ -2344,7 +2365,9 @@ fn op_http_stream_tee(
 fn op_http_stream_cancel(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
                          _rv: v8::ReturnValue<v8::Value>) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    http_streams().lock().unwrap().remove(&stream_id);
+    if let Some(stream) = http_streams().lock().unwrap().remove(&stream_id) {
+        let _ = stream.cancelled.send(true);
+    }
 }
 
 fn op_response_stream_create(
@@ -2356,14 +2379,7 @@ fn op_response_stream_create(
     let (writer, receiver) = tokio::sync::mpsc::channel(1);
     let (finished, _) = tokio::sync::watch::channel(false);
     let now = Instant::now();
-    {
-        let mut streams = http_streams().lock().unwrap();
-        streams.retain(|_, (created, _)| created.elapsed() < Duration::from_secs(60));
-        streams.insert(
-            stream_id,
-            (now, HttpStreamSource::Receiver(receiver)),
-        );
-    }
+    register_http_stream(stream_id, HttpStreamSource::Receiver(receiver));
     let mut writers = response_stream_writers().lock().unwrap();
     writers.retain(|_, stream| stream.created.elapsed() < Duration::from_secs(60));
     writers.insert(stream_id, ResponseStreamWriter { created: now, writer, finished });
@@ -2424,8 +2440,9 @@ fn op_response_stream_closed(
     let id = asyncrt::enqueue(async move {
         let cancelled = match (writer, finished.as_mut()) {
             (Some(writer), Some(finished)) => tokio::select! {
-                _ = writer.closed() => true,
+                biased;
                 result = finished.changed() => result.is_err(),
+                _ = writer.closed() => true,
             },
             _ => false,
         };
@@ -5058,6 +5075,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
                   return await invoke(() => __dispatchTo(
                     scope, req.url, req.method, req._body,
                     JSON.stringify(Array.from(req.headers)),
+                    null,
+                    true,
                   ));
                 }
                 const r = JSON.parse(await invoke(() => {
@@ -5099,14 +5118,58 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         };
         return namespace;
       }
+      const __attachResponseRequestCancellation = (
+        response,
+        requestController,
+        wrapBody,
+      ) => {
+        if (!(response instanceof Response) ||
+            response._bodyBytes !== null ||
+            response.body === null) {
+          return;
+        }
+        const requestControllers = Array.isArray(
+          response.__celldRequestControllers,
+        )
+          ? response.__celldRequestControllers
+          : [requestController];
+        if (requestControllers !== response.__celldRequestControllers) {
+          Object.defineProperty(response, "__celldRequestControllers", {
+            value: requestControllers,
+          });
+        } else {
+          requestControllers.push(requestController);
+        }
+        if (!wrapBody || response.__celldCancellationWrapped) return;
+        const reader = response.body.getReader();
+        response.body = new ReadableStream({
+          async pull(controller) {
+            const result = await reader.read();
+            if (result.done) controller.close();
+            else controller.enqueue(result.value);
+          },
+          async cancel() {
+            const reason = new Error("The client has disconnected");
+            for (const controller of requestControllers) {
+              if (!controller.signal.aborted) controller.abort(reason);
+            }
+            try {
+              await reader.cancel(reason);
+            } catch {}
+          },
+        }, { highWaterMark: 0 });
+        Object.defineProperty(response, "__celldCancellationWrapped", {
+          value: true,
+        });
+      };
       // called on the owner node by the /__do/<scope> endpoint: run one object.
       // Returns the Response; Rust's read_response unwraps it (don't double-wrap).
       globalThis.__dispatchTo = async (
-        scope, url, method, body, headersJson, requestId = null,
+        scope, url, method, body, headersJson, requestId = null, inline = false,
       ) => {
         // Request already allocates a default controller for an absent signal.
-        // Retain that same single allocation so a streamed response can report
-        // reader cancellation after the handler has returned.
+        // Retain that same allocation so a streamed response can report reader
+        // cancellation after the handler has returned.
         const requestController = new AbortController();
         if (requestId !== null)
           __incomingRequestControllers.set(String(requestId), requestController);
@@ -5121,11 +5184,11 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             requestController.signal,
             true,
           ));
-          if (response instanceof Response) {
-            Object.defineProperty(response, "__celldRequestController", {
-              value: requestController,
-            });
-          }
+          __attachResponseRequestCancellation(
+            response,
+            requestController,
+            inline,
+          );
           if (response instanceof Response && response.status === 101 &&
               response.webSocket && !response.webSocket._target) {
             const socket = response.webSocket._peer;
@@ -5780,7 +5843,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         if (["readFileSync", "readdirSync", "statSync", "lstatSync", "realpathSync", "readlinkSync"].includes(p)) return __enoent;
         return globalThis.__nodeStub;
       }});
-      const __bridgeResponseStream = (body, requestController) => {
+      const __bridgeResponseStream = (body, requestControllers) => {
         const streamId = __response_stream_create();
         const pump = (async () => {
           const reader = body.getReader();
@@ -5790,8 +5853,9 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               : new Promise(() => {}));
           const cancelProducer = async () => {
             const reason = new Error("The client has disconnected");
-            if (requestController && !requestController.signal.aborted)
-              requestController.abort(reason);
+            for (const controller of requestControllers || []) {
+              if (!controller.signal.aborted) controller.abort(reason);
+            }
             try {
               await reader.cancel(reason);
             } catch {}
@@ -5841,11 +5905,12 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           };
         }
         const bodyStreamId = r._bodyBytes === null
-          ? typeof r.body?.__celldStreamId === "number"
+          ? typeof r.body?.__celldStreamId === "number" &&
+              !r.__celldRequestControllers
             ? r.body.__celldStreamId
             : __bridgeResponseStream(
               r.body,
-              r.__celldRequestController,
+              r.__celldRequestControllers,
             )
           : 0;
         if (bodyStreamId) {
@@ -6307,7 +6372,8 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>,
             .lock()
             .unwrap()
             .remove(&stream_id)
-            .map(|(_, source)| http_stream_receiver(source))
+            .and_then(|stream| stream.source)
+            .map(http_stream_receiver)
     };
     if stream_id != 0 && stream.is_none() {
         return Err(anyhow!("response stream {stream_id} is no longer available"));
