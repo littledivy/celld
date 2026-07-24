@@ -952,7 +952,7 @@ impl Worker {
 
 fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let global = context.global(scope);
-    #[cfg(test)]
+    #[cfg(all(test, feature = "private-tests"))]
     {
         let f = v8::Function::new(scope, op_test_gc).unwrap();
         let k = v8::String::new(scope, "__test_gc").unwrap();
@@ -1001,7 +1001,7 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_sql_database_size).unwrap();
     let k = v8::String::new(scope, "__sql_database_size").unwrap();
     global.set(scope, k.into(), f.into());
-    #[cfg(test)]
+    #[cfg(all(test, feature = "private-tests"))]
     {
         let f = v8::Function::new(scope, op_sql_set_max_page_count_for_test).unwrap();
         let k = v8::String::new(scope, "__sql_set_max_page_count_for_test").unwrap();
@@ -2331,7 +2331,7 @@ fn op_log(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8
         .map(|i| args.get(i).to_rust_string_lossy(scope)).collect();
     tracing::info!(target: "cell_console", "{}", msg.join(" "));
 }
-#[cfg(test)]
+#[cfg(all(test, feature = "private-tests"))]
 fn op_test_gc(
     scope: &mut v8::PinScope,
     _args: v8::FunctionCallbackArguments,
@@ -2431,7 +2431,7 @@ fn op_sql_database_size(
         Err(error) => throw_storage_error(scope, "sql.databaseSize", error),
     }
 }
-#[cfg(test)]
+#[cfg(all(test, feature = "private-tests"))]
 fn op_sql_set_max_page_count_for_test(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -4234,8 +4234,71 @@ fn init_engine_for_tests() {
 }
 
 #[cfg(test)]
-#[path = "../../../workerd-tests/js/actor_sqlite_runtime.rs"]
-mod workerd_actor_sqlite_runtime_tests;
+mod smoke_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_DATABASE: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn raw_v8_durable_object_storage_smoke() {
+        init_engine_for_tests();
+        asyncrt::init();
+        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+        let scope = format!("PublicSmokeDO:{sequence}");
+        let path = std::env::temp_dir().join(format!(
+            "cells-public-js-smoke-{}-{sequence}.sqlite",
+            std::process::id(),
+        ));
+        storage::open(&scope, path.to_str().expect("temporary path is UTF-8"))
+            .expect("open smoke database");
+        let script = r#"
+          export class PublicSmokeDO {
+            constructor(ctx) { this.ctx = ctx; }
+            ping(value) {
+              const sql = this.ctx.storage.sql;
+              sql.exec("CREATE TABLE IF NOT EXISTS smoke(value INTEGER)");
+              sql.exec("INSERT INTO smoke VALUES (?)", value);
+              return sql.exec("SELECT value FROM smoke").one().value;
+            }
+          }
+          export default { fetch() { return new Response("ok"); } };
+        "#;
+        let mut worker = Worker::load(
+            script,
+            "public-smoke-script",
+            &["PublicSmokeDO".to_string()],
+            &[("NS".to_string(), "PublicSmokeDO".to_string())],
+            &[],
+            None,
+            &[],
+            std::slice::from_ref(&scope),
+            "test-node",
+            &[],
+            false,
+        )
+        .expect("load smoke worker");
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        assert_eq!(
+            worker
+                .dispatch_rpc(&scope, "ping", "[42]", &receiver)
+                .expect("dispatch smoke RPC"),
+            "42",
+        );
+
+        drop(worker);
+        storage::close(&scope);
+        let _ = std::fs::remove_file(&path);
+        let path = path.to_string_lossy();
+        let _ = std::fs::remove_file(format!("{path}-wal"));
+        let _ = std::fs::remove_file(format!("{path}-shm"));
+    }
+}
+
+#[cfg(all(test, feature = "private-tests"))]
+mod private_runtime_tests {
+    include!(env!("CELLS_PRIVATE_JS_RUNTIME_TESTS"));
+}
 
 fn register_class(scope: &mut v8::PinScope, name: &str, cls: v8::Local<v8::Value>) -> Result<()> {
     let ctx = scope.get_current_context();

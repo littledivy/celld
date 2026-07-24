@@ -1190,7 +1190,7 @@ pub fn transaction_control(
     .unwrap_or_else(|| Err(format!("no db for {scope}")))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "private-tests"))]
 pub fn set_query_only_for_test(scope: &str, enabled: bool) -> anyhow::Result<()> {
     with(scope, |connection| {
         without_sql_authorizer(connection, || {
@@ -1202,7 +1202,7 @@ pub fn set_query_only_for_test(scope: &str, enabled: bool) -> anyhow::Result<()>
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "private-tests"))]
 pub fn set_max_page_count_for_test(scope: &str, pages: u32) -> anyhow::Result<()> {
     with(scope, |connection| {
         without_sql_authorizer(connection, || {
@@ -1214,7 +1214,7 @@ pub fn set_max_page_count_for_test(scope: &str, pages: u32) -> anyhow::Result<()
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "private-tests"))]
 pub fn sql_limit_for_test(scope: &str, category: i32) -> anyhow::Result<i32> {
     with(scope, |connection| {
         // SAFETY: a negative new value queries the live connection's current
@@ -1224,7 +1224,7 @@ pub fn sql_limit_for_test(scope: &str, category: i32) -> anyhow::Result<i32> {
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "private-tests"))]
 pub fn sql_statement_cache_stats(scope: &str) -> (usize, usize, usize) {
     SQL_STATEMENT_CACHES.with(|caches| {
         caches.borrow().get(scope).map_or((0, 0, 0), |cache| {
@@ -1267,6 +1267,7 @@ pub fn get_stored(scope: &str, key: &str) -> anyhow::Result<Option<StoredValue>>
 
 /// Fetch multiple keys in storage order, omitting absent keys. Duplicate input
 /// keys are coalesced, matching Durable Object storage's map-like result.
+#[cfg(all(test, feature = "private-tests"))]
 pub fn get_many(scope: &str, keys: &[String]) -> anyhow::Result<Vec<(String, String)>> {
     get_many_stored(scope, keys)?
         .into_iter()
@@ -1328,6 +1329,7 @@ pub fn put_serialized(scope: &str, key: &str, value: &[u8]) -> anyhow::Result<()
 }
 
 /// Atomically apply a multi-key put.
+#[cfg(all(test, feature = "private-tests"))]
 pub fn put_many(scope: &str, entries: &[(String, String)]) -> anyhow::Result<()> {
     with_mut(scope, |c| without_sql_authorizer_mut(c, |c| {
         if !c.is_autocommit() {
@@ -1421,6 +1423,7 @@ pub fn delete_many(scope: &str, keys: &[String]) -> anyhow::Result<usize> {
 }
 
 /// List a half-open key range in bytewise SQLite text order.
+#[cfg(all(test, feature = "private-tests"))]
 pub fn list(
     scope: &str,
     begin: Option<&str>,
@@ -1433,6 +1436,7 @@ pub fn list(
 
 /// List storage using the full Durable Object key-filter surface. Predicates
 /// stay in SQLite so large objects are not materialized and filtered in V8.
+#[cfg(all(test, feature = "private-tests"))]
 pub fn list_with_options(
     scope: &str,
     begin: Option<&str>,
@@ -1767,11 +1771,13 @@ fn prefix_upper_bound(prefix: &str) -> Option<String> {
 
 /// A local SQLite transaction implementing the portable portion of Workerd's
 /// ActorCache transaction contract.
+#[cfg(all(test, feature = "private-tests"))]
 pub struct KvTransaction<'connection> {
     scope: String,
     transaction: rusqlite::Transaction<'connection>,
 }
 
+#[cfg(all(test, feature = "private-tests"))]
 impl KvTransaction<'_> {
     pub fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
         match self.transaction.query_row(
@@ -1893,6 +1899,7 @@ impl KvTransaction<'_> {
 }
 
 /// Run a KV transaction and commit only if the callback succeeds.
+#[cfg(all(test, feature = "private-tests"))]
 pub fn transaction<T>(
     scope: &str,
     callback: impl FnOnce(&KvTransaction<'_>) -> anyhow::Result<T>,
@@ -2021,6 +2028,7 @@ pub fn delete_alarm(scope: &str) {
 
 /// Retry count of `scope`'s alarm if it is due at/before `now_ms` (each cell
 /// thread self-polls its own db between requests — no central scheduler).
+#[cfg(all(test, feature = "private-tests"))]
 pub fn due_alarm(scope: &str, now_ms: i64) -> Option<i64> {
     due_alarm_entry(scope, now_ms).map(|(_, retry)| retry)
 }
@@ -2099,6 +2107,7 @@ pub fn finish_alarm_handler_with_retry_policy(
 }
 
 /// Delete the fired alarm unless the handler re-armed it to the future.
+#[cfg(all(test, feature = "private-tests"))]
 pub fn clear_alarm_if_due(scope: &str, fired_at_ms: i64) {
     with(scope, |c| {
         c.execute(
@@ -2135,9 +2144,55 @@ pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bo
 }
 
 #[cfg(test)]
-#[path = "../../../workerd-tests/cpp-ports/actor_cache.rs"]
-mod workerd_actor_cache_tests;
+mod smoke_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(test)]
-#[path = "../../../workerd-tests/cpp-ports/actor_sqlite.rs"]
-mod workerd_actor_sqlite_tests;
+    static NEXT_DATABASE: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn sqlite_storage_and_transactions_smoke() {
+        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+        let scope = format!("public-storage-smoke-{sequence}");
+        let path = std::env::temp_dir().join(format!(
+            "cells-public-storage-smoke-{}-{sequence}.sqlite",
+            std::process::id(),
+        ));
+        open(&scope, path.to_str().expect("temporary path is UTF-8"))
+            .expect("open smoke database");
+
+        put(&scope, "committed", r#"{"value":1}"#);
+        assert_eq!(get(&scope, "committed").as_deref(), Some(r#"{"value":1}"#));
+
+        transaction_control(&scope, "start", false, "unused")
+            .expect("start transaction");
+        put(&scope, "rolled-back", r#"{"value":2}"#);
+        transaction_control(&scope, "rollback", false, "unused")
+            .expect("roll back transaction");
+        assert_eq!(get(&scope, "rolled-back"), None);
+
+        let (cursor, columns, row, _, _) =
+            sql_cursor_start(&scope, "SELECT 42 AS value", &[])
+                .expect("execute smoke query");
+        assert_eq!(columns, vec!["value"]);
+        assert_eq!(row, Some(vec![serde_json::json!(42)]));
+        assert_ne!(cursor, 0);
+        assert_eq!(sql_cursor_next(cursor).expect("finish cursor").0, None);
+
+        close(&scope);
+        let _ = std::fs::remove_file(&path);
+        let path = path.to_string_lossy();
+        let _ = std::fs::remove_file(format!("{path}-wal"));
+        let _ = std::fs::remove_file(format!("{path}-shm"));
+    }
+}
+
+#[cfg(all(test, feature = "private-tests"))]
+mod private_actor_cache_tests {
+    include!(env!("CELLS_PRIVATE_ACTOR_CACHE_TESTS"));
+}
+
+#[cfg(all(test, feature = "private-tests"))]
+mod private_actor_sqlite_tests {
+    include!(env!("CELLS_PRIVATE_ACTOR_SQLITE_TESTS"));
+}
