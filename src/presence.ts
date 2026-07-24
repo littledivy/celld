@@ -11,11 +11,23 @@ interface NodeSession {
   updatedAt: number;
   serving: boolean;
   ownedCells: number;
+  leaseActive: boolean;
+  leaseActiveCells: number;
+  leaseActiveMs: number;
+  leaseClassAWrites: number;
+  leaseClassBReads: number;
 }
 
 interface PresenceMessage {
   serving?: unknown;
   owned_cells?: unknown;
+  lease?: {
+    active?: unknown;
+    active_cells?: unknown;
+    active_ms?: unknown;
+    class_a_writes?: unknown;
+    class_b_reads?: unknown;
+  };
 }
 
 export class FleetPresence {
@@ -62,16 +74,36 @@ export class FleetPresence {
       return;
     }
     const serving = typeof update.serving === "boolean" ? update.serving : current.serving;
-    const ownedCells = Number.isSafeInteger(update.owned_cells) &&
-        Number(update.owned_cells) >= 0 &&
-        Number(update.owned_cells) <= 1_000_000
-      ? Number(update.owned_cells)
-      : current.ownedCells;
+    const ownedCells = boundedCounter(update.owned_cells, current.ownedCells, 1_000_000);
+    const lease = update.lease ?? {};
     socket.serializeAttachment(
       {
         ...current,
         serving,
         ownedCells,
+        leaseActive: typeof lease.active === "boolean"
+          ? lease.active
+          : current.leaseActive ?? false,
+        leaseActiveCells: boundedCounter(
+          lease.active_cells,
+          current.leaseActiveCells ?? 0,
+          1_000_000,
+        ),
+        leaseActiveMs: boundedCounter(
+          lease.active_ms,
+          current.leaseActiveMs ?? 0,
+          Number.MAX_SAFE_INTEGER,
+        ),
+        leaseClassAWrites: boundedCounter(
+          lease.class_a_writes,
+          current.leaseClassAWrites ?? 0,
+          Number.MAX_SAFE_INTEGER,
+        ),
+        leaseClassBReads: boundedCounter(
+          lease.class_b_reads,
+          current.leaseClassBReads ?? 0,
+          Number.MAX_SAFE_INTEGER,
+        ),
         updatedAt: Date.now(),
       } satisfies NodeSession,
     );
@@ -92,6 +124,14 @@ export class FleetPresence {
     return this.state.getWebSockets()
       .map((socket) => socket.deserializeAttachment() as NodeSession | null)
       .filter((node): node is NodeSession => node !== null)
+      .map((node) => ({
+        ...node,
+        leaseActive: node.leaseActive ?? false,
+        leaseActiveCells: node.leaseActiveCells ?? 0,
+        leaseActiveMs: node.leaseActiveMs ?? 0,
+        leaseClassAWrites: node.leaseClassAWrites ?? 0,
+        leaseClassBReads: node.leaseClassBReads ?? 0,
+      }))
       .sort((left, right) => left.nodeSessionId.localeCompare(right.nodeSessionId));
   }
 
@@ -130,7 +170,20 @@ function decodeNode(headers: Headers): NodeSession {
     updatedAt: now,
     serving: false,
     ownedCells: 0,
+    leaseActive: false,
+    leaseActiveCells: 0,
+    leaseActiveMs: 0,
+    leaseClassAWrites: 0,
+    leaseClassBReads: 0,
   };
+}
+
+function boundedCounter(value: unknown, fallback: number, maximum: number): number {
+  return Number.isSafeInteger(value) &&
+      Number(value) >= 0 &&
+      Number(value) <= maximum
+    ? Number(value)
+    : fallback;
 }
 
 function requiredHeader(headers: Headers, name: string, max: number): string {

@@ -127,7 +127,14 @@ interface StoredObject {
   etag: string;
 }
 
-function managedBucket(source: string): {
+function managedBucket(
+  source: string,
+  options: {
+    doClasses?: string[];
+    sqliteClasses?: string[];
+    rawMetadata?: Record<string, unknown>;
+  } = {},
+): {
   server: Deno.HttpServer;
   requests: RecordedRequest[];
 } {
@@ -154,14 +161,14 @@ function managedBucket(source: string): {
       version: "v1",
       script_name: "hello",
       main_module: "index.js",
-      do_classes: [],
-      sqlite_classes: [],
+      do_classes: options.doClasses ?? [],
+      sqlite_classes: options.sqliteClasses ?? [],
       modules: [{
         name: "index.js",
         bytes: encoder.encode(source).byteLength,
         sha256: "integration-fixture",
       }],
-      raw_metadata: {},
+      raw_metadata: options.rawMetadata ?? {},
     }),
   );
   put("deploy/hello/v1/index.js", source);
@@ -175,6 +182,21 @@ function managedBucket(source: string): {
       (url.pathname === "/managed-test" || url.pathname === "/managed-test/")
     ) {
       return new Response(null, { status: 200 });
+    }
+    if (
+      request.method === "GET" &&
+      url.pathname === "/managed-test/" &&
+      url.searchParams.get("list-type") === "2"
+    ) {
+      const prefix = url.searchParams.get("prefix") ?? "";
+      return new Response(
+        `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>managed-test</Name><Prefix>${prefix}</Prefix><KeyCount>0</KeyCount>
+  <MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>
+</ListBucketResult>`,
+        { headers: { "Content-Type": "application/xml" } },
+      );
     }
     const prefix = "/managed-test/";
     if (!url.pathname.startsWith(prefix)) {
@@ -240,6 +262,37 @@ async function waitForManagedNodes(expectedBody: string, count: number): Promise
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error(`only found ${count - 1} or fewer managed nodes before timeout`);
+}
+
+async function listeningDemoPorts(): Promise<Set<number>> {
+  const open = new Set<number>();
+  await Promise.all(
+    Array.from({ length: 100 }, async (_, offset) => {
+      const port = 8080 + offset;
+      try {
+        const connection = await Deno.connect({
+          hostname: "127.0.0.1",
+          port,
+        });
+        connection.close();
+        open.add(port);
+      } catch {
+        // Not listening.
+      }
+    }),
+  );
+  return open;
+}
+
+async function waitForNewDemoPort(existing: Set<number>): Promise<number> {
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    const current = await listeningDemoPorts();
+    const port = [...current].find((candidate) => !existing.has(candidate));
+    if (port !== undefined) return port;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error("managed node did not open a new demo port");
 }
 
 async function twoCachedManagedNodesStartWhileControlIsUnavailable(): Promise<void> {
@@ -328,6 +381,128 @@ async function twoCachedManagedNodesStartWhileControlIsUnavailable(): Promise<vo
   }
 }
 
+async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
+  const responseBody = `lazy-cell-${crypto.randomUUID()}`;
+  const source = `
+    export class TestObject {
+      fetch() { return new Response(${JSON.stringify(responseBody)}); }
+    }
+    export default {
+      fetch(request, env) { return env.OBJECT.getByName("demo").fetch(request); }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const controlRequests: RecordedRequest[] = [];
+  const control = localServer((request) => {
+    controlRequests.push({
+      method: request.method,
+      pathname: new URL(request.url).pathname,
+    });
+    return new Response(null, { status: 503 });
+  });
+  const configDirectory = await Deno.makeTempDir({ prefix: "cells-lazy-mode-" });
+  const runtimeDirectory = await Deno.makeTempDir({ prefix: "cells-lazy-runtime-" });
+  await Deno.writeTextFile(
+    `${configDirectory}/cloud.json`,
+    JSON.stringify({
+      version: 1,
+      installation_id: "inst_lazy_integration",
+      installation_token: "installation-secret",
+      fleet_id: "fleet-lazy-integration",
+      environment_id: "environment-lazy-integration",
+      control_url: origin(control),
+      environment: "prod",
+      script_name: "hello",
+      storage: {
+        bucket: "managed-test",
+        endpoint: origin(bucket.server),
+        region: "auto",
+        access_key_id: "managed-access",
+        secret_access_key: "managed-secret",
+      },
+    }),
+  );
+  const existingPorts = await listeningDemoPorts();
+  const child = new Deno.Command(binary, {
+    env: {
+      CELLD_CONFIG_DIR: configDirectory,
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: "true",
+      CELLS_WORKERS: "1",
+      CELLS_TTL_MS: "3000",
+      CELLS_IDLE_EVICT_S: "1",
+      CELLS_LEASE_LINGER_MS: "0",
+      CELLS_LAZY_NODE_LEASE: "on",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+
+  try {
+    const port = await waitForNewDemoPort(existingPorts);
+    const controlDeadline = Date.now() + 5_000;
+    while (controlRequests.length === 0 && Date.now() < controlDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    const nodeLeaseWrites = () =>
+      bucket.requests.filter((request) =>
+        request.method === "PUT" && request.pathname.includes("/nodes/")
+      ).length;
+    assert.equal(
+      nodeLeaseWrites(),
+      0,
+      "an idle lazy node must not acquire an authoritative node lease",
+    );
+
+    const response = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(await response.text(), responseBody);
+    assert.ok(
+      nodeLeaseWrites() >= 1,
+      "first cell activation must acquire a node lease before serving",
+    );
+
+    const deadline = Date.now() + 20_000;
+    let previous = -1;
+    let unchangedSince = Date.now();
+    while (Date.now() < deadline) {
+      const current = nodeLeaseWrites();
+      if (current !== previous) {
+        previous = current;
+        unchangedSince = Date.now();
+      } else if (current > 0 && Date.now() - unchangedSince >= 4_000) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    const releasedCount = nodeLeaseWrites();
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    assert.equal(
+      nodeLeaseWrites(),
+      releasedCount,
+      "lease writes must stop after the final idle cell is durably hibernated",
+    );
+  } finally {
+    await stop(
+      [child],
+      [control, bucket.server],
+      [configDirectory, runtimeDirectory],
+    );
+  }
+}
+
 await standaloneNeverContactsControlPlane();
 await twoCachedManagedNodesStartWhileControlIsUnavailable();
+await lazyIdleNodeStopsAuthoritativeLeaseWrites();
 console.log("CMCP/standalone runtime mode matrix passed");

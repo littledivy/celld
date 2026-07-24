@@ -309,12 +309,18 @@ function nodesView(fleet: FleetSummary): string {
       <div><strong>${escapeHtml(node.nodeSessionId)}</strong>
         <small>${
     escapeHtml(installationName.get(node.installationId) ?? node.installationId)
+  } · lease A ${node.leaseClassAWrites} / B ${node.leaseClassBReads} · ${
+    formatDuration(node.leaseActiveMs)
   }</small>
       </div>
       <span class="good">Connected</span>
       <span>Not probed</span>
       <span>${node.serving ? "Reported serving" : "Not reported serving"}</span>
-      <span>Read from bucket for routing</span>
+      <span>${
+    node.leaseActive
+      ? `Reported active (${node.leaseActiveCells} cells); bucket authoritative`
+      : "No active lease reported; bucket authoritative"
+  }</span>
       <time>${escapeHtml(formatDate(node.updatedAt))}</time>
     </div>`).join("");
   return `<section>
@@ -420,6 +426,12 @@ function deploymentHistory(
       </div>`).join("")
   }
   </div>`;
+}
+
+function formatDuration(milliseconds: number): string {
+  if (milliseconds < 60_000) return `${Math.floor(milliseconds / 1_000)}s lease time`;
+  if (milliseconds < 3_600_000) return `${Math.floor(milliseconds / 60_000)}m lease time`;
+  return `${(milliseconds / 3_600_000).toFixed(1)}h lease time`;
 }
 
 function shell(title: string, user: SessionUser | null, content: string): string {

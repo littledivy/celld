@@ -82,6 +82,11 @@ export interface FleetSummary {
     updatedAt: number;
     serving: boolean;
     ownedCells: number;
+    leaseActive: boolean;
+    leaseActiveCells: number;
+    leaseActiveMs: number;
+    leaseClassAWrites: number;
+    leaseClassBReads: number;
   }>;
   environments: Array<{
     id: string;

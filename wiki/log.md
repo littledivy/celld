@@ -2428,3 +2428,12 @@
   registry insertion, and node-lease release follows only successful durable
   hibernation. The private gate passes 187 tests and 300,000 simulator
   schedules; lazy remains off pending fault injection and benchmarks.
+- 2026-07-24 (Lease-cost instrumentation) Added lifecycle-local counters for
+  active lease milliseconds, Class A lease writes, and Class B lease reads.
+  They update only on lease operations, travel over the existing advisory
+  fleet socket, and appear on Nodes beside the explicit bucket-authority
+  status. Extended the process/network matrix to prove an experimental lazy
+  node makes zero idle lease writes, acquires before serving its first Durable
+  Object request, and stops renewal writes after durable final-cell
+  hibernation. Persistent per-fleet aggregation and performance measurement
+  remain release gates.

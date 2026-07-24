@@ -571,7 +571,11 @@ Remove open-ended idle R2 write cost without moving safety into CMCP.
   scheduler; lazy mode pins host-held WebSockets; restore precedes registry
   insertion; and the lease reference is released only after successful durable
   hibernation. Fault-injection and performance gates remain open.
-- [ ] Measure active lease hours and R2 operations per managed fleet.
+- [x] Instrument each node's active lease time plus node-lease Class A writes
+  and Class B reads, report them over the existing advisory fleet socket, and
+  expose them on Nodes without adding request-path telemetry.
+- [ ] Aggregate and persist the per-node lease measurements into a
+  replay-safe per-fleet operational series.
 - [x] Ship the lifecycle manager behind an off-by-default switch; first record
   proposed acquire/release decisions in shadow mode while the existing lease
   remains continuously held. `CELLS_LAZY_NODE_LEASE=shadow` observes and
@@ -589,6 +593,12 @@ Remove open-ended idle R2 write cost without moving safety into CMCP.
 - The deterministic simulator preserves the one-writer invariant.
 - Request-path throughput, latency, and RSS remain inside the accepted
   baseline, and idle-node Class A operations fall as predicted.
+
+The black-box private matrix now proves the first activation boundary and idle
+operation shape with `CELLS_LAZY_NODE_LEASE=on`: zero node-lease writes before
+the first cell request, at least one acquisition write before that request is
+served, and no further renewal writes after the final cell hibernates. This is
+necessary but not sufficient to enable the mode by default.
 
 ## Milestone 7 — bounded free managed storage
 

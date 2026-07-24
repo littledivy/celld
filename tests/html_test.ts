@@ -83,6 +83,11 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
       updatedAt: 2,
       serving: true,
       ownedCells: 1,
+      leaseActive: true,
+      leaseActiveCells: 1,
+      leaseActiveMs: 1_000,
+      leaseClassAWrites: 2,
+      leaseClassBReads: 1,
     }],
     environments: [{
       id: "environment-1",
@@ -102,7 +107,8 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
 
   const nodes = consolePage(user, fleet, "deploy-token", false, "nodes");
   assert.match(nodes, /Peer reachability needs a direct signed probe/);
-  assert.match(nodes, /Read from bucket for routing/);
+  assert.match(nodes, /Reported active \(1 cells\); bucket authoritative/);
+  assert.match(nodes, /lease A 2 \/ B 1/);
   assert.doesNotMatch(nodes, /Nodes \(planned\)/);
 
   const storage = consolePage(user, fleet, "deploy-token", false, "storage");
