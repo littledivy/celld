@@ -4097,6 +4097,7 @@ fn install_prelude(scope: &mut v8::PinScope) -> Result<()> {
             "text_encoding_streams.js",
             include_str!("../prelude/text_encoding_streams.js"),
         ),
+        ("node_assert.js", include_str!("../prelude/node_assert.js")),
     ];
     for (name, src) in PRELUDE {
         let code = v8::String::new(scope, src).unwrap();
@@ -6035,6 +6036,148 @@ mod smoke_tests {
         let _ = std::fs::remove_file(format!("{path}-wal"));
         let _ = std::fs::remove_file(format!("{path}-shm"));
     }
+
+    /// `node:assert` must actually throw. Before it was implemented, the
+    /// module resolved to the `__nodeStub` pass-through proxy, so every
+    /// assertion silently succeeded — any conformance suite importing it
+    /// (all of Workerd's Web-platform tests do) would have passed vacuously.
+    /// Each case records "pass" (no throw), "assert" (AssertionError), or
+    /// "error" (some other throw).
+    #[test]
+    fn node_assert_enforces_assertions() {
+        init_engine_for_tests();
+        asyncrt::init();
+        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+        let scope = format!("AssertDO:{sequence}");
+        let path = std::env::temp_dir().join(format!(
+            "cells-assert-{}-{sequence}.sqlite",
+            std::process::id(),
+        ));
+        storage::open(&scope, path.to_str().expect("temporary path is UTF-8"))
+            .expect("open assert database");
+        let script = r#"
+          import assert, {
+            strictEqual, notStrictEqual, deepStrictEqual, ok, throws,
+            rejects, match, fail, AssertionError,
+          } from "node:assert";
+          const check = async (f) => {
+            try { await f(); return "pass"; } catch (e) {
+              return e instanceof AssertionError || e.name === "AssertionError"
+                ? "assert" : "error";
+            }
+          };
+          export class AssertDO {
+            constructor(ctx) { this.ctx = ctx; }
+            async run() {
+              const r = {};
+              // Must PASS.
+              r.okTrue = await check(() => ok(1));
+              r.strictSame = await check(() => strictEqual("a", "a"));
+              r.nanIsNan = await check(() => strictEqual(NaN, NaN));
+              r.notStrict = await check(() => notStrictEqual(1, 2));
+              r.deepNested = await check(() =>
+                deepStrictEqual({ a: [1, { b: 2 }] }, { a: [1, { b: 2 }] }));
+              r.deepMap = await check(() =>
+                deepStrictEqual(new Map([["a", 1]]), new Map([["a", 1]])));
+              r.deepSetUnordered = await check(() =>
+                deepStrictEqual(new Set([1, 2]), new Set([2, 1])));
+              r.deepDate = await check(() =>
+                deepStrictEqual(new Date(5), new Date(5)));
+              r.deepBytes = await check(() =>
+                deepStrictEqual(new Uint8Array([1, 2]), new Uint8Array([1, 2])));
+              r.deepRegExp = await check(() => deepStrictEqual(/x/g, /x/g));
+              r.throwsCtor = await check(() =>
+                throws(() => { throw new TypeError("boom"); }, TypeError));
+              r.throwsShape = await check(() =>
+                throws(() => { throw new Error("boom"); }, { message: "boom" }));
+              r.rejectsThrown = await check(() =>
+                rejects(async () => { throw new Error("x"); }));
+              r.matchHit = await check(() => match("hello", /ell/));
+              r.assertTrue = await check(() => assert(true));
+              // Must FAIL with AssertionError.
+              r.okFalse = await check(() => ok(0));
+              r.strictDiff = await check(() => strictEqual(1, 2));
+              r.signedZero = await check(() => strictEqual(0, -0));
+              r.strictTypes = await check(() => strictEqual(1, "1"));
+              r.deepValueDiff = await check(() =>
+                deepStrictEqual({ a: 1 }, { a: 2 }));
+              r.deepTypeCoerce = await check(() =>
+                deepStrictEqual({ a: 1 }, { a: "1" }));
+              r.deepExtraKey = await check(() =>
+                deepStrictEqual({ a: 1 }, { a: 1, b: 2 }));
+              r.deepMapDiff = await check(() =>
+                deepStrictEqual(new Map([["a", 1]]), new Map([["a", 2]])));
+              r.deepBytesDiff = await check(() =>
+                deepStrictEqual(new Uint8Array([1, 2]), new Uint8Array([1, 3])));
+              r.deepDateDiff = await check(() =>
+                deepStrictEqual(new Date(5), new Date(6)));
+              r.throwsNothing = await check(() => throws(() => {}));
+              r.rejectsResolved = await check(() => rejects(async () => 1));
+              r.matchMiss = await check(() => match("hello", /zzz/));
+              r.failAlways = await check(() => fail("nope"));
+              r.assertFalse = await check(() => assert(false));
+              // A non-assertion throw must surface unchanged, and a `throws`
+              // whose matcher does not match must rethrow the original.
+              r.throwsWrongCtor = await check(() =>
+                throws(() => { throw new TypeError("x"); }, RangeError));
+              // Circular structures must terminate rather than recurse away.
+              const a = { v: 1 }; a.self = a;
+              const b = { v: 1 }; b.self = b;
+              r.deepCircular = await check(() => deepStrictEqual(a, b));
+              return r;
+            }
+          }
+          export default { fetch() { return new Response("ok"); } };
+        "#;
+        let mut worker = Worker::load(
+            script,
+            "assert-script",
+            &["AssertDO".to_string()],
+            &[("NS".to_string(), "AssertDO".to_string())],
+            &[],
+            None,
+            &[],
+            std::slice::from_ref(&scope),
+            "test-node",
+            &[],
+            false,
+        )
+        .expect("load assert worker");
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        let raw = worker
+            .dispatch_rpc(&scope, "run", "[]", &receiver)
+            .expect("dispatch assert RPC");
+        let got: serde_json::Value =
+            serde_json::from_str(&raw).expect("assert result is JSON");
+
+        let passes = [
+            "okTrue", "strictSame", "nanIsNan", "notStrict", "deepNested",
+            "deepMap", "deepSetUnordered", "deepDate", "deepBytes",
+            "deepRegExp", "throwsCtor", "throwsShape", "rejectsThrown",
+            "matchHit", "assertTrue", "deepCircular",
+        ];
+        let failures = [
+            "okFalse", "strictDiff", "signedZero", "strictTypes",
+            "deepValueDiff", "deepTypeCoerce", "deepExtraKey", "deepMapDiff",
+            "deepBytesDiff", "deepDateDiff", "throwsNothing",
+            "rejectsResolved", "matchMiss", "failAlways", "assertFalse",
+        ];
+        for key in passes {
+            assert_eq!(got[key], "pass", "{key} should not have thrown");
+        }
+        for key in failures {
+            assert_eq!(got[key], "assert", "{key} should be an AssertionError");
+        }
+        // The original TypeError propagates; it is not swallowed or reshaped.
+        assert_eq!(got["throwsWrongCtor"], "error");
+
+        drop(worker);
+        storage::close(&scope);
+        let _ = std::fs::remove_file(&path);
+        let path = path.to_string_lossy();
+        let _ = std::fs::remove_file(format!("{path}-wal"));
+        let _ = std::fs::remove_file(format!("{path}-shm"));
+    }
 }
 
 #[cfg(all(test, feature = "private-tests"))]
@@ -6316,6 +6459,9 @@ fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String
     let buffer = matches!(spec, "buffer" | "node:buffer");
     let crypto = matches!(spec, "crypto" | "node:crypto");
     let zlib = matches!(spec, "zlib" | "node:zlib");
+    let assert = matches!(spec, "assert" | "node:assert");
+    let assert_strict =
+        matches!(spec, "assert/strict" | "node:assert/strict");
     let base = if cf {
         "globalThis.__cf"
     } else if fs {
@@ -6328,6 +6474,10 @@ fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String
         "globalThis.__cryptoModule"
     } else if zlib {
         "globalThis.__zlibModule"
+    } else if assert {
+        "globalThis.__assertModule"
+    } else if assert_strict {
+        "globalThis.__assertStrictModule"
     } else {
         "globalThis.__nodeStub"
     };
@@ -6337,7 +6487,9 @@ fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String
             out.push_str(&format!("export default {base};\n"));
         } else if cf && matches!(n.as_str(), "DurableObject" | "RpcTarget" | "env" | "exports") {
             out.push_str(&format!("export const {n} = globalThis.__cf.{n};\n"));
-        } else if cf || fs || async_hooks || buffer || crypto || zlib {
+        } else if cf || fs || async_hooks || buffer || crypto || zlib || assert
+            || assert_strict
+        {
             out.push_str(&format!("export const {n} = {base}.{n};\n"));
         } else {
             out.push_str(&format!("export const {n} = globalThis.__nodeStub;\n"));
