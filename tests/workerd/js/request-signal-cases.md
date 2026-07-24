@@ -73,3 +73,32 @@ appending controllers. Host-dispatched streams record controllers on the
 existing response bridge and do not add that wrapper. Host stream reads carry
 a cancellation watch so an in-flight read can be interrupted instead of
 pinning its receiver. None of these allocations occur for buffered responses.
+
+## Suite port status (in progress)
+
+`request-signal-enabled.js` is vendored and wired in `web_platform.rs` as
+`workerd_request_signal_suite_runs_through_raw_v8`, but marked `#[ignore]`: it
+currently **hangs** rather than failing, and a hanging test is worse than an
+absent one. Run it explicitly with `--ignored` when picking this back up.
+
+It binds `AbortTracker` as a Durable Object plus `Server`/`OtherServer` as
+service bindings with entrypoints and `defaultExport` as a plain service
+binding — all targeting the suite itself, so they exercise the same-script
+path.
+
+Getting this far fixed four real defects:
+
+- `env.NAME.fetch()` on an entrypoint-bound binding invoked the module's
+  default export instead of the entrypoint's own handler (a runtime bug, fixed
+  in cells).
+- The harness runner passed `{}` as `env`, so every suite's `env.X` was
+  undefined.
+- The harness had two routers over one table with different lookup rules, so a
+  per-class wildcard route resolved for `fetch()` and failed for RPC.
+- Durable Object databases were opened on a helper thread, which is invisible
+  to the isolate because the storage registry is thread-local.
+
+Remaining: the run hangs. The suite tests client-disconnect semantics and this
+harness has no real client, so the likely cause is a group awaiting an abort
+that never arrives, not failing fast because the handler budget is 300s. That
+is a theory, not a diagnosis — instrument per group before assuming.

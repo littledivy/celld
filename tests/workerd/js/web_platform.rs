@@ -464,6 +464,37 @@ const STREAMS_JS_KNOWN_FAILURES: &[&str] = &[
     "writerDoubleClose",
 ];
 
+#[test]
+#[ignore = "hangs: see request-signal-cases.md"]
+fn workerd_request_signal_suite_runs_through_raw_v8() {
+    // Mirrors request-signal-enabled.wd-test: an AbortTracker Durable Object
+    // plus Server/OtherServer bound as service bindings with entrypoints, and
+    // defaultExport bound to the module's own default handler. All targets are
+    // the suite itself, so they exercise the same-script path.
+    let results = run_suite_with(
+        include_str!("request-signal-enabled.js"),
+        SuiteBindings {
+            do_classes: vec!["AbortTracker".to_string()],
+            do_bindings: vec![
+                ("AbortTracker".to_string(), "AbortTracker".to_string()),
+            ],
+            services: vec![
+                ("Server".to_string(), SUITE_SCRIPT.to_string(),
+                    Some("Server".to_string())),
+                ("OtherServer".to_string(), SUITE_SCRIPT.to_string(),
+                    Some("OtherServer".to_string())),
+                ("defaultExport".to_string(), SUITE_SCRIPT.to_string(), None),
+            ],
+            do_instances: vec![
+                ("AbortTracker".to_string(), "AbortTracker".to_string()),
+            ],
+        },
+    );
+    check_suite(&results, REQUEST_SIGNAL_KNOWN_FAILURES);
+}
+
+const REQUEST_SIGNAL_KNOWN_FAILURES: &[&str] = &[];
+
 /// `urlPattern*` need the `URLPattern` global, which Cells does not implement.
 /// `urlConstructorTests` runs the whole WPT URL corpus and stops at the first
 /// mismatch: input `C|/` against base `file://host/dir/file` should keep the
