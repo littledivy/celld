@@ -1139,6 +1139,7 @@ pub fn transaction_control(
     if let Some(error) = sql_critical_error(scope) {
         return match action {
             "rollback" => Ok(()),
+            "rollback_explicit" => Err(error),
             "commit" => {
                 Err("Cannot commit transaction due to an earlier SQL critical error".to_string())
             }
@@ -1160,7 +1161,11 @@ pub fn transaction_control(
                 ("commit", false) => "COMMIT".to_string(),
                 ("commit", true) => format!("RELEASE {savepoint}"),
                 ("rollback", false) => "ROLLBACK".to_string(),
+                ("rollback_explicit", false) => "ROLLBACK".to_string(),
                 ("rollback", true) => {
+                    format!("ROLLBACK TO {savepoint}; RELEASE {savepoint}")
+                }
+                ("rollback_explicit", true) => {
                     format!("ROLLBACK TO {savepoint}; RELEASE {savepoint}")
                 }
                 _ => return Err("invalid storage transaction action".to_string()),

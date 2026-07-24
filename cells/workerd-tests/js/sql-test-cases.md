@@ -80,8 +80,11 @@ Upstream:
 - [x] critical `SQLITE_FULL` auto-rollback poisons the live actor, rejects the
   enclosing event even when caught, blocks later SQL, preserves synchronous
   commit/rollback error precedence, and resets only when the database reopens.
-- [ ] remaining critical-error variants: async `txn.rollback()`, commit-time
-  failures, `SQLITE_IOERR`, `SQLITE_NOMEM`, and `SQLITE_INTERRUPT` injection.
+- [x] explicit async/sync `txn.rollback()` resolves with the callback value,
+  unwinds nested writes, and preserves a critical error when SQLite has already
+  destroyed the transaction.
+- [ ] remaining critical-error variants: commit-time failures, `SQLITE_IOERR`,
+  `SQLITE_NOMEM`, and `SQLITE_INTERRUPT` injection.
 - [x] request bodies are real `ReadableStream` instances and can pipe through
   `TextDecoderStream` into `ingest()` in bounded 64 KiB JS chunks; the runtime
   test forces a four-byte UTF-8 character across a chunk boundary.

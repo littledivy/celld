@@ -186,8 +186,10 @@ small companion/tail modules used exclusively by that suite.
   now poisons the live actor: later SQL and the enclosing event fail with the
   original critical error, synchronous transaction cleanup does not mask it,
   and reopening the database clears the poison after the rollback is verified.
-  Async manual rollback and injected `IOERR`/`NOMEM`/`INTERRUPT` cases remain.
-  See
+  Explicit async/sync `txn.rollback()` also unwinds nested writes while
+  preserving callback return values, and a manual rollback after an automatic
+  critical rollback preserves the original failure. Injected
+  `IOERR`/`NOMEM`/`INTERRUPT` and commit-time failure cases remain. See
   [`../workerd-tests/js/sql-test-cases.md`](../workerd-tests/js/sql-test-cases.md).
 - [x] `src/workerd/api/tests/sql-restrict-names-test.{wd-test,js}` — SQLite's
   authorizer rejects reserved `_cf_` tables, views, indexes, triggers, and

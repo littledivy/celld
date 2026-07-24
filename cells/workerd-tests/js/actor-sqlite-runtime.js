@@ -991,6 +991,67 @@ export class RuntimeStorageDO {
     ).toArray().map((row) => row.id);
   }
 
+  async exerciseSqlManualRollback() {
+    const storage = this.ctx.storage;
+    const sql = storage.sql;
+    sql.exec("CREATE TABLE sql_manual_rollback(id INTEGER)");
+    sql.exec("INSERT INTO sql_manual_rollback VALUES (1)");
+
+    const result = await storage.transaction(async (transaction) => {
+      sql.exec("INSERT INTO sql_manual_rollback VALUES (2)");
+      await transaction.transaction(async () => {
+        sql.exec("INSERT INTO sql_manual_rollback VALUES (3)");
+      });
+      transaction.rollback();
+      return "rolled back";
+    });
+    const syncResult = storage.transactionSync((transaction) => {
+      sql.exec("INSERT INTO sql_manual_rollback VALUES (4)");
+      transaction.rollback();
+      return "sync rolled back";
+    });
+    return {
+      result,
+      syncResult,
+      ids: sql.exec(
+        "SELECT id FROM sql_manual_rollback ORDER BY id",
+      ).toArray().map((row) => row.id),
+    };
+  }
+
+  async exerciseSqlCriticalFullAsyncRollback() {
+    const storage = this.ctx.storage;
+    const sql = storage.sql;
+    sql.exec("CREATE TABLE sql_critical_async(id INTEGER, value TEXT)");
+    sql.exec("INSERT INTO sql_critical_async VALUES (1, 'committed')");
+    sql.setMaxPageCountForTest(10);
+
+    let transactionError = "";
+    try {
+      await storage.transaction(async (transaction) => {
+        sql.exec("INSERT INTO sql_critical_async VALUES (2, 'rolled back')");
+        try {
+          sql.exec(
+            "INSERT INTO sql_critical_async VALUES (3, ?)",
+            "x".repeat(1000000),
+          );
+        } catch {}
+        transaction.rollback();
+      });
+    } catch (error) {
+      transactionError = error.message;
+    }
+    if (!transactionError.includes("database or disk is full"))
+      throw new Error("manual rollback did not preserve the critical error");
+    return "caught";
+  }
+
+  sqlCriticalAsyncIds() {
+    return this.ctx.storage.sql.exec(
+      "SELECT id FROM sql_critical_async ORDER BY id",
+    ).toArray().map((row) => row.id);
+  }
+
   exerciseSqlStatementCache() {
     const sql = this.ctx.storage.sql;
     const cacheState = (query) => {

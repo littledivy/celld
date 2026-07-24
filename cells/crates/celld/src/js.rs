@@ -3319,11 +3319,17 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         }
       }
       class DurableObjectStorage {
-        constructor(scope, transactionRoot = null, transactionDepth = 0) {
+        constructor(
+          scope,
+          transactionRoot = null,
+          transactionDepth = 0,
+          transactionControl = null,
+        ) {
           this._scope = scope;
           this.sql = new SqlStorage(scope);
           this._transactionRoot = transactionRoot || this;
           this._transactionDepth = transactionDepth;
+          this._transactionControl = transactionControl;
           if (!transactionRoot) {
             this._transactionSerial = 0;
             this._transactionTail = Promise.resolve();
@@ -3381,35 +3387,62 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             this._scope, "commit", this._transactionDepth > 0, savepoint,
           );
         }
-        _transactionRollback(savepoint) {
+        _transactionRollback(savepoint, explicit = false) {
           __storage_transaction_control(
-            this._scope, "rollback", this._transactionDepth > 0, savepoint,
+            this._scope,
+            explicit ? "rollback_explicit" : "rollback",
+            this._transactionDepth > 0,
+            savepoint,
           );
         }
-        _transactionView() {
+        _transactionView(transactionControl) {
           return new DurableObjectStorage(
-            this._scope, this._transactionRoot, this._transactionDepth + 1,
+            this._scope,
+            this._transactionRoot,
+            this._transactionDepth + 1,
+            transactionControl,
           );
+        }
+        rollback() {
+          const control = this._transactionControl;
+          if (!control)
+            throw new TypeError("rollback() must be called on a transaction");
+          if (!control.rolledBack) {
+            control.rollback();
+            control.rolledBack = true;
+          }
         }
         transactionSync(f) {
           const savepoint = this._transactionStart();
+          const control = {
+            rolledBack: false,
+            rollback: () => this._transactionRollback(savepoint, true),
+          };
           try {
-            const value = f(this._transactionView());
-            this._transactionCommit(savepoint);
+            const value = f(this._transactionView(control));
+            if (!control.rolledBack) this._transactionCommit(savepoint);
             return value;
           } catch (error) {
-            try { this._transactionRollback(savepoint); } catch {}
+            if (!control.rolledBack) {
+              try { this._transactionRollback(savepoint); } catch {}
+            }
             throw error;
           }
         }
         async _runTransaction(f) {
           const savepoint = this._transactionStart();
+          const control = {
+            rolledBack: false,
+            rollback: () => this._transactionRollback(savepoint, true),
+          };
           try {
-            const value = await f(this._transactionView());
-            this._transactionCommit(savepoint);
+            const value = await f(this._transactionView(control));
+            if (!control.rolledBack) this._transactionCommit(savepoint);
             return value;
           } catch (error) {
-            try { this._transactionRollback(savepoint); } catch {}
+            if (!control.rolledBack) {
+              try { this._transactionRollback(savepoint); } catch {}
+            }
             throw error;
           }
         }

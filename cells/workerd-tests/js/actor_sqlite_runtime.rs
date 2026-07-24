@@ -776,6 +776,52 @@ fn workerd_sqlite_full_does_not_mask_explicit_rollback_error() {
 }
 
 #[test]
+fn workerd_async_transaction_can_explicitly_roll_back_nested_writes() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+    assert_eq!(
+        rpc(&mut worker, &database.scope, "exerciseSqlManualRollback"),
+        json!({
+            "result": "rolled back",
+            "syncResult": "sync rolled back",
+            "ids": [1],
+        }),
+    );
+}
+
+#[test]
+fn workerd_async_manual_rollback_preserves_critical_sql_error() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+    let (_sender, receiver) = std::sync::mpsc::channel();
+    let error = worker
+        .dispatch_rpc(
+            &database.scope,
+            "exerciseSqlCriticalFullAsyncRollback",
+            "[]",
+            &receiver,
+        )
+        .expect_err("critical SQL error breaks async rollback event");
+    assert!(
+        error.to_string().contains("database or disk is full"),
+        "{error:#}",
+    );
+
+    drop(worker);
+    storage::close(&database.scope);
+    storage::open(
+        &database.scope,
+        database.path.to_str().expect("temporary path is UTF-8"),
+    )
+    .expect("reopen database after async critical rollback");
+    let mut recovered = test_worker(&database.scope, false);
+    assert_eq!(
+        rpc(&mut recovered, &database.scope, "sqlCriticalAsyncIds"),
+        json!([1]),
+    );
+}
+
+#[test]
 fn workerd_sql_statement_cache_reuses_idle_queries_and_survives_schema_changes() {
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);
