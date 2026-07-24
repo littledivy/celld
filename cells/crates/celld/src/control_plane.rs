@@ -40,6 +40,8 @@ struct CloudConfig {
     #[serde(default)]
     storage: Option<ManagedStorageConfig>,
     #[serde(default)]
+    credential_handoff_id: Option<String>,
+    #[serde(default)]
     pending_claim: Option<PendingClaim>,
 }
 
@@ -85,6 +87,7 @@ struct PollClaimRequest<'a> {
 #[derive(Deserialize)]
 struct PollClaimResponse {
     status: String,
+    credential_handoff_id: Option<String>,
     instance_token: Option<String>,
     fleet_id: Option<String>,
     environment_id: Option<String>,
@@ -637,17 +640,14 @@ async fn connect(options: ConnectOptions, wait: bool) -> anyhow::Result<()> {
     connect_at_path(path, options, wait).await
 }
 
-async fn connect_at_path(
-    path: PathBuf,
-    options: ConnectOptions,
-    wait: bool,
-) -> anyhow::Result<()> {
+async fn connect_at_path(path: PathBuf, options: ConnectOptions, wait: bool) -> anyhow::Result<()> {
     let _lock = match try_acquire_enrollment_lock(&path).await? {
         Some(lock) => lock,
         None => wait_for_shared_enrollment(&path).await?,
     };
     let mut config = load_or_create_config(&path, &options)?;
     if config.installation_token.is_some() && config.storage.is_some() && !options.force {
+        retry_credential_handoff_ack(path.clone(), config.clone());
         info!(
             event = "control_plane_already_connected",
             installation_id = %config.installation_id,
@@ -663,6 +663,7 @@ async fn connect_at_path(
     config.installation_token = None;
     config.fleet_id = None;
     config.environment_id = None;
+    config.credential_handoff_id = None;
     config.pending_claim = None;
     save_config(&path, &config)?;
 
@@ -790,8 +791,29 @@ async fn wait_for_approval(
                 .context("activation response omitted storage secret key")?,
             session_token: result.session_token,
         });
+        config.credential_handoff_id = Some(
+            result
+                .credential_handoff_id
+                .context("activation response omitted credential handoff")?,
+        );
         config.pending_claim = None;
         save_config(&path, &config)?;
+        if let Some(handoff_id) = config.credential_handoff_id.clone() {
+            match acknowledge_credential_handoff(&client, &config, &handoff_id).await {
+                Ok(()) => {
+                    config.credential_handoff_id = None;
+                    save_config(&path, &config)?;
+                }
+                Err(error) => {
+                    info!(
+                        event = "control_plane_credential_ack_deferred",
+                        %error,
+                        "managed credential is saved; delivery acknowledgement will retry in the background"
+                    );
+                    retry_credential_handoff_ack(path.clone(), config.clone());
+                }
+            }
+        }
         info!(
             event = "control_plane_connected",
             installation_id = %config.installation_id,
@@ -848,10 +870,77 @@ fn load_or_create_config(path: &Path, options: &ConnectOptions) -> anyhow::Resul
         environment: options.environment.clone(),
         script_name: None,
         storage: None,
+        credential_handoff_id: None,
         pending_claim: None,
     };
     save_config(path, &config)?;
     Ok(config)
+}
+
+fn retry_credential_handoff_ack(path: PathBuf, config: CloudConfig) {
+    let Some(handoff_id) = config.credential_handoff_id.clone() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+        {
+            Ok(client) => client,
+            Err(_) => return,
+        };
+        if acknowledge_credential_handoff(&client, &config, &handoff_id)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let Ok(_lock) = acquire_enrollment_lock(&path).await else {
+            return;
+        };
+        let Ok(contents) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(mut current) = serde_json::from_str::<CloudConfig>(&contents) else {
+            return;
+        };
+        if current.credential_handoff_id.as_deref() != Some(&handoff_id) {
+            return;
+        }
+        current.credential_handoff_id = None;
+        if let Err(error) = save_config(&path, &current) {
+            warn!(
+                event = "control_plane_credential_ack_save_failed",
+                %error,
+                "credential delivery was acknowledged but the local marker could not be cleared"
+            );
+        }
+    });
+}
+
+async fn acknowledge_credential_handoff(
+    client: &reqwest::Client,
+    config: &CloudConfig,
+    handoff_id: &str,
+) -> anyhow::Result<()> {
+    let token = config
+        .installation_token
+        .as_deref()
+        .context("managed installation has no token")?;
+    let response = client
+        .post(format!("{}/api/agent/credentials/ack", config.control_url))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "handoff_id": handoff_id }))
+        .send()
+        .await
+        .context("acknowledge managed credential delivery")?;
+    if !response.status().is_success() {
+        return Err(anyhow!(
+            "credential acknowledgement returned {}",
+            response.status()
+        ));
+    }
+    Ok(())
 }
 
 fn save_config(path: &Path, config: &CloudConfig) -> anyhow::Result<()> {
@@ -1104,6 +1193,7 @@ mod tests {
                 secret_access_key: "storage-secret".to_string(),
                 session_token: None,
             }),
+            credential_handoff_id: Some("provision_pending_delivery".to_string()),
             pending_claim: None,
         };
         super::save_config(&path, &config).unwrap();
@@ -1122,7 +1212,14 @@ mod tests {
 
         let stored: super::CloudConfig =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(stored.installation_token.as_deref(), Some("installation-secret"));
+        assert_eq!(
+            stored.installation_token.as_deref(),
+            Some("installation-secret")
+        );
+        assert_eq!(
+            stored.credential_handoff_id.as_deref(),
+            Some("provision_pending_delivery")
+        );
         let _ = std::fs::remove_dir_all(directory);
     }
 }
