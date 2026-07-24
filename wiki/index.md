@@ -65,6 +65,10 @@ boundary and the fast-path performance rule.
 - [releases](releases.md) — private trusted-main gate, four-platform native
   builds, immutable R2 release layout, `edge`/`stable` promotion, installer,
   credentials, and first-release bootstrap.
+- [installation-and-updates](installation-and-updates.md) — operator-facing
+  install/update commands, default control-plane authentication, the
+  `--no-control-plane` standalone path, required bucket configuration, and the
+  private release/promotion runbook.
 - [workerd-durable-object-tests](workerd-durable-object-tests.md) — suite-level
   Apache-2.0 port checklist for Workerd's C++, JS, and Python Durable Object
   tests; intended to run through `cargo test` from a provenance-siloed

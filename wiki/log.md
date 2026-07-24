@@ -2190,3 +2190,15 @@
   new `actor-kv-cases.md` ledger; the `actor-kv-test-tail.js` instrumentation
   spans are recorded as a `[~]` observability gap (same one tracked for
   sync-kv-instrumentation). Full conformance suite green at **153 tests**.
+- 2026-07-24 (Install, startup, and update contract) Added
+  [[installation-and-updates]] after the first public R2 install exposed a
+  version-skew failure: the installer passed `connect` to a pre-command binary,
+  which silently fell through to daemon startup and emitted node-lease retry
+  warnings against implicit test defaults. Settled the boundary: the installer
+  only verifies and atomically replaces the executable; `celld` performs
+  blocking one-time Cells Cloud authentication by default and prints a
+  `/control/auth/<one-time-code>` URL; `celld --no-control-plane` is the
+  explicit standalone path; and runtime startup fails once when required
+  bucket configuration is absent. Documented stable/edge/exact-SHA installs,
+  the fifteen-minute hidden release gate, manual immediate dispatch, stable
+  promotion, and rerunning the installer as the update operation.

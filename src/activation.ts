@@ -9,6 +9,18 @@ const CLAIM_TTL_MS = 10 * 60 * 1000;
 const POLL_INTERVAL_SECONDS = 2;
 const INSTANCE_TOKEN_TTL_MS = 10 * 365 * 24 * 60 * 60 * 1000;
 const INSTANCE_ID_PATTERN = /^[A-Za-z0-9_-]{8,100}$/;
+const BROWSER_CODE_PATTERN = /^[A-Za-z0-9_-]{12,100}$/;
+
+export function browserClaimPath(code: string): string {
+  return `/control/auth/${encodeURIComponent(code)}`;
+}
+
+export function browserClaimCode(pathname: string): string | null {
+  const prefix = "/control/auth/";
+  if (!pathname.startsWith(prefix)) return null;
+  const code = pathname.slice(prefix.length);
+  return BROWSER_CODE_PATTERN.test(code) ? code : null;
+}
 
 interface CreateClaimBody {
   instance_id?: unknown;
@@ -122,8 +134,7 @@ export async function createInstanceClaim(request: Request, env: Env): Promise<R
     expiresAt,
   ).run();
 
-  const verificationUrl = new URL("/control/connect", request.url);
-  verificationUrl.searchParams.set("code", browserCode);
+  const verificationUrl = new URL(browserClaimPath(browserCode), request.url);
   logEvent("instance_claim_created", {
     claim_id: id,
     instance_id: instanceId,
@@ -133,7 +144,7 @@ export async function createInstanceClaim(request: Request, env: Env): Promise<R
 
   return json({
     device_code: deviceCode,
-    verification_uri: new URL("/control/connect", request.url).toString(),
+    verification_uri: new URL("/control/auth", request.url).toString(),
     verification_uri_complete: verificationUrl.toString(),
     expires_in: CLAIM_TTL_MS / 1000,
     interval: POLL_INTERVAL_SECONDS,

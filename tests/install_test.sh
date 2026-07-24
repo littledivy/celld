@@ -12,6 +12,9 @@ printf '%s\n' "$release_id" > "$fixture_root/channels/stable"
 payload="$test_root/celld"
 cat > "$payload" <<'EOF'
 #!/bin/sh
+if [ -n "${TEST_EXEC_MARKER:-}" ]; then
+  printf 'executed\n' > "$TEST_EXEC_MARKER"
+fi
 exit 0
 EOF
 chmod 755 "$payload"
@@ -89,13 +92,17 @@ run_case() {
   install_root="$test_root/install-$target"
   TEST_UNAME_SYSTEM="$system" \
     TEST_UNAME_MACHINE="$machine" \
-    TEST_RELEASE_ROOT="$fixture_root" \
+  TEST_RELEASE_ROOT="$fixture_root" \
+    TEST_EXEC_MARKER="$test_root/executed-$target" \
     PATH="$mock_bin:$PATH" \
     CELLD_RELEASES_URL="https://fixtures.invalid/releases" \
     CELLD_INSTALL_ROOT="$install_root" \
-    CELLD_NO_CONNECT=1 \
     sh landing/public/install.sh >/dev/null
   cmp "$payload" "$install_root/bin/celld"
+  if [ -e "$test_root/executed-$target" ]; then
+    echo "installer executed the installed binary for $target" >&2
+    exit 1
+  fi
 }
 
 run_case Darwin arm64 aarch64-apple-darwin
@@ -110,7 +117,6 @@ if TEST_UNAME_SYSTEM=Linux \
   PATH="$mock_bin:$PATH" \
   CELLD_RELEASES_URL="https://fixtures.invalid/releases" \
   CELLD_INSTALL_ROOT="$test_root/corrupt-install" \
-  CELLD_NO_CONNECT=1 \
   sh landing/public/install.sh >/dev/null 2>&1; then
   echo "installer accepted an artifact with the wrong checksum" >&2
   exit 1

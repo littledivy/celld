@@ -1,4 +1,4 @@
-import type { BrowserClaim, FleetSummary } from "./activation.ts";
+import { type BrowserClaim, browserClaimPath, type FleetSummary } from "./activation.ts";
 import type { SessionUser } from "./auth.ts";
 
 export function consolePage(
@@ -68,7 +68,7 @@ export function connectPage(
       ${claim.version ? `<div><dt>Version</dt><dd>${escapeHtml(claim.version)}</dd></div>` : ""}
     </dl>`;
   const action = user
-    ? `<form method="post" action="/control/connect">
+    ? `<form method="post" action="${browserClaimPath(claim.browserCode)}">
         <input type="hidden" name="code" value="${escapeAttribute(claim.browserCode)}">
         <label for="environment">Environment</label>
         <div class="field-row">
@@ -79,7 +79,7 @@ export function connectPage(
         <p class="hint">Lowercase letters, numbers, and hyphens. Defaults to <code>prod</code>.</p>
       </form>`
     : `<a class="button" href="/auth/google?return_to=${
-      encodeURIComponent(`/control/connect?code=${claim.browserCode}`)
+      encodeURIComponent(browserClaimPath(claim.browserCode))
     }">Continue with Google</a>`;
 
   return shell(

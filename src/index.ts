@@ -4,6 +4,7 @@ import { beginGoogleLogin, currentUser, finishGoogleLogin, logout } from "./auth
 import {
   approveInstanceClaim,
   browserClaim,
+  browserClaimCode,
   createInstanceClaim,
   fleetForUser,
   pollInstanceClaim,
@@ -28,6 +29,9 @@ export default {
 
 async function route(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
+  const pathClaimCode = browserClaimCode(url.pathname);
+  const legacyClaimCode = url.pathname === "/control/connect" ? url.searchParams.get("code") : null;
+  const claimCode = pathClaimCode ?? legacyClaimCode;
   const wranglerResponse = await handleWranglerRequest(request, env);
   if (wranglerResponse) return wranglerResponse;
   const agentResponse = await handleAgentRequest(request, env);
@@ -64,15 +68,18 @@ async function route(request: Request, env: Env): Promise<Response> {
     return await pollInstanceClaim(request, env);
   }
 
-  if (request.method === "GET" && url.pathname === "/control/connect") {
+  if (request.method === "GET" && claimCode) {
     const [user, claim] = await Promise.all([
       currentUser(request, env),
-      browserClaim(url.searchParams.get("code"), env),
+      browserClaim(claimCode, env),
     ]);
     return html(connectPage(user, claim));
   }
 
-  if (request.method === "POST" && url.pathname === "/control/connect") {
+  if (
+    request.method === "POST" &&
+    (pathClaimCode !== null || url.pathname === "/control/connect")
+  ) {
     const user = await currentUser(request, env);
     if (!user) {
       const returnTo = `${url.pathname}${url.search}`;

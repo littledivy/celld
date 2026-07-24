@@ -58,8 +58,9 @@ and can also be dispatched manually. It:
 4. runs `deno task check`, `deno task test`, the public Rust workspace tests,
    the private conformance corpus, strict private Clippy, and the deterministic
    simulator;
-5. builds and smoke-tests `celld --help` on native Linux x86-64, Linux ARM64,
-   macOS Apple Silicon, and macOS Intel runners;
+5. builds each binary on its native Linux x86-64, Linux ARM64, macOS Apple
+   Silicon, or macOS Intel runner and validates its executable format and
+   dynamic linkage without starting the daemon;
 6. packages deterministic gzip envelopes, recomputes all checksums centrally,
    and writes `release.json`;
 7. uploads the immutable release to R2 and advances `edge`.
@@ -128,19 +129,19 @@ not break the already-published Linux installer.
 | macOS Apple Silicon | `aarch64-apple-darwin` |
 | macOS Intel | `x86_64-apple-darwin` |
 
-The default is `stable`. Operators can select the tested tip or pin an exact
-release:
+The default is `stable`. Rerunning the command is how a user updates `celld`.
+Operators can select the tested tip or pin an exact release:
 
 ```sh
 curl -fsSL https://celld.dev/install.sh | CELLD_CHANNEL=edge sh
 curl -fsSL https://celld.dev/install.sh | CELLD_VERSION=<full-commit-sha> sh
-curl -fsSL https://celld.dev/install.sh | CELLD_NO_CONNECT=1 sh
 ```
 
 The installer downloads `SHA256SUMS` and the selected gzip into a temporary
 directory, verifies the archive before decompression, then atomically replaces
-`~/.local/bin/celld`. It invokes the installed binary by absolute path for
-enrollment, so a missing `~/.local/bin` PATH entry does not break the first run.
+`~/.local/bin/celld`. It never executes the installed binary. See
+[[installation-and-updates]] for startup, control-plane authentication,
+standalone mode, and the maintainer update procedure.
 
 ## Failure semantics
 

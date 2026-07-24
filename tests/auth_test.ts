@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { browserClaimCode, browserClaimPath } from "../src/activation.ts";
 import { signPayload, verifyPayload } from "../src/crypto.ts";
 import { normalizeReturnTo, parseCookies } from "../src/http.ts";
 import { normalizeEnvironment } from "../src/validation.ts";
@@ -48,4 +49,13 @@ Deno.test("activation environments default to prod and reject unsafe slugs", () 
   assert.equal(normalizeEnvironment("Production"), null);
   assert.equal(normalizeEnvironment("../prod"), null);
   assert.equal(normalizeEnvironment("a".repeat(33)), null);
+});
+
+Deno.test("activation links use one-time path codes", () => {
+  const code = "abcDEF_123456789";
+  assert.equal(browserClaimPath(code), `/control/auth/${code}`);
+  assert.equal(browserClaimCode(`/control/auth/${code}`), code);
+  assert.equal(browserClaimCode("/control/auth/short"), null);
+  assert.equal(browserClaimCode(`/control/auth/${code}/extra`), null);
+  assert.equal(browserClaimCode("/control/connect"), null);
 });

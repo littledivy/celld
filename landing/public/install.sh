@@ -1,7 +1,6 @@
 #!/bin/sh
 set -eu
 
-environment="${CELLD_ENV:-prod}"
 install_root="${CELLD_INSTALL_ROOT:-${HOME:-}/.local}"
 release_base="${CELLD_RELEASES_URL:-https://celld.dev/releases}"
 channel="${CELLD_CHANNEL:-stable}"
@@ -98,14 +97,14 @@ if [ ! -x "$celld_bin" ]; then
   exit 1
 fi
 
-if [ "${CELLD_NO_CONNECT:-0}" = "1" ]; then
-  echo
-  echo "Installed. Connect this machine later with:"
-  echo "  $celld_bin connect --env $environment"
-else
-  echo
-  echo "Starting Cells Cloud enrollment for environment: $environment"
-fi
+echo
+echo "Installed celld at $celld_bin"
+echo
+echo "Start celld with:"
+echo "  $celld_bin"
+echo
+echo "Run without Cells Cloud with:"
+echo "  $celld_bin --no-control-plane"
 
 case ":${PATH:-}:" in
   *":$install_root/bin:"*) ;;
@@ -115,9 +114,3 @@ case ":${PATH:-}:" in
     echo "  export PATH=\"$install_root/bin:\$PATH\""
     ;;
 esac
-
-if [ "${CELLD_NO_CONNECT:-0}" = "1" ]; then
-  exit 0
-fi
-
-exec "$celld_bin" connect --env "$environment"
