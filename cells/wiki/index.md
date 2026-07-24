@@ -24,6 +24,9 @@ Top-level docs: `../DESIGN.md` (what and why, with 2026-07-22 amendments),
   today; OpenClaw signal; complaint-driven design lessons.
 
 ## Technical foundations
+- [dev-environment](dev-environment.md) — the road-crib build/run box,
+  edit→build→test loop, deploys in MinIO, and WHERE THE CURRENT WORKER-COMPAT
+  EXAMPLE (Cloudflare Agents) STALLS — the handoff/pickup page.
 - [running-real-workers](running-real-workers.md) — compat sprint: v8-150+
   aligned ICU, ES module resolution (cloudflare:workers/node stubs/text
   modules), the DO SqlStorage API, and real Cloudflare Agents migrating its
