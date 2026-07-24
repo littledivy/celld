@@ -9,12 +9,79 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 const DEFAULT_CONTROL_URL: &str = "https://celld.dev";
 const DEFAULT_ENVIRONMENT: &str = "prod";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManagedRuntimeState {
+    Connected,
+    ControlPlaneUnavailable,
+    BucketUnavailable,
+    CredentialRevoked,
+}
+
+impl ManagedRuntimeState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Connected => "connected",
+            Self::ControlPlaneUnavailable => "control_plane_unavailable",
+            Self::BucketUnavailable => "bucket_unavailable",
+            Self::CredentialRevoked => "credential_revoked",
+        }
+    }
+}
+
+static MANAGED_RUNTIME_STATE: OnceLock<Mutex<Option<ManagedRuntimeState>>> = OnceLock::new();
+
+pub fn report_managed_runtime_state(state: ManagedRuntimeState) {
+    let mut current = MANAGED_RUNTIME_STATE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap();
+    if *current == Some(state) {
+        return;
+    }
+    *current = Some(state);
+    drop(current);
+    let managed_state = state.as_str();
+    match state {
+        ManagedRuntimeState::Connected => info!(
+            event = "managed_runtime_state",
+            managed_state,
+            "Managed Control Plane connected"
+        ),
+        ManagedRuntimeState::ControlPlaneUnavailable => info!(
+            event = "managed_runtime_state",
+            managed_state,
+            "Managed Control Plane unavailable; bucket-backed serving continues"
+        ),
+        ManagedRuntimeState::BucketUnavailable => warn!(
+            event = "managed_runtime_state",
+            managed_state,
+            "fleet bucket unavailable; serving cannot start"
+        ),
+        ManagedRuntimeState::CredentialRevoked => warn!(
+            event = "managed_runtime_state",
+            managed_state,
+            "managed credential rejected or revoked; operator action required"
+        ),
+    }
+}
+
+#[derive(Debug)]
+struct ManagedControlCredentialRevoked;
+
+impl std::fmt::Display for ManagedControlCredentialRevoked {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Managed Control Plane credential was rejected or revoked")
+    }
+}
+
+impl std::error::Error for ManagedControlCredentialRevoked {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ConnectOptions {
@@ -482,6 +549,13 @@ pub fn start_presence_agent(
             match result {
                 Ok(()) => {}
                 Err(error) if consecutive_failures == 0 => {
+                    report_managed_runtime_state(
+                        if error.is::<ManagedControlCredentialRevoked>() {
+                            ManagedRuntimeState::CredentialRevoked
+                        } else {
+                            ManagedRuntimeState::ControlPlaneUnavailable
+                        },
+                    );
                     info!(
                         event = "control_plane_presence_unavailable",
                         %error,
@@ -512,9 +586,18 @@ async fn presence_session(
     lease_manager: &crate::ownership::NodeLeaseManager,
 ) -> anyhow::Result<()> {
     let request = presence_request(config, node_session_id, advertise, listen)?;
-    let (mut socket, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .context("connect Managed Control Plane presence")?;
+    let (mut socket, _) = match tokio_tungstenite::connect_async(request).await {
+        Ok(connected) => connected,
+        Err(tokio_tungstenite::tungstenite::Error::Http(response))
+            if matches!(response.status().as_u16(), 401 | 403) =>
+        {
+            return Err(ManagedControlCredentialRevoked.into());
+        }
+        Err(error) => {
+            return Err(error).context("connect Managed Control Plane presence");
+        }
+    };
+    report_managed_runtime_state(ManagedRuntimeState::Connected);
     info!(
         event = "control_plane_presence_connected",
         %node_session_id,
@@ -668,6 +751,9 @@ pub fn start_deploy_agent(s3: S3Client, bucket: String, runtime_ready: Arc<Atomi
                     consecutive_failures = 0;
                 }
                 Err(error) => {
+                    if error.is::<ManagedControlCredentialRevoked>() {
+                        report_managed_runtime_state(ManagedRuntimeState::CredentialRevoked);
+                    }
                     consecutive_failures = consecutive_failures.saturating_add(1);
                     if consecutive_failures == 1 {
                         info!(
@@ -782,6 +868,9 @@ async fn poll_and_apply(
         .context("poll deployment command")?;
     if response.status() == reqwest::StatusCode::NO_CONTENT {
         return Ok(None);
+    }
+    if matches!(response.status().as_u16(), 401 | 403) {
+        return Err(ManagedControlCredentialRevoked.into());
     }
     if !response.status().is_success() {
         let status = response.status();
@@ -1405,7 +1494,8 @@ fn print_disconnect_help() {
 mod tests {
     use super::{
         disconnect_at_path, normalized_control_url, presence_request, refresh_credentials_at_path,
-        try_acquire_enrollment_lock, validate_environment, CloudConfig, ManagedStorageConfig,
+        try_acquire_enrollment_lock, validate_environment, CloudConfig, ManagedRuntimeState,
+        ManagedStorageConfig,
     };
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::IntoResponse;
@@ -1413,6 +1503,23 @@ mod tests {
     use axum::{Json, Router};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn managed_runtime_state_vocabulary_is_stable() {
+        assert_eq!(ManagedRuntimeState::Connected.as_str(), "connected");
+        assert_eq!(
+            ManagedRuntimeState::ControlPlaneUnavailable.as_str(),
+            "control_plane_unavailable",
+        );
+        assert_eq!(
+            ManagedRuntimeState::BucketUnavailable.as_str(),
+            "bucket_unavailable",
+        );
+        assert_eq!(
+            ManagedRuntimeState::CredentialRevoked.as_str(),
+            "credential_revoked",
+        );
+    }
 
     #[test]
     fn environment_names_are_safe_slugs() {

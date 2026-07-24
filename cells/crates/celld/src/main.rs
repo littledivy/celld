@@ -1136,14 +1136,23 @@ async fn validate_bucket(c: &Client, bucket: &str, managed: bool) -> anyhow::Res
             if matches!(error.raw().status().as_u16(), 401 | 403) =>
         {
             if managed {
+                control_plane::report_managed_runtime_state(
+                    control_plane::ManagedRuntimeState::CredentialRevoked,
+                );
                 anyhow::bail!(
                     "managed storage credential was rejected or revoked for s3://{bucket}"
                 );
             }
             anyhow::bail!("storage credentials were rejected for s3://{bucket}");
         }
-        Err(error) => Err(error)
-            .with_context(|| format!("bucket unavailable or inaccessible: s3://{bucket}")),
+        Err(error) => {
+            if managed {
+                control_plane::report_managed_runtime_state(
+                    control_plane::ManagedRuntimeState::BucketUnavailable,
+                );
+            }
+            Err(error).with_context(|| format!("bucket unavailable or inaccessible: s3://{bucket}"))
+        }
     }
 }
 
