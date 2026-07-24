@@ -2546,6 +2546,12 @@
   (hello), +1.6% (direct DO), +6.8% (small JSON), and +0.6% (large JSON), with
   zero candidate bucket operations during load. The per-process signer lives
   outside the hot runtime context; only the explicit probe route accesses it.
+- 2026-07-24 (Deterministic private-gate logs) Made the process matrix set
+  `NO_COLOR=1` for every spawned `celld`. GitHub's ANSI log formatting had
+  inserted control sequences inside structured fields, so exact stable-state
+  assertions failed despite the expected value being present. The assertion
+  remains exact; a CI-equivalent run with the parent `NO_COLOR` removed passes
+  the complete private gate.
 - 2026-07-24 (R2 binding scope enforced in the runtime) Removed celld's
   filesystem-backed R2 shim; the runtime now matches the standing scope call
   ([[scope-beyond-do]]: R2 out, definitively). The shim stored objects in a

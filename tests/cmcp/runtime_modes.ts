@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 
+Deno.env.set("NO_COLOR", "1");
+
 const binary = Deno.args[0];
 if (!binary) throw new Error("usage: runtime_modes.ts /path/to/celld");
 
