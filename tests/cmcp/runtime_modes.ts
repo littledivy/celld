@@ -302,8 +302,10 @@ function managedBucket(
 ): {
   server: Deno.HttpServer;
   requests: RecordedRequest[];
+  readText(key: string): string | undefined;
 } {
   const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
   const objects = new Map<string, StoredObject>();
   let etagSequence = 1;
   const put = (key: string, body: string) => {
@@ -402,7 +404,14 @@ function managedBucket(
     }
     return new Response(null, { status: 405 });
   });
-  return { server, requests };
+  return {
+    server,
+    requests,
+    readText(key: string): string | undefined {
+      const object = objects.get(key);
+      return object === undefined ? undefined : decoder.decode(object.body);
+    },
+  };
 }
 
 async function waitForManagedNodes(expectedBody: string, count: number): Promise<number[]> {
@@ -474,6 +483,25 @@ async function waitForBody(port: number, expectedBody: string): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error(`runtime on port ${port} did not serve the expected Worker`);
+}
+
+async function waitForJson(
+  port: number,
+  path = "/",
+): Promise<Record<string, unknown>> {
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+        signal: AbortSignal.timeout(500),
+      });
+      return await response.json();
+    } catch {
+      // Startup has not bound and loaded the deployment yet.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`runtime on port ${port} did not return JSON`);
 }
 
 function availableLoopbackPort(): number {
@@ -755,6 +783,141 @@ async function twoCachedManagedNodesStartWhileControlIsUnavailable(): Promise<vo
   }
 }
 
+async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
+  const objectBody = `routable-owner-${crypto.randomUUID()}`;
+  const source = `
+    export class TestObject {
+      fetch() { return new Response(${JSON.stringify(objectBody)}); }
+    }
+    export default {
+      async fetch(request, env) {
+        const id = env.OBJECT.idFromName("routing-contract");
+        const scope = "TestObject:" + id.toString();
+        if (new URL(request.url).pathname === "/scope") {
+          return new Response(scope);
+        }
+        try {
+          const response = await env.OBJECT.get(id).fetch("http://object/");
+          return new Response(JSON.stringify({
+            ok: true,
+            body: await response.text(),
+          }), { headers: { "content-type": "application/json" } });
+        } catch (error) {
+          return new Response(JSON.stringify({
+            ok: false,
+            name: error?.name,
+            code: error?.code,
+            retryable: error?.retryable,
+            message: error?.message,
+          }), {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          });
+        }
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const runtimeA = await Deno.makeTempDir({ prefix: "cells-routing-owner-" });
+  const runtimeB = await Deno.makeTempDir({ prefix: "cells-routing-peer-" });
+  const portA = availableLoopbackPort();
+  let portB = availableLoopbackPort();
+  while (portB === portA) portB = availableLoopbackPort();
+  const children: Deno.ChildProcess[] = [];
+  const commonEnvironment = {
+    LITESTREAM_BIN: "true",
+    CELLS_WORKERS: "1",
+    CELLS_TTL_MS: "60000",
+    CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+    AWS_ACCESS_KEY_ID: "standalone-access",
+    AWS_SECRET_ACCESS_KEY: "standalone-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    RUST_LOG: "error",
+  };
+  const startNode = (port: number, runtime: string) =>
+    new Deno.Command(binary, {
+      args: [
+        "--no-control-plane",
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--script",
+        "hello",
+        "--listen",
+        `127.0.0.1:${port}`,
+        "--advertise",
+        `127.0.0.1:${port}`,
+      ],
+      env: {
+        ...commonEnvironment,
+        TMPDIR: runtime,
+      },
+      stdout: "null",
+      stderr: "inherit",
+    }).spawn();
+
+  try {
+    const owner = startNode(portA, runtimeA);
+    children.push(owner);
+    const activated = await waitForJson(portA);
+    const scope = await (await fetch(`http://127.0.0.1:${portA}/scope`)).text();
+    assert.deepEqual(activated, { ok: true, body: objectBody });
+
+    const ownershipKey = `cells/${scope}/own.json`;
+    const ownershipBefore = bucket.readText(ownershipKey);
+    assert.ok(ownershipBefore, "owner activation must publish cell ownership");
+    const ownerNode = JSON.parse(ownershipBefore).node as string;
+    assert.ok(
+      bucket.readText(`nodes/${ownerNode}.json`),
+      "the owning node lease must remain authoritative",
+    );
+
+    const peer = startNode(portB, runtimeB);
+    children.push(peer);
+    const routable = await waitForJson(portB);
+    assert.deepEqual(
+      routable,
+      { ok: true, body: objectBody },
+      "a routable peer must proxy to the live owner",
+    );
+
+    owner.kill("SIGKILL");
+    await owner.status;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await fetch(`http://127.0.0.1:${portB}/`, {
+        signal: AbortSignal.timeout(5_000),
+      });
+      assert.equal(response.status, 503);
+      assert.deepEqual(await response.json(), {
+        ok: false,
+        name: "DurableObjectRoutingError",
+        code: "owner_unreachable",
+        retryable: true,
+        message: "The Durable Object owner is currently unreachable",
+      });
+      assert.equal(
+        bucket.readText(ownershipKey),
+        ownershipBefore,
+        "an unreachable but live owner must never trigger acquisition or takeover",
+      );
+    }
+  } finally {
+    await stop(children, [bucket.server], [runtimeA, runtimeB]);
+  }
+}
+
 async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
   const responseBody = `lazy-cell-${crypto.randomUUID()}`;
   const source = `
@@ -880,5 +1043,6 @@ await standaloneNeverContactsControlPlane();
 await credentialLifecycleCommands();
 await sameWorkerServesAcrossRuntimeModes();
 await twoCachedManagedNodesStartWhileControlIsUnavailable();
+await liveOwnerRoutingDoesNotCauseTakeover();
 await lazyIdleNodeStopsAuthoritativeLeaseWrites();
 console.log("CMCP/standalone runtime mode matrix passed");

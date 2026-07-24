@@ -2491,3 +2491,12 @@
   credential refresh, acknowledgement, disconnect, archive, and revoked-token
   failure. Full ownership/alarm/replication/crash/WebSocket semantic
   parameterization remains open.
+- 2026-07-24 (Live-owner routing boundary) Added a real two-node process gate
+  for both routable and unreachable peer paths. Node B first proxies a Durable
+  Object request to node A over their explicitly advertised addresses. After A
+  is killed while its authoritative bucket lease remains live, two requests
+  through B—including one after its owner cache is cleared—must return the
+  stable, retryable `DurableObjectRoutingError` and leave the ownership record
+  byte-for-byte unchanged. The runtime now bounds peer connection setup at
+  three seconds and hides transport-library details behind that typed error;
+  actor exceptions and ordinary response semantics are unchanged.

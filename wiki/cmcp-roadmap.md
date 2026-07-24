@@ -504,9 +504,13 @@ Turn the architectural boundary into an executable contract.
   origins.
 - [x] Add packet-level assertions that `--no-control-plane` never contacts
   celld.dev.
-- [ ] Test a routable two-node VPC/mesh path and an unreachable-NAT path. An
+- [x] Test a routable two-node VPC/mesh path and an unreachable-NAT path. An
   unreachable live owner must return a typed routing failure, never trigger
-  ownership acquisition or theft.
+  ownership acquisition or theft. The process gate activates a cell on one
+  explicitly advertised loopback node, proves a second node can proxy to it,
+  kills the owner while its authoritative lease remains live, and requires
+  repeated peer calls—including a fresh bucket resolution—to return
+  `DurableObjectRoutingError` without changing the ownership record.
 - [ ] Add fresh enrollment, warm start, cold-offline start, expired claim,
   partial provisioning, simultaneous first starts, repeated local nodes,
   second-machine enrollment, credential rotation, and revoked-credential
