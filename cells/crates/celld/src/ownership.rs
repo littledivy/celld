@@ -92,8 +92,13 @@ impl NodeLease {
     }
 }
 
-/// Acquire a cell for `node`. Writes `own.json` ONCE (no per-cell renewal).
-/// Returns the epoch if acquired, None if a live node still owns it.
+/// Acquire a cell for a NEW activation on `node`. Writes `own.json` once on
+/// first acquisition and advances its epoch on every subsequent activation,
+/// including process restarts that reuse the same node ID. Litestream must
+/// never open a new db file under an epoch prefix used by an earlier
+/// activation.
+///
+/// Returns the fresh epoch if acquired, or None if a live peer owns the cell.
 pub async fn acquire_cell(
     c: &Client, bucket: &str, cell: &str, node: &str,
 ) -> anyhow::Result<Option<u64>> {
@@ -110,7 +115,13 @@ pub async fn acquire_cell(
         }
         Some((cur, etag)) => {
             if cur.node == node {
-                return Ok(Some(cur.epoch)); // resume our own cell
+                let next = Own { node: node.into(), epoch: cur.epoch + 1 };
+                return match c.put_object().bucket(bucket).key(&key).if_match(&etag)
+                    .body(ByteStream::from(serde_json::to_vec(&next)?)).send().await
+                {
+                    Ok(_) => Ok(Some(next.epoch)),
+                    Err(_) => Ok(None), // concurrent activation advanced it
+                };
             }
             // owned by another node — is that node still alive?
             let owner_live = match read::<NodeRec>(c, bucket, &format!("nodes/{}.json", cur.node)).await? {
@@ -130,25 +141,6 @@ pub async fn acquire_cell(
             }
         }
     }
-}
-
-/// Advance our own cell to a fresh epoch (a new data-path prefix). Used on
-/// local wake: litestream must see a brand-new db file at a never-used prefix,
-/// or it resumes stale replica state at the old prefix and drops writes. CAS on
-/// own.json keyed by our current etag; must still be ours.
-pub async fn bump_epoch(
-    c: &Client, bucket: &str, cell: &str, node: &str,
-) -> anyhow::Result<u64> {
-    let key = format!("cells/{cell}/own.json");
-    let (cur, etag) = read::<Own>(c, bucket, &key).await?
-        .ok_or_else(|| anyhow::anyhow!("bump_epoch: no own.json for {cell}"))?;
-    if cur.node != node {
-        anyhow::bail!("bump_epoch: {cell} now owned by {}", cur.node);
-    }
-    let next = Own { node: node.into(), epoch: cur.epoch + 1 };
-    c.put_object().bucket(bucket).key(&key).if_match(&etag)
-        .body(ByteStream::from(serde_json::to_vec(&next)?)).send().await?;
-    Ok(next.epoch)
 }
 
 /// Resolve the reachable address of the node currently owning `cell` — the

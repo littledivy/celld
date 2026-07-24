@@ -16,7 +16,7 @@ use rusqlite::Connection;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::info;
 
 pub struct NodeRepl {
     watch: PathBuf,
@@ -133,9 +133,11 @@ dbs:
                 std::fs::rename(&tmp, &dst)?;
                 info!(cell, from = src, to = epoch, "restored + activated");
             } else {
-                warn!(cell, "restore failed: {}",
-                    String::from_utf8_lossy(&out.stderr));
-                Connection::open(&dst)?; // fresh db in place
+                let _ = std::fs::remove_file(&tmp);
+                anyhow::bail!(
+                    "restore failed for cell {cell} epoch {src}: {}",
+                    String::from_utf8_lossy(&out.stderr).trim(),
+                );
             }
         } else {
             Connection::open(&dst)?; // no prior LTX: fresh db in place
