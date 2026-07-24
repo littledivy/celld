@@ -39,6 +39,11 @@ fn schema(c: &Connection) -> anyhow::Result<()> {
           generation INTEGER NOT NULL DEFAULT 0)",
         [],
     )?;
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS cell_metadata \
+         (scope TEXT PRIMARY KEY, actor_name TEXT)",
+        [],
+    )?;
     let alarm_columns = {
         let mut statement = c.prepare("PRAGMA table_info(alarms)")?;
         let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
@@ -613,6 +618,45 @@ pub fn transaction<T>(
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
+/// Persist the optional human-readable name associated with an idFromName()
+/// actor. This is runtime identity metadata, not user storage, so deleteAll()
+/// must not remove it.
+pub fn set_actor_name(scope: &str, name: &str) -> anyhow::Result<()> {
+    with(scope, |connection| -> anyhow::Result<()> {
+        connection.execute(
+            "INSERT INTO cell_metadata(scope, actor_name) VALUES(?1, ?2) \
+             ON CONFLICT(scope) DO NOTHING",
+            rusqlite::params![scope, name],
+        )?;
+        let stored: Option<String> = connection
+            .query_row(
+                "SELECT actor_name FROM cell_metadata WHERE scope=?1",
+                [scope],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if stored.as_deref() != Some(name) {
+            anyhow::bail!("actor name conflicts with persisted identity for {scope}");
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+}
+
+pub fn get_actor_name(scope: &str) -> anyhow::Result<Option<String>> {
+    with(scope, |connection| {
+        connection
+            .query_row(
+                "SELECT actor_name FROM cell_metadata WHERE scope=?1",
+                [scope],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+}
+
 /// Delete all user storage, optionally deleting the alarm. Workerd's
 /// ActorCache exposes this distinction internally; compatibility flags decide
 /// which form the public JS deleteAll() operation selects.
@@ -628,7 +672,7 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
         c.execute_batch("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;")?;
         let result = (|| -> anyhow::Result<()> {
             for table in tables {
-                if !delete_alarm && table == "alarms" {
+                if table == "cell_metadata" || (!delete_alarm && table == "alarms") {
                     continue;
                 }
                 let quoted = table.replace('"', "\"\"");

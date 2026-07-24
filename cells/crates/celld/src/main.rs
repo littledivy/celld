@@ -200,14 +200,39 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
             Ok(w) => w,
             Err(e) => { warn!(%e, cell = %sc, "cell isolate load failed"); return; }
         };
+        match storage::get_actor_name(&sc) {
+            Ok(Some(name)) => {
+                if let Err(e) = w.set_id_name(&sc, &name) {
+                    warn!(%e, cell = %sc, "restore actor name");
+                    return;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(%e, cell = %sc, "read actor name");
+                return;
+            }
+        }
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(CellJob::Fetch { scope, url, method, body, headers, reply }) =>
+                Ok(CellJob::Fetch { scope, name, url, method, body, headers, reply }) => {
+                    if let Some(name) = name {
+                        if let Err(error) = w.set_id_name(&scope, &name) {
+                            let _ = reply.send(Err(error));
+                            continue;
+                        }
+                    }
                     w.dispatch_to_and_reply(
                         &scope, &url, &method, &body, &headers, &rx, reply,
-                    ),
-                Ok(CellJob::Rpc { scope, method, args, reply }) =>
-                    { let _ = reply.send(w.dispatch_rpc(&scope, &method, &args, &rx)); }
+                    );
+                }
+                Ok(CellJob::Rpc { scope, name, method, args, reply }) => {
+                    let result = name
+                        .as_deref()
+                        .map_or(Ok(()), |name| w.set_id_name(&scope, name))
+                        .and_then(|()| w.dispatch_rpc(&scope, &method, &args, &rx));
+                    let _ = reply.send(result);
+                }
                 Ok(CellJob::WsMessage { scope, ws_id, msg, reply }) =>
                     { let _ = reply.send(w.dispatch_ws(&scope, ws_id, &msg, &rx)); }
                 Ok(CellJob::WsClosed { scope, ws_id, reply }) =>
@@ -305,32 +330,34 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
 }
 
 /// Route one DO call: run it in the local cell isolate, or proxy to the owner.
-async fn run_do(cx: &Arc<Ctx>, scope: &str, url: &str, method: &str, body: &str,
+async fn run_do(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, url: &str, method: &str, body: &str,
                 headers: &[(String, String)]) -> anyhow::Result<js::HttpResponse>
 {
     match ensure_cell(cx, scope).await? {
         CellRoute::Local(tx) => {
             let (reply, rx) = tokio::sync::oneshot::channel();
             tx.send(CellJob::Fetch {
-                scope: scope.into(), url: url.into(), method: method.into(), body: body.into(),
+                scope: scope.into(), name: name.map(str::to_owned), url: url.into(),
+                method: method.into(), body: body.into(),
                 headers: headers.to_vec(), reply,
             })
                 .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
             rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
         }
         CellRoute::Remote(addr) => {
-            let r = proxy(&cx.http, &addr, scope, url, method, body, headers).await;
+            let r = proxy(&cx.http, &addr, scope, name, url, method, body, headers).await;
             if r.is_err() { cx.owner_cache.lock().unwrap().remove(scope); }
             r
         }
     }
 }
 
-async fn proxy(http: &reqwest::Client, addr: &str, scope: &str, url: &str, method: &str,
+async fn proxy(http: &reqwest::Client, addr: &str, scope: &str, name: Option<&str>,
+               url: &str, method: &str,
                body: &str, headers: &[(String, String)]) -> anyhow::Result<js::HttpResponse>
 {
     let b = serde_json::json!({
-        "url": url, "method": method, "body": body, "headers": headers,
+        "name": name, "url": url, "method": method, "body": body, "headers": headers,
     }).to_string();
     let r = http.post(format!("http://{addr}/__do/{scope}")).body(b).send().await?;
     let status = r.status().as_u16();
@@ -350,20 +377,22 @@ async fn proxy(http: &reqwest::Client, addr: &str, scope: &str, url: &str, metho
     })
 }
 
-async fn run_rpc(cx: &Arc<Ctx>, scope: &str, method: &str, args: &str)
+async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str, args: &str)
     -> anyhow::Result<String>
 {
     match ensure_cell(cx, scope).await? {
         CellRoute::Local(tx) => {
             let (reply, rx) = tokio::sync::oneshot::channel();
             tx.send(CellJob::Rpc {
-                scope: scope.into(), method: method.into(), args: args.into(), reply,
+                scope: scope.into(), name: name.map(str::to_owned), method: method.into(),
+                args: args.into(), reply,
             })
                 .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
             rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
         }
         CellRoute::Remote(addr) => {
             let body = serde_json::json!({
+                "name": name,
                 "method": method,
                 "args": serde_json::from_str::<serde_json::Value>(args)
                     .unwrap_or_else(|_| serde_json::json!([])),
@@ -526,12 +555,13 @@ async fn do_handle(
 ) -> Response {
     let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
     let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("http://cell/");
+    let name = v.get("name").and_then(|x| x.as_str());
     let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("GET");
     let body = v.get("body").and_then(|x| x.as_str()).unwrap_or("");
     let headers: Vec<(String, String)> = serde_json::from_value(
         v.get("headers").cloned().unwrap_or_else(|| serde_json::json!([])),
     ).unwrap_or_default();
-    match run_do(&st.cx, &scope, url, method, body, &headers).await {
+    match run_do(&st.cx, &scope, name, url, method, body, &headers).await {
         Ok(result) => http_response(result),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("do error: {e}")).into_response(),
     }
@@ -543,9 +573,10 @@ async fn rpc_handle(
     body: String,
 ) -> Response {
     let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+    let name = v.get("name").and_then(|x| x.as_str());
     let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("");
     let args = v.get("args").cloned().unwrap_or_else(|| serde_json::json!([])).to_string();
-    match run_rpc(&st.cx, &scope, method, &args).await {
+    match run_rpc(&st.cx, &scope, name, method, &args).await {
         Ok(value) => Response::builder().status(StatusCode::OK).body(Body::from(value)).unwrap(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("rpc error: {e}")).into_response(),
     }
@@ -798,7 +829,8 @@ async fn main() -> anyhow::Result<()> {
             let cx_ = rcx.clone();
             tokio::spawn(async move {
                 let res = run_do(
-                    &cx_, &req.scope, &req.url, &req.method, &req.body, &req.headers,
+                    &cx_, &req.scope, req.name.as_deref(), &req.url, &req.method, &req.body,
+                    &req.headers,
                 ).await;
                 let _ = req.reply.send(res);
             });
@@ -812,7 +844,9 @@ async fn main() -> anyhow::Result<()> {
         while let Some(req) = rrx.recv().await {
             let cx_ = rpcx.clone();
             tokio::spawn(async move {
-                let res = run_rpc(&cx_, &req.scope, &req.method, &req.args).await;
+                let res = run_rpc(
+                    &cx_, &req.scope, req.name.as_deref(), &req.method, &req.args,
+                ).await;
                 let _ = req.reply.send(res);
             });
         }

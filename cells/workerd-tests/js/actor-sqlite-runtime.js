@@ -4,11 +4,58 @@
 //   src/workerd/io/actor-sqlite-test.c++
 //   src/workerd/api/actor-state-test.c++
 //   src/workerd/api/tests/actor-kv-test.js
+//   src/workerd/server/actor-id-impl-test.c++
+//   src/workerd/api/tests/actor-stub-test.js
+//   src/workerd/api/tests/actor-alarms-name-test.js
 //   commit 191a27f941300dd8956f2afeb66c10a651108c0b
 
 export class RuntimeStorageDO {
-  constructor(ctx) {
+  constructor(ctx, env) {
     this.ctx = ctx;
+    this.env = env;
+  }
+
+  exerciseIds() {
+    const namespace = this.env.NS;
+    const named = namespace.idFromName("foo");
+    const roundTripped = namespace.idFromString(named.toString());
+    const uniqueA = namespace.newUniqueId();
+    const uniqueB = namespace.newUniqueId();
+    let invalidLength = false;
+    let invalidMac = false;
+    let unsupportedJurisdiction = false;
+    try {
+      namespace.idFromString("not-an-id");
+    } catch {
+      invalidLength = true;
+    }
+    try {
+      namespace.idFromString("00".repeat(32));
+    } catch {
+      invalidMac = true;
+    }
+    try {
+      namespace.jurisdiction("eu");
+    } catch {
+      unsupportedJurisdiction = true;
+    }
+    const namedStub = namespace.get(named);
+
+    return {
+      id: named.toString(),
+      name: named.name,
+      jurisdiction: named.jurisdiction ?? null,
+      roundTripName: roundTripped.name ?? null,
+      roundTripEquals: roundTripped.equals(named),
+      unique: !uniqueA.equals(uniqueB),
+      invalidLength,
+      invalidMac,
+      unsupportedJurisdiction,
+      nullJurisdiction: namespace.jurisdiction(null) === namespace,
+      getByNameIdentity: namespace.getByName("foo") === namedStub,
+      stubName: namedStub.name,
+      stubIdIdentity: namedStub.id === named,
+    };
   }
 
   async exerciseKv() {
@@ -167,6 +214,13 @@ export class RuntimeStorageDO {
     return this.ctx.storage.get("legacy-json");
   }
 
+  async readContextId() {
+    return {
+      id: this.ctx.id.toString(),
+      name: this.ctx.id.name,
+    };
+  }
+
   async exerciseDeleteAll() {
     const storage = this.ctx.storage;
     await storage.put("discarded", 1);
@@ -286,6 +340,7 @@ export class RuntimeStorageDO {
       await storage.setAlarm(654321);
     }
     await storage.put("alarmObserved", observed === null ? "null" : observed);
+    await storage.put("alarmIdName", this.ctx.id.name ?? "<undefined>");
   }
 
   async readAlarmObservation() {
@@ -293,6 +348,10 @@ export class RuntimeStorageDO {
       observed: await this.ctx.storage.get("alarmObserved"),
       alarm: await this.ctx.storage.getAlarm(),
     };
+  }
+
+  async readAlarmIdName() {
+    return this.ctx.storage.get("alarmIdName");
   }
 }
 

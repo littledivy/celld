@@ -57,15 +57,13 @@ rather than being executed directly.
   case-level skip reasons in
   [`../workerd-tests/cpp-ports/actor-cache-cases.md`](../workerd-tests/cpp-ports/actor-cache-cases.md).
   Run by `cargo test -p celld`.
-- [ ] `src/workerd/io/actor-sqlite-test.c++` (3,262 lines; 97 cases) — port in
-  progress: 19 direct Rust tests and 11 raw-`rusty_v8` integration tests cover
-  its portable behavior, including JS KV/list operations, nested transactions,
+- [x] `src/workerd/io/actor-sqlite-test.c++` (3,262 lines; 97 cases) — 19
+  direct Rust tests and raw-`rusty_v8` integration tests cover every portable
+  behavior, including JS KV/list operations, nested transactions,
   compatibility-controlled `deleteAll()`, alarm-handler transaction cleanup,
   and counted versus infrastructure retry limits. All 97 upstream cases are
-  classified; Workerd-only scheduler/output-gate skips are tracked in
+  classified; Workerd-only scheduler/output-gate cases have explicit reasons in
   [`../workerd-tests/cpp-ports/actor-sqlite-cases.md`](../workerd-tests/cpp-ports/actor-sqlite-cases.md).
-  Remaining areas include persistence ordering, nested rollback,
-  `allowUnconfirmed`, output gates, `sync()`, and alarm abandonment.
 - [x] `src/workerd/api/actor-state-test.c++` — raw-V8 storage now uses V8
   structured-clone BLOBs, asserts the current `FF 0F` wire header, and reads
   headerless plus V13–V15 historical values. The upstream private real-data
@@ -81,8 +79,12 @@ rather than being executed directly.
 
 ### IDs, dispatch, routing, and capabilities
 
-- [ ] `src/workerd/server/actor-id-impl-test.c++` — Durable Object ID equality,
-  parsing/validation, jurisdiction handling, and `idFromString()`.
+- [x] `src/workerd/server/actor-id-impl-test.c++` — both upstream cases pass
+  through the raw-V8 namespace surface: equality ignores optional names,
+  `idFromString()` drops names, malformed IDs and invalid HMACs are rejected,
+  and valid IDs round-trip. Cells' lifecycle extension persists authenticated
+  names across restart and alarms; see
+  [`../workerd-tests/cpp-ports/actor-id-impl-cases.md`](../workerd-tests/cpp-ports/actor-id-impl-cases.md).
 - [ ] Durable Object cases in `src/workerd/server/server-test.c++` — server
   configuration and dispatch, absent/invalid class exports, in-memory/on-disk
   persistence, names, simultaneous cold-start split-brain prevention, broken
@@ -119,9 +121,9 @@ small companion/tail modules used exclusively by that suite.
   clearing after the handler.
 - [ ] `src/workerd/api/tests/actor-alarms-delete-test.{wd-test,js}` —
   `deleteAlarm()` inside and outside an active alarm handler.
-- [ ] `src/workerd/api/tests/actor-alarms-name-test.{wd-test,js}` — a
-  name-derived `ctx.id.name` survives eviction and is visible to the later
-  alarm invocation.
+- [x] `src/workerd/api/tests/actor-alarms-name-test.{wd-test,js}` — a
+  name-derived `ctx.id.name` survives user `deleteAll()`, SQLite close/reopen,
+  and a fresh V8 isolate, then is asserted inside the later alarm invocation.
 - [ ] `src/workerd/api/tests/delete-all-deletes-alarm-test.{wd-test,js}` —
   compatibility-controlled `deleteAll()` behavior: either delete or preserve
   the alarm while always deleting KV state. Its core behavior now passes
@@ -158,7 +160,9 @@ small companion/tail modules used exclusively by that suite.
 
 - [ ] `src/workerd/api/tests/actor-stub-test.{wd-test,js}` — namespace ID
   construction, stub identity/properties, fetch dispatch, and validation of
-  invalid IDs and inputs.
+  invalid IDs and inputs. The ID, namespace, stable stub identity, and
+  property assertions now pass through raw V8; stub fetch/RPC/error behavior
+  remains to port.
 - [ ] `src/workerd/api/tests/persistent-stubs-test.{wd-test,js}` — persistence,
   restoration, redirection, disposal, and failure behavior for RPC stubs and
   DO facets stored in Durable Object storage.

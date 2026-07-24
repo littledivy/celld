@@ -33,6 +33,7 @@ macro_rules! exc {
 /// async-op future awaits — the JS thread is never blocked).
 pub struct DoCallReq {
     pub scope: String,
+    pub name: Option<String>,
     pub url: String,
     pub method: String,
     pub body: String,
@@ -47,6 +48,7 @@ pub fn set_do_call_tx(tx: tokio::sync::mpsc::UnboundedSender<DoCallReq>) { let _
 /// to fetch calls.
 pub struct RpcCallReq {
     pub scope: String,
+    pub name: Option<String>,
     pub method: String,
     pub args: String,
     pub reply: tokio::sync::oneshot::Sender<Result<String>>,
@@ -106,6 +108,7 @@ impl HttpResponse {
 pub enum CellJob {
     Fetch {
         scope: String,
+        name: Option<String>,
         url: String,
         method: String,
         body: String,
@@ -114,6 +117,7 @@ pub enum CellJob {
     },
     Rpc {
         scope: String,
+        name: Option<String>,
         method: String,
         args: String,
         reply: tokio::sync::oneshot::Sender<Result<String>>,
@@ -196,6 +200,7 @@ thread_local! {
     static HTTP: reqwest::Client = reqwest::Client::new();
     static HTTP_MANUAL: reqwest::Client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    static DO_ID_KEYS: RefCell<HashMap<String, [u8; 32]>> = RefCell::new(HashMap::new());
 }
 fn promise_store(id: u64, r: v8::Global<v8::PromiseResolver>) {
     PROMISES.with(|p| { p.borrow_mut().insert(id, r); });
@@ -425,12 +430,14 @@ fn service_reentrant(tc: &mut v8::PinScope,
         Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(false),
     };
     match job {
-        CellJob::Fetch { scope, url, method, body, headers, reply } => {
-            let result = call_dispatch_to(tc, &scope, &url, &method, &body, &headers, rx);
+        CellJob::Fetch { scope, name, url, method, body, headers, reply } => {
+            let result = register_actor_name(tc, &scope, name.as_deref())
+                .and_then(|()| call_dispatch_to(tc, &scope, &url, &method, &body, &headers, rx));
             let _ = reply.send(result);
         }
-        CellJob::Rpc { scope, method, args, reply } => {
-            let result = call_dispatch_rpc(tc, &scope, &method, &args, rx);
+        CellJob::Rpc { scope, name, method, args, reply } => {
+            let result = register_actor_name(tc, &scope, name.as_deref())
+                .and_then(|()| call_dispatch_rpc(tc, &scope, &method, &args, rx));
             let _ = reply.send(result);
         }
         CellJob::WsMessage { scope, ws_id, msg, reply } => {
@@ -663,6 +670,18 @@ impl Worker {
             (v8::Global::new(scope, context), v8::Global::new(scope, f))
         };
         Ok(Worker { isolate, context, fetch })
+    }
+
+    /// Restore an idFromName() actor's human-readable identity before its
+    /// constructor runs. The host calls this on activation and before a named
+    /// request is dispatched.
+    pub fn set_id_name(&mut self, scope: &str, name: &str) -> Result<()> {
+        let context_g = self.context.clone();
+        v8::scope!(let hs, &mut self.isolate);
+        let context = v8::Local::new(hs, context_g);
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        register_actor_name(&mut tc.init(), scope, Some(name))
     }
 
     /// Fire the DO's alarm() handler for `scope`. Returns Ok on success, Err if
@@ -959,6 +978,9 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_do_call).unwrap();
     let k = v8::String::new(scope, "__do_call").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_do_id).unwrap();
+    let k = v8::String::new(scope, "__do_id").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_rpc_call).unwrap();
     let k = v8::String::new(scope, "__rpc_call").unwrap();
     global.set(scope, k.into(), f.into());
@@ -1046,14 +1068,17 @@ fn promise_for<'s>(scope: &mut v8::PinScope<'s, '_>, id: u64) -> v8::Local<'s, v
 /// `{status, body, headers}` string the harness turns back into a Response.
 fn op_do_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     let cell = args.get(0).to_rust_string_lossy(scope);
-    let url = args.get(1).to_rust_string_lossy(scope);
-    let method = args.get(2).to_rust_string_lossy(scope);
-    let body = args.get(3).to_rust_string_lossy(scope);
-    let headers = serde_json::from_str(&args.get(4).to_rust_string_lossy(scope))
+    let name_value = args.get(1);
+    let name = (!name_value.is_null_or_undefined())
+        .then(|| name_value.to_rust_string_lossy(scope));
+    let url = args.get(2).to_rust_string_lossy(scope);
+    let method = args.get(3).to_rust_string_lossy(scope);
+    let body = args.get(4).to_rust_string_lossy(scope);
+    let headers = serde_json::from_str(&args.get(5).to_rust_string_lossy(scope))
         .unwrap_or_default();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let sent = DO_CALL_TX.get().map(|t| t.send(DoCallReq {
-        scope: cell, url, method, body, headers, reply: tx,
+        scope: cell, name, url, method, body, headers, reply: tx,
     }).is_ok())
         .unwrap_or(false);
     let id = asyncrt::enqueue(async move {
@@ -1079,11 +1104,14 @@ fn op_do_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut
 
 fn op_rpc_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     let cell = args.get(0).to_rust_string_lossy(scope);
-    let method = args.get(1).to_rust_string_lossy(scope);
-    let args = args.get(2).to_rust_string_lossy(scope);
+    let name_value = args.get(1);
+    let name = (!name_value.is_null_or_undefined())
+        .then(|| name_value.to_rust_string_lossy(scope));
+    let method = args.get(2).to_rust_string_lossy(scope);
+    let args = args.get(3).to_rust_string_lossy(scope);
     let (tx, rx) = tokio::sync::oneshot::channel();
     let sent = RPC_CALL_TX.get().map(|t| t.send(RpcCallReq {
-        scope: cell, method, args, reply: tx,
+        scope: cell, name, method, args, reply: tx,
     }).is_ok()).unwrap_or(false);
     let id = asyncrt::enqueue(async move {
         if !sent { return Err("no RPC channel".into()); }
@@ -1328,6 +1356,183 @@ fn op_crypto_random(scope: &mut v8::PinScope, args: v8::FunctionCallbackArgument
     }
     let json = serde_json::to_string(&bytes).unwrap();
     rv.set(v8::String::new(scope, &json).unwrap().into());
+}
+
+fn durable_object_id_key(class_name: &str) -> [u8; 32] {
+    DO_ID_KEYS.with(|keys| {
+        if let Some(key) = keys.borrow().get(class_name) {
+            return *key;
+        }
+        use sha2::Digest;
+        let key: [u8; 32] = sha2::Sha256::digest(class_name.as_bytes()).into();
+        keys.borrow_mut().insert(class_name.to_string(), key);
+        key
+    })
+}
+
+fn durable_object_id_hmac(key: &[u8; 32], input: &[u8]) -> hmac::Hmac<sha2::Sha256> {
+    use hmac::Mac;
+    let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(key)
+        .expect("SHA-256 accepts any HMAC key");
+    mac.update(input);
+    mac
+}
+
+fn durable_object_id_for_name(class_name: &str, name: &str) -> [u8; 32] {
+    use hmac::Mac;
+
+    let key = durable_object_id_key(class_name);
+    let mut id = [0_u8; 32];
+    let digest = durable_object_id_hmac(&key, name.as_bytes())
+        .finalize()
+        .into_bytes();
+    id[..16].copy_from_slice(&digest[..16]);
+    let digest = durable_object_id_hmac(&key, &id[..16])
+        .finalize()
+        .into_bytes();
+    id[16..].copy_from_slice(&digest[..16]);
+    id
+}
+
+fn durable_object_id_hex(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(64);
+    for byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
+fn decode_durable_object_id(value: &str) -> Option<[u8; 32]> {
+    if value.len() != 64 {
+        return None;
+    }
+    let mut output = [0_u8; 32];
+    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        let nibble = |byte| match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        };
+        output[index] = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(output)
+}
+
+fn throw_durable_object_id_error(scope: &mut v8::PinScope, message: &str) {
+    let message = v8::String::new(scope, message).unwrap();
+    let exception = v8::Exception::type_error(scope, message);
+    scope.throw_exception(exception);
+}
+
+fn register_actor_name(
+    scope: &mut v8::PinScope,
+    actor_scope: &str,
+    name: Option<&str>,
+) -> Result<()> {
+    let Some(name) = name else {
+        return Ok(());
+    };
+    let context = scope.get_current_context();
+    let global = context.global(scope);
+    let cell_key = v8::String::new(scope, "__cell").unwrap();
+    let cell = global
+        .get(scope, cell_key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing __cell runtime state"))?;
+    let names_key = v8::String::new(scope, "idNames").unwrap();
+    let names = cell
+        .get(scope, names_key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing Durable Object name registry"))?;
+    let actor_scope_key = v8::String::new(scope, actor_scope).unwrap();
+    if let Some(existing) = names.get(scope, actor_scope_key.into()) {
+        if !existing.is_undefined() {
+            if existing.to_rust_string_lossy(scope) == name {
+                return Ok(());
+            }
+            anyhow::bail!("actor name conflicts with active identity for {actor_scope}");
+        }
+    }
+
+    let (class_name, id) = actor_scope
+        .split_once(':')
+        .ok_or_else(|| anyhow!("named Durable Object scope has no class separator"))?;
+    let expected = durable_object_id_hex(&durable_object_id_for_name(class_name, name));
+    if id != expected {
+        anyhow::bail!("actor name does not match Durable Object ID for {actor_scope}");
+    }
+    storage::set_actor_name(actor_scope, name)?;
+
+    let name_value = v8::String::new(scope, name).unwrap();
+    if !names
+        .set(scope, actor_scope_key.into(), name_value.into())
+        .unwrap_or(false)
+    {
+        anyhow::bail!("could not register Durable Object name");
+    }
+    Ok(())
+}
+
+fn op_do_id(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    use hmac::Mac;
+
+    let class_name = args.get(0).to_rust_string_lossy(scope);
+    let operation = args.get(1).to_rust_string_lossy(scope);
+    let input = args.get(2).to_rust_string_lossy(scope);
+    let key = durable_object_id_key(&class_name);
+    let mut id = [0_u8; 32];
+
+    match operation.as_str() {
+        "name" => {
+            id = durable_object_id_for_name(&class_name, &input);
+            rv.set(v8::String::new(scope, &durable_object_id_hex(&id)).unwrap().into());
+            return;
+        }
+        "unique" => {
+            if getrandom::fill(&mut id[..16]).is_err() {
+                throw_durable_object_id_error(scope, "secure random generation failed");
+                return;
+            }
+        }
+        "validate" => {
+            let Some(decoded) = decode_durable_object_id(&input) else {
+                throw_durable_object_id_error(
+                    scope,
+                    "Invalid Durable Object ID: must be 64 hex digits",
+                );
+                return;
+            };
+            if durable_object_id_hmac(&key, &decoded[..16])
+                .verify_truncated_left(&decoded[16..])
+                .is_err()
+            {
+                throw_durable_object_id_error(
+                    scope,
+                    "Durable Object ID is not valid for this namespace",
+                );
+                return;
+            }
+            rv.set(v8::String::new(scope, &input.to_ascii_lowercase()).unwrap().into());
+            return;
+        }
+        _ => {
+            throw_durable_object_id_error(scope, "unknown Durable Object ID operation");
+            return;
+        }
+    }
+
+    let digest = durable_object_id_hmac(&key, &id[..16])
+        .finalize()
+        .into_bytes();
+    id[16..].copy_from_slice(&digest[..16]);
+    rv.set(v8::String::new(scope, &durable_object_id_hex(&id)).unwrap().into());
 }
 
 fn op_crypto_digest(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
@@ -2793,16 +2998,31 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         }
       }
       class DurableObjectId {
-        constructor(name) { this._name = name; }
-        toString() { return this._name; }
+        constructor(className, value, name = undefined) {
+          Object.defineProperties(this, {
+            _className: { value: className },
+            _value: { value },
+          });
+          this.name = name;
+          this.jurisdiction = undefined;
+        }
+        toString() { return this._value; }
+        equals(other) {
+          return other instanceof DurableObjectId && other._value === this._value;
+        }
+        _scope() { return this._className + ":" + this._value; }
       }
       class DurableObjectState {
         constructor(scope) {
           this._scope = scope;
           this.storage = new DurableObjectStorage(scope);
           this._gate = Promise.resolve();
-          const name = scope.includes(":") ? scope.slice(scope.indexOf(":") + 1) : scope;
-          this.id = { name, toString: () => scope, equals: (o) => String(o) === scope };
+          const separator = scope.indexOf(":");
+          const className = separator < 0 ? scope : scope.slice(0, separator);
+          const value = separator < 0 ? scope : scope.slice(separator + 1);
+          this.id = new DurableObjectId(
+            className, value, __cell.idNames[scope],
+          );
         }
         blockConcurrencyWhile(f) {
           const next = this._gate.then(() => f());
@@ -2846,32 +3066,66 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         return inst;
       }
       function makeNamespace(className) {
-        return {
-          idFromName(name) { return new DurableObjectId(className + ":" + name); },
-          idFromString(s) { return new DurableObjectId(s); },
-          newUniqueId() { return new DurableObjectId(className + ":" + Math.random().toString(36).slice(2)); },
+        const namespace = {
+          idFromName(name) {
+            name = String(name);
+            return new DurableObjectId(
+              className, __do_id(className, "name", name), name,
+            );
+          },
+          idFromString(value) {
+            return new DurableObjectId(
+              className, __do_id(className, "validate", String(value)),
+            );
+          },
+          newUniqueId(options = {}) {
+            const jurisdiction = options == null ? undefined : options.jurisdiction;
+            if (jurisdiction != null)
+              throw new Error("Jurisdiction restrictions are not implemented");
+            return new DurableObjectId(
+              className, __do_id(className, "unique", ""),
+            );
+          },
+          jurisdiction(value) {
+            if (value == null) return namespace;
+            throw new Error("Jurisdiction restrictions are not implemented");
+          },
+          getByName(name, options) {
+            return namespace.get(namespace.idFromName(name), options);
+          },
           get(id) {
-            const scope = id.toString();
+            if (!(id instanceof DurableObjectId) || id._className !== className)
+              throw new TypeError("Durable Object ID is not valid for this namespace");
+            const scope = id._scope();
+            if (id.name !== undefined) __cell.idNames[scope] = id.name;
+            const existing = __cell.stubs[scope];
+            if (existing) return existing;
             // Fetch and native RPC use the same host routing/activation seam.
             // Never expose `.then`: a DO stub is not itself a promise.
-            return new Proxy({}, { get: (_target, prop) => {
+            const target = { id, name: id.name };
+            const stub = new Proxy(target, { get: (_target, prop) => {
               if (prop === "then") return undefined;
+              if (Reflect.has(_target, prop)) return Reflect.get(_target, prop);
               if (prop === "fetch") return async (input, init) => {
                 const req = input instanceof Request ? new Request(input, init) : new Request(input, init);
                 const r = JSON.parse(await __do_call(
-                  scope, req.url, req.method, req._body,
+                  scope, id.name ?? null, req.url, req.method, req._body,
                   JSON.stringify(Array.from(req.headers)),
                 ));
                 return new Response(Uint8Array.from(r.bodyBytes || []), {
                   status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
                 });
               };
-              if (prop === "id") return id;
               if (typeof prop !== "string") return undefined;
-              return async (...args) => JSON.parse(await __rpc_call(scope, prop, JSON.stringify(args)));
+              return async (...args) => JSON.parse(await __rpc_call(
+                scope, id.name ?? null, prop, JSON.stringify(args),
+              ));
             }});
+            __cell.stubs[scope] = stub;
+            return stub;
           }
         };
+        return namespace;
       }
       // called on the owner node by the /__do/<scope> endpoint: run one object.
       // Returns the Response; Rust's read_response unwraps it (don't double-wrap).
@@ -2928,6 +3182,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         instances: {},
         env: {},
         owned: {},
+        stubs: {},
+        idNames: {},
         node: "",
         deleteAllDeletesAlarm: false,
         makeNamespace,

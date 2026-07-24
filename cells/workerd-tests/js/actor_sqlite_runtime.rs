@@ -21,6 +21,11 @@ impl TestDatabase {
     fn new() -> Self {
         let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
         let scope = format!("RuntimeStorageDO:{sequence}");
+        Self::for_scope(scope)
+    }
+
+    fn for_scope(scope: String) -> Self {
+        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
             "cells-workerd-js-storage-{}-{sequence}.sqlite",
             std::process::id(),
@@ -47,7 +52,7 @@ fn test_worker(scope: &str, delete_all_deletes_alarm: bool) -> Worker {
     Worker::load(
         include_str!("actor-sqlite-runtime.js"),
         &["RuntimeStorageDO".to_string()],
-        &[],
+        &[("NS".to_string(), "RuntimeStorageDO".to_string())],
         &[],
         None,
         &[],
@@ -110,6 +115,94 @@ fn workerd_storage_contract_runs_through_raw_v8() {
             "badDelete": "must stay",
             "after": "kept",
         }),
+    );
+}
+
+#[test]
+fn workerd_durable_object_ids_and_stubs_match_namespace_contract() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+    let result = rpc(&mut worker, &database.scope, "exerciseIds");
+
+    assert_eq!(result["id"].as_str().map(str::len), Some(64));
+    assert!(result["id"]
+        .as_str()
+        .is_some_and(|id| id.bytes().all(|byte| byte.is_ascii_hexdigit())));
+    assert_eq!(
+        result,
+        json!({
+            "id": result["id"],
+            "name": "foo",
+            "jurisdiction": null,
+            "roundTripName": null,
+            "roundTripEquals": true,
+            "unique": true,
+            "invalidLength": true,
+            "invalidMac": true,
+            "unsupportedJurisdiction": true,
+            "nullJurisdiction": true,
+            "getByNameIdentity": true,
+            "stubName": "foo",
+            "stubIdIdentity": true,
+        }),
+    );
+}
+
+#[test]
+fn workerd_named_id_survives_delete_all_and_isolate_restart() {
+    let seed_database = TestDatabase::new();
+    let mut seed_worker = test_worker(&seed_database.scope, false);
+    let id = rpc(&mut seed_worker, &seed_database.scope, "exerciseIds")
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .expect("named ID")
+        .to_string();
+    drop(seed_worker);
+    drop(seed_database);
+
+    let scope = format!("RuntimeStorageDO:{id}");
+    let database = TestDatabase::for_scope(scope.clone());
+    storage::set_actor_name(&scope, "foo").expect("persist actor name");
+
+    let mut worker = test_worker(&scope, false);
+    worker.set_id_name(&scope, "foo").expect("inject actor name");
+    assert!(worker.set_id_name(&scope, "bar").is_err());
+    assert_eq!(
+        rpc(&mut worker, &scope, "readContextId"),
+        json!({ "id": id, "name": "foo" }),
+    );
+    rpc(&mut worker, &scope, "exerciseDeleteAll");
+    drop(worker);
+
+    storage::close(&scope);
+    storage::open(
+        &scope,
+        database.path.to_str().expect("temporary path is UTF-8"),
+    )
+    .expect("reopen test database");
+    let persisted_name = storage::get_actor_name(&scope)
+        .expect("read actor name")
+        .expect("actor name survived deleteAll");
+    let mut reloaded_worker = test_worker(&scope, false);
+    reloaded_worker
+        .set_id_name(&scope, &persisted_name)
+        .expect("inject persisted actor name");
+    assert_eq!(
+        rpc(&mut reloaded_worker, &scope, "readContextId"),
+        json!({ "id": id, "name": "foo" }),
+    );
+
+    let (_sender, receiver) = std::sync::mpsc::channel();
+    let (scheduled_at, retry) =
+        storage::due_alarm_entry(&scope, i64::MAX).expect("preserved alarm");
+    storage::begin_alarm_handler(&scope, scheduled_at);
+    reloaded_worker
+        .fire_alarm(&scope, retry, &receiver)
+        .expect("alarm handler");
+    storage::finish_alarm_handler(&scope, true, scheduled_at);
+    assert_eq!(
+        rpc(&mut reloaded_worker, &scope, "readAlarmIdName"),
+        json!("foo"),
     );
 }
 
