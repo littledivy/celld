@@ -13,6 +13,7 @@ mod control_plane;
 mod startup;
 
 use anyhow::Context;
+use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::Client;
 use axum::body::Body;
 use axum::extract::State;
@@ -950,13 +951,22 @@ async fn s3(
     Client::from_conf(config)
 }
 
-async fn validate_bucket(c: &Client, bucket: &str) -> anyhow::Result<()> {
-    c.head_bucket()
-        .bucket(bucket)
-        .send()
-        .await
-        .with_context(|| format!("cannot access s3://{bucket} using the configured credentials"))?;
-    Ok(())
+async fn validate_bucket(c: &Client, bucket: &str, managed: bool) -> anyhow::Result<()> {
+    match c.head_bucket().bucket(bucket).send().await {
+        Ok(_) => Ok(()),
+        Err(SdkError::ServiceError(error))
+            if matches!(error.raw().status().as_u16(), 401 | 403) =>
+        {
+            if managed {
+                anyhow::bail!(
+                    "managed storage credential was rejected or revoked for s3://{bucket}"
+                );
+            }
+            anyhow::bail!("storage credentials were rejected for s3://{bucket}");
+        }
+        Err(error) => Err(error)
+            .with_context(|| format!("bucket unavailable or inaccessible: s3://{bucket}")),
+    }
 }
 
 fn random_node_session_id() -> String {
@@ -1473,7 +1483,7 @@ async fn async_main() -> anyhow::Result<()> {
         }
     });
     let c = s3(endpoint.as_deref(), &region, managed_storage.as_ref()).await;
-    validate_bucket(&c, &bucket).await?;
+    validate_bucket(&c, &bucket, settings.control_plane).await?;
     let script = match script {
         Some(script) => script,
         None if settings.control_plane => {
@@ -1486,9 +1496,6 @@ async fn async_main() -> anyhow::Result<()> {
         .with_context(|| format!("load deployment {script:?} from s3://{bucket}"))?;
 
     let runtime_ready = Arc::new(AtomicBool::new(false));
-    if settings.control_plane {
-        control_plane::start_deploy_agent(c.clone(), bucket.clone(), runtime_ready.clone());
-    }
     info!(script = %script, version = %manifest.version, main = %manifest.main_module,
           do_classes = ?manifest.do_classes, text_modules = text.len(), "loaded deploy from bucket");
 
@@ -1587,18 +1594,6 @@ async fn async_main() -> anyhow::Result<()> {
         next: AtomicUsize::new(0),
     });
     info!(n_workers, "worker pool up");
-
-    if settings.control_plane {
-        control_plane::start_presence_agent(
-            c.clone(),
-            bucket.clone(),
-            node.clone(),
-            advertise.clone(),
-            listen.clone(),
-            runtime_ready.clone(),
-            owned_cells.clone(),
-        );
-    }
 
     // Pre-activate the configured cell set (CELLS_CELLS; empty ⇒ pure on-demand).
     let cells: Vec<String> = std::env::var("CELLS_CELLS")
@@ -1860,6 +1855,10 @@ async fn async_main() -> anyhow::Result<()> {
     // HTTP on the shared port via SO_REUSEPORT — no channels, no cross-thread
     // handoff. Skips the axum DO/ws/rpc routes; a throughput probe only.
     if inproc() {
+        // The prototype creates its own SO_REUSEPORT listeners. Release the
+        // startup reservation only after every other initialization step has
+        // succeeded and immediately before creating those listeners.
+        drop(listener);
         let n: usize = std::env::var("CELLS_WORKERS").ok()
             .and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(2);
         let addr: std::net::SocketAddr = listen.parse()
@@ -1881,6 +1880,18 @@ async fn async_main() -> anyhow::Result<()> {
         .fallback(any(handle))
         .with_state(AppState { workers, cx });
     runtime_ready.store(true, Ordering::SeqCst);
+    if settings.control_plane {
+        control_plane::start_deploy_agent(c.clone(), bucket.clone(), runtime_ready.clone());
+        control_plane::start_presence_agent(
+            c,
+            bucket,
+            node,
+            advertise.clone(),
+            listen.clone(),
+            runtime_ready,
+            owned_cells,
+        );
+    }
     info!("celld serving {script} on {listen} (advertise {advertise})");
     axum::serve(listener, app).await?;
     Ok(())
