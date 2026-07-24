@@ -516,6 +516,21 @@ export class RuntimeStorageDO {
     };
   }
 
+  exerciseSqlDatabaseSize() {
+    const sql = this.ctx.storage.sql;
+    const before = sql.databaseSize;
+    sql.exec("CREATE TABLE sql_size_page (value TEXT)");
+    const afterCreate = sql.databaseSize;
+    sql.exec("DROP TABLE sql_size_page");
+    const afterDrop = sql.databaseSize;
+    return {
+      beforePositive: before > 0,
+      grewByPage: afterCreate > before,
+      reclaimed: afterDrop === before,
+      growth: afterCreate - before,
+    };
+  }
+
   async exerciseNestedTransactions() {
     const storage = this.ctx.storage;
 

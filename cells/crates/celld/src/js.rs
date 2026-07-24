@@ -946,6 +946,9 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_sql_cursor_close).unwrap();
     let k = v8::String::new(scope, "__sql_cursor_close").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_sql_database_size).unwrap();
+    let k = v8::String::new(scope, "__sql_database_size").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_log).unwrap();
     let k = v8::String::new(scope, "__log").unwrap();
     global.set(scope, k.into(), f.into());
@@ -2328,6 +2331,18 @@ fn op_sql_cursor_close(
     let cursor = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     storage::sql_cursor_close(cursor);
 }
+fn op_sql_database_size(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    touch(&cell);
+    match storage::sql_database_size(&cell) {
+        Ok(bytes) => rv.set(v8::Number::new(scope, bytes as f64).into()),
+        Err(error) => throw_storage_error(scope, "sql.databaseSize", error),
+    }
+}
 fn op_storage_delete(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -3112,7 +3127,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             this._scope, query, JSON.stringify(binds.map(encode)),
           )));
         }
-        get databaseSize() { return 0; }
+        get databaseSize() { return __sql_database_size(this._scope); }
       }
       function __readStoredValue(scope, key, read) {
         try {

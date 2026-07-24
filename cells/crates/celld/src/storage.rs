@@ -579,6 +579,20 @@ pub fn sql_cursor_close(cursor_id: u64) {
     });
 }
 
+pub fn sql_database_size(scope: &str) -> Result<u64, String> {
+    with(scope, |connection| {
+        connection
+            .query_row(
+                "SELECT (page_count - freelist_count) * page_size \
+                 FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size()",
+                [],
+                |row| row.get::<_, u64>(0),
+            )
+            .map_err(|error| error.to_string())
+    })
+    .unwrap_or_else(|| Err(format!("no db for {scope}")))
+}
+
 pub fn get(scope: &str, key: &str) -> Option<String> {
     with(scope, |c| {
         c.query_row(

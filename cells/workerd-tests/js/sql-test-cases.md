@@ -39,6 +39,8 @@ Upstream:
 - [x] prepared multi-statement input returns the final statement's cursor.
 - [ ] native parse caching, schema invalidation, and cache instrumentation
   remain open.
+- [x] `databaseSize` reports logical used SQLite bytes and tracks page
+  allocation/reclamation without scanning user tables.
 
 ## Remaining upstream groups
 
@@ -46,6 +48,6 @@ Upstream:
 - [ ] duplicate column names and cursor lifetime/GC regressions.
 - [ ] pragma allowlists, SQLite functions, limits, and transaction rejection.
 - [ ] FTS5/FTS5Vocab and complex-query coverage.
-- [ ] `databaseSize`, bookmarks/sessions, and I/O instrumentation.
+- [ ] bookmarks/sessions and I/O instrumentation.
 - [ ] foreign keys, check constraints, and critical-error rollback.
 - [ ] streaming request ingestion.

@@ -441,6 +441,18 @@ fn workerd_sql_multi_statement_exec_streams_the_final_statement() {
 }
 
 #[test]
+fn workerd_sql_database_size_tracks_used_sqlite_pages() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    let result = rpc(&mut worker, &database.scope, "exerciseSqlDatabaseSize");
+    assert_eq!(result["beforePositive"], true);
+    assert_eq!(result["grewByPage"], true);
+    assert_eq!(result["reclaimed"], true);
+    assert!(result["growth"].as_u64().is_some_and(|growth| growth >= 4096));
+}
+
+#[test]
 fn native_sql_cursors_finalize_on_exhaustion_and_cell_close() {
     let database = TestDatabase::new();
     storage::sql_exec(
