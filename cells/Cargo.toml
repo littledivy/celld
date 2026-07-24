@@ -1,10 +1,9 @@
 # Cells v2 — Rust workspace.
-# v1 lives in old-v1/ (its own package) and the p0/ falsification harness has
-# its own throwaway Cargo.tomls; both are excluded from this workspace.
+# v1 lives in old-v1/ as its own package and is excluded from this workspace.
 [workspace]
 resolver = "2"
 members = ["crates/*"]
-exclude = ["old-v1", "p0"]
+exclude = ["old-v1"]
 
 [workspace.package]
 version = "0.0.0"

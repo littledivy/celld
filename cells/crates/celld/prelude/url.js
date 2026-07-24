@@ -1,6 +1,5 @@
 // URL polyfill.
-// Third extracted module from the bootstrap.js IIFE
-// (PLAN.md "bootstrap.js IIFE split"). Captures one
+// Extracted module from the bootstrap.js IIFE. Captures one
 // host op ($$urlParse) and exposes `globalThis.URL` —
 // constructor, accessors, searchParams (lazy
 // URLSearchParams binding), canParse / parse statics.

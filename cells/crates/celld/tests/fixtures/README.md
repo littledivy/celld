@@ -11,5 +11,5 @@ control plane via `CF_API_BASE_URL`) and served by celld from the bucket.
 | `counter/` | a Durable Object: `env.NS.get(id).fetch()`, `ctx.storage` on SQLite, durable across SIGKILL | ✅ durable    |
 | `alarm/`   | DO `alarm()` handler via `ctx.storage.setAlarm`, at-least-once + retryCount                 | 🚧 under test |
 
-These are the seed of the conformance suite; the real gate is running
-`cloudflare/agents`' own tests against celld (PLAN.md G4.1).
+These fixtures provide manually deployable integration checks in addition to
+the Rust smoke tests.

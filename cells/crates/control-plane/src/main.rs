@@ -1,7 +1,7 @@
 //! Cells control plane — receives `wrangler deploy`, lands versioned bundles in
 //! the bucket, CASes the deploy pointer. No auth/accounts yet (coming).
 //!
-//! Two requirements proven in p0/P0H-DEPLOY.md are baked in:
+//! Two deployment invariants are baked in:
 //!   - version = hash(module contents), NOT hash(the non-deterministic upload)
 //!   - every request that does not match a known route is LOGGED, so we catch
 //!     wrangler API changes in the future.
@@ -80,7 +80,7 @@ async fn upload_script(
     // version = hash of module CONTENTS (sorted by name) + normalised metadata.
     // NOT hash(upload): wrangler's multipart framing is non-deterministic, so
     // hashing the upload churns a new version on every identical redeploy AND
-    // breaks idempotent retry (p0/P0H-DEPLOY.md).
+    // breaks idempotent retry.
     let version = {
         let mut sorted = modules.clone();
         sorted.sort_by(|a, b| a.0.cmp(&b.0));
@@ -99,7 +99,7 @@ async fn upload_script(
         .map(|(f, d)| ModuleRef { name: f.clone(), bytes: d.len(), sha256: sha16(d) }).collect();
 
     // Idempotent writes: same version → same objects. Safe under wrangler's
-    // retry-on-5xx (p0/P0H-DEPLOY.md).
+    // retry-on-5xx.
     for (fname, data) in &modules {
         if let Err(e) = put_obj(&app, &format!("{prefix}/{fname}"), data.clone()).await {
             warn!(%e, "put module failed");

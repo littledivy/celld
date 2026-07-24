@@ -1,7 +1,6 @@
 // atob / btoa.
-// First extracted module from the bootstrap.js IIFE
-// (PLAN.md "bootstrap.js IIFE split"). Demonstrates
-// the pattern: own IIFE, captures the host ops it
+// Extracted module from the bootstrap.js IIFE.
+// Demonstrates the pattern: own IIFE, captures the host ops it
 // needs, attaches to globalThis, exits. Runs after
 // bootstrap.js (which sets up DOMException at the
 // language level) and before _finalize.js (which

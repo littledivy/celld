@@ -1,6 +1,6 @@
 //! Hand-rolled multipart/form-data splitter for wrangler's upload. Small and
 //! dependency-free; wrangler sends a `metadata` part plus one file part per
-//! module (p0/P0H-DEPLOY.md).
+//! module.
 pub struct Part {
     pub name: Option<String>,
     pub filename: Option<String>,

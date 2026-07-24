@@ -3,14 +3,13 @@
 //! UnregisterDB). Each cell db lives at
 //! `<watch>/<cell>/ltx/e<epoch>/db.sqlite` and replicates to
 //! `cells/<cell>/ltx/e<epoch>/db.sqlite/` in the bucket — epoch-in-prefix is
-//! the data-path fence (p0/P0C Finding 3): a stale owner writes a dead prefix.
+//! the data-path fence: a stale owner writes a dead prefix.
 //!
-//! `activate` restores the highest non-empty epoch (p0/P0C Finding 5) into a
-//! temp file, then atomically renames it into the watched tree; litestream
-//! registers it live (~250ms debounce). `hibernate` checkpoints, lets the
-//! final state flush, then removes the file; litestream unregisters it and
-//! frees the ~2.5MB/db RSS. This replaces the per-cell sidecar (which did not
-//! scale past a few hundred active cells/node — see wiki/replication-density).
+//! `activate` restores the highest non-empty epoch into a temp file, then
+//! atomically renames it into the watched tree; litestream registers it live
+//! (~250ms debounce). `hibernate` checkpoints, lets the final state flush,
+//! then removes the file; litestream unregisters it and frees the per-database
+//! process memory. One directory-watching process serves every cell on a node.
 use aws_sdk_s3::Client;
 use rusqlite::Connection;
 use std::path::PathBuf;

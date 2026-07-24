@@ -1,13 +1,13 @@
-//! Cell ownership, per-node-lease model (object-storage-cas.md,
-//! design-a-runtime.md): the ONLY thing renewed is one `nodes/<node>.json`
-//! lease per NODE. `cells/<cell>/own.json` is written ONCE on acquisition and
-//! references the node. A cell is live iff its ownership record exists AND the
-//! owner node's lease is fresh. Cost scales with nodes + activations, not
-//! cells × time — so an idle cell generates zero bucket ops of its own.
+//! Cell ownership using per-node leases: the ONLY thing renewed is one
+//! `nodes/<node>.json` lease per NODE. `cells/<cell>/own.json` is written ONCE
+//! on acquisition and references the node. A cell is live iff its ownership
+//! record exists AND the owner node's lease is fresh. Cost scales with nodes +
+//! activations, not cells × time — so an idle cell generates zero bucket ops
+//! of its own.
 //!
 //! The self-fence is per-NODE and monotonic: a node halts (dropping all its
 //! cells) when it cannot renew its own lease within the TTL — immune to
-//! wall-clock steps (p0/P0D-PROTOCOL.md §4).
+//! wall-clock steps.
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client;

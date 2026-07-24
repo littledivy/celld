@@ -1,6 +1,5 @@
 // TextEncoder + TextDecoder (WHATWG Encoding subset).
-// Fourth extracted module from the bootstrap.js IIFE
-// (PLAN.md "bootstrap.js IIFE split"). ~335 lines.
+// Extracted module from the bootstrap.js IIFE.
 // Two pure-JS classes — no host op captures, just
 // built-ins (Uint8Array, String.fromCharCode/CodePoint,
 // TypeError/RangeError).

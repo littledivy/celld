@@ -1,7 +1,7 @@
-//! Host async runtime for the JS thread — structured-concurrency shape
-//! (wiki/async-op-hazards.md). Ops never spawn detached: they ENQUEUE a future,
-//! and `js::run_loop` owns a per-request tokio `JoinSet` (the "region") that
-//! spawns, drives, and — on every exit path — aborts whatever is still pending.
+//! Host async runtime for the JS thread, using structured concurrency. Ops
+//! never spawn detached: they ENQUEUE a future, and `js::run_loop` owns a
+//! per-request tokio `JoinSet` (the "region") that spawns, drives, and — on
+//! every exit path — aborts whatever is still pending.
 //! Orphan tasks, leaked bookkeeping, and panic-hangs are impossible by
 //! construction, not patched. The region is the one asupersync idea we take:
 //! a task cannot outlive the scope that owns it.
