@@ -2525,7 +2525,11 @@ fn workerd_delete_all_preserves_alarm_by_default_through_raw_v8() {
 
     assert_eq!(
         rpc(&mut worker, &database.scope, "exerciseDeleteAll"),
+        // alarmBefore confirms the alarm was set and readable; the absent `value`
+        // confirms deleteAll() cleared KV; alarm==123456 confirms the default
+        // (flag off) preserves the alarm.
         json!({
+            "alarmBefore": 123456,
             "alarm": 123456,
         }),
     );
@@ -2538,7 +2542,10 @@ fn workerd_delete_all_deletes_alarm_in_modern_compatibility_mode() {
 
     assert_eq!(
         rpc(&mut worker, &database.scope, "exerciseDeleteAll"),
+        // Flag on: deleteAll() also deletes the alarm (alarm==null), while KV is
+        // still cleared (absent `value`).
         json!({
+            "alarmBefore": 123456,
             "alarm": null,
         }),
     );

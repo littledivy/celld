@@ -155,11 +155,16 @@ small companion/tail modules used exclusively by that suite.
 - [x] `src/workerd/api/tests/actor-alarms-name-test.{wd-test,js}` — a
   name-derived `ctx.id.name` survives user `deleteAll()`, SQLite close/reopen,
   and a fresh V8 isolate, then is asserted inside the later alarm invocation.
-- [ ] `src/workerd/api/tests/delete-all-deletes-alarm-test.{wd-test,js}` —
-  compatibility-controlled `deleteAll()` behavior: either delete or preserve
-  the alarm while always deleting KV state. Its core behavior now passes
-  through the raw-V8 test harness; the upstream suite remains open until its
-  fixture/configuration is ported in full.
+- [x] `src/workerd/api/tests/delete-all-deletes-alarm-test.{wd-test,js}` —
+  compatibility-controlled `deleteAll()` behavior. The full fixture flow now
+  runs through raw V8: set an alarm, confirm `getAlarm()` reads it back,
+  `deleteAll()`, then observe that KV is always cleared while the alarm is
+  deleted (modern default / flag on) or preserved (flag off). Both compat
+  values are exercised via the Rust test parameter. The upstream's two-service
+  `.wd-test` split and its throwing `alarm()` sentinel are Workerd
+  harness mechanics — Cells' RPC-driven harness cannot spuriously fire the
+  alarm — so they do not translate. See
+  [`../runtime-tests/workerd-tests/js/delete-all-deletes-alarm-cases.md`](../runtime-tests/workerd-tests/js/delete-all-deletes-alarm-cases.md).
 
 ### KV and SQL storage
 

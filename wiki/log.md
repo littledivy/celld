@@ -2166,3 +2166,16 @@
   through bootstrap. Ten Deno tests and the four-host shell installer matrix
   are green locally. Signed manifests remain an explicit prerequisite for
   unattended automatic upgrades.
+- 2026-07-24 (Workerd DO port: delete-all-deletes-alarm complete) Finished the
+  `delete-all-deletes-alarm-test` JS suite in the raw-V8 conformance harness.
+  Extended `RuntimeStorageDO.exerciseDeleteAll` to mirror the upstream fixture
+  flow — set an alarm, confirm `getAlarm()` reads it back (`alarmBefore`),
+  `deleteAll()`, then observe KV is always cleared while the alarm is
+  preserved (flag off) or deleted (flag on) — and tightened the two Rust tests
+  to assert the full observation. Marked `[x]` in
+  [[workerd-durable-object-tests]] with a new
+  `delete-all-deletes-alarm-cases.md` ledger; the upstream throwing-`alarm()`
+  sentinel and two-service `.wd-test` split are Workerd harness mechanics (the
+  RPC-driven harness cannot spuriously fire the alarm) and are recorded as
+  deliberate non-translations. Full conformance suite green at **152 tests**
+  (`cargo test -p celld --features private-tests`), no regression.

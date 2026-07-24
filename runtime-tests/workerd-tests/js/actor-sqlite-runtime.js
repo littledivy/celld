@@ -2047,11 +2047,18 @@ export class RuntimeStorageDO {
   }
 
   async exerciseDeleteAll() {
+    // Mirrors delete-all-deletes-alarm-test.js: set an alarm and KV, confirm the
+    // alarm is readable, deleteAll(), then observe that KV is always cleared and
+    // the alarm is deleted or preserved per the delete_all_deletes_alarm compat
+    // flag. `value` is dropped from the JSON when undefined, so its absence in
+    // the asserted object confirms KV was deleted.
     const storage = this.ctx.storage;
     await storage.put("discarded", 1);
     await storage.setAlarm(123456);
+    const alarmBefore = await storage.getAlarm();
     await storage.deleteAll();
     return {
+      alarmBefore,
       value: await storage.get("discarded"),
       alarm: await storage.getAlarm(),
     };
