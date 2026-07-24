@@ -6185,6 +6185,11 @@ mod private_runtime_tests {
     include!(env!("CELLS_PRIVATE_JS_RUNTIME_TESTS"));
 }
 
+#[cfg(all(test, feature = "private-tests"))]
+mod private_web_platform_tests {
+    include!(env!("CELLS_PRIVATE_WEB_PLATFORM_TESTS"));
+}
+
 fn register_class(scope: &mut v8::PinScope, name: &str, cls: v8::Local<v8::Value>) -> Result<()> {
     let ctx = scope.get_current_context();
     let global = ctx.global(scope);

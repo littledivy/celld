@@ -122,12 +122,27 @@
             label = String(label)
                 .replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '')
                 .toLowerCase();
+            // The full WHATWG label set for the encodings implemented here.
+            // Legacy encodings (windows-1252, big5, gbk, gb18030,
+            // iso-2022-jp, x-user-defined) are not implemented, so their
+            // labels — including ASCII aliases like 'ansi_x3.4-1968', which
+            // the standard maps to windows-1252 rather than utf-8 — stay
+            // invalid.
             const aliases = {
                 'utf-8': 'utf-8', 'utf8': 'utf-8',
                 'unicode-1-1-utf-8': 'utf-8',
+                'unicode11utf8': 'utf-8',
+                'unicode20utf8': 'utf-8',
+                'x-unicode20utf8': 'utf-8',
                 'utf-16le': 'utf-16le',
                 'utf-16': 'utf-16le',
+                'ucs-2': 'utf-16le',
+                'unicode': 'utf-16le',
+                'unicodefeff': 'utf-16le',
+                'iso-10646-ucs-2': 'utf-16le',
+                'csunicode': 'utf-16le',
                 'utf-16be': 'utf-16be',
+                'unicodefffe': 'utf-16be',
             };
             const enc = aliases[label];
             if (!enc) throw new RangeError(
