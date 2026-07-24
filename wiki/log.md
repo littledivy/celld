@@ -2521,3 +2521,12 @@
   bindings, replay SQL, throttling, rollover, and final flush; migration
   `0008_node_lease_samples.sql` passes locally. These samples remain advisory
   and have no path back into bucket leases or cell ownership.
+- 2026-07-24 (Managed runtime state contract) Added one transition-only
+  `managed_runtime_state` event with the stable values `connected`,
+  `control_plane_unavailable`, `bucket_unavailable`, and
+  `credential_revoked`. The black-box process matrix now requires every state,
+  distinguishes bucket failures from rejected storage credentials, and proves
+  that a rejected CMCP credential remains advisory: a node with valid bucket
+  access reports the revocation and continues serving. This preserves the
+  outage boundary while giving the CLI and future diagnostics a stable
+  vocabulary.

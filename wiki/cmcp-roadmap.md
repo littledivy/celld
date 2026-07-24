@@ -460,11 +460,17 @@ Establish the availability boundary before adding more managed behavior.
   jittered reconnects.
 - [x] Ensure CMCP connection failures are concise status events, not noisy
   per-attempt warnings.
-- [ ] Define user-visible states for:
+- [x] Define user-visible states for:
   - managed and connected;
   - managed but control plane unavailable;
   - bucket unavailable;
   - credential revoked.
+  `celld` emits the transition-only `managed_runtime_state` event with the
+  stable values `connected`, `control_plane_unavailable`,
+  `bucket_unavailable`, and `credential_revoked`. The process matrix requires
+  all four. A rejected control credential is visible but does not stop a node
+  whose bucket credential remains valid; an unavailable bucket or rejected
+  storage credential fails startup with its specific state and error.
 - [x] Ensure loss of CMCP presence renders “serving status unknown,” never
   “fleet down.” A dashboard reconstruction after an outage must not invent a
   fleet outage for the missing interval.

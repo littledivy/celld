@@ -638,10 +638,15 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: onlineConfig,
         TMPDIR: onlineRuntime,
+        RUST_LOG: "info",
       },
-      stdout: "null",
-      stderr: "inherit",
+      stdout: "piped",
+      stderr: "piped",
     }).spawn();
+    const onlineLogs = Promise.all([
+      new Response(online.stdout).text(),
+      new Response(online.stderr).text(),
+    ]).then((parts) => parts.join("\n"));
     children.push(online);
     const onlinePort = await waitForNewDemoPort(beforeOnline);
     await waitForBody(onlinePort, expectedBody);
@@ -660,6 +665,12 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     );
     online.kill("SIGTERM");
     await online.status;
+    const onlineLogText = await onlineLogs;
+    assert.match(
+      onlineLogText,
+      /managed_state="connected"/,
+      `managed-online mode must report its stable connected state:\n${onlineLogText}`,
+    );
 
     const beforeOffline = await listeningDemoPorts();
     const offline = new Deno.Command(binary, {
@@ -667,10 +678,15 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: offlineConfig,
         TMPDIR: offlineRuntime,
+        RUST_LOG: "info",
       },
-      stdout: "null",
-      stderr: "inherit",
+      stdout: "piped",
+      stderr: "piped",
     }).spawn();
+    const offlineLogs = Promise.all([
+      new Response(offline.stdout).text(),
+      new Response(offline.stderr).text(),
+    ]).then((parts) => parts.join("\n"));
     children.push(offline);
     const offlinePort = await waitForNewDemoPort(beforeOffline);
     await waitForBody(offlinePort, expectedBody);
@@ -681,6 +697,14 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     assert.ok(
       onlineRequests.some((request) => request.pathname === "/api/agent/presence"),
       "managed-online mode must exercise the advisory channel",
+    );
+    offline.kill("SIGTERM");
+    await offline.status;
+    const offlineLogText = await offlineLogs;
+    assert.match(
+      offlineLogText,
+      /managed_state="control_plane_unavailable"/,
+      `managed-offline mode must report outage without claiming a fleet outage:\n${offlineLogText}`,
     );
   } finally {
     await stop(
@@ -693,6 +717,189 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
         offlineConfig,
         offlineRuntime,
       ],
+    );
+  }
+}
+
+async function managedStartupFailureStatesAreSpecific(): Promise<void> {
+  for (
+    const testCase of [
+      {
+        name: "bucket-unavailable",
+        status: 503,
+        state: "bucket_unavailable",
+        error: /bucket unavailable or inaccessible/,
+      },
+      {
+        name: "credential-revoked",
+        status: 403,
+        state: "credential_revoked",
+        error: /managed storage credential was rejected or revoked/,
+      },
+    ]
+  ) {
+    const bucket = localServer(() =>
+      new Response(
+        `<Error><Code>${
+          testCase.status === 403 ? "AccessDenied" : "ServiceUnavailable"
+        }</Code></Error>`,
+        {
+          status: testCase.status,
+          headers: { "Content-Type": "application/xml" },
+        },
+      )
+    );
+    const configDirectory = await Deno.makeTempDir({
+      prefix: `cells-${testCase.name}-config-`,
+    });
+    const runtimeDirectory = await Deno.makeTempDir({
+      prefix: `cells-${testCase.name}-runtime-`,
+    });
+    await Deno.writeTextFile(
+      `${configDirectory}/cloud.json`,
+      JSON.stringify({
+        version: 1,
+        installation_id: `inst_${testCase.name.replace("-", "_")}`,
+        installation_token: "installation-secret",
+        credential_version: 1,
+        fleet_id: "fleet-startup-state",
+        environment_id: "environment-startup-state",
+        control_url: "http://127.0.0.1:9",
+        environment: "prod",
+        script_name: "hello",
+        storage: {
+          bucket: "managed-test",
+          endpoint: origin(bucket),
+          region: "auto",
+          access_key_id: "managed-access",
+          secret_access_key: "managed-secret",
+        },
+      }),
+    );
+    const child = new Deno.Command(binary, {
+      env: {
+        CELLD_CONFIG_DIR: configDirectory,
+        TMPDIR: runtimeDirectory,
+        AWS_EC2_METADATA_DISABLED: "true",
+        AWS_MAX_ATTEMPTS: "1",
+        RUST_LOG: "celld=info",
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+    const output = Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]).then((parts) => parts.join("\n"));
+    try {
+      const status = await waitForExit(child, 10_000);
+      const logs = await output;
+      assert.equal(status.success, false);
+      assert.match(logs, new RegExp(`managed_state="${testCase.state}"`));
+      assert.match(logs, testCase.error);
+    } finally {
+      await stop(
+        [child],
+        [bucket],
+        [configDirectory, runtimeDirectory],
+      );
+    }
+  }
+}
+
+async function revokedControlCredentialDoesNotStopServing(): Promise<void> {
+  const expectedBody = `revoked-control-${crypto.randomUUID()}`;
+  const source = `export default { fetch() { return new Response(${
+    JSON.stringify(expectedBody)
+  }); } };`;
+  const bucket = managedBucket(source);
+  const controlRequests: RecordedRequest[] = [];
+  const control = localServer((request) => {
+    controlRequests.push({
+      method: request.method,
+      pathname: new URL(request.url).pathname,
+    });
+    return Response.json({ error: "unauthorized" }, { status: 403 });
+  });
+  const configDirectory = await Deno.makeTempDir({
+    prefix: "cells-revoked-control-config-",
+  });
+  const runtimeDirectory = await Deno.makeTempDir({
+    prefix: "cells-revoked-control-runtime-",
+  });
+  await Deno.writeTextFile(
+    `${configDirectory}/cloud.json`,
+    JSON.stringify({
+      version: 1,
+      installation_id: "inst_revoked_control",
+      installation_token: "revoked-control-token",
+      credential_version: 1,
+      fleet_id: "fleet-revoked-control",
+      environment_id: "environment-revoked-control",
+      control_url: origin(control),
+      environment: "prod",
+      script_name: "hello",
+      storage: {
+        bucket: "managed-test",
+        endpoint: origin(bucket.server),
+        region: "auto",
+        access_key_id: "managed-access",
+        secret_access_key: "managed-secret",
+      },
+    }),
+  );
+  const before = await listeningDemoPorts();
+  const child = new Deno.Command(binary, {
+    env: {
+      CELLD_CONFIG_DIR: configDirectory,
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: "true",
+      CELLS_WORKERS: "1",
+      CELLS_TTL_MS: "60000",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "info",
+    },
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  const output = Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]).then((parts) => parts.join("\n"));
+  try {
+    const port = await waitForNewDemoPort(before);
+    await waitForBody(port, expectedBody);
+    const presenceDeadline = Date.now() + 5_000;
+    while (
+      !controlRequests.some((request) => request.pathname === "/api/agent/presence") &&
+      Date.now() < presenceDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(
+      controlRequests.some((request) => request.pathname === "/api/agent/presence"),
+      "the rejected credential must be exercised on the advisory socket",
+    );
+    await waitForBody(port, expectedBody);
+    child.kill("SIGTERM");
+    await child.status;
+    const logs = await output;
+    assert.match(
+      logs,
+      /managed_state="credential_revoked"/,
+      `revoked control credentials must produce a stable state:\n${logs}`,
+    );
+    assert.doesNotMatch(
+      logs,
+      /credential rejected or revoked; serving cannot start/,
+      "control credential revocation must not imply a bucket-backed serving outage",
+    );
+  } finally {
+    await stop(
+      [child],
+      [control, bucket.server],
+      [configDirectory, runtimeDirectory],
     );
   }
 }
@@ -1042,6 +1249,8 @@ async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
 await standaloneNeverContactsControlPlane();
 await credentialLifecycleCommands();
 await sameWorkerServesAcrossRuntimeModes();
+await managedStartupFailureStatesAreSpecific();
+await revokedControlCredentialDoesNotStopServing();
 await twoCachedManagedNodesStartWhileControlIsUnavailable();
 await liveOwnerRoutingDoesNotCauseTakeover();
 await lazyIdleNodeStopsAuthoritativeLeaseWrites();
