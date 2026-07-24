@@ -270,6 +270,9 @@ where
             idmap.insert(h.id(), id);
         }
         tc.perform_microtask_checkpoint(); // fire .then chains; they may enqueue ops
+        if let Some(error) = take_execution_termination(tc) {
+            break Err(error);
+        }
         for (id, fut) in asyncrt::drain_spawns() {
             let h = region.spawn_on(async move { (id, fut.await) }, &asyncrt::op_handle());
             idmap.insert(h.id(), id);
@@ -291,6 +294,9 @@ where
             if let Some(rx) = cell_rx {
             while service_reentrant(tc, rx)? {}
             tc.perform_microtask_checkpoint();
+            if let Some(error) = take_execution_termination(tc) {
+                break Err(error);
+            }
             if output.is_none() {
                 match promise.state() {
                     v8::PromiseState::Fulfilled => {
@@ -383,6 +389,10 @@ pub enum Dispatch {
 /// the caller's await). No blocking.
 fn settle(tc: &mut v8::PinScope, promise: v8::Local<v8::Promise>) -> Result<Dispatch> {
     tc.perform_microtask_checkpoint();
+    if let Some(error) = take_execution_termination(tc) {
+        let _ = end_event_context(tc);
+        return Err(error);
+    }
     match promise.state() {
         v8::PromiseState::Fulfilled => {
             let _wait_until = end_event_context(tc)?;
@@ -646,6 +656,27 @@ struct HeapLimitState {
     excessively_exceeded: AtomicBool,
 }
 
+type SerializedPut = (String, Vec<u8>);
+type PendingPuts = HashMap<String, Vec<SerializedPut>>;
+
+#[derive(Default)]
+struct ActorRuntimeState {
+    abort_reason: std::sync::Mutex<Option<String>>,
+    pending_puts: std::sync::Mutex<PendingPuts>,
+}
+
+fn take_execution_termination(scope: &mut v8::PinScope) -> Option<anyhow::Error> {
+    let state = scope.get_slot::<Arc<ActorRuntimeState>>().cloned();
+    let reason = state
+        .and_then(|state| state.abort_reason.lock().ok()?.take())
+        .map(|reason| anyhow!("__CELLS_ACTOR_ABORT__:{reason}"));
+    let is_terminating = scope.is_execution_terminating();
+    if reason.is_some() || is_terminating {
+        scope.cancel_terminate_execution();
+    }
+    reason.or_else(|| is_terminating.then(|| anyhow!("JavaScript execution was terminated")))
+}
+
 extern "C" fn near_heap_limit(
     data: *mut std::ffi::c_void,
     current_heap_limit: usize,
@@ -730,6 +761,7 @@ impl Worker {
         let heap_limit_state_ptr =
             Arc::as_ptr(&heap_limit_state) as *mut HeapLimitState as *mut std::ffi::c_void;
         isolate.set_slot(heap_limit_state);
+        isolate.set_slot(Arc::new(ActorRuntimeState::default()));
         isolate.add_near_heap_limit_callback(near_heap_limit, heap_limit_state_ptr);
         let (context, fetch) = {
             v8::scope!(let hs, &mut isolate);
@@ -1213,6 +1245,21 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_storage_put_many).unwrap();
     let k = v8::String::new(scope, "__storage_put_many").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_queue_put).unwrap();
+    let k = v8::String::new(scope, "__storage_queue_put").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_queue_put_many).unwrap();
+    let k = v8::String::new(scope, "__storage_queue_put_many").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_flush_pending_puts).unwrap();
+    let k = v8::String::new(scope, "__storage_flush_pending_puts").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_cancel_pending_puts).unwrap();
+    let k = v8::String::new(scope, "__storage_cancel_pending_puts").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_actor_abort).unwrap();
+    let k = v8::String::new(scope, "__actor_abort").unwrap();
     global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_storage_delete).unwrap();
     let k = v8::String::new(scope, "__storage_delete").unwrap();
@@ -2528,6 +2575,128 @@ fn op_storage_put_many(
         throw_storage_error(scope, "put", error);
     }
 }
+
+fn actor_runtime_state(scope: &mut v8::PinScope) -> Arc<ActorRuntimeState> {
+    scope
+        .get_slot::<Arc<ActorRuntimeState>>()
+        .expect("actor runtime state slot")
+        .clone()
+}
+
+fn queue_serialized_puts(
+    scope: &mut v8::PinScope,
+    cell: String,
+    entries: Vec<(String, Vec<u8>)>,
+) {
+    actor_runtime_state(scope)
+        .pending_puts
+        .lock()
+        .expect("pending puts lock poisoned")
+        .entry(cell)
+        .or_default()
+        .extend(entries);
+}
+
+fn op_storage_queue_put(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let key = args.get(1).to_rust_string_lossy(scope);
+    let Some(value) = serialize_storage_value(scope, args.get(2)) else {
+        return;
+    };
+    queue_serialized_puts(scope, cell, vec![(key, value)]);
+}
+
+fn op_storage_queue_put_many(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let Ok(entries) = v8::Local::<v8::Array>::try_from(args.get(1)) else {
+        throw_storage_error(scope, "put", "entries must be an array");
+        return;
+    };
+    let mut serialized = Vec::with_capacity(entries.length() as usize);
+    for index in 0..entries.length() {
+        let Some(entry) = entries.get_index(scope, index) else {
+            return;
+        };
+        let Ok(entry) = v8::Local::<v8::Array>::try_from(entry) else {
+            throw_storage_error(scope, "put", "entry must be a key/value pair");
+            return;
+        };
+        let Some(key) = entry.get_index(scope, 0) else {
+            return;
+        };
+        let Some(value) = entry.get_index(scope, 1) else {
+            return;
+        };
+        let Some(value) = serialize_storage_value(scope, value) else {
+            return;
+        };
+        serialized.push((key.to_rust_string_lossy(scope), value));
+    }
+    queue_serialized_puts(scope, cell, serialized);
+}
+
+fn op_storage_flush_pending_puts(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let entries = actor_runtime_state(scope)
+        .pending_puts
+        .lock()
+        .expect("pending puts lock poisoned")
+        .remove(&cell)
+        .unwrap_or_default();
+    if entries.is_empty() {
+        return;
+    }
+    touch(&cell);
+    if let Err(error) = storage::put_many_serialized(&cell, &entries) {
+        throw_storage_error(scope, "put", error);
+    }
+}
+
+fn op_storage_cancel_pending_puts(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    actor_runtime_state(scope)
+        .pending_puts
+        .lock()
+        .expect("pending puts lock poisoned")
+        .remove(&cell);
+}
+
+fn op_actor_abort(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let reason = args.get(1).to_rust_string_lossy(scope);
+    let state = actor_runtime_state(scope);
+    state
+        .pending_puts
+        .lock()
+        .expect("pending puts lock poisoned")
+        .remove(&cell);
+    *state
+        .abort_reason
+        .lock()
+        .expect("abort reason lock poisoned") = Some(reason);
+    scope.terminate_execution();
+}
+
 fn op_log(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let msg: Vec<String> = (0..args.length())
         .map(|i| args.get(i).to_rust_string_lossy(scope)).collect();
@@ -3554,11 +3723,13 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       class DurableObjectStorage {
         constructor(
           scope,
+          state = null,
           transactionRoot = null,
           transactionDepth = 0,
           transactionControl = null,
         ) {
           this._scope = scope;
+          this._state = state;
           this.sql = new SqlStorage(scope);
           this._transactionRoot = transactionRoot || this;
           this._transactionDepth = transactionDepth;
@@ -3571,7 +3742,14 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           this._kv = new SyncKvStorage(this);
         }
         get kv() { return this._kv; }
+        _flushPendingPuts() {
+          if (this._state && this._state._aborted) return false;
+          __storage_flush_pending_puts(this._scope);
+          return true;
+        }
         async get(k) {
+          await Promise.resolve();
+          if (!this._flushPendingPuts()) return;
           const key = Array.isArray(k) ? JSON.stringify(k) : String(k);
           return __readStoredValue(this._scope, key, () => {
             if (Array.isArray(k)) return __storage_get_many(this._scope, k);
@@ -3580,17 +3758,23 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         }
         async put(k, val) {
           if (typeof k === "string") {
-            __storage_put(this._scope, k, val);
+            __storage_queue_put(this._scope, k, val);
+            await Promise.resolve();
+            this._flushPendingPuts();
             return;
           }
           const source = k instanceof Map ? Array.from(k) : Object.entries(k);
           if (source.length === 0) return;
-          __storage_put_many(
+          __storage_queue_put_many(
             this._scope,
             source.map(([key, value]) => [String(key), value]),
           );
+          await Promise.resolve();
+          this._flushPendingPuts();
         }
         async delete(k) {
+          await Promise.resolve();
+          if (!this._flushPendingPuts()) return;
           if (Array.isArray(k)) {
             if (k.length === 0) return 0;
             return __storage_delete_many(this._scope, k);
@@ -3598,18 +3782,35 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           return __storage_delete(this._scope, k);
         }
         async list(options = {}) {
+          await Promise.resolve();
+          if (!this._flushPendingPuts()) return new Map();
           return __storage_list(this._scope, JSON.stringify(options));
         }
         async deleteAll() {
+          await Promise.resolve();
+          if (!this._flushPendingPuts()) return;
           __storage_delete_all(this._scope, __cell.deleteAllDeletesAlarm);
         }
         async sync() {
-          // SQLite ops are synchronous and committed before the host call
-          // returns, so there is no pending output gate to drain.
+          await Promise.resolve();
+          this._flushPendingPuts();
         }
-        async setAlarm(t) { __alarm_set(this._scope, t instanceof Date ? t.getTime() : Number(t)); }
-        async getAlarm() { const v = __alarm_get(this._scope); return v === null ? null : v; }
-        async deleteAlarm() { __alarm_delete(this._scope); }
+        async setAlarm(t) {
+          await Promise.resolve();
+          if (!this._flushPendingPuts()) return;
+          __alarm_set(this._scope, t instanceof Date ? t.getTime() : Number(t));
+        }
+        async getAlarm() {
+          await Promise.resolve();
+          if (!this._flushPendingPuts()) return null;
+          const v = __alarm_get(this._scope);
+          return v === null ? null : v;
+        }
+        async deleteAlarm() {
+          await Promise.resolve();
+          if (!this._flushPendingPuts()) return;
+          __alarm_delete(this._scope);
+        }
         _transactionStart() {
           const root = this._transactionRoot;
           const savepoint = "cells_tx_" + (++root._transactionSerial);
@@ -3634,6 +3835,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         _transactionView(transactionControl) {
           return new DurableObjectStorage(
             this._scope,
+            this._state,
             this._transactionRoot,
             this._transactionDepth + 1,
             transactionControl,
@@ -3714,7 +3916,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       class DurableObjectState {
         constructor(scope) {
           this._scope = scope;
-          this.storage = new DurableObjectStorage(scope);
+          this._aborted = false;
+          this.storage = new DurableObjectStorage(scope, this);
           this._gate = Promise.resolve();
           this._blockDepth = 0;
           const separator = scope.indexOf(":");
@@ -3776,9 +3979,22 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           );
         }
         _resetAfterConcurrencyFailure() {
+          this._aborted = true;
+          __storage_cancel_pending_puts(this._scope);
           const instance = __cell.instances[this._scope];
           if (instance && instance.__celldState === this)
             delete __cell.instances[this._scope];
+        }
+        abort(reason) {
+          this._aborted = true;
+          __storage_cancel_pending_puts(this._scope);
+          const instance = __cell.instances[this._scope];
+          if (instance && instance.__celldState === this)
+            delete __cell.instances[this._scope];
+          const message = reason instanceof Error
+            ? reason.message
+            : String(reason);
+          __actor_abort(this._scope, message);
         }
         _ready() { return this._gate; }
         getWebSockets(tag) {
@@ -3852,11 +4068,23 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               throw new TypeError("Durable Object ID is not valid for this namespace");
             const scope = id._scope();
             if (id.name !== undefined) __cell.idNames[scope] = id.name;
-            const existing = __cell.stubs[scope];
-            if (existing) return existing;
             // Fetch and native RPC use the same host routing/activation seam.
             // Never expose `.then`: a DO stub is not itself a promise.
             const target = { id, name: id.name };
+            const abortMarker = "__CELLS_ACTOR_ABORT__:";
+            let brokenReason = null;
+            const invoke = async (operation) => {
+              if (brokenReason !== null) throw new Error(brokenReason);
+              try {
+                return await operation();
+              } catch (error) {
+                const message = String(error && error.message || error);
+                const markerAt = message.indexOf(abortMarker);
+                if (markerAt < 0) throw error;
+                brokenReason = message.slice(markerAt + abortMarker.length);
+                throw new Error(brokenReason);
+              }
+            };
             const stub = new Proxy(target, { get: (_target, prop) => {
               if (prop === "then") return undefined;
               if (Reflect.has(_target, prop)) return Reflect.get(_target, prop);
@@ -3865,15 +4093,15 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
                 // Fast path: this isolate owns the target cell — run the DO
                 // in-isolate (no __do_call host hop). See DO-DISPATCH-RESEARCH.md.
                 if (__cell.owned[scope]) {
-                  return await __dispatchTo(
+                  return await invoke(() => __dispatchTo(
                     scope, req.url, req.method, req._body,
                     JSON.stringify(Array.from(req.headers)),
-                  );
+                  ));
                 }
-                const r = JSON.parse(await __do_call(
+                const r = JSON.parse(await invoke(() => __do_call(
                   scope, id.name ?? null, req.url, req.method, req._body,
                   JSON.stringify(Array.from(req.headers)),
-                ));
+                )));
                 // Text body arrives as a string; binary as a byte array.
                 const body = r.body !== undefined
                   ? r.body : Uint8Array.from(r.bodyBytes || []);
@@ -3885,12 +4113,13 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               // Fast path: this isolate owns the target cell — run the DO RPC
               // in-isolate (no __rpc_call host hop). See DO-DISPATCH-RESEARCH.md.
               if (__cell.owned[scope])
-                return async (...args) => JSON.parse(await __dispatchRpc(scope, prop, JSON.stringify(args)));
-              return async (...args) => JSON.parse(await __rpc_call(
+                return async (...args) => JSON.parse(await invoke(
+                  () => __dispatchRpc(scope, prop, JSON.stringify(args)),
+                ));
+              return async (...args) => JSON.parse(await invoke(() => __rpc_call(
                 scope, id.name ?? null, prop, JSON.stringify(args),
-              ));
+              )));
             }});
-            __cell.stubs[scope] = stub;
             return stub;
           }
         };
@@ -3951,7 +4180,6 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         instances: {},
         env: {},
         owned: {},
-        stubs: {},
         idNames: {},
         namespaceKeys: {},
         node: "",
