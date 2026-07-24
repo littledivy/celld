@@ -3746,12 +3746,29 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             this._resetAfterConcurrencyFailure();
             throw error;
           }
-          return Promise.resolve(result).then(
+          const timerId = __timer_alloc();
+          let settled = false;
+          const timeout = __op_timer(
+            timerId,
+            30_000,
+          ).then(() => {
+            if (!settled) {
+              throw new Error(
+                "A call to blockConcurrencyWhile() in a Durable Object waited for " +
+                "too long. The call was canceled and the Durable Object was reset.",
+              );
+            }
+          });
+          return Promise.race([Promise.resolve(result), timeout]).then(
             (value) => {
+              settled = true;
+              __timer_cancel(timerId);
               this._blockDepth--;
               return value;
             },
             (error) => {
+              settled = true;
+              __timer_cancel(timerId);
               this._blockDepth--;
               this._resetAfterConcurrencyFailure();
               throw error;
