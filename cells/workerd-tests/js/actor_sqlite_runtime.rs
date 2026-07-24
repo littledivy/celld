@@ -409,6 +409,21 @@ fn workerd_sql_cursors_can_be_interleaved_on_one_actor_connection() {
 }
 
 #[test]
+fn workerd_sql_prepared_statements_are_reusable_and_cursor_independent() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    let result = rpc(&mut worker, &database.scope, "exerciseSqlPreparedBasics");
+    assert_eq!(result["firstRows"], json!([{"789": 789}]));
+    assert_eq!(result["secondRows"], json!([{"789": 789}]));
+    assert_eq!(result["boundRows"], json!([{"value": 456}]));
+    assert!(result["bindingError"]
+        .as_str()
+        .is_some_and(|message| message.contains("Wrong number of parameter bindings")));
+    assert_eq!(result["whitespaceRows"], json!([{"1": 1}]));
+}
+
+#[test]
 fn native_sql_cursors_finalize_on_exhaustion_and_cell_close() {
     let database = TestDatabase::new();
     storage::sql_exec(

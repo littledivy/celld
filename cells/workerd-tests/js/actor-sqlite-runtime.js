@@ -455,6 +455,36 @@ export class RuntimeStorageDO {
     return { joined, outerRowsRead: outer.rowsRead };
   }
 
+  exerciseSqlPreparedBasics() {
+    const sql = this.ctx.storage.sql;
+    const prepared = sql.prepare("SELECT 789");
+    const first = prepared();
+    const second = prepared();
+    const secondRows = [...second];
+    const firstRows = [...first];
+
+    const withBinding = sql.prepare("SELECT ? AS value");
+    const boundRows = [...withBinding(456)];
+    let bindingError = "";
+    try {
+      withBinding();
+    } catch (error) {
+      bindingError = error.message;
+    }
+
+    const whitespaceRows = [
+      ...sql.prepare("SELECT 1;\n")(),
+    ];
+
+    return {
+      firstRows,
+      secondRows,
+      boundRows,
+      bindingError,
+      whitespaceRows,
+    };
+  }
+
   async exerciseNestedTransactions() {
     const storage = this.ctx.storage;
 

@@ -3105,6 +3105,11 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       }
       class SqlStorage {
         constructor(scope) { this._scope = scope; }
+        prepare(query) {
+          const storage = this;
+          const source = String(query);
+          return (...binds) => storage.exec(source, ...binds);
+        }
         exec(query, ...binds) {
           const encode = (value) => {
             if (value instanceof ArrayBuffer)

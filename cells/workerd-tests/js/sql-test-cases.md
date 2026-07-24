@@ -29,11 +29,14 @@ Upstream:
 - [ ] garbage-collection finalization is implemented, but the upstream
   cursor-lifetime/UAF stress case is not yet ported.
 - [ ] multi-statement `exec()` still uses the legacy eager batch path.
+- [x] prepared callables are reusable, accept bindings, tolerate trailing
+  whitespace, and return independent overlapping native cursors.
+- [ ] prepared multi-statement selection, native parse caching, schema
+  invalidation, and cache instrumentation remain open.
 
 ## Remaining upstream groups
 
 - [ ] partial/streaming ingestion and syntax remainders.
-- [ ] prepared statements, overlap, caching, and schema invalidation.
 - [ ] duplicate column names and cursor lifetime/GC regressions.
 - [ ] pragma allowlists, SQLite functions, limits, and transaction rejection.
 - [ ] FTS5/FTS5Vocab and complex-query coverage.
