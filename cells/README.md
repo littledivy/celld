@@ -1,5 +1,7 @@
 <img src="assets/cells.svg" alt="Cells" width="200">
 
+[![CI](https://github.com/denoland/cells/actions/workflows/ci.yml/badge.svg)](https://github.com/denoland/cells/actions/workflows/ci.yml)
+
 # Cells
 
 **A single binary that turns N machines and one S3 bucket into a fleet of

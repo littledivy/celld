@@ -27,7 +27,9 @@ pub fn parse(body: &[u8], boundary: &str) -> Vec<Part> {
                 p.name = param(line, "name");
                 p.filename = param(line, "filename");
             } else if low.starts_with("content-type") {
-                p.content_type = line.splitn(2, ':').nth(1).map(|s| s.trim().to_string());
+                p.content_type = line
+                    .split_once(':')
+                    .map(|(_, value)| value.trim().to_string());
             }
         }
         out.push(p);

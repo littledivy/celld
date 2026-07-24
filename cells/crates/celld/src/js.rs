@@ -3287,7 +3287,7 @@ fn scan_external_imports(src: &str)
         let set = map.entry(cap[2].to_string()).or_default();
         if let Some(b) = braces.captures(clause) {
             for part in b[1].split(',') {
-                let name = part.trim().split_whitespace().next().unwrap_or("");
+                let name = part.split_whitespace().next().unwrap_or("");
                 if !name.is_empty() { set.insert(name.to_string()); }
             }
         }

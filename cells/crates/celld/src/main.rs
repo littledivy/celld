@@ -168,7 +168,7 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
         if let Err(e) = storage::open(&sc, &db) { warn!(%e, cell = %sc, "storage open"); return; }
         js::touch(&sc);
         let mut w = match js::Worker::load(
-            &src, &doc, &bind, &r2, ai.as_deref(), &vars, &[sc.clone()], &node, &text,
+            &src, &doc, &bind, &r2, ai.as_deref(), &vars, std::slice::from_ref(&sc), &node, &text,
         ) {
             Ok(w) => w,
             Err(e) => { warn!(%e, cell = %sc, "cell isolate load failed"); return; }

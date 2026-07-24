@@ -1989,3 +1989,9 @@
   handled, while a committed re-arm is visible and survives success/failure
   cleanup; rolled-back re-arms no longer suppress cleanup. The full celld suite
   passes on road-crib (70 tests).
+- 2026-07-24 (GitHub Actions baseline) Added PR/main/manual CI with a pinned
+  Rust 1.97.1 toolchain, locked dependency fetch, warnings-as-errors clippy,
+  and the full v2 workspace test suite (including Workerd-derived tests).
+  Cargo downloads are cached; repository permissions are read-only and
+  superseded runs cancel. Documented why simulator, MinIO, musl, and rustfmt
+  gates remain pending instead of adding jobs that cannot pass honestly.

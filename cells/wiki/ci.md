@@ -10,6 +10,30 @@ invisible** — the ones that pass every functional test while silently costing
 money or losing data. A third job is new: **CI produces the published spec
 sheet**, so the datasheet is generated evidence rather than a claim.
 
+## Implemented baseline (2026-07-24)
+
+`.github/workflows/ci.yml` now runs on every pull request, every push to
+`main`, and manual dispatch. It uses the pinned Rust 1.97.1 toolchain and:
+
+1. fetches exactly `Cargo.lock`;
+2. runs clippy across every v2 workspace target with warnings denied; and
+3. runs the complete v2 workspace test suite, including the Workerd-derived
+   Durable Object tests compiled into `celld`.
+
+The workflow has read-only repository permissions, cancels superseded runs on
+the same ref, and caches Cargo downloads without caching the multi-gigabyte
+`target/` tree. Clippy temporarily allows `dead_code` (the Workerd port has
+prerequisite APIs that are test-only until their JS surface lands) and
+`too_many_arguments` (the current raw-V8 loader/dispatch boundary).
+
+This is the green baseline, not the finished Tier 1 design. The deterministic
+simulator is not yet wired because its alarm invariant still needs the
+at-least-once correction documented in `p0/P0F-SIMULATION.md`. MinIO bucket
+conformance and a static musl build do not yet have runnable v2 harnesses.
+`rustfmt --check` is also deferred until the existing Rust tree receives one
+mechanical baseline-format commit; enabling it today would fail on pre-existing
+formatting rather than regressions.
+
 ## The governing rule
 
 > **If a test is nondeterministic, it does not belong in CI. It belongs in the
@@ -152,8 +176,9 @@ only a gate.**
   covers in seconds. Keep a _small_ smoke test that the binary starts, joins and
   serves — as a wiring check, never as the proof of exactly-once.
 - **No retry logic anywhere.**
-- **No `cargo test` at the repo root** — v1 lives in `old-v1/` and is reference
-  only; it should not gate v2 work.
+- **No testing archived v1 or the throwaway p0 harness as part of the ordinary
+  workspace gate.** The root workspace now explicitly excludes `old-v1/` and
+  `p0/`, so `cargo test --workspace --locked` covers v2 only.
 
 ---
 

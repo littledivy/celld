@@ -66,7 +66,7 @@ impl NodeLease {
         let etag = match read::<NodeRec>(c, bucket, &key).await? {
             None => c.put_object().bucket(bucket).key(&key).if_none_match("*").body(body()).send().await
                 .map(|r| r.e_tag().unwrap_or_default().to_string())
-                .or_else(|_| Err(anyhow::anyhow!("node lease create race")))?,
+                .map_err(|_| anyhow::anyhow!("node lease create race"))?,
             Some((_, etag)) => c.put_object().bucket(bucket).key(&key).if_match(&etag).body(body()).send().await
                 .map(|r| r.e_tag().unwrap_or_default().to_string())?,
         };
