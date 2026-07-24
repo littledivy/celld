@@ -545,16 +545,18 @@ Turn the architectural boundary into an executable contract.
     in every mode, requires one new authoritative ownership record, and
     observes the persisted counter sequence `1, 2` across two requests. It
     then arms an alarm in that object and requires the handler's committed
-    storage update in every mode. This closes configuration-path drift for
-    namespace dispatch, acquisition, in-process storage, and the resident
-    alarm path; replication, restart, fencing faults, and the full semantic
-    suites remain below.
+    storage update, then completes a regular Durable Object WebSocket echo in
+    every mode. This closes configuration-path drift for namespace dispatch,
+    acquisition, in-process storage, the resident alarm path, and basic socket
+    transport; replication, restart, fencing faults, hibernation, and the full
+    semantic suites remain below.
 - [ ] Run the same ownership, fencing, alarms, replication, crash recovery,
   WebSocket, and Workerd-derived compatibility suites against both storage
   origins.
-  - [x] Basic acquisition and one committed alarm-handler update now run in
-    the shared three-mode process fixture. This is a vertical slice, not a
-    substitute for parameterizing the complete ownership/alarm suites.
+  - [x] Basic acquisition, one committed alarm-handler update, and a regular
+    Durable Object WebSocket echo now run in the shared three-mode process
+    fixture. This is a vertical slice, not a substitute for parameterizing the
+    complete ownership/alarm/WebSocket suites.
 - [x] Add packet-level assertions that `--no-control-plane` never contacts
   celld.dev.
 - [x] Test a routable two-node VPC/mesh path and an unreachable-NAT path. An

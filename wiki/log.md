@@ -2557,10 +2557,11 @@
   response to a SQLite-backed Durable Object counter. Every mode must publish
   a new authoritative ownership record and return `1, 2` across two requests
   to its isolated object. The object then arms an alarm and every mode must
-  observe the handler's committed storage update. This proves
-  configuration-path parity for namespace dispatch, acquisition, in-process
-  storage, and the resident alarm path without claiming replication, restart,
-  or full fault-matrix coverage.
+  observe the handler's committed storage update; it also completes one
+  regular Durable Object WebSocket echo. This proves configuration-path parity
+  for namespace dispatch, acquisition, in-process storage, the resident alarm
+  path, and basic socket transport without claiming replication, restart,
+  hibernation, or full fault-matrix coverage.
 - 2026-07-24 (R2 binding scope enforced in the runtime) Removed celld's
   filesystem-backed R2 shim; the runtime now matches the standing scope call
   ([[scope-beyond-do]]: R2 out, definitively). The shim stored objects in a

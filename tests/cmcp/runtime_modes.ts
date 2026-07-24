@@ -528,6 +528,33 @@ async function assertAlarmFires(port: number, name: string): Promise<void> {
   throw new Error(`${name} alarm did not commit its storage update`);
 }
 
+async function assertWebSocketEcho(port: number, name: string): Promise<void> {
+  const socket = new WebSocket(
+    `ws://127.0.0.1:${port}/ws?name=${encodeURIComponent(name)}`,
+  );
+  await new Promise<void>((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error(`${name} WebSocket did not open`)), 5_000);
+    socket.addEventListener("open", () => {
+      clearTimeout(timeout);
+      resolve();
+    }, { once: true });
+    socket.addEventListener("error", () => {
+      clearTimeout(timeout);
+      reject(new Error(`${name} WebSocket failed to open`));
+    }, { once: true });
+  });
+  const echoed = new Promise<string>((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error(`${name} WebSocket did not echo`)), 5_000);
+    socket.addEventListener("message", (event) => {
+      clearTimeout(timeout);
+      resolve(String(event.data));
+    }, { once: true });
+  });
+  socket.send(name);
+  assert.equal(await echoed, `echo:${name}`);
+  socket.close(1000, "mode parity complete");
+}
+
 async function waitForJson(
   port: number,
   path = "/",
@@ -571,6 +598,15 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
         if (url.pathname === "/alarm-status") {
           return new Response(String(await this.storage.get("alarm-count") ?? 0));
         }
+        if (url.pathname === "/ws") {
+          const pair = new WebSocketPair();
+          const server = pair[0];
+          server.accept();
+          server.addEventListener("message", (event) => {
+            server.send("echo:" + event.data);
+          });
+          return new Response(null, { status: 101, webSocket: pair[1] });
+        }
         const value = (await this.storage.get("value") ?? 0) + 1;
         await this.storage.put("value", value);
         return new Response(String(value));
@@ -583,7 +619,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     export default {
       fetch(request, env) {
         const url = new URL(request.url);
-        if (["/counter", "/arm", "/alarm-status"].includes(url.pathname)) {
+        if (["/counter", "/arm", "/alarm-status", "/ws"].includes(url.pathname)) {
           const id = env.COUNTER.idFromName(url.searchParams.get("name") ?? "default");
           return env.COUNTER.get(id).fetch(request);
         }
@@ -721,6 +757,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     const standaloneOwnership = ownershipRecordCount();
     await assertCounterSequence(standalonePort, "standalone");
     await assertAlarmFires(standalonePort, "standalone");
+    await assertWebSocketEcho(standalonePort, "standalone");
     assert.equal(ownershipRecordCount(), standaloneOwnership + 1);
     standalone.kill("SIGTERM");
     await standalone.status;
@@ -746,6 +783,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     const onlineOwnership = ownershipRecordCount();
     await assertCounterSequence(onlinePort, "managed-online");
     await assertAlarmFires(onlinePort, "managed-online");
+    await assertWebSocketEcho(onlinePort, "managed-online");
     assert.equal(ownershipRecordCount(), onlineOwnership + 1);
     const presenceDeadline = Date.now() + 5_000;
     while (
@@ -832,6 +870,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     const offlineOwnership = ownershipRecordCount();
     await assertCounterSequence(offlinePort, "managed-offline");
     await assertAlarmFires(offlinePort, "managed-offline");
+    await assertWebSocketEcho(offlinePort, "managed-offline");
     assert.equal(ownershipRecordCount(), offlineOwnership + 1);
     assert.ok(
       offlineRequests.length > 0,
