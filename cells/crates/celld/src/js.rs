@@ -48,6 +48,9 @@ static DO_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<DoCallReq>> = Onc
 /// there is no identity to resolve — any isolate running `script` will do — so
 /// the runtime hands this straight to that script's worker pool.
 pub struct SvcCallReq {
+    /// Fires when the caller's request signal aborts, so the router stops
+    /// waiting on the target instead of leaving the call outstanding.
+    pub cancel: Option<tokio::sync::oneshot::Receiver<()>>,
     pub script: String,
     pub url: String,
     pub method: String,
@@ -1965,6 +1968,9 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_svc_call).unwrap();
     let k = v8::String::new(scope, "__svc_call").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_svc_call_cancellable).unwrap();
+    let k = v8::String::new(scope, "__svc_call_cancellable").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_do_call_cancellable).unwrap();
     let k = v8::String::new(scope, "__do_call_cancellable").unwrap();
     global.set(scope, k.into(), f.into());
@@ -2079,6 +2085,23 @@ fn op_svc_call(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
+    op_svc_call_impl(scope, args, &mut rv, false);
+}
+
+fn op_svc_call_cancellable(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    op_svc_call_impl(scope, args, &mut rv, true);
+}
+
+fn op_svc_call_impl(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: &mut v8::ReturnValue<v8::Value>,
+    cancellable: bool,
+) {
     let script = args.get(0).to_rust_string_lossy(scope);
     let url = args.get(1).to_rust_string_lossy(scope);
     let method = args.get(2).to_rust_string_lossy(scope);
@@ -2086,10 +2109,28 @@ fn op_svc_call(
     let headers = serde_json::from_str(&args.get(4).to_rust_string_lossy(scope))
         .unwrap_or_default();
     let (tx, rx) = tokio::sync::oneshot::channel();
+    // Shares the Durable Object cancel registry, so `__do_call_cancel` works
+    // unchanged for a service call.
+    let (request_id, cancel, cancel_guard) = if cancellable {
+        let request_id = next_do_request_id();
+        let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
+        do_call_cancels()
+            .lock()
+            .unwrap()
+            .insert(request_id, cancel_sender);
+        (
+            Some(request_id),
+            Some(cancel_receiver),
+            Some(DoCallCancelGuard(request_id)),
+        )
+    } else {
+        (None, None, None)
+    };
     let sent = SVC_CALL_TX
         .get()
         .map(|t| {
             t.send(SvcCallReq {
+                cancel,
                 script,
                 url,
                 method,
@@ -2101,6 +2142,7 @@ fn op_svc_call(
         })
         .unwrap_or(false);
     let id = asyncrt::enqueue(async move {
+        let _cancel_guard = cancel_guard;
         if !sent {
             return Err("no service binding channel".into());
         }
@@ -2134,7 +2176,15 @@ fn op_svc_call(
             Err(error) => Err(format!("service dropped: {error}")),
         }
     });
-    rv.set(promise_for(scope, id));
+    let promise = promise_for(scope, id);
+    if let Some(request_id) = request_id {
+        if let Some(object) = promise.to_object(scope) {
+            let key = v8::String::new(scope, "__celldCancelId").unwrap();
+            let value = v8::String::new(scope, &request_id.to_string()).unwrap();
+            object.set(scope, key.into(), value.into());
+        }
+    }
+    rv.set(promise);
 }
 
 fn op_do_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
@@ -5139,10 +5189,16 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       globalThis.__makeServiceBinding = (script) => ({
         async fetch(input, init) {
           const req = new Request(input, init);
-          const r = JSON.parse(await __svc_call(
-            script, req.url, req.method, req._body,
-            JSON.stringify(Array.from(req.headers)),
-          ));
+          const signal = req._signalForSubrequests;
+          if (signal?.aborted) throw signal.reason;
+          const headers = JSON.stringify(Array.from(req.headers));
+          const r = JSON.parse(await (signal
+            ? __awaitCancellableDoCall(
+              __svc_call_cancellable(
+                script, req.url, req.method, req._body, headers),
+              signal)
+            : __svc_call(
+              script, req.url, req.method, req._body, headers)));
           const body = r.streamId !== undefined
             ? new CelldHttpBodyStream(r.streamId)
             : r.body !== undefined
@@ -6536,6 +6592,18 @@ mod smoke_tests {
               } catch (error) {
                 shape.call = "rejected";
               }
+              // An already-aborted signal must surface the signal's reason,
+              // not a generic dispatch failure, and must not hang.
+              const controller = new AbortController();
+              controller.abort(new Error("gone"));
+              try {
+                await binding.fetch(new Request("https://internal/verify", {
+                  signal: controller.signal,
+                }));
+                shape.aborted = "resolved";
+              } catch (error) {
+                shape.aborted = String(error && error.message);
+              }
               return shape;
             }
           }
@@ -6572,6 +6640,8 @@ mod smoke_tests {
         assert_eq!(got["hasFetch"], true);
         // No router is installed in this test, so the call must reject.
         assert_eq!(got["call"], "rejected");
+        // The caller's abort reason wins over the dispatch failure.
+        assert_eq!(got["aborted"], "gone");
 
         drop(worker);
         storage::close(&scope);

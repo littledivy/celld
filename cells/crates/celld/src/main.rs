@@ -1535,11 +1535,29 @@ async fn async_main() -> anyhow::Result<()> {
                 let _ = req.reply.send(Err(anyhow::anyhow!("service worker gone")));
                 continue;
             }
+            let cancel = req.cancel;
+            let caller = req.reply;
             tokio::spawn(async move {
-                let _ = req.reply.send(match result.await {
-                    Ok(response) => response,
-                    Err(error) => Err(anyhow::anyhow!("service dropped: {error}")),
-                });
+                // Stop waiting as soon as the caller's signal aborts. The
+                // target isolate is not yet told to abort its own request —
+                // see wiki/service-bindings.md.
+                let response = match cancel {
+                    Some(cancel) => tokio::select! {
+                        settled = result => match settled {
+                            Ok(response) => response,
+                            Err(error) => Err(anyhow::anyhow!(
+                                "service dropped: {error}")),
+                        },
+                        _ = cancel => Err(anyhow::anyhow!(
+                            "The client has disconnected")),
+                    },
+                    None => match result.await {
+                        Ok(response) => response,
+                        Err(error) => Err(anyhow::anyhow!(
+                            "service dropped: {error}")),
+                    },
+                };
+                let _ = caller.send(response);
             });
         }
     });
