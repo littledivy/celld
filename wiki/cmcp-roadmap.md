@@ -541,6 +541,12 @@ Turn the architectural boundary into an executable contract.
     advisory WebSocket handshake; managed-offline must attempt CMCP yet serve
     the identical Worker directly from the bucket. The deeper semantic suites
     below still need the same parameterization.
+  - [x] That shared fixture now also dispatches a SQLite-backed Durable Object
+    in every mode, requires one new authoritative ownership record, and
+    observes the persisted counter sequence `1, 2` across two requests. This
+    closes configuration-path drift for namespace dispatch, acquisition, and
+    in-process storage; replication, restart, alarms, and fault semantics
+    remain in the deeper suite below.
 - [ ] Run the same ownership, fencing, alarms, replication, crash recovery,
   WebSocket, and Workerd-derived compatibility suites against both storage
   origins.

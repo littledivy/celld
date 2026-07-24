@@ -491,6 +491,21 @@ async function waitForBody(port: number, expectedBody: string): Promise<void> {
   throw new Error(`runtime on port ${port} did not serve the expected Worker`);
 }
 
+async function assertCounterSequence(port: number, name: string): Promise<void> {
+  for (const expected of ["1", "2"]) {
+    const response = await fetch(
+      `http://127.0.0.1:${port}/counter?name=${encodeURIComponent(name)}`,
+      { signal: AbortSignal.timeout(5_000) },
+    );
+    assert.equal(response.status, 200);
+    assert.equal(
+      await response.text(),
+      expected,
+      `${name} must retain Durable Object storage between requests`,
+    );
+  }
+}
+
 async function waitForJson(
   port: number,
   path = "/",
@@ -519,10 +534,40 @@ function availableLoopbackPort(): number {
 
 async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
   const expectedBody = `mode-parity-${crypto.randomUUID()}`;
-  const source = `export default { fetch() { return new Response(${
-    JSON.stringify(expectedBody)
-  }); } };`;
-  const bucket = managedBucket(source);
+  const source = `
+    export class Counter {
+      constructor(state) {
+        this.storage = state.storage;
+      }
+      async fetch() {
+        const value = (await this.storage.get("value") ?? 0) + 1;
+        await this.storage.put("value", value);
+        return new Response(String(value));
+      }
+    }
+    export default {
+      fetch(request, env) {
+        const url = new URL(request.url);
+        if (url.pathname === "/counter") {
+          const id = env.COUNTER.idFromName(url.searchParams.get("name") ?? "default");
+          return env.COUNTER.get(id).fetch(request);
+        }
+        return new Response(${JSON.stringify(expectedBody)});
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["Counter"],
+    sqliteClasses: ["Counter"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "COUNTER",
+        class_name: "Counter",
+      }],
+    },
+  });
+  const ownershipRecordCount = () =>
+    bucket.keys().filter((key) => key.startsWith("cells/") && key.endsWith("/own.json")).length;
   const offlineRequests: RecordedRequest[] = [];
   const offlineControl = localServer((request) => {
     offlineRequests.push({
@@ -638,6 +683,9 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     }).spawn();
     children.push(standalone);
     await waitForBody(standalonePort, expectedBody);
+    const standaloneOwnership = ownershipRecordCount();
+    await assertCounterSequence(standalonePort, "standalone");
+    assert.equal(ownershipRecordCount(), standaloneOwnership + 1);
     standalone.kill("SIGTERM");
     await standalone.status;
 
@@ -659,6 +707,9 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     children.push(online);
     const onlinePort = await waitForNewDemoPort(beforeOnline);
     await waitForBody(onlinePort, expectedBody);
+    const onlineOwnership = ownershipRecordCount();
+    await assertCounterSequence(onlinePort, "managed-online");
+    assert.equal(ownershipRecordCount(), onlineOwnership + 1);
     const presenceDeadline = Date.now() + 5_000;
     while (
       onlinePresenceConnections === 0 &&
@@ -741,6 +792,9 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     children.push(offline);
     const offlinePort = await waitForNewDemoPort(beforeOffline);
     await waitForBody(offlinePort, expectedBody);
+    const offlineOwnership = ownershipRecordCount();
+    await assertCounterSequence(offlinePort, "managed-offline");
+    assert.equal(ownershipRecordCount(), offlineOwnership + 1);
     assert.ok(
       offlineRequests.length > 0,
       "managed-offline mode must attempt but not depend on CMCP",
