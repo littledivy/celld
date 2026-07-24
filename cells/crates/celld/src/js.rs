@@ -2728,6 +2728,11 @@ fn install_prelude(scope: &mut v8::PinScope) -> Result<()> {
         ("atob_btoa.js", include_str!("../prelude/atob_btoa.js")),
         ("headers.js", include_str!("../prelude/headers.js")),
         ("streams.js", include_str!("../prelude/streams.js")),
+        ("writable_stream.js", include_str!("../prelude/writable_stream.js")),
+        (
+            "text_encoding_streams.js",
+            include_str!("../prelude/text_encoding_streams.js"),
+        ),
     ];
     for (name, src) in PRELUDE {
         let code = v8::String::new(scope, src).unwrap();
@@ -2749,29 +2754,24 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           return new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
         return new TextEncoder().encode(String(body));
       }
-      class CelldBodyStream {
-        constructor(body) { this.__celldBodyBytes = __bodyBytes(body); this._used = false; }
-        get __celldBodyText() { return new TextDecoder().decode(this.__celldBodyBytes); }
-        getReader() {
-          let done = false;
-          const bytes = this.__celldBodyBytes;
-          return {
-            read: async () => {
-              if (done) return { done: true, value: undefined };
-              done = true;
-              return { done: false, value: bytes };
+      class CelldBodyStream extends ReadableStream {
+        constructor(body) {
+          const bytes = __bodyBytes(body);
+          let offset = 0;
+          super({
+            pull(controller) {
+              if (offset >= bytes.byteLength) {
+                controller.close();
+                return;
+              }
+              const end = Math.min(offset + 64 * 1024, bytes.byteLength);
+              controller.enqueue(bytes.subarray(offset, end));
+              offset = end;
             },
-            cancel: async () => { done = true; },
-            releaseLock() {},
-          };
+          }, { highWaterMark: 0 });
+          this.__celldBodyBytes = bytes;
         }
-        async cancel() { this._used = true; }
-        async *[Symbol.asyncIterator]() {
-          if (!this._used) {
-            this._used = true;
-            yield this.__celldBodyBytes;
-          }
-        }
+        get __celldBodyText() { return new TextDecoder().decode(this.__celldBodyBytes); }
       }
       class CelldHttpBodyStream extends ReadableStream {
         constructor(streamId) {

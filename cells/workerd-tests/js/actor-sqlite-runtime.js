@@ -118,7 +118,50 @@ export class RuntimeStorageDO {
     return this.env.NS.idFromName("stub-target").toString();
   }
 
-  async fetch() {
+  async fetch(request) {
+    if (request.url.endsWith("/streaming-ingestion")) {
+      const storage = this.ctx.storage;
+      const sql = storage.sql;
+      sql.exec("CREATE TABLE sql_streaming_ingest(id INTEGER, value TEXT)");
+      let buffer = "";
+      let chunkCount = 0;
+      let rowsWritten = 0;
+      let statementCount = 0;
+      await storage.transaction(async () => {
+        const decoded = request.body.pipeThrough(new TextDecoderStream());
+        for await (const chunk of decoded) {
+          chunkCount++;
+          buffer += chunk;
+          const result = sql.ingest(buffer);
+          buffer = result.remainder;
+          rowsWritten += result.rowsWritten;
+          statementCount += result.statementCount;
+        }
+        const final = sql.ingest(buffer);
+        buffer = final.remainder;
+        rowsWritten += final.rowsWritten;
+        statementCount += final.statementCount;
+      });
+      return Response.json({
+        chunkCount,
+        rowsWritten,
+        statementCount,
+        remainder: buffer,
+        count: sql.exec(
+          "SELECT count(*) AS count FROM sql_streaming_ingest",
+        ).one().count,
+        first: sql.exec(
+          "SELECT value FROM sql_streaming_ingest ORDER BY id LIMIT 1",
+        ).one().value,
+        last: sql.exec(
+          "SELECT value FROM sql_streaming_ingest ORDER BY id DESC LIMIT 1",
+        ).one().value,
+        corrupted: sql.exec(
+          "SELECT count(*) AS count FROM sql_streaming_ingest " +
+          "WHERE instr(value, '�') > 0",
+        ).one().count,
+      });
+    }
     return new Response("OK");
   }
 

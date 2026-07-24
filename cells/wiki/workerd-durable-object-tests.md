@@ -176,7 +176,13 @@ small companion/tail modules used exclusively by that suite.
   native prepared statement cache bounded by a 1 MiB SQL-text LRU; overlapping
   cursors compile independently and schema changes reprepare safely. User
   transaction control, dangerous pragmas, attached/temp databases, and unsafe
-  virtual-table modules are blocked at SQLite's authorizer boundary. See
+  virtual-table modules are blocked at SQLite's authorizer boundary. Request
+  bodies now expose a real `ReadableStream` and can flow through the
+  `TextDecoderStream` implementation lifted from `deno3` into `ingest()` in
+  bounded 64 KiB JS chunks, including UTF-8 code points split across chunks.
+  The Rust HTTP ingress and cross-node proxy still materialize request bodies
+  before constructing that V8 stream, so end-to-end ingress streaming remains
+  open. See
   [`../workerd-tests/js/sql-test-cases.md`](../workerd-tests/js/sql-test-cases.md).
 - [x] `src/workerd/api/tests/sql-restrict-names-test.{wd-test,js}` — SQLite's
   authorizer rejects reserved `_cf_` tables, views, indexes, triggers, and

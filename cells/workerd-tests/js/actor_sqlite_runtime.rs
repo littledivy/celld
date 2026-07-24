@@ -159,6 +159,30 @@ fn rpc_with_receiver(
     serde_json::from_str(&result).expect("RPC result is JSON")
 }
 
+fn fetch_do(
+    worker: &mut Worker,
+    scope: &str,
+    url: &str,
+    method: &str,
+    body: &str,
+) -> super::HttpResponse {
+    let (_sender, receiver) = std::sync::mpsc::channel();
+    let (reply, result) = tokio::sync::oneshot::channel();
+    worker.dispatch_to_and_reply(
+        scope,
+        url,
+        method,
+        body,
+        &[],
+        &receiver,
+        reply,
+    );
+    result
+        .blocking_recv()
+        .expect("fetch reply channel")
+        .expect("DO fetch succeeds")
+}
+
 #[test]
 fn workerd_storage_contract_runs_through_raw_v8() {
     let database = TestDatabase::new();
@@ -501,6 +525,63 @@ fn workerd_sql_ingest_executes_only_complete_statements() {
             {"value": 6, "label": "🔥😎🔥"},
         ]),
     );
+}
+
+#[test]
+fn workerd_streaming_request_body_ingests_sql_incrementally() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+    let statements = (0..256)
+        .map(|id| {
+            format!(
+                "INSERT INTO sql_streaming_ingest VALUES \
+                 ({id}, 'row-{id}-😳-{}');",
+                "x".repeat(384),
+            )
+        })
+        .collect::<String>();
+    const BODY_CHUNK_SIZE: usize = 64 * 1024;
+    let emoji_offset = statements.find('😳').expect("input contains multibyte text");
+    let comment_overhead = 3;
+    let padding = (BODY_CHUNK_SIZE - 1 + BODY_CHUNK_SIZE
+        - ((comment_overhead + emoji_offset) % BODY_CHUNK_SIZE))
+        % BODY_CHUNK_SIZE;
+    let input = format!("--{}\n{statements}", "p".repeat(padding));
+    assert_eq!(
+        input.as_bytes()
+            .windows("😳".len())
+            .position(|window| window == "😳".as_bytes())
+            .expect("encoded input contains emoji")
+            % BODY_CHUNK_SIZE,
+        BODY_CHUNK_SIZE - 1,
+    );
+
+    let response = fetch_do(
+        &mut worker,
+        &database.scope,
+        "https://example.test/streaming-ingestion",
+        "POST",
+        &input,
+    );
+    assert_eq!(response.status, 200);
+    let result: serde_json::Value = serde_json::from_slice(&response.body).unwrap_or_else(|error| {
+        panic!(
+            "streaming response is JSON: {error}; body={:?}",
+            String::from_utf8_lossy(&response.body),
+        )
+    });
+    assert!(result["chunkCount"].as_u64().is_some_and(|count| count > 1));
+    assert_eq!(result["rowsWritten"], 256);
+    assert_eq!(result["statementCount"], 256);
+    assert_eq!(result["remainder"], "");
+    assert_eq!(result["count"], 256);
+    assert_eq!(result["corrupted"], 0);
+    assert!(result["first"]
+        .as_str()
+        .is_some_and(|value| value.starts_with("row-0-😳-")));
+    assert!(result["last"]
+        .as_str()
+        .is_some_and(|value| value.starts_with("row-255-😳-")));
 }
 
 #[test]

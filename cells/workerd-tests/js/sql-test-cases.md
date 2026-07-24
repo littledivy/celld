@@ -78,4 +78,8 @@ Upstream:
   foreign-key enforcement, deferred valid/invalid transaction commits,
   temporary enforcement disablement, and `foreign_key_check`.
 - [ ] critical `SQLITE_FULL` error poisoning and rollback/reset behavior.
-- [ ] streaming request-body plumbing into `ingest()`.
+- [x] request bodies are real `ReadableStream` instances and can pipe through
+  `TextDecoderStream` into `ingest()` in bounded 64 KiB JS chunks; the runtime
+  test forces a four-byte UTF-8 character across a chunk boundary.
+- [ ] stream HTTP request bodies from the host and across node boundaries;
+  ingress is still materialized before the bounded V8 stream is constructed.
