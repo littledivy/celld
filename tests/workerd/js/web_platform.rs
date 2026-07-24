@@ -47,7 +47,13 @@ export default { fetch() { return new Response("ok"); } };
 /// under which assertions silently succeed — a suite importing such a module
 /// would report green while testing nothing, which is how `node:assert`
 /// itself hid before it was implemented. Extend this as modules land.
-const REAL_MODULES: &[&str] = &["node:assert", "node:assert/strict"];
+const REAL_MODULES: &[&str] = &[
+    "node:assert",
+    "node:assert/strict",
+    "node:timers/promises",
+    "node:test",
+    "node:events",
+];
 
 /// Some suites are shaped `export default { test() {…} }` rather than named
 /// groups. `exports` deliberately omits `default`, and the appended runner
@@ -220,6 +226,22 @@ fn workerd_request_clone_suite_runs_through_raw_v8() {
     let results = run_suite(include_str!("request-clone-test.js"));
     check_suite(&results, &[]);
 }
+
+#[test]
+fn workerd_events_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("events-test.js"));
+    check_suite(&results, EVENTS_KNOWN_FAILURES);
+}
+
+const EVENTS_KNOWN_FAILURES: &[&str] = &[];
+
+#[test]
+fn workerd_settimeout_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("settimeout-test.js"));
+    check_suite(&results, SETTIMEOUT_KNOWN_FAILURES);
+}
+
+const SETTIMEOUT_KNOWN_FAILURES: &[&str] = &[];
 
 /// `urlPattern*` need the `URLPattern` global, which Cells does not implement.
 /// `urlConstructorTests` runs the whole WPT URL corpus and stops at the first
