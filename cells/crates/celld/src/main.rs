@@ -1595,6 +1595,14 @@ async fn async_main() -> anyhow::Result<()> {
             control_plane::handle_connect_command(arguments).await?;
             return Ok(());
         }
+        startup::Action::Credentials(arguments) => {
+            control_plane::handle_credentials_command(arguments).await?;
+            return Ok(());
+        }
+        startup::Action::Disconnect(arguments) => {
+            control_plane::handle_disconnect_command(arguments).await?;
+            return Ok(());
+        }
         startup::Action::Run(settings) => settings,
     };
     // Reserve the listener before enrollment, bucket access, replication, or

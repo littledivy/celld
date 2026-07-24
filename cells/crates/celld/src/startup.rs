@@ -66,6 +66,8 @@ pub enum Action {
     Run(RuntimeSettings),
     Help,
     Connect(Vec<String>),
+    Credentials(Vec<String>),
+    Disconnect(Vec<String>),
 }
 
 #[derive(Debug)]
@@ -87,6 +89,12 @@ fn parse_action(
     let arguments = arguments.into_iter().collect::<Vec<_>>();
     if matches!(arguments.first().map(String::as_str), Some("connect")) {
         return Ok(Action::Connect(arguments[1..].to_vec()));
+    }
+    if matches!(arguments.first().map(String::as_str), Some("credentials")) {
+        return Ok(Action::Credentials(arguments[1..].to_vec()));
+    }
+    if matches!(arguments.first().map(String::as_str), Some("disconnect")) {
+        return Ok(Action::Disconnect(arguments[1..].to_vec()));
     }
     if matches!(
         arguments.first().map(String::as_str),
@@ -320,7 +328,7 @@ fn validate_advertise(value: &str) -> anyhow::Result<()> {
 pub fn print_help() {
     println!(
         "celld — self-hosted Durable Objects\n\n\
-USAGE:\n  celld [OPTIONS]\n  celld connect [OPTIONS]\n\n\
+USAGE:\n  celld [OPTIONS]\n  celld connect [OPTIONS]\n  celld credentials refresh\n  celld disconnect --yes\n\n\
 OPTIONS:\n  --no-control-plane     Run standalone (requires --bucket and --script)\n  --bucket s3://NAME     Fleet storage bucket\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region (default: AWS_REGION or us-east-1)\n  --script NAME          Deployment to load from the bucket\n  --listen IP:PORT       Listener; explicit conflicts fail\n  --advertise IP:PORT    Address peers can reach (required for 0.0.0.0/::)\n  -h, --help             Show this help\n\n\
 With no arguments, celld uses the Managed Control Plane and binds the first\n\
 free loopback port beginning at 8080. Run `celld connect --help` for\n\
@@ -461,6 +469,30 @@ mod tests {
             )
             .unwrap(),
             Action::Connect(vec!["--env".to_string(), "preview".to_string()])
+        );
+    }
+
+    #[test]
+    fn credential_arguments_are_kept_separate_from_runtime_arguments() {
+        assert_eq!(
+            parse_action(
+                vec!["credentials".to_string(), "refresh".to_string()],
+                &HashMap::new(),
+            )
+            .unwrap(),
+            Action::Credentials(vec!["refresh".to_string()])
+        );
+    }
+
+    #[test]
+    fn disconnect_arguments_are_kept_separate_from_runtime_arguments() {
+        assert_eq!(
+            parse_action(
+                vec!["disconnect".to_string(), "--yes".to_string()],
+                &HashMap::new(),
+            )
+            .unwrap(),
+            Action::Disconnect(vec!["--yes".to_string()])
         );
     }
 

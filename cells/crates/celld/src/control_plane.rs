@@ -31,6 +31,8 @@ struct CloudConfig {
     installation_id: String,
     #[serde(alias = "instance_token")]
     installation_token: Option<String>,
+    #[serde(default = "initial_credential_version")]
+    credential_version: u64,
     fleet_id: Option<String>,
     environment_id: Option<String>,
     control_url: String,
@@ -42,7 +44,16 @@ struct CloudConfig {
     #[serde(default)]
     credential_handoff_id: Option<String>,
     #[serde(default)]
+    previous_credential: Option<PreviousCredential>,
+    #[serde(default)]
     pending_claim: Option<PendingClaim>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct PreviousCredential {
+    installation_token: String,
+    credential_version: u64,
+    storage: ManagedStorageConfig,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -88,6 +99,7 @@ struct PollClaimRequest<'a> {
 struct PollClaimResponse {
     status: String,
     credential_handoff_id: Option<String>,
+    credential_version: Option<u64>,
     instance_token: Option<String>,
     fleet_id: Option<String>,
     environment_id: Option<String>,
@@ -99,6 +111,20 @@ struct PollClaimResponse {
     session_token: Option<String>,
     script_name: Option<String>,
     interval: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CredentialRotationResponse {
+    status: String,
+    credential_handoff_id: String,
+    credential_version: u64,
+    instance_token: String,
+    bucket: String,
+    endpoint: String,
+    region: String,
+    access_key_id: String,
+    secret_access_key: String,
+    session_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -169,6 +195,235 @@ pub async fn handle_connect_command(
     }
     validate_environment(&options.environment)?;
     connect(options, true).await
+}
+
+pub async fn handle_credentials_command(
+    arguments: impl IntoIterator<Item = String>,
+) -> anyhow::Result<()> {
+    let arguments = arguments.into_iter().collect::<Vec<_>>();
+    if matches!(arguments.as_slice(), [argument] if argument == "--help" || argument == "-h") {
+        print_credentials_help();
+        return Ok(());
+    }
+    if !matches!(arguments.as_slice(), [command] if command == "refresh") {
+        return Err(anyhow!(
+            "expected `celld credentials refresh`; run `celld credentials --help` for usage"
+        ));
+    }
+    refresh_credentials().await
+}
+
+pub async fn handle_disconnect_command(
+    arguments: impl IntoIterator<Item = String>,
+) -> anyhow::Result<()> {
+    let arguments = arguments.into_iter().collect::<Vec<_>>();
+    if matches!(arguments.as_slice(), [argument] if argument == "--help" || argument == "-h") {
+        print_disconnect_help();
+        return Ok(());
+    }
+    if !matches!(arguments.as_slice(), [confirmation] if confirmation == "--yes") {
+        return Err(anyhow!(
+            "disconnect revokes every process sharing this installation; rerun `celld disconnect --yes` to confirm"
+        ));
+    }
+    let path = config_path()?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let archive = disconnect_at_path(path, &client).await?;
+    println!(
+        "Disconnected this installation from the Managed Control Plane.\nArchived its revoked local record at {}.",
+        archive.display()
+    );
+    Ok(())
+}
+
+async fn disconnect_at_path(path: PathBuf, client: &reqwest::Client) -> anyhow::Result<PathBuf> {
+    let _lock = acquire_enrollment_lock(&path).await?;
+    let contents =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let config: CloudConfig =
+        serde_json::from_str(&contents).with_context(|| format!("decode {}", path.display()))?;
+    let token = config
+        .installation_token
+        .as_deref()
+        .context("this celld installation is not enrolled in the Managed Control Plane")?;
+    let response = client
+        .post(format!(
+            "{}/api/agent/credentials/revoke",
+            config.control_url
+        ))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "installation_id": config.installation_id }))
+        .send()
+        .await
+        .context("revoke managed installation")?;
+    if !response.status().is_success() {
+        return Err(anyhow!(
+            "managed installation revocation returned {}",
+            response.status()
+        ));
+    }
+
+    // Keep a recoverable, permission-preserving record rather than deleting
+    // secrets in place. The provider credential is already revoked, and bare
+    // `celld` will create a fresh installation record on its next start.
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .context("managed installation path has no UTF-8 file name")?;
+    let archive = path.with_file_name(format!("{file_name}.disconnected-{}", current_time_ms()));
+    std::fs::rename(&path, &archive).with_context(|| {
+        format!(
+            "archive revoked installation record as {}",
+            archive.display()
+        )
+    })?;
+    Ok(archive)
+}
+
+async fn refresh_credentials() -> anyhow::Result<()> {
+    let path = config_path()?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    refresh_credentials_at_path(path, &client).await
+}
+
+async fn refresh_credentials_at_path(
+    path: PathBuf,
+    client: &reqwest::Client,
+) -> anyhow::Result<()> {
+    let _lock = acquire_enrollment_lock(&path).await?;
+    let contents =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let mut config: CloudConfig =
+        serde_json::from_str(&contents).with_context(|| format!("decode {}", path.display()))?;
+    let token = config
+        .installation_token
+        .as_deref()
+        .context("this celld installation is not enrolled in the Managed Control Plane")?;
+    let current_storage = config
+        .storage
+        .as_ref()
+        .context("managed installation record has no storage credentials")?;
+
+    if let Some(handoff_id) = config.credential_handoff_id.clone() {
+        acknowledge_credential_handoff(client, &config, &handoff_id)
+            .await
+            .context("finish previously saved credential refresh")?;
+        config.credential_handoff_id = None;
+        config.previous_credential = None;
+        save_config(&path, &config)?;
+        println!(
+            "Managed credential refresh completed (version {}).",
+            config.credential_version
+        );
+        return Ok(());
+    }
+
+    let response = client
+        .post(format!("{}/api/agent/credentials/next", config.control_url))
+        .bearer_auth(token)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .context("request staged managed credential")?;
+    if response.status() == reqwest::StatusCode::NO_CONTENT {
+        println!("No managed credential rotation is pending.");
+        return Ok(());
+    }
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(anyhow!(
+            "this installation credential is revoked; enroll a new installation"
+        ));
+    }
+    if !response.status().is_success() {
+        return Err(anyhow!(
+            "credential refresh endpoint returned {}",
+            response.status()
+        ));
+    }
+    let replacement: CredentialRotationResponse = response
+        .json()
+        .await
+        .context("decode staged managed credential")?;
+    validate_credential_rotation(&replacement, &config, current_storage)?;
+
+    config.previous_credential = Some(PreviousCredential {
+        installation_token: token.to_string(),
+        credential_version: config.credential_version,
+        storage: current_storage.clone(),
+    });
+    config.installation_token = Some(replacement.instance_token);
+    config.credential_version = replacement.credential_version;
+    config.storage = Some(ManagedStorageConfig {
+        bucket: replacement.bucket,
+        endpoint: replacement.endpoint,
+        region: replacement.region,
+        access_key_id: replacement.access_key_id,
+        secret_access_key: replacement.secret_access_key,
+        session_token: replacement.session_token,
+    });
+    config.credential_handoff_id = Some(replacement.credential_handoff_id.clone());
+
+    // The replacement is persisted before acknowledgement. If this process is
+    // killed after the rename, the marker makes the acknowledgement retryable.
+    // CMCP keeps both token hashes valid until this acknowledgement succeeds.
+    save_config(&path, &config)?;
+    acknowledge_credential_handoff(client, &config, &replacement.credential_handoff_id)
+        .await
+        .context(
+            "replacement credential is saved, but acknowledgement is pending; rerun `celld credentials refresh`",
+        )?;
+    config.credential_handoff_id = None;
+    config.previous_credential = None;
+    save_config(&path, &config)?;
+    println!(
+        "Managed credential refresh completed (version {}).",
+        config.credential_version
+    );
+    Ok(())
+}
+
+fn validate_credential_rotation(
+    replacement: &CredentialRotationResponse,
+    config: &CloudConfig,
+    current: &ManagedStorageConfig,
+) -> anyhow::Result<()> {
+    if replacement.status != "rotation_pending" {
+        return Err(anyhow!(
+            "unexpected credential refresh status: {}",
+            replacement.status
+        ));
+    }
+    if replacement.credential_version != config.credential_version.saturating_add(1) {
+        return Err(anyhow!(
+            "credential refresh version is not the next installation version"
+        ));
+    }
+    if replacement.bucket != current.bucket
+        || replacement.endpoint != current.endpoint
+        || replacement.region != current.region
+    {
+        return Err(anyhow!(
+            "credential refresh attempted to change the installation storage target"
+        ));
+    }
+    for (name, value) in [
+        (
+            "credential handoff",
+            replacement.credential_handoff_id.as_str(),
+        ),
+        ("installation token", replacement.instance_token.as_str()),
+        ("storage access key", replacement.access_key_id.as_str()),
+        ("storage secret key", replacement.secret_access_key.as_str()),
+    ] {
+        if value.is_empty() || value.len() > 500 {
+            return Err(anyhow!("credential refresh returned an invalid {name}"));
+        }
+    }
+    Ok(())
 }
 
 pub async fn connect_on_startup() -> anyhow::Result<()> {
@@ -773,6 +1028,7 @@ async fn wait_for_approval(
                 .instance_token
                 .context("activation response omitted instance token")?,
         );
+        config.credential_version = result.credential_version.unwrap_or(1);
         config.fleet_id = Some(
             result
                 .fleet_id
@@ -875,6 +1131,7 @@ fn load_or_create_config(path: &Path, options: &ConnectOptions) -> anyhow::Resul
         version: installation_schema_version(),
         installation_id: random_instance_id(),
         installation_token: None,
+        credential_version: initial_credential_version(),
         fleet_id: None,
         environment_id: None,
         control_url: normalized_control_url(&options.control_url)?,
@@ -882,6 +1139,7 @@ fn load_or_create_config(path: &Path, options: &ConnectOptions) -> anyhow::Resul
         script_name: None,
         storage: None,
         credential_handoff_id: None,
+        previous_credential: None,
         pending_claim: None,
     };
     save_config(path, &config)?;
@@ -919,6 +1177,7 @@ fn retry_credential_handoff_ack(path: PathBuf, config: CloudConfig) {
             return;
         }
         current.credential_handoff_id = None;
+        current.previous_credential = None;
         if let Err(error) = save_config(&path, &current) {
             warn!(
                 event = "control_plane_credential_ack_save_failed",
@@ -990,6 +1249,10 @@ fn random_instance_id() -> String {
 }
 
 fn installation_schema_version() -> u32 {
+    1
+}
+
+fn initial_credential_version() -> u64 {
     1
 }
 
@@ -1120,11 +1383,30 @@ fn print_connect_help() {
     );
 }
 
+fn print_credentials_help() {
+    println!(
+        "Refresh a staged Managed Control Plane credential.\n\nUSAGE:\n  celld credentials refresh\n\nStop every celld process sharing this installation before refreshing."
+    );
+}
+
+fn print_disconnect_help() {
+    println!(
+        "Revoke and disconnect this Managed Control Plane installation.\n\nUSAGE:\n  celld disconnect --yes\n\nStop every celld process sharing this installation first. Other installations in the fleet are unaffected."
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        normalized_control_url, try_acquire_enrollment_lock, validate_environment, CloudConfig,
+        disconnect_at_path, normalized_control_url, refresh_credentials_at_path,
+        try_acquire_enrollment_lock, validate_environment, CloudConfig, ManagedStorageConfig,
     };
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     #[test]
     fn environment_names_are_safe_slugs() {
@@ -1191,6 +1473,7 @@ mod tests {
             version: super::installation_schema_version(),
             installation_id: "inst_offline_start".to_string(),
             installation_token: Some("installation-secret".to_string()),
+            credential_version: 1,
             fleet_id: Some("fleet-offline".to_string()),
             environment_id: Some("environment-offline".to_string()),
             control_url: "http://127.0.0.1:1".to_string(),
@@ -1205,6 +1488,7 @@ mod tests {
                 session_token: None,
             }),
             credential_handoff_id: Some("provision_pending_delivery".to_string()),
+            previous_credential: None,
             pending_claim: None,
         };
         super::save_config(&path, &config).unwrap();
@@ -1231,6 +1515,231 @@ mod tests {
             stored.credential_handoff_id.as_deref(),
             Some("provision_pending_delivery")
         );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn credential_refresh_saves_before_ack_and_retries_without_restaging() {
+        let next_calls = Arc::new(AtomicUsize::new(0));
+        let ack_calls = Arc::new(AtomicUsize::new(0));
+        let next_counter = next_calls.clone();
+        let ack_counter = ack_calls.clone();
+        let app = Router::new()
+            .route(
+                "/api/agent/credentials/next",
+                post(move |headers: HeaderMap| {
+                    let next_counter = next_counter.clone();
+                    async move {
+                        assert_eq!(
+                            headers
+                                .get("authorization")
+                                .and_then(|value| value.to_str().ok()),
+                            Some("Bearer old-control-token")
+                        );
+                        next_counter.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "status": "rotation_pending",
+                            "credential_handoff_id": "rotate_installation_v2",
+                            "credential_version": 2,
+                            "instance_token": "new-control-token",
+                            "bucket": "fleet-bucket",
+                            "endpoint": "http://127.0.0.1:9000",
+                            "region": "auto",
+                            "access_key_id": "new-access-key",
+                            "secret_access_key": "new-storage-secret"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/agent/credentials/ack",
+                post(move |headers: HeaderMap| {
+                    let ack_counter = ack_counter.clone();
+                    async move {
+                        assert_eq!(
+                            headers
+                                .get("authorization")
+                                .and_then(|value| value.to_str().ok()),
+                            Some("Bearer new-control-token")
+                        );
+                        if ack_counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                            StatusCode::SERVICE_UNAVAILABLE.into_response()
+                        } else {
+                            Json(serde_json::json!({ "ok": true })).into_response()
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let directory = std::env::temp_dir().join(format!(
+            "celld-rotation-test-{}",
+            super::random_instance_id()
+        ));
+        let path = directory.join("cloud.json");
+        let config = CloudConfig {
+            version: super::installation_schema_version(),
+            installation_id: "inst_rotation_test".to_string(),
+            installation_token: Some("old-control-token".to_string()),
+            credential_version: 1,
+            fleet_id: Some("fleet-test".to_string()),
+            environment_id: Some("environment-test".to_string()),
+            control_url: format!("http://{address}"),
+            environment: "prod".to_string(),
+            script_name: Some("hello".to_string()),
+            storage: Some(ManagedStorageConfig {
+                bucket: "fleet-bucket".to_string(),
+                endpoint: "http://127.0.0.1:9000".to_string(),
+                region: "auto".to_string(),
+                access_key_id: "old-access-key".to_string(),
+                secret_access_key: "old-storage-secret".to_string(),
+                session_token: None,
+            }),
+            credential_handoff_id: None,
+            previous_credential: None,
+            pending_claim: None,
+        };
+        super::save_config(&path, &config).unwrap();
+        let client = reqwest::Client::new();
+
+        let first = refresh_credentials_at_path(path.clone(), &client).await;
+        assert!(first
+            .unwrap_err()
+            .to_string()
+            .contains("acknowledgement is pending"));
+        let saved: CloudConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.credential_version, 2);
+        assert_eq!(
+            saved.installation_token.as_deref(),
+            Some("new-control-token")
+        );
+        assert_eq!(
+            saved.credential_handoff_id.as_deref(),
+            Some("rotate_installation_v2")
+        );
+        let previous = saved
+            .previous_credential
+            .as_ref()
+            .expect("old credential retained until acknowledgement");
+        assert_eq!(previous.installation_token, "old-control-token");
+        assert_eq!(previous.credential_version, 1);
+        assert_eq!(previous.storage.access_key_id, "old-access-key");
+        assert_eq!(
+            saved.storage.as_ref().unwrap().access_key_id,
+            "new-access-key".to_string()
+        );
+
+        refresh_credentials_at_path(path.clone(), &client)
+            .await
+            .unwrap();
+        let completed: CloudConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(completed.credential_handoff_id, None);
+        assert!(completed.previous_credential.is_none());
+        assert_eq!(next_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ack_calls.load(Ordering::SeqCst), 2);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn disconnect_revokes_before_archiving_the_local_record() {
+        let revoke_calls = Arc::new(AtomicUsize::new(0));
+        let calls = revoke_calls.clone();
+        let app = Router::new().route(
+            "/api/agent/credentials/revoke",
+            post(
+                move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                    let calls = calls.clone();
+                    async move {
+                        assert_eq!(
+                            headers
+                                .get("authorization")
+                                .and_then(|value| value.to_str().ok()),
+                            Some("Bearer installation-control-token")
+                        );
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        match body["installation_id"].as_str() {
+                            Some("inst_disconnect_test") => {
+                                Json(serde_json::json!({ "ok": true })).into_response()
+                            }
+                            Some("inst_disconnect_unauthorized") => {
+                                StatusCode::UNAUTHORIZED.into_response()
+                            }
+                            other => panic!("unexpected installation ID: {other:?}"),
+                        }
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let directory = std::env::temp_dir().join(format!(
+            "celld-disconnect-test-{}",
+            super::random_instance_id()
+        ));
+        let path = directory.join("cloud.json");
+        let config = CloudConfig {
+            version: super::installation_schema_version(),
+            installation_id: "inst_disconnect_test".to_string(),
+            installation_token: Some("installation-control-token".to_string()),
+            credential_version: 4,
+            fleet_id: Some("fleet-test".to_string()),
+            environment_id: Some("environment-test".to_string()),
+            control_url: format!("http://{address}"),
+            environment: "prod".to_string(),
+            script_name: Some("hello".to_string()),
+            storage: Some(ManagedStorageConfig {
+                bucket: "fleet-bucket".to_string(),
+                endpoint: "http://127.0.0.1:9000".to_string(),
+                region: "auto".to_string(),
+                access_key_id: "access-key".to_string(),
+                secret_access_key: "storage-secret".to_string(),
+                session_token: None,
+            }),
+            credential_handoff_id: None,
+            previous_credential: None,
+            pending_claim: None,
+        };
+        super::save_config(&path, &config).unwrap();
+
+        let archive = disconnect_at_path(path.clone(), &reqwest::Client::new())
+            .await
+            .unwrap();
+        assert!(!path.exists());
+        assert!(archive.exists());
+        assert!(archive
+            .file_name()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.starts_with("cloud.json.disconnected-")));
+        assert_eq!(revoke_calls.load(Ordering::SeqCst), 1);
+        let archived: CloudConfig =
+            serde_json::from_str(&std::fs::read_to_string(&archive).unwrap()).unwrap();
+        assert_eq!(archived.installation_id, "inst_disconnect_test");
+
+        let unauthorized_path = directory.join("cloud-unauthorized.json");
+        let mut unauthorized = config;
+        unauthorized.installation_id = "inst_disconnect_unauthorized".to_string();
+        super::save_config(&unauthorized_path, &unauthorized).unwrap();
+        let error = disconnect_at_path(unauthorized_path.clone(), &reqwest::Client::new())
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("revocation returned 401 Unauthorized"));
+        assert!(unauthorized_path.exists());
+        assert_eq!(revoke_calls.load(Ordering::SeqCst), 2);
+
+        server.abort();
         let _ = std::fs::remove_dir_all(directory);
     }
 }
