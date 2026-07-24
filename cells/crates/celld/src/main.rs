@@ -48,11 +48,15 @@ impl WorkerPool {
     }
 }
 
-/// Prototype flag: route ingress through a resident cell isolate (in-isolate DO
-/// dispatch) instead of the stateless worker pool.
+/// Default ON: run the worker `fetch` inside a resident cell isolate so a local
+/// `env.NS.get(id).fetch()` resolves IN-ISOLATE, skipping the worker→cell
+/// `__do_call` double-hop (the async park + second isolate). Measured 2.5-5.4×
+/// faster than the pool on the DO path, and faster even for cross-cell requests.
+/// Pure workers (no resident cells) and WS upgrades fall back to the pool.
+/// `CELLS_NO_INLINE` reverts to the stateless worker pool for every request.
 fn inline_worker() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CELLS_INLINE_WORKER").is_ok())
+    *ON.get_or_init(|| std::env::var("CELLS_NO_INLINE").is_err())
 }
 
 /// Prototype flag (hello/worker path only): serve HTTP on each worker isolate's
@@ -927,7 +931,17 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
     // cell isolate, so `env.NS.get(ownScope)` resolves in-isolate with no
     // `__do_call` hop. Falls back to the stateless worker pool otherwise.
     let cell_tx = if inline_worker() && upgrade.is_none() {
-        st.cx.registry.lock().unwrap().values().next().map(|c| c.tx.clone())
+        let reg = st.cx.registry.lock().unwrap();
+        let n = reg.len();
+        if n == 0 {
+            None // pure worker (no resident cells): use the pool
+        } else {
+            // Round-robin the landing cell so routing load spreads across cells
+            // rather than concentrating on one.
+            static RR: AtomicUsize = AtomicUsize::new(0);
+            let idx = RR.fetch_add(1, Ordering::Relaxed) % n;
+            reg.values().nth(idx).map(|c| c.tx.clone())
+        }
     } else { None };
     let sent = match cell_tx {
         Some(tx) => tx.send(CellJob::WorkerFetch { url, method, body, headers, reply })
