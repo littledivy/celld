@@ -2196,18 +2196,6 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_asset_get).unwrap();
     let k = v8::String::new(scope, "__asset_get").unwrap();
     global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_r2_get).unwrap();
-    let k = v8::String::new(scope, "__r2_get").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_r2_head).unwrap();
-    let k = v8::String::new(scope, "__r2_head").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_r2_put).unwrap();
-    let k = v8::String::new(scope, "__r2_put").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_r2_delete).unwrap();
-    let k = v8::String::new(scope, "__r2_delete").unwrap();
-    global.set(scope, k.into(), f.into());
 }
 
 /// Create a JS promise for an async op `id` and return it to JS.
@@ -3467,106 +3455,6 @@ fn op_asset_get(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
     rv.set(v8::String::new(scope, &response.to_string()).unwrap().into());
 }
 
-fn r2_object_path(root: &str, key: &str) -> Option<std::path::PathBuf> {
-    if key.is_empty() { return None; }
-    let relative = std::path::Path::new(key);
-    if relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
-        return None;
-    }
-    Some(std::path::Path::new(root).join("objects").join(relative))
-}
-
-fn r2_meta_path(root: &str, key: &str) -> std::path::PathBuf {
-    use sha2::Digest;
-    let digest = sha2::Sha256::digest(key.as_bytes());
-    let name = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>() + ".json";
-    std::path::Path::new(root).join(".celld-meta").join(name)
-}
-
-fn r2_read(root: &str, key: &str, include_body: bool) -> Option<serde_json::Value> {
-    use base64::Engine;
-    use sha2::Digest;
-    let path = r2_object_path(root, key)?;
-    let bytes = std::fs::read(&path).ok()?;
-    let etag = sha2::Sha256::digest(&bytes).iter()
-        .map(|byte| format!("{byte:02x}")).collect::<String>();
-    let uploaded = std::fs::metadata(&path).ok()
-        .and_then(|meta| meta.modified().ok())
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default();
-    let metadata = std::fs::read_to_string(r2_meta_path(root, key)).ok()
-        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    let mut result = serde_json::json!({
-        "key": key,
-        "size": bytes.len(),
-        "etag": etag,
-        "httpEtag": format!("\"{etag}\""),
-        "uploaded": uploaded,
-        "httpMetadata": metadata.get("httpMetadata").cloned().unwrap_or_else(|| serde_json::json!({})),
-        "customMetadata": metadata.get("customMetadata").cloned().unwrap_or_else(|| serde_json::json!({})),
-    });
-    if include_body {
-        result["bodyBase64"] =
-            serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
-    }
-    Some(result)
-}
-
-fn op_r2_get(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
-             mut rv: v8::ReturnValue<v8::Value>) {
-    let root = args.get(0).to_rust_string_lossy(scope);
-    let key = args.get(1).to_rust_string_lossy(scope);
-    let json = r2_read(&root, &key, true)
-        .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
-    rv.set(v8::String::new(scope, &json).unwrap().into());
-}
-
-fn op_r2_head(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
-              mut rv: v8::ReturnValue<v8::Value>) {
-    let root = args.get(0).to_rust_string_lossy(scope);
-    let key = args.get(1).to_rust_string_lossy(scope);
-    let json = r2_read(&root, &key, false)
-        .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
-    rv.set(v8::String::new(scope, &json).unwrap().into());
-}
-
-fn op_r2_put(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
-             mut rv: v8::ReturnValue<v8::Value>) {
-    use base64::Engine;
-    let root = args.get(0).to_rust_string_lossy(scope);
-    let key = args.get(1).to_rust_string_lossy(scope);
-    let encoded = args.get(2).to_rust_string_lossy(scope);
-    let metadata = args.get(3).to_rust_string_lossy(scope);
-    let result = (|| -> Result<serde_json::Value> {
-        let path = r2_object_path(&root, &key).ok_or_else(|| anyhow!("invalid R2 key"))?;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)
-            .map_err(|_| anyhow!("invalid R2 body"))?;
-        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
-        let meta_path = r2_meta_path(&root, &key);
-        if let Some(parent) = meta_path.parent() { std::fs::create_dir_all(parent)?; }
-        std::fs::write(&path, bytes)?;
-        std::fs::write(meta_path, metadata)?;
-        r2_read(&root, &key, false).ok_or_else(|| anyhow!("R2 put disappeared"))
-    })();
-    let json = match result {
-        Ok(value) => serde_json::json!({ "value": value }).to_string(),
-        Err(error) => serde_json::json!({ "error": error.to_string() }).to_string(),
-    };
-    rv.set(v8::String::new(scope, &json).unwrap().into());
-}
-
-fn op_r2_delete(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
-                _rv: v8::ReturnValue<v8::Value>) {
-    let root = args.get(0).to_rust_string_lossy(scope);
-    let key = args.get(1).to_rust_string_lossy(scope);
-    if let Some(path) = r2_object_path(&root, &key) {
-        let _ = std::fs::remove_file(path);
-        let _ = std::fs::remove_file(r2_meta_path(&root, &key));
-    }
-}
-
 pub(crate) fn asset_path(root: &str, request_path: &str) -> Option<std::path::PathBuf> {
     let root = std::path::Path::new(root);
     let relative = request_path.trim_start_matches('/');
@@ -4670,95 +4558,23 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           });
         },
       };
-      const __bytesBase64 = (bytes) => {
-        let binary = "";
-        for (let i = 0; i < bytes.length; i += 0x8000)
-          binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-        return btoa(binary);
-      };
-      const __base64Bytes = (encoded) => {
-        const binary = atob(encoded);
-        return Uint8Array.from(binary, (char) => char.charCodeAt(0));
-      };
-      const __r2Object = (raw) => {
-        if (!raw) return null;
-        const object = {
-          key: raw.key,
-          size: raw.size,
-          etag: raw.etag,
-          httpEtag: raw.httpEtag,
-          uploaded: new Date(raw.uploaded),
-          httpMetadata: raw.httpMetadata || {},
-          customMetadata: raw.customMetadata || {},
-          writeHttpMetadata(headers) {
-            const names = {
-              contentType: "content-type",
-              contentLanguage: "content-language",
-              contentDisposition: "content-disposition",
-              contentEncoding: "content-encoding",
-              cacheControl: "cache-control",
-              cacheExpiry: "expires",
-            };
-            for (const [field, name] of Object.entries(names)) {
-              const value = this.httpMetadata[field];
-              if (value !== undefined && value !== null) {
-                headers.set(name, value instanceof Date ? value.toUTCString() : String(value));
-              }
-            }
-          },
+      // R2 is deliberately not implemented. The binding exists so a worker
+      // that declares r2_buckets still loads, but every method fails loudly
+      // instead of pretending to be a bucket.
+      globalThis.__makeR2Bucket = (name) => {
+        const fail = (method) => () => {
+          throw new Error(
+            `R2 is not implemented in celld (binding ${name}, ` +
+              `method ${method})`,
+          );
         };
-        if (typeof raw.bodyBase64 === "string") {
-          const bytes = __base64Bytes(raw.bodyBase64);
-          object.body = new CelldBodyStream(bytes);
-          object.arrayBuffer = async () => bytes.slice().buffer;
-          object.text = async () => new TextDecoder().decode(bytes);
-          object.json = async () => JSON.parse(new TextDecoder().decode(bytes));
-          object.blob = async () => new Blob([bytes], {
-            type: object.httpMetadata.contentType || "",
-          });
+        const bucket = {};
+        for (const method of ["head", "get", "put", "delete", "list",
+          "createMultipartUpload", "resumeMultipartUpload"]) {
+          bucket[method] = fail(method);
         }
-        return object;
+        return bucket;
       };
-      globalThis.__makeR2Bucket = (root) => ({
-        async head(key) {
-          return __r2Object(JSON.parse(__r2_head(root, String(key))));
-        },
-        async get(key, options = {}) {
-          const raw = JSON.parse(__r2_get(root, String(key)));
-          if (!raw) return null;
-          const onlyIf = options.onlyIf instanceof Headers
-            ? options.onlyIf : new Headers(options.onlyIf || {});
-          const inm = onlyIf.get("if-none-match");
-          if (inm && inm.split(",").some((token) => {
-            const value = token.trim().replace(/^W\//, "");
-            return value === "*" || value === raw.httpEtag;
-          })) {
-            delete raw.bodyBase64;
-          }
-          return __r2Object(raw);
-        },
-        async put(key, body, options = {}) {
-          const bytes = __bodyBytes(body);
-          const result = JSON.parse(__r2_put(
-            root,
-            String(key),
-            __bytesBase64(bytes),
-            JSON.stringify({
-              httpMetadata: options.httpMetadata || {},
-              customMetadata: options.customMetadata || {},
-            }),
-          ));
-          if (result.error) throw new Error(result.error);
-          return __r2Object(result.value);
-        },
-        async delete(key) {
-          if (Array.isArray(key)) {
-            for (const item of key) __r2_delete(root, String(item));
-          } else {
-            __r2_delete(root, String(key));
-          }
-        },
-      });
       globalThis.__makeAiBinding = (url) => ({
         async run(model, input) {
           const response = await fetch(url, {
@@ -4784,7 +4600,9 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         if (!__timers.delete(id)) return;
         __timer_cancel(id);
       };
-      globalThis.setInterval = () => 0;   // unsupported across hibernation; no-op
+      globalThis.setInterval = () => {
+        throw new Error("setInterval is not implemented in celld");
+      };
       globalThis.clearInterval = () => {};
 
       const __sqlCursorFinalizer = typeof FinalizationRegistry === "function"
@@ -7569,12 +7387,7 @@ fn build_env(scope: &mut v8::PinScope, bindings: &[(String, String)],
             lines.push_str(&format!("e[{:?}] = __cell.makeNamespace({:?});\n", bname, cname));
         }
         for name in r2_bindings {
-            let direct = std::env::var(format!("CELLS_R2_{name}")).ok();
-            let root = direct.or_else(|| std::env::var("CELLS_R2_DIR").ok()
-                .map(|base| std::path::Path::new(&base).join(name).to_string_lossy().into_owned()));
-            if let Some(root) = root {
-                lines.push_str(&format!("e[{:?}] = __makeR2Bucket({:?});\n", name, root));
-            }
+            lines.push_str(&format!("e[{:?}] = __makeR2Bucket({:?});\n", name, name));
         }
         if let (Some(name), Ok(url)) = (ai_binding, std::env::var("CELLS_AI_URL")) {
             lines.push_str(&format!("e[{:?}] = __makeAiBinding({:?});\n", name, url));

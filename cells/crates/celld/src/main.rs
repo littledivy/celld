@@ -1726,14 +1726,7 @@ async fn async_main() -> anyhow::Result<()> {
         storage_credentials.as_ref(),
     )?);
     let bindings = worker_do_bindings(&manifest);
-    let mut r2_bindings = worker_r2_bindings(&manifest);
-    if let Ok(names) = std::env::var("CELLS_R2_BINDINGS") {
-        for name in names.split(',').map(str::trim).filter(|name| !name.is_empty()) {
-            if !r2_bindings.iter().any(|binding| binding == name) {
-                r2_bindings.push(name.to_string());
-            }
-        }
-    }
+    let r2_bindings = worker_r2_bindings(&manifest);
     let ai_binding = worker_ai_binding(&manifest)
         .or_else(|| std::env::var("CELLS_AI_BINDING").ok())
         .or_else(|| std::env::var_os("CELLS_AI_URL").map(|_| "AI".to_string()));
