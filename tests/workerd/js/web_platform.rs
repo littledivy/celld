@@ -17,6 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_SUITE: AtomicU64 = AtomicU64::new(1);
 
+/// Suites bind services to themselves, so they need a stable script name.
+const SUITE_SCRIPT: &str = "web-platform-suite";
+
 /// Appended to each vendored suite. `exports` omits `default`, and the
 /// harness namespace itself has no `test`, so only upstream groups run.
 const RUNNER: &str = r#"
@@ -30,7 +33,13 @@ export class SuiteDO {
   groups() { return __groups(); }
   async runGroup(name) {
     try {
-      await __selfExports[name].test(null, {}, {});
+      // The real env and an execution context: suites reach for bindings and
+      // ctx.waitUntil, and an empty object makes those undefined rather than
+      // failing loudly.
+      await __selfExports[name].test(null, __cell.env, {
+        waitUntil: globalThis.__registerWaitUntil,
+        passThroughOnException() {},
+      });
       return "pass";
     } catch (error) {
       return "FAIL: " + ((error && error.message) || String(error));
@@ -100,8 +109,26 @@ fn hoist_default_export(source: &str) -> String {
     out
 }
 
+/// Extra bindings a suite needs, mirroring its upstream `.wd-test` config.
+#[derive(Default)]
+struct SuiteBindings {
+    /// Durable Object classes the suite exports, and their `env` names.
+    do_classes: Vec<String>,
+    do_bindings: Vec<(String, String)>,
+    /// `[[services]]` as (binding, target script, entrypoint). Suites bind
+    /// themselves, so the target script is always the suite's own.
+    services: Vec<(String, String, Option<String>)>,
+}
+
 /// Load one vendored suite and run every exported group.
 fn run_suite(source: &str) -> serde_json::Map<String, serde_json::Value> {
+    run_suite_with(source, SuiteBindings::default())
+}
+
+fn run_suite_with(
+    source: &str,
+    extra: SuiteBindings,
+) -> serde_json::Map<String, serde_json::Value> {
     reject_stubbed_imports(source);
     init_engine_for_tests();
     asyncrt::init();
@@ -115,27 +142,49 @@ fn run_suite(source: &str) -> serde_json::Map<String, serde_json::Value> {
         .expect("open suite database");
 
     let script = format!("{}\n{RUNNER}", hoist_default_export(source));
+    let mut do_classes = vec!["SuiteDO".to_string()];
+    do_classes.extend(extra.do_classes.iter().cloned());
+    let mut bindings = vec![("NS".to_string(), "SuiteDO".to_string())];
+    bindings.extend(extra.do_bindings.iter().cloned());
+    let services = extra.services.clone();
     let load = || {
-        Worker::load(
-            &script,
-            "web-platform-suite",
-            &["SuiteDO".to_string()],
-            &[("NS".to_string(), "SuiteDO".to_string())],
-            &[],
-            None,
-            &[],
-            std::slice::from_ref(&scope),
-            "test-node",
-            &[],
-            false,
-        )
-        .expect("load web-platform suite")
+        let config = std::sync::Arc::new(
+            crate::js::WorkerConfig::new(
+                script.clone(),
+                SUITE_SCRIPT.to_string(),
+                do_classes.clone(),
+                bindings.clone(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                "test-node".to_string(),
+                Vec::new(),
+                false,
+            )
+            .with_services(services.clone()),
+        );
+        Worker::load_config(config, std::slice::from_ref(&scope))
+            .expect("load web-platform suite")
     };
     // Held in an Option so a failed group can drop its isolate *before* the
     // replacement is created: V8 requires isolates to be dropped in reverse
     // order of creation.
+    // Durable Object calls from a suite go through the host `__do_call` seam,
+    // which needs a route. The router is a process-wide OnceLock, so this
+    // shares the one the actor-sqlite harness installs rather than racing it.
     let mut worker = Some(load());
-    let (_sender, receiver) = std::sync::mpsc::channel();
+    let (route_sender, route_receiver) = std::sync::mpsc::channel();
+    if !extra.do_classes.is_empty() {
+        super::private_runtime_tests::install_test_routes();
+        let mut routes = super::private_runtime_tests::test_routes()
+            .lock()
+            .unwrap();
+        for class in &extra.do_classes {
+            // The id is a hash, so route the whole class.
+            routes.insert(format!("{class}:*"), route_sender.clone());
+        }
+    }
+    let receiver = route_receiver;
     let names: Vec<String> = serde_json::from_str(
         &worker
             .as_mut()
@@ -168,6 +217,14 @@ fn run_suite(source: &str) -> serde_json::Map<String, serde_json::Value> {
     }
 
     drop(worker);
+    if !extra.do_classes.is_empty() {
+        let mut routes = super::private_runtime_tests::test_routes()
+            .lock()
+            .unwrap();
+        for class in &extra.do_classes {
+            routes.remove(&format!("{class}:*"));
+        }
+    }
     storage::close(&scope);
     let _ = std::fs::remove_file(&path);
     let path = path.to_string_lossy();

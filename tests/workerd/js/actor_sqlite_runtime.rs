@@ -20,7 +20,8 @@ static TEST_ROUTES: OnceLock<Mutex<HashMap<String, std::sync::mpsc::Sender<CellJ
     OnceLock::new();
 static INSTALL_TEST_ROUTES: Once = Once::new();
 
-fn test_routes() -> &'static Mutex<HashMap<String, std::sync::mpsc::Sender<CellJob>>> {
+pub(super) fn test_routes(
+) -> &'static Mutex<HashMap<String, std::sync::mpsc::Sender<CellJob>>> {
     TEST_ROUTES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -34,7 +35,7 @@ fn cancellation_request_ids_are_unique_and_lossless_across_the_js_http_boundary(
     assert_eq!(request_id_string(first).len(), 32);
 }
 
-fn install_test_routes() {
+pub(super) fn install_test_routes() {
     INSTALL_TEST_ROUTES.call_once(|| {
         let (do_sender, mut do_receiver) =
             tokio::sync::mpsc::unbounded_channel::<DoCallReq>();
@@ -42,8 +43,16 @@ fn install_test_routes() {
         std::thread::spawn(move || {
             while let Some(request) = do_receiver.blocking_recv() {
                 let routes = test_routes().lock().unwrap();
+                // Exact scope, then a per-class wildcard (`Class:*`) for
+                // callers that cannot know the hashed id ahead of time, then
+                // the global wildcard.
+                let class_route = request
+                    .scope
+                    .split_once(':')
+                    .map(|(class, _)| format!("{class}:*"));
                 let route = routes
                     .get(&request.scope)
+                    .or_else(|| class_route.as_ref().and_then(|k| routes.get(k)))
                     .or_else(|| routes.get("*"))
                     .cloned();
                 drop(routes);
