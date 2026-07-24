@@ -2179,3 +2179,14 @@
   RPC-driven harness cannot spuriously fire the alarm) and are recorded as
   deliberate non-translations. Full conformance suite green at **152 tests**
   (`cargo test -p celld --features private-tests`), no regression.
+- 2026-07-24 (Workerd DO port: actor-kv-test complete) Ported the async KV
+  smoke suite `actor-kv-test` into the raw-V8 conformance harness as
+  `RuntimeStorageDO.exerciseActorKv`, running the whole surface in one actor —
+  single/multi-key `put`, missing `get`, multi-key `get` (present keys only),
+  `delete`, `list`, `deleteAll`, alarm set/get/delete, a value-returning
+  synchronous `transaction()`, and `sync()` — and asserting **every** result
+  (upstream only smoke-checks the calls succeed). Passed first try, confirming
+  the surface composes. Marked `[x]` in [[workerd-durable-object-tests]] with a
+  new `actor-kv-cases.md` ledger; the `actor-kv-test-tail.js` instrumentation
+  spans are recorded as a `[~]` observability gap (same one tracked for
+  sync-kv-instrumentation). Full conformance suite green at **153 tests**.

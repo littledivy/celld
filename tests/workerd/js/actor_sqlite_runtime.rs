@@ -282,6 +282,33 @@ fn workerd_storage_contract_runs_through_raw_v8() {
 }
 
 #[test]
+fn workerd_actor_kv_full_surface_runs_through_raw_v8() {
+    // delete-all-deletes-alarm-test's sibling actor-kv-test: run the whole async
+    // KV surface in one actor and assert every result. `manyKeys` excludes the
+    // absent `testKey2` (multi-key get returns present keys only), `remaining`
+    // proves deleteAll cleared the store, and `txn` proves a synchronous
+    // transaction callback's return value flows back out.
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    assert_eq!(
+        rpc(&mut worker, &database.scope, "exerciseActorKv"),
+        json!({
+            "missing": null,
+            "manyKeys": ["foo2", "testKey1"],
+            "manyFoo2": "bar2",
+            "deleted": true,
+            "afterDelete": null,
+            "listedKeys": ["foo1", "foo2", "foo3", "foo4"],
+            "remaining": 0,
+            "hadAlarm": true,
+            "alarmAfter": null,
+            "txn": "test",
+        }),
+    );
+}
+
+#[test]
 fn workerd_sync_kv_contract_runs_through_raw_v8() {
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);

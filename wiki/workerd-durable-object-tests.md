@@ -167,11 +167,17 @@ small companion/tail modules used exclusively by that suite.
 
 ### KV and SQL storage
 
-- [ ] `src/workerd/api/tests/actor-kv-test.{wd-test,js}` with
-  `actor-kv-test-tail.js` — asynchronous KV get/put/delete/list,
-  multi-key forms, `deleteAll()`, alarms, transactions, `sync()`, and emitted
-  instrumentation spans. The storage API portion now passes through the
-  raw-V8 test harness; instrumentation and the upstream runner shape remain.
+- [x] `src/workerd/api/tests/actor-kv-test.{wd-test,js}` — the full async KV
+  surface runs in one actor through raw V8 and every result is asserted
+  (`exerciseActorKv`): single and multi-key `put`, missing `get`, multi-key
+  `get` returning present keys only, `delete`, `list`, `deleteAll` clearing the
+  store, `setAlarm`/`getAlarm`/`deleteAlarm`, a value-returning synchronous
+  `transaction()`, and `sync()`. The upstream fixture only smoke-checks that the
+  calls succeed; the Cells port asserts the values. The `actor-kv-test-tail.js`
+  streaming-tail **instrumentation spans** are a `[~]` observability gap, the
+  same one tracked for `sync-kv-instrumentation-test` — not a storage-contract
+  assertion. See
+  [`../tests/workerd/js/actor-kv-cases.md`](../tests/workerd/js/actor-kv-cases.md).
 - [x] `src/workerd/api/tests/sync-kv-test.{wd-test,js}` — synchronous
   structured-clone get/put/delete, ordered forward/reverse iteration and
   ranges, one-live-iterator invalidation, and transaction rollback pass through

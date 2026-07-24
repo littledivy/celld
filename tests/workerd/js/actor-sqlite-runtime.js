@@ -693,6 +693,42 @@ export class RuntimeStorageDO {
     };
   }
 
+  // Mirrors actor-kv-test.js `testKvOperations`: run the whole async KV surface
+  // in one actor. Upstream only smoke-checks that the calls succeed; here we
+  // assert the results too — single/multi-key put, missing get, multi-key get
+  // (present keys only), delete, list, deleteAll, alarm set/get/delete, a
+  // value-returning transaction, and sync().
+  async exerciseActorKv() {
+    const storage = this.ctx.storage;
+    await storage.put("testKey1", "testValue");
+    await storage.put({ foo1: "bar1", foo2: "bar2", foo3: "bar3", foo4: "bar4" });
+    const missing = await storage.get("testKey2");
+    const many = await storage.get(["testKey1", "foo2", "testKey2"]);
+    const deleted = await storage.delete("testKey1");
+    const afterDelete = await storage.get("testKey1");
+    const listedKeys = Array.from(await storage.list()).map(([key]) => key).sort();
+    await storage.deleteAll();
+    const remaining = Array.from(await storage.list()).length;
+    await storage.setAlarm(Date.now() + 50);
+    const hadAlarm = (await storage.getAlarm()) !== null;
+    await storage.deleteAlarm();
+    const alarmAfter = await storage.getAlarm();
+    const txn = await storage.transaction(() => "test");
+    await storage.sync();
+    return {
+      missing: missing ?? null,
+      manyKeys: Array.from(many.keys()).sort(),
+      manyFoo2: many.get("foo2"),
+      deleted,
+      afterDelete: afterDelete ?? null,
+      listedKeys,
+      remaining,
+      hadAlarm,
+      alarmAfter,
+      txn,
+    };
+  }
+
   exerciseSyncKv() {
     const storage = this.ctx.storage;
     const kv = storage.kv;
