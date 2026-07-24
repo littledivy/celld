@@ -909,6 +909,12 @@ impl Worker {
 
 fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let global = context.global(scope);
+    #[cfg(test)]
+    {
+        let f = v8::Function::new(scope, op_test_gc).unwrap();
+        let k = v8::String::new(scope, "__test_gc").unwrap();
+        global.set(scope, k.into(), f.into());
+    }
     // register each op explicitly (no closure captures `scope`)
     let f = v8::Function::new(scope, op_ws_send).unwrap();
     let k = v8::String::new(scope, "__ws_send").unwrap();
@@ -2275,6 +2281,14 @@ fn op_log(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8
     let msg: Vec<String> = (0..args.length())
         .map(|i| args.get(i).to_rust_string_lossy(scope)).collect();
     tracing::info!(target: "cell_console", "{}", msg.join(" "));
+}
+#[cfg(test)]
+fn op_test_gc(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    scope.request_garbage_collection_for_testing(v8::GarbageCollectionType::Full);
 }
 /// `ctx.storage.sql.exec(query, ...binds)` — args: scope, query, binds(JSON).
 /// Returns a JSON `{columns, rows, rowsWritten}` (or `{error}`).
@@ -4111,7 +4125,10 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
 #[cfg(test)]
 fn init_engine_for_tests() {
     static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(Engine::init);
+    INIT.call_once(|| {
+        v8::V8::set_flags_from_string("--expose-gc");
+        Engine::init();
+    });
 }
 
 #[cfg(test)]

@@ -166,8 +166,10 @@ small companion/tail modules used exclusively by that suite.
   statement without materializing prefix results. `ingest()` likewise delegates
   completeness and statement boundaries to SQLite, preserves exact partial
   UTF-8 input, discards query rows natively, and reports statement/write
-  counts. User transaction control, dangerous pragmas, attached/temp databases,
-  and unsafe virtual-table modules are blocked at SQLite's authorizer boundary. See
+  counts. Duplicate-column raw/object semantics and cursor lifetime after
+  forced full GC also match the upstream regressions. User transaction control,
+  dangerous pragmas, attached/temp databases, and unsafe virtual-table modules
+  are blocked at SQLite's authorizer boundary. See
   [`../workerd-tests/js/sql-test-cases.md`](../workerd-tests/js/sql-test-cases.md).
 - [x] `src/workerd/api/tests/sql-restrict-names-test.{wd-test,js}` — SQLite's
   authorizer rejects reserved `_cf_` tables, views, indexes, triggers, and

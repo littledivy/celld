@@ -26,8 +26,12 @@ Upstream:
   instead of making `sql.exec()` eagerly fail.
 - [x] multiple live SQL cursors can be interleaved on one actor connection.
 - [x] exhaustion and cell close finalize native statements.
-- [ ] garbage-collection finalization is implemented, but the upstream
-  cursor-lifetime/UAF stress case is not yet ported.
+- [x] forced full-GC stress confirms exec and prepared cursors retain valid
+  native state after their prepared callable, `SqlStorage`, and parent storage
+  references are dropped; cursor GC finalization remains installed.
+- [x] duplicate column names retain every positional value in `raw()` and
+  `columnNames`, while object rows use the last duplicate value as Workerd
+  does; column names remain available after exhaustion.
 - [x] multi-statement `exec()` delegates statement boundaries to SQLite,
   executes prefix statements without materializing their rows, and streams the
   final statement.
@@ -57,7 +61,7 @@ Upstream:
   exact incomplete/comment remainders, reports per-call statement/write
   counts, rejects complete syntax errors, and preserves multibyte text across
   incrementally decoded input chunks.
-- [ ] duplicate column names and cursor lifetime/GC regressions.
+- [x] duplicate column names and cursor lifetime/GC regressions.
 - [ ] SQLite compound-query and other resource limits.
 - [ ] FTS5/FTS5Vocab and complex-query coverage.
 - [ ] bookmarks/sessions and I/O instrumentation.

@@ -504,6 +504,47 @@ fn workerd_sql_ingest_executes_only_complete_statements() {
 }
 
 #[test]
+fn workerd_sql_duplicate_columns_preserve_raw_rows_and_last_object_value() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    assert_eq!(
+        rpc(&mut worker, &database.scope, "exerciseSqlDuplicateColumns"),
+        json!({
+            "objectWidths": [5, 5, 5, 5],
+            "duplicateValues": [7, 1, 7, 1],
+            "columnsBefore": ["a", "b", "c", "c", "d", "e"],
+            "columnsAfter": ["a", "b", "c", "c", "d", "e"],
+            "rawRows": [
+                [1, 2, 3, 7, 8, 9],
+                [1, 2, 3, 1, 2, 3],
+                [4, 5, 6, 7, 8, 9],
+                [4, 5, 6, 1, 2, 3],
+            ],
+            "execColumns": ["a", "b", "c", "c", "d", "e"],
+            "execRawWidth": 6,
+            "emptyColumns": [],
+        }),
+    );
+}
+
+#[test]
+fn workerd_sql_cursor_survives_parent_storage_collection() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    assert_eq!(
+        rpc(&mut worker, &database.scope, "exerciseSqlCursorLifetime"),
+        json!({
+            "rows": [{"value": 1}, {"value": 2}, {"value": 3}],
+            "columns": ["value"],
+            "preparedRows": [{"value": 4}, {"value": 5}],
+            "preparedColumns": ["value"],
+        }),
+    );
+}
+
+#[test]
 fn workerd_sql_authorizer_protects_transaction_and_process_boundaries() {
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);

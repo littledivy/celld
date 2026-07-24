@@ -591,6 +591,74 @@ export class RuntimeStorageDO {
     };
   }
 
+  exerciseSqlDuplicateColumns() {
+    const sql = this.ctx.storage.sql;
+    sql.exec("CREATE TABLE sql_dup_abc(a INT, b INT, c INT)");
+    sql.exec("CREATE TABLE sql_dup_cde(c INT, d INT, e INT)");
+    sql.exec("INSERT INTO sql_dup_abc VALUES (1,2,3),(4,5,6)");
+    sql.exec("INSERT INTO sql_dup_cde VALUES (7,8,9),(1,2,3)");
+
+    const prepared = sql.prepare(
+      "SELECT * FROM sql_dup_abc, sql_dup_cde",
+    );
+    const objectRows = prepared().toArray();
+    const rawCursor = prepared();
+    const columnsBefore = rawCursor.columnNames;
+    const rawRows = Array.from(rawCursor.raw());
+    const columnsAfter = rawCursor.columnNames;
+    const execCursor = sql.exec(
+      "SELECT * FROM sql_dup_abc, sql_dup_cde",
+    );
+    const execColumns = execCursor.columnNames;
+    const execRawWidth = execCursor.raw().next().value.length;
+    const emptyColumns = sql.exec(
+      "UPDATE sql_dup_abc SET a = 1 WHERE b = 123542",
+    ).columnNames;
+
+    return {
+      objectWidths: objectRows.map((row) => Object.values(row).length),
+      duplicateValues: objectRows.map((row) => row.c),
+      columnsBefore,
+      columnsAfter,
+      rawRows,
+      execColumns,
+      execRawWidth,
+      emptyColumns,
+    };
+  }
+
+  exerciseSqlCursorLifetime() {
+    const storage = this.ctx.storage;
+    let sql = storage.sql;
+    const cursor = sql.exec(`
+      SELECT 1 AS value
+      UNION ALL SELECT 2 AS value
+      UNION ALL SELECT 3 AS value
+    `);
+    let prepared = sql.prepare(`
+      SELECT 4 AS value
+      UNION ALL SELECT 5 AS value
+    `);
+    const preparedCursor = prepared();
+
+    storage.sql = null;
+    prepared = null;
+    sql = null;
+    for (let i = 0; i < 8; i++) {
+      __test_gc();
+      const junk = [];
+      for (let j = 0; j < 256; j++)
+        junk.push({ i, j, data: "x".repeat(64) });
+    }
+
+    return {
+      rows: cursor.toArray(),
+      columns: cursor.columnNames,
+      preparedRows: preparedCursor.toArray(),
+      preparedColumns: preparedCursor.columnNames,
+    };
+  }
+
   exerciseSqlDatabaseSize() {
     const sql = this.ctx.storage.sql;
     const before = sql.databaseSize;
