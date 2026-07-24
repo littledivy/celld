@@ -38,23 +38,25 @@ workerd-tests/
   python/                   # Python cases, if/when Cells supports them
 ```
 
-The exact runner remains to be designed. The preferred shape is a Rust
-integration-test harness that discovers explicit JS case manifests, creates
-isolated temporary Durable Object storage, loads each Worker into the real
-Cells runtime, invokes Workerd-style exported `test()` handlers, and reports
-ordinary Rust test failures. Workerd `.wd-test` files are Cap'n Proto runtime
-configurations, so they will normally become Cells test manifests rather than
-being executed directly.
+The C++ translations compile into the Rust test target of the production crate
+they exercise. The JS runner remains to be designed; the preferred shape is a
+Rust integration-test harness that discovers explicit JS case manifests,
+creates isolated temporary Durable Object storage, loads each Worker into the
+real Cells runtime, invokes Workerd-style exported `test()` handlers, and
+reports ordinary Rust test failures. Workerd `.wd-test` files are Cap'n Proto
+runtime configurations, so they will normally become Cells test manifests
+rather than being executed directly.
 
 ## C++ suites to translate to Rust
 
 ### Core storage and state
 
-- [ ] `src/workerd/io/actor-cache-test.c++` (5,986 lines; 118 cases) — Actor
-  storage cache semantics: single/multi-key reads and writes, batching,
-  coalescing, ordering, retry and hard failure, output gates, forward/reverse
-  range listing, negative cache entries, LRU/pressure eviction, transactions,
-  `deleteAll()`, alarms, flush waiting, and shutdown.
+- [x] `src/workerd/io/actor-cache-test.c++` (5,986 lines; 118 cases) — completed
+  translation: 54 portable storage-contract cases pass against Cells' real
+  SQLite implementation; 64 Workerd-only cache/RPC cases have explicit
+  case-level skip reasons in
+  [`../workerd-tests/cpp-ports/actor-cache-cases.md`](../workerd-tests/cpp-ports/actor-cache-cases.md).
+  Run by `cargo test -p celld`.
 - [ ] `src/workerd/io/actor-sqlite-test.c++` (3,262 lines; 97 cases) —
   SQLite-backed actor storage: transactional multi-operations, alarm
   scheduling and deletion ordering, nested transaction rollback, confirmed

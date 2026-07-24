@@ -7,7 +7,7 @@
 //! `scope -> Connection` map: `open` on activate, `close` on hibernate. The
 //! `scope` column survives from the single-db era and still keys rows, but a
 //! db now holds exactly one cell.
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -20,10 +20,14 @@ fn schema(c: &Connection) -> anyhow::Result<()> {
     c.pragma_update(None, "journal_mode", "WAL")?;
     c.execute(
         "CREATE TABLE IF NOT EXISTS kv \
-         (scope TEXT, k TEXT, v TEXT, PRIMARY KEY(scope,k))", [])?;
+         (scope TEXT, k TEXT, v TEXT, PRIMARY KEY(scope,k))",
+        [],
+    )?;
     c.execute(
         "CREATE TABLE IF NOT EXISTS alarms \
-         (scope TEXT PRIMARY KEY, at_ms INTEGER, retry INTEGER DEFAULT 0)", [])?;
+         (scope TEXT PRIMARY KEY, at_ms INTEGER, retry INTEGER DEFAULT 0)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -44,6 +48,10 @@ fn with<T>(scope: &str, f: impl FnOnce(&Connection) -> T) -> Option<T> {
     DBS.with(|d| d.borrow().get(scope).map(f))
 }
 
+fn with_mut<T>(scope: &str, f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
+    DBS.with(|d| d.borrow_mut().get_mut(scope).map(f))
+}
+
 fn json_to_sql(v: &serde_json::Value) -> rusqlite::types::Value {
     use rusqlite::types::Value;
     match v {
@@ -53,8 +61,15 @@ fn json_to_sql(v: &serde_json::Value) -> rusqlite::types::Value {
         serde_json::Value::Number(n) => Value::Real(n.as_f64().unwrap_or(0.0)),
         serde_json::Value::String(s) => Value::Text(s.clone()),
         serde_json::Value::Object(o) if o.contains_key("__celld_bytes") => {
-            let bytes = o.get("__celld_bytes").and_then(|v| v.as_array())
-                .map(|values| values.iter().filter_map(|v| v.as_u64().map(|n| n as u8)).collect())
+            let bytes = o
+                .get("__celld_bytes")
+                .and_then(|v| v.as_array())
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(|v| v.as_u64().map(|n| n as u8))
+                        .collect()
+                })
                 .unwrap_or_default();
             Value::Blob(bytes)
         }
@@ -78,9 +93,11 @@ fn vref_to_json(v: rusqlite::types::ValueRef) -> serde_json::Value {
 /// parameter-free input as a batch. Queries and parameterized statements still
 /// use a prepared statement so their cursor rows are returned.
 #[allow(clippy::type_complexity)]
-pub fn sql_exec(scope: &str, query: &str, binds: &[serde_json::Value])
-    -> Result<(Vec<String>, Vec<Vec<serde_json::Value>>, u64), String>
-{
+pub fn sql_exec(
+    scope: &str,
+    query: &str,
+    binds: &[serde_json::Value],
+) -> Result<(Vec<String>, Vec<Vec<serde_json::Value>>, u64), String> {
     let run = with(scope, |c| {
         if binds.is_empty() && query.matches(';').count() > 1 {
             c.execute_batch(query).map_err(|e| e.to_string())?;
@@ -105,34 +122,288 @@ pub fn sql_exec(scope: &str, query: &str, binds: &[serde_json::Value])
 }
 
 pub fn get(scope: &str, key: &str) -> Option<String> {
-    with(scope, |c| c.query_row(
-        "SELECT v FROM kv WHERE scope=?1 AND k=?2",
-        [scope, key], |r| r.get::<_, String>(0)).ok())?
+    with(scope, |c| {
+        c.query_row(
+            "SELECT v FROM kv WHERE scope=?1 AND k=?2",
+            [scope, key],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    })?
+}
+
+/// Fetch multiple keys in storage order, omitting absent keys. Duplicate input
+/// keys are coalesced, matching Durable Object storage's map-like result.
+pub fn get_many(scope: &str, keys: &[String]) -> anyhow::Result<Vec<(String, String)>> {
+    let mut keys = keys.to_vec();
+    keys.sort();
+    keys.dedup();
+    with(scope, |c| {
+        let mut statement = c.prepare("SELECT v FROM kv WHERE scope=?1 AND k=?2")?;
+        let mut values = Vec::new();
+        for key in keys {
+            if let Some(value) = statement
+                .query_row(rusqlite::params![scope, key], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()?
+            {
+                values.push((key, value));
+            }
+        }
+        Ok(values)
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
 pub fn put(scope: &str, key: &str, val: &str) {
-    with(scope, |c| c.execute(
-        "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
+    with(scope, |c| {
+        c.execute(
+            "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
          ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
-        [scope, key, val]));
+            [scope, key, val],
+        )
+    });
+}
+
+/// Atomically apply a multi-key put.
+pub fn put_many(scope: &str, entries: &[(String, String)]) -> anyhow::Result<()> {
+    with_mut(scope, |c| {
+        let transaction = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut statement = transaction.prepare(
+                "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
+                 ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
+            )?;
+            for (key, value) in entries {
+                statement.execute(rusqlite::params![scope, key, value])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
 pub fn delete(scope: &str, key: &str) {
-    with(scope, |c| c.execute(
-        "DELETE FROM kv WHERE scope=?1 AND k=?2", [scope, key]));
+    with(scope, |c| {
+        c.execute("DELETE FROM kv WHERE scope=?1 AND k=?2", [scope, key])
+    });
+}
+
+/// Atomically delete multiple keys and return the number that existed.
+pub fn delete_many(scope: &str, keys: &[String]) -> anyhow::Result<usize> {
+    with_mut(scope, |c| {
+        let transaction = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut deleted = 0;
+        {
+            let mut statement = transaction.prepare("DELETE FROM kv WHERE scope=?1 AND k=?2")?;
+            for key in keys {
+                deleted += statement.execute(rusqlite::params![scope, key])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(deleted)
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+}
+
+/// List a half-open key range in bytewise SQLite text order.
+pub fn list(
+    scope: &str,
+    begin: Option<&str>,
+    end: Option<&str>,
+    limit: Option<usize>,
+    reverse: bool,
+) -> anyhow::Result<Vec<(String, String)>> {
+    with(scope, |c| {
+        let order = if reverse { "DESC" } else { "ASC" };
+        let query = format!(
+            "SELECT k,v FROM kv \
+             WHERE scope=?1 AND (?2 IS NULL OR k>=?2) AND (?3 IS NULL OR k<?3) \
+             ORDER BY k {order} LIMIT ?4",
+        );
+        let mut statement = c.prepare(&query)?;
+        let rows = statement.query_map(
+            rusqlite::params![
+                scope,
+                begin,
+                end,
+                limit.unwrap_or(usize::MAX).min(i64::MAX as usize) as i64,
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+}
+
+/// A local SQLite transaction implementing the portable portion of Workerd's
+/// ActorCache transaction contract.
+pub struct KvTransaction<'connection> {
+    scope: String,
+    transaction: rusqlite::Transaction<'connection>,
+}
+
+impl KvTransaction<'_> {
+    pub fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
+        match self.transaction.query_row(
+            "SELECT v FROM kv WHERE scope=?1 AND k=?2",
+            rusqlite::params![self.scope, key],
+            |row| row.get(0),
+        ) {
+            Ok(value) => Ok(Some(value)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn get_many(&self, keys: &[String]) -> anyhow::Result<Vec<(String, String)>> {
+        let mut keys = keys.to_vec();
+        keys.sort();
+        keys.dedup();
+        let mut statement = self
+            .transaction
+            .prepare("SELECT v FROM kv WHERE scope=?1 AND k=?2")?;
+        let mut values = Vec::new();
+        for key in keys {
+            if let Some(value) = statement
+                .query_row(rusqlite::params![self.scope, key], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()?
+            {
+                values.push((key, value));
+            }
+        }
+        Ok(values)
+    }
+
+    pub fn put(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        self.transaction.execute(
+            "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
+             ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
+            rusqlite::params![self.scope, key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn put_many(&self, entries: &[(String, String)]) -> anyhow::Result<()> {
+        let mut statement = self.transaction.prepare(
+            "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
+             ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
+        )?;
+        for (key, value) in entries {
+            statement.execute(rusqlite::params![self.scope, key, value])?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_many(&self, keys: &[String]) -> anyhow::Result<usize> {
+        let mut statement = self
+            .transaction
+            .prepare("DELETE FROM kv WHERE scope=?1 AND k=?2")?;
+        let mut deleted = 0;
+        for key in keys {
+            deleted += statement.execute(rusqlite::params![self.scope, key])?;
+        }
+        Ok(deleted)
+    }
+
+    pub fn get_alarm(&self) -> anyhow::Result<Option<i64>> {
+        Ok(self
+            .transaction
+            .query_row(
+                "SELECT at_ms FROM alarms WHERE scope=?1",
+                [self.scope.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_alarm(&self, at_ms: i64) -> anyhow::Result<()> {
+        self.transaction.execute(
+            "INSERT INTO alarms(scope,at_ms,retry) VALUES(?1,?2,0) \
+             ON CONFLICT(scope) DO UPDATE SET at_ms=excluded.at_ms, retry=0",
+            rusqlite::params![self.scope, at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_alarm(&self) -> anyhow::Result<()> {
+        self.transaction
+            .execute("DELETE FROM alarms WHERE scope=?1", [self.scope.as_str()])?;
+        Ok(())
+    }
+
+    pub fn list(
+        &self,
+        begin: Option<&str>,
+        end: Option<&str>,
+        limit: Option<usize>,
+        reverse: bool,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let order = if reverse { "DESC" } else { "ASC" };
+        let query = format!(
+            "SELECT k,v FROM kv \
+             WHERE scope=?1 AND (?2 IS NULL OR k>=?2) AND (?3 IS NULL OR k<?3) \
+             ORDER BY k {order} LIMIT ?4",
+        );
+        let mut statement = self.transaction.prepare(&query)?;
+        let rows = statement.query_map(
+            rusqlite::params![
+                self.scope,
+                begin,
+                end,
+                limit.unwrap_or(usize::MAX).min(i64::MAX as usize) as i64,
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+/// Run a KV transaction and commit only if the callback succeeds.
+pub fn transaction<T>(
+    scope: &str,
+    callback: impl FnOnce(&KvTransaction<'_>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    with_mut(scope, |connection| {
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let transaction = KvTransaction {
+            scope: scope.to_string(),
+            transaction,
+        };
+        let value = callback(&transaction)?;
+        transaction.transaction.commit()?;
+        Ok(value)
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
 pub fn delete_all(scope: &str) -> anyhow::Result<()> {
+    delete_all_with_alarm(scope, true)
+}
+
+/// Delete all user storage, optionally deleting the alarm. Workerd's
+/// ActorCache exposes this distinction internally; compatibility flags decide
+/// which form the public JS deleteAll() operation selects.
+pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<()> {
     with(scope, |c| -> anyhow::Result<()> {
         let mut statement = c.prepare(
             "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
         )?;
-        let tables = statement.query_map([], |row| row.get::<_, String>(0))?
+        let tables = statement
+            .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(statement);
         c.execute_batch("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;")?;
         let result = (|| -> anyhow::Result<()> {
             for table in tables {
+                if !delete_alarm && table == "alarms" {
+                    continue;
+                }
                 let quoted = table.replace('"', "\"\"");
                 c.execute_batch(&format!("DROP TABLE IF EXISTS \"{quoted}\";"))?;
             }
@@ -145,54 +416,78 @@ pub fn delete_all(scope: &str) -> anyhow::Result<()> {
         }
         let _ = c.execute_batch("PRAGMA foreign_keys=ON;");
         result
-    }).unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
 pub fn set_alarm(scope: &str, at_ms: i64) {
-    with(scope, |c| c.execute(
-        "INSERT INTO alarms(scope,at_ms,retry) VALUES(?1,?2,0) \
+    with(scope, |c| {
+        c.execute(
+            "INSERT INTO alarms(scope,at_ms,retry) VALUES(?1,?2,0) \
          ON CONFLICT(scope) DO UPDATE SET at_ms=excluded.at_ms, retry=0",
-        rusqlite::params![scope, at_ms]));
+            rusqlite::params![scope, at_ms],
+        )
+    });
 }
 
 pub fn get_alarm(scope: &str) -> Option<i64> {
-    with(scope, |c| c.query_row(
-        "SELECT at_ms FROM alarms WHERE scope=?1", [scope],
-        |r| r.get::<_, i64>(0)).ok())?
+    with(scope, |c| {
+        c.query_row("SELECT at_ms FROM alarms WHERE scope=?1", [scope], |r| {
+            r.get::<_, i64>(0)
+        })
+        .ok()
+    })?
 }
 
 pub fn delete_alarm(scope: &str) {
-    with(scope, |c| c.execute(
-        "DELETE FROM alarms WHERE scope=?1", [scope]));
+    with(scope, |c| {
+        c.execute("DELETE FROM alarms WHERE scope=?1", [scope])
+    });
 }
 
 /// Retry count of `scope`'s alarm if it is due at/before `now_ms` (each cell
 /// thread self-polls its own db between requests — no central scheduler).
 pub fn due_alarm(scope: &str, now_ms: i64) -> Option<i64> {
-    with(scope, |c| c.query_row(
-        "SELECT retry FROM alarms WHERE scope=?1 AND at_ms<=?2",
-        rusqlite::params![scope, now_ms], |r| r.get::<_, i64>(0)).ok()).flatten()
+    with(scope, |c| {
+        c.query_row(
+            "SELECT retry FROM alarms WHERE scope=?1 AND at_ms<=?2",
+            rusqlite::params![scope, now_ms],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+    })
+    .flatten()
 }
 
 /// Delete the fired alarm unless the handler re-armed it to the future.
 pub fn clear_alarm_if_due(scope: &str, fired_at_ms: i64) {
-    with(scope, |c| c.execute(
-        "DELETE FROM alarms WHERE scope=?1 AND at_ms<=?2",
-        rusqlite::params![scope, fired_at_ms]));
+    with(scope, |c| {
+        c.execute(
+            "DELETE FROM alarms WHERE scope=?1 AND at_ms<=?2",
+            rusqlite::params![scope, fired_at_ms],
+        )
+    });
 }
 
 /// Reschedule a failed alarm with exponential backoff (2s,4s,…), up to 6.
 pub fn bump_alarm(scope: &str, now_ms: i64) {
     with(scope, |c| {
-        let retry: i64 = c.query_row(
-            "SELECT retry FROM alarms WHERE scope=?1", [scope],
-            |r| r.get(0)).unwrap_or(0);
+        let retry: i64 = c
+            .query_row("SELECT retry FROM alarms WHERE scope=?1", [scope], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
         if retry >= 6 {
             let _ = c.execute("DELETE FROM alarms WHERE scope=?1", [scope]);
         } else {
             let _ = c.execute(
                 "UPDATE alarms SET at_ms=?2, retry=retry+1 WHERE scope=?1",
-                rusqlite::params![scope, now_ms + 2000 * (1 << retry)]);
+                rusqlite::params![scope, now_ms + 2000 * (1 << retry)],
+            );
         }
     });
 }
+
+#[cfg(test)]
+#[path = "../../../workerd-tests/cpp-ports/actor_cache.rs"]
+mod workerd_actor_cache_tests;

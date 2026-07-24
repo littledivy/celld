@@ -1972,3 +1972,12 @@
   restart advanced epochs and restored the project. `cargo test -p celld`
   passes on road-crib (the crate currently has no Rust unit tests). Next work
   starts slowly from the Workerd DO test inventory.
+- 2026-07-24 (Workerd ActorCache port) Completed the first indexed Durable
+  Object suite. Added a clearly attributed `workerd-tests/` tree and translated
+  all portable cases from `actor-cache-test.c++` into 54 Rust tests against
+  celld's production SQLite storage. The prerequisite storage work adds atomic
+  multi-key operations, ordered range listing, transactions (including alarms),
+  and alarm-preserving/deleting `deleteAll()` modes. All 118 upstream cases are
+  accounted for: 54 translated and passing, 64 Workerd-only write-back
+  cache/RPC cases documented with explicit skip reasons. `cargo test -p celld`
+  passes on road-crib with Rust 1.97.1.
