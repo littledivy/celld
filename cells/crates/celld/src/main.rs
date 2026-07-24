@@ -48,6 +48,259 @@ impl WorkerPool {
     }
 }
 
+/// Prototype flag: route ingress through a resident cell isolate (in-isolate DO
+/// dispatch) instead of the stateless worker pool. See DO-DISPATCH-RESEARCH.md.
+fn inline_worker() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CELLS_INLINE_WORKER").is_ok())
+}
+
+/// Prototype flag (hello/worker path only): serve HTTP on each worker isolate's
+/// OWN thread via SO_REUSEPORT — no mpsc, no oneshot, no cross-thread handoff.
+/// The deno3/Deno model. Skips axum (DO/ws/rpc routes) — a throughput probe.
+fn inproc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CELLS_INPROC").is_ok())
+}
+
+/// Cooperative event loop for the inproc reactor: sync handlers settle inline,
+/// async handlers drive ops on the reactor runtime with no `block_on`. Default
+/// off keeps the synchronous-only fast path.
+fn coop() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CELLS_COOP").is_ok())
+}
+
+/// Prototype flag: keep the SINGLE multi-thread tokio, but run the worker
+/// isolate INLINE on whatever tokio worker thread picks up the request, using a
+/// **thread-local** isolate (one per tokio worker thread — no channel, no
+/// migration, no unsafe). Sync handlers only (they never await mid-execution, so
+/// the isolate never leaves its thread). See DO-DISPATCH-RESEARCH.md.
+fn pool_mode() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CELLS_POOL").is_ok())
+}
+
+thread_local! {
+    /// One isolate pinned to this tokio worker thread, built on first use.
+    static TL_WORKER: std::cell::RefCell<Option<js::Worker>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run the worker `fetch` inline on the current tokio worker thread's isolate.
+/// No await while the isolate is borrowed, so the thread-local can't be aliased
+/// and the future stays Send. hello settles synchronously via the oneshot.
+fn pool_fetch(
+    cx: &Arc<Ctx>, url: String, method: String, body: String,
+    headers: Vec<(String, String)>,
+) -> Response {
+    TL_WORKER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            asyncrt::init();
+            match js::Worker::load(
+                &cx.src, &cx.script_name, &cx.do_classes, &cx.bindings, &cx.r2_bindings,
+                cx.ai_binding.as_deref(), &cx.vars, &[], &cx.node, &cx.text,
+                cx.delete_all_deletes_alarm,
+            ) {
+                Ok(w) => *slot = Some(w),
+                Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("worker load: {e}")).into_response(),
+            }
+        }
+        let w = slot.as_mut().unwrap();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        w.fetch_and_reply(&url, &method, &body, &headers, tx);
+        match rx.try_recv() {
+            Ok(Ok(r)) => http_response(r),
+            Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR,
+                format!("worker error: {e}")).into_response(),
+            Err(_) => (StatusCode::INTERNAL_SERVER_ERROR,
+                "async handler unsupported in pool probe").into_response(),
+        }
+    })
+}
+
+/// A TcpListener bound with SO_REUSEPORT so N threads share one port and the
+/// kernel load-balances connections across them.
+fn reuseport_listener(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let socket = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(true)?;
+    socket.set_reuseport(true)?;
+    socket.bind(addr)?;
+    socket.listen(1024)
+}
+
+/// One worker thread: owns a V8 isolate AND its own hyper server on `addr`. A
+/// request is parsed and dispatched into V8 **on this same thread** — the
+/// isolate never receives work over a channel. hello resolves synchronously, so
+/// `fetch` never nests a runtime (see js::run_loop). Async handlers would nest
+/// and are out of scope for this probe.
+fn inproc_worker(cx: Arc<Ctx>, addr: std::net::SocketAddr) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    asyncrt::init();
+    let w = match js::Worker::load(
+        &cx.src, &cx.script_name, &cx.do_classes, &cx.bindings, &cx.r2_bindings,
+        cx.ai_binding.as_deref(), &cx.vars, &[], &cx.node, &cx.text,
+        cx.delete_all_deletes_alarm,
+    ) {
+        Ok(w) => w,
+        Err(e) => { warn!(%e, "inproc worker load failed"); return; }
+    };
+    let w = Rc::new(RefCell::new(w));
+    // One input gate per isolate: serializes requests so the per-thread op queue
+    // is never shared between two in-flight handlers (the DO input gate).
+    let gate = Rc::new(tokio::sync::Mutex::new(()));
+    let coop = coop();
+    // ONE runtime per thread — drives hyper serving AND this isolate's JS ops.
+    let rt = asyncrt::runtime();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async move {
+        let listener = match reuseport_listener(addr) {
+            Ok(l) => l,
+            Err(e) => { warn!(%e, "inproc reuseport bind failed"); return; }
+        };
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { continue };
+            let _ = stream.set_nodelay(true);
+            let (w, gate) = (w.clone(), gate.clone());
+            tokio::task::spawn_local(async move {
+                let io = hyper_util::rt::TokioIo::new(stream);
+                let svc = hyper::service::service_fn(move |req| {
+                    let (w, gate) = (w.clone(), gate.clone());
+                    async move {
+                        if coop {
+                            inproc_serve_coop(w, gate, req).await
+                        } else {
+                            inproc_serve_one(w, req).await
+                        }
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc).await;
+            });
+        }
+    });
+}
+
+/// Cooperative serve: sync handlers settle in one `fetch_begin` (no await, no op
+/// spawn); async handlers drive their ops on THIS runtime and never block it.
+/// The gate serializes per isolate.
+async fn inproc_serve_coop(
+    w: std::rc::Rc<std::cell::RefCell<js::Worker>>,
+    gate: std::rc::Rc<tokio::sync::Mutex<()>>,
+    req: hyper::Request<hyper::body::Incoming>,
+) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, std::convert::Infallible> {
+    use http_body_util::BodyExt;
+    let method = req.method().as_str().to_string();
+    let pq = req.uri().path_and_query().map(|x| x.as_str().to_string())
+        .unwrap_or_else(|| "/".into());
+    let url = format!("http://cell{pq}");
+    let headers: Vec<(String, String)> = req.headers().iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or_default().to_string()))
+        .collect();
+    let body = req.into_body().collect().await
+        .map(|b| String::from_utf8_lossy(&b.to_bytes()).to_string())
+        .unwrap_or_default();
+
+    let _guard = gate.lock().await; // input gate: one handler per isolate
+    let result = coop_drive(&w, &url, &method, &body, &headers).await;
+    Ok(match result {
+        Ok(r) => hello_response(r),
+        Err(e) => hyper::Response::builder().status(500)
+            .body(http_body_util::Full::new(hyper::body::Bytes::from(format!("worker error: {e}"))))
+            .unwrap(),
+    })
+}
+
+/// Drive one handler to completion without blocking the runtime: start it, then
+/// pump op completions (spawned on THIS runtime) into the isolate until the
+/// handler promise settles. The isolate is borrowed only across the synchronous
+/// begin/pump calls, never across an await.
+async fn coop_drive(
+    w: &std::rc::Rc<std::cell::RefCell<js::Worker>>,
+    url: &str, method: &str, body: &str, headers: &[(String, String)],
+) -> anyhow::Result<js::HttpResponse> {
+    let mut promise = match w.borrow_mut().fetch_begin(url, method, body, headers)? {
+        js::Dispatch::Done(r) => return Ok(r),          // sync hot path
+        js::Dispatch::Pending(p) => p,
+    };
+    let mut region: tokio::task::JoinSet<(u64, Result<String, String>)> =
+        tokio::task::JoinSet::new();
+    for (id, fut) in asyncrt::drain_spawns() {
+        region.spawn_on(async move { (id, fut.await) }, &asyncrt::handle());
+    }
+    loop {
+        let Some(joined) = region.join_next().await else {
+            anyhow::bail!("handler stalled: awaited work with no pending op");
+        };
+        let (id, res) = match joined {
+            Ok(pair) => pair,
+            Err(_) => continue, // op task aborted
+        };
+        match w.borrow_mut().fetch_pump(&promise, id, res)? {
+            js::Dispatch::Done(r) => return Ok(r),
+            js::Dispatch::Pending(p) => {
+                promise = p;
+                for (id, fut) in asyncrt::drain_spawns() {
+                    region.spawn_on(async move { (id, fut.await) }, &asyncrt::handle());
+                }
+            }
+        }
+    }
+}
+
+/// Build a hyper response from a worker HttpResponse (shared by inproc paths).
+fn hello_response(resp: js::HttpResponse) -> hyper::Response<http_body_util::Full<hyper::body::Bytes>> {
+    let mut builder = hyper::Response::builder().status(resp.status);
+    for (name, value) in &resp.headers {
+        if matches!(name.as_str(), "connection" | "content-length" | "transfer-encoding") {
+            continue;
+        }
+        builder = builder.header(name, value);
+    }
+    builder.body(http_body_util::Full::new(hyper::body::Bytes::from(resp.body))).unwrap()
+}
+
+/// Handle one request entirely on the isolate's thread: parse → V8 (sync) →
+/// response. The isolate is borrowed only across the synchronous `fetch`, never
+/// across an await, so interleaved connections on this thread are safe.
+async fn inproc_serve_one(
+    w: std::rc::Rc<std::cell::RefCell<js::Worker>>,
+    req: hyper::Request<hyper::body::Incoming>,
+) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, std::convert::Infallible> {
+    use http_body_util::BodyExt;
+    let method = req.method().as_str().to_string();
+    let pq = req.uri().path_and_query().map(|x| x.as_str().to_string())
+        .unwrap_or_else(|| "/".into());
+    let url = format!("http://cell{pq}");
+    let headers: Vec<(String, String)> = req.headers().iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or_default().to_string()))
+        .collect();
+    let body = req.into_body().collect().await
+        .map(|b| String::from_utf8_lossy(&b.to_bytes()).to_string())
+        .unwrap_or_default();
+    // hello resolves synchronously: fetch_and_reply settles the oneshot before
+    // returning, so try_recv gets it in-thread with no await.
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    w.borrow_mut().fetch_and_reply(&url, &method, &body, &headers, tx);
+    let resp = match rx.try_recv() {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return Ok(hyper::Response::builder().status(500)
+            .body(http_body_util::Full::new(hyper::body::Bytes::from(format!("worker error: {e}"))))
+            .unwrap()),
+        Err(_) => return Ok(hyper::Response::builder().status(500)
+            .body(http_body_util::Full::new(hyper::body::Bytes::from_static(b"async handler unsupported in inproc probe")))
+            .unwrap()),
+    };
+    Ok(hello_response(resp))
+}
+
 /// Everything the router needs, shared (Arc) across tasks.
 struct Ctx {
     c: Client,
@@ -229,6 +482,8 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                         &scope, &url, &method, &body, &headers, &rx, reply,
                     );
                 }
+                Ok(CellJob::WorkerFetch { url, method, body, headers, reply }) =>
+                    w.worker_fetch_and_reply(&url, &method, &body, &headers, &rx, reply),
                 Ok(CellJob::Rpc { scope, name, method, args, reply }) => {
                     let result = name
                         .as_deref()
@@ -522,8 +777,25 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
     };
     let body = axum::body::to_bytes(req.into_body(), usize::MAX).await
         .map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+    // Thread-local isolate pool: run the worker inline on this tokio worker
+    // thread. No channel, no cross-thread handoff. Sync handlers only.
+    if pool_mode() && upgrade.is_none() {
+        return pool_fetch(&st.cx, url, method, body, headers);
+    }
     let (reply, rx) = tokio::sync::oneshot::channel();
-    if st.workers.pick().send(WorkerJob::Fetch { url, method, body, headers, reply }).is_err() {
+    // Fast path (CELLS_INLINE_WORKER): run the worker `fetch` inside a resident
+    // cell isolate, so `env.NS.get(ownScope)` resolves in-isolate with no
+    // `__do_call` hop. Falls back to the stateless worker pool otherwise.
+    let cell_tx = if inline_worker() && upgrade.is_none() {
+        st.cx.registry.lock().unwrap().values().next().map(|c| c.tx.clone())
+    } else { None };
+    let sent = match cell_tx {
+        Some(tx) => tx.send(CellJob::WorkerFetch { url, method, body, headers, reply })
+            .map_err(|_| ()),
+        None => st.workers.pick().send(WorkerJob::Fetch { url, method, body, headers, reply })
+            .map_err(|_| ()),
+    };
+    if sent.is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, "worker gone").into_response();
     }
     match rx.await {
@@ -704,8 +976,18 @@ async fn run_ws_closed(cx: &Arc<Ctx>, scope: &str, ws_id: u64) -> anyhow::Result
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // Configurable worker-thread count so the thread-local-pool model can be
+    // swept (CELLS_TOKIO_THREADS); defaults to tokio's num_cpus.
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    if let Ok(n) = std::env::var("CELLS_TOKIO_THREADS").map(|v| v.parse::<usize>()) {
+        if let Ok(n) = n { if n > 0 { builder.worker_threads(n); } }
+    }
+    builder.build()?.block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| "info,celld=debug".into()))
@@ -901,6 +1183,25 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    let _keep = repl; // its Drop kills the node litestream
+
+    // In-thread serve prototype (hello/worker path): each isolate serves its own
+    // HTTP on the shared port via SO_REUSEPORT — no channels, no cross-thread
+    // handoff. Skips the axum DO/ws/rpc routes; a throughput probe only.
+    if inproc() {
+        let n: usize = std::env::var("CELLS_WORKERS").ok()
+            .and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(2);
+        let addr: std::net::SocketAddr = listen.parse()
+            .map_err(|e| anyhow::anyhow!("CELLD_ADDR {listen}: {e}"))?;
+        for _ in 0..n {
+            let cx_ = cx.clone();
+            thread::spawn(move || inproc_worker(cx_, addr));
+        }
+        info!("celld INPROC serving {script} on {listen} — {n} in-thread workers");
+        std::future::pending::<()>().await;
+        return Ok(());
+    }
+
     let app = Router::new()
         .route("/__ws/:scope", any(ws_handle))
         .route("/__do/:scope", any(do_handle))
@@ -909,7 +1210,6 @@ async fn main() -> anyhow::Result<()> {
         .with_state(AppState { workers, cx });
     let l = tokio::net::TcpListener::bind(&listen).await?;
     info!("celld serving {script} on {listen} (advertise {advertise})");
-    let _keep = repl; // its Drop kills the node litestream
     axum::serve(l, app).await?;
     Ok(())
 }

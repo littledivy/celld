@@ -115,6 +115,17 @@ pub enum CellJob {
         headers: Vec<(String, String)>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     },
+    /// Run the worker's `export default fetch` INSIDE this cell isolate. When
+    /// the worker routes `env.NS.get(id)` to a scope this isolate owns, the DO
+    /// call resolves in-isolate (no `__do_call` host hop). The dispatch fast
+    /// path for local cells (see p0/DO-DISPATCH-RESEARCH.md).
+    WorkerFetch {
+        url: String,
+        method: String,
+        body: String,
+        headers: Vec<(String, String)>,
+        reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
+    },
     Rpc {
         scope: String,
         name: Option<String>,
@@ -360,6 +371,32 @@ fn run_loop<'s>(
     run_loop_then(tc, promise, cell_rx, false, |_tc, value| Ok((value, None)))
 }
 
+/// Result of a cooperative dispatch step: a settled response, or a still-pending
+/// handler promise the caller must keep driving.
+pub enum Dispatch {
+    Done(HttpResponse),
+    Pending(v8::Global<v8::Promise>),
+}
+
+/// Drain microtasks and read the handler promise's state: settled → `Done`
+/// (closing the event context), pending → `Pending` (a `Global` that survives
+/// the caller's await). No blocking.
+fn settle(tc: &mut v8::PinScope, promise: v8::Local<v8::Promise>) -> Result<Dispatch> {
+    tc.perform_microtask_checkpoint();
+    match promise.state() {
+        v8::PromiseState::Fulfilled => {
+            let _wait_until = end_event_context(tc)?;
+            Ok(Dispatch::Done(read_response(tc, promise.result(tc), None)?))
+        }
+        v8::PromiseState::Rejected => {
+            let reason = reject_reason(tc, promise);
+            let _ = end_event_context(tc);
+            Err(anyhow!("handler rejected: {reason}"))
+        }
+        v8::PromiseState::Pending => Ok(Dispatch::Pending(v8::Global::new(tc, promise))),
+    }
+}
+
 fn resolved_promise<'s>(
     tc: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
@@ -457,6 +494,13 @@ fn service_reentrant(tc: &mut v8::PinScope,
         CellJob::WsClosed { scope, ws_id, reply } => {
             let result = call_dispatch_ws_closed(tc, &scope, ws_id, rx);
             let _ = reply.send(result);
+        }
+        // Reentrant worker-fetch does not arise for sync handlers (resolves in
+        // microtasks without an await). The prototype's inline-worker flow never
+        // re-enters here; a real async worker under the flag would need the
+        // non-reentrant path. Reply so the caller never hangs.
+        CellJob::WorkerFetch { reply, .. } => {
+            let _ = reply.send(Err(anyhow!("reentrant worker-fetch unsupported")));
         }
         CellJob::Shutdown => return Ok(false),
     }
@@ -996,6 +1040,98 @@ impl Worker {
             return;
         };
         complete_fetch_event(tc, ret, None, None, reply);
+    }
+
+    /// Cooperative dispatch: start the worker `fetch` and hand control back
+    /// WITHOUT blocking. `fetch_begin` runs the handler and settles synchronously
+    /// resolved promises (the hot path — hello, sync-storage DOs — returns
+    /// `Done` with no await, no op spawn). If the handler awaited real async work
+    /// it returns `Pending(promise)`; the caller drives ops on its own runtime
+    /// and feeds each completion to `fetch_pump` until it settles. No `block_on`
+    /// on the event loop. Callers MUST serialize per isolate (the input gate) so
+    /// the per-thread op queue isn't shared between concurrent requests.
+    pub fn fetch_begin(
+        &mut self, url: &str, method: &str, body: &str, headers: &[(String, String)],
+    ) -> Result<Dispatch> {
+        let context_g = self.context.clone();
+        let fetch = self.fetch.clone();
+        v8::scope!(let hs, &mut self.isolate);
+        let context = v8::Local::new(hs, context_g);
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        let req = make_request(tc, url, method, body, headers)?;
+        let env = harness_env(tc)?;
+        let recv = v8::undefined(tc).into();
+        let f = v8::Local::new(tc, fetch);
+        let ectx = begin_event_context(tc)?;
+        let Some(ret) = f.call(tc, recv, &[req, env, ectx]) else {
+            let _ = end_event_context(tc);
+            return Err(anyhow!("fetch threw: {}", exc!(tc)));
+        };
+        let promise = match ret.try_cast::<v8::Promise>() {
+            Ok(promise) => promise,
+            Err(_) => resolved_promise(tc, ret)?,
+        };
+        settle(tc, promise)
+    }
+
+    /// Resolve one completed op into the isolate and re-check the handler promise.
+    pub fn fetch_pump(
+        &mut self, promise_g: &v8::Global<v8::Promise>, id: u64,
+        res: Result<String, String>,
+    ) -> Result<Dispatch> {
+        let context_g = self.context.clone();
+        v8::scope!(let hs, &mut self.isolate);
+        let context = v8::Local::new(hs, context_g);
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        resolve_res(tc, id, res);
+        let promise = v8::Local::new(tc, promise_g);
+        settle(tc, promise)
+    }
+
+    /// Run the worker `fetch` in a CELL isolate, pumping this cell's job
+    /// receiver so an in-isolate `env.NS.get(ownScope).fetch()` resolves without
+    /// a host hop. Identical to `fetch_and_reply` except the event loop is
+    /// driven with `Some(rx)`.
+    pub fn worker_fetch_and_reply(
+        &mut self,
+        url: &str,
+        method: &str,
+        body: &str,
+        headers: &[(String, String)],
+        rx: &std::sync::mpsc::Receiver<CellJob>,
+        reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
+    ) {
+        let context_g = self.context.clone();
+        let fetch = self.fetch.clone();
+        v8::scope!(let hs, &mut self.isolate);
+        let context = v8::Local::new(hs, context_g);
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        let req = match make_request(tc, url, method, body, headers) {
+            Ok(req) => req,
+            Err(error) => { let _ = reply.send(Err(error)); return; }
+        };
+        let env = match harness_env(tc) {
+            Ok(env) => env,
+            Err(error) => { let _ = reply.send(Err(error)); return; }
+        };
+        let recv = v8::undefined(tc).into();
+        let f = v8::Local::new(tc, fetch);
+        let execution_ctx = match begin_event_context(tc) {
+            Ok(execution_ctx) => execution_ctx,
+            Err(error) => { let _ = reply.send(Err(error)); return; }
+        };
+        let Some(ret) = f.call(tc, recv, &[req, env, execution_ctx]) else {
+            let _ = end_event_context(tc);
+            let _ = reply.send(Err(anyhow!("fetch threw: {}", exc!(tc))));
+            return;
+        };
+        complete_fetch_event(tc, ret, Some(rx), None, reply);
     }
 }
 
@@ -3688,6 +3824,14 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               if (Reflect.has(_target, prop)) return Reflect.get(_target, prop);
               if (prop === "fetch") return async (input, init) => {
                 const req = input instanceof Request ? new Request(input, init) : new Request(input, init);
+                // Fast path: this isolate owns the target cell — run the DO
+                // in-isolate (no __do_call host hop). See DO-DISPATCH-RESEARCH.md.
+                if (__cell.owned[scope]) {
+                  return await __dispatchTo(
+                    scope, req.url, req.method, req._body,
+                    JSON.stringify(Array.from(req.headers)),
+                  );
+                }
                 const r = JSON.parse(await __do_call(
                   scope, id.name ?? null, req.url, req.method, req._body,
                   JSON.stringify(Array.from(req.headers)),
@@ -3697,6 +3841,10 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
                 });
               };
               if (typeof prop !== "string") return undefined;
+              // Fast path: this isolate owns the target cell — run the DO RPC
+              // in-isolate (no __rpc_call host hop). See DO-DISPATCH-RESEARCH.md.
+              if (__cell.owned[scope])
+                return async (...args) => JSON.parse(await __dispatchRpc(scope, prop, JSON.stringify(args)));
               return async (...args) => JSON.parse(await __rpc_call(
                 scope, id.name ?? null, prop, JSON.stringify(args),
               ));

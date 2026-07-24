@@ -20,6 +20,9 @@ aws-config.workspace = true
 aws-sdk-s3.workspace = true
 aws-credential-types.workspace = true
 axum.workspace = true
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 reqwest.workspace = true
 v8 = "150"
 rusqlite = { version = "0.31", features = ["bundled", "hooks"] }

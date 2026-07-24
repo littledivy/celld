@@ -19,8 +19,11 @@ pub type OpFuture = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
 thread_local! {
     // Per-JS-thread current-thread runtime: the Worker and each cell run on
     // their own thread, so each needs its own runtime — a shared current-thread
-    // runtime cannot be driven by two threads at once.
-    static RT: RefCell<Option<tokio::runtime::Runtime>> = const { RefCell::new(None) };
+    // runtime cannot be driven by two threads at once. Held as `Rc` so a serve
+    // loop can `block_on` on a clone without keeping the RefCell borrowed (which
+    // would deadlock op spawns that clone the handle mid-drive).
+    static RT: RefCell<Option<std::rc::Rc<tokio::runtime::Runtime>>> =
+        const { RefCell::new(None) };
     // Ops push (id, future); run_loop drains and spawns them into its region.
     static SPAWNS: RefCell<Vec<(u64, OpFuture)>> = const { RefCell::new(Vec::new()) };
 }
@@ -28,11 +31,18 @@ thread_local! {
 pub fn init() {
     RT.with(|r| {
         if r.borrow().is_none() {
-            *r.borrow_mut() = Some(
+            *r.borrow_mut() = Some(std::rc::Rc::new(
                 tokio::runtime::Builder::new_current_thread()
-                    .enable_all().build().unwrap());
+                    .enable_all().build().unwrap()));
         }
     });
+}
+
+/// The thread's runtime (an `Rc` clone), for a serve loop that drives both hyper
+/// and this thread's JS ops on one runtime. `block_on` on the returned clone
+/// leaves the thread-local RefCell free for `handle()`/op spawns.
+pub fn runtime() -> std::rc::Rc<tokio::runtime::Runtime> {
+    RT.with(|r| r.borrow().as_ref().unwrap().clone())
 }
 
 /// Install celld's shared Tokio runtime for host I/O. Futures remain owned by
@@ -50,7 +60,8 @@ pub fn op_handle() -> tokio::runtime::Handle {
     HOST_RT.get().cloned().unwrap_or_else(handle)
 }
 pub fn block_on<F: Future>(f: F) -> F::Output {
-    RT.with(|r| r.borrow().as_ref().unwrap().block_on(f))
+    let rt = runtime();
+    rt.block_on(f)
 }
 
 /// Register an async op's future; returns its promise id. NOT spawned here — the
