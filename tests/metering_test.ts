@@ -4,6 +4,7 @@ import {
   closedHourlyWindows,
   fetchR2AnalyticsWindow,
   ingestRecentR2Usage,
+  meteringSchedule,
   replaceUsageWindow,
   summarizeUsage,
 } from "../src/metering.ts";
@@ -29,8 +30,23 @@ class FakeStatement {
     } as D1Result<T>);
   }
 
+  first<T>(): Promise<T | null> {
+    if (!this.sql.includes("FROM r2_metering_state")) {
+      throw new Error(`unexpected first(): ${this.sql}`);
+    }
+    return Promise.resolve(
+      this.db.cursor === null ? null : { next_window_start: this.db.cursor } as T,
+    );
+  }
+
   run(): Promise<D1Result> {
-    this.db.runs.push(this);
+    if (this.sql.includes("INTO r2_metering_state")) {
+      this.db.cursorWrites.push(this);
+      const next = this.values[0] as number;
+      this.db.cursor = Math.max(this.db.cursor ?? 0, next);
+    } else {
+      this.db.runs.push(this);
+    }
     return Promise.resolve({
       success: true,
       results: [],
@@ -42,9 +58,11 @@ class FakeStatement {
 class FakeDb {
   readonly runs: FakeStatement[] = [];
   readonly batches: FakeStatement[][] = [];
+  readonly cursorWrites: FakeStatement[] = [];
 
   constructor(
     readonly fleets: Array<{ id: string; bucket_name: string }> = [],
+    public cursor: number | null = null,
   ) {}
 
   prepare(sql: string): FakeStatement {
@@ -70,6 +88,26 @@ Deno.test("metering retries fixed closed windows instead of moving intervals", (
   const windows = closedHourlyWindows(Date.UTC(2026, 6, 24, 15, 42), 3);
   assert.deepEqual(windows, [
     [Date.UTC(2026, 6, 24, 12), Date.UTC(2026, 6, 24, 13)],
+    [Date.UTC(2026, 6, 24, 13), Date.UTC(2026, 6, 24, 14)],
+    [Date.UTC(2026, 6, 24, 14), Date.UTC(2026, 6, 24, 15)],
+  ]);
+});
+
+Deno.test("metering preserves an old cursor while replaying recent provider data", () => {
+  const cursor = Date.UTC(2026, 6, 22, 0);
+  const schedule = meteringSchedule(
+    Date.UTC(2026, 6, 24, 15, 42),
+    2,
+    cursor,
+  );
+  assert.equal(schedule.cursorStart, cursor);
+  assert.equal(schedule.latestClosedWindowEnd, Date.UTC(2026, 6, 24, 15));
+  assert.equal(schedule.windows.length, 14);
+  assert.deepEqual(schedule.windows.slice(0, 2), [
+    [Date.UTC(2026, 6, 22, 0), Date.UTC(2026, 6, 22, 1)],
+    [Date.UTC(2026, 6, 22, 1), Date.UTC(2026, 6, 22, 2)],
+  ]);
+  assert.deepEqual(schedule.windows.slice(-2), [
     [Date.UTC(2026, 6, 24, 13), Date.UTC(2026, 6, 24, 14)],
     [Date.UTC(2026, 6, 24, 14), Date.UTC(2026, 6, 24, 15)],
   ]);
@@ -391,6 +429,55 @@ Deno.test("scheduled metering replays closed windows for every managed fleet", a
   assert.match(db.runs[0].sql, /INSERT INTO r2_metering_runs/);
   assert.match(db.runs[1].sql, /UPDATE r2_metering_runs/);
   assert.equal(db.runs[1].values[2], "succeeded");
+  assert.equal(db.cursor, Date.UTC(2026, 6, 24, 15));
+  assert.equal(db.cursorWrites.length, 1);
+  assert.match(
+    db.cursorWrites[0].sql,
+    /next_window_start = MAX\(/,
+    "overlapping cron runs must never regress the durable cursor",
+  );
+});
+
+Deno.test("scheduled metering advances a long-lived cursor in bounded batches", async () => {
+  const cursor = Date.UTC(2026, 6, 22, 0);
+  const db = new FakeDb(
+    [{ id: "fleet-a", bucket_name: "cells-a" }],
+    cursor,
+  );
+  const starts: string[] = [];
+  const fetchImpl: typeof fetch = (_input, init) => {
+    const body = JSON.parse(String(init?.body));
+    starts.push(body.variables.startDate);
+    return Promise.resolve(Response.json({
+      data: {
+        viewer: {
+          accounts: [{ operations: [], storage: [] }],
+        },
+      },
+    }));
+  };
+  const env = {
+    DB: db as unknown as D1Database,
+    R2_ANALYTICS_LOOKBACK_HOURS: "2",
+    CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+    CLOUDFLARE_ANALYTICS_TOKEN: "analytics-secret",
+  } as unknown as Env;
+  const now = Date.UTC(2026, 6, 24, 15, 42);
+
+  await ingestRecentR2Usage(env, now, fetchImpl);
+  assert.equal(starts.length, 14);
+  assert.equal(starts[0], "2026-07-22T00:00:00.000Z");
+  assert.equal(starts.at(-1), "2026-07-24T14:00:00.000Z");
+  assert.equal(
+    db.cursor,
+    Date.UTC(2026, 6, 22, 12),
+    "recent replay must not skip the historical gap",
+  );
+
+  starts.length = 0;
+  await ingestRecentR2Usage(env, now, fetchImpl);
+  assert.equal(starts[0], "2026-07-22T12:00:00.000Z");
+  assert.equal(db.cursor, Date.UTC(2026, 6, 23, 0));
 });
 
 Deno.test("scheduled metering records partial windows and fails the cron visibly", async () => {
@@ -428,4 +515,9 @@ Deno.test("scheduled metering records partial windows and fails the cron visibly
   assert.equal(db.batches.length, 1);
   assert.equal(db.runs.at(-1)?.values[2], "partial");
   assert.match(String(db.runs.at(-1)?.values[3]), /HTTP 503/);
+  assert.equal(
+    db.cursor,
+    Date.UTC(2026, 6, 24, 13),
+    "a failed oldest window must pin the durable cursor",
+  );
 });

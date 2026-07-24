@@ -2500,3 +2500,13 @@
   byte-for-byte unchanged. The runtime now bounds peer connection setup at
   three seconds and hides transport-library details behind that typed error;
   actor exceptions and ordinary response semantics are unchanged.
+- 2026-07-24 (Durable R2 metering backfill) Replaced the fixed twelve-hour-only
+  recovery boundary with a durable account cursor. Each hourly run processes a
+  bounded oldest-first backlog while also replaying the recent provider-delay
+  window. Only contiguous successful hours advance the cursor, a failed oldest
+  hour pins it, and a monotonic D1 upsert prevents overlapping runs from
+  regressing progress. Replays still replace the same fleet/hour rows and
+  cannot double count. Twelve deterministic metering tests cover multi-day
+  catch-up and partial failure, and migration `0007_r2_metering_cursor.sql`
+  passes against the complete local database. Live R2 schema/lag measurement
+  and reconciliation against a billing source remain release gates.

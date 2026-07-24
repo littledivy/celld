@@ -525,7 +525,11 @@ Turn the architectural boundary into an executable contract.
 - [x] Assert that no presence input can change ownership or fencing outcomes.
   Every seed runs with and without adversarial presence using an independent
   RNG and compares the complete authority fingerprint.
-- [ ] Make these tests required in the private trusted-main release gate.
+- [x] Make these tests required in the private trusted-main release gate.
+  `.github/workflows/release-edge.yml` checks out the exact public `main` SHA
+  beside the private corpus and runs `deno task test:private`; that task
+  includes private conformance, strict private Clippy, the process-level mode
+  matrix, and the deterministic simulator before any platform build can run.
 
 ### Exit gate
 
@@ -648,11 +652,14 @@ Open managed provisioning beyond an allowlist with a quantified maximum loss.
 - [ ] Ingest per-bucket R2 storage and operation analytics into an idempotent
   usage ledger. The hourly account-wide GraphQL ingester, fixed-window D1
   schema, replay/upsert behavior, raw action preservation, and strict unknown
-  classification are implemented and covered by ten deterministic tests.
-  Local migrations pass. Real-account schema/lag validation, a durable
-  longer-than-12-hour backfill cursor, and comparison with a provider billing
-  source are still required before this item is complete. Cloudflare says
-  GraphQL Analytics is observed consumption, not billing authority.
+  classification are implemented. A durable account cursor now replays the
+  oldest missing hours in bounded batches while independently refreshing the
+  recent provider-delay window; only contiguous successful hours advance it,
+  and concurrent/repeated runs cannot regress it. Twelve deterministic tests
+  and the complete local migration chain pass. Real-account schema/lag
+  validation and comparison with a provider billing source are still required
+  before this item is complete. Cloudflare says GraphQL Analytics is observed
+  consumption, not billing authority.
 - [ ] Measure analytics delay and calculate the maximum unbilled abuse window.
 - [ ] Add verified-account requirements, anomaly alerts, rate limits, and
   deterministic suspension/revocation policy.

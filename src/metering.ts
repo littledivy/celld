@@ -4,6 +4,7 @@ const GRAPHQL_URL = "https://api.cloudflare.com/client/v4/graphql";
 const HOUR_MS = 60 * 60 * 1000;
 const DEFAULT_LOOKBACK_HOURS = 12;
 const MAX_LOOKBACK_HOURS = 24;
+const MAX_BACKFILL_HOURS_PER_RUN = 12;
 const GRAPHQL_GROUP_LIMIT = 10_000;
 
 const CLASS_A = new Set([
@@ -114,6 +115,16 @@ interface FleetBucketRow {
   bucket_name: string;
 }
 
+interface MeteringCursorRow {
+  next_window_start: number;
+}
+
+export interface MeteringSchedule {
+  windows: Array<[number, number]>;
+  cursorStart: number;
+  latestClosedWindowEnd: number;
+}
+
 interface GraphqlResponse {
   data?: {
     viewer?: {
@@ -148,6 +159,39 @@ export function closedHourlyWindows(now: number, lookbackHours: number): Array<[
     const end = lastEnd - (lookbackHours - index - 1) * HOUR_MS;
     return [end - HOUR_MS, end];
   });
+}
+
+export function meteringSchedule(
+  now: number,
+  lookbackHours: number,
+  nextWindowStart?: number,
+): MeteringSchedule {
+  const recent = closedHourlyWindows(now, lookbackHours);
+  const latestClosedWindowEnd = recent.at(-1)![1];
+  const cursorStart = nextWindowStart ?? recent[0][0];
+  if (
+    !Number.isSafeInteger(cursorStart) ||
+    cursorStart < 0 ||
+    cursorStart % HOUR_MS !== 0 ||
+    cursorStart > latestClosedWindowEnd
+  ) {
+    throw new Error("R2 metering cursor is invalid");
+  }
+
+  const byStart = new Map<number, [number, number]>();
+  const backlogEnd = Math.min(
+    latestClosedWindowEnd,
+    cursorStart + MAX_BACKFILL_HOURS_PER_RUN * HOUR_MS,
+  );
+  for (let start = cursorStart; start < backlogEnd; start += HOUR_MS) {
+    byStart.set(start, [start, start + HOUR_MS]);
+  }
+  for (const window of recent) byStart.set(window[0], window);
+  return {
+    windows: [...byStart.values()].sort((left, right) => left[0] - right[0]),
+    cursorStart,
+    latestClosedWindowEnd,
+  };
 }
 
 export function summarizeUsage(
@@ -266,7 +310,6 @@ export async function ingestRecentR2Usage(
   fetchImpl: typeof fetch = fetch,
 ): Promise<void> {
   const lookbackHours = parseLookback(env.R2_ANALYTICS_LOOKBACK_HOURS);
-  const windows = closedHourlyWindows(scheduledTime, lookbackHours);
   const fleetRows = await env.DB.prepare(
     `SELECT id, bucket_name
        FROM fleets
@@ -277,6 +320,17 @@ export async function ingestRecentR2Usage(
   );
   if (fleetBuckets.size === 0) return;
 
+  const cursor = await env.DB.prepare(
+    `SELECT next_window_start
+       FROM r2_metering_state
+      WHERE singleton = 1`,
+  ).first<MeteringCursorRow>();
+  const schedule = meteringSchedule(
+    scheduledTime,
+    lookbackHours,
+    cursor?.next_window_start,
+  );
+  const windows = schedule.windows;
   const runId = crypto.randomUUID();
   const startedAt = Date.now();
   await env.DB.prepare(
@@ -293,6 +347,7 @@ export async function ingestRecentR2Usage(
   ).run();
 
   let succeeded = 0;
+  const successfulStarts = new Set<number>();
   const errors: string[] = [];
   for (const [windowStart, windowEnd] of windows) {
     try {
@@ -308,6 +363,7 @@ export async function ingestRecentR2Usage(
         await replaceUsageWindow(env.DB, fleetUsage, Date.now());
       }
       succeeded++;
+      successfulStarts.add(windowStart);
     } catch (error) {
       errors.push(
         `${new Date(windowStart).toISOString()}: ${safeError(error)}`,
@@ -330,6 +386,34 @@ export async function ingestRecentR2Usage(
     status,
     errors.length === 0 ? null : errors.join("; ").slice(0, 1000),
     runId,
+  ).run();
+  let nextWindowStart = schedule.cursorStart;
+  while (successfulStarts.has(nextWindowStart)) {
+    nextWindowStart += HOUR_MS;
+  }
+  await env.DB.prepare(
+    `INSERT INTO r2_metering_state (
+       singleton, next_window_start, latest_closed_window_end,
+       last_run_id, last_status, updated_at
+     ) VALUES (1, ?, ?, ?, ?, ?)
+     ON CONFLICT(singleton) DO UPDATE SET
+       next_window_start = MAX(
+         r2_metering_state.next_window_start,
+         excluded.next_window_start
+       ),
+       latest_closed_window_end = MAX(
+         r2_metering_state.latest_closed_window_end,
+         excluded.latest_closed_window_end
+       ),
+       last_run_id = excluded.last_run_id,
+       last_status = excluded.last_status,
+       updated_at = excluded.updated_at`,
+  ).bind(
+    nextWindowStart,
+    schedule.latestClosedWindowEnd,
+    runId,
+    status,
+    Date.now(),
   ).run();
   if (errors.length > 0) {
     throw new Error(
