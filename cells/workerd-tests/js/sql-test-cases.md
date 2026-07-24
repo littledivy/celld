@@ -54,6 +54,9 @@ Upstream:
   modules, and public SQLite introspection/extension functions are denied.
 - [x] FTS5/FTS5Vocab virtual tables, ordinary scalar functions, `data_version`,
   `table_info`, `quick_check`, and valid boolean pragmas remain available.
+- [x] case-insensitive FTS5/FTS5Vocab modules, porter stemming, BM25 ranking,
+  `highlight()`, `snippet()`, row/column/instance vocabularies, and
+  trigger-driven index insert/update/delete match the upstream cases.
 
 ## Remaining upstream groups
 
@@ -65,7 +68,8 @@ Upstream:
 - [x] the Workerd `SQLITE_LIMIT_COMPOUND_SELECT` boundary accepts five terms
   and rejects six; Cells installs the limit once when opening each connection.
 - [ ] broader SQLite resource budgets not exercised by this upstream suite.
-- [ ] FTS5/FTS5Vocab and complex-query coverage.
+- [x] FTS5/FTS5Vocab search and trigger coverage.
+- [ ] remaining complex-query coverage.
 - [ ] bookmarks/sessions and I/O instrumentation.
 - [ ] foreign keys, check constraints, and critical-error rollback.
 - [ ] streaming request-body plumbing into `ingest()`.

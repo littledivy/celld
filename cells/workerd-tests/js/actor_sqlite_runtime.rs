@@ -561,6 +561,36 @@ fn workerd_sql_enforces_compound_select_resource_limit() {
 }
 
 #[test]
+fn workerd_sql_fts5_search_helpers_vocab_and_triggers_match() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    assert_eq!(
+        rpc(&mut worker, &database.scope, "exerciseSqlFts"),
+        json!({
+            "stemmedIds": [1, 2],
+            "rankedIds": [2, 1],
+            "scoresOrdered": true,
+            "highlights": [
+                "This is the content of document <b>2</b> (of <b>2</b>).",
+                "This is the contents of document 1 (of <b>2</b>).",
+            ],
+            "snippets": [
+                "...document <b>2</b> (of <b>2</b>).",
+                "...document 1 (of <b>2</b>).",
+            ],
+            "vocab": {
+                "row": {"doc": 2, "cnt": 2},
+                "col": {"col": "content", "doc": 2, "cnt": 2},
+                "instances": 2,
+            },
+            "afterUpdate": [2],
+            "afterDelete": [],
+        }),
+    );
+}
+
+#[test]
 fn workerd_sql_authorizer_protects_transaction_and_process_boundaries() {
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);

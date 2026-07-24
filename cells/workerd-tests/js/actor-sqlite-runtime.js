@@ -680,6 +680,98 @@ export class RuntimeStorageDO {
     return { withinLimit, overLimitError };
   }
 
+  exerciseSqlFts() {
+    const sql = this.ctx.storage.sql;
+    sql.exec(`
+      CREATE TABLE sql_fts_documents(
+        id INTEGER PRIMARY KEY,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL
+      );
+      CREATE VIRTUAL TABLE sql_fts USING FtS5(
+        id, title, content, tokenize = porter
+      );
+      CREATE VIRTUAL TABLE sql_fts_vocab_col USING fTs5VoCaB(sql_fts, col);
+      CREATE VIRTUAL TABLE sql_fts_vocab_row USING FtS5vOcAb(sql_fts, row);
+      CREATE VIRTUAL TABLE sql_fts_vocab_instance USING fTs5VoCaB(
+        sql_fts, instance
+      );
+      CREATE TRIGGER sql_fts_insert
+      AFTER INSERT ON sql_fts_documents
+      BEGIN
+        INSERT INTO sql_fts(id, title, content)
+          VALUES(new.id, new.title, new.content);
+      END;
+      CREATE TRIGGER sql_fts_update
+      AFTER UPDATE ON sql_fts_documents
+      BEGIN
+        UPDATE sql_fts
+          SET title = new.title, content = new.content
+          WHERE id = old.id;
+      END;
+      CREATE TRIGGER sql_fts_delete
+      AFTER DELETE ON sql_fts_documents
+      BEGIN
+        DELETE FROM sql_fts WHERE id = old.id;
+      END;
+      INSERT INTO sql_fts_documents(title, content)
+        VALUES ('Document 1', 'This is the contents of document 1 (of 2).');
+      INSERT INTO sql_fts_documents(title, content)
+        VALUES ('Document 2', 'This is the content of document 2 (of 2).');
+    `);
+
+    const stemmedIds = sql.exec(
+      "SELECT id FROM sql_fts WHERE sql_fts MATCH 'content' ORDER BY rank",
+    ).toArray().map((row) => row.id);
+    const ranked = sql.exec(`
+      SELECT id, bm25(sql_fts) AS score
+      FROM sql_fts WHERE sql_fts MATCH '2' ORDER BY rank
+    `).toArray();
+    const highlights = sql.exec(`
+      SELECT highlight(sql_fts, 2, '<b>', '</b>') AS output
+      FROM sql_fts WHERE sql_fts MATCH '2' ORDER BY rank
+    `).toArray().map((row) => row.output);
+    const snippets = sql.exec(`
+      SELECT snippet(sql_fts, 2, '<b>', '</b>', '...', 4) AS output
+      FROM sql_fts WHERE sql_fts MATCH '2' ORDER BY rank
+    `).toArray().map((row) => row.output);
+    const vocab = {
+      row: sql.exec(
+        "SELECT doc, cnt FROM sql_fts_vocab_row WHERE term = 'content'",
+      ).one(),
+      col: sql.exec(`
+        SELECT col, doc, cnt FROM sql_fts_vocab_col
+        WHERE term = 'content'
+      `).one(),
+      instances: sql.exec(`
+        SELECT count(*) AS count FROM sql_fts_vocab_instance
+        WHERE term = 'content'
+      `).one().count,
+    };
+
+    sql.exec(
+      "UPDATE sql_fts_documents SET content = 'changed' WHERE id = 1",
+    );
+    const afterUpdate = sql.exec(
+      "SELECT id FROM sql_fts WHERE sql_fts MATCH 'content'",
+    ).toArray().map((row) => row.id);
+    sql.exec("DELETE FROM sql_fts_documents WHERE id = 2");
+    const afterDelete = sql.exec(
+      "SELECT id FROM sql_fts WHERE sql_fts MATCH 'content'",
+    ).toArray().map((row) => row.id);
+
+    return {
+      stemmedIds,
+      rankedIds: ranked.map((row) => row.id),
+      scoresOrdered: ranked[0].score < ranked[1].score,
+      highlights,
+      snippets,
+      vocab,
+      afterUpdate,
+      afterDelete,
+    };
+  }
+
   exerciseSqlDatabaseSize() {
     const sql = this.ctx.storage.sql;
     const before = sql.databaseSize;

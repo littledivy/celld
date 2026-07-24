@@ -168,9 +168,11 @@ small companion/tail modules used exclusively by that suite.
   UTF-8 input, discards query rows natively, and reports statement/write
   counts. Duplicate-column raw/object semantics and cursor lifetime after
   forced full GC also match the upstream regressions. Each connection installs
-  Workerd's five-term compound-select limit once at open time. User transaction
-  control, dangerous pragmas, attached/temp databases, and unsafe virtual-table
-  modules are blocked at SQLite's authorizer boundary. See
+  Workerd's five-term compound-select limit once at open time. FTS5 porter
+  search, BM25/highlight/snippet helpers, all three FTS5Vocab shapes, and
+  trigger-maintained indexes pass through raw V8. User transaction control,
+  dangerous pragmas, attached/temp databases, and unsafe virtual-table modules
+  are blocked at SQLite's authorizer boundary. See
   [`../workerd-tests/js/sql-test-cases.md`](../workerd-tests/js/sql-test-cases.md).
 - [x] `src/workerd/api/tests/sql-restrict-names-test.{wd-test,js}` — SQLite's
   authorizer rejects reserved `_cf_` tables, views, indexes, triggers, and
