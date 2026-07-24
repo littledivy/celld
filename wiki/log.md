@@ -2568,7 +2568,12 @@
   after the atomic local save, and reuses that installation without another
   network request. A separate HTTP 410 claim fails specifically as expired and
   leaves no installation or storage credential. Provider-real ambiguous
-  response injection and simultaneous first starts remain open.
+  response injection remains open.
+- 2026-07-24 (Simultaneous first-start enrollment) Added a black-box race
+  between two real `celld connect` processes sharing a fresh installation
+  directory. The release matrix requires exactly one claim, one shared
+  approval URL visible to both waiters, one credential handoff and
+  acknowledgement, and one complete atomically saved installation record.
 - 2026-07-24 (R2 binding scope enforced in the runtime) Removed celld's
   filesystem-backed R2 shim; the runtime now matches the standing scope call
   ([[scope-beyond-do]]: R2 out, definitively). The shim stored objects in a

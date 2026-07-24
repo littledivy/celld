@@ -580,6 +580,10 @@ Turn the architectural boundary into an executable contract.
     the saved installation, and a distinct HTTP 410 expired-claim failure that
     leaves no installation/storage credential.
   - [x] Cached cold-offline start and two repeated local node processes.
+  - [x] Two simultaneous first-start `celld connect` processes sharing one
+    installation directory now create and poll exactly one claim, display the
+    same approval URL, receive one credential handoff, and converge on one
+    atomically saved installation record.
   - [x] Process-level two-phase credential rotation, explicit disconnect, and
     revoked-credential failure. The gate verifies the on-disk replacement,
     provider acknowledgement, revoke-before-archive sequence, and that a

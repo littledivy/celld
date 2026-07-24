@@ -395,6 +395,124 @@ async function freshEnrollmentAndExpiredClaims(): Promise<void> {
   }
 }
 
+async function simultaneousFirstEnrollment(): Promise<void> {
+  const requests: Array<{
+    pathname: string;
+    body: Record<string, unknown>;
+  }> = [];
+  let polls = 0;
+  const control = localServer(async (request) => {
+    const pathname = new URL(request.url).pathname;
+    const body = await request.json().catch(() => ({})) as Record<string, unknown>;
+    requests.push({ pathname, body });
+    if (pathname === "/api/instances/claims") {
+      assert.equal(body.environment, "prod");
+      return Response.json({
+        device_code: "shared-device-code",
+        verification_uri_complete: "https://celld.dev/control/auth/shared",
+        expires_in: 10,
+        interval: 1,
+      });
+    }
+    if (pathname === "/api/instances/claims/token") {
+      assert.deepEqual(body, { device_code: "shared-device-code" });
+      polls++;
+      if (polls === 1) {
+        return Response.json({ status: "pending", interval: 1 });
+      }
+      return Response.json({
+        status: "connected",
+        credential_handoff_id: "shared-handoff",
+        credential_version: 1,
+        instance_token: "shared-control-token",
+        fleet_id: "fleet-shared",
+        environment_id: "environment-shared",
+        bucket: "managed-test",
+        endpoint: "http://127.0.0.1:9000",
+        region: "auto",
+        access_key_id: "shared-access-key",
+        secret_access_key: "shared-storage-secret",
+        session_token: null,
+        script_name: "hello",
+      });
+    }
+    if (pathname === "/api/agent/credentials/ack") {
+      assert.equal(
+        request.headers.get("Authorization"),
+        "Bearer shared-control-token",
+      );
+      assert.deepEqual(body, { handoff_id: "shared-handoff" });
+      return Response.json({ ok: true });
+    }
+    return Response.json({ error: "not_found" }, { status: 404 });
+  });
+  const configDirectory = await Deno.makeTempDir({
+    prefix: "cells-shared-enrollment-",
+  });
+  const connect = () =>
+    new Deno.Command(binary, {
+      args: [
+        "connect",
+        "--control-url",
+        origin(control),
+        "--env",
+        "prod",
+      ],
+      env: {
+        CELLD_CONFIG_DIR: configDirectory,
+        RUST_LOG: "error",
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+
+  try {
+    const [first, second] = await Promise.all([connect(), connect()]);
+    const outputs = [first, second].map((result) =>
+      [
+        new TextDecoder().decode(result.stdout),
+        new TextDecoder().decode(result.stderr),
+      ].join("\n")
+    );
+    assert.equal(first.success, true, outputs[0]);
+    assert.equal(second.success, true, outputs[1]);
+    for (const output of outputs) {
+      assert.match(
+        output,
+        /https:\/\/celld\.dev\/control\/auth\/shared/,
+        "every simultaneous waiter must display the same approval URL",
+      );
+    }
+    assert.deepEqual(
+      requests.map((request) => request.pathname),
+      [
+        "/api/instances/claims",
+        "/api/instances/claims/token",
+        "/api/instances/claims/token",
+        "/api/agent/credentials/ack",
+      ],
+      "two first-start processes must create and consume exactly one claim",
+    );
+    assert.equal(
+      requests.filter((request) => request.pathname === "/api/instances/claims").length,
+      1,
+    );
+
+    const saved = JSON.parse(
+      await Deno.readTextFile(`${configDirectory}/cloud.json`),
+    );
+    assert.equal(saved.installation_token, "shared-control-token");
+    assert.equal(saved.fleet_id, "fleet-shared");
+    assert.equal(saved.environment_id, "environment-shared");
+    assert.equal(saved.storage.access_key_id, "shared-access-key");
+    assert.equal(saved.storage.secret_access_key, "shared-storage-secret");
+    assert.equal(saved.credential_handoff_id, null);
+    assert.equal(saved.pending_claim, null);
+  } finally {
+    await stop([], [control], [configDirectory]);
+  }
+}
+
 async function standaloneNeverContactsControlPlane(): Promise<void> {
   const controlRequests: RecordedRequest[] = [];
   const bucketRequests: RecordedRequest[] = [];
@@ -1633,6 +1751,7 @@ async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
 
 await standaloneNeverContactsControlPlane();
 await freshEnrollmentAndExpiredClaims();
+await simultaneousFirstEnrollment();
 await credentialLifecycleCommands();
 await sameWorkerServesAcrossRuntimeModes();
 await managedStartupFailureStatesAreSpecific();
