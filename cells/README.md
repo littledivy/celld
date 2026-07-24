@@ -9,15 +9,13 @@ Rust process and S3-compatible object storage.
 
 The runtime embeds `rusty_v8` directly. It executes Wrangler bundles, gives
 each Durable Object its own SQLite database, supports alarms and hibernation,
-and uses object-storage compare-and-swap for ownership fencing. The repository
-also contains a small Wrangler-compatible deploy endpoint.
+and uses object-storage compare-and-swap for ownership fencing.
 
 > Cells is an active prototype, not a production release.
 
 ## Repository
 
 - `crates/celld/` — the runtime.
-- `crates/control-plane/` — the local Wrangler deploy endpoint.
 - `crates/protocol/` — shared object-storage formats.
 
 ## Build and test
