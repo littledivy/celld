@@ -189,7 +189,12 @@ small companion/tail modules used exclusively by that suite.
   Explicit async/sync `txn.rollback()` also unwinds nested writes while
   preserving callback return values, and a manual rollback after an automatic
   critical rollback preserves the original failure. Injected
-  `IOERR`/`NOMEM`/`INTERRUPT` and commit-time failure cases remain. See
+  `IOERR`/`NOMEM`/`INTERRUPT` and commit-time failure cases remain. Every
+  Workerd SQLite security budget is now installed through `sqlite3_limit()`
+  once per connection, including caps on SQL/value length, columns,
+  expressions, VDBE ops, function arguments, LIKE patterns, variables, trigger
+  depth, attached databases, and worker threads. The parser/runtime boundaries
+  are covered without adding request-path counting. See
   [`../workerd-tests/js/sql-test-cases.md`](../workerd-tests/js/sql-test-cases.md).
 - [x] `src/workerd/api/tests/sql-restrict-names-test.{wd-test,js}` — SQLite's
   authorizer rejects reserved `_cf_` tables, views, indexes, triggers, and

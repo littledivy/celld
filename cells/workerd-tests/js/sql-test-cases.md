@@ -70,7 +70,11 @@ Upstream:
 - [x] duplicate column names and cursor lifetime/GC regressions.
 - [x] the Workerd `SQLITE_LIMIT_COMPOUND_SELECT` boundary accepts five terms
   and rejects six; Cells installs the limit once when opening each connection.
-- [ ] broader SQLite resource budgets not exercised by this upstream suite.
+- [x] all Workerd connection budgets are installed once at open time: value
+  and SQL length, columns, expression/trigger depth, compound terms, VDBE ops,
+  function args, attached databases, LIKE patterns, bind variables, and worker
+  threads. Boundary behavior is exercised for SQL length, columns, function
+  args, LIKE patterns, and bind variables.
 - [x] FTS5/FTS5Vocab search and trigger coverage.
 - [ ] remaining complex-query coverage.
 - [ ] bookmarks/sessions and I/O instrumentation.

@@ -642,6 +642,60 @@ fn workerd_sql_enforces_compound_select_resource_limit() {
 }
 
 #[test]
+fn workerd_sql_enforces_connection_resource_budgets() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+    let result = rpc(&mut worker, &database.scope, "exerciseSqlResourceLimits");
+
+    assert_eq!(result["columnsWithin"], 1);
+    assert!(result["columnsOver"]
+        .as_str()
+        .is_some_and(|error| error.contains("too many columns")));
+    assert_eq!(result["functionArgsWithin"], 255);
+    assert!(result["functionArgsOver"]
+        .as_str()
+        .is_some_and(|error| error.contains("too many arguments")));
+    assert_eq!(result["variablesWithin"], 100);
+    assert!(result["variablesOver"]
+        .as_str()
+        .is_some_and(|error| error.contains("variable number must be between")));
+    assert_eq!(result["likeWithin"], 0);
+    assert!(result["likeOver"]
+        .as_str()
+        .is_some_and(|error| error.contains("LIKE or GLOB pattern too complex")));
+    assert_eq!(result["sqlLengthWithin"], 1);
+    assert!(result["sqlLengthOver"]
+        .as_str()
+        .is_some_and(|error| error.contains("string or blob too big")));
+}
+
+#[test]
+fn workerd_sql_connection_limits_match_upstream_security_budgets() {
+    let database = TestDatabase::new();
+    for (category, expected) in [
+        (rusqlite::ffi::SQLITE_LIMIT_LENGTH, 2_200_000),
+        (rusqlite::ffi::SQLITE_LIMIT_SQL_LENGTH, 100_000),
+        (rusqlite::ffi::SQLITE_LIMIT_COLUMN, 100),
+        (rusqlite::ffi::SQLITE_LIMIT_EXPR_DEPTH, 100),
+        (rusqlite::ffi::SQLITE_LIMIT_COMPOUND_SELECT, 5),
+        (rusqlite::ffi::SQLITE_LIMIT_VDBE_OP, 25_000),
+        (rusqlite::ffi::SQLITE_LIMIT_FUNCTION_ARG, 127),
+        (rusqlite::ffi::SQLITE_LIMIT_ATTACHED, 0),
+        (rusqlite::ffi::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 50),
+        (rusqlite::ffi::SQLITE_LIMIT_VARIABLE_NUMBER, 100),
+        (rusqlite::ffi::SQLITE_LIMIT_TRIGGER_DEPTH, 10),
+        (rusqlite::ffi::SQLITE_LIMIT_WORKER_THREADS, 0),
+    ] {
+        assert_eq!(
+            storage::sql_limit_for_test(&database.scope, category)
+                .expect("read SQLite connection limit"),
+            expected,
+            "SQLite limit category {category}",
+        );
+    }
+}
+
+#[test]
 fn workerd_sql_fts5_search_helpers_vocab_and_triggers_match() {
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);

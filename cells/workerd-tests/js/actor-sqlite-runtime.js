@@ -723,6 +723,60 @@ export class RuntimeStorageDO {
     return { withinLimit, overLimitError };
   }
 
+  exerciseSqlResourceLimits() {
+    const sql = this.ctx.storage.sql;
+    const errorOf = (callback) => {
+      try {
+        callback();
+        return "";
+      } catch (error) {
+        return error.message;
+      }
+    };
+    const columns = (count) => Array.from(
+      { length: count },
+      (_, index) => `1 AS c${index}`,
+    ).join(",");
+    const variables = (count) => Array.from(
+      { length: count },
+      (_, index) => index + 1,
+    );
+    const statementOfLength = (length) => {
+      const prefix = "SELECT 1 AS value /*";
+      const suffix = "*/";
+      return prefix + "x".repeat(length - prefix.length - suffix.length) + suffix;
+    };
+
+    return {
+      columnsWithin: sql.exec(`SELECT ${columns(100)}`).one().c99,
+      columnsOver: errorOf(() => sql.exec(`SELECT ${columns(101)}`)),
+      functionArgsWithin: sql.exec(
+        `SELECT json_array(${Array(127).fill("1").join(",")}) AS value`,
+      ).one().value.length,
+      functionArgsOver: errorOf(() => sql.exec(
+        `SELECT json_array(${Array(128).fill("1").join(",")})`,
+      )),
+      variablesWithin: sql.exec(
+        "SELECT ?100 AS value",
+        ...variables(100),
+      ).one().value,
+      variablesOver: errorOf(() => sql.exec(
+        "SELECT ?101 AS value",
+        ...variables(101),
+      )),
+      likeWithin: sql.exec(
+        "SELECT 'a' LIKE ? AS matched",
+        "a".repeat(50),
+      ).one().matched,
+      likeOver: errorOf(() => sql.exec(
+        "SELECT 'a' LIKE ? AS matched",
+        "a".repeat(51),
+      ).one()),
+      sqlLengthWithin: sql.exec(statementOfLength(100000)).one().value,
+      sqlLengthOver: errorOf(() => sql.exec(statementOfLength(100001))),
+    };
+  }
+
   exerciseSqlFts() {
     const sql = this.ctx.storage.sql;
     sql.exec(`

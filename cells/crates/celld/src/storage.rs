@@ -338,16 +338,28 @@ fn without_sql_authorizer_mut<T>(
 pub fn open(scope: &str, path: &str) -> anyhow::Result<()> {
     let c = Connection::open(path)?;
     schema(&c)?;
-    // Match Workerd's deliberately small compound-query budget. Applying the
-    // SQLite connection limit once here avoids parsing or counting UNION terms
-    // in the request path.
+    // Match Workerd's SQLite security budgets. Applying native connection
+    // limits once here avoids request-path parsing and keeps rejected queries
+    // from consuming unbounded parser, VDBE, or expression resources.
     // SAFETY: `c` owns a live SQLite connection for the duration of this call.
     unsafe {
-        rusqlite::ffi::sqlite3_limit(
-            c.handle(),
-            rusqlite::ffi::SQLITE_LIMIT_COMPOUND_SELECT,
-            5,
-        );
+        let database = c.handle();
+        for (category, limit) in [
+            (rusqlite::ffi::SQLITE_LIMIT_LENGTH, 2_200_000),
+            (rusqlite::ffi::SQLITE_LIMIT_SQL_LENGTH, 100_000),
+            (rusqlite::ffi::SQLITE_LIMIT_COLUMN, 100),
+            (rusqlite::ffi::SQLITE_LIMIT_EXPR_DEPTH, 100),
+            (rusqlite::ffi::SQLITE_LIMIT_COMPOUND_SELECT, 5),
+            (rusqlite::ffi::SQLITE_LIMIT_VDBE_OP, 25_000),
+            (rusqlite::ffi::SQLITE_LIMIT_FUNCTION_ARG, 127),
+            (rusqlite::ffi::SQLITE_LIMIT_ATTACHED, 0),
+            (rusqlite::ffi::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 50),
+            (rusqlite::ffi::SQLITE_LIMIT_VARIABLE_NUMBER, 100),
+            (rusqlite::ffi::SQLITE_LIMIT_TRIGGER_DEPTH, 10),
+            (rusqlite::ffi::SQLITE_LIMIT_WORKER_THREADS, 0),
+        ] {
+            rusqlite::ffi::sqlite3_limit(database, category, limit);
+        }
     }
     c.authorizer(Some(authorize_sql));
     close_sync_list_cursors(scope);
@@ -1198,6 +1210,16 @@ pub fn set_max_page_count_for_test(scope: &str, pages: u32) -> anyhow::Result<()
                 .pragma_update(None, "max_page_count", pages)
                 .map_err(Into::into)
         })
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+}
+
+#[cfg(test)]
+pub fn sql_limit_for_test(scope: &str, category: i32) -> anyhow::Result<i32> {
+    with(scope, |connection| {
+        // SAFETY: a negative new value queries the live connection's current
+        // limit without changing it.
+        Ok(unsafe { rusqlite::ffi::sqlite3_limit(connection.handle(), category, -1) })
     })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
