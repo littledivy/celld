@@ -2085,6 +2085,15 @@ pub fn begin_alarm_handler(scope: &str, fired_at_ms: i64) {
     });
 }
 
+pub fn active_alarm_scheduled_time(scope: &str) -> Option<i64> {
+    ACTIVE_ALARMS.with(|alarms| {
+        alarms
+            .borrow()
+            .get(scope)
+            .map(|active| active.fired_at_ms)
+    })
+}
+
 /// Finish an alarm handler. A successful handler consumes its original alarm;
 /// a failed handler reschedules it. Any alarm explicitly changed by the
 /// handler wins over automatic cleanup or retry.

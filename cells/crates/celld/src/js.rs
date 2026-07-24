@@ -281,6 +281,7 @@ fn run_loop_then<'s, T, F>(
     tc: &mut v8::PinScope<'s, '_>,
     promise: v8::Local<v8::Promise>,
     cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>,
+    actor_scope: Option<&str>,
     drain_spawned_ops: bool,
     on_fulfilled: F,
 ) -> Result<T>
@@ -297,6 +298,10 @@ where
     let mut on_fulfilled = Some(on_fulfilled);
     let mut output = None;
     let mut background = None;
+    // Unknown until the handler first suspends. Cache the deadline so an actor
+    // with pending async I/O does not query SQLite on every 10 ms input-gate
+    // wakeup. Reentrant events invalidate it because they may change the alarm.
+    let mut next_alarm_at: Option<Option<i64>> = None;
     let result = loop {
         for (id, fut) in asyncrt::drain_spawns() {
             let h = region.spawn_on(async move { (id, fut.await) }, &asyncrt::op_handle());
@@ -325,7 +330,13 @@ where
         }
         if output.is_none() {
             if let Some(rx) = cell_rx {
-            while service_reentrant(tc, rx)? {}
+            let mut serviced_event = false;
+            while service_reentrant(tc, rx)? {
+                serviced_event = true;
+            }
+            if serviced_event {
+                next_alarm_at = None;
+            }
             tc.perform_microtask_checkpoint();
             if let Some(error) = take_execution_termination(tc) {
                 break Err(error);
@@ -364,7 +375,43 @@ where
                 break Ok(output.take().unwrap());
             }
         }
+        if output.is_none() {
+            if let Some(scope) = actor_scope {
+                let alarm_at = *next_alarm_at
+                    .get_or_insert_with(|| storage::get_alarm(scope));
+                if alarm_at.is_some_and(|alarm_at| alarm_at <= unix_now_ms()) {
+                    service_due_alarm(tc, scope, cell_rx.expect("actor events have a receiver"))?;
+                    next_alarm_at = None;
+                    continue;
+                }
+            }
+        }
         if region.is_empty() {
+            if output.is_none() {
+                if let (Some(rx), Some(Some(alarm_at))) = (cell_rx, next_alarm_at) {
+                    let elapsed = started.elapsed();
+                    if elapsed >= budget {
+                        break Err(anyhow!("handler exceeded {}s budget", budget.as_secs()));
+                    }
+                    let until_alarm = Duration::from_millis(
+                        alarm_at.saturating_sub(unix_now_ms()).max(0) as u64,
+                    );
+                    let wait = (budget - elapsed).min(until_alarm);
+                    match rx.recv_timeout(wait) {
+                        Ok(job) => {
+                            if !handle_reentrant_job(tc, rx, job)? {
+                                break Err(anyhow!("cell shutting down"));
+                            }
+                            next_alarm_at = None;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            break Err(anyhow!("cell channel disconnected"));
+                        }
+                    }
+                    continue;
+                }
+            }
             break match output.take() {
                 Some(_) => Err(anyhow!("waitUntil stalled with no pending op")),
                 None => Err(anyhow!("handler stalled: awaited work with no pending op")),
@@ -377,18 +424,30 @@ where
         // block until one op completes (or the remaining budget elapses). The
         // timeout must be built INSIDE the runtime context, hence the async {}.
         let remaining = budget - elapsed;
-        let wait = if cell_rx.is_some() {
+        let mut wait = if cell_rx.is_some() {
             remaining.min(Duration::from_millis(10))
         } else {
             remaining
         };
+        if let Some(Some(alarm_at)) = next_alarm_at {
+            wait = wait.min(Duration::from_millis(
+                alarm_at.saturating_sub(unix_now_ms()).max(0) as u64,
+            ));
+        }
         let joined = asyncrt::block_on(async {
             tokio::time::timeout(wait, region.join_next_with_id()).await
         });
         match joined {
-            Ok(Some(Ok((tid, (id, res))))) => { idmap.remove(&tid); resolve_res(tc, id, res); }
+            Ok(Some(Ok((tid, (id, res))))) => {
+                idmap.remove(&tid);
+                resolve_res(tc, id, res);
+                next_alarm_at = None;
+            }
             Ok(Some(Err(je))) => { // op panicked/aborted → reject its promise
-                if let Some(id) = idmap.remove(&je.id()) { resolve_res(tc, id, Err("op aborted".into())); }
+                if let Some(id) = idmap.remove(&je.id()) {
+                    resolve_res(tc, id, Err("op aborted".into()));
+                    next_alarm_at = None;
+                }
             }
             Ok(None) => {}          // region drained concurrently; loop re-checks
             Err(_) if cell_rx.is_some() => continue,
@@ -407,7 +466,7 @@ fn run_loop<'s>(
     promise: v8::Local<v8::Promise>,
     cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>,
 ) -> Result<v8::Local<'s, v8::Value>> {
-    run_loop_then(tc, promise, cell_rx, false, |_tc, value| Ok((value, None)))
+    run_loop_then(tc, promise, cell_rx, None, false, |_tc, value| Ok((value, None)))
 }
 
 /// Result of a cooperative dispatch step: a settled response, or a still-pending
@@ -466,7 +525,7 @@ fn complete_fetch_event<'s>(
     };
     let mut reply = Some(reply);
     let result = promise.and_then(|promise| {
-        run_loop_then(tc, promise, cell_rx, false, |tc, value| {
+        run_loop_then(tc, promise, cell_rx, critical_scope, false, |tc, value| {
             let wait_until = end_event_context(tc)?;
             if let Some(error) =
                 critical_scope.and_then(storage::sql_critical_error)
@@ -498,12 +557,13 @@ fn run_event_value<'s>(
     tc: &mut v8::PinScope<'s, '_>,
     ret: v8::Local<'s, v8::Value>,
     cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>,
+    actor_scope: Option<&str>,
 ) -> Result<v8::Local<'s, v8::Value>> {
     let promise = match ret.try_cast::<v8::Promise>() {
         Ok(promise) => promise,
         Err(_) => resolved_promise(tc, ret)?,
     };
-    let result = run_loop_then(tc, promise, cell_rx, true, |tc, value| {
+    let result = run_loop_then(tc, promise, cell_rx, actor_scope, true, |tc, value| {
         Ok((value, end_event_context(tc)?))
     });
     if result.is_err() {
@@ -512,13 +572,11 @@ fn run_event_value<'s>(
     result
 }
 
-fn service_reentrant(tc: &mut v8::PinScope,
-                     rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<bool> {
-    let job = match rx.try_recv() {
-        Ok(job) => job,
-        Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
-        Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(false),
-    };
+fn handle_reentrant_job(
+    tc: &mut v8::PinScope,
+    rx: &std::sync::mpsc::Receiver<CellJob>,
+    job: CellJob,
+) -> Result<bool> {
     match job {
         CellJob::Fetch { scope, name, url, method, body, headers, reply } => {
             let result = register_actor_name(tc, &scope, name.as_deref())
@@ -558,6 +616,92 @@ fn service_reentrant(tc: &mut v8::PinScope,
     Ok(true)
 }
 
+fn service_reentrant(tc: &mut v8::PinScope,
+                     rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<bool> {
+    let job = match rx.try_recv() {
+        Ok(job) => job,
+        Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(false),
+    };
+    handle_reentrant_job(tc, rx, job)
+}
+
+fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64
+}
+
+fn call_fire_alarm(
+    tc: &mut v8::PinScope,
+    scope: &str,
+    scheduled_time: i64,
+    retry: i64,
+    rx: &std::sync::mpsc::Receiver<CellJob>,
+) -> std::result::Result<(), AlarmRunError> {
+    let context = tc.get_current_context();
+    let global = context.global(tc);
+    let key = v8::String::new(tc, "__fireAlarm").unwrap();
+    let function: v8::Local<v8::Function> = global
+        .get(tc, key.into())
+        .ok_or_else(|| AlarmRunError::infrastructure(anyhow!("no __fireAlarm")))?
+        .try_into()
+        .map_err(|_| AlarmRunError::infrastructure(anyhow!("__fireAlarm is not a function")))?;
+    let scope = v8::String::new(tc, scope).unwrap();
+    let scheduled_time = v8::Number::new(tc, scheduled_time as f64);
+    let retry = v8::Number::new(tc, retry as f64);
+    let recv = v8::undefined(tc).into();
+    begin_event_context(tc).map_err(AlarmRunError::infrastructure)?;
+    let Some(ret) = function.call(
+        tc,
+        recv,
+        &[scope.into(), scheduled_time.into(), retry.into()],
+    ) else {
+        let _ = end_event_context(tc);
+        return Err(AlarmRunError::user(anyhow!("alarm threw")));
+    };
+    run_event_value(tc, ret, Some(rx), None)
+        .map_err(AlarmRunError::user)?;
+    Ok(())
+}
+
+fn service_due_alarm(
+    tc: &mut v8::PinScope,
+    scope: &str,
+    rx: &std::sync::mpsc::Receiver<CellJob>,
+) -> Result<()> {
+    let now = unix_now_ms();
+    let Some((scheduled_time, retry)) = storage::due_alarm_entry(scope, now) else {
+        return Ok(());
+    };
+    storage::begin_alarm_handler(scope, scheduled_time);
+    match call_fire_alarm(tc, scope, scheduled_time, retry, rx) {
+        Ok(()) => {
+            storage::finish_alarm_handler(scope, true, now);
+            tracing::info!(cell = %scope, scheduled_time, "alarm fired reentrantly");
+        }
+        Err(error) => {
+            let counts_against_limit = error.counts_against_limit();
+            storage::finish_alarm_handler_with_retry_policy(
+                scope,
+                false,
+                now,
+                counts_against_limit,
+            );
+            tracing::warn!(
+                %error,
+                cell = %scope,
+                scheduled_time,
+                counts_against_limit,
+                "reentrant alarm failed; backing off",
+            );
+        }
+    }
+    Ok(())
+}
+
 fn call_dispatch_to(tc: &mut v8::PinScope, scope: &str, url: &str, method: &str, body: &str,
                     headers: &[(String, String)],
                     rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<HttpResponse> {
@@ -577,7 +721,7 @@ fn call_dispatch_to(tc: &mut v8::PinScope, scope: &str, url: &str, method: &str,
         let _ = end_event_context(tc);
         return Err(anyhow!("dispatchTo threw"));
     };
-    let ret = run_event_value(tc, ret, Some(rx));
+    let ret = run_event_value(tc, ret, Some(rx), Some(scope));
     if let Some(error) = storage::sql_critical_error(scope) {
         return Err(anyhow!(error));
     }
@@ -601,7 +745,7 @@ fn call_dispatch_rpc(tc: &mut v8::PinScope, scope: &str, method: &str, args: &st
         let _ = end_event_context(tc);
         return Err(anyhow!("dispatchRpc threw"));
     };
-    let ret = run_event_value(tc, ret, Some(rx));
+    let ret = run_event_value(tc, ret, Some(rx), Some(scope));
     if let Some(error) = storage::sql_critical_error(scope) {
         return Err(anyhow!(error));
     }
@@ -625,7 +769,7 @@ fn call_dispatch_ws(tc: &mut v8::PinScope, scope: &str, ws_id: u64, msg: &str,
         let _ = end_event_context(tc);
         return Err(anyhow!("wsMessage threw"));
     };
-    let result = run_event_value(tc, ret, Some(rx));
+    let result = run_event_value(tc, ret, Some(rx), Some(scope));
     if let Some(error) = storage::sql_critical_error(scope) {
         return Err(anyhow!(error));
     }
@@ -662,7 +806,7 @@ fn call_dispatch_ws_closed(tc: &mut v8::PinScope, scope: &str, ws_id: u64,
         let _ = end_event_context(tc);
         return Err(anyhow!("wsClosed threw"));
     };
-    let result = run_event_value(tc, ret, Some(rx));
+    let result = run_event_value(tc, ret, Some(rx), Some(scope));
     if let Some(error) = storage::sql_critical_error(scope) {
         return Err(anyhow!(error));
     }
@@ -899,33 +1043,22 @@ impl Worker {
     pub fn fire_alarm(&mut self, scope: &str, retry: i64,
                       rx: &std::sync::mpsc::Receiver<CellJob>)
                       -> std::result::Result<(), AlarmRunError> {
+        let scheduled_time = storage::active_alarm_scheduled_time(scope)
+            .ok_or_else(|| {
+                AlarmRunError::infrastructure(anyhow!(
+                    "alarm handler started without a scheduled alarm",
+                ))
+            })?;
         let context_g = self.context.clone();
         v8::scope!(let hs, &mut self.isolate);
         let context = v8::Local::new(hs, context_g);
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
-        let tc = &mut tc.init();
-        let global = context.global(tc);
-        let key = v8::String::new(tc, "__fireAlarm").unwrap();
-        let f: v8::Local<v8::Function> = global.get(tc, key.into())
-            .ok_or_else(|| AlarmRunError::infrastructure(anyhow!("no __fireAlarm")))?
-            .try_into()
-            .map_err(|_| AlarmRunError::infrastructure(anyhow!("__fireAlarm is not a function")))?;
-        let sc = v8::String::new(tc, scope).unwrap();
-        let rc = v8::Number::new(tc, retry as f64);
-        let recv = v8::undefined(tc).into();
-        begin_event_context(tc).map_err(AlarmRunError::infrastructure)?;
-        let Some(ret) = f.call(tc, recv, &[sc.into(), rc.into()]) else {
-            let _ = end_event_context(tc);
-            return Err(AlarmRunError::user(anyhow!("alarm threw: {}", exc!(tc))));
-        };
-        let result =
-            run_event_value(tc, ret, Some(rx)).map_err(AlarmRunError::user);
+        let result = call_fire_alarm(&mut tc.init(), scope, scheduled_time, retry, rx);
         if let Some(error) = storage::sql_critical_error(scope) {
             return Err(AlarmRunError::user(anyhow!(error)));
         }
-        result?;
-        Ok(())
+        result
     }
 
     /// Run a specific DO instance's fetch, addressed by its scope — the target
@@ -1010,7 +1143,7 @@ impl Worker {
             let _ = end_event_context(tc);
             return Err(anyhow!("dispatchRpc threw: {}", exc!(tc)));
         };
-        let ret = run_event_value(tc, ret, Some(rx));
+        let ret = run_event_value(tc, ret, Some(rx), Some(scope));
         if let Some(error) = storage::sql_critical_error(scope) {
             return Err(anyhow!(error));
         }
@@ -1044,7 +1177,7 @@ impl Worker {
             let _ = end_event_context(tc);
             return Err(anyhow!("wsMessage threw: {}", exc!(tc)));
         };
-        let result = run_event_value(tc, ret, Some(rx));
+        let result = run_event_value(tc, ret, Some(rx), Some(scope));
         if let Some(error) = storage::sql_critical_error(scope) {
             return Err(anyhow!(error));
         }
@@ -1087,7 +1220,7 @@ impl Worker {
             let _ = end_event_context(tc);
             return Err(anyhow!("wsClosed threw: {}", exc!(tc)));
         };
-        let result = run_event_value(tc, ret, Some(rx));
+        let result = run_event_value(tc, ret, Some(rx), Some(scope));
         if let Some(error) = storage::sql_critical_error(scope) {
             return Err(anyhow!(error));
         }
@@ -4290,10 +4423,10 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           await inst.webSocketClose(socket, code, reason, wasClean);
       };
       // called by celld's scheduler when an alarm is due. Returns a promise.
-      globalThis.__fireAlarm = async (scope, retryCount) => {
+      globalThis.__fireAlarm = async (scope, scheduledTime, retryCount) => {
         const inst = await _readyInstance(scope);
         if (typeof inst.alarm !== "function") return;
-        await inst.alarm({ retryCount, isRetry: retryCount > 0 });
+        await inst.alarm({ scheduledTime, retryCount, isRetry: retryCount > 0 });
       };
       globalThis.__cell = {
         classes: {},
