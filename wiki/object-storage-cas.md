@@ -78,12 +78,11 @@ is stamped into the cell's LTX stream so the data path self-fences (SlateDB
 pattern; litestream's own lease adds a second, independent layer at the replica
 destination).
 
-> **Hosted exception under evaluation, 2026-07-24.** Cells Cloud may replace
-> the per-node bucket renewal with a hibernating DO WebSocket while retaining
-> bucket-CAS cell ownership and LTX fencing. This deliberately trades a hosted
-> availability dependency for a roughly `$0.01/connected-node-month` liveness
-> target and zero bucket setup. Standalone/BYO mode retains the design on this
-> page. See [[hosted-coordination]].
+> **Hosted decision, 2026-07-24.** A hibernating DO WebSocket may carry
+> deployment commands and advisory presence, but does not replace the per-node
+> bucket lease. A DO outage must not interrupt serving or fencing. Hosted
+> economics instead depend on lazy lease acquisition/release and short
+> free-tier ownership linger. See [[hosted-coordination]].
 
 Latency reality: S3 Standard ~20-30ms p50 small PUT/GET (fine for activation
 path, irrelevant steady-state); Express single-digit-ms claims are marketing but
@@ -137,4 +136,3 @@ credible small-op numbers. [7]
   https://www.tigrisdata.com/blog/benchmark-small-objects/
 
 (All fetched 2026-07-16 via research agent.)
-

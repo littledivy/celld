@@ -15,7 +15,7 @@ no existing load** — a real gap with a small fix, named below.
 
 ```sh
 curl -fsSL https://celld.dev/install.sh | sh     # prebuilt binary; no local compilation
-celld up --bucket s3://my-bucket                 # creds from env / ~/.aws
+celld --no-control-plane --bucket s3://my-bucket # creds from env / ~/.aws
 ```
 
 Second VM, third VM: **byte-identical commands.** That is the whole cluster
@@ -60,7 +60,7 @@ building). So:
 - VMs with public IPs, or sharing a VPC (same DO/Hetzner region) → works out of
   the box, nothing to configure.
 - VMs behind NAT, mixed providers, home boxes → **tell the user to run actual
-  Tailscale.** `celld up --advertise-addr $(tailscale ip -4)` and the mesh
+  Tailscale.** `celld --advertise $(tailscale ip -4):8080` and the mesh
   problem is solved by the people who solved it. This composes perfectly and
   costs us zero engineering.
 
@@ -204,7 +204,8 @@ region. Global pool: yes. Global durability: no, and do not imply it.
 
 ## Consequences for v2 (inference)
 
-- Ship `curl | sh` + `celld up --bucket ...` as _the_ scale-out documentation.
+- Ship `curl | sh` + `celld --no-control-plane --bucket ...` as _the_
+  standalone scale-out documentation.
   The headline is "there is no join command," and it is a genuine differentiator
   against every Raft-shaped competitor ([[rivet]]).
 - Requirements this puts on the binary: **static musl build, no runtime deps**
@@ -227,4 +228,3 @@ Inference over [[design-a-runtime]] (activation/proxy path, node leases),
 fencing), and the 2026-07-16 topology/routing-plane decisions in `wiki/log.md`.
 DigitalOcean list prices (droplets from ~$4–6/mo, VPC free, load balancer
 $12/mo) as of 2026-07, not re-verified this pass.
-

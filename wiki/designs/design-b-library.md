@@ -67,7 +67,7 @@ UPGRADED 2026-07-16 (Tailscale-mechanics insight, DESIGN.md money §2): B is not
 merely A's first milestone — embedded/sidecar mode IS the adoption mechanics of
 the whole product. Tailscale never asks you to provision machines for Tailscale;
 likewise the wedge must attach to compute the customer already runs. The
-`@cells` package and sidecar live in their existing backend, with Cells Cloud as
+`@cells` package and sidecar live in their existing backend, with CMCP as
 the default state plane: nothing new provisioned, full "it just works"
 experience, zero compute sold. The waker problem dissolves for this segment
 (their backend is already running); dedicated celld (A) is the graduation path
@@ -97,6 +97,6 @@ Scoping consequence for the Tailscale-mechanics claim: "attach, don't provision"
 holds fully for topology 2's segment; the web-app persona gets topology 1, where
 the pitch weakens to "one small stateless- cattle tier, like your database" —
 still lighter than run-your-own Postgres/FDB (Rivet), since state lives in the
-bucket/Cells Cloud.
+bucket/CMCP.
 
 

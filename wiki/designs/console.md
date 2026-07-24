@@ -89,7 +89,7 @@ simulator's generated buckets before a single real customer exists.
 
 ## Open questions
 
-- Bucket-credential reluctance: RESOLVED for Cells Cloud customers (we hold the
+- Bucket-credential reluctance: RESOLVED for CMCP customers (we hold the
   bucket — DESIGN.md money path 2, ry 2026-07-16); remains for BYO-bucket
   consoles → "reporter mode" (nodes push snapshot summaries outbound) if
   demanded.

@@ -38,7 +38,7 @@ What survives untouched: density and hibernation (still the cost story,
 fiber API ([[durable-execution-fibers]]). The distributed-systems core is
 unaffected; only the sandboxing tier evaporates.
 
-> **Implementation note — 2026-07-23.** Cells Cloud is a separate,
+> **Implementation note — 2026-07-23.** CMCP is a separate,
 > closed-source `celld.dev` sibling project rather than a crate in the MIT engine
 > repository. It runs on Cloudflare Workers + D1, uses Google OAuth, and is
 > intended for `console.celld.dev`. The existing Rust `crates/control-plane`
@@ -95,15 +95,13 @@ the org, checkout is a button.
 
 ## The control plane should read the bucket, not receive telemetry
 
-> **Reopened for managed mode, 2026-07-24.** [[hosted-coordination]] considers
-> a deliberate exception: one hibernating WebSocket to a minimal per-fleet DO
-> would carry deployment commands and become the hosted node-liveness
-> authority. At roughly `$0.01/connected-node-month`, versus `$2.92` for the
-> current R2 cadence, the difference may justify hosted/standalone divergence.
-> If adopted, the "off the reliability path" claims below remain true for
-> standalone/BYO mode but are retracted for managed liveness. The coordinator
-> must be isolated from the console/OAuth/D1 application so a general control
-> plane outage does not automatically become a serving outage.
+> **Revisited and retained, 2026-07-24.** [[hosted-coordination]] considered
+> making a hibernating per-fleet DO the hosted node-liveness authority because
+> its control-channel cost is roughly `$0.01/connected-node-month`, versus
+> `$2.92` for the current R2 cadence. Rejected: authoritative DO liveness would
+> turn a Cloudflare incident into correlated node self-fencing. The WebSocket
+> may carry deployment commands and advisory presence only. R2 remains
+> authoritative and the claims below remain product requirements.
 
 Added 2026-07-22 (ry: "make sure it's not being pinged endlessly"). The
 chattiness question has an architectural answer that largely dissolves it:
@@ -392,4 +390,3 @@ Inference over [[design-principles]] (#7, #11), [[design-a-runtime]],
 [[isolate-multitenancy]], [[idle-economics]] (waker), [[design-b-library]]
 (Litestream precedent), and the 2026-07-16 routing/money decisions in
 `wiki/log.md`. ry's framing 2026-07-22.
-

@@ -86,10 +86,10 @@ boundary and the fast-path performance rule.
   install/update commands, default control-plane authentication, the
   `--no-control-plane` standalone path, required bucket configuration, and the
   private release/promotion runbook.
-- [service-bindings](service-bindings.md) — research + staged plan for
-  `[[services]]`: the gap is that `Ctx` is single-Worker; tiers from self-
-  binding to same-node multi-script to cross-node, with density and dispatch
-  costs.
+- [service-bindings](service-bindings.md) — complete design for
+  `[[services]]`; same-node co-hosting is implemented (one level, `fetch()`
+  only). Covers the resident fast path, WorkerEntrypoint RPC, cross-node
+  discovery, and the density tradeoff.
 - [workerd-tests](workerd-tests.md) — suite-level Apache-2.0 port checklist
   across five families: Durable Objects, Web-platform APIs, WPT, `node:`
   compatibility, and server/config behavior. Runs through `cargo test` from a

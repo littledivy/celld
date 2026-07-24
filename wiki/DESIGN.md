@@ -319,7 +319,7 @@ surface from the project. What remains:
    exists, is provably correct, and is adopted. Cost held near zero
    (agent-built, no headcount) makes "no revenue, by choice" a coherent end
    state, bounded by the kill criteria.
-2. **The thing we actually SELL: Cells Cloud, framed as THE AGENT-STATE DATABASE
+2. **The thing we actually SELL: CMCP, framed as THE AGENT-STATE DATABASE
    — managed state plane + console + SDK. Execution compute stays the
    customer's, and that is NORMAL, not a gap.** The framing matters (settled
    after a same-day detour, below): do not sell "a DO platform minus compute" —
@@ -416,7 +416,7 @@ surface from the project. What remains:
    boundary needed; dedicated celld nodes are the graduation path for
    isolation/density/ third-party code. Same bucket protocol, DO API, and
    console in both modes. The segmented ladder: OSS free (laptop/VPS, any
-   bucket) → embedded mode + Cells Cloud state (the volume product: attach,
+   bucket) → embedded mode + CMCP state (the volume product: attach,
    don't provision) → dedicated celld self-run or BYOC-MANAGED (one-click into
    the customer's own cloud account, Console operates it under SLA; customer
    pays their cloud for VMs — fraud lives with the cloud's KYC, single-tenant

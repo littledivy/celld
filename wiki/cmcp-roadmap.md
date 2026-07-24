@@ -1,0 +1,649 @@
+# Managed Control Plane roadmap
+
+**Status: execution roadmap, 2026-07-24.**
+
+This is the implementation roadmap for the product and architecture in
+[[cmcp]]. It turns the intended first-run flow into independently shippable
+milestones with explicit exit gates.
+
+Public product and CLI copy says **Managed Control Plane**. Internal design
+documents may use **Cells Managed Control Plane (CMCP)**.
+
+## Product flow
+
+The target experience is:
+
+```text
+curl -fsSL https://celld.dev/install.sh | sh
+  │
+  └─ installs celld; does not execute it
+
+celld
+  │
+  ├─ existing managed installation enrollment
+  │    └─ new node session → next loopback port → start from bucket
+  │
+  └─ no managed enrollment
+       ├─ open https://celld.dev/control/auth/<code>
+       │    └─ sign in → choose/create fleet → provision R2 bucket
+       │       → deliver installation credentials → save enrollment
+       │       → new node session → start
+       │
+       └─ celld --no-control-plane --bucket s3://...
+            └─ use flags + operator credential chain → validate → start
+```
+
+After enrollment, both branches converge on the same bucket-backed runtime:
+
+```text
+managed installation enrollment OR standalone flags
+  → normalized runtime settings → bucket credentials → deploy pointer
+  → node lease → cell ownership/fencing → SQLite/LTX → serve
+```
+
+The managed connection starts alongside that path. It may improve deployment
+delivery and discovery, but it never grants ownership or decides whether a
+node may continue serving.
+
+### Network contract
+
+The bucket and CMCP discover owner addresses; neither makes those addresses
+reachable. A single home node works locally or over the operator's chosen
+ingress. Multiple nodes must share a routable VPC, LAN, WireGuard, or Tailscale
+network. The CMCP connection is outbound and works behind NAT, but it is not a
+traffic relay or NAT-traversal service.
+
+This boundary is deliberate: relaying requests through celld.dev would put CMCP
+on the data path and turn its outage into a fleet outage. See [[adding-nodes]].
+
+### Dashboard contract
+
+The dashboard must not collapse durable enrollment, ephemeral process presence,
+and authoritative runtime state into one green dot.
+
+| concept | lifetime and authority | dashboard meaning |
+| --- | --- | --- |
+| fleet | durable CMCP record plus fleet bucket | the customer's cluster and storage boundary |
+| installation | durable CMCP record and local credential | one enrolled machine/user installation |
+| node session | one running `celld` process; advisory presence | a currently connected runtime node |
+| lease/ownership | authoritative bucket record | which node may own and serve a cell |
+
+The existing durable `instances` model is closest to **installations**. CMCP
+needs a separate node-session model keyed by installation and the process's
+random node-session ID:
+
+- D1 stores fleets, environments, installations, credential metadata,
+  deployments, and audit events.
+- The per-fleet presence DO holds currently connected node sessions without
+  writing every ping to D1.
+- R2 remains the source of truth for leases, ownership, deployment state, and
+  durable cell data.
+
+The first dashboard navigation is:
+
+```text
+Overview | Nodes | Deployments | Storage | Installations
+```
+
+The Overview is optimized for the zero-argument demo:
+
+```text
+Fleet: My fleet
+Environment: prod
+
+Installation: Ryan's MacBook
+  Node A  127.0.0.1:8080  connected · owns 1 cell
+  Node B  127.0.0.1:8081  connected · idle · no lease required
+```
+
+Status vocabulary is part of the correctness contract:
+
+- **CMCP connected** means the advisory socket is alive.
+- **Peer reachable** means a direct signed peer probe succeeded.
+- **Lease/owner** comes from the bucket, not presence.
+- **Serving** is a node report, not an ownership grant.
+- **Control connection lost; serving status unknown** is used after presence
+  disappears. The dashboard must not claim the node or fleet is down.
+- **Connected · idle · no lease required** is healthy after lazy leases.
+
+The activity stream may report observations such as acquire, proxy, disconnect,
+lease expiry, restore, and new epoch. It is explicitly advisory: viewing or
+losing the dashboard cannot cause any transition.
+
+Installation controls show enrollment time, credential status, active node
+sessions, rotate, and revoke. Revocation warns that every local process sharing
+that installation record will lose access. Secrets are never displayed.
+
+## Product priorities
+
+These priorities decide ambiguous product and implementation choices:
+
+1. **Performance and correctness in every mode.** Managed and standalone
+   behavior share one runtime implementation and one release gate. CMCP may
+   improve operations and discovery latency, never ownership semantics or the
+   serving hot path.
+2. **Compute is self-hosted by default and always.** CMCP manages a fleet
+   running on the user's machines; Cells does not quietly become a hosted
+   compute product.
+3. **CMCP is the default companion.** Argument-free `celld` offers and uses
+   managed enrollment. A user explicitly opts out with
+   `--no-control-plane`; CMCP is not a feature they must discover and enable
+   later.
+4. **Standalone is complete, not deliberately inconvenient.** Every managed
+   capability has a documented standalone/manual boundary where practical.
+   CMCP wins by automating work, integrating the pieces, and presenting them
+   well—not by withholding runtime correctness or portability.
+5. **Optimize the local demo.** Two bare `celld` commands, one browser
+   approval, no bucket setup, and an immediately legible two-node dashboard
+   are the primary product acceptance test.
+6. **Free should lead naturally to paid.** The free managed bucket proves the
+   product without a card. Paid conversion removes real limits and operational
+   work without migrating compute, changing APIs, or trapping data.
+7. **Prefer features that compound CMCP value.** For every runtime or storage
+   capability, ask whether CMCP can make it meaningfully easier through
+   automation, history, diagnostics, visualization, policy, or billing while
+   preserving the open engine and bucket format.
+
+The preferred product pattern is:
+
+```text
+open engine primitive + documented manual operation
+  → CMCP automation, visibility, history, and support
+```
+
+Examples include deploy versus deploy history/rollback, bucket credentials
+versus automatic provisioning/rotation, raw LTX versus restore workflows, and
+node leases versus a legible fleet dashboard. This is an upsell through saved
+work and confidence, not artificial friction.
+
+## Sequencing principles
+
+1. **Build standalone first.** Managed enrollment and standalone flags should
+   feed the same normalized in-memory runtime settings. A general user-authored
+   configuration file is not required.
+2. **Prove outage independence before adding advisory presence.** A cached
+   managed installation must cold-start with every celld.dev route blocked.
+3. **Keep one authority.** R2 remains authoritative for node leases, cell
+   ownership, fencing epochs, deployments, and durable state in both modes.
+4. **Add tests with each milestone.** Managed and standalone behavior must not
+   drift into two implementations.
+5. **Do not launch an unbounded free resource.** Provisioning can ship to an
+   allowlist before quotas, metering, and abuse controls are ready.
+6. **Preserve the ordinary path.** Enrollment, presence, metering, and billing
+   must add no per-request lookup, allocation, channel, task, or bucket
+   operation to the buffered and unsignaled serving path.
+7. **Optimize only from evidence.** A cost reduction does not justify a new
+   correctness authority, and a functional pass does not excuse a throughput,
+   latency, or RSS regression.
+8. **Review the CMCP opportunity.** Every milestone records:
+   - the complete standalone result;
+   - the additional managed convenience;
+   - the dashboard or operational surface it enables;
+   - whether it creates an honest free-to-paid conversion reason.
+
+## Non-negotiable reliability, correctness, and performance gates
+
+These gates apply to every milestone. Passing the milestone-specific exit gate
+is not sufficient by itself.
+
+### Reliability and correctness
+
+- The bucket remains the only authority for node leases, cell ownership,
+  fencing epochs, deployment state, and durable data.
+- CMCP and its presence DO are treated as unavailable, delayed, duplicated,
+  reordered, and stale inputs. None may cause takeover, extend ownership, or
+  suppress self-fencing.
+- Managed and standalone modes use the same runtime state machine after
+  configuration is loaded. Managed mode supplies configuration and advisory
+  signals; it does not fork the storage or ownership implementation.
+- Existing binary invariants remain hard gates:
+  - at most one writer to a cell prefix;
+  - zero acknowledged writes lost under process kill;
+  - self-fence within the established TTL/evaluation bound;
+  - zero warm-request bucket operations;
+  - zero idle per-cell bucket operations;
+  - bounded async operations with no orphan tasks or unresolved promises.
+- Every bug found during development becomes a deterministic regression test
+  or a permanent simulator seed before the fix merges.
+- No retry is allowed to make a test green. Retry behavior belongs in the
+  modeled system; tests themselves remain deterministic.
+
+### Performance
+
+- Before changing runtime startup, routing, leases, deployment discovery, or
+  the request path, capture the current baseline on the fixed benchmark host.
+- After the change, report the full [[http-performance]] set:
+  - RPS as a same-session ratio to Deno/Bun;
+  - p50, p99, and max latency;
+  - idle and peak RSS.
+- Benchmark hello, direct Durable Object fetch, small JSON, and large JSON.
+  Lease work additionally reports bucket operations per idle and active node.
+- A functional feature may not silently tax every request. Exceptional
+  semantics may pay for their own channels/tasks; ordinary buffered and
+  unsignaled operations retain their direct path.
+- A regression blocks rollout until it is understood and explicitly accepted
+  with a written budget. Shared-runner noise may alert, but release performance
+  decisions use dedicated hardware and same-session controls.
+
+### Change and rollout discipline
+
+1. Write or identify the invariant and its failing test before changing the
+   mechanism.
+2. Make the smallest change that satisfies it; do not combine a safety change
+   with an unrelated topology or performance rewrite.
+3. Run public unit/integration tests, the private Workerd-derived corpus, the
+   simulator seed corpus, and the milestone failure matrix.
+4. Measure the affected performance and operation-count paths.
+5. Introduce changes to routing, presence, or lease lifecycle behind an
+   off-by-default switch.
+6. Run shadow mode first when possible: observe the proposed decision while
+   the existing bucket mechanism remains authoritative.
+7. Canary one internal fleet, then a bounded allowlist, before broad rollout.
+8. Keep the prior path available for immediate rollback until the new path has
+   survived the defined soak and fault-injection window.
+
+The release gate records the exact public `cells` SHA, private test result,
+benchmark result, feature state, and rollback procedure. “Seems equivalent” is
+not an acceptance criterion.
+
+## Current foundation
+
+- [x] Four-platform checksum-verified installer artifacts and R2 release
+  channels.
+- [x] Installer installs without executing `celld`.
+- [x] Argument-free `celld` creates a one-time browser activation claim.
+- [x] Google login, fleet/environment creation, one-time claim consumption,
+  and revocable instance credentials.
+- [x] Managed Wrangler deploy ingestion, immutable R2 artifacts, deployment
+  history, and leased deployment commands.
+- [x] A connected `celld` can poll for a deployment, verify it, and publish it
+  into the fleet bucket.
+- [x] Runtime configuration is validated before the S3 client starts.
+- [ ] User-facing `--bucket` and `--endpoint` configuration.
+- [ ] Managed R2 bucket and credential provisioning.
+- [ ] Multiple argument-free nodes from one managed installation enrollment.
+- [ ] Continuous managed/standalone outage-parity tests.
+- [ ] Per-fleet push/presence WebSocket.
+- [ ] Lazy authoritative node leases.
+- [ ] Free-tier usage controls and paid managed-storage billing.
+- [ ] Landing-page Managed Control Plane benefits updated from the former
+  “Cells Cloud” story to the actual self-hosted-compute, managed-convenience
+  product.
+
+## Milestone 1 — one runtime settings path
+
+Create the normalized in-memory settings path used by both standalone and
+managed installations. Standalone operation uses flags plus the standard
+credential chain and does not persist a general celld configuration file.
+
+### Work
+
+- [ ] Define one normalized runtime settings type containing:
+  - bucket URL/name;
+  - optional S3-compatible endpoint and region;
+  - credential source;
+  - script/deployment selector;
+  - optional managed identity supplied by the enrollment layer;
+  - no secret values in diagnostic output or debug formatting.
+- [ ] Implement:
+
+  ```sh
+  celld --no-control-plane --bucket s3://your-bucket
+  celld --no-control-plane --bucket s3://your-bucket \
+    --endpoint https://objects.example.com
+  ```
+
+- [ ] Use the standard AWS credential chain for standalone credentials.
+- [ ] In managed zero-argument mode, bind the first free loopback port in a
+  bounded range beginning at 8080 and retain that bound listener before any
+  bucket, lease, replication, or CMCP side effect. Fail clearly when the range
+  is exhausted.
+- [ ] Add explicit `--listen` and `--advertise` flags for production. An
+  explicit listen conflict fails; it never silently selects another port.
+- [ ] Never infer that a loopback or private address observed by CMCP is
+  reachable by peers on another machine.
+- [ ] Decide and implement the script/deployment selector instead of relying
+  on `CELLS_SCRIPT`.
+- [ ] Retain existing environment variables as compatibility overrides with a
+  documented precedence order.
+- [ ] Reject unknown arguments and conflicting managed/standalone options.
+- [ ] Validate configuration and bucket access once before starting deploy,
+  lease, replication, alarm, or serving tasks.
+- [ ] Do not save standalone flags automatically. Repeated standalone starts
+  remain explicit and reproducible from their invocation/service definition.
+- [ ] Add a diagnostic command that checks bucket access, listen binding,
+  advertised-address validity, and direct signed peer reachability without
+  changing ownership.
+
+### Exit gate
+
+- A fresh machine can start and serve a deployed Worker with celld.dev blocked
+  at the network layer.
+- Missing bucket, credentials, endpoint, or deployment produces one specific
+  error and no retry loop.
+- CLI parsing, precedence, conflict handling, and redaction have unit tests.
+- A single node behind NAT can enroll and serve local/LAN requests without an
+  inbound CMCP connection.
+
+## Milestone 2 — managed provisioning vertical slice
+
+Make browser enrollment produce a usable installation whose processes can
+become independent runtime nodes.
+
+### Work
+
+- [ ] Add CMCP records for managed storage placement, bucket lifecycle,
+  installation/credential identity, provisioning attempts, and audit events.
+- [ ] Build an isolated provisioner with no public route and the minimum
+  Cloudflare account authority needed to:
+  - create one opaque R2 bucket per fleet;
+  - create a long-lived object-read/write credential scoped to that bucket and
+    enrolled installation;
+  - revoke and rotate that credential.
+- [ ] Make fleet creation and provisioning idempotent across browser retries,
+  Worker retries, and partial Cloudflare API failures.
+- [ ] Extend claim approval so it waits for or starts provisioning.
+- [ ] Replace the dashboard's ambiguous instance presentation with the durable
+  installation concept while preserving a safe migration for current rows.
+- [ ] Show provisioning as explicit browser states:
+  - fleet selected/created;
+  - R2 bucket provisioned;
+  - installation enrolled;
+  - waiting for `celld`;
+  - one or more nodes connected.
+- [ ] If two processes share the first claim, transition from one installation
+  approval to two connected nodes without a second approval.
+- [ ] Extend claim consumption to return:
+  - fleet and environment identity;
+  - bucket and endpoint;
+  - the newly created installation bucket credential exactly once;
+  - the CMCP installation credential.
+- [ ] Define a versioned managed installation record containing fleet,
+  environment, installation ID, control URL, bucket endpoint, and scoped
+  credentials.
+- [ ] Write the installation record atomically with owner-only permissions and
+  secrets excluded from logs and diagnostics.
+- [ ] Serialize only enrollment and credential rotation with a local lock.
+  Runtime processes share the completed installation record concurrently.
+- [ ] If multiple processes start before first approval, create one claim,
+  display the same URL, and let every waiter continue after enrollment.
+- [ ] Generate a cryptographically random node-session ID for each process;
+  never use PID, port, or installation ID as the bucket lease identity.
+- [ ] Derive a distinct local runtime directory for each node session and
+  retain crash leftovers safely until the recovery/cleanup policy permits
+  removal.
+- [ ] Authenticate each CMCP presence connection with the installation
+  credential plus its distinct node-session ID.
+- [ ] Enroll another physical machine as a new installation with its own
+  bucket-scoped credential.
+- [ ] Treat the current `cloud.json` as an implementation detail to migrate
+  into the managed-installation schema, not as the beginning of a general
+  config language.
+- [ ] Never store the returned R2 secret in normal D1 application state or
+  logs.
+- [ ] Add explicit rotation, revocation, disconnect, and abandoned-provision
+  cleanup paths.
+- [ ] Initially restrict provisioning to an operator allowlist.
+- [ ] Rewrite the landing-page managed-product section and remove the former
+  “Cells Cloud” framing. It must explain:
+  - the runtime and customer traffic remain on the user's machines/network;
+  - argument-free `celld` uses the Managed Control Plane by default;
+  - browser approval provisions the bucket and enables the two-command local
+    cluster demo;
+  - CMCP is off the serving and correctness path;
+  - `--no-control-plane` and BYO bucket remain complete escape paths.
+- [ ] Clearly label shipped, beta, and planned benefits. Do not advertise
+  automatic R2 provisioning, presence, or outage guarantees as shipped until
+  their corresponding gates pass.
+
+### Exit gate
+
+A clean end-to-end test performs:
+
+```text
+install → celld → open link → sign in → create fleet and bucket
+→ receive credential → deploy hello Worker → serve request
+```
+
+Repeating any browser or API step does not create a second fleet bucket or
+leak another live credential.
+
+The one-machine home demo is the required vertical slice: run bare `celld` in
+two terminals. Both join the enrolled fleet, print distinct loopback addresses,
+and appear as distinct nodes. A request through the non-owner proxies to the
+owner; after the owner is killed and its lease expires, the survivor restores
+and serves the committed state.
+
+The landing-page demo and Managed Control Plane claims match this exact tested
+flow.
+
+## Milestone 3 — managed operation without CMCP
+
+Establish the availability boundary before adding more managed behavior.
+
+### Work
+
+- [ ] On subsequent starts, load the managed installation record and create a
+  unique node session before attempting any CMCP request.
+- [ ] Load the current deployment directly from the bucket.
+- [ ] Start the managed command channel in the background with bounded,
+  jittered reconnects.
+- [ ] Ensure CMCP connection failures are concise status events, not noisy
+  per-attempt warnings.
+- [ ] Define user-visible states for:
+  - managed and connected;
+  - managed but control plane unavailable;
+  - bucket unavailable;
+  - credential revoked.
+- [ ] Ensure loss of CMCP presence renders “serving status unknown,” never
+  “fleet down.” A dashboard reconstruction after an outage must not invent a
+  fleet outage for the missing interval.
+- [ ] Document backup, export, rotation, and recovery of the local
+  configuration.
+
+### Exit gate
+
+- A running managed fleet continues serving, storing, firing alarms, and
+  renewing authoritative leases while all celld.dev routes are blocked.
+- A stopped managed node cold-starts and serves from its installation record
+  while all celld.dev routes are blocked.
+- The same bucket outage causes the same fencing behavior in managed and
+  standalone modes.
+
+This is the first milestone suitable for a small managed-storage alpha.
+
+## Milestone 4 — dual-path continuous verification
+
+Turn the architectural boundary into an executable contract.
+
+### Work
+
+- [ ] Parameterize the runtime integration suite over:
+  - standalone/BYO bucket;
+  - CMCP-provisioned bucket with CMCP reachable;
+  - CMCP-provisioned bucket with CMCP blocked.
+- [ ] Run the same ownership, fencing, alarms, replication, crash recovery,
+  WebSocket, and Workerd-derived compatibility suites against both storage
+  origins.
+- [ ] Add packet-level assertions that `--no-control-plane` never contacts
+  celld.dev.
+- [ ] Test a routable two-node VPC/mesh path and an unreachable-NAT path. An
+  unreachable live owner must return a typed routing failure, never trigger
+  ownership acquisition or theft.
+- [ ] Add fresh enrollment, warm start, cold-offline start, expired claim,
+  partial provisioning, simultaneous first starts, repeated local nodes,
+  second-machine enrollment, credential rotation, and revoked-credential
+  cases.
+- [ ] Model managed presence as delayed, missing, duplicated, and incorrect in
+  the private deterministic simulator.
+- [ ] Assert that no presence input can change ownership or fencing outcomes.
+- [ ] Make these tests required in the private trusted-main release gate.
+
+### Exit gate
+
+No release can advance to `stable` unless standalone, managed-online, and
+managed-offline paths pass their shared behavior and failure matrix.
+
+## Milestone 5 — per-fleet deployment push and presence
+
+Replace polling with a cheaper, faster advisory channel only after offline
+operation is proven.
+
+### Work
+
+- [ ] Add one hibernating Durable Object per fleet, never one global DO.
+- [ ] Add ephemeral node sessions beneath their durable installation in the
+  per-fleet presence DO; avoid a D1 write per ping.
+- [ ] Replace two-second deployment polling with a WebSocket carrying:
+  - a new-deployment notification;
+  - deployment completion acknowledgement;
+  - advisory instance presence and advertised addresses.
+- [ ] Keep durable deployment commands in D1/R2 so a DO restart or lost
+  notification cannot lose a deployment.
+- [ ] Make reconnects bounded, jittered, and safe during a fleet-wide storm.
+- [ ] Label console presence as advisory and distinguish it from authoritative
+  bucket-lease health.
+- [ ] Distinguish “connected outbound to CMCP” from “directly reachable by
+  fleet peers”; do not infer the latter from the former.
+- [ ] Build the Overview and Nodes screens with separate CMCP-connection,
+  direct-peer-reachability, reported-serving, and bucket-authority fields.
+- [ ] Add an advisory activity stream for acquire, proxy, disconnect, lease
+  expiry, restore, and epoch observations; no dashboard action or missing event
+  may drive the ownership state machine.
+- [ ] Add an Installations screen with credential status, active node sessions,
+  rotation, and revocation with explicit blast-radius confirmation.
+- [ ] Fall back to the bucket for deployment discovery and routing information
+  whenever push/presence is unavailable.
+- [ ] Run presence in shadow mode first and compare its hints with bucket
+  truth; never act on a disagreement.
+- [ ] Verify that the fleet socket adds no request-path work and no task per
+  cell or request.
+
+### Exit gate
+
+- Destroying or disabling every presence DO pauses push and makes the console
+  stale, but cannot interrupt serving, storage, alarms, restart, ownership, or
+  failover.
+- Lost and duplicate deployment notifications converge on the same bucket
+  deployment pointer.
+
+## Milestone 6 — lazy authoritative leases
+
+Remove open-ended idle R2 write cost without moving safety into CMCP.
+
+### Work
+
+- [ ] Refactor the node lease into an explicit lifecycle manager.
+- [ ] Acquire the lease before the node may own or serve its first cell.
+- [ ] Reference-count or otherwise track locally owned cells.
+- [ ] Release the lease after the final cell is durably hibernated/released and
+  the configured linger expires.
+- [ ] Default the free managed tier to short or zero ownership linger.
+- [ ] Ensure alarms, WebSockets, in-flight requests, restore, and replication
+  prevent premature release.
+- [ ] Measure active lease hours and R2 operations per managed fleet.
+- [ ] Ship the lifecycle manager behind an off-by-default switch; first record
+  proposed acquire/release decisions in shadow mode while the existing lease
+  remains continuously held.
+- [ ] Add every shadow disagreement to the simulator corpus before enabling
+  lazy release.
+
+### Exit gate
+
+- An enrolled `celld` with no owned cells produces no periodic authoritative
+  lease writes.
+- First activation cannot serve before lease acquisition.
+- Last-cell release stops renewal without creating overlapping owners under
+  crash, partition, delayed replication, or alarm races.
+- The deterministic simulator preserves the one-writer invariant.
+- Request-path throughput, latency, and RSS remain inside the accepted
+  baseline, and idle-node Class A operations fall as predicted.
+
+## Milestone 7 — bounded free managed storage
+
+Open managed provisioning beyond an allowlist with a quantified maximum loss.
+
+### Work
+
+- [ ] Set and publish the initial free allowance:
+  - one account/fleet/bucket;
+  - at least two active nodes so the local cluster/failover demo is real;
+  - storage, Class A, and Class B operation limits;
+  - no uptime SLA;
+  - export/BYO migration path.
+- [ ] Ingest per-bucket R2 storage and operation analytics into an idempotent
+  usage ledger.
+- [ ] Measure analytics delay and calculate the maximum unbilled abuse window.
+- [ ] Add verified-account requirements, anomaly alerts, rate limits, and
+  deterministic suspension/revocation policy.
+- [ ] Preserve a reasonable read/export path when write service is suspended.
+- [ ] Add operator dashboards for bucket count, operation rate, provisioning
+  failures, credential count, and estimated spend.
+- [ ] Add the customer Storage screen with allowance, storage, Class A/Class B
+  usage, bucket status, and export/BYO migration. Never display bucket secrets.
+- [ ] Run a bounded beta and compare actual per-user cost to the `$0.01`
+  advisory-presence target plus bucket usage.
+- [ ] Make upgrade state visible before it is urgent: show allowance,
+  projected exhaustion, paid limits, and what operational work paid CMCP
+  removes.
+- [ ] Upgrade the existing fleet and bucket in place. Do not require moving
+  compute, changing application APIs, or replacing installation credentials
+  merely to become paid.
+- [ ] Instrument the bounded funnel from install → enrollment → second local
+  node → first deploy → first durable cell → allowance pressure → paid. Do not
+  add request-path telemetry.
+
+### Exit gate
+
+The maximum free-user liability is documented and acceptable even if one user
+consumes at the limit until delayed analytics detect it.
+
+## Milestone 8 — paid managed R2
+
+Sell managed storage only after its accounting and exit semantics are clear.
+
+### Work
+
+- [ ] Offer both Managed Control Plane + BYO bucket and Managed Control Plane +
+  managed R2.
+- [ ] Publish a versioned Cells rate card and included allowance rather than
+  attempting exact Cloudflare invoice pass-through.
+- [ ] Bill average Standard GB-month, Class A operations, Class B operations,
+  and any explicit managed-storage base price.
+- [ ] Make usage windows idempotent, backfillable, customer-visible, and
+  reconcilable against the Cloudflare invoice.
+- [ ] Define delinquency, retention, read-only, export, deletion, and credential
+  revocation policies.
+- [ ] Exercise bucket/account migration without changing public fleet identity.
+- [ ] Present paid features at natural operational moments—higher allowances,
+  team access, longer history, restore workflows, and support—without blocking
+  the free fleet or manufacturing setup friction.
+
+### Exit gate
+
+Replaying or delaying usage collection cannot double bill, lose usage, or
+affect serving. A customer can understand the bill and leave with their data.
+
+## Release checkpoints
+
+| checkpoint | user value | audience |
+| --- | --- | --- |
+| A — standalone CLI | clean production startup without environment-variable ceremony | open-source users |
+| B — managed vertical slice | click a link and receive a working bucket-backed fleet | operator allowlist |
+| C — offline-proven alpha | managed fleet survives CMCP outage/cold restart; bare-command two-node home demo passes | invited alpha |
+| D — push + lazy leases | fast deploys/presence with bounded idle coordination cost | broader beta |
+| E — bounded free tier | no-card onboarding with explicit resource limits | public |
+| F — paid managed R2 | managed storage, metering, billing, and support | paying customers |
+
+## Non-goals for this roadmap
+
+- Making a Durable Object authoritative for node liveness or cell ownership.
+- Providing transparent NAT traversal, a request relay, or public ingress
+  through CMCP.
+- Pooling customers into one physical bucket to avoid the one-million-bucket
+  limit.
+- Requiring periodic CMCP credential refresh for an enrolled fleet to keep
+  serving.
+- Making the installer execute the downloaded daemon.
+- Hiding standalone mode or allowing it to receive less runtime verification.
+- Exact pass-through allocation of Cloudflare's account-level invoice.

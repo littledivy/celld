@@ -82,7 +82,7 @@
   free, fleet/time/trust paid; two day-one celld requirements (versioned bucket
   layout as API, bucket-resident config/command objects).
 - 2026-07-16 Business model landed (ry): fine holding the BUCKET, not the
-  compute. Money path 2 rewritten as Cells Cloud = managed state plane (bucket +
+  compute. Money path 2 rewritten as CMCP = managed state plane (bucket +
   native console), WarpStream-BYOC x Tailscale shape. "Reselling S3?" objection
   answered in-doc: product is cell-native semantics (conformant CAS, PITR/fork,
   server-side compaction, attested drills, hot tiering), not bytes; disciplines:
@@ -91,7 +91,7 @@
   remains path 3 for BYO-bucket. Principle #11 amended.
 - 2026-07-16 Neon + Tailscale-mechanics objections (ry) resolved in DESIGN.md
   money §2: the wedge must attach to compute the customer already runs —
-  embedded/sidecar mode (litecell/@cells + Cells Cloud state) is the volume
+  embedded/sidecar mode (litecell/@cells + CMCP state) is the volume
   product and Design B is upgraded from stepping-stone to core adoption
   mechanics; dedicated celld = graduation path (isolation/density); BYOC-managed
   tier recorded (customer's cloud account, Console operates; fraud → cloud KYC;
@@ -118,7 +118,7 @@
   — no benefit). Temporal analogy flaw identified: Temporal Cloud has no public
   ingress. Gateway violated principle #4 (client SDK is the ingress; webhooks
   land on the customer's web tier; WS via npm middleware proxy). Money §2
-  reframed: Cells Cloud sold as THE AGENT-STATE DATABASE (Neon-shaped;
+  reframed: CMCP sold as THE AGENT-STATE DATABASE (Neon-shaped;
   customer-runs-compute is normal in the database category); revenue commitment
   deferred until adoption data (benbjohnson path). M0 unchanged under all
   scenarios.
@@ -2196,7 +2196,7 @@
   which silently fell through to daemon startup and emitted node-lease retry
   warnings against implicit test defaults. Settled the boundary: the installer
   only verifies and atomically replaces the executable; `celld` performs
-  blocking one-time Cells Cloud authentication by default and prints a
+  blocking one-time CMCP authentication by default and prints a
   `/control/auth/<one-time-code>` URL; `celld --no-control-plane` is the
   explicit standalone path; and runtime startup fails once when required
   bucket configuration is absent. Documented stable/edge/exact-SHA installs,
@@ -2233,3 +2233,120 @@
   sequence: replace two-second deploy polling with the WebSocket, run DO
   liveness in shadow mode, conformance-test both lease backends, measure
   hibernation/reconnect behavior, then consider an opt-in no-card free beta.
+- 2026-07-24 (Hosted liveness decision) Rejected the authoritative-DO branch of
+  [[hosted-coordination]]. A DO outage must be an inconvenience: serving,
+  alarms, ownership, and fencing continue through R2; one per-fleet hibernating
+  DO carries deployment push and advisory presence only, never one global DO.
+  Free-tier lease economics now depend on acquiring the R2 node lease only
+  while the node owns cells and releasing it after short/zero linger. Settled
+  managed placement as one dedicated bucket per fleet for isolation and
+  independent credentials. R2's documented one-million-bucket/account limit is
+  not an early design concern; if Cells reaches one million active managed
+  fleets, negotiate a limit increase or add account placement then rather than
+  weakening the first design with shared buckets now.
+- 2026-07-24 (Managed Control Plane product plan) Replaced the old "Cells
+  Cloud" name with **Cells Managed Control Plane (CMCP)** in internal design
+  writing and **Managed Control Plane** in public website and CLI copy. Added
+  [[cmcp]] as the complete product and architecture plan: the installer only
+  installs; argument-free `celld` offers browser enrollment or the explicit
+  standalone bucket command; enrollment provisions one isolated R2 bucket per
+  free fleet and delivers long-lived bucket-scoped credentials. CMCP presence
+  is a cheap, advisory per-fleet signal, while R2 remains authoritative for
+  leases, ownership, fencing, and durable state, so both a running fleet and a
+  cold restart survive a celld.dev outage. Defined the free-tier boundary,
+  paid managed-R2 metering and billing approach, failure matrix, dual-path test
+  contract, implementation gaps, and staged rollout. Qualified the cost
+  argument: advisory presence can remove discovery traffic and make bucket
+  leases lazy, but cannot safely replace the authoritative lease.
+- 2026-07-24 (Managed Control Plane roadmap) Added [[cmcp-roadmap]] with the
+  complete implementation flow and milestone exit gates. The central
+  sequencing decision is standalone first: define one versioned local
+  bucket/runtime configuration, make the open-source CLI start from it, then
+  make managed browser enrollment provision R2 and produce the same
+  configuration. Outage independence and cold-offline startup are required
+  before adding the per-fleet presence DO. Later milestones add continuous
+  managed/standalone parity tests, durable deployment push plus advisory
+  presence, lazy authoritative R2 leases, bounded free managed storage, and
+  paid managed R2. Recorded the current foundation, release checkpoints, and
+  explicit non-goals so cost optimization cannot quietly move fencing
+  authority into CMCP.
+- 2026-07-24 (CMCP roadmap safety gates) Strengthened [[cmcp-roadmap]] so
+  reliability, correctness, and performance are merge and rollout gates rather
+  than a final hardening phase. Preserved the bucket as the only authority and
+  the shared managed/standalone runtime state machine; carried forward binary
+  CI invariants for one writer, zero acknowledged-write loss, timely fencing,
+  zero warm-request bucket operations, zero idle per-cell operations, and
+  bounded async work. Required the full RPS/latency/RSS benchmark set, no new
+  allocations/channels/tasks on ordinary buffered and unsignaled paths,
+  deterministic regression seeds, off-by-default switches, shadow decisions,
+  internal canaries, bounded rollout, and retained rollback paths. Presence
+  and lazy leases now have explicit shadow-mode and no-hot-path-cost gates.
+- 2026-07-24 (Managed enrollment state and duplicate starts) Clarified that
+  Cells does not need a general persistent configuration system for the first
+  release: standalone operation uses explicit flags plus the standard
+  credential chain, while browser enrollment writes only an opaque managed
+  enrollment profile needed for unattended and CMCP-offline restart. Addressed
+  the same-user/two-process footgun with an exclusive OS-backed profile lock
+  acquired before any CMCP, bucket, lease, or serving side effect. A second
+  process using the profile fails cleanly; an intentional additional node
+  enrolls separately with a distinct instance identity, per-instance
+  bucket-scoped credential, and profile. Updated [[cmcp]],
+  [[cmcp-roadmap]], and [[installation-and-updates]] accordingly.
+- 2026-07-24 (Home nodes and NAT boundary) Reaffirmed [[adding-nodes]] in the
+  CMCP design: the bucket supplies discovery and authority, not connectivity.
+  A single home node works locally/LAN or through operator-provided ingress;
+  multiple NATed nodes need a VPC, WireGuard, or Tailscale address they can
+  dial directly. The outbound CMCP socket works through NAT but presence must
+  never be presented as peer reachability. Rejected a transparent CMCP relay
+  because it would enter the data path and create a celld.dev availability,
+  bandwidth, and abuse dependency. Added `--listen`/`--advertise`,
+  reachability diagnostics, typed unreachable-owner behavior, and a test where
+  both nodes remain present in CMCP while NAT blocks the direct owner path;
+  ownership must remain unchanged.
+- 2026-07-24 (Two-process home demo) Made the same-machine demo an explicit
+  CMCP roadmap gate. Two managed profiles enroll as distinct instances in one
+  fleet, bind and advertise separate loopback ports, derive separate
+  credentials/locks/local state, and share the fleet bucket. The test creates
+  state through one owner, reaches it through the non-owner proxy, kills the
+  owner, waits for authoritative lease expiry, then verifies takeover, restore,
+  and committed-state preservation through the survivor. Defined
+  `--profile <name>` as an enrollment-identity selector rather than a general
+  config system, and refreshed [[adding-nodes]] examples to the current target
+  standalone/advertise flag vocabulary.
+- 2026-07-24 (Bare-command local cluster) Replaced the one-profile-per-process
+  model after ry set the desired demo: `celld` in terminal 1, `celld` in
+  terminal 2, “now I have a cluster.” Enrollment now belongs to the local
+  machine/user installation, not a runtime process. Its owner-only record holds
+  one scoped CMCP credential and one installation-scoped bucket credential;
+  every process generates an independent random node-session ID, lease,
+  presence session, local runtime directory, and automatically selected
+  loopback port (8080 upward). A short lock serializes first
+  enrollment/rotation only. Simultaneous first starts share one browser claim
+  and both continue after approval. This convenience is deliberately limited
+  to zero-argument loopback mode: an explicit production `--listen` is stable
+  and fails on conflict. Updated [[cmcp]], [[cmcp-roadmap]], and
+  [[installation-and-updates]], and raised the free-tier floor to at least two
+  active nodes so the failover demo is real.
+- 2026-07-24 (CMCP dashboard contract) Added the dashboard track to
+  [[cmcp-roadmap]]. Split durable fleets/installations from ephemeral
+  node-session presence and authoritative bucket leases/ownership; mapped D1,
+  the per-fleet presence DO, and R2 to those responsibilities. Defined the
+  initial Overview/Nodes/Deployments/Storage/Installations navigation, the
+  two-bare-command cluster view, staged provisioning UI, installation
+  credential controls, managed-storage usage, and an advisory ownership
+  activity stream. Made status wording a correctness rule: CMCP connection,
+  peer reachability, reported serving, and bucket authority are separate;
+  missing presence renders “serving status unknown,” never “fleet down,” and
+  an idle node without a lazy lease is explicitly healthy.
+- 2026-07-24 (CMCP product priorities and landing track) Added the explicit
+  roadmap priorities from ry: performance/correctness parity in managed and
+  standalone modes; customer-run compute in every mode; CMCP as the
+  argument-free default with `--no-control-plane` as the opt-out; the
+  two-bare-command local cluster as the primary demo; free managed onboarding
+  designed to convert naturally to paid; and a standing review for automation,
+  history, diagnostics, visualization, policy, and billing features that make
+  CMCP preferable without crippling standalone. Added a landing-page milestone
+  to replace the former “Cells Cloud” benefits story with the actual Managed
+  Control Plane boundaries and tested demo, including shipped/beta/planned
+  labeling. Added in-place upgrade and bounded funnel instrumentation to the
+  free/paid milestones.

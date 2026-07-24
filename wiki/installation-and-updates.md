@@ -2,11 +2,13 @@
 
 **Summary.** Installation, control-plane authentication, and runtime startup
 are three separate operations. The installer only verifies and atomically
-replaces the `celld` executable. Running `celld` authenticates with Cells Cloud
-by default, then starts the engine only when its bucket configuration is
-present. `celld --no-control-plane` is the explicit standalone escape hatch.
+replaces the `celld` executable. Running `celld` with no arguments naturally
+offers the hosted **Managed Control Plane**, called Cells Managed Control Plane
+(CMCP) in internal design documents, which will provision managed storage after
+browser approval. `celld --no-control-plane --bucket ...` is the explicit
+standalone path. The full target contract and current gaps are in [[cmcp]].
 
-## User flow
+## Target user flow
 
 Install or update the current stable binary:
 
@@ -33,31 +35,67 @@ Start normally:
 celld
 ```
 
-If this machine is not connected, `celld` creates a short-lived device claim,
-prints a URL shaped like:
+If this machine is not connected, `celld` creates a short-lived device claim
+and prints both paths:
 
 ```text
-https://celld.dev/control/auth/<one-time-code>
+To connect this celld instance to a managed fleet, open:
+
+  https://celld.dev/control/auth/<one-time-code>
+
+Or run without the Managed Control Plane:
+
+  celld --no-control-plane --bucket s3://your-bucket
 ```
 
-and waits for approval. The browser authenticates the operator, selects the
-environment (`prod` by default), and returns an instance credential to the
-waiting process. An already-connected machine skips this step.
+The process waits for approval. The browser authenticates the operator, selects
+or creates a fleet and environment (`prod` by default), provisions one R2
+bucket for a new managed fleet, and returns bucket configuration plus an
+installation credential. An already-enrolled machine starts from its cached
+managed installation record without waiting for CMCP.
 
-Cells Cloud remains optional and off the serving/data path. Run standalone
-with:
+Running `celld` again in another terminal starts another node in the same fleet
+without another browser approval. Zero-argument local mode binds the first free
+loopback port beginning at 8080, creates a fresh node-session identity and
+local runtime directory, and prints the selected address.
+
+CMCP remains optional and off the serving/data path. Run standalone with:
 
 ```sh
-celld --no-control-plane
+celld --no-control-plane --bucket s3://your-bucket
 ```
 
-`CELLD_CLOUD=off` remains the non-CLI equivalent for service managers.
+An alternate S3-compatible service also needs its endpoint:
+
+```sh
+celld --no-control-plane \
+  --bucket s3://your-bucket \
+  --endpoint https://objects.example.com
+```
+
+`CELLD_CLOUD=off` is the current legacy environment equivalent for service
+managers. New user-facing material should use the product-neutral
+`--no-control-plane` flag.
+
+Standalone flags are not automatically written to a general celld
+configuration file. A service manager should keep the invocation and
+credentials in its ordinary service definition/credential mechanism.
 
 ## Runtime configuration
 
-Authentication does not supply or custody the customer's bucket credentials.
-Before the engine can serve, the operator must provide the runtime's bucket
-configuration, including:
+In CMCP mode, browser approval supplies a managed bucket, endpoint, CMCP
+installation credential, and long-lived bucket-scoped credential for this
+local machine/user installation. `celld` stores them in an opaque managed
+installation record with owner-only permissions and subsequently starts
+directly from R2. CMCP availability is not required to refresh them.
+
+Processes owned by that local user share the installation credentials but each
+creates a random node-session identity, lease, presence session, loopback port,
+and local runtime directory. A lock serializes enrollment and credential
+rotation only; it does not prevent a second runtime node.
+
+In standalone mode, the operator supplies the bucket and applicable AWS/S3
+credential chain. The current implementation still takes:
 
 ```sh
 export S3_ENDPOINT=https://...
@@ -69,14 +107,36 @@ and the applicable AWS/S3 credentials. Missing required runtime configuration
 is a startup error. `celld` must fail once with the missing setting; it must not
 enter a node-lease retry loop against implicit MinIO/test defaults.
 
-This ordering is deliberate:
+The target ordering is deliberate:
 
-1. default startup establishes the optional control-plane identity;
-2. runtime configuration is validated;
-3. only then are the S3 client, deploy agent, node lease, replication, and
-   serving loop started.
+1. load an existing managed installation record, if present;
+2. otherwise offer browser enrollment and the standalone flags;
+3. normalize the managed record or standalone flags into the same runtime
+   settings;
+4. bind or validate the requested listen address;
+5. create a unique node-session identity and local runtime directory;
+6. validate bucket settings and credentials;
+7. only then start the S3 client, deploy agent, node lease, replication, and
+   serving loop.
 
-The `--no-control-plane` flag skips step 1, not step 2.
+The `--no-control-plane` flag skips enrollment and presence, never bucket
+validation.
+
+## Current implementation gaps
+
+As of 2026-07-24:
+
+- browser enrollment records fleet identity but does not provision and return
+  R2 credentials;
+- runtime bucket configuration still comes from environment variables;
+- `--bucket` and `--endpoint` are not implemented;
+- deployment commands use a two-second poll rather than the planned
+  hibernating WebSocket;
+- the node lease starts when a deployment loads rather than lazily on first
+  cell ownership.
+
+Until those land, the target command examples above describe the intended
+contract, not the released binary's complete behavior.
 
 ## Selecting a release
 

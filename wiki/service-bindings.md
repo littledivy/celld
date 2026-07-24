@@ -1,127 +1,128 @@
 # Service bindings
 
-What it would take for Cells to support `[[services]]` — a Worker calling
-another Worker directly through `env.NAME.fetch()` rather than over the
-network. Research notes and a staged plan; nothing implemented yet.
+`[[services]]` — a Worker calling another Worker directly through
+`env.NAME.fetch()` rather than over the network. Complete design; Tier 2
+(narrowed) is implemented.
 
-## Why it matters
+## Why
 
 Splitting a monolith into a few Workers behind a shared auth/middleware Worker
-is a standard Wrangler pattern. Today a bundle doing that gets `env.AUTH ===
-undefined`. It is also the single largest blocker in the Workerd conformance
-corpus: `env.MyService` (134 references), `env.subrequest` (50), `env.SERVICE`
-(30) and `env.self` (22) — roughly 236 of the binding references across
-`src/workerd/api/tests`, including `streams-test`, `http-test` and
-`compression-streams-test`. See [[workerd-tests]].
+is a standard Wrangler pattern, and before this a bundle doing it got
+`env.AUTH === undefined`. It is also the largest single blocker in the Workerd
+conformance corpus: `env.MyService` (134 references), `env.subrequest` (50),
+`env.SERVICE` (30) and `env.self` (22) — roughly 236 of the binding references
+across `src/workerd/api/tests`. See [[workerd-tests]].
 
 Deliberately **not** an option: faking the binding in the test harness. A suite
 passing against a test-only stub asserts conformance for machinery the runtime
-does not have — the same trap `node:assert` hid in before it was implemented.
+does not have — the trap `node:assert` hid in before it was implemented.
 
-## What exists today
+## What a service binding is
 
-- **One process serves one Worker.** `CELLS_SCRIPT` selects it,
-  `load_deploy(client, bucket, script)` resolves it, and `Ctx` holds a single
-  `worker_config: Arc<WorkerConfig>` (`main.rs`).
-- **The bucket is already multi-script.** Deploys live at
-  `deploy/<script>/current.json` → `<prefix>/manifest.json`. Nothing about
-  storage assumes one Worker.
-- **`env` is generated JS.** `build_env()` in `js.rs` emits lines into
-  `__cell.env` — `e["NS"] = __cell.makeNamespace("Class")`,
-  `e["BUCKET"] = __makeR2Bucket(...)`. A service binding is one more line.
-- **Cross-isolate dispatch is a solved shape.** DO calls resolve an owner
-  (`resolve_owner_cached`) and either run in-isolate when the target is
-  resident (`__cell.owned[scope]` → `__dispatchTo`) or proxy over HTTP to
-  `POST /__do/<scope>` on the owning node (`proxy()`, route `/__do/:scope`).
-- **Node registry is per node, not per script.** `nodes/<node>.json` carries a
-  reachable `addr`. There is no index answering "which nodes run script X".
-- **DO namespace keys already include the script name**
-  (`cells:v1:<len>:<script>:<class>`), so two co-hosted Workers cannot collide
-  on Durable Object identity. This is the one piece that needs no work.
+A capability, not an address. The target is named in config, so the caller can
+only reach what it was granted; the target needs no route and no public
+hostname; and the call never leaves the process, so there is no DNS, TLS or
+network hop. That last property is the whole point, and it is what makes
+co-hosting (Tier 2) the right default rather than a shortcut.
 
-## The actual gap
+Contrast with a Durable Object binding: `env.NS.get(id)` addresses a
+*specific, stateful instance*, and Cells does real work to find which node owns
+it. A service binding is the stateless sibling — no id, no ownership lookup, no
+single-writer constraint, any instance will do. It is strictly the easier
+routing problem.
 
-Not plumbing. `Ctx` is single-Worker, and a service binding means "invoke a
-*different* Worker". Everything else — config parsing, the `env` line, the
-dispatch seam — is small next to that.
+## Implemented: Tier 2, narrowed
 
-## Three tiers
+One level of `services`, `fetch()` only, same node.
 
-### Tier 1 — self binding (`env.SELF`)
+- **Config.** `worker_services()` in `main.rs` reads bindings of type
+  `service` from the deployed metadata into `(binding, target_script)`, held on
+  `WorkerConfig::services`.
+- **Co-hosting.** At startup each distinct target script is resolved from the
+  same bucket with `load_deploy()`, given its own `WorkerConfig`, and gets a
+  small pool via `spawn_worker_with()`. A target equal to the primary script
+  reuses the primary pool, so a self-binding costs nothing extra. A target that
+  fails to load is logged and its calls fail — it is not silently dropped.
+- **Surface.** `build_env()` emits
+  `e["AUTH"] = __makeServiceBinding("auth-worker")`, a `Fetcher` with
+  `fetch()`.
+- **Dispatch.** `__svc_call(script, url, method, body, headers)` mirrors
+  `__do_call`: hand off to the tokio router, park the isolate on an async op,
+  resume with the response. Bodies use the same encoding — text as a JS string,
+  binary as bytes, streams by id. No identity to resolve and no cancellation
+  token, so it is strictly simpler than the DO path.
+- **Router.** A task owns `script -> WorkerPool` and picks round-robin. An
+  unknown target rejects rather than resolving empty.
 
-Target script is the calling script. Dispatch invokes this Worker's own
-default-export `fetch` as a nested event. No deployment-model change, no
-discovery, no second isolate.
+Cost: **~34 us per isolate load** (op registration plus the harness function),
+measured as a controlled A/B — the same binary with and without the change,
+4424 us against 4458 us median over five rounds of 60 loads. Worth recording
+that the naive before/after across the session read as +200 us; most of that
+was machine drift, and only the A/B separated the two.
 
-Covers Workerd's `env.self` pattern. Must go through the async op path used by
-`__do_call`, not a synchronous call — celld already services reentrant events
-(`service_reentrant`), but a blocking wait inside the isolate would deadlock.
+## Not yet built
 
-Small. Useful mostly as a proving step for the seam.
+### Transitive targets
 
-### Tier 2 — same-node multi-script (the real one)
+Only one level is resolved: a co-hosted target's own service bindings are not
+followed. Doing so needs cycle detection at load (A→B→A is legal at runtime —
+it is just a nested fetch — but must not loop while loading) and a depth or
+count cap so one manifest cannot pull an unbounded set of Workers into the
+process.
 
-The process co-hosts the Worker *and* every Worker it binds to.
-`env.AUTH.fetch()` runs the target's handler in a local isolate. This is the
-tier that delivers the property service bindings exist for: no network, no
-DNS, no TLS, target needs no public route. It is also exactly what the
-conformance suites model — a `.wd-test` defines several services in one
-config.
+### Co-hosting policy
 
-Work:
+Following `services` transitively is automatic and matches Wrangler semantics;
+an explicit `CELLS_SCRIPTS` list is predictable and bounds density. The
+tension is real because **each co-hosted script needs its own isolate(s)**, and
+cells-per-box is a headline number ([[spec-sheet]]). Current shape — one level,
+two isolates per target — is a deliberate floor. Measure before widening.
 
-- Parse `services` out of the manifest into
-  `(binding, target_script, entrypoint?)`.
-- Resolve targets at startup: for each bound script, `load_deploy()` it from
-  the same bucket and build a `WorkerConfig`. Recursive, so it needs cycle
-  detection at load (A→B→A is legal at runtime — nested fetch — but must not
-  loop while loading).
-- `Ctx` grows from one `worker_config` to a map `script_name -> WorkerConfig`,
-  plus a worker pool per co-hosted script. **This is the architectural
-  change**; ingress still serves only the primary script.
-- `build_env()` emits `e["AUTH"] = __makeServiceBinding("auth-worker")`,
-  returning a `Fetcher` whose `fetch()` crosses to the target's isolate.
-- Deploy watching currently follows one script; it must follow each co-hosted
-  script so a target redeploy is picked up.
+### The resident fast path
 
-Costs to weigh:
+Today every `env.NAME.fetch()` crosses to a pool thread. The DO work showed the
+in-isolate path is 2.5–5.4x faster than the cross-thread hop
+([[http-performance]]), and the same applies here: when the target is the same
+script as the caller, or already resident on the calling thread, it should be
+invoked directly rather than parked on an async op. This is the highest-value
+follow-up and is pure optimisation — no semantic change.
 
-- **Density.** Each co-hosted script needs its own isolate(s). A node's cell
-  budget is a headline number ([[spec-sheet]]), and co-hosting multiplies the
-  baseline. Worth measuring before committing to auto-loading the full
-  transitive closure.
-- **Dispatch cost.** The lesson from in-isolate DO dispatch applies directly:
-  if the target is resident on the calling thread, call it there and skip the
-  cross-thread hop, which was worth ~4x on DO dispatch
-  ([[http-performance]]).
+### WorkerEntrypoint RPC
 
-### Tier 3 — cross-node
+`entrypoint = "AuthService"` makes `env.AUTH.method(args)` a JS-RPC call
+against a `WorkerEntrypoint` subclass rather than an HTTP-shaped `fetch()`.
+Cells has the RPC machinery for Durable Objects (`__rpc_call` /
+`__dispatchRpc`) but no `WorkerEntrypoint` class, so this needs the class, its
+export discovery, and an `__svc_rpc` op alongside `__svc_call`. Separable from
+`fetch()`, and a chunk of `js-rpc-test` depends on it.
 
-Target runs on other nodes. Needs a discovery index that does not exist —
-`nodes/<node>.json` is keyed by node, so either it grows a "scripts served"
-field or a `scripts/<script>/nodes/` index appears — plus an HTTP entry point
-mirroring `/__do/<scope>`, say `POST /__svc/<script>`.
+### Cross-node (Tier 3)
 
-Defer. It reintroduces the network hop that makes the feature worth having,
-and Tier 2 is the better answer for most deployments.
+If the target runs only on other nodes, dispatch has to leave the process. The
+discovery index does not exist: `nodes/<node>.json` is keyed by node, so it
+would grow a "scripts served" field or a `scripts/<script>/nodes/` index would
+appear, plus an entry point mirroring `/__do/<scope>` — say
+`POST /__svc/<script>`.
 
-## Open questions
+Deferred on purpose. It reintroduces the network hop the feature exists to
+avoid, so it is a fallback for when co-hosting is impossible (a target too
+large to co-host, or one pinned elsewhere), not the primary path.
 
-1. **Who chooses what a node co-hosts?** Following the manifest's `services`
-   transitively is automatic and matches Wrangler semantics. An explicit
-   `CELLS_SCRIPTS` list is predictable and bounds density. Leaning automatic
-   with a depth/size cap.
-2. **RPC over the binding.** `entrypoint = "AuthService"` turns
-   `env.AUTH.method(args)` into JS RPC against a `WorkerEntrypoint`. Cells has
-   the RPC machinery for Durable Objects (`__rpc_call` / `__dispatchRpc`) but
-   no `WorkerEntrypoint`. Separable from `fetch()`; ship `fetch()` first.
-3. **Does a co-hosted target get its own bindings?** It must — including its
-   own DO namespaces, whose keys already isolate correctly by script name.
+### Other gaps
 
-## Suggested first step
+- **Deploy watching.** Redeploy polling follows the primary script only; a
+  co-hosted target's new deploy is not picked up until restart.
+- **Bindings of the target.** A co-hosted target currently gets its vars and
+  its own DO classes but not R2/AI bindings. Its DO namespace keys already
+  isolate correctly, since they include the script name
+  (`cells:v1:<len>:<script>:<class>`) — the one piece that needed no work.
+- **`fetch()` fidelity.** Request cancellation does not propagate across the
+  binding the way it does for DO calls, which carry a cancel token.
 
-Tier 2, narrowed: support a single level of `services` (no transitive
-closure), `fetch()` only, same node, with the resident-isolate fast path. That
-exercises the whole seam — manifest → `Ctx` map → `env` line → cross-isolate
-dispatch — while leaving discovery, RPC and multi-hop for later. Tier 1 falls
-out of it as the case where target == self.
+## Testing
+
+`service_binding_surfaces_on_env` asserts the binding is present, is a Fetcher,
+and that a call with no router **rejects** rather than resolving — a missing
+target must not look like success. End-to-end dispatch needs the router in
+`main`, so it is exercised by the conformance suites once they are unblocked
+rather than by that unit test.
