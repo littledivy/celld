@@ -14,6 +14,14 @@ use std::collections::HashMap;
 thread_local! {
     static DBS: RefCell<HashMap<String, Connection>> =
         RefCell::new(HashMap::new());
+    static ACTIVE_ALARMS: RefCell<HashMap<String, ActiveAlarm>> =
+        RefCell::new(HashMap::new());
+}
+
+#[derive(Clone, Copy)]
+struct ActiveAlarm {
+    fired_at_ms: i64,
+    generation: Option<i64>,
 }
 
 fn schema(c: &Connection) -> anyhow::Result<()> {
@@ -25,9 +33,24 @@ fn schema(c: &Connection) -> anyhow::Result<()> {
     )?;
     c.execute(
         "CREATE TABLE IF NOT EXISTS alarms \
-         (scope TEXT PRIMARY KEY, at_ms INTEGER, retry INTEGER DEFAULT 0)",
+         (scope TEXT PRIMARY KEY, at_ms INTEGER, retry INTEGER DEFAULT 0, \
+          generation INTEGER NOT NULL DEFAULT 0)",
         [],
     )?;
+    let has_generation = {
+        let mut statement = c.prepare("PRAGMA table_info(alarms)")?;
+        let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+        columns
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .any(|column| column == "generation")
+    };
+    if !has_generation {
+        c.execute(
+            "ALTER TABLE alarms ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -42,6 +65,7 @@ pub fn open(scope: &str, path: &str) -> anyhow::Result<()> {
 /// Drop `scope`'s connection (hibernate) so litestream can release the file.
 pub fn close(scope: &str) {
     DBS.with(|d| d.borrow_mut().remove(scope));
+    ACTIVE_ALARMS.with(|alarms| alarms.borrow_mut().remove(scope));
 }
 
 fn with<T>(scope: &str, f: impl FnOnce(&Connection) -> T) -> Option<T> {
@@ -323,8 +347,9 @@ impl KvTransaction<'_> {
 
     pub fn set_alarm(&self, at_ms: i64) -> anyhow::Result<()> {
         self.transaction.execute(
-            "INSERT INTO alarms(scope,at_ms,retry) VALUES(?1,?2,0) \
-             ON CONFLICT(scope) DO UPDATE SET at_ms=excluded.at_ms, retry=0",
+            "INSERT INTO alarms(scope,at_ms,retry,generation) VALUES(?1,?2,0,random()) \
+             ON CONFLICT(scope) DO UPDATE SET \
+               at_ms=excluded.at_ms, retry=0, generation=random()",
             rusqlite::params![self.scope, at_ms],
         )?;
         Ok(())
@@ -423,20 +448,27 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
 pub fn set_alarm(scope: &str, at_ms: i64) {
     with(scope, |c| {
         c.execute(
-            "INSERT INTO alarms(scope,at_ms,retry) VALUES(?1,?2,0) \
-         ON CONFLICT(scope) DO UPDATE SET at_ms=excluded.at_ms, retry=0",
+            "INSERT INTO alarms(scope,at_ms,retry,generation) VALUES(?1,?2,0,random()) \
+             ON CONFLICT(scope) DO UPDATE SET \
+               at_ms=excluded.at_ms, retry=0, generation=random()",
             rusqlite::params![scope, at_ms],
         )
     });
 }
 
 pub fn get_alarm(scope: &str) -> Option<i64> {
-    with(scope, |c| {
-        c.query_row("SELECT at_ms FROM alarms WHERE scope=?1", [scope], |r| {
-            r.get::<_, i64>(0)
-        })
-        .ok()
-    })?
+    let alarm = alarm_state(scope);
+    let hidden_during_handler = ACTIVE_ALARMS.with(|alarms| {
+        alarms
+            .borrow()
+            .get(scope)
+            .is_some_and(|active| active.generation == alarm.map(|(_, generation)| generation))
+    });
+    if hidden_during_handler {
+        None
+    } else {
+        alarm.map(|(at_ms, _)| at_ms)
+    }
 }
 
 pub fn delete_alarm(scope: &str) {
@@ -448,15 +480,71 @@ pub fn delete_alarm(scope: &str) {
 /// Retry count of `scope`'s alarm if it is due at/before `now_ms` (each cell
 /// thread self-polls its own db between requests — no central scheduler).
 pub fn due_alarm(scope: &str, now_ms: i64) -> Option<i64> {
+    due_alarm_entry(scope, now_ms).map(|(_, retry)| retry)
+}
+
+/// Scheduled time and retry count for an alarm due at/before `now_ms`.
+pub fn due_alarm_entry(scope: &str, now_ms: i64) -> Option<(i64, i64)> {
     with(scope, |c| {
         c.query_row(
-            "SELECT retry FROM alarms WHERE scope=?1 AND at_ms<=?2",
+            "SELECT at_ms,retry FROM alarms WHERE scope=?1 AND at_ms<=?2",
             rusqlite::params![scope, now_ms],
-            |r| r.get::<_, i64>(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .ok()
     })
     .flatten()
+}
+
+fn alarm_state(scope: &str) -> Option<(i64, i64)> {
+    with(scope, |connection| {
+        connection
+            .query_row(
+                "SELECT at_ms,generation FROM alarms WHERE scope=?1",
+                [scope],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok()
+    })?
+}
+
+/// Enter an alarm handler. Until the handler changes the alarm, `getAlarm()`
+/// observes null as required by the Durable Object contract.
+pub fn begin_alarm_handler(scope: &str, fired_at_ms: i64) {
+    let generation = alarm_state(scope).map(|(_, generation)| generation);
+    ACTIVE_ALARMS.with(|alarms| {
+        alarms.borrow_mut().insert(
+            scope.to_string(),
+            ActiveAlarm {
+                fired_at_ms,
+                generation,
+            },
+        );
+    });
+}
+
+/// Finish an alarm handler. A successful handler consumes its original alarm;
+/// a failed handler reschedules it. Any alarm explicitly changed by the
+/// handler wins over automatic cleanup or retry.
+pub fn finish_alarm_handler(scope: &str, succeeded: bool, now_ms: i64) {
+    let active = ACTIVE_ALARMS.with(|alarms| alarms.borrow_mut().remove(scope));
+    let Some(active) = active else {
+        return;
+    };
+    let current_generation = alarm_state(scope).map(|(_, generation)| generation);
+    if active.generation != current_generation {
+        return;
+    }
+    if succeeded {
+        with(scope, |connection| {
+            connection.execute(
+                "DELETE FROM alarms WHERE scope=?1 AND at_ms=?2",
+                rusqlite::params![scope, active.fired_at_ms],
+            )
+        });
+    } else {
+        bump_alarm(scope, now_ms);
+    }
 }
 
 /// Delete the fired alarm unless the handler re-armed it to the future.
@@ -491,3 +579,7 @@ pub fn bump_alarm(scope: &str, now_ms: i64) {
 #[cfg(test)]
 #[path = "../../../workerd-tests/cpp-ports/actor_cache.rs"]
 mod workerd_actor_cache_tests;
+
+#[cfg(test)]
+#[path = "../../../workerd-tests/cpp-ports/actor_sqlite.rs"]
+mod workerd_actor_sqlite_tests;

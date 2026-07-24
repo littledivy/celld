@@ -1981,3 +1981,11 @@
   accounted for: 54 translated and passing, 64 Workerd-only write-back
   cache/RPC cases documented with explicit skip reasons. `cargo test -p celld`
   passes on road-crib with Rust 1.97.1.
+- 2026-07-24 (Workerd ActorSqlite tranche 1) Started the second indexed suite
+  in source order with 16 passing Rust tests for initial alarms, atomic
+  multi-put rollback, alarm-plus-KV transactions, due/cleanup/retry behavior,
+  and transaction-aware handler re-arming. Added explicit alarm-handler
+  lifecycle state to celld: `getAlarm()` now returns null for the alarm being
+  handled, while a committed re-arm is visible and survives success/failure
+  cleanup; rolled-back re-arms no longer suppress cleanup. The full celld suite
+  passes on road-crib (70 tests).

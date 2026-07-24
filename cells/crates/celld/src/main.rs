@@ -188,10 +188,17 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                 Ok(CellJob::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let now = now_ms();
-                    if let Some(retry) = storage::due_alarm(&sc, now) {
+                    if let Some((scheduled_at, retry)) = storage::due_alarm_entry(&sc, now) {
+                        storage::begin_alarm_handler(&sc, scheduled_at);
                         match w.fire_alarm(&sc, retry, &rx) {
-                            Ok(()) => { info!(cell = %sc, "alarm fired"); storage::clear_alarm_if_due(&sc, now); }
-                            Err(e) => { warn!(%e, cell = %sc, "alarm failed; backing off"); storage::bump_alarm(&sc, now); }
+                            Ok(()) => {
+                                info!(cell = %sc, "alarm fired");
+                                storage::finish_alarm_handler(&sc, true, now);
+                            }
+                            Err(e) => {
+                                warn!(%e, cell = %sc, "alarm failed; backing off");
+                                storage::finish_alarm_handler(&sc, false, now);
+                            }
                         }
                     }
                 }

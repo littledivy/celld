@@ -57,11 +57,13 @@ rather than being executed directly.
   case-level skip reasons in
   [`../workerd-tests/cpp-ports/actor-cache-cases.md`](../workerd-tests/cpp-ports/actor-cache-cases.md).
   Run by `cargo test -p celld`.
-- [ ] `src/workerd/io/actor-sqlite-test.c++` (3,262 lines; 97 cases) —
-  SQLite-backed actor storage: transactional multi-operations, alarm
-  scheduling and deletion ordering, nested transaction rollback, confirmed
-  versus `allowUnconfirmed` writes, output-gate failure, `sync()`, and alarm
-  abandonment/retry behavior.
+- [ ] `src/workerd/io/actor-sqlite-test.c++` (3,262 lines; 97 cases) — port in
+  progress: the initial atomic-write and alarm-handler tranche has 16 passing
+  Rust tests. Case-level coverage, pending prerequisites, and Workerd-only
+  scheduler skips are tracked in
+  [`../workerd-tests/cpp-ports/actor-sqlite-cases.md`](../workerd-tests/cpp-ports/actor-sqlite-cases.md).
+  Remaining areas include persistence ordering, nested rollback,
+  `allowUnconfirmed`, output gates, `sync()`, and alarm abandonment.
 - [ ] `src/workerd/api/actor-state-test.c++` — V8 storage serialization version
   stability and compatibility with historical serialized values through V15.
 - [ ] `src/workerd/api/actor-state-iocontext-test.c++` — construction of actor
