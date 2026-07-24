@@ -5634,31 +5634,80 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       if (!globalThis.Blob) {
         globalThis.Blob = class Blob {
           constructor(parts = [], options = {}) {
-            this.type = String(options.type || "").toLowerCase();
-            this._bytes = [];
+            // size is assigned before type so both land in the order the
+            // inspect output below reports them.
+            if (options && options.endings !== undefined)
+              throw new Error(
+                "The 'endings' field on 'Options' is not implemented.");
+            this.size = 0;
+            // A type outside U+0020..U+007E is not a valid MIME type and is
+            // dropped rather than stored.
+            const rawType = String(options.type || "");
+            this.type = /^[\u0020-\u007e]*$/.test(rawType)
+              ? rawType.toLowerCase() : "";
+            // Two passes. First convert every part in order — string
+            // conversion runs user code (Symbol.toPrimitive), which may
+            // resize a backing buffer. Buffers and views are carried through
+            // as-is so a length-tracking view is measured *after* those side
+            // effects, matching Workerd. Then allocate once and copy.
+            //
+            // The previous shape pushed every byte into a plain array with a
+            // spread, costing roughly 8x the memory and exceeding the
+            // argument limit on multi-megabyte parts.
+            const sources = [];
             for (const part of parts) {
-              if (part instanceof Blob) {
-                this._bytes.push(...part._bytes);
-              } else if (part instanceof ArrayBuffer) {
-                this._bytes.push(...new Uint8Array(part));
-              } else if (ArrayBuffer.isView(part)) {
-                this._bytes.push(...new Uint8Array(part.buffer, part.byteOffset, part.byteLength));
-              } else {
-                this._bytes.push(...new TextEncoder().encode(String(part)));
-              }
+              if (part instanceof Blob) sources.push(part._bytes);
+              else if (part instanceof ArrayBuffer ||
+                       ArrayBuffer.isView(part)) sources.push(part);
+              else sources.push(new TextEncoder().encode(String(part)));
             }
-            this.size = this._bytes.length;
+            const chunks = sources.map((source) =>
+              source instanceof Uint8Array ? source
+                : source instanceof ArrayBuffer ? new Uint8Array(source)
+                  : new Uint8Array(
+                    source.buffer, source.byteOffset, source.byteLength));
+            let total = 0;
+            for (const chunk of chunks) total += chunk.byteLength;
+            const LIMIT = 134217728;
+            if (total > LIMIT)
+              throw new RangeError(
+                `Blob size ${total} exceeds limit ${LIMIT}`);
+            const bytes = new Uint8Array(total);
+            let offset = 0;
+            for (const chunk of chunks) {
+              bytes.set(chunk, offset);
+              offset += chunk.byteLength;
+            }
+            // Non-enumerable: the backing store is not part of the object's
+            // observable shape (inspect, JSON, spread).
+            Object.defineProperty(this, "_bytes", {
+              value: bytes, writable: true, configurable: true,
+            });
+            this.size = total;
           }
-          async arrayBuffer() { return Uint8Array.from(this._bytes).buffer; }
-          async bytes() { return Uint8Array.from(this._bytes); }
-          async text() { return new TextDecoder().decode(Uint8Array.from(this._bytes)); }
+          async arrayBuffer() { return this._bytes.slice().buffer; }
+          async bytes() { return this._bytes.slice(); }
+          async text() { return new TextDecoder().decode(this._bytes); }
+          stream() {
+            const bytes = this._bytes;
+            return new ReadableStream({
+              start(controller) {
+                if (bytes.byteLength) controller.enqueue(bytes.slice());
+                controller.close();
+              },
+            });
+          }
+          [Symbol.for("nodejs.util.inspect.custom")]() {
+            return `Blob { size: ${this.size}, type: '${this.type}' }`;
+          }
           slice(start = 0, end = this.size, type = "") {
             const norm = (n, fallback) => {
               n = n === undefined ? fallback : Number(n);
               return n < 0 ? Math.max(this.size + n, 0) : Math.min(n, this.size);
             };
             const a = norm(start, 0), b = norm(end, this.size);
-            return new Blob([Uint8Array.from(this._bytes.slice(a, Math.max(a, b)))], { type });
+            return new Blob(
+              [this._bytes.subarray(a, Math.max(a, b))], { type });
           }
           get [Symbol.toStringTag]() { return "Blob"; }
         };
@@ -5672,6 +5721,11 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             this.webkitRelativePath = "";
           }
           get [Symbol.toStringTag]() { return "File"; }
+          [Symbol.for("nodejs.util.inspect.custom")]() {
+            return `File { name: '${this.name}', ` +
+              `lastModified: ${this.lastModified}, size: ${this.size}, ` +
+              `type: '${this.type}' }`;
+          }
         };
       }
       if (!globalThis.FormData) {
@@ -6769,6 +6823,11 @@ const LAZY_MODULES: &[LazyModule] = &[
         source: include_str!("../prelude/node_test.js"),
     },
     LazyModule {
+        specs: &["util", "node:util", "util/types", "node:util/types"],
+        global: "__utilModule",
+        source: include_str!("../prelude/node_util.js"),
+    },
+    LazyModule {
         specs: &["events", "node:events"],
         global: "__eventsModule",
         source: include_str!("../prelude/node_events.js"),
@@ -6932,6 +6991,7 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>,
     }
     Ok(HttpResponse { status, body, stream, headers, ws })
 }
+
 
 
 
