@@ -53,6 +53,7 @@ const REAL_MODULES: &[&str] = &[
     "node:timers/promises",
     "node:test",
     "node:events",
+    "node:util",
 ];
 
 /// Some suites are shaped `export default { test() {…} }` rather than named
@@ -242,6 +243,16 @@ fn workerd_settimeout_suite_runs_through_raw_v8() {
 }
 
 const SETTIMEOUT_KNOWN_FAILURES: &[&str] = &[];
+
+#[test]
+fn workerd_blob_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("blob-test.js"));
+    check_suite(&results, BLOB_KNOWN_FAILURES);
+}
+
+/// `test2` fetches through `env.subrequest`; the harness runs suites with
+/// no service bindings. See `blob-cases.md`.
+const BLOB_KNOWN_FAILURES: &[&str] = &["test2"];
 
 /// `urlPattern*` need the `URLPattern` global, which Cells does not implement.
 /// `urlConstructorTests` runs the whole WPT URL corpus and stops at the first
