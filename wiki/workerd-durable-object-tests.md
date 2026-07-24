@@ -112,6 +112,14 @@ rather than being executed directly.
   fresh replacement. The implementation uses a native V8
   termination/output-gate path; see
   [`../tests/workerd/cpp-ports/server-lifecycle-cases.md`](../tests/workerd/cpp-ports/server-lifecycle-cases.md).
+  The three `ctx.id.name` cases now pass too: a unique id has no name, an
+  `idFromName()` name is recovered on the actor, and a name over 1024 UTF-8
+  bytes is dropped to `undefined` — matching production, which preserves the
+  name on the id only when `<= 1024` bytes (`server.c++`). This uncovered a
+  real divergence: Cells previously retained arbitrarily long names. The fix
+  drops the name at the dispatch seam (`get()` in `js.rs`) while the full name
+  still seeds the routing hash, so the caller-side id keeps it and dispatch
+  stays deterministic.
 - [ ] `src/workerd/io/worker-getexportedhandler-test.c++` — rejecting Durable
   Object classes and missing entrypoints when resolving ordinary exported
   handlers through static and dynamic dispatch.

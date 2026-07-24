@@ -663,6 +663,40 @@ export class RuntimeStorageDO {
     throw 1;
   }
 
+  reportName() {
+    return String(this.ctx.id.name);
+  }
+
+  // Deterministic scopes the harness must route before exerciseIdName. The
+  // "unnamed" probe reuses a named hash via idFromString (which carries no
+  // name), standing in for newUniqueId without a random scope.
+  idNameTargets() {
+    const ns = this.env.NS;
+    return [
+      ns.idFromName("id-name-unnamed-probe").toString(),
+      ns.idFromName("retained-name-123").toString(),
+      ns.idFromName("a".repeat(1025)).toString(),
+    ];
+  }
+
+  async exerciseIdName() {
+    const ns = this.env.NS;
+    const longName = "a".repeat(1025);
+    const unnamed = ns.idFromString(
+      ns.idFromName("id-name-unnamed-probe").toString(),
+    );
+    return {
+      unique: await ns.get(unnamed).reportName(),
+      short: await ns.get(ns.idFromName("retained-name-123")).reportName(),
+      long: await ns.get(ns.idFromName(longName)).reportName(),
+      // The caller-side id keeps its name even when the actor drops it.
+      callerLongName: ns.idFromName(longName).name.length,
+      longRoutesStably:
+        ns.idFromName(longName).toString() ===
+          ns.idFromName(longName).toString(),
+    };
+  }
+
   async exerciseKv() {
     const storage = this.ctx.storage;
 

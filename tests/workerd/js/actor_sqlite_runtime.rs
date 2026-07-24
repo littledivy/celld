@@ -333,6 +333,53 @@ fn workerd_importable_exports_surface_runs_through_raw_v8() {
 }
 
 #[test]
+fn workerd_ctx_id_name_recovery_runs_through_raw_v8() {
+    // server-test.c++ ctx.id.name cases: a unique id has no name; an
+    // idFromName() name <= 1024 bytes is recovered on the actor as
+    // ctx.id.name; a name > 1024 bytes is dropped (undefined) — matching
+    // production, which "preserve[s] the name on the id, but only if it's
+    // <= 1024 bytes" (server.c++). The full name still seeds the routing
+    // hash, so the caller-side id keeps it and dispatch stays deterministic.
+    install_test_routes();
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+    // Discover the three deterministic target scopes and route each one
+    // specifically — a shared "*" route would clobber the concurrent
+    // exerciseStub test.
+    let targets = rpc(&mut worker, &database.scope, "idNameTargets");
+    let scopes: Vec<String> = targets
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| format!("RuntimeStorageDO:{}", id.as_str().unwrap()))
+        .collect();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    {
+        let mut routes = test_routes().lock().unwrap();
+        for scope in &scopes {
+            routes.insert(scope.clone(), sender.clone());
+        }
+    }
+
+    assert_eq!(
+        rpc_with_receiver(&mut worker, &database.scope, "exerciseIdName", &receiver),
+        json!({
+            "unique": "undefined",
+            "short": "retained-name-123",
+            "long": "undefined",
+            "callerLongName": 1025,
+            "longRoutesStably": true,
+        }),
+    );
+
+    drop(receiver);
+    let mut routes = test_routes().lock().unwrap();
+    for scope in &scopes {
+        routes.remove(scope);
+    }
+}
+
+#[test]
 fn workerd_sync_kv_contract_runs_through_raw_v8() {
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);

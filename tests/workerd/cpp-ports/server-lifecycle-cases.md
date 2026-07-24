@@ -26,3 +26,24 @@ current async storage surface commits native writes synchronously. The port
 must pair V8 execution termination with an output-gate/pending-write mechanism;
 it must not add per-write undo reads or hold a SQLite write transaction across
 external awaits.
+
+## `ctx.id.name` recovery
+
+From `server-test.c++`: "Durable Objects keep ctx.id.name undefined for unique
+IDs" / "retain ctx.id.name for short names" / "drop ctx.id.name for long
+names". Translated as `RuntimeStorageDO.exerciseIdName` /
+`workerd_ctx_id_name_recovery_runs_through_raw_v8`.
+
+- [x] a `newUniqueId()` actor observes `ctx.id.name === undefined` (probed
+  deterministically via `idFromString`, which carries no name).
+- [x] an `idFromName(name)` name with `<= 1024` UTF-8 bytes is recovered on the
+  actor as `ctx.id.name`.
+- [x] a name over 1024 UTF-8 bytes is dropped so `ctx.id.name` is `undefined`,
+  while the caller-side id keeps the full name and routes deterministically.
+
+Fix: `server.c++` "preserve[s] the name on the id, but only if it's <= 1024
+bytes"; Cells previously retained arbitrarily long names. The name is now
+dropped at the dispatch seam (`get()` in `js.rs`) — the full name still seeds
+the routing hash, so only `ctx.id.name` changes. Short names skip the byte
+count (`< 256` chars is always `<= 1020` bytes) to keep the hot path
+allocation-free.
