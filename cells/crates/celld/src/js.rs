@@ -5379,47 +5379,174 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       };
       if (!globalThis.Event) {
         globalThis.Event = class Event {
+          // Private fields: stored in the object itself, so an Event costs no
+          // side allocation and no defineProperty call at construction. The
+          // public members are accessors because the DOM standard makes them
+          // read-only; EventTarget drives them through _begin/_end.
+          #type; #bubbles; #cancelable; #composed;
+          #defaultPrevented = false;
+          #eventPhase = 0;
+          #target; #currentTarget; #path;
+          #stop = false; #stopImmediate = false; #dispatching = false;
           constructor(type, init = {}) {
-            this.type = String(type);
-            this.bubbles = !!init.bubbles;
-            this.cancelable = !!init.cancelable;
-            this.composed = !!init.composed;
-            this.defaultPrevented = false;
-            this.target = null;
-            this.currentTarget = null;
+            if (arguments.length === 0)
+              throw new TypeError(
+                "Failed to construct 'Event': 1 argument required, but only " +
+                "0 present.");
+            if (init !== undefined && init !== null &&
+                typeof init !== "object")
+              throw new TypeError(
+                "Failed to construct 'Event': The provided value is not of " +
+                "type 'EventInit'.");
+            const options = init || {};
+            // Template interpolation, not String(): it must throw for a
+            // Symbol, which String() would happily format.
+            this.#type = `${type}`;
+            this.#bubbles = !!options.bubbles;
+            this.#cancelable = !!options.cancelable;
+            this.#composed = !!options.composed;
           }
-          preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
-          stopPropagation() {}
-          stopImmediatePropagation() {}
+          get type() { return this.#type; }
+          get bubbles() { return this.#bubbles; }
+          get cancelable() { return this.#cancelable; }
+          get composed() { return this.#composed; }
+          get defaultPrevented() { return this.#defaultPrevented; }
+          get eventPhase() { return this.#eventPhase; }
+          get target() { return this.#target; }
+          get currentTarget() { return this.#currentTarget; }
+          get isTrusted() { return false; }
+          get timeStamp() { return 0; }
+          get returnValue() { return !this.#defaultPrevented; }
+          // The one writable member, per the DOM standard.
+          get cancelBubble() { return this.#stop; }
+          set cancelBubble(value) { if (value) this.#stop = true; }
+          composedPath() { return this.#path ? this.#path.slice() : []; }
+          preventDefault() {
+            if (this.#cancelable) this.#defaultPrevented = true;
+          }
+          stopPropagation() { this.#stop = true; }
+          stopImmediatePropagation() {
+            this.#stop = true;
+            this.#stopImmediate = true;
+          }
+          // Internal dispatch hooks used by EventTarget.
+          get _dispatching() { return this.#dispatching; }
+          get _stopImmediate() { return this.#stopImmediate; }
+          _begin(target) {
+            this.#dispatching = true;
+            this.#target = target;
+            this.#currentTarget = target;
+            this.#eventPhase = 2; // AT_TARGET
+            this.#path = [target];
+            this.#stop = false;
+            this.#stopImmediate = false;
+          }
+          // Workerd leaves currentTarget set after dispatch (the DOM standard
+          // nulls it); only the phase is reset.
+          _end() {
+            this.#eventPhase = 0;
+            this.#dispatching = false;
+          }
+        };
+        {
+          const phases = {
+            NONE: 0, CAPTURING_PHASE: 1, AT_TARGET: 2, BUBBLING_PHASE: 3,
+          };
+          for (const [name, value] of Object.entries(phases)) {
+            const d = { value, writable: false, enumerable: true,
+              configurable: false };
+            Object.defineProperty(globalThis.Event, name, d);
+            Object.defineProperty(globalThis.Event.prototype, name, d);
+          }
+        }
+      }
+      if (!globalThis.CustomEvent) {
+        globalThis.CustomEvent = class CustomEvent extends Event {
+          constructor(type, init = {}) {
+            super(type, init);
+            this.detail = init.detail === undefined ? null : init.detail;
+          }
+        };
+      }
+      if (!globalThis.ExtendableEvent) {
+        // Exists as a type but is not constructable from user code.
+        globalThis.ExtendableEvent = class ExtendableEvent extends Event {
+          constructor() {
+            throw new TypeError("Illegal constructor");
+          }
         };
       }
       if (!globalThis.EventTarget) {
         globalThis.EventTarget = class EventTarget {
           constructor() { this._listeners = new Map(); }
           addEventListener(type, callback, options = {}) {
-            if (!callback) return;
-            const list = this._listeners.get(String(type)) || [];
-            list.push({ callback, once: !!(typeof options === "object" && options.once) });
-            this._listeners.set(String(type), list);
+            if (callback === null || callback === undefined) return;
+            if (typeof callback !== "function" &&
+                typeof callback.handleEvent !== "function")
+              throw new TypeError(
+                "Failed to execute 'addEventListener' on 'EventTarget': " +
+                "parameter 2 is not of type 'EventListener'.");
+            const object = typeof options === "object" && options !== null;
+            // Capture and passive are accepted for portability but must be
+            // false: Cells dispatches only at the target, so honouring them
+            // would silently change ordering.
+            if (object ? options.capture || options.passive : !!options)
+              throw new TypeError(
+                "Cells does not support the 'capture' or 'passive' options " +
+                "on addEventListener().");
+            const signal = object ? options.signal : undefined;
+            if (signal && signal.aborted) return;
+            const key = String(type);
+            const list = this._listeners.get(key) || [];
+            if (list.some((e) => e.callback === callback)) return;
+            list.push({ callback, once: object && !!options.once });
+            this._listeners.set(key, list);
+            if (signal)
+              signal.addEventListener("abort", () =>
+                this.removeEventListener(key, callback), { once: true });
           }
-          removeEventListener(type, callback) {
+          removeEventListener(type, callback, options = {}) {
+            const object = typeof options === "object" && options !== null;
+            if (object ? options.capture : !!options)
+              throw new TypeError(
+                "Cells does not support the 'capture' option on " +
+                "removeEventListener().");
             const list = this._listeners.get(String(type));
-            if (list) this._listeners.set(String(type), list.filter((x) => x.callback !== callback));
+            if (!list) return;
+            const index = list.findIndex((e) => e.callback === callback);
+            if (index >= 0) list.splice(index, 1);
           }
           dispatchEvent(event) {
-            if (!(event instanceof Event)) throw new TypeError("argument is not an Event");
-            event.target = event.currentTarget = this;
-            const list = (this._listeners.get(event.type) || []).slice();
-            for (const item of list) {
-              if (item.once) this.removeEventListener(event.type, item.callback);
-              if (typeof item.callback === "function") item.callback.call(this, event);
+            if (!(event instanceof Event))
+              throw new TypeError("argument is not an Event");
+            if (event._dispatching)
+              throw new DOMException(
+                "The event is already being dispatched.",
+                "InvalidStateError");
+            event._begin(this);
+            // Copy: a listener may add or remove listeners mid-dispatch.
+            for (const item of (this._listeners.get(event.type) || []).slice()) {
+              if (event._stopImmediate) break;
+              if (item.once)
+                this.removeEventListener(event.type, item.callback);
+              if (typeof item.callback === "function")
+                item.callback.call(this, event);
               else item.callback.handleEvent(event);
             }
             const handler = this["on" + event.type];
-            if (typeof handler === "function") handler.call(this, event);
+            if (!event._stopImmediate && typeof handler === "function")
+              handler.call(this, event);
+            event._end();
             return !event.defaultPrevented;
           }
         };
+      }
+      // The global scope is itself an EventTarget.
+      if (typeof globalThis.addEventListener !== "function") {
+        const globalTarget = new EventTarget();
+        for (const name of
+          ["addEventListener", "removeEventListener", "dispatchEvent"])
+          globalThis[name] = globalTarget[name].bind(globalTarget);
       }
       if (!globalThis.MessageEvent) {
         globalThis.MessageEvent = class MessageEvent extends Event {
@@ -6609,43 +6736,77 @@ fn scan_external_imports(src: &str)
 /// A stub ES module for `spec`. `cloudflare:workers` binds the real DO base
 /// class from the harness; every other builtin routes to a pass-through proxy
 /// so evaluation never crashes on an unsupported node/cf API.
+/// A module Cells really implements in JS. Its source is injected into the
+/// generated stub module, and `register_stubs` only builds stubs for
+/// specifiers a bundle actually imports — so an isolate that never imports it
+/// pays nothing at load. `global` is what the source defines and doubles as
+/// the redefinition guard when a bundle imports several aliases.
+struct LazyModule {
+    specs: &'static [&'static str],
+    global: &'static str,
+    source: &'static str,
+}
+
+const LAZY_MODULES: &[LazyModule] = &[
+    LazyModule {
+        specs: &["assert", "node:assert"],
+        global: "__assertModule",
+        source: include_str!("../prelude/node_assert.js"),
+    },
+    LazyModule {
+        specs: &["assert/strict", "node:assert/strict"],
+        global: "__assertStrictModule",
+        source: include_str!("../prelude/node_assert.js"),
+    },
+    LazyModule {
+        specs: &["timers/promises", "node:timers/promises"],
+        global: "__timersPromises",
+        source: include_str!("../prelude/node_timers.js"),
+    },
+    LazyModule {
+        specs: &["test", "node:test", "node:test/reporters"],
+        global: "__nodeTest",
+        source: include_str!("../prelude/node_test.js"),
+    },
+    LazyModule {
+        specs: &["events", "node:events"],
+        global: "__eventsModule",
+        source: include_str!("../prelude/node_events.js"),
+    },
+];
+
+/// Globals already installed by the prelude/harness for partially supported
+/// builtins. These cost every isolate, so new modules belong in
+/// `LAZY_MODULES` instead.
+fn eager_module_global(spec: &str) -> Option<&'static str> {
+    Some(match spec {
+        "fs" | "node:fs" | "fs/promises" | "node:fs/promises" => "globalThis.__fs",
+        "async_hooks" | "node:async_hooks" => "globalThis.__asyncHooks",
+        "buffer" | "node:buffer" => "globalThis.__buffer",
+        "crypto" | "node:crypto" => "globalThis.__cryptoModule",
+        "zlib" | "node:zlib" => "globalThis.__zlibModule",
+        _ => return None,
+    })
+}
+
 fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String {
     let cf = spec == "cloudflare:workers";
-    let fs = matches!(spec, "fs" | "node:fs" | "fs/promises" | "node:fs/promises");
-    let async_hooks = matches!(spec, "async_hooks" | "node:async_hooks");
-    let buffer = matches!(spec, "buffer" | "node:buffer");
-    let crypto = matches!(spec, "crypto" | "node:crypto");
-    let zlib = matches!(spec, "zlib" | "node:zlib");
-    let assert = matches!(spec, "assert" | "node:assert");
-    let assert_strict =
-        matches!(spec, "assert/strict" | "node:assert/strict");
+    let lazy = LAZY_MODULES.iter().find(|m| m.specs.contains(&spec));
+    let eager = eager_module_global(spec);
     let base = if cf {
-        "globalThis.__cf"
-    } else if fs {
-        "globalThis.__fs"
-    } else if async_hooks {
-        "globalThis.__asyncHooks"
-    } else if buffer {
-        "globalThis.__buffer"
-    } else if crypto {
-        "globalThis.__cryptoModule"
-    } else if zlib {
-        "globalThis.__zlibModule"
-    } else if assert {
-        "globalThis.__assertModule"
-    } else if assert_strict {
-        "globalThis.__assertStrictModule"
+        "globalThis.__cf".to_string()
+    } else if let Some(m) = lazy {
+        format!("globalThis.{}", m.global)
+    } else if let Some(global) = eager {
+        global.to_string()
     } else {
-        "globalThis.__nodeStub"
+        "globalThis.__nodeStub".to_string()
     };
+    let real = cf || lazy.is_some() || eager.is_some();
     let mut out = String::new();
-    // `node:assert` is a real implementation rather than a stub, but most
-    // bundles never import it. Emit it into the stub module — which is only
-    // generated for specifiers the bundle actually imports — instead of the
-    // global prelude, which every isolate pays for at load.
-    if assert || assert_strict {
-        out.push_str("if (!globalThis.__assertModule) {\n");
-        out.push_str(include_str!("../prelude/node_assert.js"));
+    if let Some(m) = lazy {
+        out.push_str(&format!("if (!globalThis.{}) {{\n", m.global));
+        out.push_str(m.source);
         out.push_str("}\n");
     }
     for n in names {
@@ -6653,9 +6814,7 @@ fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String
             out.push_str(&format!("export default {base};\n"));
         } else if cf && matches!(n.as_str(), "DurableObject" | "RpcTarget" | "env" | "exports") {
             out.push_str(&format!("export const {n} = globalThis.__cf.{n};\n"));
-        } else if cf || fs || async_hooks || buffer || crypto || zlib || assert
-            || assert_strict
-        {
+        } else if real {
             out.push_str(&format!("export const {n} = {base}.{n};\n"));
         } else {
             out.push_str(&format!("export const {n} = globalThis.__nodeStub;\n"));
@@ -6773,6 +6932,7 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>,
     }
     Ok(HttpResponse { status, body, stream, headers, ws })
 }
+
 
 
 
