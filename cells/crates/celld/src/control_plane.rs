@@ -511,34 +511,7 @@ async fn presence_session(
     owned_cells: &AtomicUsize,
     lease_manager: &crate::ownership::NodeLeaseManager,
 ) -> anyhow::Result<()> {
-    let token = config
-        .installation_token
-        .as_deref()
-        .context("managed installation has no token")?;
-    let mut url = url::Url::parse(&config.control_url)?;
-    url.set_scheme(if url.scheme() == "https" { "wss" } else { "ws" })
-        .map_err(|_| anyhow!("invalid Managed Control Plane WebSocket scheme"))?;
-    url.set_path("/api/agent/presence");
-    url.query_pairs_mut()
-        .append_pair("node_session_id", node_session_id)
-        .append_pair("advertise", advertise)
-        .append_pair("listen", listen);
-    let host = match url.port() {
-        Some(port) => format!(
-            "{}:{port}",
-            url.host_str().context("control URL has no host")?
-        ),
-        None => url
-            .host_str()
-            .context("control URL has no host")?
-            .to_string(),
-    };
-    let request = tokio_tungstenite::tungstenite::http::Request::builder()
-        .uri(url.as_str())
-        .header("Authorization", format!("Bearer {token}"))
-        .header("X-Cells-Version", env!("CARGO_PKG_VERSION"))
-        .header("Host", host)
-        .body(())?;
+    let request = presence_request(config, node_session_id, advertise, listen)?;
     let (mut socket, _) = tokio_tungstenite::connect_async(request)
         .await
         .context("connect Managed Control Plane presence")?;
@@ -603,6 +576,39 @@ async fn presence_session(
             }
         }
     }
+}
+
+fn presence_request(
+    config: &CloudConfig,
+    node_session_id: &str,
+    advertise: &str,
+    listen: &str,
+) -> anyhow::Result<tokio_tungstenite::tungstenite::http::Request<()>> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue, AUTHORIZATION};
+
+    let token = config
+        .installation_token
+        .as_deref()
+        .context("managed installation has no token")?;
+    let mut url = url::Url::parse(&config.control_url)?;
+    url.set_scheme(if url.scheme() == "https" { "wss" } else { "ws" })
+        .map_err(|_| anyhow!("invalid Managed Control Plane WebSocket scheme"))?;
+    url.set_path("/api/agent/presence");
+    url.query_pairs_mut()
+        .append_pair("node_session_id", node_session_id)
+        .append_pair("advertise", advertise)
+        .append_pair("listen", listen);
+    let mut request = url.as_str().into_client_request()?;
+    request.headers_mut().insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {token}"))?,
+    );
+    request.headers_mut().insert(
+        HeaderName::from_static("x-cells-version"),
+        HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
+    Ok(request)
 }
 
 pub fn start_deploy_agent(s3: S3Client, bucket: String, runtime_ready: Arc<AtomicBool>) -> bool {
@@ -1398,7 +1404,7 @@ fn print_disconnect_help() {
 #[cfg(test)]
 mod tests {
     use super::{
-        disconnect_at_path, normalized_control_url, refresh_credentials_at_path,
+        disconnect_at_path, normalized_control_url, presence_request, refresh_credentials_at_path,
         try_acquire_enrollment_lock, validate_environment, CloudConfig, ManagedStorageConfig,
     };
     use axum::http::{HeaderMap, StatusCode};
@@ -1414,6 +1420,53 @@ mod tests {
         assert!(validate_environment("preview-12").is_ok());
         assert!(validate_environment("Production").is_err());
         assert!(validate_environment("../prod").is_err());
+    }
+
+    #[test]
+    fn presence_request_contains_a_complete_websocket_handshake() {
+        use tokio_tungstenite::tungstenite::http::header::{
+            AUTHORIZATION, CONNECTION, HOST, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE,
+        };
+
+        let config = CloudConfig {
+            version: super::installation_schema_version(),
+            installation_id: "inst_presence_request".to_string(),
+            installation_token: Some("presence-control-token".to_string()),
+            credential_version: 1,
+            fleet_id: Some("fleet-presence".to_string()),
+            environment_id: Some("environment-presence".to_string()),
+            control_url: "https://celld.dev".to_string(),
+            environment: "prod".to_string(),
+            script_name: Some("hello".to_string()),
+            storage: None,
+            credential_handoff_id: None,
+            previous_credential: None,
+            pending_claim: None,
+        };
+        let request = presence_request(
+            &config,
+            "node-session-123",
+            "127.0.0.1:8080",
+            "127.0.0.1:8080",
+        )
+        .unwrap();
+        assert_eq!(request.uri().scheme_str(), Some("wss"));
+        assert_eq!(request.uri().path(), "/api/agent/presence");
+        assert!(request
+            .uri()
+            .query()
+            .unwrap()
+            .contains("node_session_id=node-session-123"));
+        assert_eq!(request.headers()[HOST], "celld.dev");
+        assert_eq!(request.headers()[CONNECTION], "Upgrade");
+        assert_eq!(request.headers()[UPGRADE], "websocket");
+        assert_eq!(request.headers()[SEC_WEBSOCKET_VERSION], "13");
+        assert!(!request.headers()[SEC_WEBSOCKET_KEY].is_empty());
+        assert_eq!(
+            request.headers()[AUTHORIZATION],
+            "Bearer presence-control-token"
+        );
+        assert!(request.headers().contains_key("x-cells-version"));
     }
 
     #[test]
