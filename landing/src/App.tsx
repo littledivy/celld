@@ -160,7 +160,10 @@ const ramPerCellUSD = SPEC.boxUSD / cellsPerBox;
 const SEC_MO = 2_592_000; // 30-day month, seconds
 const leasePerNodeUSD = SEC_MO / SPEC.leaseSecs / 1000 * SPEC.s3PutPer1k;
 // n = resident cells — the only ones you pay for (idle cells hibernate ~free).
-const DOc = (n: number) => Math.max(1, (n - SPEC.doFreeCellMo) * SPEC.doPerCellMo);
+// DO is a straight $4.15/cell-mo marginal line. Its free tier (~1.2 resident
+// cell-months) is too small to plot on a 1–100k axis, and $0 has no place on a
+// log scale, so it lives in the caption rather than as a bend in the line.
+const DOc = (n: number) => n * SPEC.doPerCellMo;
 // Cells self-hosted: boxes (≥1) + the two S3 costs that scale with the fleet —
 // bucket storage and the per-node lease. Per-write request cost is workload-
 // driven (wiki/idle-economics.md) and deliberately excluded. Control-plane fee
@@ -223,7 +226,7 @@ function CostChart() {
           ))}
           <rect className="g-frame" x={CH.L} y={CH.T} width={CH.W} height={CH.H} />
           <line className="x-line" x1={clx(crossN)} y1={CH.T} x2={clx(crossN)} y2={CH.T + CH.H} />
-          <text className="reg-lbl" x={clx(crossN) + 5} y={CH.T + CH.H - 9}>◄ DO free tier</text>
+          <text className="reg-lbl" x={clx(crossN) + 5} y={CH.T + CH.H - 9}>◄ DO cheaper</text>
           <polyline className="c-do" points={poly(sampleLine(DOc))} />
           <polyline className="c-cellscp" points={poly(sampleLine(CEcp))} />
           <polyline className="c-cells" points={poly(sampleLine(CEc))} />
@@ -264,10 +267,13 @@ function CostChart() {
         <span><i className="cells" />Cells (self-hosted)</span>
         <span><i className="cellscp" />Cells + control plane</span>
       </div>
-      <p className="dfoot">Cells includes box, S3 storage, and per-node
-        coordination. Per-write request cost depends on your workload and isn't
-        shown. Idle cells hibernate to bytes; the comparison is resident cells,
-        where DO meters and self-hosting doesn't.</p>
+      <p className="dfoot">DO is billed at $4.15 per resident cell-month
+        (128 MB × wall-clock); its free tier of ~1 resident cell is too small to
+        plot and isn't shown. Cells includes box, S3 storage, and per-node
+        coordination;
+        per-write request cost depends on your workload and isn't shown. Idle
+        cells hibernate to bytes — the comparison is resident cells, where DO
+        meters and self-hosting doesn't.</p>
     </div>
   );
 }
@@ -378,37 +384,44 @@ const tiers = [
   },
 ];
 
-// Split by evidence so "MEASURED" means it. Ratings are the guarantees; measured
-// rows are from p0/RESULTS.md + P0C-FENCING.md; predicted rows carry tolerances.
-// DENSITY: RSS per active cell MEASURED at ~4 MB (ry, 2026-07, still optimising)
-// → ~1,500 resident cells / 8 GB box. Desirable and grounded — we sell the target
-// product, so this is the number the whole page (incl. the cost chart) uses.
-// Fleet RSS from the measured per-cell slope. No fixed base term — celld's idle
-// RSS isn't measured yet, and it's noise against 1k+ cells anyway.
-const rssAt = (n: number) => n * SPEC.rssMB;
-const gb = (mb: number) => String(Math.round(mb >= 1024 ? mb / 1024 : mb));
-const gbUnit = (mb: number) => mb >= 1024 ? "GB" : "MB";
-
+// Ordered by what explains the product, not by what's easiest to measure:
+// density (why it's cheap), then durability (why it's reliable), then scale, and
+// only last the hello-world perf numbers — table stakes, not the pitch.
+// Each group still names its evidence class so "MEASURED" means it: density
+// slope + durability rows are from p0/RESULTS.md + P0C-FENCING.md; the fleet
+// extrapolation and hibernation target are predicted. DENSITY: RSS per active
+// cell MEASURED ~4 MB (ry, 2026-07) → ~1,500 resident cells / 8 GB box, the
+// number the cost chart also uses.
 const KEYCHAR: { g: string; rows: [string, string, string][] }[] = [
   {
-    g: "Measured — hello-world cell, 2 vCPU / 8 GB", rows: [
-      ["celld binary, one static file", String(SPEC.binaryMB), "MB"],
-      ["Throughput, one cell / one JS thread", commas(SPEC.rps), "req/s"],
-      ["Request latency, p99", SPEC.p99ms.toFixed(2), "ms"],
-      ["Wake a hibernated isolate", String(SPEC.wakeMs), "ms"],
-    ],
-  },
-  {
-    g: "Memory — measured slope, extrapolated fleet", rows: [
-      ["RAM per active cell", String(SPEC.rssMB), "MB"],
-      ["Resident RSS, 1,000 cells", gb(rssAt(1000)), gbUnit(rssAt(1000))],
-      ["Resident RSS, 10,000 cells", gb(rssAt(10000)), gbUnit(rssAt(10000))],
+    g: "Density — measured slope, extrapolated fleet", rows: [
+      ["RAM per resident cell", String(SPEC.rssMB), "MB"],
       [`Resident cells / ${SPEC.boxRamGB} GB box`, `~${cellsPerBoxLabel}`, "cells"],
     ],
   },
   {
+    // §4 fencing harness: one-writer holds at 500-way (5,500 attempts, 0
+    // violations); RPO 0 to 1,387 rows/s; restore 62 MB / 11 LTX objs in 1.35s.
+    g: "Measured — durability under fault injection", rows: [
+      ["Writers per cell, guaranteed", "1", ""],
+      ["Committed writes lost, hard kill", "0", "rows"],
+      ["Restore a 62 MB cell from bucket", "1.35", "s"],
+    ],
+  },
+  {
     g: "Predicted — tolerance stated", rows: [
+      ["Hibernated cells / node, disk-bound", "~10k", "cells"],
       ["Failover, lease TTL + restore", `~${SPEC.failoverS}`, "s"],
+    ],
+  },
+  {
+    g: "Measured — hello-world cell, 2 vCPU / 8 GB", rows: [
+      ["Single static binary, no deps", String(SPEC.binaryMB), "MB"],
+      ["Throughput, one cell / one JS thread", commas(SPEC.rps), "req/s"],
+      ["Request latency, p50", SPEC.p50ms.toFixed(2), "ms"],
+      ["Request latency, p99", SPEC.p99ms.toFixed(2), "ms"],
+      ["Wake a hibernated cell", String(SPEC.wakeMs), "ms"],
+      ["Dispatch floor, Rust→V8→Rust", String(SPEC.dispatchUs), "µs"],
     ],
   },
 ];
