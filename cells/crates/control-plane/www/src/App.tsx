@@ -288,7 +288,7 @@ const tiers = [
 ];
 
 // Split by evidence so "MEASURED" means it. Ratings are the guarantees; measured
-// rows are from p0/RESULTS.md + P0C-FENCING.md; predicted rows carry tolerances.
+// Measured rows come from the runtime validation corpus; predicted rows carry tolerances.
 // DENSITY: RSS per active cell MEASURED at ~4 MB (ry, 2026-07, still optimising)
 // → ~1,500 resident cells / 8 GB box. Desirable and grounded — we sell the target
 // product, so this is the number the whole page (incl. the cost chart) uses.

@@ -7,7 +7,4 @@ old-v1/data/llm-chat.localhost/prod.env
 
 **/.claude/settings.local.json
 
-# p0 harness local artifacts
-p0/**/work/
-p0/**/results/
 **/target/

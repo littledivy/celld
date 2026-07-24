@@ -117,8 +117,7 @@ pub enum CellJob {
     },
     /// Run the worker's `export default fetch` INSIDE this cell isolate. When
     /// the worker routes `env.NS.get(id)` to a scope this isolate owns, the DO
-    /// call resolves in-isolate (no `__do_call` host hop). The dispatch fast
-    /// path for local cells (see p0/DO-DISPATCH-RESEARCH.md).
+    /// call resolves in-isolate, avoiding the `__do_call` host round trip.
     WorkerFetch {
         url: String,
         method: String,
