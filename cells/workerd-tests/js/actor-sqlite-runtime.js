@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Derived from the storage behaviors exercised by Cloudflare Workerd:
+//   src/workerd/io/actor-sqlite-test.c++
+//   src/workerd/api/tests/actor-kv-test.js
+//   commit 191a27f941300dd8956f2afeb66c10a651108c0b
+
+export class RuntimeStorageDO {
+  constructor(ctx) {
+    this.ctx = ctx;
+  }
+
+  async exerciseKv() {
+    const storage = this.ctx.storage;
+
+    await storage.put("single", "one");
+    const single = await storage.get("single");
+    const firstDelete = await storage.delete("single");
+    const secondDelete = await storage.delete("single");
+
+    await storage.put({ c: 3, a: 1, b: 2, pre1: 11, pre2: 12, z: 26 });
+    const many = Array.from(await storage.get(["c", "missing", "a"]));
+    const deleted = await storage.delete(["a", "missing"]);
+    const forward = Array.from(await storage.list({
+      start: "b",
+      end: "z",
+      limit: 2,
+    }));
+    const reverse = Array.from(await storage.list({
+      start: "b",
+      end: "z",
+      reverse: true,
+      limit: 2,
+    }));
+    const prefix = Array.from(await storage.list({ prefix: "pre" }));
+    await storage.sync();
+
+    return {
+      single,
+      firstDelete,
+      secondDelete,
+      many,
+      deleted,
+      forward,
+      reverse,
+      prefix,
+    };
+  }
+
+  async exerciseNestedTransactions() {
+    const storage = this.ctx.storage;
+
+    await storage.transaction(async (outer) => {
+      await outer.put("outer", 1);
+      await outer.transaction(async (inner) => {
+        await inner.put("nested", 2);
+      });
+      try {
+        await outer.transaction(async (inner) => {
+          await inner.put("rolledBack", 3);
+          throw new Error("roll back child");
+        });
+      } catch (error) {
+        if (error.message !== "roll back child") throw error;
+      }
+      await outer.put("after", 4);
+    });
+
+    return {
+      outer: await storage.get("outer"),
+      nested: await storage.get("nested"),
+      rolledBack: await storage.get("rolledBack"),
+      after: await storage.get("after"),
+    };
+  }
+
+  async exerciseBatchAtomicityInsideTransaction() {
+    const storage = this.ctx.storage;
+    storage.sql.exec(`
+      CREATE TRIGGER reject_bad_runtime_key
+      BEFORE INSERT ON kv WHEN NEW.k='bad'
+      BEGIN SELECT RAISE(ABORT, 'rejected runtime test key'); END;
+    `);
+    await storage.put({
+      goodDelete: "must stay",
+      badDelete: "must stay",
+    });
+    storage.sql.exec(`
+      CREATE TRIGGER reject_bad_runtime_delete
+      BEFORE DELETE ON kv WHEN OLD.k='badDelete'
+      BEGIN SELECT RAISE(ABORT, 'rejected runtime test delete'); END;
+    `);
+    let threw = false;
+    let deleteThrew = false;
+    await storage.transaction(async (transaction) => {
+      try {
+        await transaction.put({
+          good: "must roll back",
+          bad: "must fail",
+        });
+      } catch {
+        threw = true;
+      }
+      try {
+        await transaction.delete(["goodDelete", "badDelete"]);
+      } catch {
+        deleteThrew = true;
+      }
+      await transaction.put("after", "kept");
+    });
+    return {
+      threw,
+      deleteThrew,
+      good: (await storage.get("good")) ?? null,
+      bad: (await storage.get("bad")) ?? null,
+      goodDelete: await storage.get("goodDelete"),
+      badDelete: await storage.get("badDelete"),
+      after: await storage.get("after"),
+    };
+  }
+
+  async exerciseDeleteAll() {
+    const storage = this.ctx.storage;
+    await storage.put("discarded", 1);
+    await storage.setAlarm(123456);
+    await storage.deleteAll();
+    return {
+      value: await storage.get("discarded"),
+      alarm: await storage.getAlarm(),
+    };
+  }
+
+  async exerciseRepeatedDeleteAllWithoutAlarm() {
+    const storage = this.ctx.storage;
+    await storage.deleteAlarm();
+    await storage.put("discarded", 1);
+    await storage.deleteAll();
+    await storage.deleteAll();
+    return {
+      value: await storage.get("discarded"),
+      alarm: await storage.getAlarm(),
+    };
+  }
+
+  async deleteAllDuringAlarm() {
+    const storage = this.ctx.storage;
+    await storage.put("discardedDuringAlarm", 1);
+    await storage.deleteAll();
+    return {
+      value: await storage.get("discardedDuringAlarm"),
+      alarm: await storage.getAlarm(),
+    };
+  }
+
+  async exerciseAlarmTransactions() {
+    const storage = this.ctx.storage;
+    await storage.setAlarm(2000);
+    try {
+      await storage.transaction(async (transaction) => {
+        await transaction.setAlarm(1000);
+        throw new Error("roll back alarm");
+      });
+    } catch (error) {
+      if (error.message !== "roll back alarm") throw error;
+    }
+    const rolledBack = await storage.getAlarm();
+
+    let nestedRollback;
+    await storage.transaction(async (outer) => {
+      await outer.setAlarm(3000);
+      try {
+        await outer.transaction(async (inner) => {
+          await inner.setAlarm(4000);
+          throw new Error("roll back nested alarm");
+        });
+      } catch (error) {
+        if (error.message !== "roll back nested alarm") throw error;
+      }
+      nestedRollback = await outer.getAlarm();
+    });
+
+    return {
+      rolledBack,
+      nestedRollback,
+      committed: await storage.getAlarm(),
+    };
+  }
+
+  async exerciseDeferredAlarmTransactions() {
+    const storage = this.ctx.storage;
+    const duringHandler = await storage.getAlarm();
+
+    try {
+      await storage.transaction(async (transaction) => {
+        await transaction.setAlarm(2000);
+        throw new Error("roll back deferred alarm");
+      });
+    } catch (error) {
+      if (error.message !== "roll back deferred alarm") throw error;
+    }
+    const rootRollback = await storage.getAlarm();
+
+    let nestedRollback;
+    await storage.transaction(async (outer) => {
+      try {
+        await outer.transaction(async (inner) => {
+          await inner.setAlarm(4000);
+          throw new Error("roll back nested deferred alarm");
+        });
+      } catch (error) {
+        if (error.message !== "roll back nested deferred alarm") throw error;
+      }
+      nestedRollback = await outer.getAlarm();
+      await outer.setAlarm(3000);
+    });
+
+    return {
+      duringHandler,
+      rootRollback,
+      nestedRollback,
+      committed: await storage.getAlarm(),
+    };
+  }
+
+  async configureAlarm(mode = "consume") {
+    await this.ctx.storage.put("alarmMode", mode);
+    await this.ctx.storage.setAlarm(123456);
+  }
+
+  async alarm() {
+    const storage = this.ctx.storage;
+    const observed = await storage.getAlarm();
+    if (await storage.get("alarmMode") === "rearm") {
+      await storage.setAlarm(654321);
+    }
+    await storage.put("alarmObserved", observed === null ? "null" : observed);
+  }
+
+  async readAlarmObservation() {
+    return {
+      observed: await this.ctx.storage.get("alarmObserved"),
+      alarm: await this.ctx.storage.getAlarm(),
+    };
+  }
+}
+
+export default {
+  async fetch() {
+    return new Response("ok");
+  },
+};

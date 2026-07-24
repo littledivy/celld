@@ -58,9 +58,11 @@ rather than being executed directly.
   [`../workerd-tests/cpp-ports/actor-cache-cases.md`](../workerd-tests/cpp-ports/actor-cache-cases.md).
   Run by `cargo test -p celld`.
 - [ ] `src/workerd/io/actor-sqlite-test.c++` (3,262 lines; 97 cases) — port in
-  progress: the initial atomic-write and alarm-handler tranche has 16 passing
-  Rust tests. Case-level coverage, pending prerequisites, and Workerd-only
-  scheduler skips are tracked in
+  progress: 16 direct Rust tests and 10 raw-`rusty_v8` integration tests cover
+  the portable behavior through upstream case 52, including JS KV/list
+  operations, nested transactions, compatibility-controlled `deleteAll()`,
+  and alarm-handler transaction cleanup. Case-level coverage, pending
+  prerequisites, and Workerd-only scheduler skips are tracked in
   [`../workerd-tests/cpp-ports/actor-sqlite-cases.md`](../workerd-tests/cpp-ports/actor-sqlite-cases.md).
   Remaining areas include persistence ordering, nested rollback,
   `allowUnconfirmed`, output gates, `sync()`, and alarm abandonment.
@@ -119,14 +121,17 @@ small companion/tail modules used exclusively by that suite.
   alarm invocation.
 - [ ] `src/workerd/api/tests/delete-all-deletes-alarm-test.{wd-test,js}` —
   compatibility-controlled `deleteAll()` behavior: either delete or preserve
-  the alarm while always deleting KV state.
+  the alarm while always deleting KV state. Its core behavior now passes
+  through the raw-V8 test harness; the upstream suite remains open until its
+  fixture/configuration is ported in full.
 
 ### KV and SQL storage
 
 - [ ] `src/workerd/api/tests/actor-kv-test.{wd-test,js}` with
   `actor-kv-test-tail.js` — asynchronous KV get/put/delete/list,
   multi-key forms, `deleteAll()`, alarms, transactions, `sync()`, and emitted
-  instrumentation spans.
+  instrumentation spans. The storage API portion now passes through the
+  raw-V8 test harness; instrumentation and the upstream runner shape remain.
 - [ ] `src/workerd/api/tests/sync-kv-test.{wd-test,js}` with
   `sync-kv-instrumentation-test.js` — synchronous `ctx.storage.kv`, ordered
   forward/reverse iteration and ranges, atomic rollback after critical errors,

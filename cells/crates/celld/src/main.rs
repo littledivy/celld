@@ -72,6 +72,7 @@ struct Ctx {
     ai_binding: Option<String>,
     vars: Vec<(String, String)>,
     text: Vec<(String, String)>,
+    delete_all_deletes_alarm: bool,
 }
 
 #[derive(Clone)]
@@ -131,17 +132,42 @@ fn worker_vars(manifest: &Manifest) -> Vec<(String, String)> {
     vars
 }
 
+fn delete_all_deletes_alarm(metadata: &serde_json::Value) -> bool {
+    let flags = metadata
+        .get("compatibility_flags")
+        .and_then(|value| value.as_array());
+    let has_flag = |name: &str| {
+        flags.is_some_and(|flags| {
+            flags
+                .iter()
+                .any(|flag| flag.as_str().is_some_and(|flag| flag == name))
+        })
+    };
+    if has_flag("delete_all_deletes_alarm") {
+        return true;
+    }
+    if has_flag("delete_all_preserves_alarm") {
+        return false;
+    }
+    metadata
+        .get("compatibility_date")
+        .and_then(|value| value.as_str())
+        .is_some_and(|date| date >= "2026-02-24")
+}
+
 /// Spawn a stateless Worker isolate on its own thread (holds no cells).
 fn spawn_worker(cx: &Arc<Ctx>) -> mpsc::Sender<WorkerJob> {
     let (tx, rx) = mpsc::channel::<WorkerJob>();
-    let (src, doc, bind, r2, ai, vars, node, text) = (
+    let (src, doc, bind, r2, ai, vars, node, text, delete_all_deletes_alarm) = (
         cx.src.clone(), cx.do_classes.clone(), cx.bindings.clone(), cx.r2_bindings.clone(),
         cx.ai_binding.clone(), cx.vars.clone(), cx.node.clone(), cx.text.clone(),
+        cx.delete_all_deletes_alarm,
     );
     thread::spawn(move || {
         asyncrt::init();
         let mut w = match js::Worker::load(
             &src, &doc, &bind, &r2, ai.as_deref(), &vars, &[], &node, &text,
+            delete_all_deletes_alarm,
         ) {
             Ok(w) => w,
             Err(e) => { warn!(%e, "worker isolate load failed"); return; }
@@ -158,10 +184,10 @@ fn spawn_worker(cx: &Arc<Ctx>) -> mpsc::Sender<WorkerJob> {
 /// (Shutdown / channel close) drops the isolate — that IS hibernation.
 fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
     let (tx, rx) = mpsc::channel::<CellJob>();
-    let (sc, db, src, doc, bind, r2, ai, vars, node, text) = (
+    let (sc, db, src, doc, bind, r2, ai, vars, node, text, delete_all_deletes_alarm) = (
         scope.to_string(), db_path.to_string(), cx.src.clone(), cx.do_classes.clone(),
         cx.bindings.clone(), cx.r2_bindings.clone(), cx.ai_binding.clone(), cx.vars.clone(),
-        cx.node.clone(), cx.text.clone(),
+        cx.node.clone(), cx.text.clone(), cx.delete_all_deletes_alarm,
     );
     thread::spawn(move || {
         asyncrt::init();
@@ -169,6 +195,7 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
         js::touch(&sc);
         let mut w = match js::Worker::load(
             &src, &doc, &bind, &r2, ai.as_deref(), &vars, std::slice::from_ref(&sc), &node, &text,
+            delete_all_deletes_alarm,
         ) {
             Ok(w) => w,
             Err(e) => { warn!(%e, cell = %sc, "cell isolate load failed"); return; }
@@ -706,6 +733,7 @@ async fn main() -> anyhow::Result<()> {
         .or_else(|| std::env::var("CELLS_AI_BINDING").ok())
         .or_else(|| std::env::var_os("CELLS_AI_URL").map(|_| "AI".to_string()));
     let vars = worker_vars(&manifest);
+    let delete_all_deletes_alarm = delete_all_deletes_alarm(&manifest.raw_metadata);
     info!(vars = vars.len(), "loaded worker variable bindings");
 
     js::Engine::init(); // V8 global init — ONCE per process, before any isolate
@@ -717,7 +745,7 @@ async fn main() -> anyhow::Result<()> {
         bucket: bucket.clone(), endpoint: endpoint.clone(), litestream: litestream.clone(),
         node: node.clone(), advertise: advertise.clone(),
         src, do_classes: manifest.do_classes.clone(), bindings, r2_bindings, ai_binding,
-        vars, text,
+        vars, text, delete_all_deletes_alarm,
     });
 
     // Worker pool (stateless tier — scale with CELLS_WORKERS).
@@ -835,4 +863,29 @@ async fn main() -> anyhow::Result<()> {
     let _keep = repl; // its Drop kills the node litestream
     axum::serve(l, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::delete_all_deletes_alarm;
+    use serde_json::json;
+
+    #[test]
+    fn delete_all_alarm_behavior_follows_date_and_explicit_flags() {
+        assert!(!delete_all_deletes_alarm(&json!({})));
+        assert!(!delete_all_deletes_alarm(
+            &json!({ "compatibility_date": "2026-02-23" }),
+        ));
+        assert!(delete_all_deletes_alarm(
+            &json!({ "compatibility_date": "2026-02-24" }),
+        ));
+        assert!(delete_all_deletes_alarm(&json!({
+            "compatibility_date": "2025-01-01",
+            "compatibility_flags": ["delete_all_deletes_alarm"],
+        })));
+        assert!(!delete_all_deletes_alarm(&json!({
+            "compatibility_date": "2027-01-01",
+            "compatibility_flags": ["delete_all_preserves_alarm"],
+        })));
+    }
 }

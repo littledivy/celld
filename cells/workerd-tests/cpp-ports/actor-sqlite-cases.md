@@ -79,5 +79,56 @@ runtime-internal scheduling mechanisms.
 - [x] `handler alarm is not deleted when commit fails` — a failed handler
   preserves and reschedules the alarm with an incremented retry count.
 
-Alarm persistence ordering, deleteAll, transaction, output-gate, and sync cases
-follow these in upstream order.
+## Persistence ordering and scheduler failure
+
+- [~] `setting earlier alarm persists alarm scheduling before db`
+- [~] `setting later alarm persists db before alarm scheduling`
+- [~] `multiple set-earlier in-flight alarms wait for earliest before committing db`
+- [~] `setting later alarm times does scheduling after db commit`
+- [~] `rejected move-earlier alarm scheduling request breaks gate`
+- [~] `rejected move-later alarm scheduling request does not break gate`
+- [~] `rapid move-later alarm changes coalesce into bounded scheduleRun calls`
+- [~] `armAlarmHandler with coalesced pending alarms schedules reschedule exactly once`
+- [~] `coalesced move-later followed by move-earlier does not race`
+- [~] `an exception thrown during merged commits does not hang`
+- [~] `getAlarm/setAlarm check for brokenness` — these cases 30–40 exercise
+  Workerd's asynchronous `scheduleRun()` RPC, merged commit queue, and output
+  gate. Cells has none of those layers: the committed SQLite alarm row is the
+  scheduler source of truth and is polled by the owning cell thread.
+
+## deleteAll and alarm transactions
+
+- [x] `calling deleteAll() preserves alarm state if alarm is set` — exercised
+  through raw V8 with the legacy/default compatibility behavior.
+- [x] `calling deleteAll() preserves alarm state if alarm is not set` —
+  repeated deletion leaves the alarm unset and KV empty.
+- [~] `calling deleteAll() during an implicit transaction preserves alarm state`
+  — Workerd-specific implicit commit batching is absent. The portable final
+  state is covered by the preceding raw-V8 case.
+- [x] `deleteAll with deleteAlarm option deletes alarm` — the
+  `delete_all_deletes_alarm` compatibility mode is exercised through raw V8.
+- [x] `deleteAll without deleteAlarm option preserves alarm` — the
+  `delete_all_preserves_alarm`/legacy mode is exercised through raw V8.
+- [x] `deleteAll with deleteAlarm during alarm handler cancels deferred delete`
+  — KV and alarm deletion run during a real JS alarm lifecycle without
+  creating a later phantom alarm.
+- [x] `deleteAll without deleteAlarm during alarm handler still has deferred delete`
+  — preserving the row keeps handler cleanup active, and successful cleanup
+  consumes the original alarm.
+- [~] `deleteAll deleteAlarm does not schedule alarm cancellation if setAlarm interleaves`
+  — Cells' deleteAll and setAlarm host calls are synchronous on one cell
+  thread, so there is no in-flight commit interval in which this Workerd race
+  can occur.
+- [x] `rolling back transaction leaves alarm in expected state` — root alarm
+  rollback is exercised through the JS transaction API.
+- [x] `rolling back transaction leaves deferred alarm deletion in expected state`
+  — a rolled-back handler re-arm leaves the original alarm hidden and eligible
+  for cleanup.
+- [x] `committing transaction leaves deferred alarm deletion in expected state`
+  — a committed handler re-arm survives cleanup.
+- [x] `rolling back nested transaction leaves deferred alarm deletion in expected state`
+  — raw-V8 nested transactions use SQLite savepoints; rollback restores the
+  hidden deferred state before the outer transaction commits its replacement.
+
+Later brokenness, `allowUnconfirmed`, output-gate, and `sync()` cases follow
+these in upstream order.

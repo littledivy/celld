@@ -10,6 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 thread_local! {
     static DBS: RefCell<HashMap<String, Connection>> =
@@ -74,6 +75,27 @@ fn with<T>(scope: &str, f: impl FnOnce(&Connection) -> T) -> Option<T> {
 
 fn with_mut<T>(scope: &str, f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
     DBS.with(|d| d.borrow_mut().get_mut(scope).map(f))
+}
+
+static NEXT_BATCH_SAVEPOINT: AtomicU64 = AtomicU64::new(1);
+
+fn with_batch_savepoint<T>(
+    connection: &Connection,
+    callback: impl FnOnce(&Connection) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let sequence = NEXT_BATCH_SAVEPOINT.fetch_add(1, Ordering::Relaxed);
+    let name = format!("cells_batch_{sequence}");
+    connection.execute_batch(&format!("SAVEPOINT {name};"))?;
+    match callback(connection) {
+        Ok(value) => {
+            connection.execute_batch(&format!("RELEASE {name};"))?;
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = connection.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name};"));
+            Err(error)
+        }
+    }
 }
 
 fn json_to_sql(v: &serde_json::Value) -> rusqlite::types::Value {
@@ -167,9 +189,7 @@ pub fn get_many(scope: &str, keys: &[String]) -> anyhow::Result<Vec<(String, Str
         let mut values = Vec::new();
         for key in keys {
             if let Some(value) = statement
-                .query_row(rusqlite::params![scope, key], |row| {
-                    row.get::<_, String>(0)
-                })
+                .query_row(rusqlite::params![scope, key], |row| row.get::<_, String>(0))
                 .optional()?
             {
                 values.push((key, value));
@@ -193,6 +213,18 @@ pub fn put(scope: &str, key: &str, val: &str) {
 /// Atomically apply a multi-key put.
 pub fn put_many(scope: &str, entries: &[(String, String)]) -> anyhow::Result<()> {
     with_mut(scope, |c| {
+        if !c.is_autocommit() {
+            return with_batch_savepoint(c, |c| {
+                let mut statement = c.prepare(
+                    "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
+                     ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
+                )?;
+                for (key, value) in entries {
+                    statement.execute(rusqlite::params![scope, key, value])?;
+                }
+                Ok(())
+            });
+        }
         let transaction = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         {
             let mut statement = transaction.prepare(
@@ -209,15 +241,28 @@ pub fn put_many(scope: &str, entries: &[(String, String)]) -> anyhow::Result<()>
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
-pub fn delete(scope: &str, key: &str) {
-    with(scope, |c| {
+pub fn delete(scope: &str, key: &str) -> bool {
+    let deleted = with(scope, |c| {
         c.execute("DELETE FROM kv WHERE scope=?1 AND k=?2", [scope, key])
-    });
+    })
+    .and_then(Result::ok)
+    .unwrap_or(0);
+    deleted > 0
 }
 
 /// Atomically delete multiple keys and return the number that existed.
 pub fn delete_many(scope: &str, keys: &[String]) -> anyhow::Result<usize> {
     with_mut(scope, |c| {
+        if !c.is_autocommit() {
+            return with_batch_savepoint(c, |c| {
+                let mut statement = c.prepare("DELETE FROM kv WHERE scope=?1 AND k=?2")?;
+                let mut deleted = 0;
+                for key in keys {
+                    deleted += statement.execute(rusqlite::params![scope, key])?;
+                }
+                Ok(deleted)
+            });
+        }
         let transaction = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut deleted = 0;
         {
@@ -240,26 +285,75 @@ pub fn list(
     limit: Option<usize>,
     reverse: bool,
 ) -> anyhow::Result<Vec<(String, String)>> {
+    list_with_options(scope, begin, end, None, None, limit, reverse)
+}
+
+/// List storage using the full Durable Object key-filter surface. Predicates
+/// stay in SQLite so large objects are not materialized and filtered in V8.
+pub fn list_with_options(
+    scope: &str,
+    begin: Option<&str>,
+    end: Option<&str>,
+    start_after: Option<&str>,
+    prefix: Option<&str>,
+    limit: Option<usize>,
+    reverse: bool,
+) -> anyhow::Result<Vec<(String, String)>> {
     with(scope, |c| {
+        use rusqlite::types::Value;
+
         let order = if reverse { "DESC" } else { "ASC" };
-        let query = format!(
-            "SELECT k,v FROM kv \
-             WHERE scope=?1 AND (?2 IS NULL OR k>=?2) AND (?3 IS NULL OR k<?3) \
-             ORDER BY k {order} LIMIT ?4",
-        );
+        let mut query = String::from("SELECT k,v FROM kv WHERE scope=?");
+        let mut parameters = vec![Value::Text(scope.to_string())];
+        if let Some(begin) = begin {
+            query.push_str(" AND k>=?");
+            parameters.push(Value::Text(begin.to_string()));
+        }
+        if let Some(start_after) = start_after {
+            query.push_str(" AND k>?");
+            parameters.push(Value::Text(start_after.to_string()));
+        }
+        if let Some(end) = end {
+            query.push_str(" AND k<?");
+            parameters.push(Value::Text(end.to_string()));
+        }
+        if let Some(prefix) = prefix {
+            query.push_str(" AND k>=?");
+            parameters.push(Value::Text(prefix.to_string()));
+            if let Some(upper_bound) = prefix_upper_bound(prefix) {
+                query.push_str(" AND k<?");
+                parameters.push(Value::Text(upper_bound));
+            }
+        }
+        query.push_str(&format!(" ORDER BY k {order} LIMIT ?"));
+        parameters.push(Value::Integer(
+            limit.unwrap_or(usize::MAX).min(i64::MAX as usize) as i64,
+        ));
         let mut statement = c.prepare(&query)?;
-        let rows = statement.query_map(
-            rusqlite::params![
-                scope,
-                begin,
-                end,
-                limit.unwrap_or(usize::MAX).min(i64::MAX as usize) as i64,
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let rows = statement.query_map(rusqlite::params_from_iter(parameters), |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+}
+
+/// Smallest string strictly above every string beginning with `prefix` under
+/// SQLite's default binary UTF-8 collation.
+fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut characters = prefix.chars().collect::<Vec<_>>();
+    for index in (0..characters.len()).rev() {
+        let mut next = characters[index] as u32 + 1;
+        while next <= char::MAX as u32 {
+            if let Some(character) = char::from_u32(next) {
+                characters.truncate(index);
+                characters.push(character);
+                return Some(characters.into_iter().collect());
+            }
+            next += 1;
+        }
+    }
+    None
 }
 
 /// A local SQLite transaction implementing the portable portion of Workerd's
@@ -405,10 +499,6 @@ pub fn transaction<T>(
         Ok(value)
     })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
-}
-
-pub fn delete_all(scope: &str) -> anyhow::Result<()> {
-    delete_all_with_alarm(scope, true)
 }
 
 /// Delete all user storage, optionally deleting the alarm. Workerd's

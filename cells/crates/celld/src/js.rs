@@ -566,7 +566,7 @@ impl Worker {
     pub fn load(src: &str, do_classes: &[String], bindings: &[(String, String)],
                 r2_bindings: &[String], ai_binding: Option<&str>,
                 vars: &[(String, String)], owned: &[String], node: &str,
-                text: &[(String, String)]) -> Result<Worker> {
+                text: &[(String, String)], delete_all_deletes_alarm: bool) -> Result<Worker> {
         let mut isolate = v8::Isolate::new(Default::default());
         let (context, fetch) = {
             v8::scope!(let hs, &mut isolate);
@@ -578,6 +578,7 @@ impl Worker {
             install_ops(scope, context);
             install_prelude(scope)?;   // lifted deno3 Web APIs
             install_harness(scope)?;   // DO object model + minimal Response
+            inject_storage_compatibility(scope, delete_all_deletes_alarm)?;
 
             let module = match compile_module(scope, "worker.js", src) {
                 Some(m) => m,
@@ -867,6 +868,9 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_storage_get).unwrap();
     let k = v8::String::new(scope, "__storage_get").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_get_many).unwrap();
+    let k = v8::String::new(scope, "__storage_get_many").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_sql_exec).unwrap();
     let k = v8::String::new(scope, "__sql_exec").unwrap();
     global.set(scope, k.into(), f.into());
@@ -876,8 +880,17 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_storage_put).unwrap();
     let k = v8::String::new(scope, "__storage_put").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_put_many).unwrap();
+    let k = v8::String::new(scope, "__storage_put_many").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_storage_delete).unwrap();
     let k = v8::String::new(scope, "__storage_delete").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_delete_many).unwrap();
+    let k = v8::String::new(scope, "__storage_delete_many").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_list).unwrap();
+    let k = v8::String::new(scope, "__storage_list").unwrap();
     global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_storage_delete_all).unwrap();
     let k = v8::String::new(scope, "__storage_delete_all").unwrap();
@@ -1900,12 +1913,56 @@ fn op_storage_get(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
         None => rv.set(v8::undefined(scope).into()),
     }
 }
+fn op_storage_get_many(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let keys = match serde_json::from_str::<Vec<String>>(
+        &args.get(1).to_rust_string_lossy(scope),
+    ) {
+        Ok(keys) => keys,
+        Err(error) => {
+            throw_storage_error(scope, "get", error);
+            return;
+        }
+    };
+    touch(&cell);
+    match storage::get_many(&cell, &keys) {
+        Ok(entries) => {
+            let json = serde_json::to_string(&entries).unwrap();
+            rv.set(v8::String::new(scope, &json).unwrap().into());
+        }
+        Err(error) => throw_storage_error(scope, "get", error),
+    }
+}
 fn op_storage_put(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let s = args.get(0).to_rust_string_lossy(scope);
     let k = args.get(1).to_rust_string_lossy(scope);
     let v = args.get(2).to_rust_string_lossy(scope);
     touch(&s);
     storage::put(&s, &k, &v);
+}
+fn op_storage_put_many(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let entries = match serde_json::from_str::<Vec<(String, String)>>(
+        &args.get(1).to_rust_string_lossy(scope),
+    ) {
+        Ok(entries) => entries,
+        Err(error) => {
+            throw_storage_error(scope, "put", error);
+            return;
+        }
+    };
+    touch(&cell);
+    if let Err(error) = storage::put_many(&cell, &entries) {
+        throw_storage_error(scope, "put", error);
+    }
 }
 fn op_log(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let msg: Vec<String> = (0..args.length())
@@ -1928,17 +1985,98 @@ fn op_sql_exec(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mu
     };
     rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
 }
-fn op_storage_delete(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
+fn op_storage_delete(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
     let s = args.get(0).to_rust_string_lossy(scope);
     let k = args.get(1).to_rust_string_lossy(scope);
     touch(&s);
-    storage::delete(&s, &k);
+    let deleted = storage::delete(&s, &k);
+    rv.set(v8::Boolean::new(scope, deleted).into());
+}
+fn op_storage_delete_many(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let keys = match serde_json::from_str::<Vec<String>>(
+        &args.get(1).to_rust_string_lossy(scope),
+    ) {
+        Ok(keys) => keys,
+        Err(error) => {
+            throw_storage_error(scope, "delete", error);
+            return;
+        }
+    };
+    touch(&cell);
+    match storage::delete_many(&cell, &keys) {
+        Ok(deleted) => rv.set(v8::Number::new(scope, deleted as f64).into()),
+        Err(error) => throw_storage_error(scope, "delete", error),
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct StorageListOptions {
+    start: Option<String>,
+    end: Option<String>,
+    start_after: Option<String>,
+    prefix: Option<String>,
+    limit: Option<usize>,
+    reverse: bool,
+}
+
+fn op_storage_list(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let options = match serde_json::from_str::<StorageListOptions>(
+        &args.get(1).to_rust_string_lossy(scope),
+    ) {
+        Ok(options) => options,
+        Err(error) => {
+            throw_storage_error(scope, "list", error);
+            return;
+        }
+    };
+    touch(&cell);
+    match storage::list_with_options(
+        &cell,
+        options.start.as_deref(),
+        options.end.as_deref(),
+        options.start_after.as_deref(),
+        options.prefix.as_deref(),
+        options.limit,
+        options.reverse,
+    ) {
+        Ok(entries) => {
+            let json = serde_json::to_string(&entries).unwrap();
+            rv.set(v8::String::new(scope, &json).unwrap().into());
+        }
+        Err(error) => throw_storage_error(scope, "list", error),
+    }
+}
+
+fn throw_storage_error(
+    scope: &mut v8::PinScope,
+    operation: &str,
+    error: impl std::fmt::Display,
+) {
+    let message = v8::String::new(scope, &format!("storage.{operation}: {error}")).unwrap();
+    let exception = v8::Exception::error(scope, message);
+    scope.throw_exception(exception);
 }
 fn op_storage_delete_all(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
                          _rv: v8::ReturnValue<v8::Value>) {
     let cell = args.get(0).to_rust_string_lossy(scope);
+    let delete_alarm = args.get(1).boolean_value(scope);
     touch(&cell);
-    if let Err(error) = storage::delete_all(&cell) {
+    if let Err(error) = storage::delete_all_with_alarm(&cell, delete_alarm) {
         let message = v8::String::new(scope, &format!("deleteAll: {error}")).unwrap();
         let exception = v8::Exception::error(scope, message);
         scope.throw_exception(exception);
@@ -2404,34 +2542,113 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         get databaseSize() { return 0; }
       }
       class DurableObjectStorage {
-        constructor(scope) { this._scope = scope; this.sql = new SqlStorage(scope); }
-        async get(k) { const v = __storage_get(this._scope, k); return v === undefined ? undefined : JSON.parse(v); }
-        async put(k, val) { __storage_put(this._scope, k, JSON.stringify(val)); }
-        async delete(k) { __storage_delete(this._scope, k); }
-        async deleteAll() { __storage_delete_all(this._scope); }
+        constructor(scope, transactionRoot = null, transactionDepth = 0) {
+          this._scope = scope;
+          this.sql = new SqlStorage(scope);
+          this._transactionRoot = transactionRoot || this;
+          this._transactionDepth = transactionDepth;
+          if (!transactionRoot) {
+            this._transactionSerial = 0;
+            this._transactionTail = Promise.resolve();
+          }
+        }
+        _encode(value) {
+          const encoded = JSON.stringify(value);
+          if (encoded === undefined) throw new TypeError("storage values must be serializable");
+          return encoded;
+        }
+        async get(k) {
+          if (Array.isArray(k)) {
+            const rows = JSON.parse(__storage_get_many(this._scope, JSON.stringify(k)));
+            return new Map(rows.map(([key, value]) => [key, JSON.parse(value)]));
+          }
+          const value = __storage_get(this._scope, k);
+          return value === undefined ? undefined : JSON.parse(value);
+        }
+        async put(k, val) {
+          if (typeof k === "string") {
+            __storage_put(this._scope, k, this._encode(val));
+            return;
+          }
+          const source = k instanceof Map ? Array.from(k) : Object.entries(k);
+          const entries = source.map(([key, value]) => [String(key), this._encode(value)]);
+          __storage_put_many(this._scope, JSON.stringify(entries));
+        }
+        async delete(k) {
+          if (Array.isArray(k))
+            return __storage_delete_many(this._scope, JSON.stringify(k));
+          return __storage_delete(this._scope, k);
+        }
+        async list(options = {}) {
+          const rows = JSON.parse(__storage_list(this._scope, JSON.stringify(options)));
+          return new Map(rows.map(([key, value]) => [key, JSON.parse(value)]));
+        }
+        async deleteAll() {
+          __storage_delete_all(this._scope, __cell.deleteAllDeletesAlarm);
+        }
+        async sync() {
+          // SQLite ops are synchronous and committed before the host call
+          // returns, so there is no pending output gate to drain.
+        }
         async setAlarm(t) { __alarm_set(this._scope, t instanceof Date ? t.getTime() : Number(t)); }
         async getAlarm() { const v = __alarm_get(this._scope); return v === null ? null : v; }
         async deleteAlarm() { __alarm_delete(this._scope); }
+        _transactionStart() {
+          const root = this._transactionRoot;
+          const savepoint = "cells_tx_" + (++root._transactionSerial);
+          if (this._transactionDepth === 0) this.sql.exec("BEGIN IMMEDIATE");
+          else this.sql.exec("SAVEPOINT " + savepoint);
+          return savepoint;
+        }
+        _transactionCommit(savepoint) {
+          if (this._transactionDepth === 0) this.sql.exec("COMMIT");
+          else this.sql.exec("RELEASE " + savepoint);
+        }
+        _transactionRollback(savepoint) {
+          if (this._transactionDepth === 0) this.sql.exec("ROLLBACK");
+          else {
+            this.sql.exec("ROLLBACK TO " + savepoint);
+            this.sql.exec("RELEASE " + savepoint);
+          }
+        }
+        _transactionView() {
+          return new DurableObjectStorage(
+            this._scope, this._transactionRoot, this._transactionDepth + 1,
+          );
+        }
         transactionSync(f) {
-          this.sql.exec("BEGIN IMMEDIATE");
+          const savepoint = this._transactionStart();
           try {
-            const value = f();
-            this.sql.exec("COMMIT");
+            const value = f(this._transactionView());
+            this._transactionCommit(savepoint);
             return value;
           } catch (error) {
-            try { this.sql.exec("ROLLBACK"); } catch {}
+            try { this._transactionRollback(savepoint); } catch {}
+            throw error;
+          }
+        }
+        async _runTransaction(f) {
+          const savepoint = this._transactionStart();
+          try {
+            const value = await f(this._transactionView());
+            this._transactionCommit(savepoint);
+            return value;
+          } catch (error) {
+            try { this._transactionRollback(savepoint); } catch {}
             throw error;
           }
         }
         async transaction(f) {
-          this.sql.exec("BEGIN IMMEDIATE");
+          if (this._transactionDepth > 0) return this._runTransaction(f);
+          const root = this._transactionRoot;
+          const previous = root._transactionTail;
+          let release;
+          root._transactionTail = new Promise((resolve) => { release = resolve; });
+          await previous;
           try {
-            const value = await f(this);
-            this.sql.exec("COMMIT");
-            return value;
-          } catch (error) {
-            try { this.sql.exec("ROLLBACK"); } catch {}
-            throw error;
+            return await this._runTransaction(f);
+          } finally {
+            release();
           }
         }
       }
@@ -2566,7 +2783,15 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         if (typeof inst.alarm !== "function") return;
         await inst.alarm({ retryCount, isRetry: retryCount > 0 });
       };
-      globalThis.__cell = { classes: {}, instances: {}, env: {}, owned: {}, node: "", makeNamespace };
+      globalThis.__cell = {
+        classes: {},
+        instances: {},
+        env: {},
+        owned: {},
+        node: "",
+        deleteAllDeletesAlarm: false,
+        makeNamespace,
+      };
       // `cloudflare:workers` module surface. The DO base class sets ctx/env the
       // way `class X extends DurableObject` expects; env aliases the cell env.
       globalThis.__cf = {
@@ -3136,6 +3361,16 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+fn init_engine_for_tests() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(Engine::init);
+}
+
+#[cfg(test)]
+#[path = "../../../workerd-tests/js/actor_sqlite_runtime.rs"]
+mod workerd_actor_sqlite_runtime_tests;
+
 fn register_class(scope: &mut v8::PinScope, name: &str, cls: v8::Local<v8::Value>) -> Result<()> {
     let ctx = scope.get_current_context();
     let global = ctx.global(scope);
@@ -3194,6 +3429,22 @@ fn inject_routing(scope: &mut v8::PinScope, owned: &[String], node: &str) -> Res
     let code = v8::String::new(scope, &src).unwrap();
     let s = v8::Script::compile(scope, code, None).ok_or_else(|| anyhow!("routing compile"))?;
     s.run(scope).ok_or_else(|| anyhow!("routing run"))?;
+    Ok(())
+}
+
+fn inject_storage_compatibility(
+    scope: &mut v8::PinScope,
+    delete_all_deletes_alarm: bool,
+) -> Result<()> {
+    let source = format!(
+        "__cell.deleteAllDeletesAlarm = {delete_all_deletes_alarm};",
+    );
+    let code = v8::String::new(scope, &source).unwrap();
+    let script =
+        v8::Script::compile(scope, code, None).ok_or_else(|| anyhow!("compatibility compile"))?;
+    script
+        .run(scope)
+        .ok_or_else(|| anyhow!("compatibility run"))?;
     Ok(())
 }
 
