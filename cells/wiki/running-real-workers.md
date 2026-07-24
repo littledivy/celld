@@ -3,12 +3,21 @@
 **Summary.** ry, 2026-07-23/24: a compat sprint driving celld with a *real*
 uploaded worker (`~/src/dactyl/platform`, a Hono app with three
 `DurableObject` subclasses) instead of synthetic fixtures. It surfaced — and
-mostly cleared — the load path for real bundles: a full-ICU V8, ES-module
+mostly cleared — the load and execution path for real bundles: a full-ICU V8, ES-module
 resolution for `cloudflare:workers`/`node:*`/text modules, a real `ctx.storage
-.sql` API, and enough of the DO/Web surface that the **Cloudflare Agents**
-framework migrates its entire schema on celld. All code in
+.sql` API, and enough of the DO/Web surface that the full 22.7 MB **Dactyl**
+upload serves its UI and APIs, runs AgentDO model/tool turns, persists state,
+and hibernates active WebSockets. All code in
 `crates/celld/src/{js,storage,main}.rs`. This is the "run your Cloudflare
 Workers and DOs on your own machines" claim ([[scope-beyond-do]]) made real.
+
+celld uses **raw `rusty_v8`, not `deno_core`**. That is a settled architecture
+decision, made to retain maximum control over the runtime, event loop, and DO
+semantics. `deno_core` is reference material only. The raw-rusty_v8 runtime in
+`~/src/deno3` is directly reusable: its JS web-platform modules and typed host
+ops should replace celld's ad hoc compatibility shims over time.
+`deno_core_icudata` supplies aligned ICU bytes and is not a runtime dependency
+on `deno_core`.
 
 ## What wrangler actually uploads (not the raw source)
 
@@ -61,7 +70,8 @@ static-import, so V8 links a graph. The mechanism (deno_core-shaped):
    names; named imports must be satisfied exactly or instantiation fails.
 2. **Pre-compile a stub module per specifier** into a thread-local `MODREG`.
 3. **Resolve callback** (`resolve_external`, via `v8::callback_scope!`) serves
-   the registered stub by specifier.
+   the registered stub by specifier. The shape is informed by `deno_core`, but
+   the implementation is directly against `rusty_v8`.
 
 Stub contents:
 - `cloudflare:workers` → a real `DurableObject` base class (from the harness:
@@ -100,21 +110,45 @@ runnable on celld OR cleanly on CF; it relies on ENOENT fallbacks). The right
 target is **Cloudflare Agents** (`agents`/partyserver), which sits *entirely*
 on DO primitives (`class Server extends DurableObject`, `ctx.storage.sql`, WS
 hibernation, alarms). A minimal real `agents` worker (1.7 MB, no pi-agent):
+
 - **loads** on celld (module resolution + ICU + SQL all clear the load path),
 - partyserver's `Server.fetch` runs, and **Agents' full schema migration
   executes on celld's SQL API — all 13 `cf_agents_*` tables created**
   (`state`, `schedules`, `queues`, `workflows`, `runs`, `fibers`,
-  `mcp_servers`, …). That is the framework's real SQLite usage working
-  end-to-end.
+  `mcp_servers`, …), and
+- **serves its real `onRequest` handler**: consecutive requests returned
+  `{"hits":1,"agent":"MyAgent"}` then `{"hits":2,"agent":"MyAgent"}`.
 
-**Where it stops (next):** after schema creation, partyserver's async init
-(`#ensureInitialized` → `blockConcurrencyWhile(onStart)`) awaits a promise that
-celld's `run_loop` flags as `handler stalled: awaited work with no pending op`
-— a promise with no backing async op. Likely a state-sync/scheduler deferred,
-or `run_loop` being too eager on a legitimately-async-but-opless await. This is
-the one remaining blocker to a fully-serving Agents worker; the DO surface
-underneath it (extends-DurableObject, KV + SQL storage, `ctx.id`, alarms,
-WebSockets, cross-node routing) is proven by the schema migration.
+**The init stall, resolved 2026-07-24:** `node:async_hooks` had been served by
+the generic node-builtin proxy. Agents' `AsyncLocalStorage.run()` therefore
+returned the proxy, and the proxy's callable `.then` made it a never-settling
+thenable. `run_loop` correctly reported that no host operation could resolve
+it. The runtime now supplies a minimal functional `AsyncLocalStorage` and the
+fallback proxy reports no `.then`. Once init advanced, adding the empty
+fresh-cell `DurableObjectState.getWebSockets()` view and `Response.json()`
+completed this HTTP example. This does not claim full Node AsyncLocalStorage
+conformance or the full CF WebSocket attachment/tag bridge.
+
+## Validated against the full Dactyl upload
+
+The Agents example was a milestone, not the final compatibility target. The
+unmodified Dactyl Wrangler upload now evaluates and exercises its stateless
+Hono routes, 48-table PlatformDO, AgentDO model and tool loops, RelayDO,
+hibernatable WebSockets, Litestream restore, exact static assets, binary
+outbound fetch, R2 asset storage, Workers AI, and the crypto paths used by
+webhooks and install-key persistence.
+
+The remaining fidelity gate is streaming. Normal model and proxy regressions
+pass after making outbound `fetch()` return once headers arrive, but the
+delayed-SSE timing probe did not observe a terminal result. The code must not
+be called faithful until incremental upstream consumption is proven and the
+top-level HTTP response path can pass Worker response chunks to Axum without
+materializing the body.
+
+For the web-platform layer, use `~/src/deno3/src/js/{crypto,streams,
+writable_stream,request_response,fetch,blob,event_target,text_encoding,url,
+url_search_params}.js` and their host ops/tests as the starting point. Both
+projects use raw `rusty_v8`; this is reuse, not adoption of `deno_core`.
 
 ## Compat findings, distilled
 

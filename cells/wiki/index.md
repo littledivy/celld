@@ -9,7 +9,7 @@ Top-level docs: `../DESIGN.md` (what and why, with 2026-07-22 amendments),
 
 **Start here for development / handoff:** [dev-environment](dev-environment.md)
 — the build box (road-crib), edit→build→test loop, and where the current
-Cloudflare-Agents compat example stalls (the pickup point).
+Cloudflare-Agents compatibility example stands.
 
 ## Market / competitors
 
@@ -29,8 +29,8 @@ Cloudflare-Agents compat example stalls (the pickup point).
 
 ## Technical foundations
 - [dev-environment](dev-environment.md) — the road-crib build/run box,
-  edit→build→test loop, deploys in MinIO, and WHERE THE CURRENT WORKER-COMPAT
-  EXAMPLE (Cloudflare Agents) STALLS — the handoff/pickup page.
+  edit→build→test loop, deploys in MinIO, and the current Cloudflare Agents
+  compatibility-example handoff state.
 - [running-real-workers](running-real-workers.md) — compat sprint: v8-150+
   aligned ICU, ES module resolution (cloudflare:workers/node stubs/text
   modules), the DO SqlStorage API, and real Cloudflare Agents migrating its
@@ -45,8 +45,10 @@ Cloudflare-Agents compat example stalls (the pickup point).
   density numbers, hibernation = eviction; tenant = process.
 - [scope-beyond-do](scope-beyond-do.md) — DO-shaped features (D1, Workflows) are
   in reach; different primitives (R2, KV) are out.
-- [runtime-choice](runtime-choice.md) — workerd vs deno_core; run the Worker
-  script, don't become the Workers platform.
+- [runtime-choice](runtime-choice.md) — historical workerd vs runtime-control
+  tradeoff; the settled implementation embeds raw `rusty_v8` (not
+  `deno_core`) and runs the Worker script without becoming the Workers
+  platform.
 - [ci](ci.md) — v2 CI shape: simulator as the gate, guards against invisible
   failure, no flaky retries.
 - [deterministic-sim-testing](deterministic-sim-testing.md) — DST ecosystem Jul

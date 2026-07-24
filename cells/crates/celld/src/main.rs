@@ -18,6 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
 use cells_protocol::{DeployPointer, Manifest};
+use js::CellJob;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -27,21 +28,9 @@ use tracing::{info, warn};
 
 /// A request for one Worker isolate (stateless; any isolate serves any request).
 enum WorkerJob {
-    Fetch { url: String, method: String, body: String,
-            reply: tokio::sync::oneshot::Sender<anyhow::Result<(u16, String)>> },
+    Fetch { url: String, method: String, body: String, headers: Vec<(String, String)>,
+            reply: tokio::sync::oneshot::Sender<anyhow::Result<js::HttpResponse>> },
 }
-
-/// A request for one cell's DO isolate. The cell thread also self-polls its own
-/// alarms between jobs, so there is no `Alarm` variant and no central scheduler.
-enum CellJob {
-    Fetch { url: String, method: String, body: String,
-            reply: tokio::sync::oneshot::Sender<anyhow::Result<(u16, String)>> },
-    WsMessage { ws_id: u64, msg: String,
-                reply: tokio::sync::oneshot::Sender<anyhow::Result<()>> },
-    Shutdown,
-}
-
-static NEXT_WS_ID: AtomicUsize = AtomicUsize::new(1);
 
 struct Cell {
     tx: mpsc::Sender<CellJob>,
@@ -79,6 +68,9 @@ struct Ctx {
     src: String,
     do_classes: Vec<String>,
     bindings: Vec<(String, String)>,
+    r2_bindings: Vec<String>,
+    ai_binding: Option<String>,
+    vars: Vec<(String, String)>,
     text: Vec<(String, String)>,
 }
 
@@ -95,19 +87,67 @@ fn now_ms() -> i64 {
         .unwrap().as_millis() as i64
 }
 
+fn worker_vars(manifest: &Manifest) -> Vec<(String, String)> {
+    let mut vars = HashMap::new();
+    if let Some(bindings) = manifest.raw_metadata.get("bindings").and_then(|v| v.as_array()) {
+        for binding in bindings {
+            if binding.get("type").and_then(|v| v.as_str()) != Some("plain_text") {
+                continue;
+            }
+            if let (Some(name), Some(value)) = (
+                binding.get("name").and_then(|v| v.as_str()),
+                binding.get("text").and_then(|v| v.as_str()),
+            ) {
+                vars.insert(name.to_string(), value.to_string());
+            }
+        }
+    }
+    if let Ok(path) = std::env::var("CELLS_VARS_FILE") {
+        match std::fs::read_to_string(&path) {
+            Ok(contents) => {
+                for line in contents.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') { continue; }
+                    let Some((name, raw)) = line.split_once('=') else { continue };
+                    let name = name.trim();
+                    if name.is_empty() { continue; }
+                    let raw = raw.trim();
+                    let value = raw.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+                        .or_else(|| raw.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                        .unwrap_or(raw);
+                    vars.insert(name.to_string(), value.to_string());
+                }
+            }
+            Err(e) => warn!(%e, %path, "could not read CELLS_VARS_FILE"),
+        }
+    }
+    for (name, value) in std::env::vars() {
+        if let Some(name) = name.strip_prefix("CELLS_VAR_") {
+            if !name.is_empty() { vars.insert(name.to_string(), value); }
+        }
+    }
+    let mut vars = vars.into_iter().collect::<Vec<_>>();
+    vars.sort_by(|a, b| a.0.cmp(&b.0));
+    vars
+}
+
 /// Spawn a stateless Worker isolate on its own thread (holds no cells).
 fn spawn_worker(cx: &Arc<Ctx>) -> mpsc::Sender<WorkerJob> {
     let (tx, rx) = mpsc::channel::<WorkerJob>();
-    let (src, doc, bind, node, text) =
-        (cx.src.clone(), cx.do_classes.clone(), cx.bindings.clone(), cx.node.clone(), cx.text.clone());
+    let (src, doc, bind, r2, ai, vars, node, text) = (
+        cx.src.clone(), cx.do_classes.clone(), cx.bindings.clone(), cx.r2_bindings.clone(),
+        cx.ai_binding.clone(), cx.vars.clone(), cx.node.clone(), cx.text.clone(),
+    );
     thread::spawn(move || {
         asyncrt::init();
-        let mut w = match js::Worker::load(&src, &doc, &bind, &[], &node, &text) {
+        let mut w = match js::Worker::load(
+            &src, &doc, &bind, &r2, ai.as_deref(), &vars, &[], &node, &text,
+        ) {
             Ok(w) => w,
             Err(e) => { warn!(%e, "worker isolate load failed"); return; }
         };
-        for WorkerJob::Fetch { url, method, body, reply } in rx {
-            let _ = reply.send(w.fetch(&url, &method, &body));
+        for WorkerJob::Fetch { url, method, body, headers, reply } in rx {
+            let _ = reply.send(w.fetch(&url, &method, &body, &headers));
         }
     });
     tx
@@ -118,27 +158,36 @@ fn spawn_worker(cx: &Arc<Ctx>) -> mpsc::Sender<WorkerJob> {
 /// (Shutdown / channel close) drops the isolate — that IS hibernation.
 fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
     let (tx, rx) = mpsc::channel::<CellJob>();
-    let (sc, db, src, doc, bind, node, text) = (scope.to_string(), db_path.to_string(),
-        cx.src.clone(), cx.do_classes.clone(), cx.bindings.clone(), cx.node.clone(), cx.text.clone());
+    let (sc, db, src, doc, bind, r2, ai, vars, node, text) = (
+        scope.to_string(), db_path.to_string(), cx.src.clone(), cx.do_classes.clone(),
+        cx.bindings.clone(), cx.r2_bindings.clone(), cx.ai_binding.clone(), cx.vars.clone(),
+        cx.node.clone(), cx.text.clone(),
+    );
     thread::spawn(move || {
         asyncrt::init();
         if let Err(e) = storage::open(&sc, &db) { warn!(%e, cell = %sc, "storage open"); return; }
         js::touch(&sc);
-        let mut w = match js::Worker::load(&src, &doc, &bind, &[sc.clone()], &node, &text) {
+        let mut w = match js::Worker::load(
+            &src, &doc, &bind, &r2, ai.as_deref(), &vars, &[sc.clone()], &node, &text,
+        ) {
             Ok(w) => w,
             Err(e) => { warn!(%e, cell = %sc, "cell isolate load failed"); return; }
         };
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(CellJob::Fetch { url, method, body, reply }) =>
-                    { let _ = reply.send(w.dispatch_to(&sc, &url, &method, &body)); }
-                Ok(CellJob::WsMessage { ws_id, msg, reply }) =>
-                    { let _ = reply.send(w.dispatch_ws(&sc, ws_id, &msg)); }
+                Ok(CellJob::Fetch { scope, url, method, body, headers, reply }) =>
+                    { let _ = reply.send(w.dispatch_to(&scope, &url, &method, &body, &headers, &rx)); }
+                Ok(CellJob::Rpc { scope, method, args, reply }) =>
+                    { let _ = reply.send(w.dispatch_rpc(&scope, &method, &args, &rx)); }
+                Ok(CellJob::WsMessage { scope, ws_id, msg, reply }) =>
+                    { let _ = reply.send(w.dispatch_ws(&scope, ws_id, &msg, &rx)); }
+                Ok(CellJob::WsClosed { scope, ws_id, reply }) =>
+                    { let _ = reply.send(w.dispatch_ws_closed(&scope, ws_id, &rx)); }
                 Ok(CellJob::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let now = now_ms();
                     if let Some(retry) = storage::due_alarm(&sc, now) {
-                        match w.fire_alarm(&sc, retry) {
+                        match w.fire_alarm(&sc, retry, &rx) {
                             Ok(()) => { info!(cell = %sc, "alarm fired"); storage::clear_alarm_if_due(&sc, now); }
                             Err(e) => { warn!(%e, cell = %sc, "alarm failed; backing off"); storage::bump_alarm(&sc, now); }
                         }
@@ -210,31 +259,78 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
 }
 
 /// Route one DO call: run it in the local cell isolate, or proxy to the owner.
-async fn run_do(cx: &Arc<Ctx>, scope: &str, url: &str, method: &str, body: &str)
-    -> anyhow::Result<(u16, String)>
+async fn run_do(cx: &Arc<Ctx>, scope: &str, url: &str, method: &str, body: &str,
+                headers: &[(String, String)]) -> anyhow::Result<js::HttpResponse>
 {
     match ensure_cell(cx, scope).await? {
         CellRoute::Local(tx) => {
             let (reply, rx) = tokio::sync::oneshot::channel();
-            tx.send(CellJob::Fetch { url: url.into(), method: method.into(), body: body.into(), reply })
+            tx.send(CellJob::Fetch {
+                scope: scope.into(), url: url.into(), method: method.into(), body: body.into(),
+                headers: headers.to_vec(), reply,
+            })
                 .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
             rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
         }
         CellRoute::Remote(addr) => {
-            let r = proxy(&cx.http, &addr, scope, url, method, body).await;
+            let r = proxy(&cx.http, &addr, scope, url, method, body, headers).await;
             if r.is_err() { cx.owner_cache.lock().unwrap().remove(scope); }
             r
         }
     }
 }
 
-async fn proxy(http: &reqwest::Client, addr: &str, scope: &str, url: &str, method: &str, body: &str)
-    -> anyhow::Result<(u16, String)>
+async fn proxy(http: &reqwest::Client, addr: &str, scope: &str, url: &str, method: &str,
+               body: &str, headers: &[(String, String)]) -> anyhow::Result<js::HttpResponse>
 {
-    let b = serde_json::json!({ "url": url, "method": method, "body": body }).to_string();
+    let b = serde_json::json!({
+        "url": url, "method": method, "body": body, "headers": headers,
+    }).to_string();
     let r = http.post(format!("http://{addr}/__do/{scope}")).body(b).send().await?;
     let status = r.status().as_u16();
-    Ok((status, r.text().await.unwrap_or_default()))
+    let headers = r.headers().iter().map(|(name, value)| (
+        name.as_str().to_string(),
+        value.to_str().unwrap_or_default().to_string(),
+    )).collect();
+    let ws = r.headers().get("x-celld-ws-target")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| serde_json::from_str(value).ok());
+    Ok(js::HttpResponse {
+        status,
+        body: r.bytes().await.map(|body| body.to_vec()).unwrap_or_default(),
+        headers,
+        ws,
+    })
+}
+
+async fn run_rpc(cx: &Arc<Ctx>, scope: &str, method: &str, args: &str)
+    -> anyhow::Result<String>
+{
+    match ensure_cell(cx, scope).await? {
+        CellRoute::Local(tx) => {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.send(CellJob::Rpc {
+                scope: scope.into(), method: method.into(), args: args.into(), reply,
+            })
+                .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
+            rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
+        }
+        CellRoute::Remote(addr) => {
+            let body = serde_json::json!({
+                "method": method,
+                "args": serde_json::from_str::<serde_json::Value>(args)
+                    .unwrap_or_else(|_| serde_json::json!([])),
+            });
+            let r = cx.http.post(format!("http://{addr}/__rpc/{scope}"))
+                .header("content-type", "application/json")
+                .body(body.to_string()).send().await?;
+            if !r.status().is_success() {
+                cx.owner_cache.lock().unwrap().remove(scope);
+                anyhow::bail!("{}", r.text().await.unwrap_or_else(|_| "remote RPC failed".into()));
+            }
+            Ok(r.text().await?)
+        }
+    }
 }
 
 async fn s3(endpoint: &str) -> Client {
@@ -276,19 +372,90 @@ async fn load_deploy(c: &Client, bucket: &str, script: &str)
     Ok((manifest, src, text))
 }
 
+fn http_response(response: js::HttpResponse) -> Response {
+    let mut builder = Response::builder().status(response.status);
+    for (name, value) in response.headers {
+        if matches!(name.as_str(), "connection" | "content-length" | "transfer-encoding") {
+            continue;
+        }
+        let Ok(name) = axum::http::HeaderName::from_bytes(name.as_bytes()) else { continue };
+        let Ok(value) = axum::http::HeaderValue::from_str(&value) else { continue };
+        builder = builder.header(name, value);
+    }
+    if let Some(ws) = response.ws {
+        if let Ok(value) = axum::http::HeaderValue::from_str(
+            &serde_json::to_string(&ws).unwrap_or_default(),
+        ) {
+            builder = builder.header("x-celld-ws-target", value);
+        }
+    }
+    builder.body(Body::from(response.body)).unwrap()
+}
+
+fn static_asset_response(path: &str, head: bool) -> Option<Response> {
+    let root = std::env::var("CELLS_ASSETS_DIR").ok()?;
+    let path = js::asset_path(&root, path)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let body = if head { Vec::new() } else { bytes };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", js::asset_content_type(&path))
+        .header("cache-control", "public, max-age=300")
+        .body(Body::from(body))
+        .ok()
+}
+
 /// Ingress: hand the request to any Worker isolate (round-robin). The Worker's
 /// `env.DO.get(id).fetch()` routes to a cell via `__do_call`/`run_do`.
-async fn handle(State(st): State<AppState>, req: axum::extract::Request) -> Response {
+async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> Response {
+    if (req.method() == axum::http::Method::GET ||
+        req.method() == axum::http::Method::HEAD)
+        && !fastwebsockets::upgrade::is_upgrade_request(&req)
+    {
+        if let Some(response) =
+            static_asset_response(req.uri().path(), req.method() == axum::http::Method::HEAD)
+        {
+            return response;
+        }
+    }
     let url = format!("http://cell{}", req.uri());
     let method = req.method().to_string();
+    let headers = req.headers().iter().map(|(name, value)| (
+        name.as_str().to_string(),
+        value.to_str().unwrap_or_default().to_string(),
+    )).collect::<Vec<_>>();
+    let upgrade = if fastwebsockets::upgrade::is_upgrade_request(&req) {
+        match fastwebsockets::upgrade::upgrade(&mut req) {
+            Ok(upgrade) => Some(upgrade),
+            Err(e) => return (StatusCode::BAD_REQUEST, format!("ws upgrade: {e}")).into_response(),
+        }
+    } else {
+        None
+    };
     let body = axum::body::to_bytes(req.into_body(), usize::MAX).await
         .map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
     let (reply, rx) = tokio::sync::oneshot::channel();
-    if st.workers.pick().send(WorkerJob::Fetch { url, method, body, reply }).is_err() {
+    if st.workers.pick().send(WorkerJob::Fetch { url, method, body, headers, reply }).is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, "worker gone").into_response();
     }
     match rx.await {
-        Ok(Ok((status, body))) => Response::builder().status(status).body(Body::from(body)).unwrap(),
+        Ok(Ok(result)) => {
+            if let (101, Some(target), Some((response, fut))) =
+                (result.status, result.ws.clone(), upgrade)
+            {
+                let cx = st.cx.clone();
+                tokio::spawn(async move {
+                    let ws = match fut.await {
+                        Ok(ws) => ws,
+                        Err(e) => { warn!(%e, "ws upgrade fut"); return; }
+                    };
+                    ws_task(cx, target.scope, target.id, ws).await;
+                });
+                response.map(axum::body::Body::new)
+            } else {
+                http_response(result)
+            }
+        }
         Ok(Err(e)) => { warn!(%e, "worker error"); (StatusCode::INTERNAL_SERVER_ERROR, format!("worker error: {e}")).into_response() }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "no reply").into_response(),
     }
@@ -305,9 +472,26 @@ async fn do_handle(
     let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("http://cell/");
     let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("GET");
     let body = v.get("body").and_then(|x| x.as_str()).unwrap_or("");
-    match run_do(&st.cx, &scope, url, method, body).await {
-        Ok((status, body)) => Response::builder().status(status).body(Body::from(body)).unwrap(),
+    let headers: Vec<(String, String)> = serde_json::from_value(
+        v.get("headers").cloned().unwrap_or_else(|| serde_json::json!([])),
+    ).unwrap_or_default();
+    match run_do(&st.cx, &scope, url, method, body, &headers).await {
+        Ok(result) => http_response(result),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("do error: {e}")).into_response(),
+    }
+}
+
+async fn rpc_handle(
+    State(st): State<AppState>,
+    axum::extract::Path(scope): axum::extract::Path<String>,
+    body: String,
+) -> Response {
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+    let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("");
+    let args = v.get("args").cloned().unwrap_or_else(|| serde_json::json!([])).to_string();
+    match run_rpc(&st.cx, &scope, method, &args).await {
+        Ok(value) => Response::builder().status(StatusCode::OK).body(Body::from(value)).unwrap(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("rpc error: {e}")).into_response(),
     }
 }
 
@@ -327,7 +511,7 @@ async fn ws_handle(
         Err(e) => return (StatusCode::BAD_REQUEST, format!("ws upgrade: {e}")).into_response(),
     };
     let cx = st.cx.clone();
-    let ws_id = NEXT_WS_ID.fetch_add(1, Ordering::Relaxed) as u64;
+    let ws_id = js::ws_next_id();
     tokio::spawn(async move {
         let ws = match fut.await { Ok(ws) => ws, Err(e) => { warn!(%e, "ws upgrade fut"); return; } };
         ws_task(cx, scope, ws_id, ws).await;
@@ -338,35 +522,71 @@ async fn ws_handle(
 async fn ws_task<S>(cx: Arc<Ctx>, scope: String, ws_id: u64, ws: fastwebsockets::WebSocket<S>)
 where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
 {
-    use fastwebsockets::{Frame, OpCode};
+    use fastwebsockets::OpCode;
     let mut ws = fastwebsockets::FragmentCollector::new(ws);
     let (otx, mut orx) = tokio::sync::mpsc::unbounded_channel::<js::WsOut>();
     js::ws_register(ws_id, otx);
     info!(%scope, ws_id, "ws open");
+    let mut closed = false;
     loop {
-        let frame = match ws.read_frame().await { Ok(f) => f, Err(_) => break };
-        match frame.opcode {
-            OpCode::Text | OpCode::Binary => {
-                let msg = String::from_utf8_lossy(&frame.payload).into_owned();
-                if run_ws_message(&cx, &scope, ws_id, msg).await.is_err() { break; }
-                // drain anything the DO's ws.send queued while handling it
-                let mut closed = false;
-                while let Ok(out) = orx.try_recv() {
-                    match out {
-                        js::WsOut::Text(t) => {
-                            if ws.write_frame(Frame::text(t.into_bytes().into())).await.is_err() { closed = true; break; }
+        tokio::select! {
+            frame = ws.read_frame() => {
+                let frame = match frame { Ok(frame) => frame, Err(_) => break };
+                match frame.opcode {
+                    OpCode::Text | OpCode::Binary => {
+                        let msg = String::from_utf8_lossy(&frame.payload).into_owned();
+                        let dispatch = run_ws_message(&cx, &scope, ws_id, msg);
+                        tokio::pin!(dispatch);
+                        loop {
+                            tokio::select! {
+                                result = &mut dispatch => {
+                                    if let Err(e) = result {
+                                        warn!(%e, %scope, ws_id, "ws message dispatch failed");
+                                        closed = true;
+                                    }
+                                    break;
+                                }
+                                out = orx.recv() => {
+                                    let Some(out) = out else { closed = true; break };
+                                    if !write_ws_out(&mut ws, out).await {
+                                        closed = true;
+                                        break;
+                                    }
+                                }
+                            }
                         }
-                        js::WsOut::Close => { closed = true; break; }
                     }
+                    OpCode::Close => break,
+                    _ => {}
                 }
-                if closed { break; }
             }
-            OpCode::Close => break,
-            _ => {}
+            out = orx.recv() => {
+                let Some(out) = out else { break };
+                if !write_ws_out(&mut ws, out).await { break; }
+            }
         }
+        if closed { break; }
+    }
+    if let Err(e) = run_ws_closed(&cx, &scope, ws_id).await {
+        warn!(%e, %scope, ws_id, "ws close dispatch failed");
     }
     js::ws_unregister(ws_id);
     info!(%scope, ws_id, "ws closed");
+}
+
+async fn write_ws_out<S>(
+    ws: &mut fastwebsockets::FragmentCollector<S>,
+    out: js::WsOut,
+) -> bool
+where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
+{
+    use fastwebsockets::Frame;
+    let keep_open = matches!(&out, js::WsOut::Text(_));
+    let frame = match out {
+        js::WsOut::Text(text) => Frame::text(text.into_bytes().into()),
+        js::WsOut::Close(code, reason) => Frame::close(code, reason.as_bytes()),
+    };
+    ws.write_frame(frame).await.is_ok() && keep_open
 }
 
 /// Route a WS message into the (re-activated if hibernated) cell isolate.
@@ -374,11 +594,23 @@ async fn run_ws_message(cx: &Arc<Ctx>, scope: &str, ws_id: u64, msg: String) -> 
     match ensure_cell(cx, scope).await? {
         CellRoute::Local(tx) => {
             let (reply, rx) = tokio::sync::oneshot::channel();
-            tx.send(CellJob::WsMessage { ws_id, msg, reply })
+            tx.send(CellJob::WsMessage { scope: scope.into(), ws_id, msg, reply })
                 .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
             rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
         }
         CellRoute::Remote(_) => Ok(()), // WS to a non-owner: out of scope for now
+    }
+}
+
+async fn run_ws_closed(cx: &Arc<Ctx>, scope: &str, ws_id: u64) -> anyhow::Result<()> {
+    match ensure_cell(cx, scope).await? {
+        CellRoute::Local(tx) => {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.send(CellJob::WsClosed { scope: scope.into(), ws_id, reply })
+                .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
+            rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
+        }
+        CellRoute::Remote(_) => Ok(()),
     }
 }
 
@@ -431,8 +663,31 @@ async fn main() -> anyhow::Result<()> {
             .filter_map(|b| Some((
                 b.get("name")?.as_str()?.to_string(),
                 b.get("class_name")?.as_str()?.to_string())))
-            .collect())
+        .collect())
         .unwrap_or_default();
+    let mut r2_bindings: Vec<String> = manifest.raw_metadata
+        .get("bindings").and_then(|v| v.as_array())
+        .map(|a| a.iter()
+            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("r2_bucket"))
+            .filter_map(|b| b.get("name")?.as_str().map(str::to_string))
+        .collect())
+        .unwrap_or_default();
+    if let Ok(names) = std::env::var("CELLS_R2_BINDINGS") {
+        for name in names.split(',').map(str::trim).filter(|name| !name.is_empty()) {
+            if !r2_bindings.iter().any(|binding| binding == name) {
+                r2_bindings.push(name.to_string());
+            }
+        }
+    }
+    let ai_binding = manifest.raw_metadata
+        .get("bindings").and_then(|v| v.as_array())
+        .and_then(|a| a.iter()
+            .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("ai"))
+            .and_then(|b| b.get("name")?.as_str().map(str::to_string)))
+        .or_else(|| std::env::var("CELLS_AI_BINDING").ok())
+        .or_else(|| std::env::var_os("CELLS_AI_URL").map(|_| "AI".to_string()));
+    let vars = worker_vars(&manifest);
+    info!(vars = vars.len(), "loaded worker variable bindings");
 
     js::Engine::init(); // V8 global init — ONCE per process, before any isolate
 
@@ -442,7 +697,8 @@ async fn main() -> anyhow::Result<()> {
         owner_cache: Mutex::new(HashMap::new()), activating: Mutex::new(HashMap::new()),
         bucket: bucket.clone(), endpoint: endpoint.clone(), litestream: litestream.clone(),
         node: node.clone(), advertise: advertise.clone(),
-        src, do_classes: manifest.do_classes.clone(), bindings, text,
+        src, do_classes: manifest.do_classes.clone(), bindings, r2_bindings, ai_binding,
+        vars, text,
     });
 
     // Worker pool (stateless tier — scale with CELLS_WORKERS).
@@ -483,7 +739,22 @@ async fn main() -> anyhow::Result<()> {
         while let Some(req) = drx.recv().await {
             let cx_ = rcx.clone();
             tokio::spawn(async move {
-                let res = run_do(&cx_, &req.scope, &req.url, &req.method, &req.body).await;
+                let res = run_do(
+                    &cx_, &req.scope, &req.url, &req.method, &req.body, &req.headers,
+                ).await;
+                let _ = req.reply.send(res);
+            });
+        }
+    });
+
+    let (rtx, mut rrx) = tokio::sync::mpsc::unbounded_channel::<js::RpcCallReq>();
+    js::set_rpc_call_tx(rtx);
+    let rpcx = cx.clone();
+    tokio::spawn(async move {
+        while let Some(req) = rrx.recv().await {
+            let cx_ = rpcx.clone();
+            tokio::spawn(async move {
+                let res = run_rpc(&cx_, &req.scope, &req.method, &req.args).await;
                 let _ = req.reply.send(res);
             });
         }
@@ -537,6 +808,7 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/__ws/:scope", any(ws_handle))
         .route("/__do/:scope", any(do_handle))
+        .route("/__rpc/:scope", any(rpc_handle))
         .fallback(any(handle))
         .with_state(AppState { workers, cx });
     let l = tokio::net::TcpListener::bind(&listen).await?;

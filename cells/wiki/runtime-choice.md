@@ -1,5 +1,12 @@
 # Runtime choice: workerd vs deno_core, and the Workers scope question
 
+> **Decision update, 2026-07-24:** celld embeds **raw `rusty_v8` directly, not
+> `deno_core`**. Maximum control over the runtime, event loop, DO concurrency
+> semantics, and compatibility surface won. The comparison below records the
+> reasoning that led away from embedding workerd; references to `deno_core` as
+> the plan are historical. `deno_core`/`deno3` remain useful references, and
+> `deno_core_icudata` is used only as a version-aligned ICU data artifact.
+
 **Summary.** ry, 2026-07-22: "if we're doing DOs we could also do Workers?"
 Technically we already are, partly — **you cannot deploy a Durable Object
 without deploying a Worker script**, since the DO class is an export of one. So

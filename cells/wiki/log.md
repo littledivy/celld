@@ -1914,4 +1914,34 @@
   stubs, text modules, web-API globals); built the **DO SqlStorage API**
   (ctx.storage.sql). Validated against real **Cloudflare Agents**: a minimal
   agents worker loads and migrates its entire 13-table schema on celld's SQL.
-  Remaining: a partyserver async-init stall. See running-real-workers.md.
+  Remaining at that point: a partyserver async-init stall. See
+  running-real-workers.md.
+- 2026-07-24 (compat cont.) **The real Cloudflare Agents example serves on
+  celld.** The `handler stalled: awaited work with no pending op` report was
+  correct but the pending promise was bogus: `node:async_hooks` was mapped to
+  the universal callable proxy, so `new AsyncLocalStorage().run(...)` returned
+  a proxy whose callable `.then` made it a never-settling thenable. Added a
+  minimal functional AsyncLocalStorage shim and made unsupported-node proxies
+  explicitly non-thenable. This advanced through PartyServer/Agents `onStart`
+  and surfaced two ordinary compat gaps: PartyServer scans
+  `ctx.getWebSockets()` during MCP broadcast (empty view is correct for this
+  fresh HTTP-only cell), and the example uses `Response.json()`. Added both.
+  **PROVEN on road-crib:** the unmodified 1.7 MB wrangler Agents bundle loads,
+  migrates all 13 `cf_agents_*` tables, completes `#ensureInitialized`, runs
+  its own SQL-backed `onRequest`, and returns
+  `{"hits":1,"agent":"MyAgent"}` then `{"hits":2,"agent":"MyAgent"}`. Raw
+  `rusty_v8` remains the settled runtime; `deno_core` is reference material
+  only.
+- 2026-07-24 (full Dactyl) **The full 22.7 MB Dactyl Wrangler upload now runs
+  broadly inside celld.** Proven paths include stateless Hono routes, auth and
+  project APIs, PlatformDO's 48-table schema, AgentDO model and bash+gzip tool
+  turns, RelayDO, hibernatable WebSockets with attachments, Litestream restart
+  restore, exact assets and binary proxying, filesystem-backed R2 used by the
+  real image tool, a configurable Workers AI binding, and the Web Crypto paths
+  used by Dactyl's webhooks and stored install key. A fetch-body stream
+  refactor preserved the normal model/WS/crypto/AI/proxy regressions, but a
+  delayed-SSE timing probe timed out; incremental delivery remains unproven,
+  and top-level HTTP responses still buffer. Next: debug that fidelity gate,
+  then replace the improvised web-standard shims by lifting the tested raw-V8
+  implementations in `~/src/deno3` (Web Crypto first, followed by streams,
+  Request/Response/fetch, Blob/FormData, events, encoding, and URL).

@@ -52,6 +52,12 @@ fn json_to_sql(v: &serde_json::Value) -> rusqlite::types::Value {
         serde_json::Value::Number(n) if n.is_i64() => Value::Integer(n.as_i64().unwrap()),
         serde_json::Value::Number(n) => Value::Real(n.as_f64().unwrap_or(0.0)),
         serde_json::Value::String(s) => Value::Text(s.clone()),
+        serde_json::Value::Object(o) if o.contains_key("__celld_bytes") => {
+            let bytes = o.get("__celld_bytes").and_then(|v| v.as_array())
+                .map(|values| values.iter().filter_map(|v| v.as_u64().map(|n| n as u8)).collect())
+                .unwrap_or_default();
+            Value::Blob(bytes)
+        }
         _ => Value::Null,
     }
 }
@@ -63,17 +69,23 @@ fn vref_to_json(v: rusqlite::types::ValueRef) -> serde_json::Value {
         ValueRef::Integer(i) => serde_json::json!(i),
         ValueRef::Real(f) => serde_json::json!(f),
         ValueRef::Text(t) => serde_json::Value::String(String::from_utf8_lossy(t).into_owned()),
-        ValueRef::Blob(b) => serde_json::json!(b),
+        ValueRef::Blob(b) => serde_json::json!({ "__celld_bytes": b }),
     }
 }
 
-/// Run one SQL statement on the cell's own SQLite (the DO `ctx.storage.sql`
-/// API). Returns column names + rows; stepping executes DDL/DML side effects.
+/// Run SQL on the cell's own SQLite (the DO `ctx.storage.sql` API). Cloudflare
+/// accepts schema batches in one `exec()` call, so execute multi-statement,
+/// parameter-free input as a batch. Queries and parameterized statements still
+/// use a prepared statement so their cursor rows are returned.
 #[allow(clippy::type_complexity)]
 pub fn sql_exec(scope: &str, query: &str, binds: &[serde_json::Value])
-    -> Result<(Vec<String>, Vec<Vec<serde_json::Value>>), String>
+    -> Result<(Vec<String>, Vec<Vec<serde_json::Value>>, u64), String>
 {
     let run = with(scope, |c| {
+        if binds.is_empty() && query.matches(';').count() > 1 {
+            c.execute_batch(query).map_err(|e| e.to_string())?;
+            return Ok((Vec::new(), Vec::new(), c.changes()));
+        }
         let mut stmt = c.prepare(query).map_err(|e| e.to_string())?;
         let cols: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
         let n = cols.len();
@@ -87,7 +99,7 @@ pub fn sql_exec(scope: &str, query: &str, binds: &[serde_json::Value])
             }
             out.push(r);
         }
-        Ok((cols, out))
+        Ok((cols, out, c.changes()))
     });
     run.unwrap_or_else(|| Err(format!("no db for {scope}")))
 }
@@ -108,6 +120,32 @@ pub fn put(scope: &str, key: &str, val: &str) {
 pub fn delete(scope: &str, key: &str) {
     with(scope, |c| c.execute(
         "DELETE FROM kv WHERE scope=?1 AND k=?2", [scope, key]));
+}
+
+pub fn delete_all(scope: &str) -> anyhow::Result<()> {
+    with(scope, |c| -> anyhow::Result<()> {
+        let mut statement = c.prepare(
+            "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+        )?;
+        let tables = statement.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        c.execute_batch("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;")?;
+        let result = (|| -> anyhow::Result<()> {
+            for table in tables {
+                let quoted = table.replace('"', "\"\"");
+                c.execute_batch(&format!("DROP TABLE IF EXISTS \"{quoted}\";"))?;
+            }
+            c.execute_batch("COMMIT;")?;
+            schema(c)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = c.execute_batch("ROLLBACK;");
+        }
+        let _ = c.execute_batch("PRAGMA foreign_keys=ON;");
+        result
+    }).unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
 pub fn set_alarm(scope: &str, at_ms: i64) {

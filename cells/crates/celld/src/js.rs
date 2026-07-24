@@ -11,6 +11,7 @@ use crate::storage;
 use anyhow::{anyhow, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
@@ -34,26 +35,121 @@ pub struct DoCallReq {
     pub url: String,
     pub method: String,
     pub body: String,
-    pub reply: tokio::sync::oneshot::Sender<Result<(u16, String)>>,
+    pub headers: Vec<(String, String)>,
+    pub reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
 }
 static DO_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<DoCallReq>> = OnceLock::new();
 pub fn set_do_call_tx(tx: tokio::sync::mpsc::UnboundedSender<DoCallReq>) { let _ = DO_CALL_TX.set(tx); }
 
+/// A native Durable Object RPC call (`stub.someMethod(...args)`). Arguments and
+/// the result cross the host boundary as JSON; routing/activation is identical
+/// to fetch calls.
+pub struct RpcCallReq {
+    pub scope: String,
+    pub method: String,
+    pub args: String,
+    pub reply: tokio::sync::oneshot::Sender<Result<String>>,
+}
+static RPC_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<RpcCallReq>> = OnceLock::new();
+pub fn set_rpc_call_tx(tx: tokio::sync::mpsc::UnboundedSender<RpcCallReq>) { let _ = RPC_CALL_TX.set(tx); }
+
+static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
+static TIMER_CANCELS: OnceLock<std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>> =
+    OnceLock::new();
+fn timer_cancels() -> &'static std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>> {
+    TIMER_CANCELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+static NEXT_HTTP_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+static HTTP_STREAMS: OnceLock<std::sync::Mutex<HashMap<u64, (Instant, reqwest::Response)>>> =
+    OnceLock::new();
+fn http_streams() -> &'static std::sync::Mutex<HashMap<u64, (Instant, reqwest::Response)>> {
+    HTTP_STREAMS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WsTarget {
+    pub id: u64,
+    pub scope: String,
+}
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub headers: Vec<(String, String)>,
+    pub ws: Option<WsTarget>,
+}
+
+/// Jobs accepted by one resident cell isolate. While a handler awaits an
+/// outbound operation, the isolate may service another event, matching the
+/// Durable Objects event-loop semantics and allowing RPC call-backs (A→B→A).
+pub enum CellJob {
+    Fetch {
+        scope: String,
+        url: String,
+        method: String,
+        body: String,
+        headers: Vec<(String, String)>,
+        reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
+    },
+    Rpc {
+        scope: String,
+        method: String,
+        args: String,
+        reply: tokio::sync::oneshot::Sender<Result<String>>,
+    },
+    WsMessage {
+        scope: String,
+        ws_id: u64,
+        msg: String,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    WsClosed {
+        scope: String,
+        ws_id: u64,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    Shutdown,
+}
+
 /// Outbound WebSocket traffic from a DO's `ws.send`/`ws.close`. The host holds
 /// the socket in a task decoupled from the isolate (so the cell can hibernate
 /// while the socket lives); `ws.send` routes here by wsId.
-pub enum WsOut { Text(String), Close }
+pub enum WsOut { Text(String), Close(u16, String) }
 static WS_OUT: OnceLock<std::sync::Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<WsOut>>>> =
     OnceLock::new();
+struct WsMeta {
+    scope: String,
+    tags: Vec<String>,
+    attachment: Option<String>,
+    pending: Vec<WsOut>,
+}
+static WS_META: OnceLock<std::sync::Mutex<HashMap<u64, WsMeta>>> = OnceLock::new();
+static NEXT_WS_ID: AtomicU64 = AtomicU64::new(1);
 fn ws_out() -> &'static std::sync::Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<WsOut>>> {
     WS_OUT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
+fn ws_meta() -> &'static std::sync::Mutex<HashMap<u64, WsMeta>> {
+    WS_META.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+pub fn ws_next_id() -> u64 { NEXT_WS_ID.fetch_add(1, Ordering::Relaxed) }
 pub fn ws_register(id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
+    if let Some(meta) = ws_meta().lock().unwrap().get_mut(&id) {
+        for pending in meta.pending.drain(..) { let _ = tx.send(pending); }
+    }
     ws_out().lock().unwrap().insert(id, tx);
 }
-pub fn ws_unregister(id: u64) { ws_out().lock().unwrap().remove(&id); }
+pub fn ws_unregister(id: u64) {
+    ws_out().lock().unwrap().remove(&id);
+    ws_meta().lock().unwrap().remove(&id);
+}
 fn ws_emit(id: u64, out: WsOut) {
-    if let Some(tx) = ws_out().lock().unwrap().get(&id) { let _ = tx.send(out); }
+    if let Some(tx) = ws_out().lock().unwrap().get(&id) {
+        tracing::debug!(ws_id = id, "queued outbound WebSocket frame");
+        let _ = tx.send(out);
+    } else if let Some(meta) = ws_meta().lock().unwrap().get_mut(&id) {
+        tracing::debug!(ws_id = id, "buffered pre-upgrade WebSocket frame");
+        meta.pending.push(out);
+    }
 }
 
 /// Last-touch per cell (any storage op or dispatch), read by the eviction
@@ -77,6 +173,8 @@ thread_local! {
     // One outbound HTTP client per JS thread — building it per fetch rebuilds
     // the TLS stack every call (async-op-hazards.md).
     static HTTP: reqwest::Client = reqwest::Client::new();
+    static HTTP_MANUAL: reqwest::Client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none()).build().unwrap();
 }
 fn promise_store(id: u64, r: v8::Global<v8::PromiseResolver>) {
     PROMISES.with(|p| { p.borrow_mut().insert(id, r); });
@@ -92,19 +190,29 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<String, String>) {
     }
 }
 
-const HANDLER_BUDGET: Duration = Duration::from_secs(30);
+fn handler_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| Duration::from_secs(
+        std::env::var("CELLS_HANDLER_BUDGET_S").ok()
+            .and_then(|value| value.parse().ok()).filter(|seconds| *seconds > 0)
+            .unwrap_or(300),
+    ))
+}
 
 /// Drive until `promise` settles. `run_loop` OWNS the region — a `JoinSet` of
 /// the ops spawned during this handler. Every exit path drops it, aborting any
 /// still-pending op, then purges their resolvers: no task outlives the request,
 /// no bookkeeping leaks (wiki/async-op-hazards.md). A panicked/aborted op
 /// surfaces as a `JoinError` → the promise rejects, never hangs.
-fn run_loop<'s>(tc: &mut v8::PinScope<'s, '_>, promise: v8::Local<v8::Promise>)
+fn run_loop<'s>(tc: &mut v8::PinScope<'s, '_>, promise: v8::Local<v8::Promise>,
+                cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>)
     -> Result<v8::Local<'s, v8::Value>>
 {
     let mut region: JoinSet<(u64, Result<String, String>)> = JoinSet::new();
     let mut idmap: HashMap<tokio::task::Id, u64> = HashMap::new();
     let started = Instant::now();
+    let budget = handler_budget();
+    let mut fulfilled = None;
     let result = loop {
         for (id, fut) in asyncrt::drain_spawns() {
             let h = region.spawn_on(async move { (id, fut.await) }, &asyncrt::handle());
@@ -115,22 +223,46 @@ fn run_loop<'s>(tc: &mut v8::PinScope<'s, '_>, promise: v8::Local<v8::Promise>)
             let h = region.spawn_on(async move { (id, fut.await) }, &asyncrt::handle());
             idmap.insert(h.id(), id);
         }
-        match promise.state() {
-            v8::PromiseState::Fulfilled => break Ok(promise.result(tc)),
-            v8::PromiseState::Rejected => break Err(anyhow!("rejected: {}", reject_reason(tc, promise))),
-            v8::PromiseState::Pending => {}
+        if fulfilled.is_none() {
+            match promise.state() {
+                v8::PromiseState::Fulfilled => fulfilled = Some(promise.result(tc)),
+                v8::PromiseState::Rejected =>
+                    break Err(anyhow!("rejected: {}", reject_reason(tc, promise))),
+                v8::PromiseState::Pending => {}
+            }
+        }
+        if let Some(rx) = cell_rx {
+            while service_reentrant(tc, rx)? {}
+            tc.perform_microtask_checkpoint();
+            if fulfilled.is_none() {
+                match promise.state() {
+                    v8::PromiseState::Fulfilled => fulfilled = Some(promise.result(tc)),
+                    v8::PromiseState::Rejected =>
+                        break Err(anyhow!("rejected: {}", reject_reason(tc, promise))),
+                    v8::PromiseState::Pending => {}
+                }
+            }
         }
         if region.is_empty() {
+            if let Some(value) = fulfilled {
+                break Ok(value);
+            }
             break Err(anyhow!("handler stalled: awaited work with no pending op"));
         }
         let elapsed = started.elapsed();
-        if elapsed >= HANDLER_BUDGET {
-            break Err(anyhow!("handler exceeded {}s budget", HANDLER_BUDGET.as_secs()));
+        if elapsed >= budget {
+            break Err(anyhow!("handler exceeded {}s budget", budget.as_secs()));
         }
         // block until one op completes (or the remaining budget elapses). The
         // timeout must be built INSIDE the runtime context, hence the async {}.
+        let remaining = budget - elapsed;
+        let wait = if cell_rx.is_some() {
+            remaining.min(Duration::from_millis(10))
+        } else {
+            remaining
+        };
         let joined = asyncrt::block_on(async {
-            tokio::time::timeout(HANDLER_BUDGET - elapsed, region.join_next_with_id()).await
+            tokio::time::timeout(wait, region.join_next_with_id()).await
         });
         match joined {
             Ok(Some(Ok((tid, (id, res))))) => { idmap.remove(&tid); resolve_res(tc, id, res); }
@@ -138,7 +270,8 @@ fn run_loop<'s>(tc: &mut v8::PinScope<'s, '_>, promise: v8::Local<v8::Promise>)
                 if let Some(id) = idmap.remove(&je.id()) { resolve_res(tc, id, Err("op aborted".into())); }
             }
             Ok(None) => {}          // region drained concurrently; loop re-checks
-            Err(_) => break Err(anyhow!("handler exceeded {}s budget", HANDLER_BUDGET.as_secs())),
+            Err(_) if cell_rx.is_some() => continue,
+            Err(_) => break Err(anyhow!("handler exceeded {}s budget", budget.as_secs())),
         }
     };
     // region close: `region` drops here (aborts survivors); purge resolvers for
@@ -146,6 +279,117 @@ fn run_loop<'s>(tc: &mut v8::PinScope<'s, '_>, promise: v8::Local<v8::Promise>)
     for id in idmap.values() { PROMISES.with(|p| { p.borrow_mut().remove(id); }); }
     for (id, _) in asyncrt::drain_spawns() { PROMISES.with(|p| { p.borrow_mut().remove(&id); }); }
     result
+}
+
+fn service_reentrant(tc: &mut v8::PinScope,
+                     rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<bool> {
+    let job = match rx.try_recv() {
+        Ok(job) => job,
+        Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(false),
+    };
+    match job {
+        CellJob::Fetch { scope, url, method, body, headers, reply } => {
+            let result = call_dispatch_to(tc, &scope, &url, &method, &body, &headers, rx);
+            let _ = reply.send(result);
+        }
+        CellJob::Rpc { scope, method, args, reply } => {
+            let result = call_dispatch_rpc(tc, &scope, &method, &args, rx);
+            let _ = reply.send(result);
+        }
+        CellJob::WsMessage { scope, ws_id, msg, reply } => {
+            let result = call_dispatch_ws(tc, &scope, ws_id, &msg, rx);
+            let _ = reply.send(result);
+        }
+        CellJob::WsClosed { scope, ws_id, reply } => {
+            let result = call_dispatch_ws_closed(tc, &scope, ws_id, rx);
+            let _ = reply.send(result);
+        }
+        CellJob::Shutdown => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn call_dispatch_to(tc: &mut v8::PinScope, scope: &str, url: &str, method: &str, body: &str,
+                    headers: &[(String, String)],
+                    rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<HttpResponse> {
+    let context = tc.get_current_context();
+    let global = context.global(tc);
+    let key = v8::String::new(tc, "__dispatchTo").unwrap();
+    let f: v8::Local<v8::Function> = global.get(tc, key.into())
+        .ok_or_else(|| anyhow!("no __dispatchTo"))?.try_into().map_err(|_| anyhow!("not fn"))?;
+    let sc = v8::String::new(tc, scope).unwrap();
+    let u = v8::String::new(tc, url).unwrap();
+    let m = v8::String::new(tc, method).unwrap();
+    let b = v8::String::new(tc, body).unwrap();
+    let h = v8::String::new(tc, &serde_json::to_string(headers)?).unwrap();
+    let recv = v8::undefined(tc).into();
+    let ret = f.call(tc, recv, &[sc.into(), u.into(), m.into(), b.into(), h.into()])
+        .ok_or_else(|| anyhow!("dispatchTo threw"))?;
+    let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() {
+        run_loop(tc, p, Some(rx))?
+    } else {
+        ret
+    };
+    read_response(tc, ret, Some(rx))
+}
+
+fn call_dispatch_rpc(tc: &mut v8::PinScope, scope: &str, method: &str, args: &str,
+                     rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<String> {
+    let context = tc.get_current_context();
+    let global = context.global(tc);
+    let key = v8::String::new(tc, "__dispatchRpc").unwrap();
+    let f: v8::Local<v8::Function> = global.get(tc, key.into())
+        .ok_or_else(|| anyhow!("no __dispatchRpc"))?.try_into().map_err(|_| anyhow!("not fn"))?;
+    let sc = v8::String::new(tc, scope).unwrap();
+    let method = v8::String::new(tc, method).unwrap();
+    let args = v8::String::new(tc, args).unwrap();
+    let recv = v8::undefined(tc).into();
+    let ret = f.call(tc, recv, &[sc.into(), method.into(), args.into()])
+        .ok_or_else(|| anyhow!("dispatchRpc threw"))?;
+    let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() {
+        run_loop(tc, p, Some(rx))?
+    } else {
+        ret
+    };
+    Ok(ret.to_rust_string_lossy(tc))
+}
+
+fn call_dispatch_ws(tc: &mut v8::PinScope, scope: &str, ws_id: u64, msg: &str,
+                    rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<()> {
+    let context = tc.get_current_context();
+    let global = context.global(tc);
+    let key = v8::String::new(tc, "__wsMessage").unwrap();
+    let f: v8::Local<v8::Function> = global.get(tc, key.into())
+        .ok_or_else(|| anyhow!("no __wsMessage"))?.try_into().map_err(|_| anyhow!("not fn"))?;
+    let sc = v8::String::new(tc, scope).unwrap();
+    let id = v8::Number::new(tc, ws_id as f64);
+    let msg = v8::String::new(tc, msg).unwrap();
+    let recv = v8::undefined(tc).into();
+    let ret = f.call(tc, recv, &[sc.into(), id.into(), msg.into()])
+        .ok_or_else(|| anyhow!("wsMessage threw"))?;
+    if let Ok(p) = ret.try_cast::<v8::Promise>() {
+        run_loop(tc, p, Some(rx))?;
+    }
+    Ok(())
+}
+
+fn call_dispatch_ws_closed(tc: &mut v8::PinScope, scope: &str, ws_id: u64,
+                           rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<()> {
+    let context = tc.get_current_context();
+    let global = context.global(tc);
+    let key = v8::String::new(tc, "__wsClosed").unwrap();
+    let f: v8::Local<v8::Function> = global.get(tc, key.into())
+        .ok_or_else(|| anyhow!("no __wsClosed"))?.try_into().map_err(|_| anyhow!("not fn"))?;
+    let sc = v8::String::new(tc, scope).unwrap();
+    let id = v8::Number::new(tc, ws_id as f64);
+    let recv = v8::undefined(tc).into();
+    let ret = f.call(tc, recv, &[sc.into(), id.into()])
+        .ok_or_else(|| anyhow!("wsClosed threw"))?;
+    if let Ok(p) = ret.try_cast::<v8::Promise>() {
+        run_loop(tc, p, Some(rx))?;
+    }
+    Ok(())
 }
 
 /// The rejection reason of a settled-rejected promise, with a little stack.
@@ -185,7 +429,9 @@ impl Worker {
     /// `fetch`. `do_classes` come from the manifest; `bindings` maps a binding
     /// name to a DO class name (from wrangler metadata).
     pub fn load(src: &str, do_classes: &[String], bindings: &[(String, String)],
-                owned: &[String], node: &str, text: &[(String, String)]) -> Result<Worker> {
+                r2_bindings: &[String], ai_binding: Option<&str>,
+                vars: &[(String, String)], owned: &[String], node: &str,
+                text: &[(String, String)]) -> Result<Worker> {
         let mut isolate = v8::Isolate::new(Default::default());
         let (context, fetch) = {
             v8::scope!(let hs, &mut isolate);
@@ -227,7 +473,7 @@ impl Worker {
                 register_class(scope, cn, cls)?;
             }
             // build env from bindings and stash it in the harness
-            build_env(scope, bindings)?;
+            build_env(scope, bindings, r2_bindings, ai_binding, vars)?;
             // tell the harness which cells are local (route the rest cross-node)
             inject_routing(scope, owned, node)?;
 
@@ -246,7 +492,8 @@ impl Worker {
 
     /// Fire the DO's alarm() handler for `scope`. Returns Ok on success, Err if
     /// the handler threw (caller retries per the at-least-once contract).
-    pub fn fire_alarm(&mut self, scope: &str, retry: i64) -> Result<()> {
+    pub fn fire_alarm(&mut self, scope: &str, retry: i64,
+                      rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<()> {
         let context_g = self.context.clone();
         v8::scope!(let hs, &mut self.isolate);
         let context = v8::Local::new(hs, context_g);
@@ -261,14 +508,16 @@ impl Worker {
         let rc = v8::Number::new(tc, retry as f64);
         let recv = v8::undefined(tc).into();
         let ret = f.call(tc, recv, &[sc.into(), rc.into()]).ok_or_else(|| anyhow!("alarm threw: {}", exc!(tc)))?;
-        if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p)?; }
+        if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p, Some(rx))?; }
         Ok(())
     }
 
     /// Run a specific DO instance's fetch, addressed by its scope — the target
     /// of a cross-node proxy hop. Bypasses the Worker's default export (which
     /// would re-route). Called on the owner node via the `/__do/<scope>` endpoint.
-    pub fn dispatch_to(&mut self, scope: &str, url: &str, method: &str, body: &str) -> Result<(u16, String)> {
+    pub fn dispatch_to(&mut self, scope: &str, url: &str, method: &str, body: &str,
+                       headers: &[(String, String)],
+                       rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<HttpResponse> {
         touch(scope); // host guarantees residency before dispatching here
         let context_g = self.context.clone();
         v8::scope!(let hs, &mut self.isolate);
@@ -284,18 +533,49 @@ impl Worker {
         let u = v8::String::new(tc, url).unwrap();
         let m = v8::String::new(tc, method).unwrap();
         let b = v8::String::new(tc, body).unwrap();
+        let headers = v8::String::new(tc, &serde_json::to_string(headers)?).unwrap();
         let recv = v8::undefined(tc).into();
-        let ret = f.call(tc, recv, &[sc.into(), u.into(), m.into(), b.into()])
+        let ret = f.call(tc, recv, &[sc.into(), u.into(), m.into(), b.into(), headers.into()])
             .ok_or_else(|| anyhow!("dispatchTo threw: {}", exc!(tc)))?;
-        let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p)? } else { ret };
-        read_response(tc, ret)
+        let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() {
+            run_loop(tc, p, Some(rx))?
+        } else { ret };
+        read_response(tc, ret, Some(rx))
+    }
+
+    /// Invoke one public method on a DO instance (Cloudflare native RPC).
+    /// The harness awaits the method and JSON-serializes its result.
+    pub fn dispatch_rpc(&mut self, scope: &str, method: &str, args: &str,
+                        rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<String> {
+        touch(scope);
+        let context_g = self.context.clone();
+        v8::scope!(let hs, &mut self.isolate);
+        let context = v8::Local::new(hs, context_g);
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        let global = context.global(tc);
+        let key = v8::String::new(tc, "__dispatchRpc").unwrap();
+        let f: v8::Local<v8::Function> = global.get(tc, key.into())
+            .ok_or_else(|| anyhow!("no __dispatchRpc"))?.try_into().map_err(|_| anyhow!("not fn"))?;
+        let sc = v8::String::new(tc, scope).unwrap();
+        let method = v8::String::new(tc, method).unwrap();
+        let args = v8::String::new(tc, args).unwrap();
+        let recv = v8::undefined(tc).into();
+        let ret = f.call(tc, recv, &[sc.into(), method.into(), args.into()])
+            .ok_or_else(|| anyhow!("dispatchRpc threw: {}", exc!(tc)))?;
+        let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() {
+            run_loop(tc, p, Some(rx))?
+        } else { ret };
+        Ok(ret.to_rust_string_lossy(tc))
     }
 
     /// Deliver a WebSocket message to the cell's DO (`webSocketMessage`). The
     /// socket lives in the host; `ws.send` inside the handler routes back out by
     /// wsId. The isolate may have been hibernated between messages — the host
     /// re-activates before calling this.
-    pub fn dispatch_ws(&mut self, scope: &str, ws_id: u64, msg: &str) -> Result<()> {
+    pub fn dispatch_ws(&mut self, scope: &str, ws_id: u64, msg: &str,
+                       rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<()> {
         touch(scope);
         let context_g = self.context.clone();
         v8::scope!(let hs, &mut self.isolate);
@@ -313,11 +593,34 @@ impl Worker {
         let recv = v8::undefined(tc).into();
         let ret = f.call(tc, recv, &[sc.into(), id.into(), m.into()])
             .ok_or_else(|| anyhow!("wsMessage threw: {}", exc!(tc)))?;
-        if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p)?; }
+        if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p, Some(rx))?; }
         Ok(())
     }
 
-    pub fn fetch(&mut self, url: &str, method: &str, body: &str) -> Result<(u16, String)> {
+    pub fn dispatch_ws_closed(&mut self, scope: &str, ws_id: u64,
+                              rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<()> {
+        touch(scope);
+        let context_g = self.context.clone();
+        v8::scope!(let hs, &mut self.isolate);
+        let context = v8::Local::new(hs, context_g);
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        let global = context.global(tc);
+        let key = v8::String::new(tc, "__wsClosed").unwrap();
+        let f: v8::Local<v8::Function> = global.get(tc, key.into())
+            .ok_or_else(|| anyhow!("no __wsClosed"))?.try_into().map_err(|_| anyhow!("not fn"))?;
+        let sc = v8::String::new(tc, scope).unwrap();
+        let id = v8::Number::new(tc, ws_id as f64);
+        let recv = v8::undefined(tc).into();
+        let ret = f.call(tc, recv, &[sc.into(), id.into()])
+            .ok_or_else(|| anyhow!("wsClosed threw: {}", exc!(tc)))?;
+        if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p, Some(rx))?; }
+        Ok(())
+    }
+
+    pub fn fetch(&mut self, url: &str, method: &str, body: &str,
+                 headers: &[(String, String)]) -> Result<HttpResponse> {
         let context_g = self.context.clone();
         let fetch = self.fetch.clone();
         v8::scope!(let hs, &mut self.isolate);
@@ -326,14 +629,14 @@ impl Worker {
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
 
-        let req = make_request(tc, url, method, body);
+        let req = make_request(tc, url, method, body, headers)?;
         // env comes from the harness (globalThis.__cell.env)
         let env = harness_env(tc)?;
         let recv = v8::undefined(tc).into();
         let f = v8::Local::new(tc, fetch);
         let ret = f.call(tc, recv, &[req, env]).ok_or_else(|| anyhow!("fetch threw: {}", exc!(tc)))?;
-        let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p)? } else { ret };
-        read_response(tc, ret)
+        let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p, None)? } else { ret };
+        read_response(tc, ret, None)
     }
 }
 
@@ -347,6 +650,18 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_ws_close).unwrap();
     let k = v8::String::new(scope, "__ws_close").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_ws_alloc).unwrap();
+    let k = v8::String::new(scope, "__ws_alloc").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_ws_accept).unwrap();
+    let k = v8::String::new(scope, "__ws_accept").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_ws_list).unwrap();
+    let k = v8::String::new(scope, "__ws_list").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_ws_attachment_set).unwrap();
+    let k = v8::String::new(scope, "__ws_attachment_set").unwrap();
     global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_storage_get).unwrap();
     let k = v8::String::new(scope, "__storage_get").unwrap();
@@ -362,6 +677,9 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_storage_delete).unwrap();
     let k = v8::String::new(scope, "__storage_delete").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_delete_all).unwrap();
+    let k = v8::String::new(scope, "__storage_delete_all").unwrap();
     global.set(scope, k.into(), f.into());
     // Web-API native ops the lifted deno3 prelude needs.
     let f = v8::Function::new(scope, op_url_parse).unwrap();
@@ -385,11 +703,53 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_do_call).unwrap();
     let k = v8::String::new(scope, "__do_call").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_rpc_call).unwrap();
+    let k = v8::String::new(scope, "__rpc_call").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_fetch).unwrap();
     let k = v8::String::new(scope, "__op_fetch").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_http_stream_read).unwrap();
+    let k = v8::String::new(scope, "__http_stream_read").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_http_stream_cancel).unwrap();
+    let k = v8::String::new(scope, "__http_stream_cancel").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_timer).unwrap();
     let k = v8::String::new(scope, "__op_timer").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_timer_alloc).unwrap();
+    let k = v8::String::new(scope, "__timer_alloc").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_timer_cancel).unwrap();
+    let k = v8::String::new(scope, "__timer_cancel").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_crypto_random).unwrap();
+    let k = v8::String::new(scope, "__crypto_random").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_crypto_digest).unwrap();
+    let k = v8::String::new(scope, "__crypto_digest").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_crypto_operation).unwrap();
+    let k = v8::String::new(scope, "__crypto_operation").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_zlib).unwrap();
+    let k = v8::String::new(scope, "__zlib").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_asset_get).unwrap();
+    let k = v8::String::new(scope, "__asset_get").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_r2_get).unwrap();
+    let k = v8::String::new(scope, "__r2_get").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_r2_head).unwrap();
+    let k = v8::String::new(scope, "__r2_head").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_r2_put).unwrap();
+    let k = v8::String::new(scope, "__r2_put").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_r2_delete).unwrap();
+    let k = v8::String::new(scope, "__r2_delete").unwrap();
     global.set(scope, k.into(), f.into());
 }
 
@@ -403,19 +763,28 @@ fn promise_for<'s>(scope: &mut v8::PinScope<'s, '_>, id: u64) -> v8::Local<'s, v
 
 /// Async cross-node dispatch: hand the fetch to the tokio proxy task and await
 /// its reply off-thread — the JS thread is never blocked. Resolves to a JSON
-/// `{status, body}` string the harness turns back into a Response.
+/// `{status, body, headers}` string the harness turns back into a Response.
 fn op_do_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let url = args.get(1).to_rust_string_lossy(scope);
     let method = args.get(2).to_rust_string_lossy(scope);
     let body = args.get(3).to_rust_string_lossy(scope);
+    let headers = serde_json::from_str(&args.get(4).to_rust_string_lossy(scope))
+        .unwrap_or_default();
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let sent = DO_CALL_TX.get().map(|t| t.send(DoCallReq { scope: cell, url, method, body, reply: tx }).is_ok())
+    let sent = DO_CALL_TX.get().map(|t| t.send(DoCallReq {
+        scope: cell, url, method, body, headers, reply: tx,
+    }).is_ok())
         .unwrap_or(false);
     let id = asyncrt::enqueue(async move {
         if !sent { return Err("no proxy channel".into()); }
         match rx.await {
-            Ok(Ok((status, body))) => Ok(serde_json::json!({ "status": status, "body": body }).to_string()),
+            Ok(Ok(response)) => Ok(serde_json::json!({
+                "status": response.status,
+                "bodyBytes": response.body,
+                "headers": response.headers,
+                "wsTarget": response.ws,
+            }).to_string()),
             Ok(Err(e)) => Err(format!("{e}")),
             Err(e) => Err(format!("proxy dropped: {e}")),
         }
@@ -424,26 +793,74 @@ fn op_do_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut
     rv.set(p);
 }
 
+fn op_rpc_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let method = args.get(1).to_rust_string_lossy(scope);
+    let args = args.get(2).to_rust_string_lossy(scope);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sent = RPC_CALL_TX.get().map(|t| t.send(RpcCallReq {
+        scope: cell, method, args, reply: tx,
+    }).is_ok()).unwrap_or(false);
+    let id = asyncrt::enqueue(async move {
+        if !sent { return Err("no RPC channel".into()); }
+        match rx.await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(e)) => Err(format!("{e}")),
+            Err(e) => Err(format!("RPC proxy dropped: {e}")),
+        }
+    });
+    let p = promise_for(scope, id);
+    rv.set(p);
+}
+
 /// Outbound `fetch` — the op behind the harness's `fetch()`. Resolves to a JSON
-/// `{status, body}` string. Headers/streaming are the next layer; this covers
-/// the common DO case of calling an external API (e.g. an LLM).
+/// `{status, body, headers}` string. Streaming is a later layer.
 fn op_fetch(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     let method = args.get(0).to_rust_string_lossy(scope);
     let url = args.get(1).to_rust_string_lossy(scope);
     let b = args.get(2);
-    let body = if b.is_undefined() || b.is_null() { None } else { Some(b.to_rust_string_lossy(scope)) };
-    let client = HTTP.with(|c| c.clone());
+    let body: Option<Vec<u8>> = if b.is_undefined() || b.is_null() {
+        None
+    } else {
+        serde_json::from_str(&b.to_rust_string_lossy(scope)).ok()
+    };
+    let headers: Vec<(String, String)> =
+        serde_json::from_str(&args.get(3).to_rust_string_lossy(scope)).unwrap_or_default();
+    let redirect = args.get(4).to_rust_string_lossy(scope);
+    let client = if redirect == "manual" {
+        HTTP_MANUAL.with(|client| client.clone())
+    } else {
+        HTTP.with(|client| client.clone())
+    };
     let id = asyncrt::enqueue(async move {
         let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
         // a timeout bounds a black-hole host: the future settles (Err) instead
         // of parking run_loop forever — the hang the Drop guard can't catch.
-        let mut rb = client.request(m, &url).timeout(std::time::Duration::from_secs(30));
+        let fetch_timeout = std::env::var("CELLS_FETCH_TIMEOUT_S").ok()
+            .and_then(|value| value.parse().ok()).filter(|seconds| *seconds > 0)
+            .unwrap_or(120);
+        let mut rb = client.request(m, &url)
+            .timeout(std::time::Duration::from_secs(fetch_timeout));
+        for (name, value) in headers {
+            rb = rb.header(name, value);
+        }
         if let Some(b) = body { rb = rb.body(b); }
         match rb.send().await {
             Ok(resp) => {
                 let status = resp.status().as_u16();
-                let text = resp.text().await.unwrap_or_default();
-                Ok(serde_json::json!({ "status": status, "body": text }).to_string())
+                let headers = resp.headers().iter()
+                    .map(|(name, value)| (
+                        name.as_str().to_string(),
+                        value.to_str().unwrap_or_default().to_string(),
+                    ))
+                    .collect::<Vec<_>>();
+                let stream_id = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+                let mut streams = http_streams().lock().unwrap();
+                streams.retain(|_, (created, _)| created.elapsed() < Duration::from_secs(60));
+                streams.insert(stream_id, (Instant::now(), resp));
+                Ok(serde_json::json!({
+                    "status": status, "streamId": stream_id, "headers": headers,
+                }).to_string())
             }
             Err(e) => Err(format!("fetch: {e}")),
         }
@@ -452,15 +869,445 @@ fn op_fetch(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut r
     rv.set(p);
 }
 
+fn op_http_stream_read(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+                       mut rv: v8::ReturnValue<v8::Value>) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let response = http_streams().lock().unwrap().remove(&stream_id);
+    let id = asyncrt::enqueue(async move {
+        let Some((created, mut response)) = response else {
+            return Ok(serde_json::json!({ "done": true }).to_string());
+        };
+        match response.chunk().await {
+            Ok(Some(bytes)) => {
+                http_streams().lock().unwrap().insert(stream_id, (created, response));
+                Ok(serde_json::json!({ "done": false, "bytes": bytes.to_vec() }).to_string())
+            }
+            Ok(None) => Ok(serde_json::json!({ "done": true }).to_string()),
+            Err(error) => Err(format!("response stream: {error}")),
+        }
+    });
+    rv.set(promise_for(scope, id));
+}
+
+fn op_http_stream_cancel(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+                         _rv: v8::ReturnValue<v8::Value>) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    http_streams().lock().unwrap().remove(&stream_id);
+}
+
 /// Timer op behind `setTimeout`: a promise resolving after `ms`.
 fn op_timer(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
-    let ms = args.get(0).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
+    let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let ms = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
+    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
+    timer_cancels().lock().unwrap().insert(timer_id, cancel_tx);
     let id = asyncrt::enqueue(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
+            _ = &mut cancel_rx => {}
+        }
+        timer_cancels().lock().unwrap().remove(&timer_id);
         Ok(String::new())
     });
     let p = promise_for(scope, id);
     rv.set(p);
+}
+
+fn op_timer_alloc(scope: &mut v8::PinScope, _args: v8::FunctionCallbackArguments,
+                  mut rv: v8::ReturnValue<v8::Value>) {
+    let id = v8::Number::new(scope, NEXT_TIMER_ID.fetch_add(1, Ordering::Relaxed) as f64);
+    rv.set(id.into());
+}
+
+fn op_timer_cancel(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+                   _rv: v8::ReturnValue<v8::Value>) {
+    let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if let Some(cancel) = timer_cancels().lock().unwrap().remove(&timer_id) {
+        let _ = cancel.send(());
+    }
+}
+
+fn op_crypto_random(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+                    mut rv: v8::ReturnValue<v8::Value>) {
+    let len = args.get(0).uint32_value(scope).unwrap_or(0).min(65_536) as usize;
+    let mut bytes = vec![0_u8; len];
+    if getrandom::fill(&mut bytes).is_err() {
+        let msg = v8::String::new(scope, "secure random generation failed").unwrap();
+        let exc = v8::Exception::error(scope, msg);
+        scope.throw_exception(exc);
+        return;
+    }
+    let json = serde_json::to_string(&bytes).unwrap();
+    rv.set(v8::String::new(scope, &json).unwrap().into());
+}
+
+fn op_crypto_digest(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+                    mut rv: v8::ReturnValue<v8::Value>) {
+    use sha2::Digest;
+    let algorithm = args.get(0).to_rust_string_lossy(scope).to_ascii_uppercase();
+    let bytes: Vec<u8> = serde_json::from_str(&args.get(1).to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let digest = match algorithm.as_str() {
+        "SHA-1" | "SHA1" => sha1::Sha1::digest(&bytes).to_vec(),
+        "SHA-256" | "SHA256" => sha2::Sha256::digest(&bytes).to_vec(),
+        "SHA-384" | "SHA384" => sha2::Sha384::digest(&bytes).to_vec(),
+        "SHA-512" | "SHA512" => sha2::Sha512::digest(&bytes).to_vec(),
+        _ => {
+            let msg = v8::String::new(scope, "unsupported digest algorithm").unwrap();
+            let exc = v8::Exception::type_error(scope, msg);
+            scope.throw_exception(exc);
+            return;
+        }
+    };
+    let json = serde_json::to_string(&digest).unwrap();
+    rv.set(v8::String::new(scope, &json).unwrap().into());
+}
+
+fn crypto_bytes(value: &serde_json::Value, name: &str) -> Result<Vec<u8>> {
+    serde_json::from_value(value.get(name).cloned().unwrap_or_default())
+        .map_err(|_| anyhow!("invalid {name} bytes"))
+}
+
+fn rsa_jwk_uint(value: &serde_json::Value, name: &str) -> Result<rsa::BigUint> {
+    use base64::Engine;
+    let encoded = value.get(name).and_then(|value| value.as_str())
+        .ok_or_else(|| anyhow!("RSA JWK missing {name}"))?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded)
+        .map_err(|_| anyhow!("invalid RSA JWK {name}"))?;
+    Ok(rsa::BigUint::from_bytes_be(&bytes))
+}
+
+fn rsa_jwk_encode(value: &rsa::BigUint) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_bytes_be())
+}
+
+fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_json::Value> {
+    match operation {
+        "hmac-sign" => {
+            use hmac::Mac;
+            let key = crypto_bytes(args, "key")?;
+            let data = crypto_bytes(args, "data")?;
+            let hash = args.get("hash").and_then(|value| value.as_str()).unwrap_or("SHA-256");
+            if !hash.eq_ignore_ascii_case("SHA-256") && !hash.eq_ignore_ascii_case("SHA256") {
+                return Err(anyhow!("unsupported HMAC hash"));
+            }
+            let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(&key)
+                .map_err(|_| anyhow!("invalid HMAC key"))?;
+            mac.update(&data);
+            Ok(serde_json::json!({ "bytes": mac.finalize().into_bytes().to_vec() }))
+        }
+        "aes-gcm-encrypt" | "aes-gcm-decrypt" => {
+            use aes_gcm::aead::{Aead, KeyInit};
+            let key = crypto_bytes(args, "key")?;
+            let iv = crypto_bytes(args, "iv")?;
+            let data = crypto_bytes(args, "data")?;
+            let cipher = aes_gcm::Aes256Gcm::new_from_slice(&key)
+                .map_err(|_| anyhow!("AES-GCM requires a 256-bit key"))?;
+            let nonce = aes_gcm::Nonce::from_slice(&iv);
+            let bytes = if operation == "aes-gcm-encrypt" {
+                cipher.encrypt(nonce, data.as_ref())
+            } else {
+                cipher.decrypt(nonce, data.as_ref())
+            }.map_err(|_| anyhow!("AES-GCM operation failed"))?;
+            Ok(serde_json::json!({ "bytes": bytes }))
+        }
+        "ed25519-sign" => {
+            use ed25519_dalek::pkcs8::DecodePrivateKey;
+            use ed25519_dalek::Signer;
+            let key = crypto_bytes(args, "key")?;
+            let data = crypto_bytes(args, "data")?;
+            let key = ed25519_dalek::SigningKey::from_pkcs8_der(&key)
+                .map_err(|_| anyhow!("invalid Ed25519 PKCS#8 key"))?;
+            Ok(serde_json::json!({ "bytes": key.sign(&data).to_bytes().to_vec() }))
+        }
+        "p256-sign" => {
+            use p256::ecdsa::signature::Signer;
+            use p256::pkcs8::DecodePrivateKey;
+            let key = crypto_bytes(args, "key")?;
+            let data = crypto_bytes(args, "data")?;
+            let key = p256::ecdsa::SigningKey::from_pkcs8_der(&key)
+                .map_err(|_| anyhow!("invalid P-256 PKCS#8 key"))?;
+            let signature: p256::ecdsa::Signature = key.sign(&data);
+            Ok(serde_json::json!({ "bytes": signature.to_bytes().to_vec() }))
+        }
+        "rsa-generate" => {
+            use rsa::traits::{PrivateKeyParts, PublicKeyParts};
+            let mut rng = rand::rngs::OsRng;
+            let mut private = rsa::RsaPrivateKey::new(&mut rng, 2048)?;
+            private.precompute()?;
+            let public = rsa::RsaPublicKey::from(&private);
+            let public_jwk = serde_json::json!({
+                "kty": "RSA",
+                "n": rsa_jwk_encode(public.n()),
+                "e": rsa_jwk_encode(public.e()),
+                "alg": "RSA-OAEP-256",
+                "ext": true,
+                "key_ops": ["encrypt"],
+            });
+            let private_jwk = serde_json::json!({
+                "kty": "RSA",
+                "n": rsa_jwk_encode(private.n()),
+                "e": rsa_jwk_encode(private.e()),
+                "d": rsa_jwk_encode(private.d()),
+                "p": rsa_jwk_encode(&private.primes()[0]),
+                "q": rsa_jwk_encode(&private.primes()[1]),
+                "alg": "RSA-OAEP-256",
+                "ext": true,
+                "key_ops": ["decrypt"],
+            });
+            Ok(serde_json::json!({ "publicKey": public_jwk, "privateKey": private_jwk }))
+        }
+        "rsa-oaep-decrypt" => {
+            let jwk = args.get("jwk").ok_or_else(|| anyhow!("missing RSA JWK"))?;
+            let n = rsa_jwk_uint(jwk, "n")?;
+            let e = rsa_jwk_uint(jwk, "e")?;
+            let d = rsa_jwk_uint(jwk, "d")?;
+            let p = rsa_jwk_uint(jwk, "p")?;
+            let q = rsa_jwk_uint(jwk, "q")?;
+            let mut key = rsa::RsaPrivateKey::from_components(n, e, d, vec![p, q])?;
+            key.precompute()?;
+            let data = crypto_bytes(args, "data")?;
+            let bytes = key.decrypt(rsa::Oaep::new::<sha2::Sha256>(), &data)?;
+            Ok(serde_json::json!({ "bytes": bytes }))
+        }
+        _ => Err(anyhow!("unsupported crypto operation")),
+    }
+}
+
+fn op_crypto_operation(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+                       mut rv: v8::ReturnValue<v8::Value>) {
+    let operation = args.get(0).to_rust_string_lossy(scope);
+    let input: serde_json::Value =
+        serde_json::from_str(&args.get(1).to_rust_string_lossy(scope)).unwrap_or_default();
+    match crypto_operation(&operation, &input) {
+        Ok(value) => {
+            let json = value.to_string();
+            rv.set(v8::String::new(scope, &json).unwrap().into());
+        }
+        Err(error) => {
+            let message = v8::String::new(scope, &format!("crypto: {error}")).unwrap();
+            let exception = v8::Exception::error(scope, message);
+            scope.throw_exception(exception);
+        }
+    }
+}
+
+fn op_zlib(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+           mut rv: v8::ReturnValue<v8::Value>) {
+    use std::io::{Read, Write};
+    let mode = args.get(0).to_rust_string_lossy(scope);
+    let bytes: Vec<u8> = serde_json::from_str(&args.get(1).to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let result = (|| -> Result<Vec<u8>> {
+        match mode.as_str() {
+            "gzip" => {
+                let mut encoder =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(&bytes)?;
+                Ok(encoder.finish()?)
+            }
+            "gunzip" => {
+                let mut decoder = flate2::read::GzDecoder::new(bytes.as_slice());
+                let mut out = Vec::new();
+                decoder.read_to_end(&mut out)?;
+                Ok(out)
+            }
+            "deflate" => {
+                let mut encoder =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(&bytes)?;
+                Ok(encoder.finish()?)
+            }
+            "inflate" => {
+                let mut decoder = flate2::read::ZlibDecoder::new(bytes.as_slice());
+                let mut out = Vec::new();
+                decoder.read_to_end(&mut out)?;
+                Ok(out)
+            }
+            "deflateRaw" => {
+                let mut encoder =
+                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(&bytes)?;
+                Ok(encoder.finish()?)
+            }
+            "inflateRaw" => {
+                let mut decoder = flate2::read::DeflateDecoder::new(bytes.as_slice());
+                let mut out = Vec::new();
+                decoder.read_to_end(&mut out)?;
+                Ok(out)
+            }
+            _ => Err(anyhow!("unsupported zlib operation")),
+        }
+    })();
+    match result {
+        Ok(bytes) => {
+            let json = serde_json::to_string(&bytes).unwrap();
+            rv.set(v8::String::new(scope, &json).unwrap().into());
+        }
+        Err(error) => {
+            let message = v8::String::new(scope, &format!("zlib: {error}")).unwrap();
+            let exception = v8::Exception::error(scope, message);
+            scope.throw_exception(exception);
+        }
+    }
+}
+
+fn op_asset_get(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+                mut rv: v8::ReturnValue<v8::Value>) {
+    let url = args.get(0).to_rust_string_lossy(scope);
+    let path = url::Url::parse(&url).ok().map(|url| url.path().to_string())
+        .unwrap_or(url);
+    let response = std::env::var("CELLS_ASSETS_DIR").ok()
+        .and_then(|root| asset_path(&root, &path))
+        .and_then(|path| std::fs::read_to_string(&path).ok().map(|body| (path, body)))
+        .map(|(path, body)| serde_json::json!({
+            "status": 200,
+            "body": body,
+            "headers": [["content-type", asset_content_type(&path)]],
+        }))
+        .unwrap_or_else(|| serde_json::json!({
+            "status": 404,
+            "body": "Not found",
+            "headers": [["content-type", "text/plain; charset=utf-8"]],
+        }));
+    rv.set(v8::String::new(scope, &response.to_string()).unwrap().into());
+}
+
+fn r2_object_path(root: &str, key: &str) -> Option<std::path::PathBuf> {
+    if key.is_empty() { return None; }
+    let relative = std::path::Path::new(key);
+    if relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+        return None;
+    }
+    Some(std::path::Path::new(root).join("objects").join(relative))
+}
+
+fn r2_meta_path(root: &str, key: &str) -> std::path::PathBuf {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(key.as_bytes());
+    let name = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>() + ".json";
+    std::path::Path::new(root).join(".celld-meta").join(name)
+}
+
+fn r2_read(root: &str, key: &str, include_body: bool) -> Option<serde_json::Value> {
+    use base64::Engine;
+    use sha2::Digest;
+    let path = r2_object_path(root, key)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let etag = sha2::Sha256::digest(&bytes).iter()
+        .map(|byte| format!("{byte:02x}")).collect::<String>();
+    let uploaded = std::fs::metadata(&path).ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or_default();
+    let metadata = std::fs::read_to_string(r2_meta_path(root, key)).ok()
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut result = serde_json::json!({
+        "key": key,
+        "size": bytes.len(),
+        "etag": etag,
+        "httpEtag": format!("\"{etag}\""),
+        "uploaded": uploaded,
+        "httpMetadata": metadata.get("httpMetadata").cloned().unwrap_or_else(|| serde_json::json!({})),
+        "customMetadata": metadata.get("customMetadata").cloned().unwrap_or_else(|| serde_json::json!({})),
+    });
+    if include_body {
+        result["bodyBase64"] =
+            serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
+    }
+    Some(result)
+}
+
+fn op_r2_get(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+             mut rv: v8::ReturnValue<v8::Value>) {
+    let root = args.get(0).to_rust_string_lossy(scope);
+    let key = args.get(1).to_rust_string_lossy(scope);
+    let json = r2_read(&root, &key, true)
+        .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
+    rv.set(v8::String::new(scope, &json).unwrap().into());
+}
+
+fn op_r2_head(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+              mut rv: v8::ReturnValue<v8::Value>) {
+    let root = args.get(0).to_rust_string_lossy(scope);
+    let key = args.get(1).to_rust_string_lossy(scope);
+    let json = r2_read(&root, &key, false)
+        .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
+    rv.set(v8::String::new(scope, &json).unwrap().into());
+}
+
+fn op_r2_put(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+             mut rv: v8::ReturnValue<v8::Value>) {
+    use base64::Engine;
+    let root = args.get(0).to_rust_string_lossy(scope);
+    let key = args.get(1).to_rust_string_lossy(scope);
+    let encoded = args.get(2).to_rust_string_lossy(scope);
+    let metadata = args.get(3).to_rust_string_lossy(scope);
+    let result = (|| -> Result<serde_json::Value> {
+        let path = r2_object_path(&root, &key).ok_or_else(|| anyhow!("invalid R2 key"))?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)
+            .map_err(|_| anyhow!("invalid R2 body"))?;
+        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+        let meta_path = r2_meta_path(&root, &key);
+        if let Some(parent) = meta_path.parent() { std::fs::create_dir_all(parent)?; }
+        std::fs::write(&path, bytes)?;
+        std::fs::write(meta_path, metadata)?;
+        r2_read(&root, &key, false).ok_or_else(|| anyhow!("R2 put disappeared"))
+    })();
+    let json = match result {
+        Ok(value) => serde_json::json!({ "value": value }).to_string(),
+        Err(error) => serde_json::json!({ "error": error.to_string() }).to_string(),
+    };
+    rv.set(v8::String::new(scope, &json).unwrap().into());
+}
+
+fn op_r2_delete(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+                _rv: v8::ReturnValue<v8::Value>) {
+    let root = args.get(0).to_rust_string_lossy(scope);
+    let key = args.get(1).to_rust_string_lossy(scope);
+    if let Some(path) = r2_object_path(&root, &key) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(r2_meta_path(&root, &key));
+    }
+}
+
+pub(crate) fn asset_path(root: &str, request_path: &str) -> Option<std::path::PathBuf> {
+    let root = std::path::Path::new(root);
+    let relative = request_path.trim_start_matches('/');
+    if std::path::Path::new(relative).components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        && !relative.is_empty()
+    {
+        return None;
+    }
+    let exact = root.join(relative);
+    if exact.is_file() { return Some(exact); }
+    let index = exact.join("index.html");
+    if index.is_file() { return Some(index); }
+    if relative == "p" || relative.starts_with("p/") {
+        let app = root.join("p/index.html");
+        if app.is_file() { return Some(app); }
+    }
+    None
+}
+
+pub(crate) fn asset_content_type(path: &std::path::Path) -> &'static str {
+    match path.extension().and_then(|ext| ext.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "woff2" => "font/woff2",
+        "xml" => "application/xml",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
 }
 
 fn op_ws_send(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
@@ -470,7 +1317,59 @@ fn op_ws_send(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv
 }
 fn op_ws_close(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let id = args.get(0).to_integer(scope).map(|n| n.value() as u64).unwrap_or(0);
-    ws_emit(id, WsOut::Close);
+    let code = args.get(1).uint32_value(scope).unwrap_or(1000) as u16;
+    let reason = args.get(2).to_rust_string_lossy(scope);
+    ws_emit(id, WsOut::Close(code, reason));
+}
+fn op_ws_alloc(scope: &mut v8::PinScope, _args: v8::FunctionCallbackArguments,
+               mut rv: v8::ReturnValue<v8::Value>) {
+    rv.set(v8::Number::new(scope, ws_next_id() as f64).into());
+}
+fn op_ws_accept(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+                _rv: v8::ReturnValue<v8::Value>) {
+    let id = args.get(0).to_integer(scope).map(|n| n.value() as u64).unwrap_or(0);
+    let cell = args.get(1).to_rust_string_lossy(scope);
+    let tags: Vec<String> = serde_json::from_str(&args.get(2).to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    ws_meta().lock().unwrap().entry(id).and_modify(|meta| {
+        meta.scope = cell.clone();
+        meta.tags = tags.clone();
+    }).or_insert(WsMeta {
+        scope: cell.clone(),
+        tags,
+        attachment: None,
+        pending: Vec::new(),
+    });
+    tracing::info!(ws_id = id, scope = %cell, "accepted hibernatable WebSocket");
+}
+fn op_ws_list(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+              mut rv: v8::ReturnValue<v8::Value>) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let tag = args.get(1);
+    let tag = if tag.is_undefined() || tag.is_null() {
+        None
+    } else {
+        Some(tag.to_rust_string_lossy(scope))
+    };
+    let rows = ws_meta().lock().unwrap().iter()
+        .filter(|(_, meta)| meta.scope == cell &&
+            tag.as_ref().is_none_or(|tag| meta.tags.contains(tag)))
+        .map(|(id, meta)| serde_json::json!({
+            "id": id,
+            "tags": meta.tags,
+            "attachment": meta.attachment,
+        }))
+        .collect::<Vec<_>>();
+    let json = serde_json::to_string(&rows).unwrap();
+    rv.set(v8::String::new(scope, &json).unwrap().into());
+}
+fn op_ws_attachment_set(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+                        _rv: v8::ReturnValue<v8::Value>) {
+    let id = args.get(0).to_integer(scope).map(|n| n.value() as u64).unwrap_or(0);
+    let attachment = args.get(1).to_rust_string_lossy(scope);
+    if let Some(meta) = ws_meta().lock().unwrap().get_mut(&id) {
+        meta.attachment = Some(attachment);
+    }
 }
 fn op_storage_get(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     let scope_s = args.get(0).to_rust_string_lossy(scope);
@@ -494,7 +1393,7 @@ fn op_log(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8
     tracing::info!(target: "cell_console", "{}", msg.join(" "));
 }
 /// `ctx.storage.sql.exec(query, ...binds)` — args: scope, query, binds(JSON).
-/// Returns a JSON `{columns, rows}` (or `{error}`) the harness wraps as a cursor.
+/// Returns a JSON `{columns, rows, rowsWritten}` (or `{error}`).
 fn op_sql_exec(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     let sc = args.get(0).to_rust_string_lossy(scope);
     let query = args.get(1).to_rust_string_lossy(scope);
@@ -502,7 +1401,9 @@ fn op_sql_exec(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mu
         serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)).unwrap_or_default();
     touch(&sc);
     let out = match storage::sql_exec(&sc, &query, &binds) {
-        Ok((columns, rows)) => serde_json::json!({ "columns": columns, "rows": rows }),
+        Ok((columns, rows, rows_written)) => serde_json::json!({
+            "columns": columns, "rows": rows, "rowsWritten": rows_written,
+        }),
         Err(e) => serde_json::json!({ "error": e }),
     };
     rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
@@ -512,6 +1413,16 @@ fn op_storage_delete(scope: &mut v8::PinScope, args: v8::FunctionCallbackArgumen
     let k = args.get(1).to_rust_string_lossy(scope);
     touch(&s);
     storage::delete(&s, &k);
+}
+fn op_storage_delete_all(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+                         _rv: v8::ReturnValue<v8::Value>) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    touch(&cell);
+    if let Err(error) = storage::delete_all(&cell) {
+        let message = v8::String::new(scope, &format!("deleteAll: {error}")).unwrap();
+        let exception = v8::Exception::error(scope, message);
+        scope.throw_exception(exception);
+    }
 }
 
 /// $$urlParse(input, base?) -> {protocol,username,password,host,port,pathname,search,hash,href}
@@ -620,32 +1531,173 @@ fn install_prelude(scope: &mut v8::PinScope) -> Result<()> {
 
 fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
     let boot = r#"
-      globalThis.Response = class Response {
-        constructor(body, init) {
-          this._body = body == null ? "" : String(body);
-          this.status = (init && init.status) || 200;
-          this.headers = (init && init.headers) || {};
-        }
-        async text() { return this._body; }
-        async json() { return JSON.parse(this._body); }
-      };
-      globalThis.Request = class Request {
-        constructor(url, method, body, headers) {
-          this.url = url; this.method = method || "GET"; this._body = body || "";
-          const h = headers || {};
-          this.headers = {
-            get: (k) => h[String(k).toLowerCase()] ?? null,
-            has: (k) => String(k).toLowerCase() in h,
-            entries: () => Object.entries(h), forEach(f) { for (const [k, v] of Object.entries(h)) f(v, k); },
+      function __bodyBytes(body) {
+        if (body == null) return new Uint8Array();
+        if (body && body.__celldBodyBytes instanceof Uint8Array)
+          return body.__celldBodyBytes.slice();
+        if (body instanceof ArrayBuffer) return new Uint8Array(body.slice(0));
+        if (ArrayBuffer.isView(body))
+          return new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
+        return new TextEncoder().encode(String(body));
+      }
+      class CelldBodyStream {
+        constructor(body) { this.__celldBodyBytes = __bodyBytes(body); this._used = false; }
+        get __celldBodyText() { return new TextDecoder().decode(this.__celldBodyBytes); }
+        getReader() {
+          let done = false;
+          const bytes = this.__celldBodyBytes;
+          return {
+            read: async () => {
+              if (done) return { done: true, value: undefined };
+              done = true;
+              return { done: false, value: bytes };
+            },
+            cancel: async () => { done = true; },
+            releaseLock() {},
           };
         }
-        async text() { return this._body; }
-        async json() { return JSON.parse(this._body); }
-        clone() { return new Request(this.url, this.method, this._body); }
+        async cancel() { this._used = true; }
+        async *[Symbol.asyncIterator]() {
+          if (!this._used) {
+            this._used = true;
+            yield this.__celldBodyBytes;
+          }
+        }
+      }
+      class CelldHttpBodyStream {
+        constructor(id) { this.__celldStreamId = Number(id); this._used = false; }
+        getReader() {
+          let done = false;
+          const id = this.__celldStreamId;
+          return {
+            read: async () => {
+              if (done) return { done: true, value: undefined };
+              const chunk = JSON.parse(await __http_stream_read(id));
+              if (chunk.done) {
+                done = true;
+                return { done: true, value: undefined };
+              }
+              return { done: false, value: Uint8Array.from(chunk.bytes || []) };
+            },
+            cancel: async () => {
+              done = true;
+              __http_stream_cancel(id);
+            },
+            releaseLock() {},
+          };
+        }
+        async cancel() { this._used = true; __http_stream_cancel(this.__celldStreamId); }
+        async *[Symbol.asyncIterator]() {
+          const reader = this.getReader();
+          for (;;) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            yield chunk.value;
+          }
+        }
+      }
+      globalThis.Response = class Response {
+        constructor(body, init = {}) {
+          const remote = body && typeof body.__celldStreamId === "number";
+          this._bodyBytes = remote ? null : __bodyBytes(body);
+          this._body = remote ? null : new TextDecoder().decode(this._bodyBytes);
+          // Hono rebuilds a response after middleware with
+          // `new Response(response.body, response)`. A full ReadableStream body
+          // comes later; preserve the payload across that standard clone shape.
+          this.body = body == null
+            ? null
+            : remote
+              ? body
+              : new CelldBodyStream(this._bodyBytes);
+          this.status = init.status === undefined ? 200 : Number(init.status);
+          this.statusText = init.statusText === undefined ? "" : String(init.statusText);
+          this.headers = new Headers(init.headers);
+          this.webSocket = init.webSocket;
+          this._wsTarget = init.__wsTarget || init._wsTarget || null;
+          this.ok = this.status >= 200 && this.status <= 299;
+          this.redirected = false;
+          this.type = "default";
+          this.url = "";
+          this.bodyUsed = false;
+        }
+        static json(data, init = {}) {
+          const headers = new Headers(init.headers || {});
+          if (!headers.has("content-type"))
+            headers.set("content-type", "application/json");
+          return new Response(JSON.stringify(data), { ...init, headers });
+        }
+        async _consume() {
+          if (this._bodyBytes !== null) return this._bodyBytes;
+          const chunks = [];
+          let length = 0;
+          const reader = this.body.getReader();
+          for (;;) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            chunks.push(chunk.value);
+            length += chunk.value.byteLength;
+          }
+          const bytes = new Uint8Array(length);
+          let offset = 0;
+          for (const chunk of chunks) {
+            bytes.set(chunk, offset);
+            offset += chunk.byteLength;
+          }
+          this._bodyBytes = bytes;
+          this._body = new TextDecoder().decode(bytes);
+          return bytes;
+        }
+        async text() {
+          this.bodyUsed = true;
+          return new TextDecoder().decode(await this._consume());
+        }
+        async json() { return JSON.parse(await this.text()); }
+        async arrayBuffer() {
+          this.bodyUsed = true;
+          return (await this._consume()).slice().buffer;
+        }
+        clone() {
+          if (this.bodyUsed) throw new TypeError("Body has already been consumed");
+          if (this._bodyBytes === null)
+            throw new TypeError("Cannot clone a streaming response before consumption");
+          return new Response(this._bodyBytes, {
+            status: this.status, statusText: this.statusText, headers: this.headers,
+            webSocket: this.webSocket, __wsTarget: this._wsTarget,
+          });
+        }
       };
-      globalThis.__makeRequest = (url, method, body) => new Request(url, method, body);
+      globalThis.Request = class Request {
+        constructor(input, init = {}) {
+          const prior = input instanceof Request ? input : null;
+          this.url = prior ? prior.url : String(input);
+          this.method = String(init.method === undefined ? (prior ? prior.method : "GET") : init.method).toUpperCase();
+          this._bodyBytes = Object.prototype.hasOwnProperty.call(init, "body")
+            ? __bodyBytes(init.body)
+            : (prior ? prior._bodyBytes.slice() : new Uint8Array());
+          this._body = new TextDecoder().decode(this._bodyBytes);
+          this.headers = new Headers(init.headers === undefined && prior ? prior.headers : init.headers);
+          this.bodyUsed = false;
+          this.body = ["GET", "HEAD"].includes(this.method)
+            ? null : new CelldBodyStream(this._bodyBytes);
+          this.redirect = init.redirect || (prior ? prior.redirect : "follow");
+          this.signal = init.signal || (prior ? prior.signal : new AbortController().signal);
+        }
+        async text() { this.bodyUsed = true; return this._body; }
+        async json() { return JSON.parse(await this.text()); }
+        async arrayBuffer() {
+          this.bodyUsed = true;
+          return this._bodyBytes.slice().buffer;
+        }
+        clone() {
+          if (this.bodyUsed) throw new TypeError("Body has already been consumed");
+          return new Request(this);
+        }
+      };
+      globalThis.__makeRequest = (url, method, body, headersJson = "[]") =>
+        new Request(url, { method, body, headers: JSON.parse(headersJson) });
       const __fmt = (a) => a.map((x) => {
         if (typeof x === "string") return x;
+        if (x instanceof Error) return x.stack || (x.name + ": " + x.message);
         try { return JSON.stringify(x); } catch { return String(x); }
       }).join(" ");
       globalThis.console = {
@@ -655,14 +1707,144 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       };
 
       // async-op shims: outbound fetch + timers, driven by the host event loop.
-      globalThis.fetch = async (url, init) => {
-        const method = (init && init.method) || "GET";
-        const body = init && init.body != null ? String(init.body) : undefined;
-        const r = JSON.parse(await __op_fetch(method, String(url), body));
-        return new Response(r.body, { status: r.status });
+      globalThis.fetch = async (input, init) => {
+        const req = input instanceof Request ? new Request(input, init) : new Request(input, init);
+        const body = ["GET", "HEAD"].includes(req.method)
+          ? undefined : JSON.stringify(Array.from(req._bodyBytes));
+        const r = JSON.parse(await __op_fetch(
+          req.method, req.url, body, JSON.stringify(Array.from(req.headers)), req.redirect,
+        ));
+        const response = new Response(
+          new CelldHttpBodyStream(r.streamId),
+          { status: r.status, headers: r.headers },
+        );
+        response.url = req.url;
+        return response;
       };
-      globalThis.setTimeout = (cb, ms, ...a) => { __op_timer(ms | 0).then(() => cb(...a)); return 0; };
-      globalThis.clearTimeout = () => {};
+      globalThis.__assetsBinding = {
+        async fetch(input, init) {
+          const req = input instanceof Request ? new Request(input, init) : new Request(input, init);
+          const response = JSON.parse(__asset_get(req.url));
+          return new Response(response.body, {
+            status: response.status,
+            headers: response.headers,
+          });
+        },
+      };
+      const __bytesBase64 = (bytes) => {
+        let binary = "";
+        for (let i = 0; i < bytes.length; i += 0x8000)
+          binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        return btoa(binary);
+      };
+      const __base64Bytes = (encoded) => {
+        const binary = atob(encoded);
+        return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+      };
+      const __r2Object = (raw) => {
+        if (!raw) return null;
+        const object = {
+          key: raw.key,
+          size: raw.size,
+          etag: raw.etag,
+          httpEtag: raw.httpEtag,
+          uploaded: new Date(raw.uploaded),
+          httpMetadata: raw.httpMetadata || {},
+          customMetadata: raw.customMetadata || {},
+          writeHttpMetadata(headers) {
+            const names = {
+              contentType: "content-type",
+              contentLanguage: "content-language",
+              contentDisposition: "content-disposition",
+              contentEncoding: "content-encoding",
+              cacheControl: "cache-control",
+              cacheExpiry: "expires",
+            };
+            for (const [field, name] of Object.entries(names)) {
+              const value = this.httpMetadata[field];
+              if (value !== undefined && value !== null) {
+                headers.set(name, value instanceof Date ? value.toUTCString() : String(value));
+              }
+            }
+          },
+        };
+        if (typeof raw.bodyBase64 === "string") {
+          const bytes = __base64Bytes(raw.bodyBase64);
+          object.body = new CelldBodyStream(bytes);
+          object.arrayBuffer = async () => bytes.slice().buffer;
+          object.text = async () => new TextDecoder().decode(bytes);
+          object.json = async () => JSON.parse(new TextDecoder().decode(bytes));
+          object.blob = async () => new Blob([bytes], {
+            type: object.httpMetadata.contentType || "",
+          });
+        }
+        return object;
+      };
+      globalThis.__makeR2Bucket = (root) => ({
+        async head(key) {
+          return __r2Object(JSON.parse(__r2_head(root, String(key))));
+        },
+        async get(key, options = {}) {
+          const raw = JSON.parse(__r2_get(root, String(key)));
+          if (!raw) return null;
+          const onlyIf = options.onlyIf instanceof Headers
+            ? options.onlyIf : new Headers(options.onlyIf || {});
+          const inm = onlyIf.get("if-none-match");
+          if (inm && inm.split(",").some((token) => {
+            const value = token.trim().replace(/^W\//, "");
+            return value === "*" || value === raw.httpEtag;
+          })) {
+            delete raw.bodyBase64;
+          }
+          return __r2Object(raw);
+        },
+        async put(key, body, options = {}) {
+          const bytes = __bodyBytes(body);
+          const result = JSON.parse(__r2_put(
+            root,
+            String(key),
+            __bytesBase64(bytes),
+            JSON.stringify({
+              httpMetadata: options.httpMetadata || {},
+              customMetadata: options.customMetadata || {},
+            }),
+          ));
+          if (result.error) throw new Error(result.error);
+          return __r2Object(result.value);
+        },
+        async delete(key) {
+          if (Array.isArray(key)) {
+            for (const item of key) __r2_delete(root, String(item));
+          } else {
+            __r2_delete(root, String(key));
+          }
+        },
+      });
+      globalThis.__makeAiBinding = (url) => ({
+        async run(model, input) {
+          const response = await fetch(url, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ model, input }),
+          });
+          if (!response.ok) throw new Error(`AI binding returned ${response.status}`);
+          return response.json();
+        },
+      });
+      const __timers = new Map();
+      globalThis.setTimeout = (cb, ms, ...a) => {
+        const id = __timer_alloc();
+        __timers.set(id, true);
+        __op_timer(id, ms | 0).then(() => {
+          if (!__timers.delete(id)) return;
+          cb(...a);
+        });
+        return id;
+      };
+      globalThis.clearTimeout = (id) => {
+        if (!__timers.delete(id)) return;
+        __timer_cancel(id);
+      };
       globalThis.setInterval = () => 0;   // unsupported across hibernation; no-op
       globalThis.clearInterval = () => {};
 
@@ -670,8 +1852,13 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       class SqlCursor {
         constructor(res) {
           if (res.error) throw new Error("SQL error: " + res.error);
-          this.columns = res.columns; this._rows = res.rows;
-          this.rowsRead = res.rows.length; this.rowsWritten = 0;
+          const decode = (value) => value && typeof value === "object" &&
+            Array.isArray(value.__celld_bytes)
+            ? Uint8Array.from(value.__celld_bytes)
+            : value;
+          this.columns = res.columns;
+          this._rows = res.rows.map((row) => row.map(decode));
+          this.rowsRead = res.rows.length; this.rowsWritten = Number(res.rowsWritten || 0);
         }
         _obj(r) { const o = {}; for (let i = 0; i < this.columns.length; i++) o[this.columns[i]] = r[i]; return o; }
         toArray() { return this._rows.map((r) => this._obj(r)); }
@@ -687,7 +1874,18 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       class SqlStorage {
         constructor(scope) { this._scope = scope; }
         exec(query, ...binds) {
-          return new SqlCursor(JSON.parse(__sql_exec(this._scope, query, JSON.stringify(binds))));
+          const encode = (value) => {
+            if (value instanceof ArrayBuffer)
+              return { __celld_bytes: Array.from(new Uint8Array(value)) };
+            if (ArrayBuffer.isView(value))
+              return { __celld_bytes: Array.from(
+                new Uint8Array(value.buffer, value.byteOffset, value.byteLength),
+              ) };
+            return value;
+          };
+          return new SqlCursor(JSON.parse(__sql_exec(
+            this._scope, query, JSON.stringify(binds.map(encode)),
+          )));
         }
         get databaseSize() { return 0; }
       }
@@ -696,11 +1894,32 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         async get(k) { const v = __storage_get(this._scope, k); return v === undefined ? undefined : JSON.parse(v); }
         async put(k, val) { __storage_put(this._scope, k, JSON.stringify(val)); }
         async delete(k) { __storage_delete(this._scope, k); }
+        async deleteAll() { __storage_delete_all(this._scope); }
         async setAlarm(t) { __alarm_set(this._scope, t instanceof Date ? t.getTime() : Number(t)); }
         async getAlarm() { const v = __alarm_get(this._scope); return v === null ? null : v; }
         async deleteAlarm() { __alarm_delete(this._scope); }
-        transactionSync(f) { return f(); }
-        async transaction(f) { return await f(this); }
+        transactionSync(f) {
+          this.sql.exec("BEGIN IMMEDIATE");
+          try {
+            const value = f();
+            this.sql.exec("COMMIT");
+            return value;
+          } catch (error) {
+            try { this.sql.exec("ROLLBACK"); } catch {}
+            throw error;
+          }
+        }
+        async transaction(f) {
+          this.sql.exec("BEGIN IMMEDIATE");
+          try {
+            const value = await f(this);
+            this.sql.exec("COMMIT");
+            return value;
+          } catch (error) {
+            try { this.sql.exec("ROLLBACK"); } catch {}
+            throw error;
+          }
+        }
       }
       class DurableObjectId {
         constructor(name) { this._name = name; }
@@ -708,11 +1927,32 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       }
       class DurableObjectState {
         constructor(scope) {
+          this._scope = scope;
           this.storage = new DurableObjectStorage(scope);
+          this._gate = Promise.resolve();
           const name = scope.includes(":") ? scope.slice(scope.indexOf(":") + 1) : scope;
           this.id = { name, toString: () => scope, equals: (o) => String(o) === scope };
         }
-        blockConcurrencyWhile(f) { return f(); }
+        blockConcurrencyWhile(f) {
+          const next = this._gate.then(() => f());
+          this._gate = next;
+          return next;
+        }
+        _ready() { return this._gate; }
+        getWebSockets(tag) {
+          return JSON.parse(__ws_list(this._scope, tag)).map((row) => __socketFromRow(row));
+        }
+        acceptWebSocket(ws, tags = []) {
+          ws._target = { id: ws._id, scope: this._scope };
+          if (ws._peer) ws._peer._target = ws._target;
+          ws._tags = Array.from(tags, String);
+          __ws_accept(ws._id, this._scope, JSON.stringify(ws._tags));
+          __sockets.set(ws._id, ws);
+        }
+        _socket(id) {
+          return this.getWebSockets().find((ws) => ws._id === id) || __wsStub(id);
+        }
+        waitUntil(_promise) {}
       }
       function _instance(scope) {
         let inst = __cell.instances[scope];
@@ -720,9 +1960,16 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           const className = scope.split(":")[0];
           const cls = __cell.classes[className];
           if (!cls) throw new Error("no DO class " + className);
-          inst = new cls(new DurableObjectState(scope), __cell.env);
+          const state = new DurableObjectState(scope);
+          inst = new cls(state, __cell.env);
+          Object.defineProperty(inst, "__celldState", { value: state });
           __cell.instances[scope] = inst;
         }
+        return inst;
+      }
+      async function _readyInstance(scope) {
+        const inst = _instance(scope);
+        await inst.__celldState._ready();
         return inst;
       }
       function makeNamespace(className) {
@@ -732,43 +1979,74 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           newUniqueId() { return new DurableObjectId(className + ":" + Math.random().toString(36).slice(2)); },
           get(id) {
             const scope = id.toString();
-            // Every DO call routes through the host, which activates + runs the
-            // cell in ITS OWN isolate (local) or proxies to the owning peer.
-            // The Worker isolate never runs DO code — no reentrancy, so the
-            // call is a normal await (no throw-retry). See main.rs router.
-            return { fetch: async (req) => {
-              const r = JSON.parse(await __do_call(scope, req.url, req.method || "GET", req._body || ""));
-              return new Response(r.body, { status: r.status });
-            }};
+            // Fetch and native RPC use the same host routing/activation seam.
+            // Never expose `.then`: a DO stub is not itself a promise.
+            return new Proxy({}, { get: (_target, prop) => {
+              if (prop === "then") return undefined;
+              if (prop === "fetch") return async (input, init) => {
+                const req = input instanceof Request ? new Request(input, init) : new Request(input, init);
+                const r = JSON.parse(await __do_call(
+                  scope, req.url, req.method, req._body,
+                  JSON.stringify(Array.from(req.headers)),
+                ));
+                return new Response(Uint8Array.from(r.bodyBytes || []), {
+                  status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
+                });
+              };
+              if (prop === "id") return id;
+              if (typeof prop !== "string") return undefined;
+              return async (...args) => JSON.parse(await __rpc_call(scope, prop, JSON.stringify(args)));
+            }});
           }
         };
       }
       // called on the owner node by the /__do/<scope> endpoint: run one object.
       // Returns the Response; Rust's read_response unwraps it (don't double-wrap).
-      globalThis.__dispatchTo = async (scope, url, method, body) => {
-        const inst = _instance(scope);
-        return await inst.fetch(__makeRequest(url, method, body));
+      globalThis.__dispatchTo = async (scope, url, method, body, headersJson) => {
+        const inst = await _readyInstance(scope);
+        const response = await inst.fetch(__makeRequest(url, method, body, headersJson));
+        if (response instanceof Response && response.status === 101 &&
+            response.webSocket && !response.webSocket._target) {
+          const socket = response.webSocket._peer;
+          const target = { id: response.webSocket._id, scope };
+          response.webSocket._target = target;
+          if (socket) {
+            socket._target = target;
+            __ws_accept(socket._id, scope, "[]");
+            __sockets.set(socket._id, socket);
+            socket._flushPending();
+          }
+        }
+        return response;
+      };
+      globalThis.__dispatchRpc = async (scope, method, argsJson) => {
+        const inst = await _readyInstance(scope);
+        const fn = inst[method];
+        if (typeof fn !== "function") throw new TypeError(method + " is not a function");
+        const result = await fn.apply(inst, JSON.parse(argsJson));
+        return JSON.stringify(result) ?? "null";
       };
       // WebSocket: the host holds the socket; these deliver events into the DO.
       // `ws` is a lightweight stub whose send/close route back to the host task
       // by wsId — so the isolate can be hibernated between messages.
       globalThis.__wsStub = (wsId) => ({
         send: (d) => __ws_send(wsId, typeof d === "string" ? d : JSON.stringify(d)),
-        close: () => __ws_close(wsId),
+        close: (code = 1000, reason = "") => __ws_close(wsId, code, reason),
       });
       globalThis.__wsMessage = async (scope, wsId, msg) => {
-        const inst = _instance(scope);
+        const inst = await _readyInstance(scope);
+        const socket = inst.__celldState._socket(wsId);
         if (typeof inst.webSocketMessage === "function")
-          await inst.webSocketMessage(__wsStub(wsId), msg);
+          await inst.webSocketMessage(socket, msg);
       };
       globalThis.__wsClosed = async (scope, wsId) => {
-        const inst = _instance(scope);
+        const inst = await _readyInstance(scope);
         if (typeof inst.webSocketClose === "function")
-          await inst.webSocketClose(__wsStub(wsId), 1000, "", true);
+          await inst.webSocketClose(inst.__celldState._socket(wsId), 1000, "", true);
       };
       // called by celld's scheduler when an alarm is due. Returns a promise.
       globalThis.__fireAlarm = async (scope, retryCount) => {
-        const inst = _instance(scope);
+        const inst = await _readyInstance(scope);
         if (typeof inst.alarm !== "function") return;
         await inst.alarm({ retryCount, isRetry: retryCount > 0 });
       };
@@ -788,6 +2066,9 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       // never crashes on a builtin the fetch path doesn't actually exercise.
       globalThis.__nodeStub = new Proxy(function () {}, {
         get: (_t, p) => {
+          // Never masquerade as a thenable. `await` probes `.then`; returning
+          // the callable proxy here creates a promise that can never settle.
+          if (p === "then") return undefined;
           // coerce cleanly in string/number contexts so evaluation never throws
           if (p === Symbol.toPrimitive || p === "toString" || p === "valueOf") return () => "";
           if (p === Symbol.toStringTag) return "NodeStub";
@@ -797,6 +2078,323 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         apply: () => globalThis.__nodeStub,
         construct: () => globalThis.__nodeStub,
       });
+      // Cloudflare Agents uses node:async_hooks to carry its current-agent
+      // context through onStart/onRequest. A generic callable proxy becomes a
+      // never-settling thenable here, so provide the small usable subset.
+      globalThis.__asyncHooks = {
+        AsyncLocalStorage: class AsyncLocalStorage {
+          constructor() { this._store = undefined; this._disabled = false; }
+          getStore() { return this._disabled ? undefined : this._store; }
+          run(store, callback, ...args) {
+            const prior = this._store;
+            this._disabled = false;
+            this._store = store;
+            let result;
+            try {
+              result = callback(...args);
+            } catch (e) {
+              this._store = prior;
+              throw e;
+            }
+            if (result && typeof result.then === "function")
+              return Promise.resolve(result).finally(() => { this._store = prior; });
+            this._store = prior;
+            return result;
+          }
+          enterWith(store) { this._disabled = false; this._store = store; }
+          exit(callback, ...args) {
+            const prior = this._store;
+            this._store = undefined;
+            try { return callback(...args); } finally { this._store = prior; }
+          }
+          disable() { this._disabled = true; this._store = undefined; }
+          static bind(fn) { return fn; }
+          static snapshot() { return (fn, ...args) => fn(...args); }
+        },
+        AsyncResource: class AsyncResource {
+          constructor(type) { this.type = type; }
+          runInAsyncScope(fn, thisArg, ...args) { return fn.apply(thisArg, args); }
+          emitDestroy() { return this; }
+          asyncId() { return 0; }
+          triggerAsyncId() { return 0; }
+          bind(fn, thisArg) { return (...args) => fn.apply(thisArg, args); }
+          static bind(fn, type, thisArg) {
+            void type;
+            return (...args) => fn.apply(thisArg, args);
+          }
+        },
+        executionAsyncId: () => 0,
+        triggerAsyncId: () => 0,
+        executionAsyncResource: () => ({}),
+        createHook: () => ({ enable() { return this; }, disable() { return this; } }),
+      };
+      if (!globalThis.Event) {
+        globalThis.Event = class Event {
+          constructor(type, init = {}) {
+            this.type = String(type);
+            this.bubbles = !!init.bubbles;
+            this.cancelable = !!init.cancelable;
+            this.composed = !!init.composed;
+            this.defaultPrevented = false;
+            this.target = null;
+            this.currentTarget = null;
+          }
+          preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
+          stopPropagation() {}
+          stopImmediatePropagation() {}
+        };
+      }
+      if (!globalThis.EventTarget) {
+        globalThis.EventTarget = class EventTarget {
+          constructor() { this._listeners = new Map(); }
+          addEventListener(type, callback, options = {}) {
+            if (!callback) return;
+            const list = this._listeners.get(String(type)) || [];
+            list.push({ callback, once: !!(typeof options === "object" && options.once) });
+            this._listeners.set(String(type), list);
+          }
+          removeEventListener(type, callback) {
+            const list = this._listeners.get(String(type));
+            if (list) this._listeners.set(String(type), list.filter((x) => x.callback !== callback));
+          }
+          dispatchEvent(event) {
+            if (!(event instanceof Event)) throw new TypeError("argument is not an Event");
+            event.target = event.currentTarget = this;
+            const list = (this._listeners.get(event.type) || []).slice();
+            for (const item of list) {
+              if (item.once) this.removeEventListener(event.type, item.callback);
+              if (typeof item.callback === "function") item.callback.call(this, event);
+              else item.callback.handleEvent(event);
+            }
+            const handler = this["on" + event.type];
+            if (typeof handler === "function") handler.call(this, event);
+            return !event.defaultPrevented;
+          }
+        };
+      }
+      if (!globalThis.DOMException) {
+        globalThis.DOMException = class DOMException extends Error {
+          constructor(message = "", name = "Error") { super(message); this.name = name; }
+        };
+      }
+      if (!globalThis.AbortSignal) {
+        globalThis.AbortSignal = class AbortSignal extends EventTarget {
+          constructor() { super(); this.aborted = false; this.reason = undefined; }
+          throwIfAborted() { if (this.aborted) throw this.reason; }
+          static abort(reason = new DOMException("This operation was aborted", "AbortError")) {
+            const c = new AbortController(); c.abort(reason); return c.signal;
+          }
+          static timeout(ms) {
+            const c = new AbortController();
+            setTimeout(() => c.abort(new DOMException("The operation timed out", "TimeoutError")), ms);
+            return c.signal;
+          }
+          static any(signals) {
+            const c = new AbortController();
+            for (const signal of signals) {
+              if (signal.aborted) { c.abort(signal.reason); break; }
+              signal.addEventListener("abort", () => c.abort(signal.reason), { once: true });
+            }
+            return c.signal;
+          }
+        };
+        globalThis.AbortController = class AbortController {
+          constructor() { this.signal = new AbortSignal(); }
+          abort(reason = new DOMException("This operation was aborted", "AbortError")) {
+            if (this.signal.aborted) return;
+            this.signal.aborted = true;
+            this.signal.reason = reason;
+            this.signal.dispatchEvent(new Event("abort"));
+          }
+        };
+      }
+      if (!globalThis.Blob) {
+        globalThis.Blob = class Blob {
+          constructor(parts = [], options = {}) {
+            this.type = String(options.type || "").toLowerCase();
+            this._bytes = [];
+            for (const part of parts) {
+              if (part instanceof Blob) {
+                this._bytes.push(...part._bytes);
+              } else if (part instanceof ArrayBuffer) {
+                this._bytes.push(...new Uint8Array(part));
+              } else if (ArrayBuffer.isView(part)) {
+                this._bytes.push(...new Uint8Array(part.buffer, part.byteOffset, part.byteLength));
+              } else {
+                this._bytes.push(...new TextEncoder().encode(String(part)));
+              }
+            }
+            this.size = this._bytes.length;
+          }
+          async arrayBuffer() { return Uint8Array.from(this._bytes).buffer; }
+          async bytes() { return Uint8Array.from(this._bytes); }
+          async text() { return new TextDecoder().decode(Uint8Array.from(this._bytes)); }
+          slice(start = 0, end = this.size, type = "") {
+            const norm = (n, fallback) => {
+              n = n === undefined ? fallback : Number(n);
+              return n < 0 ? Math.max(this.size + n, 0) : Math.min(n, this.size);
+            };
+            const a = norm(start, 0), b = norm(end, this.size);
+            return new Blob([Uint8Array.from(this._bytes.slice(a, Math.max(a, b)))], { type });
+          }
+          get [Symbol.toStringTag]() { return "Blob"; }
+        };
+      }
+      if (!globalThis.File) {
+        globalThis.File = class File extends Blob {
+          constructor(parts, name, options = {}) {
+            super(parts, options);
+            this.name = String(name);
+            this.lastModified = options.lastModified === undefined ? Date.now() : Number(options.lastModified);
+            this.webkitRelativePath = "";
+          }
+          get [Symbol.toStringTag]() { return "File"; }
+        };
+      }
+      if (!globalThis.FormData) {
+        globalThis.FormData = class FormData {
+          constructor() { this._entries = []; }
+          append(name, value, filename) {
+            if (filename !== undefined && value instanceof Blob && !(value instanceof File))
+              value = new File([value], filename, { type: value.type });
+            this._entries.push([String(name), value]);
+          }
+          set(name, value, filename) {
+            this.delete(name);
+            this.append(name, value, filename);
+          }
+          get(name) {
+            const row = this._entries.find(([key]) => key === String(name));
+            return row ? row[1] : null;
+          }
+          getAll(name) {
+            return this._entries.filter(([key]) => key === String(name)).map(([, value]) => value);
+          }
+          has(name) { return this._entries.some(([key]) => key === String(name)); }
+          delete(name) {
+            const key = String(name);
+            this._entries = this._entries.filter(([entry]) => entry !== key);
+          }
+          entries() { return this._entries[Symbol.iterator](); }
+          keys() { return this._entries.map(([key]) => key)[Symbol.iterator](); }
+          values() { return this._entries.map(([, value]) => value)[Symbol.iterator](); }
+          [Symbol.iterator]() { return this.entries(); }
+          forEach(callback, thisArg) {
+            for (const [key, value] of this._entries)
+              callback.call(thisArg, value, key, this);
+          }
+        };
+      }
+      // Node's Buffer is part of Cloudflare's nodejs_compat contract and is
+      // used at module scope by undici/pi-agent. Keep it Uint8Array-backed so
+      // Web APIs accept it naturally.
+      class NodeBuffer extends Uint8Array {
+        static from(value, encodingOrOffset, length) {
+          if (typeof value === "string") {
+            const enc = String(encodingOrOffset || "utf8").toLowerCase();
+            let bytes;
+            if (enc === "base64" || enc === "base64url") {
+              let s = value.replace(/-/g, "+").replace(/_/g, "/");
+              while (s.length % 4) s += "=";
+              const raw = atob(s);
+              bytes = Uint8Array.from(raw, (c) => c.charCodeAt(0));
+            } else if (enc === "hex") {
+              const n = Math.floor(value.length / 2);
+              bytes = new Uint8Array(n);
+              for (let i = 0; i < n; i++) bytes[i] = parseInt(value.slice(i * 2, i * 2 + 2), 16);
+            } else if (enc === "latin1" || enc === "binary" || enc === "ascii") {
+              bytes = Uint8Array.from(value, (c) => c.charCodeAt(0) & 255);
+            } else {
+              bytes = new TextEncoder().encode(value);
+            }
+            return new NodeBuffer(bytes);
+          }
+          if (value instanceof ArrayBuffer ||
+              (typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer)) {
+            const offset = Number(encodingOrOffset || 0);
+            const len = length === undefined ? value.byteLength - offset : Number(length);
+            return new NodeBuffer(value, offset, len);
+          }
+          if (ArrayBuffer.isView(value))
+            return new NodeBuffer(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
+          if (value && typeof value.length === "number") return new NodeBuffer(value);
+          if (value && value.type === "Buffer" && Array.isArray(value.data))
+            return new NodeBuffer(value.data);
+          throw new TypeError("unsupported Buffer.from input");
+        }
+        static alloc(size, fill = 0, encoding) {
+          const b = new NodeBuffer(Number(size));
+          if (fill !== 0) b.fill(fill, 0, b.length, encoding);
+          return b;
+        }
+        static allocUnsafe(size) { return new NodeBuffer(Number(size)); }
+        static allocUnsafeSlow(size) { return new NodeBuffer(Number(size)); }
+        static isBuffer(value) { return value instanceof NodeBuffer; }
+        static byteLength(value, encoding) {
+          return typeof value === "string" ? NodeBuffer.from(value, encoding).length : value.byteLength;
+        }
+        static concat(list, totalLength) {
+          const n = totalLength === undefined
+            ? list.reduce((sum, b) => sum + b.length, 0) : Number(totalLength);
+          const out = new NodeBuffer(n);
+          let off = 0;
+          for (const item of list) {
+            const b = NodeBuffer.from(item);
+            out.set(b.subarray(0, Math.max(0, n - off)), off);
+            off += b.length;
+            if (off >= n) break;
+          }
+          return out;
+        }
+        static compare(a, b) {
+          a = NodeBuffer.from(a); b = NodeBuffer.from(b);
+          const n = Math.min(a.length, b.length);
+          for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+          return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
+        }
+        toString(encoding = "utf8", start = 0, end = this.length) {
+          const bytes = this.subarray(start >>> 0, end >>> 0);
+          const enc = String(encoding).toLowerCase();
+          if (enc === "base64" || enc === "base64url") {
+            let raw = "";
+            for (let i = 0; i < bytes.length; i += 0x8000)
+              raw += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+            const s = btoa(raw);
+            return enc === "base64url" ? s.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") : s;
+          }
+          if (enc === "hex") return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+          if (enc === "latin1" || enc === "binary" || enc === "ascii")
+            return Array.from(bytes, (b) => String.fromCharCode(b)).join("");
+          return new TextDecoder().decode(bytes);
+        }
+        equals(other) { return NodeBuffer.compare(this, other) === 0; }
+        compare(other) { return NodeBuffer.compare(this, other); }
+        copy(target, targetStart = 0, sourceStart = 0, sourceEnd = this.length) {
+          const src = this.subarray(sourceStart, sourceEnd);
+          target.set(src.subarray(0, Math.max(0, target.length - targetStart)), targetStart);
+          return Math.min(src.length, Math.max(0, target.length - targetStart));
+        }
+        write(string, offset = 0, length, encoding = "utf8") {
+          if (typeof length === "string") { encoding = length; length = undefined; }
+          const src = NodeBuffer.from(string, encoding);
+          const n = Math.min(src.length, length === undefined ? this.length - offset : length);
+          this.set(src.subarray(0, n), offset);
+          return n;
+        }
+        toJSON() { return { type: "Buffer", data: Array.from(this) }; }
+      }
+      Object.defineProperty(NodeBuffer, Symbol.species, { value: NodeBuffer });
+      globalThis.Buffer = NodeBuffer;
+      globalThis.__buffer = {
+        Buffer: NodeBuffer,
+        SlowBuffer: (size) => NodeBuffer.alloc(size),
+        INSPECT_MAX_BYTES: 50,
+        kMaxLength: 0x7fffffff,
+        Blob: globalThis.Blob,
+        File: globalThis.File,
+        atob: globalThis.atob,
+        btoa: globalThis.btoa,
+      };
       // Web API globals a real bundle references at module scope but that the
       // prelude doesn't provide. Stub as empty classes (guarded so we never
       // clobber a real prelude implementation). Enough to LOAD; runtime use of
@@ -811,17 +2409,290 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         "TextEncoderStream", "TextDecoderStream", "FileReader"]) {
         if (!globalThis[n]) globalThis[n] = class {};
       }
-      if (!globalThis.WebSocketPair)
-        globalThis.WebSocketPair = function () { return { 0: new WebSocket(), 1: new WebSocket() }; };
+      globalThis.__sockets = new Map();
+      globalThis.WebSocket = class WebSocket {
+        static READY_STATE_CONNECTING = 0;
+        static READY_STATE_OPEN = 1;
+        static READY_STATE_CLOSING = 2;
+        static READY_STATE_CLOSED = 3;
+        constructor(id) {
+          this._id = Number(id);
+          this._attachment = undefined;
+          this._target = null;
+          this._accepted = false;
+          this._pending = [];
+          this.readyState = 1;
+        }
+        accept() { this._accepted = true; }
+        send(data) {
+          const text = typeof data === "string" ? data : JSON.stringify(data);
+          if (this._accepted && !this._target) {
+            this._pending.push(["send", text]);
+            return;
+          }
+          __ws_send(this._id, text);
+        }
+        close(code = 1000, reason = "") {
+          this.readyState = 3;
+          if (this._accepted && !this._target) {
+            this._pending.push(["close", code, reason]);
+            return;
+          }
+          __ws_close(this._id, code, reason);
+        }
+        _flushPending() {
+          const pending = this._pending.splice(0);
+          for (const frame of pending) {
+            if (frame[0] === "send") __ws_send(this._id, frame[1]);
+            else __ws_close(this._id, frame[1], frame[2]);
+          }
+        }
+        serializeAttachment(value) {
+          this._attachment = value;
+          __ws_attachment_set(this._id, JSON.stringify(value));
+        }
+        deserializeAttachment() { return this._attachment; }
+        addEventListener() {}
+        removeEventListener() {}
+      };
+      globalThis.__makeSocket = (id) => new WebSocket(id);
+      globalThis.__socketFromRow = (row) => {
+        let ws = __sockets.get(Number(row.id));
+        if (!ws) {
+          ws = __makeSocket(row.id);
+          __sockets.set(Number(row.id), ws);
+        }
+        ws._tags = row.tags || [];
+        if (row.attachment != null) {
+          try { ws._attachment = JSON.parse(row.attachment); } catch { ws._attachment = undefined; }
+        }
+        return ws;
+      };
+      globalThis.WebSocketPair = function WebSocketPair() {
+        const id = __ws_alloc();
+        const client = __makeSocket(id);
+        const server = __makeSocket(id);
+        client._peer = server;
+        server._peer = client;
+        return { 0: client, 1: server };
+      };
       if (!globalThis.performance)
         globalThis.performance = { now: () => Date.now(), timeOrigin: 0, mark() {}, measure() {} };
       if (!globalThis.navigator) globalThis.navigator = { userAgent: "Cloudflare-Workers" };
       if (!globalThis.queueMicrotask)
         globalThis.queueMicrotask = (f) => Promise.resolve().then(f);
-      if (!globalThis.crypto) globalThis.crypto = globalThis.__nodeStub;
+      if (!globalThis.structuredClone) {
+        globalThis.structuredClone = (value) => {
+          const seen = new Map();
+          const clone = (input) => {
+            if (input === null || typeof input !== "object") return input;
+            if (seen.has(input)) return seen.get(input);
+            if (input instanceof Date) return new Date(input.getTime());
+            if (input instanceof ArrayBuffer) return input.slice(0);
+            if (ArrayBuffer.isView(input))
+              return new input.constructor(input.buffer.slice(
+                input.byteOffset, input.byteOffset + input.byteLength,
+              ));
+            if (input instanceof Map) {
+              const out = new Map(); seen.set(input, out);
+              for (const [k, v] of input) out.set(clone(k), clone(v));
+              return out;
+            }
+            if (input instanceof Set) {
+              const out = new Set(); seen.set(input, out);
+              for (const v of input) out.add(clone(v));
+              return out;
+            }
+            const out = Array.isArray(input) ? [] : Object.create(Object.getPrototypeOf(input));
+            seen.set(input, out);
+            for (const key of Reflect.ownKeys(input)) out[key] = clone(input[key]);
+            return out;
+          };
+          return clone(value);
+        };
+      }
+      const __cryptoBytes = (data) => {
+        if (data instanceof ArrayBuffer) return new Uint8Array(data);
+        if (ArrayBuffer.isView(data))
+          return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        throw new TypeError("expected an ArrayBuffer or view");
+      };
+      const __algorithmName = (algorithm) =>
+        String(typeof algorithm === "string" ? algorithm : algorithm?.name || "").toUpperCase();
+      const __cryptoCall = (operation, input) =>
+        JSON.parse(__crypto_operation(operation, JSON.stringify(input)));
+      const __makeCryptoKey = (type, algorithm, extractable, usages, material) => ({
+        type,
+        algorithm,
+        extractable: Boolean(extractable),
+        usages: Array.from(usages || []),
+        __celldMaterial: material,
+        get [Symbol.toStringTag]() { return "CryptoKey"; },
+      });
+      globalThis.crypto = {
+        getRandomValues(view) {
+          if (!ArrayBuffer.isView(view)) throw new TypeError("expected a typed array");
+          if (view.byteLength > 65536) throw new DOMException("Quota exceeded", "QuotaExceededError");
+          const bytes = JSON.parse(__crypto_random(view.byteLength));
+          new Uint8Array(view.buffer, view.byteOffset, view.byteLength).set(bytes);
+          return view;
+        },
+        randomUUID() {
+          const bytes = JSON.parse(__crypto_random(16));
+          bytes[6] = (bytes[6] & 15) | 64;
+          bytes[8] = (bytes[8] & 63) | 128;
+          const hex = bytes.map((b) => b.toString(16).padStart(2, "0")).join("");
+          return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
+        },
+        subtle: {
+          async digest(algorithm, data) {
+            const name = typeof algorithm === "string" ? algorithm : algorithm.name;
+            const out = JSON.parse(__crypto_digest(name, JSON.stringify(Array.from(__cryptoBytes(data)))));
+            return Uint8Array.from(out).buffer;
+          },
+          async importKey(format, keyData, algorithm, extractable, usages) {
+            const name = __algorithmName(algorithm);
+            if (format === "raw" && (name === "HMAC" || name === "AES-GCM")) {
+              const hash = typeof algorithm?.hash === "string"
+                ? algorithm.hash : algorithm?.hash?.name;
+              return __makeCryptoKey("secret", {
+                name,
+                ...(hash ? { hash: { name: hash } } : {}),
+                length: __cryptoBytes(keyData).byteLength * 8,
+              }, extractable, usages, { bytes: Array.from(__cryptoBytes(keyData)) });
+            }
+            if (format === "pkcs8" && (name === "ED25519" || name === "ECDSA")) {
+              return __makeCryptoKey("private", algorithm, extractable, usages, {
+                bytes: Array.from(__cryptoBytes(keyData)),
+              });
+            }
+            if (format === "jwk" && name === "RSA-OAEP") {
+              return __makeCryptoKey(
+                keyData.d ? "private" : "public",
+                algorithm,
+                extractable,
+                usages,
+                { jwk: structuredClone(keyData) },
+              );
+            }
+            throw new DOMException("Unsupported key import", "NotSupportedError");
+          },
+          async exportKey(format, key) {
+            if (format === "jwk" && key?.__celldMaterial?.jwk)
+              return structuredClone(key.__celldMaterial.jwk);
+            throw new DOMException("Unsupported key export", "NotSupportedError");
+          },
+          async generateKey(algorithm, extractable, usages) {
+            if (__algorithmName(algorithm) !== "RSA-OAEP")
+              throw new DOMException("Unsupported key generation", "NotSupportedError");
+            const pair = __cryptoCall("rsa-generate", {});
+            return {
+              publicKey: __makeCryptoKey(
+                "public", algorithm, extractable,
+                usages.filter((usage) => usage === "encrypt"), { jwk: pair.publicKey },
+              ),
+              privateKey: __makeCryptoKey(
+                "private", algorithm, extractable,
+                usages.filter((usage) => usage === "decrypt"), { jwk: pair.privateKey },
+              ),
+            };
+          },
+          async sign(algorithm, key, data) {
+            const name = __algorithmName(algorithm || key?.algorithm);
+            const input = {
+              key: key?.__celldMaterial?.bytes,
+              data: Array.from(__cryptoBytes(data)),
+            };
+            let operation;
+            if (name === "HMAC") {
+              operation = "hmac-sign";
+              input.hash = key.algorithm?.hash?.name || "SHA-256";
+            } else if (name === "ED25519") operation = "ed25519-sign";
+            else if (name === "ECDSA") operation = "p256-sign";
+            else throw new DOMException("Unsupported signature", "NotSupportedError");
+            return Uint8Array.from(__cryptoCall(operation, input).bytes).buffer;
+          },
+          async encrypt(algorithm, key, data) {
+            if (__algorithmName(algorithm) !== "AES-GCM")
+              throw new DOMException("Unsupported encryption", "NotSupportedError");
+            const result = __cryptoCall("aes-gcm-encrypt", {
+              key: key?.__celldMaterial?.bytes,
+              iv: Array.from(__cryptoBytes(algorithm.iv)),
+              data: Array.from(__cryptoBytes(data)),
+            });
+            return Uint8Array.from(result.bytes).buffer;
+          },
+          async decrypt(algorithm, key, data) {
+            const name = __algorithmName(algorithm);
+            const operation = name === "AES-GCM"
+              ? "aes-gcm-decrypt"
+              : name === "RSA-OAEP"
+                ? "rsa-oaep-decrypt"
+                : null;
+            if (!operation)
+              throw new DOMException("Unsupported decryption", "NotSupportedError");
+            const result = __cryptoCall(operation, {
+              key: key?.__celldMaterial?.bytes,
+              jwk: key?.__celldMaterial?.jwk,
+              iv: algorithm.iv ? Array.from(__cryptoBytes(algorithm.iv)) : undefined,
+              data: Array.from(__cryptoBytes(data)),
+            });
+            return Uint8Array.from(result.bytes).buffer;
+          },
+        },
+      };
+      globalThis.__cryptoModule = {
+        createHash(algorithm) {
+          const chunks = [];
+          return {
+            update(data, encoding) {
+              chunks.push(NodeBuffer.from(data, encoding));
+              return this;
+            },
+            digest(encoding) {
+              const bytes = NodeBuffer.concat(chunks);
+              const out = NodeBuffer.from(JSON.parse(__crypto_digest(
+                String(algorithm), JSON.stringify(Array.from(bytes)),
+              )));
+              return encoding === undefined ? out : out.toString(encoding);
+            },
+          };
+        },
+        randomUUID: () => globalThis.crypto.randomUUID(),
+        randomBytes(size) {
+          const out = NodeBuffer.alloc(Number(size));
+          globalThis.crypto.getRandomValues(out);
+          return out;
+        },
+        getHashes: () => ["sha1", "sha256", "sha384", "sha512"],
+        webcrypto: globalThis.crypto,
+      };
+      const __zlibSync = (mode, data) => NodeBuffer.from(JSON.parse(__zlib(
+        mode,
+        JSON.stringify(Array.from(NodeBuffer.from(data))),
+      )));
+      globalThis.__zlibModule = {
+        constants: {
+          Z_NO_FLUSH: 0,
+          Z_PARTIAL_FLUSH: 1,
+          Z_SYNC_FLUSH: 2,
+          Z_FULL_FLUSH: 3,
+          Z_FINISH: 4,
+          Z_BLOCK: 5,
+        },
+        gzipSync: (data, _options) => __zlibSync("gzip", data),
+        gunzipSync: (data, _options) => __zlibSync("gunzip", data),
+        deflateSync: (data, _options) => __zlibSync("deflate", data),
+        inflateSync: (data, _options) => __zlibSync("inflate", data),
+        deflateRawSync: (data, _options) => __zlibSync("deflateRaw", data),
+        inflateRawSync: (data, _options) => __zlibSync("inflateRaw", data),
+      };
       if (!globalThis.process) globalThis.process = {
         env: {}, platform: "linux", arch: "x64", version: "v20.0.0",
         versions: { node: "20.0.0" }, argv: [], cwd: () => "/",
+        stdin: { fd: 0, isTTY: false },
+        stdout: { fd: 1, isTTY: false, write: (s) => { __log(String(s)); return true; } },
+        stderr: { fd: 2, isTTY: false, write: (s) => { __log(String(s)); return true; } },
         nextTick: (f, ...a) => queueMicrotask(() => f(...a)),
         on() {}, once() {}, off() {}, emit() {}, exit() {}, hrtime: () => [0, 0],
       };
@@ -835,7 +2706,25 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         if (["readFileSync", "readdirSync", "statSync", "lstatSync", "realpathSync", "readlinkSync"].includes(p)) return __enoent;
         return globalThis.__nodeStub;
       }});
-      globalThis.__readResponse = (r) => (r instanceof Response) ? { status: r.status, body: r._body } : { status: 200, body: String(r) };
+      globalThis.__readResponse = async (r) => {
+        if (!(r instanceof Response)) {
+          return {
+            status: 200,
+            bodyBytesJson: JSON.stringify(Array.from(new TextEncoder().encode(String(r)))),
+            headersJson: "[]",
+            wsTargetJson: "null",
+          };
+        }
+        const bytes = r._bodyBytes === null ? await r._consume() : r._bodyBytes;
+        return {
+          status: r.status,
+          bodyBytesJson: JSON.stringify(Array.from(bytes)),
+          headersJson: JSON.stringify(Array.from(r.headers)),
+          wsTargetJson: JSON.stringify(
+            r._wsTarget || (r.webSocket && r.webSocket._target) || null,
+          ),
+        };
+      };
     "#;
     let code = v8::String::new(scope, boot).unwrap();
     let s = v8::Script::compile(scope, code, None).ok_or_else(|| anyhow!("boot compile"))?;
@@ -855,12 +2744,31 @@ fn register_class(scope: &mut v8::PinScope, name: &str, cls: v8::Local<v8::Value
     Ok(())
 }
 
-fn build_env(scope: &mut v8::PinScope, bindings: &[(String, String)]) -> Result<()> {
+fn build_env(scope: &mut v8::PinScope, bindings: &[(String, String)],
+             r2_bindings: &[String], ai_binding: Option<&str>,
+             vars: &[(String, String)]) -> Result<()> {
     // call the harness: for each binding, env[bindingName] = makeNamespace(className)
     let src = {
         let mut lines = String::from("(() => { const e = __cell.env;\n");
         for (bname, cname) in bindings {
             lines.push_str(&format!("e[{:?}] = __cell.makeNamespace({:?});\n", bname, cname));
+        }
+        for name in r2_bindings {
+            let direct = std::env::var(format!("CELLS_R2_{name}")).ok();
+            let root = direct.or_else(|| std::env::var("CELLS_R2_DIR").ok()
+                .map(|base| std::path::Path::new(&base).join(name).to_string_lossy().into_owned()));
+            if let Some(root) = root {
+                lines.push_str(&format!("e[{:?}] = __makeR2Bucket({:?});\n", name, root));
+            }
+        }
+        if let (Some(name), Ok(url)) = (ai_binding, std::env::var("CELLS_AI_URL")) {
+            lines.push_str(&format!("e[{:?}] = __makeAiBinding({:?});\n", name, url));
+        }
+        for (name, value) in vars {
+            lines.push_str(&format!("e[{:?}] = {:?};\n", name, value));
+        }
+        if std::env::var_os("CELLS_ASSETS_DIR").is_some() {
+            lines.push_str("e.ASSETS = globalThis.__assetsBinding;\n");
         }
         lines.push_str("})();");
         lines
@@ -960,14 +2868,32 @@ fn scan_external_imports(src: &str)
 fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String {
     let cf = spec == "cloudflare:workers";
     let fs = matches!(spec, "fs" | "node:fs" | "fs/promises" | "node:fs/promises");
-    let base = if cf { "globalThis.__cf" } else if fs { "globalThis.__fs" } else { "globalThis.__nodeStub" };
+    let async_hooks = matches!(spec, "async_hooks" | "node:async_hooks");
+    let buffer = matches!(spec, "buffer" | "node:buffer");
+    let crypto = matches!(spec, "crypto" | "node:crypto");
+    let zlib = matches!(spec, "zlib" | "node:zlib");
+    let base = if cf {
+        "globalThis.__cf"
+    } else if fs {
+        "globalThis.__fs"
+    } else if async_hooks {
+        "globalThis.__asyncHooks"
+    } else if buffer {
+        "globalThis.__buffer"
+    } else if crypto {
+        "globalThis.__cryptoModule"
+    } else if zlib {
+        "globalThis.__zlibModule"
+    } else {
+        "globalThis.__nodeStub"
+    };
     let mut out = String::new();
     for n in names {
         if n == "default" {
             out.push_str(&format!("export default {base};\n"));
         } else if cf && matches!(n.as_str(), "DurableObject" | "RpcTarget" | "env" | "exports") {
             out.push_str(&format!("export const {n} = globalThis.__cf.{n};\n"));
-        } else if cf || fs {
+        } else if cf || fs || async_hooks || buffer || crypto || zlib {
             out.push_str(&format!("export const {n} = {base}.{n};\n"));
         } else {
             out.push_str(&format!("export const {n} = globalThis.__nodeStub;\n"));
@@ -980,7 +2906,7 @@ fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String
 /// instantiating a real bundle; `resolve_external` then serves them.
 fn register_stubs(scope: &mut v8::PinScope, src: &str, text: &[(String, String)]) {
     MODREG.with(|r| r.borrow_mut().clear());
-    let mut reg = |spec: String, source: String, scope: &mut v8::PinScope| {
+    let reg = |spec: String, source: String, scope: &mut v8::PinScope| {
         if let Some(m) = compile_module(scope, &spec, &source) {
             MODREG.with(|r| r.borrow_mut().insert(spec, v8::Global::new(scope, m)));
         } else { tracing::warn!(%spec, "module stub failed to compile"); }
@@ -1012,8 +2938,9 @@ fn resolve_external<'s>(
     m
 }
 
-fn make_request<'s>(tc: &mut v8::PinScope<'s, '_>, url: &str, method: &str, body: &str)
-    -> v8::Local<'s, v8::Value>
+fn make_request<'s>(tc: &mut v8::PinScope<'s, '_>, url: &str, method: &str, body: &str,
+                    headers: &[(String, String)])
+    -> Result<v8::Local<'s, v8::Value>>
 {
     let g = tc.get_current_context().global(tc);
     let k = v8::String::new(tc, "__makeRequest").unwrap();
@@ -1021,23 +2948,43 @@ fn make_request<'s>(tc: &mut v8::PinScope<'s, '_>, url: &str, method: &str, body
     let u = v8::String::new(tc, url).unwrap();
     let m = v8::String::new(tc, method).unwrap();
     let b = v8::String::new(tc, body).unwrap();
+    let h = v8::String::new(tc, &serde_json::to_string(headers)?).unwrap();
     let recv = v8::undefined(tc).into();
-    f.call(tc, recv, &[u.into(), m.into(), b.into()]).unwrap()
+    f.call(tc, recv, &[u.into(), m.into(), b.into(), h.into()])
+        .ok_or_else(|| anyhow!("makeRequest threw"))
 }
 
-fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<(u16, String)> {
+fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>,
+                 cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>) -> Result<HttpResponse> {
     let ctx = scope.get_current_context();
     let global = ctx.global(scope);
     let key = v8::String::new(scope, "__readResponse").unwrap();
     let f: v8::Local<v8::Function> = global.get(scope, key.into())
         .ok_or_else(|| anyhow!("no __readResponse"))?.try_into().map_err(|_| anyhow!("not fn"))?;
     let recv = v8::undefined(scope).into();
-    let out = f.call(scope, recv, &[ret]).ok_or_else(|| anyhow!("readResponse threw"))?
-        .to_object(scope).ok_or_else(|| anyhow!("not object"))?;
+    let out = f.call(scope, recv, &[ret]).ok_or_else(|| anyhow!("readResponse threw"))?;
+    let out = if let Ok(promise) = out.try_cast::<v8::Promise>() {
+        run_loop(scope, promise, cell_rx)?
+    } else {
+        out
+    };
+    let out = out.to_object(scope).ok_or_else(|| anyhow!("not object"))?;
     let sk = v8::String::new(scope, "status").unwrap();
-    let bk = v8::String::new(scope, "body").unwrap();
+    let bk = v8::String::new(scope, "bodyBytesJson").unwrap();
+    let hk = v8::String::new(scope, "headersJson").unwrap();
+    let wk = v8::String::new(scope, "wsTargetJson").unwrap();
     let status = out.get(scope, sk.into()).and_then(|v| v.uint32_value(scope)).unwrap_or(200) as u16;
-    let body = out.get(scope, bk.into()).map(|v| v.to_rust_string_lossy(scope)).unwrap_or_default();
-    Ok((status, body))
+    let body = out.get(scope, bk.into())
+        .and_then(|v| serde_json::from_str(&v.to_rust_string_lossy(scope)).ok())
+        .unwrap_or_default();
+    let headers = out.get(scope, hk.into())
+        .and_then(|v| serde_json::from_str(&v.to_rust_string_lossy(scope)).ok())
+        .unwrap_or_default();
+    let ws_json = out.get(scope, wk.into())
+        .map(|v| v.to_rust_string_lossy(scope)).unwrap_or_else(|| "null".into());
+    let ws = serde_json::from_str(&ws_json).ok();
+    if status == 101 {
+        tracing::info!(%ws_json, has_target = ws.is_some(), "JS WebSocket response");
+    }
+    Ok(HttpResponse { status, body, headers, ws })
 }
-

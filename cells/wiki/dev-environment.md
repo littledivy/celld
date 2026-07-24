@@ -3,9 +3,16 @@
 **Summary.** ry, 2026-07-24: the celld runtime is developed locally
 (`~/src/cells`) but **built and run on `road-crib.exe.xyz`** — local rustc
 1.94 can't build the aws crates (needs 1.94.1+); the box has 1.97.1. This page
-records the box, the edit→build→test loop, what's deployed, and the exact
-point the current worker-compat example stalls, so the next session can resume
-without re-deriving any of it.
+records the box, the edit→build→test loop, what's deployed, and the current
+worker-compat example state, so the next session can resume without re-deriving
+any of it.
+
+**Runtime decision:** celld embeds **raw `rusty_v8` directly, not
+`deno_core`**. This is deliberate: owning the V8 integration and event loop
+gives us maximum flexibility over the runtime, DO concurrency semantics, and
+the compatibility surface. The `deno_core_icudata` crate in `Cargo.toml` is
+only a version-aligned ICU data artifact; it does not make `deno_core` part of
+the runtime.
 
 ## The box: `road-crib.exe.xyz`
 
@@ -36,9 +43,9 @@ without re-deriving any of it.
 
 Layout: `deploy/<script>/current.json` (→ `prefix`), `<prefix>/manifest.json`,
 `<prefix>/index.js`, `<prefix>/<text-modules>`. Present:
-- **`agents`** — the current example (Cloudflare Agents worker, below).
-- **`dactyl`** — the full 22 MB real worker (links, but top-level eval hits
-  pi-agent node-init; see [[running-real-workers]]).
+- **`dactyl`** — the current example: the full 22.7 MB Wrangler upload from
+  `~/src/dactyl/platform`, including its three text modules.
+- **`agents`** — the smaller Cloudflare Agents compatibility milestone.
 - `echo`, `conc`, `wsecho`, `asyncdo`, `counter`, `router`, `alarmtest` — the
   fixtures the test scripts use.
 
@@ -54,42 +61,73 @@ curls, greps the log. Key ones:
 - `specmeasure.sh` / `densdrop.sh` / `lsrss2.sh` — **density** (RSS per active/
   idle cell/db; run in background, poll the `.out`).
 - `dacload.sh` — load the `dactyl` bundle (compat probe).
-- `agtest.sh` — **the current example**: load + hit the `agents` worker.
+- `agtest.sh` — load + hit the smaller `agents` worker.
 
 celld env vars: `S3_ENDPOINT`, `CELLS_BUCKET=cells`, `CELLS_SCRIPT=<deploy>`,
 `CELLS_CELLS=""` (pure on-demand) or a comma list, `CELLS_WATCH=<dir>`,
 `CELLS_NODE`, `CELLS_TTL_MS`, `CELLS_IDLE_EVICT_S`, `CELLS_WORKERS`,
 `CELLD_ADDR`, `CELLS_ADVERTISE`, `LITESTREAM_BIN=$HOME/bin/litestream`.
 
-## THE CURRENT EXAMPLE — where to pick up
+## THE CURRENT EXAMPLE — full Dactyl
 
-**Goal:** make a real **Cloudflare Agents** worker fully serve on celld
-(Agents = pure DO primitives, so it's the right compat target; the DO surface
-underneath already migrates its whole schema — see [[running-real-workers]]).
+**Goal:** run the unmodified worker uploaded by
+`~/src/dactyl/platform/wrangler.jsonc`, not a reduced fixture. Its Wrangler
+dry-run output is about 22.7 MB plus three text modules and includes the Hono
+front door, PlatformDO, AgentDO, RelayDO, Cloudflare Agents/PartyServer, model
+and tool loops, hibernatable WebSockets, assets, R2, Workers AI, and Web
+Crypto.
 
-- Source (local): `~/src/dactyl/platform/agent-test.ts` +
-  `agent-test.wrangler.jsonc` — a minimal `Agent` with `onRequest` using
-  `this.sql`.
-- Bundle it (needs dactyl's node_modules, so run IN that dir):
-  `cd ~/src/dactyl/platform && ./node_modules/.bin/wrangler deploy --dry-run
-  --outdir /tmp/agent-bundle -c agent-test.wrangler.jsonc` → 1.7 MB
-  `/tmp/agent-bundle/agent-test.js` (regenerate; /tmp is ephemeral). Then
-  `rsync` it to the box and `mc cp` into `deploy/agents/ag1/index.js` (manifest
-  already there: do_class `MyAgent`, binding `MyAgent`, sqlite class).
-- Run: `ssh road-crib.exe.xyz ~/agtest.sh`.
+**Working on road-crib as of 2026-07-24:**
 
-**Pickup point (the one remaining blocker):** the worker LOADS (module
-resolution + ICU + SQL all clear); partyserver's `Server.fetch` runs; **Agents
-migrates all 13 `cf_agents_*` tables on celld's `ctx.storage.sql`.** Then it
-stalls: `handler stalled: awaited work with no pending op`. The stall is in
-`#ensureInitialized` → `blockConcurrencyWhile(async () => await this.onStart())`
-— a promise `run_loop` can't drive (no backing async op). Bundle line refs:
-`Server.fetch`≈18210, `#ensureInitialized`≈18342, `_ensureSchema`≈42790 (SQL,
-already works). Debug next: wire more `console.*` (celld now routes it to
-tracing, target `cell_console`) around partyserver init to see the last log
-before the stall, or reconsider whether `run_loop` declares "stalled" too
-eagerly on a legitimately-async-but-opless await. That's the single thing
-between here and a serving Agents worker.
+- the full module graph evaluates and stateless routes serve;
+- auth, sessions, projects, project files, and PlatformDO's 48-table schema;
+- AgentDO model turns and a real bash+gzip tool turn;
+- SQL/KV persistence plus Litestream restore after process restart;
+- WebSocket attach/events/ping, missing-project close, RelayDO broadcast, and
+  hibernation/wake with serialized attachments;
+- exact static assets and binary proxy responses;
+- the Dactyl-used R2 operations (`get`, `head`, `put`, `delete`), including an
+  image generated by the real tool path;
+- the Workers AI binding via a configurable host adapter; and
+- the exercised crypto paths: digest, HMAC webhook verification, AES-GCM
+  stored-key encryption, and RSA key generation/JWK persistence.
+
+The runtime accepts manifest bindings and development env fallbacks for the
+manual deploy (`CELLS_R2_*`, `CELLS_AI_URL`, `CELLS_ASSETS_DIR`,
+`CELLS_VARS_FILE`). The test instance is a manual MinIO upload, so a later pass
+must prove the same behavior from control-plane-produced metadata.
+
+**Pickup point:** a response-stream refactor now lets `fetch()` resolve after
+headers and exposes host body chunks through a JS `ReadableStream`. The normal
+model, WebSocket, crypto, Workers AI, and byte-exact proxy regressions pass
+after that change, but a deliberately delayed SSE timing probe timed out.
+Incremental delivery is therefore **not proven** and is the first issue to
+debug. The top-level Axum response path also still materializes the final body,
+so client-facing Worker responses are not yet streamed faithfully.
+
+Other honest gaps: aborting a signal does not cancel a host fetch; cross-node
+WebSocket message/close routing is incomplete; `setInterval`, generic Node
+streams, multipart FormData serialization, arbitrary binary ingress, and
+background `waitUntil` semantics are partial; R2 list/multipart is absent
+(Dactyl does not currently use it).
+
+## Reuse the raw-rusty_v8 work in `~/src/deno3`
+
+`~/src/deno3` made the same architecture choice: raw `rusty_v8`, with
+web-platform behavior implemented as small JS modules over typed Rust host
+ops. Do not reproduce that surface ad hoc in celld. Lift and adapt, in roughly
+this order:
+
+1. `src/js/crypto.js` plus its ops and conformance tests;
+2. streams and writable streams;
+3. Request/Response/Headers and fetch body handling;
+4. Blob/File/FormData, events/DOMException, text encoding, and URL APIs.
+
+Cells needs additional Cloudflare algorithms (RSA-OAEP, ECDSA, Ed25519) beyond
+deno3's current HMAC/AES set, but deno3 already has the better Web Crypto
+validation, `CryptoKey` shape, DOMException names, random-value limits, and
+zero-copy typed-array host-op pattern. Reuse those semantics while retaining
+Cells-specific algorithms and the Cells event loop.
 
 ## Sources
 
