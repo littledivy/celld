@@ -9,6 +9,7 @@ mod asyncrt;
 mod storage;
 mod ownership;
 mod replication;
+mod control_plane;
 
 use aws_sdk_s3::Client;
 use axum::body::Body;
@@ -20,7 +21,7 @@ use axum::Router;
 use cells_protocol::{DeployPointer, Manifest};
 use js::CellJob;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -349,6 +350,13 @@ fn prune_remote_aborts(aborts: &mut HashMap<js::RequestId, std::time::Instant>) 
 fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .unwrap().as_millis() as i64
+}
+
+fn required_env(name: &str) -> anyhow::Result<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("{name} is required to start celld"))
 }
 
 fn worker_vars(manifest: &Manifest) -> Vec<(String, String)> {
@@ -1271,11 +1279,40 @@ async fn async_main() -> anyhow::Result<()> {
             .unwrap_or_else(|_| "info,celld=debug".into()))
         .init();
     asyncrt::set_host_handle(tokio::runtime::Handle::current());
+    let control_plane_enabled = match control_plane::handle_command().await? {
+        control_plane::Startup::Exit => return Ok(()),
+        control_plane::Startup::Run { control_plane } => control_plane,
+    };
+    if control_plane_enabled {
+        control_plane::connect_on_startup().await?;
+    }
 
-    let endpoint = std::env::var("S3_ENDPOINT").unwrap_or("http://127.0.0.1:9000".into());
-    let bucket = std::env::var("CELLS_BUCKET").unwrap_or("cells".into());
-    let script = std::env::var("CELLS_SCRIPT").unwrap_or("cells-do-test".into());
+    let endpoint = required_env("S3_ENDPOINT")?;
+    let bucket = required_env("CELLS_BUCKET")?;
+    let script = required_env("CELLS_SCRIPT")?;
     let c = s3(&endpoint).await;
+    let runtime_ready = Arc::new(AtomicBool::new(false));
+    let cloud_agent = control_plane_enabled && control_plane::start_deploy_agent(
+        c.clone(), bucket.clone(), runtime_ready.clone());
+    let (manifest, src, text) = {
+        let mut attempt = 0;
+        loop {
+            match load_deploy(&c, &bucket, &script).await {
+                Ok(deploy) => break deploy,
+                Err(error) if cloud_agent => {
+                    attempt += 1;
+                    if attempt == 1 || attempt % 30 == 0 {
+                        warn!(%error, attempt,
+                              "waiting for the first Cells Cloud deployment");
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    info!(script = %script, version = %manifest.version, main = %manifest.main_module,
+          do_classes = ?manifest.do_classes, text_modules = text.len(), "loaded deploy from bucket");
 
     // --- per-node lease (the only heartbeat) ---
     let node = std::env::var("CELLS_NODE").unwrap_or_else(|_| format!("node-{}", std::process::id()));
@@ -1299,14 +1336,31 @@ async fn async_main() -> anyhow::Result<()> {
         }
     };
     info!(%node, "acquired node lease");
+    // Start renewing immediately: restore or waiting for a prior cell owner can
+    // legitimately take longer than the lease TTL.
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(ttl_ms / 5));
+        let mut since_renew = std::time::Instant::now();
+        loop {
+            tick.tick().await;
+            if node_lease.should_fence() {
+                warn!("SELF-FENCE: node lease not renewed within TTL — halting (drops all cells)");
+                std::process::exit(3);
+            }
+            if since_renew.elapsed().as_millis() as u64 >= ttl_ms / 3 {
+                since_renew = std::time::Instant::now();
+                match node_lease.renew().await {
+                    Ok(true) => {}
+                    Ok(false) => { warn!("node id taken by another process — halting"); std::process::exit(3); }
+                    Err(e) => warn!(%e, "node-lease renew failed (transient); fence fires if it persists"),
+                }
+            }
+        }
+    });
 
     let litestream = std::env::var("LITESTREAM_BIN").unwrap_or_else(|_| "litestream".into());
     let watch = std::env::var("CELLS_WATCH").unwrap_or_else(|_| "/tmp/celld-watch".into());
     let repl = Arc::new(replication::NodeRepl::start(&litestream, &watch, &bucket, &endpoint)?);
-
-    let (manifest, src, text) = load_deploy(&c, &bucket, &script).await?;
-    info!(script = %script, version = %manifest.version, main = %manifest.main_module,
-          do_classes = ?manifest.do_classes, text_modules = text.len(), "loaded deploy from bucket");
     let bindings: Vec<(String, String)> = manifest.raw_metadata
         .get("bindings").and_then(|v| v.as_array())
         .map(|a| a.iter()
@@ -1463,27 +1517,6 @@ async fn async_main() -> anyhow::Result<()> {
         }
     });
 
-    // node-lease heartbeat + self-fence (evaluate more often than we renew).
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(ttl_ms / 5));
-        let mut since_renew = std::time::Instant::now();
-        loop {
-            tick.tick().await;
-            if node_lease.should_fence() {
-                warn!("SELF-FENCE: node lease not renewed within TTL — halting (drops all cells)");
-                std::process::exit(3);
-            }
-            if since_renew.elapsed().as_millis() as u64 >= ttl_ms / 3 {
-                since_renew = std::time::Instant::now();
-                match node_lease.renew().await {
-                    Ok(true) => {}
-                    Ok(false) => { warn!("node id taken by another process — halting"); std::process::exit(3); }
-                    Err(e) => warn!(%e, "node-lease renew failed (transient); fence fires if it persists"),
-                }
-            }
-        }
-    });
-
     let _keep = repl; // its Drop kills the node litestream
 
     // In-thread serve prototype (hello/worker path): each isolate serves its own
@@ -1511,6 +1544,7 @@ async fn async_main() -> anyhow::Result<()> {
         .fallback(any(handle))
         .with_state(AppState { workers, cx });
     let l = tokio::net::TcpListener::bind(&listen).await?;
+    runtime_ready.store(true, Ordering::SeqCst);
     info!("celld serving {script} on {listen} (advertise {advertise})");
     axum::serve(l, app).await?;
     Ok(())
