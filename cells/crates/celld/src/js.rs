@@ -179,7 +179,7 @@ impl Worker {
     /// `fetch`. `do_classes` come from the manifest; `bindings` maps a binding
     /// name to a DO class name (from wrangler metadata).
     pub fn load(src: &str, do_classes: &[String], bindings: &[(String, String)],
-                owned: &[String], node: &str) -> Result<Worker> {
+                owned: &[String], node: &str, text: &[(String, String)]) -> Result<Worker> {
         let mut isolate = v8::Isolate::new(Default::default());
         let (context, fetch) = {
             v8::scope!(let hs, &mut isolate);
@@ -196,10 +196,19 @@ impl Worker {
                 Some(m) => m,
                 None => return Err(anyhow!("compile: {}", exc!(scope))),
             };
-            module.instantiate_module(scope, resolve_noop).ok_or_else(|| anyhow!("instantiate failed"))?;
-            let ev = module.evaluate(scope).ok_or_else(|| anyhow!("evaluate none"))?;
+            register_stubs(scope, src, text); // cloudflare:*/node:* + text modules
+            module.instantiate_module(scope, resolve_external)
+                .ok_or_else(|| anyhow!("instantiate: {}", exc!(scope)))?;
+            let ev = module.evaluate(scope).ok_or_else(|| anyhow!("evaluate: {}", exc!(scope)))?;
             if let Ok(p) = ev.try_cast::<v8::Promise>() {
-                if p.state() == v8::PromiseState::Rejected { return Err(anyhow!("top-level rejected")); }
+                if p.state() == v8::PromiseState::Rejected {
+                    let r = p.result(scope);
+                    let stk = r.to_object(scope)
+                        .and_then(|o| { let k = v8::String::new(scope, "stack")?; o.get(scope, k.into()) })
+                        .map(|s| s.to_rust_string_lossy(scope)).unwrap_or_default();
+                    return Err(anyhow!("top-level rejected: {} | {}",
+                        r.to_rust_string_lossy(scope), stk.lines().take(4).collect::<Vec<_>>().join(" <- ")));
+                }
             }
 
             let ns = module.get_module_namespace().to_object(scope).ok_or_else(|| anyhow!("ns"))?;
@@ -687,6 +696,68 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         await inst.alarm({ retryCount, isRetry: retryCount > 0 });
       };
       globalThis.__cell = { classes: {}, instances: {}, env: {}, owned: {}, node: "", makeNamespace };
+      // `cloudflare:workers` module surface. The DO base class sets ctx/env the
+      // way `class X extends DurableObject` expects; env aliases the cell env.
+      globalThis.__cf = {
+        DurableObject: class DurableObject {
+          constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+        },
+        RpcTarget: class RpcTarget {},
+        exports: {},
+        get env() { return globalThis.__cell.env; },
+      };
+      // Pass-through proxy standing in for unsupported node:* builtins: callable,
+      // constructable, and every property returns itself — so bundle evaluation
+      // never crashes on a builtin the fetch path doesn't actually exercise.
+      globalThis.__nodeStub = new Proxy(function () {}, {
+        get: (_t, p) => {
+          // coerce cleanly in string/number contexts so evaluation never throws
+          if (p === Symbol.toPrimitive || p === "toString" || p === "valueOf") return () => "";
+          if (p === Symbol.toStringTag) return "NodeStub";
+          if (p === Symbol.iterator) return function* () {};
+          return globalThis.__nodeStub;
+        },
+        apply: () => globalThis.__nodeStub,
+        construct: () => globalThis.__nodeStub,
+      });
+      // Web API globals a real bundle references at module scope but that the
+      // prelude doesn't provide. Stub as empty classes (guarded so we never
+      // clobber a real prelude implementation). Enough to LOAD; runtime use of
+      // an unimplemented one is a separate gap.
+      for (const n of ["WebSocket", "EventTarget", "Event", "MessageEvent",
+        "CloseEvent", "ErrorEvent", "EventSource", "MessageChannel",
+        "MessagePort", "BroadcastChannel", "CompressionStream",
+        "DecompressionStream", "SubtleCrypto", "TransformStream",
+        "ReadableStream", "WritableStream", "ReadableStreamDefaultReader",
+        "ReadableStreamBYOBReader", "WritableStreamDefaultWriter",
+        "ByteLengthQueuingStrategy", "CountQueuingStrategy",
+        "TextEncoderStream", "TextDecoderStream", "FileReader"]) {
+        if (!globalThis[n]) globalThis[n] = class {};
+      }
+      if (!globalThis.WebSocketPair)
+        globalThis.WebSocketPair = function () { return { 0: new WebSocket(), 1: new WebSocket() }; };
+      if (!globalThis.performance)
+        globalThis.performance = { now: () => Date.now(), timeOrigin: 0, mark() {}, measure() {} };
+      if (!globalThis.navigator) globalThis.navigator = { userAgent: "Cloudflare-Workers" };
+      if (!globalThis.queueMicrotask)
+        globalThis.queueMicrotask = (f) => Promise.resolve().then(f);
+      if (!globalThis.crypto) globalThis.crypto = globalThis.__nodeStub;
+      if (!globalThis.process) globalThis.process = {
+        env: {}, platform: "linux", arch: "x64", version: "v20.0.0",
+        versions: { node: "20.0.0" }, argv: [], cwd: () => "/",
+        nextTick: (f, ...a) => queueMicrotask(() => f(...a)),
+        on() {}, once() {}, off() {}, emit() {}, exit() {}, hrtime: () => [0, 0],
+      };
+      if (!globalThis.global) globalThis.global = globalThis;
+      // fs stub that behaves like a no-filesystem env: reads throw ENOENT and
+      // existsSync is false, so the common `try { readFileSync } catch (ENOENT)`
+      // fallbacks in real deps (e.g. pi-agent config) take their default path.
+      const __enoent = () => { const e = new Error("ENOENT: no filesystem"); e.code = "ENOENT"; throw e; };
+      globalThis.__fs = new Proxy({}, { get: (_t, p) => {
+        if (p === "existsSync") return () => false;
+        if (["readFileSync", "readdirSync", "statSync", "lstatSync", "realpathSync", "readlinkSync"].includes(p)) return __enoent;
+        return globalThis.__nodeStub;
+      }});
       globalThis.__readResponse = (r) => (r instanceof Response) ? { status: r.status, body: r._body } : { status: 200, body: String(r) };
     "#;
     let code = v8::String::new(scope, boot).unwrap();
@@ -756,8 +827,113 @@ fn compile_module<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str, src: &str) -
     v8::script_compiler::compile_module(scope, &mut src)
 }
 
-fn resolve_noop<'s>(_c: v8::Local<'s, v8::Context>, _s: v8::Local<'s, v8::String>,
-    _a: v8::Local<'s, v8::FixedArray>, _r: v8::Local<'s, v8::Module>) -> Option<v8::Local<'s, v8::Module>> { None }
+thread_local! {
+    // specifier -> pre-compiled stub module, consulted by `resolve_external`
+    // while V8 statically links a real worker bundle's imports.
+    static MODREG: RefCell<HashMap<String, v8::Global<v8::Module>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Scan a bundle for its external (`cloudflare:*` / `node:*`) imports and the
+/// named/default bindings pulled from each. V8 static-links these, so a stub
+/// must provide exactly these names; namespace imports (`* as x`) need none.
+/// Is `spec` an external builtin (`node:*`, `cloudflare:*`, or a bare node
+/// builtin)? esbuild bundles every npm dep inline and leaves only builtins
+/// external, so a remaining bare specifier is a node builtin.
+fn is_external(spec: &str) -> bool {
+    const BARE: &[&str] = &["path", "os", "fs", "fs/promises", "crypto", "stream",
+        "util", "util/types", "assert", "module", "process", "tty", "url", "v8",
+        "constants", "buffer", "events", "zlib", "child_process", "http", "https",
+        "http2", "net", "tls", "dns", "readline", "string_decoder", "querystring",
+        "async_hooks", "perf_hooks", "worker_threads", "vm", "diagnostics_channel",
+        "timers", "inspector", "dgram", "cluster", "punycode", "sqlite"];
+    if spec.starts_with("node:") || spec.starts_with("cloudflare:") { return true; }
+    // bare builtin, or a builtin submodule like `stream/promises`
+    BARE.contains(&spec) || BARE.contains(&spec.split('/').next().unwrap_or(""))
+}
+
+fn scan_external_imports(src: &str)
+    -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>>
+{
+    let re = regex::Regex::new(
+        r#"import\s+([^;]*?)\s*from\s*["']([^"']+)["']"#).unwrap();
+    let braces = regex::Regex::new(r"\{([^}]*)\}").unwrap();
+    let mut map: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        Default::default();
+    for cap in re.captures_iter(src) {
+        if !is_external(&cap[2]) { continue; }
+        let clause = cap[1].trim();
+        let set = map.entry(cap[2].to_string()).or_default();
+        if let Some(b) = braces.captures(clause) {
+            for part in b[1].split(',') {
+                let name = part.trim().split_whitespace().next().unwrap_or("");
+                if !name.is_empty() { set.insert(name.to_string()); }
+            }
+        }
+        let head = clause.split(['{', '*']).next().unwrap_or("")
+            .trim().trim_end_matches(',').trim();
+        if !head.is_empty() { set.insert("default".into()); } // default import
+    }
+    map
+}
+
+/// A stub ES module for `spec`. `cloudflare:workers` binds the real DO base
+/// class from the harness; every other builtin routes to a pass-through proxy
+/// so evaluation never crashes on an unsupported node/cf API.
+fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String {
+    let cf = spec == "cloudflare:workers";
+    let fs = matches!(spec, "fs" | "node:fs" | "fs/promises" | "node:fs/promises");
+    let base = if cf { "globalThis.__cf" } else if fs { "globalThis.__fs" } else { "globalThis.__nodeStub" };
+    let mut out = String::new();
+    for n in names {
+        if n == "default" {
+            out.push_str(&format!("export default {base};\n"));
+        } else if cf && matches!(n.as_str(), "DurableObject" | "RpcTarget" | "env" | "exports") {
+            out.push_str(&format!("export const {n} = globalThis.__cf.{n};\n"));
+        } else if cf || fs {
+            out.push_str(&format!("export const {n} = {base}.{n};\n"));
+        } else {
+            out.push_str(&format!("export const {n} = globalThis.__nodeStub;\n"));
+        }
+    }
+    out
+}
+
+/// Compile one stub module per external specifier into MODREG. Run before
+/// instantiating a real bundle; `resolve_external` then serves them.
+fn register_stubs(scope: &mut v8::PinScope, src: &str, text: &[(String, String)]) {
+    MODREG.with(|r| r.borrow_mut().clear());
+    let mut reg = |spec: String, source: String, scope: &mut v8::PinScope| {
+        if let Some(m) = compile_module(scope, &spec, &source) {
+            MODREG.with(|r| r.borrow_mut().insert(spec, v8::Global::new(scope, m)));
+        } else { tracing::warn!(%spec, "module stub failed to compile"); }
+    };
+    for (spec, names) in scan_external_imports(src) {
+        let s = stub_source(&spec, &names);
+        reg(spec, s, scope);
+    }
+    // sibling text modules (wrangler Text rule: `import md from './x.md'`)
+    for (spec, content) in text {
+        let s = format!("export default {};", serde_json::to_string(content).unwrap());
+        reg(spec.clone(), s, scope);
+    }
+    tracing::info!(mods = MODREG.with(|r| r.borrow().len()), "registered import stubs + text modules");
+}
+
+/// Module resolve callback: serve a registered stub for `cloudflare:*`/`node:*`.
+/// celld bundles are single-file, so anything else is genuinely unresolvable.
+fn resolve_external<'s>(
+    context: v8::Local<'s, v8::Context>,
+    specifier: v8::Local<'s, v8::String>,
+    _a: v8::Local<'s, v8::FixedArray>,
+    _r: v8::Local<'s, v8::Module>,
+) -> Option<v8::Local<'s, v8::Module>> {
+    v8::callback_scope!(unsafe scope, context);
+    let spec = specifier.to_rust_string_lossy(scope);
+    let m = MODREG.with(|r| r.borrow().get(&spec).map(|g| v8::Local::new(scope, g)));
+    if m.is_none() { tracing::warn!(%spec, "resolve: no stub for specifier"); }
+    m
+}
 
 fn make_request<'s>(tc: &mut v8::PinScope<'s, '_>, url: &str, method: &str, body: &str)
     -> v8::Local<'s, v8::Value>

@@ -79,6 +79,7 @@ struct Ctx {
     src: String,
     do_classes: Vec<String>,
     bindings: Vec<(String, String)>,
+    text: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -97,11 +98,11 @@ fn now_ms() -> i64 {
 /// Spawn a stateless Worker isolate on its own thread (holds no cells).
 fn spawn_worker(cx: &Arc<Ctx>) -> mpsc::Sender<WorkerJob> {
     let (tx, rx) = mpsc::channel::<WorkerJob>();
-    let (src, doc, bind, node) =
-        (cx.src.clone(), cx.do_classes.clone(), cx.bindings.clone(), cx.node.clone());
+    let (src, doc, bind, node, text) =
+        (cx.src.clone(), cx.do_classes.clone(), cx.bindings.clone(), cx.node.clone(), cx.text.clone());
     thread::spawn(move || {
         asyncrt::init();
-        let mut w = match js::Worker::load(&src, &doc, &bind, &[], &node) {
+        let mut w = match js::Worker::load(&src, &doc, &bind, &[], &node, &text) {
             Ok(w) => w,
             Err(e) => { warn!(%e, "worker isolate load failed"); return; }
         };
@@ -117,13 +118,13 @@ fn spawn_worker(cx: &Arc<Ctx>) -> mpsc::Sender<WorkerJob> {
 /// (Shutdown / channel close) drops the isolate — that IS hibernation.
 fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
     let (tx, rx) = mpsc::channel::<CellJob>();
-    let (sc, db, src, doc, bind, node) = (scope.to_string(), db_path.to_string(),
-        cx.src.clone(), cx.do_classes.clone(), cx.bindings.clone(), cx.node.clone());
+    let (sc, db, src, doc, bind, node, text) = (scope.to_string(), db_path.to_string(),
+        cx.src.clone(), cx.do_classes.clone(), cx.bindings.clone(), cx.node.clone(), cx.text.clone());
     thread::spawn(move || {
         asyncrt::init();
         if let Err(e) = storage::open(&sc, &db) { warn!(%e, cell = %sc, "storage open"); return; }
         js::touch(&sc);
-        let mut w = match js::Worker::load(&src, &doc, &bind, &[sc.clone()], &node) {
+        let mut w = match js::Worker::load(&src, &doc, &bind, &[sc.clone()], &node, &text) {
             Ok(w) => w,
             Err(e) => { warn!(%e, cell = %sc, "cell isolate load failed"); return; }
         };
@@ -256,13 +257,23 @@ async fn get_string(c: &Client, bucket: &str, key: &str) -> anyhow::Result<Strin
 }
 
 /// Resolve the current deploy for `script` and return (manifest, main module src).
-async fn load_deploy(c: &Client, bucket: &str, script: &str) -> anyhow::Result<(Manifest, String)> {
+async fn load_deploy(c: &Client, bucket: &str, script: &str)
+    -> anyhow::Result<(Manifest, String, Vec<(String, String)>)>
+{
     let ptr: DeployPointer =
         serde_json::from_str(&get_string(c, bucket, &format!("deploy/{script}/current.json")).await?)?;
     let manifest: Manifest =
         serde_json::from_str(&get_string(c, bucket, &format!("{}/manifest.json", ptr.prefix)).await?)?;
     let src = get_string(c, bucket, &format!("{}/{}", ptr.prefix, manifest.main_module)).await?;
-    Ok((manifest, src))
+    // Non-main modules are wrangler Text/Data siblings (e.g. `import md from
+    // './x.md'`). Fetch each; the worker imports it as `./<name>`.
+    let mut text = Vec::new();
+    for m in &manifest.modules {
+        if m.name == manifest.main_module { continue; }
+        let content = get_string(c, bucket, &format!("{}/{}", ptr.prefix, m.name)).await?;
+        text.push((format!("./{}", m.name), content));
+    }
+    Ok((manifest, src, text))
 }
 
 /// Ingress: hand the request to any Worker isolate (round-robin). The Worker's
@@ -410,9 +421,9 @@ async fn main() -> anyhow::Result<()> {
     let watch = std::env::var("CELLS_WATCH").unwrap_or_else(|_| "/tmp/celld-watch".into());
     let repl = Arc::new(replication::NodeRepl::start(&litestream, &watch, &bucket, &endpoint)?);
 
-    let (manifest, src) = load_deploy(&c, &bucket, &script).await?;
+    let (manifest, src, text) = load_deploy(&c, &bucket, &script).await?;
     info!(script = %script, version = %manifest.version, main = %manifest.main_module,
-          do_classes = ?manifest.do_classes, "loaded deploy from bucket");
+          do_classes = ?manifest.do_classes, text_modules = text.len(), "loaded deploy from bucket");
     let bindings: Vec<(String, String)> = manifest.raw_metadata
         .get("bindings").and_then(|v| v.as_array())
         .map(|a| a.iter()
@@ -431,7 +442,7 @@ async fn main() -> anyhow::Result<()> {
         owner_cache: Mutex::new(HashMap::new()), activating: Mutex::new(HashMap::new()),
         bucket: bucket.clone(), endpoint: endpoint.clone(), litestream: litestream.clone(),
         node: node.clone(), advertise: advertise.clone(),
-        src, do_classes: manifest.do_classes.clone(), bindings,
+        src, do_classes: manifest.do_classes.clone(), bindings, text,
     });
 
     // Worker pool (stateless tier — scale with CELLS_WORKERS).
