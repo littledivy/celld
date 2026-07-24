@@ -332,3 +332,15 @@
     webcrypto: crypto,
   };
 })();
+
+// Last harness script, so this sees every internal the others declared.
+// Runtime plumbing must not show up in `for (const k in globalThis)`: a
+// bundle walking the globals should find the Web platform and nothing
+// else. Host ops are already non-enumerable; these are the JS-side ones.
+for (const n of Object.getOwnPropertyNames(globalThis))
+  if (n.startsWith("__") || n.startsWith("$$"))
+    // A top-level `function` declaration is non-configurable, so a
+    // couple of harness helpers cannot be hidden. Harmless: a walker
+    // sees a function either way.
+    try { Object.defineProperty(globalThis, n, { enumerable: false }); }
+    catch { /* non-configurable */ }

@@ -1392,6 +1392,7 @@ impl Worker {
             install_ops(scope, context);
             install_prelude(scope)?;   // lifted deno3 Web APIs
             install_harness(scope)?;   // DO object model + minimal Response
+            install_lazy_globals(scope)?;
             // A global, so it must exist before the module evaluates: bundles
             // read Cloudflare.compatibilityFlags at module scope.
             inject_compatibility_flags(scope, config.delete_all_deletes_alarm)?;
@@ -1968,234 +1969,102 @@ impl Worker {
 
 // ---- native ops exposed to JS ----
 
+/// Host ops, defined non-enumerable. They are runtime internals: a bundle
+/// walking `globalThis` must not find them, let alone `new` one — `for (const
+/// k in globalThis) new globalThis[k]()` used to reach `__actor_abort` and
+/// kill the actor.
+macro_rules! ops {
+    ($scope:expr, $global:expr, $($name:literal => $op:path),* $(,)?) => {
+        $({
+            let f = v8::Function::new($scope, $op).unwrap();
+            let k = v8::String::new($scope, $name).unwrap();
+            $global.define_own_property(
+                $scope, k.into(), f.into(), v8::PropertyAttribute::DONT_ENUM);
+        })*
+    };
+}
+
 fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let global = context.global(scope);
-    let f = v8::Function::new(scope, op_heap_limit_excessively_exceeded).unwrap();
-    let k = v8::String::new(scope, "__heap_limit_excessively_exceeded").unwrap();
-    global.set(scope, k.into(), f.into());
-    #[cfg(all(test, feature = "private-tests"))]
-    {
-        let f = v8::Function::new(scope, op_test_gc).unwrap();
-        let k = v8::String::new(scope, "__test_gc").unwrap();
-        global.set(scope, k.into(), f.into());
-        let f =
-            v8::Function::new(scope, op_test_set_heap_limit_excessively_exceeded).unwrap();
-        let k =
-            v8::String::new(scope, "__test_set_heap_limit_excessively_exceeded").unwrap();
-        global.set(scope, k.into(), f.into());
+    ops! { scope, global,
+        "__heap_limit_excessively_exceeded" =>
+            op_heap_limit_excessively_exceeded,
+        "__ws_send" => op_ws_send,
+        "__ws_close" => op_ws_close,
+        "__ws_alloc" => op_ws_alloc,
+        "__ws_accept" => op_ws_accept,
+        "__ws_accept_regular" => op_ws_accept_regular,
+        "__ws_list" => op_ws_list,
+        "__ws_attachment_set" => op_ws_attachment_set,
+        "__storage_get" => op_storage_get,
+        "__storage_get_many" => op_storage_get_many,
+        "__sql_exec" => op_sql_exec,
+        "__sql_ingest" => op_sql_ingest,
+        "__sql_cursor_start" => op_sql_cursor_start,
+        "__sql_cursor_next" => op_sql_cursor_next,
+        "__sql_cursor_close" => op_sql_cursor_close,
+        "__sql_database_size" => op_sql_database_size,
+        "__storage_transaction_control" => op_storage_transaction_control,
+        "__log" => op_log,
+        "__storage_put" => op_storage_put,
+        "__storage_put_many" => op_storage_put_many,
+        "__storage_queue_put" => op_storage_queue_put,
+        "__storage_queue_put_many" => op_storage_queue_put_many,
+        "__storage_flush_pending_puts" => op_storage_flush_pending_puts,
+        "__storage_cancel_pending_puts" => op_storage_cancel_pending_puts,
+        "__actor_abort" => op_actor_abort,
+        "__process_exit" => op_process_exit,
+        "__storage_delete" => op_storage_delete,
+        "__storage_delete_many" => op_storage_delete_many,
+        "__storage_list" => op_storage_list,
+        "__storage_sync_list_start" => op_storage_sync_list_start,
+        "__storage_sync_list_next" => op_storage_sync_list_next,
+        "__storage_delete_all" => op_storage_delete_all,
+        "$$urlParse" => op_url_parse,
+        "$$atob" => op_atob,
+        "$$btoa" => op_btoa,
+        "__alarm_set" => op_alarm_set,
+        "__alarm_get" => op_alarm_get,
+        "__alarm_delete" => op_alarm_delete,
+        "__do_call" => op_do_call,
+        "__svc_call" => op_svc_call,
+        "__svc_call_cancellable" => op_svc_call_cancellable,
+        "__svc_rpc" => op_svc_rpc,
+        "__do_call_cancellable" => op_do_call_cancellable,
+        "__do_call_cancel" => op_do_call_cancel,
+        "__do_id" => op_do_id,
+        "__rpc_call" => op_rpc_call,
+        "__op_fetch" => op_fetch,
+        "__http_stream_read" => op_http_stream_read,
+        "__http_stream_cancel" => op_http_stream_cancel,
+        "__http_stream_tee" => op_http_stream_tee,
+        "__response_stream_create" => op_response_stream_create,
+        "__response_stream_write" => op_response_stream_write,
+        "__response_stream_closed" => op_response_stream_closed,
+        "__response_stream_close" => op_response_stream_close,
+        "__op_timer" => op_timer,
+        "__timer_alloc" => op_timer_alloc,
+        "__timer_cancel" => op_timer_cancel,
+        "__crypto_random" => op_crypto_random,
+        "__crypto_digest" => op_crypto_digest,
+        "__crypto_operation" => op_crypto_operation,
+        "$$randomValues" => op_webcrypto_random,
+        "$$digest" => op_webcrypto_digest,
+        "$$hmacSign" => op_webcrypto_hmac_sign,
+        "$$hmacVerify" => op_webcrypto_hmac_verify,
+        "$$aesEncrypt" => op_webcrypto_aes_encrypt,
+        "$$aesDecrypt" => op_webcrypto_aes_decrypt,
+        "__zlib" => op_zlib,
+        "__asset_get" => op_asset_get,
     }
-    // register each op explicitly (no closure captures `scope`)
-    let f = v8::Function::new(scope, op_ws_send).unwrap();
-    let k = v8::String::new(scope, "__ws_send").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_ws_close).unwrap();
-    let k = v8::String::new(scope, "__ws_close").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_ws_alloc).unwrap();
-    let k = v8::String::new(scope, "__ws_alloc").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_ws_accept).unwrap();
-    let k = v8::String::new(scope, "__ws_accept").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_ws_accept_regular).unwrap();
-    let k = v8::String::new(scope, "__ws_accept_regular").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_ws_list).unwrap();
-    let k = v8::String::new(scope, "__ws_list").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_ws_attachment_set).unwrap();
-    let k = v8::String::new(scope, "__ws_attachment_set").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_storage_get).unwrap();
-    let k = v8::String::new(scope, "__storage_get").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_storage_get_many).unwrap();
-    let k = v8::String::new(scope, "__storage_get_many").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_sql_exec).unwrap();
-    let k = v8::String::new(scope, "__sql_exec").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_sql_ingest).unwrap();
-    let k = v8::String::new(scope, "__sql_ingest").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_sql_cursor_start).unwrap();
-    let k = v8::String::new(scope, "__sql_cursor_start").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_sql_cursor_next).unwrap();
-    let k = v8::String::new(scope, "__sql_cursor_next").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_sql_cursor_close).unwrap();
-    let k = v8::String::new(scope, "__sql_cursor_close").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_sql_database_size).unwrap();
-    let k = v8::String::new(scope, "__sql_database_size").unwrap();
-    global.set(scope, k.into(), f.into());
     #[cfg(all(test, feature = "private-tests"))]
-    {
-        let f = v8::Function::new(scope, op_sql_set_max_page_count_for_test).unwrap();
-        let k = v8::String::new(scope, "__sql_set_max_page_count_for_test").unwrap();
-        global.set(scope, k.into(), f.into());
+    ops! { scope, global,
+        "__test_gc" => op_test_gc,
+        "__test_set_heap_limit_excessively_exceeded" =>
+            op_test_set_heap_limit_excessively_exceeded,
+        "__sql_set_max_page_count_for_test" =>
+            op_sql_set_max_page_count_for_test,
     }
-    let f = v8::Function::new(scope, op_storage_transaction_control).unwrap();
-    let k = v8::String::new(scope, "__storage_transaction_control").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_log).unwrap();
-    let k = v8::String::new(scope, "__log").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_storage_put).unwrap();
-    let k = v8::String::new(scope, "__storage_put").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_storage_put_many).unwrap();
-    let k = v8::String::new(scope, "__storage_put_many").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_storage_queue_put).unwrap();
-    let k = v8::String::new(scope, "__storage_queue_put").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_storage_queue_put_many).unwrap();
-    let k = v8::String::new(scope, "__storage_queue_put_many").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_storage_flush_pending_puts).unwrap();
-    let k = v8::String::new(scope, "__storage_flush_pending_puts").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_storage_cancel_pending_puts).unwrap();
-    let k = v8::String::new(scope, "__storage_cancel_pending_puts").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_actor_abort).unwrap();
-    let k = v8::String::new(scope, "__actor_abort").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_process_exit).unwrap();
-    let k = v8::String::new(scope, "__process_exit").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_storage_delete).unwrap();
-    let k = v8::String::new(scope, "__storage_delete").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_storage_delete_many).unwrap();
-    let k = v8::String::new(scope, "__storage_delete_many").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_storage_list).unwrap();
-    let k = v8::String::new(scope, "__storage_list").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_storage_sync_list_start).unwrap();
-    let k = v8::String::new(scope, "__storage_sync_list_start").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_storage_sync_list_next).unwrap();
-    let k = v8::String::new(scope, "__storage_sync_list_next").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_storage_delete_all).unwrap();
-    let k = v8::String::new(scope, "__storage_delete_all").unwrap();
-    global.set(scope, k.into(), f.into());
-    // Web-API native ops the lifted deno3 prelude needs.
-    let f = v8::Function::new(scope, op_url_parse).unwrap();
-    let k = v8::String::new(scope, "$$urlParse").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_atob).unwrap();
-    let k = v8::String::new(scope, "$$atob").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_btoa).unwrap();
-    let k = v8::String::new(scope, "$$btoa").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_alarm_set).unwrap();
-    let k = v8::String::new(scope, "__alarm_set").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_alarm_get).unwrap();
-    let k = v8::String::new(scope, "__alarm_get").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_alarm_delete).unwrap();
-    let k = v8::String::new(scope, "__alarm_delete").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_do_call).unwrap();
-    let k = v8::String::new(scope, "__do_call").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_svc_call).unwrap();
-    let k = v8::String::new(scope, "__svc_call").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_svc_call_cancellable).unwrap();
-    let k = v8::String::new(scope, "__svc_call_cancellable").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_svc_rpc).unwrap();
-    let k = v8::String::new(scope, "__svc_rpc").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_do_call_cancellable).unwrap();
-    let k = v8::String::new(scope, "__do_call_cancellable").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_do_call_cancel).unwrap();
-    let k = v8::String::new(scope, "__do_call_cancel").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_do_id).unwrap();
-    let k = v8::String::new(scope, "__do_id").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_rpc_call).unwrap();
-    let k = v8::String::new(scope, "__rpc_call").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_fetch).unwrap();
-    let k = v8::String::new(scope, "__op_fetch").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_http_stream_read).unwrap();
-    let k = v8::String::new(scope, "__http_stream_read").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_http_stream_cancel).unwrap();
-    let k = v8::String::new(scope, "__http_stream_cancel").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_http_stream_tee).unwrap();
-    let k = v8::String::new(scope, "__http_stream_tee").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_response_stream_create).unwrap();
-    let k = v8::String::new(scope, "__response_stream_create").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_response_stream_write).unwrap();
-    let k = v8::String::new(scope, "__response_stream_write").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_response_stream_closed).unwrap();
-    let k = v8::String::new(scope, "__response_stream_closed").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_response_stream_close).unwrap();
-    let k = v8::String::new(scope, "__response_stream_close").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_timer).unwrap();
-    let k = v8::String::new(scope, "__op_timer").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_timer_alloc).unwrap();
-    let k = v8::String::new(scope, "__timer_alloc").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_timer_cancel).unwrap();
-    let k = v8::String::new(scope, "__timer_cancel").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_crypto_random).unwrap();
-    let k = v8::String::new(scope, "__crypto_random").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_crypto_digest).unwrap();
-    let k = v8::String::new(scope, "__crypto_digest").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_crypto_operation).unwrap();
-    let k = v8::String::new(scope, "__crypto_operation").unwrap();
-    global.set(scope, k.into(), f.into());
-    // Typed-array Web Crypto ops lifted from deno3. These avoid the JSON byte
-    // marshalling retained by __crypto_* for node:crypto and Cells-only
-    // algorithms.
-    let f = v8::Function::new(scope, op_webcrypto_random).unwrap();
-    let k = v8::String::new(scope, "$$randomValues").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_webcrypto_digest).unwrap();
-    let k = v8::String::new(scope, "$$digest").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_webcrypto_hmac_sign).unwrap();
-    let k = v8::String::new(scope, "$$hmacSign").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_webcrypto_hmac_verify).unwrap();
-    let k = v8::String::new(scope, "$$hmacVerify").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_webcrypto_aes_encrypt).unwrap();
-    let k = v8::String::new(scope, "$$aesEncrypt").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_webcrypto_aes_decrypt).unwrap();
-    let k = v8::String::new(scope, "$$aesDecrypt").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_zlib).unwrap();
-    let k = v8::String::new(scope, "__zlib").unwrap();
-    global.set(scope, k.into(), f.into());
-    let f = v8::Function::new(scope, op_asset_get).unwrap();
-    let k = v8::String::new(scope, "__asset_get").unwrap();
-    global.set(scope, k.into(), f.into());
 }
 
 /// Create a JS promise for an async op `id` and return it to JS.
@@ -6619,6 +6488,33 @@ mod smoke_tests {
 
     static NEXT_DATABASE: AtomicU64 = AtomicU64::new(1);
 
+    /// What one isolate costs to stand up — the number every addition to
+    /// the prelude, the harness or the op table has to answer to. Ignored
+    /// by default; run it as a controlled A/B (the same tree with and
+    /// without a change), never as a before/after across a session:
+    /// machine drift is larger than most changes being measured.
+    ///
+    ///     cargo test -p celld isolate_load_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn isolate_load_cost() {
+        init_engine_for_tests();
+        asyncrt::init();
+        let script =
+            r#"export default { fetch() { return new Response("ok"); } };"#;
+        let mut rounds = Vec::new();
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            for _ in 0..60 {
+                Worker::load(script, "bench", &[], &[], &[], None, &[], &[],
+                             "test-node", &[], false).expect("load");
+            }
+            rounds.push(start.elapsed().as_micros() / 60);
+        }
+        rounds.sort_unstable();
+        println!("load: median={}us rounds={rounds:?}", rounds[2]);
+    }
+
     #[test]
     fn raw_v8_durable_object_storage_smoke() {
         init_engine_for_tests();
@@ -6890,6 +6786,94 @@ mod smoke_tests {
         assert_eq!(got["hasFetch"], true);
         assert_eq!(got["notThenable"], true);
         assert_eq!(got["missing"], "missing is not a function");
+
+        drop(worker);
+        storage::close(&scope);
+        let _ = std::fs::remove_file(&path);
+        let path = path.to_string_lossy();
+        let _ = std::fs::remove_file(format!("{path}-wal"));
+        let _ = std::fs::remove_file(format!("{path}-shm"));
+    }
+
+    /// Lazy globals arrive fully formed, and runtime plumbing stays out of
+    /// the way of a bundle that walks `globalThis`.
+    #[test]
+    fn identity_transform_stream_and_hidden_internals() {
+        init_engine_for_tests();
+        asyncrt::init();
+        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+        let scope = format!("LazyDO:{sequence}");
+        let path = std::env::temp_dir().join(format!(
+            "cells-lazy-{}-{sequence}.sqlite",
+            std::process::id(),
+        ));
+        storage::open(&scope, path.to_str().expect("temporary path is UTF-8"))
+            .expect("open lazy-global database");
+        let script = r#"
+          export class LazyDO {
+            constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+            async probe() {
+              const out = {};
+              // A subclass of TransformStream, so the base is not an
+              // instance of it.
+              out.subclass = new IdentityTransformStream() instanceof
+                TransformStream;
+              out.notBase = !(new TransformStream() instanceof
+                IdentityTransformStream);
+              const { readable, writable } = new IdentityTransformStream();
+              const writer = writable.getWriter();
+              const reader = readable.getReader();
+              const [, first] = await Promise.all([
+                writer.write(new TextEncoder().encode("hi")),
+                reader.read(),
+              ]);
+              out.passthrough = new TextDecoder().decode(first.value);
+              // The writable side is bytes only.
+              const bytesOnly = new IdentityTransformStream();
+              bytesOnly.readable.getReader().read().catch(() => {});
+              out.rejectsStrings = await bytesOnly.writable.getWriter()
+                .write("nope").then(() => "resolved", (e) => e.name);
+              // A FixedLengthStream that never sees its bytes errors on
+              // close rather than closing short.
+              const fixed = new FixedLengthStream(8);
+              fixed.readable.getReader().read().catch(() => {});
+              const short = fixed.writable.getWriter();
+              await short.write(new Uint8Array(4));
+              out.shortClose = await short.close().then(
+                () => "resolved", (e) => e.message);
+              // Runtime internals must not show up in a `for…in` walk of
+              // the globals: one of them used to abort the actor when
+              // constructed.
+              out.hiddenOps = Object.keys(globalThis)
+                .filter((k) => k.startsWith("__cell") ||
+                               k.startsWith("__actor")).length;
+              return out;
+            }
+          }
+          export default { fetch() { return new Response("ok"); } };
+        "#;
+        let mut worker = Worker::load(
+            script, "lazy-script", &["LazyDO".to_string()],
+            &[("NS".to_string(), "LazyDO".to_string())], &[], None, &[],
+            std::slice::from_ref(&scope), "test-node", &[], false,
+        )
+        .expect("load lazy-global worker");
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        let got: serde_json::Value = serde_json::from_str(
+            &worker
+                .dispatch_rpc(&scope, "probe", "[]", &receiver)
+                .expect("dispatch probe"),
+        )
+        .expect("probe result is JSON");
+        assert_eq!(got["subclass"], true);
+        assert_eq!(got["notBase"], true);
+        assert_eq!(got["passthrough"], "hi");
+        assert_eq!(got["rejectsStrings"], "TypeError");
+        assert_eq!(
+            got["shortClose"],
+            "FixedLengthStream did not see all expected bytes before close().",
+        );
+        assert_eq!(got["hiddenOps"], 0);
 
         drop(worker);
         storage::close(&scope);
@@ -7645,6 +7629,69 @@ const LAZY_MODULES: &[LazyModule] = &[
         source: include_str!("../prelude/node_events.js"),
     },
 ];
+
+/// A global whose definition only compiles when something reads the name.
+/// One script may define several names; touching any of them installs them
+/// all. A bundle that names none pays only the `SetLazyDataProperty` calls
+/// at boot, so this is where a new global belongs unless the prelude has to
+/// see it.
+struct LazyGlobal {
+    names: &'static [&'static str],
+    source: &'static str,
+}
+
+const LAZY_GLOBALS: &[LazyGlobal] = &[LazyGlobal {
+    names: &["IdentityTransformStream", "FixedLengthStream"],
+    source: include_str!("../prelude/identity_transform_stream.js"),
+}];
+
+/// Runs once per group, the first time one of its names is read. V8 then
+/// replaces the accessor with the returned value, so the script never
+/// compiles twice.
+fn lazy_global_getter(
+    scope: &mut v8::PinScope,
+    name: v8::Local<v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let index = args.data().integer_value(scope).unwrap();
+    let group = &LAZY_GLOBALS[index as usize];
+    let code = v8::String::new(scope, group.source).unwrap();
+    let script = v8::Script::compile(scope, code, None).unwrap();
+    let exports = script.run(scope).unwrap();
+    let exports: v8::Local<v8::Object> = exports.try_into().unwrap();
+    // The group's other names are still lazy; define them now or reading one
+    // would compile the same script again. Not this one — V8 asserts the
+    // property is still an accessor when the getter returns.
+    let global = scope.get_current_context().global(scope);
+    for other in group.names {
+        let key = v8::String::new(scope, other).unwrap();
+        if name.strict_equals(key.into()) { continue; }
+        let value = exports.get(scope, key.into()).unwrap();
+        global.create_data_property(scope, key.into(), value);
+    }
+    rv.set(exports.get(scope, name.into()).unwrap());
+}
+
+fn install_lazy_globals(scope: &mut v8::PinScope) -> Result<()> {
+    let global = scope.get_current_context().global(scope);
+    for (i, group) in LAZY_GLOBALS.iter().enumerate() {
+        let data = v8::Integer::new(scope, i as i32);
+        for name in group.names {
+            let key = v8::String::new(scope, name).unwrap();
+            global.set_lazy_data_property_with_data(
+                scope,
+                key.into(),
+                lazy_global_getter,
+                data.into(),
+                v8::PropertyAttribute::NONE,
+                v8::SideEffectType::HasSideEffect,
+                v8::SideEffectType::HasSideEffect,
+            );
+        }
+    }
+    Ok(())
+}
 
 /// Globals already installed by the prelude/harness for partially supported
 /// builtins. These cost every isolate, so new modules belong in

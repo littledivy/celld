@@ -444,7 +444,8 @@ class TransformStream {
   readable;
   writable;
 
-  constructor(transformer = {}) {
+  constructor(transformer = {}, writableStrategy,
+              readableStrategy) {
     // Cache transformer methods once (may include proto
     // chain); call with .call(transformer, ...) so `this`
     // binds per spec.
@@ -479,6 +480,11 @@ class TransformStream {
           throw e;
         }
       },
+    }, {
+      // Spec: the readable side defaults to a highWaterMark of 0,
+      // unlike a bare ReadableStream's 1.
+      highWaterMark: readableStrategy?.highWaterMark ?? 0,
+      size: readableStrategy?.size,
     });
     // Track the first controller.error() so that
     // transformer.flush()'s side effect can be replayed
@@ -487,7 +493,17 @@ class TransformStream {
     const ctrl = new TransformStreamDefaultController(rsc, (e) => {
       if (readableError === null) readableError = e;
     });
+    // start runs once at construction per spec. A throw — sync or
+    // async — must error both sides rather than escape the
+    // constructor, so wrap it: the executor turns a sync throw into
+    // a rejection, and handing that to the writable's own start gate
+    // rejects every queued write and the close.
+    const started = startFn
+      ? new Promise((res) => res(startFn.call(transformer, ctrl)))
+      : undefined;
+    started?.catch((e) => rsc.error(e));
     writable = new WritableStream({
+      start() { return started; },
       async write(chunk) {
         if (!transformFn) { rsc.enqueue(chunk); return; }
         try {
@@ -534,10 +550,8 @@ class TransformStream {
           throw e;
         }
       },
-    });
+    }, writableStrategy);
     this.writable = writable;
-    // start is called once at construction per spec.
-    if (startFn) startFn.call(transformer, ctrl);
   }
 }
 
