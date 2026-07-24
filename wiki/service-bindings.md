@@ -53,6 +53,9 @@ One level of `services`, `fetch()` only, same node.
   token, so it is strictly simpler than the DO path.
 - **Router.** A task owns `script -> WorkerPool` and picks round-robin. An
   unknown target rejects rather than resolving empty.
+- **Caller-side cancellation.** When the calling request's signal aborts, the
+  call rejects with the signal's reason and the router stops waiting, sharing
+  the Durable Object cancel registry so `__do_call_cancel` works unchanged.
 
 Cost: **~34 us per isolate load** (op registration plus the harness function),
 measured as a controlled A/B — the same binary with and without the change,
@@ -111,13 +114,28 @@ large to co-host, or one pinned elsewhere), not the primary path.
 ### Other gaps
 
 - **Deploy watching.** Redeploy polling follows the primary script only; a
-  co-hosted target's new deploy is not picked up until restart.
+  co-hosted target's new deploy is not picked up until restart. Unlike the
+  cancellation gap this is **invisible to the conformance suites** — no JS test
+  reloads a deployment — so it needs its own coverage or it will only be found
+  in production.
 - **Bindings of the target.** A co-hosted target currently gets its vars and
   its own DO classes but not R2/AI bindings. Its DO namespace keys already
   isolate correctly, since they include the script name
   (`cells:v1:<len>:<script>:<class>`) — the one piece that needed no work.
-- **`fetch()` fidelity.** Request cancellation does not propagate across the
-  binding the way it does for DO calls, which carry a cancel token.
+- **Target-side abort.** Cancellation is currently caller-side only: the
+  caller unblocks and the router stops waiting, but the *target* isolate is
+  not told to abort, so its `request.signal` never fires and it runs to
+  completion. That is wasted compute, and for a hanging or streaming handler
+  it holds the isolate. Propagating it needs a request id on `WorkerJob::Fetch`
+  and an abort the pool worker can service mid-request, which is how the
+  Durable Object path does it (`__abortIncomingRequest`).
+
+  This is directly test-visible: `request-signal-enabled` binds
+  `env.Server` and `env.OtherServer` as *service* bindings and asserts a
+  hanging call aborts the target while a legitimate subrequest is left alone.
+  So the gap will surface as a failing group rather than silently, which is
+  the right shape for it — but it should be closed before that suite is
+  claimed.
 
 ## Testing
 
