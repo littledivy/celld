@@ -1952,7 +1952,7 @@
   API `.wd-test` configurations that declare Durable Object namespaces,
   additional Node process-exit and unsafe lifecycle suites, and both Python DO
   suites. Ported artifacts will live under a clearly attributed
-  `workerd-tests/` tree and must execute through `cargo test`; generic
+  `tests/workerd/` tree and must execute through `cargo test`; generic
   Workerd-specific SQLite wrappers, D1 API mocks, and container-client tests
   are explicitly separated from this port.
 - 2026-07-24 (Dactyl streaming + restart closure) Closed the current-example
@@ -1973,7 +1973,7 @@
   passes on road-crib (the crate currently has no Rust unit tests). Next work
   starts slowly from the Workerd DO test inventory.
 - 2026-07-24 (Workerd ActorCache port) Completed the first indexed Durable
-  Object suite. Added a clearly attributed `workerd-tests/` tree and translated
+  Object suite. Added a clearly attributed `tests/workerd/` tree and translated
   all portable cases from `actor-cache-test.c++` into 54 Rust tests against
   celld's production SQLite storage. The prerequisite storage work adds atomic
   multi-key operations, ordered range listing, transactions (including alarms),
@@ -2054,7 +2054,7 @@
 - 2026-07-24 (Private research boundary) Finished removing the remaining P0
   material from the open-source engine. The DO dispatch study and full
   remeasurement now live with authored project knowledge in `wiki/p0/`; their
-  two executable benchmark Workers live in `runtime-tests/p0/perf/`. `raw/`
+  two executable benchmark Workers live in `tests/p0/perf/`. `raw/`
   remains reserved for immutable copied sources, and only operational
   `README.md` and `AGENTS.md` remain as private-repository root writing.
 - 2026-07-24 (Default Worker exit replacement) Completed the remaining

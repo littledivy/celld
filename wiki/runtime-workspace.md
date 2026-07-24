@@ -41,7 +41,7 @@ worker, nothing Cloudflare in the loop.
   stubs — full streaming bodies need the async op runtime and are the next
   layer.
 - Ownership/lease integration (the protocol was validated by the P0-D and P0-F
-  harnesses in [`../runtime-tests/p0/`](../runtime-tests/p0/)).
+  harnesses in [`../tests/p0/`](../tests/p0/)).
 - Two nodes; spec-sheet validation.
 
 ## Build

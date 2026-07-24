@@ -15,12 +15,12 @@ Current foundation:
 - Instance heartbeats with control-plane peer visibility; the bucket remains the routing authority.
 - A light authenticated console at `/control`.
 - A statically rendered React landing page at `/`.
-- Private runtime conformance and simulation in `runtime-tests/`.
+- Private runtime conformance and simulation in `tests/`.
 - Internal design, research, and operating memory in `wiki/`, with source material in `raw/`.
 
 ## Private runtime verification
 
-`runtime-tests/` contains the Workerd-derived compatibility corpus, deterministic simulator, and
+`tests/` contains the Workerd-derived compatibility corpus, deterministic simulator, and
 falsification harnesses. It drives those assets against a sibling Cells checkout without shipping
 them in the open-source engine repository. The rationale, coverage index, and results live in
 `wiki/`.

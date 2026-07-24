@@ -62,8 +62,8 @@ with state in a bucket you own and can read with your own tools.
 | [`designs/`](designs/) | candidate designs and the comparison between them |
 | [`p0/`](p0/) | Stage 0 findings and falsification reports |
 | [`../raw/`](../raw/) | immutable archived source documents |
-| [`../runtime-tests/p0/`](../runtime-tests/p0/) | executable Stage 0 harnesses |
-| [`../runtime-tests/workerd-tests/`](../runtime-tests/workerd-tests/) | attributed ports of upstream Durable Objects tests |
+| [`../tests/p0/`](../tests/p0/) | executable Stage 0 harnesses |
+| [`../tests/workerd/`](../tests/workerd/) | attributed ports of upstream Durable Objects tests |
 | [`../../cells/`](../../cells/) | sibling open-source runtime checkout |
 
 ## How this is being built

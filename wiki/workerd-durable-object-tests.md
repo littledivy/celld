@@ -1,8 +1,7 @@
 # Workerd Durable Object test port
 
 This is the suite-level index and port checklist for Durable Object tests from
-Cloudflare's Workerd. The intended destination is a top-level
-`workerd-tests/` directory, visibly separate from Cells-native tests. All
+Cloudflare's Workerd. The destination is the `tests/workerd/` directory, visibly separate from Cells-native tests. All
 ported tests must run as part of `cargo test`.
 
 ## Status
@@ -31,7 +30,7 @@ here.
 The planned layout is:
 
 ```text
-workerd-tests/
+tests/workerd/
   README.md                 # provenance, license, runner instructions
   cpp-ports/                # Rust translations of C++ behavior tests
   js/                       # copied/derived JS cases and Cells manifests
@@ -55,7 +54,7 @@ rather than being executed directly.
   translation: 54 portable storage-contract cases pass against Cells' real
   SQLite implementation; 64 Workerd-only cache/RPC cases have explicit
   case-level skip reasons in
-  [`../runtime-tests/workerd-tests/cpp-ports/actor-cache-cases.md`](../runtime-tests/workerd-tests/cpp-ports/actor-cache-cases.md).
+  [`../tests/workerd/cpp-ports/actor-cache-cases.md`](../tests/workerd/cpp-ports/actor-cache-cases.md).
   Run by `cargo test -p celld`.
 - [x] `src/workerd/io/actor-sqlite-test.c++` (3,262 lines; 97 cases) — 19
   direct Rust tests and raw-`rusty_v8` integration tests cover every portable
@@ -63,17 +62,17 @@ rather than being executed directly.
   compatibility-controlled `deleteAll()`, alarm-handler transaction cleanup,
   and counted versus infrastructure retry limits. All 97 upstream cases are
   classified; Workerd-only scheduler/output-gate cases have explicit reasons in
-  [`../runtime-tests/workerd-tests/cpp-ports/actor-sqlite-cases.md`](../runtime-tests/workerd-tests/cpp-ports/actor-sqlite-cases.md).
+  [`../tests/workerd/cpp-ports/actor-sqlite-cases.md`](../tests/workerd/cpp-ports/actor-sqlite-cases.md).
 - [x] `src/workerd/api/actor-state-test.c++` — raw-V8 storage now uses V8
   structured-clone BLOBs, asserts the current `FF 0F` wire header, and reads
   headerless plus V13–V15 historical values. The upstream private real-data
   corpus is an explicit conditional skip in
-  [`../runtime-tests/workerd-tests/cpp-ports/actor-state-cases.md`](../runtime-tests/workerd-tests/cpp-ports/actor-state-cases.md).
+  [`../tests/workerd/cpp-ports/actor-state-cases.md`](../tests/workerd/cpp-ports/actor-state-cases.md).
 - [x] `src/workerd/api/actor-state-iocontext-test.c++` — corrupt structured
   clone reads now report the canonical actor scope and storage key. Workerd's
   string and ActorId-object inputs collapse to the same authenticated Cells
   scope; its no-actor storage context cannot occur. See
-  [`../runtime-tests/workerd-tests/cpp-ports/actor-state-iocontext-cases.md`](../runtime-tests/workerd-tests/cpp-ports/actor-state-iocontext-cases.md).
+  [`../tests/workerd/cpp-ports/actor-state-iocontext-cases.md`](../tests/workerd/cpp-ports/actor-state-iocontext-cases.md).
 - [x] `src/workerd/api/sql-toarray-oom-test.c++` — all three cases pass through
   raw V8: healthy cursors return every row, a condemned isolate stops
   materializing a non-empty result with Workerd's canonical error, and an empty
@@ -82,7 +81,7 @@ rather than being executed directly.
   unwinding after V8's near-heap-limit callback, and keeps the per-row
   condemnation check confined to the allocating `toArray()` path. Streaming
   cursor iteration remains O(1) with no new check. See
-  [`../runtime-tests/workerd-tests/cpp-ports/sql-toarray-oom-cases.md`](../runtime-tests/workerd-tests/cpp-ports/sql-toarray-oom-cases.md).
+  [`../tests/workerd/cpp-ports/sql-toarray-oom-cases.md`](../tests/workerd/cpp-ports/sql-toarray-oom-cases.md).
 - [x] `src/workerd/util/sqlite-kv-test.c++` — four portable cases pass against
   Cells' SQLite substrate: byte-valued get/put/delete, exact forward/reverse
   ranges, the documented 2 MB key boundary and 2.2 MB native limit, overwrite
@@ -91,7 +90,7 @@ rather than being executed directly.
   fast-path that also avoids preparing a statement or opening a write
   transaction. Workerd's output-gate-only `allowUnconfirmed` option and its
   wrapper-specific query counters are explicit skips. See
-  [`../runtime-tests/workerd-tests/cpp-ports/sqlite-kv-cases.md`](../runtime-tests/workerd-tests/cpp-ports/sqlite-kv-cases.md).
+  [`../tests/workerd/cpp-ports/sqlite-kv-cases.md`](../tests/workerd/cpp-ports/sqlite-kv-cases.md).
 
 ### IDs, dispatch, routing, and capabilities
 
@@ -101,7 +100,7 @@ rather than being executed directly.
   and valid IDs round-trip. Cells' namespace key is stable across a script's
   redeploys and isolates equal class names in different scripts. Its lifecycle
   extension persists authenticated names across restart and alarms; see
-  [`../runtime-tests/workerd-tests/cpp-ports/actor-id-impl-cases.md`](../runtime-tests/workerd-tests/cpp-ports/actor-id-impl-cases.md).
+  [`../tests/workerd/cpp-ports/actor-id-impl-cases.md`](../tests/workerd/cpp-ports/actor-id-impl-cases.md).
 - [ ] Durable Object cases in `src/workerd/server/server-test.c++` — server
   configuration and dispatch, absent/invalid class exports, in-memory/on-disk
   persistence, names, simultaneous cold-start split-brain prevention, broken
@@ -112,7 +111,7 @@ rather than being executed directly.
   rule that an aborted stub stays poisoned until `namespace.get()` returns a
   fresh replacement. The implementation uses a native V8
   termination/output-gate path; see
-  [`../runtime-tests/workerd-tests/cpp-ports/server-lifecycle-cases.md`](../runtime-tests/workerd-tests/cpp-ports/server-lifecycle-cases.md).
+  [`../tests/workerd/cpp-ports/server-lifecycle-cases.md`](../tests/workerd/cpp-ports/server-lifecycle-cases.md).
 - [ ] `src/workerd/io/worker-getexportedhandler-test.c++` — rejecting Durable
   Object classes and missing entrypoints when resolving ordinary exported
   handlers through static and dynamic dispatch.
@@ -146,12 +145,12 @@ small companion/tail modules used exclusively by that suite.
   `getAlarm()` is hidden during the handler and successful completion consumes
   the alarm. Deadlines are refreshed after asynchronous boundaries without
   busy-polling or a global actor scan. See
-  [`../runtime-tests/workerd-tests/js/actor-alarms-cases.md`](../runtime-tests/workerd-tests/js/actor-alarms-cases.md).
+  [`../tests/workerd/js/actor-alarms-cases.md`](../tests/workerd/js/actor-alarms-cases.md).
 - [x] `src/workerd/api/tests/actor-alarms-delete-test.{wd-test,js}` —
   `deleteAlarm()` cancels a pending alarm, is harmless for the active alarm,
   and deletes a replacement alarm created inside the handler so no second
   invocation occurs. See
-  [`../runtime-tests/workerd-tests/js/actor-alarms-cases.md`](../runtime-tests/workerd-tests/js/actor-alarms-cases.md).
+  [`../tests/workerd/js/actor-alarms-cases.md`](../tests/workerd/js/actor-alarms-cases.md).
 - [x] `src/workerd/api/tests/actor-alarms-name-test.{wd-test,js}` — a
   name-derived `ctx.id.name` survives user `deleteAll()`, SQLite close/reopen,
   and a fresh V8 isolate, then is asserted inside the later alarm invocation.
@@ -164,7 +163,7 @@ small companion/tail modules used exclusively by that suite.
   `.wd-test` split and its throwing `alarm()` sentinel are Workerd
   harness mechanics — Cells' RPC-driven harness cannot spuriously fire the
   alarm — so they do not translate. See
-  [`../runtime-tests/workerd-tests/js/delete-all-deletes-alarm-cases.md`](../runtime-tests/workerd-tests/js/delete-all-deletes-alarm-cases.md).
+  [`../tests/workerd/js/delete-all-deletes-alarm-cases.md`](../tests/workerd/js/delete-all-deletes-alarm-cases.md).
 
 ### KV and SQL storage
 
@@ -180,7 +179,7 @@ small companion/tail modules used exclusively by that suite.
   row per iterator step; replacement, exhaustion, and cell close finalize the
   cursor, keeping unbounded scans bounded in memory.
   See
-  [`../runtime-tests/workerd-tests/js/sync-kv-cases.md`](../runtime-tests/workerd-tests/js/sync-kv-cases.md).
+  [`../tests/workerd/js/sync-kv-cases.md`](../tests/workerd/js/sync-kv-cases.md).
 - [ ] `src/workerd/api/tests/sync-kv-instrumentation-test.js` — Workerd's
   streaming-tail KV spans and tags remain an observability gap.
 - [ ] `src/workerd/api/tests/stub-storage-test.{wd-test,js}` — storing and
@@ -227,18 +226,18 @@ small companion/tail modules used exclusively by that suite.
   expressions, VDBE ops, function arguments, LIKE patterns, variables, trigger
   depth, attached databases, and worker threads. The parser/runtime boundaries
   are covered without adding request-path counting. See
-  [`../runtime-tests/workerd-tests/js/sql-test-cases.md`](../runtime-tests/workerd-tests/js/sql-test-cases.md).
+  [`../tests/workerd/js/sql-test-cases.md`](../tests/workerd/js/sql-test-cases.md).
 - [x] `src/workerd/api/tests/sql-restrict-names-test.{wd-test,js}` — SQLite's
   authorizer rejects reserved `_cf_` tables, views, indexes, triggers, and
   virtual tables case-insensitively, including quoted names and access to
   pre-existing objects, while permitting ordinary FTS5 tables. See
-  [`../runtime-tests/workerd-tests/js/sql-restrict-names-cases.md`](../runtime-tests/workerd-tests/js/sql-restrict-names-cases.md).
+  [`../tests/workerd/js/sql-restrict-names-cases.md`](../tests/workerd/js/sql-restrict-names-cases.md).
 - [x] `src/workerd/api/tests/sql-resizable-arraybuffer-test.{wd-test,js}` —
   resizable ArrayBuffers and byte-range views are snapshotted when bound as SQL
   blobs, so shrinking their backing storage before cursor consumption preserves
   the original bytes; ordinary ArrayBuffers remain supported. The upstream
   suite does not exercise detached buffers. See
-  [`../runtime-tests/workerd-tests/js/sql-resizable-arraybuffer-cases.md`](../runtime-tests/workerd-tests/js/sql-resizable-arraybuffer-cases.md).
+  [`../tests/workerd/js/sql-resizable-arraybuffer-cases.md`](../tests/workerd/js/sql-resizable-arraybuffer-cases.md).
 
 ### Stubs and RPC
 
@@ -275,7 +274,7 @@ small companion/tail modules used exclusively by that suite.
   and fixed both a promise cycle in which
   every legal nested call previously queued behind—and was awaited by—its
   parent and a permanently rejected actor gate. See
-  [`../runtime-tests/workerd-tests/js/actor-block-concurrency-depth-cases.md`](../runtime-tests/workerd-tests/js/actor-block-concurrency-depth-cases.md).
+  [`../tests/workerd/js/actor-block-concurrency-depth-cases.md`](../tests/workerd/js/actor-block-concurrency-depth-cases.md).
 - [x] `src/workerd/api/tests/websocket-hibernation.wd-test` with
   `websocket-hibernation.js` — regular versus hibernatable DO sockets,
   message delivery, close handling, closing from a close handler, attachment
@@ -283,7 +282,7 @@ small companion/tail modules used exclusively by that suite.
   Socket kind is resolved by ID, regular-socket eviction uses an O(1)
   per-scope count, and the host defers its close response so the handler can
   choose the final code/reason. See
-  [`../runtime-tests/workerd-tests/js/websocket-hibernation-cases.md`](../runtime-tests/workerd-tests/js/websocket-hibernation-cases.md).
+  [`../tests/workerd/js/websocket-hibernation-cases.md`](../tests/workerd/js/websocket-hibernation-cases.md).
 - [~] `src/workerd/api/tests/queue-do-uaf-test.{wd-test,js}` — regression for a
   queued Durable Object request outliving the request/I/O context that created
   it. Cells does not expose Queue consumer dispatch or `QueueController`, so
@@ -302,7 +301,7 @@ small companion/tail modules used exclusively by that suite.
   path, while forwarded EOF leaves all signals live. Request-over-RPC signal
   serialization and the exact `WorkerEntrypoint` service-binding surface
   remain open. See
-  [`../runtime-tests/workerd-tests/js/request-signal-cases.md`](../runtime-tests/workerd-tests/js/request-signal-cases.md).
+  [`../tests/workerd/js/request-signal-cases.md`](../tests/workerd/js/request-signal-cases.md).
 - [ ] `src/workerd/api/tests/tail-worker-test.wd-test` and its DO-related
   sources — trace trees and event metadata for DO fetches, alarms,
   hibernatable WebSocket events, storage spans, and JS-RPC subrequests. Port
@@ -314,7 +313,7 @@ small companion/tail modules used exclusively by that suite.
   evaluation also stops on exit. A default Worker exit discards the whole
   isolate before the next request, so neither module state nor a terminating
   `finally` mutation leaks forward. See
-  [`../runtime-tests/workerd-tests/js/process-exit-cases.md`](../runtime-tests/workerd-tests/js/process-exit-cases.md).
+  [`../tests/workerd/js/process-exit-cases.md`](../tests/workerd/js/process-exit-cases.md).
 - [ ] `src/workerd/server/tests/unsafe-module/unsafe-module-test.{wd-test,js}` —
   explicit abort, delete, and eviction of all DOs; durable versus ephemeral and
   `preventEviction` behavior; storage and alarm cleanup; facet-tree eviction;

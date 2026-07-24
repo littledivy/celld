@@ -37,7 +37,7 @@ bitrot and avoids publishing the private testing and research layout.
   See [[design-principles]].
 - **Treat `raw/` as immutable:** copied source material is evidence. Synthesis,
   decisions, and updates belong in `wiki/`; executable private tests and
-  benchmarks belong in `runtime-tests/`.
+  benchmarks belong in `tests/`.
 
 ## The box: `road-crib.exe.xyz`
 

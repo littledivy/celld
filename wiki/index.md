@@ -8,7 +8,7 @@ Core docs: [DESIGN](DESIGN.md) (what and why, with 2026-07-22 amendments),
 [designs](designs/) (candidates + comparison). Stage 0 reports are in
 [p0](p0/), including the [dispatch study](p0/DO-DISPATCH-RESEARCH.md) and
 [full remeasurement](p0/REMEASURE-2026-07-24.md); their executable harnesses
-live in `../runtime-tests/p0/`.
+live in `../tests/p0/`.
 
 **Start here for development / handoff:** [dev-environment](dev-environment.md)
 — the build box (road-crib), edit→build→test loop, and where the current
@@ -68,7 +68,7 @@ boundary and the fast-path performance rule.
 - [workerd-durable-object-tests](workerd-durable-object-tests.md) — suite-level
   Apache-2.0 port checklist for Workerd's C++, JS, and Python Durable Object
   tests; intended to run through `cargo test` from a provenance-siloed
-  `workerd-tests/` tree.
+  `tests/workerd/` tree.
 - [deterministic-sim-testing](deterministic-sim-testing.md) — DST ecosystem Jul
   2026; sans-IO requirements; harness as product credibility.
 - [websocket-hibernation](websocket-hibernation.md) — the DO hibernation

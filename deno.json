@@ -7,8 +7,8 @@
     "exclude": [
       "landing",
       "raw",
-      "runtime-tests/p0",
-      "runtime-tests/workerd-tests",
+      "tests/p0",
+      "tests/workerd",
       "wiki",
       "worker-configuration.d.ts"
     ],
@@ -20,8 +20,8 @@
     "exclude": [
       "landing",
       "raw",
-      "runtime-tests/p0",
-      "runtime-tests/workerd-tests",
+      "tests/p0",
+      "tests/workerd",
       "wiki",
       "worker-configuration.d.ts"
     ],
@@ -34,12 +34,12 @@
     "types": "deno task wrangler types",
     "build:landing": "deno task --cwd landing build",
     "dev": "deno task --cwd landing dev",
-    "check": "deno fmt --check && deno lint && deno check src/index.ts src/release_route.ts tests/auth_test.ts tests/releases_test.ts tests/release_manifest_test.ts scripts/release_manifest.ts runtime-tests/run.ts",
+    "check": "deno fmt --check && deno lint && deno check src/index.ts src/release_route.ts tests/auth_test.ts tests/releases_test.ts tests/release_manifest_test.ts scripts/release_manifest.ts tests/run.ts",
     "test": "deno test --allow-read --allow-write && sh tests/install_test.sh && sh tests/publish_release_test.sh",
-    "test:runtime": "deno run -A runtime-tests/run.ts conformance",
-    "test:sim": "deno run -A runtime-tests/run.ts sim",
-    "test:sim:deep": "deno run -A runtime-tests/run.ts sim:deep",
-    "test:private": "deno run -A runtime-tests/run.ts all",
+    "test:runtime": "deno run -A tests/run.ts conformance",
+    "test:sim": "deno run -A tests/run.ts sim",
+    "test:sim:deep": "deno run -A tests/run.ts sim:deep",
+    "test:private": "deno run -A tests/run.ts all",
     "db:migrate:local": "deno task wrangler d1 migrations apply cells-cloud --local --persist-to landing/.wrangler/state",
     "db:migrate:remote": "deno task wrangler d1 migrations apply cells-cloud --remote",
     "deploy": "deno task build:landing && deno task wrangler deploy --config landing/dist/celld_dev/wrangler.json"
