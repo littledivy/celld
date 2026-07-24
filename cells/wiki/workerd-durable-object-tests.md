@@ -69,8 +69,11 @@ rather than being executed directly.
   headerless plus V13–V15 historical values. The upstream private real-data
   corpus is an explicit conditional skip in
   [`../workerd-tests/cpp-ports/actor-state-cases.md`](../workerd-tests/cpp-ports/actor-state-cases.md).
-- [ ] `src/workerd/api/actor-state-iocontext-test.c++` — construction of actor
-  I/O context metadata with no actor, a string actor ID, or an ActorId object.
+- [x] `src/workerd/api/actor-state-iocontext-test.c++` — corrupt structured
+  clone reads now report the canonical actor scope and storage key. Workerd's
+  string and ActorId-object inputs collapse to the same authenticated Cells
+  scope; its no-actor storage context cannot occur. See
+  [`../workerd-tests/cpp-ports/actor-state-iocontext-cases.md`](../workerd-tests/cpp-ports/actor-state-iocontext-cases.md).
 - [ ] `src/workerd/api/sql-toarray-oom-test.c++` — SQL cursor `toArray()`
   behavior in healthy, over-heap-limit, and empty-result isolates.
 - [ ] `src/workerd/util/sqlite-kv-test.c++` — lower-level synchronous SQLite KV

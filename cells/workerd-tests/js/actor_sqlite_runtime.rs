@@ -434,6 +434,20 @@ fn workerd_storage_reads_cells_legacy_json_rows() {
 }
 
 #[test]
+fn workerd_storage_deserialization_errors_include_actor_and_key() {
+    let database = TestDatabase::new();
+    storage::put_serialized(&database.scope, "corrupt", &[0xff, 0x0e, 0x06])
+        .expect("seed corrupt V8 value");
+    let mut worker = test_worker(&database.scope, false);
+
+    let result = rpc(&mut worker, &database.scope, "readCorruptValue");
+    assert_eq!(result["threw"], true);
+    let message = result["message"].as_str().expect("error message");
+    assert!(message.contains(&database.scope), "{message}");
+    assert!(message.contains("corrupt"), "{message}");
+}
+
+#[test]
 fn workerd_delete_all_preserves_alarm_by_default_through_raw_v8() {
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);

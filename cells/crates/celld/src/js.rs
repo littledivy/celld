@@ -2919,8 +2919,21 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           }
         }
         async get(k) {
-          if (Array.isArray(k)) return __storage_get_many(this._scope, k);
-          return __storage_get(this._scope, k);
+          try {
+            if (Array.isArray(k)) return __storage_get_many(this._scope, k);
+            return __storage_get(this._scope, k);
+          } catch (error) {
+            const message = String(error && error.message || error);
+            if (!message.toLowerCase().includes("deserialize cloned data"))
+              throw error;
+            const key = Array.isArray(k) ? JSON.stringify(k) : String(k);
+            const contextual = new Error(
+              "actor storage deserialization failed; actorId = " +
+              this._scope + "; key = " + key + "; " + message,
+            );
+            contextual.cause = error;
+            throw contextual;
+          }
         }
         async put(k, val) {
           if (typeof k === "string") {

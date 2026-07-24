@@ -3,6 +3,7 @@
 // Derived from the storage behaviors exercised by Cloudflare Workerd:
 //   src/workerd/io/actor-sqlite-test.c++
 //   src/workerd/api/actor-state-test.c++
+//   src/workerd/api/actor-state-iocontext-test.c++
 //   src/workerd/api/tests/actor-kv-test.js
 //   src/workerd/server/actor-id-impl-test.c++
 //   src/workerd/api/tests/actor-stub-test.js
@@ -283,6 +284,18 @@ export class RuntimeStorageDO {
 
   async readLegacyJsonValue() {
     return this.ctx.storage.get("legacy-json");
+  }
+
+  async readCorruptValue() {
+    try {
+      await this.ctx.storage.get("corrupt");
+      return { threw: false, message: "" };
+    } catch (error) {
+      return {
+        threw: true,
+        message: String(error && error.message || error),
+      };
+    }
   }
 
   async readContextId() {
