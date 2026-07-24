@@ -4712,7 +4712,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         if (!(r instanceof Response)) {
           return {
             status: 200,
-            bodyBytesJson: JSON.stringify(Array.from(new TextEncoder().encode(String(r)))),
+            bodyBytes: new TextEncoder().encode(String(r)),
             bodyStreamId: 0,
             headersJson: "[]",
             wsTargetJson: "null",
@@ -4725,7 +4725,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         if (bodyStreamId) {
           return {
             status: r.status,
-            bodyBytesJson: "[]",
+            bodyBytes: new Uint8Array(),
             bodyStreamId,
             headersJson: JSON.stringify(Array.from(r.headers)),
             wsTargetJson: JSON.stringify(
@@ -4736,7 +4736,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         const bytes = r._bodyBytes === null ? await r._consume() : r._bodyBytes;
         return {
           status: r.status,
-          bodyBytesJson: JSON.stringify(Array.from(bytes)),
+          bodyBytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
           bodyStreamId: 0,
           headersJson: JSON.stringify(Array.from(r.headers)),
           wsTargetJson: JSON.stringify(
@@ -5157,13 +5157,20 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>,
     };
     let out = out.to_object(scope).ok_or_else(|| anyhow!("not object"))?;
     let sk = v8::String::new(scope, "status").unwrap();
-    let bk = v8::String::new(scope, "bodyBytesJson").unwrap();
+    let bk = v8::String::new(scope, "bodyBytes").unwrap();
     let tk = v8::String::new(scope, "bodyStreamId").unwrap();
     let hk = v8::String::new(scope, "headersJson").unwrap();
     let wk = v8::String::new(scope, "wsTargetJson").unwrap();
     let status = out.get(scope, sk.into()).and_then(|v| v.uint32_value(scope)).unwrap_or(200) as u16;
+    // Body bytes cross as a Uint8Array copied directly out of V8 — no JSON
+    // number array (which was ~4x the bytes to serialize + parse per response).
     let body = out.get(scope, bk.into())
-        .and_then(|v| serde_json::from_str(&v.to_rust_string_lossy(scope)).ok())
+        .and_then(|v| v8::Local::<v8::ArrayBufferView>::try_from(v).ok())
+        .map(|view| {
+            let mut buf = vec![0u8; view.byte_length()];
+            view.copy_contents(&mut buf);
+            buf
+        })
         .unwrap_or_default();
     let stream_id = out.get(scope, tk.into())
         .and_then(|value| value.integer_value(scope)).unwrap_or(0).max(0) as u64;
