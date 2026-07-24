@@ -7,9 +7,9 @@
 //!
 //! `activate` restores the highest non-empty epoch into a temp file, then
 //! atomically renames it into the watched tree; litestream registers it live
-//! (~250ms debounce). `hibernate` checkpoints, lets the final state flush,
-//! then removes the file; litestream unregisters it and frees the per-database
-//! process memory. One directory-watching process serves every cell on a node.
+//! (~250ms debounce). `hibernate` deliberately does NOT checkpoint (litestream
+//! owns the WAL); it waits out the sync interval, then removes the file;
+//! litestream unregisters it and frees the per-database process memory. One directory-watching process serves every cell on a node.
 use aws_sdk_s3::Client;
 use rusqlite::Connection;
 use std::path::PathBuf;

@@ -8,8 +8,9 @@ Cells is an experimental, self-hosted Durable Objects runtime built around a
 Rust process and S3-compatible object storage.
 
 The runtime embeds `rusty_v8` directly. It executes Wrangler bundles, gives
-each Durable Object its own SQLite database, supports alarms and hibernation,
-and uses object-storage compare-and-swap for ownership fencing.
+each Durable Object its own SQLite database, supports alarms and hibernation
+(currently exclusive per cell: a pending alarm keeps its cell resident), and
+uses object-storage compare-and-swap for ownership fencing.
 
 > Cells is an active prototype, not a production release.
 

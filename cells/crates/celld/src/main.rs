@@ -2,7 +2,9 @@
 //! fronts a registry of **per-cell DO isolates**: `env.DO.get(id).fetch()` routes
 //! through the host (`__do_call`), which activates the cell in its own isolate
 //! (local) or proxies to the owning peer (remote). Cells hibernate when idle
-//! (isolate thread exits + replication released) and wake on the next request.
+//! (isolate thread exits + replication released) and wake on the next request
+//! — requests are the ONLY wake source: a cell with a pending alarm is kept
+//! resident, because hibernation would discard its one wakeup path.
 //! The bucket is the deploy channel; the per-node lease is the only heartbeat.
 mod js;
 mod asyncrt;
