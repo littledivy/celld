@@ -49,7 +49,7 @@ impl WorkerPool {
 }
 
 /// Prototype flag: route ingress through a resident cell isolate (in-isolate DO
-/// dispatch) instead of the stateless worker pool. See DO-DISPATCH-RESEARCH.md.
+/// dispatch) instead of the stateless worker pool.
 fn inline_worker() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CELLS_INLINE_WORKER").is_ok())
@@ -75,7 +75,7 @@ fn coop() -> bool {
 /// isolate INLINE on whatever tokio worker thread picks up the request, using a
 /// **thread-local** isolate (one per tokio worker thread — no channel, no
 /// migration, no unsafe). Sync handlers only (they never await mid-execution, so
-/// the isolate never leaves its thread). See DO-DISPATCH-RESEARCH.md.
+/// the isolate never leaves its thread).
 fn pool_mode() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CELLS_POOL").is_ok())
@@ -98,19 +98,21 @@ fn pool_fetch(
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
             asyncrt::init();
-            match js::Worker::load(
-                &cx.src, &cx.script_name, &cx.do_classes, &cx.bindings, &cx.r2_bindings,
-                cx.ai_binding.as_deref(), &cx.vars, &[], &cx.node, &cx.text,
-                cx.delete_all_deletes_alarm,
-            ) {
+            match js::Worker::load_config(cx.worker_config.clone(), &[]) {
                 Ok(w) => *slot = Some(w),
                 Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR,
                     format!("worker load: {e}")).into_response(),
             }
         }
-        let w = slot.as_mut().unwrap();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        w.fetch_and_reply(&url, &method, &body, &headers, tx);
+        let lifecycle = slot
+            .as_mut()
+            .expect("worker initialized")
+            .fetch_and_reply(&url, &method, &body, &headers, tx);
+        if let Err(error) = lifecycle {
+            warn!(%error, "worker isolate reload failed");
+            *slot = None;
+        }
         match rx.try_recv() {
             Ok(Ok(r)) => http_response(r),
             Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR,
@@ -144,11 +146,7 @@ fn inproc_worker(cx: Arc<Ctx>, addr: std::net::SocketAddr) {
     use std::cell::RefCell;
     use std::rc::Rc;
     asyncrt::init();
-    let w = match js::Worker::load(
-        &cx.src, &cx.script_name, &cx.do_classes, &cx.bindings, &cx.r2_bindings,
-        cx.ai_binding.as_deref(), &cx.vars, &[], &cx.node, &cx.text,
-        cx.delete_all_deletes_alarm,
-    ) {
+    let w = match js::Worker::load_config(cx.worker_config.clone(), &[]) {
         Ok(w) => w,
         Err(e) => { warn!(%e, "inproc worker load failed"); return; }
     };
@@ -288,7 +286,12 @@ async fn inproc_serve_one(
     // hello resolves synchronously: fetch_and_reply settles the oneshot before
     // returning, so try_recv gets it in-thread with no await.
     let (tx, mut rx) = tokio::sync::oneshot::channel();
-    w.borrow_mut().fetch_and_reply(&url, &method, &body, &headers, tx);
+    if let Err(error) = w
+        .borrow_mut()
+        .fetch_and_reply(&url, &method, &body, &headers, tx)
+    {
+        warn!(%error, "inproc worker isolate reload failed");
+    }
     let resp = match rx.try_recv() {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => return Ok(hyper::Response::builder().status(500)
@@ -318,15 +321,7 @@ struct Ctx {
     litestream: String,
     node: String,
     advertise: String,
-    src: String,
-    script_name: String,
-    do_classes: Vec<String>,
-    bindings: Vec<(String, String)>,
-    r2_bindings: Vec<String>,
-    ai_binding: Option<String>,
-    vars: Vec<(String, String)>,
-    text: Vec<(String, String)>,
-    delete_all_deletes_alarm: bool,
+    worker_config: Arc<js::WorkerConfig>,
 }
 
 #[derive(Clone)]
@@ -412,22 +407,18 @@ fn delete_all_deletes_alarm(metadata: &serde_json::Value) -> bool {
 /// Spawn a stateless Worker isolate on its own thread (holds no cells).
 fn spawn_worker(cx: &Arc<Ctx>) -> mpsc::Sender<WorkerJob> {
     let (tx, rx) = mpsc::channel::<WorkerJob>();
-    let (src, script_name, doc, bind, r2, ai, vars, node, text, delete_all_deletes_alarm) = (
-        cx.src.clone(), cx.script_name.clone(), cx.do_classes.clone(), cx.bindings.clone(),
-        cx.r2_bindings.clone(), cx.ai_binding.clone(), cx.vars.clone(), cx.node.clone(),
-        cx.text.clone(), cx.delete_all_deletes_alarm,
-    );
+    let config = cx.worker_config.clone();
     thread::spawn(move || {
         asyncrt::init();
-        let mut w = match js::Worker::load(
-            &src, &script_name, &doc, &bind, &r2, ai.as_deref(), &vars, &[], &node, &text,
-            delete_all_deletes_alarm,
-        ) {
+        let mut w = match js::Worker::load_config(config, &[]) {
             Ok(w) => w,
             Err(e) => { warn!(%e, "worker isolate load failed"); return; }
         };
         for WorkerJob::Fetch { url, method, body, headers, reply } in rx {
-            w.fetch_and_reply(&url, &method, &body, &headers, reply);
+            if let Err(error) = w.fetch_and_reply(&url, &method, &body, &headers, reply) {
+                warn!(%error, "worker isolate reload failed");
+                break;
+            }
         }
     });
     tx
@@ -438,21 +429,16 @@ fn spawn_worker(cx: &Arc<Ctx>) -> mpsc::Sender<WorkerJob> {
 /// (Shutdown / channel close) drops the isolate — that IS hibernation.
 fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
     let (tx, rx) = mpsc::channel::<CellJob>();
-    let (sc, db, src, script_name, doc, bind, r2, ai, vars, node, text,
-         delete_all_deletes_alarm) = (
-        scope.to_string(), db_path.to_string(), cx.src.clone(), cx.script_name.clone(),
-        cx.do_classes.clone(), cx.bindings.clone(), cx.r2_bindings.clone(),
-        cx.ai_binding.clone(), cx.vars.clone(), cx.node.clone(), cx.text.clone(),
-        cx.delete_all_deletes_alarm,
+    let (sc, db, config) = (
+        scope.to_string(),
+        db_path.to_string(),
+        cx.worker_config.clone(),
     );
     thread::spawn(move || {
         asyncrt::init();
         if let Err(e) = storage::open(&sc, &db) { warn!(%e, cell = %sc, "storage open"); return; }
         js::touch(&sc);
-        let mut w = match js::Worker::load(
-            &src, &script_name, &doc, &bind, &r2, ai.as_deref(), &vars,
-            std::slice::from_ref(&sc), &node, &text, delete_all_deletes_alarm,
-        ) {
+        let mut w = match js::Worker::load_config(config, std::slice::from_ref(&sc)) {
             Ok(w) => w,
             Err(e) => { warn!(%e, cell = %sc, "cell isolate load failed"); return; }
         };
@@ -482,8 +468,14 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                         &scope, &url, &method, &body, &headers, &rx, reply,
                     );
                 }
-                Ok(CellJob::WorkerFetch { url, method, body, headers, reply }) =>
-                    w.worker_fetch_and_reply(&url, &method, &body, &headers, &rx, reply),
+                Ok(CellJob::WorkerFetch { url, method, body, headers, reply }) => {
+                    if let Err(error) =
+                        w.worker_fetch_and_reply(&url, &method, &body, &headers, &rx, reply)
+                    {
+                        warn!(%error, cell = %sc, "cell worker isolate reload failed");
+                        break;
+                    }
+                }
                 Ok(CellJob::Rpc { scope, name, method, args, reply }) => {
                     let result = name
                         .as_deref()
@@ -1145,15 +1137,25 @@ async fn async_main() -> anyhow::Result<()> {
 
     js::Engine::init(); // V8 global init — ONCE per process, before any isolate
 
+    let worker_config = Arc::new(js::WorkerConfig::new(
+        src,
+        manifest.script_name.clone(),
+        manifest.do_classes.clone(),
+        bindings,
+        r2_bindings,
+        ai_binding,
+        vars,
+        node.clone(),
+        text,
+        delete_all_deletes_alarm,
+    ));
     let cx = Arc::new(Ctx {
         c: c.clone(), repl: repl.clone(), http: reqwest::Client::new(),
         registry: Mutex::new(HashMap::new()), epochs: Mutex::new(HashMap::new()),
         owner_cache: Mutex::new(HashMap::new()), activating: Mutex::new(HashMap::new()),
         bucket: bucket.clone(), endpoint: endpoint.clone(), litestream: litestream.clone(),
         node: node.clone(), advertise: advertise.clone(),
-        src, script_name: manifest.script_name.clone(), do_classes: manifest.do_classes.clone(),
-        bindings, r2_bindings, ai_binding,
-        vars, text, delete_all_deletes_alarm,
+        worker_config,
     });
 
     // Worker pool (stateless tier — scale with CELLS_WORKERS).

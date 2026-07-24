@@ -839,11 +839,73 @@ impl Engine {
     }
 }
 
+pub struct WorkerConfig {
+    src: String,
+    script_name: String,
+    do_classes: Vec<String>,
+    bindings: Vec<(String, String)>,
+    r2_bindings: Vec<String>,
+    ai_binding: Option<String>,
+    vars: Vec<(String, String)>,
+    node: String,
+    text: Vec<(String, String)>,
+    delete_all_deletes_alarm: bool,
+}
+
+impl WorkerConfig {
+    pub fn new(
+        src: String,
+        script_name: String,
+        do_classes: Vec<String>,
+        bindings: Vec<(String, String)>,
+        r2_bindings: Vec<String>,
+        ai_binding: Option<String>,
+        vars: Vec<(String, String)>,
+        node: String,
+        text: Vec<(String, String)>,
+        delete_all_deletes_alarm: bool,
+    ) -> Self {
+        Self {
+            src,
+            script_name,
+            do_classes,
+            bindings,
+            r2_bindings,
+            ai_binding,
+            vars,
+            node,
+            text,
+            delete_all_deletes_alarm,
+        }
+    }
+}
+
 pub struct Worker {
+    inner: Option<WorkerIsolate>,
+    config: Arc<WorkerConfig>,
+    owned: Arc<[String]>,
+}
+
+pub struct WorkerIsolate {
     isolate: v8::OwnedIsolate,
     context: v8::Global<v8::Context>,
     fetch: v8::Global<v8::Function>,
     original_heap_limit: usize,
+    runtime_state: Arc<ActorRuntimeState>,
+}
+
+impl std::ops::Deref for Worker {
+    type Target = WorkerIsolate;
+
+    fn deref(&self) -> &Self::Target {
+        self.inner.as_ref().expect("Worker isolate unavailable")
+    }
+}
+
+impl std::ops::DerefMut for Worker {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.inner.as_mut().expect("Worker isolate unavailable")
+    }
 }
 
 const DEFAULT_V8_HEAP_LIMIT_BYTES: usize = 128 * 1024 * 1024;
@@ -861,6 +923,7 @@ type PendingPuts = HashMap<String, Vec<SerializedPut>>;
 struct ActorRuntimeState {
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
     pending_puts: std::sync::Mutex<PendingPuts>,
+    worker_exit_requested: AtomicBool,
 }
 
 struct ExecutionTermination {
@@ -922,7 +985,7 @@ fn v8_heap_limit_bytes() -> usize {
         .unwrap_or(DEFAULT_V8_HEAP_LIMIT_BYTES)
 }
 
-impl Drop for Worker {
+impl Drop for WorkerIsolate {
     fn drop(&mut self) {
         self.isolate
             .remove_near_heap_limit_callback(near_heap_limit, self.original_heap_limit);
@@ -976,14 +1039,48 @@ impl Worker {
                 r2_bindings: &[String], ai_binding: Option<&str>,
                 vars: &[(String, String)], owned: &[String], node: &str,
                 text: &[(String, String)], delete_all_deletes_alarm: bool) -> Result<Worker> {
+        let config = Arc::new(WorkerConfig::new(
+            src.to_string(),
+            script_name.to_string(),
+            do_classes.to_vec(),
+            bindings.to_vec(),
+            r2_bindings.to_vec(),
+            ai_binding.map(str::to_string),
+            vars.to_vec(),
+            node.to_string(),
+            text.to_vec(),
+            delete_all_deletes_alarm,
+        ));
+        Self::load_config(config, owned)
+    }
+
+    pub fn load_config(config: Arc<WorkerConfig>, owned: &[String]) -> Result<Worker> {
+        Self::load_config_owned(config, Arc::from(owned.to_vec()))
+    }
+
+    fn load_config_owned(
+        config: Arc<WorkerConfig>,
+        owned: Arc<[String]>,
+    ) -> Result<Worker> {
+        let src = config.src.as_str();
+        let script_name = config.script_name.as_str();
+        let do_classes = config.do_classes.as_slice();
+        let bindings = config.bindings.as_slice();
+        let r2_bindings = config.r2_bindings.as_slice();
+        let ai_binding = config.ai_binding.as_deref();
+        let vars = config.vars.as_slice();
+        let node = config.node.as_str();
+        let text = config.text.as_slice();
+        let delete_all_deletes_alarm = config.delete_all_deletes_alarm;
         let params = v8::CreateParams::default().heap_limits(0, v8_heap_limit_bytes());
         let mut isolate = v8::Isolate::new(params);
         let original_heap_limit = isolate.get_heap_statistics().heap_size_limit();
         let heap_limit_state = Arc::new(HeapLimitState::default());
+        let runtime_state = Arc::new(ActorRuntimeState::default());
         let heap_limit_state_ptr =
             Arc::as_ptr(&heap_limit_state) as *mut HeapLimitState as *mut std::ffi::c_void;
         isolate.set_slot(heap_limit_state);
-        isolate.set_slot(Arc::new(ActorRuntimeState::default()));
+        isolate.set_slot(runtime_state.clone());
         isolate.add_near_heap_limit_callback(near_heap_limit, heap_limit_state_ptr);
         let (context, fetch) = {
             v8::scope!(let hs, &mut isolate);
@@ -1040,7 +1137,7 @@ impl Worker {
             // build env from bindings and stash it in the harness
             build_env(scope, bindings, r2_bindings, ai_binding, vars)?;
             // tell the harness which cells are local (route the rest cross-node)
-            inject_routing(scope, owned, node)?;
+            inject_routing(scope, owned.as_ref(), node)?;
 
             // entry fetch
             let dk = v8::String::new(scope, "default").unwrap();
@@ -1053,11 +1150,33 @@ impl Worker {
             (v8::Global::new(scope, context), v8::Global::new(scope, f))
         };
         Ok(Worker {
-            isolate,
-            context,
-            fetch,
-            original_heap_limit,
+            inner: Some(WorkerIsolate {
+                isolate,
+                context,
+                fetch,
+                original_heap_limit,
+                runtime_state,
+            }),
+            config,
+            owned,
         })
+    }
+
+    fn reload_after_process_exit(&mut self) -> Result<()> {
+        if !self
+            .runtime_state
+            .worker_exit_requested
+            .load(Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        let config = self.config.clone();
+        let owned = self.owned.clone();
+        drop(self.inner.take());
+        let replacement = Self::load_config_owned(config, owned)
+            .map_err(|error| anyhow!("reload after process.exit: {error:#}"))?;
+        self.inner = replacement.inner;
+        Ok(())
     }
 
     /// Restore an idFromName() actor's human-readable identity before its
@@ -1269,6 +1388,18 @@ impl Worker {
         body: &str,
         headers: &[(String, String)],
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
+    ) -> Result<()> {
+        self.fetch_and_reply_inner(url, method, body, headers, reply);
+        self.reload_after_process_exit()
+    }
+
+    fn fetch_and_reply_inner(
+        &mut self,
+        url: &str,
+        method: &str,
+        body: &str,
+        headers: &[(String, String)],
+        reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     ) {
         let context_g = self.context.clone();
         let fetch = self.fetch.clone();
@@ -1323,6 +1454,16 @@ impl Worker {
     pub fn fetch_begin(
         &mut self, url: &str, method: &str, body: &str, headers: &[(String, String)],
     ) -> Result<Dispatch> {
+        let result = self.fetch_begin_inner(url, method, body, headers);
+        if !matches!(&result, Ok(Dispatch::Pending(_))) {
+            self.reload_after_process_exit()?;
+        }
+        result
+    }
+
+    fn fetch_begin_inner(
+        &mut self, url: &str, method: &str, body: &str, headers: &[(String, String)],
+    ) -> Result<Dispatch> {
         let context_g = self.context.clone();
         let fetch = self.fetch.clone();
         v8::scope!(let hs, &mut self.isolate);
@@ -1353,6 +1494,17 @@ impl Worker {
         &mut self, promise_g: &v8::Global<v8::Promise>, id: u64,
         res: Result<String, String>,
     ) -> Result<Dispatch> {
+        let result = self.fetch_pump_inner(promise_g, id, res);
+        if !matches!(&result, Ok(Dispatch::Pending(_))) {
+            self.reload_after_process_exit()?;
+        }
+        result
+    }
+
+    fn fetch_pump_inner(
+        &mut self, promise_g: &v8::Global<v8::Promise>, id: u64,
+        res: Result<String, String>,
+    ) -> Result<Dispatch> {
         let context_g = self.context.clone();
         v8::scope!(let hs, &mut self.isolate);
         let context = v8::Local::new(hs, context_g);
@@ -1369,6 +1521,19 @@ impl Worker {
     /// a host hop. Identical to `fetch_and_reply` except the event loop is
     /// driven with `Some(rx)`.
     pub fn worker_fetch_and_reply(
+        &mut self,
+        url: &str,
+        method: &str,
+        body: &str,
+        headers: &[(String, String)],
+        rx: &std::sync::mpsc::Receiver<CellJob>,
+        reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
+    ) -> Result<()> {
+        self.worker_fetch_and_reply_inner(url, method, body, headers, rx, reply);
+        self.reload_after_process_exit()
+    }
+
+    fn worker_fetch_and_reply_inner(
         &mut self,
         url: &str,
         method: &str,
@@ -3000,6 +3165,10 @@ fn op_process_exit(
             .lock()
             .expect("pending puts lock poisoned")
             .remove(actor_scope);
+    } else {
+        state
+            .worker_exit_requested
+            .store(true, Ordering::Relaxed);
     }
     *state
         .termination
@@ -4422,7 +4591,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               if (prop === "fetch") return async (input, init) => {
                 const req = input instanceof Request ? new Request(input, init) : new Request(input, init);
                 // Fast path: this isolate owns the target cell — run the DO
-                // in-isolate (no __do_call host hop). See DO-DISPATCH-RESEARCH.md.
+                // in-isolate, avoiding the __do_call host round trip.
                 if (__cell.owned[scope]) {
                   return await invoke(() => __dispatchTo(
                     scope, req.url, req.method, req._body,
@@ -4442,7 +4611,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               };
               if (typeof prop !== "string") return undefined;
               // Fast path: this isolate owns the target cell — run the DO RPC
-              // in-isolate (no __rpc_call host hop). See DO-DISPATCH-RESEARCH.md.
+              // in-isolate, avoiding the __rpc_call host round trip.
               if (__cell.owned[scope])
                 return async (...args) => JSON.parse(await invoke(
                   () => __dispatchRpc(scope, prop, JSON.stringify(args)),
