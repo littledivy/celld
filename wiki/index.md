@@ -41,6 +41,11 @@ boundary and the fast-path performance rule.
   aligned ICU, ES module resolution (cloudflare:workers/node stubs/text
   modules), the DO SqlStorage API, real Cloudflare Agents, and the full Dactyl
   Worker running on celld.
+- [http-performance](http-performance.md) — **the durable request-path perf
+  reference**: where cost goes, the measured levers (in-isolate DO dispatch,
+  native body crossings, per-core serve), the five-number methodology
+  (RPS/p50/p99/max/RSS), current numbers, and the recurring learnings. A
+  standing theme; cross-ref [[spec-sheet]] §7.
 
 - [litestream-05](litestream-05.md) — LTX, native leases, wildcard replication,
   VFS; v0.5.14 state; adopt/avoid/risk positions.

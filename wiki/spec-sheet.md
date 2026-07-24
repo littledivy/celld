@@ -190,6 +190,13 @@ should carry that condition.
 
 ## 7. Throughput and request latency
 
+> **Live results + the durable reference: [[http-performance]]** — the mental
+> model (where request-path cost goes), the measured levers (in-isolate DO
+> dispatch landed 2026-07-24 at 3.7–4.4× on the DO path), the five-number
+> methodology (RPS **and** p50/p99/max **and** idle/peak RSS), and the recurring
+> learnings. This section is the original prediction; that page is what's true
+> now.
+
 ry, 2026-07-23: a single node serving a single isolate should be in Deno/Bun
 territory — order 100k RPS — and tail latency bounded around 10 ms. This matters
 less operationally than it does for **credibility**: people benchmark a runtime

@@ -2127,3 +2127,26 @@
   streaming/cancellation machinery. The design principles now reflect that the
   Workerd-derived tests and deterministic simulator are private, while the
   public runtime remains independently buildable and testable.
+- 2026-07-24 (HTTP perf: in-isolate DO dispatch by default + the durable perf
+  page) Profiled the DO-dispatch path on current main and confirmed the
+  worker→cell double-hop is the whole cost: a cell reached directly serves
+  ~55k rps (as fast as hello) while the full worker→`__do_call`→cell path is
+  pinned at ~11k — the worker isolate parks on an async promise and is
+  re-entered (~109 µs/req). Made **in-isolate DO dispatch the default**
+  (`cells` `3955789`): ingress runs the worker `fetch` inside a resident cell
+  isolate (round-robin landing) so a local `env.NS.get(id).fetch()` resolves
+  in-isolate; pure workers and WS upgrades fall back to the pool, and
+  `CELLS_NO_INLINE` reverts. Measured **3.7–4.4× throughput** (DO trivial
+  11.6k→43.2k, small-JSON 6.3k→28k, big-JSON 1.7k→6.7k), **~4× better
+  p50/p99**, **~2–3× lower max latency**, **peak RSS equal-or-lower**, hello
+  unchanged; even the worst-case cross-cell request is 2.5× the pool.
+  Single-writer preserved; correctness verified (multi-cell counts
+  independent, counter DO durable across restart, async setTimeout/chained
+  awaits, 4/4 tests). Created [[http-performance]] as the standing perf
+  reference — the mental model, the levers, the **five-number methodology**
+  (RPS **and** p50/p99/max **and** idle/peak RSS, never RPS alone), and the
+  recurring learnings (measure before shipping; JSON-number-array byte
+  crossings are pathological; a faster channel doesn't fix a cross-thread hop;
+  guard perf in CI). Cross-referenced from [[spec-sheet]] §7 and the index.
+  Prior body-marshaling wins (2–4× on every response) landed earlier the same
+  day (`cells` `1817670`, `f2cbbe9`).
