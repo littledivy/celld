@@ -981,8 +981,12 @@ fn main() -> anyhow::Result<()> {
     // swept (CELLS_TOKIO_THREADS); defaults to tokio's num_cpus.
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
-    if let Ok(n) = std::env::var("CELLS_TOKIO_THREADS").map(|v| v.parse::<usize>()) {
-        if let Ok(n) = n { if n > 0 { builder.worker_threads(n); } }
+    if let Some(n) = std::env::var("CELLS_TOKIO_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&value| value > 0)
+    {
+        builder.worker_threads(n);
     }
     builder.build()?.block_on(async_main())
 }
