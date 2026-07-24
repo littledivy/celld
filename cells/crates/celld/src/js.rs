@@ -4097,7 +4097,6 @@ fn install_prelude(scope: &mut v8::PinScope) -> Result<()> {
             "text_encoding_streams.js",
             include_str!("../prelude/text_encoding_streams.js"),
         ),
-        ("node_assert.js", include_str!("../prelude/node_assert.js")),
     ];
     for (name, src) in PRELUDE {
         let code = v8::String::new(scope, src).unwrap();
@@ -6487,6 +6486,15 @@ fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String
         "globalThis.__nodeStub"
     };
     let mut out = String::new();
+    // `node:assert` is a real implementation rather than a stub, but most
+    // bundles never import it. Emit it into the stub module — which is only
+    // generated for specifiers the bundle actually imports — instead of the
+    // global prelude, which every isolate pays for at load.
+    if assert || assert_strict {
+        out.push_str("if (!globalThis.__assertModule) {\n");
+        out.push_str(include_str!("../prelude/node_assert.js"));
+        out.push_str("}\n");
+    }
     for n in names {
         if n == "default" {
             out.push_str(&format!("export default {base};\n"));
@@ -6612,3 +6620,4 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>,
     }
     Ok(HttpResponse { status, body, stream, headers, ws })
 }
+
