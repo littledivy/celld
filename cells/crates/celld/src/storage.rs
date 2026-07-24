@@ -25,6 +25,8 @@ thread_local! {
         RefCell::new(HashMap::new());
     static SQL_STATEMENT_CACHES: RefCell<HashMap<String, SqlStatementCache>> =
         RefCell::new(HashMap::new());
+    static SQL_CRITICAL_ERRORS: RefCell<HashMap<String, String>> =
+        RefCell::new(HashMap::new());
 }
 
 const SQL_STATEMENT_CACHE_MAX_SIZE: usize = 1024 * 1024;
@@ -351,6 +353,7 @@ pub fn open(scope: &str, path: &str) -> anyhow::Result<()> {
     close_sync_list_cursors(scope);
     close_sql_cursors(scope);
     close_sql_statement_cache(scope);
+    SQL_CRITICAL_ERRORS.with(|errors| errors.borrow_mut().remove(scope));
     DBS.with(|d| d.borrow_mut().insert(scope.to_string(), c));
     Ok(())
 }
@@ -360,6 +363,7 @@ pub fn close(scope: &str) {
     close_sync_list_cursors(scope);
     close_sql_cursors(scope);
     close_sql_statement_cache(scope);
+    SQL_CRITICAL_ERRORS.with(|errors| errors.borrow_mut().remove(scope));
     DBS.with(|d| d.borrow_mut().remove(scope));
     ACTIVE_ALARMS.with(|alarms| alarms.borrow_mut().remove(scope));
 }
@@ -469,6 +473,7 @@ pub fn sql_exec(
     query: &str,
     binds: &[serde_json::Value],
 ) -> Result<(Vec<String>, Vec<Vec<serde_json::Value>>, u64), String> {
+    require_sql_healthy(scope)?;
     let run = with(scope, |c| {
         let changes_before = total_changes(c);
         if binds.is_empty() && query.matches(';').count() > 1 {
@@ -509,6 +514,7 @@ pub fn sql_exec(
 /// semicolons inside strings. Rows are stepped and discarded without crossing
 /// the V8 boundary.
 pub fn sql_ingest(scope: &str, input: &str) -> Result<(String, u64, u64), String> {
+    require_sql_healthy(scope)?;
     let sql = CString::new(input).map_err(|error| error.to_string())?;
     let result = with(scope, |connection| -> anyhow::Result<_> {
         // SAFETY: `sql` remains alive for the entire loop. Every prepared
@@ -516,6 +522,8 @@ pub fn sql_ingest(scope: &str, input: &str) -> Result<(String, u64, u64), String
         // the same NUL-terminated allocation.
         unsafe {
             let database = connection.handle();
+            let started_in_transaction =
+                rusqlite::ffi::sqlite3_get_autocommit(database) == 0;
             let start = sql.as_ptr();
             let mut source = start;
             let changes_before = total_changes_for_handle(database);
@@ -547,7 +555,13 @@ pub fn sql_ingest(scope: &str, input: &str) -> Result<(String, u64, u64), String
                             statement_count,
                         ));
                     }
-                    return Err(sqlite_failure(database, "prepare ingested SQL"));
+                    return Err(sqlite_operation_failure(
+                        scope,
+                        database,
+                        started_in_transaction,
+                        prepare,
+                        "prepare ingested SQL",
+                    ));
                 }
                 if statement.is_null() {
                     return Ok((
@@ -576,11 +590,18 @@ pub fn sql_ingest(scope: &str, input: &str) -> Result<(String, u64, u64), String
                 }
 
                 loop {
-                    match rusqlite::ffi::sqlite3_step(statement) {
+                    let step = rusqlite::ffi::sqlite3_step(statement);
+                    match step {
                         rusqlite::ffi::SQLITE_ROW => {}
                         rusqlite::ffi::SQLITE_DONE => break,
                         _ => {
-                            let error = sqlite_failure(database, "step ingested SQL");
+                            let error = sqlite_operation_failure(
+                                scope,
+                                database,
+                                started_in_transaction,
+                                step,
+                                "step ingested SQL",
+                            );
                             rusqlite::ffi::sqlite3_finalize(statement);
                             return Err(error);
                         }
@@ -819,6 +840,7 @@ pub fn sql_cursor_start(
     query: &str,
     binds: &[serde_json::Value],
 ) -> Result<(u64, Vec<String>, Option<Vec<serde_json::Value>>, u64, bool), String> {
+    require_sql_healthy(scope)?;
     let (cached_statement, cached_query, cache_busy, reused_cached_query) =
         match take_cached_sql_statement(scope, query) {
             SqlStatementCacheLookup::Miss => {
@@ -839,6 +861,8 @@ pub fn sql_cursor_start(
         // SQL cursors first. SQLite receives transient copies of every bind.
         unsafe {
             let database = connection.handle();
+            let started_in_transaction =
+                rusqlite::ffi::sqlite3_get_autocommit(database) == 0;
             let changes_before = total_changes_for_handle(database);
             let start = sql.as_ptr();
             let mut source = start;
@@ -868,7 +892,13 @@ pub fn sql_cursor_start(
                             cache_query.as_deref(),
                             statement,
                         );
-                        return Err(sqlite_failure(database, "prepare SQL cursor"));
+                        return Err(sqlite_operation_failure(
+                            scope,
+                            database,
+                            started_in_transaction,
+                            prepare,
+                            "prepare SQL cursor",
+                        ));
                     }
                 }
                 if statement.is_null() {
@@ -889,11 +919,18 @@ pub fn sql_cursor_start(
                         ));
                     }
                     loop {
-                        match rusqlite::ffi::sqlite3_step(statement) {
+                        let step = rusqlite::ffi::sqlite3_step(statement);
+                        match step {
                             rusqlite::ffi::SQLITE_ROW => {}
                             rusqlite::ffi::SQLITE_DONE => break,
                             _ => {
-                                let error = sqlite_failure(database, "step SQL prefix");
+                                let error = sqlite_operation_failure(
+                                    scope,
+                                    database,
+                                    started_in_transaction,
+                                    step,
+                                    "step SQL prefix",
+                                );
                                 discard_in_use_sql_statement(scope, None, statement);
                                 return Err(error);
                             }
@@ -935,7 +972,8 @@ pub fn sql_cursor_start(
                 {
                     cache_query = register_cached_sql_statement(scope, query);
                 }
-                return match rusqlite::ffi::sqlite3_step(statement) {
+                let step = rusqlite::ffi::sqlite3_step(statement);
+                return match step {
                     rusqlite::ffi::SQLITE_ROW => {
                         // Read metadata after the first step so SQLite has
                         // automatically recompiled an expired cached statement.
@@ -966,7 +1004,13 @@ pub fn sql_cursor_start(
                         ))
                     }
                     _ => {
-                        let error = sqlite_failure(database, "step SQL cursor");
+                        let error = sqlite_operation_failure(
+                            scope,
+                            database,
+                            started_in_transaction,
+                            step,
+                            "step SQL cursor",
+                        );
                         discard_in_use_sql_statement(
                             scope,
                             cache_query.as_deref(),
@@ -1022,9 +1066,16 @@ pub fn sql_cursor_next(
         let cursor = cursors
             .get_mut(&cursor_id)
             .ok_or_else(|| "SQL cursor is no longer active".to_string())?;
+        if let Some(error) = sql_critical_error(&cursor.scope) {
+            cursors.remove(&cursor_id);
+            return Err(error);
+        }
         // SAFETY: the cursor owns its statement on a connection that remains
         // live until the cursor is removed.
-        match unsafe { rusqlite::ffi::sqlite3_step(cursor.statement) } {
+        let started_in_transaction =
+            unsafe { rusqlite::ffi::sqlite3_get_autocommit(cursor.database) == 0 };
+        let step = unsafe { rusqlite::ffi::sqlite3_step(cursor.statement) };
+        match step {
             rusqlite::ffi::SQLITE_ROW => {
                 let row = unsafe { sql_cursor_row(cursor.statement) };
                 Ok((Some(row), 0))
@@ -1038,7 +1089,14 @@ pub fn sql_cursor_next(
                 Ok((None, rows_written))
             }
             _ => {
-                let error = sqlite_failure(cursor.database, "step SQL cursor").to_string();
+                let error = sqlite_operation_failure(
+                    &cursor.scope,
+                    cursor.database,
+                    started_in_transaction,
+                    step,
+                    "step SQL cursor",
+                )
+                .to_string();
                 if let Some(query) = cursor.cache_query.take() {
                     discard_cached_sql_statement(&cursor.scope, &query);
                 }
@@ -1056,6 +1114,7 @@ pub fn sql_cursor_close(cursor_id: u64) {
 }
 
 pub fn sql_database_size(scope: &str) -> Result<u64, String> {
+    require_sql_healthy(scope)?;
     with(scope, |connection| {
         without_sql_authorizer(connection, || {
             connection
@@ -1077,6 +1136,15 @@ pub fn transaction_control(
     nested: bool,
     savepoint: &str,
 ) -> Result<(), String> {
+    if let Some(error) = sql_critical_error(scope) {
+        return match action {
+            "rollback" => Ok(()),
+            "commit" => {
+                Err("Cannot commit transaction due to an earlier SQL critical error".to_string())
+            }
+            _ => Err(error),
+        };
+    }
     if nested
         && !savepoint
             .strip_prefix("cells_tx_")
@@ -1111,6 +1179,18 @@ pub fn set_query_only_for_test(scope: &str, enabled: bool) -> anyhow::Result<()>
         without_sql_authorizer(connection, || {
             connection
                 .pragma_update(None, "query_only", enabled)
+                .map_err(Into::into)
+        })
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+}
+
+#[cfg(test)]
+pub fn set_max_page_count_for_test(scope: &str, pages: u32) -> anyhow::Result<()> {
+    with(scope, |connection| {
+        without_sql_authorizer(connection, || {
+            connection
+                .pragma_update(None, "max_page_count", pages)
                 .map_err(Into::into)
         })
     })
@@ -1419,6 +1499,49 @@ fn sqlite_failure(
             .into_owned()
     };
     anyhow::anyhow!("{operation}: {detail}")
+}
+
+pub fn sql_critical_error(scope: &str) -> Option<String> {
+    SQL_CRITICAL_ERRORS.with(|errors| errors.borrow().get(scope).cloned())
+}
+
+fn require_sql_healthy(scope: &str) -> Result<(), String> {
+    match sql_critical_error(scope) {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn sqlite_operation_failure(
+    scope: &str,
+    database: *mut rusqlite::ffi::sqlite3,
+    started_in_transaction: bool,
+    result_code: i32,
+    operation: &str,
+) -> anyhow::Error {
+    let error = sqlite_failure(database, operation);
+    let primary_code = result_code & 0xff;
+    let critical = matches!(
+        primary_code,
+        rusqlite::ffi::SQLITE_FULL
+            | rusqlite::ffi::SQLITE_IOERR
+            | rusqlite::ffi::SQLITE_NOMEM
+            | rusqlite::ffi::SQLITE_INTERRUPT
+    );
+    // These errors only poison the actor when SQLite itself has destroyed an
+    // active transaction. Statement errors that leave the transaction open
+    // remain recoverable.
+    let transaction_was_rolled_back = started_in_transaction
+        && unsafe { rusqlite::ffi::sqlite3_get_autocommit(database) != 0 };
+    if critical && transaction_was_rolled_back {
+        SQL_CRITICAL_ERRORS.with(|errors| {
+            errors
+                .borrow_mut()
+                .entry(scope.to_string())
+                .or_insert_with(|| error.to_string());
+        });
+    }
+    error
 }
 
 unsafe fn bind_cursor_value(

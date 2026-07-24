@@ -377,6 +377,7 @@ fn complete_fetch_event<'s>(
     tc: &mut v8::PinScope<'s, '_>,
     ret: v8::Local<'s, v8::Value>,
     cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>,
+    critical_scope: Option<&str>,
     reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
 ) {
     let promise = match ret.try_cast::<v8::Promise>() {
@@ -387,6 +388,11 @@ fn complete_fetch_event<'s>(
     let result = promise.and_then(|promise| {
         run_loop_then(tc, promise, cell_rx, false, |tc, value| {
             let wait_until = end_event_context(tc)?;
+            if let Some(error) =
+                critical_scope.and_then(storage::sql_critical_error)
+            {
+                return Err(anyhow!(error));
+            }
             let response = read_response(tc, value, cell_rx)?;
             if let Some(reply) = reply.take() {
                 let _ = reply.send(Ok(response));
@@ -394,6 +400,10 @@ fn complete_fetch_event<'s>(
             Ok(((), wait_until))
         })
     });
+    let result = match critical_scope.and_then(storage::sql_critical_error) {
+        Some(error) => Err(anyhow!(error)),
+        None => result,
+    };
     if let Err(error) = result {
         let _ = end_event_context(tc);
         if let Some(reply) = reply.take() {
@@ -472,7 +482,11 @@ fn call_dispatch_to(tc: &mut v8::PinScope, scope: &str, url: &str, method: &str,
         let _ = end_event_context(tc);
         return Err(anyhow!("dispatchTo threw"));
     };
-    let ret = run_event_value(tc, ret, Some(rx))?;
+    let ret = run_event_value(tc, ret, Some(rx));
+    if let Some(error) = storage::sql_critical_error(scope) {
+        return Err(anyhow!(error));
+    }
+    let ret = ret?;
     read_response(tc, ret, Some(rx))
 }
 
@@ -492,7 +506,11 @@ fn call_dispatch_rpc(tc: &mut v8::PinScope, scope: &str, method: &str, args: &st
         let _ = end_event_context(tc);
         return Err(anyhow!("dispatchRpc threw"));
     };
-    let ret = run_event_value(tc, ret, Some(rx))?;
+    let ret = run_event_value(tc, ret, Some(rx));
+    if let Some(error) = storage::sql_critical_error(scope) {
+        return Err(anyhow!(error));
+    }
+    let ret = ret?;
     Ok(ret.to_rust_string_lossy(tc))
 }
 
@@ -512,7 +530,11 @@ fn call_dispatch_ws(tc: &mut v8::PinScope, scope: &str, ws_id: u64, msg: &str,
         let _ = end_event_context(tc);
         return Err(anyhow!("wsMessage threw"));
     };
-    run_event_value(tc, ret, Some(rx))?;
+    let result = run_event_value(tc, ret, Some(rx));
+    if let Some(error) = storage::sql_critical_error(scope) {
+        return Err(anyhow!(error));
+    }
+    result?;
     Ok(())
 }
 
@@ -531,7 +553,11 @@ fn call_dispatch_ws_closed(tc: &mut v8::PinScope, scope: &str, ws_id: u64,
         let _ = end_event_context(tc);
         return Err(anyhow!("wsClosed threw"));
     };
-    run_event_value(tc, ret, Some(rx))?;
+    let result = run_event_value(tc, ret, Some(rx));
+    if let Some(error) = storage::sql_critical_error(scope) {
+        return Err(anyhow!(error));
+    }
+    result?;
     Ok(())
 }
 
@@ -711,7 +737,12 @@ impl Worker {
             let _ = end_event_context(tc);
             return Err(AlarmRunError::user(anyhow!("alarm threw: {}", exc!(tc))));
         };
-        run_event_value(tc, ret, Some(rx)).map_err(AlarmRunError::user)?;
+        let result =
+            run_event_value(tc, ret, Some(rx)).map_err(AlarmRunError::user);
+        if let Some(error) = storage::sql_critical_error(scope) {
+            return Err(AlarmRunError::user(anyhow!(error)));
+        }
+        result?;
         Ok(())
     }
 
@@ -770,7 +801,7 @@ impl Worker {
             let _ = reply.send(Err(anyhow!("dispatchTo threw: {}", exc!(tc))));
             return;
         };
-        complete_fetch_event(tc, ret, Some(rx), reply);
+        complete_fetch_event(tc, ret, Some(rx), Some(scope), reply);
     }
 
     /// Invoke one public method on a DO instance (Cloudflare native RPC).
@@ -797,7 +828,11 @@ impl Worker {
             let _ = end_event_context(tc);
             return Err(anyhow!("dispatchRpc threw: {}", exc!(tc)));
         };
-        let ret = run_event_value(tc, ret, Some(rx))?;
+        let ret = run_event_value(tc, ret, Some(rx));
+        if let Some(error) = storage::sql_critical_error(scope) {
+            return Err(anyhow!(error));
+        }
+        let ret = ret?;
         Ok(ret.to_rust_string_lossy(tc))
     }
 
@@ -827,7 +862,11 @@ impl Worker {
             let _ = end_event_context(tc);
             return Err(anyhow!("wsMessage threw: {}", exc!(tc)));
         };
-        run_event_value(tc, ret, Some(rx))?;
+        let result = run_event_value(tc, ret, Some(rx));
+        if let Some(error) = storage::sql_critical_error(scope) {
+            return Err(anyhow!(error));
+        }
+        result?;
         Ok(())
     }
 
@@ -852,7 +891,11 @@ impl Worker {
             let _ = end_event_context(tc);
             return Err(anyhow!("wsClosed threw: {}", exc!(tc)));
         };
-        run_event_value(tc, ret, Some(rx))?;
+        let result = run_event_value(tc, ret, Some(rx));
+        if let Some(error) = storage::sql_critical_error(scope) {
+            return Err(anyhow!(error));
+        }
+        result?;
         Ok(())
     }
 
@@ -901,7 +944,7 @@ impl Worker {
             let _ = reply.send(Err(anyhow!("fetch threw: {}", exc!(tc))));
             return;
         };
-        complete_fetch_event(tc, ret, None, reply);
+        complete_fetch_event(tc, ret, None, None, reply);
     }
 }
 
@@ -958,6 +1001,12 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_sql_database_size).unwrap();
     let k = v8::String::new(scope, "__sql_database_size").unwrap();
     global.set(scope, k.into(), f.into());
+    #[cfg(test)]
+    {
+        let f = v8::Function::new(scope, op_sql_set_max_page_count_for_test).unwrap();
+        let k = v8::String::new(scope, "__sql_set_max_page_count_for_test").unwrap();
+        global.set(scope, k.into(), f.into());
+    }
     let f = v8::Function::new(scope, op_storage_transaction_control).unwrap();
     let k = v8::String::new(scope, "__storage_transaction_control").unwrap();
     global.set(scope, k.into(), f.into());
@@ -2382,6 +2431,19 @@ fn op_sql_database_size(
         Err(error) => throw_storage_error(scope, "sql.databaseSize", error),
     }
 }
+#[cfg(test)]
+fn op_sql_set_max_page_count_for_test(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let pages = args.get(1).uint32_value(scope).unwrap_or(0);
+    touch(&cell);
+    if let Err(error) = storage::set_max_page_count_for_test(&cell, pages) {
+        throw_storage_error(scope, "sql.setMaxPageCountForTest", error);
+    }
+}
 fn op_storage_transaction_control(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -3187,6 +3249,11 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           return result;
         }
         get databaseSize() { return __sql_database_size(this._scope); }
+        setMaxPageCountForTest(pages) {
+          if (typeof __sql_set_max_page_count_for_test !== "function")
+            throw new Error("setMaxPageCountForTest is only available in tests");
+          __sql_set_max_page_count_for_test(this._scope, Number(pages));
+        }
       }
       function __readStoredValue(scope, key, read) {
         try {

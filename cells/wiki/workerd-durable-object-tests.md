@@ -182,7 +182,12 @@ small companion/tail modules used exclusively by that suite.
   bounded 64 KiB JS chunks, including UTF-8 code points split across chunks.
   The Rust HTTP ingress and cross-node proxy still materialize request bodies
   before constructing that V8 stream, so end-to-end ingress streaming remains
-  open. See
+  open. A `SQLITE_FULL` that makes SQLite auto-roll back an active transaction
+  now poisons the live actor: later SQL and the enclosing event fail with the
+  original critical error, synchronous transaction cleanup does not mask it,
+  and reopening the database clears the poison after the rollback is verified.
+  Async manual rollback and injected `IOERR`/`NOMEM`/`INTERRUPT` cases remain.
+  See
   [`../workerd-tests/js/sql-test-cases.md`](../workerd-tests/js/sql-test-cases.md).
 - [x] `src/workerd/api/tests/sql-restrict-names-test.{wd-test,js}` — SQLite's
   authorizer rejects reserved `_cf_` tables, views, indexes, triggers, and

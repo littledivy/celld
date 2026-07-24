@@ -77,7 +77,11 @@ Upstream:
 - [x] check constraints, `ignore_check_constraints`, `quick_check`, default
   foreign-key enforcement, deferred valid/invalid transaction commits,
   temporary enforcement disablement, and `foreign_key_check`.
-- [ ] critical `SQLITE_FULL` error poisoning and rollback/reset behavior.
+- [x] critical `SQLITE_FULL` auto-rollback poisons the live actor, rejects the
+  enclosing event even when caught, blocks later SQL, preserves synchronous
+  commit/rollback error precedence, and resets only when the database reopens.
+- [ ] remaining critical-error variants: async `txn.rollback()`, commit-time
+  failures, `SQLITE_IOERR`, `SQLITE_NOMEM`, and `SQLITE_INTERRUPT` injection.
 - [x] request bodies are real `ReadableStream` instances and can pipe through
   `TextDecoderStream` into `ingest()` in bounded 64 KiB JS chunks; the runtime
   test forces a four-byte UTF-8 character across a chunk boundary.

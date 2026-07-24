@@ -910,6 +910,87 @@ export class RuntimeStorageDO {
     };
   }
 
+  exerciseSqlCriticalFull() {
+    const storage = this.ctx.storage;
+    const sql = storage.sql;
+    sql.exec("CREATE TABLE sql_critical_full(id INTEGER, value TEXT)");
+    sql.exec("INSERT INTO sql_critical_full VALUES (1, 'committed')");
+    sql.setMaxPageCountForTest(10);
+
+    let fullError = "";
+    let subsequentError = "";
+    let transactionError = "";
+    try {
+      storage.transactionSync(() => {
+        sql.exec("INSERT INTO sql_critical_full VALUES (2, 'rolled back')");
+        try {
+          sql.exec(
+            "INSERT INTO sql_critical_full VALUES (3, ?)",
+            "x".repeat(1000000),
+          );
+        } catch (error) {
+          fullError = error.message;
+        }
+        try {
+          sql.exec("INSERT INTO sql_critical_full VALUES (4, 'must fail')");
+        } catch (error) {
+          subsequentError = error.message;
+        }
+      });
+    } catch (error) {
+      transactionError = error.message;
+    }
+    if (subsequentError !== fullError)
+      throw new Error("critical SQL error was not cached");
+    if (!transactionError.includes("earlier SQL critical error"))
+      throw new Error("critical SQL transaction unexpectedly committed");
+    return "caught";
+  }
+
+  sqlCriticalFullIds() {
+    return this.ctx.storage.sql.exec(
+      "SELECT id FROM sql_critical_full ORDER BY id",
+    ).toArray().map((row) => row.id);
+  }
+
+  exerciseSqlCriticalFullRollback() {
+    const storage = this.ctx.storage;
+    const sql = storage.sql;
+    sql.exec("CREATE TABLE sql_critical_rollback(id INTEGER, value TEXT)");
+    sql.exec("INSERT INTO sql_critical_rollback VALUES (1, 'committed')");
+    sql.setMaxPageCountForTest(10);
+
+    let fullError = "";
+    let transactionError = "";
+    try {
+      storage.transactionSync(() => {
+        sql.exec("INSERT INTO sql_critical_rollback VALUES (2, 'rolled back')");
+        try {
+          sql.exec(
+            "INSERT INTO sql_critical_rollback VALUES (3, ?)",
+            "x".repeat(1000000),
+          );
+        } catch (error) {
+          fullError = error.message;
+        }
+        throw new Error("escaping application error");
+      });
+    } catch (error) {
+      transactionError = error.message;
+    }
+    if (!fullError.includes("database or disk is full"))
+      throw new Error("SQLITE_FULL was not observed");
+    if (transactionError !== "escaping application error")
+      throw new Error("critical SQL error masked application rollback");
+    return "caught";
+  }
+
+  sqlCriticalRollbackIds() {
+    return this.ctx.storage.sql.exec(
+      "SELECT id FROM sql_critical_rollback ORDER BY id",
+    ).toArray().map((row) => row.id);
+  }
+
   exerciseSqlStatementCache() {
     const sql = this.ctx.storage.sql;
     const cacheState = (query) => {

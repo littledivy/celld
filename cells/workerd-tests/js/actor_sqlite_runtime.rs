@@ -711,6 +711,71 @@ fn workerd_sql_check_and_foreign_key_constraints_are_transactional() {
 }
 
 #[test]
+fn workerd_sqlite_full_poisoning_rolls_back_and_resets_on_reopen() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+    let (_sender, receiver) = std::sync::mpsc::channel();
+    let error = worker
+        .dispatch_rpc(
+            &database.scope,
+            "exerciseSqlCriticalFull",
+            "[]",
+            &receiver,
+        )
+        .expect_err("critical SQL error breaks the event");
+    let full_error = error.to_string();
+    assert!(
+        full_error.contains("database or disk is full"),
+        "{full_error}",
+    );
+
+    drop(worker);
+    storage::close(&database.scope);
+    storage::open(
+        &database.scope,
+        database.path.to_str().expect("temporary path is UTF-8"),
+    )
+    .expect("reopen database after critical error");
+    let mut recovered = test_worker(&database.scope, false);
+    assert_eq!(
+        rpc(&mut recovered, &database.scope, "sqlCriticalFullIds"),
+        json!([1]),
+    );
+}
+
+#[test]
+fn workerd_sqlite_full_does_not_mask_explicit_rollback_error() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+    let (_sender, receiver) = std::sync::mpsc::channel();
+    let error = worker
+        .dispatch_rpc(
+            &database.scope,
+            "exerciseSqlCriticalFullRollback",
+            "[]",
+            &receiver,
+        )
+        .expect_err("critical SQL error overrides the caught rollback error");
+    assert!(
+        error.to_string().contains("database or disk is full"),
+        "{error:#}",
+    );
+
+    drop(worker);
+    storage::close(&database.scope);
+    storage::open(
+        &database.scope,
+        database.path.to_str().expect("temporary path is UTF-8"),
+    )
+    .expect("reopen database after critical rollback");
+    let mut recovered = test_worker(&database.scope, false);
+    assert_eq!(
+        rpc(&mut recovered, &database.scope, "sqlCriticalRollbackIds"),
+        json!([1]),
+    );
+}
+
+#[test]
 fn workerd_sql_statement_cache_reuses_idle_queries_and_survives_schema_changes() {
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);
