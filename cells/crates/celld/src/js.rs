@@ -860,20 +860,44 @@ type PendingPuts = HashMap<String, Vec<SerializedPut>>;
 
 #[derive(Default)]
 struct ActorRuntimeState {
-    abort_reason: std::sync::Mutex<Option<String>>,
+    termination: std::sync::Mutex<Option<ExecutionTermination>>,
     pending_puts: std::sync::Mutex<PendingPuts>,
+}
+
+struct ExecutionTermination {
+    error: String,
+    actor_scope: Option<String>,
+}
+
+fn finish_terminated_actor_event(scope: &mut v8::PinScope, actor_scope: &str) {
+    let global = scope.get_current_context().global(scope);
+    let key = v8::String::new(scope, "__endTerminatedActorEvent").unwrap();
+    let Some(value) = global.get(scope, key.into()) else {
+        return;
+    };
+    let Ok(function) = v8::Local::<v8::Function>::try_from(value) else {
+        return;
+    };
+    let actor_scope = v8::String::new(scope, actor_scope).unwrap();
+    let recv = v8::undefined(scope).into();
+    let _ = function.call(scope, recv, &[actor_scope.into()]);
 }
 
 fn take_execution_termination(scope: &mut v8::PinScope) -> Option<anyhow::Error> {
     let state = scope.get_slot::<Arc<ActorRuntimeState>>().cloned();
-    let reason = state
-        .and_then(|state| state.abort_reason.lock().ok()?.take())
-        .map(|reason| anyhow!("__CELLS_ACTOR_ABORT__:{reason}"));
+    let termination = state
+        .and_then(|state| state.termination.lock().ok()?.take());
     let is_terminating = scope.is_execution_terminating();
-    if reason.is_some() || is_terminating {
+    if termination.is_some() || is_terminating {
         scope.cancel_terminate_execution();
     }
-    reason.or_else(|| is_terminating.then(|| anyhow!("JavaScript execution was terminated")))
+    if let Some(termination) = termination {
+        if let Some(actor_scope) = termination.actor_scope {
+            finish_terminated_actor_event(scope, &actor_scope);
+        }
+        return Some(anyhow!(termination.error));
+    }
+    is_terminating.then(|| anyhow!("JavaScript execution was terminated"))
 }
 
 extern "C" fn near_heap_limit(
@@ -981,7 +1005,18 @@ impl Worker {
             register_stubs(scope, src, text); // cloudflare:*/node:* + text modules
             module.instantiate_module(scope, resolve_external)
                 .ok_or_else(|| anyhow!("instantiate: {}", exc!(scope)))?;
-            let ev = module.evaluate(scope).ok_or_else(|| anyhow!("evaluate: {}", exc!(scope)))?;
+            let ev = match module.evaluate(scope) {
+                Some(value) => value,
+                None => {
+                    if let Some(error) = take_execution_termination(scope) {
+                        return Err(error);
+                    }
+                    return Err(anyhow!("evaluate: {}", exc!(scope)));
+                }
+            };
+            if let Some(error) = take_execution_termination(scope) {
+                return Err(error);
+            }
             if let Ok(p) = ev.try_cast::<v8::Promise>() {
                 if p.state() == v8::PromiseState::Rejected {
                     let r = p.result(scope);
@@ -1269,8 +1304,10 @@ impl Worker {
             }
         };
         let Some(ret) = f.call(tc, recv, &[req, env, execution_ctx]) else {
+            let error = take_execution_termination(tc)
+                .unwrap_or_else(|| anyhow!("fetch threw: {}", exc!(tc)));
             let _ = end_event_context(tc);
-            let _ = reply.send(Err(anyhow!("fetch threw: {}", exc!(tc))));
+            let _ = reply.send(Err(error));
             return;
         };
         complete_fetch_event(tc, ret, None, None, reply);
@@ -1300,8 +1337,10 @@ impl Worker {
         let f = v8::Local::new(tc, fetch);
         let ectx = begin_event_context(tc)?;
         let Some(ret) = f.call(tc, recv, &[req, env, ectx]) else {
+            let error = take_execution_termination(tc)
+                .unwrap_or_else(|| anyhow!("fetch threw: {}", exc!(tc)));
             let _ = end_event_context(tc);
-            return Err(anyhow!("fetch threw: {}", exc!(tc)));
+            return Err(error);
         };
         let promise = match ret.try_cast::<v8::Promise>() {
             Ok(promise) => promise,
@@ -1361,8 +1400,10 @@ impl Worker {
             Err(error) => { let _ = reply.send(Err(error)); return; }
         };
         let Some(ret) = f.call(tc, recv, &[req, env, execution_ctx]) else {
+            let error = take_execution_termination(tc)
+                .unwrap_or_else(|| anyhow!("fetch threw: {}", exc!(tc)));
             let _ = end_event_context(tc);
-            let _ = reply.send(Err(anyhow!("fetch threw: {}", exc!(tc))));
+            let _ = reply.send(Err(error));
             return;
         };
         complete_fetch_event(tc, ret, Some(rx), None, reply);
@@ -1465,6 +1506,9 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_actor_abort).unwrap();
     let k = v8::String::new(scope, "__actor_abort").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_process_exit).unwrap();
+    let k = v8::String::new(scope, "__process_exit").unwrap();
     global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_storage_delete).unwrap();
     let k = v8::String::new(scope, "__storage_delete").unwrap();
@@ -2933,9 +2977,40 @@ fn op_actor_abort(
         .expect("pending puts lock poisoned")
         .remove(&cell);
     *state
-        .abort_reason
+        .termination
         .lock()
-        .expect("abort reason lock poisoned") = Some(reason);
+        .expect("termination lock poisoned") = Some(ExecutionTermination {
+            error: format!("__CELLS_ACTOR_ABORT__:{reason}"),
+            actor_scope: Some(cell),
+        });
+    scope.terminate_execution();
+}
+
+fn op_process_exit(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let code = args.get(0).integer_value(scope).unwrap_or(0);
+    let actor_scope = args.get(1).to_rust_string_lossy(scope);
+    let actor_scope = (!actor_scope.is_empty()).then_some(actor_scope);
+    let state = actor_runtime_state(scope);
+    if let Some(actor_scope) = actor_scope.as_deref() {
+        state
+            .pending_puts
+            .lock()
+            .expect("pending puts lock poisoned")
+            .remove(actor_scope);
+    }
+    *state
+        .termination
+        .lock()
+        .expect("termination lock poisoned") = Some(ExecutionTermination {
+            error: format!(
+                "__CELLS_PROCESS_EXIT__:The Node.js process.exit({code}) API was called."
+            ),
+            actor_scope,
+        });
     scope.terminate_execution();
 }
 
@@ -4278,6 +4353,15 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         await inst.__celldState._ready();
         return inst;
       }
+      const __actorEventStack = [];
+      globalThis.__endTerminatedActorEvent = (scope) => {
+        for (let index = __actorEventStack.length - 1; index >= 0; index--) {
+          if (__actorEventStack[index] === scope) {
+            __actorEventStack.splice(index, 1);
+            return;
+          }
+        }
+      };
       function makeNamespace(className) {
         const namespaceKey = __cell.namespaceKeys[className];
         if (typeof namespaceKey !== "string")
@@ -4318,6 +4402,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             // Never expose `.then`: a DO stub is not itself a promise.
             const target = { id, name: id.name };
             const abortMarker = "__CELLS_ACTOR_ABORT__:";
+            const processExitMarker = "__CELLS_PROCESS_EXIT__:";
             let brokenReason = null;
             const invoke = async (operation) => {
               if (brokenReason !== null) throw new Error(brokenReason);
@@ -4325,9 +4410,10 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
                 return await operation();
               } catch (error) {
                 const message = String(error && error.message || error);
-                const markerAt = message.indexOf(abortMarker);
-                if (markerAt < 0) throw error;
-                brokenReason = message.slice(markerAt + abortMarker.length);
+                const marker = [abortMarker, processExitMarker]
+                  .find((candidate) => message.includes(candidate));
+                if (!marker) throw error;
+                brokenReason = message.slice(message.indexOf(marker) + marker.length);
                 throw new Error(brokenReason);
               }
             };
@@ -4374,29 +4460,41 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       // called on the owner node by the /__do/<scope> endpoint: run one object.
       // Returns the Response; Rust's read_response unwraps it (don't double-wrap).
       globalThis.__dispatchTo = async (scope, url, method, body, headersJson) => {
-        const inst = await _readyInstance(scope);
-        const response = await inst.fetch(__makeRequest(url, method, body, headersJson));
-        if (response instanceof Response && response.status === 101 &&
-            response.webSocket && !response.webSocket._target) {
-          const socket = response.webSocket._peer;
-          const target = { id: response.webSocket._id, scope };
-          response.webSocket._target = target;
-          if (socket) {
-            socket._target = target;
-            if (!socket._hibernatable)
-              __ws_accept_regular(socket._id, scope);
-            __sockets.set(socket._id, socket);
-            socket._flushPending();
+        __actorEventStack.push(scope);
+        try {
+          const inst = await _readyInstance(scope);
+          const response = await inst.fetch(__makeRequest(url, method, body, headersJson));
+          if (response instanceof Response && response.status === 101 &&
+              response.webSocket && !response.webSocket._target) {
+            const socket = response.webSocket._peer;
+            const target = { id: response.webSocket._id, scope };
+            response.webSocket._target = target;
+            if (socket) {
+              socket._target = target;
+              if (!socket._hibernatable)
+                __ws_accept_regular(socket._id, scope);
+              __sockets.set(socket._id, socket);
+              socket._flushPending();
+            }
           }
+          return response;
+        } finally {
+          if (__actorEventStack[__actorEventStack.length - 1] === scope)
+            __actorEventStack.pop();
         }
-        return response;
       };
       globalThis.__dispatchRpc = async (scope, method, argsJson) => {
-        const inst = await _readyInstance(scope);
-        const fn = inst[method];
-        if (typeof fn !== "function") throw new TypeError(method + " is not a function");
-        const result = await fn.apply(inst, JSON.parse(argsJson));
-        return JSON.stringify(result) ?? "null";
+        __actorEventStack.push(scope);
+        try {
+          const inst = await _readyInstance(scope);
+          const fn = inst[method];
+          if (typeof fn !== "function") throw new TypeError(method + " is not a function");
+          const result = await fn.apply(inst, JSON.parse(argsJson));
+          return JSON.stringify(result) ?? "null";
+        } finally {
+          if (__actorEventStack[__actorEventStack.length - 1] === scope)
+            __actorEventStack.pop();
+        }
       };
       // WebSocket: the host holds the socket; these deliver events into the DO.
       // `ws` is a lightweight stub whose send/close route back to the host task
@@ -4407,26 +4505,44 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         close: (code = 1000, reason = "") => __ws_close(wsId, code, reason),
       });
       globalThis.__wsMessage = async (scope, wsId, msg) => {
-        const inst = await _readyInstance(scope);
-        const socket = inst.__celldState._socket(wsId);
-        if (!socket._hibernatable && typeof socket._dispatchMessage === "function")
-          socket._dispatchMessage(msg);
-        else if (typeof inst.webSocketMessage === "function")
-          await inst.webSocketMessage(socket, msg);
+        __actorEventStack.push(scope);
+        try {
+          const inst = await _readyInstance(scope);
+          const socket = inst.__celldState._socket(wsId);
+          if (!socket._hibernatable && typeof socket._dispatchMessage === "function")
+            socket._dispatchMessage(msg);
+          else if (typeof inst.webSocketMessage === "function")
+            await inst.webSocketMessage(socket, msg);
+        } finally {
+          if (__actorEventStack[__actorEventStack.length - 1] === scope)
+            __actorEventStack.pop();
+        }
       };
       globalThis.__wsClosed = async (scope, wsId, code, reason, wasClean) => {
-        const inst = await _readyInstance(scope);
-        const socket = inst.__celldState._socket(wsId);
-        if (!socket._hibernatable && typeof socket._dispatchClose === "function")
-          socket._dispatchClose(code, reason, wasClean);
-        else if (typeof inst.webSocketClose === "function")
-          await inst.webSocketClose(socket, code, reason, wasClean);
+        __actorEventStack.push(scope);
+        try {
+          const inst = await _readyInstance(scope);
+          const socket = inst.__celldState._socket(wsId);
+          if (!socket._hibernatable && typeof socket._dispatchClose === "function")
+            socket._dispatchClose(code, reason, wasClean);
+          else if (typeof inst.webSocketClose === "function")
+            await inst.webSocketClose(socket, code, reason, wasClean);
+        } finally {
+          if (__actorEventStack[__actorEventStack.length - 1] === scope)
+            __actorEventStack.pop();
+        }
       };
       // called by celld's scheduler when an alarm is due. Returns a promise.
       globalThis.__fireAlarm = async (scope, scheduledTime, retryCount) => {
-        const inst = await _readyInstance(scope);
-        if (typeof inst.alarm !== "function") return;
-        await inst.alarm({ scheduledTime, retryCount, isRetry: retryCount > 0 });
+        __actorEventStack.push(scope);
+        try {
+          const inst = await _readyInstance(scope);
+          if (typeof inst.alarm !== "function") return;
+          await inst.alarm({ scheduledTime, retryCount, isRetry: retryCount > 0 });
+        } finally {
+          if (__actorEventStack[__actorEventStack.length - 1] === scope)
+            __actorEventStack.pop();
+        }
       };
       globalThis.__cell = {
         classes: {},
@@ -4956,7 +5072,16 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         stdout: { fd: 1, isTTY: false, write: (s) => { __log(String(s)); return true; } },
         stderr: { fd: 2, isTTY: false, write: (s) => { __log(String(s)); return true; } },
         nextTick: (f, ...a) => queueMicrotask(() => f(...a)),
-        on() {}, once() {}, off() {}, emit() {}, exit() {}, hrtime: () => [0, 0],
+        on() {}, once() {}, off() {}, emit() {}, hrtime: () => [0, 0],
+      };
+      globalThis.process.exit = (code = 0) => {
+        const actorScope = __actorEventStack[__actorEventStack.length - 1] || "";
+        if (actorScope) {
+          const instance = __cell.instances[actorScope];
+          if (instance?.__celldState)
+            instance.__celldState._resetAfterConcurrencyFailure();
+        }
+        __process_exit(Number(code) || 0, actorScope);
       };
       if (!globalThis.global) globalThis.global = globalThis;
       const __eventStack = [];
