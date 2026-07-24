@@ -32,9 +32,9 @@ Upstream:
 ## Performance note
 
 Each `get`, `put`, and `delete` is one direct V8-to-Rust call. `list()` executes
-one ordered SQLite query and crosses into V8 once, then iterates the resulting
-Map synchronously. This minimizes crossings and is fast for fully-consumed
-small and medium result sets, but materializes the complete result eagerly.
-Workerd retains a live SQLite cursor and deserializes each row lazily. Cells
-should add an owned native cursor before claiming bounded-memory behavior for
+one ordered SQLite statement and retains one native cursor per cell. Each
+iterator step copies and deserializes only its current row, crossing into V8
+once per row. Starting another list finalizes the previous statement;
+exhaustion and cell close also finalize it. A corrupt later row is proven not
+to affect iterator creation or earlier rows, giving bounded-memory behavior for
 large unbounded lists.

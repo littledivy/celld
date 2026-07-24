@@ -10,6 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 thread_local! {
@@ -17,12 +18,31 @@ thread_local! {
         RefCell::new(HashMap::new());
     static ACTIVE_ALARMS: RefCell<HashMap<String, ActiveAlarm>> =
         RefCell::new(HashMap::new());
+    static SYNC_LIST_CURSORS: RefCell<HashMap<u64, SyncListCursor>> =
+        RefCell::new(HashMap::new());
 }
 
 #[derive(Clone, Copy)]
 struct ActiveAlarm {
     fired_at_ms: i64,
     generation: Option<i64>,
+}
+
+struct SyncListCursor {
+    scope: String,
+    database: *mut rusqlite::ffi::sqlite3,
+    statement: *mut rusqlite::ffi::sqlite3_stmt,
+}
+
+impl Drop for SyncListCursor {
+    fn drop(&mut self) {
+        // SAFETY: the statement is prepared by sync_list_start(), stored in
+        // exactly one cursor, and finalized before its owning connection is
+        // removed from DBS.
+        unsafe {
+            rusqlite::ffi::sqlite3_finalize(self.statement);
+        }
+    }
 }
 
 fn schema(c: &Connection) -> anyhow::Result<()> {
@@ -71,12 +91,14 @@ fn schema(c: &Connection) -> anyhow::Result<()> {
 pub fn open(scope: &str, path: &str) -> anyhow::Result<()> {
     let c = Connection::open(path)?;
     schema(&c)?;
+    close_sync_list_cursors(scope);
     DBS.with(|d| d.borrow_mut().insert(scope.to_string(), c));
     Ok(())
 }
 
 /// Drop `scope`'s connection (hibernate) so litestream can release the file.
 pub fn close(scope: &str) {
+    close_sync_list_cursors(scope);
     DBS.with(|d| d.borrow_mut().remove(scope));
     ACTIVE_ALARMS.with(|alarms| alarms.borrow_mut().remove(scope));
 }
@@ -90,6 +112,7 @@ fn with_mut<T>(scope: &str, f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
 }
 
 static NEXT_BATCH_SAVEPOINT: AtomicU64 = AtomicU64::new(1);
+static NEXT_SYNC_LIST_CURSOR: AtomicU64 = AtomicU64::new(1);
 
 fn with_batch_savepoint<T>(
     connection: &Connection,
@@ -416,35 +439,8 @@ pub fn list_stored_with_options(
     reverse: bool,
 ) -> anyhow::Result<Vec<(String, StoredValue)>> {
     with(scope, |c| {
-        use rusqlite::types::Value;
-
-        let order = if reverse { "DESC" } else { "ASC" };
-        let mut query = String::from("SELECT k,v FROM kv WHERE scope=?");
-        let mut parameters = vec![Value::Text(scope.to_string())];
-        if let Some(begin) = begin {
-            query.push_str(" AND k>=?");
-            parameters.push(Value::Text(begin.to_string()));
-        }
-        if let Some(start_after) = start_after {
-            query.push_str(" AND k>?");
-            parameters.push(Value::Text(start_after.to_string()));
-        }
-        if let Some(end) = end {
-            query.push_str(" AND k<?");
-            parameters.push(Value::Text(end.to_string()));
-        }
-        if let Some(prefix) = prefix {
-            query.push_str(" AND k>=?");
-            parameters.push(Value::Text(prefix.to_string()));
-            if let Some(upper_bound) = prefix_upper_bound(prefix) {
-                query.push_str(" AND k<?");
-                parameters.push(Value::Text(upper_bound));
-            }
-        }
-        query.push_str(&format!(" ORDER BY k {order} LIMIT ?"));
-        parameters.push(Value::Integer(
-            limit.unwrap_or(usize::MAX).min(i64::MAX as usize) as i64,
-        ));
+        let (query, parameters) =
+            list_query(scope, begin, end, start_after, prefix, limit, reverse);
         let mut statement = c.prepare(&query)?;
         let rows = statement.query_map(rusqlite::params_from_iter(parameters), |row| {
             Ok((row.get(0)?, stored_value(row.get_ref(1)?)))
@@ -452,6 +448,228 @@ pub fn list_stored_with_options(
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+}
+
+fn list_query(
+    scope: &str,
+    begin: Option<&str>,
+    end: Option<&str>,
+    start_after: Option<&str>,
+    prefix: Option<&str>,
+    limit: Option<usize>,
+    reverse: bool,
+) -> (String, Vec<rusqlite::types::Value>) {
+    use rusqlite::types::Value;
+
+    let order = if reverse { "DESC" } else { "ASC" };
+    let mut query = String::from("SELECT k,v FROM kv WHERE scope=?");
+    let mut parameters = vec![Value::Text(scope.to_string())];
+    if let Some(begin) = begin {
+        query.push_str(" AND k>=?");
+        parameters.push(Value::Text(begin.to_string()));
+    }
+    if let Some(start_after) = start_after {
+        query.push_str(" AND k>?");
+        parameters.push(Value::Text(start_after.to_string()));
+    }
+    if let Some(end) = end {
+        query.push_str(" AND k<?");
+        parameters.push(Value::Text(end.to_string()));
+    }
+    if let Some(prefix) = prefix {
+        query.push_str(" AND k>=?");
+        parameters.push(Value::Text(prefix.to_string()));
+        if let Some(upper_bound) = prefix_upper_bound(prefix) {
+            query.push_str(" AND k<?");
+            parameters.push(Value::Text(upper_bound));
+        }
+    }
+    query.push_str(&format!(" ORDER BY k {order} LIMIT ?"));
+    parameters.push(Value::Integer(
+        limit.unwrap_or(usize::MAX).min(i64::MAX as usize) as i64,
+    ));
+    (query, parameters)
+}
+
+fn sqlite_failure(
+    database: *mut rusqlite::ffi::sqlite3,
+    operation: &str,
+) -> anyhow::Error {
+    // SAFETY: database is the live handle owned by the scope's Connection.
+    let detail = unsafe {
+        CStr::from_ptr(rusqlite::ffi::sqlite3_errmsg(database))
+            .to_string_lossy()
+            .into_owned()
+    };
+    anyhow::anyhow!("{operation}: {detail}")
+}
+
+unsafe fn bind_cursor_value(
+    database: *mut rusqlite::ffi::sqlite3,
+    statement: *mut rusqlite::ffi::sqlite3_stmt,
+    index: i32,
+    value: &rusqlite::types::Value,
+) -> anyhow::Result<()> {
+    use rusqlite::types::Value;
+    let result = match value {
+        Value::Null => rusqlite::ffi::sqlite3_bind_null(statement, index),
+        Value::Integer(value) => {
+            rusqlite::ffi::sqlite3_bind_int64(statement, index, *value)
+        }
+        Value::Real(value) => rusqlite::ffi::sqlite3_bind_double(statement, index, *value),
+        Value::Text(value) => rusqlite::ffi::sqlite3_bind_text(
+            statement,
+            index,
+            value.as_ptr().cast(),
+            value.len().min(i32::MAX as usize) as i32,
+            rusqlite::ffi::SQLITE_TRANSIENT(),
+        ),
+        Value::Blob(value) => rusqlite::ffi::sqlite3_bind_blob(
+            statement,
+            index,
+            value.as_ptr().cast(),
+            value.len().min(i32::MAX as usize) as i32,
+            rusqlite::ffi::SQLITE_TRANSIENT(),
+        ),
+    };
+    if result == rusqlite::ffi::SQLITE_OK {
+        Ok(())
+    } else {
+        Err(sqlite_failure(database, "bind sync KV cursor"))
+    }
+}
+
+fn close_sync_list_cursors(scope: &str) {
+    SYNC_LIST_CURSORS.with(|cursors| {
+        cursors
+            .borrow_mut()
+            .retain(|_, cursor| cursor.scope != scope);
+    });
+}
+
+pub fn sync_list_start(
+    scope: &str,
+    begin: Option<&str>,
+    end: Option<&str>,
+    start_after: Option<&str>,
+    prefix: Option<&str>,
+    limit: Option<usize>,
+    reverse: bool,
+) -> anyhow::Result<u64> {
+    close_sync_list_cursors(scope);
+    let (query, parameters) =
+        list_query(scope, begin, end, start_after, prefix, limit, reverse);
+    let query = CString::new(query)?;
+    let cursor = with(scope, |connection| -> anyhow::Result<SyncListCursor> {
+        // SAFETY: the connection remains resident in DBS for the cursor's
+        // lifetime. close() finalizes all of its cursors before removal.
+        unsafe {
+            let database = connection.handle();
+            let mut statement = std::ptr::null_mut();
+            let result = rusqlite::ffi::sqlite3_prepare_v2(
+                database,
+                query.as_ptr(),
+                -1,
+                &mut statement,
+                std::ptr::null_mut(),
+            );
+            if result != rusqlite::ffi::SQLITE_OK {
+                return Err(sqlite_failure(database, "prepare sync KV cursor"));
+            }
+            for (offset, value) in parameters.iter().enumerate() {
+                if let Err(error) =
+                    bind_cursor_value(database, statement, offset as i32 + 1, value)
+                {
+                    rusqlite::ffi::sqlite3_finalize(statement);
+                    return Err(error);
+                }
+            }
+            Ok(SyncListCursor {
+                scope: scope.to_string(),
+                database,
+                statement,
+            })
+        }
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))?;
+    let id = NEXT_SYNC_LIST_CURSOR.fetch_add(1, Ordering::Relaxed);
+    SYNC_LIST_CURSORS.with(|cursors| cursors.borrow_mut().insert(id, cursor));
+    Ok(id)
+}
+
+pub fn sync_list_next(cursor_id: u64) -> anyhow::Result<Option<(String, StoredValue)>> {
+    SYNC_LIST_CURSORS.with(|cursors| {
+        let mut cursors = cursors.borrow_mut();
+        let cursor = cursors
+            .get_mut(&cursor_id)
+            .ok_or_else(|| anyhow::anyhow!("sync KV cursor was invalidated"))?;
+        // SAFETY: the cursor owns a prepared statement on its still-live
+        // connection. Column bytes are copied before the next step/finalize.
+        let result = unsafe { rusqlite::ffi::sqlite3_step(cursor.statement) };
+        match result {
+            rusqlite::ffi::SQLITE_ROW => {
+                let key = unsafe {
+                    let length =
+                        rusqlite::ffi::sqlite3_column_bytes(cursor.statement, 0) as usize;
+                    let pointer = rusqlite::ffi::sqlite3_column_text(cursor.statement, 0);
+                    if length == 0 {
+                        String::new()
+                    } else {
+                        String::from_utf8_lossy(std::slice::from_raw_parts(pointer, length))
+                            .into_owned()
+                    }
+                };
+                let value = unsafe {
+                    match rusqlite::ffi::sqlite3_column_type(cursor.statement, 1) {
+                        rusqlite::ffi::SQLITE_BLOB => {
+                            let length =
+                                rusqlite::ffi::sqlite3_column_bytes(cursor.statement, 1) as usize;
+                            let pointer =
+                                rusqlite::ffi::sqlite3_column_blob(cursor.statement, 1).cast();
+                            StoredValue::V8(if length == 0 {
+                                Vec::new()
+                            } else {
+                                std::slice::from_raw_parts(pointer, length).to_vec()
+                            })
+                        }
+                        rusqlite::ffi::SQLITE_TEXT => {
+                            let length =
+                                rusqlite::ffi::sqlite3_column_bytes(cursor.statement, 1) as usize;
+                            let pointer =
+                                rusqlite::ffi::sqlite3_column_text(cursor.statement, 1);
+                            StoredValue::LegacyJson(
+                                if length == 0 {
+                                    String::new()
+                                } else {
+                                    String::from_utf8_lossy(std::slice::from_raw_parts(
+                                        pointer, length,
+                                    ))
+                                    .into_owned()
+                                },
+                            )
+                        }
+                        rusqlite::ffi::SQLITE_INTEGER => StoredValue::LegacyJson(
+                            rusqlite::ffi::sqlite3_column_int64(cursor.statement, 1).to_string(),
+                        ),
+                        rusqlite::ffi::SQLITE_FLOAT => StoredValue::LegacyJson(
+                            rusqlite::ffi::sqlite3_column_double(cursor.statement, 1).to_string(),
+                        ),
+                        _ => StoredValue::LegacyJson("null".to_string()),
+                    }
+                };
+                Ok(Some((key, value)))
+            }
+            rusqlite::ffi::SQLITE_DONE => {
+                cursors.remove(&cursor_id);
+                Ok(None)
+            }
+            _ => {
+                let error = sqlite_failure(cursor.database, "step sync KV cursor");
+                cursors.remove(&cursor_id);
+                Err(error)
+            }
+        }
+    })
 }
 
 /// Smallest string strictly above every string beginning with `prefix` under

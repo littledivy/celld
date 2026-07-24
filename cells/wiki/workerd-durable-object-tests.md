@@ -144,8 +144,9 @@ small companion/tail modules used exclusively by that suite.
 - [x] `src/workerd/api/tests/sync-kv-test.{wd-test,js}` — synchronous
   structured-clone get/put/delete, ordered forward/reverse iteration and
   ranges, one-live-iterator invalidation, and transaction rollback pass through
-  raw V8. The current one-query/one-crossing list path eagerly materializes its
-  result; the bounded-memory native cursor remains a performance follow-up.
+  raw V8. Lists retain one owned SQLite statement per cell and deserialize one
+  row per iterator step; replacement, exhaustion, and cell close finalize the
+  cursor, keeping unbounded scans bounded in memory.
   See
   [`../workerd-tests/js/sync-kv-cases.md`](../workerd-tests/js/sync-kv-cases.md).
 - [ ] `src/workerd/api/tests/sync-kv-instrumentation-test.js` — Workerd's

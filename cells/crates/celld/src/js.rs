@@ -955,6 +955,12 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_storage_list).unwrap();
     let k = v8::String::new(scope, "__storage_list").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_sync_list_start).unwrap();
+    let k = v8::String::new(scope, "__storage_sync_list_start").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_storage_sync_list_next).unwrap();
+    let k = v8::String::new(scope, "__storage_sync_list_next").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_storage_delete_all).unwrap();
     let k = v8::String::new(scope, "__storage_delete_all").unwrap();
     global.set(scope, k.into(), f.into());
@@ -2344,6 +2350,63 @@ fn op_storage_list(
     }
 }
 
+fn op_storage_sync_list_start(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let options = match serde_json::from_str::<StorageListOptions>(
+        &args.get(1).to_rust_string_lossy(scope),
+    ) {
+        Ok(options) => options,
+        Err(error) => {
+            throw_storage_error(scope, "kv.list", error);
+            return;
+        }
+    };
+    touch(&cell);
+    match storage::sync_list_start(
+        &cell,
+        options.start.as_deref(),
+        options.end.as_deref(),
+        options.start_after.as_deref(),
+        options.prefix.as_deref(),
+        options.limit,
+        options.reverse,
+    ) {
+        Ok(cursor) => rv.set(v8::Number::new(scope, cursor as f64).into()),
+        Err(error) => throw_storage_error(scope, "kv.list", error),
+    }
+}
+
+fn op_storage_sync_list_next(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cursor = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    match storage::sync_list_next(cursor) {
+        Ok(Some((key, value))) => {
+            let Some(decoded) = deserialize_storage_value(scope, value) else {
+                throw_storage_error(
+                    scope,
+                    "kv.list",
+                    format!("deserialization failed for key {key}"),
+                );
+                return;
+            };
+            let pair = v8::Array::new(scope, 2);
+            let key = v8::String::new(scope, &key).unwrap();
+            pair.set_index(scope, 0, key.into());
+            pair.set_index(scope, 1, decoded);
+            rv.set(pair.into());
+        }
+        Ok(None) => rv.set(v8::null(scope).into()),
+        Err(error) => throw_storage_error(scope, "kv.list", error),
+    }
+}
+
 struct StorageValueDelegate;
 
 impl v8::ValueSerializerImpl for StorageValueDelegate {
@@ -2923,10 +2986,10 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         }
       }
       class SyncKvListIterator {
-        constructor(root, generation, entries) {
+        constructor(root, generation, cursor) {
           this._root = root;
           this._generation = generation;
-          this._entries = entries;
+          this._cursor = cursor;
         }
         [Symbol.iterator]() { return this; }
         next() {
@@ -2936,7 +2999,10 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               "Only one kv.list() iterator can exist at a time.",
             );
           }
-          return this._entries.next();
+          const value = __storage_sync_list_next(this._cursor);
+          return value === null
+            ? { done: true, value: undefined }
+            : { done: false, value };
         }
       }
       class SyncKvStorage {
@@ -2959,11 +3025,11 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         }
         list(options = {}) {
           const generation = ++this._root._syncKvListGeneration;
-          const entries = __storage_list(
+          const cursor = __storage_sync_list_start(
             this._storage._scope, JSON.stringify(options),
           );
           return new SyncKvListIterator(
-            this._root, generation, entries.entries(),
+            this._root, generation, cursor,
           );
         }
       }

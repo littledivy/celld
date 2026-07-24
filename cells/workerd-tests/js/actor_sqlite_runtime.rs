@@ -241,6 +241,59 @@ fn workerd_sync_kv_contract_runs_through_raw_v8() {
 }
 
 #[test]
+fn workerd_sync_kv_list_deserializes_rows_lazily() {
+    let database = TestDatabase::new();
+    storage::put_serialized(&database.scope, "lazy:b", &[0xff, 0x0e, 0x06])
+        .expect("seed corrupt second row");
+    let mut worker = test_worker(&database.scope, false);
+
+    let result = rpc(&mut worker, &database.scope, "exerciseSyncKvLazyList");
+    assert_eq!(result["created"], true);
+    assert_eq!(result["first"], json!(["lazy:a", "first"]));
+    assert_eq!(result["creationError"], "");
+    assert!(result["secondError"]
+        .as_str()
+        .is_some_and(|message| message.contains("deserialization")
+            && message.contains("lazy:b")), "{result}");
+}
+
+#[test]
+fn sync_kv_native_cursor_is_invalidated_and_finalized_with_its_cell() {
+    let database = TestDatabase::new();
+    storage::put(&database.scope, "a", "1");
+    let first = storage::sync_list_start(
+        &database.scope,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .expect("start first cursor");
+    let second = storage::sync_list_start(
+        &database.scope,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .expect("start replacement cursor");
+
+    assert!(storage::sync_list_next(first).is_err());
+    assert_eq!(
+        storage::sync_list_next(second)
+            .expect("step replacement cursor")
+            .map(|(key, _)| key),
+        Some("a".to_string()),
+    );
+    storage::close(&database.scope);
+    assert!(storage::sync_list_next(second).is_err());
+}
+
+#[test]
 fn workerd_durable_object_ids_and_stubs_match_namespace_contract() {
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);

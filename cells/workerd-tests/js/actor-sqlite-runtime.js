@@ -234,6 +234,28 @@ export class RuntimeStorageDO {
     };
   }
 
+  exerciseSyncKvLazyList() {
+    const kv = this.ctx.storage.kv;
+    kv.put("lazy:a", "first");
+    let created = false;
+    let first = null;
+    let secondError = "";
+    let creationError = "";
+    try {
+      const iterator = kv.list({ prefix: "lazy:" });
+      created = true;
+      first = iterator.next().value;
+      try {
+        iterator.next();
+      } catch (error) {
+        secondError = error.message;
+      }
+    } catch (error) {
+      creationError = error.message;
+    }
+    return { created, first, secondError, creationError };
+  }
+
   async exerciseNestedTransactions() {
     const storage = this.ctx.storage;
 
