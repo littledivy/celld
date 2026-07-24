@@ -2437,3 +2437,10 @@
   Object request, and stops renewal writes after durable final-cell
   hibernation. Persistent per-fleet aggregation and performance measurement
   remain release gates.
+- 2026-07-24 (Adversarial presence simulation) Added missing, delayed,
+  duplicated, reordered, stale, and false CMCP presence reports to the private
+  deterministic simulator using an RNG independent of the ownership schedule.
+  Every seed now runs a no-presence baseline and compares the complete bucket,
+  epoch, serving, alarm, pending-event, and fence fingerprint. The ordinary
+  300,000-step gate delivered 31,076 hints with 15,654 disagreements and zero
+  authority divergence or invariant violations.

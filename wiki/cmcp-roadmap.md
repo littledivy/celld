@@ -497,9 +497,11 @@ Turn the architectural boundary into an executable contract.
   second-machine enrollment, credential rotation, and revoked-credential
   cases.
   - [x] Cached cold-offline start and two repeated local node processes.
-- [ ] Model managed presence as delayed, missing, duplicated, and incorrect in
+- [x] Model managed presence as delayed, missing, duplicated, and incorrect in
   the private deterministic simulator.
-- [ ] Assert that no presence input can change ownership or fencing outcomes.
+- [x] Assert that no presence input can change ownership or fencing outcomes.
+  Every seed runs with and without adversarial presence using an independent
+  RNG and compares the complete authority fingerprint.
 - [ ] Make these tests required in the private trusted-main release gate.
 
 ### Exit gate

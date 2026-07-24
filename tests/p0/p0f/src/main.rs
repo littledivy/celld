@@ -58,8 +58,18 @@ impl Bucket {
 #[derive(Debug)]
 struct Pending { at: u64, node: usize, ev: Event }
 
+#[derive(Clone, Debug)]
+struct PresenceHint {
+    at: u64,
+    node: usize,
+    reported_serving: bool,
+    reported_epoch: Epoch,
+}
+
 struct Sim {
     rng: ChaCha8Rng,
+    presence_rng: ChaCha8Rng,
+    presence_enabled: bool,
     bucket: Bucket,
     cells: Vec<Cell>,
     /// per-node wall-clock offset — models NTP skew, including backward steps
@@ -83,18 +93,25 @@ struct Sim {
     /// how often two nodes served simultaneously at DIFFERENT epochs (allowed,
     /// but it is the window in which side effects can duplicate)
     pub concurrent_serving: u64,
+    presence_queue: Vec<PresenceHint>,
+    presence_latest: HashMap<usize, (bool, Epoch)>,
+    pub presence_delivered: u64,
+    pub presence_dropped: u64,
+    pub presence_disagreements: u64,
 }
 
 const TTL: Ms = 1000;
 
 impl Sim {
-    fn new(seed: u64, nodes: usize) -> Self {
+    fn new(seed: u64, nodes: usize, presence_enabled: bool) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let skew: Vec<i64> = (0..nodes)
             .map(|_| if rng.gen_bool(0.3) { rng.gen_range(-5000..5000) } else { 0 })
             .collect();
         Sim {
             rng,
+            presence_rng: ChaCha8Rng::seed_from_u64(seed ^ 0xc311_c311_c311_c311),
+            presence_enabled,
             bucket: Bucket::new(),
             cells: (0..nodes).map(|i| Cell::new(i as u8, TTL, 0)).collect(),
             skew,
@@ -108,7 +125,141 @@ impl Sim {
             alarm_runs: HashMap::new(),
             alarm_double_fires: 0,
             alarms_run: 0,
+            presence_queue: vec![],
+            presence_latest: HashMap::new(),
+            presence_delivered: 0,
+            presence_dropped: 0,
+            presence_disagreements: 0,
         }
+    }
+
+    fn advance_presence(&mut self) {
+        if !self.presence_enabled {
+            return;
+        }
+        // An independent RNG is crucial: advisory traffic must not even alter
+        // which authoritative failure schedule gets sampled.
+        if self.presence_rng.gen_bool(0.12) {
+            let node = self.presence_rng.gen_range(0..self.cells.len());
+            let true_epoch = self.serving_epoch.get(&node).copied().unwrap_or(0);
+            let reported_serving = if self.presence_rng.gen_bool(0.45) {
+                !self.serving_epoch.contains_key(&node)
+            } else {
+                self.serving_epoch.contains_key(&node)
+            };
+            let reported_epoch = if self.presence_rng.gen_bool(0.35) {
+                true_epoch.saturating_add(self.presence_rng.gen_range(1..5))
+            } else {
+                true_epoch
+            };
+            if self.presence_rng.gen_bool(0.2) {
+                self.presence_dropped += 1;
+            } else {
+                let hint = PresenceHint {
+                    at: self.now + self.presence_rng.gen_range(0..TTL * 2),
+                    node,
+                    reported_serving,
+                    reported_epoch,
+                };
+                self.presence_queue.push(hint.clone());
+                if self.presence_rng.gen_bool(0.3) {
+                    self.presence_queue.push(hint);
+                }
+            }
+        }
+
+        let mut due = Vec::new();
+        self.presence_queue.retain(|hint| {
+            if hint.at <= self.now {
+                due.push(hint.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for i in (1..due.len()).rev() {
+            let j = self.presence_rng.gen_range(0..=i);
+            due.swap(i, j);
+        }
+        for hint in due {
+            self.presence_delivered += 1;
+            let authoritative = self.serving_epoch.get(&hint.node).copied();
+            if authoritative != hint.reported_serving.then_some(hint.reported_epoch) {
+                self.presence_disagreements += 1;
+            }
+            self.presence_latest.insert(
+                hint.node,
+                (hint.reported_serving, hint.reported_epoch),
+            );
+        }
+    }
+
+    fn authority_fingerprint(&self) -> String {
+        let mut alarm_claims = self
+            .bucket
+            .alarm_claims
+            .iter()
+            .map(|(id, value)| (*id, *value))
+            .collect::<Vec<_>>();
+        alarm_claims.sort_unstable();
+        let mut serving = self
+            .serving_epoch
+            .iter()
+            .map(|(node, epoch)| (*node, *epoch))
+            .collect::<Vec<_>>();
+        serving.sort_unstable();
+        let mut alarm_runs = self
+            .alarm_runs
+            .iter()
+            .map(|(id, runs)| {
+                let mut runs = runs.clone();
+                runs.sort_unstable();
+                (*id, runs)
+            })
+            .collect::<Vec<_>>();
+        alarm_runs.sort_unstable_by_key(|(id, _)| *id);
+        let cells = self
+            .cells
+            .iter()
+            .map(|cell| {
+                (
+                    cell.node,
+                    cell.state,
+                    cell.serving,
+                    cell.last_ok_mono,
+                    cell.inflight,
+                    cell.claiming.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut queue = self
+            .queue
+            .iter()
+            .map(|pending| {
+                (
+                    pending.at,
+                    pending.node,
+                    format!("{:?}", pending.ev),
+                )
+            })
+            .collect::<Vec<_>>();
+        queue.sort_unstable();
+        format!(
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}",
+            self.bucket.obj,
+            self.bucket.epochs_written,
+            alarm_claims,
+            serving,
+            alarm_runs,
+            cells,
+            queue,
+            self.partitioned,
+            self.now,
+            self.max_overshoot,
+            self.concurrent_serving,
+            self.alarm_double_fires,
+            self.alarms_run,
+        )
     }
 
     fn wall(&self, n: usize) -> Ms { (self.now as i64 + self.skew[n]).max(0) as u64 }
@@ -233,6 +384,7 @@ impl Sim {
         for _ in 0..steps {
             self.now += self.rng.gen_range(1..40);
             for i in 0..self.cells.len() { self.mono[i] = self.now; }
+            self.advance_presence();
 
             // adversary: partitions come and go
             if self.rng.gen_bool(0.02) {
@@ -294,16 +446,34 @@ fn main() {
     let mut worst_overshoot = 0u64;
     let mut dual_serving = 0u64;
     let mut total_alarms = 0u64;
+    let mut total_presence = 0u64;
+    let mut presence_disagreements = 0u64;
     let t0 = std::time::Instant::now();
     for seed in 0..runs {
-        let mut sim = Sim::new(seed, nodes);
+        let mut sim = Sim::new(seed, nodes, true);
         let r = sim.run(steps);
+        let mut baseline = Sim::new(seed, nodes, false);
+        let baseline_result = baseline.run(steps);
         if sim.max_overshoot > worst_overshoot { worst_overshoot = sim.max_overshoot; }
         dual_serving += sim.concurrent_serving;
         total_alarms += sim.alarms_run;
+        total_presence += sim.presence_delivered;
+        presence_disagreements += sim.presence_disagreements;
+        let parity = sim.authority_fingerprint() == baseline.authority_fingerprint();
         if let Err(e) = r {
             failures += 1;
             println!("{{\"seed\":{},\"VIOLATION\":\"{}\"}}", seed, e);
+            if failures > 5 { break; }
+        } else if let Err(e) = baseline_result {
+            failures += 1;
+            println!("{{\"seed\":{},\"VIOLATION\":\"baseline: {}\"}}", seed, e);
+            if failures > 5 { break; }
+        } else if !parity {
+            failures += 1;
+            println!(
+                "{{\"seed\":{},\"VIOLATION\":\"advisory presence changed authority\"}}",
+                seed,
+            );
             if failures > 5 { break; }
         }
     }
@@ -312,11 +482,12 @@ fn main() {
         "{{\"runs\":{},\"nodes\":{},\"steps_per_run\":{},\"schedules\":{},\
          \"violations\":{},\"max_fence_overshoot_ms\":{},\"ttl_ms\":{},\
          \"dual_serving_observations\":{},\"alarm_handlers_run\":{},\
+         \"presence_hints\":{},\"presence_disagreements\":{},\
          \"elapsed_s\":{:.1},\"steps_per_s\":{:.0}}}",
         runs, nodes, steps, runs * steps as u64, failures,
-        worst_overshoot, TTL, dual_serving, total_alarms, el,
+        worst_overshoot, TTL, dual_serving, total_alarms,
+        total_presence, presence_disagreements, el,
         (runs * steps as u64) as f64 / el
     );
 }
-
 
