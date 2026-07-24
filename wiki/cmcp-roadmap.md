@@ -565,8 +565,12 @@ Remove open-ended idle R2 write cost without moving safety into CMCP.
 - [x] Release the lease after the final cell is durably hibernated/released and
   the configured linger expires.
 - [ ] Default the free managed tier to short or zero ownership linger.
-- [ ] Ensure alarms, WebSockets, in-flight requests, restore, and replication
-  prevent premature release.
+- [x] Ensure alarms, WebSockets, in-flight requests, restore, and replication
+  prevent premature release in the implementation. Eviction uses an atomic
+  closing/activity gate; pending alarms remain resident under the current
+  scheduler; lazy mode pins host-held WebSockets; restore precedes registry
+  insertion; and the lease reference is released only after successful durable
+  hibernation. Fault-injection and performance gates remain open.
 - [ ] Measure active lease hours and R2 operations per managed fleet.
 - [x] Ship the lifecycle manager behind an off-by-default switch; first record
   proposed acquire/release decisions in shadow mode while the existing lease

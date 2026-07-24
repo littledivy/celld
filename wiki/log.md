@@ -2417,3 +2417,14 @@
   separates durable enrollment/credential state from ephemeral node sessions;
   rotation and revocation remain visibly disabled until their replacement and
   blast-radius tests exist.
+- 2026-07-24 (Lazy-lease lifecycle safety) Closed premature-hibernation races
+  before considering any lazy-lease default. Routing now pins a cell before
+  releasing the registry lock, and the isolate thread holds a second activity
+  pin through handler completion including post-response `waitUntil` work.
+  Eviction can atomically enter closing only at zero activity. Actors with
+  pending alarms remain resident because the current alarm scheduler is
+  resident, and experimental lazy mode keeps host-held WebSocket actors pinned
+  until cross-owner forwarding exists. Restore still completes before
+  registry insertion, and node-lease release follows only successful durable
+  hibernation. The private gate passes 187 tests and 300,000 simulator
+  schedules; lazy remains off pending fault injection and benchmarks.

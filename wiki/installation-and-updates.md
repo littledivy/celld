@@ -152,7 +152,11 @@ As of 2026-07-24:
 - the explicit lease lifecycle manager is always used. Continuous leases remain
   the default; `CELLS_LAZY_NODE_LEASE=shadow` records proposed idle releases,
   and `CELLS_LAZY_NODE_LEASE=on` enables the experimental acquire-before-first-
-  ownership/release-after-last-hibernation path.
+  ownership/release-after-last-hibernation path. Cell eviction atomically
+  excludes queued, running, and post-response work. Pending alarms stay
+  resident under the current scheduler, and lazy mode pins host-held
+  WebSockets, preferring correctness over idle savings until distributed alarm
+  wakeups and cross-owner socket forwarding exist.
 
 Real-R2 provisioning, credential rotation/revocation, outage-parity, and the
 two-process failover scenario still need to pass their release gates before
