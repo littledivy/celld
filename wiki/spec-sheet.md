@@ -1,0 +1,320 @@
+# celld spec sheet (predicted — v0, 2026-07-22)
+
+**How to read this.** Every value below is **PREDICTED, not measured.** It is
+written before the test cluster ([[test-cluster]]) deliberately, so that
+measurement can contradict it — a value landing outside min–max is a design
+assumption being wrong, not a number to quietly update. Each section names the
+wiki pages that must be rewritten if it does.
+
+Unless otherwise noted, test conditions are: 8 GB / 2 vCPU box (Hetzner-class),
+R2 bucket in the same region, 1 MB cell SQLite, trivial request handler, lease
+TTL 30 s, single tenant.
+
+---
+
+> **First measurements landed 2026-07-23** (`p0/RESULTS.md`). Two results so
+> far: **litestream idle bucket ops per DB per hour — predicted 0, measured
+> 242-540 (FAIL)**, which invalidates the idle-cost model until we own the LTX
+> path; and non-root FD limits (1024 soft / 4096 hard) cap a process at ~600
+> databases, making root + systemd `LimitNOFILE` mandatory.
+
+## 1. Absolute maximum ratings
+
+Exceeding these is a design violation, not a performance question.
+
+| parameter            | limit          | note                                                                          |
+| -------------------- | -------------- | ----------------------------------------------------------------------------- |
+| Writers per cell     | **1**          | the invariant; violating it is a correctness bug ([[regional-pinning]])       |
+| Buckets per cell     | **1**          | durability domain = bucket = region ([[global-topology]])                     |
+| Regions per cell     | **1**          | cell homed to its bucket; cross-bucket acquisition forbidden                  |
+| Bucket CAS support   | **required**   | If-Match / If-None-Match; no CAS ⇒ unsupported store ([[object-storage-cas]]) |
+| Max nodes per bucket | ~10³           | node-lease listing is O(N); untested above this                               |
+| Clock skew tolerated | bounded by TTL | correctness rests on fencing epochs, never wall-clock                         |
+
+## 2. Memory characteristics — **the load-bearing section**
+
+| parameter                     | min    | typ     | max      | unit  | conditions                                                                                                                            |
+| ----------------------------- | ------ | ------- | -------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Resident cell RSS             | 3      | **30**  | 100      | MB    | min = post-optimisation target (ry: "possibly 10× less"); typ = ry's estimate 2026-07-22; max = agent holding large in-memory history |
+| Hibernated cell RSS           | 0.5    | 2       | 10       | KB    | bookkeeping only: id, owner, next alarm                                                                                               |
+| Hibernated cell disk          | 0.1    | 1       | —        | MB    | = its SQLite; unbounded by user data                                                                                                  |
+| celld base process RSS        | 40     | 80      | 150      | MB    | Rust + V8 + startup snapshot                                                                                                          |
+| Shared V8 snapshot            | 5      | 10      | 20       | MB    | amortised across all isolates in a process                                                                                            |
+| Usable fraction of box RAM    | 60     | 75      | 85       | %     | remainder: OS, page cache, celld base                                                                                                 |
+| **Resident cells / 8 GB box** | **60** | **200** | **2000** | cells | derived from resident RSS at 6 GB usable                                                                                              |
+| Hibernated cells / node       | 5k     | **10k** | 50k      | cells | DESIGN.md target; disk-bound, not RAM-bound                                                                                           |
+
+**If typ resident RSS measures materially above 30 MB**, rewrite
+[[do-cost-crossover]], [[pricing]], [[market-size]] and [[global-topology]] —
+every cost ratio and the entire pricing argument scale inversely with it.
+
+## 3. Latency characteristics
+
+| parameter                                         | min  | typ     | max | unit | conditions                                             |
+| ------------------------------------------------- | ---- | ------- | --- | ---- | ------------------------------------------------------ |
+| Warm request (resident, owned, local)             | 0.2  | 1       | 5   | ms   | in-process dispatch + SQLite read; **zero bucket ops** |
+| Wake from hibernation (warm: NVMe present, owned) | 2    | **5**   | 20  | ms   | V8 context from snapshot + open DB                     |
+| Cool activation, same region                      | 50   | **150** | 400 | ms   | CAS + LTX restore (~12 parallel GETs)                  |
+| Cool activation, cross-region (Tokyo→us-west)     | 250  | **360** | 800 | ms   | 3 sequential ops at RTT+15 ms                          |
+| Bucket CAS PUT, same region                       | 15   | 25      | 100 | ms   | p99 tail on object stores is real                      |
+| `stash()` flush-on-write, same region             | 15   | 25      | 100 | ms   | = one CAS PUT                                          |
+| `stash()` async (default opt-out)                 | 0.05 | 0.2     | 1   | ms   | local SQLite write only                                |
+| Cross-region proxy hop                            | —    | 230     | —   | ms   | eu→tokyo; add to the request                           |
+| Node join → serving (`curl \| sh`)                | 20   | 40      | 60  | s    | includes download + service start                      |
+
+## 4. Durability and availability characteristics
+
+> **Measured inputs 2026-07-23** (`p0/P0C-FENCING.md`, `p0/RESULTS.md`):
+>
+> | parameter                                    | predicted | measured                                   |                             |
+> | -------------------------------------------- | --------- | ------------------------------------------ | --------------------------- |
+> | ownership CAS: one winner per epoch          | required  | **holds at 500-way concurrency**, 0 errors | PASS                        |
+> | ownership CAS: epochs strictly monotonic     | required  | **holds**, 2,500 attempts                  | PASS                        |
+> | zombie leakage past an epoch fence           | 0         | **0**                                      | PASS                        |
+> | committed writes lost across a clean handoff | 0         | **0**                                      | PASS                        |
+> | split-brain **without** fencing              | —         | **silent loss, `integrity_check` ok**      | the failure mode to prevent |
+> | CAS acquire latency (GET+PUT, local MinIO)   | —         | **p50 6.0 ms / p99 14.8 ms / max 140 ms**  |                             |
+> | CAS throughput, contended                    | —         | **~700/s** on 2 vCPU vs MinIO              |                             |
+> | restore, 62 MB db / 11 LTX objects           | —         | **1.35 s**                                 | feeds the failover number   |
+
+| parameter                                        | min       | typ       | max            | unit   | conditions                                                                                                                                                                                                     |
+| ------------------------------------------------ | --------- | --------- | -------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Failover: node death → cell served elsewhere** | 30        | **32**    | 60             | s      | lease TTL + restore. **Restore MEASURED at 0.11–2.43 s** across 8 KB–62 MB, so the TTL dominates entirely ⇒ **the failover number is a policy choice, not a physical limit** ([[durable-objects-reliability]]) |
+| Restore time                                     | 0.1       | **1.0**   | 2.5            | s      | **MEASURED**: tracks LTX _chain shape_, not db size — 62 MB in 1.35 s while an 8 KB db took 2.43 s                                                                                                             |
+| Ownership acquire (1 GET + 1 conditional PUT)    | 6         | —         | 140            | ms     | **MEASURED** local MinIO: p50 6.0 / p99 14.8 / max 140. ~50 ms expected against real S3                                                                                                                        |
+| Contended CAS throughput                         | —         | **700**   | —              | /s     | **MEASURED**, 2 vCPU vs local MinIO                                                                                                                                                                            |
+| Exactly-one-writer under contention              | **holds** | **holds** | **holds**      | —      | **MEASURED**: 5,500 contended attempts at up to 500-way, zero violations of one-winner-per-epoch or epoch monotonicity                                                                                         |
+| Self-fence on bucket partition                   | —         | ≤30       | 30             | s      | must stop accepting writes within TTL                                                                                                                                                                          |
+| **RPO, hard kill, sustained writes**             | **0**     | **0**     | **0**          | s      | **MEASURED** to 1,387 rows/s (~390 KB/s): zero rows lost at sync intervals of 1/2/10 s. litestream drains the WAL continuously; `sync-interval` is a polling ceiling, not a batch window                       |
+| RPO, burst shorter than one sync cycle           | 0         | —         | burst duration | s      | **MEASURED**: 200k rows in 0.9 s then killed → all lost. Replication never started, rather than falling behind                                                                                                 |
+| Drain-rate ceiling (where RPO becomes non-zero)  | >1,387    | ?         | ?              | rows/s | **NOT BRACKETED** — the durability cliff is unmeasured                                                                                                                                                         |
+| RPO, flush-on-stash                              | 0         | 0         | 0              | s      | the DO-compatible contract ([[durable-execution-fibers]])                                                                                                                                                      |
+| Data loss, graceful shutdown                     | 0         | 0         | 0              | —      | final sync + lease release                                                                                                                                                                                     |
+| Data loss, SIGKILL + async stash                 | 0         | —         | ≤RPO           | —      | the honest cost of the fast path                                                                                                                                                                               |
+| Committed-write loss, any scenario               | **0**     | **0**     | **0**          | —      | if measurement ever shows otherwise, stop and fix before anything else                                                                                                                                         |
+| Control plane unavailable                        | —         | **0**     | 0              | impact | serving unaffected; deploys degrade to CLI ([[deployments]])                                                                                                                                                   |
+
+## 5. Cost characteristics (derived from §2 — hence the sensitivity)
+
+| parameter                    | min     | typ      | max   | unit   | conditions                                                                                                                                       |
+| ---------------------------- | ------- | -------- | ----- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| $ / resident cell / month    | 0.004   | **0.04** | 0.13  | USD    | 8 GB box at $8, at min/typ/max density                                                                                                           |
+| $ / hibernated cell / month  | 0.00002 | 0.0001   | 0.001 | USD    | bucket storage dominated                                                                                                                         |
+| $ / million activations      | 5       | 10       | 20    | USD    | 1 CAS PUT + ~12 GETs                                                                                                                             |
+| Waker cost (serverless only) | 0.2     | 0.22     | 0.3   | USD/mo | one LIST/min, flat. **Standing fleets need no waker — celld fires its own alarms ([[idle-economics]]); this line applies only to scale-to-zero** |
+| DO equivalent, resident cell | —       | **4.15** | —     | USD/mo | 331,776 GB-s × $12.50/M ([[do-cost-crossover]])                                                                                                  |
+
+### Density sensitivity — why this section is the whole argument
+
+| resident RSS          | cells / 8 GB box | $/cell/mo | ratio vs DO (24/7) | consequence                                         |
+| --------------------- | ---------------- | --------- | ------------------ | --------------------------------------------------- |
+| 3 MB (optimised)      | ~2000            | $0.004    | **~1000×**         | cost argument is overwhelming; pricing anchor rises |
+| **30 MB (predicted)** | **~200**         | **$0.04** | **~100×**          | current published claims hold with margin           |
+| 100 MB (worst case)   | ~60              | $0.13     | ~30×               | still decisive, ~9× conservative claim survives     |
+
+**The reassuring finding: even the worst case wins by ~30×.** The cost thesis in
+[[do-cost-crossover]] is not fragile to density — density changes whether the
+headline is 30× or 1000×, not whether there is one. What density _does_ control
+is how many boxes a customer buys, and therefore what any
+infrastructure-proportional price could ever collect ([[pricing]]).
+
+Note the published "~9×" figure is a _different, deliberately conservative
+scenario_ (100 cells at 8 h/day residency on a box sized for 200) and is not the
+same quantity as this table's 24/7 full-utilisation ratio. Both are honest; keep
+the conditions attached whenever either is quoted.
+
+## 6. Bucket operation characteristics — **added 2026-07-22 (was missing)**
+
+ry: "we haven't yet priced in the S3 costs. presumably there are quite a few S3
+requests?" Correct — activations, node leases and the waker were priced
+([[idle-economics]]), but **steady-state LTX replication was not**, and it is
+the largest bucket line item for an active fleet.
+
+The governing mechanic: LTX is **per-database**, so every writing cell produces
+its own object stream — there is no cross-cell batching. But litestream only
+writes when the DB changed, and it batches within a sync interval. So per-cell
+PUT volume is `min(write rate, 1/sync interval)`.
+
+S3 Standard PUT $5/M, GET $0.40/M; R2 Class A $4.50/M, Class B $0.36/M.
+
+| write cadence                             | PUTs / cell / month | S3 cost / cell / month |
+| ----------------------------------------- | ------------------- | ---------------------- |
+| continuous (10 s sync cap)                | 259,200             | **$1.30**              |
+| every 30 s                                | 86,400              | $0.43                  |
+| every 60 s                                | 43,200              | $0.22                  |
+| every 5 min                               | 8,640               | $0.043                 |
+| hourly                                    | 720                 | $0.0036                |
+| ~100 writes/day (typical agent turn rate) | ~3,000              | **$0.015**             |
+
+Add **1.5× typ / 2× max** for compaction (level rewrites are additional PUTs).
+
+| parameter                                     | min      | typ      | max      | unit   | conditions                                                                                               |
+| --------------------------------------------- | -------- | -------- | -------- | ------ | -------------------------------------------------------------------------------------------------------- |
+| LTX PUT cost / active cell                    | 0.0002   | **0.02** | **2.00** | USD/mo | min = a few writes/day; typ = ~100 syncs/day agent; max = continuous writes at 10 s cadence + compaction |
+| GET cost / activation                         | 0.000005 | 0.00001  | 0.00002  | USD    | ~12 objects                                                                                              |
+| Bucket ops / compute cost ratio, 200-cell box | 0.02     | 0.5      | **50**   | ×      | at min/typ/max write cadence against an $8 box                                                           |
+
+### The number worth remembering
+
+**At roughly a 5-minute write cadence, bucket operations equal the cost of the
+box.** Below that, compute dominates; above it, the bucket does — up to ~50× the
+box cost for a fleet of continuously-writing cells.
+
+### Two consequences
+
+1. **Sync cadence is a cost/durability knob, not just a latency one.** 10 s → 60
+   s cuts PUT spend 6× and raises RPO to 60 s. It belongs next to `linger` as a
+   documented policy.
+2. **flush-on-stash is now a cost decision too.** Every `stash()` becomes a PUT,
+   so a tight-loop stasher is a cost bomb — reinforcing the async opt-out
+   recommended in [[durable-execution-fibers]] on latency grounds alone.
+
+### It does not break the cost thesis — and the reason is structural
+
+**Our write cost is bounded; DO's is not.** Litestream batches into one object
+per sync interval, so per-cell PUT spend caps at ~$2/month no matter how hard
+the cell writes. DO meters **rows written** at $1/M (after 50M/month), which
+grows linearly and without limit.
+
+| workload, 200 resident cells         | ours (box + bucket) | DO (duration + rows) | ratio     |
+| ------------------------------------ | ------------------- | -------------------- | --------- |
+| resident, quiet (blocked on LLM I/O) | $8 + ~$0            | $830                 | **~100×** |
+| ~100 writes/day each                 | $8 + $3             | $830 + ~$0           | ~75×      |
+| 1 row/s each                         | $8 + $260           | $830 + $468          | **~4.8×** |
+| 10 rows/s each                       | $8 + $260           | $830 + $5,130        | ~22×      |
+
+⇒ The advantage is **workload-dependent across a ~25× spread**, and the
+narrowest case is moderate-write (~5×), not the extremes. Every ratio previously
+published in [[do-cost-crossover]] came from the residency-dominated case and
+should carry that condition.
+
+## 7. Throughput and request latency
+
+ry, 2026-07-23: a single node serving a single isolate should be in Deno/Bun
+territory — order 100k RPS — and tail latency bounded around 10 ms. This matters
+less operationally than it does for **credibility**: people benchmark a runtime
+to judge whether it is written competently, and a bad number here poisons
+everything else regardless of how good the durability story is.
+
+**Absolute RPS is meaningless without hardware**, and gets quoted out of context
+forever. So the primary spec is _relative to the reference runtimes measured on
+the same box in the same session_, with the absolute figure reported alongside
+as a footnote.
+
+### Request path being measured
+
+Warm request, cell owned and resident: HTTP parse → owner lookup (in-memory
+hint) → dispatch into the isolate → handler → response. **Zero bucket
+operations** (verified, G2.1). A cell is single-threaded by contract, so
+per-cell throughput is bounded by one core; per-node throughput scales across
+cores with independent cells. The single-threaded contract is **measured, not
+assumed**: 300 concurrent requests (60-way) against one counter cell doing a
+read-modify-write left `n == request count` with zero lost updates — the mpsc-
+serialized JS thread provides DO's input gate by construction (road-crib,
+2026-07-23).
+
+| parameter                                      | min  | typ                  | max    | unit  | conditions                                                 |
+| ---------------------------------------------- | ---- | -------------------- | ------ | ----- | ---------------------------------------------------------- |
+| **Single cell RPS, trivial handler**           | 20k  | **60k**              | 150k   | req/s | one core, HTTP keepalive, 2 vCPU reference box             |
+| **…as a fraction of Deno on the same box**     | 0.5× | **0.8×**             | 1.0×   | —     | **the number that actually gets published**                |
+| …as a fraction of Bun on the same box          | 0.4× | 0.7×                 | 1.0×   | —     |                                                            |
+| Single cell RPS, handler doing one SQLite read | 10k  | 30k                  | 80k    | req/s | WAL, page cache warm                                       |
+| Per-node RPS, N independent cells              | —    | ~cores × single-cell | —      | req/s | should scale near-linearly to core count                   |
+| Dispatch overhead (Rust→V8→Rust, no handler)   | 1    | **5**                | 20     | µs    | the floor our architecture adds over a bare HTTP server    |
+| p50 request latency                            | 20   | **50**               | 200    | µs    | at 50% of max throughput                                   |
+| p99                                            | 0.2  | **1**                | 3      | ms    |                                                            |
+| **p99.9**                                      | 1    | **5**                | **10** | ms    | ry's bound; **GC pauses are the expected cause of misses** |
+| max observed                                   | —    | —                    | 50     | ms    | a single major GC can exceed the p99.9 bound               |
+| SQLite writes/s per cell                       | 100  | 1000                 | 10000  | /s    | local NVMe, WAL mode                                       |
+| LTX replication cadence                        | —    | 10                   | —      | s     | or 16 MB, whichever first                                  |
+| Concurrent activations per node                | 10   | 50                   | 200    | /s    | bounded by bucket GET concurrency                          |
+
+### Why the tail is the hard number
+
+Throughput is mostly a function of not doing anything stupid on the request
+path. **The tail is where a per-cell-isolate design could genuinely lose**: V8
+young-generation scavenges are sub-millisecond, but a major GC in a cell holding
+real agent state can run to tens of milliseconds, and it blocks that cell's
+single thread. With many resident cells, GC pauses are uncorrelated across cells
+— which is good for aggregate p99 and bad for any individual cell's worst case.
+
+⇒ **Report per-cell tail latency, not fleet-aggregate.** Aggregate percentiles
+across thousands of independent isolates would hide exactly the pause that hurts
+a user. This is a measurement-methodology commitment, not just a target.
+
+### Memory is the third published axis — and it is ours to win
+
+deno.com publishes hello-world **RPS, p99 latency, and peak memory**. The third
+is the one where a per-cell-isolate design has something nobody else does.
+
+**Measured on the reference box, 2026-07-23** (bombardier, 50 conns, 15 s,
+loopback), alongside deno.com's published figures:
+
+| runtime    | RPS (here) | RPS (deno.com) | p50    | p99     | idle RSS | **peak RSS** | deno.com peak |
+| ---------- | ---------- | -------------- | ------ | ------- | -------- | ------------ | ------------- |
+| Deno 2.9.3 | 154,237    | 85,600         | 286 µs | 1.10 ms | 47.5 MB  | **58.0 MB**  | 62 MB         |
+| Bun 1.3.14 | 127,244    | 81,900         | 351 µs | 1.09 ms | 36.8 MB  | **46.1 MB**  | 41 MB         |
+| Node 22.14 | 59,194     | 56,300         | 590 µs | 4.03 ms | 46.6 MB  | **69.3 MB**  | 108 MB        |
+
+**Peak RSS reproduces deno.com closely** (Deno 58 vs 62, Bun 46 vs 41), which
+validates the memory methodology. **RPS does not** — ours run ~1.8× high because
+the load generator shares the box and traffic never leaves loopback. So RPS must
+be quoted as a _ratio measured in the same session_, never as an absolute; the
+memory column is directly comparable.
+
+### celld targets
+
+| parameter                                     | min  | typ      | max    | unit | conditions                                                                                                                                                 |
+| --------------------------------------------- | ---- | -------- | ------ | ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Dispatch floor, Rust→V8→Rust                  | —    | **0.14** | —      | µs   | **MEASURED**: 140 ns trivial, 324 ns with a JSON round-trip. 7.1M/s theoretically — **1.4% of the budget for 100k RPS**, so dispatch is not the constraint |
+| Single-cell RPS vs Deno, same box             | 0.5× | **0.8×** | 1.0×   | —    | the publishable number                                                                                                                                     |
+| Idle RSS, celld serving 1 cell                | 30   | **50**   | 80     | MB   | must land between Bun and Deno to be taken seriously                                                                                                       |
+| Peak RSS, 1 cell under hello-world load       | 40   | **60**   | 90     | MB   | vs Deno 58 / Bun 46 measured here                                                                                                                          |
+| **Marginal RSS per additional resident cell** | —    | **1.24** | —      | MB   | **MEASURED** (§2). The axis no single-process runtime has: 100 cells ≈ base + 124 MB, where Deno/Bun/Node need 100 processes                               |
+| p99 latency, single cell                      | 0.5  | **1.5**  | 3      | ms   | vs Deno 1.10 / Bun 1.09 measured here                                                                                                                      |
+| p99.9                                         | 1    | **5**    | **10** | ms   | ry's bound; GC pauses are the expected cause of misses                                                                                                     |
+
+### The claim worth building toward
+
+At one cell, look like Deno on all three axes — that is the entry ticket to
+being taken seriously. At a hundred cells, **base + 124 MB in one process**,
+which is a comparison the other runtimes cannot enter at all: they would need a
+hundred processes and a hundred × ~45 MB.
+
+**Hello-world parity buys credibility; the marginal-cell number is the actual
+product.** Publish both, in that order.
+
+## 9. Control-plane characteristics
+
+| parameter                          | min        | typ                     | max                    | unit   | conditions                                                                           |
+| ---------------------------------- | ---------- | ----------------------- | ---------------------- | ------ | ------------------------------------------------------------------------------------ |
+| Node→CP bytes/hour, idle           | 2          | **6**                   | 50                     | KB     | 30 s keepalive, no deploys, no console open                                          |
+| Node→CP requests/day, idle         | 1          | 1                       | 1,440                  | count  | 1 = persistent connection; 1,440 = 60 s polling fallback                             |
+| Node telemetry required by console | **0**      | **0**                   | 0                      | fields | console renders from the bucket ([[product-shape]]); any non-zero value is a finding |
+| CP→bucket reads                    | —          | per page view           | —                      | —      | must not scale with fleet size                                                       |
+| Impact of CP unreachable: serving  | **0**      | **0**                   | 0                      | —      | hard requirement                                                                     |
+| Impact of CP unreachable: deploys  | —          | degraded to CLI         | —                      | —      | local shim → bucket path                                                             |
+| Impact of CP unreachable: alarms   | —          | 0 (celld fires its own) | late (serverless only) | —      | standing fleet: unaffected; serverless: late, never lost                             |
+| Deploy nudge → all nodes serving   | 1          | 10                      | 60                     | s      | with nudge channel                                                                   |
+| Same, poll-only backstop           | —          | 60                      | 300                    | s      | the cost of losing the CP                                                            |
+| CP credential read of LTX data     | **denied** | **denied**              | denied                 | —      | scoped vending; CP-4                                                                 |
+
+## 8. Notes
+
+1. All values predicted 2026-07-22 with **zero** measured inputs from a running
+   celld; the only measured facts in this wiki are external (DO pricing, npm,
+   the incident record).
+2. The single most valuable measurement is **§2 resident cell RSS** — it needs
+   one box, not a cluster ([[test-cluster]] Phase 0).
+3. Where a measured value lands outside min–max, treat it as falsification:
+   record it in [[test-cluster]], correct the named pages, and note the
+   correction in `wiki/log.md`.
+
+## Sources
+
+Predictions derived from [[do-cost-crossover]], [[idle-economics]],
+[[global-topology]], [[object-storage-cas]], [[durable-execution-fibers]],
+DESIGN.md § Cold start, and ry's 30 MB density estimate (2026-07-22). Nothing
+here is measured.
+
+

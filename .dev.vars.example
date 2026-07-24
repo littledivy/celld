@@ -1,0 +1,4 @@
+GOOGLE_CLIENT_ID=replace-me.apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=replace-me
+SESSION_SECRET=replace-with-at-least-32-random-bytes
+

@@ -1,0 +1,26 @@
+# Private runtime verification
+
+This directory owns Cells Cloud's executable private runtime verification assets.
+
+- `workerd-tests/` contains the Workerd-derived Durable Object conformance corpus.
+- `p0/` contains the deterministic simulator and falsification harnesses.
+- `../wiki/` contains their design, coverage, and results writing.
+- `../raw/` contains the wiki's immutable source material.
+
+The Cells engine remains independently buildable and testable. Its `private-tests` Cargo feature
+contains no private test source; it only allows this repository to inject test modules at compile
+time through explicit environment variables.
+
+Run against the sibling `~/src/cells` checkout:
+
+```console
+deno task test:runtime
+deno task test:sim
+deno task test:private
+```
+
+Set `CELLS_REPO` to test another checkout. Private CI should check out the desired public Cells
+revision beside this repository and set that variable.
+
+The Workerd-derived files retain Apache-2.0 SPDX headers and upstream provenance. They are not
+maintained or endorsed by Cloudflare.

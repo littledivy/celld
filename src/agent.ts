@@ -1,0 +1,276 @@
+/// <reference path="../worker-configuration.d.ts" />
+
+import { sha256 } from "./crypto.ts";
+import { json } from "./http.ts";
+
+const COMMAND_LEASE_MS = 5 * 60 * 1000;
+
+interface AgentPrincipal {
+  instanceId: string;
+  fleetId: string;
+  environmentId: string;
+}
+
+interface DeploymentCommandRow {
+  id: string;
+  script_name: string;
+  version: string;
+  manifest_json: string;
+  pointer_json: string;
+  lease_expires_at: number;
+}
+
+export async function handleAgentRequest(
+  request: Request,
+  env: Env,
+): Promise<Response | null> {
+  const url = new URL(request.url);
+  if (!url.pathname.startsWith("/api/agent/")) return null;
+
+  const principal = await agentPrincipal(request, env);
+  if (!principal) return json({ error: "unauthorized" }, { status: 401 });
+  await env.DB.prepare(
+    "UPDATE instances SET last_seen_at = ? WHERE id = ?",
+  ).bind(Date.now(), principal.instanceId).run();
+
+  if (request.method === "POST" && url.pathname === "/api/agent/heartbeat") {
+    return heartbeat(env, principal);
+  }
+  if (request.method === "POST" && url.pathname === "/api/agent/commands/next") {
+    return nextCommand(request, env, principal);
+  }
+
+  const moduleMatch = url.pathname.match(
+    /^\/api\/agent\/deployments\/([^/]+)\/modules\/([^/]+)$/,
+  );
+  if (request.method === "GET" && moduleMatch) {
+    return deploymentModule(
+      env,
+      principal,
+      decodeURIComponent(moduleMatch[1]),
+      decodeURIComponent(moduleMatch[2]),
+    );
+  }
+
+  const completeMatch = url.pathname.match(/^\/api\/agent\/commands\/([^/]+)\/complete$/);
+  if (request.method === "POST" && completeMatch) {
+    return completeCommand(
+      request,
+      env,
+      principal,
+      decodeURIComponent(completeMatch[1]),
+    );
+  }
+
+  return json({ error: "not_found" }, { status: 404 });
+}
+
+async function agentPrincipal(request: Request, env: Env): Promise<AgentPrincipal | null> {
+  const token = request.headers.get("Authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
+  if (!token) return null;
+  return await env.DB.prepare(
+    `SELECT id AS instanceId, fleet_id AS fleetId, environment_id AS environmentId
+       FROM instances
+      WHERE token_hash = ?`,
+  ).bind(await sha256(token)).first<AgentPrincipal>();
+}
+
+async function heartbeat(env: Env, principal: AgentPrincipal): Promise<Response> {
+  const peers = await env.DB.prepare(
+    `SELECT id, name, platform, version, last_seen_at
+       FROM instances
+      WHERE environment_id = ? AND id != ? AND last_seen_at > ?
+      ORDER BY name, id`,
+  ).bind(
+    principal.environmentId,
+    principal.instanceId,
+    Date.now() - 90_000,
+  ).all<{
+    id: string;
+    name: string | null;
+    platform: string | null;
+    version: string | null;
+    last_seen_at: number;
+  }>();
+  const queued = await env.DB.prepare(
+    `SELECT COUNT(*) AS count
+       FROM deployments
+      WHERE environment_id = ? AND (
+        status = 'queued' OR (status = 'applying' AND lease_expires_at < ?)
+      )`,
+  ).bind(principal.environmentId, Date.now()).first<{ count: number }>();
+  return json({
+    ok: true,
+    instance_id: principal.instanceId,
+    fleet_id: principal.fleetId,
+    environment_id: principal.environmentId,
+    peers: peers.results,
+    queued_commands: queued?.count ?? 0,
+  });
+}
+
+async function nextCommand(
+  request: Request,
+  env: Env,
+  principal: AgentPrincipal,
+): Promise<Response> {
+  const now = Date.now();
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const candidate = await env.DB.prepare(
+      `SELECT id
+         FROM deployments
+        WHERE environment_id = ? AND (
+          status = 'queued' OR (status = 'applying' AND lease_expires_at < ?)
+        )
+        ORDER BY created_at
+        LIMIT 1`,
+    ).bind(principal.environmentId, now).first<{ id: string }>();
+    if (!candidate) return new Response(null, { status: 204 });
+
+    const leaseExpiresAt = now + COMMAND_LEASE_MS;
+    const claimed = await env.DB.prepare(
+      `UPDATE deployments
+          SET status = 'applying', claimed_by_instance_id = ?, started_at = COALESCE(started_at, ?),
+              lease_expires_at = ?, error = NULL
+        WHERE id = ? AND environment_id = ? AND (
+          status = 'queued' OR (status = 'applying' AND lease_expires_at < ?)
+        )`,
+    ).bind(
+      principal.instanceId,
+      now,
+      leaseExpiresAt,
+      candidate.id,
+      principal.environmentId,
+      now,
+    ).run();
+    if (!claimed.meta.changes) continue;
+
+    const deployment = await env.DB.prepare(
+      `SELECT id, script_name, version, manifest_json, pointer_json, lease_expires_at
+         FROM deployments
+        WHERE id = ?`,
+    ).bind(candidate.id).first<DeploymentCommandRow>();
+    if (!deployment) throw new Error(`Claimed deployment ${candidate.id} disappeared`);
+    const modules = await env.DB.prepare(
+      `SELECT id, name, content_type, bytes, sha256
+         FROM deployment_modules
+        WHERE deployment_id = ?
+        ORDER BY name`,
+    ).bind(deployment.id).all<{
+      id: string;
+      name: string;
+      content_type: string | null;
+      bytes: number;
+      sha256: string;
+    }>();
+    const base = new URL(request.url).origin;
+
+    logEvent("deployment_claimed", {
+      deployment_id: deployment.id,
+      instance_id: principal.instanceId,
+      environment_id: principal.environmentId,
+      script_name: deployment.script_name,
+      version: deployment.version,
+      lease_expires_at: deployment.lease_expires_at,
+    });
+    return json({
+      command: {
+        id: deployment.id,
+        type: "deploy",
+        lease_expires_at: deployment.lease_expires_at,
+        deployment: {
+          script_name: deployment.script_name,
+          version: deployment.version,
+          manifest: JSON.parse(deployment.manifest_json),
+          pointer: JSON.parse(deployment.pointer_json),
+          modules: modules.results.map((module) => ({
+            ...module,
+            download_url: `${base}/api/agent/deployments/${
+              encodeURIComponent(deployment.id)
+            }/modules/${encodeURIComponent(module.id)}`,
+          })),
+        },
+      },
+    });
+  }
+  return new Response(null, { status: 204 });
+}
+
+async function deploymentModule(
+  env: Env,
+  principal: AgentPrincipal,
+  deploymentId: string,
+  moduleId: string,
+): Promise<Response> {
+  const module = await env.DB.prepare(
+    `SELECT deployment_modules.artifact_key, deployment_modules.content_type,
+            deployment_modules.sha256, deployment_modules.bytes
+       FROM deployment_modules
+       JOIN deployments ON deployments.id = deployment_modules.deployment_id
+      WHERE deployment_modules.id = ? AND deployments.id = ?
+        AND deployments.environment_id = ?`,
+  ).bind(moduleId, deploymentId, principal.environmentId).first<{
+    artifact_key: string;
+    content_type: string | null;
+    sha256: string;
+    bytes: number;
+  }>();
+  if (!module) return json({ error: "not_found" }, { status: 404 });
+  const object = await env.ARTIFACTS.get(module.artifact_key);
+  if (!object) return json({ error: "artifact_missing" }, { status: 502 });
+  const headers = new Headers({
+    "Cache-Control": "private, max-age=60",
+    "Content-Length": String(module.bytes),
+    "ETag": `"${module.sha256}"`,
+  });
+  headers.set("Content-Type", module.content_type ?? "application/octet-stream");
+  return new Response(object.body, { headers });
+}
+
+async function completeCommand(
+  request: Request,
+  env: Env,
+  principal: AgentPrincipal,
+  deploymentId: string,
+): Promise<Response> {
+  let body: { success?: unknown; error?: unknown };
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "invalid_json" }, { status: 400 });
+  }
+  if (typeof body.success !== "boolean") {
+    return json({ error: "invalid_result" }, { status: 400 });
+  }
+  const error = typeof body.error === "string" ? body.error.slice(0, 2_000) : null;
+  const now = Date.now();
+  const result = await env.DB.prepare(
+    `UPDATE deployments
+        SET status = ?, completed_at = ?, lease_expires_at = NULL, error = ?
+      WHERE id = ? AND environment_id = ? AND claimed_by_instance_id = ?
+        AND status = 'applying'`,
+  ).bind(
+    body.success ? "deployed" : "failed",
+    now,
+    body.success ? null : error ?? "celld reported deployment failure",
+    deploymentId,
+    principal.environmentId,
+    principal.instanceId,
+  ).run();
+  if (!result.meta.changes) {
+    return json({ error: "command_not_claimed" }, { status: 409 });
+  }
+  logEvent("deployment_completed", {
+    deployment_id: deploymentId,
+    instance_id: principal.instanceId,
+    environment_id: principal.environmentId,
+    success: body.success,
+    error: body.success ? null : error,
+    completed_at: now,
+  });
+  return json({ ok: true, status: body.success ? "deployed" : "failed" });
+}
+
+function logEvent(event: string, fields: Record<string, unknown>): void {
+  console.log(JSON.stringify({ event, ...fields }));
+}

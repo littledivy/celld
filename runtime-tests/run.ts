@@ -1,0 +1,83 @@
+const runtimeRoot = decodeURIComponent(new URL(".", import.meta.url).pathname).replace(/\/$/, "");
+const cellsRepo = Deno.env.get("CELLS_REPO") ??
+  decodeURIComponent(new URL("../../cells/", import.meta.url).pathname).replace(/\/$/, "");
+
+const privateTestEnv = {
+  ...Deno.env.toObject(),
+  CELLS_PRIVATE_ACTOR_CACHE_TESTS: `${runtimeRoot}/workerd-tests/cpp-ports/actor_cache.rs`,
+  CELLS_PRIVATE_ACTOR_SQLITE_TESTS: `${runtimeRoot}/workerd-tests/cpp-ports/actor_sqlite.rs`,
+  CELLS_PRIVATE_SQLITE_KV_TESTS: `${runtimeRoot}/workerd-tests/cpp-ports/sqlite_kv.rs`,
+  CELLS_PRIVATE_JS_RUNTIME_TESTS: `${runtimeRoot}/workerd-tests/js/actor_sqlite_runtime.rs`,
+};
+
+async function run(
+  command: string,
+  args: string[],
+  options: { cwd?: string; env?: Record<string, string> } = {},
+) {
+  const child = new Deno.Command(command, {
+    args,
+    cwd: options.cwd,
+    env: options.env,
+    stdin: "inherit",
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  const status = await child.spawn().status;
+  if (!status.success) Deno.exit(status.code);
+}
+
+async function conformance() {
+  await run(
+    "cargo",
+    ["test", "-p", "celld", "--features", "private-tests", "--locked"],
+    { cwd: cellsRepo, env: privateTestEnv },
+  );
+  await run(
+    "cargo",
+    [
+      "clippy",
+      "-p",
+      "celld",
+      "--all-targets",
+      "--features",
+      "private-tests",
+      "--locked",
+      "--",
+      "-D",
+      "warnings",
+      "-A",
+      "dead-code",
+      "-A",
+      "clippy::too_many_arguments",
+    ],
+    { cwd: cellsRepo, env: privateTestEnv },
+  );
+}
+
+async function simulator(deep: boolean) {
+  const parameters = deep ? ["100000", "5", "300"] : ["1000", "5", "300"];
+  await run("cargo", [
+    "run",
+    "--manifest-path",
+    `${runtimeRoot}/p0/p0f/Cargo.toml`,
+    "--release",
+    "--",
+    ...parameters,
+  ]);
+}
+
+const mode = Deno.args[0] ?? "all";
+if (mode === "conformance") {
+  await conformance();
+} else if (mode === "sim") {
+  await simulator(false);
+} else if (mode === "sim:deep") {
+  await simulator(true);
+} else if (mode === "all") {
+  await conformance();
+  await simulator(false);
+} else {
+  console.error(`unknown runtime-test mode: ${mode}`);
+  Deno.exit(2);
+}

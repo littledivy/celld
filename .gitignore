@@ -1,0 +1,8 @@
+.dev.vars
+.prod.vars
+.deno/
+.wrangler/
+**/.vite/
+landing/dist/
+node_modules/
+target/

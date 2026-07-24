@@ -1,0 +1,44 @@
+{
+  "nodeModulesDir": "auto",
+  "fmt": {
+    "exclude": [
+      "landing",
+      "raw",
+      "runtime-tests/p0",
+      "runtime-tests/workerd-tests",
+      "wiki",
+      "worker-configuration.d.ts"
+    ],
+    "lineWidth": 100,
+    "semiColons": true,
+    "singleQuote": false
+  },
+  "lint": {
+    "exclude": [
+      "landing",
+      "raw",
+      "runtime-tests/p0",
+      "runtime-tests/workerd-tests",
+      "wiki",
+      "worker-configuration.d.ts"
+    ],
+    "rules": {
+      "tags": ["recommended"]
+    }
+  },
+  "tasks": {
+    "wrangler": "deno run -A npm:wrangler@4.113.0",
+    "types": "deno task wrangler types",
+    "build:landing": "deno task --cwd landing build",
+    "dev": "deno task --cwd landing dev",
+    "check": "deno fmt --check && deno lint && deno check src/index.ts tests/auth_test.ts runtime-tests/run.ts",
+    "test": "deno test",
+    "test:runtime": "deno run -A runtime-tests/run.ts conformance",
+    "test:sim": "deno run -A runtime-tests/run.ts sim",
+    "test:sim:deep": "deno run -A runtime-tests/run.ts sim:deep",
+    "test:private": "deno run -A runtime-tests/run.ts all",
+    "db:migrate:local": "deno task wrangler d1 migrations apply cells-cloud --local --persist-to landing/.wrangler/state",
+    "db:migrate:remote": "deno task wrangler d1 migrations apply cells-cloud --remote",
+    "deploy": "deno task build:landing && deno task wrangler deploy --config landing/dist/celld_dev/wrangler.json"
+  }
+}

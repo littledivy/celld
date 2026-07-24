@@ -1,0 +1,17 @@
+[Unit]
+Description=celld end-to-end demonstration node
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=exedev
+WorkingDirectory=/home/exedev
+EnvironmentFile=/home/exedev/.config/celld/runtime.env
+ExecStart=/home/exedev/.local/bin/celld
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

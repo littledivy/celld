@@ -1,0 +1,51 @@
+import assert from "node:assert/strict";
+import { signPayload, verifyPayload } from "../src/crypto.ts";
+import { normalizeReturnTo, parseCookies } from "../src/http.ts";
+import { normalizeEnvironment } from "../src/validation.ts";
+
+Deno.test("signed OAuth payload round trips", async () => {
+  const payload = {
+    kind: "oauth",
+    exp: 2_000,
+    state: "state",
+    verifier: "verifier",
+    returnTo: "/fleets",
+  } as const;
+  const value = await signPayload(payload, "a".repeat(32));
+  assert.deepEqual(
+    await verifyPayload(value, "a".repeat(32), "oauth", 1_000),
+    payload,
+  );
+});
+
+Deno.test("signed payload rejects tampering, wrong purpose, and expiry", async () => {
+  const secret = "b".repeat(32);
+  const value = await signPayload({ kind: "oauth", exp: 2_000 }, secret);
+
+  assert.equal(await verifyPayload(`${value}x`, secret, "oauth", 1_000), null);
+  assert.equal(await verifyPayload(value, secret, "session", 1_000), null);
+  assert.equal(await verifyPayload(value, secret, "oauth", 2_000), null);
+});
+
+Deno.test("return paths cannot become open redirects", () => {
+  assert.equal(normalizeReturnTo("/fleets/one"), "/fleets/one");
+  assert.equal(normalizeReturnTo("//evil.example"), "/");
+  assert.equal(normalizeReturnTo("/\\evil.example"), "/");
+  assert.equal(normalizeReturnTo("https://evil.example"), "/");
+  assert.equal(normalizeReturnTo(null), "/");
+});
+
+Deno.test("cookies retain equals signs in values", () => {
+  const cookies = parseCookies("one=first; token=a=b=c; empty=");
+  assert.equal(cookies.get("one"), "first");
+  assert.equal(cookies.get("token"), "a=b=c");
+  assert.equal(cookies.get("empty"), "");
+});
+
+Deno.test("activation environments default to prod and reject unsafe slugs", () => {
+  assert.equal(normalizeEnvironment(undefined), "prod");
+  assert.equal(normalizeEnvironment("staging-2"), "staging-2");
+  assert.equal(normalizeEnvironment("Production"), null);
+  assert.equal(normalizeEnvironment("../prod"), null);
+  assert.equal(normalizeEnvironment("a".repeat(33)), null);
+});

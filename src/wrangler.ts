@@ -1,0 +1,523 @@
+/// <reference path="../worker-configuration.d.ts" />
+
+import { type DeployPrincipal, deployPrincipal, unauthorized } from "./deploy_auth.ts";
+import { json } from "./http.ts";
+
+const MAX_MODULES = 64;
+const MAX_MODULE_BYTES = 25 * 1024 * 1024;
+
+interface UploadModule {
+  name: string;
+  contentType: string | null;
+  bytes: Uint8Array;
+  sha256: string;
+}
+
+interface EnvironmentRow {
+  id: string;
+  fleet_id: string;
+  slug: string;
+}
+
+interface DeploymentRow {
+  id: string;
+  version: string;
+  status: string;
+  created_at: number;
+}
+
+export async function handleWranglerRequest(
+  request: Request,
+  env: Env,
+): Promise<Response | null> {
+  const url = new URL(request.url);
+  if (!url.pathname.startsWith("/client/v4/")) return null;
+
+  const principal = await deployPrincipal(request, env);
+  if (!principal) return unauthorized();
+
+  if (request.method === "GET" && url.pathname === "/client/v4/memberships") {
+    return memberships(env, principal);
+  }
+
+  const accountMatch = url.pathname.match(/^\/client\/v4\/accounts\/([^/]+)(\/.*)?$/);
+  if (!accountMatch) return wranglerUnknown(request);
+  const environment = await environmentForAccount(
+    decodeURIComponent(accountMatch[1]),
+    principal,
+    env,
+  );
+  if (!environment) return cloudflareError(1001, "Environment not found", 404);
+  const suffix = accountMatch[2] ?? "/";
+
+  const uploadMatch = suffix.match(/^\/workers\/scripts\/([^/]+)(?:\/versions)?$/);
+  if (
+    uploadMatch &&
+    (request.method === "PUT" || request.method === "POST")
+  ) {
+    return uploadScript(
+      request,
+      env,
+      principal,
+      environment,
+      decodeURIComponent(uploadMatch[1]),
+    );
+  }
+
+  const scriptMatch = suffix.match(/^\/workers\/scripts\/([^/]+)$/);
+  if (scriptMatch && request.method === "GET") {
+    return getScript(env, environment.id, decodeURIComponent(scriptMatch[1]));
+  }
+
+  const serviceMatch = suffix.match(/^\/workers\/services\/([^/]+)$/);
+  if (serviceMatch && request.method === "GET") {
+    return getService(env, environment.id, decodeURIComponent(serviceMatch[1]));
+  }
+
+  const deploymentsMatch = suffix.match(/^\/workers\/scripts\/([^/]+)\/deployments$/);
+  if (deploymentsMatch && request.method === "GET") {
+    return listDeployments(env, environment.id, decodeURIComponent(deploymentsMatch[1]));
+  }
+  if (deploymentsMatch && request.method === "POST") {
+    const scriptName = decodeURIComponent(deploymentsMatch[1]);
+    const deployment = await latestDeployment(env, environment.id, scriptName);
+    return envelope(
+      deployment
+        ? {
+          id: deployment.id,
+          source: "api",
+          strategy: "percentage",
+          versions: [{ version_id: deployment.id, percentage: 100 }],
+          annotations: { "cells/status": deployment.status },
+        }
+        : {},
+    );
+  }
+
+  if (request.method === "GET" && suffix === "/workers/scripts") {
+    return envelope([]);
+  }
+  if (
+    request.method === "GET" &&
+    /^\/workers\/scripts\/[^/]+\/(?:secrets|settings)$/.test(suffix)
+  ) {
+    return envelope(suffix.endsWith("/secrets") ? [] : {});
+  }
+  if (
+    request.method === "GET" &&
+    (suffix === "/workers/subdomain" || /^\/workers\/scripts\/[^/]+\/subdomain$/.test(suffix))
+  ) {
+    return envelope({ subdomain: "celld" });
+  }
+  if (
+    request.method === "POST" &&
+    /^\/workers\/scripts\/[^/]+\/subdomain$/.test(suffix)
+  ) {
+    return envelope({ subdomain: "celld" });
+  }
+  if (
+    request.method === "PATCH" &&
+    /^\/workers\/scripts\/[^/]+\/script-settings$/.test(suffix)
+  ) {
+    return envelope({});
+  }
+
+  return wranglerUnknown(request);
+}
+
+async function memberships(env: Env, principal: DeployPrincipal): Promise<Response> {
+  const rows = await env.DB.prepare(
+    `SELECT environments.id, environments.slug, fleets.name AS fleet_name
+       FROM environments
+       JOIN fleets ON fleets.id = environments.fleet_id
+      WHERE environments.fleet_id = ?
+      ORDER BY environments.slug`,
+  ).bind(principal.fleetId).all<{
+    id: string;
+    slug: string;
+    fleet_name: string;
+  }>();
+  return envelope(rows.results.map((row) => ({
+    id: `membership-${row.id}`,
+    account: {
+      id: row.id,
+      name: `${row.fleet_name} / ${row.slug}`,
+    },
+  })));
+}
+
+async function uploadScript(
+  request: Request,
+  env: Env,
+  principal: DeployPrincipal,
+  environment: EnvironmentRow,
+  scriptName: string,
+): Promise<Response> {
+  if (!validScriptName(scriptName)) {
+    return cloudflareError(1002, "Invalid script name", 400);
+  }
+  const parsed = await parseUpload(request);
+  if (parsed instanceof Response) return parsed;
+  const { metadata, modules } = parsed;
+  if (!modules.length) return cloudflareError(1003, "No modules uploaded", 400);
+  const mainModule = typeof metadata.main_module === "string" ? metadata.main_module : "";
+  if (!mainModule || !modules.some((module) => module.name === mainModule)) {
+    return cloudflareError(1010, "Main module is missing from the upload", 400);
+  }
+
+  const version = await deploymentVersion(metadata, modules);
+  const existing = await env.DB.prepare(
+    `SELECT id, version, status, created_at
+       FROM deployments
+      WHERE environment_id = ? AND script_name = ? AND version = ?`,
+  ).bind(environment.id, scriptName, version).first<DeploymentRow>();
+  if (existing) return uploadEnvelope(existing, metadata);
+
+  const deploymentId = crypto.randomUUID();
+  const prefix = `deploy/${scriptName}/${version}`;
+  const doClasses = durableObjectClasses(metadata);
+  const sqliteClasses = sqliteObjectClasses(metadata);
+  const manifest = {
+    version,
+    script_name: scriptName,
+    main_module: mainModule,
+    do_classes: doClasses,
+    sqlite_classes: sqliteClasses,
+    modules: modules.map((module) => ({
+      name: module.name,
+      bytes: module.bytes.byteLength,
+      sha256: module.sha256.slice(0, 16),
+    })),
+    raw_metadata: metadata,
+  };
+  const pointer = {
+    version,
+    prefix,
+    rollout: { percent: 100 },
+  };
+  const now = Date.now();
+  const moduleRows: Array<{
+    id: string;
+    artifactKey: string;
+    module: UploadModule;
+  }> = [];
+
+  for (const module of modules) {
+    const id = crypto.randomUUID();
+    const artifactKey =
+      `fleets/${principal.fleetId}/environments/${environment.id}/deployments/${deploymentId}/${id}`;
+    await env.ARTIFACTS.put(artifactKey, module.bytes, {
+      httpMetadata: module.contentType ? { contentType: module.contentType } : undefined,
+      customMetadata: {
+        deploymentId,
+        moduleName: module.name,
+        sha256: module.sha256,
+      },
+    });
+    moduleRows.push({ id, artifactKey, module });
+  }
+
+  try {
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO deployments (
+           id, environment_id, created_by_user_id, script_name, version, status,
+           manifest_json, pointer_json, wrangler_metadata_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`,
+      ).bind(
+        deploymentId,
+        environment.id,
+        principal.userId,
+        scriptName,
+        version,
+        JSON.stringify(manifest),
+        JSON.stringify(pointer),
+        JSON.stringify(metadata),
+        now,
+      ),
+      ...moduleRows.map(({ id, artifactKey, module }) =>
+        env.DB.prepare(
+          `INSERT INTO deployment_modules (
+             id, deployment_id, name, content_type, artifact_key, bytes, sha256
+           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).bind(
+          id,
+          deploymentId,
+          module.name,
+          module.contentType,
+          artifactKey,
+          module.bytes.byteLength,
+          module.sha256,
+        )
+      ),
+    ]);
+  } catch (error) {
+    await Promise.all(moduleRows.map(({ artifactKey }) => env.ARTIFACTS.delete(artifactKey)));
+    throw error;
+  }
+
+  logEvent("deployment_queued", {
+    deployment_id: deploymentId,
+    fleet_id: principal.fleetId,
+    environment_id: environment.id,
+    environment: environment.slug,
+    script_name: scriptName,
+    version,
+    modules: modules.length,
+    bytes: modules.reduce((sum, module) => sum + module.bytes.byteLength, 0),
+  });
+
+  return uploadEnvelope({
+    id: deploymentId,
+    version,
+    status: "queued",
+    created_at: now,
+  }, metadata);
+}
+
+async function parseUpload(
+  request: Request,
+): Promise<{ metadata: Record<string, unknown>; modules: UploadModule[] } | Response> {
+  if (!request.headers.get("Content-Type")?.toLowerCase().startsWith("multipart/form-data")) {
+    return cloudflareError(1004, "Expected multipart/form-data", 400);
+  }
+  let form: FormData;
+  try {
+    form = await request.formData();
+  } catch {
+    return cloudflareError(1005, "Invalid multipart upload", 400);
+  }
+
+  const metadataPart = form.get("metadata");
+  if (metadataPart === null) return cloudflareError(1006, "Missing metadata", 400);
+  let metadataText: string;
+  if (typeof metadataPart === "string") {
+    metadataText = metadataPart;
+  } else {
+    metadataText = await metadataPart.text();
+  }
+  let metadata: Record<string, unknown>;
+  try {
+    const value = JSON.parse(metadataText);
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error();
+    metadata = value;
+  } catch {
+    return cloudflareError(1007, "Invalid metadata JSON", 400);
+  }
+
+  const modules: UploadModule[] = [];
+  const moduleNames = new Set<string>();
+  let totalBytes = 0;
+  for (const [field, value] of form.entries()) {
+    if (field === "metadata" || typeof value === "string") continue;
+    const name = value.name || field;
+    if (!validModuleName(name)) return cloudflareError(1008, "Invalid module name", 400);
+    if (moduleNames.has(name)) return cloudflareError(1011, "Duplicate module name", 400);
+    moduleNames.add(name);
+    const bytes = new Uint8Array(await value.arrayBuffer());
+    totalBytes += bytes.byteLength;
+    if (modules.length >= MAX_MODULES || totalBytes > MAX_MODULE_BYTES) {
+      return cloudflareError(1009, "Deployment is too large", 413);
+    }
+    modules.push({
+      name,
+      contentType: value.type || null,
+      bytes,
+      sha256: await sha256Hex(bytes),
+    });
+  }
+  return { metadata, modules };
+}
+
+async function getScript(
+  env: Env,
+  environmentId: string,
+  scriptName: string,
+): Promise<Response> {
+  const deployment = await latestDeployment(env, environmentId, scriptName);
+  if (!deployment) return cloudflareError(10090, "Worker not found", 404);
+  return envelope({
+    id: scriptName,
+    etag: deployment.version,
+    handlers: ["fetch"],
+    last_deployed_from: "api",
+  });
+}
+
+async function getService(
+  env: Env,
+  environmentId: string,
+  scriptName: string,
+): Promise<Response> {
+  const deployment = await latestDeployment(env, environmentId, scriptName);
+  return envelope({
+    id: scriptName,
+    default_environment: {
+      environment: "production",
+      script: {
+        id: scriptName,
+        tag: deployment?.version ?? "",
+        etag: deployment?.version ?? "",
+        handlers: ["fetch"],
+        migration_tag: "",
+        last_deployed_from: "api",
+      },
+    },
+  });
+}
+
+async function listDeployments(
+  env: Env,
+  environmentId: string,
+  scriptName: string,
+): Promise<Response> {
+  const rows = await env.DB.prepare(
+    `SELECT id, version, status, created_at
+       FROM deployments
+      WHERE environment_id = ? AND script_name = ?
+      ORDER BY created_at DESC
+      LIMIT 20`,
+  ).bind(environmentId, scriptName).all<DeploymentRow>();
+  return envelope({
+    deployments: rows.results.map((row) => ({
+      id: row.id,
+      source: "api",
+      strategy: "percentage",
+      created_on: new Date(row.created_at).toISOString(),
+      versions: [{ version_id: row.id, percentage: 100 }],
+      annotations: { "cells/status": row.status },
+    })),
+  });
+}
+
+async function latestDeployment(
+  env: Env,
+  environmentId: string,
+  scriptName: string,
+): Promise<DeploymentRow | null> {
+  return await env.DB.prepare(
+    `SELECT id, version, status, created_at
+       FROM deployments
+      WHERE environment_id = ? AND script_name = ?
+      ORDER BY created_at DESC
+      LIMIT 1`,
+  ).bind(environmentId, scriptName).first<DeploymentRow>();
+}
+
+async function environmentForAccount(
+  id: string,
+  principal: DeployPrincipal,
+  env: Env,
+): Promise<EnvironmentRow | null> {
+  return await env.DB.prepare(
+    `SELECT id, fleet_id, slug
+       FROM environments
+      WHERE id = ? AND fleet_id = ?`,
+  ).bind(id, principal.fleetId).first<EnvironmentRow>();
+}
+
+function durableObjectClasses(metadata: Record<string, unknown>): string[] {
+  const bindings = Array.isArray(metadata.bindings) ? metadata.bindings : [];
+  return bindings.flatMap((binding) => {
+    if (
+      binding && typeof binding === "object" &&
+      (binding as Record<string, unknown>).type === "durable_object_namespace" &&
+      typeof (binding as Record<string, unknown>).class_name === "string"
+    ) {
+      return [(binding as Record<string, unknown>).class_name as string];
+    }
+    return [];
+  });
+}
+
+function sqliteObjectClasses(metadata: Record<string, unknown>): string[] {
+  const migrations = metadata.migrations;
+  if (!migrations || typeof migrations !== "object") return [];
+  const steps = (migrations as Record<string, unknown>).steps;
+  if (!Array.isArray(steps)) return [];
+  return steps.flatMap((step) => {
+    if (!step || typeof step !== "object") return [];
+    const classes = (step as Record<string, unknown>).new_sqlite_classes;
+    return Array.isArray(classes)
+      ? classes.filter((value): value is string => typeof value === "string")
+      : [];
+  });
+}
+
+async function deploymentVersion(
+  metadata: Record<string, unknown>,
+  modules: UploadModule[],
+): Promise<string> {
+  const encoder = new TextEncoder();
+  const chunks: Uint8Array[] = [];
+  for (const module of [...modules].sort((left, right) => left.name.localeCompare(right.name))) {
+    chunks.push(encoder.encode(module.name), new Uint8Array([0]), module.bytes);
+  }
+  chunks.push(encoder.encode(JSON.stringify(metadata)));
+  const length = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  const combined = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return (await sha256Hex(combined)).slice(0, 16);
+}
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function uploadEnvelope(deployment: DeploymentRow, metadata: Record<string, unknown>): Response {
+  return envelope({
+    id: deployment.id,
+    number: 1,
+    etag: deployment.version,
+    deployment_id: deployment.id,
+    metadata: { has_preview: false, cells_status: deployment.status },
+    resources: { script: { etag: deployment.version }, bindings: [] },
+    tag: metadata.migrations && typeof metadata.migrations === "object"
+      ? (metadata.migrations as Record<string, unknown>).new_tag ?? null
+      : null,
+    startup_time_ms: 1,
+    available_on_subdomain: false,
+    handlers: ["fetch"],
+  });
+}
+
+function validScriptName(value: string): boolean {
+  return /^[a-z0-9][a-z0-9_-]{0,62}$/.test(value);
+}
+
+function validModuleName(value: string): boolean {
+  return value.length > 0 && value.length <= 240 && !value.includes("\\") &&
+    !value.startsWith("/") && !value.split("/").includes("..");
+}
+
+function wranglerUnknown(request: Request): Response {
+  const url = new URL(request.url);
+  logEvent("wrangler_unknown_request", {
+    method: request.method,
+    pathname: url.pathname,
+    user_agent: request.headers.get("User-Agent"),
+  });
+  return envelope({});
+}
+
+function envelope(result: unknown, init: ResponseInit = {}): Response {
+  return json({ success: true, errors: [], messages: [], result }, init);
+}
+
+function cloudflareError(code: number, message: string, status: number): Response {
+  return json({
+    success: false,
+    errors: [{ code, message }],
+    messages: [],
+    result: null,
+  }, { status });
+}
+
+function logEvent(event: string, fields: Record<string, unknown>): void {
+  console.log(JSON.stringify({ event, ...fields }));
+}

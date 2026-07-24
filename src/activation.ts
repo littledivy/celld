@@ -1,0 +1,442 @@
+/// <reference path="../worker-configuration.d.ts" />
+
+import type { SessionUser } from "./auth.ts";
+import { randomToken, sha256, signPayload } from "./crypto.ts";
+import { json } from "./http.ts";
+import { normalizeEnvironment } from "./validation.ts";
+
+const CLAIM_TTL_MS = 10 * 60 * 1000;
+const POLL_INTERVAL_SECONDS = 2;
+const INSTANCE_TOKEN_TTL_MS = 10 * 365 * 24 * 60 * 60 * 1000;
+const INSTANCE_ID_PATTERN = /^[A-Za-z0-9_-]{8,100}$/;
+
+interface CreateClaimBody {
+  instance_id?: unknown;
+  instance_name?: unknown;
+  environment?: unknown;
+  version?: unknown;
+  platform?: unknown;
+}
+
+interface PollClaimBody {
+  device_code?: unknown;
+}
+
+interface ClaimRow {
+  id: string;
+  instance_id: string;
+  instance_name: string | null;
+  requested_environment: string;
+  version: string | null;
+  platform: string | null;
+  status: "pending" | "approved" | "consumed";
+  user_id: string | null;
+  fleet_id: string | null;
+  environment_id: string | null;
+  expires_at: number;
+  approved_at: number | null;
+}
+
+export interface BrowserClaim {
+  browserCode: string;
+  instanceId: string;
+  instanceName: string | null;
+  requestedEnvironment: string;
+  version: string | null;
+  platform: string | null;
+  status: "pending" | "approved" | "consumed";
+  expiresAt: number;
+}
+
+export interface FleetSummary {
+  id: string;
+  name: string;
+  apiTokenVersion: number;
+  environments: Array<{
+    id: string;
+    slug: string;
+    instances: Array<{
+      id: string;
+      name: string | null;
+      version: string | null;
+      platform: string | null;
+      connectedAt: number;
+      lastSeenAt: number;
+    }>;
+    deployments: Array<{
+      id: string;
+      scriptName: string;
+      version: string;
+      status: string;
+      createdAt: number;
+      completedAt: number | null;
+      error: string | null;
+    }>;
+  }>;
+}
+
+interface InstanceTokenPayload {
+  kind: "instance";
+  exp: number;
+  instanceId: string;
+  fleetId: string;
+  environmentId: string;
+}
+
+export async function createInstanceClaim(request: Request, env: Env): Promise<Response> {
+  const body = await readJson<CreateClaimBody>(request);
+  if (!body) return json({ error: "invalid_json" }, { status: 400 });
+
+  const instanceId = stringValue(body.instance_id, 100);
+  const instanceName = optionalString(body.instance_name, 80);
+  const environment = normalizeEnvironment(body.environment);
+  const version = optionalString(body.version, 40);
+  const platform = optionalString(body.platform, 80);
+
+  if (!instanceId || !INSTANCE_ID_PATTERN.test(instanceId)) {
+    return json({ error: "invalid_instance_id" }, { status: 400 });
+  }
+  if (!environment) return json({ error: "invalid_environment" }, { status: 400 });
+
+  const now = Date.now();
+  const id = crypto.randomUUID();
+  const deviceCode = randomToken(32);
+  const browserCode = randomToken(18);
+  const expiresAt = now + CLAIM_TTL_MS;
+
+  await env.DB.prepare(
+    `INSERT INTO instance_claims (
+       id, device_code_hash, browser_code_hash, instance_id, instance_name,
+       requested_environment, version, platform, status, created_at, expires_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+  ).bind(
+    id,
+    await sha256(deviceCode),
+    await sha256(browserCode),
+    instanceId,
+    instanceName,
+    environment,
+    version,
+    platform,
+    now,
+    expiresAt,
+  ).run();
+
+  const verificationUrl = new URL("/control/connect", request.url);
+  verificationUrl.searchParams.set("code", browserCode);
+  logEvent("instance_claim_created", {
+    claim_id: id,
+    instance_id: instanceId,
+    environment,
+    expires_at: expiresAt,
+  });
+
+  return json({
+    device_code: deviceCode,
+    verification_uri: new URL("/control/connect", request.url).toString(),
+    verification_uri_complete: verificationUrl.toString(),
+    expires_in: CLAIM_TTL_MS / 1000,
+    interval: POLL_INTERVAL_SECONDS,
+  }, { status: 201 });
+}
+
+export async function pollInstanceClaim(request: Request, env: Env): Promise<Response> {
+  const body = await readJson<PollClaimBody>(request);
+  const deviceCode = body && stringValue(body.device_code, 100);
+  if (!deviceCode) return json({ error: "invalid_device_code" }, { status: 400 });
+
+  const claim = await env.DB.prepare(
+    `SELECT id, instance_id, instance_name, requested_environment, version, platform,
+            status, user_id, fleet_id, environment_id, expires_at, approved_at
+       FROM instance_claims
+      WHERE device_code_hash = ?`,
+  ).bind(await sha256(deviceCode)).first<ClaimRow>();
+
+  if (!claim) return json({ error: "invalid_device_code" }, { status: 404 });
+  if (claim.expires_at <= Date.now() && claim.status === "pending") {
+    return json({ status: "expired" }, { status: 410 });
+  }
+  if (claim.status === "pending") {
+    return json({ status: "pending", interval: POLL_INTERVAL_SECONDS });
+  }
+  if (
+    !claim.user_id || !claim.fleet_id || !claim.environment_id || !claim.approved_at
+  ) {
+    throw new Error(`Approved claim ${claim.id} is missing ownership`);
+  }
+
+  const token = await instanceToken(claim, env.SESSION_SECRET);
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO instances (
+         id, fleet_id, environment_id, name, version, platform, token_hash,
+         created_at, connected_at, last_seen_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         fleet_id = excluded.fleet_id,
+         environment_id = excluded.environment_id,
+         name = excluded.name,
+         version = excluded.version,
+         platform = excluded.platform,
+         token_hash = excluded.token_hash,
+         connected_at = excluded.connected_at,
+         last_seen_at = excluded.last_seen_at`,
+    ).bind(
+      claim.instance_id,
+      claim.fleet_id,
+      claim.environment_id,
+      claim.instance_name,
+      claim.version,
+      claim.platform,
+      await sha256(token),
+      claim.approved_at,
+      now,
+      now,
+    ),
+    env.DB.prepare(
+      `UPDATE instance_claims
+          SET status = 'consumed', consumed_at = COALESCE(consumed_at, ?)
+        WHERE id = ?`,
+    ).bind(now, claim.id),
+  ]);
+
+  logEvent("instance_claim_consumed", {
+    claim_id: claim.id,
+    instance_id: claim.instance_id,
+    fleet_id: claim.fleet_id,
+    environment_id: claim.environment_id,
+  });
+
+  return json({
+    status: "connected",
+    instance_token: token,
+    instance_id: claim.instance_id,
+    fleet_id: claim.fleet_id,
+    environment_id: claim.environment_id,
+  });
+}
+
+export async function browserClaim(
+  code: string | null,
+  env: Env,
+): Promise<BrowserClaim | null> {
+  if (!code || code.length > 100) return null;
+  const row = await env.DB.prepare(
+    `SELECT instance_id, instance_name, requested_environment, version, platform,
+            status, expires_at
+       FROM instance_claims
+      WHERE browser_code_hash = ?`,
+  ).bind(await sha256(code)).first<{
+    instance_id: string;
+    instance_name: string | null;
+    requested_environment: string;
+    version: string | null;
+    platform: string | null;
+    status: "pending" | "approved" | "consumed";
+    expires_at: number;
+  }>();
+  if (!row) return null;
+  return {
+    browserCode: code,
+    instanceId: row.instance_id,
+    instanceName: row.instance_name,
+    requestedEnvironment: row.requested_environment,
+    version: row.version,
+    platform: row.platform,
+    status: row.status,
+    expiresAt: row.expires_at,
+  };
+}
+
+export async function approveInstanceClaim(
+  request: Request,
+  env: Env,
+  user: SessionUser,
+): Promise<Response> {
+  if (!sameOrigin(request)) return new Response("Invalid request origin.", { status: 403 });
+
+  const form = await request.formData();
+  const browserCode = stringValue(form.get("code"), 100);
+  const environment = normalizeEnvironment(form.get("environment"));
+  if (!browserCode || !environment) {
+    return new Response("Invalid activation request.", { status: 400 });
+  }
+
+  const now = Date.now();
+  const claim = await env.DB.prepare(
+    `SELECT id, instance_id, status, expires_at
+       FROM instance_claims
+      WHERE browser_code_hash = ?`,
+  ).bind(await sha256(browserCode)).first<{
+    id: string;
+    instance_id: string;
+    status: string;
+    expires_at: number;
+  }>();
+  if (!claim) return new Response("Activation link not found.", { status: 404 });
+  if (claim.expires_at <= now) return new Response("Activation link expired.", { status: 410 });
+  if (claim.status !== "pending") {
+    return Response.redirect(new URL("/control?connected=1", request.url).toString(), 303);
+  }
+
+  const defaultName = user.name ? `${user.name}'s fleet` : "My fleet";
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO fleets (id, owner_user_id, name, created_at)
+     VALUES (?, ?, ?, ?)`,
+  ).bind(crypto.randomUUID(), user.id, defaultName, now).run();
+  const fleet = await env.DB.prepare(
+    "SELECT id FROM fleets WHERE owner_user_id = ?",
+  ).bind(user.id).first<{ id: string }>();
+  if (!fleet) throw new Error(`Could not create fleet for user ${user.id}`);
+
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO environments (id, fleet_id, slug, created_at)
+     VALUES (?, ?, ?, ?)`,
+  ).bind(crypto.randomUUID(), fleet.id, environment, now).run();
+  const targetEnvironment = await env.DB.prepare(
+    "SELECT id FROM environments WHERE fleet_id = ? AND slug = ?",
+  ).bind(fleet.id, environment).first<{ id: string }>();
+  if (!targetEnvironment) throw new Error(`Could not create environment ${environment}`);
+
+  const result = await env.DB.prepare(
+    `UPDATE instance_claims
+        SET status = 'approved', user_id = ?, fleet_id = ?, environment_id = ?,
+            requested_environment = ?, approved_at = ?
+      WHERE id = ? AND status = 'pending' AND expires_at > ?`,
+  ).bind(
+    user.id,
+    fleet.id,
+    targetEnvironment.id,
+    environment,
+    now,
+    claim.id,
+    now,
+  ).run();
+  if (!result.meta.changes) {
+    return new Response("Activation was already used.", { status: 409 });
+  }
+
+  logEvent("instance_claim_approved", {
+    claim_id: claim.id,
+    instance_id: claim.instance_id,
+    user_id: user.id,
+    fleet_id: fleet.id,
+    environment_id: targetEnvironment.id,
+    environment,
+  });
+  return Response.redirect(new URL("/control?connected=1", request.url).toString(), 303);
+}
+
+export async function fleetForUser(env: Env, userId: string): Promise<FleetSummary | null> {
+  const fleet = await env.DB.prepare(
+    "SELECT id, name, api_token_version FROM fleets WHERE owner_user_id = ?",
+  ).bind(userId).first<{ id: string; name: string; api_token_version: number }>();
+  if (!fleet) return null;
+
+  const environments = await env.DB.prepare(
+    "SELECT id, slug FROM environments WHERE fleet_id = ? ORDER BY slug",
+  ).bind(fleet.id).all<{ id: string; slug: string }>();
+  const instances = await env.DB.prepare(
+    `SELECT id, environment_id, name, version, platform, connected_at, last_seen_at
+       FROM instances
+      WHERE fleet_id = ?
+      ORDER BY connected_at DESC`,
+  ).bind(fleet.id).all<{
+    id: string;
+    environment_id: string;
+    name: string | null;
+    version: string | null;
+    platform: string | null;
+    connected_at: number;
+    last_seen_at: number;
+  }>();
+  const deployments = await env.DB.prepare(
+    `SELECT id, environment_id, script_name, version, status, created_at, completed_at, error
+       FROM deployments
+      WHERE environment_id IN (SELECT id FROM environments WHERE fleet_id = ?)
+      ORDER BY created_at DESC
+      LIMIT 100`,
+  ).bind(fleet.id).all<{
+    id: string;
+    environment_id: string;
+    script_name: string;
+    version: string;
+    status: string;
+    created_at: number;
+    completed_at: number | null;
+    error: string | null;
+  }>();
+
+  return {
+    id: fleet.id,
+    name: fleet.name,
+    apiTokenVersion: fleet.api_token_version,
+    environments: environments.results.map((environment) => ({
+      id: environment.id,
+      slug: environment.slug,
+      instances: instances.results
+        .filter((instance) => instance.environment_id === environment.id)
+        .map((instance) => ({
+          id: instance.id,
+          name: instance.name,
+          version: instance.version,
+          platform: instance.platform,
+          connectedAt: instance.connected_at,
+          lastSeenAt: instance.last_seen_at,
+        })),
+      deployments: deployments.results
+        .filter((deployment) => deployment.environment_id === environment.id)
+        .map((deployment) => ({
+          id: deployment.id,
+          scriptName: deployment.script_name,
+          version: deployment.version,
+          status: deployment.status,
+          createdAt: deployment.created_at,
+          completedAt: deployment.completed_at,
+          error: deployment.error,
+        })),
+    })),
+  };
+}
+
+function instanceToken(claim: ClaimRow, secret: string): Promise<string> {
+  return signPayload<InstanceTokenPayload>({
+    kind: "instance",
+    exp: claim.approved_at! + INSTANCE_TOKEN_TTL_MS,
+    instanceId: claim.instance_id,
+    fleetId: claim.fleet_id!,
+    environmentId: claim.environment_id!,
+  }, secret);
+}
+
+async function readJson<T>(request: Request): Promise<T | null> {
+  if (!request.headers.get("Content-Type")?.toLowerCase().startsWith("application/json")) {
+    return null;
+  }
+  try {
+    return await request.json<T>();
+  } catch {
+    return null;
+  }
+}
+
+function stringValue(value: unknown, maxLength: number): string | null {
+  if (typeof value !== "string") return null;
+  const result = value.trim();
+  return result && result.length <= maxLength ? result : null;
+}
+
+function optionalString(value: unknown, maxLength: number): string | null {
+  if (value === undefined || value === null || value === "") return null;
+  return stringValue(value, maxLength);
+}
+
+function sameOrigin(request: Request): boolean {
+  const origin = request.headers.get("Origin");
+  return origin === new URL(request.url).origin;
+}
+
+function logEvent(event: string, fields: Record<string, unknown>): void {
+  console.log(JSON.stringify({ event, ...fields }));
+}
