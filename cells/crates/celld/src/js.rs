@@ -10,7 +10,7 @@ use crate::asyncrt;
 use crate::storage;
 use anyhow::{anyhow, Result};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -32,6 +32,8 @@ macro_rules! exc {
 /// owner and HTTP-proxies the fetch, replying on `reply` (an async oneshot the
 /// async-op future awaits — the JS thread is never blocked).
 pub struct DoCallReq {
+    pub request_id: Option<RequestId>,
+    pub cancel: Option<tokio::sync::oneshot::Receiver<()>>,
     pub scope: String,
     pub name: Option<String>,
     pub url: String,
@@ -42,6 +44,44 @@ pub struct DoCallReq {
 }
 static DO_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<DoCallReq>> = OnceLock::new();
 pub fn set_do_call_tx(tx: tokio::sync::mpsc::UnboundedSender<DoCallReq>) { let _ = DO_CALL_TX.set(tx); }
+
+pub type RequestId = u128;
+
+static NEXT_DO_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+static DO_REQUEST_PROCESS_PREFIX: OnceLock<u64> = OnceLock::new();
+static DO_CALL_CANCELS:
+    OnceLock<std::sync::Mutex<HashMap<RequestId, tokio::sync::oneshot::Sender<()>>>> =
+    OnceLock::new();
+fn do_call_cancels(
+) -> &'static std::sync::Mutex<HashMap<RequestId, tokio::sync::oneshot::Sender<()>>> {
+    DO_CALL_CANCELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn next_do_request_id() -> RequestId {
+    let prefix = *DO_REQUEST_PROCESS_PREFIX.get_or_init(|| {
+        let mut bytes = [0; 8];
+        getrandom::fill(&mut bytes).expect("OS random source unavailable");
+        u64::from_ne_bytes(bytes)
+    });
+    let sequence = NEXT_DO_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    (u128::from(prefix) << 64) | u128::from(sequence)
+}
+
+pub fn request_id_string(request_id: RequestId) -> String {
+    format!("{request_id:032x}")
+}
+
+pub fn parse_request_id(value: &str) -> Option<RequestId> {
+    u128::from_str_radix(value, 16).ok()
+}
+
+struct DoCallCancelGuard(RequestId);
+
+impl Drop for DoCallCancelGuard {
+    fn drop(&mut self) {
+        do_call_cancels().lock().unwrap().remove(&self.0);
+    }
+}
 
 /// A native Durable Object RPC call (`stub.someMethod(...args)`). Arguments and
 /// the result cross the host boundary as JSON; routing/activation is identical
@@ -107,6 +147,7 @@ impl HttpResponse {
 /// Durable Objects event-loop semantics and allowing RPC call-backs (A→B→A).
 pub enum CellJob {
     Fetch {
+        request_id: Option<RequestId>,
         scope: String,
         name: Option<String>,
         url: String,
@@ -145,6 +186,9 @@ pub enum CellJob {
         reason: String,
         was_clean: bool,
         reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    AbortFetch {
+        request_id: RequestId,
     },
     Shutdown,
 }
@@ -244,6 +288,7 @@ thread_local! {
     static HTTP_MANUAL: reqwest::Client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none()).build().unwrap();
     static DO_ID_KEYS: RefCell<HashMap<String, [u8; 32]>> = RefCell::new(HashMap::new());
+    static CANCELLED_REQUESTS: RefCell<HashSet<RequestId>> = RefCell::new(HashSet::new());
 }
 fn promise_store(id: u64, r: v8::Global<v8::PromiseResolver>) {
     PROMISES.with(|p| { p.borrow_mut().insert(id, r); });
@@ -268,6 +313,17 @@ fn handler_budget() -> Duration {
     ))
 }
 
+fn take_request_cancellation(request_id: Option<RequestId>) -> bool {
+    request_id.is_some_and(|request_id| {
+        CANCELLED_REQUESTS.with(|requests| requests.borrow_mut().remove(&request_id))
+    })
+}
+
+enum RunLoopOutcome<T> {
+    Complete(T),
+    RequestCancelled,
+}
+
 /// Drive a promise and apply `on_fulfilled` as soon as it settles. The callback
 /// may return a composite waitUntil promise after publishing its response.
 /// Top-level fetches retain only registered waitUntil work; Durable Object
@@ -281,9 +337,10 @@ fn run_loop_then<'s, T, F>(
     promise: v8::Local<v8::Promise>,
     cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>,
     actor_scope: Option<&str>,
+    request_id: Option<RequestId>,
     drain_spawned_ops: bool,
     on_fulfilled: F,
-) -> Result<T>
+) -> Result<RunLoopOutcome<T>>
 where
     F: FnOnce(
         &mut v8::PinScope<'s, '_>,
@@ -297,11 +354,16 @@ where
     let mut on_fulfilled = Some(on_fulfilled);
     let mut output = None;
     let mut background = None;
+    let mut request_cancelled = false;
     // Unknown until the handler first suspends. Cache the deadline so an actor
     // with pending async I/O does not query SQLite on every 10 ms input-gate
     // wakeup. Reentrant events invalidate it because they may change the alarm.
     let mut next_alarm_at: Option<Option<i64>> = None;
     let result = loop {
+        if !request_cancelled && take_request_cancellation(request_id) {
+            request_cancelled = true;
+            background = end_event_context(tc)?;
+        }
         for (id, fut) in asyncrt::drain_spawns() {
             let h = region.spawn_on(async move { (id, fut.await) }, &asyncrt::op_handle());
             idmap.insert(h.id(), id);
@@ -314,7 +376,7 @@ where
             let h = region.spawn_on(async move { (id, fut.await) }, &asyncrt::op_handle());
             idmap.insert(h.id(), id);
         }
-        if output.is_none() {
+        if !request_cancelled && output.is_none() {
             match promise.state() {
                 v8::PromiseState::Fulfilled => {
                     let callback = on_fulfilled.take().expect("handler callback used once");
@@ -333,6 +395,10 @@ where
             while service_reentrant(tc, rx)? {
                 serviced_event = true;
             }
+            if !request_cancelled && take_request_cancellation(request_id) {
+                request_cancelled = true;
+                background = end_event_context(tc)?;
+            }
             if serviced_event {
                 next_alarm_at = None;
             }
@@ -340,7 +406,7 @@ where
             if let Some(error) = take_execution_termination(tc) {
                 break Err(error);
             }
-            if output.is_none() {
+            if !request_cancelled && output.is_none() {
                 match promise.state() {
                     v8::PromiseState::Fulfilled => {
                         let callback = on_fulfilled.take().expect("handler callback used once");
@@ -355,7 +421,7 @@ where
             }
         }
         }
-        if output.is_some() {
+        if request_cancelled || output.is_some() {
             let event_done = match background {
                 None => true,
                 Some(wait_until) => match wait_until.state() {
@@ -370,11 +436,14 @@ where
                     v8::PromiseState::Pending => false,
                 },
             };
-            if event_done && (!drain_spawned_ops || region.is_empty()) {
-                break Ok(output.take().unwrap());
+            if event_done && (request_cancelled || !drain_spawned_ops || region.is_empty()) {
+                if request_cancelled {
+                    break Ok(RunLoopOutcome::RequestCancelled);
+                }
+                break Ok(RunLoopOutcome::Complete(output.take().unwrap()));
             }
         }
-        if output.is_none() {
+        if !request_cancelled && output.is_none() {
             if let Some(scope) = actor_scope {
                 let alarm_at = *next_alarm_at
                     .get_or_insert_with(|| storage::get_alarm(scope));
@@ -386,6 +455,10 @@ where
             }
         }
         if region.is_empty() {
+            if request_cancelled {
+                tracing::warn!("request-cancellation waitUntil stalled with no pending op");
+                break Ok(RunLoopOutcome::RequestCancelled);
+            }
             if output.is_none() {
                 if let (Some(rx), Some(Some(alarm_at))) = (cell_rx, next_alarm_at) {
                     let elapsed = started.elapsed();
@@ -418,6 +491,10 @@ where
         }
         let elapsed = started.elapsed();
         if elapsed >= budget {
+            if request_cancelled {
+                tracing::warn!("request-cancellation waitUntil exceeded handler budget");
+                break Ok(RunLoopOutcome::RequestCancelled);
+            }
             break Err(anyhow!("handler exceeded {}s budget", budget.as_secs()));
         }
         // block until one op completes (or the remaining budget elapses). The
@@ -465,7 +542,12 @@ fn run_loop<'s>(
     promise: v8::Local<v8::Promise>,
     cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>,
 ) -> Result<v8::Local<'s, v8::Value>> {
-    run_loop_then(tc, promise, cell_rx, None, false, |_tc, value| Ok((value, None)))
+    match run_loop_then(tc, promise, cell_rx, None, None, false, |_tc, value| {
+        Ok((value, None))
+    })? {
+        RunLoopOutcome::Complete(value) => Ok(value),
+        RunLoopOutcome::RequestCancelled => Err(anyhow!("The client has disconnected")),
+    }
 }
 
 /// Result of a cooperative dispatch step: a settled response, or a still-pending
@@ -516,6 +598,7 @@ fn complete_fetch_event<'s>(
     ret: v8::Local<'s, v8::Value>,
     cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>,
     critical_scope: Option<&str>,
+    request_id: Option<RequestId>,
     reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
 ) {
     let promise = match ret.try_cast::<v8::Promise>() {
@@ -524,7 +607,7 @@ fn complete_fetch_event<'s>(
     };
     let mut reply = Some(reply);
     let result = promise.and_then(|promise| {
-        run_loop_then(tc, promise, cell_rx, critical_scope, false, |tc, value| {
+        run_loop_then(tc, promise, cell_rx, critical_scope, request_id, false, |tc, value| {
             let wait_until = end_event_context(tc)?;
             if let Some(error) =
                 critical_scope.and_then(storage::sql_critical_error)
@@ -542,12 +625,20 @@ fn complete_fetch_event<'s>(
         Some(error) => Err(anyhow!(error)),
         None => result,
     };
-    if let Err(error) = result {
-        let _ = end_event_context(tc);
-        if let Some(reply) = reply.take() {
-            let _ = reply.send(Err(error));
-        } else {
-            tracing::warn!(%error, "post-response event work failed");
+    match result {
+        Ok(RunLoopOutcome::Complete(())) => {}
+        Ok(RunLoopOutcome::RequestCancelled) => {
+            if let Some(reply) = reply.take() {
+                let _ = reply.send(Err(anyhow!("The client has disconnected")));
+            }
+        }
+        Err(error) => {
+            let _ = end_event_context(tc);
+            if let Some(reply) = reply.take() {
+                let _ = reply.send(Err(error));
+            } else {
+                tracing::warn!(%error, "post-response event work failed");
+            }
         }
     }
 }
@@ -557,18 +648,32 @@ fn run_event_value<'s>(
     ret: v8::Local<'s, v8::Value>,
     cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>,
     actor_scope: Option<&str>,
+    request_id: Option<RequestId>,
 ) -> Result<v8::Local<'s, v8::Value>> {
     let promise = match ret.try_cast::<v8::Promise>() {
         Ok(promise) => promise,
         Err(_) => resolved_promise(tc, ret)?,
     };
-    let result = run_loop_then(tc, promise, cell_rx, actor_scope, true, |tc, value| {
+    let result = run_loop_then(
+        tc,
+        promise,
+        cell_rx,
+        actor_scope,
+        request_id,
+        true,
+        |tc, value| {
         Ok((value, end_event_context(tc)?))
-    });
-    if result.is_err() {
-        let _ = end_event_context(tc);
+        },
+    );
+    match result {
+        Ok(RunLoopOutcome::Complete(value)) => Ok(value),
+        Ok(RunLoopOutcome::RequestCancelled) =>
+            Err(anyhow!("The client has disconnected")),
+        Err(error) => {
+            let _ = end_event_context(tc);
+            Err(error)
+        }
     }
-    result
 }
 
 fn handle_reentrant_job(
@@ -577,9 +682,29 @@ fn handle_reentrant_job(
     job: CellJob,
 ) -> Result<bool> {
     match job {
-        CellJob::Fetch { scope, name, url, method, body, headers, reply } => {
+        CellJob::Fetch {
+            request_id,
+            scope,
+            name,
+            url,
+            method,
+            body,
+            headers,
+            reply,
+        } => {
             let result = register_actor_name(tc, &scope, name.as_deref())
-                .and_then(|()| call_dispatch_to(tc, &scope, &url, &method, &body, &headers, rx));
+                .and_then(|()| {
+                    call_dispatch_to(
+                        tc,
+                        &scope,
+                        &url,
+                        &method,
+                        &body,
+                        &headers,
+                        rx,
+                        request_id,
+                    )
+                });
             let _ = reply.send(result);
         }
         CellJob::Rpc { scope, name, method, args, reply } => {
@@ -610,9 +735,38 @@ fn handle_reentrant_job(
         CellJob::WorkerFetch { reply, .. } => {
             let _ = reply.send(Err(anyhow!("reentrant worker-fetch unsupported")));
         }
+        CellJob::AbortFetch { request_id } => {
+            match abort_incoming_request(tc, request_id) {
+                Ok(true) => {
+                    CANCELLED_REQUESTS.with(|requests| {
+                        requests.borrow_mut().insert(request_id);
+                    });
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%error, request_id, "incoming request abort listener failed");
+                }
+            }
+        }
         CellJob::Shutdown => return Ok(false),
     }
     Ok(true)
+}
+
+fn abort_incoming_request(tc: &mut v8::PinScope, request_id: RequestId) -> Result<bool> {
+    let global = tc.get_current_context().global(tc);
+    let key = v8::String::new(tc, "__abortIncomingRequest").unwrap();
+    let function: v8::Local<v8::Function> = global
+        .get(tc, key.into())
+        .ok_or_else(|| anyhow!("no __abortIncomingRequest"))?
+        .try_into()
+        .map_err(|_| anyhow!("__abortIncomingRequest is not a function"))?;
+    let request_id = v8::String::new(tc, &request_id_string(request_id)).unwrap();
+    let recv = v8::undefined(tc).into();
+    let result = function
+        .call(tc, recv, &[request_id.into()])
+        .ok_or_else(|| anyhow!("__abortIncomingRequest threw"))?;
+    Ok(result.boolean_value(tc))
 }
 
 fn service_reentrant(tc: &mut v8::PinScope,
@@ -661,7 +815,7 @@ fn call_fire_alarm(
         let _ = end_event_context(tc);
         return Err(AlarmRunError::user(anyhow!("alarm threw")));
     };
-    run_event_value(tc, ret, Some(rx), None)
+    run_event_value(tc, ret, Some(rx), None, None)
         .map_err(AlarmRunError::user)?;
     Ok(())
 }
@@ -703,7 +857,8 @@ fn service_due_alarm(
 
 fn call_dispatch_to(tc: &mut v8::PinScope, scope: &str, url: &str, method: &str, body: &str,
                     headers: &[(String, String)],
-                    rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<HttpResponse> {
+                    rx: &std::sync::mpsc::Receiver<CellJob>,
+                    request_id: Option<RequestId>) -> Result<HttpResponse> {
     let context = tc.get_current_context();
     let global = context.global(tc);
     let key = v8::String::new(tc, "__dispatchTo").unwrap();
@@ -714,13 +869,21 @@ fn call_dispatch_to(tc: &mut v8::PinScope, scope: &str, url: &str, method: &str,
     let m = v8::String::new(tc, method).unwrap();
     let b = v8::String::new(tc, body).unwrap();
     let h = v8::String::new(tc, &serde_json::to_string(headers)?).unwrap();
+    let request_id_value: v8::Local<v8::Value> = match request_id {
+        Some(request_id) => v8::String::new(tc, &request_id_string(request_id)).unwrap().into(),
+        None => v8::null(tc).into(),
+    };
     let recv = v8::undefined(tc).into();
     begin_event_context(tc)?;
-    let Some(ret) = f.call(tc, recv, &[sc.into(), u.into(), m.into(), b.into(), h.into()]) else {
+    let Some(ret) = f.call(
+        tc,
+        recv,
+        &[sc.into(), u.into(), m.into(), b.into(), h.into(), request_id_value],
+    ) else {
         let _ = end_event_context(tc);
         return Err(anyhow!("dispatchTo threw"));
     };
-    let ret = run_event_value(tc, ret, Some(rx), Some(scope));
+    let ret = run_event_value(tc, ret, Some(rx), Some(scope), request_id);
     if let Some(error) = storage::sql_critical_error(scope) {
         return Err(anyhow!(error));
     }
@@ -744,7 +907,7 @@ fn call_dispatch_rpc(tc: &mut v8::PinScope, scope: &str, method: &str, args: &st
         let _ = end_event_context(tc);
         return Err(anyhow!("dispatchRpc threw"));
     };
-    let ret = run_event_value(tc, ret, Some(rx), Some(scope));
+    let ret = run_event_value(tc, ret, Some(rx), Some(scope), None);
     if let Some(error) = storage::sql_critical_error(scope) {
         return Err(anyhow!(error));
     }
@@ -768,7 +931,7 @@ fn call_dispatch_ws(tc: &mut v8::PinScope, scope: &str, ws_id: u64, msg: &str,
         let _ = end_event_context(tc);
         return Err(anyhow!("wsMessage threw"));
     };
-    let result = run_event_value(tc, ret, Some(rx), Some(scope));
+    let result = run_event_value(tc, ret, Some(rx), Some(scope), None);
     if let Some(error) = storage::sql_critical_error(scope) {
         return Err(anyhow!(error));
     }
@@ -805,7 +968,7 @@ fn call_dispatch_ws_closed(tc: &mut v8::PinScope, scope: &str, ws_id: u64,
         let _ = end_event_context(tc);
         return Err(anyhow!("wsClosed threw"));
     };
-    let result = run_event_value(tc, ret, Some(rx), Some(scope));
+    let result = run_event_value(tc, ret, Some(rx), Some(scope), None);
     if let Some(error) = storage::sql_critical_error(scope) {
         return Err(anyhow!(error));
     }
@@ -1225,6 +1388,7 @@ impl Worker {
         body: &str,
         headers: &[(String, String)],
         rx: &std::sync::mpsc::Receiver<CellJob>,
+        request_id: Option<RequestId>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     ) {
         touch(scope); // host guarantees residency before dispatching here
@@ -1257,19 +1421,32 @@ impl Worker {
                 return;
             }
         };
+        let request_id_value: v8::Local<v8::Value> = match request_id {
+            Some(request_id) => v8::String::new(tc, &request_id_string(request_id)).unwrap().into(),
+            None => v8::null(tc).into(),
+        };
         let recv = v8::undefined(tc).into();
         if let Err(error) = begin_event_context(tc) {
             let _ = reply.send(Err(error));
             return;
         }
         let Some(ret) = f.call(
-            tc, recv, &[sc.into(), u.into(), m.into(), b.into(), headers.into()],
+            tc,
+            recv,
+            &[
+                sc.into(),
+                u.into(),
+                m.into(),
+                b.into(),
+                headers.into(),
+                request_id_value,
+            ],
         ) else {
             let _ = end_event_context(tc);
             let _ = reply.send(Err(anyhow!("dispatchTo threw: {}", exc!(tc))));
             return;
         };
-        complete_fetch_event(tc, ret, Some(rx), Some(scope), reply);
+        complete_fetch_event(tc, ret, Some(rx), Some(scope), request_id, reply);
     }
 
     /// Invoke one public method on a DO instance (Cloudflare native RPC).
@@ -1296,7 +1473,7 @@ impl Worker {
             let _ = end_event_context(tc);
             return Err(anyhow!("dispatchRpc threw: {}", exc!(tc)));
         };
-        let ret = run_event_value(tc, ret, Some(rx), Some(scope));
+        let ret = run_event_value(tc, ret, Some(rx), Some(scope), None);
         if let Some(error) = storage::sql_critical_error(scope) {
             return Err(anyhow!(error));
         }
@@ -1330,7 +1507,7 @@ impl Worker {
             let _ = end_event_context(tc);
             return Err(anyhow!("wsMessage threw: {}", exc!(tc)));
         };
-        let result = run_event_value(tc, ret, Some(rx), Some(scope));
+        let result = run_event_value(tc, ret, Some(rx), Some(scope), None);
         if let Some(error) = storage::sql_critical_error(scope) {
             return Err(anyhow!(error));
         }
@@ -1373,7 +1550,7 @@ impl Worker {
             let _ = end_event_context(tc);
             return Err(anyhow!("wsClosed threw: {}", exc!(tc)));
         };
-        let result = run_event_value(tc, ret, Some(rx), Some(scope));
+        let result = run_event_value(tc, ret, Some(rx), Some(scope), None);
         if let Some(error) = storage::sql_critical_error(scope) {
             return Err(anyhow!(error));
         }
@@ -1440,7 +1617,7 @@ impl Worker {
             let _ = reply.send(Err(error));
             return;
         };
-        complete_fetch_event(tc, ret, None, None, reply);
+        complete_fetch_event(tc, ret, None, None, None, reply);
     }
 
     /// Cooperative dispatch: start the worker `fetch` and hand control back
@@ -1570,7 +1747,7 @@ impl Worker {
             let _ = reply.send(Err(error));
             return;
         };
-        complete_fetch_event(tc, ret, Some(rx), None, reply);
+        complete_fetch_event(tc, ret, Some(rx), None, None, reply);
     }
 }
 
@@ -1714,6 +1891,12 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     let f = v8::Function::new(scope, op_do_call).unwrap();
     let k = v8::String::new(scope, "__do_call").unwrap();
     global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_do_call_cancellable).unwrap();
+    let k = v8::String::new(scope, "__do_call_cancellable").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_do_call_cancel).unwrap();
+    let k = v8::String::new(scope, "__do_call_cancel").unwrap();
+    global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_do_id).unwrap();
     let k = v8::String::new(scope, "__do_id").unwrap();
     global.set(scope, k.into(), f.into());
@@ -1803,6 +1986,23 @@ fn promise_for<'s>(scope: &mut v8::PinScope<'s, '_>, id: u64) -> v8::Local<'s, v
 /// its reply off-thread — the JS thread is never blocked. Resolves to a JSON
 /// `{status, body, headers}` string the harness turns back into a Response.
 fn op_do_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+    op_do_call_impl(scope, args, &mut rv, false);
+}
+
+fn op_do_call_cancellable(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    op_do_call_impl(scope, args, &mut rv, true);
+}
+
+fn op_do_call_impl(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: &mut v8::ReturnValue<v8::Value>,
+    cancellable: bool,
+) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let name_value = args.get(1);
     let name = (!name_value.is_null_or_undefined())
@@ -1813,11 +2013,35 @@ fn op_do_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut
     let headers = serde_json::from_str(&args.get(5).to_rust_string_lossy(scope))
         .unwrap_or_default();
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let (request_id, cancel, cancel_guard) = if cancellable {
+        let request_id = next_do_request_id();
+        let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
+        do_call_cancels()
+            .lock()
+            .unwrap()
+            .insert(request_id, cancel_sender);
+        (
+            Some(request_id),
+            Some(cancel_receiver),
+            Some(DoCallCancelGuard(request_id)),
+        )
+    } else {
+        (None, None, None)
+    };
     let sent = DO_CALL_TX.get().map(|t| t.send(DoCallReq {
-        scope: cell, name, url, method, body, headers, reply: tx,
+        request_id,
+        cancel,
+        scope: cell,
+        name,
+        url,
+        method,
+        body,
+        headers,
+        reply: tx,
     }).is_ok())
         .unwrap_or(false);
     let id = asyncrt::enqueue(async move {
+        let _cancel_guard = cancel_guard;
         if !sent { return Err("no proxy channel".into()); }
         match rx.await {
             Ok(Ok(response)) => {
@@ -1842,7 +2066,32 @@ fn op_do_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut
         }
     });
     let p = promise_for(scope, id);
+    if let Some(request_id) = request_id {
+        if let Some(promise) = p.to_object(scope) {
+            let key = v8::String::new(scope, "__celldCancelId").unwrap();
+            let request_id = v8::String::new(scope, &request_id_string(request_id)).unwrap();
+            promise.set(scope, key.into(), request_id.into());
+        }
+    }
     rv.set(p);
+}
+
+fn op_do_call_cancel(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let request_id = args.get(0).to_rust_string_lossy(scope);
+    let Some(request_id) = parse_request_id(&request_id) else {
+        return;
+    };
+    if let Some(cancel) = do_call_cancels()
+        .lock()
+        .unwrap()
+        .remove(&request_id)
+    {
+        let _ = cancel.send(());
+    }
 }
 
 fn op_rpc_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
@@ -3812,6 +4061,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       globalThis.Request = class Request {
         constructor(input, init = {}) {
           const prior = input instanceof Request ? input : null;
+          const suppliedSignal = init.signal !== undefined;
           this.url = prior ? prior.url : String(input);
           this.method = String(init.method === undefined ? (prior ? prior.method : "GET") : init.method).toUpperCase();
           this._bodyBytes = Object.prototype.hasOwnProperty.call(init, "body")
@@ -3823,7 +4073,14 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           this.body = ["GET", "HEAD"].includes(this.method)
             ? null : new CelldBodyStream(this._bodyBytes);
           this.redirect = init.redirect || (prior ? prior.redirect : "follow");
-          this.signal = init.signal || (prior ? prior.signal : new AbortController().signal);
+          this.signal = suppliedSignal
+            ? init.signal
+            : (prior ? prior.signal : new AbortController().signal);
+          this._signalForSubrequests = init.__celldIncomingSignal
+            ? null
+            : suppliedSignal
+              ? this.signal
+              : (prior ? prior._signalForSubrequests : null);
         }
         async text() { this.bodyUsed = true; return this._body; }
         async json() { return JSON.parse(await this.text()); }
@@ -3836,8 +4093,13 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           return new Request(this);
         }
       };
-      globalThis.__makeRequest = (url, method, body, headersJson = "[]") =>
-        new Request(url, { method, body, headers: JSON.parse(headersJson) });
+      globalThis.__makeRequest = (
+        url, method, body, headersJson = "[]", signal = undefined,
+        incomingSignal = false,
+      ) => new Request(url, {
+        method, body, headers: JSON.parse(headersJson), signal,
+        __celldIncomingSignal: incomingSignal,
+      });
       const __fmt = (a) => a.map((x) => {
         if (typeof x === "string") return x;
         if (x instanceof Error) return x.stack || (x.name + ": " + x.message);
@@ -4522,6 +4784,15 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         return inst;
       }
       const __actorEventStack = [];
+      const __incomingRequestControllers = new Map();
+      globalThis.__abortIncomingRequest = (requestId) => {
+        const controller = __incomingRequestControllers.get(String(requestId));
+        if (controller && !controller.signal.aborted) {
+          controller.abort(new Error("The client has disconnected"));
+          return true;
+        }
+        return false;
+      };
       globalThis.__endTerminatedActorEvent = (scope) => {
         for (let index = __actorEventStack.length - 1; index >= 0; index--) {
           if (__actorEventStack[index] === scope) {
@@ -4529,6 +4800,36 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             return;
           }
         }
+      };
+      const __awaitCancellableDoCall = (operation, signal) => {
+        if (signal.aborted) {
+          __do_call_cancel(operation.__celldCancelId);
+          return Promise.reject(signal.reason);
+        }
+        return new Promise((resolve, reject) => {
+          let settled = false;
+          const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            __do_call_cancel(operation.__celldCancelId);
+            reject(signal.reason);
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+          operation.then(
+            (value) => {
+              if (settled) return;
+              settled = true;
+              signal.removeEventListener("abort", onAbort);
+              resolve(value);
+            },
+            (error) => {
+              if (settled) return;
+              settled = true;
+              signal.removeEventListener("abort", onAbort);
+              reject(error);
+            },
+          );
+        });
       };
       function makeNamespace(className) {
         const namespaceKey = __cell.namespaceKeys[className];
@@ -4590,6 +4891,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               if (Reflect.has(_target, prop)) return Reflect.get(_target, prop);
               if (prop === "fetch") return async (input, init) => {
                 const req = input instanceof Request ? new Request(input, init) : new Request(input, init);
+                const signal = req._signalForSubrequests;
+                if (signal?.aborted) throw signal.reason;
                 // Fast path: this isolate owns the target cell — run the DO
                 // in-isolate, avoiding the __do_call host round trip.
                 if (__cell.owned[scope]) {
@@ -4598,10 +4901,19 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
                     JSON.stringify(Array.from(req.headers)),
                   ));
                 }
-                const r = JSON.parse(await invoke(() => __do_call(
-                  scope, id.name ?? null, req.url, req.method, req._body,
-                  JSON.stringify(Array.from(req.headers)),
-                )));
+                const r = JSON.parse(await invoke(() => {
+                  if (!signal) return __do_call(
+                    scope, id.name ?? null, req.url, req.method, req._body,
+                    JSON.stringify(Array.from(req.headers)),
+                  );
+                  return __awaitCancellableDoCall(
+                    __do_call_cancellable(
+                      scope, id.name ?? null, req.url, req.method, req._body,
+                      JSON.stringify(Array.from(req.headers)),
+                    ),
+                    signal,
+                  );
+                }));
                 // Text body arrives as a string; binary as a byte array.
                 const body = r.body !== undefined
                   ? r.body : Uint8Array.from(r.bodyBytes || []);
@@ -4627,11 +4939,25 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       }
       // called on the owner node by the /__do/<scope> endpoint: run one object.
       // Returns the Response; Rust's read_response unwraps it (don't double-wrap).
-      globalThis.__dispatchTo = async (scope, url, method, body, headersJson) => {
+      globalThis.__dispatchTo = async (
+        scope, url, method, body, headersJson, requestId = null,
+      ) => {
+        const requestController = requestId === null
+          ? null
+          : new AbortController();
+        if (requestController !== null)
+          __incomingRequestControllers.set(String(requestId), requestController);
         __actorEventStack.push(scope);
         try {
           const inst = await _readyInstance(scope);
-          const response = await inst.fetch(__makeRequest(url, method, body, headersJson));
+          const response = await inst.fetch(__makeRequest(
+            url,
+            method,
+            body,
+            headersJson,
+            requestController?.signal,
+            true,
+          ));
           if (response instanceof Response && response.status === 101 &&
               response.webSocket && !response.webSocket._target) {
             const socket = response.webSocket._peer;
@@ -4647,6 +4973,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           }
           return response;
         } finally {
+          if (requestController !== null)
+            __incomingRequestControllers.delete(String(requestId));
           if (__actorEventStack[__actorEventStack.length - 1] === scope)
             __actorEventStack.pop();
         }
@@ -4878,7 +5206,9 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           }
           static timeout(ms) {
             const c = new AbortController();
-            setTimeout(() => c.abort(new DOMException("The operation timed out", "TimeoutError")), ms);
+            setTimeout(() => c.abort(new DOMException(
+              "The operation was aborted due to timeout", "TimeoutError",
+            )), ms);
             return c.signal;
           }
           static any(signals) {

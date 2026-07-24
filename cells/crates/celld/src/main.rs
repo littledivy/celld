@@ -312,6 +312,10 @@ struct Ctx {
     registry: Mutex<HashMap<String, Cell>>,
     epochs: Mutex<HashMap<String, u64>>,
     owner_cache: Mutex<HashMap<String, String>>,
+    // A remote abort can race ahead of the original proxy request. Keep a
+    // short-lived tombstone and serialize the target-cell enqueue with abort
+    // delivery so the owner cannot lose that cancellation.
+    remote_aborts: Mutex<HashMap<js::RequestId, std::time::Instant>>,
     // per-scope activation latch: concurrent cold-starts of the SAME cell
     // serialize on it (one activates, the rest wait then find it resident);
     // different cells activate concurrently.
@@ -331,6 +335,12 @@ struct AppState {
 }
 
 enum CellRoute { Local(mpsc::Sender<CellJob>), Remote(String) }
+
+const REMOTE_ABORT_TTL: Duration = Duration::from_secs(600);
+
+fn prune_remote_aborts(aborts: &mut HashMap<js::RequestId, std::time::Instant>) {
+    aborts.retain(|_, created| created.elapsed() < REMOTE_ABORT_TTL);
+}
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
@@ -457,7 +467,16 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
         }
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(CellJob::Fetch { scope, name, url, method, body, headers, reply }) => {
+                Ok(CellJob::Fetch {
+                    request_id,
+                    scope,
+                    name,
+                    url,
+                    method,
+                    body,
+                    headers,
+                    reply,
+                }) => {
                     if let Some(name) = name {
                         if let Err(error) = w.set_id_name(&scope, &name) {
                             let _ = reply.send(Err(error));
@@ -465,7 +484,14 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                         }
                     }
                     w.dispatch_to_and_reply(
-                        &scope, &url, &method, &body, &headers, &rx, reply,
+                        &scope,
+                        &url,
+                        &method,
+                        &body,
+                        &headers,
+                        &rx,
+                        request_id,
+                        reply,
                     );
                 }
                 Ok(CellJob::WorkerFetch { url, method, body, headers, reply }) => {
@@ -476,6 +502,7 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                         break;
                     }
                 }
+                Ok(CellJob::AbortFetch { .. }) => {}
                 Ok(CellJob::Rpc { scope, name, method, args, reply }) => {
                     let result = name
                         .as_deref()
@@ -595,22 +622,109 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
 }
 
 /// Route one DO call: run it in the local cell isolate, or proxy to the owner.
-async fn run_do(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, url: &str, method: &str, body: &str,
-                headers: &[(String, String)]) -> anyhow::Result<js::HttpResponse>
-{
+async fn run_do_cancellable(
+    cx: &Arc<Ctx>,
+    scope: &str,
+    name: Option<&str>,
+    url: &str,
+    method: &str,
+    body: &str,
+    headers: &[(String, String)],
+    request_id: Option<js::RequestId>,
+    cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> anyhow::Result<js::HttpResponse> {
     match ensure_cell(cx, scope).await? {
         CellRoute::Local(tx) => {
             let (reply, rx) = tokio::sync::oneshot::channel();
-            tx.send(CellJob::Fetch {
-                scope: scope.into(), name: name.map(str::to_owned), url: url.into(),
-                method: method.into(), body: body.into(),
-                headers: headers.to_vec(), reply,
-            })
-                .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
-            rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
+            let send_fetch = || {
+                tx.send(CellJob::Fetch {
+                    request_id,
+                    scope: scope.into(), name: name.map(str::to_owned), url: url.into(),
+                    method: method.into(), body: body.into(),
+                    headers: headers.to_vec(), reply,
+                })
+                .map_err(|_| anyhow::anyhow!("cell channel closed"))
+            };
+            if let Some(request_id) = request_id {
+                let mut aborts = cx.remote_aborts.lock().unwrap();
+                prune_remote_aborts(&mut aborts);
+                if aborts.remove(&request_id).is_some() {
+                    return Err(anyhow::anyhow!("The client has disconnected"));
+                }
+                // Keep this lock through send: an abort either records its
+                // tombstone first, or observes this Fetch as already queued.
+                send_fetch()?;
+            } else {
+                send_fetch()?;
+            }
+            let cancel_task = match (request_id, cancel) {
+                (Some(request_id), Some(cancel)) => {
+                    let abort_tx = tx.clone();
+                    Some(tokio::spawn(async move {
+                        if cancel.await.is_ok() {
+                            let _ = abort_tx.send(CellJob::AbortFetch { request_id });
+                        }
+                    }))
+                }
+                _ => None,
+            };
+            let result = rx.await.map_err(|_| anyhow::anyhow!("cell dropped"));
+            if let Some(cancel_task) = cancel_task {
+                cancel_task.abort();
+            }
+            if let Some(request_id) = request_id {
+                cx.remote_aborts.lock().unwrap().remove(&request_id);
+            }
+            result?
         }
         CellRoute::Remote(addr) => {
-            let r = proxy(&cx.http, &addr, scope, name, url, method, body, headers).await;
+            let r = match (request_id, cancel) {
+                (Some(request_id), Some(mut cancel)) => {
+                    let request = proxy(
+                        &cx.http,
+                        &addr,
+                        scope,
+                        name,
+                        url,
+                        method,
+                        body,
+                        headers,
+                        Some(request_id),
+                    );
+                    tokio::pin!(request);
+                    tokio::select! {
+                        result = &mut request => result,
+                        cancelled = &mut cancel => {
+                            if cancelled.is_ok() {
+                                let request_id = js::request_id_string(request_id);
+                                let _ = cx.http
+                                    .post(format!(
+                                        "http://{addr}/__abort/{scope}/{request_id}",
+                                    ))
+                                    .send()
+                                    .await;
+                                Err(anyhow::anyhow!("The client has disconnected"))
+                            } else {
+                                request.await
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    proxy(
+                        &cx.http,
+                        &addr,
+                        scope,
+                        name,
+                        url,
+                        method,
+                        body,
+                        headers,
+                        request_id,
+                    )
+                    .await
+                }
+            };
             if r.is_err() { cx.owner_cache.lock().unwrap().remove(scope); }
             r
         }
@@ -619,10 +733,17 @@ async fn run_do(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, url: &str, metho
 
 async fn proxy(http: &reqwest::Client, addr: &str, scope: &str, name: Option<&str>,
                url: &str, method: &str,
-               body: &str, headers: &[(String, String)]) -> anyhow::Result<js::HttpResponse>
+               body: &str, headers: &[(String, String)],
+               request_id: Option<js::RequestId>) -> anyhow::Result<js::HttpResponse>
 {
+    let request_id = request_id.map(js::request_id_string);
     let b = serde_json::json!({
-        "name": name, "url": url, "method": method, "body": body, "headers": headers,
+        "name": name,
+        "url": url,
+        "method": method,
+        "body": body,
+        "headers": headers,
+        "requestId": request_id,
     }).to_string();
     let r = http.post(format!("http://{addr}/__do/{scope}")).body(b).send().await?;
     let status = r.status().as_u16();
@@ -840,13 +961,62 @@ async fn do_handle(
     let name = v.get("name").and_then(|x| x.as_str());
     let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("GET");
     let body = v.get("body").and_then(|x| x.as_str()).unwrap_or("");
+    let request_id = v
+        .get("requestId")
+        .and_then(|value| value.as_str())
+        .and_then(js::parse_request_id);
     let headers: Vec<(String, String)> = serde_json::from_value(
         v.get("headers").cloned().unwrap_or_else(|| serde_json::json!([])),
     ).unwrap_or_default();
-    match run_do(&st.cx, &scope, name, url, method, body, &headers).await {
+    match run_do_cancellable(
+        &st.cx,
+        &scope,
+        name,
+        url,
+        method,
+        body,
+        &headers,
+        request_id,
+        None,
+    )
+    .await
+    {
         Ok(result) => http_response(result),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("do error: {e}")).into_response(),
     }
+}
+
+async fn abort_do_handle(
+    State(st): State<AppState>,
+    axum::extract::Path((scope, request_id)): axum::extract::Path<(String, String)>,
+) -> Response {
+    let Some(request_id) = js::parse_request_id(&request_id) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    {
+        let mut aborts = st.cx.remote_aborts.lock().unwrap();
+        prune_remote_aborts(&mut aborts);
+        aborts.insert(request_id, std::time::Instant::now());
+    }
+    // The source may have routed through a stale owner. Resolve afresh and
+    // relay the abort to the same current owner that receives the proxy.
+    st.cx.owner_cache.lock().unwrap().remove(&scope);
+    match ensure_cell(&st.cx, &scope).await {
+        Ok(CellRoute::Local(tx)) => {
+            let _ = tx.send(CellJob::AbortFetch { request_id });
+        }
+        Ok(CellRoute::Remote(addr)) => {
+            let request_id = js::request_id_string(request_id);
+            let _ = st
+                .cx
+                .http
+                .post(format!("http://{addr}/__abort/{scope}/{request_id}"))
+                .send()
+                .await;
+        }
+        Err(error) => warn!(%error, %scope, "resolve request abort target"),
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn rpc_handle(
@@ -1152,7 +1322,8 @@ async fn async_main() -> anyhow::Result<()> {
     let cx = Arc::new(Ctx {
         c: c.clone(), repl: repl.clone(), http: reqwest::Client::new(),
         registry: Mutex::new(HashMap::new()), epochs: Mutex::new(HashMap::new()),
-        owner_cache: Mutex::new(HashMap::new()), activating: Mutex::new(HashMap::new()),
+        owner_cache: Mutex::new(HashMap::new()), remote_aborts: Mutex::new(HashMap::new()),
+        activating: Mutex::new(HashMap::new()),
         bucket: bucket.clone(), endpoint: endpoint.clone(), litestream: litestream.clone(),
         node: node.clone(), advertise: advertise.clone(),
         worker_config,
@@ -1196,10 +1367,18 @@ async fn async_main() -> anyhow::Result<()> {
         while let Some(req) = drx.recv().await {
             let cx_ = rcx.clone();
             tokio::spawn(async move {
-                let res = run_do(
-                    &cx_, &req.scope, req.name.as_deref(), &req.url, &req.method, &req.body,
+                let res = run_do_cancellable(
+                    &cx_,
+                    &req.scope,
+                    req.name.as_deref(),
+                    &req.url,
+                    &req.method,
+                    &req.body,
                     &req.headers,
-                ).await;
+                    req.request_id,
+                    req.cancel,
+                )
+                .await;
                 let _ = req.reply.send(res);
             });
         }
@@ -1291,6 +1470,7 @@ async fn async_main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/__ws/:scope", any(ws_handle))
         .route("/__do/:scope", any(do_handle))
+        .route("/__abort/:scope/:request_id", any(abort_do_handle))
         .route("/__rpc/:scope", any(rpc_handle))
         .fallback(any(handle))
         .with_state(AppState { workers, cx });
