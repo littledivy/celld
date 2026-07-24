@@ -59,6 +59,18 @@ export class RuntimeStorageDO {
     };
   }
 
+  namespaceIdentity(candidate) {
+    const namespace = this.env.NS;
+    const id = namespace.idFromName("foo").toString();
+    let acceptsCandidate = true;
+    try {
+      namespace.idFromString(candidate);
+    } catch {
+      acceptsCandidate = false;
+    }
+    return { id, acceptsCandidate };
+  }
+
   async exerciseStub() {
     const namespace = this.env.NS;
     const id = namespace.idFromName("stub-target");

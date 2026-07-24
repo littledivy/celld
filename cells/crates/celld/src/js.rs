@@ -609,7 +609,8 @@ impl Worker {
     /// Compile the worker module, wire the DO harness, and extract the entry
     /// `fetch`. `do_classes` come from the manifest; `bindings` maps a binding
     /// name to a DO class name (from wrangler metadata).
-    pub fn load(src: &str, do_classes: &[String], bindings: &[(String, String)],
+    pub fn load(src: &str, script_name: &str, do_classes: &[String],
+                bindings: &[(String, String)],
                 r2_bindings: &[String], ai_binding: Option<&str>,
                 vars: &[(String, String)], owned: &[String], node: &str,
                 text: &[(String, String)], delete_all_deletes_alarm: bool) -> Result<Worker> {
@@ -654,6 +655,7 @@ impl Worker {
                     .ok_or_else(|| anyhow!("DO class {cn} not exported"))?;
                 register_class(scope, cn, cls)?;
             }
+            inject_namespace_keys(scope, script_name, do_classes)?;
             // build env from bindings and stash it in the harness
             build_env(scope, bindings, r2_bindings, ai_binding, vars)?;
             // tell the harness which cells are local (route the rest cross-node)
@@ -1358,14 +1360,14 @@ fn op_crypto_random(scope: &mut v8::PinScope, args: v8::FunctionCallbackArgument
     rv.set(v8::String::new(scope, &json).unwrap().into());
 }
 
-fn durable_object_id_key(class_name: &str) -> [u8; 32] {
+fn durable_object_id_key(namespace_key: &str) -> [u8; 32] {
     DO_ID_KEYS.with(|keys| {
-        if let Some(key) = keys.borrow().get(class_name) {
+        if let Some(key) = keys.borrow().get(namespace_key) {
             return *key;
         }
         use sha2::Digest;
-        let key: [u8; 32] = sha2::Sha256::digest(class_name.as_bytes()).into();
-        keys.borrow_mut().insert(class_name.to_string(), key);
+        let key: [u8; 32] = sha2::Sha256::digest(namespace_key.as_bytes()).into();
+        keys.borrow_mut().insert(namespace_key.to_string(), key);
         key
     })
 }
@@ -1378,10 +1380,10 @@ fn durable_object_id_hmac(key: &[u8; 32], input: &[u8]) -> hmac::Hmac<sha2::Sha2
     mac
 }
 
-fn durable_object_id_for_name(class_name: &str, name: &str) -> [u8; 32] {
+fn durable_object_id_for_name(namespace_key: &str, name: &str) -> [u8; 32] {
     use hmac::Mac;
 
-    let key = durable_object_id_key(class_name);
+    let key = durable_object_id_key(namespace_key);
     let mut id = [0_u8; 32];
     let digest = durable_object_id_hmac(&key, name.as_bytes())
         .finalize()
@@ -1460,7 +1462,18 @@ fn register_actor_name(
     let (class_name, id) = actor_scope
         .split_once(':')
         .ok_or_else(|| anyhow!("named Durable Object scope has no class separator"))?;
-    let expected = durable_object_id_hex(&durable_object_id_for_name(class_name, name));
+    let namespace_keys_key = v8::String::new(scope, "namespaceKeys").unwrap();
+    let namespace_keys = cell
+        .get(scope, namespace_keys_key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing Durable Object namespace registry"))?;
+    let class_name_key = v8::String::new(scope, class_name).unwrap();
+    let namespace_key = namespace_keys
+        .get(scope, class_name_key.into())
+        .filter(|value| value.is_string())
+        .ok_or_else(|| anyhow!("missing namespace key for Durable Object class {class_name}"))?
+        .to_rust_string_lossy(scope);
+    let expected = durable_object_id_hex(&durable_object_id_for_name(&namespace_key, name));
     if id != expected {
         anyhow::bail!("actor name does not match Durable Object ID for {actor_scope}");
     }
@@ -1483,15 +1496,15 @@ fn op_do_id(
 ) {
     use hmac::Mac;
 
-    let class_name = args.get(0).to_rust_string_lossy(scope);
+    let namespace_key = args.get(0).to_rust_string_lossy(scope);
     let operation = args.get(1).to_rust_string_lossy(scope);
     let input = args.get(2).to_rust_string_lossy(scope);
-    let key = durable_object_id_key(&class_name);
+    let key = durable_object_id_key(&namespace_key);
     let mut id = [0_u8; 32];
 
     match operation.as_str() {
         "name" => {
-            id = durable_object_id_for_name(&class_name, &input);
+            id = durable_object_id_for_name(&namespace_key, &input);
             rv.set(v8::String::new(scope, &durable_object_id_hex(&id)).unwrap().into());
             return;
         }
@@ -3066,16 +3079,19 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         return inst;
       }
       function makeNamespace(className) {
+        const namespaceKey = __cell.namespaceKeys[className];
+        if (typeof namespaceKey !== "string")
+          throw new Error("no Durable Object namespace key for " + className);
         const namespace = {
           idFromName(name) {
             name = String(name);
             return new DurableObjectId(
-              className, __do_id(className, "name", name), name,
+              className, __do_id(namespaceKey, "name", name), name,
             );
           },
           idFromString(value) {
             return new DurableObjectId(
-              className, __do_id(className, "validate", String(value)),
+              className, __do_id(namespaceKey, "validate", String(value)),
             );
           },
           newUniqueId(options = {}) {
@@ -3083,7 +3099,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             if (jurisdiction != null)
               throw new Error("Jurisdiction restrictions are not implemented");
             return new DurableObjectId(
-              className, __do_id(className, "unique", ""),
+              className, __do_id(namespaceKey, "unique", ""),
             );
           },
           jurisdiction(value) {
@@ -3184,6 +3200,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         owned: {},
         stubs: {},
         idNames: {},
+        namespaceKeys: {},
         node: "",
         deleteAllDeletesAlarm: false,
         makeNamespace,
@@ -3776,6 +3793,40 @@ fn register_class(scope: &mut v8::PinScope, name: &str, cls: v8::Local<v8::Value
     let classes = cell.get(scope, clk.into()).unwrap().to_object(scope).unwrap();
     let nk = v8::String::new(scope, name).unwrap();
     classes.set(scope, nk.into(), cls);
+    Ok(())
+}
+
+fn inject_namespace_keys(
+    scope: &mut v8::PinScope,
+    script_name: &str,
+    do_classes: &[String],
+) -> Result<()> {
+    let context = scope.get_current_context();
+    let global = context.global(scope);
+    let cell_key = v8::String::new(scope, "__cell").unwrap();
+    let cell = global
+        .get(scope, cell_key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing __cell runtime state"))?;
+    let keys_key = v8::String::new(scope, "namespaceKeys").unwrap();
+    let keys = cell
+        .get(scope, keys_key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing Durable Object namespace registry"))?;
+    for class_name in do_classes {
+        let class_key = v8::String::new(scope, class_name).unwrap();
+        let namespace_key = format!(
+            "cells:v1:{}:{script_name}:{class_name}",
+            script_name.len(),
+        );
+        let namespace_key = v8::String::new(scope, &namespace_key).unwrap();
+        if !keys
+            .set(scope, class_key.into(), namespace_key.into())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("could not register namespace key for {class_name}");
+        }
+    }
     Ok(())
 }
 

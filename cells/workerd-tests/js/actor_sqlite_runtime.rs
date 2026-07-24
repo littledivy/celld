@@ -115,11 +115,16 @@ impl Drop for TestDatabase {
     }
 }
 
-fn test_worker(scope: &str, delete_all_deletes_alarm: bool) -> Worker {
+fn test_worker_for_script(
+    scope: &str,
+    script_name: &str,
+    delete_all_deletes_alarm: bool,
+) -> Worker {
     init_engine_for_tests();
     asyncrt::init();
     Worker::load(
         include_str!("actor-sqlite-runtime.js"),
+        script_name,
         &["RuntimeStorageDO".to_string()],
         &[("NS".to_string(), "RuntimeStorageDO".to_string())],
         &[],
@@ -131,6 +136,10 @@ fn test_worker(scope: &str, delete_all_deletes_alarm: bool) -> Worker {
         delete_all_deletes_alarm,
     )
     .expect("load storage integration worker")
+}
+
+fn test_worker(scope: &str, delete_all_deletes_alarm: bool) -> Worker {
+    test_worker_for_script(scope, "workerd-test-script", delete_all_deletes_alarm)
 }
 
 fn rpc(worker: &mut Worker, scope: &str, method: &str) -> serde_json::Value {
@@ -224,6 +233,33 @@ fn workerd_durable_object_ids_and_stubs_match_namespace_contract() {
             "stubIdIdentity": true,
         }),
     );
+}
+
+#[test]
+fn durable_object_ids_are_stable_per_script_and_isolated_between_scripts() {
+    let database = TestDatabase::new();
+    let mut first = test_worker_for_script(&database.scope, "script-a", false);
+    let first_id = rpc(&mut first, &database.scope, "exerciseIds")["id"]
+        .as_str()
+        .expect("first ID")
+        .to_string();
+
+    let mut redeploy = test_worker_for_script(&database.scope, "script-a", false);
+    let redeploy_id = rpc(&mut redeploy, &database.scope, "exerciseIds")["id"]
+        .as_str()
+        .expect("redeploy ID")
+        .to_string();
+    assert_eq!(redeploy_id, first_id);
+
+    let mut other_script = test_worker_for_script(&database.scope, "script-b", false);
+    let (_sender, receiver) = std::sync::mpsc::channel();
+    let args = serde_json::to_string(&json!([first_id])).unwrap();
+    let result = other_script
+        .dispatch_rpc(&database.scope, "namespaceIdentity", &args, &receiver)
+        .expect("check other script namespace");
+    let result: serde_json::Value = serde_json::from_str(&result).expect("namespace result");
+    assert_ne!(result["id"], redeploy_id);
+    assert_eq!(result["acceptsCandidate"], false);
 }
 
 #[test]

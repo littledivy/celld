@@ -66,6 +66,7 @@ struct Ctx {
     node: String,
     advertise: String,
     src: String,
+    script_name: String,
     do_classes: Vec<String>,
     bindings: Vec<(String, String)>,
     r2_bindings: Vec<String>,
@@ -158,15 +159,15 @@ fn delete_all_deletes_alarm(metadata: &serde_json::Value) -> bool {
 /// Spawn a stateless Worker isolate on its own thread (holds no cells).
 fn spawn_worker(cx: &Arc<Ctx>) -> mpsc::Sender<WorkerJob> {
     let (tx, rx) = mpsc::channel::<WorkerJob>();
-    let (src, doc, bind, r2, ai, vars, node, text, delete_all_deletes_alarm) = (
-        cx.src.clone(), cx.do_classes.clone(), cx.bindings.clone(), cx.r2_bindings.clone(),
-        cx.ai_binding.clone(), cx.vars.clone(), cx.node.clone(), cx.text.clone(),
-        cx.delete_all_deletes_alarm,
+    let (src, script_name, doc, bind, r2, ai, vars, node, text, delete_all_deletes_alarm) = (
+        cx.src.clone(), cx.script_name.clone(), cx.do_classes.clone(), cx.bindings.clone(),
+        cx.r2_bindings.clone(), cx.ai_binding.clone(), cx.vars.clone(), cx.node.clone(),
+        cx.text.clone(), cx.delete_all_deletes_alarm,
     );
     thread::spawn(move || {
         asyncrt::init();
         let mut w = match js::Worker::load(
-            &src, &doc, &bind, &r2, ai.as_deref(), &vars, &[], &node, &text,
+            &src, &script_name, &doc, &bind, &r2, ai.as_deref(), &vars, &[], &node, &text,
             delete_all_deletes_alarm,
         ) {
             Ok(w) => w,
@@ -184,18 +185,20 @@ fn spawn_worker(cx: &Arc<Ctx>) -> mpsc::Sender<WorkerJob> {
 /// (Shutdown / channel close) drops the isolate — that IS hibernation.
 fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
     let (tx, rx) = mpsc::channel::<CellJob>();
-    let (sc, db, src, doc, bind, r2, ai, vars, node, text, delete_all_deletes_alarm) = (
-        scope.to_string(), db_path.to_string(), cx.src.clone(), cx.do_classes.clone(),
-        cx.bindings.clone(), cx.r2_bindings.clone(), cx.ai_binding.clone(), cx.vars.clone(),
-        cx.node.clone(), cx.text.clone(), cx.delete_all_deletes_alarm,
+    let (sc, db, src, script_name, doc, bind, r2, ai, vars, node, text,
+         delete_all_deletes_alarm) = (
+        scope.to_string(), db_path.to_string(), cx.src.clone(), cx.script_name.clone(),
+        cx.do_classes.clone(), cx.bindings.clone(), cx.r2_bindings.clone(),
+        cx.ai_binding.clone(), cx.vars.clone(), cx.node.clone(), cx.text.clone(),
+        cx.delete_all_deletes_alarm,
     );
     thread::spawn(move || {
         asyncrt::init();
         if let Err(e) = storage::open(&sc, &db) { warn!(%e, cell = %sc, "storage open"); return; }
         js::touch(&sc);
         let mut w = match js::Worker::load(
-            &src, &doc, &bind, &r2, ai.as_deref(), &vars, std::slice::from_ref(&sc), &node, &text,
-            delete_all_deletes_alarm,
+            &src, &script_name, &doc, &bind, &r2, ai.as_deref(), &vars,
+            std::slice::from_ref(&sc), &node, &text, delete_all_deletes_alarm,
         ) {
             Ok(w) => w,
             Err(e) => { warn!(%e, cell = %sc, "cell isolate load failed"); return; }
@@ -786,7 +789,8 @@ async fn main() -> anyhow::Result<()> {
         owner_cache: Mutex::new(HashMap::new()), activating: Mutex::new(HashMap::new()),
         bucket: bucket.clone(), endpoint: endpoint.clone(), litestream: litestream.clone(),
         node: node.clone(), advertise: advertise.clone(),
-        src, do_classes: manifest.do_classes.clone(), bindings, r2_bindings, ai_binding,
+        src, script_name: manifest.script_name.clone(), do_classes: manifest.do_classes.clone(),
+        bindings, r2_bindings, ai_binding,
         vars, text, delete_all_deletes_alarm,
     });
 

@@ -5,9 +5,11 @@ Upstream:
 `191a27f941300dd8956f2afeb66c10a651108c0b`.
 
 These assertions run through Cells' raw-`rusty_v8` Durable Object namespace
-surface in `workerd-tests/js/actor_sqlite_runtime.rs`. Cells derives the
-factory key from the Durable Object class name because the current deployment
-manifest does not yet model Workerd's explicit `uniqueKey`.
+surface in `workerd-tests/js/actor_sqlite_runtime.rs`. Cells derives a stable
+factory `uniqueKey` from the deployment's script name and Durable Object class
+name. This isolates equal class names in different scripts while retaining IDs
+across ordinary redeploys. Class rename/transfer migration of that identity is
+tracked separately because Cells does not yet execute namespace migrations.
 
 - `[x]` portable behavior is asserted against Cells
 - `[~]` Workerd-internal mechanism absent from Cells, with reason
@@ -28,6 +30,9 @@ manifest does not yet model Workerd's explicit `uniqueKey`.
 
 ## Cells lifecycle extension
 
+- [x] namespace identity is stable across redeploys of one script, while the
+  same class and object name in another script produces a different ID and
+  cannot authenticate the first script's ID.
 - [x] name-derived identity survives `deleteAll()`, SQLite close/reopen, and a
   fresh V8 isolate, then remains available as `ctx.id.name` in an alarm
   handler. The name is stored as internal cell metadata, carried across

@@ -82,8 +82,9 @@ rather than being executed directly.
 - [x] `src/workerd/server/actor-id-impl-test.c++` — both upstream cases pass
   through the raw-V8 namespace surface: equality ignores optional names,
   `idFromString()` drops names, malformed IDs and invalid HMACs are rejected,
-  and valid IDs round-trip. Cells' lifecycle extension persists authenticated
-  names across restart and alarms; see
+  and valid IDs round-trip. Cells' namespace key is stable across a script's
+  redeploys and isolates equal class names in different scripts. Its lifecycle
+  extension persists authenticated names across restart and alarms; see
   [`../workerd-tests/cpp-ports/actor-id-impl-cases.md`](../workerd-tests/cpp-ports/actor-id-impl-cases.md).
 - [ ] Durable Object cases in `src/workerd/server/server-test.c++` — server
   configuration and dispatch, absent/invalid class exports, in-memory/on-disk
