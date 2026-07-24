@@ -8,11 +8,15 @@ held as principles to test candidate designs against. These are OURS
 
 ## The principles
 
-1. **The bucket is the only coordinator.** Data AND ownership live in object
-   storage. Leases are CAS'd objects; nodes never talk to each other about
-   ownership. No membership, no gossip, no consistent hashing, no failure
-   detector. Storage-level fencing: stale writers' CAS fails at the bucket
-   ([[object-storage-cas]]).
+1. **The bucket is the only coordinator in standalone/BYO mode.** Data AND
+   ownership live in object storage. Leases are CAS'd objects; nodes never talk
+   to each other about ownership. No membership, no gossip, no consistent
+   hashing, no failure detector. Storage-level fencing: stale writers' CAS
+   fails at the bucket ([[object-storage-cas]]). **Proposed hosted exception,
+   2026-07-24:** Cells Cloud may use a hibernating per-fleet DO for ephemeral
+   node liveness while retaining bucket-CAS cell ownership and data fencing.
+   This is an explicit cost/availability trade, not a new universal principle
+   ([[hosted-coordination]]).
 2. **Nodes are cattle — within one durability domain.** Any node can serve any
    cell by winning the lease; a dead node is just an expired lease. Routing
    hints are an optimization added later, never a correctness dependency.
@@ -58,8 +62,11 @@ held as principles to test candidate designs against. These are OURS
    self-hoster, a hosting partner, anyone — runs the same binary against the
    customer's bucket; leaving an operator = `docker run` elsewhere. The
    structural answer to DO's lock-in. If any deployment mode ever needs state
-   another mode lacks, the promise is broken. (Superseded framing "our hosted vs
-   self-hosted" removed 2026-07-16: we do not sell compute — see #11.)
+   another mode lacks, the promise is broken. Ephemeral hosted liveness may use
+   a different backend, but it may not change the durable cell format; moving
+   between authorities requires an explicit fenced/quiesced transition
+   ([[hosted-coordination]]). (Superseded framing "our hosted vs self-hosted"
+   removed 2026-07-16: we do not sell compute — see #11.)
 9. **Legible failure over promised perfection.** Inspectable LTX in your
    bucket + reproducible evidence from the private deterministic simulation
    corpus beats a status page.
@@ -129,8 +136,12 @@ held as principles to test candidate designs against. These are OURS
 
 ## Open tensions
 
-- Lease-renewal economics at 10k+ active cells: RESOLVED — per-node lease +
-  write-once per-cell ownership records ([[object-storage-cas]]).
+- Lease-renewal economics at 10k+ active cells: REOPENED FOR HOSTED MODE
+  2026-07-24 — per-node bucket leases resolve the per-cell explosion but the
+  current 10-second TTL still costs about $2.92 per continuously running R2
+  node-month. A hibernating DO coordinator targets ~$0.01 at the price of a
+  hosted availability dependency. Standalone remains resolved by per-node
+  bucket leases ([[object-storage-cas]], [[hosted-coordination]]).
 - Runtime choice: RESOLVED 2026-07-24 — embed raw `rusty_v8` and own the event
   loop and compatibility surface. `deno_core` and workerd remain reference
   implementations, not runtime dependencies ([[runtime-choice]]).
@@ -151,4 +162,3 @@ held as principles to test candidate designs against. These are OURS
 - **Resident isolate density: UNMEASURED and load-bearing** — every cost ratio
   scales directly with it; ry's worst case is 30 MB/cell, plausibly 10× better
   ([[do-cost-crossover]]).
-

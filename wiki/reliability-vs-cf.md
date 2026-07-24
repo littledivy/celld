@@ -11,6 +11,14 @@ strong, claim is therefore **not** "more reliable than Cloudflare" but _"fewer
 disruptions you didn't choose, a blast radius that stops at your account, and
 failures you can diagnose."_
 
+> **Hosted qualification, 2026-07-24.** The proposed hibernating DO liveness
+> backend in [[hosted-coordination]] would reintroduce a shared Cloudflare
+> failure domain and correlated self-fencing for managed fleets. The blast
+> radius and control-plane-independence claims on this page remain valid for
+> standalone/BYO bucket coordination, but would not describe Cells Cloud
+> without qualification. The proposal is economically compelling precisely
+> because it spends some of this structural reliability advantage.
+
 ## The decomposition
 
 | axis                          | who wins                     | why                                                                                                                                                                                                                                                          |
@@ -98,5 +106,4 @@ Inference over [[durable-objects-reliability]] (incident, opacity),
 [[deterministic-sim-testing]] (DST method), [[litestream-05]] (the dependency
 risk), [[design-principles]] #1/#3/#9. No measured availability data exists for
 either system in this wiki.
-
 

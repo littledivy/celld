@@ -42,8 +42,55 @@ export class SuiteDO {
 export default { fetch() { return new Response("ok"); } };
 "#;
 
+/// Modules Cells really implements, so a suite importing one is meaningfully
+/// tested. Everything else resolves to the `__nodeStub` pass-through proxy,
+/// under which assertions silently succeed — a suite importing such a module
+/// would report green while testing nothing, which is how `node:assert`
+/// itself hid before it was implemented. Extend this as modules land.
+const REAL_MODULES: &[&str] = &["node:assert", "node:assert/strict"];
+
+/// Some suites are shaped `export default { test() {…} }` rather than named
+/// groups. `exports` deliberately omits `default`, and the appended runner
+/// declares its own, so rename it to a named export. The vendored file on
+/// disk is untouched; this is an in-memory transform.
+fn hoist_default_export(source: &str) -> String {
+    const PREFIX: &str = "export default {";
+    let mut out = String::with_capacity(source.len() + 32);
+    for line in source.lines() {
+        match line.strip_prefix(PREFIX) {
+            Some(rest) => {
+                out.push_str("export const __defaultSuite = {");
+                out.push_str(rest);
+            }
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Refuse to run a suite that imports a module Cells only stubs.
+fn reject_stubbed_imports(source: &str) {
+    for line in source.lines() {
+        let line = line.trim_start();
+        if !line.starts_with("import") {
+            continue;
+        }
+        let Some(rest) = line.split(" from ").nth(1) else { continue };
+        let spec = rest.trim().trim_matches(|c| c == '\'' || c == '"' || c == ';');
+        if !spec.starts_with("node:") || REAL_MODULES.contains(&spec) {
+            continue;
+        }
+        panic!(
+            "suite imports {spec}, which Cells only stubs — assertions from a \
+             stubbed module silently succeed. Implement it before porting.",
+        );
+    }
+}
+
 /// Load one vendored suite and run every exported group.
 fn run_suite(source: &str) -> serde_json::Map<String, serde_json::Value> {
+    reject_stubbed_imports(source);
     init_engine_for_tests();
     asyncrt::init();
     let sequence = NEXT_SUITE.fetch_add(1, Ordering::Relaxed);
@@ -55,7 +102,7 @@ fn run_suite(source: &str) -> serde_json::Map<String, serde_json::Value> {
     storage::open(&scope, path.to_str().expect("temporary path is UTF-8"))
         .expect("open suite database");
 
-    let script = format!("{source}\n{RUNNER}");
+    let script = format!("{}\n{RUNNER}", hoist_default_export(source));
     let mut worker = Worker::load(
         &script,
         "web-platform-suite",
@@ -107,7 +154,7 @@ fn check_suite(
         }
     }
     assert!(
-        results.len() > 1,
+        !results.is_empty(),
         "suite ran no groups — the runner did not see any exports",
     );
     assert!(
@@ -133,6 +180,45 @@ fn workerd_encoding_suite_runs_through_raw_v8() {
 fn workerd_url_suite_runs_through_raw_v8() {
     let results = run_suite(include_str!("url-test.js"));
     check_suite(&results, URL_KNOWN_FAILURES);
+}
+
+#[test]
+fn workerd_form_data_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("form-data-test.js"));
+    check_suite(&results, FORM_DATA_KNOWN_FAILURES);
+}
+
+/// See `form-data-cases.md`. `testFormDataSerializer` needs the write
+/// direction (serializing a FormData into a multipart request body), which is
+/// a separate feature from parsing. The other two need stricter
+/// Content-Disposition validation.
+const FORM_DATA_KNOWN_FAILURES: &[&str] =
+    &["invalidFormData", "testFormDataParser", "testFormDataSerializer"];
+
+#[test]
+fn workerd_navigator_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("navigator-test.js"));
+    check_suite(&results, &[]);
+}
+
+#[test]
+fn workerd_no_to_string_tag_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("no-to-string-tag-test.js"));
+    check_suite(&results, &[]);
+}
+
+#[test]
+fn workerd_response_json_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("response-json.js"));
+    check_suite(&results, RESPONSE_JSON_KNOWN_FAILURES);
+}
+
+const RESPONSE_JSON_KNOWN_FAILURES: &[&str] = &[];
+
+#[test]
+fn workerd_request_clone_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("request-clone-test.js"));
+    check_suite(&results, &[]);
 }
 
 /// `urlPattern*` need the `URLPattern` global, which Cells does not implement.

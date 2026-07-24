@@ -52,6 +52,10 @@ boundary and the fast-path performance rule.
 - [object-storage-cas](object-storage-cas.md) — CAS support matrix;
   bucket-as-coordinator prior art; fencing; lease economics (per-node
   imperative).
+- [hosted-coordination](hosted-coordination.md) — design draft for replacing
+  hosted R2 node renewals and two-second deploy polling with one hibernating DO
+  WebSocket; ~$0.01/connected-node-month target, explicit hosted/OSS divergence,
+  failure model, alternatives, and validation gates.
 - [isolate-multitenancy](isolate-multitenancy.md) — V8 security layering,
   density numbers, hibernation = eviction; tenant = process.
 - [scope-beyond-do](scope-beyond-do.md) — DO-shaped features (D1, Workflows) are

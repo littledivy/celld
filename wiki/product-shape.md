@@ -95,6 +95,16 @@ the org, checkout is a button.
 
 ## The control plane should read the bucket, not receive telemetry
 
+> **Reopened for managed mode, 2026-07-24.** [[hosted-coordination]] considers
+> a deliberate exception: one hibernating WebSocket to a minimal per-fleet DO
+> would carry deployment commands and become the hosted node-liveness
+> authority. At roughly `$0.01/connected-node-month`, versus `$2.92` for the
+> current R2 cadence, the difference may justify hosted/standalone divergence.
+> If adopted, the "off the reliability path" claims below remain true for
+> standalone/BYO mode but are retracted for managed liveness. The coordinator
+> must be isolated from the console/OAuth/D1 application so a general control
+> plane outage does not automatically become a serving outage.
+
 Added 2026-07-22 (ry: "make sure it's not being pinged endlessly"). The
 chattiness question has an architectural answer that largely dissolves it:
 **everything the console needs is already in the customer's bucket** — ownership
@@ -382,5 +392,4 @@ Inference over [[design-principles]] (#7, #11), [[design-a-runtime]],
 [[isolate-multitenancy]], [[idle-economics]] (waker), [[design-b-library]]
 (Litestream precedent), and the 2026-07-16 routing/money decisions in
 `wiki/log.md`. ry's framing 2026-07-22.
-
 

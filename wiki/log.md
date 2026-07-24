@@ -2216,3 +2216,20 @@
   [[workerd-tests]] with a new `importable-exports-cases.md`;
   `withExports()` async-scoped masking is a documented `[~]` deferral (needs
   continuation-preserved async context). Conformance suite **154 green**.
+- 2026-07-24 (Hosted coordinator design draft) Created
+  [[hosted-coordination]] after revisiting the cost and availability of
+  bucket-native node leases. Current `celld` renews one R2 node lease about
+  every four seconds after a deployment loads, even with no active cell, and
+  separately polls the control plane every two seconds. A hibernating
+  per-fleet DO WebSocket can carry both deployment commands and hosted
+  liveness: at 648k messages/node-month, 20:1 WebSocket request billing gives
+  `$0.00486` request cost, with a five-millisecond average handler bringing
+  normalized liveness to about **$0.01/connected-node-month**, versus
+  **$2.92** for R2 writes. The draft makes the price explicit: authoritative DO
+  liveness requires nodes to self-fence when the coordinator is unreachable,
+  so managed mode regains a shared Cloudflare failure domain. Standalone/BYO
+  retains bucket leases and full independence. Durable ownership and LTX
+  fencing stay in the bucket; only ephemeral node liveness diverges. Proposed
+  sequence: replace two-second deploy polling with the WebSocket, run DO
+  liveness in shadow mode, conformance-test both lease backends, measure
+  hibernation/reconnect behavior, then consider an opt-in no-card free beta.
