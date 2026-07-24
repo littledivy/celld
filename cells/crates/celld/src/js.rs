@@ -1384,6 +1384,19 @@ impl Worker {
             let f: v8::Local<v8::Function> = default.get(scope, fk.into())
                 .ok_or_else(|| anyhow!("no fetch"))?.try_into().map_err(|_| anyhow!("fetch not fn"))?;
 
+            // Lets a self-targeted service binding invoke the handler in
+            // this isolate instead of crossing to a pool thread.
+            {
+                let cell_key = v8::String::new(scope, "__cell").unwrap();
+                if let Some(cell) = context
+                    .global(scope)
+                    .get(scope, cell_key.into())
+                    .and_then(|value| value.to_object(scope))
+                {
+                    let key = v8::String::new(scope, "selfFetch").unwrap();
+                    cell.set(scope, key.into(), f.into());
+                }
+            }
             (v8::Global::new(scope, context), v8::Global::new(scope, f))
         };
         Ok(Worker {
@@ -5191,6 +5204,23 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           const req = new Request(input, init);
           const signal = req._signalForSubrequests;
           if (signal?.aborted) throw signal.reason;
+          // Fast path: the target is this same script, so its handler lives in
+          // this isolate. Skip the op + pool-thread hop and call it directly,
+          // inside its own event so the target's waitUntil does not attach to
+          // the caller's. Cross-script targets still need their own isolate.
+          if (script === __cell.script && typeof __cell.selfFetch === "function") {
+            if (__cell.svcDepth >= 8)
+              throw new Error(
+                "Service binding recursion limit exceeded (8)");
+            __cell.svcDepth = (__cell.svcDepth || 0) + 1;
+            const ctx = __beginEvent();
+            try {
+              return await __cell.selfFetch(req, __cell.env, ctx);
+            } finally {
+              __cell.svcDepth--;
+              __endEvent();
+            }
+          }
           const headers = JSON.stringify(Array.from(req.headers));
           const r = JSON.parse(await (signal
             ? __awaitCancellableDoCall(
@@ -6561,6 +6591,108 @@ mod smoke_tests {
         let _ = std::fs::remove_file(format!("{path}-shm"));
     }
 
+    /// A binding targeting this same script runs the handler in this isolate
+    /// rather than crossing to a pool thread. Proven by module state the
+    /// caller can observe: a pool thread would be a different isolate and
+    /// would not see the mutation.
+    #[test]
+    fn self_service_binding_runs_in_isolate() {
+        init_engine_for_tests();
+        asyncrt::init();
+        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+        let scope = format!("SelfSvcDO:{sequence}");
+        let path = std::env::temp_dir().join(format!(
+            "cells-self-svc-{}-{sequence}.sqlite",
+            std::process::id(),
+        ));
+        storage::open(&scope, path.to_str().expect("temporary path is UTF-8"))
+            .expect("open self service binding database");
+        let script = r#"
+          let touched = 0;
+          export class SelfSvcDO {
+            constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+            async probe() {
+              const before = touched;
+              const res = await this.env.SELF.fetch("https://internal/ping");
+              return {
+                body: await res.text(),
+                status: res.status,
+                // Same isolate ⇒ the handler's mutation is visible here.
+                sameIsolate: touched === before + 1,
+              };
+            }
+            async probeRecursion() {
+              try {
+                await this.env.SELF.fetch("https://internal/recurse");
+                return "resolved";
+              } catch (error) {
+                return String(error && error.message);
+              }
+            }
+          }
+          export default {
+            async fetch(request) {
+              touched++;
+              const url = new URL(request.url);
+              if (url.pathname === "/recurse")
+                return await __cell.env.SELF.fetch(request);
+              return new Response("pong");
+            },
+          };
+        "#;
+        let config = std::sync::Arc::new(
+            WorkerConfig::new(
+                script.to_string(),
+                "self-svc-script".to_string(),
+                vec!["SelfSvcDO".to_string()],
+                vec![("NS".to_string(), "SelfSvcDO".to_string())],
+                Vec::new(),
+                None,
+                Vec::new(),
+                "test-node".to_string(),
+                Vec::new(),
+                false,
+            )
+            .with_services(vec![(
+                "SELF".to_string(),
+                "self-svc-script".to_string(),
+            )]),
+        );
+        let mut worker =
+            Worker::load_config(config, std::slice::from_ref(&scope))
+                .expect("load self service binding worker");
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        let got: serde_json::Value = serde_json::from_str(
+            &worker
+                .dispatch_rpc(&scope, "probe", "[]", &receiver)
+                .expect("dispatch probe"),
+        )
+        .expect("probe result is JSON");
+        assert_eq!(got["body"], "pong");
+        assert_eq!(got["status"], 200);
+        assert_eq!(got["sameIsolate"], true);
+
+        // Unbounded self-recursion must be refused rather than exhausting the
+        // stack.
+        let recursion: serde_json::Value = serde_json::from_str(
+            &worker
+                .dispatch_rpc(&scope, "probeRecursion", "[]", &receiver)
+                .expect("dispatch recursion probe"),
+        )
+        .expect("recursion result is JSON");
+        assert_eq!(
+            recursion,
+            "Service binding recursion limit exceeded (8)",
+        );
+
+        drop(worker);
+        storage::close(&scope);
+        let _ = std::fs::remove_file(&path);
+        let path = path.to_string_lossy();
+        let _ = std::fs::remove_file(format!("{path}-wal"));
+        let _ = std::fs::remove_file(format!("{path}-shm"));
+    }
+
     /// A service binding surfaces on `env` as a Fetcher. The dispatch itself
     /// needs the router in `main`, so this asserts the binding's shape and
     /// that an unrouted call rejects rather than silently resolving — the
@@ -6885,6 +7017,9 @@ fn inject_namespace_keys(
         .get(scope, keys_key.into())
         .and_then(|value| value.to_object(scope))
         .ok_or_else(|| anyhow!("missing Durable Object namespace registry"))?;
+    let script_key = v8::String::new(scope, "script").unwrap();
+    let script_value = v8::String::new(scope, script_name).unwrap();
+    cell.set(scope, script_key.into(), script_value.into());
     for class_name in do_classes {
         let class_key = v8::String::new(scope, class_name).unwrap();
         let namespace_key = format!(
@@ -7306,6 +7441,7 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>,
     }
     Ok(HttpResponse { status, body, stream, headers, ws })
 }
+
 
 
 
