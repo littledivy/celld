@@ -5043,10 +5043,19 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             if (!(id instanceof DurableObjectId) || id._className !== className)
               throw new TypeError("Durable Object ID is not valid for this namespace");
             const scope = id._scope();
-            if (id.name !== undefined) __cell.idNames[scope] = id.name;
+            // Emulate production: the actor recovers its name only when it is
+            // <= 1024 UTF-8 bytes; longer names are dropped so ctx.id.name is
+            // undefined. The full name still seeds the routing hash, so
+            // dispatch is unchanged. Short names skip the byte count (< 256
+            // chars is always <= 1020 bytes) to keep the hot path alloc-free.
+            const nm = id.name;
+            const dispatchName = nm === undefined ? undefined
+              : nm.length < 256 || new TextEncoder().encode(nm).length <= 1024
+                ? nm : undefined;
+            if (dispatchName !== undefined) __cell.idNames[scope] = dispatchName;
             // Fetch and native RPC use the same host routing/activation seam.
             // Never expose `.then`: a DO stub is not itself a promise.
-            const target = { id, name: id.name };
+            const target = { id, name: dispatchName };
             const abortMarker = "__CELLS_ACTOR_ABORT__:";
             const processExitMarker = "__CELLS_PROCESS_EXIT__:";
             let brokenReason = null;
@@ -5082,12 +5091,12 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
                 }
                 const r = JSON.parse(await invoke(() => {
                   if (!signal) return __do_call(
-                    scope, id.name ?? null, req.url, req.method, req._body,
+                    scope, dispatchName ?? null, req.url, req.method, req._body,
                     JSON.stringify(Array.from(req.headers)),
                   );
                   return __awaitCancellableDoCall(
                     __do_call_cancellable(
-                      scope, id.name ?? null, req.url, req.method, req._body,
+                      scope, dispatchName ?? null, req.url, req.method, req._body,
                       JSON.stringify(Array.from(req.headers)),
                     ),
                     signal,
@@ -5111,7 +5120,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
                   () => __dispatchRpc(scope, prop, JSON.stringify(args)),
                 ));
               return async (...args) => JSON.parse(await invoke(() => __rpc_call(
-                scope, id.name ?? null, prop, JSON.stringify(args),
+                scope, dispatchName ?? null, prop, JSON.stringify(args),
               )));
             }});
             return stub;
