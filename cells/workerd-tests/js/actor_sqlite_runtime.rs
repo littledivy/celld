@@ -630,6 +630,29 @@ fn workerd_sql_check_and_foreign_key_constraints_are_transactional() {
 }
 
 #[test]
+fn workerd_sql_statement_cache_reuses_idle_queries_and_survives_schema_changes() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    assert_eq!(
+        rpc(&mut worker, &database.scope, "exerciseSqlStatementCache"),
+        json!({
+            "literal": [false, true, true],
+            "computed": [false, true],
+            "beforeAlterReused": false,
+            "beforeAlterRows": [{"a": 1}],
+            "afterAlterReused": true,
+            "afterAlterRows": [{"a": 1, "b": null}],
+            "overlapReused": false,
+            "overlapRows": [{"value": 1}, {"value": 2}, {"value": 3}],
+            "firstRows": [{"value": 1}, {"value": 2}, {"value": 3}],
+            "afterBusyReused": true,
+            "afterBusyRows": [{"value": 1}, {"value": 2}, {"value": 3}],
+        }),
+    );
+}
+
+#[test]
 fn workerd_sql_authorizer_protects_transaction_and_process_boundaries() {
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);
@@ -664,7 +687,7 @@ fn native_sql_cursors_finalize_on_exhaustion_and_cell_close() {
     )
     .expect("seed cursor rows");
 
-    let (cursor, columns, first, _) =
+    let (cursor, columns, first, _, _) =
         storage::sql_cursor_start(
             &database.scope,
             "SELECT value FROM cursor_lifecycle ORDER BY value",
@@ -684,7 +707,7 @@ fn native_sql_cursors_finalize_on_exhaustion_and_cell_close() {
     );
     assert!(storage::sql_cursor_next(cursor).is_err());
 
-    let (abandoned, _, _, _) =
+    let (abandoned, _, _, _, _) =
         storage::sql_cursor_start(
             &database.scope,
             "SELECT value FROM cursor_lifecycle",
@@ -693,6 +716,57 @@ fn native_sql_cursors_finalize_on_exhaustion_and_cell_close() {
         .expect("start abandoned cursor");
     storage::close(&database.scope);
     assert!(storage::sql_cursor_next(abandoned).is_err());
+}
+
+#[test]
+fn native_sql_statement_cache_is_bounded_and_cleared_with_its_cell() {
+    let database = TestDatabase::new();
+    let padding = "x".repeat(1024);
+    for value in 0..1_100 {
+        let query = format!("SELECT {value} AS value /* {padding} */");
+        let (cursor, _, row, _, _) =
+            storage::sql_cursor_start(&database.scope, &query, &[])
+                .expect("prepare cache entry");
+        assert_eq!(row, Some(vec![json!(value)]));
+        assert_ne!(cursor, 0);
+        assert_eq!(
+            storage::sql_cursor_next(cursor)
+                .expect("finish cached query")
+                .0,
+            None,
+        );
+    }
+
+    let (entries, bytes, idle) =
+        storage::sql_statement_cache_stats(&database.scope);
+    assert!(entries < 1_100);
+    assert!(bytes <= 1024 * 1024);
+    assert_eq!(idle, entries);
+
+    let newest = format!("SELECT 1099 AS value /* {padding} */");
+    let (cursor, _, _, _, newest_reused) =
+        storage::sql_cursor_start(&database.scope, &newest, &[])
+            .expect("reuse newest cache entry");
+    assert!(newest_reused);
+    storage::sql_cursor_next(cursor).expect("finish newest query");
+
+    let oldest = format!("SELECT 0 AS value /* {padding} */");
+    let (cursor, _, _, _, oldest_reused) =
+        storage::sql_cursor_start(&database.scope, &oldest, &[])
+            .expect("recompile evicted oldest entry");
+    assert!(!oldest_reused);
+    storage::sql_cursor_next(cursor).expect("finish oldest query");
+    let (cursor, _, _, _, oldest_reused_again) =
+        storage::sql_cursor_start(&database.scope, &oldest, &[])
+            .expect("reuse reinserted oldest entry");
+    assert!(oldest_reused_again);
+    storage::sql_cursor_next(cursor).expect("finish oldest query again");
+
+    storage::close(&database.scope);
+    assert_eq!(
+        storage::sql_statement_cache_stats(&database.scope),
+        (0, 0, 0),
+    );
 }
 
 #[test]

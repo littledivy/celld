@@ -867,6 +867,71 @@ export class RuntimeStorageDO {
     };
   }
 
+  exerciseSqlStatementCache() {
+    const sql = this.ctx.storage.sql;
+    const cacheState = (query) => {
+      const cursor = sql.exec(query);
+      cursor.toArray();
+      return cursor.reusedCachedQueryForTest;
+    };
+
+    const literal = [
+      cacheState("SELECT 179321 AS value"),
+      cacheState("SELECT 179321 AS value"),
+      cacheState("SELECT 179321 AS value"),
+    ];
+    const computedQuery = "SELECT '" + "x".repeat(4) + "' AS value";
+    const computed = [
+      cacheState(computedQuery),
+      cacheState(computedQuery),
+    ];
+
+    sql.exec("CREATE TABLE sql_cache_schema(a INTEGER)");
+    sql.exec("INSERT INTO sql_cache_schema VALUES (1)");
+    const beforeAlter = sql.exec(
+      "SELECT * FROM sql_cache_schema",
+    );
+    const beforeAlterReused = beforeAlter.reusedCachedQueryForTest;
+    const beforeAlterRows = beforeAlter.toArray();
+    sql.exec("ALTER TABLE sql_cache_schema ADD COLUMN b INTEGER");
+    const afterAlter = sql.exec(
+      "SELECT * FROM sql_cache_schema",
+    );
+    const afterAlterReused = afterAlter.reusedCachedQueryForTest;
+    const afterAlterRows = afterAlter.toArray();
+
+    sql.exec("CREATE TABLE sql_cache_busy(value INTEGER)");
+    sql.exec("INSERT INTO sql_cache_busy VALUES (1), (2), (3)");
+    const first = sql.exec(
+      "SELECT value FROM sql_cache_busy ORDER BY value",
+    );
+    const overlapping = sql.exec(
+      "SELECT value FROM sql_cache_busy ORDER BY value",
+    );
+    const overlapReused = overlapping.reusedCachedQueryForTest;
+    const overlapRows = overlapping.toArray();
+    const firstRows = first.toArray();
+    const afterBusy = sql.exec(
+      "SELECT value FROM sql_cache_busy ORDER BY value",
+    );
+    const afterBusyReused = afterBusy.reusedCachedQueryForTest;
+    const afterBusyRows = afterBusy.toArray();
+
+    return {
+      literal,
+      computed,
+      beforeAlterReused,
+      beforeAlterRows,
+      afterAlterReused,
+      afterAlterRows,
+      overlapReused,
+      overlapRows,
+      firstRows,
+      afterBusyReused,
+      afterBusyRows,
+    };
+  }
+
   exerciseSqlDatabaseSize() {
     const sql = this.ctx.storage.sql;
     const before = sql.databaseSize;

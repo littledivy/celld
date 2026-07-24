@@ -172,9 +172,11 @@ small companion/tail modules used exclusively by that suite.
   search, BM25/highlight/snippet helpers, all three FTS5Vocab shapes, and
   trigger-maintained indexes pass through raw V8. Check constraints and
   immediate/deferred foreign keys also preserve rollback atomicity, including
-  failed deferred commits. User transaction control, dangerous pragmas,
-  attached/temp databases, and unsafe virtual-table modules are blocked at
-  SQLite's authorizer boundary. See
+  failed deferred commits. Hot single-statement queries reuse a connection-local
+  native prepared statement cache bounded by a 1 MiB SQL-text LRU; overlapping
+  cursors compile independently and schema changes reprepare safely. User
+  transaction control, dangerous pragmas, attached/temp databases, and unsafe
+  virtual-table modules are blocked at SQLite's authorizer boundary. See
   [`../workerd-tests/js/sql-test-cases.md`](../workerd-tests/js/sql-test-cases.md).
 - [x] `src/workerd/api/tests/sql-restrict-names-test.{wd-test,js}` — SQLite's
   authorizer rejects reserved `_cf_` tables, views, indexes, triggers, and

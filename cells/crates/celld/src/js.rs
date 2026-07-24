@@ -2335,12 +2335,13 @@ fn op_sql_cursor_start(
         serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)).unwrap_or_default();
     touch(&cell);
     let out = match storage::sql_cursor_start(&cell, &query, &binds) {
-        Ok((cursor, columns, row, rows_written)) => serde_json::json!({
+        Ok((cursor, columns, row, rows_written, reused_cached_query)) => serde_json::json!({
             "native": true,
             "cursorId": cursor,
             "columns": columns,
             "row": row,
             "rowsWritten": rows_written,
+            "reusedCachedQuery": reused_cached_query,
         }),
         Err(error) => serde_json::json!({ "error": error }),
     };
@@ -3064,6 +3065,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             : value;
           this.columns = res.columns;
           this.rowsWritten = Number(res.rowsWritten || 0);
+          this.reusedCachedQueryForTest = Boolean(res.reusedCachedQuery);
           this._deferredError = null;
           if (res.native) {
             this._native = true;

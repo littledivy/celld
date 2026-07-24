@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 thread_local! {
     static DBS: RefCell<HashMap<String, Connection>> =
@@ -22,7 +23,11 @@ thread_local! {
         RefCell::new(HashMap::new());
     static SQL_CURSORS: RefCell<HashMap<u64, SqlCursor>> =
         RefCell::new(HashMap::new());
+    static SQL_STATEMENT_CACHES: RefCell<HashMap<String, SqlStatementCache>> =
+        RefCell::new(HashMap::new());
 }
+
+const SQL_STATEMENT_CACHE_MAX_SIZE: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct ActiveAlarm {
@@ -41,6 +46,32 @@ struct SqlCursor {
     database: *mut rusqlite::ffi::sqlite3,
     statement: *mut rusqlite::ffi::sqlite3_stmt,
     changes_before: u64,
+    cache_query: Option<Arc<str>>,
+}
+
+#[derive(Default)]
+struct SqlStatementCache {
+    entries: HashMap<Arc<str>, CachedSqlStatement>,
+    total_size: usize,
+    clock: u64,
+}
+
+struct CachedSqlStatement {
+    statement: *mut rusqlite::ffi::sqlite3_stmt,
+    use_count: u64,
+    size: usize,
+    last_used: u64,
+}
+
+impl Drop for CachedSqlStatement {
+    fn drop(&mut self) {
+        if !self.statement.is_null() {
+            // SAFETY: an idle cache slot exclusively owns its statement.
+            unsafe {
+                rusqlite::ffi::sqlite3_finalize(self.statement);
+            }
+        }
+    }
 }
 
 impl Drop for SyncListCursor {
@@ -56,10 +87,17 @@ impl Drop for SyncListCursor {
 
 impl Drop for SqlCursor {
     fn drop(&mut self) {
-        // SAFETY: the statement is owned by this cursor and all cursors are
-        // dropped before their connection leaves DBS.
-        unsafe {
-            rusqlite::ffi::sqlite3_finalize(self.statement);
+        if self.statement.is_null() {
+            return;
+        }
+        let statement = std::mem::replace(&mut self.statement, std::ptr::null_mut());
+        if let Some(query) = self.cache_query.take() {
+            recycle_sql_statement(&self.scope, &query, statement);
+        } else {
+            // SAFETY: this cursor exclusively owns its one-off statement.
+            unsafe {
+                rusqlite::ffi::sqlite3_finalize(statement);
+            }
         }
     }
 }
@@ -312,6 +350,7 @@ pub fn open(scope: &str, path: &str) -> anyhow::Result<()> {
     c.authorizer(Some(authorize_sql));
     close_sync_list_cursors(scope);
     close_sql_cursors(scope);
+    close_sql_statement_cache(scope);
     DBS.with(|d| d.borrow_mut().insert(scope.to_string(), c));
     Ok(())
 }
@@ -320,6 +359,7 @@ pub fn open(scope: &str, path: &str) -> anyhow::Result<()> {
 pub fn close(scope: &str) {
     close_sync_list_cursors(scope);
     close_sql_cursors(scope);
+    close_sql_statement_cache(scope);
     DBS.with(|d| d.borrow_mut().remove(scope));
     ACTIVE_ALARMS.with(|alarms| alarms.borrow_mut().remove(scope));
 }
@@ -614,6 +654,163 @@ unsafe fn sql_cursor_row(
         .collect()
 }
 
+enum SqlStatementCacheLookup {
+    Miss,
+    Busy,
+    Hit {
+        statement: *mut rusqlite::ffi::sqlite3_stmt,
+        reused: bool,
+        query: Arc<str>,
+    },
+}
+
+fn take_cached_sql_statement(scope: &str, query: &str) -> SqlStatementCacheLookup {
+    SQL_STATEMENT_CACHES.with(|caches| {
+        let mut caches = caches.borrow_mut();
+        let Some(cache) = caches.get_mut(scope) else {
+            return SqlStatementCacheLookup::Miss;
+        };
+        cache.clock = cache.clock.wrapping_add(1);
+        let clock = cache.clock;
+        let Some(cache_query) = cache
+            .entries
+            .get_key_value(query)
+            .map(|(query, _)| Arc::clone(query))
+        else {
+            return SqlStatementCacheLookup::Miss;
+        };
+        let entry = cache
+            .entries
+            .get_mut(query)
+            .expect("cache key disappeared during lookup");
+        entry.last_used = clock;
+        if entry.statement.is_null() {
+            return SqlStatementCacheLookup::Busy;
+        }
+        let statement = std::mem::replace(&mut entry.statement, std::ptr::null_mut());
+        let reused = entry.use_count > 0;
+        entry.use_count = entry.use_count.saturating_add(1);
+        SqlStatementCacheLookup::Hit {
+            statement,
+            reused,
+            query: cache_query,
+        }
+    })
+}
+
+fn register_cached_sql_statement(scope: &str, query: &str) -> Option<Arc<str>> {
+    SQL_STATEMENT_CACHES.with(|caches| {
+        let mut caches = caches.borrow_mut();
+        let cache = caches.entry(scope.to_string()).or_default();
+        cache.clock = cache.clock.wrapping_add(1);
+        let clock = cache.clock;
+        let size = query.len();
+        let cache_query: Arc<str> = Arc::from(query);
+        cache.total_size = cache.total_size.saturating_add(size);
+        cache.entries.insert(
+            Arc::clone(&cache_query),
+            CachedSqlStatement {
+                statement: std::ptr::null_mut(),
+                use_count: 1,
+                size,
+                last_used: clock,
+            },
+        );
+
+        while cache.total_size > SQL_STATEMENT_CACHE_MAX_SIZE {
+            let Some(lru) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(query, _)| Arc::clone(query))
+            else {
+                break;
+            };
+            if let Some(removed) = cache.entries.remove(&lru) {
+                cache.total_size = cache.total_size.saturating_sub(removed.size);
+            }
+        }
+        cache
+            .entries
+            .contains_key(query)
+            .then_some(cache_query)
+    })
+}
+
+fn discard_cached_sql_statement(scope: &str, query: &str) {
+    SQL_STATEMENT_CACHES.with(|caches| {
+        let mut caches = caches.borrow_mut();
+        let Some(cache) = caches.get_mut(scope) else {
+            return;
+        };
+        if let Some(removed) = cache.entries.remove(query) {
+            cache.total_size = cache.total_size.saturating_sub(removed.size);
+        }
+        if cache.entries.is_empty() {
+            caches.remove(scope);
+        }
+    });
+}
+
+fn recycle_sql_statement(
+    scope: &str,
+    query: &str,
+    statement: *mut rusqlite::ffi::sqlite3_stmt,
+) {
+    // SAFETY: the caller transfers exclusive ownership of a live statement.
+    let reusable = unsafe {
+        rusqlite::ffi::sqlite3_reset(statement) == rusqlite::ffi::SQLITE_OK
+            && rusqlite::ffi::sqlite3_clear_bindings(statement)
+                == rusqlite::ffi::SQLITE_OK
+    };
+    let mut retained = false;
+    if reusable {
+        SQL_STATEMENT_CACHES.with(|caches| {
+            if let Some(entry) = caches
+                .borrow_mut()
+                .get_mut(scope)
+                .and_then(|cache| cache.entries.get_mut(query))
+            {
+                if entry.statement.is_null() {
+                    entry.statement = statement;
+                    retained = true;
+                }
+            }
+        });
+    }
+    if !retained {
+        if !reusable {
+            discard_cached_sql_statement(scope, query);
+        }
+        // SAFETY: no cache slot retained the transferred statement.
+        unsafe {
+            rusqlite::ffi::sqlite3_finalize(statement);
+        }
+    }
+}
+
+fn close_sql_statement_cache(scope: &str) {
+    SQL_STATEMENT_CACHES.with(|caches| {
+        caches.borrow_mut().remove(scope);
+    });
+}
+
+fn discard_in_use_sql_statement(
+    scope: &str,
+    cache_query: Option<&str>,
+    statement: *mut rusqlite::ffi::sqlite3_stmt,
+) {
+    if let Some(query) = cache_query {
+        discard_cached_sql_statement(scope, query);
+    }
+    if !statement.is_null() {
+        // SAFETY: the caller transfers exclusive ownership of the statement.
+        unsafe {
+            rusqlite::ffi::sqlite3_finalize(statement);
+        }
+    }
+}
+
 /// Prepare and step a SQL statement once. The returned cursor owns the native
 /// statement and yields at most one copied row per subsequent call.
 #[allow(clippy::type_complexity)]
@@ -621,40 +818,72 @@ pub fn sql_cursor_start(
     scope: &str,
     query: &str,
     binds: &[serde_json::Value],
-) -> Result<(u64, Vec<String>, Option<Vec<serde_json::Value>>, u64), String> {
-    let query = CString::new(query).map_err(|error| error.to_string())?;
+) -> Result<(u64, Vec<String>, Option<Vec<serde_json::Value>>, u64, bool), String> {
+    let (cached_statement, cached_query, cache_busy, reused_cached_query) =
+        match take_cached_sql_statement(scope, query) {
+            SqlStatementCacheLookup::Miss => {
+                (std::ptr::null_mut(), None, false, false)
+            }
+            SqlStatementCacheLookup::Busy => {
+                (std::ptr::null_mut(), None, true, false)
+            }
+            SqlStatementCacheLookup::Hit {
+                statement,
+                reused,
+                query,
+            } => (statement, Some(query), false, reused),
+        };
+    let sql = CString::new(query).map_err(|error| error.to_string())?;
     let result = with(scope, |connection| -> anyhow::Result<_> {
         // SAFETY: the connection remains in DBS until close(), which drops all
         // SQL cursors first. SQLite receives transient copies of every bind.
         unsafe {
             let database = connection.handle();
             let changes_before = total_changes_for_handle(database);
-            let mut source = query.as_ptr();
+            let start = sql.as_ptr();
+            let mut source = start;
+            let mut saw_prefix = false;
             loop {
-                let mut statement = std::ptr::null_mut();
+                let using_cached =
+                    source == start && !cached_statement.is_null();
+                let mut cache_query = using_cached
+                    .then(|| cached_query.as_ref().expect("cached query key").clone());
+                let mut statement = if using_cached {
+                    cached_statement
+                } else {
+                    std::ptr::null_mut()
+                };
                 let mut tail = std::ptr::null();
-                let prepare = rusqlite::ffi::sqlite3_prepare_v2(
-                    database,
-                    source,
-                    -1,
-                    &mut statement,
-                    &mut tail,
-                );
-                if prepare != rusqlite::ffi::SQLITE_OK {
-                    return Err(sqlite_failure(database, "prepare SQL cursor"));
+                if !using_cached {
+                    let prepare = rusqlite::ffi::sqlite3_prepare_v2(
+                        database,
+                        source,
+                        -1,
+                        &mut statement,
+                        &mut tail,
+                    );
+                    if prepare != rusqlite::ffi::SQLITE_OK {
+                        discard_in_use_sql_statement(
+                            scope,
+                            cache_query.as_deref(),
+                            statement,
+                        );
+                        return Err(sqlite_failure(database, "prepare SQL cursor"));
+                    }
                 }
                 if statement.is_null() {
                     return Err(anyhow::anyhow!("SQL code did not contain a statement"));
                 }
 
-                let has_more = !tail.is_null()
+                let has_more = !using_cached
+                    && !tail.is_null()
                     && CStr::from_ptr(tail)
                         .to_bytes()
                         .iter()
                         .any(|byte| !byte.is_ascii_whitespace());
                 if has_more {
                     if rusqlite::ffi::sqlite3_bind_parameter_count(statement) != 0 {
-                        rusqlite::ffi::sqlite3_finalize(statement);
+                        discard_in_use_sql_statement(scope, None, statement);
                         return Err(anyhow::anyhow!(
                             "Wrong number of parameter bindings for SQL query."
                         ));
@@ -665,20 +894,25 @@ pub fn sql_cursor_start(
                             rusqlite::ffi::SQLITE_DONE => break,
                             _ => {
                                 let error = sqlite_failure(database, "step SQL prefix");
-                                rusqlite::ffi::sqlite3_finalize(statement);
+                                discard_in_use_sql_statement(scope, None, statement);
                                 return Err(error);
                             }
                         }
                     }
                     rusqlite::ffi::sqlite3_finalize(statement);
                     source = tail;
+                    saw_prefix = true;
                     continue;
                 }
 
                 let expected =
                     rusqlite::ffi::sqlite3_bind_parameter_count(statement) as usize;
                 if expected != binds.len() {
-                    rusqlite::ffi::sqlite3_finalize(statement);
+                    discard_in_use_sql_statement(
+                        scope,
+                        cache_query.as_deref(),
+                        statement,
+                    );
                     return Err(anyhow::anyhow!(
                         "Wrong number of parameter bindings for SQL query."
                     ));
@@ -687,13 +921,25 @@ pub fn sql_cursor_start(
                     if let Err(error) =
                         bind_cursor_value(database, statement, offset as i32 + 1, &value)
                     {
-                        rusqlite::ffi::sqlite3_finalize(statement);
+                        discard_in_use_sql_statement(
+                            scope,
+                            cache_query.as_deref(),
+                            statement,
+                        );
                         return Err(error);
                     }
                 }
-                let columns = sql_cursor_columns(statement);
+                if cache_query.is_none()
+                    && !cache_busy
+                    && !saw_prefix
+                {
+                    cache_query = register_cached_sql_statement(scope, query);
+                }
                 return match rusqlite::ffi::sqlite3_step(statement) {
                     rusqlite::ffi::SQLITE_ROW => {
+                        // Read metadata after the first step so SQLite has
+                        // automatically recompiled an expired cached statement.
+                        let columns = sql_cursor_columns(statement);
                         let row = sql_cursor_row(statement);
                         Ok((
                             database,
@@ -702,24 +948,30 @@ pub fn sql_cursor_start(
                             columns,
                             Some(row),
                             0,
+                            cache_query,
                         ))
                     }
                     rusqlite::ffi::SQLITE_DONE => {
+                        let columns = sql_cursor_columns(statement);
                         let rows_written =
                             total_changes_for_handle(database).saturating_sub(changes_before);
-                        rusqlite::ffi::sqlite3_finalize(statement);
                         Ok((
                             database,
-                            std::ptr::null_mut(),
+                            statement,
                             changes_before,
                             columns,
                             None,
                             rows_written,
+                            cache_query,
                         ))
                     }
                     _ => {
                         let error = sqlite_failure(database, "step SQL cursor");
-                        rusqlite::ffi::sqlite3_finalize(statement);
+                        discard_in_use_sql_statement(
+                            scope,
+                            cache_query.as_deref(),
+                            statement,
+                        );
                         Err(error)
                     }
                 }
@@ -729,9 +981,22 @@ pub fn sql_cursor_start(
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
     .map_err(|error| error.to_string())?;
 
-    let (database, statement, changes_before, columns, row, rows_written) = result;
-    if statement.is_null() {
-        return Ok((0, columns, row, rows_written));
+    let (
+        database,
+        statement,
+        changes_before,
+        columns,
+        row,
+        rows_written,
+        cache_query,
+    ) = result;
+    if row.is_none() {
+        if let Some(query) = cache_query.as_deref() {
+            recycle_sql_statement(scope, query, statement);
+        } else {
+            discard_in_use_sql_statement(scope, None, statement);
+        }
+        return Ok((0, columns, row, rows_written, reused_cached_query));
     }
     let id = NEXT_SQL_CURSOR.fetch_add(1, Ordering::Relaxed);
     SQL_CURSORS.with(|cursors| {
@@ -742,10 +1007,11 @@ pub fn sql_cursor_start(
                 database,
                 statement,
                 changes_before,
+                cache_query,
             },
         );
     });
-    Ok((id, columns, row, rows_written))
+    Ok((id, columns, row, rows_written, reused_cached_query))
 }
 
 pub fn sql_cursor_next(
@@ -773,6 +1039,9 @@ pub fn sql_cursor_next(
             }
             _ => {
                 let error = sqlite_failure(cursor.database, "step SQL cursor").to_string();
+                if let Some(query) = cursor.cache_query.take() {
+                    discard_cached_sql_statement(&cursor.scope, &query);
+                }
                 cursors.remove(&cursor_id);
                 Err(error)
             }
@@ -846,6 +1115,23 @@ pub fn set_query_only_for_test(scope: &str, enabled: bool) -> anyhow::Result<()>
         })
     })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+}
+
+#[cfg(test)]
+pub fn sql_statement_cache_stats(scope: &str) -> (usize, usize, usize) {
+    SQL_STATEMENT_CACHES.with(|caches| {
+        caches.borrow().get(scope).map_or((0, 0, 0), |cache| {
+            (
+                cache.entries.len(),
+                cache.total_size,
+                cache
+                    .entries
+                    .values()
+                    .filter(|entry| !entry.statement.is_null())
+                    .count(),
+            )
+        })
+    })
 }
 
 pub fn get(scope: &str, key: &str) -> Option<String> {

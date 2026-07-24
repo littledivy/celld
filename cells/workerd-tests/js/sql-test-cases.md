@@ -41,8 +41,11 @@ Upstream:
 - [x] prepared callables are reusable, accept bindings, tolerate trailing
   whitespace, and return independent overlapping native cursors.
 - [x] prepared multi-statement input returns the final statement's cursor.
-- [ ] native parse caching, schema invalidation, and cache instrumentation
-  remain open.
+- [x] single-statement SQL strings use a connection-local native prepared
+  statement cache with Workerd's 1 MiB SQL-text LRU budget; idle statements
+  are reset and reused, busy statements get an independent one-off compile,
+  SQLite schema reprepare refreshes result columns, and the upstream cache-hit
+  test property reports reuse.
 - [x] `databaseSize` reports logical used SQLite bytes and tracks page
   allocation/reclamation without scanning user tables.
 - [x] user SQL cannot start transactions or savepoints; storage transactions
