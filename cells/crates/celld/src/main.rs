@@ -147,7 +147,7 @@ fn spawn_worker(cx: &Arc<Ctx>) -> mpsc::Sender<WorkerJob> {
             Err(e) => { warn!(%e, "worker isolate load failed"); return; }
         };
         for WorkerJob::Fetch { url, method, body, headers, reply } in rx {
-            let _ = reply.send(w.fetch(&url, &method, &body, &headers));
+            w.fetch_and_reply(&url, &method, &body, &headers, reply);
         }
     });
     tx
@@ -176,7 +176,9 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(CellJob::Fetch { scope, url, method, body, headers, reply }) =>
-                    { let _ = reply.send(w.dispatch_to(&scope, &url, &method, &body, &headers, &rx)); }
+                    w.dispatch_to_and_reply(
+                        &scope, &url, &method, &body, &headers, &rx, reply,
+                    ),
                 Ok(CellJob::Rpc { scope, method, args, reply }) =>
                     { let _ = reply.send(w.dispatch_rpc(&scope, &method, &args, &rx)); }
                 Ok(CellJob::WsMessage { scope, ws_id, msg, reply }) =>
@@ -228,18 +230,17 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
     if let Some(addr) = resolve_owner_cached(cx, scope).await? {
         if addr != cx.advertise { return Ok(CellRoute::Remote(addr)); }
     }
-    // ours (or unowned): claim a FRESH epoch and activate a local isolate
-    let had = cx.epochs.lock().unwrap().get(scope).is_some();
-    let epoch = if had {
-        ownership::bump_epoch(&cx.c, &cx.bucket, scope, &cx.node).await?
-    } else {
-        match ownership::acquire_cell(&cx.c, &cx.bucket, scope, &cx.node).await? {
-            Some(e) => e,
-            None => { // lost the create race; whoever won owns it (maybe us)
-                let addr = resolve_owner_cached(cx, scope).await?
-                    .unwrap_or_else(|| cx.advertise.clone());
-                return Ok(CellRoute::Remote(addr));
-            }
+    // Ours (or unowned): every activation, including a same-node process
+    // restart, atomically claims a fresh epoch before creating its db file.
+    let epoch = match ownership::acquire_cell(
+        &cx.c, &cx.bucket, scope, &cx.node,
+    ).await? {
+        Some(e) => e,
+        None => { // lost the create race; whoever won owns it (maybe us)
+            cx.owner_cache.lock().unwrap().remove(scope);
+            let addr = resolve_owner_cached(cx, scope).await?
+                .unwrap_or_else(|| cx.advertise.clone());
+            return Ok(CellRoute::Remote(addr));
         }
     };
     cx.epochs.lock().unwrap().insert(scope.to_string(), epoch);
@@ -298,6 +299,7 @@ async fn proxy(http: &reqwest::Client, addr: &str, scope: &str, url: &str, metho
     Ok(js::HttpResponse {
         status,
         body: r.bytes().await.map(|body| body.to_vec()).unwrap_or_default(),
+        stream: None,
         headers,
         ws,
     })
@@ -389,7 +391,16 @@ fn http_response(response: js::HttpResponse) -> Response {
             builder = builder.header("x-celld-ws-target", value);
         }
     }
-    builder.body(Body::from(response.body)).unwrap()
+    let body = match response.stream {
+        Some(stream) => {
+            use tokio_stream::StreamExt;
+            let stream = tokio_stream::wrappers::ReceiverStream::new(stream)
+                .map(|chunk| chunk.map_err(std::io::Error::other));
+            Body::from_stream(stream)
+        }
+        None => Body::from(response.body),
+    };
+    builder.body(body).unwrap()
 }
 
 fn static_asset_response(path: &str, head: bool) -> Option<Response> {
@@ -620,6 +631,7 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| "info,celld=debug".into()))
         .init();
+    asyncrt::set_host_handle(tokio::runtime::Handle::current());
 
     let endpoint = std::env::var("S3_ENDPOINT").unwrap_or("http://127.0.0.1:9000".into());
     let bucket = std::env::var("CELLS_BUCKET").unwrap_or("cells".into());

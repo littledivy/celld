@@ -60,11 +60,17 @@ fn timer_cancels() -> &'static std::sync::Mutex<HashMap<u64, tokio::sync::onesho
     TIMER_CANCELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 static NEXT_HTTP_STREAM_ID: AtomicU64 = AtomicU64::new(1);
-static HTTP_STREAMS: OnceLock<std::sync::Mutex<HashMap<u64, (Instant, reqwest::Response)>>> =
+enum HttpStreamSource {
+    Response(reqwest::Response),
+    Receiver(tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>),
+}
+static HTTP_STREAMS: OnceLock<std::sync::Mutex<HashMap<u64, (Instant, HttpStreamSource)>>> =
     OnceLock::new();
-fn http_streams() -> &'static std::sync::Mutex<HashMap<u64, (Instant, reqwest::Response)>> {
+fn http_streams() -> &'static std::sync::Mutex<HashMap<u64, (Instant, HttpStreamSource)>> {
     HTTP_STREAMS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
+
+pub type HttpChunkReceiver = tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WsTarget {
@@ -75,8 +81,22 @@ pub struct WsTarget {
 pub struct HttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
+    /// A final Worker response that directly forwards an outbound fetch body.
+    /// Main hands this reqwest stream to Axum without materializing it.
+    pub stream: Option<HttpChunkReceiver>,
     pub headers: Vec<(String, String)>,
     pub ws: Option<WsTarget>,
+}
+
+impl HttpResponse {
+    async fn into_buffered(mut self) -> Result<Self> {
+        if let Some(mut stream) = self.stream.take() {
+            while let Some(chunk) = stream.recv().await {
+                self.body.extend(chunk.map_err(anyhow::Error::msg)?);
+            }
+        }
+        Ok(self)
+    }
 }
 
 /// Jobs accepted by one resident cell isolate. While a handler awaits an
@@ -199,55 +219,100 @@ fn handler_budget() -> Duration {
     ))
 }
 
-/// Drive until `promise` settles. `run_loop` OWNS the region — a `JoinSet` of
-/// the ops spawned during this handler. Every exit path drops it, aborting any
-/// still-pending op, then purges their resolvers: no task outlives the request,
-/// no bookkeeping leaks (wiki/async-op-hazards.md). A panicked/aborted op
-/// surfaces as a `JoinError` → the promise rejects, never hangs.
-fn run_loop<'s>(tc: &mut v8::PinScope<'s, '_>, promise: v8::Local<v8::Promise>,
-                cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>)
-    -> Result<v8::Local<'s, v8::Value>>
+/// Drive a promise and apply `on_fulfilled` as soon as it settles. The callback
+/// may return a composite waitUntil promise after publishing its response.
+/// Top-level fetches retain only registered waitUntil work; Durable Object
+/// events additionally drain I/O started by the handler because libraries
+/// commonly launch that work from synchronous callbacks.
+///
+/// Every exit path drops the region and purges unresolved host promises. A
+/// panicked/aborted op is rejected into JS rather than hanging the isolate.
+fn run_loop_then<'s, T, F>(
+    tc: &mut v8::PinScope<'s, '_>,
+    promise: v8::Local<v8::Promise>,
+    cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>,
+    drain_spawned_ops: bool,
+    on_fulfilled: F,
+) -> Result<T>
+where
+    F: FnOnce(
+        &mut v8::PinScope<'s, '_>,
+        v8::Local<'s, v8::Value>,
+    ) -> Result<(T, Option<v8::Local<'s, v8::Promise>>)>,
 {
     let mut region: JoinSet<(u64, Result<String, String>)> = JoinSet::new();
     let mut idmap: HashMap<tokio::task::Id, u64> = HashMap::new();
     let started = Instant::now();
     let budget = handler_budget();
-    let mut fulfilled = None;
+    let mut on_fulfilled = Some(on_fulfilled);
+    let mut output = None;
+    let mut background = None;
     let result = loop {
         for (id, fut) in asyncrt::drain_spawns() {
-            let h = region.spawn_on(async move { (id, fut.await) }, &asyncrt::handle());
+            let h = region.spawn_on(async move { (id, fut.await) }, &asyncrt::op_handle());
             idmap.insert(h.id(), id);
         }
         tc.perform_microtask_checkpoint(); // fire .then chains; they may enqueue ops
         for (id, fut) in asyncrt::drain_spawns() {
-            let h = region.spawn_on(async move { (id, fut.await) }, &asyncrt::handle());
+            let h = region.spawn_on(async move { (id, fut.await) }, &asyncrt::op_handle());
             idmap.insert(h.id(), id);
         }
-        if fulfilled.is_none() {
+        if output.is_none() {
             match promise.state() {
-                v8::PromiseState::Fulfilled => fulfilled = Some(promise.result(tc)),
+                v8::PromiseState::Fulfilled => {
+                    let callback = on_fulfilled.take().expect("handler callback used once");
+                    let (value, wait_until) = callback(tc, promise.result(tc))?;
+                    output = Some(value);
+                    background = wait_until;
+                }
                 v8::PromiseState::Rejected =>
                     break Err(anyhow!("rejected: {}", reject_reason(tc, promise))),
                 v8::PromiseState::Pending => {}
             }
         }
-        if let Some(rx) = cell_rx {
+        if output.is_none() {
+            if let Some(rx) = cell_rx {
             while service_reentrant(tc, rx)? {}
             tc.perform_microtask_checkpoint();
-            if fulfilled.is_none() {
+            if output.is_none() {
                 match promise.state() {
-                    v8::PromiseState::Fulfilled => fulfilled = Some(promise.result(tc)),
+                    v8::PromiseState::Fulfilled => {
+                        let callback = on_fulfilled.take().expect("handler callback used once");
+                        let (value, wait_until) = callback(tc, promise.result(tc))?;
+                        output = Some(value);
+                        background = wait_until;
+                    }
                     v8::PromiseState::Rejected =>
                         break Err(anyhow!("rejected: {}", reject_reason(tc, promise))),
                     v8::PromiseState::Pending => {}
                 }
             }
         }
-        if region.is_empty() {
-            if let Some(value) = fulfilled {
-                break Ok(value);
+        }
+        if output.is_some() {
+            let event_done = match background {
+                None => true,
+                Some(wait_until) => match wait_until.state() {
+                    v8::PromiseState::Fulfilled => true,
+                    v8::PromiseState::Rejected => {
+                        tracing::warn!(
+                            error = %reject_reason(tc, wait_until),
+                            "waitUntil aggregate rejected",
+                        );
+                        true
+                    }
+                    v8::PromiseState::Pending => false,
+                },
+            };
+            if event_done && (!drain_spawned_ops || region.is_empty()) {
+                break Ok(output.take().unwrap());
             }
-            break Err(anyhow!("handler stalled: awaited work with no pending op"));
+        }
+        if region.is_empty() {
+            break match output.take() {
+                Some(_) => Err(anyhow!("waitUntil stalled with no pending op")),
+                None => Err(anyhow!("handler stalled: awaited work with no pending op")),
+            };
         }
         let elapsed = started.elapsed();
         if elapsed >= budget {
@@ -278,6 +343,76 @@ fn run_loop<'s>(tc: &mut v8::PinScope<'s, '_>, promise: v8::Local<v8::Promise>,
     // anything still pending or enqueued-but-unspawned so PROMISES can't leak.
     for id in idmap.values() { PROMISES.with(|p| { p.borrow_mut().remove(id); }); }
     for (id, _) in asyncrt::drain_spawns() { PROMISES.with(|p| { p.borrow_mut().remove(&id); }); }
+    result
+}
+
+fn run_loop<'s>(
+    tc: &mut v8::PinScope<'s, '_>,
+    promise: v8::Local<v8::Promise>,
+    cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>,
+) -> Result<v8::Local<'s, v8::Value>> {
+    run_loop_then(tc, promise, cell_rx, false, |_tc, value| Ok((value, None)))
+}
+
+fn resolved_promise<'s>(
+    tc: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<v8::Local<'s, v8::Promise>> {
+    let resolver = v8::PromiseResolver::new(tc)
+        .ok_or_else(|| anyhow!("could not create event promise"))?;
+    resolver.resolve(tc, value);
+    Ok(resolver.get_promise(tc))
+}
+
+/// Publish a fetch response when the handler settles, then keep driving the
+/// event region so waitUntil work can complete without delaying headers or a
+/// streaming body.
+fn complete_fetch_event<'s>(
+    tc: &mut v8::PinScope<'s, '_>,
+    ret: v8::Local<'s, v8::Value>,
+    cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>,
+    reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
+) {
+    let promise = match ret.try_cast::<v8::Promise>() {
+        Ok(promise) => Ok(promise),
+        Err(_) => resolved_promise(tc, ret),
+    };
+    let mut reply = Some(reply);
+    let result = promise.and_then(|promise| {
+        run_loop_then(tc, promise, cell_rx, false, |tc, value| {
+            let wait_until = end_event_context(tc)?;
+            let response = read_response(tc, value, cell_rx)?;
+            if let Some(reply) = reply.take() {
+                let _ = reply.send(Ok(response));
+            }
+            Ok(((), wait_until))
+        })
+    });
+    if let Err(error) = result {
+        let _ = end_event_context(tc);
+        if let Some(reply) = reply.take() {
+            let _ = reply.send(Err(error));
+        } else {
+            tracing::warn!(%error, "post-response event work failed");
+        }
+    }
+}
+
+fn run_event_value<'s>(
+    tc: &mut v8::PinScope<'s, '_>,
+    ret: v8::Local<'s, v8::Value>,
+    cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>,
+) -> Result<v8::Local<'s, v8::Value>> {
+    let promise = match ret.try_cast::<v8::Promise>() {
+        Ok(promise) => promise,
+        Err(_) => resolved_promise(tc, ret)?,
+    };
+    let result = run_loop_then(tc, promise, cell_rx, true, |tc, value| {
+        Ok((value, end_event_context(tc)?))
+    });
+    if result.is_err() {
+        let _ = end_event_context(tc);
+    }
     result
 }
 
@@ -324,13 +459,12 @@ fn call_dispatch_to(tc: &mut v8::PinScope, scope: &str, url: &str, method: &str,
     let b = v8::String::new(tc, body).unwrap();
     let h = v8::String::new(tc, &serde_json::to_string(headers)?).unwrap();
     let recv = v8::undefined(tc).into();
-    let ret = f.call(tc, recv, &[sc.into(), u.into(), m.into(), b.into(), h.into()])
-        .ok_or_else(|| anyhow!("dispatchTo threw"))?;
-    let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() {
-        run_loop(tc, p, Some(rx))?
-    } else {
-        ret
+    begin_event_context(tc)?;
+    let Some(ret) = f.call(tc, recv, &[sc.into(), u.into(), m.into(), b.into(), h.into()]) else {
+        let _ = end_event_context(tc);
+        return Err(anyhow!("dispatchTo threw"));
     };
+    let ret = run_event_value(tc, ret, Some(rx))?;
     read_response(tc, ret, Some(rx))
 }
 
@@ -345,13 +479,12 @@ fn call_dispatch_rpc(tc: &mut v8::PinScope, scope: &str, method: &str, args: &st
     let method = v8::String::new(tc, method).unwrap();
     let args = v8::String::new(tc, args).unwrap();
     let recv = v8::undefined(tc).into();
-    let ret = f.call(tc, recv, &[sc.into(), method.into(), args.into()])
-        .ok_or_else(|| anyhow!("dispatchRpc threw"))?;
-    let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() {
-        run_loop(tc, p, Some(rx))?
-    } else {
-        ret
+    begin_event_context(tc)?;
+    let Some(ret) = f.call(tc, recv, &[sc.into(), method.into(), args.into()]) else {
+        let _ = end_event_context(tc);
+        return Err(anyhow!("dispatchRpc threw"));
     };
+    let ret = run_event_value(tc, ret, Some(rx))?;
     Ok(ret.to_rust_string_lossy(tc))
 }
 
@@ -366,11 +499,12 @@ fn call_dispatch_ws(tc: &mut v8::PinScope, scope: &str, ws_id: u64, msg: &str,
     let id = v8::Number::new(tc, ws_id as f64);
     let msg = v8::String::new(tc, msg).unwrap();
     let recv = v8::undefined(tc).into();
-    let ret = f.call(tc, recv, &[sc.into(), id.into(), msg.into()])
-        .ok_or_else(|| anyhow!("wsMessage threw"))?;
-    if let Ok(p) = ret.try_cast::<v8::Promise>() {
-        run_loop(tc, p, Some(rx))?;
-    }
+    begin_event_context(tc)?;
+    let Some(ret) = f.call(tc, recv, &[sc.into(), id.into(), msg.into()]) else {
+        let _ = end_event_context(tc);
+        return Err(anyhow!("wsMessage threw"));
+    };
+    run_event_value(tc, ret, Some(rx))?;
     Ok(())
 }
 
@@ -384,11 +518,12 @@ fn call_dispatch_ws_closed(tc: &mut v8::PinScope, scope: &str, ws_id: u64,
     let sc = v8::String::new(tc, scope).unwrap();
     let id = v8::Number::new(tc, ws_id as f64);
     let recv = v8::undefined(tc).into();
-    let ret = f.call(tc, recv, &[sc.into(), id.into()])
-        .ok_or_else(|| anyhow!("wsClosed threw"))?;
-    if let Ok(p) = ret.try_cast::<v8::Promise>() {
-        run_loop(tc, p, Some(rx))?;
-    }
+    begin_event_context(tc)?;
+    let Some(ret) = f.call(tc, recv, &[sc.into(), id.into()]) else {
+        let _ = end_event_context(tc);
+        return Err(anyhow!("wsClosed threw"));
+    };
+    run_event_value(tc, ret, Some(rx))?;
     Ok(())
 }
 
@@ -507,17 +642,28 @@ impl Worker {
         let sc = v8::String::new(tc, scope).unwrap();
         let rc = v8::Number::new(tc, retry as f64);
         let recv = v8::undefined(tc).into();
-        let ret = f.call(tc, recv, &[sc.into(), rc.into()]).ok_or_else(|| anyhow!("alarm threw: {}", exc!(tc)))?;
-        if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p, Some(rx))?; }
+        begin_event_context(tc)?;
+        let Some(ret) = f.call(tc, recv, &[sc.into(), rc.into()]) else {
+            let _ = end_event_context(tc);
+            return Err(anyhow!("alarm threw: {}", exc!(tc)));
+        };
+        run_event_value(tc, ret, Some(rx))?;
         Ok(())
     }
 
     /// Run a specific DO instance's fetch, addressed by its scope — the target
     /// of a cross-node proxy hop. Bypasses the Worker's default export (which
     /// would re-route). Called on the owner node via the `/__do/<scope>` endpoint.
-    pub fn dispatch_to(&mut self, scope: &str, url: &str, method: &str, body: &str,
-                       headers: &[(String, String)],
-                       rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<HttpResponse> {
+    pub fn dispatch_to_and_reply(
+        &mut self,
+        scope: &str,
+        url: &str,
+        method: &str,
+        body: &str,
+        headers: &[(String, String)],
+        rx: &std::sync::mpsc::Receiver<CellJob>,
+        reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
+    ) {
         touch(scope); // host guarantees residency before dispatching here
         let context_g = self.context.clone();
         v8::scope!(let hs, &mut self.isolate);
@@ -527,20 +673,40 @@ impl Worker {
         let tc = &mut tc.init();
         let global = context.global(tc);
         let key = v8::String::new(tc, "__dispatchTo").unwrap();
-        let f: v8::Local<v8::Function> = global.get(tc, key.into())
-            .ok_or_else(|| anyhow!("no __dispatchTo"))?.try_into().map_err(|_| anyhow!("not fn"))?;
+        let f: v8::Local<v8::Function> = match global.get(tc, key.into())
+            .ok_or_else(|| anyhow!("no __dispatchTo"))
+            .and_then(|value| value.try_into().map_err(|_| anyhow!("not fn")))
+        {
+            Ok(f) => f,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
         let sc = v8::String::new(tc, scope).unwrap();
         let u = v8::String::new(tc, url).unwrap();
         let m = v8::String::new(tc, method).unwrap();
         let b = v8::String::new(tc, body).unwrap();
-        let headers = v8::String::new(tc, &serde_json::to_string(headers)?).unwrap();
+        let headers = match serde_json::to_string(headers) {
+            Ok(headers) => v8::String::new(tc, &headers).unwrap(),
+            Err(error) => {
+                let _ = reply.send(Err(error.into()));
+                return;
+            }
+        };
         let recv = v8::undefined(tc).into();
-        let ret = f.call(tc, recv, &[sc.into(), u.into(), m.into(), b.into(), headers.into()])
-            .ok_or_else(|| anyhow!("dispatchTo threw: {}", exc!(tc)))?;
-        let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() {
-            run_loop(tc, p, Some(rx))?
-        } else { ret };
-        read_response(tc, ret, Some(rx))
+        if let Err(error) = begin_event_context(tc) {
+            let _ = reply.send(Err(error));
+            return;
+        }
+        let Some(ret) = f.call(
+            tc, recv, &[sc.into(), u.into(), m.into(), b.into(), headers.into()],
+        ) else {
+            let _ = end_event_context(tc);
+            let _ = reply.send(Err(anyhow!("dispatchTo threw: {}", exc!(tc))));
+            return;
+        };
+        complete_fetch_event(tc, ret, Some(rx), reply);
     }
 
     /// Invoke one public method on a DO instance (Cloudflare native RPC).
@@ -562,11 +728,12 @@ impl Worker {
         let method = v8::String::new(tc, method).unwrap();
         let args = v8::String::new(tc, args).unwrap();
         let recv = v8::undefined(tc).into();
-        let ret = f.call(tc, recv, &[sc.into(), method.into(), args.into()])
-            .ok_or_else(|| anyhow!("dispatchRpc threw: {}", exc!(tc)))?;
-        let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() {
-            run_loop(tc, p, Some(rx))?
-        } else { ret };
+        begin_event_context(tc)?;
+        let Some(ret) = f.call(tc, recv, &[sc.into(), method.into(), args.into()]) else {
+            let _ = end_event_context(tc);
+            return Err(anyhow!("dispatchRpc threw: {}", exc!(tc)));
+        };
+        let ret = run_event_value(tc, ret, Some(rx))?;
         Ok(ret.to_rust_string_lossy(tc))
     }
 
@@ -591,9 +758,12 @@ impl Worker {
         let id = v8::Number::new(tc, ws_id as f64);
         let m = v8::String::new(tc, msg).unwrap();
         let recv = v8::undefined(tc).into();
-        let ret = f.call(tc, recv, &[sc.into(), id.into(), m.into()])
-            .ok_or_else(|| anyhow!("wsMessage threw: {}", exc!(tc)))?;
-        if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p, Some(rx))?; }
+        begin_event_context(tc)?;
+        let Some(ret) = f.call(tc, recv, &[sc.into(), id.into(), m.into()]) else {
+            let _ = end_event_context(tc);
+            return Err(anyhow!("wsMessage threw: {}", exc!(tc)));
+        };
+        run_event_value(tc, ret, Some(rx))?;
         Ok(())
     }
 
@@ -613,14 +783,23 @@ impl Worker {
         let sc = v8::String::new(tc, scope).unwrap();
         let id = v8::Number::new(tc, ws_id as f64);
         let recv = v8::undefined(tc).into();
-        let ret = f.call(tc, recv, &[sc.into(), id.into()])
-            .ok_or_else(|| anyhow!("wsClosed threw: {}", exc!(tc)))?;
-        if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p, Some(rx))?; }
+        begin_event_context(tc)?;
+        let Some(ret) = f.call(tc, recv, &[sc.into(), id.into()]) else {
+            let _ = end_event_context(tc);
+            return Err(anyhow!("wsClosed threw: {}", exc!(tc)));
+        };
+        run_event_value(tc, ret, Some(rx))?;
         Ok(())
     }
 
-    pub fn fetch(&mut self, url: &str, method: &str, body: &str,
-                 headers: &[(String, String)]) -> Result<HttpResponse> {
+    pub fn fetch_and_reply(
+        &mut self,
+        url: &str,
+        method: &str,
+        body: &str,
+        headers: &[(String, String)],
+        reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
+    ) {
         let context_g = self.context.clone();
         let fetch = self.fetch.clone();
         v8::scope!(let hs, &mut self.isolate);
@@ -629,14 +808,36 @@ impl Worker {
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
 
-        let req = make_request(tc, url, method, body, headers)?;
+        let req = match make_request(tc, url, method, body, headers) {
+            Ok(req) => req,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
         // env comes from the harness (globalThis.__cell.env)
-        let env = harness_env(tc)?;
+        let env = match harness_env(tc) {
+            Ok(env) => env,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
         let recv = v8::undefined(tc).into();
         let f = v8::Local::new(tc, fetch);
-        let ret = f.call(tc, recv, &[req, env]).ok_or_else(|| anyhow!("fetch threw: {}", exc!(tc)))?;
-        let ret = if let Ok(p) = ret.try_cast::<v8::Promise>() { run_loop(tc, p, None)? } else { ret };
-        read_response(tc, ret, None)
+        let execution_ctx = match begin_event_context(tc) {
+            Ok(execution_ctx) => execution_ctx,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let Some(ret) = f.call(tc, recv, &[req, env, execution_ctx]) else {
+            let _ = end_event_context(tc);
+            let _ = reply.send(Err(anyhow!("fetch threw: {}", exc!(tc))));
+            return;
+        };
+        complete_fetch_event(tc, ret, None, reply);
     }
 }
 
@@ -714,6 +915,9 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_http_stream_cancel).unwrap();
     let k = v8::String::new(scope, "__http_stream_cancel").unwrap();
+    global.set(scope, k.into(), f.into());
+    let f = v8::Function::new(scope, op_http_stream_tee).unwrap();
+    let k = v8::String::new(scope, "__http_stream_tee").unwrap();
     global.set(scope, k.into(), f.into());
     let f = v8::Function::new(scope, op_timer).unwrap();
     let k = v8::String::new(scope, "__op_timer").unwrap();
@@ -800,12 +1004,16 @@ fn op_do_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut
     let id = asyncrt::enqueue(async move {
         if !sent { return Err("no proxy channel".into()); }
         match rx.await {
-            Ok(Ok(response)) => Ok(serde_json::json!({
-                "status": response.status,
-                "bodyBytes": response.body,
-                "headers": response.headers,
-                "wsTarget": response.ws,
-            }).to_string()),
+            Ok(Ok(response)) => {
+                let response = response.into_buffered().await
+                    .map_err(|error| format!("DO response stream: {error}"))?;
+                Ok(serde_json::json!({
+                    "status": response.status,
+                    "bodyBytes": response.body,
+                    "headers": response.headers,
+                    "wsTarget": response.ws,
+                }).to_string())
+            }
             Ok(Err(e)) => Err(format!("{e}")),
             Err(e) => Err(format!("proxy dropped: {e}")),
         }
@@ -878,7 +1086,10 @@ fn op_fetch(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut r
                 let stream_id = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
                 let mut streams = http_streams().lock().unwrap();
                 streams.retain(|_, (created, _)| created.elapsed() < Duration::from_secs(60));
-                streams.insert(stream_id, (Instant::now(), resp));
+                streams.insert(
+                    stream_id,
+                    (Instant::now(), HttpStreamSource::Response(resp)),
+                );
                 Ok(serde_json::json!({
                     "status": status, "streamId": stream_id, "headers": headers,
                 }).to_string())
@@ -890,24 +1101,126 @@ fn op_fetch(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut r
     rv.set(p);
 }
 
+async fn next_http_stream_chunk(
+    source: &mut HttpStreamSource,
+) -> Result<Option<Vec<u8>>, String> {
+    match source {
+        HttpStreamSource::Response(response) => response
+            .chunk()
+            .await
+            .map(|chunk| chunk.map(|bytes| bytes.to_vec()))
+            .map_err(|error| format!("response stream: {error}")),
+        HttpStreamSource::Receiver(receiver) => match receiver.recv().await {
+            Some(Ok(bytes)) => Ok(Some(bytes)),
+            Some(Err(error)) => Err(error),
+            None => Ok(None),
+        },
+    }
+}
+
+/// Move a host response source into a channel-owned pump. This stream lifetime
+/// intentionally outlives the JS handler: the receiver returned in
+/// HttpResponse owns it, and dropping the receiver stops the pump.
+fn pump_http_stream(mut source: HttpStreamSource) -> HttpChunkReceiver {
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    asyncrt::op_handle().spawn(async move {
+        loop {
+            match next_http_stream_chunk(&mut source).await {
+                Ok(Some(bytes)) => {
+                    if tx.send(Ok(bytes)).await.is_err() { break }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = tx.send(Err(error)).await;
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
+fn http_stream_receiver(source: HttpStreamSource) -> HttpChunkReceiver {
+    match source {
+        HttpStreamSource::Receiver(receiver) => receiver,
+        source => pump_http_stream(source),
+    }
+}
+
+/// Host-native tee for an outbound response. Both branches are represented by
+/// stream IDs, so one can be returned through Axum while JS independently
+/// scans the other (Dactyl's /api/llm usage accounting path).
+fn tee_http_stream(mut source: HttpStreamSource) -> (u64, u64) {
+    let (tx1, rx1) = tokio::sync::mpsc::channel(16);
+    let (tx2, rx2) = tokio::sync::mpsc::channel(16);
+    let id1 = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+    let id2 = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut streams = http_streams().lock().unwrap();
+        streams.insert(
+            id1,
+            (Instant::now(), HttpStreamSource::Receiver(rx1)),
+        );
+        streams.insert(
+            id2,
+            (Instant::now(), HttpStreamSource::Receiver(rx2)),
+        );
+    }
+    asyncrt::op_handle().spawn(async move {
+        loop {
+            match next_http_stream_chunk(&mut source).await {
+                Ok(Some(bytes)) => {
+                    let first = tx1.send(Ok(bytes.clone())).await.is_ok();
+                    let second = tx2.send(Ok(bytes)).await.is_ok();
+                    if !first && !second { break }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = tx1.send(Err(error.clone())).await;
+                    let _ = tx2.send(Err(error)).await;
+                    break;
+                }
+            }
+        }
+    });
+    (id1, id2)
+}
+
 fn op_http_stream_read(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
                        mut rv: v8::ReturnValue<v8::Value>) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let response = http_streams().lock().unwrap().remove(&stream_id);
+    let source = http_streams().lock().unwrap().remove(&stream_id);
     let id = asyncrt::enqueue(async move {
-        let Some((created, mut response)) = response else {
+        let Some((created, mut source)) = source else {
             return Ok(serde_json::json!({ "done": true }).to_string());
         };
-        match response.chunk().await {
+        match next_http_stream_chunk(&mut source).await {
             Ok(Some(bytes)) => {
-                http_streams().lock().unwrap().insert(stream_id, (created, response));
-                Ok(serde_json::json!({ "done": false, "bytes": bytes.to_vec() }).to_string())
+                http_streams().lock().unwrap().insert(stream_id, (created, source));
+                Ok(serde_json::json!({ "done": false, "bytes": bytes }).to_string())
             }
             Ok(None) => Ok(serde_json::json!({ "done": true }).to_string()),
-            Err(error) => Err(format!("response stream: {error}")),
+            Err(error) => Err(error),
         }
     });
     rv.set(promise_for(scope, id));
+}
+
+fn op_http_stream_tee(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let Some((_, source)) = http_streams().lock().unwrap().remove(&stream_id) else {
+        let message = v8::String::new(scope, "response stream is no longer available").unwrap();
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
+        return;
+    };
+    let ids = tee_http_stream(source);
+    let json = serde_json::to_string(&ids).unwrap();
+    rv.set(v8::String::new(scope, &json).unwrap().into());
 }
 
 fn op_http_stream_cancel(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
@@ -1725,6 +2038,7 @@ fn install_prelude(scope: &mut v8::PinScope) -> Result<()> {
         ("url.js", include_str!("../prelude/url.js")),
         ("atob_btoa.js", include_str!("../prelude/atob_btoa.js")),
         ("headers.js", include_str!("../prelude/headers.js")),
+        ("streams.js", include_str!("../prelude/streams.js")),
     ];
     for (name, src) in PRELUDE {
         let code = v8::String::new(scope, src).unwrap();
@@ -1770,36 +2084,30 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           }
         }
       }
-      class CelldHttpBodyStream {
-        constructor(id) { this.__celldStreamId = Number(id); this._used = false; }
-        getReader() {
-          let done = false;
-          const id = this.__celldStreamId;
-          return {
-            read: async () => {
-              if (done) return { done: true, value: undefined };
+      class CelldHttpBodyStream extends ReadableStream {
+        constructor(streamId) {
+          const id = Number(streamId);
+          super({
+            async pull(controller) {
               const chunk = JSON.parse(await __http_stream_read(id));
-              if (chunk.done) {
-                done = true;
-                return { done: true, value: undefined };
-              }
-              return { done: false, value: Uint8Array.from(chunk.bytes || []) };
+              if (chunk.done) controller.close();
+              else controller.enqueue(Uint8Array.from(chunk.bytes || []));
             },
-            cancel: async () => {
-              done = true;
-              __http_stream_cancel(id);
-            },
-            releaseLock() {},
-          };
+            cancel() { __http_stream_cancel(id); },
+          }, { highWaterMark: 0 });
+          this.__celldStreamId = id;
         }
-        async cancel() { this._used = true; __http_stream_cancel(this.__celldStreamId); }
-        async *[Symbol.asyncIterator]() {
-          const reader = this.getReader();
-          for (;;) {
-            const chunk = await reader.read();
-            if (chunk.done) break;
-            yield chunk.value;
-          }
+        tee() {
+          if (this.locked) throw new TypeError("ReadableStream is locked");
+          this._locked = true;
+          this._disturbed = true;
+          const [left, right] = JSON.parse(
+            __http_stream_tee(this.__celldStreamId),
+          );
+          return [
+            new CelldHttpBodyStream(left),
+            new CelldHttpBodyStream(right),
+          ];
         }
       }
       globalThis.Response = class Response {
@@ -2158,7 +2466,9 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         _socket(id) {
           return this.getWebSockets().find((ws) => ws._id === id) || __wsStub(id);
         }
-        waitUntil(_promise) {}
+        waitUntil(promise) {
+          globalThis.__registerWaitUntil(promise);
+        }
       }
       function _instance(scope) {
         let inst = __cell.instances[scope];
@@ -2749,6 +3059,27 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         on() {}, once() {}, off() {}, emit() {}, exit() {}, hrtime: () => [0, 0],
       };
       if (!globalThis.global) globalThis.global = globalThis;
+      const __eventStack = [];
+      globalThis.__registerWaitUntil = (promise) => {
+        const event = __eventStack[__eventStack.length - 1];
+        const tracked = Promise.resolve(promise).catch((error) => {
+          console.error("waitUntil rejected", error);
+        });
+        if (event) event.waitUntil.push(tracked);
+      };
+      globalThis.__beginEvent = () => {
+        const event = { waitUntil: [] };
+        __eventStack.push(event);
+        return {
+          waitUntil: globalThis.__registerWaitUntil,
+          passThroughOnException() {},
+        };
+      };
+      globalThis.__endEvent = () => {
+        const event = __eventStack.pop();
+        if (!event || event.waitUntil.length === 0) return null;
+        return Promise.allSettled(event.waitUntil);
+      };
       // fs stub that behaves like a no-filesystem env: reads throw ENOENT and
       // existsSync is false, so the common `try { readFileSync } catch (ENOENT)`
       // fallbacks in real deps (e.g. pi-agent config) take their default path.
@@ -2763,14 +3094,31 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           return {
             status: 200,
             bodyBytesJson: JSON.stringify(Array.from(new TextEncoder().encode(String(r)))),
+            bodyStreamId: 0,
             headersJson: "[]",
             wsTargetJson: "null",
+          };
+        }
+        const bodyStreamId = r._bodyBytes === null &&
+          typeof r.body?.__celldStreamId === "number"
+          ? r.body.__celldStreamId
+          : 0;
+        if (bodyStreamId) {
+          return {
+            status: r.status,
+            bodyBytesJson: "[]",
+            bodyStreamId,
+            headersJson: JSON.stringify(Array.from(r.headers)),
+            wsTargetJson: JSON.stringify(
+              r._wsTarget || (r.webSocket && r.webSocket._target) || null,
+            ),
           };
         }
         const bytes = r._bodyBytes === null ? await r._consume() : r._bodyBytes;
         return {
           status: r.status,
           bodyBytesJson: JSON.stringify(Array.from(bytes)),
+          bodyStreamId: 0,
           headersJson: JSON.stringify(Array.from(r.headers)),
           wsTargetJson: JSON.stringify(
             r._wsTarget || (r.webSocket && r.webSocket._target) || null,
@@ -2856,6 +3204,38 @@ fn harness_env<'s>(scope: &mut v8::PinScope<'s, '_>) -> Result<v8::Local<'s, v8:
     let cell = global.get(scope, ck.into()).unwrap().to_object(scope).unwrap();
     let ek = v8::String::new(scope, "env").unwrap();
     Ok(cell.get(scope, ek.into()).unwrap())
+}
+
+fn begin_event_context<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> Result<v8::Local<'s, v8::Value>> {
+    let global = scope.get_current_context().global(scope);
+    let key = v8::String::new(scope, "__beginEvent").unwrap();
+    let function: v8::Local<v8::Function> = global.get(scope, key.into())
+        .ok_or_else(|| anyhow!("no __beginEvent"))?
+        .try_into().map_err(|_| anyhow!("__beginEvent is not a function"))?;
+    let recv = v8::undefined(scope).into();
+    function.call(scope, recv, &[])
+        .ok_or_else(|| anyhow!("__beginEvent threw"))
+}
+
+fn end_event_context<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> Result<Option<v8::Local<'s, v8::Promise>>> {
+    let global = scope.get_current_context().global(scope);
+    let key = v8::String::new(scope, "__endEvent").unwrap();
+    let function: v8::Local<v8::Function> = global.get(scope, key.into())
+        .ok_or_else(|| anyhow!("no __endEvent"))?
+        .try_into().map_err(|_| anyhow!("__endEvent is not a function"))?;
+    let recv = v8::undefined(scope).into();
+    let value = function.call(scope, recv, &[])
+        .ok_or_else(|| anyhow!("__endEvent threw"))?;
+    if value.is_null_or_undefined() {
+        Ok(None)
+    } else {
+        Ok(Some(value.try_into()
+            .map_err(|_| anyhow!("__endEvent did not return a promise"))?))
+    }
 }
 
 // ---- module compilation + request/response marshalling ----
@@ -3027,12 +3407,27 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>,
     let out = out.to_object(scope).ok_or_else(|| anyhow!("not object"))?;
     let sk = v8::String::new(scope, "status").unwrap();
     let bk = v8::String::new(scope, "bodyBytesJson").unwrap();
+    let tk = v8::String::new(scope, "bodyStreamId").unwrap();
     let hk = v8::String::new(scope, "headersJson").unwrap();
     let wk = v8::String::new(scope, "wsTargetJson").unwrap();
     let status = out.get(scope, sk.into()).and_then(|v| v.uint32_value(scope)).unwrap_or(200) as u16;
     let body = out.get(scope, bk.into())
         .and_then(|v| serde_json::from_str(&v.to_rust_string_lossy(scope)).ok())
         .unwrap_or_default();
+    let stream_id = out.get(scope, tk.into())
+        .and_then(|value| value.integer_value(scope)).unwrap_or(0).max(0) as u64;
+    let stream = if stream_id == 0 {
+        None
+    } else {
+        http_streams()
+            .lock()
+            .unwrap()
+            .remove(&stream_id)
+            .map(|(_, source)| http_stream_receiver(source))
+    };
+    if stream_id != 0 && stream.is_none() {
+        return Err(anyhow!("response stream {stream_id} is no longer available"));
+    }
     let headers = out.get(scope, hk.into())
         .and_then(|v| serde_json::from_str(&v.to_rust_string_lossy(scope)).ok())
         .unwrap_or_default();
@@ -3042,5 +3437,5 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>,
     if status == 101 {
         tracing::info!(%ws_json, has_target = ws.is_some(), "JS WebSocket response");
     }
-    Ok(HttpResponse { status, body, headers, ws })
+    Ok(HttpResponse { status, body, stream, headers, ws })
 }

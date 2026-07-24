@@ -9,8 +9,10 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static HOST_RT: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 
 pub type OpFuture = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
 
@@ -33,8 +35,19 @@ pub fn init() {
     });
 }
 
+/// Install celld's shared Tokio runtime for host I/O. Futures remain owned by
+/// each request's JoinSet, but polling network work on the shared runtime lets
+/// a reqwest response body move into Axum and continue streaming after the JS
+/// handler has returned.
+pub fn set_host_handle(handle: tokio::runtime::Handle) {
+    let _ = HOST_RT.set(handle);
+}
+
 pub fn handle() -> tokio::runtime::Handle {
     RT.with(|r| r.borrow().as_ref().unwrap().handle().clone())
+}
+pub fn op_handle() -> tokio::runtime::Handle {
+    HOST_RT.get().cloned().unwrap_or_else(handle)
 }
 pub fn block_on<F: Future>(f: F) -> F::Output {
     RT.with(|r| r.borrow().as_ref().unwrap().block_on(f))
