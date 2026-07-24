@@ -2293,27 +2293,15 @@ fn op_sql_cursor_start(
     let binds: Vec<serde_json::Value> =
         serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)).unwrap_or_default();
     touch(&cell);
-    let out = if query.matches(';').count() > 1 {
-        match storage::sql_exec(&cell, &query, &binds) {
-            Ok((columns, rows, rows_written)) => serde_json::json!({
-                "native": false,
-                "columns": columns,
-                "rows": rows,
-                "rowsWritten": rows_written,
-            }),
-            Err(error) => serde_json::json!({ "error": error }),
-        }
-    } else {
-        match storage::sql_cursor_start(&cell, &query, &binds) {
-            Ok((cursor, columns, row, rows_written)) => serde_json::json!({
-                "native": true,
-                "cursorId": cursor,
-                "columns": columns,
-                "row": row,
-                "rowsWritten": rows_written,
-            }),
-            Err(error) => serde_json::json!({ "error": error }),
-        }
+    let out = match storage::sql_cursor_start(&cell, &query, &binds) {
+        Ok((cursor, columns, row, rows_written)) => serde_json::json!({
+            "native": true,
+            "cursorId": cursor,
+            "columns": columns,
+            "row": row,
+            "rowsWritten": rows_written,
+        }),
+        Err(error) => serde_json::json!({ "error": error }),
     };
     rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
 }

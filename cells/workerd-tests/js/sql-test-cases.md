@@ -28,11 +28,17 @@ Upstream:
 - [x] exhaustion and cell close finalize native statements.
 - [ ] garbage-collection finalization is implemented, but the upstream
   cursor-lifetime/UAF stress case is not yet ported.
-- [ ] multi-statement `exec()` still uses the legacy eager batch path.
+- [x] multi-statement `exec()` delegates statement boundaries to SQLite,
+  executes prefix statements without materializing their rows, and streams the
+  final statement.
+- [x] final-statement bindings, trailing-comment rejection, trigger bodies,
+  and trailing whitespace use SQLite's parser tail rather than semicolon
+  splitting.
 - [x] prepared callables are reusable, accept bindings, tolerate trailing
   whitespace, and return independent overlapping native cursors.
-- [ ] prepared multi-statement selection, native parse caching, schema
-  invalidation, and cache instrumentation remain open.
+- [x] prepared multi-statement input returns the final statement's cursor.
+- [ ] native parse caching, schema invalidation, and cache instrumentation
+  remain open.
 
 ## Remaining upstream groups
 
@@ -42,4 +48,4 @@ Upstream:
 - [ ] FTS5/FTS5Vocab and complex-query coverage.
 - [ ] `databaseSize`, bookmarks/sessions, and I/O instrumentation.
 - [ ] foreign keys, check constraints, and critical-error rollback.
-- [ ] multi-statement execution and streaming request ingestion.
+- [ ] streaming request ingestion.

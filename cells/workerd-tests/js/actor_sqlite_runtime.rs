@@ -424,6 +424,23 @@ fn workerd_sql_prepared_statements_are_reusable_and_cursor_independent() {
 }
 
 #[test]
+fn workerd_sql_multi_statement_exec_streams_the_final_statement() {
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    assert_eq!(
+        rpc(&mut worker, &database.scope, "exerciseSqlMultiStatement"),
+        json!({
+            "rows": [{"value": 123}],
+            "rowsWritten": 2,
+            "preparedRows": [{"value": 2}],
+            "boundRows": [{"value": 9}],
+            "trailingCommentError": "SQL error: SQL code did not contain a statement",
+        }),
+    );
+}
+
+#[test]
 fn native_sql_cursors_finalize_on_exhaustion_and_cell_close() {
     let database = TestDatabase::new();
     storage::sql_exec(

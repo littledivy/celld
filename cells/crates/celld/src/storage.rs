@@ -422,58 +422,99 @@ pub fn sql_cursor_start(
         unsafe {
             let database = connection.handle();
             let changes_before = total_changes_for_handle(database);
-            let mut statement = std::ptr::null_mut();
-            let prepare = rusqlite::ffi::sqlite3_prepare_v2(
-                database,
-                query.as_ptr(),
-                -1,
-                &mut statement,
-                std::ptr::null_mut(),
-            );
-            if prepare != rusqlite::ffi::SQLITE_OK {
-                return Err(sqlite_failure(database, "prepare SQL cursor"));
-            }
-            if statement.is_null() {
-                return Err(anyhow::anyhow!("SQL code did not contain a statement"));
-            }
-            let expected = rusqlite::ffi::sqlite3_bind_parameter_count(statement) as usize;
-            if expected != binds.len() {
-                rusqlite::ffi::sqlite3_finalize(statement);
-                return Err(anyhow::anyhow!(
-                    "Wrong number of parameter bindings for SQL query."
-                ));
-            }
-            for (offset, value) in binds.iter().map(json_to_sql).enumerate() {
-                if let Err(error) =
-                    bind_cursor_value(database, statement, offset as i32 + 1, &value)
-                {
-                    rusqlite::ffi::sqlite3_finalize(statement);
-                    return Err(error);
+            let mut source = query.as_ptr();
+            loop {
+                let mut statement = std::ptr::null_mut();
+                let mut tail = std::ptr::null();
+                let prepare = rusqlite::ffi::sqlite3_prepare_v2(
+                    database,
+                    source,
+                    -1,
+                    &mut statement,
+                    &mut tail,
+                );
+                if prepare != rusqlite::ffi::SQLITE_OK {
+                    return Err(sqlite_failure(database, "prepare SQL cursor"));
                 }
-            }
-            let columns = sql_cursor_columns(statement);
-            match rusqlite::ffi::sqlite3_step(statement) {
-                rusqlite::ffi::SQLITE_ROW => {
-                    let row = sql_cursor_row(statement);
-                    Ok((database, statement, changes_before, columns, Some(row), 0))
+                if statement.is_null() {
+                    return Err(anyhow::anyhow!("SQL code did not contain a statement"));
                 }
-                rusqlite::ffi::SQLITE_DONE => {
-                    let rows_written =
-                        total_changes_for_handle(database).saturating_sub(changes_before);
+
+                let has_more = !tail.is_null()
+                    && CStr::from_ptr(tail)
+                        .to_bytes()
+                        .iter()
+                        .any(|byte| !byte.is_ascii_whitespace());
+                if has_more {
+                    if rusqlite::ffi::sqlite3_bind_parameter_count(statement) != 0 {
+                        rusqlite::ffi::sqlite3_finalize(statement);
+                        return Err(anyhow::anyhow!(
+                            "Wrong number of parameter bindings for SQL query."
+                        ));
+                    }
+                    loop {
+                        match rusqlite::ffi::sqlite3_step(statement) {
+                            rusqlite::ffi::SQLITE_ROW => {}
+                            rusqlite::ffi::SQLITE_DONE => break,
+                            _ => {
+                                let error = sqlite_failure(database, "step SQL prefix");
+                                rusqlite::ffi::sqlite3_finalize(statement);
+                                return Err(error);
+                            }
+                        }
+                    }
                     rusqlite::ffi::sqlite3_finalize(statement);
-                    Ok((
-                        database,
-                        std::ptr::null_mut(),
-                        changes_before,
-                        columns,
-                        None,
-                        rows_written,
-                    ))
+                    source = tail;
+                    continue;
                 }
-                _ => {
-                    let error = sqlite_failure(database, "step SQL cursor");
+
+                let expected =
+                    rusqlite::ffi::sqlite3_bind_parameter_count(statement) as usize;
+                if expected != binds.len() {
                     rusqlite::ffi::sqlite3_finalize(statement);
-                    Err(error)
+                    return Err(anyhow::anyhow!(
+                        "Wrong number of parameter bindings for SQL query."
+                    ));
+                }
+                for (offset, value) in binds.iter().map(json_to_sql).enumerate() {
+                    if let Err(error) =
+                        bind_cursor_value(database, statement, offset as i32 + 1, &value)
+                    {
+                        rusqlite::ffi::sqlite3_finalize(statement);
+                        return Err(error);
+                    }
+                }
+                let columns = sql_cursor_columns(statement);
+                return match rusqlite::ffi::sqlite3_step(statement) {
+                    rusqlite::ffi::SQLITE_ROW => {
+                        let row = sql_cursor_row(statement);
+                        Ok((
+                            database,
+                            statement,
+                            changes_before,
+                            columns,
+                            Some(row),
+                            0,
+                        ))
+                    }
+                    rusqlite::ffi::SQLITE_DONE => {
+                        let rows_written =
+                            total_changes_for_handle(database).saturating_sub(changes_before);
+                        rusqlite::ffi::sqlite3_finalize(statement);
+                        Ok((
+                            database,
+                            std::ptr::null_mut(),
+                            changes_before,
+                            columns,
+                            None,
+                            rows_written,
+                        ))
+                    }
+                    _ => {
+                        let error = sqlite_failure(database, "step SQL cursor");
+                        rusqlite::ffi::sqlite3_finalize(statement);
+                        Err(error)
+                    }
                 }
             }
         }

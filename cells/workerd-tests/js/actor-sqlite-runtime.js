@@ -485,6 +485,37 @@ export class RuntimeStorageDO {
     };
   }
 
+  exerciseSqlMultiStatement() {
+    const sql = this.ctx.storage.sql;
+    const cursor = sql.exec(`
+      CREATE TABLE sql_multi (value INTEGER, name TEXT);
+      CREATE INDEX sql_multi_name ON sql_multi(name);
+      INSERT INTO sql_multi VALUES (123, 'abc');
+      INSERT INTO sql_multi VALUES (456, 'def');
+      SELECT value FROM sql_multi WHERE name = 'abc';
+    `);
+    const preparedRows = [
+      ...sql.prepare("SELECT 1 AS value; SELECT 2 AS value;")(),
+    ];
+    const boundRows = [
+      ...sql.exec("SELECT 1; SELECT ? AS value", 9),
+    ];
+    let trailingCommentError = "";
+    try {
+      sql.exec("SELECT 1; SELECT 2; -- trailing comment");
+    } catch (error) {
+      trailingCommentError = error.message;
+    }
+
+    return {
+      rows: [...cursor],
+      rowsWritten: cursor.rowsWritten,
+      preparedRows,
+      boundRows,
+      trailingCommentError,
+    };
+  }
+
   async exerciseNestedTransactions() {
     const storage = this.ctx.storage;
 
