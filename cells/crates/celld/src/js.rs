@@ -3441,14 +3441,17 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             return;
           }
           const source = k instanceof Map ? Array.from(k) : Object.entries(k);
+          if (source.length === 0) return;
           __storage_put_many(
             this._scope,
             source.map(([key, value]) => [String(key), value]),
           );
         }
         async delete(k) {
-          if (Array.isArray(k))
+          if (Array.isArray(k)) {
+            if (k.length === 0) return 0;
             return __storage_delete_many(this._scope, k);
+          }
           return __storage_delete(this._scope, k);
         }
         async list(options = {}) {
@@ -4345,7 +4348,10 @@ mod smoke_tests {
         let script = r#"
           export class PublicSmokeDO {
             constructor(ctx) { this.ctx = ctx; }
-            ping(value) {
+            async ping(value) {
+              await this.ctx.storage.put({});
+              if (await this.ctx.storage.delete([]) !== 0)
+                throw new Error("empty delete count");
               const sql = this.ctx.storage.sql;
               sql.exec("CREATE TABLE IF NOT EXISTS smoke(value INTEGER)");
               sql.exec("INSERT INTO smoke VALUES (?)", value);

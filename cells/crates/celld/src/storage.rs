@@ -1331,6 +1331,10 @@ pub fn put_serialized(scope: &str, key: &str, value: &[u8]) -> anyhow::Result<()
 /// Atomically apply a multi-key put.
 #[cfg(all(test, feature = "private-tests"))]
 pub fn put_many(scope: &str, entries: &[(String, String)]) -> anyhow::Result<()> {
+    if entries.is_empty() {
+        return with(scope, |_| ())
+            .ok_or_else(|| anyhow::anyhow!("no db for {scope}"));
+    }
     with_mut(scope, |c| without_sql_authorizer_mut(c, |c| {
         if !c.is_autocommit() {
             return with_batch_savepoint(c, |c| {
@@ -1364,6 +1368,10 @@ pub fn put_many_serialized(
     scope: &str,
     entries: &[(String, Vec<u8>)],
 ) -> anyhow::Result<()> {
+    if entries.is_empty() {
+        return with(scope, |_| ())
+            .ok_or_else(|| anyhow::anyhow!("no db for {scope}"));
+    }
     with_mut(scope, |c| without_sql_authorizer_mut(c, |c| {
         let write = |c: &Connection| -> anyhow::Result<()> {
             let mut statement = c.prepare(
@@ -1397,6 +1405,10 @@ pub fn delete(scope: &str, key: &str) -> bool {
 
 /// Atomically delete multiple keys and return the number that existed.
 pub fn delete_many(scope: &str, keys: &[String]) -> anyhow::Result<usize> {
+    if keys.is_empty() {
+        return with(scope, |_| 0)
+            .ok_or_else(|| anyhow::anyhow!("no db for {scope}"));
+    }
     with_mut(scope, |c| without_sql_authorizer_mut(c, |c| {
         if !c.is_autocommit() {
             return with_batch_savepoint(c, |c| {
@@ -2195,4 +2207,9 @@ mod private_actor_cache_tests {
 #[cfg(all(test, feature = "private-tests"))]
 mod private_actor_sqlite_tests {
     include!(env!("CELLS_PRIVATE_ACTOR_SQLITE_TESTS"));
+}
+
+#[cfg(all(test, feature = "private-tests"))]
+mod private_sqlite_kv_tests {
+    include!(env!("CELLS_PRIVATE_SQLITE_KV_TESTS"));
 }
