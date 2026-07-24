@@ -136,8 +136,6 @@ const SPEC = {
   boxUSD: 8, //         $/mo, 8 GB Hetzner-class box
   doPerCellMo: 4.15, // DO duration billing at 100% residency ($/cell-mo, their tariff)
   doFreeCellMo: 1.2, // DO free tier ≈ 1.2 always-resident cell-months (400k GB-s)
-  cpPer1k: 10, //       control plane: $ per 1,000 resident cells / mo (≥20% duty)
-  cpFreeCells: 1000, // free tier
   // MEASURED, p0/RUNTIME-PERF.md 2026-07-23 — hello worker, bombardier -c20 -d12s,
   // single cell / single JS thread, all 2xx.
   rps: 90357, p50ms: 0.21, p99ms: 0.5,
@@ -166,15 +164,12 @@ const leasePerNodeUSD = SEC_MO / SPEC.leaseSecs / 1000 * SPEC.s3PutPer1k;
 const DOc = (n: number) => n * SPEC.doPerCellMo;
 // Cells self-hosted: boxes (≥1) + the two S3 costs that scale with the fleet —
 // bucket storage and the per-node lease. Per-write request cost is workload-
-// driven (wiki/idle-economics.md) and deliberately excluded. Control-plane fee
-// is the metered add-on on top, free under the first tier.
+// driven (wiki/idle-economics.md) and deliberately excluded.
 const boxCost = (n: number) =>
   Math.max(SPEC.boxUSD, n * ramPerCellUSD) +
   Math.max(1, n / cellsPerBox) * leasePerNodeUSD +
   n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo;
-const cpFee = (n: number) => Math.max(0, n - SPEC.cpFreeCells) / 1000 * SPEC.cpPer1k;
 const CEc = (n: number) => boxCost(n); //         Cells, self-hosted
-const CEcp = (n: number) => boxCost(n) + cpFee(n); // Cells + hosted control plane
 const poly = (pts: [number, number][]) =>
   pts.map(([n, c]) => `${clx(n).toFixed(1)},${cly(c).toFixed(1)}`).join(" ");
 const commas = (x: number) => Math.round(x).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
@@ -228,31 +223,23 @@ function CostChart() {
           <line className="x-line" x1={clx(crossN)} y1={CH.T} x2={clx(crossN)} y2={CH.T + CH.H} />
           <text className="reg-lbl" x={clx(crossN) + 5} y={CH.T + CH.H - 9}>◄ DO cheaper</text>
           <polyline className="c-do" points={poly(sampleLine(DOc))} />
-          <polyline className="c-cellscp" points={poly(sampleLine(CEcp))} />
           <polyline className="c-cells" points={poly(sampleLine(CEc))} />
           {DOTS.map((n) => {
-            const doC = DOc(n), ceC = CEc(n), cpC = CEcp(n);
-            const ratio = Math.round(doC / cpC) + "×";
-            const t = `${commas(n)} resident cells — DO ${money(doC)}/mo · Cells ${money(ceC)}/mo · Cells + control plane ${money(cpC)}/mo`;
+            const doC = DOc(n), ceC = CEc(n);
+            const ratio = Math.round(doC / ceC) + "×";
+            const t = `${commas(n)} resident cells — DO ${money(doC)}/mo · Cells ${money(ceC)}/mo`;
             return [
               <circle key={`do${n}`} cx={clx(n)} cy={cly(doC)} r={4} className="dot-do"
                 data-fleet={commas(n)} data-do={money(doC)} data-cells={money(ceC)}
-                data-cellscp={money(cpC)} data-ratio={ratio}><title>{t}</title></circle>,
-              <circle key={`cp${n}`} cx={clx(n)} cy={cly(cpC)} r={3.5} className="dot-cellscp"
-                data-fleet={commas(n)} data-do={money(doC)} data-cells={money(ceC)}
-                data-cellscp={money(cpC)} data-ratio={ratio}><title>{t}</title></circle>,
+                data-ratio={ratio}><title>{t}</title></circle>,
               <circle key={`ce${n}`} cx={clx(n)} cy={cly(ceC)} r={4} className="dot-cells"
                 data-fleet={commas(n)} data-do={money(doC)} data-cells={money(ceC)}
-                data-cellscp={money(cpC)} data-ratio={ratio}><title>{t}</title></circle>,
+                data-ratio={ratio}><title>{t}</title></circle>,
             ];
           })}
           <text className="c-lbl-do" x={clx(160)} y={cly(DOc(160)) - 11} textAnchor="middle"
             transform={`rotate(${slopeDeg(DOc, 160)} ${clx(160)} ${cly(DOc(160)) - 11})`}>
             DURABLE OBJECTS</text>
-          <text className="c-lbl-cellscp" x={clx(13000)} y={cly(CEcp(13000)) - 10}
-            textAnchor="middle"
-            transform={`rotate(${slopeDeg(CEcp, 13000)} ${clx(13000)} ${cly(CEcp(13000)) - 10})`}>
-            + CONTROL PLANE</text>
           <text className="c-lbl-cells" x={clx(9000)} y={cly(CEc(9000)) + 18} textAnchor="middle"
             transform={`rotate(${slopeDeg(CEc, 9000)} ${clx(9000)} ${cly(CEc(9000)) + 18})`}>
             CELLS</text>
@@ -265,7 +252,6 @@ function CostChart() {
       <div className="dlegend">
         <span><i className="do" />Durable Objects</span>
         <span><i className="cells" />Cells (self-hosted)</span>
-        <span><i className="cellscp" />Cells + control plane</span>
       </div>
       <p className="dfoot">DO is billed at $4.15 per resident cell-month
         (128 MB × wall-clock); its free tier of ~1 resident cell is too small to
@@ -284,7 +270,7 @@ const points = [
   <>MIT licensed and self-hostable</>,
   <>State in <b>your own S3 bucket</b>, an open format</>,
   <>Orders of magnitude cheaper at scale</>,
-  <>Affordable hosted deploys when you want them</>,
+  <>Managed setup and operations, with compute still on your machines</>,
 ];
 
 const exhibits = [
@@ -360,25 +346,26 @@ const tiers = [
       <>Serving, ownership, hibernation & alarms — self-contained</>,
       <>State in your bucket, open format, yours to read</>,
       <>Manual deploy & operate via maintained docs</>,
-      <>Vibe coded in Fable and GPT-5.6-Sol by Ryan Dahl</>,
     ],
     cta: <a className="btn" href={GITHUB}>Download from GitHub</a>,
   },
   {
-    hi: true, badge: "Cells Cloud", name: "Control plane",
-    price: <>${SPEC.cpPer1k}<small> / 1,000 resident cells · mo</small></>,
-    label: "The fleet still runs on your own servers, storage, and network — you " +
-      "route traffic straight to it. The control plane only makes it easier to " +
-      "operate, and never sits on the reliability path.",
+    hi: true, badge: "Private beta", name: "Managed Control Plane",
+    price: <>$0<small> / free preview</small></>,
+    label: "Run celld on your own machines and network. The Managed Control Plane " +
+      "removes setup and operational work without becoming part of the serving or " +
+      "ownership path.",
     items: [
-      <>Your servers, your bucket, your traffic — we stay off the data path</>,
-      <>Deploy from wrangler: history, canary, one-click rollback</>,
-      <>GitHub app: a preview fleet per pull request</>,
-      <>Fast V8 security updates, pushed to your fleet</>,
-      <>Live fleet console over your own bucket</>,
-      <>Can't take your fleet down — the engine runs without us</>,
-      <>Metered by residency — lighter fleets pay less, first{" "}
-        {commas(SPEC.cpFreeCells)} free</>,
+      <><b>Available:</b> browser enrollment and Wrangler deployment history</>,
+      <><b>Beta:</b> a managed R2 bucket, so the first <span className="mono">celld</span>{" "}
+        needs no storage setup</>,
+      <><b>Beta:</b> two local <span className="mono">celld</span> processes join the same
+        fleet with no extra approval</>,
+      <><b>Always:</b> your machines and traffic; bucket leases remain authoritative</>,
+      <><b>Always:</b> complete <span className="mono">--no-control-plane</span> and
+        bring-your-own-bucket paths</>,
+      <><b>Planned:</b> live fleet visibility, credential rotation, restores, team access,
+        and higher paid allowances</>,
     ],
     cta: <a className="btn primary" href={LOGIN}>Start free</a>,
   },
@@ -598,9 +585,10 @@ export default function App() {
       <section id="pricing">
         <div className="wrap">
           <div className="shead"><h2 className="stitle">Pricing</h2></div>
-          <p className="lead mb8">The engine is free forever. The hosted control plane is priced
-            on the one number you actually count — <b>resident cells</b>, metered by duty cycle —
-            so a density win lowers your bill, not ours, and an idle fleet stays cheap.</p>
+          <p className="lead mb8">The engine is free forever. The Managed Control Plane starts
+            with a no-card preview and an included development bucket. Paid plans will raise
+            real storage and operation limits and add operational tooling; they will not move
+            your compute or change the runtime API.</p>
           <div className="tiers">
             {tiers.map((t) => (
               <div className={t.hi ? "tier hi" : "tier"} key={t.name}>
@@ -614,8 +602,9 @@ export default function App() {
               </div>
             ))}
           </div>
-          <div className="note"><b>Pre-launch.</b> Launch pricing shown; the engine is in design
-            and validation, and the open self-hosted path is always the $0 floor.</div>
+          <div className="note"><b>Pre-launch.</b> Managed R2 provisioning and the two-command
+            local cluster are in private beta. Presence, restore workflows, team access, and
+            paid allowances are planned. The open standalone path remains the $0 floor.</div>
         </div>
       </section>
 
