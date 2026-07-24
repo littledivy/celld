@@ -14,6 +14,31 @@ the compatibility surface. The `deno_core_icudata` crate in `Cargo.toml` is
 only a version-aligned ICU data artifact; it does not make `deno_core` part of
 the runtime.
 
+## Working contract
+
+The public `cells/AGENTS.md` is intentionally only a pointer here. Keeping
+implementation detail in this private wiki avoids duplicating facts that will
+bitrot and avoids publishing the private testing and research layout.
+
+- **Orient before broad changes:** read [[index]], then the relevant topic
+  pages, then the most recent entries in [[log]]. The log records the latest
+  measurements, regressions, and decisions that may supersede older prose.
+- **Preserve the repository boundary:** `~/src/cells` is the public runtime.
+  Workerd-derived conformance tests, the deterministic simulator, internal
+  research, raw sources, and authored project writing live in
+  `~/src/celld.dev`. The public runtime must remain independently buildable and
+  testable; it may expose a narrow injection point for private tests, but must
+  not copy the private corpus back into the public tree.
+- **Protect established fast paths:** exceptional semantics pay their own
+  costs. Buffered responses and unsignaled requests must not acquire
+  streaming/cancellation-only allocations, channels, tasks, registries, or
+  wrappers. Start with a red behavioral test, identify the cost on the ordinary
+  path, and preserve direct paths where the extra machinery is unnecessary.
+  See [[design-principles]].
+- **Treat `raw/` as immutable:** copied source material is evidence. Synthesis,
+  decisions, and updates belong in `wiki/`; executable private tests and
+  benchmarks belong in `runtime-tests/`.
+
 ## The box: `road-crib.exe.xyz`
 
 - Linux 6.12, `ssh road-crib.exe.xyz` (user `exedev`). rustc/cargo at
@@ -149,5 +174,4 @@ State captured 2026-07-24 from `road-crib`. Cross-ref [[running-real-workers]]
 (the compat work), [[replication-density]], [[worker-do-dispatch]],
 [[websocket-hibernation]]. Box artifacts: `~/cells-v2` (synced source),
 `~/bin/{litestream,mc,minio}`, `~/*.sh` (tests), `deploy/*` in MinIO.
-
 

@@ -61,7 +61,8 @@ held as principles to test candidate designs against. These are OURS
    another mode lacks, the promise is broken. (Superseded framing "our hosted vs
    self-hosted" removed 2026-07-16: we do not sell compute — see #11.)
 9. **Legible failure over promised perfection.** Inspectable LTX in your
-   bucket + a public simulation harness beats a status page.
+   bucket + reproducible evidence from the private deterministic simulation
+   corpus beats a status page.
 10. **Scope is a permanent commitment.** Litestream stayed lovable by saying no
     for years. Out of scope permanently: stateless compute, static hosting,
     autoscaling, service mesh. **Amended 2026-07-22 — "deploy tooling" removed
@@ -108,18 +109,31 @@ held as principles to test candidate designs against. These are OURS
     — is idempotency made explicit, never a silently-dropped retry
     ([[async-op-hazards]], [[async-op-layer]]).
 
+13. **Exceptional semantics pay exceptional costs.** Cancellation and
+    streaming may require IDs, controllers, registries, bounded channels,
+    wrappers, and owned tasks; buffered and unsignaled operations do not.
+    Changes must keep those costs on the path that asks for them, preserve the
+    direct buffered path, and state what changed on the ordinary path. A red
+    behavioral regression comes first; performance-sensitive changes also get
+    an allocation, scheduling, or stress check appropriate to the risk. This
+    is how compatibility work remains additive instead of quietly taxing every
+    request ([[async-op-layer]], [[workerd-durable-object-tests]]).
+
+14. **Public engine, private falsification corpus.** `cells` is the
+    independently buildable open-source runtime. Workerd-derived conformance
+    tests, the deterministic simulator, internal research, raw sources, and
+    authored project writing stay in `celld.dev`. The public engine may provide
+    narrow, empty-by-default test injection points, but it must not depend on
+    private source files to build or run. The boundary protects project
+    knowledge without turning private tests into hidden production behavior.
+
 ## Open tensions
 
 - Lease-renewal economics at 10k+ active cells: RESOLVED — per-node lease +
   write-once per-cell ownership records ([[object-storage-cas]]).
-- Runtime choice: **REOPENED 2026-07-22 with a new argument** — embedding
-  workerd would give DO _semantic_ fidelity by construction (I/O gates,
-  blockConcurrencyWhile, WS hibernation, alarm retries), retiring the one risk
-  that makes "reimplementing DO is straightforward" untested. Against it: the
-  hibernation/density economics the whole cost thesis rides on are unknown under
-  workerd. Load-bearing unknown: **is workerd's DO storage layer cleanly
-  pluggable?** Decide by measurement — add a workerd arm to [[measurement-plan]]
-  §0 P0-B ([[runtime-choice]]).
+- Runtime choice: RESOLVED 2026-07-24 — embed raw `rusty_v8` and own the event
+  loop and compatibility surface. `deno_core` and workerd remain reference
+  implementations, not runtime dependencies ([[runtime-choice]]).
 - GTM: RESOLVED 2026-07-16 — standalone OSS decoupled from Deno Deploy; no
   self-serve hosted (principle #11); enterprise support + partner-operated
   hosting as revenue optionality.
@@ -137,5 +151,4 @@ held as principles to test candidate designs against. These are OURS
 - **Resident isolate density: UNMEASURED and load-bearing** — every cost ratio
   scales directly with it; ry's worst case is 30 MB/cell, plausibly 10× better
   ([[do-cost-crossover]]).
-
 

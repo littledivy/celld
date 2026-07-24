@@ -12,7 +12,10 @@ live in `../runtime-tests/p0/`.
 
 **Start here for development / handoff:** [dev-environment](dev-environment.md)
 — the build box (road-crib), edit→build→test loop, and where the current
-full-Dactyl compatibility example stands.
+full-Dactyl compatibility example stands. Before broad changes, read this
+index, the relevant topic pages, and the latest entries in [log](log.md). The
+working contract in `dev-environment` records the public/private repository
+boundary and the fast-path performance rule.
 
 ## Market / competitors
 

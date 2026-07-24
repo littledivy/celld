@@ -2117,3 +2117,13 @@
   cancellation wrapper. The private raw-V8 corpus is green at 152 tests on
   macOS and Linux, with strict private and public workspace Clippy gates green
   on both.
+- 2026-07-24 (Private development contract) Kept the public `cells/AGENTS.md`
+  deliberately terse: it points to the private project instead of duplicating
+  implementation facts that can bitrot or disclosing the private layout. The
+  canonical handoff now records the raw-`rusty_v8` runtime choice, the
+  public-engine/private-falsification-corpus boundary, the requirement to read
+  the wiki index and recent log before broad changes, and the performance
+  invariant that buffered and unsignaled paths do not pay for
+  streaming/cancellation machinery. The design principles now reflect that the
+  Workerd-derived tests and deterministic simulator are private, while the
+  public runtime remains independently buildable and testable.
