@@ -445,6 +445,68 @@ Surface Cells implements today (globals in `crates/celld/src/js.rs` plus the
 | WebSocket | `WebSocket`, `WebSocketPair` | `websocket-constructor-test.js`, `websocket-client-error-test.js`, `websocket-allow-half-open-test.js` |
 | Misc globals | `structuredClone`, `atob`/`btoa`, `performance`, `navigator`, `queueMicrotask`, `scheduler`, `setTimeout`/`setInterval` | `structuredclone-error-serialize-test.js`, `navigator-test.js`, `scheduler-test.js`, `settimeout-test.js` |
 
+### Status
+
+14 suites vendored, 13 running green (177 tests in the crate overall);
+`request-signal-enabled` is landed but `#[ignore]`d. The harness is
+`tests/workerd/js/web_platform.rs`.
+
+Harness capabilities, built as suites demanded them:
+
+- vendored suites are used **verbatim** — an appended runner enumerates their
+  exports through `cloudflare:workers` `exports`, so files stay diffable
+  against upstream
+- **one dispatch per group**, so a stalled or actor-aborting group is
+  attributed rather than taking the suite down with one opaque error; a failed
+  group reloads the worker (dropping the old isolate first, as V8 requires)
+- known failures are **listed, not skipped**, and the harness fails if one
+  starts passing, so a ledger cannot silently drift
+- suites that import a `node:` module Cells only stubs are **refused**, since
+  assertions from a stubbed module silently succeed
+- `SuiteBindings` gives a suite the Durable Object classes and `[[services]]`
+  its upstream `.wd-test` declares; `doScope` resolves a hashed actor scope so
+  its database can be opened on the isolate's own thread
+
+### TODO
+
+Runtime gaps these ports found, in rough value order:
+
+- [ ] **BYOB / byte streams** — `ReadableByteStreamController` is undefined and
+  reader mode `'byob'` is rejected outright. ~11 groups in `streams-js-test`;
+  the single largest hole in Cells' streams.
+- [ ] **`IdentityTransformStream`** — 13 of 15 `transform-streams-test` groups.
+- [ ] **WritableStream semantics** — abort timing, abort-while-writing,
+  double-close, promise ordering, release-lock-while-aborting (~9 groups).
+- [ ] **Default-stream details** — `highWaterMark` default and validation,
+  queuing strategies, `desiredSize`, `tee` (which stalls rather than failing).
+- [ ] **WHATWG legacy decoders** — windows-1252, Big5, GBK/GB18030,
+  ISO-2022-JP, x-user-defined, IBM866. 15 `encoding-test` groups. Each carries
+  an index table; worth scoping against real bundles first, since
+  `TextDecoder('utf-8')` dominates.
+- [ ] **`URLPattern`** — 3 `url-test` groups; a standalone interface, not a
+  gap in `URL`.
+- [ ] **Iterable request/response bodies** — `Response`/`Request` from async
+  iterables, sync iterables, arrays of views, boxed strings (`fetchGen`).
+- [ ] **Structured-clone RPC marshalling** — arguments and returns cross as
+  JSON, so `undefined` becomes `null` and `Date`/`Map`/`Set`/`BigInt`/typed
+  arrays do not survive. Affects Durable Object RPC and now
+  `WorkerEntrypoint` RPC ([[service-bindings]]).
+- [ ] **`urlConstructorTests`** — gates on the Rust `url` crate dropping the
+  host from a file URL with a Windows drive letter. Cases behind it unknown.
+
+Harness/porting work left:
+
+- [ ] **`request-signal-enabled` hangs** — see its case ledger. Blocks the
+  suite that would validate service-binding cancellation end to end.
+- [ ] Suites needing service bindings to *other* scripts (`streams-test`,
+  `http-test`, `compression-streams-test`) — the runtime supports co-hosting
+  now, but the harness runs a single worker, so only same-script bindings
+  work.
+- [ ] `blob-test`'s `test2` needs `env.subrequest`, same limitation.
+- [ ] `node:` modules still stubbed, each blocking suites: `node:stream`,
+  `node:path`, `node:buffer` (validating the existing `Buffer`), and the
+  `node:crypto` surface.
+
 ### Ported so far
 
 Harness: `tests/workerd/js/web_platform.rs`. Vendored suites are used verbatim;
@@ -455,6 +517,25 @@ than skipped, and the harness fails if one starts passing.
 - [x] `encoding-test.js` — 19 groups, 4 passing. Found an incomplete UTF-8 /
   UTF-16 label alias set (fixed). The other 15 need WHATWG legacy decoders.
   See [`../tests/workerd/js/encoding-cases.md`](../tests/workerd/js/encoding-cases.md).
+- [x] `form-data-test`, `navigator-test`, `no-to-string-tag-test`,
+  `response-json`, `request-clone-test` — found a missing
+  `Request/Response.formData()`, four `FormData` spec divergences and three
+  missing `navigator` properties. See
+  [`../tests/workerd/js/form-data-cases.md`](../tests/workerd/js/form-data-cases.md).
+- [x] `events-test`, `settimeout-test` — 10 Event/EventTarget gaps, all fixed;
+  unblocked by implementing `node:test` (mock) and `node:timers/promises`. See
+  [`../tests/workerd/js/events-cases.md`](../tests/workerd/js/events-cases.md).
+- [x] `blob-test` — `Blob` was **broken** for parts over ~100 KB (a spread of
+  every byte into a plain array, which throws above V8's argument limit), plus
+  resizable-ArrayBuffer, size-limit, `stream()` and type-validation gaps. See
+  [`../tests/workerd/js/blob-cases.md`](../tests/workerd/js/blob-cases.md).
+- [x] `fetch-test` — missing `globalThis.Cloudflare.compatibilityFlags` and
+  unvalidated HTTP methods. `transform-streams-test` and `streams-js-test` are
+  ported with their gaps recorded. See
+  [`../tests/workerd/js/streams-cases.md`](../tests/workerd/js/streams-cases.md).
+- [~] `request-signal-enabled` — landed `#[ignore]`d; hangs. Fixed an
+  entrypoint-fetch routing bug in the runtime on the way. See
+  [`../tests/workerd/js/request-signal-cases.md`](../tests/workerd/js/request-signal-cases.md).
 - [x] `url-test.js` — 20 groups, 16 passing. Found five real spec bugs, all in
   the JS accessor layer: scheme-default ports never dropped by the `protocol` /
   `port` / `host` setters, a `search` setter that did not percent-encode,
