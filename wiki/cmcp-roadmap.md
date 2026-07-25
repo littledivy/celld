@@ -646,6 +646,9 @@ Turn the architectural boundary into an executable contract.
   beside the private corpus and runs `deno task test:private`; that task
   includes private conformance, strict private Clippy, the process-level mode
   matrix, and the deterministic simulator before any platform build can run.
+  A manual `force_gate` validates private-only CMCP/test changes even when the
+  selected public SHA is already the current edge release; unchanged platform
+  artifacts are not rebuilt or republished.
 
 ### Same-host crash recovery release gate
 

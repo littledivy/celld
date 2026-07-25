@@ -2673,3 +2673,11 @@
   behavior. The static landing build, 44 service tests, 206 private runtime
   tests (2 ignored), the complete CMCP/standalone process matrix, and 300,000
   simulator schedules pass.
+- 2026-07-24 (Private-only release verification) Closed a release-gate blind
+  spot: after a public runtime SHA reached the edge channel, the private
+  workflow skipped hidden conformance entirely, so CMCP or test-corpus-only
+  changes could not earn an exact remote green check. The manual workflow now
+  accepts `force_gate=true`, which runs control-plane tests, public tests,
+  hidden conformance, the process matrix, and simulation from the dispatched
+  private commit while leaving unchanged platform artifacts and channel
+  pointers alone.

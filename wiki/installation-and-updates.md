@@ -275,6 +275,20 @@ tests plus the hidden Workerd-derived corpus and deterministic simulator,
 builds and validates four native binaries, uploads immutable artifacts to R2,
 and advances `edge`.
 
+When only the private CMCP implementation, hidden tests, or release tooling
+changes, the public SHA may already be on `edge`. Force the hidden gate without
+rebuilding or republishing the unchanged binary:
+
+```sh
+sha=$(git -C ../cells rev-parse origin/main)
+gh workflow run release-edge.yml -R denoland/celld.dev \
+  -f sha="$sha" -f force_gate=true
+```
+
+The workflow runs hidden conformance and simulation from the exact private
+commit that received the dispatch. Platform builds remain conditional on the
+public SHA not already being on `edge`.
+
 After inspecting the green run, promote those already-tested bytes:
 
 ```sh

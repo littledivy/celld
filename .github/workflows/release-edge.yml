@@ -9,6 +9,11 @@ on:
         description: Exact denoland/cells main SHA; blank selects current main
         required: false
         type: string
+      force_gate:
+        description: Run hidden conformance even when this public SHA is already on edge
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -64,7 +69,7 @@ jobs:
   gate:
     name: Hidden conformance and simulation
     needs: prepare
-    if: needs.prepare.outputs.needed == 'true'
+    if: needs.prepare.outputs.needed == 'true' || inputs.force_gate == true
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
