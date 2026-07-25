@@ -625,6 +625,17 @@ Turn the architectural boundary into an executable contract.
 - [ ] Run the same ownership, fencing, alarms, replication, crash recovery,
   WebSocket, and Workerd-derived compatibility suites against both storage
   origins.
+  - [x] Parameterize the complete real-process parity layer over managed R2
+    and managed + BYO. Each origin now runs the same SQLite Durable Object
+    ownership, resident alarm, regular WebSocket, immediate local-crash
+    restore, settled bucket restore, live-CMCP-loss, authoritative
+    lease-self-fencing, streaming/cancellation, hibernatable WebSocket, actor
+    reset, SQL, ID/stub, and Workerd-derived compatibility assertions. The
+    object-service double also inspects SigV4 credential IDs: managed R2 must
+    use the delivered installation key and must not use the standard chain;
+    managed + BYO must do the inverse. The focused and complete local gates
+    pass. This parent remains open until the private trusted-main gate passes
+    the committed candidate.
   - [x] Add the CMCP + BYO enrollment and cached-offline-start vertical slice.
     `celld --bucket` keeps CMCP enabled but uses the standard AWS credential
     chain; the claim contains only bucket/endpoint/region. The private API

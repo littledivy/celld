@@ -3097,3 +3097,14 @@
   Litestream fault matrices, four lazy-corpus tests, and all three 300,000-case
   simulator sets with zero violations. All four native artifacts were
   published and `edge` advanced to that exact SHA.
+- 2026-07-25 (Dual-origin runtime parity candidate) Parameterized the complete
+  process-level ownership, alarm, WebSocket, actor-failure, Workerd
+  compatibility, crash/bucket restore, CMCP-outage, and lease-self-fencing
+  matrix over managed R2 and managed + BYO. Both origins use the same public
+  runtime and S3 service; only the saved installation storage variant changes.
+  The mock object service inspects SigV4 credential IDs and fails if managed R2
+  uses the local standard chain or managed + BYO uses a delivered CMCP storage
+  key. The focused origin matrix and complete local private gate pass: 214
+  private runtime tests with two ignores, both dual-origin process passes, four
+  lazy-corpus tests, and all three 300,000-case simulator sets with zero
+  violations. The trusted private-only release gate is pending.

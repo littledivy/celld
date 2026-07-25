@@ -4,10 +4,30 @@ Deno.env.set("NO_COLOR", "1");
 
 const binary = Deno.args[0];
 const selectedSuite = Deno.args[1] ?? "all";
-if (!binary || !["all", "workerd", "byo"].includes(selectedSuite)) {
+if (!binary || !["all", "workerd", "byo", "origins"].includes(selectedSuite)) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins]",
   );
+}
+
+type ManagedStorageOrigin = "managed_r2" | "byo";
+
+function installationStorageConfig(
+  storageOrigin: ManagedStorageOrigin,
+  endpoint: string,
+): Record<string, unknown> {
+  const descriptor = {
+    bucket: "managed-test",
+    endpoint,
+    region: "auto",
+  };
+  return storageOrigin === "byo" ? { byo_storage: descriptor } : {
+    storage: {
+      ...descriptor,
+      access_key_id: "managed-access",
+      secret_access_key: "managed-secret",
+    },
+  };
 }
 
 interface RecordedRequest {
@@ -1166,6 +1186,7 @@ function managedBucket(
   requests: RecordedRequest[];
   readText(key: string): string | undefined;
   keys(): string[];
+  accessKeys(): string[];
   setNodeLeaseWritesAvailable(available: boolean): void;
 } {
   const encoder = new TextEncoder();
@@ -1206,9 +1227,14 @@ function managedBucket(
   put("deploy/hello/v1/index.js", source);
 
   const requests: RecordedRequest[] = [];
+  const accessKeys = new Set<string>();
   const server = localServer(async (request) => {
     const url = new URL(request.url);
     requests.push({ method: request.method, pathname: url.pathname });
+    const accessKey = /Credential=([^/,\s]+)/.exec(
+      request.headers.get("Authorization") ?? "",
+    )?.[1];
+    if (accessKey) accessKeys.add(accessKey);
     if (
       request.method === "HEAD" &&
       (url.pathname === "/managed-test" || url.pathname === "/managed-test/")
@@ -1319,6 +1345,9 @@ function managedBucket(
     },
     keys(): string[] {
       return [...objects.keys()].sort();
+    },
+    accessKeys(): string[] {
+      return [...accessKeys].sort();
     },
     setNodeLeaseWritesAvailable(available: boolean): void {
       nodeLeaseWritesAvailable = available;
@@ -2172,7 +2201,9 @@ async function assertWorkerdFailureSemantics(
   );
 }
 
-async function workerdCompatibilityRunsAcrossRuntimeModes(): Promise<void> {
+async function workerdCompatibilityRunsAcrossRuntimeModes(
+  storageOrigin: ManagedStorageOrigin,
+): Promise<void> {
   const source = await Deno.readTextFile(
     new URL("../workerd/js/actor-sqlite-runtime.js", import.meta.url),
   );
@@ -2262,13 +2293,7 @@ async function workerdCompatibilityRunsAcrossRuntimeModes(): Promise<void> {
         control_url: controlUrl,
         environment: "prod",
         script_name: "hello",
-        storage: {
-          bucket: "managed-test",
-          endpoint: origin(bucket.server),
-          region: "auto",
-          access_key_id: "managed-access",
-          secret_access_key: "managed-secret",
-        },
+        ...installationStorageConfig(storageOrigin, origin(bucket.server)),
       }),
     );
   };
@@ -2380,7 +2405,9 @@ async function workerdCompatibilityRunsAcrossRuntimeModes(): Promise<void> {
   }
 }
 
-async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
+async function sameWorkerServesAcrossRuntimeModes(
+  storageOrigin: ManagedStorageOrigin,
+): Promise<void> {
   const expectedBody = `mode-parity-${crypto.randomUUID()}`;
   const source = `
     export class Counter {
@@ -2520,13 +2547,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
         control_url: controlUrl,
         environment: "prod",
         script_name: "hello",
-        storage: {
-          bucket: "managed-test",
-          endpoint: origin(bucket.server),
-          region: "auto",
-          access_key_id: "managed-access",
-          secret_access_key: "managed-secret",
-        },
+        ...installationStorageConfig(storageOrigin, origin(bucket.server)),
       }),
     );
   };
@@ -2549,6 +2570,9 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     CELLS_PRESENCE_HEARTBEAT_MS: "100",
     CELLS_PRESENCE_SHADOW: "on",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+    AWS_ACCESS_KEY_ID: "standard-chain-access",
+    AWS_SECRET_ACCESS_KEY: "standard-chain-secret",
+    AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
     RUST_LOG: "error",
   };
@@ -3027,6 +3051,33 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     assert.match(offlineRemoteLogText, /managed_state="control_plane_unavailable"/);
     assert.match(offlineRemoteLogText, /restored \+ activated/);
     assert.doesNotMatch(offlineRemoteLogText, /restored local crash epoch/);
+
+    const accessKeys = bucket.accessKeys();
+    assert.ok(
+      accessKeys.includes("standalone-access"),
+      "the standalone path must use its local credential chain",
+    );
+    if (storageOrigin === "managed_r2") {
+      assert.ok(
+        accessKeys.includes("managed-access"),
+        "managed R2 must use its delivered installation credential",
+      );
+      assert.equal(
+        accessKeys.includes("standard-chain-access"),
+        false,
+        "managed R2 must not fall back to the local standard credential chain",
+      );
+    } else {
+      assert.ok(
+        accessKeys.includes("standard-chain-access"),
+        "managed + BYO must use the local standard credential chain",
+      );
+      assert.equal(
+        accessKeys.includes("managed-access"),
+        false,
+        "managed + BYO must not invent a CMCP storage credential",
+      );
+    }
   } finally {
     await stop(
       children,
@@ -4321,7 +4372,9 @@ async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
   }
 }
 
-async function lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes(): Promise<void> {
+async function lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes(
+  storageOrigin: ManagedStorageOrigin,
+): Promise<void> {
   const source = `
     export class TestObject {
       fetch() { return new Response("active"); }
@@ -4397,13 +4450,7 @@ async function lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes(): Promise<void
           control_url: origin(control),
           environment: "prod",
           script_name: "hello",
-          storage: {
-            bucket: "managed-test",
-            endpoint: origin(bucket.server),
-            region: "auto",
-            access_key_id: "managed-access",
-            secret_access_key: "managed-secret",
-          },
+          ...installationStorageConfig(storageOrigin, origin(bucket.server)),
         }),
       );
     }
@@ -4497,10 +4544,15 @@ if (selectedSuite === "byo") {
   await simultaneousFirstEnrollment();
   await secondMachineEnrollment();
   await credentialLifecycleCommands();
-  await sameWorkerServesAcrossRuntimeModes();
+  await sameWorkerServesAcrossRuntimeModes("managed_r2");
+  await sameWorkerServesAcrossRuntimeModes("byo");
+} else if (selectedSuite === "origins") {
+  await sameWorkerServesAcrossRuntimeModes("managed_r2");
+  await sameWorkerServesAcrossRuntimeModes("byo");
 }
 if (selectedSuite !== "byo") {
-  await workerdCompatibilityRunsAcrossRuntimeModes();
+  await workerdCompatibilityRunsAcrossRuntimeModes("managed_r2");
+  await workerdCompatibilityRunsAcrossRuntimeModes("byo");
 }
 if (selectedSuite === "all") {
   await managedStartupFailureStatesAreSpecific();
@@ -4511,6 +4563,9 @@ if (selectedSuite === "all") {
   await liveOwnerRoutingDoesNotCauseTakeover();
   await lazyShadowOnlyObservesRelease();
   await lazyIdleNodeStopsAuthoritativeLeaseWrites();
-  await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes();
+}
+if (selectedSuite === "all" || selectedSuite === "origins") {
+  await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes("managed_r2");
+  await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes("byo");
 }
 console.log("CMCP/standalone runtime mode matrix passed");

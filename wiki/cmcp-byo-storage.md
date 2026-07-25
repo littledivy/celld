@@ -99,8 +99,10 @@ The release gate requires:
    either established path.
 
 The initial vertical slice proves enrollment, direct serving, cached offline
-restart, dashboard separation, and credential ownership. Full semantic-suite
-parameterization over both storage origins remains a separate roadmap gate.
+restart, dashboard separation, and credential ownership. The full
+real-process semantic layer is now parameterized over managed R2 and managed +
+BYO locally, including explicit SigV4 credential-source assertions; its
+trusted release gate is tracked in [[cmcp-roadmap]].
 
 ## Release record
 
