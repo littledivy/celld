@@ -168,11 +168,13 @@ const SPEC = {
   boxUSD: 8, //         $/mo, 8 GB Hetzner-class box. Modelled linearly: a
   //                    real fleet would buy bigger machines (cheaper per GB),
   //                    so the straight line is mildly conservative for us
-  doPerCellMo: 4.15, // DO duration billing at 100% residency ($/cell-mo, their tariff)
-  doFreeCellMo: 1.2, // paid plan: 400k GB-s included; free plan: 13k GB-s/day —
-  //                  both ≈ 1.2 always-resident cells. The $5/mo paid plan and
-  //                  that allowance nearly cancel ($5 ≈ 1.2 × $4.15), so the
-  //                  pure marginal line tracks the real bill on either plan
+  // DO's published tariff, entered as-is (raw/do-docs platform__pricing.md):
+  // Workers Free: $0, duration capped at 13k GB-s/day ≈ 1.2 always-resident
+  // cells; Workers Paid: $5/mo including 400k GB-s/mo ≈ 1.2 cells, then
+  // $12.50/M GB-s ≈ $4.15 per resident cell-month.
+  doPerCellMo: 4.15, //  marginal duration price at 128 MB × wall-clock
+  doFreeCellMo: 1.2, //  free-plan cap AND paid-plan included, both ≈ 1.2
+  doPlanUSD: 5, //       Workers Paid subscription
   // MEASURED, p0/RUNTIME-PERF.md 2026-07-23 — hello worker, bombardier -c20 -d12s,
   // single cell / single JS thread, all 2xx.
   rps: 90357, p50ms: 0.21, p99ms: 0.5,
@@ -202,11 +204,15 @@ const leasePerNodeUSD = SEC_MO / SPEC.leaseSecs / 1000 * SPEC.s3PutPer1k;
 const wakerFleetUSD = SEC_MO / SPEC.wakerTickSecs / 1000 * SPEC.s3PutPer1k;
 const wakerPerNodeUSD = SEC_MO / SPEC.wakerTickSecs / 1000 * SPEC.s3GetPer1k;
 // n = resident cells — the only ones you pay for (idle cells hibernate ~free).
-// DO: $0 on the free tier below ~1.2 resident cells, then the marginal line
-// (the paid plan's $5/mo and its ~1.2-cell allowance nearly cancel, so
-// n × $4.15 tracks the real paid bill). $0 cannot exist on a log axis, so
-// the plot draws the free segment ON the axis floor, labeled $0.
-const DOc = (n: number) => n < SPEC.doFreeCellMo ? 0 : n * SPEC.doPerCellMo;
+// DO's bill is exactly its two plans: free until the free-plan duration cap,
+// then the paid subscription plus marginal duration beyond what it includes.
+// The jump from $0 to $5 at ~1.2 cells is real — it is the moment you must
+// subscribe. $0 cannot exist on a log axis, so the plot draws the free
+// segment ON the axis floor, labeled $0.
+const DOc = (n: number) =>
+  n <= SPEC.doFreeCellMo
+    ? 0
+    : SPEC.doPlanUSD + Math.max(0, n - SPEC.doFreeCellMo) * SPEC.doPerCellMo;
 // what the polyline draws: $0 clamps to the $1 axis floor
 const DOplot = (n: number) => Math.max(1, DOc(n));
 // Cells self-hosted: boxes (≥1, linear in RAM) + the S3 costs that scale
@@ -305,8 +311,13 @@ function CostChart() {
             const ratio = Math.round(doC / ceC) + "×";
             const t = `${commas(n)} resident cells — DO ${money(doC)}/mo · Cells ${money(ceC)}/mo`;
             const inv = cellsInvFor(n);
-            const doInv = [[`128 MB × wall-clock × ${commas(n)}`, money(doC)]]
-              .map((row) => row.join("|")).join(";");
+            const doInv = ([
+              [`128 MB × wall-clock × ${commas(n)} − included`,
+                Math.max(0, n - SPEC.doFreeCellMo) * SPEC.doPerCellMo],
+              ["Workers Paid plan", SPEC.doPlanUSD],
+            ] as [string, number][])
+              .sort((a, b) => b[1] - a[1])
+              .map(([label, usd]) => `${label}|${moneyFine(usd)}`).join(";");
             return [
               <circle key={`do${n}`} cx={clx(n)} cy={cly(doC)} r={4} className="dot-do"
                 data-fleet={commas(n)} data-do={money(doC)} data-cells={money(ceC)}
@@ -324,16 +335,15 @@ function CostChart() {
             data-inv={cellsInvFor(crossN)}>
             <title>{`break-even ≈${Math.round(crossN)} resident cells — both ${
               moneyFine(CEc(crossN))}/mo`}</title></circle>
-          {/* the corner where DO's free tier ends and metering starts */}
-          <circle cx={clx(SPEC.doFreeCellMo)} cy={cly(DOc(SPEC.doFreeCellMo))}
+          {/* the corner where the free plan runs out and the paid plan starts */}
+          <circle cx={clx(SPEC.doFreeCellMo)} cy={cly(SPEC.doPlanUSD)}
             r={4} className="dot-do"
-            data-fleet={String(SPEC.doFreeCellMo)}
-            data-do={moneyFine(DOc(SPEC.doFreeCellMo))}
+            data-fleet={`>${SPEC.doFreeCellMo}`}
+            data-do={moneyFine(SPEC.doPlanUSD)}
             data-cells={moneyFine(CEc(SPEC.doFreeCellMo))}
-            data-save="free tier ends — DO starts metering"
-            data-inv={`128 MB × wall-clock × ${SPEC.doFreeCellMo}|${
-              moneyFine(DOc(SPEC.doFreeCellMo))}`}>
-            <title>{`${SPEC.doFreeCellMo} resident cells — DO's free tier ends`}</title></circle>
+            data-save="free plan cap — the $5/mo paid plan starts"
+            data-inv={`Workers Paid plan|${moneyFine(SPEC.doPlanUSD)};128 MB × wall-clock − included|$0.00`}>
+            <title>{`${SPEC.doFreeCellMo} resident cells — DO's free plan cap; paid starts at $5/mo`}</title></circle>
           <text className="c-lbl-do" x={clx(160)} y={cly(DOc(160)) - 11} textAnchor="middle"
             transform={`rotate(${slopeDeg(DOc, 160)} ${clx(160)} ${cly(DOc(160)) - 11})`}>
             DURABLE OBJECTS</text>
@@ -350,11 +360,11 @@ function CostChart() {
         <span><i className="do" />Durable Objects</span>
         <span><i className="cells" />Cells (self-hosted)</span>
       </div>
-      <p className="dfoot">DO is billed at $4.15 per resident cell-month
-        (128 MB × wall-clock); below ~1 resident cell its free tier is $0 —
-        drawn on the axis floor, since a log scale has nowhere lower — and
-        beyond it the $5/mo paid plan and ~1-cell allowance nearly cancel, so
-        the straight line tracks the real bill. Cells is modelled as 8 GB
+      <p className="dfoot">DO's line is its published tariff, drawn exactly:
+        $0 on the free plan up to its ~1-resident-cell duration cap (on the
+        axis floor — a log scale has nowhere lower), then the $5/mo paid plan
+        including roughly the same allowance, then $4.15 per resident
+        cell-month (128 MB × wall-clock). Cells is modelled as 8 GB
         Hetzner-class boxes (a real fleet would buy bigger, cheaper-per-GB
         machines — the straight line is the conservative read)
         plus S3 storage, per-node
