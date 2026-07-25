@@ -1,10 +1,12 @@
 # Private release process
 
-**Summary.** Users install prebuilt `celld` binaries; the installer never asks
-them to compile Rust or V8. The private `celld.dev` repository is the release
+**Summary.** Users install a prebuilt `celld` plus its pinned Litestream
+sidecar; the installer never asks them to compile Rust, V8, or Go. The private
+`celld.dev` repository is the release
 authority: it tests an exact `denoland/cells` `main` commit with the hidden
-Workerd-derived corpus and deterministic simulator, builds four native
-platform artifacts, and publishes them to R2. GitHub Releases are not required.
+Workerd-derived corpus and deterministic simulator, builds four native runtime
+pairs (eight artifacts), and publishes them to R2. GitHub Releases are not
+required.
 
 ## Contract
 
@@ -16,6 +18,9 @@ platform artifacts, and publishes them to R2. GitHub Releases are not required.
 - `edge` and `stable` are the only mutable objects. They contain one complete
   commit SHA plus a newline and are updated last.
 - Stable promotion reuses the already-tested bytes. It never rebuilds.
+- The public runtime commit pins the exact Litestream version and source SHA
+  in `crates/celld/litestream-release.env`; the release identifier therefore
+  determines both executables.
 - The public `cells` repository remains independently buildable and testable;
   releases add a private compatibility gate rather than a private runtime
   dependency.
@@ -29,6 +34,10 @@ public/releases/<commit>/celld-aarch64-apple-darwin.gz
 public/releases/<commit>/celld-x86_64-apple-darwin.gz
 public/releases/<commit>/celld-aarch64-unknown-linux-gnu.gz
 public/releases/<commit>/celld-x86_64-unknown-linux-gnu.gz
+public/releases/<commit>/litestream-aarch64-apple-darwin.gz
+public/releases/<commit>/litestream-x86_64-apple-darwin.gz
+public/releases/<commit>/litestream-aarch64-unknown-linux-gnu.gz
+public/releases/<commit>/litestream-x86_64-unknown-linux-gnu.gz
 public/releases/<commit>/SHA256SUMS
 public/releases/<commit>/release.json
 public/releases/channels/edge
@@ -58,9 +67,9 @@ and can also be dispatched manually. It:
 4. runs `deno task check`, `deno task test`, the public Rust workspace tests,
    the private conformance corpus, strict private Clippy, and the deterministic
    simulator;
-5. builds each binary on its native Linux x86-64, Linux ARM64, macOS Apple
-   Silicon, or macOS Intel runner and validates its executable format and
-   dynamic linkage without starting the daemon;
+5. builds `celld` and the publicly pinned Litestream on each native Linux
+   x86-64, Linux ARM64, macOS Apple Silicon, or macOS Intel runner and validates
+   their executable formats without starting either daemon;
 6. packages deterministic gzip envelopes, recomputes all checksums centrally,
    and writes `release.json`;
 7. uploads the immutable release to R2 and advances `edge`.
@@ -76,6 +85,25 @@ commit SHA. It verifies that the R2 completeness marker exists, then changes
 only `public/releases/channels/stable`. Put an approval rule on the
 `stable-release` GitHub environment if stable promotion should require a human
 click.
+
+### Break-glass stable promotion
+
+If GitHub fails before creating a promotion job, do not rebuild or republish
+the release. First verify that `edge`, `release.json`, `SHA256SUMS`, and every
+manifest artifact resolve for the exact tested SHA. With an authenticated
+Cloudflare CLI, the equivalent one-object promotion is:
+
+```sh
+printf '%s\n' '<full-tested-sha>' |
+  deno task wrangler r2 object put \
+    cells-cloud-deployments/public/releases/channels/stable \
+    --pipe --remote --content-type text/plain --cache-control no-store --force
+```
+
+Read `https://celld.dev/releases/channels/stable` back immediately and record
+the recovery in [[log]]. This path is only for failure of the promotion
+orchestrator; it must never bypass a failed test, build, manifest, checksum, or
+immutable-artifact check.
 
 ## GitHub configuration
 
@@ -137,9 +165,14 @@ curl -fsSL https://celld.dev/install.sh | CELLD_CHANNEL=edge sh
 curl -fsSL https://celld.dev/install.sh | CELLD_VERSION=<full-commit-sha> sh
 ```
 
-The installer downloads `SHA256SUMS` and the selected gzip into a temporary
-directory, verifies the archive before decompression, then atomically replaces
-`~/.local/bin/celld`. It never executes the installed binary. See
+The installer downloads `SHA256SUMS` and the selected `celld` and Litestream
+gzips into a temporary directory, verifies both before decompression, then
+atomically replaces the pinned Litestream first and `~/.local/bin/celld` last.
+The runtime prefers that sibling over an unrelated `litestream` earlier in
+`PATH`. It never executes either installed binary. Older immutable releases
+without a Litestream artifact remain installable for rollback compatibility;
+the installer preserves any existing sidecar and says that the selected
+release predates bundled Litestream. See
 [[installation-and-updates]] for startup, control-plane authentication,
 standalone mode, and the maintainer update procedure.
 
@@ -172,6 +205,7 @@ bash -n scripts/package-release.sh scripts/publish-release.sh
 sh -n landing/public/install.sh tests/install_test.sh tests/publish_release_test.sh
 ```
 
-`deno task test` includes all four installer target selections, successful
-checksum verification, checksum rejection, release-path validation, manifest
-construction, immutable R2 re-upload checks, and channel-update ordering.
+`deno task test` includes all four installer target selections, runtime-pair
+checksum verification, no-execution assertions, failed-upgrade atomicity,
+legacy-release compatibility, release-path validation, manifest construction,
+immutable R2 re-upload checks, and channel-update ordering.

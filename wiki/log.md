@@ -3125,3 +3125,27 @@
   passes, the real Litestream matrix, four lazy-corpus tests, and all three
   300,000-case simulator sets with zero violations. Build and publication
   correctly skipped because that exact public runtime was already on `edge`.
+- 2026-07-25 (Managed onboarding production acceptance) Fixed two failures
+  found by the first production browser enrollment. Same-origin form checks now
+  accept privacy-reduced `Origin: null` only when the browser also supplies
+  `Sec-Fetch-Site: same-origin`; cross-site requests still fail closed.
+  Enrollment then completed, but exposed that the old stable client could
+  authenticate without consuming the new managed-storage handoff and later
+  failed on missing `S3_ENDPOINT`. Public `1297ff0` now prefers the pinned
+  sibling Litestream, and the private release train builds, validates,
+  checksums, and installs the four native `celld`/Litestream pairs. Trusted run
+  [30160738663](https://github.com/denoland/celld.dev/actions/runs/30160738663)
+  passed hidden conformance and all four builds; its publisher uploaded the
+  schema-2 manifest and eight immutable artifacts and advanced `edge` before a
+  GitHub cleanup cancellation mislabeled the run. The ordinary stable
+  promotion workflow then failed three times before job creation with a GitHub
+  internal-server correlation error, so the break-glass Cloudflare path
+  advanced only the verified `stable` pointer to exact public
+  `1297ff076472da331673b10db45f50e37163e3ac`. A fresh production install
+  verified `celld`, pinned Litestream `v0.5.15`, and non-execution. The
+  dashboard's long deployment command also forced a 3,030-pixel intrinsic grid
+  track; Worker version `46039c4a-cb6b-43e2-a004-13070fe63e8a` constrains the
+  outer grid and scrolls the command locally. Production Chrome measurement
+  now has document width equal to viewport width with a centered 900-pixel
+  dashboard. The roadmap keeps explicit client capability negotiation open so
+  authentication alone can never again be presented as usable enrollment.

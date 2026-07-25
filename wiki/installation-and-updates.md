@@ -1,12 +1,13 @@
 # Installing, starting, and updating celld
 
 **Summary.** Installation, control-plane authentication, and runtime startup
-are three separate operations. The installer only verifies and atomically
-replaces the `celld` executable. Running `celld` with no arguments naturally
-offers the hosted **Managed Control Plane**, called Cells Managed Control Plane
-(CMCP) in internal design documents, which can provision managed storage after
-browser approval for allowlisted alpha users. `celld --no-control-plane --bucket ...` is the explicit
-standalone path. The full target contract and current gaps are in [[cmcp]].
+are three separate operations. The installer verifies and atomically replaces
+the `celld` executable and its pinned Litestream sidecar. Running `celld` with
+no arguments naturally offers the hosted **Managed Control Plane**, called
+Cells Managed Control Plane (CMCP) in internal design documents, which can
+provision managed storage after browser approval for allowlisted alpha users.
+`celld --no-control-plane --bucket ...` is the explicit standalone path. The
+full target contract and current gaps are in [[cmcp]].
 
 ## Target user flow
 
@@ -35,14 +36,18 @@ The installer:
 
 1. detects macOS/Linux and x86-64/ARM64;
 2. resolves the `stable` release pointer;
-3. downloads the matching gzip and `SHA256SUMS`;
-4. verifies the archive;
-5. atomically replaces `~/.local/bin/celld`; and
+3. downloads the matching `celld` and Litestream gzips plus `SHA256SUMS`;
+4. verifies both archives before replacing either executable;
+5. atomically replaces `~/.local/bin/litestream` first and
+   `~/.local/bin/celld` last; and
 6. prints the command to start it.
 
-It does **not** execute the downloaded binary. Installation must not
-accidentally start a partially configured service, turn a package update into
-an enrollment attempt, or leave a daemon attached to the installer's terminal.
+It does **not** execute either downloaded binary. `celld` prefers its sibling
+Litestream over an unrelated binary elsewhere in `PATH`, while
+`LITESTREAM_BIN` remains an explicit developer/operator override. Installation
+must not accidentally start a partially configured service, turn a package
+update into an enrollment attempt, or leave a daemon attached to the
+installer's terminal.
 
 Start normally:
 
@@ -68,6 +73,13 @@ or creates a fleet and environment (`prod` by default), provisions one R2
 bucket for a new managed fleet, and returns bucket configuration plus an
 installation credential. An already-enrolled machine starts from its cached
 managed installation record without waiting for CMCP.
+
+Enrollment is a client/server compatibility boundary. CMCP must only display
+**connected** after the client has acknowledged that it consumed and persisted
+every required handoff. New required handoff formats need an explicit client
+capability and the compatible stable binary must be published before the
+server enables them. Authentication success alone does not prove that the
+runtime has usable storage.
 
 Running `celld` again in another terminal starts another node in the same fleet
 without another browser approval. Zero-argument local mode binds the first free
@@ -276,8 +288,8 @@ gh workflow run release-edge.yml -R denoland/celld.dev
 
 The gate checks the exact current `cells` `main` SHA, runs the public workspace
 tests plus the hidden Workerd-derived corpus and deterministic simulator,
-builds and validates four native binaries, uploads immutable artifacts to R2,
-and advances `edge`.
+builds and validates four native `celld`/Litestream pairs, uploads the eight
+immutable artifacts to R2, and advances `edge`.
 
 When only the private CMCP implementation, hidden tests, or release tooling
 changes, the public SHA may already be on `edge`. Force the hidden gate without

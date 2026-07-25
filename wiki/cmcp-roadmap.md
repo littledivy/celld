@@ -252,6 +252,13 @@ not an acceptance criterion.
 - [x] Four-platform checksum-verified installer artifacts and R2 release
   channels.
 - [x] Installer installs without executing `celld`.
+- [x] Publish the four-platform pinned `celld`/Litestream runtime pairs and
+  prove the installer verifies both, executes neither, preserves an existing
+  install on a corrupt second artifact, and still installs legacy releases.
+- [ ] Negotiate enrollment capabilities explicitly. CMCP must not report a
+  managed-storage claim as connected unless that client can consume and
+  persist the storage handoff. Deploy the compatible stable client before
+  enabling a new required server-side handoff.
 - [x] Argument-free `celld` creates a one-time browser activation claim.
 - [x] Google login, fleet/environment creation, one-time claim consumption,
   and revocable instance credentials.
@@ -693,6 +700,16 @@ Turn the architectural boundary into an executable contract.
     and runs it with real `celld` and SQLite Durable Object state against a
     controlled S3-compatible service. Two injected `503` uploads must retry
     before a disk-empty successor restores and advances the counter.
+  - [x] Publish that same pin beside `celld` on all four supported platforms;
+    bind the pin to the public runtime commit and make sibling discovery
+    independent of `PATH`. Trusted run
+    [30160738663](https://github.com/denoland/celld.dev/actions/runs/30160738663)
+    passed hidden conformance and all four native runtime-pair builds for
+    public `1297ff076472da331673b10db45f50e37163e3ac`. The publisher uploaded
+    the schema-2 manifest, eight immutable artifacts, and checksums and advanced
+    `edge` before GitHub incorrectly labeled the completed cleanup canceled.
+    Independent HTTPS verification found all eight manifest entries and both
+    macOS ARM artifacts. Stable was advanced to the same immutable SHA.
   - [x] A provider-completed upload held past `celld` `SIGKILL` lands only in
     the dead epoch. A fresh owner advances the epoch and persists different
     state; a third disk-empty node must restore the newer epoch, proving that

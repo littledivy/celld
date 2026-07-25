@@ -67,12 +67,12 @@ deno task dev
 Open <http://localhost:5173> for the marketing page or <http://localhost:5173/control> for the
 control plane. The Cloudflare Vite plugin runs both from one development server.
 
-The installer is served at `/install.sh`, selects a prebuilt Linux or macOS binary, verifies its
-published checksum, and installs it without executing it. The user then runs argument-free `celld`
-to enroll with CMCP, or the explicit standalone command. Set `CELLD_CHANNEL=edge` for the latest
-privately verified `main`, or `CELLD_VERSION=<full-commit-sha>` to pin an immutable release. The
-private Actions-to-R2 release train and first-release bootstrap are documented in
-[`wiki/releases.md`](wiki/releases.md).
+The installer is served at `/install.sh`, selects a prebuilt Linux or macOS `celld` plus its pinned
+Litestream sidecar, verifies both published checksums, and installs them without executing either.
+The user then runs argument-free `celld` to enroll with CMCP, or the explicit standalone command.
+Set `CELLD_CHANNEL=edge` for the latest privately verified `main`, or
+`CELLD_VERSION=<full-commit-sha>` to pin an immutable release. The private Actions-to-R2 release
+train and first-release bootstrap are documented in [`wiki/releases.md`](wiki/releases.md).
 
 ## Deployment path
 
