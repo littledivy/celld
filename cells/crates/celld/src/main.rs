@@ -14,6 +14,7 @@ mod peer_probe;
 mod replication;
 mod control_plane;
 mod startup;
+mod wake;
 
 use anyhow::Context;
 use aws_sdk_s3::error::SdkError;
@@ -2174,10 +2175,24 @@ async fn async_main() -> anyhow::Result<()> {
     let idle_evict_s: u64 = std::env::var("CELLS_IDLE_EVICT_S")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(300);
     let scx = cx.clone();
+    let flusher = std::sync::Arc::new(wake::WakeFlusher::new());
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
             tick.tick().await;
+            // Wake-entry mirror (wiki/alarms.md Phase 1, shadow): every
+            // committed alarm change reaches the bucket within one tick, so a
+            // wake hint survives fence, crash, and deploy. Reads only the
+            // lock-free next_alarm_ms mirror; never the request path.
+            if wake::enabled() {
+                let alarms: Vec<(String, i64)> = scx.registry.lock().unwrap()
+                    .iter()
+                    .map(|(s, c)| (s.clone(), c.next_alarm_ms.load(Ordering::Acquire)))
+                    .collect();
+                for (scope, ms) in alarms {
+                    flusher.reconcile(&scx.c, &scx.bucket, &scope, ms).await;
+                }
+            }
             let scopes: Vec<String> = scx.registry.lock().unwrap().keys().cloned().collect();
             for scope in scopes {
                 let idle = js::idle_secs(&scope).unwrap_or(0);
@@ -2207,8 +2222,14 @@ async fn async_main() -> anyhow::Result<()> {
                     };
                     // The current scheduler is resident. Keep any actor with a
                     // pending alarm resident until the alarm fires; otherwise
-                    // hibernation would discard the only wakeup source.
-                    if cell.next_alarm_ms.load(Ordering::Acquire) >= 0 {
+                    // hibernation would discard the only wakeup source. Phase 2
+                    // (CELLS_ALARM_WAKE=on) lifts this pin once wake entries
+                    // are consumed; shadow mode records what the pin costs.
+                    let next_alarm_ms = cell.next_alarm_ms.load(Ordering::Acquire);
+                    if next_alarm_ms >= 0 {
+                        if wake::enabled() {
+                            flusher.log_pinned(&scope, next_alarm_ms, idle);
+                        }
                         continue;
                     }
                     // Atomically exclude queued, running, waitUntil, RPC, and
