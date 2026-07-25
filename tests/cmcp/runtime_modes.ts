@@ -1225,7 +1225,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
   const commonEnvironment = {
     LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
     CELLS_WORKERS: "1",
-    CELLS_TTL_MS: "60000",
+    CELLS_TTL_MS: "1000",
     CELLS_PRESENCE_HEARTBEAT_MS: "100",
     CELLS_PRESENCE_SHADOW: "on",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -1249,7 +1249,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
       env: {
         ...commonEnvironment,
         TMPDIR: standaloneRuntime,
-        CELLS_NODE: "parity-standalone",
+        CELLS_NODE: "parity-standalone-before-crash",
         AWS_ACCESS_KEY_ID: "standalone-access",
         AWS_SECRET_ACCESS_KEY: "standalone-secret",
         AWS_REGION: "auto",
@@ -1267,6 +1267,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 1_200));
     standalone.kill("SIGKILL");
     await standalone.status;
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
     const standaloneRestart = new Deno.Command(binary, {
       args: [
         "--no-control-plane",
@@ -1282,7 +1283,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
       env: {
         ...commonEnvironment,
         TMPDIR: standaloneRuntime,
-        CELLS_NODE: "parity-standalone",
+        CELLS_NODE: "parity-standalone-after-crash",
         AWS_ACCESS_KEY_ID: "standalone-access",
         AWS_SECRET_ACCESS_KEY: "standalone-secret",
         AWS_REGION: "auto",
@@ -1305,7 +1306,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: onlineConfig,
         TMPDIR: onlineRuntime,
-        CELLS_NODE: "parity-managed-online",
+        CELLS_NODE: "parity-managed-online-before-crash",
         RUST_LOG: "info",
       },
       stdout: "piped",
@@ -1326,6 +1327,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 1_200));
     online.kill("SIGKILL");
     await online.status;
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
     const onlineLogText = await onlineLogs;
     assert.match(
       onlineLogText,
@@ -1338,7 +1340,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: onlineConfig,
         TMPDIR: onlineRuntime,
-        CELLS_NODE: "parity-managed-online",
+        CELLS_NODE: "parity-managed-online-after-crash",
         RUST_LOG: "info",
       },
       stdout: "piped",
@@ -1391,21 +1393,21 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
         JSON.stringify(onlineRequests)
       }`,
     );
-    const onlineNodeKey = bucket.keys().find((key) => {
-      if (!key.startsWith("nodes/") || !key.endsWith(".json")) return false;
-      const record = bucket.readText(key);
-      return record !== undefined &&
-        JSON.parse(record).addr === `127.0.0.1:${onlineRestartPort}`;
-    });
-    assert.ok(onlineNodeKey, "managed node must publish its authoritative lease");
-    const onlineNode = onlineNodeKey.slice("nodes/".length, -".json".length);
+    const onlineNode = "parity-managed-online-after-crash";
+    const onlineNodeKey = `nodes/${onlineNode}.json`;
+    const onlineNodeRecord = bucket.readText(onlineNodeKey);
+    assert.ok(onlineNodeRecord, "managed restart must publish its authoritative lease");
+    assert.equal(
+      JSON.parse(onlineNodeRecord).addr,
+      `127.0.0.1:${onlineRestartPort}`,
+    );
     const shadowDeadline = Date.now() + 5_000;
     while (
       !onlinePresenceMessages.some((message) =>
         (message.lease_shadow as Record<string, unknown> | undefined)
             ?.bucket_status === "live" &&
         (message.lease_shadow as Record<string, unknown> | undefined)
-            ?.advertise === `127.0.0.1:${onlineRestartPort}`
+            ?.node === onlineNode
       ) &&
       Date.now() < shadowDeadline
     ) {
@@ -1415,7 +1417,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
       (message.lease_shadow as Record<string, unknown> | undefined)
           ?.bucket_status === "live" &&
       (message.lease_shadow as Record<string, unknown> | undefined)
-          ?.advertise === `127.0.0.1:${onlineRestartPort}`
+          ?.node === onlineNode
     )?.lease_shadow as Record<string, unknown> | undefined;
     assert.ok(shadow, "shadow mode must independently read the bucket node lease");
     assert.equal(shadow.node, onlineNode);
@@ -1470,7 +1472,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: offlineConfig,
         TMPDIR: offlineRuntime,
-        CELLS_NODE: "parity-managed-offline",
+        CELLS_NODE: "parity-managed-offline-before-crash",
         RUST_LOG: "info",
       },
       stdout: "piped",
@@ -1491,6 +1493,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 1_200));
     offline.kill("SIGKILL");
     await offline.status;
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
     const offlineLogText = await offlineLogs;
     assert.match(
       offlineLogText,
@@ -1503,7 +1506,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: offlineConfig,
         TMPDIR: offlineRuntime,
-        CELLS_NODE: "parity-managed-offline",
+        CELLS_NODE: "parity-managed-offline-after-crash",
         RUST_LOG: "info",
       },
       stdout: "piped",

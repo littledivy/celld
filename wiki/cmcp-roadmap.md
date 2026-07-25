@@ -556,14 +556,15 @@ Turn the architectural boundary into an executable contract.
     transport; replication, restart, fencing faults, hibernation, and the full
     semantic suites remain below.
   - [x] The same three-mode fixture now kills each real `celld` process with
-    `SIGKILL`, restarts the same test node/runtime directory, restores the
+    `SIGKILL`, waits for the old authoritative node lease to expire, starts a
+    different node-session identity with a fresh epoch directory, restores the
     highest replicated epoch, and requires the counter to advance from `2` to
     `3`, the committed alarm update to remain `1`, the ownership-object count
     to remain stable, and a new WebSocket echo to succeed. A private
     SQLite-backup-based Litestream double replicates through the same mock-S3
-    API; its build and strict Clippy are release-gated. The 1.2-second settled
-    snapshot boundary deliberately does not claim immediate post-write
-    machine-loss or RPO-zero coverage.
+    API; its build and strict Clippy are release-gated. The settled snapshot
+    boundary deliberately does not claim immediate post-write machine-loss or
+    RPO-zero coverage.
 - [ ] Run the same ownership, fencing, alarms, replication, crash recovery,
   WebSocket, and Workerd-derived compatibility suites against both storage
   origins.
@@ -572,9 +573,9 @@ Turn the architectural boundary into an executable contract.
     fixture. This is a vertical slice, not a substitute for parameterizing the
     complete ownership/alarm/WebSocket suites.
   - [x] Settled process-crash recovery now runs in all three modes through the
-    same replicated SQLite restore path. Real Litestream fault injection,
-    immediate post-acknowledgement kill, host loss, and cross-node restore
-    remain open.
+    same replicated SQLite restore path and a different post-crash
+    node-session identity. Real Litestream fault injection, immediate
+    post-acknowledgement kill, and host loss remain open.
 - [x] Add packet-level assertions that `--no-control-plane` never contacts
   celld.dev.
 - [x] Test a routable two-node VPC/mesh path and an unreachable-NAT path. An

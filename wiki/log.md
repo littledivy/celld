@@ -2622,11 +2622,12 @@
   `LITESTREAM_BIN=true` fixture never replicated anything, so a fresh epoch
   silently opened an empty SQLite database. Added a private
   SQLite-backup-based Litestream double and dynamic mock-S3 prefix listings;
-  every mode now restores the highest replicated epoch, advances its durable
-  counter from `2` to `3`, retains the committed alarm update, preserves the
-  ownership-object count, and serves a fresh WebSocket. The helper's locked
-  build and strict Clippy run in the private release gate. This is a settled
-  1.2-second replication-window process-crash test, not evidence for
+  after the old node lease expires, every mode starts a different node-session
+  identity and fresh epoch directory, restores the highest replicated epoch,
+  advances its durable counter from `2` to `3`, retains the committed alarm
+  update, preserves the ownership-object count, and serves a fresh WebSocket.
+  The helper's locked build and strict Clippy run in the private release gate.
+  This is a settled replication-window process-crash test, not evidence for
   immediate post-acknowledgement machine loss or RPO zero.
 - 2026-07-24 (R2 binding scope enforced in the runtime) Removed celld's
   filesystem-backed R2 shim; the runtime now matches the standing scope call
