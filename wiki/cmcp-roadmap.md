@@ -1028,9 +1028,26 @@ Remove open-ended idle R2 write cost without moving safety into CMCP.
     activation-before-authority, linger, renewal, inactive expiry, release,
     and fencing. Each smoke run also checks 300,000 seeded decision snapshots
     and 300,000 seeded lifecycle transitions.
+  - [x] Capture each real-process shadow release observation as the exact
+    simulator snapshot/expected pair. `celld` replays a bounded eight-decision
+    sequence over authenticated advisory presence; CMCP idempotently stores it
+    by fleet/node/sequence, exposes pending observations to exact-allowlisted
+    operators, and permits replay-safe audited completion only after the
+    operator names an already committed corpus case. Buffer overflow becomes a
+    separate visible gap that can be cleared only by recording a distinct
+    replacement session; a later overflow reopens it. D1 or CMCP failure cannot
+    affect authority or serving. See
+    [[lazy-lease-shadow-triage]]. The fixed-host gate rejected the first field
+    layout after a 6.8% direct-DO median regression despite the telemetry being
+    logically cold. Keeping the advisory buffer after all authoritative lease
+    fields preserved their existing offsets; the accepted binary measured
+    +4.9% hello, -1.6% direct DO, +0.1% small JSON, and -0.5% large JSON with
+    matched latency/RSS and zero bucket operations during load.
   - [ ] Feed every new canary disagreement into that corpus automatically or
-    through a required triage step, then complete a bounded shadow soak. Until
-    this is done, keep lazy release experimental and off by default.
+    through the required triage step, then complete the documented seven-day
+    bounded shadow soak. The intake and required workflow are implemented; no
+    real canary soak has yet been claimed. Until it completes, keep lazy
+    release experimental and off by default.
 
 ### Exit gate
 
@@ -1077,6 +1094,17 @@ per-event alarm query introduced with the lifecycle fence. Public commit
 `c5cda0e` restored direct DO throughput from 24.5k to 32.7k RPS in the measured
 sequence, with 520 µs p50, 1.65 ms p99, 42/62 MB idle/peak RSS, and zero bucket
 operations during load. Full lazy-mode fault injection and soak remain open.
+
+The shadow-intake gate caught a subtler physical-layout regression before
+merge. An advisory replay mutex inserted between existing lease-manager fields
+reduced the three-sample direct-DO median by 6.8%, even though no ordinary
+request called it. Moving the cold field to the end retained every established
+authority-field offset. Against public parent `8db972e`, the final candidate's
+interleaved medians were 61.8k versus 58.9k hello (+4.9%) and 36.9k versus
+37.5k direct DO (-1.6%); paired small/large JSON were +0.1%/-0.5%. All rows
+made zero load-time bucket operations. Same-session Deno 2.9.4/Bun 1.3.14
+anchors were 150.8k/146.0k RPS. The canary soak, rather than performance, is
+the remaining shadow-intake gate.
 
 ### Ingress-cancellation release gate
 

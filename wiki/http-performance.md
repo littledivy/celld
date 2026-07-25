@@ -163,6 +163,28 @@ address leaves the first cell lease live and can make the second process proxy
 to itself recursively. The private harness now enforces identity by script,
 independent of the result label.
 
+### Lazy-lease shadow intake regression gate (2026-07-25)
+
+Shadow decision intake adds no ordinary request-path call, but the first
+physical layout still failed the gate: inserting its cold replay mutex amid
+the existing `NodeLeaseManager` authority fields produced a 6.8% lower
+three-sample direct-DO median. Moving that advisory field after all authority
+fields preserved their established offsets. The final layout then measured:
+
+| path | parent → candidate | candidate p50 / p99 / max | candidate idle/peak RSS | Deno/Bun ratio | bucket ops |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| hello | 58.9k → 61.8k (+4.9%) | 288 µs / 0.93 ms / 32.97 ms | 38.5 / 59.0 MB | 0.410× / 0.423× | 0 |
+| DO trivial | 37.5k → 36.9k (-1.6%) | 424 µs / 1.62 ms / 19.63 ms | 43.4 / 63.1 MB | 0.245× / 0.253× | 0 |
+| DO small JSON | 21.9k → 21.9k (+0.1%) | 782 µs / 2.25 ms / 16.52 ms | 52.4 / 65.1 MB | 0.145× / 0.150× | 0 |
+| DO large JSON | 5.67k → 5.65k (-0.5%) | 3.49 ms / 5.26 ms / 16.21 ms | 50.3 / 66.8 MB | 0.037× / 0.039× | 0 |
+
+Hello and direct DO use three interleaved samples per binary; JSON rows are
+crossed parent/candidate pairs. Same-session anchors were Deno 2.9.4 at
+150.8k RPS and Bun 1.3.14 at 146.0k RPS. The single 32.97 ms hello maximum is
+reported rather than discarded; medians, p50/p99, RSS, and the payload rows
+show no candidate regression. The gate therefore accepts the final layout,
+not the rejected predecessor.
+
 ## Learnings (the ones that keep recurring)
 
 1. **Measure before shipping — the reasoning "same pattern → same win" is

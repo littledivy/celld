@@ -25,6 +25,8 @@ import { configuredUsageAlertPolicy, ingestRecentR2Usage } from "./metering.ts";
 import {
   acknowledgeUsageAlert,
   changeManagedStorageSuspension,
+  invalidateLazyShadowGapSession,
+  markLazyShadowCorpusAdded,
   operatorAllowed,
   readOperatorSummary,
 } from "./operator.ts";
@@ -160,7 +162,9 @@ async function route(request: Request, env: Env): Promise<Response> {
     (request.method === "POST" && url.pathname === "/control/operator/fleets/suspend") ||
     (request.method === "POST" && url.pathname === "/control/operator/fleets/resume") ||
     (request.method === "POST" && url.pathname === "/control/operator/fleets/contain") ||
-    (request.method === "POST" && url.pathname === "/control/operator/fleets/contain/retry")
+    (request.method === "POST" && url.pathname === "/control/operator/fleets/contain/retry") ||
+    (request.method === "POST" && url.pathname === "/control/operator/lazy-shadow/corpus") ||
+    (request.method === "POST" && url.pathname === "/control/operator/lazy-shadow/gap")
   ) {
     const user = await currentUser(request, env);
     if (!user) {
@@ -187,6 +191,12 @@ async function route(request: Request, env: Env): Promise<Response> {
       }
       if (url.pathname === "/control/operator/fleets/contain/retry") {
         return await changeManagedStorageContainment(request, env, user, "retry");
+      }
+      if (url.pathname === "/control/operator/lazy-shadow/corpus") {
+        return await markLazyShadowCorpusAdded(request, env, user);
+      }
+      if (url.pathname === "/control/operator/lazy-shadow/gap") {
+        return await invalidateLazyShadowGapSession(request, env, user);
       }
       return await acknowledgeUsageAlert(request, env, user);
     }

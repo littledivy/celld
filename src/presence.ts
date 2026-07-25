@@ -92,10 +92,13 @@ interface PresenceMessage {
     expires_ms?: unknown;
     checked_at_ms?: unknown;
   };
+  lazy_lease_shadow?: unknown;
 }
 
 const LEASE_SAMPLE_WINDOW_MS = 5 * 60 * 1000;
 const MAX_ACTIVITY_EVENTS = 100;
+const MAX_LAZY_SHADOW_DECISIONS = 8;
+const MAX_PRESENCE_MESSAGE_BYTES = 16 * 1024;
 const EMPTY_ACTIVITY: ActivityCounters = {
   acquired: 0,
   proxied: 0,
@@ -107,6 +110,8 @@ const EMPTY_ACTIVITY: ActivityCounters = {
 export class FleetPresence {
   private lastPersistedWindowStart: number | null = null;
   private readonly activity: ActivityEvent[] = [];
+  private readonly persistedShadowSequence = new Map<string, number>();
+  private readonly persistedShadowDropped = new Map<string, number>();
 
   constructor(
     private readonly state: DurableObjectState,
@@ -145,7 +150,7 @@ export class FleetPresence {
   }
 
   async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    if (typeof message !== "string" || message.length > 4096) return;
+    if (typeof message !== "string" || message.length > MAX_PRESENCE_MESSAGE_BYTES) return;
     const current = socket.deserializeAttachment() as NodeSession | null;
     if (!current) return;
     let update: PresenceMessage;
@@ -182,6 +187,7 @@ export class FleetPresence {
       });
       this.recordActivity(current, "presence_disagreement", 1);
     }
+    await this.persistLazyLeaseShadow(current, update.lazy_lease_shadow);
     socket.serializeAttachment(
       {
         ...current,
@@ -340,6 +346,35 @@ export class FleetPresence {
       });
     }
   }
+
+  private async persistLazyLeaseShadow(
+    node: NodeSession,
+    value: PresenceMessage["lazy_lease_shadow"],
+  ): Promise<void> {
+    const batch = decodeLazyLeaseShadow(value);
+    if (!batch) return;
+    const priorSequence = this.persistedShadowSequence.get(node.nodeSessionId) ?? 0;
+    const priorDropped = this.persistedShadowDropped.get(node.nodeSessionId) ?? 0;
+    const decisions = batch.decisions.filter((decision) => decision.sequence > priorSequence);
+    const dropped = batch.dropped > priorDropped ? batch.dropped : null;
+    if (decisions.length === 0 && dropped === null) return;
+    try {
+      await persistLazyLeaseShadow(this.env.DB, node, decisions, dropped, this.clock());
+      if (decisions.length) {
+        this.persistedShadowSequence.set(
+          node.nodeSessionId,
+          decisions[decisions.length - 1].sequence,
+        );
+      }
+      if (dropped !== null) {
+        this.persistedShadowDropped.set(node.nodeSessionId, dropped);
+      }
+    } catch (error) {
+      console.error("Could not persist advisory lazy-lease shadow evidence", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
 }
 
 function decodeNode(headers: Headers): NodeSession {
@@ -456,6 +491,201 @@ function decodeActivity(
   };
 }
 
+export interface LazyLeaseShadowDecision {
+  sequence: number;
+  observedAt: number;
+  snapshot: {
+    mode: "shadow";
+    activeCells: number;
+    servingCells: number;
+    idleMs: number;
+    lingerMs: number;
+    leaseActive: boolean;
+    elapsedSinceOkMs: number;
+    elapsedSinceRenewMs: number;
+    ttlMs: number;
+    shadowReleaseReported: boolean;
+  };
+  expected: {
+    shadowRelease: true;
+    authorityAction: "hold" | "renew" | "fence" | "no_lease";
+  };
+}
+
+interface LazyLeaseShadowBatch {
+  dropped: number;
+  decisions: LazyLeaseShadowDecision[];
+}
+
+function decodeLazyLeaseShadow(value: unknown): LazyLeaseShadowBatch | null {
+  if (!isRecord(value)) return null;
+  const dropped = boundedCounter(value.dropped, -1, Number.MAX_SAFE_INTEGER);
+  if (dropped < 0 || !Array.isArray(value.decisions)) return null;
+  if (value.decisions.length > MAX_LAZY_SHADOW_DECISIONS) return null;
+  const decisions: LazyLeaseShadowDecision[] = [];
+  let priorSequence = 0;
+  for (const candidate of value.decisions) {
+    if (!isRecord(candidate) || !isRecord(candidate.snapshot) || !isRecord(candidate.expected)) {
+      return null;
+    }
+    const sequence = boundedCounter(candidate.sequence, -1, Number.MAX_SAFE_INTEGER);
+    const observedAt = boundedCounter(candidate.observed_at_ms, -1, Number.MAX_SAFE_INTEGER);
+    const snapshot = candidate.snapshot;
+    const expected = candidate.expected;
+    const activeCells = boundedCounter(snapshot.active_cells, -1, 1_000_000);
+    const servingCells = boundedCounter(snapshot.serving_cells, -1, 1_000_000);
+    const idleMs = boundedCounter(snapshot.idle_ms, -1, Number.MAX_SAFE_INTEGER);
+    const lingerMs = boundedCounter(snapshot.linger_ms, -1, Number.MAX_SAFE_INTEGER);
+    const elapsedSinceOkMs = boundedCounter(
+      snapshot.elapsed_since_ok_ms,
+      -1,
+      Number.MAX_SAFE_INTEGER,
+    );
+    const elapsedSinceRenewMs = boundedCounter(
+      snapshot.elapsed_since_renew_ms,
+      -1,
+      Number.MAX_SAFE_INTEGER,
+    );
+    const ttlMs = boundedCounter(snapshot.ttl_ms, -1, Number.MAX_SAFE_INTEGER);
+    const authorityAction = expected.authority_action;
+    if (
+      sequence <= priorSequence ||
+      observedAt < 0 ||
+      snapshot.mode !== "shadow" ||
+      activeCells < 0 ||
+      servingCells < 0 ||
+      idleMs < 0 ||
+      lingerMs < 0 ||
+      typeof snapshot.lease_active !== "boolean" ||
+      elapsedSinceOkMs < 0 ||
+      elapsedSinceRenewMs < 0 ||
+      ttlMs <= 0 ||
+      typeof snapshot.shadow_release_reported !== "boolean" ||
+      expected.shadow_release !== true ||
+      (
+        authorityAction !== "hold" &&
+        authorityAction !== "renew" &&
+        authorityAction !== "fence" &&
+        authorityAction !== "no_lease"
+      )
+    ) {
+      return null;
+    }
+    priorSequence = sequence;
+    decisions.push({
+      sequence,
+      observedAt,
+      snapshot: {
+        mode: "shadow",
+        activeCells,
+        servingCells,
+        idleMs,
+        lingerMs,
+        leaseActive: snapshot.lease_active,
+        elapsedSinceOkMs,
+        elapsedSinceRenewMs,
+        ttlMs,
+        shadowReleaseReported: snapshot.shadow_release_reported,
+      },
+      expected: {
+        shadowRelease: true,
+        authorityAction,
+      },
+    });
+  }
+  return { dropped, decisions };
+}
+
+export async function persistLazyLeaseShadow(
+  db: D1Database,
+  node: NodeSession,
+  decisions: LazyLeaseShadowDecision[],
+  dropped: number | null,
+  receivedAt: number,
+): Promise<void> {
+  const statements = decisions.map((decision) =>
+    db.prepare(
+      `INSERT OR IGNORE INTO lazy_lease_shadow_events (
+         fleet_id, environment_id, installation_id, node_session_id,
+         sequence, observed_at, snapshot_json, expected_json
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      node.fleetId,
+      node.environmentId,
+      node.installationId,
+      node.nodeSessionId,
+      decision.sequence,
+      decision.observedAt,
+      JSON.stringify({
+        mode: decision.snapshot.mode,
+        active_cells: decision.snapshot.activeCells,
+        serving_cells: decision.snapshot.servingCells,
+        idle_ms: decision.snapshot.idleMs,
+        linger_ms: decision.snapshot.lingerMs,
+        lease_active: decision.snapshot.leaseActive,
+        elapsed_since_ok_ms: decision.snapshot.elapsedSinceOkMs,
+        elapsed_since_renew_ms: decision.snapshot.elapsedSinceRenewMs,
+        ttl_ms: decision.snapshot.ttlMs,
+        shadow_release_reported: decision.snapshot.shadowReleaseReported,
+      }),
+      JSON.stringify({
+        shadow_release: decision.expected.shadowRelease,
+        authority_action: decision.expected.authorityAction,
+      }),
+    )
+  );
+  if (dropped !== null && dropped > 0) {
+    statements.push(
+      db.prepare(
+        `INSERT INTO lazy_lease_shadow_gaps (
+           fleet_id, environment_id, installation_id, node_session_id,
+           dropped_count, first_observed_at, last_observed_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(fleet_id, node_session_id) DO UPDATE SET
+           environment_id = excluded.environment_id,
+           installation_id = excluded.installation_id,
+           dropped_count = MAX(
+             lazy_lease_shadow_gaps.dropped_count,
+             excluded.dropped_count
+           ),
+           last_observed_at = MAX(
+             lazy_lease_shadow_gaps.last_observed_at,
+             excluded.last_observed_at
+           ),
+           status = CASE
+             WHEN excluded.dropped_count > lazy_lease_shadow_gaps.dropped_count
+               THEN 'open'
+             ELSE lazy_lease_shadow_gaps.status
+           END,
+           replacement_node_session_id = CASE
+             WHEN excluded.dropped_count > lazy_lease_shadow_gaps.dropped_count
+               THEN NULL
+             ELSE lazy_lease_shadow_gaps.replacement_node_session_id
+           END,
+           resolved_at = CASE
+             WHEN excluded.dropped_count > lazy_lease_shadow_gaps.dropped_count
+               THEN NULL
+             ELSE lazy_lease_shadow_gaps.resolved_at
+           END,
+           resolved_by = CASE
+             WHEN excluded.dropped_count > lazy_lease_shadow_gaps.dropped_count
+               THEN NULL
+             ELSE lazy_lease_shadow_gaps.resolved_by
+           END`,
+      ).bind(
+        node.fleetId,
+        node.environmentId,
+        node.installationId,
+        node.nodeSessionId,
+        dropped,
+        receivedAt,
+        receivedAt,
+      ),
+    );
+  }
+  if (statements.length) await db.batch(statements);
+}
+
 export function leaseSampleWindowStart(now: number): number {
   if (!Number.isSafeInteger(now) || now < 0) {
     throw new Error("lease sample time must be a non-negative integer");
@@ -540,6 +770,10 @@ function optionalBoundedString(value: unknown, maximum: number): string | null {
       !/[\r\n]/.test(value)
     ? value
     : null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function requiredHeader(headers: Headers, name: string, max: number): string {

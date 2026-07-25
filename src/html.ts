@@ -98,6 +98,58 @@ export function operatorPage(user: SessionUser, summary: OperatorSummary): strin
         </form>
       </div>`).join("")
     : `<p class="empty">No open managed-storage alerts.</p>`;
+  const lazyShadowEvents = summary.lazyShadowEvents.length
+    ? summary.lazyShadowEvents.map((event) => `
+      <div class="installation-card">
+        <div>
+          <strong>${escapeHtml(event.fleetName)}</strong>
+          <small><code>${escapeHtml(event.nodeSessionId)}</code> · sequence ${
+      escapeHtml(String(event.sequence))
+    }</small>
+          <small>snapshot <code>${escapeHtml(event.snapshotJson)}</code></small>
+          <small>expected <code>${escapeHtml(event.expectedJson)}</code></small>
+          <time>${escapeHtml(formatDate(event.observedAt))}</time>
+        </div>
+        <form method="post" action="/control/operator/lazy-shadow/corpus">
+          <input type="hidden" name="fleet_id" value="${escapeAttribute(event.fleetId)}">
+          <input type="hidden" name="node_session_id"
+            value="${escapeAttribute(event.nodeSessionId)}">
+          <input type="hidden" name="sequence" value="${escapeAttribute(String(event.sequence))}">
+          <label>Corpus case already committed
+            <input name="corpus_case" required maxlength="120" autocomplete="off"
+              aria-label="Committed lazy-lease simulator corpus case">
+          </label>
+          <button type="submit">Link committed corpus case</button>
+        </form>
+      </div>`).join("")
+    : `<p class="empty">No untriaged lazy-lease shadow observations.</p>`;
+  const lazyShadowGaps = summary.lazyShadowGapDetails.length
+    ? summary.lazyShadowGapDetails.map((gap) => `
+      <div class="installation-card danger-zone">
+        <div>
+          <strong>${escapeHtml(gap.fleetName)}</strong>
+          <small><code>${escapeHtml(gap.nodeSessionId)}</code> · ${
+      escapeHtml(formatCount(gap.droppedCount))
+    } replay-buffer eviction(s)</small>
+          <time>${escapeHtml(formatDate(gap.lastObservedAt))}</time>
+        </div>
+        <p class="hint">This node session cannot count toward the bounded soak. Investigate it and
+          restart the soak with a fresh session; do not infer missing decisions.</p>
+        <form method="post" action="/control/operator/lazy-shadow/gap">
+          <input type="hidden" name="fleet_id" value="${escapeAttribute(gap.fleetId)}">
+          <input type="hidden" name="node_session_id"
+            value="${escapeAttribute(gap.nodeSessionId)}">
+          <label>Fresh replacement node session
+            <input name="replacement_node_session_id" required maxlength="100"
+              autocomplete="off">
+          </label>
+          <label>Type <code>${escapeHtml(gap.nodeSessionId)}</code> to invalidate this session
+            <input name="confirmation" required autocomplete="off">
+          </label>
+          <button type="submit">Record restarted soak session</button>
+        </form>
+      </div>`).join("")
+    : "";
   const fleetControls = summary.fleetControls.map((fleet) => {
     const busy = fleet.provisioningInProgress || fleet.rotationInProgress;
     const status = fleet.storageStatus === "suspended"
@@ -269,6 +321,12 @@ export function operatorPage(user: SessionUser, summary: OperatorSummary): strin
       escapeHtml(formatCount(summary.failedProvisioning))
     }</dd></div>
           <div><dt>Open alerts</dt><dd>${escapeHtml(formatCount(summary.openAlerts))}</dd></div>
+          <div><dt>Lazy shadow triage</dt><dd>${
+      escapeHtml(formatCount(summary.pendingLazyShadowEvents))
+    } pending</dd></div>
+          <div><dt>Lazy shadow gaps</dt><dd>${
+      escapeHtml(formatCount(summary.lazyShadowGaps))
+    }</dd></div>
         </dl>
       </section>
       <section>
@@ -299,6 +357,16 @@ export function operatorPage(user: SessionUser, summary: OperatorSummary): strin
     }, and any unknown operation. Alerts are reviewed manually during the private beta; acknowledgement is the only operator action in this view.</p>
         <p class="hint">Acknowledge records operator review only. It does not change credentials, bucket access, or serving.</p>
         ${alerts}
+      </section>
+      <section>
+        <p class="eyebrow">LAZY LEASES · SHADOW TRIAGE</p>
+        <h2>Canary decision evidence</h2>
+        <p class="hint">These replayed observations are advisory and cannot alter bucket leases,
+          ownership, routing, fencing, or serving. Every observation must become a committed
+          simulator corpus case before it is marked triaged. Any replay-buffer gap invalidates the
+          affected node session for the bounded soak. Lazy authority remains off by default.</p>
+        ${lazyShadowGaps}
+        ${lazyShadowEvents}
       </section>
       <section>
         <p class="eyebrow">MANAGED PROVISIONING POLICY</p>

@@ -8,9 +8,12 @@ import { beginCredentialRotation } from "../src/credentials.ts";
 import {
   acknowledgeUsageAlert,
   changeManagedStorageSuspension,
+  invalidateLazyShadowGapSession,
+  markLazyShadowCorpusAdded,
   operatorAllowed,
   readOperatorSummary,
 } from "../src/operator.ts";
+import { type NodeSession, persistLazyLeaseShadow } from "../src/presence.ts";
 import { ManagedStorageSoftSuspendedError, provisionManagedStorage } from "../src/provisioning.ts";
 
 const operator: SessionUser = {
@@ -51,6 +54,8 @@ Deno.test("operator summary aggregates delayed provider observations without sec
     assert.equal(summary.failedProvisioning, 1);
     assert.equal(summary.activeCredentials, 3);
     assert.equal(summary.openAlerts, 1);
+    assert.equal(summary.pendingLazyShadowEvents, 0);
+    assert.equal(summary.lazyShadowGaps, 0);
     assert.equal(summary.latestWindowStart, 200);
     assert.equal(summary.classAOperations, 25);
     assert.equal(summary.classBOperations, 37);
@@ -102,6 +107,8 @@ Deno.test("operator summary aggregates delayed provider observations without sec
       exportAcknowledged: false,
     }]);
     assert.deepEqual(summary.containmentTargets, []);
+    assert.deepEqual(summary.lazyShadowEvents, []);
+    assert.deepEqual(summary.lazyShadowGapDetails, []);
     assert.doesNotMatch(JSON.stringify(summary), /access-key|secret-value|bucket-credential/);
   } finally {
     await miniflare.dispose();
@@ -151,6 +158,8 @@ Deno.test("operator route hides from non-operators and renders for an allowed se
     const page = await visible.text();
     assert.match(page, /MANAGED STORAGE · OPERATOR/);
     assert.match(page, /Provisioned buckets/);
+    assert.match(page, /LAZY LEASES · SHADOW TRIAGE/);
+    assert.match(page, /Lazy authority remains off by default/);
     assert.doesNotMatch(page, /access-key|token-one|provider error/);
   } finally {
     await miniflare.dispose();
@@ -223,6 +232,218 @@ Deno.test("operator alert acknowledgement is same-origin, audited, and has no au
       "SELECT COUNT(*) AS count FROM audit_events WHERE id = ?",
     ).bind(`storage_alert_ack_${alertId}`).first<{ count: number }>();
     assert.equal(auditCount?.count, 1);
+  } finally {
+    await miniflare.dispose();
+  }
+});
+
+Deno.test("lazy-lease shadow triage requires a committed corpus case and is advisory", async () => {
+  const miniflare = await testDatabase();
+  try {
+    const db = await miniflare.getD1Database("DB");
+    await seedOperatorState(db);
+    await db.batch([
+      db.prepare(
+        `INSERT INTO lazy_lease_shadow_events (
+           fleet_id, environment_id, installation_id, node_session_id,
+           sequence, observed_at, snapshot_json, expected_json
+         ) VALUES (
+           'fleet-one', 'environment-one', 'installation-one', 'node-shadow-one',
+           7, 700, ?, ?
+         )`,
+      ).bind(
+        JSON.stringify({
+          mode: "shadow",
+          active_cells: 0,
+          serving_cells: 0,
+          idle_ms: 100,
+          linger_ms: 0,
+          lease_active: true,
+          elapsed_since_ok_ms: 100,
+          elapsed_since_renew_ms: 100,
+          ttl_ms: 1_000,
+          shadow_release_reported: false,
+        }),
+        JSON.stringify({
+          shadow_release: true,
+          authority_action: "hold",
+        }),
+      ),
+      db.prepare(
+        `INSERT INTO lazy_lease_shadow_gaps (
+           fleet_id, environment_id, installation_id, node_session_id,
+           dropped_count, first_observed_at, last_observed_at
+         ) VALUES (
+           'fleet-one', 'environment-one', 'installation-one', 'node-shadow-gap',
+           2, 600, 800
+         )`,
+      ),
+    ]);
+    const env = { DB: db } as unknown as Env;
+    const policy = {
+      classAPerHour: 10_000,
+      classBPerHour: 100_000,
+      storedBytes: 1_000_000_000,
+    };
+    const before = await readOperatorSummary(db, 25, policy);
+    assert.equal(before.pendingLazyShadowEvents, 1);
+    assert.equal(before.lazyShadowGaps, 1);
+    assert.deepEqual(
+      before.lazyShadowEvents.map((event) => ({
+        fleetId: event.fleetId,
+        nodeSessionId: event.nodeSessionId,
+        sequence: event.sequence,
+      })),
+      [{
+        fleetId: "fleet-one",
+        nodeSessionId: "node-shadow-one",
+        sequence: 7,
+      }],
+    );
+    assert.equal(before.lazyShadowGapDetails[0].droppedCount, 2);
+
+    const crossOrigin = await markLazyShadowCorpusAdded(
+      lazyShadowTriageRequest("node-shadow-one", 7, "canary idle release", "https://evil.test"),
+      env,
+      operator,
+    );
+    assert.equal(crossOrigin.status, 403);
+
+    const invalidCase = await markLazyShadowCorpusAdded(
+      lazyShadowTriageRequest("node-shadow-one", 7, "../not-a-case"),
+      env,
+      operator,
+    );
+    assert.equal(invalidCase.status, 400);
+
+    const authorityBefore = await storagePolicyState(db, "fleet-one");
+    const credentialBefore = await db.prepare(
+      `SELECT credential_status, credential_id
+         FROM instances WHERE id = 'installation-one'`,
+    ).first<Record<string, unknown>>();
+    const response = await markLazyShadowCorpusAdded(
+      lazyShadowTriageRequest("node-shadow-one", 7, "canary idle release"),
+      env,
+      operator,
+    );
+    assert.equal(response.status, 303);
+    const triaged = await db.prepare(
+      `SELECT status, corpus_case, triaged_by
+         FROM lazy_lease_shadow_events
+        WHERE fleet_id = 'fleet-one'
+          AND node_session_id = 'node-shadow-one' AND sequence = 7`,
+    ).first<Record<string, unknown>>();
+    assert.deepEqual(triaged, {
+      status: "corpus_added",
+      corpus_case: "canary idle release",
+      triaged_by: operator.id,
+    });
+    assert.deepEqual(await storagePolicyState(db, "fleet-one"), authorityBefore);
+    assert.deepEqual(
+      await db.prepare(
+        `SELECT credential_status, credential_id
+           FROM instances WHERE id = 'installation-one'`,
+      ).first<Record<string, unknown>>(),
+      credentialBefore,
+    );
+    const audit = await db.prepare(
+      `SELECT fleet_id, installation_id, actor_user_id, event, details_json
+         FROM audit_events
+        WHERE id = 'lazy_shadow_fleet-one_node-shadow-one_7'`,
+    ).first<Record<string, unknown>>();
+    assert.deepEqual(audit, {
+      fleet_id: "fleet-one",
+      installation_id: "installation-one",
+      actor_user_id: operator.id,
+      event: "lazy_lease_shadow_corpus_added",
+      details_json: JSON.stringify({
+        node_session_id: "node-shadow-one",
+        sequence: 7,
+        corpus_case: "canary idle release",
+      }),
+    });
+
+    const replay = await markLazyShadowCorpusAdded(
+      lazyShadowTriageRequest("node-shadow-one", 7, "canary idle release"),
+      env,
+      operator,
+    );
+    assert.equal(replay.status, 303);
+    const conflicting = await markLazyShadowCorpusAdded(
+      lazyShadowTriageRequest("node-shadow-one", 7, "different corpus case"),
+      env,
+      operator,
+    );
+    assert.equal(conflicting.status, 409);
+    const after = await readOperatorSummary(db, 25, policy);
+    assert.equal(after.pendingLazyShadowEvents, 0);
+    assert.equal(after.lazyShadowGaps, 1, "overflow remains a separate soak blocker");
+
+    const unconfirmedGap = await invalidateLazyShadowGapSession(
+      lazyShadowGapRequest("node-shadow-gap", "node-shadow-replacement", "wrong"),
+      env,
+      operator,
+    );
+    assert.equal(unconfirmedGap.status, 400);
+    const resolvedGap = await invalidateLazyShadowGapSession(
+      lazyShadowGapRequest(
+        "node-shadow-gap",
+        "node-shadow-replacement",
+        "node-shadow-gap",
+      ),
+      env,
+      operator,
+    );
+    assert.equal(resolvedGap.status, 303);
+    assert.deepEqual(
+      await db.prepare(
+        `SELECT status, replacement_node_session_id, resolved_by
+           FROM lazy_lease_shadow_gaps
+          WHERE fleet_id = 'fleet-one' AND node_session_id = 'node-shadow-gap'`,
+      ).first<Record<string, unknown>>(),
+      {
+        status: "session_invalidated",
+        replacement_node_session_id: "node-shadow-replacement",
+        resolved_by: operator.id,
+      },
+    );
+    const gapAudit = await db.prepare(
+      `SELECT event, installation_id, details_json
+         FROM audit_events
+        WHERE id = 'lazy_shadow_gap_fleet-one_node-shadow-gap'`,
+    ).first<Record<string, unknown>>();
+    assert.deepEqual(gapAudit, {
+      event: "lazy_lease_shadow_gap_session_invalidated",
+      installation_id: "installation-one",
+      details_json: JSON.stringify({
+        node_session_id: "node-shadow-gap",
+        replacement_node_session_id: "node-shadow-replacement",
+      }),
+    });
+    const final = await readOperatorSummary(db, 25, policy);
+    assert.equal(final.lazyShadowGaps, 0);
+    await persistLazyLeaseShadow(
+      db,
+      lazyShadowNode("node-shadow-gap"),
+      [],
+      3,
+      900,
+    );
+    assert.deepEqual(
+      await db.prepare(
+        `SELECT dropped_count, status, replacement_node_session_id, resolved_at, resolved_by
+           FROM lazy_lease_shadow_gaps
+          WHERE fleet_id = 'fleet-one' AND node_session_id = 'node-shadow-gap'`,
+      ).first<Record<string, unknown>>(),
+      {
+        dropped_count: 3,
+        status: "open",
+        replacement_node_session_id: null,
+        resolved_at: null,
+        resolved_by: null,
+      },
+      "a later overflow on the invalidated session must reopen the blocker",
+    );
   } finally {
     await miniflare.dispose();
   }
@@ -464,6 +685,71 @@ function acknowledgementRequest(alertId: string, origin: string): Request {
   });
 }
 
+function lazyShadowTriageRequest(
+  nodeSessionId: string,
+  sequence: number,
+  corpusCase: string,
+  origin = "https://celld.dev",
+): Request {
+  return new Request("https://celld.dev/control/operator/lazy-shadow/corpus", {
+    method: "POST",
+    headers: { Origin: origin },
+    body: new URLSearchParams({
+      fleet_id: "fleet-one",
+      node_session_id: nodeSessionId,
+      sequence: String(sequence),
+      corpus_case: corpusCase,
+    }),
+  });
+}
+
+function lazyShadowGapRequest(
+  nodeSessionId: string,
+  replacementNodeSessionId: string,
+  confirmation: string,
+  origin = "https://celld.dev",
+): Request {
+  return new Request("https://celld.dev/control/operator/lazy-shadow/gap", {
+    method: "POST",
+    headers: { Origin: origin },
+    body: new URLSearchParams({
+      fleet_id: "fleet-one",
+      node_session_id: nodeSessionId,
+      replacement_node_session_id: replacementNodeSessionId,
+      confirmation,
+    }),
+  });
+}
+
+function lazyShadowNode(nodeSessionId: string): NodeSession {
+  return {
+    fleetId: "fleet-one",
+    nodeSessionId,
+    installationId: "installation-one",
+    environmentId: "environment-one",
+    advertise: "127.0.0.1:8080",
+    listen: "127.0.0.1:8080",
+    version: "test",
+    connectedAt: 1,
+    updatedAt: 1,
+    serving: false,
+    ownedCells: 0,
+    leaseActive: true,
+    leaseActiveCells: 0,
+    leaseActiveMs: 1,
+    leaseClassAWrites: 1,
+    leaseClassBReads: 1,
+    leaseShadow: null,
+    activity: {
+      acquired: 0,
+      proxied: 0,
+      expiredOwnerLeases: 0,
+      restored: 0,
+      advancedEpochs: 0,
+    },
+  };
+}
+
 function suspensionRequest(
   action: "suspend" | "resume" | "rotate",
   fleetId: string,
@@ -541,6 +827,7 @@ async function testDatabase(): Promise<Miniflare> {
       "0011_managed_storage_suspension.sql",
       "0012_managed_storage_exports.sql",
       "0013_managed_storage_containment.sql",
+      "0014_lazy_lease_shadow_triage.sql",
     ]
   ) {
     const sql = await Deno.readTextFile(

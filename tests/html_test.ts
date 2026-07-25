@@ -296,6 +296,8 @@ Deno.test("operator page labels delayed observations and acknowledgement boundar
     failedProvisioning: 1,
     activeCredentials: 2,
     openAlerts: 1,
+    pendingLazyShadowEvents: 1,
+    lazyShadowGaps: 1,
     latestWindowStart: Date.UTC(2026, 6, 24),
     classAOperations: 12_345,
     classBOperations: 67_890,
@@ -334,6 +336,23 @@ Deno.test("operator page labels delayed observations and acknowledgement boundar
       exportAcknowledged: false,
     }],
     containmentTargets: [],
+    lazyShadowEvents: [{
+      fleetId: "fleet-1",
+      fleetName: "<script>First fleet</script>",
+      nodeSessionId: `node_" onfocus="bad`,
+      sequence: 7,
+      observedAt: Date.UTC(2026, 6, 24),
+      snapshotJson: `{"mode":"shadow","unsafe":"<script>"}`,
+      expectedJson: `{"shadow_release":true,"authority_action":"hold"}`,
+    }],
+    lazyShadowGapDetails: [{
+      fleetId: "fleet-1",
+      fleetName: "<script>First fleet</script>",
+      nodeSessionId: `node_" onfocus="bad`,
+      droppedCount: 2,
+      firstObservedAt: Date.UTC(2026, 6, 24),
+      lastObservedAt: Date.UTC(2026, 6, 24),
+    }],
   };
 
   const page = operatorPage(user, summary);
@@ -346,6 +365,10 @@ Deno.test("operator page labels delayed observations and acknowledgement boundar
   assert.match(page, /reviewed manually during the private beta/);
   assert.match(page, /acknowledgement is the only operator action/);
   assert.match(page, /does not change credentials, bucket access, or serving/);
+  assert.match(page, /LAZY LEASES · SHADOW TRIAGE/);
+  assert.match(page, /Link committed corpus case/);
+  assert.match(page, /cannot count toward the bounded soak/);
+  assert.match(page, /&lt;script&gt;/);
   assert.match(page, /Existing credentials, bucket reads and writes/);
   assert.match(page, /Soft-suspend provisioning/);
   assert.match(page, /&lt;script&gt;First fleet&lt;\/script&gt;/);

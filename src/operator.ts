@@ -42,6 +42,25 @@ export interface OperatorContainmentTarget {
   error: string | null;
 }
 
+export interface OperatorLazyShadowEvent {
+  fleetId: string;
+  fleetName: string;
+  nodeSessionId: string;
+  sequence: number;
+  observedAt: number;
+  snapshotJson: string;
+  expectedJson: string;
+}
+
+export interface OperatorLazyShadowGap {
+  fleetId: string;
+  fleetName: string;
+  nodeSessionId: string;
+  droppedCount: number;
+  firstObservedAt: number;
+  lastObservedAt: number;
+}
+
 export interface OperatorSummary {
   betaLimit: number;
   admissions: number;
@@ -52,6 +71,8 @@ export interface OperatorSummary {
   failedProvisioning: number;
   activeCredentials: number;
   openAlerts: number;
+  pendingLazyShadowEvents: number;
+  lazyShadowGaps: number;
   latestWindowStart: number | null;
   classAOperations: number;
   classBOperations: number;
@@ -62,6 +83,8 @@ export interface OperatorSummary {
   alerts: OperatorUsageAlert[];
   fleetControls: OperatorFleetControl[];
   containmentTargets: OperatorContainmentTarget[];
+  lazyShadowEvents: OperatorLazyShadowEvent[];
+  lazyShadowGapDetails: OperatorLazyShadowGap[];
 }
 
 interface CountsRow {
@@ -73,6 +96,8 @@ interface CountsRow {
   failed_provisioning: number;
   active_credentials: number;
   open_alerts: number;
+  pending_lazy_shadow_events: number;
+  lazy_shadow_gaps: number;
 }
 
 const FLEET_ID_PATTERN = /^[A-Za-z0-9_-]{8,100}$/;
@@ -113,10 +138,18 @@ export async function readOperatorSummary(
   betaLimit: number,
   alertPolicy: UsageAlertPolicy,
 ): Promise<OperatorSummary> {
-  const [counts, operations, storage, alerts, fleetControls, containmentTargets] = await Promise
-    .all([
-      db.prepare(
-        `SELECT
+  const [
+    counts,
+    operations,
+    storage,
+    alerts,
+    fleetControls,
+    containmentTargets,
+    lazyShadowEvents,
+    lazyShadowGaps,
+  ] = await Promise.all([
+    db.prepare(
+      `SELECT
          (SELECT COUNT(*) FROM managed_storage_beta_admissions) AS admissions,
          (SELECT COUNT(*) FROM fleets) AS fleets,
          (SELECT COUNT(*) FROM fleets WHERE bucket_name IS NOT NULL) AS buckets,
@@ -133,28 +166,32 @@ export async function readOperatorSummary(
                 AND pending_credential_id IS NOT NULL THEN 1 ELSE 0
              END
            ), 0) FROM instances) AS active_credentials,
-         (SELECT COUNT(*) FROM r2_usage_alerts WHERE status = 'open') AS open_alerts`,
-      ).first<CountsRow>(),
-      db.prepare(
-        `SELECT
+         (SELECT COUNT(*) FROM r2_usage_alerts WHERE status = 'open') AS open_alerts,
+         (SELECT COUNT(*) FROM lazy_lease_shadow_events
+           WHERE status = 'pending') AS pending_lazy_shadow_events,
+         (SELECT COUNT(*) FROM lazy_lease_shadow_gaps
+           WHERE status = 'open') AS lazy_shadow_gaps`,
+    ).first<CountsRow>(),
+    db.prepare(
+      `SELECT
          MAX(window_start) AS window_start,
          COALESCE(SUM(class_a_operations), 0) AS class_a_operations,
          COALESCE(SUM(class_b_operations), 0) AS class_b_operations,
          COALESCE(SUM(unclassified_operations), 0) AS unclassified_operations
        FROM r2_usage_windows
        WHERE window_start = (SELECT MAX(window_start) FROM r2_usage_windows)`,
-      ).first<OperationsRow>(),
-      db.prepare(
-        `SELECT COALESCE(SUM(payload_bytes + metadata_bytes), 0) AS stored_bytes
+    ).first<OperationsRow>(),
+    db.prepare(
+      `SELECT COALESCE(SUM(payload_bytes + metadata_bytes), 0) AS stored_bytes
        FROM r2_usage_windows AS usage
        WHERE window_end = (
          SELECT MAX(latest.window_end)
            FROM r2_usage_windows AS latest
           WHERE latest.fleet_id = usage.fleet_id
        )`,
-      ).first<StorageRow>(),
-      db.prepare(
-        `SELECT alerts.id, alerts.fleet_id, fleets.name AS fleet_name,
+    ).first<StorageRow>(),
+    db.prepare(
+      `SELECT alerts.id, alerts.fleet_id, fleets.name AS fleet_name,
               alerts.kind, alerts.observed_value, alerts.threshold,
               alerts.first_observed_at, alerts.last_observed_at
          FROM r2_usage_alerts AS alerts
@@ -162,18 +199,18 @@ export async function readOperatorSummary(
         WHERE alerts.status = 'open'
         ORDER BY alerts.last_observed_at DESC
         LIMIT 100`,
-      ).all<{
-        id: string;
-        fleet_id: string;
-        fleet_name: string;
-        kind: string;
-        observed_value: number;
-        threshold: number;
-        first_observed_at: number;
-        last_observed_at: number;
-      }>(),
-      db.prepare(
-        `SELECT fleets.id, fleets.name, fleets.storage_status,
+    ).all<{
+      id: string;
+      fleet_id: string;
+      fleet_name: string;
+      kind: string;
+      observed_value: number;
+      threshold: number;
+      first_observed_at: number;
+      last_observed_at: number;
+    }>(),
+    db.prepare(
+      `SELECT fleets.id, fleets.name, fleets.storage_status,
               fleets.storage_suspension_reason, fleets.storage_policy_version,
               fleets.storage_containment_status, fleets.storage_containment_id,
               COALESCE(containment.credential_count, 0) AS containment_credential_count,
@@ -215,24 +252,24 @@ export async function readOperatorSummary(
            ON containment.id = fleets.storage_containment_id
         GROUP BY fleets.id
         ORDER BY fleets.created_at, fleets.id`,
-      ).all<{
-        id: string;
-        name: string;
-        storage_status: string;
-        storage_suspension_reason: string | null;
-        storage_policy_version: number;
-        storage_containment_status: string;
-        storage_containment_id: string | null;
-        containment_credential_count: number;
-        containment_revoked_count: number;
-        containment_failed_count: number;
-        export_acknowledged: number;
-        active_credentials: number;
-        provisioning_in_progress: number;
-        rotation_in_progress: number;
-      }>(),
-      db.prepare(
-        `SELECT containment.fleet_id, target.installation_id,
+    ).all<{
+      id: string;
+      name: string;
+      storage_status: string;
+      storage_suspension_reason: string | null;
+      storage_policy_version: number;
+      storage_containment_status: string;
+      storage_containment_id: string | null;
+      containment_credential_count: number;
+      containment_revoked_count: number;
+      containment_failed_count: number;
+      export_acknowledged: number;
+      active_credentials: number;
+      provisioning_in_progress: number;
+      rotation_in_progress: number;
+    }>(),
+    db.prepare(
+      `SELECT containment.fleet_id, target.installation_id,
               target.credential_kind, target.status, target.attempts, target.error
          FROM managed_storage_containment_credentials AS target
          JOIN managed_storage_containments AS containment
@@ -240,15 +277,51 @@ export async function readOperatorSummary(
         ORDER BY containment.fleet_id, target.installation_id,
                  target.credential_kind, target.id
         LIMIT 500`,
-      ).all<{
-        fleet_id: string;
-        installation_id: string;
-        credential_kind: string;
-        status: string;
-        attempts: number;
-        error: string | null;
-      }>(),
-    ]);
+    ).all<{
+      fleet_id: string;
+      installation_id: string;
+      credential_kind: string;
+      status: string;
+      attempts: number;
+      error: string | null;
+    }>(),
+    db.prepare(
+      `SELECT event.fleet_id, fleets.name AS fleet_name,
+                event.node_session_id, event.sequence, event.observed_at,
+                event.snapshot_json, event.expected_json
+           FROM lazy_lease_shadow_events AS event
+           JOIN fleets ON fleets.id = event.fleet_id
+          WHERE event.status = 'pending'
+          ORDER BY event.observed_at, event.fleet_id,
+                   event.node_session_id, event.sequence
+          LIMIT 100`,
+    ).all<{
+      fleet_id: string;
+      fleet_name: string;
+      node_session_id: string;
+      sequence: number;
+      observed_at: number;
+      snapshot_json: string;
+      expected_json: string;
+    }>(),
+    db.prepare(
+      `SELECT gap.fleet_id, fleets.name AS fleet_name,
+                gap.node_session_id, gap.dropped_count,
+                gap.first_observed_at, gap.last_observed_at
+           FROM lazy_lease_shadow_gaps AS gap
+           JOIN fleets ON fleets.id = gap.fleet_id
+          WHERE gap.status = 'open'
+          ORDER BY gap.last_observed_at DESC, gap.fleet_id, gap.node_session_id
+          LIMIT 100`,
+    ).all<{
+      fleet_id: string;
+      fleet_name: string;
+      node_session_id: string;
+      dropped_count: number;
+      first_observed_at: number;
+      last_observed_at: number;
+    }>(),
+  ]);
   if (!counts || !operations || !storage) {
     throw new Error("operator storage summary query returned no row");
   }
@@ -265,6 +338,11 @@ export async function readOperatorSummary(
     failedProvisioning: count(counts.failed_provisioning, "failed provisioning"),
     activeCredentials: count(counts.active_credentials, "active credentials"),
     openAlerts: count(counts.open_alerts, "open alerts"),
+    pendingLazyShadowEvents: count(
+      counts.pending_lazy_shadow_events,
+      "pending lazy shadow events",
+    ),
+    lazyShadowGaps: count(counts.lazy_shadow_gaps, "lazy shadow gaps"),
     latestWindowStart: operations.window_start === null
       ? null
       : count(operations.window_start, "latest window"),
@@ -322,6 +400,29 @@ export async function readOperatorSummary(
       attempts: count(target.attempts, "containment target attempts"),
       error: target.error,
     })),
+    lazyShadowEvents: (lazyShadowEvents.results ?? []).map((event) => ({
+      fleetId: event.fleet_id,
+      fleetName: event.fleet_name,
+      nodeSessionId: event.node_session_id,
+      sequence: count(event.sequence, "lazy shadow sequence"),
+      observedAt: count(event.observed_at, "lazy shadow observation time"),
+      snapshotJson: event.snapshot_json,
+      expectedJson: event.expected_json,
+    })),
+    lazyShadowGapDetails: (lazyShadowGaps.results ?? []).map((gap) => ({
+      fleetId: gap.fleet_id,
+      fleetName: gap.fleet_name,
+      nodeSessionId: gap.node_session_id,
+      droppedCount: count(gap.dropped_count, "lazy shadow dropped count"),
+      firstObservedAt: count(
+        gap.first_observed_at,
+        "lazy shadow gap first observation",
+      ),
+      lastObservedAt: count(
+        gap.last_observed_at,
+        "lazy shadow gap last observation",
+      ),
+    })),
   };
 }
 
@@ -362,6 +463,183 @@ export async function acknowledgeUsageAlert(
     ]);
   }
   return Response.redirect(new URL("/control/operator", request.url).toString(), 303);
+}
+
+export async function markLazyShadowCorpusAdded(
+  request: Request,
+  env: Env,
+  user: SessionUser,
+): Promise<Response> {
+  if (request.headers.get("Origin") !== new URL(request.url).origin) {
+    return new Response("Invalid request origin.", { status: 403 });
+  }
+  const form = await request.formData();
+  const fleetId = form.get("fleet_id");
+  const nodeSessionId = form.get("node_session_id");
+  const sequenceValue = form.get("sequence");
+  const corpusCase = form.get("corpus_case");
+  const sequence = typeof sequenceValue === "string" ? Number(sequenceValue) : NaN;
+  if (
+    typeof fleetId !== "string" ||
+    !FLEET_ID_PATTERN.test(fleetId) ||
+    typeof nodeSessionId !== "string" ||
+    !/^[A-Za-z0-9_-]{1,100}$/.test(nodeSessionId) ||
+    !Number.isSafeInteger(sequence) ||
+    sequence <= 0 ||
+    typeof corpusCase !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9 ._-]{2,120}$/.test(corpusCase)
+  ) {
+    return new Response("Invalid lazy-lease shadow triage request.", { status: 400 });
+  }
+
+  const event = await env.DB.prepare(
+    `SELECT status, corpus_case
+       FROM lazy_lease_shadow_events
+      WHERE fleet_id = ? AND node_session_id = ? AND sequence = ?`,
+  ).bind(fleetId, nodeSessionId, sequence).first<{
+    status: string;
+    corpus_case: string | null;
+  }>();
+  if (!event) return new Response("Lazy-lease shadow event not found.", { status: 404 });
+  if (event.status === "corpus_added") {
+    return event.corpus_case === corpusCase
+      ? operatorRedirect(request)
+      : new Response("This event was already linked to another corpus case.", {
+        status: 409,
+      });
+  }
+
+  const now = Date.now();
+  const auditId = `lazy_shadow_${fleetId}_${nodeSessionId}_${sequence}`;
+  const results = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE lazy_lease_shadow_events
+          SET status = 'corpus_added', corpus_case = ?,
+              triaged_at = ?, triaged_by = ?
+        WHERE fleet_id = ? AND node_session_id = ? AND sequence = ?
+          AND status = 'pending'`,
+    ).bind(corpusCase, now, user.id, fleetId, nodeSessionId, sequence),
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO audit_events (
+         id, fleet_id, installation_id, actor_user_id, event, details_json, created_at
+       )
+       SELECT ?, fleet_id, installation_id, ?,
+              'lazy_lease_shadow_corpus_added', ?, ?
+         FROM lazy_lease_shadow_events
+        WHERE fleet_id = ? AND node_session_id = ? AND sequence = ?
+          AND status = 'corpus_added' AND corpus_case = ?
+          AND triaged_at = ? AND triaged_by = ?`,
+    ).bind(
+      auditId,
+      user.id,
+      JSON.stringify({
+        node_session_id: nodeSessionId,
+        sequence,
+        corpus_case: corpusCase,
+      }),
+      now,
+      fleetId,
+      nodeSessionId,
+      sequence,
+      corpusCase,
+      now,
+      user.id,
+    ),
+  ]);
+  if (!results[0]?.meta.changes) {
+    return new Response("Lazy-lease shadow triage changed concurrently; retry.", {
+      status: 409,
+    });
+  }
+  return operatorRedirect(request);
+}
+
+export async function invalidateLazyShadowGapSession(
+  request: Request,
+  env: Env,
+  user: SessionUser,
+): Promise<Response> {
+  if (request.headers.get("Origin") !== new URL(request.url).origin) {
+    return new Response("Invalid request origin.", { status: 403 });
+  }
+  const form = await request.formData();
+  const fleetId = form.get("fleet_id");
+  const nodeSessionId = form.get("node_session_id");
+  const replacementNodeSessionId = form.get("replacement_node_session_id");
+  const confirmation = form.get("confirmation");
+  const nodePattern = /^[A-Za-z0-9_-]{1,100}$/;
+  if (
+    typeof fleetId !== "string" ||
+    !FLEET_ID_PATTERN.test(fleetId) ||
+    typeof nodeSessionId !== "string" ||
+    !nodePattern.test(nodeSessionId) ||
+    typeof replacementNodeSessionId !== "string" ||
+    !nodePattern.test(replacementNodeSessionId) ||
+    replacementNodeSessionId === nodeSessionId ||
+    confirmation !== nodeSessionId
+  ) {
+    return new Response("Invalid lazy-lease shadow gap resolution.", { status: 400 });
+  }
+
+  const gap = await env.DB.prepare(
+    `SELECT status, replacement_node_session_id
+       FROM lazy_lease_shadow_gaps
+      WHERE fleet_id = ? AND node_session_id = ?`,
+  ).bind(fleetId, nodeSessionId).first<{
+    status: string;
+    replacement_node_session_id: string | null;
+  }>();
+  if (!gap) return new Response("Lazy-lease shadow gap not found.", { status: 404 });
+  if (gap.status === "session_invalidated") {
+    return gap.replacement_node_session_id === replacementNodeSessionId
+      ? operatorRedirect(request)
+      : new Response("This gap was already linked to another replacement session.", {
+        status: 409,
+      });
+  }
+
+  const now = Date.now();
+  const auditId = `lazy_shadow_gap_${fleetId}_${nodeSessionId}`;
+  const results = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE lazy_lease_shadow_gaps
+          SET status = 'session_invalidated',
+              replacement_node_session_id = ?,
+              resolved_at = ?, resolved_by = ?
+        WHERE fleet_id = ? AND node_session_id = ? AND status = 'open'`,
+    ).bind(replacementNodeSessionId, now, user.id, fleetId, nodeSessionId),
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO audit_events (
+         id, fleet_id, installation_id, actor_user_id, event, details_json, created_at
+       )
+       SELECT ?, fleet_id, installation_id, ?,
+              'lazy_lease_shadow_gap_session_invalidated', ?, ?
+         FROM lazy_lease_shadow_gaps
+        WHERE fleet_id = ? AND node_session_id = ?
+          AND status = 'session_invalidated'
+          AND replacement_node_session_id = ?
+          AND resolved_at = ? AND resolved_by = ?`,
+    ).bind(
+      auditId,
+      user.id,
+      JSON.stringify({
+        node_session_id: nodeSessionId,
+        replacement_node_session_id: replacementNodeSessionId,
+      }),
+      now,
+      fleetId,
+      nodeSessionId,
+      replacementNodeSessionId,
+      now,
+      user.id,
+    ),
+  ]);
+  if (!results[0]?.meta.changes) {
+    return new Response("Lazy-lease shadow gap resolution changed concurrently; retry.", {
+      status: 409,
+    });
+  }
+  return operatorRedirect(request);
 }
 
 export async function changeManagedStorageSuspension(

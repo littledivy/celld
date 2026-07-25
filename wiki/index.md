@@ -65,6 +65,9 @@ boundary and the fast-path performance rule.
 - [cmcp-roadmap](cmcp-roadmap.md) — implementation order from the shared local
   configuration through managed provisioning, offline-proof, presence, lazy
   leases, bounded free storage, and paid managed R2.
+- [lazy-lease-shadow-triage](lazy-lease-shadow-triage.md) — replay-safe
+  lifecycle-decision intake, operator-to-corpus triage, overflow blockers, and
+  the bounded shadow-soak gate required before lazy authority can be enabled.
 - [managed-storage-abuse-bound](managed-storage-abuse-bound.md) — why direct R2
   credentials plus delayed analytics cannot provide a hard no-card free-tier
   cost ceiling, including the measured lag probe and rollout options.

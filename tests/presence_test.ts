@@ -227,6 +227,84 @@ Deno.test("presence persists once per window plus a final disconnect sample", as
   assert.equal(socket.closed, true);
 });
 
+Deno.test("lazy-lease shadow evidence is bounded, replay-safe, and advisory", async () => {
+  const db = new FakeDb();
+  const socket = new FakeSocket(node());
+  const state = {
+    getWebSockets: () => [socket as unknown as WebSocket],
+  };
+  const now = Date.UTC(2026, 6, 24, 15, 7);
+  const presence = new FleetPresence(
+    state as unknown as DurableObjectState,
+    { DB: db as unknown as D1Database } as Env,
+    () => now,
+  );
+  const decision = (sequence: number) => ({
+    sequence,
+    observed_at_ms: now + sequence,
+    snapshot: {
+      mode: "shadow",
+      active_cells: 0,
+      serving_cells: 0,
+      idle_ms: sequence,
+      linger_ms: 0,
+      lease_active: true,
+      elapsed_since_ok_ms: sequence,
+      elapsed_since_renew_ms: sequence,
+      ttl_ms: 1_000,
+      shadow_release_reported: false,
+    },
+    expected: {
+      shadow_release: true,
+      authority_action: "hold",
+    },
+  });
+  const first = {
+    lazy_lease_shadow: {
+      dropped: 0,
+      decisions: [decision(1)],
+    },
+  };
+
+  await presence.webSocketMessage(
+    socket as unknown as WebSocket,
+    JSON.stringify(first),
+  );
+  assert.equal(db.batches.length, 2, "one evidence batch plus one lease sample");
+  assert.equal(db.batches[0].length, 1);
+  assert.match(db.batches[0][0].sql, /INSERT OR IGNORE INTO lazy_lease_shadow_events/);
+  assert.deepEqual(db.batches[0][0].values.slice(0, 6), [
+    "fleet-presence-test",
+    "environment-test",
+    "installation-test",
+    "node-session-test",
+    1,
+    now + 1,
+  ]);
+
+  await presence.webSocketMessage(
+    socket as unknown as WebSocket,
+    JSON.stringify(first),
+  );
+  assert.equal(db.batches.length, 2, "replayed evidence must not write D1 again");
+
+  await presence.webSocketMessage(
+    socket as unknown as WebSocket,
+    JSON.stringify({
+      lazy_lease_shadow: {
+        dropped: 1,
+        decisions: [decision(1), decision(2)],
+      },
+    }),
+  );
+  assert.equal(db.batches.length, 3);
+  assert.equal(db.batches[2].length, 2, "one new event plus one overflow blocker");
+  assert.match(db.batches[2][0].sql, /lazy_lease_shadow_events/);
+  assert.match(db.batches[2][1].sql, /lazy_lease_shadow_gaps/);
+  assert.equal(socket.attachment.leaseActive, true);
+  assert.equal(socket.attachment.ownedCells, 1);
+});
+
 Deno.test("activity is cumulative, replay-safe, and advisory", async () => {
   const socket = new FakeSocket(node({
     activity: {

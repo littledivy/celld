@@ -3698,7 +3698,33 @@ async function lazyShadowOnlyObservesRelease(): Promise<void> {
       }],
     },
   });
-  const control = localServer(() => new Response(null, { status: 503 }));
+  const presenceMessages: Array<Record<string, unknown>> = [];
+  const control = localServer((request) => {
+    const pathname = new URL(request.url).pathname;
+    assert.equal(
+      request.headers.get("Authorization"),
+      "Bearer installation-secret",
+    );
+    if (
+      pathname === "/api/agent/presence" &&
+      request.headers.get("Upgrade")?.toLowerCase() === "websocket"
+    ) {
+      const { socket, response } = Deno.upgradeWebSocket(request);
+      socket.onmessage = (event) => {
+        if (typeof event.data === "string") {
+          presenceMessages.push(JSON.parse(event.data));
+        }
+      };
+      return response;
+    }
+    if (
+      pathname === "/api/agent/commands/next" &&
+      request.method === "POST"
+    ) {
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({ error: "not_found" }, { status: 404 });
+  });
   const configDirectory = await Deno.makeTempDir({
     prefix: "cells-lazy-shadow-config-",
   });
@@ -3736,6 +3762,7 @@ async function lazyShadowOnlyObservesRelease(): Promise<void> {
       CELLS_IDLE_EVICT_S: "1",
       CELLS_LEASE_LINGER_MS: "0",
       CELLS_LAZY_NODE_LEASE: "shadow",
+      CELLS_PRESENCE_HEARTBEAT_MS: "100",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
       AWS_EC2_METADATA_DISABLED: "true",
       RUST_LOG: "info",
@@ -3782,6 +3809,50 @@ async function lazyShadowOnlyObservesRelease(): Promise<void> {
       /node_lease_released/,
       "shadow mode must never execute its proposed release",
     );
+    const decisions = new Map<number, Record<string, unknown>>();
+    let dropped = 0;
+    for (const message of presenceMessages) {
+      const shadow = message.lazy_lease_shadow as
+        | { dropped?: unknown; decisions?: unknown }
+        | undefined;
+      if (!shadow) continue;
+      dropped = Math.max(dropped, Number(shadow.dropped ?? 0));
+      if (!Array.isArray(shadow.decisions)) continue;
+      for (const decision of shadow.decisions) {
+        if (
+          decision && typeof decision === "object" &&
+          Number.isSafeInteger((decision as Record<string, unknown>).sequence)
+        ) {
+          decisions.set(
+            Number((decision as Record<string, unknown>).sequence),
+            decision as Record<string, unknown>,
+          );
+        }
+      }
+    }
+    assert.equal(dropped, 0);
+    assert.equal(decisions.size, 2);
+    assert.deepEqual([...decisions.keys()], [1, 2]);
+    for (const decision of decisions.values()) {
+      assert.equal(
+        (decision.snapshot as Record<string, unknown>).mode,
+        "shadow",
+      );
+      assert.equal(
+        (decision.snapshot as Record<string, unknown>).active_cells,
+        0,
+      );
+      assert.equal(
+        (decision.expected as Record<string, unknown>).shadow_release,
+        true,
+      );
+      assert.match(
+        String(
+          (decision.expected as Record<string, unknown>).authority_action,
+        ),
+        /^(hold|renew)$/,
+      );
+    }
   } finally {
     await stop(
       [child],

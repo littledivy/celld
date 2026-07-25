@@ -3007,3 +3007,25 @@
   lazy-corpus tests, and 300,000 ownership schedules plus 300,000 lazy
   snapshots and transitions with zero violations. Build and publish correctly
   skipped because the exact public runtime was already released.
+- 2026-07-25 (Lazy-lease shadow triage intake) Added structured lifecycle
+  decision capture to shadow-mode `celld` without changing continuous bucket
+  authority. The runtime replays eight sequence-numbered simulator-shaped
+  records over advisory presence and reports any overflow. CMCP migration
+  `0014` stores events idempotently, makes pending decisions and gaps visible
+  to exact-allowlisted operators, and requires a same-origin audited corpus
+  case link before triage completes. D1 failures are swallowed by the
+  advisory path; gaps invalidate rather than silently pass a soak session.
+  Gap resolution records a distinct replacement session and later overflow
+  automatically reopens the blocker.
+  The fixed-host gate rejected the first physical layout: placing the cold
+  replay mutex amid existing authority fields correlated with a 6.8% lower
+  three-sample direct-DO median. Moving it after all authority fields preserved
+  their offsets. The final candidate measured +4.9% hello, -1.6% direct DO,
+  +0.1% small JSON, and -0.5% large JSON against parent `8db972e`, with matched
+  latency/RSS and zero bucket operations during load. Same-session Deno
+  2.9.4/Bun 1.3.14 anchors were 150.8k/146.0k RPS. Public tests and strict
+  Clippy pass; the private gate passes 211 tests with two ignores, the complete
+  three-mode process matrix, and 300,000 ownership schedules plus 300,000 lazy
+  snapshots and transitions with zero violations. The seven-day canary soak
+  remains unperformed, so lazy release stays off by default. See
+  [[lazy-lease-shadow-triage]] and [[http-performance]].
