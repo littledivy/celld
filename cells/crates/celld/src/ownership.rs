@@ -12,6 +12,7 @@ use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -78,6 +79,10 @@ pub struct NodeLeaseManager {
     completed_lease_ms: AtomicU64,
     class_a_writes: AtomicU64,
     class_b_reads: AtomicU64,
+    // Keep advisory-only state after the authoritative lease fields. Besides
+    // making the trust boundary visible, this preserves the established
+    // offsets of fields touched by the ownership lifecycle.
+    shadow_decisions: Mutex<ShadowDecisionBuffer>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +104,49 @@ pub struct NodeLeaseShadowObservation {
     pub advertise: Option<String>,
     pub expires_ms: Option<u64>,
     pub checked_at_ms: u64,
+}
+
+const MAX_SHADOW_DECISIONS: usize = 8;
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeaseLifecycleShadowDecision {
+    sequence: u64,
+    observed_at_ms: u64,
+    snapshot: LeaseLifecycleShadowSnapshot,
+    expected: LeaseLifecycleShadowExpected,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+struct LeaseLifecycleShadowSnapshot {
+    mode: &'static str,
+    active_cells: usize,
+    serving_cells: usize,
+    idle_ms: u64,
+    linger_ms: u64,
+    lease_active: bool,
+    elapsed_since_ok_ms: u64,
+    elapsed_since_renew_ms: u64,
+    ttl_ms: u64,
+    shadow_release_reported: bool,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+struct LeaseLifecycleShadowExpected {
+    shadow_release: bool,
+    authority_action: &'static str,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeaseLifecycleShadowBatch {
+    pub dropped: u64,
+    pub decisions: Vec<LeaseLifecycleShadowDecision>,
+}
+
+#[derive(Default)]
+struct ShadowDecisionBuffer {
+    next_sequence: u64,
+    dropped: u64,
+    decisions: VecDeque<LeaseLifecycleShadowDecision>,
 }
 
 pub struct ActivationPermit {
@@ -216,6 +264,33 @@ impl NodeLease {
     }
 }
 
+impl ShadowDecisionBuffer {
+    fn push(
+        &mut self,
+        snapshot: LeaseLifecycleShadowSnapshot,
+        expected: LeaseLifecycleShadowExpected,
+    ) {
+        self.next_sequence = self.next_sequence.saturating_add(1);
+        if self.decisions.len() == MAX_SHADOW_DECISIONS {
+            self.decisions.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.decisions.push_back(LeaseLifecycleShadowDecision {
+            sequence: self.next_sequence,
+            observed_at_ms: now_ms(),
+            snapshot,
+            expected,
+        });
+    }
+
+    fn snapshot(&self) -> LeaseLifecycleShadowBatch {
+        LeaseLifecycleShadowBatch {
+            dropped: self.dropped,
+            decisions: self.decisions.iter().cloned().collect(),
+        }
+    }
+}
+
 impl NodeLeaseManager {
     pub async fn start(
         c: &Client,
@@ -244,6 +319,7 @@ impl NodeLeaseManager {
             completed_lease_ms: AtomicU64::new(0),
             class_a_writes: AtomicU64::new(0),
             class_b_reads: AtomicU64::new(0),
+            shadow_decisions: Mutex::new(ShadowDecisionBuffer::default()),
         });
         if mode != LeaseLifecycleMode::Lazy {
             manager.ensure_lease().await?;
@@ -327,6 +403,14 @@ impl NodeLeaseManager {
         }
     }
 
+    /// Return the bounded, replayed decision history for advisory CMCP
+    /// ingestion. Repetition is intentional: the receiver deduplicates by
+    /// node session and sequence, while any local overflow remains an explicit
+    /// rollout blocker rather than silently losing canary evidence.
+    pub fn shadow_decisions(&self) -> LeaseLifecycleShadowBatch {
+        self.shadow_decisions.lock().unwrap().snapshot()
+    }
+
     /// Read bucket truth without changing the lease lifecycle. This is only
     /// called by the off-by-default presence shadow task; an unavailable or
     /// malformed record becomes an advisory `unavailable` observation.
@@ -381,20 +465,52 @@ impl NodeLeaseManager {
         loop {
             tick.tick().await;
             let active = self.active_cells.load(Ordering::SeqCst);
-            let idle_long_enough =
-                active == 0 && self.last_inactive.lock().unwrap().elapsed() >= self.linger;
-            if self.mode == LeaseLifecycleMode::Shadow
+            let idle = self.last_inactive.lock().unwrap().elapsed();
+            let idle_long_enough = active == 0 && idle >= self.linger;
+            let shadow_release = self.mode == LeaseLifecycleMode::Shadow
                 && idle_long_enough
-                && !self.shadow_release_reported.swap(true, Ordering::Relaxed)
-            {
+                && !self.shadow_release_reported.swap(true, Ordering::Relaxed);
+
+            let mut lease = self.lease.lock().await;
+            if shadow_release {
+                let elapsed_since_renew_ms = since_renew.elapsed().as_millis() as u64;
+                let (lease_active, elapsed_since_ok_ms) = lease
+                    .as_ref()
+                    .map(|current| (true, current.last_ok.elapsed().as_millis() as u64))
+                    .unwrap_or((false, 0));
+                let authority_action = if !lease_active {
+                    "no_lease"
+                } else if elapsed_since_ok_ms > self.ttl_ms {
+                    "fence"
+                } else if elapsed_since_renew_ms >= self.ttl_ms / 3 {
+                    "renew"
+                } else {
+                    "hold"
+                };
+                self.shadow_decisions.lock().unwrap().push(
+                    LeaseLifecycleShadowSnapshot {
+                        mode: "shadow",
+                        active_cells: active,
+                        serving_cells: 0,
+                        idle_ms: idle.as_millis() as u64,
+                        linger_ms: self.linger.as_millis() as u64,
+                        lease_active,
+                        elapsed_since_ok_ms,
+                        elapsed_since_renew_ms,
+                        ttl_ms: self.ttl_ms,
+                        shadow_release_reported: false,
+                    },
+                    LeaseLifecycleShadowExpected {
+                        shadow_release: true,
+                        authority_action,
+                    },
+                );
                 info!(
                     event = "node_lease_shadow_release",
                     node = %self.node,
                     "lazy lease shadow mode would stop renewal"
                 );
             }
-
-            let mut lease = self.lease.lock().await;
             let Some(current) = lease.as_mut() else {
                 continue;
             };
@@ -576,4 +692,53 @@ pub async fn diagnostic_node(c: &Client, bucket: &str, node: &str) -> anyhow::Re
         return Err(anyhow::anyhow!("node {node} lease has no advertised address"));
     }
     Ok(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shadow_decision_buffer_replays_bounded_sequences_and_reports_overflow() {
+        let mut buffer = ShadowDecisionBuffer::default();
+        for idle_ms in 0..(MAX_SHADOW_DECISIONS as u64 + 2) {
+            buffer.push(
+                LeaseLifecycleShadowSnapshot {
+                    mode: "shadow",
+                    active_cells: 0,
+                    serving_cells: 0,
+                    idle_ms,
+                    linger_ms: 0,
+                    lease_active: true,
+                    elapsed_since_ok_ms: idle_ms,
+                    elapsed_since_renew_ms: idle_ms,
+                    ttl_ms: 1_000,
+                    shadow_release_reported: false,
+                },
+                LeaseLifecycleShadowExpected {
+                    shadow_release: true,
+                    authority_action: "hold",
+                },
+            );
+        }
+
+        let batch = buffer.snapshot();
+        assert_eq!(batch.dropped, 2);
+        assert_eq!(batch.decisions.len(), MAX_SHADOW_DECISIONS);
+        assert_eq!(batch.decisions.first().unwrap().sequence, 3);
+        assert_eq!(
+            batch.decisions.last().unwrap().sequence,
+            MAX_SHADOW_DECISIONS as u64 + 2
+        );
+        assert!(
+            serde_json::to_vec(&batch).unwrap().len() < 3_000,
+            "the maximum replay batch must fit beside the ordinary presence payload"
+        );
+        let encoded = serde_json::to_value(batch).unwrap();
+        assert_eq!(encoded["decisions"][0]["snapshot"]["mode"], "shadow");
+        assert_eq!(
+            encoded["decisions"][0]["expected"]["authority_action"],
+            "hold"
+        );
+    }
 }

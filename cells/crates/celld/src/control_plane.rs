@@ -622,6 +622,7 @@ async fn presence_session(
                     None
                 };
                 let lease = lease_manager.metrics().await;
+                let lifecycle_shadow = lease_manager.shadow_decisions();
                 let activity = crate::advisory_activity().snapshot();
                 let mut message = serde_json::json!({
                     "serving": runtime_ready.load(Ordering::Relaxed),
@@ -643,6 +644,9 @@ async fn presence_session(
                 });
                 if let Some(observation) = lease_shadow {
                     message["lease_shadow"] = serde_json::to_value(observation)?;
+                }
+                if !lifecycle_shadow.decisions.is_empty() || lifecycle_shadow.dropped > 0 {
+                    message["lazy_lease_shadow"] = serde_json::to_value(lifecycle_shadow)?;
                 }
                 socket
                     .send(tokio_tungstenite::tungstenite::Message::Text(
