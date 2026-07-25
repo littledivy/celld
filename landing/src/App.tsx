@@ -202,10 +202,13 @@ const leasePerNodeUSD = SEC_MO / SPEC.leaseSecs / 1000 * SPEC.s3PutPer1k;
 const wakerFleetUSD = SEC_MO / SPEC.wakerTickSecs / 1000 * SPEC.s3PutPer1k;
 const wakerPerNodeUSD = SEC_MO / SPEC.wakerTickSecs / 1000 * SPEC.s3GetPer1k;
 // n = resident cells — the only ones you pay for (idle cells hibernate ~free).
-// DO: the pure marginal line. The paid plan's $5/mo and its ~1.2-cell free
-// allowance nearly cancel, and below ~1 resident cell the free plan is $0 —
-// which the line shows by diving off the bottom-left of the log axis.
-const DOc = (n: number) => n * SPEC.doPerCellMo;
+// DO: $0 on the free tier below ~1.2 resident cells, then the marginal line
+// (the paid plan's $5/mo and its ~1.2-cell allowance nearly cancel, so
+// n × $4.15 tracks the real paid bill). $0 cannot exist on a log axis, so
+// the plot draws the free segment ON the axis floor, labeled $0.
+const DOc = (n: number) => n < SPEC.doFreeCellMo ? 0 : n * SPEC.doPerCellMo;
+// what the polyline draws: $0 clamps to the $1 axis floor
+const DOplot = (n: number) => Math.max(1, DOc(n));
 // Cells self-hosted: boxes (≥1, linear in RAM) + the S3 costs that scale
 // with the fleet — bucket storage, the per-node lease, and the alarm-waker
 // coordination (fleet-flat LIST + per-node GET). Per-write request cost is
@@ -278,7 +281,9 @@ function CostChart() {
           <line className="x-line" x1={clx(crossN)} y1={CH.T} x2={clx(crossN)} y2={CH.T + CH.H} />
           <text className="reg-lbl" x={clx(crossN) + 5} y={CH.T + CH.H - 9}>◄ DO cheaper</text>
           <polyline className="c-do" clipPath="url(#plot)"
-            points={poly(sampleLine(DOc))} />
+            points={poly(sampleLine(DOplot))} />
+          <text className="c-lbl-do" x={clx(0.34)} y={CH.T + CH.H - 7}
+            textAnchor="middle">$0 · FREE TIER</text>
           <polyline className="c-cells" clipPath="url(#plot)"
             points={poly(sampleLine(CEc))} />
           {DOTS.map((n) => {
@@ -325,10 +330,10 @@ function CostChart() {
         <span><i className="cells" />Cells (self-hosted)</span>
       </div>
       <p className="dfoot">DO is billed at $4.15 per resident cell-month
-        (128 MB × wall-clock); its $5/mo paid plan and ~1-cell free duration
-        allowance nearly cancel, so the straight line tracks the real bill on
-        either plan — and below one resident cell the free plan takes it to
-        $0, where the line exits the axis. Cells is modelled as 8 GB
+        (128 MB × wall-clock); below ~1 resident cell its free tier is $0 —
+        drawn on the axis floor, since a log scale has nowhere lower — and
+        beyond it the $5/mo paid plan and ~1-cell allowance nearly cancel, so
+        the straight line tracks the real bill. Cells is modelled as 8 GB
         Hetzner-class boxes (a real fleet would buy bigger, cheaper-per-GB
         machines — the straight line is the conservative read)
         plus S3 storage, per-node
