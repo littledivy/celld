@@ -2734,3 +2734,11 @@
   the correct behavior is to drop idle authority without killing the process.
   Automatic canary-disagreement intake and bounded soak remain open, so lazy
   mode stays experimental and off by default.
+- 2026-07-24 (Managed lazy-lease operation audit) Proved the intended
+  zero-linger managed default instead of merely configuring it in the test.
+  The real-process fixture now omits `CELLS_LEASE_LINGER_MS`, starts with zero
+  node-lease reads and writes, acquires before its first cell, and observes no
+  further node-lease read or write after final durable hibernation. Standalone
+  lazy mode keeps its one-TTL default linger; either path remains explicitly
+  overridable. This closes the default/cost proof without changing rollout:
+  lazy mode is still off unless explicitly enabled.

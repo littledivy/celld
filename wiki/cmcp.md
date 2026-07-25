@@ -353,6 +353,14 @@ lifecycle, resets after a new activation, and never executes the proposal.
 `CELLS_LAZY_NODE_LEASE=on` remains experimental until the shadow corpus and
 soak gates pass.
 
+When lazy mode is explicitly enabled, managed operation defaults to zero
+ownership linger: the final durable hibernation releases the lifecycle
+immediately and an idle released process performs no periodic node-lease read
+or write. Standalone mode defaults linger to one lease TTL to avoid surprising
+operators with extra reacquisition churn. `CELLS_LEASE_LINGER_MS` overrides
+either policy. This default does not enable lazy mode; continuous leasing
+remains the rollout baseline.
+
 The private release gate replays a versioned lazy-lease decision corpus and
 then runs seeded fuzzing over both arbitrary decision snapshots and stateful
 lifecycle transitions. The lifecycle model covers activation, commit/abort,

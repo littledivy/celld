@@ -2703,7 +2703,6 @@ async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
       CELLS_WORKERS: "1",
       CELLS_TTL_MS: "1000",
       CELLS_IDLE_EVICT_S: "1",
-      CELLS_LEASE_LINGER_MS: "0",
       CELLS_LAZY_NODE_LEASE: "on",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
       AWS_EC2_METADATA_DISABLED: "true",
@@ -2723,6 +2722,9 @@ async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
       bucket.requests.filter((request) =>
         request.method === "PUT" && request.pathname.includes("/nodes/")
       ).length;
+    const nodeLeaseOperations = () =>
+      bucket.requests.filter((request) => request.pathname.includes("/nodes/"))
+        .length;
     const waitForWriteAdvance = async (
       before: number,
       message: string,
@@ -2759,6 +2761,11 @@ async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
       nodeLeaseWrites(),
       0,
       "an idle lazy node must not acquire an authoritative node lease",
+    );
+    assert.equal(
+      nodeLeaseOperations(),
+      0,
+      "managed lazy mode must default to zero-linger without idle lease reads or writes",
     );
 
     const response = await fetch(`http://127.0.0.1:${port}/?name=reacquire`);
@@ -2864,12 +2871,18 @@ async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
     );
 
     const releasedCount = nodeLeaseWrites();
+    const releasedOperations = nodeLeaseOperations();
     bucket.setNodeLeaseWritesAvailable(false);
     await new Promise((resolve) => setTimeout(resolve, 2_000));
     assert.equal(
       nodeLeaseWrites(),
       releasedCount,
       "lease writes must stop after the final idle cell is durably hibernated",
+    );
+    assert.equal(
+      nodeLeaseOperations(),
+      releasedOperations,
+      "an idle released node must perform no periodic lease reads or writes",
     );
     const health = await fetch(`http://127.0.0.1:${port}/health`);
     assert.equal(await health.text(), responseBody);

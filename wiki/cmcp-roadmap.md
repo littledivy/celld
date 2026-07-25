@@ -863,7 +863,12 @@ Remove open-ended idle R2 write cost without moving safety into CMCP.
 - [x] Reference-count or otherwise track locally owned cells.
 - [x] Release the lease after the final cell is durably hibernated/released and
   the configured linger expires.
-- [ ] Default the free managed tier to short or zero ownership linger.
+- [x] Default managed lazy mode to zero ownership linger. The black-box test
+  omits `CELLS_LEASE_LINGER_MS` and proves the managed default releases after
+  durable hibernation, then performs no periodic node-lease reads or writes.
+  Standalone lazy mode retains a one-TTL default linger, and operators may
+  override either mode explicitly. This chooses the future free-tier policy
+  without enabling lazy mode by default before its canary/soak gates pass.
 - [x] Ensure alarms, WebSockets, in-flight requests, restore, and replication
   prevent premature release in the implementation. Eviction uses an atomic
   closing/activity gate; pending alarms remain resident under the current
@@ -917,8 +922,10 @@ Remove open-ended idle R2 write cost without moving safety into CMCP.
 
 The black-box private matrix now proves the first activation boundary and idle
 operation shape with `CELLS_LAZY_NODE_LEASE=on`: zero node-lease writes before
-the first cell request, at least one acquisition write before that request is
-served, and no further renewal writes after the final cell hibernates. A failed
+the first cell request, zero node-lease reads as well as writes while idle, at
+least one acquisition write before that request is served, and no further
+lease reads or writes after the final cell hibernates. The test deliberately
+omits the linger override, proving the managed zero-linger default. A failed
 lease acquisition returns HTTP 500 without creating cell ownership; restoring
 the lease store permits a later activation. Stateful release/reacquisition
 advances the cell from `1` to `2`, proving the new epoch restores the replicated
