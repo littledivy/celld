@@ -1,6 +1,7 @@
 /// <reference path="../worker-configuration.d.ts" />
 
 import type { SessionUser } from "./auth.ts";
+import type { ActivityEvent, NodeSession } from "./presence.ts";
 import { randomToken, sha256, signPayload } from "./crypto.ts";
 import { json } from "./http.ts";
 import {
@@ -79,23 +80,8 @@ export interface FleetSummary {
     endpoint: string | null;
   };
   presenceAvailable: boolean;
-  nodes: Array<{
-    nodeSessionId: string;
-    installationId: string;
-    environmentId: string;
-    advertise: string;
-    listen: string;
-    version: string;
-    connectedAt: number;
-    updatedAt: number;
-    serving: boolean;
-    ownedCells: number;
-    leaseActive: boolean;
-    leaseActiveCells: number;
-    leaseActiveMs: number;
-    leaseClassAWrites: number;
-    leaseClassBReads: number;
-  }>;
+  nodes: NodeSession[];
+  activity: ActivityEvent[];
   environments: Array<{
     id: string;
     slug: string;
@@ -609,6 +595,7 @@ export async function fleetForUser(env: Env, userId: string): Promise<FleetSumma
     },
     presenceAvailable: presence.available,
     nodes: presence.nodes,
+    activity: presence.activity,
     environments: environments.results.map((environment) => ({
       id: environment.id,
       slug: environment.slug,
@@ -644,18 +631,28 @@ export async function fleetForUser(env: Env, userId: string): Promise<FleetSumma
 async function fleetPresence(
   env: Env,
   fleetId: string,
-): Promise<{ available: boolean; nodes: FleetSummary["nodes"] }> {
+): Promise<{
+  available: boolean;
+  nodes: FleetSummary["nodes"];
+  activity: FleetSummary["activity"];
+}> {
   try {
     const stub = env.FLEET_PRESENCE.get(env.FLEET_PRESENCE.idFromName(fleetId));
     const response = await stub.fetch("https://presence.internal/snapshot");
-    if (!response.ok) return { available: false, nodes: [] };
-    const body = await response.json<{ nodes?: FleetSummary["nodes"] }>();
+    if (!response.ok) {
+      return { available: false, nodes: [], activity: [] };
+    }
+    const body = await response.json<{
+      nodes?: FleetSummary["nodes"];
+      activity?: FleetSummary["activity"];
+    }>();
     return {
       available: true,
       nodes: Array.isArray(body.nodes) ? body.nodes : [],
+      activity: Array.isArray(body.activity) ? body.activity : [],
     };
   } catch {
-    return { available: false, nodes: [] };
+    return { available: false, nodes: [], activity: [] };
   }
 }
 

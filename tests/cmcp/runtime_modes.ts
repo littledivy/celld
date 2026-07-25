@@ -1088,6 +1088,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     return new Response(null, { status: 503 });
   });
   let onlinePresenceConnections = 0;
+  const onlinePresenceMessages: Array<Record<string, unknown>> = [];
   const onlineRequests: RecordedRequest[] = [];
   const onlineControl = localServer((request) => {
     const pathname = new URL(request.url).pathname;
@@ -1102,6 +1103,10 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     ) {
       const { socket, response } = Deno.upgradeWebSocket(request);
       socket.onopen = () => onlinePresenceConnections++;
+      socket.onmessage = (event) => {
+        if (typeof event.data !== "string") return;
+        onlinePresenceMessages.push(JSON.parse(event.data));
+      };
       return response;
     }
     if (
@@ -1164,6 +1169,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     LITESTREAM_BIN: "true",
     CELLS_WORKERS: "1",
     CELLS_TTL_MS: "60000",
+    CELLS_PRESENCE_HEARTBEAT_MS: "100",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
     AWS_EC2_METADATA_DISABLED: "true",
     RUST_LOG: "error",
@@ -1225,6 +1231,29 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     await assertAlarmFires(onlinePort, "managed-online");
     await assertWebSocketEcho(onlinePort, "managed-online");
     assert.equal(ownershipRecordCount(), onlineOwnership + 1);
+    const activityDeadline = Date.now() + 5_000;
+    while (
+      !onlinePresenceMessages.some((message) =>
+        Number(
+          (message.activity as Record<string, unknown> | undefined)?.acquired,
+        ) >= 1
+      ) &&
+      Date.now() < activityDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    const activity = onlinePresenceMessages.find((message) =>
+      Number(
+        (message.activity as Record<string, unknown> | undefined)?.acquired,
+      ) >= 1
+    )?.activity as Record<string, unknown> | undefined;
+    assert.deepEqual(activity, {
+      acquired: 1,
+      proxied: 0,
+      expired_owner_leases: 0,
+      restored: 0,
+      advanced_epochs: 0,
+    });
     const presenceDeadline = Date.now() + 5_000;
     while (
       onlinePresenceConnections === 0 &&

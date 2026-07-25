@@ -81,6 +81,13 @@ function node(overrides: Partial<NodeSession> = {}): NodeSession {
     leaseActiveMs: 1_000,
     leaseClassAWrites: 2,
     leaseClassBReads: 3,
+    activity: {
+      acquired: 0,
+      proxied: 0,
+      expiredOwnerLeases: 0,
+      restored: 0,
+      advancedEpochs: 0,
+    },
     ...overrides,
   };
 }
@@ -217,6 +224,104 @@ Deno.test("presence persists once per window plus a final disconnect sample", as
   await presence.webSocketClose(socket as unknown as WebSocket);
   assert.equal(db.batches.length, 3);
   assert.equal(socket.closed, true);
+});
+
+Deno.test("activity is cumulative, replay-safe, and advisory", async () => {
+  const socket = new FakeSocket(node({
+    activity: {
+      acquired: 0,
+      proxied: 0,
+      expiredOwnerLeases: 0,
+      restored: 0,
+      advancedEpochs: 0,
+    },
+  }));
+  const state = {
+    getWebSockets: () => [socket as unknown as WebSocket],
+  };
+  let now = Date.UTC(2026, 6, 24, 15, 7);
+  const presence = new FleetPresence(
+    state as unknown as DurableObjectState,
+    { DB: new FakeDb() as unknown as D1Database } as Env,
+    () => now,
+  );
+  const update = {
+    activity: {
+      acquired: 2,
+      proxied: 3,
+      expired_owner_leases: 1,
+      restored: 1,
+      advanced_epochs: 1,
+    },
+  };
+
+  await presence.webSocketMessage(
+    socket as unknown as WebSocket,
+    JSON.stringify(update),
+  );
+  assert.deepEqual(socket.attachment.activity, {
+    acquired: 2,
+    proxied: 3,
+    expiredOwnerLeases: 1,
+    restored: 1,
+    advancedEpochs: 1,
+  });
+  const firstActivityBroadcasts = socket.sent
+    .map((message) => JSON.parse(message))
+    .filter((message) => message.type === "activity");
+  assert.equal(firstActivityBroadcasts.length, 1);
+  assert.equal(firstActivityBroadcasts[0].events.length, 5);
+
+  now += 1_000;
+  await presence.webSocketMessage(
+    socket as unknown as WebSocket,
+    JSON.stringify(update),
+  );
+  await presence.webSocketMessage(
+    socket as unknown as WebSocket,
+    JSON.stringify({
+      activity: {
+        acquired: 1,
+        proxied: 2,
+        expired_owner_leases: 0,
+        restored: 0,
+        advanced_epochs: 0,
+      },
+    }),
+  );
+  assert.equal(
+    socket.sent
+      .map((message) => JSON.parse(message))
+      .filter((message) => message.type === "activity").length,
+    1,
+    "duplicate and reordered cumulative reports must not create events",
+  );
+
+  await presence.webSocketMessage(
+    socket as unknown as WebSocket,
+    JSON.stringify({ activity: { proxied: 5 } }),
+  );
+  const snapshotResponse = await presence.fetch(
+    new Request("https://presence.internal/snapshot"),
+  );
+  const snapshot = await snapshotResponse.json() as {
+    activity: Array<{ kind: string; count: number }>;
+  };
+  assert.equal(snapshot.activity.length, 6);
+  assert.deepEqual(snapshot.activity.at(-1), {
+    nodeSessionId: "node-session-test",
+    installationId: "installation-test",
+    environmentId: "environment-test",
+    kind: "proxy",
+    count: 2,
+    observedAt: now,
+  });
+
+  await presence.webSocketClose(socket as unknown as WebSocket);
+  const closedSnapshot = await (await presence.fetch(
+    new Request("https://presence.internal/snapshot"),
+  )).json() as { activity: Array<{ kind: string }> };
+  assert.equal(closedSnapshot.activity.at(-1)?.kind, "disconnect");
 });
 
 Deno.test("lease-series failure does not fail presence or disconnect cleanup", async () => {

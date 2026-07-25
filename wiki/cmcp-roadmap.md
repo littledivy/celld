@@ -571,14 +571,16 @@ Turn the architectural boundary into an executable contract.
   kills the owner while its authoritative lease remains live, and requires
   repeated peer calls—including a fresh bucket resolution—to return
   `DurableObjectRoutingError` without changing the ownership record.
-- [ ] Add fresh enrollment, warm start, cold-offline start, expired claim,
+- [x] Add fresh enrollment, warm start, cold-offline start, expired claim,
   partial provisioning, simultaneous first starts, repeated local nodes,
   second-machine enrollment, credential rotation, and revoked-credential
   cases.
   - [x] Fresh process enrollment now covers a provisioning-pending response,
     complete credential delivery and acknowledgement, network-free reuse of
     the saved installation, and a distinct HTTP 410 expired-claim failure that
-    leaves no installation/storage credential.
+    leaves no installation/storage credential. The pending response is the
+    partial-provisioning case: the process retains the claim and polls it to a
+    complete payload rather than saving incomplete credentials.
   - [x] Cached cold-offline start and two repeated local node processes.
   - [x] A warm managed restart now reuses the same saved installation and
     local runtime root without touching enrollment endpoints. Both processes
@@ -635,9 +637,15 @@ operation is proven.
   fleet peers”; do not infer the latter from the former.
 - [x] Build the Overview and Nodes screens with separate CMCP-connection,
   direct-peer-reachability, reported-serving, and bucket-authority fields.
-- [ ] Add an advisory activity stream for acquire, proxy, disconnect, lease
+- [x] Add an advisory activity stream for acquire, proxy, disconnect, lease
   expiry, restore, and epoch observations; no dashboard action or missing event
-  may drive the ownership state machine.
+  may drive the ownership state machine. `celld` increments fixed cumulative
+  atomics only on successful activation/takeover/restore and cross-node proxy
+  paths; the existing per-process fleet socket samples them with its normal
+  heartbeat. The per-fleet presence DO turns monotonic deltas into a bounded
+  in-memory advisory stream, deduplicates replayed or reordered reports, adds
+  socket disconnect observations, and exposes the current stream on Overview.
+  It has no command path back to routing, leases, epochs, or storage.
 - [x] Add an Installations screen with credential status and active node
   sessions.
 - [x] Add installation rotation and revocation controls with explicit
@@ -649,8 +657,45 @@ operation is proven.
   startup loads an existing deployment directly from the bucket.
 - [ ] Run presence in shadow mode first and compare its hints with bucket
   truth; never act on a disagreement.
-- [ ] Verify that the fleet socket adds no request-path work and no task per
-  cell or request.
+- [x] Verify that the fleet socket adds no ordinary local-request work and no
+  task per cell or request. Activity uses one process-global bank of relaxed
+  atomics, sampled by the one existing per-process socket task. Acquisition,
+  restore, and successful remote proxy paths increment counters; resident
+  local dispatch and stateless requests do not touch them. The fixed-host gate
+  below found no material throughput, latency, RSS, or bucket-operation
+  regression.
+
+### Advisory activity release gate
+
+Public `cells` commit `0201b84` passed the 2026-07-24 gate against parent
+`db97a65`. A first implementation put an additional `Arc` in the hot runtime
+context and measured about 6% lower direct-DO throughput; it was rejected.
+The accepted implementation restores the hot context layout and records from
+the already-exceptional ownership, restore, and remote-proxy functions.
+
+The fixed host used same-session Deno 2.9.4 and Bun 1.3.14 anchors of 152.7k
+and 143.1k RPS. Each row is the median of an interleaved, reverse-order pair;
+hello and large JSON use 30-second samples, direct DO uses a separate
+30-second reverse-order confirmation, and small JSON uses 15-second samples.
+
+| path | parent → candidate RPS | candidate / Deno · Bun | candidate p50 · p99 · max | idle · peak RSS | bucket ops during load |
+| --- | --- | --- | --- | --- | --- |
+| hello | 56.9k → 56.3k (−1.2%) | 36.8% · 39.3% | 0.314 · 1.06 · 14.10 ms | 38.6 · 59.7 MB | 0 |
+| direct Durable Object | 31.8k → 32.2k (+1.1%) | 21.0% · 22.5% | 0.520 · 1.78 · 24.10 ms | 42.9 · 62.7 MB | 0 |
+| small JSON | 19.6k → 19.6k (−0.1%) | 12.8% · 13.7% | 0.854 · 2.56 · 12.10 ms | 49.4 · 63.7 MB | 0 |
+| large JSON | 3.61k → 3.65k (+0.9%) | 2.39% · 2.55% | 5.04 · 9.32 · 44.23 ms | 55.6 · 67.1 MB | 0 |
+
+The exact candidate also passed public workspace tests and strict Clippy, 203
+private runtime tests (two explicitly ignored), the expanded three-mode
+process matrix, and 300,000 deterministic simulator schedules with zero
+violations. The process gate observes a real acquisition counter over the
+managed WebSocket; presence tests prove cumulative replay/reorder
+deduplication and dashboard tests require the advisory-only wording.
+
+Feature state: activity cannot drive a runtime or bucket transition, and its
+bounded current-window history may disappear with presence-DO memory. Rollback
+is a revert of `0201b84`; older CMCP readers ignore the added JSON object, and
+new CMCP readers default missing counters to zero.
 
 ### Exit gate
 

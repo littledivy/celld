@@ -365,6 +365,16 @@ Therefore:
 - new discovery can fall back to the bucket;
 - ownership and data fencing continue to use the bucket in every mode.
 
+The fleet socket also carries cumulative advisory activity counters for cell
+acquisition, cross-node proxying, expired-owner takeover, restore, and fencing
+epoch advancement. These are fixed atomics sampled by the existing heartbeat,
+not per-event messages or tasks. The per-fleet presence DO emits only monotonic
+deltas into a bounded current-window activity stream and adds disconnect
+observations when a socket closes. Duplicate, reordered, delayed, or missing
+reports are harmless. The dashboard labels every entry advisory, and there is
+no activity-stream action that can acquire ownership, advance an epoch, or
+trigger failover.
+
 This means the presence endpoint does not by itself remove authoritative R2
 lease cost. The safe cost optimizations are:
 

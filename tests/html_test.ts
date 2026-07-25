@@ -47,6 +47,7 @@ Deno.test("new fleets show storage and node progress before an installation exis
     },
     presenceAvailable: true,
     nodes: [],
+    activity: [],
     environments: [{
       id: "environment-1",
       slug: "prod",
@@ -73,6 +74,7 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
     },
     presenceAvailable: true,
     nodes: [{
+      fleetId: "fleet-1",
       nodeSessionId: "node-session-1",
       installationId: "installation-1",
       environmentId: "environment-1",
@@ -88,6 +90,21 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
       leaseActiveMs: 1_000,
       leaseClassAWrites: 2,
       leaseClassBReads: 1,
+      activity: {
+        acquired: 1,
+        proxied: 2,
+        expiredOwnerLeases: 0,
+        restored: 0,
+        advancedEpochs: 0,
+      },
+    }],
+    activity: [{
+      nodeSessionId: "node-session-1",
+      installationId: "installation-1",
+      environmentId: "environment-1",
+      kind: "proxy",
+      count: 2,
+      observedAt: 2,
     }],
     environments: [{
       id: "environment-1",
@@ -114,6 +131,11 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
   assert.match(nodes, /lease A 2 \/ B 1/);
   assert.doesNotMatch(nodes, /Nodes \(planned\)/);
 
+  const overview = consolePage(user, fleet, "deploy-token");
+  assert.match(overview, /ACTIVITY · ADVISORY/);
+  assert.match(overview, /Reported 2 proxied requests/);
+  assert.match(overview, /They never grant ownership, advance an epoch, or trigger failover/);
+
   const storage = consolePage(user, fleet, "deploy-token", false, "storage");
   assert.match(storage, /s3:\/\/fleet-bucket/);
   assert.match(storage, /CMCP provisioning and this page can be unavailable/);
@@ -134,6 +156,7 @@ Deno.test("installation controls state the shared-credential blast radius", () =
     },
     presenceAvailable: true,
     nodes: [{
+      fleetId: "fleet-1",
       nodeSessionId: "node-session-1",
       installationId: "installation-1",
       environmentId: "environment-1",
@@ -149,7 +172,15 @@ Deno.test("installation controls state the shared-credential blast radius", () =
       leaseActiveMs: 0,
       leaseClassAWrites: 0,
       leaseClassBReads: 0,
+      activity: {
+        acquired: 0,
+        proxied: 0,
+        expiredOwnerLeases: 0,
+        restored: 0,
+        advancedEpochs: 0,
+      },
     }],
+    activity: [],
     environments: [{
       id: "environment-1",
       slug: "prod",

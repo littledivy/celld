@@ -2585,6 +2585,22 @@
   Both starts load the deployment from the authoritative bucket and reconnect
   advisory presence, neither touches the browser-enrollment API, and the
   second process publishes a node-session lease under a fresh random identity.
+- 2026-07-24 (Advisory runtime activity stream) Added cumulative runtime
+  counters for acquisition, successful cross-node proxying, expired-owner
+  takeover, restore, and fencing-epoch advancement. Only exceptional
+  activation/proxy paths increment fixed atomics; the existing fleet socket
+  samples them on its heartbeat, with no new local-request allocation,
+  channel, task, or bucket operation. The per-fleet presence DO converts
+  monotonic deltas into a bounded in-memory stream, ignores duplicate and
+  reordered reports, adds disconnect observations, and exposes the result on
+  Overview with an explicit advisory-only warning. Measurement rejected the
+  first version: adding an `Arc` to the hot runtime context correlated with
+  about 6% lower direct-DO throughput. The accepted public commit `0201b84`
+  keeps the counters process-global and records only inside existing
+  exceptional functions. Interleaved fixed-host parent→candidate results were
+  −1.2% hello, +1.1% direct DO, −0.1% small JSON, and +0.9% large JSON, with
+  zero load-time bucket operations. Public tests/strict Clippy, 203 private
+  tests, the process matrix, and 300,000 simulator schedules all pass.
 - 2026-07-24 (R2 binding scope enforced in the runtime) Removed celld's
   filesystem-backed R2 shim; the runtime now matches the standing scope call
   ([[scope-beyond-do]]: R2 out, definitively). The shim stored objects in a

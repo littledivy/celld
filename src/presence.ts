@@ -17,6 +17,32 @@ export interface NodeSession {
   leaseActiveMs: number;
   leaseClassAWrites: number;
   leaseClassBReads: number;
+  activity: ActivityCounters;
+}
+
+export interface ActivityCounters {
+  acquired: number;
+  proxied: number;
+  expiredOwnerLeases: number;
+  restored: number;
+  advancedEpochs: number;
+}
+
+export type ActivityKind =
+  | "acquire"
+  | "proxy"
+  | "lease_expiry"
+  | "restore"
+  | "epoch"
+  | "disconnect";
+
+export interface ActivityEvent {
+  nodeSessionId: string;
+  installationId: string;
+  environmentId: string;
+  kind: ActivityKind;
+  count: number;
+  observedAt: number;
 }
 
 interface PresenceMessage {
@@ -29,12 +55,28 @@ interface PresenceMessage {
     class_a_writes?: unknown;
     class_b_reads?: unknown;
   };
+  activity?: {
+    acquired?: unknown;
+    proxied?: unknown;
+    expired_owner_leases?: unknown;
+    restored?: unknown;
+    advanced_epochs?: unknown;
+  };
 }
 
 const LEASE_SAMPLE_WINDOW_MS = 5 * 60 * 1000;
+const MAX_ACTIVITY_EVENTS = 100;
+const EMPTY_ACTIVITY: ActivityCounters = {
+  acquired: 0,
+  proxied: 0,
+  expiredOwnerLeases: 0,
+  restored: 0,
+  advancedEpochs: 0,
+};
 
 export class FleetPresence {
   private lastPersistedWindowStart: number | null = null;
+  private readonly activity: ActivityEvent[] = [];
 
   constructor(
     private readonly state: DurableObjectState,
@@ -45,7 +87,10 @@ export class FleetPresence {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/snapshot") {
-      return Response.json({ nodes: this.snapshot() });
+      return Response.json({
+        nodes: this.snapshot(),
+        activity: this.activity,
+      });
     }
     if (request.method === "POST" && url.pathname === "/deployment") {
       const body = await request.text();
@@ -82,6 +127,9 @@ export class FleetPresence {
     const serving = typeof update.serving === "boolean" ? update.serving : current.serving;
     const ownedCells = boundedCounter(update.owned_cells, current.ownedCells, 1_000_000);
     const lease = update.lease ?? {};
+    const previousActivity = current.activity ?? EMPTY_ACTIVITY;
+    const nextActivity = decodeActivity(update.activity, previousActivity);
+    this.recordActivityDeltas(current, previousActivity, nextActivity);
     socket.serializeAttachment(
       {
         ...current,
@@ -110,6 +158,7 @@ export class FleetPresence {
           current.leaseClassBReads ?? 0,
           Number.MAX_SAFE_INTEGER,
         ),
+        activity: nextActivity,
         updatedAt: this.clock(),
       } satisfies NodeSession,
     );
@@ -120,6 +169,7 @@ export class FleetPresence {
   async webSocketClose(socket: WebSocket): Promise<void> {
     const node = socket.deserializeAttachment() as NodeSession | null;
     await this.persistLeaseSamples(node ? [node] : []);
+    if (node) this.recordActivity(node, "disconnect", 1);
     socket.close();
     this.broadcastSnapshot();
   }
@@ -127,6 +177,7 @@ export class FleetPresence {
   async webSocketError(socket: WebSocket): Promise<void> {
     const node = socket.deserializeAttachment() as NodeSession | null;
     await this.persistLeaseSamples(node ? [node] : []);
+    if (node) this.recordActivity(node, "disconnect", 1);
     socket.close(1011, "presence transport error");
     this.broadcastSnapshot();
   }
@@ -142,6 +193,7 @@ export class FleetPresence {
         leaseActiveMs: node.leaseActiveMs ?? 0,
         leaseClassAWrites: node.leaseClassAWrites ?? 0,
         leaseClassBReads: node.leaseClassBReads ?? 0,
+        activity: node.activity ?? { ...EMPTY_ACTIVITY },
       }))
       .sort((left, right) => left.nodeSessionId.localeCompare(right.nodeSessionId));
   }
@@ -159,6 +211,55 @@ export class FleetPresence {
         // one broken dashboard update must not affect another node.
       }
     }
+  }
+
+  private recordActivityDeltas(
+    node: NodeSession,
+    previous: ActivityCounters,
+    next: ActivityCounters,
+  ): void {
+    const observations: Array<[ActivityKind, number]> = [
+      ["acquire", next.acquired - previous.acquired],
+      ["proxy", next.proxied - previous.proxied],
+      ["lease_expiry", next.expiredOwnerLeases - previous.expiredOwnerLeases],
+      ["restore", next.restored - previous.restored],
+      ["epoch", next.advancedEpochs - previous.advancedEpochs],
+    ];
+    const events = observations
+      .filter(([, count]) => count > 0)
+      .map(([kind, count]) => this.appendActivity(node, kind, count));
+    if (events.length) {
+      this.broadcast(JSON.stringify({ type: "activity", events }));
+    }
+  }
+
+  private recordActivity(
+    node: NodeSession,
+    kind: ActivityKind,
+    count: number,
+  ): void {
+    const event = this.appendActivity(node, kind, count);
+    this.broadcast(JSON.stringify({ type: "activity", events: [event] }));
+  }
+
+  private appendActivity(
+    node: NodeSession,
+    kind: ActivityKind,
+    count: number,
+  ): ActivityEvent {
+    const event = {
+      nodeSessionId: node.nodeSessionId,
+      installationId: node.installationId,
+      environmentId: node.environmentId,
+      kind,
+      count,
+      observedAt: this.clock(),
+    } satisfies ActivityEvent;
+    this.activity.push(event);
+    if (this.activity.length > MAX_ACTIVITY_EVENTS) {
+      this.activity.splice(0, this.activity.length - MAX_ACTIVITY_EVENTS);
+    }
+    return event;
   }
 
   private async persistCurrentWindow(): Promise<void> {
@@ -215,6 +316,30 @@ function decodeNode(headers: Headers): NodeSession {
     leaseActiveMs: 0,
     leaseClassAWrites: 0,
     leaseClassBReads: 0,
+    activity: { ...EMPTY_ACTIVITY },
+  };
+}
+
+function decodeActivity(
+  value: PresenceMessage["activity"],
+  previous: ActivityCounters,
+): ActivityCounters {
+  const monotonic = (candidate: unknown, fallback: number): number => {
+    const decoded = boundedCounter(candidate, fallback, Number.MAX_SAFE_INTEGER);
+    return decoded >= fallback ? decoded : fallback;
+  };
+  return {
+    acquired: monotonic(value?.acquired, previous.acquired),
+    proxied: monotonic(value?.proxied, previous.proxied),
+    expiredOwnerLeases: monotonic(
+      value?.expired_owner_leases,
+      previous.expiredOwnerLeases,
+    ),
+    restored: monotonic(value?.restored, previous.restored),
+    advancedEpochs: monotonic(
+      value?.advanced_epochs,
+      previous.advancedEpochs,
+    ),
   };
 }
 

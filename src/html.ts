@@ -224,7 +224,7 @@ function fleetView(
   }).join("");
 
   const body = view === "overview"
-    ? `${fleetOverview(fleet)}${environments}`
+    ? `${fleetOverview(fleet)}${environments}${activityView(fleet)}`
     : view === "nodes"
     ? nodesView(fleet)
     : view === "deployments"
@@ -290,6 +290,46 @@ function fleetOverview(fleet: FleetSummary): string {
   }</span></li>
     </ol>
     <div class="terminal compact"><code>celld</code></div>
+  </section>`;
+}
+
+function activityView(fleet: FleetSummary): string {
+  const label = (kind: FleetSummary["activity"][number]["kind"], count: number): string => {
+    switch (kind) {
+      case "acquire":
+        return `Reported ${count} cell acquisition${count === 1 ? "" : "s"}`;
+      case "proxy":
+        return `Reported ${count} proxied request${count === 1 ? "" : "s"}`;
+      case "lease_expiry":
+        return `Observed ${count} expired owner lease${count === 1 ? "" : "s"}`;
+      case "restore":
+        return `Reported ${count} cell restore${count === 1 ? "" : "s"}`;
+      case "epoch":
+        return `Reported ${count} fencing epoch advance${count === 1 ? "" : "s"}`;
+      case "disconnect":
+        return "Control socket disconnected";
+    }
+  };
+  const rows = fleet.activity
+    .slice()
+    .reverse()
+    .map((event) => `
+      <div class="instance">
+        <span class="status enrolled" title="Advisory runtime observation"></span>
+        <div><strong>${escapeHtml(label(event.kind, event.count))}</strong>
+          <small>${escapeHtml(event.nodeSessionId)} · advisory only</small></div>
+        <time>${escapeHtml(formatDate(event.observedAt))}</time>
+      </div>`)
+    .join("");
+  return `<section>
+    <p class="eyebrow">ACTIVITY · ADVISORY</p>
+    <h2>Runtime observations</h2>
+    ${
+    rows
+      ? `<div class="instance-list">${rows}</div>`
+      : `<p class="empty">No runtime observations in the current control-plane window.</p>`
+  }
+    <p class="hint">These cumulative node reports can be delayed, duplicated, or lost. They never grant ownership, advance an epoch, or trigger failover; the fleet bucket remains authoritative.</p>
   </section>`;
 }
 
