@@ -34,7 +34,7 @@
     "types": "deno task wrangler types",
     "build:landing": "deno task --cwd landing build",
     "dev": "deno task --cwd landing dev",
-    "check": "deno fmt --check && deno lint && deno check src/index.ts src/containment.ts src/release_route.ts src/storage_export.ts provisioner/src/index.ts tests/auth_test.ts tests/containment_test.ts tests/releases_test.ts tests/release_manifest_test.ts tests/provisioner_test.ts tests/storage_export_test.ts scripts/release_manifest.ts tests/run.ts",
+    "check": "deno fmt --check && deno lint && deno check src/index.ts src/containment.ts src/release_route.ts src/storage_export.ts provisioner/src/index.ts tests/auth_test.ts tests/containment_test.ts tests/releases_test.ts tests/release_manifest_test.ts tests/provisioner_test.ts tests/storage_export_test.ts scripts/release_manifest.ts tests/run.ts tests/cmcp/real_litestream.ts",
     "test": "deno test --allow-read --allow-write --ignore=tests/containment_test.ts --ignore=tests/credentials_test.ts --ignore=tests/operator_test.ts --ignore=tests/storage_export_test.ts && deno test -A tests/containment_test.ts tests/credentials_test.ts tests/operator_test.ts tests/storage_export_test.ts && sh tests/install_test.sh && sh tests/publish_release_test.sh",
     "test:runtime": "deno run -A tests/run.ts conformance",
     "test:sim": "deno run -A tests/run.ts sim",

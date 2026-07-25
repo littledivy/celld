@@ -91,6 +91,22 @@ async function conformance() {
       },
     },
   );
+  const realLitestream = Deno.env.get("CELLS_REAL_LITESTREAM_BIN");
+  if (realLitestream) {
+    await run(
+      "deno",
+      [
+        "run",
+        "-A",
+        `${runtimeRoot}/cmcp/real_litestream.ts`,
+        `${cellsRepo}/target/debug/celld`,
+        realLitestream,
+      ],
+      { cwd: cellsRepo, env: privateTestEnv },
+    );
+  } else if (Deno.env.get("CELLS_REQUIRE_REAL_LITESTREAM") === "1") {
+    throw new Error("CELLS_REAL_LITESTREAM_BIN is required by this release gate");
+  }
 }
 
 async function simulator(deep: boolean) {

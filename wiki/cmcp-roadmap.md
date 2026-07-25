@@ -548,6 +548,17 @@ Establish the availability boundary before adding more managed behavior.
 - The same bucket outage causes the same fencing behavior in managed and
   standalone modes.
 
+The process gate now exercises both directions of this boundary. A cold
+managed node starts while every control request returns `503`. Separately, a
+connected node completes its authenticated presence handshake, then loses the
+socket while every reconnect returns `503`; it must still commit the next
+SQLite Durable Object write, fire an alarm, echo a WebSocket, and renew its
+authoritative bucket lease. Its logs transition from `connected` to
+`control_plane_unavailable` without a serving interruption. The shared
+three-mode active-owner failure gate separately proves that the same bucket
+lease outage self-fences standalone, managed-online, and managed-offline
+processes with exit code 3.
+
 This is the first milestone suitable for a small managed-storage alpha.
 
 ## Milestone 4 — dual-path continuous verification
@@ -611,7 +622,34 @@ Turn the architectural boundary into an executable contract.
     node-session identity. An immediate post-acknowledgement kill with remote
     replication paused also runs through the locked local-crash path. A second
     takeover from a new local root proves settled bucket restore in all three
-    modes. Real Litestream binary fault injection remains open.
+    modes. The pinned real-Litestream candidate below remains release-gated.
+- [ ] Gate the pinned production Litestream binary against deterministic
+  object-service failures.
+  - [x] The worktree candidate builds Litestream `v0.5.15` from exact commit
+    `4e3f0c0f98a8808788c721b3637b41e7f9ce4a9c`, verifies the embedded version,
+    and runs it with real `celld` and SQLite Durable Object state against a
+    controlled S3-compatible service. Two injected `503` uploads must retry
+    before a disk-empty successor restores and advances the counter.
+  - [x] A provider-completed upload held past `celld` `SIGKILL` lands only in
+    the dead epoch. A fresh owner advances the epoch and persists different
+    state; a third disk-empty node must restore the newer epoch, proving that
+    the late stale upload cannot override it.
+  - [x] An object service that stores half an LTX body but returns success
+    produces a non-empty corrupt replica. A disk-empty successor must return
+    HTTP 500 during activation, never manufacture empty state.
+  - [x] Process lifecycle is explicit. Linux launches Litestream directly with
+    `PR_SET_PDEATHSIG`, closing the fork race and adding no helper process.
+    macOS uses a keepalive-pipe supervisor because it has no equivalent kernel
+    primitive; its measured physical footprint is 3.7 MiB (9.8 MiB raw RSS,
+    mostly shared file-backed pages). Both paths kill a deliberately stubborn
+    replicator after `celld` `SIGKILL`. A 250 ms node-level health poll
+    self-fences with exit code 3 if the replicator later exits; it adds no
+    request-path operation, per-cell task, or bucket request.
+  - [ ] Push the integrated public/private candidates and pass the complete
+    trusted Ubuntu gate. That gate must prove the Linux direct-parent
+    relationship, reaping, sidecar-death self-fence, all runtime modes, the
+    real-binary fault matrix, private compatibility, and simulation before
+    this parent item closes.
 - [x] Add packet-level assertions that `--no-control-plane` never contacts
   celld.dev.
 - [x] Test a routable two-node VPC/mesh path and an unreachable-NAT path. An
@@ -687,8 +725,12 @@ Each recovered process then runs long enough to replicate counter value `4`
 and is killed. Its successor uses a completely separate temporary root, so no
 local epoch exists; after lease expiry it must log replicated restore and
 return `5`. This settled host-loss phase also passes in all three modes. The
-remaining provider-real gap is fault injection against the actual Litestream
-binary and object service, including delayed, truncated, and failed uploads.
+worktree candidate now injects delayed, truncated, and failed uploads against
+pinned Litestream `v0.5.15` and a controlled S3-compatible object service. It
+also fences an unexpected post-start replicator exit and prevents orphaned
+replicators after `celld` `SIGKILL`. This closes neither the release gate nor
+the provider-compatibility claim until the integrated public/private commits
+pass the trusted Ubuntu workflow.
 
 The fixed host used the same Deno 2.9.4 and Bun 1.3.14 session anchors of
 142.6k and 142.5k RPS. Hello is a four-sample interleaved median; other rows

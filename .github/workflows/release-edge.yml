@@ -25,6 +25,9 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: 1.97.1
   DENO_VERSION: 2.9.4
+  GO_VERSION: 1.25.12
+  LITESTREAM_VERSION: v0.5.15
+  LITESTREAM_SHA: 4e3f0c0f98a8808788c721b3637b41e7f9ce4a9c
 
 jobs:
   prepare:
@@ -86,6 +89,14 @@ jobs:
           path: cells
           ssh-key: ${{ secrets.CELLS_DEPLOY_KEY }}
 
+      - name: Check out pinned Litestream
+        uses: actions/checkout@v6
+        with:
+          repository: benbjohnson/litestream
+          ref: ${{ env.LITESTREAM_SHA }}
+          path: litestream
+          persist-credentials: false
+
       - name: Install Rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
 
@@ -93,6 +104,12 @@ jobs:
         uses: denoland/setup-deno@v2
         with:
           deno-version: ${{ env.DENO_VERSION }}
+
+      - name: Install Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: litestream/go.sum
 
       - name: Cache Cargo downloads
         uses: actions/cache@v5
@@ -104,10 +121,23 @@ jobs:
           key: private-gate-${{ runner.os }}-${{ hashFiles('cells/Cargo.lock', 'celld.dev/tests/**/Cargo.lock') }}
           restore-keys: private-gate-${{ runner.os }}-
 
+      - name: Build pinned Litestream
+        working-directory: litestream
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$LITESTREAM_SHA"
+          go build -trimpath \
+            -ldflags "-X main.Version=$LITESTREAM_VERSION" \
+            -o "$RUNNER_TEMP/litestream" \
+            ./cmd/litestream
+          test "$("$RUNNER_TEMP/litestream" version)" = "$LITESTREAM_VERSION"
+
       - name: Verify control plane and private runtime corpus
         working-directory: celld.dev
         env:
           CELLS_REPO: ${{ github.workspace }}/cells
+          CELLS_REAL_LITESTREAM_BIN: ${{ runner.temp }}/litestream
+          CELLS_REQUIRE_REAL_LITESTREAM: "1"
         run: |
           deno task check
           deno task test

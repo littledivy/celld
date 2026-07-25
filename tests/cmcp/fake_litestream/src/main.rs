@@ -37,16 +37,32 @@ fn replicate(config_path: &Path) -> Result<(), String> {
         .ok_or_else(|| "replication config has no replica URL".to_string())?;
     let destination = http_url(&replica)?;
     let parent = unsafe { libc::getppid() };
+    if let Some(path) = std::env::var_os("CELLS_FAKE_LITESTREAM_PID_FILE") {
+        fs::write(path, format!("{} {parent}\n", std::process::id()))
+            .map_err(|error| error.to_string())?;
+    }
+    let ignore_parent = std::env::var_os("CELLS_FAKE_LITESTREAM_IGNORE_PARENT").is_some();
     let pause_file = std::env::var_os("CELLS_FAKE_LITESTREAM_PAUSE_FILE").map(PathBuf::from);
+    let exit_file = std::env::var_os("CELLS_FAKE_LITESTREAM_EXIT_FILE").map(PathBuf::from);
     let mut sequence = 0_u64;
 
-    while unsafe { libc::getppid() } == parent {
+    while ignore_parent || unsafe { libc::getppid() } == parent {
+        if exit_file.as_ref().is_some_and(|path| path.exists()) {
+            return Err("injected replication process exit".to_string());
+        }
         if pause_file.as_ref().is_some_and(|path| path.exists()) {
             thread::sleep(Duration::from_millis(100));
             continue;
         }
         let mut databases = Vec::new();
-        collect_sqlite(&watch, &mut databases).map_err(|error| error.to_string())?;
+        match collect_sqlite(&watch, &mut databases) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
         for database in databases {
             sequence += 1;
             let snapshot = std::env::temp_dir().join(format!(

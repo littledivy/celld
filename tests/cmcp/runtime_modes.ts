@@ -61,6 +61,274 @@ async function waitForExit(
   }
 }
 
+function processIsAlive(pid: number): boolean {
+  try {
+    Deno.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
+}
+
+async function waitForPidFile(path: string): Promise<[number, number]> {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    try {
+      const values = (await Deno.readTextFile(path)).trim().split(/\s+/).map(Number);
+      if (
+        values.length === 2 &&
+        values.every((value) => Number.isSafeInteger(value) && value > 0)
+      ) {
+        return [values[0], values[1]];
+      }
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error("fake Litestream did not publish its process identities");
+}
+
+async function litestreamDiesAfterSigkill(): Promise<void> {
+  const expectedBody = `litestream-supervisor-${crypto.randomUUID()}`;
+  const bucket = managedBucket(`export default {
+    fetch() { return new Response(${JSON.stringify(expectedBody)}); }
+  };`);
+  const configDirectory = await Deno.makeTempDir({
+    prefix: "cells-litestream-supervisor-config-",
+  });
+  const runtimeDirectory = await Deno.makeTempDir({
+    prefix: "cells-litestream-supervisor-runtime-",
+  });
+  const pidFile = `${runtimeDirectory}/litestream-processes`;
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--no-control-plane",
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--script",
+      "hello",
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      CELLD_CONFIG_DIR: configDirectory,
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
+      CELLS_FAKE_LITESTREAM_PID_FILE: pidFile,
+      CELLS_FAKE_LITESTREAM_IGNORE_PARENT: "1",
+      CELLS_NODE: "litestream-supervisor-sigkill",
+      CELLS_WORKERS: "1",
+      CELLS_TTL_MS: "1000",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "piped",
+  }).spawn();
+  let replicatorPid: number | undefined;
+  let supervisorPid: number | undefined;
+  try {
+    await waitForBody(port, expectedBody);
+    const [publishedReplicatorPid, replicatorParentPid] = await waitForPidFile(pidFile);
+    replicatorPid = publishedReplicatorPid;
+    if (Deno.build.os === "linux") {
+      assert.equal(
+        replicatorParentPid,
+        child.pid,
+        "Linux must use the kernel parent-death signal without a helper process",
+      );
+    } else {
+      assert.notEqual(
+        replicatorParentPid,
+        child.pid,
+        "platforms without a parent-death signal must interpose the supervisor",
+      );
+      supervisorPid = replicatorParentPid;
+    }
+    assert.equal(processIsAlive(replicatorPid), true);
+    if (supervisorPid !== undefined) {
+      assert.equal(processIsAlive(supervisorPid), true);
+    }
+
+    child.kill("SIGKILL");
+    const status = await waitForExit(child, 5_000);
+    assert.equal(status.success, false);
+
+    const reapDeadline = Date.now() + 5_000;
+    while (
+      (processIsAlive(replicatorPid) ||
+        (supervisorPid !== undefined && processIsAlive(supervisorPid))) &&
+      Date.now() < reapDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(
+      processIsAlive(replicatorPid),
+      false,
+      "the Litestream process must not survive celld SIGKILL",
+    );
+    if (supervisorPid !== undefined) {
+      assert.equal(
+        processIsAlive(supervisorPid),
+        false,
+        "the Litestream supervisor must exit after reaping its child",
+      );
+    }
+  } finally {
+    for (const pid of [replicatorPid, supervisorPid]) {
+      if (pid !== undefined && processIsAlive(pid)) {
+        Deno.kill(pid, "SIGKILL");
+      }
+    }
+    await stop(
+      [child],
+      [bucket.server],
+      [configDirectory, runtimeDirectory],
+    );
+  }
+}
+
+async function invalidLitestreamBinaryFailsBeforeServing(): Promise<void> {
+  const expectedBody = `invalid-litestream-${crypto.randomUUID()}`;
+  const bucket = managedBucket(`export default {
+    fetch() { return new Response(${JSON.stringify(expectedBody)}); }
+  };`);
+  const configDirectory = await Deno.makeTempDir({
+    prefix: "cells-invalid-litestream-config-",
+  });
+  const runtimeDirectory = await Deno.makeTempDir({
+    prefix: "cells-invalid-litestream-runtime-",
+  });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--no-control-plane",
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--script",
+      "hello",
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      CELLD_CONFIG_DIR: configDirectory,
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: `${runtimeDirectory}/does-not-exist`,
+      CELLS_NODE: "invalid-litestream-startup",
+      CELLS_WORKERS: "1",
+      CELLS_TTL_MS: "1000",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "piped",
+  }).spawn();
+  try {
+    const status = await waitForExit(child, 10_000);
+    const errors = await new Response(child.stderr).text();
+    assert.equal(status.success, false);
+    assert.match(
+      errors,
+      /litestream (?:supervisor exited before startup completed|failed to start)/,
+    );
+    await assert.rejects(
+      fetch(`http://127.0.0.1:${port}/`, {
+        signal: AbortSignal.timeout(250),
+      }),
+      "the runtime must not serve without a replicator",
+    );
+  } finally {
+    await stop(
+      [child],
+      [bucket.server],
+      [configDirectory, runtimeDirectory],
+    );
+  }
+}
+
+async function replicationProcessExitSelfFences(): Promise<void> {
+  const expectedBody = `litestream-health-${crypto.randomUUID()}`;
+  const bucket = managedBucket(`export default {
+    fetch() { return new Response(${JSON.stringify(expectedBody)}); }
+  };`);
+  const configDirectory = await Deno.makeTempDir({
+    prefix: "cells-litestream-health-config-",
+  });
+  const runtimeDirectory = await Deno.makeTempDir({
+    prefix: "cells-litestream-health-runtime-",
+  });
+  const exitFile = `${runtimeDirectory}/exit-litestream`;
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--no-control-plane",
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--script",
+      "hello",
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      CELLD_CONFIG_DIR: configDirectory,
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
+      CELLS_FAKE_LITESTREAM_EXIT_FILE: exitFile,
+      CELLS_NODE: "litestream-health-fence",
+      CELLS_WORKERS: "1",
+      CELLS_TTL_MS: "1000",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "info",
+    },
+    stdout: "null",
+    stderr: "piped",
+  }).spawn();
+  try {
+    await waitForBody(port, expectedBody);
+    await Deno.writeTextFile(exitFile, "exit");
+    const status = await waitForExit(child, 10_000);
+    const errors = await new Response(child.stderr).text();
+    assert.equal(status.code, 3, errors);
+    assert.match(
+      errors,
+      /SELF-FENCE: replication process exited unexpectedly/,
+    );
+    await assert.rejects(
+      fetch(`http://127.0.0.1:${port}/`, {
+        signal: AbortSignal.timeout(250),
+      }),
+      "the runtime must stop serving after replication exits",
+    );
+  } finally {
+    await stop(
+      [child],
+      [bucket.server],
+      [configDirectory, runtimeDirectory],
+    );
+  }
+}
+
 async function credentialLifecycleCommands(): Promise<void> {
   const requests: Array<{
     pathname: string;
@@ -1161,6 +1429,8 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
   let onlinePresenceConnections = 0;
   const onlinePresenceMessages: Array<Record<string, unknown>> = [];
   const onlineRequests: RecordedRequest[] = [];
+  let onlineControlAvailable = true;
+  const onlinePresenceSockets = new Set<WebSocket>();
   const onlineControl = localServer((request) => {
     const pathname = new URL(request.url).pathname;
     onlineRequests.push({ method: request.method, pathname });
@@ -1168,12 +1438,17 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
       request.headers.get("Authorization"),
       "Bearer installation-secret",
     );
+    if (!onlineControlAvailable) {
+      return new Response(null, { status: 503 });
+    }
     if (
       pathname === "/api/agent/presence" &&
       request.headers.get("Upgrade")?.toLowerCase() === "websocket"
     ) {
       const { socket, response } = Deno.upgradeWebSocket(request);
+      onlinePresenceSockets.add(socket);
       socket.onopen = () => onlinePresenceConnections++;
+      socket.onclose = () => onlinePresenceSockets.delete(socket);
       socket.onmessage = (event) => {
         if (typeof event.data !== "string") return;
         onlinePresenceMessages.push(JSON.parse(event.data));
@@ -1539,6 +1814,38 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
       controlRequestsBeforeDiagnostic,
       "managed diagnostics must use the cached installation and stay off CMCP",
     );
+
+    const onlineLeaseWrites = () =>
+      bucket.requests.filter((request) =>
+        request.method === "PUT" &&
+        request.pathname.includes(`/nodes/${onlineNode}.json`)
+      ).length;
+    const controlRequestsBeforeOutage = onlineRequests.length;
+    const leaseWritesBeforeOutage = onlineLeaseWrites();
+    onlineControlAvailable = false;
+    for (const socket of onlinePresenceSockets) {
+      socket.close(1012, "injected control-plane outage");
+    }
+    const reconnectDeadline = Date.now() + 5_000;
+    while (
+      onlineRequests.length === controlRequestsBeforeOutage &&
+      Date.now() < reconnectDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(
+      onlineRequests.length > controlRequestsBeforeOutage,
+      "a connected node must notice and retry after the advisory channel disappears",
+    );
+    await assertCounterValue(onlineRestartPort, "managed-online", "5");
+    await assertAlarmFires(onlineRestartPort, "managed-online");
+    await assertWebSocketEcho(onlineRestartPort, "managed-online");
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    assert.ok(
+      onlineLeaseWrites() > leaseWritesBeforeOutage,
+      "CMCP loss must not stop authoritative bucket-lease renewal",
+    );
+
     await new Promise((resolve) => setTimeout(resolve, 1_200));
     onlineRestart.kill("SIGKILL");
     await onlineRestart.status;
@@ -1550,9 +1857,15 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     );
     assert.match(
       onlineRestartLogText,
+      /managed_state="control_plane_unavailable"/,
+      `live CMCP loss must be visible without stopping the runtime:\n${onlineRestartLogText}`,
+    );
+    assert.match(
+      onlineRestartLogText,
       /restored local crash epoch \+ activated/,
     );
     await new Promise((resolve) => setTimeout(resolve, 1_200));
+    onlineControlAvailable = true;
     const beforeOnlineRemote = await listeningDemoPorts();
     const onlineRemote = new Deno.Command(binary, {
       env: {
@@ -1572,7 +1885,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     children.push(onlineRemote);
     const onlineRemotePort = await waitForNewDemoPort(beforeOnlineRemote);
     await waitForBody(onlineRemotePort, expectedBody);
-    await assertCounterValue(onlineRemotePort, "managed-online", "5");
+    await assertCounterValue(onlineRemotePort, "managed-online", "6");
     await assertAlarmValue(onlineRemotePort, "managed-online", "1");
     await assertWebSocketEcho(onlineRemotePort, "managed-online");
     assert.equal(ownershipRecordCount(), onlineOwnership + 1);
@@ -1845,7 +2158,7 @@ async function revokedControlCredentialDoesNotStopServing(): Promise<void> {
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: "true",
+      LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
       CELLS_WORKERS: "1",
       CELLS_TTL_MS: "60000",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -1935,7 +2248,7 @@ async function twoCachedManagedNodesStartWhileControlIsUnavailable(): Promise<vo
   const environment = {
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
-    LITESTREAM_BIN: "true",
+    LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
     CELLS_WORKERS: "1",
     CELLS_TTL_MS: "60000",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -2046,7 +2359,7 @@ async function warmManagedRestartUsesSavedEnrollment(): Promise<void> {
   const environment = {
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
-    LITESTREAM_BIN: "true",
+    LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
     CELLS_WORKERS: "1",
     CELLS_TTL_MS: "60000",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -2373,7 +2686,7 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
   while (portB === portA) portB = availableLoopbackPort();
   const children: Deno.ChildProcess[] = [];
   const commonEnvironment = {
-    LITESTREAM_BIN: "true",
+    LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
     CELLS_WORKERS: "1",
     CELLS_TTL_MS: "60000",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -2544,7 +2857,7 @@ async function lazyShadowOnlyObservesRelease(): Promise<void> {
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: "true",
+      LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
       CELLS_WORKERS: "1",
       CELLS_TTL_MS: "1000",
       CELLS_IDLE_EVICT_S: "1",
@@ -3020,7 +3333,7 @@ async function lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes(): Promise<void
       env: {
         CELLD_CONFIG_DIR: configDirectory,
         TMPDIR: runtimeDirectory,
-        LITESTREAM_BIN: "true",
+        LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
         CELLS_NODE: `lazy-fence-${mode.name}`,
         CELLS_WORKERS: "1",
         CELLS_TTL_MS: "1000",
@@ -3082,6 +3395,9 @@ async function lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes(): Promise<void
 }
 
 await standaloneNeverContactsControlPlane();
+await litestreamDiesAfterSigkill();
+await invalidLitestreamBinaryFailsBeforeServing();
+await replicationProcessExitSelfFences();
 await freshEnrollmentAndExpiredClaims();
 await simultaneousFirstEnrollment();
 await secondMachineEnrollment();
