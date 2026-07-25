@@ -39,10 +39,24 @@ interface CreateClaimBody {
   environment?: unknown;
   version?: unknown;
   platform?: unknown;
+  storage_origin?: unknown;
+  bucket?: unknown;
+  endpoint?: unknown;
+  region?: unknown;
+  access_key_id?: unknown;
+  secret_access_key?: unknown;
+  session_token?: unknown;
 }
 
 interface PollClaimBody {
   device_code?: unknown;
+}
+
+interface RequestedStorage {
+  origin: "managed_r2" | "byo";
+  bucket: string | null;
+  endpoint: string | null;
+  region: string | null;
 }
 
 interface ClaimRow {
@@ -52,6 +66,10 @@ interface ClaimRow {
   requested_environment: string;
   version: string | null;
   platform: string | null;
+  storage_origin: "managed_r2" | "byo";
+  requested_bucket: string | null;
+  requested_endpoint: string | null;
+  requested_region: string | null;
   status: "pending" | "approved" | "consumed";
   user_id: string | null;
   fleet_id: string | null;
@@ -69,6 +87,10 @@ export interface BrowserClaim {
   requestedEnvironment: string;
   version: string | null;
   platform: string | null;
+  storageOrigin: "managed_r2" | "byo";
+  bucket: string | null;
+  endpoint: string | null;
+  region: string | null;
   status: "pending" | "approved" | "consumed";
   expiresAt: number;
 }
@@ -78,6 +100,7 @@ export interface FleetSummary {
   name: string;
   apiTokenVersion: number;
   storage: {
+    origin: "managed_r2" | "byo";
     status: string;
     bucket: string | null;
     endpoint: string | null;
@@ -134,11 +157,13 @@ export async function createInstanceClaim(
   const environment = normalizeEnvironment(body.environment);
   const version = optionalString(body.version, 40);
   const platform = optionalString(body.platform, 80);
+  const storage = requestedStorage(body);
 
   if (!instanceId || !INSTANCE_ID_PATTERN.test(instanceId)) {
     return json({ error: "invalid_instance_id" }, { status: 400 });
   }
   if (!environment) return json({ error: "invalid_environment" }, { status: 400 });
+  if (!storage) return json({ error: "invalid_storage" }, { status: 400 });
 
   const now = Date.now();
   const id = crypto.randomUUID();
@@ -149,8 +174,10 @@ export async function createInstanceClaim(
   await env.DB.prepare(
     `INSERT INTO instance_claims (
        id, device_code_hash, browser_code_hash, instance_id, instance_name,
-       requested_environment, version, platform, status, created_at, expires_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+       requested_environment, version, platform, storage_origin,
+       requested_bucket, requested_endpoint, requested_region,
+       status, created_at, expires_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
   ).bind(
     id,
     await sha256(deviceCode),
@@ -160,6 +187,10 @@ export async function createInstanceClaim(
     environment,
     version,
     platform,
+    storage.origin,
+    storage.bucket,
+    storage.endpoint,
+    storage.region,
     now,
     expiresAt,
   ).run();
@@ -169,6 +200,7 @@ export async function createInstanceClaim(
     claim_id: id,
     instance_id: instanceId,
     environment,
+    storage_origin: storage.origin,
     expires_at: expiresAt,
   });
   void deferProductFunnelStage(background, env.DB, {
@@ -199,6 +231,7 @@ export async function pollInstanceClaim(
 
   const claim = await env.DB.prepare(
     `SELECT id, instance_id, instance_name, requested_environment, version, platform,
+            storage_origin, requested_bucket, requested_endpoint, requested_region,
             status, user_id, fleet_id, environment_id, expires_at, approved_at,
             credential_delivery_started_at, provisioning_cleanup_started_at
        FROM instance_claims
@@ -222,30 +255,34 @@ export async function pollInstanceClaim(
   // revoke a staged token only before any agent has attempted to receive it.
   // After this marker lands, a lost response may still have reached celld's
   // atomic local save, so no timer is allowed to revoke the credential.
-  const delivery = await env.DB.prepare(
-    `UPDATE instance_claims
+  const delivery = claim.storage_origin === "managed_r2"
+    ? await env.DB.prepare(
+      `UPDATE instance_claims
         SET credential_delivery_started_at =
               COALESCE(credential_delivery_started_at, ?)
       WHERE id = ?
         AND status IN ('approved', 'consumed')
         AND provisioning_cleanup_started_at IS NULL`,
-  ).bind(Date.now(), claim.id).run();
-  if (!delivery.meta.changes) {
+    ).bind(Date.now(), claim.id).run()
+    : null;
+  if (delivery && !delivery.meta.changes) {
     return json({ status: "abandoned" }, { status: 410 });
   }
 
   const token = await instanceToken(claim, env.SESSION_SECRET);
-  let storage;
-  try {
-    storage = await provisionManagedStorage(env, claim.fleet_id, claim.instance_id);
-  } catch (error) {
-    if (error instanceof ManagedStorageSoftSuspendedError) {
-      return json({
-        status: "suspended",
-        error: "managed_storage_soft_suspended",
-      }, { status: 423 });
+  let storage = null;
+  if (claim.storage_origin === "managed_r2") {
+    try {
+      storage = await provisionManagedStorage(env, claim.fleet_id, claim.instance_id);
+    } catch (error) {
+      if (error instanceof ManagedStorageSoftSuspendedError) {
+        return json({
+          status: "suspended",
+          error: "managed_storage_soft_suspended",
+        }, { status: 423 });
+      }
+      throw error;
     }
-    throw error;
   }
   const now = Date.now();
   await env.DB.batch([
@@ -273,7 +310,7 @@ export async function pollInstanceClaim(
       claim.version,
       claim.platform,
       await sha256(token),
-      storage.credentialId,
+      storage?.credentialId ?? null,
       claim.approved_at,
       now,
       now,
@@ -283,11 +320,15 @@ export async function pollInstanceClaim(
           SET status = 'consumed', consumed_at = COALESCE(consumed_at, ?)
         WHERE id = ?`,
     ).bind(now, claim.id),
-    env.DB.prepare(
-      `UPDATE provisioning_attempts
+    ...(storage
+      ? [
+        env.DB.prepare(
+          `UPDATE provisioning_attempts
           SET installation_id = ?
         WHERE operation_id = ?`,
-    ).bind(claim.instance_id, storage.handoffId),
+        ).bind(claim.instance_id, storage.handoffId),
+      ]
+      : []),
   ]);
 
   logEvent("instance_claim_consumed", {
@@ -307,17 +348,18 @@ export async function pollInstanceClaim(
 
   return json({
     status: "connected",
-    credential_handoff_id: storage.handoffId,
+    storage_origin: claim.storage_origin,
+    credential_handoff_id: storage?.handoffId,
     credential_version: 1,
     instance_token: token,
     instance_id: claim.instance_id,
     fleet_id: claim.fleet_id,
     environment_id: claim.environment_id,
-    bucket: storage.bucket,
-    endpoint: storage.endpoint,
-    region: storage.region,
-    access_key_id: storage.accessKeyId,
-    secret_access_key: storage.secretAccessKey,
+    bucket: storage?.bucket ?? claim.requested_bucket,
+    endpoint: storage?.endpoint ?? claim.requested_endpoint,
+    region: storage?.region ?? claim.requested_region,
+    access_key_id: storage?.accessKeyId,
+    secret_access_key: storage?.secretAccessKey,
   });
 }
 
@@ -328,6 +370,7 @@ export async function browserClaim(
   if (!code || code.length > 100) return null;
   const row = await env.DB.prepare(
     `SELECT instance_id, instance_name, requested_environment, version, platform,
+            storage_origin, requested_bucket, requested_endpoint, requested_region,
             status, expires_at
        FROM instance_claims
       WHERE browser_code_hash = ?`,
@@ -337,6 +380,10 @@ export async function browserClaim(
     requested_environment: string;
     version: string | null;
     platform: string | null;
+    storage_origin: "managed_r2" | "byo";
+    requested_bucket: string | null;
+    requested_endpoint: string | null;
+    requested_region: string | null;
     status: "pending" | "approved" | "consumed";
     expires_at: number;
   }>();
@@ -348,6 +395,10 @@ export async function browserClaim(
     requestedEnvironment: row.requested_environment,
     version: row.version,
     platform: row.platform,
+    storageOrigin: row.storage_origin,
+    bucket: row.requested_bucket,
+    endpoint: row.requested_endpoint,
+    region: row.requested_region,
     status: row.status,
     expiresAt: row.expires_at,
   };
@@ -359,16 +410,6 @@ export async function approveInstanceClaim(
   user: SessionUser,
 ): Promise<Response> {
   if (!sameOrigin(request)) return new Response("Invalid request origin.", { status: 403 });
-  if (!managedStorageAllowed(user, env.MANAGED_STORAGE_ALLOWLIST)) {
-    logEvent("managed_storage_allowlist_denied", {
-      user_id: user.id,
-      email: user.email,
-    });
-    return new Response(
-      "Managed storage is currently an invited alpha. This account is not enabled yet.",
-      { status: 403 },
-    );
-  }
 
   const form = await request.formData();
   const browserCode = stringValue(form.get("code"), 100);
@@ -379,7 +420,8 @@ export async function approveInstanceClaim(
 
   const now = Date.now();
   const claim = await env.DB.prepare(
-    `SELECT id, instance_id, status, expires_at
+    `SELECT id, instance_id, status, expires_at, storage_origin,
+            requested_bucket, requested_endpoint, requested_region
        FROM instance_claims
       WHERE browser_code_hash = ?`,
   ).bind(await sha256(browserCode)).first<{
@@ -387,38 +429,108 @@ export async function approveInstanceClaim(
     instance_id: string;
     status: string;
     expires_at: number;
+    storage_origin: "managed_r2" | "byo";
+    requested_bucket: string | null;
+    requested_endpoint: string | null;
+    requested_region: string | null;
   }>();
   if (!claim) return new Response("Activation link not found.", { status: 404 });
   if (claim.expires_at <= now) return new Response("Activation link expired.", { status: 410 });
   if (claim.status !== "pending") {
     return Response.redirect(new URL("/control?connected=1", request.url).toString(), 303);
   }
+  const existingFleet = await env.DB.prepare(
+    `SELECT storage_origin, bucket_name, bucket_endpoint, bucket_region
+       FROM fleets WHERE owner_user_id = ?`,
+  ).bind(user.id).first<{
+    storage_origin: "managed_r2" | "byo";
+    bucket_name: string | null;
+    bucket_endpoint: string | null;
+    bucket_region: string | null;
+  }>();
   if (
-    !await admitManagedStorageBeta(
-      env.DB,
-      user.id,
-      env.MANAGED_STORAGE_BETA_MAX_FLEETS,
-      now,
-    )
+    existingFleet &&
+    (existingFleet.storage_origin !== claim.storage_origin ||
+      (claim.storage_origin === "byo" &&
+        (existingFleet.bucket_name !== claim.requested_bucket ||
+          existingFleet.bucket_endpoint !== claim.requested_endpoint ||
+          existingFleet.bucket_region !== claim.requested_region)))
   ) {
-    logEvent("managed_storage_beta_capacity_reached", {
-      user_id: user.id,
-    });
     return new Response(
-      "The managed-storage beta is currently full. No bucket or credential was created.",
-      { status: 503 },
+      "This account's fleet uses a different storage origin or bucket. Storage migration must be explicit.",
+      { status: 409 },
     );
+  }
+  if (claim.storage_origin === "managed_r2") {
+    if (!managedStorageAllowed(user, env.MANAGED_STORAGE_ALLOWLIST)) {
+      logEvent("managed_storage_allowlist_denied", {
+        user_id: user.id,
+        email: user.email,
+      });
+      return new Response(
+        "Managed storage is currently an invited alpha. Use a BYO bucket or request access.",
+        { status: 403 },
+      );
+    }
+    if (
+      !await admitManagedStorageBeta(
+        env.DB,
+        user.id,
+        env.MANAGED_STORAGE_BETA_MAX_FLEETS,
+        now,
+      )
+    ) {
+      logEvent("managed_storage_beta_capacity_reached", {
+        user_id: user.id,
+      });
+      return new Response(
+        "The managed-storage beta is currently full. No bucket or credential was created.",
+        { status: 503 },
+      );
+    }
   }
 
   const defaultName = user.name ? `${user.name}'s fleet` : "My fleet";
   await env.DB.prepare(
-    `INSERT OR IGNORE INTO fleets (id, owner_user_id, name, created_at)
-     VALUES (?, ?, ?, ?)`,
-  ).bind(crypto.randomUUID(), user.id, defaultName, now).run();
+    `INSERT OR IGNORE INTO fleets (
+       id, owner_user_id, name, created_at, storage_origin, storage_status,
+       bucket_name, bucket_endpoint, bucket_region, provisioned_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(
+    crypto.randomUUID(),
+    user.id,
+    defaultName,
+    now,
+    claim.storage_origin,
+    claim.storage_origin === "byo" ? "ready" : "pending",
+    claim.requested_bucket,
+    claim.requested_endpoint,
+    claim.requested_region,
+    claim.storage_origin === "byo" ? now : null,
+  ).run();
   const fleet = await env.DB.prepare(
-    "SELECT id FROM fleets WHERE owner_user_id = ?",
-  ).bind(user.id).first<{ id: string }>();
+    `SELECT id, storage_origin, bucket_name, bucket_endpoint, bucket_region
+       FROM fleets WHERE owner_user_id = ?`,
+  ).bind(user.id).first<{
+    id: string;
+    storage_origin: "managed_r2" | "byo";
+    bucket_name: string | null;
+    bucket_endpoint: string | null;
+    bucket_region: string | null;
+  }>();
   if (!fleet) throw new Error(`Could not create fleet for user ${user.id}`);
+  if (
+    fleet.storage_origin !== claim.storage_origin ||
+    (claim.storage_origin === "byo" &&
+      (fleet.bucket_name !== claim.requested_bucket ||
+        fleet.bucket_endpoint !== claim.requested_endpoint ||
+        fleet.bucket_region !== claim.requested_region))
+  ) {
+    return new Response(
+      "This account's fleet uses a different storage origin or bucket. Storage migration must be explicit.",
+      { status: 409 },
+    );
+  }
 
   await env.DB.prepare(
     `INSERT OR IGNORE INTO environments (id, fleet_id, slug, created_at)
@@ -460,14 +572,16 @@ export async function approveInstanceClaim(
   // agent poll repeats this deterministic operation, so a Worker failure or
   // browser retry cannot create a second live credential. The secret remains
   // staged in the isolated provisioner until celld asks for it.
-  try {
-    await provisionManagedStorage(env, fleet.id, claim.instance_id);
-  } catch {
-    logEvent("managed_storage_provisioning_deferred", {
-      claim_id: claim.id,
-      instance_id: claim.instance_id,
-      fleet_id: fleet.id,
-    });
+  if (claim.storage_origin === "managed_r2") {
+    try {
+      await provisionManagedStorage(env, fleet.id, claim.instance_id);
+    } catch {
+      logEvent("managed_storage_provisioning_deferred", {
+        claim_id: claim.id,
+        instance_id: claim.instance_id,
+        fleet_id: fleet.id,
+      });
+    }
   }
   return Response.redirect(new URL("/control?connected=1", request.url).toString(), 303);
 }
@@ -482,6 +596,7 @@ export async function cleanupAbandonedProvisioning(
     `SELECT id, fleet_id, instance_id
        FROM instance_claims
       WHERE status = 'approved'
+        AND storage_origin = 'managed_r2'
         AND fleet_id IS NOT NULL
         AND approved_at <= ?
         AND credential_delivery_started_at IS NULL
@@ -613,12 +728,14 @@ export function managedStorageBetaLimit(value: string | undefined): number {
 
 export async function fleetForUser(env: Env, userId: string): Promise<FleetSummary | null> {
   const fleet = await env.DB.prepare(
-    `SELECT id, name, api_token_version, storage_status, bucket_name, bucket_endpoint
+    `SELECT id, name, api_token_version, storage_origin, storage_status,
+            bucket_name, bucket_endpoint
        FROM fleets WHERE owner_user_id = ?`,
   ).bind(userId).first<{
     id: string;
     name: string;
     api_token_version: number;
+    storage_origin: "managed_r2" | "byo";
     storage_status: string;
     bucket_name: string | null;
     bucket_endpoint: string | null;
@@ -673,6 +790,7 @@ export async function fleetForUser(env: Env, userId: string): Promise<FleetSumma
     name: fleet.name,
     apiTokenVersion: fleet.api_token_version,
     storage: {
+      origin: fleet.storage_origin,
       status: fleet.storage_status,
       bucket: fleet.bucket_name,
       endpoint: fleet.bucket_endpoint,
@@ -771,6 +889,57 @@ function stringValue(value: unknown, maxLength: number): string | null {
 function optionalString(value: unknown, maxLength: number): string | null {
   if (value === undefined || value === null || value === "") return null;
   return stringValue(value, maxLength);
+}
+
+function requestedStorage(body: CreateClaimBody): RequestedStorage | null {
+  if (
+    body.access_key_id !== undefined || body.secret_access_key !== undefined ||
+    body.session_token !== undefined
+  ) {
+    return null;
+  }
+  const origin = body.storage_origin === undefined ? "managed_r2" : body.storage_origin;
+  if (origin === "managed_r2") {
+    if (
+      body.bucket !== undefined || body.endpoint !== undefined ||
+      body.region !== undefined
+    ) {
+      return null;
+    }
+    return {
+      origin: "managed_r2",
+      bucket: null,
+      endpoint: null,
+      region: null,
+    };
+  }
+  if (origin !== "byo") return null;
+
+  const bucket = stringValue(body.bucket, 255);
+  const endpoint = optionalString(body.endpoint, 500);
+  const region = stringValue(body.region, 100);
+  if (
+    !bucket || bucket.includes("/") || bucket.includes("?") ||
+    bucket.includes("#") || /\s/.test(bucket) ||
+    !region || !/^[A-Za-z0-9-]+$/.test(region)
+  ) {
+    return null;
+  }
+  if (endpoint !== null) {
+    try {
+      const url = new URL(endpoint);
+      if (
+        !["http:", "https:"].includes(url.protocol) || !url.hostname ||
+        url.username || url.password ||
+        url.search || url.hash
+      ) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return { origin: "byo", bucket, endpoint, region };
 }
 
 function sameOrigin(request: Request): boolean {

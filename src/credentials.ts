@@ -34,6 +34,10 @@ interface CredentialRow {
   last_credential_handoff_id: string | null;
 }
 
+interface InstallationCredentialRow extends CredentialRow {
+  storage_origin: "managed_r2" | "byo";
+}
+
 interface RotatedTokenPayload {
   kind: "instance";
   exp: number;
@@ -335,7 +339,7 @@ export async function revokeAgentInstallation(
 
 async function revokeCredentialRow(
   env: Env,
-  row: CredentialRow,
+  row: InstallationCredentialRow,
   actorUserId: string | null,
 ): Promise<void> {
   const credentialIds = [
@@ -346,20 +350,22 @@ async function revokeCredentialRow(
     ),
   ];
   try {
-    await cancelManagedStorageRotation(
-      env,
-      row.rotation_operation_id ?? provisioningOperationId(row.fleet_id, row.id),
-      row.fleet_id,
-      row.id,
-    );
-    for (const [index, credentialId] of credentialIds.entries()) {
-      await revokeManagedStorageCredential(
+    if (row.storage_origin === "managed_r2") {
+      await cancelManagedStorageRotation(
         env,
-        revocationOperationId(row.id, row.credential_version, index),
+        row.rotation_operation_id ?? provisioningOperationId(row.fleet_id, row.id),
         row.fleet_id,
         row.id,
-        credentialId,
       );
+      for (const [index, credentialId] of credentialIds.entries()) {
+        await revokeManagedStorageCredential(
+          env,
+          revocationOperationId(row.id, row.credential_version, index),
+          row.fleet_id,
+          row.id,
+          credentialId,
+        );
+      }
     }
   } catch (error) {
     await recordCredentialError(env, row.id, error);
@@ -554,7 +560,7 @@ function credentialForUser(
   env: Env,
   userId: string,
   installationId: string,
-): Promise<CredentialRow | null> {
+): Promise<InstallationCredentialRow | null> {
   return env.DB.prepare(
     `SELECT instances.id, instances.fleet_id, instances.environment_id,
             instances.credential_id, instances.credential_status,
@@ -562,22 +568,29 @@ function credentialForUser(
             instances.pending_token_hash, instances.rotation_operation_id,
             instances.rotation_started_at, instances.rotation_delivered_at,
             instances.rotation_cleanup_started_at,
-            instances.last_credential_handoff_id
+            instances.last_credential_handoff_id, fleets.storage_origin
        FROM instances
        JOIN fleets ON fleets.id = instances.fleet_id
       WHERE instances.id = ? AND fleets.owner_user_id = ?`,
-  ).bind(installationId, userId).first<CredentialRow>();
+  ).bind(installationId, userId).first<InstallationCredentialRow>();
 }
 
-function credentialById(env: Env, installationId: string): Promise<CredentialRow | null> {
+function credentialById(
+  env: Env,
+  installationId: string,
+): Promise<InstallationCredentialRow | null> {
   return env.DB.prepare(
-    `SELECT id, fleet_id, environment_id, credential_id, credential_status,
-            credential_version, pending_credential_id, pending_token_hash,
-            rotation_operation_id, rotation_started_at,
-            rotation_delivered_at, rotation_cleanup_started_at,
-            last_credential_handoff_id
-       FROM instances WHERE id = ?`,
-  ).bind(installationId).first<CredentialRow>();
+    `SELECT instances.id, instances.fleet_id, instances.environment_id,
+            instances.credential_id, instances.credential_status,
+            instances.credential_version, instances.pending_credential_id,
+            instances.pending_token_hash, instances.rotation_operation_id,
+            instances.rotation_started_at, instances.rotation_delivered_at,
+            instances.rotation_cleanup_started_at,
+            instances.last_credential_handoff_id, fleets.storage_origin
+       FROM instances
+       JOIN fleets ON fleets.id = instances.fleet_id
+      WHERE instances.id = ?`,
+  ).bind(installationId).first<InstallationCredentialRow>();
 }
 
 function rotationOperationId(

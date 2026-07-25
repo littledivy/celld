@@ -118,7 +118,7 @@ export async function changeManagedStorageContainment(
                  AND managed_storage_exports.status = 'acknowledged'
             ) AS export_acknowledged
        FROM fleets
-      WHERE id = ?`,
+      WHERE id = ? AND storage_origin = 'managed_r2'`,
   ).bind(fleetId).first<{
     storage_status: string;
     storage_containment_status: string;

@@ -510,7 +510,8 @@ export async function ingestRecentR2Usage(
   const fleetRows = await env.DB.prepare(
     `SELECT id, bucket_name
        FROM fleets
-      WHERE storage_status = 'ready' AND bucket_name IS NOT NULL`,
+      WHERE storage_origin = 'managed_r2'
+        AND storage_status = 'ready' AND bucket_name IS NOT NULL`,
   ).all<FleetBucketRow>();
   const fleetBuckets = new Map(
     (fleetRows.results ?? []).map((row) => [row.id, row.bucket_name]),

@@ -10,6 +10,7 @@ const EXPORT_PRINCIPAL_ID = "storage_export";
 
 interface FleetStorageRow {
   id: string;
+  storage_origin: "managed_r2" | "byo";
   bucket_name: string;
   bucket_endpoint: string;
   storage_status: string;
@@ -78,11 +79,16 @@ export async function startManagedStorageExport(
   }
 
   const fleet = await env.DB.prepare(
-    `SELECT id, bucket_name, bucket_endpoint, storage_status
+    `SELECT id, storage_origin, bucket_name, bucket_endpoint, storage_status
        FROM fleets
       WHERE id = ? AND owner_user_id = ?`,
   ).bind(fleetId, user.id).first<FleetStorageRow>();
   if (!fleet) return new Response("Fleet not found.", { status: 404 });
+  if (fleet.storage_origin !== "managed_r2") {
+    return new Response("BYO buckets are exported with customer-owned credentials.", {
+      status: 409,
+    });
+  }
   if (
     !fleet.bucket_name ||
     !fleet.bucket_endpoint ||

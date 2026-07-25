@@ -3072,3 +3072,16 @@
   lazy-corpus tests, and all three 300,000-case simulator sets with zero
   violations. Release builds correctly skipped because unchanged public
   `c2f051f` was already on `edge`.
+- 2026-07-25 (CMCP + BYO storage vertical slice) Added descriptor-only managed
+  enrollment for customer-owned S3-compatible buckets. `celld --bucket` keeps
+  CMCP management enabled while selecting the standard AWS credential chain;
+  `--no-control-plane` remains the explicit standalone escape path. CMCP stores
+  bucket/endpoint/region but rejects secret-shaped claim fields, never invokes
+  the R2 provisioner, and never returns a storage credential handoff. The local
+  installation record stores the CMCP token and descriptor without bucket
+  secrets. A process test enrolls through CMCP, serves directly from the BYO
+  bucket, then performs a bare cached restart and serves with CMCP unavailable.
+  Fleet target/origin changes are explicit migration work, not enrollment side
+  effects. Dashboard, revocation, metering, export, suspension, containment,
+  and rotation paths distinguish customer-owned storage. See
+  [[cmcp-byo-storage]]. The trusted release gate is still pending.

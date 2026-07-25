@@ -4,9 +4,9 @@ Deno.env.set("NO_COLOR", "1");
 
 const binary = Deno.args[0];
 const selectedSuite = Deno.args[1] ?? "all";
-if (!binary || !["all", "workerd"].includes(selectedSuite)) {
+if (!binary || !["all", "workerd", "byo"].includes(selectedSuite)) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo]",
   );
 }
 
@@ -664,6 +664,153 @@ async function freshEnrollmentAndExpiredClaims(): Promise<void> {
       [],
       [connectedControl, expiredControl],
       [connectedDirectory, expiredDirectory],
+    );
+  }
+}
+
+async function byoEnrollmentColdStartsWithoutControlPlane(): Promise<void> {
+  const expectedBody = `cmcp-byo-${crypto.randomUUID()}`;
+  const bucket = managedBucket(`export default {
+    fetch() { return new Response(${JSON.stringify(expectedBody)}); }
+  };`);
+  const bucketEndpoint = origin(bucket.server);
+  const configDirectory = await Deno.makeTempDir({ prefix: "cells-byo-enrollment-" });
+  const runtimeDirectory = await Deno.makeTempDir({ prefix: "cells-byo-runtime-" });
+  const requests: Array<{ pathname: string; body: Record<string, unknown> }> = [];
+  const control = localServer(async (request) => {
+    const pathname = new URL(request.url).pathname;
+    const body = await request.json().catch(() => ({})) as Record<string, unknown>;
+    requests.push({ pathname, body });
+    if (pathname === "/api/instances/claims") {
+      assert.deepEqual(
+        {
+          storage_origin: body.storage_origin,
+          bucket: body.bucket,
+          endpoint: body.endpoint,
+          region: body.region,
+          access_key_id: body.access_key_id,
+          secret_access_key: body.secret_access_key,
+          session_token: body.session_token,
+        },
+        {
+          storage_origin: "byo",
+          bucket: "managed-test",
+          endpoint: bucketEndpoint,
+          region: "auto",
+          access_key_id: undefined,
+          secret_access_key: undefined,
+          session_token: undefined,
+        },
+      );
+      return Response.json({
+        device_code: "byo-device-code",
+        verification_uri_complete: "https://celld.dev/control/auth/byo",
+        expires_in: 10,
+        interval: 1,
+      });
+    }
+    if (pathname === "/api/instances/claims/token") {
+      assert.deepEqual(body, { device_code: "byo-device-code" });
+      return Response.json({
+        status: "connected",
+        storage_origin: "byo",
+        credential_version: 1,
+        instance_token: "byo-control-token",
+        fleet_id: "fleet-byo",
+        environment_id: "environment-byo",
+        bucket: "managed-test",
+        endpoint: bucketEndpoint,
+        region: "auto",
+        script_name: "hello",
+      });
+    }
+    return Response.json({ error: "control_unavailable" }, { status: 503 });
+  });
+  const port = availableLoopbackPort();
+  const commonEnvironment = {
+    CELLD_CONFIG_DIR: configDirectory,
+    TMPDIR: runtimeDirectory,
+    CELLD_CONTROL_URL: origin(control),
+    LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
+    CELLS_WORKERS: "1",
+    CELLS_TTL_MS: "1000",
+    CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+    AWS_ACCESS_KEY_ID: "byo-access-key",
+    AWS_SECRET_ACCESS_KEY: "byo-storage-secret",
+    AWS_EC2_METADATA_DISABLED: "true",
+    RUST_LOG: "error",
+  };
+  let child: Deno.ChildProcess | null = null;
+  try {
+    child = new Deno.Command(binary, {
+      args: [
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        bucketEndpoint,
+        "--region",
+        "auto",
+        "--script",
+        "hello",
+        "--listen",
+        `127.0.0.1:${port}`,
+      ],
+      env: {
+        ...commonEnvironment,
+        CELLS_NODE: "cmcp-byo-enrollment",
+      },
+      stdout: "null",
+      stderr: "piped",
+    }).spawn();
+    await waitForBody(port, expectedBody);
+    child.kill("SIGTERM");
+    await child.status;
+    child = null;
+
+    const savedText = await Deno.readTextFile(`${configDirectory}/cloud.json`);
+    const saved = JSON.parse(savedText);
+    assert.equal(saved.installation_token, "byo-control-token");
+    assert.equal(saved.storage, null);
+    assert.deepEqual(saved.byo_storage, {
+      bucket: "managed-test",
+      endpoint: bucketEndpoint,
+      region: "auto",
+    });
+    assert.doesNotMatch(savedText, /byo-access-key|byo-storage-secret/);
+    assert.equal(
+      requests.some((request) => request.pathname === "/api/agent/credentials/ack"),
+      false,
+    );
+
+    await control.shutdown();
+    const enrollmentRequests = requests.filter((request) =>
+      request.pathname.startsWith("/api/instances/claims")
+    ).length;
+    child = new Deno.Command(binary, {
+      args: [
+        "--script",
+        "hello",
+        "--listen",
+        `127.0.0.1:${port}`,
+      ],
+      env: {
+        ...commonEnvironment,
+        CELLS_NODE: "cmcp-byo-offline-restart",
+      },
+      stdout: "null",
+      stderr: "piped",
+    }).spawn();
+    await waitForBody(port, expectedBody);
+    assert.equal(
+      requests.filter((request) => request.pathname.startsWith("/api/instances/claims")).length,
+      enrollmentRequests,
+      "cached CMCP+BYO restart must not require a new claim",
+    );
+  } finally {
+    await stop(
+      child ? [child] : [],
+      [control, bucket.server],
+      [configDirectory, runtimeDirectory],
     );
   }
 }
@@ -4338,18 +4485,23 @@ async function lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes(): Promise<void
   }
 }
 
-if (selectedSuite === "all") {
+if (selectedSuite === "byo") {
+  await byoEnrollmentColdStartsWithoutControlPlane();
+} else if (selectedSuite === "all") {
   await standaloneNeverContactsControlPlane();
   await litestreamDiesAfterSigkill();
   await invalidLitestreamBinaryFailsBeforeServing();
   await replicationProcessExitSelfFences();
   await freshEnrollmentAndExpiredClaims();
+  await byoEnrollmentColdStartsWithoutControlPlane();
   await simultaneousFirstEnrollment();
   await secondMachineEnrollment();
   await credentialLifecycleCommands();
   await sameWorkerServesAcrossRuntimeModes();
 }
-await workerdCompatibilityRunsAcrossRuntimeModes();
+if (selectedSuite !== "byo") {
+  await workerdCompatibilityRunsAcrossRuntimeModes();
+}
 if (selectedSuite === "all") {
   await managedStartupFailureStatesAreSpecific();
   await revokedControlCredentialDoesNotStopServing();

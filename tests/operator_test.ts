@@ -78,6 +78,7 @@ Deno.test("operator summary aggregates delayed provider observations without sec
     assert.deepEqual(summary.fleetControls, [{
       id: "fleet-one",
       name: "First fleet",
+      storageOrigin: "managed_r2",
       storageStatus: "ready",
       suspensionReason: null,
       storagePolicyVersion: 0,
@@ -93,6 +94,7 @@ Deno.test("operator summary aggregates delayed provider observations without sec
     }, {
       id: "fleet-two",
       name: "Second fleet",
+      storageOrigin: "managed_r2",
       storageStatus: "failed",
       suspensionReason: null,
       storagePolicyVersion: 0,
@@ -848,6 +850,7 @@ async function testDatabase(): Promise<Miniflare> {
       "0013_managed_storage_containment.sql",
       "0014_lazy_lease_shadow_triage.sql",
       "0015_product_funnel.sql",
+      "0016_byo_storage.sql",
     ]
   ) {
     const sql = await Deno.readTextFile(

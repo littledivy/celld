@@ -147,6 +147,7 @@ Deno.test("successful credential handoff records enrollment out of band", async 
       "0006_credential_lifecycle.sql",
       "0010_r2_usage_alerts.sql",
       "0015_product_funnel.sql",
+      "0016_byo_storage.sql",
     ]);
     const deviceCode = "funnel-device-code";
     await db.batch([
@@ -269,7 +270,7 @@ async function databaseWithFunnel(): Promise<Miniflare> {
     `INSERT INTO fleets (id, owner_user_id, name, created_at)
      VALUES ('fleet-funnel', 'user-funnel', 'Funnel fleet', 1)`,
   ).run();
-  await applyMigrations(db, ["0015_product_funnel.sql"]);
+  await applyMigrations(db, ["0015_product_funnel.sql", "0016_byo_storage.sql"]);
   return miniflare;
 }
 

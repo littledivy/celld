@@ -625,6 +625,15 @@ Turn the architectural boundary into an executable contract.
 - [ ] Run the same ownership, fencing, alarms, replication, crash recovery,
   WebSocket, and Workerd-derived compatibility suites against both storage
   origins.
+  - [x] Add the CMCP + BYO enrollment and cached-offline-start vertical slice.
+    `celld --bucket` keeps CMCP enabled but uses the standard AWS credential
+    chain; the claim contains only bucket/endpoint/region. The private API
+    never calls the provisioner or returns storage secrets, and a real process
+    serves the same Worker after a bare restart with CMCP unavailable. Target
+    and origin changes fail explicitly. Managed-R2 metering, export,
+    suspension, containment, and provider credential controls reject BYO
+    fleets. See [[cmcp-byo-storage]]. Full semantic parameterization remains
+    open.
   - [x] Basic acquisition, one committed alarm-handler update, and a regular
     Durable Object WebSocket echo now run in the shared three-mode process
     fixture. This is a vertical slice, not a substitute for parameterizing the
@@ -1327,6 +1336,11 @@ Sell managed storage only after its accounting and exit semantics are clear.
 
 - [ ] Offer both Managed Control Plane + BYO bucket and Managed Control Plane +
   managed R2.
+  - [x] Implement the CMCP + BYO product path through CLI mode selection,
+    descriptor-only enrollment, local credential resolution, dashboard
+    labeling, control-token-only revocation, and cached offline restart.
+    Managed R2 remains the argument-free default. This parent stays open until
+    the trusted release gate deploys the migration/API/runtime together.
 - [ ] Publish a versioned Cells rate card and included allowance rather than
   attempting exact Cloudflare invoice pass-through.
 - [ ] Bill average Standard GB-month, Class A operations, Class B operations,

@@ -45,7 +45,8 @@ export async function provisionManagedStorage(
               provisioning_operation_id = COALESCE(provisioning_operation_id, ?),
               provisioning_attempts = provisioning_attempts + 1,
               provisioning_error = NULL
-        WHERE id = ? AND storage_status != 'suspended'`,
+        WHERE id = ? AND storage_origin = 'managed_r2'
+          AND storage_status != 'suspended'`,
     ).bind(operationId, fleetId),
     env.DB.prepare(
       `INSERT INTO provisioning_attempts (
@@ -53,7 +54,8 @@ export async function provisionManagedStorage(
        )
        SELECT ?, id, NULL, ?, 'started', ?
          FROM fleets
-        WHERE id = ? AND storage_status != 'suspended'
+        WHERE id = ? AND storage_origin = 'managed_r2'
+          AND storage_status != 'suspended'
        ON CONFLICT(operation_id) DO UPDATE SET
          status = 'started', error = NULL, completed_at = NULL`,
     ).bind(crypto.randomUUID(), operationId, now, fleetId),

@@ -20,6 +20,7 @@ export interface OperatorUsageAlert {
 export interface OperatorFleetControl {
   id: string;
   name: string;
+  storageOrigin: "managed_r2" | "byo";
   storageStatus: string;
   suspensionReason: string | null;
   storagePolicyVersion: number;
@@ -155,10 +156,14 @@ export async function readOperatorSummary(
       `SELECT
          (SELECT COUNT(*) FROM managed_storage_beta_admissions) AS admissions,
          (SELECT COUNT(*) FROM fleets) AS fleets,
-         (SELECT COUNT(*) FROM fleets WHERE bucket_name IS NOT NULL) AS buckets,
-         (SELECT COUNT(*) FROM fleets WHERE storage_status = 'ready') AS ready_buckets,
-         (SELECT COUNT(*) FROM fleets WHERE storage_status = 'suspended') AS suspended_buckets,
-         (SELECT COUNT(*) FROM fleets WHERE storage_status = 'failed') AS failed_provisioning,
+         (SELECT COUNT(*) FROM fleets
+           WHERE storage_origin = 'managed_r2' AND bucket_name IS NOT NULL) AS buckets,
+         (SELECT COUNT(*) FROM fleets
+           WHERE storage_origin = 'managed_r2' AND storage_status = 'ready') AS ready_buckets,
+         (SELECT COUNT(*) FROM fleets
+           WHERE storage_origin = 'managed_r2' AND storage_status = 'suspended') AS suspended_buckets,
+         (SELECT COUNT(*) FROM fleets
+           WHERE storage_origin = 'managed_r2' AND storage_status = 'failed') AS failed_provisioning,
          (SELECT COALESCE(SUM(
              CASE
                WHEN credential_status IN ('active', 'rotating')
@@ -213,7 +218,7 @@ export async function readOperatorSummary(
       last_observed_at: number;
     }>(),
     db.prepare(
-      `SELECT fleets.id, fleets.name, fleets.storage_status,
+      `SELECT fleets.id, fleets.name, fleets.storage_origin, fleets.storage_status,
               fleets.storage_suspension_reason, fleets.storage_policy_version,
               fleets.storage_containment_status, fleets.storage_containment_id,
               COALESCE(containment.credential_count, 0) AS containment_credential_count,
@@ -258,6 +263,7 @@ export async function readOperatorSummary(
     ).all<{
       id: string;
       name: string;
+      storage_origin: "managed_r2" | "byo";
       storage_status: string;
       storage_suspension_reason: string | null;
       storage_policy_version: number;
@@ -374,6 +380,7 @@ export async function readOperatorSummary(
     fleetControls: (fleetControls.results ?? []).map((fleet) => ({
       id: fleet.id,
       name: fleet.name,
+      storageOrigin: fleet.storage_origin,
       storageStatus: fleet.storage_status,
       suspensionReason: fleet.storage_suspension_reason,
       storagePolicyVersion: count(fleet.storage_policy_version, "storage policy version"),
@@ -677,17 +684,23 @@ export async function changeManagedStorageSuspension(
   }
 
   const fleet = await env.DB.prepare(
-    `SELECT storage_status, bucket_name, storage_suspension_reason,
+    `SELECT storage_origin, storage_status, bucket_name, storage_suspension_reason,
             storage_containment_status
        FROM fleets
       WHERE id = ?`,
   ).bind(fleetId).first<{
+    storage_origin: "managed_r2" | "byo";
     storage_status: string;
     bucket_name: string | null;
     storage_suspension_reason: string | null;
     storage_containment_status: string;
   }>();
   if (!fleet) return new Response("Fleet not found.", { status: 404 });
+  if (fleet.storage_origin !== "managed_r2") {
+    return new Response("BYO storage policy is controlled by the bucket owner.", {
+      status: 409,
+    });
+  }
 
   if (action === "suspend") {
     if (fleet.storage_status === "suspended") {
@@ -713,6 +726,7 @@ export async function changeManagedStorageSuspension(
                 storage_suspension_reason = ?,
                 storage_policy_version = storage_policy_version + 1
           WHERE id = ?
+            AND storage_origin = 'managed_r2'
             AND storage_status = 'ready'
             AND bucket_name IS NOT NULL
             AND NOT EXISTS (
@@ -793,7 +807,8 @@ export async function changeManagedStorageSuspension(
               storage_suspended_at = NULL,
               storage_suspension_reason = NULL,
               storage_policy_version = storage_policy_version + 1
-        WHERE id = ? AND storage_status = 'suspended' AND bucket_name IS NOT NULL
+        WHERE id = ? AND storage_origin = 'managed_r2'
+          AND storage_status = 'suspended' AND bucket_name IS NOT NULL
           AND storage_containment_status = 'none'`,
     ).bind(fleetId),
     env.DB.prepare(

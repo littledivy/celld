@@ -151,6 +151,14 @@ export function operatorPage(user: SessionUser, summary: OperatorSummary): strin
       </div>`).join("")
     : "";
   const fleetControls = summary.fleetControls.map((fleet) => {
+    if (fleet.storageOrigin === "byo") {
+      return `<div class="installation-card">
+        <div><strong>${escapeHtml(fleet.name)}</strong>
+          <small>BYO bucket · customer-controlled storage policy and credentials</small></div>
+        <p class="hint">CMCP managed-storage suspension, containment, export, and provider
+          credential controls do not apply.</p>
+      </div>`;
+    }
     const busy = fleet.provisioningInProgress || fleet.rotationInProgress;
     const status = fleet.storageStatus === "suspended"
       ? `soft-suspended · ${fleet.suspensionReason ?? "reason unavailable"}`
@@ -452,13 +460,18 @@ export function connectPage(
     );
   }
   if (claim.status === "approved") {
+    const managed = claim.storageOrigin === "managed_r2";
     return shell(
       "Installation provisioning · Managed Control Plane",
       user,
       messageCard(
         "PROVISIONING",
-        "Fleet selected. Managed storage and the installation credential are being prepared.",
-        "Keep celld running. This page will update when the installation has received its credentials.",
+        managed
+          ? "Fleet selected. Managed storage and the installation credential are being prepared."
+          : "Fleet selected. The installation is being connected to your BYO bucket.",
+        managed
+          ? "Keep celld running. This page will update when the installation has received its credentials."
+          : "Keep celld running. Bucket credentials stay on your machine and come from the standard AWS credential chain.",
         `<a class="button" href="${browserClaimPath(claim.browserCode)}">Check status</a>
          <script>setTimeout(() => location.reload(), 2000)</script>`,
       ),
@@ -470,6 +483,11 @@ export function connectPage(
       <div><dt>Installation</dt><dd>${escapeHtml(claim.instanceName ?? claim.instanceId)}</dd></div>
       ${claim.platform ? `<div><dt>Platform</dt><dd>${escapeHtml(claim.platform)}</dd></div>` : ""}
       ${claim.version ? `<div><dt>Version</dt><dd>${escapeHtml(claim.version)}</dd></div>` : ""}
+      <div><dt>Storage</dt><dd>${
+    claim.storageOrigin === "byo"
+      ? `BYO bucket · <code>s3://${escapeHtml(claim.bucket ?? "")}</code>`
+      : "Managed R2"
+  }</dd></div>
     </dl>`;
   const action = user
     ? `<form method="post" action="${browserClaimPath(claim.browserCode)}">
@@ -616,7 +634,11 @@ function fleetView(
   return `<div class="stack">
     ${
     connected
-      ? `<div class="notice">Installation approved. Managed storage is provisioning; the terminal will continue when enrollment is complete.</div>`
+      ? `<div class="notice">Installation approved. ${
+        fleet.storage.origin === "byo"
+          ? "The terminal will validate your customer-owned bucket and continue."
+          : "Managed storage is provisioning; the terminal will continue when enrollment is complete."
+      }</div>`
       : ""
   }
     <section class="fleet-head">
@@ -657,8 +679,12 @@ function fleetOverview(fleet: FleetSummary): string {
     </dl>
     <ol class="steps compact-steps">
       <li><strong>Fleet selected</strong><span>Complete</span></li>
-      <li><strong>R2 bucket</strong><span>${
-    escapeHtml(fleet.storage.status === "ready" ? "Provisioned" : fleet.storage.status)
+      <li><strong>${fleet.storage.origin === "byo" ? "BYO bucket" : "R2 bucket"}</strong><span>${
+    escapeHtml(
+      fleet.storage.status === "ready"
+        ? (fleet.storage.origin === "byo" ? "Connected" : "Provisioned")
+        : fleet.storage.status,
+    )
   }</span></li>
       <li><strong>Installation</strong><span>${
     fleet.environments.some((environment) => environment.instances.length)
@@ -799,7 +825,13 @@ function deploymentsView(fleet: FleetSummary): string {
 }
 
 function storageView(fleet: FleetSummary): string {
-  const usage = fleet.usage
+  const byo = fleet.storage.origin === "byo";
+  const usage = byo
+    ? `<h2 class="subhead">Usage</h2>
+      <p class="empty">Usage is measured and billed by your bucket provider.</p>
+      <p class="hint">CMCP does not receive your storage credentials and cannot infer authoritative
+        bucket usage from the control connection.</p>`
+    : fleet.usage
     ? `<h2 class="subhead">Provider-observed usage</h2>
       <dl class="details">
         <div><dt>Stored data</dt><dd>${
@@ -829,7 +861,7 @@ function storageView(fleet: FleetSummary): string {
       <p class="empty">Awaiting the first complete R2 Analytics window.</p>
       <p class="hint">Usage can lag current bucket activity. Missing analytics never affects
         serving or bucket access.</p>`;
-  const exportAction = fleet.storage.bucket &&
+  const exportAction = !byo && fleet.storage.bucket &&
       (fleet.storage.status === "ready" || fleet.storage.status === "suspended")
     ? `<form method="post" action="/control/storage/export/start" class="credential-action">
         <input type="hidden" name="fleet_id" value="${escapeAttribute(fleet.id)}">
@@ -847,6 +879,7 @@ function storageView(fleet: FleetSummary): string {
     <h2>Fleet bucket</h2>
     <dl class="details">
       <div><dt>Status</dt><dd>${escapeHtml(fleet.storage.status)}</dd></div>
+      <div><dt>Origin</dt><dd>${byo ? "Customer-owned (BYO)" : "Managed R2"}</dd></div>
       <div><dt>Bucket</dt><dd>${
     escapeHtml(fleet.storage.bucket ? `s3://${fleet.storage.bucket}` : "Not provisioned")
   }</dd></div>
@@ -855,19 +888,30 @@ function storageView(fleet: FleetSummary): string {
   }</dd></div>
       <div><dt>Authority</dt><dd>leases, ownership, deployments, and durable cell data</dd></div>
     </dl>
-    <p class="lede">celld talks directly to this bucket. CMCP provisioning and this page can be unavailable without entering the serving path.</p>
+    <p class="lede">celld talks directly to this bucket. ${
+    byo
+      ? "Credentials stay in the standard AWS credential chain on your machine."
+      : "CMCP provisioning and this page can be unavailable without entering the serving path."
+  }</p>
     ${usage}
-    <h2 class="subhead">Allowance</h2>
+    ${
+    byo ? "" : `<h2 class="subhead">Allowance</h2>
     <p class="empty">Private beta · no public allowance or automatic enforcement yet.</p>
     <p class="hint">The dashboard will publish the exact storage, Class A, and Class B allowance
-      before managed storage opens beyond the allowlist.</p>
+      before managed storage opens beyond the allowlist.</p>`
+  }
     <h2 class="subhead">Portability</h2>
-    <p class="lede">Create a temporary bucket-scoped session to copy the open SQLite/LTX data.
+    ${
+    byo
+      ? `<p class="lede">You own the bucket and its provider credentials. CMCP cannot revoke,
+        rotate, or export them.</p>`
+      : `<p class="lede">Create a temporary bucket-scoped session to copy the open SQLite/LTX data.
       The session can read but cannot modify the bucket and expires automatically.</p>
     ${exportAction}
     <p class="hint">Stop every writer or use a confirmed snapshot before copying data. Soft
       provisioning suspension does not freeze the fleet. Live bring-your-own-bucket migration is
-      still planned, and long-lived bucket credentials are never displayed here.</p>
+      still planned, and long-lived bucket credentials are never displayed here.</p>`
+  }
   </section>`;
 }
 
@@ -890,7 +934,7 @@ function installationsView(fleet: FleetSummary): string {
           <div><dt>Node sessions</dt><dd>${activeNodes} connected</dd></div>
           <div><dt>Enrolled</dt><dd>${escapeHtml(formatDate(installation.connectedAt))}</dd></div>
         </dl>
-        ${installationCredentialControls(installation, activeNodes)}
+        ${installationCredentialControls(installation, activeNodes, fleet.storage.origin)}
       </div>`;
     })
   ).join("");
@@ -905,16 +949,22 @@ function installationsView(fleet: FleetSummary): string {
 function installationCredentialControls(
   installation: FleetSummary["environments"][number]["instances"][number],
   activeNodes: number,
+  storageOrigin: "managed_r2" | "byo",
 ): string {
   if (installation.credentialStatus === "revoked") {
-    return `<div class="notice warning">This installation is revoked. Its local processes can no longer authenticate to CMCP or use its managed bucket credential.</div>`;
+    return `<div class="notice warning">This installation is revoked. Its local processes can no longer authenticate to CMCP${
+      storageOrigin === "managed_r2" ? " or use its managed bucket credential" : ""
+    }.</div>`;
   }
   const error = installation.credentialError
     ? `<div class="notice warning">Last credential operation failed: ${
       escapeHtml(installation.credentialError)
     }</div>`
     : "";
-  const rotation = installation.credentialStatus === "rotating"
+  const rotation = storageOrigin === "byo"
+    ? `<div class="notice">Bucket credentials are customer-owned and rotate through your storage
+        provider. CMCP stores and revokes only this installation's control credential.</div>`
+    : installation.credentialStatus === "rotating"
     ? `<div class="notice">
         A replacement credential is staged. Stop every celld process sharing this installation,
         then run <code>celld credentials refresh</code>. The old credential remains valid until

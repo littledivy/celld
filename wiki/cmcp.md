@@ -141,6 +141,30 @@ mode. An explicit `--listen` is the production contract: it requests one stable
 address and fails on conflict rather than silently selecting another port. If
 the bounded local range is exhausted, zero-argument mode also fails clearly.
 
+### Managed Control Plane with a BYO bucket
+
+An operator who wants CMCP management without Cells-owned storage starts with:
+
+```sh
+celld --bucket s3://your-bucket \
+  --endpoint https://objects.example.com \
+  --region us-west-2
+```
+
+`--endpoint` is omitted for AWS S3. This remains a managed fleet: enrollment,
+presence, deployment delivery, and the dashboard use CMCP. The bucket itself
+is customer-owned, and `celld` uses the standard AWS credential chain exactly
+as standalone mode does. The enrollment request contains only the bucket
+descriptor; access keys, secrets, session tokens, profiles, and workload-role
+credentials never go to CMCP.
+
+The owner-only installation record saves the CMCP token and normalized bucket
+descriptor so later bare `celld` starts can reuse the fleet. It does not save a
+BYO bucket secret. Cached starts validate and serve directly from the bucket
+when CMCP is unavailable. A different bucket or storage origin is rejected;
+moving data is an explicit migration rather than a side effect of enrollment
+or `--force`. See [[cmcp-byo-storage]].
+
 ### Standalone start
 
 The minimum intended surface is:
@@ -244,6 +268,11 @@ accepts both control tokens until finalization. `celld disconnect --yes`
 revokes the current and any staged provider credential before recoverably
 archiving the local installation record. Revoking one installation does not
 affect other installations in the fleet.
+
+For BYO fleets, provider credential creation, rotation, revocation, metering,
+suspension, containment, and temporary export remain customer operations.
+Revoking a CMCP installation revokes only its control credential. It neither
+contacts the bucket provider nor changes the standard AWS credential chain.
 
 A fleet soft suspension is a separate, reversible CMCP provisioning hold. It
 blocks creation of new managed credentials but leaves every current bucket

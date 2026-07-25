@@ -65,6 +65,9 @@ boundary and the fast-path performance rule.
 - [cmcp-roadmap](cmcp-roadmap.md) — implementation order from the shared local
   configuration through managed provisioning, offline-proof, presence, lazy
   leases, bounded free storage, and paid managed R2.
+- [cmcp-byo-storage](cmcp-byo-storage.md) — the managed + customer-owned bucket
+  mode: descriptor-only enrollment, local AWS credential chain, offline
+  restart, dashboard boundaries, and explicit non-migration semantics.
 - [lazy-lease-shadow-triage](lazy-lease-shadow-triage.md) — replay-safe
   lifecycle-decision intake, operator-to-corpus triage, overflow blockers, and
   the bounded shadow-soak gate required before lazy authority can be enabled.

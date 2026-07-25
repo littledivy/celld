@@ -26,6 +26,10 @@ function claim(status: BrowserClaim["status"]): BrowserClaim {
     requestedEnvironment: "prod",
     version: "0.0.0",
     platform: "darwin-arm64",
+    storageOrigin: "managed_r2",
+    bucket: null,
+    endpoint: null,
+    region: null,
     status,
     expiresAt: Date.now() + 60_000,
   };
@@ -40,6 +44,15 @@ Deno.test("approved and consumed claims have distinct provisioning states", () =
   const consumed = connectPage(user, claim("consumed"));
   assert.match(consumed, /CONNECTED/);
   assert.match(consumed, /This celld installation is enrolled/);
+
+  const byoClaim = claim("pending");
+  byoClaim.storageOrigin = "byo";
+  byoClaim.bucket = "customer-bucket";
+  byoClaim.endpoint = "https://objects.example.com";
+  byoClaim.region = "us-west-2";
+  const byo = connectPage(user, byoClaim);
+  assert.match(byo, /BYO bucket · <code>s3:\/\/customer-bucket<\/code>/);
+  assert.doesNotMatch(byo, /access key|secret/i);
 });
 
 Deno.test("new fleets show storage and node progress before an installation exists", () => {
@@ -48,6 +61,7 @@ Deno.test("new fleets show storage and node progress before an installation exis
     name: "My fleet",
     apiTokenVersion: 1,
     storage: {
+      origin: "managed_r2",
       status: "provisioning",
       bucket: null,
       endpoint: null,
@@ -76,6 +90,7 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
     name: "My fleet",
     apiTokenVersion: 1,
     storage: {
+      origin: "managed_r2",
       status: "ready",
       bucket: "fleet-bucket",
       endpoint: "https://example.r2.cloudflarestorage.com",
@@ -180,6 +195,27 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
   assert.match(storage, /Live bring-your-own-bucket migration is\s+still planned/);
   assert.doesNotMatch(storage, /secret|access key/i);
 
+  fleet.storage.origin = "byo";
+  fleet.storage.bucket = "customer-bucket";
+  fleet.storage.endpoint = "https://objects.example.com";
+  const byoStorage = consolePage(user, fleet, "deploy-token", false, "storage");
+  assert.match(byoStorage, /Customer-owned \(BYO\)/);
+  assert.match(byoStorage, /Credentials stay in the standard AWS credential chain/);
+  assert.match(byoStorage, /Usage is measured and billed by your bucket provider/);
+  assert.match(byoStorage, /You own the bucket and its provider credentials/);
+  assert.doesNotMatch(byoStorage, /Private beta · no public allowance/);
+  assert.doesNotMatch(byoStorage, /Create read-only export/);
+
+  const byoInstallations = consolePage(
+    user,
+    fleet,
+    "deploy-token",
+    false,
+    "installations",
+  );
+  assert.match(byoInstallations, /Bucket credentials are customer-owned/);
+  assert.doesNotMatch(byoInstallations, />Rotate credential</);
+
   assert.equal(consoleView("installations"), "installations");
   assert.equal(consoleView("unknown"), "overview");
 });
@@ -213,6 +249,7 @@ Deno.test("installation controls state the shared-credential blast radius", () =
     name: "My fleet",
     apiTokenVersion: 1,
     storage: {
+      origin: "managed_r2",
       status: "ready",
       bucket: "fleet-bucket",
       endpoint: "https://example.r2.cloudflarestorage.com",
@@ -322,6 +359,7 @@ Deno.test("operator page labels delayed observations and acknowledgement boundar
     fleetControls: [{
       id: `fleet_" onfocus="bad`,
       name: "<script>First fleet</script>",
+      storageOrigin: "managed_r2",
       storageStatus: "ready",
       suspensionReason: null,
       storagePolicyVersion: 0,

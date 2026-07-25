@@ -374,6 +374,77 @@ Deno.test("credential rotation is two-phase, retry-safe, and revocable", async (
   }
 });
 
+Deno.test("managed revocation cancels provisioning before a credential ID exists", async () => {
+  const miniflare = new Miniflare({
+    compatibilityDate: "2026-07-24",
+    modules: true,
+    script: "export default { fetch() { return new Response('ok'); } }",
+    d1Databases: { DB: `credential-cancel-test-${crypto.randomUUID()}` },
+  });
+  try {
+    const db = await miniflare.getD1Database("DB");
+    await applyMigrations(db);
+    const now = Date.now();
+    const fleetId = "fleet_pending_credential";
+    const environmentId = "environment_pending_credential";
+    const installationId = "inst_pending_credential";
+    await db.batch([
+      db.prepare(
+        `INSERT INTO users (
+           id, google_sub, email, email_verified, name, created_at, updated_at
+         ) VALUES (?, ?, ?, 1, ?, ?, ?)`,
+      ).bind(user.id, "google-pending-credential", user.email, user.name, now, now),
+      db.prepare(
+        "INSERT INTO fleets (id, owner_user_id, name, created_at) VALUES (?, ?, ?, ?)",
+      ).bind(fleetId, user.id, "Pending credential fleet", now),
+      db.prepare(
+        "INSERT INTO environments (id, fleet_id, slug, created_at) VALUES (?, ?, 'prod', ?)",
+      ).bind(environmentId, fleetId, now),
+      db.prepare(
+        `INSERT INTO instances (
+           id, fleet_id, environment_id, name, token_hash, credential_id,
+           credential_status, credential_version, created_at, connected_at, last_seen_at
+         ) VALUES (?, ?, ?, 'Pending credential laptop', ?, NULL, 'active', 1, ?, ?, ?)`,
+      ).bind(
+        installationId,
+        fleetId,
+        environmentId,
+        await sha256("pending-control-token"),
+        now,
+        now,
+        now,
+      ),
+    ]);
+
+    const calls: string[] = [];
+    const env = {
+      DB: db,
+      PROVISIONER: {
+        fetch(input: RequestInfo | URL): Promise<Response> {
+          calls.push(new URL(new Request(input).url).pathname);
+          return Promise.resolve(Response.json({ ok: true }));
+        },
+      },
+    } as unknown as Env;
+    const response = await revokeInstallation(
+      formRequest(`/control/installations/${installationId}/revoke`, installationId),
+      env,
+      user,
+      installationId,
+    );
+    assert.equal(response.status, 303);
+    assert.deepEqual(calls, ["/cancel"]);
+    assert.deepEqual(
+      await db.prepare(
+        "SELECT credential_status FROM instances WHERE id = ?",
+      ).bind(installationId).first(),
+      { credential_status: "revoked" },
+    );
+  } finally {
+    await miniflare.dispose();
+  }
+});
+
 Deno.test("initial provisioning cleanup only cancels a never-delivered handoff", async () => {
   const miniflare = new Miniflare({
     compatibilityDate: "2026-07-24",
@@ -622,6 +693,7 @@ async function applyMigrations(db: D1Database): Promise<void> {
       "0009_managed_storage_beta.sql",
       "0010_r2_usage_alerts.sql",
       "0015_product_funnel.sql",
+      "0016_byo_storage.sql",
     ]
   ) {
     const sql = await Deno.readTextFile(
