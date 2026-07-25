@@ -249,15 +249,6 @@ const DOTS = [10, 100, 1000, 10000, 100000];
 // smallest resident count where Cells beats DO; left of it DO's free tier wins.
 let crossN = 0.1;
 for (let n = 0.1; n <= 1e5; n *= 1.02) { if (DOc(n) >= CEc(n)) { crossN = n; break; } }
-// cells inventory plus the control-plane fee: sums to the dashed line
-const cpInvFor = (n: number) =>
-  (cellsInvFor(n).split(";").map((row) => {
-    const [label, value] = row.split("|");
-    return [label, parseFloat(value.replace(/[$,]/g, ""))] as [string, number];
-  }).concat([["managed control plane", cpFee(n)]]))
-    .sort((a, b) => b[1] - a[1])
-    .map(([label, usd]) => `${label}|${moneyFine(usd)}`).join(";");
-
 // the same terms boxCost() sums, itemized — rows add up to the plotted total
 const cellsInvFor = (n: number) => {
   const nodes = Math.max(1, n / cellsPerBox);
@@ -358,10 +349,15 @@ function CostChart() {
             <circle key={`cp${n}`} cx={clx(n)} cy={cly(CEcp(n))} r={4}
               className="dot-cells"
               data-fleet={commas(n)} data-do={money(DOc(n))}
-              data-cells={money(CEc(n))} data-cellscp={money(CEcp(n))}
+              data-cells={money(CEcp(n))}
               data-ratio={Math.round(DOc(n) / CEcp(n)) + "×"}
               data-side="cells + control plane"
-              data-inv={cpInvFor(n)}>
+              data-inv={([
+                ["managed control plane", cpFee(n)],
+                ["self-hosted fleet", CEc(n)],
+              ] as [string, number][])
+                .sort((a, b) => b[1] - a[1])
+                .map(([label, usd]) => `${label}|${moneyFine(usd)}`).join(";")}>
               <title>{`${commas(n)} resident cells with the managed control plane — ${
                 money(CEcp(n))}/mo`}</title></circle>
           ))}

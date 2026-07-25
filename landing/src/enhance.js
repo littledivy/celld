@@ -33,7 +33,7 @@ if (chart) {
     tip.innerHTML =
       `<div class="h">${d.fleet} resident cells</div>` +
       `<div class="r">Durable Objects <b>${d.do}/mo</b></div>` +
-      `<div class="r">Cells <b>${d.cells}/mo</b></div>` +
+      `<div class="r">${d.side ? "Cells + control plane" : "Cells"} <b>${d.cells}/mo</b></div>` +
       (d.cellscp && d.cellscp !== d.cells
         ? `<div class="r">+ control plane <b>${d.cellscp}/mo</b></div>`
         : "") +
