@@ -95,6 +95,15 @@ A corpus entry should record the seed, the invariant violated, and one line on
 what was wrong — so it reads as documentation of a real failure mode, not an
 opaque number.
 
+The first explicit non-seed corpus now lives privately at
+`tests/p0/p0f/corpus/lazy-lease-shadow.json`. It is versioned, decoded during
+every simulator run, and contains named snapshots with the invariant and
+expected authority decision. The same gate runs unit tests and strict Clippy
+for the model, 300,000 seeded random decision snapshots, and 300,000 seeded
+stateful lazy-lifecycle transitions in addition to the 300,000-step multi-node
+ownership smoke schedule. New shadow-canary disagreements still need a
+required ingestion/triage path before lazy leases can become the default.
+
 ---
 
 ## Guards against invisible failure
@@ -188,8 +197,9 @@ the released bytes, not the private falsification machinery.
 
 ## Open questions
 
-- Where does the simulator's seed corpus live — in-repo, or a separate artifact
-  once it grows large?
+- At what corpus size should compact failure seeds replace full decision
+  snapshots? The initial corpus remains in this private repository so hidden
+  failure modes cannot leak into the public runtime tree.
 - Which real-store credentials can CI hold safely, given the project's
   no-custody posture ([[product-shape]])? R2 and Tigris test buckets are cheap;
   GCS and Azure add matrix cost for stores no customer has asked for yet.
@@ -205,4 +215,3 @@ Shaped by [[v1-failure-modes]] (especially class 6), the measured results in
 `p0/` (G0.1, G0.6, G0.7, P0C, P0D, P0F), [[spec-sheet]], PLAN.md stage gates,
 and [[deterministic-sim-testing]]. v1's CI was deleted 2026-07-23 rather than
 patched, because it was shaped around a runtime that is now reference material.
-

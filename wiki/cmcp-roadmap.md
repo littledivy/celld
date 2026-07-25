@@ -873,7 +873,10 @@ Remove open-ended idle R2 write cost without moving safety into CMCP.
   pending alarm, and a host-held hibernatable WebSocket across multiple renewal
   intervals and proves each keeps the lease live. It also proves persisted
   SQLite state survives release/reacquisition through the replicated restore
-  path. Broader deterministic lazy-lifecycle simulation and soak remain open.
+  path. A seeded lifecycle model now exercises pending and committed
+  activations, aborts, hibernation, acquisition failure, renewal success,
+  renewal error, lease takeover, release, restart, and self-fencing. It is a
+  model rather than the real process, so multi-node lazy soak remains open.
 - [x] Instrument each node's active lease time plus node-lease Class A writes
   and Class B reads, report them over the existing advisory fleet socket, and
   expose them on Nodes without adding request-path telemetry.
@@ -892,6 +895,14 @@ Remove open-ended idle R2 write cost without moving safety into CMCP.
   never emits or executes an authoritative release.
 - [ ] Add every shadow disagreement to the simulator corpus before enabling
   lazy release.
+  - [x] Commit a versioned private decision corpus and replay it in the release
+    gate. The initial ten cases include the real-process shadow transitions,
+    activation-before-authority, linger, renewal, inactive expiry, release,
+    and fencing. Each smoke run also checks 300,000 seeded decision snapshots
+    and 300,000 seeded lifecycle transitions.
+  - [ ] Feed every new canary disagreement into that corpus automatically or
+    through a required triage step, then complete a bounded shadow soak. Until
+    this is done, keep lazy release experimental and off by default.
 
 ### Exit gate
 
@@ -916,6 +927,18 @@ cases continue renewing until their pin is gone. Once idle and released, lease
 storage failure does not stop stateless serving; while a cell is owned, the
 same failure self-fences the process with exit code 3. This is necessary but
 not sufficient to enable the mode by default.
+
+The private deterministic gate supplements that process evidence with ten
+committed decision cases, 300,000 arbitrary decision snapshots, and 300,000
+stateful lifecycle transitions per smoke run. The lifecycle model restarts
+after fences so later steps continue exploring activation and hibernation
+instead of becoming dead-process no-ops. It asserts that serving never exists
+without a lease, shadow mode never releases authority, active references never
+release, lazy idle nodes perform no periodic writes, and acquisition precedes
+serving. The existing multi-node ownership schedule separately runs 300,000
+adversarial steps and preserves the one-writer invariant. This does not replace
+real-process soak, real-provider failure injection, or the required canary
+disagreement intake.
 
 The fixed-host request-path gate also caught and removed an accidental
 per-event alarm query introduced with the lifecycle fence. Public commit

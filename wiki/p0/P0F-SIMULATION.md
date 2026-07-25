@@ -177,9 +177,35 @@ production does.
   separately. Their _interaction_ under concurrent takeover is still untested.
 - Side effects are counted, not modelled; there is no test that an alarm fires
   exactly once end to end.
-- The core here is a faithful but simplified version of what `celld` will need
-  (no hibernation, no alarms, no shedding). Each addition is new state and needs
-  new invariants.
+- The ownership core is a faithful but simplified version of `celld`. It does
+  not model replication or hibernation. A separate lazy-lease supplement now
+  models activation references, commit/abort, hibernation, renewal outcomes,
+  release, restart, and fencing, but it still does not model the real process
+  or a multi-node node-lease store.
+
+### Lazy-lease supplement (2026-07-24)
+
+The private simulator now replays ten versioned decision cases from
+`tests/p0/p0f/corpus/lazy-lease-shadow.json`. They cover the real-process shadow
+proposal/reset observations plus activation-before-authority, linger, renewal,
+inactive expiry, release, and fencing. Each trusted-main smoke gate then runs:
+
+- 300,000 arbitrary seeded decision snapshots;
+- 300,000 seeded stateful lifecycle transitions, restarting after fences; and
+- the existing 300,000-step adversarial multi-node ownership schedule.
+
+The lifecycle transitions include acquisition success/failure, pending
+activation commit/abort, hibernation, renewal success/error/takeover, lazy
+release, continuous/shadow fencing, and process restart. The model rejects
+serving without an active lease, release with active references, shadow-mode
+authority changes, and mismatched pending/serving reference counts. A separate
+unit case proves an idle lazy process performs no authoritative lease writes.
+
+This supplement is intentionally not claimed as real-runtime proof. The
+black-box process matrix covers actual `celld`, SQLite restore, alarms,
+in-flight requests, and WebSockets. Real-provider faults, multi-node lazy soak,
+and automatic intake of every canary disagreement remain required before lazy
+leases can be enabled by default.
 
 ## Reproducing
 
@@ -189,5 +215,4 @@ cargo run --release -- 400000 5 300     # the 120M-step run
 ```
 
 A violation prints its seed; re-running that seed reproduces it exactly.
-
 

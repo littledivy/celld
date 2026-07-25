@@ -2718,3 +2718,19 @@
   double now opens the snapshot first and streams the held descriptor to curl,
   so unlink-on-cleanup is harmless and replication failures remain observable
   through state assertions rather than teardown noise.
+- 2026-07-24 (Lazy-lease deterministic corpus) Added a versioned private
+  decision corpus for lazy node leases and made its unit tests, strict Clippy,
+  and locked replay part of the trusted-main simulator gate. Ten named cases
+  cover the real-process shadow proposal/reset transitions,
+  activation-before-authority, linger, renewal, inactive expiry, release, and
+  fencing. The smoke gate now adds 300,000 arbitrary seeded decision snapshots
+  and 300,000 stateful lifecycle transitions to the existing 300,000
+  adversarial multi-node ownership steps. The lifecycle model includes
+  acquisition failure, pending activation commit/abort, hibernation, renewal
+  success/error/takeover, release, fence, and restart. It rejects serving
+  without a lease, release with active references, shadow authority changes,
+  and reference-count drift. The first draft incorrectly fenced an expired
+  inactive lazy lease; comparing its branch order with the runtime caught that
+  the correct behavior is to drop idle authority without killing the process.
+  Automatic canary-disagreement intake and bounded soak remain open, so lazy
+  mode stays experimental and off by default.

@@ -353,6 +353,17 @@ lifecycle, resets after a new activation, and never executes the proposal.
 `CELLS_LAZY_NODE_LEASE=on` remains experimental until the shadow corpus and
 soak gates pass.
 
+The private release gate replays a versioned lazy-lease decision corpus and
+then runs seeded fuzzing over both arbitrary decision snapshots and stateful
+lifecycle transitions. The lifecycle model covers activation, commit/abort,
+hibernation, renewal success/error/takeover, release, restart, and fencing; it
+asserts that shadow mode cannot change authority and that no serving lifecycle
+can exist without a lease. This is deliberately complementary evidence. The
+real-process matrix proves the wiring and replicated-state path, while the
+model explores deterministic interleavings cheaply. Neither is a substitute
+for a bounded canary soak, and lazy mode remains off by default until every
+observed disagreement is triaged into the committed corpus.
+
 The outbound CMCP WebSocket works through ordinary NAT, but **CMCP presence is
 not NAT traversal**. Seeing a node in the console does not prove another node
 can dial it. CMCP must label those states separately.

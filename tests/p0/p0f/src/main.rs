@@ -4,6 +4,7 @@
 //! watching CI fail intermittently. Here every run is seeded and reproducible,
 //! and the schedule is chosen adversarially rather than by luck.
 mod core;
+mod lazy;
 use crate::core::*;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -357,7 +358,7 @@ impl Sim {
         }
         if self.serving_epoch.len() > 1 { self.concurrent_serving += 1; }
         let mut worst = 0;
-        for (n, _) in &self.serving_epoch {
+        for n in self.serving_epoch.keys() {
             let c = &self.cells[*n];
             let elapsed = self.mono[*n].saturating_sub(c.last_ok_mono);
             if elapsed > TTL {
@@ -448,6 +449,13 @@ fn main() {
     let mut total_alarms = 0u64;
     let mut total_presence = 0u64;
     let mut presence_disagreements = 0u64;
+    let lazy = match lazy::run(runs, steps) {
+        Ok(stats) => stats,
+        Err(error) => {
+            println!("{{\"VIOLATION\":\"lazy lease shadow: {}\"}}", error);
+            std::process::exit(1);
+        }
+    };
     let t0 = std::time::Instant::now();
     for seed in 0..runs {
         let mut sim = Sim::new(seed, nodes, true);
@@ -483,11 +491,16 @@ fn main() {
          \"violations\":{},\"max_fence_overshoot_ms\":{},\"ttl_ms\":{},\
          \"dual_serving_observations\":{},\"alarm_handlers_run\":{},\
          \"presence_hints\":{},\"presence_disagreements\":{},\
+         \"lazy_corpus_cases\":{},\"lazy_random_snapshots\":{},\
+         \"lazy_random_transitions\":{},\"lazy_shadow_releases\":{},\
+         \"lazy_lifecycle_releases\":{},\"lazy_lifecycle_fences\":{},\
          \"elapsed_s\":{:.1},\"steps_per_s\":{:.0}}}",
         runs, nodes, steps, runs * steps as u64, failures,
         worst_overshoot, TTL, dual_serving, total_alarms,
-        total_presence, presence_disagreements, el,
+        total_presence, presence_disagreements, lazy.corpus_cases,
+        lazy.random_snapshots, lazy.random_transitions,
+        lazy.shadow_releases, lazy.lifecycle_releases,
+        lazy.lifecycle_fences, el,
         (runs * steps as u64) as f64 / el
     );
 }
-

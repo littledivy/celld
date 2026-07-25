@@ -95,11 +95,29 @@ async function conformance() {
 
 async function simulator(deep: boolean) {
   const parameters = deep ? ["100000", "5", "300"] : ["1000", "5", "300"];
+  const manifest = `${runtimeRoot}/p0/p0f/Cargo.toml`;
+  await run("cargo", [
+    "test",
+    "--manifest-path",
+    manifest,
+    "--locked",
+  ]);
+  await run("cargo", [
+    "clippy",
+    "--manifest-path",
+    manifest,
+    "--all-targets",
+    "--locked",
+    "--",
+    "-D",
+    "warnings",
+  ]);
   await run("cargo", [
     "run",
     "--manifest-path",
-    `${runtimeRoot}/p0/p0f/Cargo.toml`,
+    manifest,
     "--release",
+    "--locked",
     "--",
     ...parameters,
   ]);

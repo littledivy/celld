@@ -101,7 +101,7 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-          key: private-gate-${{ runner.os }}-${{ hashFiles('cells/Cargo.lock') }}
+          key: private-gate-${{ runner.os }}-${{ hashFiles('cells/Cargo.lock', 'celld.dev/tests/**/Cargo.lock') }}
           restore-keys: private-gate-${{ runner.os }}-
 
       - name: Verify control plane and private runtime corpus
