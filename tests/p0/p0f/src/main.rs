@@ -28,6 +28,7 @@ const TTL: Ms = 1000;
 const REPL_LAG: Ms = 150;
 /// how residency over an armed alarm most recently ended (I7 origin check)
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)] // Fence kept for trace clarity in End debug output
 enum End { Crash, Clean, Hibernate, Fence }
 
 #[derive(Clone, Debug)]
@@ -141,6 +142,7 @@ struct Sim {
     calm: bool,
     serving_epoch: HashMap<usize, Epoch>,
     /// I4': every RunAlarmHandler ever emitted, keyed (gen, attempt)
+    #[allow(clippy::type_complexity)]
     alarm_runs: BTreeMap<(Gen, u32), Vec<(usize, Epoch, Ms)>>,
     pub alarms_run: u64,
     pub rpo_lost: u64,
@@ -186,7 +188,7 @@ impl Sim {
             waker_seen: vec![None; nodes],
             next_gen: 1,
             gens: BTreeMap::new(),
-            demand_enabled: seed % 3 != 0, // a third of schedules: alarms only
+            demand_enabled: !seed.is_multiple_of(3), // third of schedules: alarms only
             calm: false,
             serving_epoch: HashMap::new(),
             alarm_runs: BTreeMap::new(),
@@ -665,7 +667,7 @@ impl Sim {
         }
         if self.serving_epoch.len() > 1 { self.concurrent_serving += 1; }
         let mut worst = 0;
-        for (n, _) in &self.serving_epoch {
+        for n in self.serving_epoch.keys() {
             let c = &self.cells[*n];
             let elapsed = self.mono[*n].saturating_sub(c.last_ok_mono);
             if elapsed > TTL {

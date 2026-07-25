@@ -4609,7 +4609,7 @@ async function shadowWakeEntriesMirrorCommittedAlarms(): Promise<void> {
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: "true",
+      LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
       CELLS_WORKERS: "1",
       CELLS_TTL_MS: "60000",
       CELLS_ALARM_WAKE: "shadow",
@@ -4703,7 +4703,6 @@ async function shadowWakeEntriesMirrorCommittedAlarms(): Promise<void> {
   }
 }
 
-
 if (selectedSuite === "byo") {
   await byoEnrollmentColdStartsWithoutControlPlane();
 } else if (selectedSuite === "all") {
@@ -4740,4 +4739,5 @@ if (selectedSuite === "all") {
 if (selectedSuite === "all" || selectedSuite === "origins") {
   await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes("managed_r2");
   await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes("byo");
-}console.log("CMCP/standalone runtime mode matrix passed");
+}
+console.log("CMCP/standalone runtime mode matrix passed");
