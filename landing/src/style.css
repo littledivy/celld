@@ -512,3 +512,43 @@ section.last{border-bottom:0}
 .mt26{margin-top:26px}
 /* secondary price line — the storage meter under the headline price */
 .price-alt{margin:2px 0 0; font-size:12px; color:var(--ink-soft); letter-spacing:.01em}
+
+/* ---- mobile: the cost chart fits the viewport, no side scroll -------- */
+/* The SVG scales to ~0.7x at 390px; font sizes below are viewBox units,
+   so raising them compensates the scale-down. Dots grow into tap targets. */
+@media(max-width:640px){
+  .dchart svg{min-width:0}
+  .dscroll{padding:12px 10px 0}
+  .dchart .g-txt{font-size:15px}
+  .dchart .g-title{font-size:14px}
+  .c-lbl-do, .c-lbl-cells{font-size:15px}
+  .reg-lbl{font-size:14px}
+  .dot-do, .dot-cells{r:7}
+  .dot-do:hover, .dot-cells:hover{r:8.5}
+  .c-do, .c-cells{stroke-width:3.4}
+  .c-cellscp{stroke-width:3}
+}
+
+/* mobile: commands wrap rather than hide; the block diagram fits like the
+   chart does (scaled down, labels bumped in viewBox units to compensate) */
+@media(max-width:640px){
+  .install code{white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px}
+  .sch svg{min-width:0}
+  .sch .sch-lbl{font-size:17px}
+  .sch .sch-sub{font-size:15px}
+  .sch .sch-wlbl{font-size:14px}
+}
+
+/* mobile: the width-hungry datasheet cards go full-bleed — reclaim the
+   wrap gutters, drop side borders and radius at the screen edge */
+@media(max-width:640px){
+  .dchart, .sch, .keychar, .dossier{
+    margin-left:-24px; margin-right:-24px;
+    border-left:0; border-right:0; border-radius:0;
+  }
+  .sch{padding-left:10px; padding-right:10px}
+  .keychar{max-width:none}
+  .casefile{padding-left:16px; padding-right:16px}
+  .tier .price{font-size:25px}
+  .tier .price small{font-size:12.5px}
+}
