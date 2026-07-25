@@ -1,7 +1,7 @@
 # Managed-storage hard containment
 
-**Status: implementation and deterministic local failure gates complete;
-trusted-main and production rollout pending, 2026-07-24.**
+**Status: deployed after deterministic local failure gates and trusted-main,
+2026-07-24.**
 
 Hard containment is the explicit last-resort operation that revokes every
 provider credential CMCP has durably registered for one managed fleet. It can
@@ -110,15 +110,34 @@ executor and resuming from D1. It also covers a bounded 12-credential operation
 across two requests and proves that a soft suspension cannot land in the
 provider-success/local-registration gap.
 
-## Rollout and recovery boundary
+## Production rollout evidence
 
-Before production deployment:
+Trusted gate
+[30143532413](https://github.com/denoland/celld.dev/actions/runs/30143532413)
+passed private commit `40a1d2e` against exact public Cells commit `7edebe5`.
+It ran 56 ordinary Worker tests, 21 privileged Worker tests, the installer and
+publisher checks, 206 private runtime tests with two known ignores, the
+CMCP/standalone runtime matrix, four lazy-corpus tests, and 300,000 schedules,
+300,000 lazy snapshots, and 300,000 lazy lifecycle transitions with zero
+violations.
 
-- trusted-main must pass against the exact public Cells commit;
-- migration `0013` must apply before the Worker route;
-- production must have no unexpected live managed fleet operation;
-- the operator route must remain exact-allowlisted; and
-- a signed-out request must reach authentication rather than the action.
+Migration `0013_managed_storage_containment.sql` was applied before Worker
+version `0f4e93b3-e0cd-45db-b1c8-2740e8a1975e` was deployed. Production then
+had:
+
+- one existing fleet with no managed bucket and containment state `none`;
+- zero containment operations and zero credential targets;
+- no pending D1 migrations;
+- unchanged isolated-provisioner secret names; and
+- healthy ordinary control and Storage pages.
+
+During Worker propagation, the new containment paths briefly alternated
+between the old version's 404 and the new version's authentication redirect.
+Verification waited for convergence rather than treating the first successful
+request as proof. The custom domain and workers.dev hostname then each returned
+the expected 303 for 30/30 start requests and 30/30 retry requests: 120
+consecutive auth-gated responses. No provider call or customer operation was
+manufactured for rollout.
 
 No production probe should revoke a customer credential. The provider
 primitive already has an idempotent not-found test; the containment coordinator

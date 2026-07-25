@@ -1027,7 +1027,7 @@ Open managed provisioning beyond an allowlist with a quantified maximum loss.
       leases, ownership, and serving are unchanged, and tests prove an enrolled
       agent still authenticates while the hold is active. This is not a hard
       storage-write or spend limit. See [[managed-storage-suspension]].
-    - [ ] Implement fleet-wide hard containment only after deterministic
+    - [x] Implement fleet-wide hard containment only after deterministic
       per-credential retry/progress, failure injection, and the read-only export
       gate are complete. It must remain a separate human-confirmed action and
       must never trigger directly from delayed Analytics. The implementation
@@ -1037,9 +1037,12 @@ Open managed provisioning beyond an allowlist with a quantified maximum loss.
       rejection, ambiguous response, process death, and replay. It requires an
       acknowledged export unless a confirmed security incident explicitly
       overrides it, and cannot race provider-to-D1 credential delivery.
-      Trusted-main, migration `0013`, and production route verification remain
-      before this item can be marked complete. See
-      [[managed-storage-containment]].
+      Trusted gate `30143532413` passed against exact public commit `7edebe5`;
+      migration `0013` and Worker version
+      `0f4e93b3-e0cd-45db-b1c8-2740e8a1975e` are deployed; both action paths
+      converged to stable authentication redirects; and production contains
+      zero operations or targets. No customer credential was revoked as a
+      rollout probe. See [[managed-storage-containment]].
 - [x] Preserve a reasonable read/export path when write service is suspended.
   The owner-scoped workflow, metadata-only D1 lifecycle, isolated
   provisioner/DO handoff, seven-day bucket-scoped `object-read-only` session,

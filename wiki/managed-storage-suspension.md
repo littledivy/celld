@@ -1,8 +1,7 @@
 # Managed-storage suspension and containment
 
-**Status: soft suspension and read-only export deployed; hard-containment
-implementation and deterministic local gates complete with trusted-main and
-production rollout pending, 2026-07-24.**
+**Status: soft suspension, read-only export, and explicitly gated hard
+containment deployed, 2026-07-24.**
 
 This policy separates a reversible CMCP provisioning hold from provider
 credential revocation. They have different reliability consequences and must
@@ -61,7 +60,6 @@ The private-beta operator sequence is:
 ## Hard containment
 
 Hard containment means revoking every live provider credential for a fleet.
-The implementation remains undeployed while its trusted-main gate runs.
 Revocation can make the bucket unavailable to every node, cause storage
 operations to fail and nodes to self-fence, and strand the newest acknowledged
 state on a machine until replication or recovery is completed. It is not an
@@ -125,6 +123,7 @@ acknowledgement-erasure, and post-ack tombstone path also passed live. See
 [[managed-storage-export]] for the full lifecycle, rollout evidence, and the
 remaining first-customer exercise.
 
-Until the hard-containment deployment gate passes, the product must say
-**soft-suspended provisioning**, not “write service suspended” or “storage
-disabled.”
+The product must continue to say **soft-suspended provisioning** for the
+reversible hold. Only a completed, explicitly confirmed hard-containment
+operation may be described as provider credentials revoked; neither state
+should be called a synchronous request-rate or spend limit.

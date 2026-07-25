@@ -2855,3 +2855,19 @@
   provider-success/local-registration race for both soft suspension and hard
   containment. Local check and the full private Worker suite pass; trusted-main
   and production rollout remain pending.
+- 2026-07-24 (Managed-storage hard-containment rollout) Trusted gate
+  [30143532413](https://github.com/denoland/celld.dev/actions/runs/30143532413)
+  passed private commit `40a1d2e` against exact public Cells commit `7edebe5`.
+  Evidence included 56 ordinary plus 21 privileged Worker tests, 206 private
+  runtime tests with two known ignores, the CMCP/standalone matrix, four lazy
+  corpus tests, and 300,000 schedules, snapshots, and transitions with zero
+  violations. Production had one non-managed fleet and no live managed
+  credential set. Applied migration `0013` before deploying Worker version
+  `0f4e93b3-e0cd-45db-b1c8-2740e8a1975e`; both containment ledgers remained
+  empty, the fleet remained `pending`/containment `none`, no migrations
+  remained, ordinary health stayed green, and the provisioner secret inventory
+  was unchanged. Worker propagation briefly mixed old 404 and new 303
+  responses, so verification waited for convergence and then observed 30/30
+  authentication redirects for each start/retry path on each custom and
+  workers.dev hostname—120 consecutive correct responses. No provider call or
+  synthetic customer containment was performed.
