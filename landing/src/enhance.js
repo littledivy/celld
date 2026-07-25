@@ -38,7 +38,7 @@ if (chart) {
         ? `<div class="r">+ control plane <b>${d.cellscp}/mo</b></div>`
         : "") +
       (inv
-        ? `<div class="inv">${isCells ? "cells" : "durable objects"} breakdown${inv}</div>`
+        ? `<div class="inv">${d.side || (isCells ? "cells" : "durable objects")} breakdown${inv}</div>`
         : "") +
       `<div class="save">${d.save || `${d.ratio} cheaper`}</div>`;
     const cr = dot.getBoundingClientRect();
