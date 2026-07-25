@@ -11,15 +11,26 @@
 //! owns the WAL); it waits out the sync interval, then removes the file;
 //! litestream unregisters it and frees the per-database process memory. One directory-watching process serves every cell on a node.
 use aws_sdk_s3::Client;
+use fs2::FileExt;
 use rusqlite::Connection;
+use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::Duration;
-use tracing::info;
+use tracing::{info, warn};
+
+const RUNTIME_LOCK: &str = ".celld-runtime.lock";
 
 pub struct NodeRepl {
     watch: PathBuf,
     child: Option<Child>,
+    _runtime_lock: File,
+}
+
+struct LocalRecovery {
+    epoch: u64,
+    path: PathBuf,
+    _runtime_lock: Option<File>,
 }
 
 #[derive(Clone)]
@@ -63,38 +74,42 @@ fn restore_url(
 }
 
 /// Highest epoch prefix under `cells/<cell>/ltx/` that contains objects.
-async fn highest_nonempty_epoch(c: &Client, bucket: &str, cell: &str) -> Option<u64> {
+async fn highest_nonempty_epoch(
+    c: &Client,
+    bucket: &str,
+    cell: &str,
+) -> anyhow::Result<Option<u64>> {
     let base = format!("cells/{cell}/ltx/");
-    let resp = c
-        .list_objects_v2()
-        .bucket(bucket)
-        .prefix(&base)
-        .delimiter("/")
-        .send()
-        .await
-        .ok()?;
     let mut best: Option<u64> = None;
-    for p in resp.common_prefixes() {
-        if let Some(e) = p
-            .prefix()
-            .and_then(|s| s.trim_end_matches('/').rsplit("/e").next())
-            .and_then(|n| n.parse::<u64>().ok())
-        {
-            let sub = format!("{base}e{e}/");
-            let n = c
-                .list_objects_v2()
-                .bucket(bucket)
-                .prefix(&sub)
-                .max_keys(1)
-                .send()
-                .await
-                .ok()?;
-            if n.key_count().unwrap_or(0) > 0 {
-                best = Some(best.map_or(e, |b| b.max(e)));
+    let mut continuation_token: Option<String> = None;
+    loop {
+        let mut request = c
+            .list_objects_v2()
+            .bucket(bucket)
+            .prefix(&base)
+            .delimiter("/");
+        if let Some(token) = continuation_token.as_deref() {
+            request = request.continuation_token(token);
+        }
+        let response = request.send().await?;
+        for prefix in response.common_prefixes() {
+            if let Some(epoch) = prefix
+                .prefix()
+                .and_then(|value| value.trim_end_matches('/').rsplit("/e").next())
+                .and_then(|value| value.parse::<u64>().ok())
+            {
+                best = Some(best.map_or(epoch, |current| current.max(epoch)));
             }
         }
+        if !response.is_truncated().unwrap_or(false) {
+            break;
+        }
+        continuation_token = response.next_continuation_token().map(str::to_owned);
+        if continuation_token.is_none() {
+            anyhow::bail!("truncated replication listing omitted its continuation token");
+        }
     }
-    best
+    Ok(best)
 }
 
 impl NodeRepl {
@@ -111,6 +126,18 @@ impl NodeRepl {
     ) -> anyhow::Result<NodeRepl> {
         let watch = PathBuf::from(watch);
         std::fs::create_dir_all(&watch)?;
+        let runtime_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(watch.join(RUNTIME_LOCK))?;
+        runtime_lock.try_lock_exclusive().map_err(|error| {
+            anyhow::anyhow!(
+                "runtime directory {} is already in use: {error}",
+                watch.display()
+            )
+        })?;
         let cfg = watch.join("node.litestream.yml");
         let url = storage_url(format!("s3://{bucket}/cells"), endpoint, region);
         std::fs::write(
@@ -145,6 +172,7 @@ dbs:
         Ok(NodeRepl {
             watch,
             child: Some(child),
+            _runtime_lock: runtime_lock,
         })
     }
 
@@ -154,6 +182,59 @@ dbs:
             .join("ltx")
             .join(format!("e{epoch}"))
             .join("db.sqlite")
+    }
+
+    /// Find the newest prior epoch left by a dead process on this host.
+    ///
+    /// A sibling runtime directory is eligible only while its process lock can
+    /// be held exclusively. This prevents recovery from reading a database
+    /// that another local celld process may still mutate. Ownership has
+    /// already advanced to `epoch` before this runs, so only lower epochs are
+    /// candidates.
+    fn local_recovery(&self, cell: &str, epoch: u64) -> Option<LocalRecovery> {
+        let root = self.watch.parent()?;
+        let mut best: Option<LocalRecovery> = None;
+        for entry in std::fs::read_dir(root).ok()?.flatten() {
+            if !entry
+                .file_type()
+                .map(|file_type| file_type.is_dir())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let candidate_watch = entry.path();
+            let runtime_lock = if candidate_watch == self.watch {
+                None
+            } else {
+                let lock = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(candidate_watch.join(RUNTIME_LOCK))
+                    .ok();
+                let Some(lock) = lock else {
+                    continue;
+                };
+                if lock.try_lock_exclusive().is_err() {
+                    continue;
+                }
+                Some(lock)
+            };
+            let Some((candidate_epoch, path)) = newest_epoch_in(&candidate_watch, cell, epoch)
+            else {
+                continue;
+            };
+            if best
+                .as_ref()
+                .is_none_or(|current| candidate_epoch > current.epoch)
+            {
+                best = Some(LocalRecovery {
+                    epoch: candidate_epoch,
+                    path,
+                    _runtime_lock: runtime_lock,
+                });
+            }
+        }
+        best
     }
 
     /// Restore committed state (highest non-empty epoch) and place the db into
@@ -175,7 +256,45 @@ dbs:
         let dst = self.db_path(cell, epoch);
         std::fs::create_dir_all(dst.parent().unwrap())?;
         let tmp = dst.with_extension("restoring");
-        if let Some(src) = highest_nonempty_epoch(c, bucket, cell).await {
+        let remote = highest_nonempty_epoch(c, bucket, cell).await?;
+        let local = self.local_recovery(cell, epoch);
+        if let Some(local) = local
+            .as_ref()
+            .filter(|local| remote.is_none_or(|remote| local.epoch >= remote))
+        {
+            let _ = std::fs::remove_file(&tmp);
+            match sqlite_snapshot(&local.path, &tmp) {
+                Ok(()) => {
+                    std::fs::rename(&tmp, &dst)?;
+                    crate::advisory_activity().record_restore();
+                    info!(
+                        cell,
+                        from = local.epoch,
+                        to = epoch,
+                        source = %local.path.display(),
+                        "restored local crash epoch + activated"
+                    );
+                    return Ok(dst);
+                }
+                Err(error) if remote.is_some() => {
+                    let _ = std::fs::remove_file(&tmp);
+                    warn!(
+                        cell,
+                        from = local.epoch,
+                        %error,
+                        "local crash recovery failed; falling back to replicated epoch"
+                    );
+                }
+                Err(error) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    anyhow::bail!(
+                        "local crash recovery failed for cell {cell} epoch {}: {error}",
+                        local.epoch
+                    );
+                }
+            }
+        }
+        if let Some(src) = remote {
             let url = restore_url(bucket, cell, src, endpoint, region);
             let mut command = Command::new(litestream);
             command
@@ -223,6 +342,54 @@ dbs:
     }
 }
 
+fn newest_epoch_in(watch: &std::path::Path, cell: &str, before: u64) -> Option<(u64, PathBuf)> {
+    let epochs = watch.join(cell).join("ltx");
+    let mut best: Option<(u64, PathBuf)> = None;
+    for entry in std::fs::read_dir(epochs).ok()?.flatten() {
+        if !entry
+            .file_type()
+            .map(|file_type| file_type.is_dir())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(epoch) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix('e'))
+            .and_then(|epoch| epoch.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if epoch >= before {
+            continue;
+        }
+        let path = entry.path().join("db.sqlite");
+        if !path
+            .symlink_metadata()
+            .map(|metadata| metadata.file_type().is_file())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(current, _)| epoch > *current) {
+            best = Some((epoch, path));
+        }
+    }
+    best
+}
+
+fn sqlite_snapshot(source: &std::path::Path, destination: &std::path::Path) -> anyhow::Result<()> {
+    {
+        let source =
+            Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut destination = Connection::open(destination)?;
+        let backup = rusqlite::backup::Backup::new(&source, &mut destination)?;
+        backup.run_to_completion(64, Duration::from_millis(5), None)?;
+    }
+    Ok(())
+}
+
 fn apply_credentials(command: &mut Command, credentials: Option<&StorageCredentials>) {
     let Some(credentials) = credentials else {
         return;
@@ -242,5 +409,123 @@ impl Drop for NodeRepl {
         if let Some(mut ch) = self.child.take() {
             let _ = ch.kill();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root(name: &str) -> PathBuf {
+        let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "cells-replication-{name}-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn create_db(watch: &std::path::Path, cell: &str, epoch: u64, value: i64) -> PathBuf {
+        let path = watch
+            .join(cell)
+            .join("ltx")
+            .join(format!("e{epoch}"))
+            .join("db.sqlite");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute("CREATE TABLE state (value INTEGER NOT NULL)", [])
+            .unwrap();
+        connection
+            .execute("INSERT INTO state VALUES (?)", [value])
+            .unwrap();
+        path
+    }
+
+    fn lock_runtime(watch: &std::path::Path) -> File {
+        std::fs::create_dir_all(watch).unwrap();
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(watch.join(RUNTIME_LOCK))
+            .unwrap();
+        lock.try_lock_exclusive().unwrap();
+        lock
+    }
+
+    #[test]
+    fn newest_local_epoch_is_strictly_before_activation() {
+        let root = temp_root("epochs");
+        let watch = root.join("node");
+        create_db(&watch, "cell", 1, 1);
+        create_db(&watch, "cell", 3, 3);
+        create_db(&watch, "cell", 5, 5);
+        std::fs::create_dir_all(watch.join("cell/ltx/not-an-epoch")).unwrap();
+
+        assert_eq!(newest_epoch_in(&watch, "cell", 5).unwrap().0, 3);
+        assert_eq!(newest_epoch_in(&watch, "cell", 6).unwrap().0, 5);
+        assert!(newest_epoch_in(&watch, "cell", 1).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_recovery_ignores_a_live_runtime_directory() {
+        let root = temp_root("locks");
+        let current = root.join("current");
+        let dead = root.join("dead");
+        let live = root.join("live");
+        create_db(&current, "cell", 1, 1);
+        create_db(&dead, "cell", 2, 2);
+        create_db(&live, "cell", 3, 3);
+        let current_lock = lock_runtime(&current);
+        let dead_lock = lock_runtime(&dead);
+        dead_lock.unlock().unwrap();
+        drop(dead_lock);
+        let live_lock = lock_runtime(&live);
+        let repl = NodeRepl {
+            watch: current,
+            child: None,
+            _runtime_lock: current_lock,
+        };
+
+        let recovery = repl.local_recovery("cell", 4).unwrap();
+        assert_eq!(recovery.epoch, 2);
+        assert!(recovery.path.starts_with(&dead));
+        drop(recovery);
+        drop(repl);
+        drop(live_lock);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sqlite_snapshot_includes_committed_wal_state() {
+        let root = temp_root("snapshot");
+        let source = root.join("source.sqlite");
+        let destination = root.join("destination.sqlite");
+        let connection = Connection::open(&source).unwrap();
+        connection
+            .pragma_update(None, "journal_mode", "WAL")
+            .unwrap();
+        connection
+            .execute("CREATE TABLE state (value INTEGER NOT NULL)", [])
+            .unwrap();
+        connection
+            .execute("INSERT INTO state VALUES (42)", [])
+            .unwrap();
+
+        sqlite_snapshot(&source, &destination).unwrap();
+        let restored = Connection::open(destination)
+            .unwrap()
+            .query_row("SELECT value FROM state", [], |row| row.get::<_, i64>(0))
+            .unwrap();
+        assert_eq!(restored, 42);
+        drop(connection);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
