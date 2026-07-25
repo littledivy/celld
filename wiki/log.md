@@ -2812,8 +2812,9 @@
   cannot remint. The UI warns that writers must stop or a confirmed snapshot
   must be selected and does not claim live BYO migration. Sixteen provisioner
   tests plus six Miniflare workflow tests cover exact least-privilege API
-  input, parent-token separation, malformed responses, retry, origin/owner
-  checks, full migration chain, failure recovery, acknowledgement, expiry,
-  cancellation, and absence from ordinary dashboard/D1 state. Production
-  rollout remains gated on a dedicated read-only parent and a real-R2 proof
-  that read/list succeeds while write/delete fails.
+  input, API-caller/read-only-parent separation, malformed responses, retry,
+  origin/owner checks, full migration chain, failure recovery,
+  acknowledgement, expiry, cancellation, and absence from ordinary
+  dashboard/D1 state. Production rollout remains gated on a dedicated
+  read-only parent identity and a real-R2 proof that read/list succeeds while
+  write/delete fails.

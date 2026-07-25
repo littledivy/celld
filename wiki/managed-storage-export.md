@@ -38,10 +38,13 @@ CMCP uses:
 }
 ```
 
-The isolated provisioner receives a dedicated R2 read-only parent token. It
-does not use the bucket-creation/account-token credential as the parent, so a
-mistake in export scoping cannot delegate write authority. Revoking this
-parent invalidates every temporary export derived from it.
+The isolated provisioner authenticates the mint API with its existing
+provisioning credential, but supplies the access-key ID of a separate,
+dedicated R2 read-only parent. The API caller and delegated authority are
+therefore distinct: the resulting session cannot exceed the read-only parent
+even though the caller is allowed to request it. The provisioner never needs
+the parent token value or S3 secret. Revoking the parent by ID invalidates
+every temporary export derived from it.
 
 ## Handoff lifecycle
 
@@ -125,20 +128,22 @@ an explicit quiesce/snapshot and cutover/fencing protocol.
 | acknowledgement response lost | retry is idempotent; D1 catches up to the DO tombstone |
 | acknowledgement provider failure | D1 remains `delivered`, so the owner can retry |
 | expiry before acknowledgement | alarm erases all staged material; operation remains expired |
-| cancellation | staged material erased; read-only parent token is never deleted |
+| cancellation | staged material erased; read-only parent is never deleted |
 | CMCP outage after delivery | direct R2 copy continues |
 
 The local gate covers the above state transitions, exact API request, seven-day
-TTL, parent-token separation, operation-kind separation, full migration chain,
-metadata-only D1 persistence, and normal-page secret absence. The production
-gate must additionally prove against a disposable object that the derived
-credential can list/read and that `PutObject` and deletion are denied.
+TTL, API-caller/read-only-parent separation, operation-kind separation, full
+migration chain, metadata-only D1 persistence, and normal-page secret absence.
+The production gate must additionally prove against a disposable object that
+the derived credential can list/read and that `PutObject` and deletion are
+denied.
 
 ## Production rollout
 
 1. Create a dedicated account-owned R2 read-only parent token.
-2. Add `R2_EXPORT_PARENT_TOKEN` and `R2_EXPORT_PARENT_ACCESS_KEY_ID` only to the
-   isolated `celld-provisioner` Worker.
+2. Retain only its access-key ID as
+   `R2_EXPORT_PARENT_ACCESS_KEY_ID` on the isolated `celld-provisioner`
+   Worker. Do not retain the parent token value or S3 secret.
 3. Run the real-provider probe with a short-lived derived credential: list and
    read a known disposable object, then prove write and delete fail.
 4. Deploy the isolated provisioner.

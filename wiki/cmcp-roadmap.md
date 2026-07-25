@@ -1036,8 +1036,8 @@ Open managed provisioning beyond an allowlist with a quantified maximum loss.
   provisioner/DO handoff, seven-day bucket-scoped `object-read-only` session,
   direct `aws s3 sync` command, explicit consistency warning, acknowledgement,
   expiry tombstones, and deterministic failure tests are complete. Production
-  remains gated on a dedicated read-only parent token and a real-R2 probe that
-  proves list/read succeeds while put/delete fails. See
+  remains gated on a dedicated read-only parent identity and a real-R2 probe
+  that proves list/read succeeds while put/delete fails. See
   [[managed-storage-export]].
 - [x] Add an exact-allowlisted operator dashboard for cohort admissions,
   fleet/provisioned/ready bucket counts, latest closed-hour Class A/Class B

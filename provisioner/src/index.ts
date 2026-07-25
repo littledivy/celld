@@ -4,7 +4,6 @@ interface ProvisionerCredentials {
   CLOUDFLARE_ACCOUNT_ID: string;
   CLOUDFLARE_PROVISIONER_TOKEN: string;
   R2_BUCKET_WRITE_PERMISSION_ID: string;
-  R2_EXPORT_PARENT_TOKEN: string;
   R2_EXPORT_PARENT_ACCESS_KEY_ID: string;
 }
 
@@ -527,7 +526,7 @@ export async function createTemporaryExportCredential(
     {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${env.R2_EXPORT_PARENT_TOKEN}`,
+        Authorization: `Bearer ${env.CLOUDFLARE_PROVISIONER_TOKEN}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
@@ -769,7 +768,7 @@ function validateExportEnv(env: ProvisionerCredentials): void {
     throw new Error("CLOUDFLARE_ACCOUNT_ID must be a 32-character lowercase hex ID");
   }
   if (
-    !env.R2_EXPORT_PARENT_TOKEN ||
+    !env.CLOUDFLARE_PROVISIONER_TOKEN ||
     !/^[A-Za-z0-9_-]{8,100}$/.test(env.R2_EXPORT_PARENT_ACCESS_KEY_ID)
   ) {
     throw new Error("temporary export credential configuration is incomplete");

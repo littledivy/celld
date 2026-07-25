@@ -111,7 +111,7 @@ staged copy, and expiry/cancellation retain secret-free tombstones so an old
 operation cannot remint. The customer then copies directly from R2, so CMCP is
 not on the copy path.
 
-Production rollout still requires a dedicated read-only parent token and a
+Production rollout still requires a dedicated read-only parent identity and a
 real-R2 probe proving list/read succeeds while put/delete fails. See
 [[managed-storage-export]] for the full lifecycle and failure matrix.
 

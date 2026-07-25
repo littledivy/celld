@@ -15,7 +15,6 @@ const env = {
   CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
   CLOUDFLARE_PROVISIONER_TOKEN: "provisioner-secret",
   R2_BUCKET_WRITE_PERMISSION_ID: "bucket-write",
-  R2_EXPORT_PARENT_TOKEN: "export-parent-secret",
   R2_EXPORT_PARENT_ACCESS_KEY_ID: "export-parent-key",
 };
 
@@ -292,10 +291,6 @@ Deno.test("temporary export credential is bucket-scoped, read-only, and expires 
   );
   assert.equal(
     new Headers(requests[0].init.headers).get("Authorization"),
-    "Bearer export-parent-secret",
-  );
-  assert.notEqual(
-    new Headers(requests[0].init.headers).get("Authorization"),
     "Bearer provisioner-secret",
   );
   assert.deepEqual(JSON.parse(String(requests[0].init.body)), {
@@ -318,7 +313,7 @@ Deno.test("temporary export credential is bucket-scoped, read-only, and expires 
 Deno.test("temporary export configuration fails closed before provider access", async () => {
   for (
     const invalid of [
-      { ...env, R2_EXPORT_PARENT_TOKEN: "" },
+      { ...env, CLOUDFLARE_PROVISIONER_TOKEN: "" },
       { ...env, R2_EXPORT_PARENT_ACCESS_KEY_ID: "bad" },
       { ...env, CLOUDFLARE_ACCOUNT_ID: "bad" },
     ]
