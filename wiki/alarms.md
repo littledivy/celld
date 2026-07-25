@@ -247,6 +247,53 @@ lesson); no CMCP authority over firing; no precision promise tighter than
 "tier-2 ms-class, tier-3 ≤ tick + activation" until measured; no cron
 triggers (separate feature, [[runtime-choice]] scope line).
 
+## Pre-implementation decisions (defaults adopted 2026-07-24)
+
+The trusted base — the only code that must be perfect — is the fail-closed
+hibernate hook (entry durable before eviction) and the claim-then-run check.
+Every decision below is arranged so that anything else failing degrades to
+lateness or a wasted wake, never a wrong fire.
+
+1. **Entry lifecycle: consumed by whoever processes it.** Tier-2 heap wakes
+   delete the key they wrote; the waker deletes every entry it processes,
+   including wakes that find nothing due. Request-woken cells that re-arm
+   leave garbage entries costing one spurious wake each — accepted. Entry
+   schema is `due_ms` only: retry state is truth-side, and an epoch field
+   would be untrustworthy by the time the waker read it.
+2. **Clock skew: a documented tolerance, not an assumption.** Wake timing
+   may be sloppy (early wake is legal). "Never fires early" holds within
+   cross-node NTP skew — alarms are inherently wall-clock; this does not
+   violate the no-wall-clock-correctness law ([[object-storage-cas]])
+   because skew can only shift timing, never duplicate a fire. The sim gets
+   a skewed-clock schedule asserting exactly that.
+3. **Wake herd: paced drain.** Alarm wakes are not demand-paced the way
+   request reactivation is; a mass-scheduled minute is a restore herd. Per-
+   node activation concurrency cap on waker-driven wakes (value measured at
+   Phase 2); per-fleet alarm-frequency budgets remain the free-tier control
+   (DESIGN.md:259). The 1.5 s/cell serial-drain pathology (REMEASURE:187)
+   must be fixed or bounded before the herd cap means anything.
+4. **The waker lease is advisory.** It exists to avoid N nodes polling —
+   cost, not correctness. Concurrent wakers race activation CAS harmlessly;
+   the waker is outside the trusted base, so its handoff can be sloppy.
+5. **Stay-resident threshold**: `CELLS_ALARM_RESIDENT_S`, default 3600
+   (break-even band is ~20 min-3 h). Shadow mode logs policy divergence
+   against the current pin before enforcement flips.
+6. **Constructor-before-alarm across a real hibernation** (the TTL footgun:
+   a constructor calling `setAlarm` clobbering the pending alarm) gets its
+   evict → restore → fire test at the start of Phase 2 — the ported
+   in-process tests cannot catch this divergence.
+7. **Alarm durability inherits the fleet RPO — a declared conformance
+   divergence.** DO makes `setAlarm` durable behind the output gate; we make
+   it durable within replication lag (~1-1.5 s). Closing that gap means a
+   bucket write on the alarm commit path — rejected (economics, the 27.8%
+   lesson). Hints flush at replication cadence so the hint-loss window
+   collapses into the same RPO window. Goes in [[spec-sheet]] when
+   published; users must not discover it.
+8. **Simulation first.** The p0f extension (hibernate/wake/entry/waker
+   states) is an entry gate for Phase 2 code, not Phase 3 work — the entry-
+   lifecycle races in decision 1 are exactly what adversarial schedules are
+   for, and every other subsystem earned its confidence this way.
+
 ## Engineering roadmap
 
 Gates follow house rules: off by default → shadow → canary; no retry makes a
@@ -263,7 +310,9 @@ Exit: shadow disagreements = 0 over the sim corpus and a real churn run;
 counting proxy shows O(changed alarms) PUTs, zero on quiet fleets; a
 drain-then-restart cycle leaves no armed cell without an entry.
 
-**Phase 2 — tier-2 wake, pin lifted behind a flag.** `CELLS_ALARM_WAKE=on`:
+**Phase 2 — tier-2 wake, pin lifted behind a flag.** Entry gate: the p0f
+hibernate/alarm/entry states exist and run clean (decision 8).
+`CELLS_ALARM_WAKE=on`:
 eviction hibernates alarm-bearing cells (entry write fail-closed), node timer
 heap wakes them; add the "activate without dispatch" entry point to
 `ensure_cell`; stay-resident policy for alarms due within the break-even
@@ -284,12 +333,13 @@ the fixed-host gate; REMEASURE gains an alarm-precision distribution row.
 tick (default 60 s); carry-over scan on takeover; claim-then-run made
 runtime-real (closing log.md:1841-1844); orphan case: kill -9 the owner with
 an armed alarm, assert firing within tick + failover on a survivor with
-`retryCount` intact. Extend p0f with hibernation/alarm/waker states — the
-simulator currently models neither hibernation nor alarms
-(P0F-SIMULATION.md:178-181) — and rebuild invariant I4 per
-P0F-SIMULATION.md:126 (at-most-one-per-epoch, owner retries permitted).
-Add `p0c/alarm-orphan.sh` to the falsification harnesses. Exit: sim corpus
-clean at 300k steps with waker crash/partition schedules; measured waker
+`retryCount` intact. (The base p0f hibernate/alarm/entry states land as the
+Phase 2 entry gate, decision 8 — the simulator today models neither
+hibernation nor alarms, P0F-SIMULATION.md:178-181.) Rebuild invariant I4
+per P0F-SIMULATION.md:126 (at-most-one-per-epoch, owner retries permitted).
+Add `p0c/alarm-orphan.sh` to the falsification harnesses. Exit: the
+Phase-2 sim corpus extended with waker crash/partition/clock-skew schedules,
+clean at 300k steps; measured waker
 cost matches the O(1) prediction on the counting proxy; M6 exit gates
 re-run with the waker in play (destroying it must not interrupt serving —
 mirror of the presence gate).

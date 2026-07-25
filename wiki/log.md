@@ -3186,3 +3186,16 @@
   is a shared-fate hot spot; the centralized thing is the index, as
   ownerless advisory bucket objects. A per-node durable index (the deleted
   alarmdb.rs shape) is strictly dominated.
+- 2026-07-24 (Alarm pre-implementation decisions) Added the decisions
+  section to [[alarms]] with adopted defaults: entries consumed by their
+  processor, due_ms-only schema; clock skew as documented tolerance with a
+  sim schedule proving skew cannot duplicate a fire; paced drain for wake
+  herds; the waker lease declared advisory (outside the trusted base);
+  CELLS_ALARM_RESIDENT_S default 3600 with shadow comparison; the
+  constructor-before-alarm TTL footgun tested across a real evict/restore
+  cycle; alarm durability declared to inherit fleet RPO (a conformance
+  divergence from DO's output-gate durability, to be published in the spec
+  sheet); simulation-first — p0f hibernate/alarm/entry states are the
+  Phase 2 entry gate. Trusted base named: the fail-closed hibernate hook
+  and claim-then-run; everything else fails toward lateness, never a wrong
+  fire.
