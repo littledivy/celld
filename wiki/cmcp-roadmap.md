@@ -569,8 +569,11 @@ Turn the architectural boundary into an executable contract.
     unlocked sibling directory, using SQLite backup so committed WAL state is
     included. The matrix pauses remote replication, acknowledges one more
     write, kills immediately, and requires that write to reappear through this
-    local crash path. This proves same-host process-kill recovery, not
-    machine-loss RPO zero.
+    local crash path. It then lets value `4` reach the replica, kills again,
+    discards the entire local runtime root, and requires a third node-session
+    to restore from mock S3 and return `5`. This proves same-host
+    process-kill recovery plus settled host-loss recovery, not machine-loss
+    RPO zero.
 - [ ] Run the same ownership, fencing, alarms, replication, crash recovery,
   WebSocket, and Workerd-derived compatibility suites against both storage
   origins.
@@ -581,8 +584,9 @@ Turn the architectural boundary into an executable contract.
   - [x] Settled process-crash recovery now runs in all three modes through the
     same replicated SQLite restore path and a different post-crash
     node-session identity. An immediate post-acknowledgement kill with remote
-    replication paused also runs through the locked local-crash path. Real
-    Litestream fault injection and host loss remain open.
+    replication paused also runs through the locked local-crash path. A second
+    takeover from a new local root proves settled bucket restore in all three
+    modes. Real Litestream binary fault injection remains open.
 - [x] Add packet-level assertions that `--no-control-plane` never contacts
   celld.dev.
 - [x] Test a routable two-node VPC/mesh path and an unreachable-NAT path. An
@@ -651,6 +655,13 @@ fresh WebSocket. The sequence passes in standalone, managed-online, and
 managed-offline modes. A lock regression test proves a live sibling directory
 is ignored, and a SQLite test proves backup includes committed WAL state.
 
+Each recovered process then runs long enough to replicate counter value `4`
+and is killed. Its successor uses a completely separate temporary root, so no
+local epoch exists; after lease expiry it must log replicated restore and
+return `5`. This settled host-loss phase also passes in all three modes. The
+remaining provider-real gap is fault injection against the actual Litestream
+binary and object service, including delayed, truncated, and failed uploads.
+
 The fixed host used the same Deno 2.9.4 and Bun 1.3.14 session anchors of
 142.6k and 142.5k RPS. Hello is a four-sample interleaved median; other rows
 are reverse-order pairs. Hello, direct DO, and large JSON use 30-second
@@ -671,9 +682,10 @@ no request task, channel, allocation, or bucket operation.
 
 Feature state: this closes same-host process-kill loss after authoritative
 takeover. It does not claim zero RPO after host or disk loss; that boundary
-remains the latest completed Litestream replication. Rollback is a revert of
-`7edebe5`; existing lock files and crash directories are inert to older
-binaries, which continue using replicated restore only.
+remains the latest completed Litestream replication, whose settled restore is
+now exercised in every runtime mode. Rollback is a revert of `7edebe5`;
+existing lock files and crash directories are inert to older binaries, which
+continue using replicated restore only.
 
 ### Exit gate
 

@@ -2639,7 +2639,11 @@
   42 CMCP tests, the three-mode process matrix, and 300,000 simulator
   schedules. Fixed-host parent→candidate throughput was −1.6% hello, +1.3%
   direct DO, +5.0% small JSON, and +4.4% large JSON, with zero load-time
-  bucket operations.
+  bucket operations. The matrix now adds the complementary settled host-loss
+  phase: after value `4` replicates, it kills the recovered process, starts a
+  third node-session under a completely new temp root, and requires mock-S3
+  restore to return `5`. Standalone, managed-online, and managed-offline all
+  pass; provider-real Litestream failure injection remains open.
 - 2026-07-24 (R2 binding scope enforced in the runtime) Removed celld's
   filesystem-backed R2 shim; the runtime now matches the standing scope call
   ([[scope-beyond-do]]: R2 out, definitively). The shim stored objects in a

@@ -1175,14 +1175,23 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     return Response.json({ error: "not_found" }, { status: 404 });
   });
   const standaloneRuntime = await Deno.makeTempDir({ prefix: "cells-parity-standalone-" });
+  const standaloneRemoteRuntime = await Deno.makeTempDir({
+    prefix: "cells-parity-standalone-remote-",
+  });
   const replicationPauseFile = `${standaloneRuntime}/pause-replication`;
   const onlineConfig = await Deno.makeTempDir({ prefix: "cells-parity-online-config-" });
   const onlineRuntime = await Deno.makeTempDir({ prefix: "cells-parity-online-runtime-" });
+  const onlineRemoteRuntime = await Deno.makeTempDir({
+    prefix: "cells-parity-online-remote-",
+  });
   const onlineDiagnosticRuntime = await Deno.makeTempDir({
     prefix: "cells-parity-online-diagnostic-",
   });
   const offlineConfig = await Deno.makeTempDir({ prefix: "cells-parity-offline-config-" });
   const offlineRuntime = await Deno.makeTempDir({ prefix: "cells-parity-offline-runtime-" });
+  const offlineRemoteRuntime = await Deno.makeTempDir({
+    prefix: "cells-parity-offline-remote-",
+  });
   const children: Deno.ChildProcess[] = [];
 
   const writeManagedConfig = async (
@@ -1308,12 +1317,53 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     await assertAlarmValue(standalonePort, "standalone", "1");
     await assertWebSocketEcho(standalonePort, "standalone");
     assert.equal(ownershipRecordCount(), standaloneOwnership + 1);
-    standaloneRestart.kill("SIGTERM");
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    standaloneRestart.kill("SIGKILL");
     await standaloneRestart.status;
     assert.match(
       await standaloneRestartLogs,
       /restored local crash epoch \+ activated/,
     );
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    const standaloneRemote = new Deno.Command(binary, {
+      args: [
+        "--no-control-plane",
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--script",
+        "hello",
+        "--listen",
+        `127.0.0.1:${standalonePort}`,
+      ],
+      env: {
+        ...commonEnvironment,
+        TMPDIR: standaloneRemoteRuntime,
+        CELLS_NODE: "parity-standalone-after-host-loss",
+        AWS_ACCESS_KEY_ID: "standalone-access",
+        AWS_SECRET_ACCESS_KEY: "standalone-secret",
+        AWS_REGION: "auto",
+        RUST_LOG: "info",
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+    const standaloneRemoteLogs = Promise.all([
+      new Response(standaloneRemote.stdout).text(),
+      new Response(standaloneRemote.stderr).text(),
+    ]).then((parts) => parts.join("\n"));
+    children.push(standaloneRemote);
+    await waitForBody(standalonePort, expectedBody);
+    await assertCounterValue(standalonePort, "standalone", "5");
+    await assertAlarmValue(standalonePort, "standalone", "1");
+    await assertWebSocketEcho(standalonePort, "standalone");
+    assert.equal(ownershipRecordCount(), standaloneOwnership + 1);
+    standaloneRemote.kill("SIGTERM");
+    await standaloneRemote.status;
+    const standaloneRemoteLogText = await standaloneRemoteLogs;
+    assert.match(standaloneRemoteLogText, /restored \+ activated/);
+    assert.doesNotMatch(standaloneRemoteLogText, /restored local crash epoch/);
 
     const beforeOnline = await listeningDemoPorts();
     const online = new Deno.Command(binary, {
@@ -1475,7 +1525,8 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
       controlRequestsBeforeDiagnostic,
       "managed diagnostics must use the cached installation and stay off CMCP",
     );
-    onlineRestart.kill("SIGTERM");
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    onlineRestart.kill("SIGKILL");
     await onlineRestart.status;
     const onlineRestartLogText = await onlineRestartLogs;
     assert.match(
@@ -1487,6 +1538,36 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
       onlineRestartLogText,
       /restored local crash epoch \+ activated/,
     );
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    const beforeOnlineRemote = await listeningDemoPorts();
+    const onlineRemote = new Deno.Command(binary, {
+      env: {
+        ...commonEnvironment,
+        CELLD_CONFIG_DIR: onlineConfig,
+        TMPDIR: onlineRemoteRuntime,
+        CELLS_NODE: "parity-managed-online-after-host-loss",
+        RUST_LOG: "info",
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+    const onlineRemoteLogs = Promise.all([
+      new Response(onlineRemote.stdout).text(),
+      new Response(onlineRemote.stderr).text(),
+    ]).then((parts) => parts.join("\n"));
+    children.push(onlineRemote);
+    const onlineRemotePort = await waitForNewDemoPort(beforeOnlineRemote);
+    await waitForBody(onlineRemotePort, expectedBody);
+    await assertCounterValue(onlineRemotePort, "managed-online", "5");
+    await assertAlarmValue(onlineRemotePort, "managed-online", "1");
+    await assertWebSocketEcho(onlineRemotePort, "managed-online");
+    assert.equal(ownershipRecordCount(), onlineOwnership + 1);
+    onlineRemote.kill("SIGTERM");
+    await onlineRemote.status;
+    const onlineRemoteLogText = await onlineRemoteLogs;
+    assert.match(onlineRemoteLogText, /managed_state="connected"/);
+    assert.match(onlineRemoteLogText, /restored \+ activated/);
+    assert.doesNotMatch(onlineRemoteLogText, /restored local crash epoch/);
 
     const beforeOffline = await listeningDemoPorts();
     const offline = new Deno.Command(binary, {
@@ -1556,7 +1637,8 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
       onlineRequests.some((request) => request.pathname === "/api/agent/presence"),
       "managed-online mode must exercise the advisory channel",
     );
-    offlineRestart.kill("SIGTERM");
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    offlineRestart.kill("SIGKILL");
     await offlineRestart.status;
     const offlineRestartLogText = await offlineRestartLogs;
     assert.match(
@@ -1568,17 +1650,50 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
       offlineRestartLogText,
       /restored local crash epoch \+ activated/,
     );
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    const beforeOfflineRemote = await listeningDemoPorts();
+    const offlineRemote = new Deno.Command(binary, {
+      env: {
+        ...commonEnvironment,
+        CELLD_CONFIG_DIR: offlineConfig,
+        TMPDIR: offlineRemoteRuntime,
+        CELLS_NODE: "parity-managed-offline-after-host-loss",
+        RUST_LOG: "info",
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+    const offlineRemoteLogs = Promise.all([
+      new Response(offlineRemote.stdout).text(),
+      new Response(offlineRemote.stderr).text(),
+    ]).then((parts) => parts.join("\n"));
+    children.push(offlineRemote);
+    const offlineRemotePort = await waitForNewDemoPort(beforeOfflineRemote);
+    await waitForBody(offlineRemotePort, expectedBody);
+    await assertCounterValue(offlineRemotePort, "managed-offline", "5");
+    await assertAlarmValue(offlineRemotePort, "managed-offline", "1");
+    await assertWebSocketEcho(offlineRemotePort, "managed-offline");
+    assert.equal(ownershipRecordCount(), offlineOwnership + 1);
+    offlineRemote.kill("SIGTERM");
+    await offlineRemote.status;
+    const offlineRemoteLogText = await offlineRemoteLogs;
+    assert.match(offlineRemoteLogText, /managed_state="control_plane_unavailable"/);
+    assert.match(offlineRemoteLogText, /restored \+ activated/);
+    assert.doesNotMatch(offlineRemoteLogText, /restored local crash epoch/);
   } finally {
     await stop(
       children,
       [offlineControl, onlineControl, bucket.server],
       [
         standaloneRuntime,
+        standaloneRemoteRuntime,
         onlineConfig,
         onlineRuntime,
+        onlineRemoteRuntime,
         onlineDiagnosticRuntime,
         offlineConfig,
         offlineRuntime,
+        offlineRemoteRuntime,
       ],
     );
   }
