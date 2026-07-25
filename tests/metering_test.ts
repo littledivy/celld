@@ -164,6 +164,17 @@ Deno.test("beta usage alerts are deterministic, strict, and replay-safe", async 
     assert.match(batch[0].sql, /ON CONFLICT\(id\) DO UPDATE/);
     assert.match(batch[0].sql, /MAX\(r2_usage_alerts\.observed_value/);
   }
+  assert.equal(db.runs.length, 2);
+  for (const funnel of db.runs) {
+    assert.match(funnel.sql, /INSERT OR IGNORE INTO product_funnel_events/);
+    assert.deepEqual(funnel.values.slice(1, 6), [
+      "allowance_pressure",
+      "fleet",
+      "fleet-alert",
+      "fleet-alert",
+      null,
+    ]);
+  }
   assert.throws(
     () =>
       configuredUsageAlertPolicy({

@@ -36,9 +36,13 @@ import { handleWranglerRequest } from "./wrangler.ts";
 export { FleetPresence } from "./presence.ts";
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(
+    request: Request,
+    env: Env,
+    ctx?: ExecutionContext,
+  ): Promise<Response> {
     try {
-      return await route(request, env);
+      return await route(request, env, ctx);
     } catch (error) {
       console.error(error);
       return json({ error: "internal_error" }, { status: 500 });
@@ -55,12 +59,16 @@ export default {
   },
 };
 
-async function route(request: Request, env: Env): Promise<Response> {
+async function route(
+  request: Request,
+  env: Env,
+  ctx?: ExecutionContext,
+): Promise<Response> {
   const url = new URL(request.url);
   const pathClaimCode = browserClaimCode(url.pathname);
   const legacyClaimCode = url.pathname === "/control/connect" ? url.searchParams.get("code") : null;
   const claimCode = pathClaimCode ?? legacyClaimCode;
-  const wranglerResponse = await handleWranglerRequest(request, env);
+  const wranglerResponse = await handleWranglerRequest(request, env, ctx);
   if (wranglerResponse) return wranglerResponse;
   const agentResponse = await handleAgentRequest(request, env);
   if (agentResponse) return agentResponse;
@@ -89,11 +97,11 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
 
   if (request.method === "POST" && url.pathname === "/api/instances/claims") {
-    return await createInstanceClaim(request, env);
+    return await createInstanceClaim(request, env, ctx);
   }
 
   if (request.method === "POST" && url.pathname === "/api/instances/claims/token") {
-    return await pollInstanceClaim(request, env);
+    return await pollInstanceClaim(request, env, ctx);
   }
 
   if (request.method === "GET" && claimCode) {

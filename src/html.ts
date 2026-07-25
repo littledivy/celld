@@ -294,6 +294,19 @@ export function operatorPage(user: SessionUser, summary: OperatorSummary): strin
   const latestWindow = summary.latestWindowStart === null
     ? "No complete provider window"
     : formatDate(summary.latestWindowStart);
+  const productFunnel = summary.productFunnel.map((stage) => {
+    const label = productFunnelLabel(stage.stage);
+    const latest = stage.latestOccurredAt === null
+      ? "not observed"
+      : `latest ${formatDate(stage.latestOccurredAt)}`;
+    return `<div class="installation-card">
+      <div>
+        <strong>${escapeHtml(label)}</strong>
+        <small>${escapeHtml(stage.subjectKind)} subjects · ${escapeHtml(latest)}</small>
+      </div>
+      <strong>${escapeHtml(formatCount(stage.subjects))}</strong>
+    </div>`;
+  }).join("");
   return shell(
     "Operator · Managed Control Plane",
     user,
@@ -328,6 +341,16 @@ export function operatorPage(user: SessionUser, summary: OperatorSummary): strin
       escapeHtml(formatCount(summary.lazyShadowGaps))
     }</dd></div>
         </dl>
+      </section>
+      <section>
+        <p class="eyebrow">PRODUCT FUNNEL · ADVISORY</p>
+        <h2>First-use milestones</h2>
+        <p class="hint">Managed start is the first activation claim made by an installed
+          <code>celld</code> binary; public installer downloads are not tracked. The first two
+          stages count installations and later stages count fleets, so these bounded totals are
+          operational signals—not a same-denominator conversion-rate claim. No stage grants
+          authority, changes an allowance, or runs on a cell request path.</p>
+        <div class="stack compact">${productFunnel}</div>
       </section>
       <section>
         <p class="eyebrow">LATEST CLOSED PROVIDER WINDOW</p>
@@ -377,6 +400,25 @@ export function operatorPage(user: SessionUser, summary: OperatorSummary): strin
       </section>
     </div>`,
   );
+}
+
+function productFunnelLabel(stage: OperatorSummary["productFunnel"][number]["stage"]): string {
+  switch (stage) {
+    case "managed_start":
+      return "Managed start (install proxy)";
+    case "enrollment":
+      return "Enrollment";
+    case "second_local_node":
+      return "Second local node";
+    case "first_deploy":
+      return "First deploy";
+    case "first_durable_cell":
+      return "First durable cell";
+    case "allowance_pressure":
+      return "Allowance pressure";
+    case "paid":
+      return "Paid";
+  }
 }
 
 export function connectPage(

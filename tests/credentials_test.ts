@@ -620,6 +620,8 @@ async function applyMigrations(db: D1Database): Promise<void> {
       "0005_r2_usage.sql",
       "0006_credential_lifecycle.sql",
       "0009_managed_storage_beta.sql",
+      "0010_r2_usage_alerts.sql",
+      "0015_product_funnel.sql",
     ]
   ) {
     const sql = await Deno.readTextFile(

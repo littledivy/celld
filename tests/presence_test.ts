@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { presenceHeaders } from "../src/agent.ts";
 import {
   FleetPresence,
+  hasSecondLocalNode,
   leaseSampleWindowStart,
   type NodeSession,
   persistLeaseSamples,
@@ -10,19 +11,29 @@ import {
 class FakeStatement {
   values: unknown[] = [];
 
-  constructor(readonly sql: string) {}
+  constructor(readonly db: FakeDb, readonly sql: string) {}
 
   bind(...values: unknown[]): FakeStatement {
     this.values = values;
     return this;
   }
+
+  run(): Promise<D1Result> {
+    this.db.runs.push(this);
+    return Promise.resolve({
+      success: true,
+      results: [],
+      meta: { changes: 1 },
+    } as unknown as D1Result);
+  }
 }
 
 class FakeDb {
   readonly batches: FakeStatement[][] = [];
+  readonly runs: FakeStatement[] = [];
 
   prepare(sql: string): FakeStatement {
-    return new FakeStatement(sql);
+    return new FakeStatement(this, sql);
   }
 
   batch(statements: FakeStatement[]): Promise<D1Result[]> {
@@ -162,6 +173,26 @@ Deno.test("presence attribution comes from the authenticated agent", () => {
   assert.equal(headers.get("X-Cells-Environment"), "environment-test");
   assert.equal(headers.get("X-Cells-Node-Session"), "node-session-test");
   assert.equal(headers.get("X-Cells-Version"), "1.2.3");
+});
+
+Deno.test("second local node requires two sessions from one installation", () => {
+  assert.equal(
+    hasSecondLocalNode([
+      node({ nodeSessionId: "node-one" }),
+      node({
+        nodeSessionId: "node-two",
+        installationId: "installation-two",
+      }),
+    ], "installation-test"),
+    false,
+  );
+  assert.equal(
+    hasSecondLocalNode([
+      node({ nodeSessionId: "node-one" }),
+      node({ nodeSessionId: "node-two" }),
+    ], "installation-test"),
+    true,
+  );
 });
 
 Deno.test("presence persists once per window plus a final disconnect sample", async () => {
@@ -306,6 +337,7 @@ Deno.test("lazy-lease shadow evidence is bounded, replay-safe, and advisory", as
 });
 
 Deno.test("activity is cumulative, replay-safe, and advisory", async () => {
+  const db = new FakeDb();
   const socket = new FakeSocket(node({
     activity: {
       acquired: 0,
@@ -321,7 +353,7 @@ Deno.test("activity is cumulative, replay-safe, and advisory", async () => {
   let now = Date.UTC(2026, 6, 24, 15, 7);
   const presence = new FleetPresence(
     state as unknown as DurableObjectState,
-    { DB: new FakeDb() as unknown as D1Database } as Env,
+    { DB: db as unknown as D1Database } as Env,
     () => now,
   );
   const update = {
@@ -345,6 +377,15 @@ Deno.test("activity is cumulative, replay-safe, and advisory", async () => {
     restored: 1,
     advancedEpochs: 1,
   });
+  assert.equal(db.runs.length, 1);
+  assert.match(db.runs[0].sql, /INSERT OR IGNORE INTO product_funnel_events/);
+  assert.deepEqual(db.runs[0].values.slice(1, 6), [
+    "first_durable_cell",
+    "fleet",
+    "fleet-presence-test",
+    "fleet-presence-test",
+    null,
+  ]);
   const firstActivityBroadcasts = socket.sent
     .map((message) => JSON.parse(message))
     .filter((message) => message.type === "activity");
@@ -375,6 +416,7 @@ Deno.test("activity is cumulative, replay-safe, and advisory", async () => {
     1,
     "duplicate and reordered cumulative reports must not create events",
   );
+  assert.equal(db.runs.length, 1, "cumulative acquisition replay must not rewrite the funnel");
 
   await presence.webSocketMessage(
     socket as unknown as WebSocket,

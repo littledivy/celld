@@ -1,6 +1,7 @@
 /// <reference path="../worker-configuration.d.ts" />
 
 import { type DeployPrincipal, deployPrincipal, unauthorized } from "./deploy_auth.ts";
+import { type BackgroundTasks, deferProductFunnelStage } from "./funnel.ts";
 import { json } from "./http.ts";
 
 const MAX_MODULES = 64;
@@ -29,6 +30,7 @@ interface DeploymentRow {
 export async function handleWranglerRequest(
   request: Request,
   env: Env,
+  background?: BackgroundTasks,
 ): Promise<Response | null> {
   const url = new URL(request.url);
   if (!url.pathname.startsWith("/client/v4/")) return null;
@@ -61,6 +63,7 @@ export async function handleWranglerRequest(
       principal,
       environment,
       decodeURIComponent(uploadMatch[1]),
+      background,
     );
   }
 
@@ -152,6 +155,7 @@ async function uploadScript(
   principal: DeployPrincipal,
   environment: EnvironmentRow,
   scriptName: string,
+  background?: BackgroundTasks,
 ): Promise<Response> {
   if (!validScriptName(scriptName)) {
     return cloudflareError(1002, "Invalid script name", 400);
@@ -265,6 +269,13 @@ async function uploadScript(
     version,
     modules: modules.length,
     bytes: modules.reduce((sum, module) => sum + module.bytes.byteLength, 0),
+  });
+  void deferProductFunnelStage(background, env.DB, {
+    stage: "first_deploy",
+    fleetId: principal.fleetId,
+    source: "deployment_queued",
+    sourceEventId: deploymentId,
+    occurredAt: now,
   });
   try {
     const presence = env.FLEET_PRESENCE.get(

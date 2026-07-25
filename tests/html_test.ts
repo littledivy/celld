@@ -353,6 +353,57 @@ Deno.test("operator page labels delayed observations and acknowledgement boundar
       firstObservedAt: Date.UTC(2026, 6, 24),
       lastObservedAt: Date.UTC(2026, 6, 24),
     }],
+    productFunnel: [
+      {
+        stage: "managed_start",
+        subjectKind: "installation",
+        subjects: 4,
+        firstOccurredAt: Date.UTC(2026, 6, 23),
+        latestOccurredAt: Date.UTC(2026, 6, 24),
+      },
+      {
+        stage: "enrollment",
+        subjectKind: "installation",
+        subjects: 3,
+        firstOccurredAt: Date.UTC(2026, 6, 23),
+        latestOccurredAt: Date.UTC(2026, 6, 24),
+      },
+      {
+        stage: "second_local_node",
+        subjectKind: "fleet",
+        subjects: 2,
+        firstOccurredAt: Date.UTC(2026, 6, 24),
+        latestOccurredAt: Date.UTC(2026, 6, 24),
+      },
+      {
+        stage: "first_deploy",
+        subjectKind: "fleet",
+        subjects: 1,
+        firstOccurredAt: Date.UTC(2026, 6, 24),
+        latestOccurredAt: Date.UTC(2026, 6, 24),
+      },
+      {
+        stage: "first_durable_cell",
+        subjectKind: "fleet",
+        subjects: 1,
+        firstOccurredAt: Date.UTC(2026, 6, 24),
+        latestOccurredAt: Date.UTC(2026, 6, 24),
+      },
+      {
+        stage: "allowance_pressure",
+        subjectKind: "fleet",
+        subjects: 0,
+        firstOccurredAt: null,
+        latestOccurredAt: null,
+      },
+      {
+        stage: "paid",
+        subjectKind: "fleet",
+        subjects: 0,
+        firstOccurredAt: null,
+        latestOccurredAt: null,
+      },
+    ],
   };
 
   const page = operatorPage(user, summary);
@@ -365,6 +416,11 @@ Deno.test("operator page labels delayed observations and acknowledgement boundar
   assert.match(page, /reviewed manually during the private beta/);
   assert.match(page, /acknowledgement is the only operator action/);
   assert.match(page, /does not change credentials, bucket access, or serving/);
+  assert.match(page, /PRODUCT FUNNEL · ADVISORY/);
+  assert.match(page, /Managed start \(install proxy\)/);
+  assert.match(page, /installation subjects/);
+  assert.match(page, /Paid/);
+  assert.match(page, /not observed/);
   assert.match(page, /LAZY LEASES · SHADOW TRIAGE/);
   assert.match(page, /Link committed corpus case/);
   assert.match(page, /cannot count toward the bounded soak/);

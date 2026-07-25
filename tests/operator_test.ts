@@ -109,6 +109,22 @@ Deno.test("operator summary aggregates delayed provider observations without sec
     assert.deepEqual(summary.containmentTargets, []);
     assert.deepEqual(summary.lazyShadowEvents, []);
     assert.deepEqual(summary.lazyShadowGapDetails, []);
+    assert.deepEqual(
+      summary.productFunnel.map((stage) => [
+        stage.stage,
+        stage.subjectKind,
+        stage.subjects,
+      ]),
+      [
+        ["managed_start", "installation", 1],
+        ["enrollment", "installation", 1],
+        ["second_local_node", "fleet", 0],
+        ["first_deploy", "fleet", 1],
+        ["first_durable_cell", "fleet", 0],
+        ["allowance_pressure", "fleet", 1],
+        ["paid", "fleet", 0],
+      ],
+    );
     assert.doesNotMatch(JSON.stringify(summary), /access-key|secret-value|bucket-credential/);
   } finally {
     await miniflare.dispose();
@@ -160,6 +176,9 @@ Deno.test("operator route hides from non-operators and renders for an allowed se
     assert.match(page, /Provisioned buckets/);
     assert.match(page, /LAZY LEASES · SHADOW TRIAGE/);
     assert.match(page, /Lazy authority remains off by default/);
+    assert.match(page, /PRODUCT FUNNEL · ADVISORY/);
+    assert.match(page, /Managed start \(install proxy\)/);
+    assert.match(page, /public installer downloads are not tracked/);
     assert.doesNotMatch(page, /access-key|token-one|provider error/);
   } finally {
     await miniflare.dispose();
@@ -828,6 +847,7 @@ async function testDatabase(): Promise<Miniflare> {
       "0012_managed_storage_exports.sql",
       "0013_managed_storage_containment.sql",
       "0014_lazy_lease_shadow_triage.sql",
+      "0015_product_funnel.sql",
     ]
   ) {
     const sql = await Deno.readTextFile(
@@ -916,6 +936,32 @@ async function seedOperatorState(db: D1Database): Promise<void> {
          'fleet-two:200:class_b_hourly', 'fleet-two', 200, 'class_b_hourly',
          7, 5, 'acknowledged', 400, 500
        )`,
+    ),
+    db.prepare(
+      `INSERT INTO product_funnel_events (
+         id, stage, subject_kind, subject_id, fleet_id, installation_id,
+         source, source_event_id, occurred_at, recorded_at
+       ) VALUES
+         (
+           'managed_start:installation:installation-one', 'managed_start',
+           'installation', 'installation-one', NULL, 'installation-one',
+           'test', 'claim-one', 10, 10
+         ),
+         (
+           'enrollment:installation:installation-one', 'enrollment',
+           'installation', 'installation-one', 'fleet-one', 'installation-one',
+           'test', 'claim-one', 20, 20
+         ),
+         (
+           'first_deploy:fleet:fleet-one', 'first_deploy',
+           'fleet', 'fleet-one', 'fleet-one', NULL,
+           'test', 'deployment-one', 30, 30
+         ),
+         (
+           'allowance_pressure:fleet:fleet-one', 'allowance_pressure',
+           'fleet', 'fleet-one', 'fleet-one', NULL,
+           'test', 'alert-one', 40, 40
+         )`,
     ),
   ]);
 }

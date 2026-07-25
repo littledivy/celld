@@ -68,6 +68,9 @@ boundary and the fast-path performance rule.
 - [lazy-lease-shadow-triage](lazy-lease-shadow-triage.md) — replay-safe
   lifecycle-decision intake, operator-to-corpus triage, overflow blockers, and
   the bounded shadow-soak gate required before lazy authority can be enabled.
+- [product-funnel](product-funnel.md) — bounded, replay-safe managed-start
+  through usage-pressure milestones, explicit mixed subject units, advisory
+  failure semantics, and the intentionally absent paid producer.
 - [managed-storage-abuse-bound](managed-storage-abuse-bound.md) — why direct R2
   credentials plus delayed analytics cannot provide a hard no-card free-tier
   cost ceiling, including the measured lag probe and rollout options.

@@ -3041,3 +3041,24 @@
   schedules plus 300,000 lazy snapshots and transitions with zero violations.
   All four native artifacts were published and `edge` advanced to that exact
   SHA.
+- 2026-07-25 (Bounded managed-product funnel) Added migration `0015` and
+  [[product-funnel]] for first-observation-preserving managed-start,
+  enrollment, same-installation second-node, first-deploy, first-durable-cell,
+  and classified usage-pressure evidence. The store is capped structurally at
+  two rows per installation and five per fleet; retries, presence replay,
+  duplicate deploys, cron replay, and Durable Object eviction cannot multiply
+  a milestone. Public installer downloads and cell request paths remain
+  uninstrumented. Activation and deployment use Worker `waitUntil`; presence
+  uses Durable Object `waitUntil`; failures are structured but advisory and a
+  failed analytics write cannot undo an accepted deployment. The
+  exact-allowlisted operator page shows explicit installation/fleet units and
+  zero-count stages rather than manufacturing cross-unit conversion rates.
+  `allowance_pressure` currently means a configured Class A/Class B/stored-byte
+  alert—not an enforced free allowance—and unknown operations are excluded.
+  `paid` is schema-reserved but intentionally has no producer, so the roadmap
+  parent stays open until real allowance and billing transitions exist. The
+  local gate passed 58 ordinary and 28 privileged control-plane tests,
+  installer and immutable-publication checks, 211 private runtime tests with
+  two ignores, the three-mode process matrix, four lazy-corpus tests, and
+  300,000 ownership schedules plus 300,000 lazy snapshots and transitions with
+  zero violations.

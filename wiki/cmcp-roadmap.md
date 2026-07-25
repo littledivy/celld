@@ -1292,6 +1292,23 @@ Open managed provisioning beyond an allowlist with a quantified maximum loss.
 - [ ] Instrument the bounded funnel from install → enrollment → second local
   node → first deploy → first durable cell → allowance pressure → paid. Do not
   add request-path telemetry.
+  - [x] Migration `0015` records at most two events per installation and five
+    per fleet with first-observation-preserving replay semantics. Existing
+    claims, enrollments, deployments, and classified usage alerts are
+    conservatively backfilled; ephemeral milestones are not inferred.
+  - [x] Record managed start (the first honest, correlatable install proxy),
+    enrollment, two concurrent node sessions sharing one installation, first
+    deployment, first ownership acquisition, and configured Class A/Class
+    B/stored-byte pressure. Activation/deployment/presence writes run out of
+    band; every failure is advisory. Standalone and cell request paths contain
+    no funnel telemetry.
+  - [x] Show fixed-unit stage totals to exact-allowlisted operators without
+    computing a false conversion rate across installation and fleet subjects.
+    Public installer downloads are deliberately not tracked.
+  - [ ] Replace the current private-beta usage-alert proxy with the exact
+    shipped free-allowance boundary, and emit `paid` only from a durable,
+    replay-safe billing activation. Until both exist, the parent item remains
+    open. See [[product-funnel]].
 
 ### Exit gate
 

@@ -1,5 +1,7 @@
 /// <reference path="../worker-configuration.d.ts" />
 
+import { recordProductFunnelStage } from "./funnel.ts";
+
 const GRAPHQL_URL = "https://api.cloudflare.com/client/v4/graphql";
 const HOUR_MS = 60 * 60 * 1000;
 const DEFAULT_LOOKBACK_HOURS = 12;
@@ -255,6 +257,23 @@ export async function recordUsageAlerts(
         observedAt,
         observedAt,
       )
+    ),
+  );
+  const firstAlertByFleet = new Map<string, UsageAlert>();
+  for (const alert of alerts.filter((candidate) => candidate.kind !== "unclassified")) {
+    if (!firstAlertByFleet.has(alert.fleetId)) {
+      firstAlertByFleet.set(alert.fleetId, alert);
+    }
+  }
+  await Promise.all(
+    [...firstAlertByFleet.values()].map((alert) =>
+      recordProductFunnelStage(db, {
+        stage: "allowance_pressure",
+        fleetId: alert.fleetId,
+        source: "r2_usage_alert",
+        sourceEventId: alert.id,
+        occurredAt: observedAt,
+      })
     ),
   );
 }

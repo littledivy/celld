@@ -1,6 +1,7 @@
 /// <reference path="../worker-configuration.d.ts" />
 
 import type { SessionUser } from "./auth.ts";
+import { type ProductFunnelStageSummary, readProductFunnelSummary } from "./funnel.ts";
 import type { UsageAlertPolicy } from "./metering.ts";
 
 const HOURS_PER_STANDARD_MONTH = 365.25 / 12 * 24;
@@ -85,6 +86,7 @@ export interface OperatorSummary {
   containmentTargets: OperatorContainmentTarget[];
   lazyShadowEvents: OperatorLazyShadowEvent[];
   lazyShadowGapDetails: OperatorLazyShadowGap[];
+  productFunnel: ProductFunnelStageSummary[];
 }
 
 interface CountsRow {
@@ -147,6 +149,7 @@ export async function readOperatorSummary(
     containmentTargets,
     lazyShadowEvents,
     lazyShadowGaps,
+    productFunnel,
   ] = await Promise.all([
     db.prepare(
       `SELECT
@@ -321,6 +324,7 @@ export async function readOperatorSummary(
       first_observed_at: number;
       last_observed_at: number;
     }>(),
+    readProductFunnelSummary(db),
   ]);
   if (!counts || !operations || !storage) {
     throw new Error("operator storage summary query returned no row");
@@ -423,6 +427,7 @@ export async function readOperatorSummary(
         "lazy shadow gap last observation",
       ),
     })),
+    productFunnel,
   };
 }
 
