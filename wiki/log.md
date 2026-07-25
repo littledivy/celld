@@ -2898,3 +2898,19 @@
   No secret was logged or retained. The temporary Worker was deleted and
   verified `404`; all four probe buckets were confirmed at zero objects/zero
   bytes and deleted, and a final account listing contained no probe bucket.
+- 2026-07-24 (Three-mode authoritative storage fence) Expanded the private
+  real-process mode matrix so an active lazy-lease owner loses node-lease
+  renewal in standalone/BYO, managed-online, and managed-offline modes. The
+  online case must first establish its authenticated advisory presence
+  WebSocket, the offline case must attempt CMCP, and standalone must make zero
+  CMCP requests. All three then receive the same authoritative bucket failure
+  and must self-fence with exit code `3`; CMCP availability cannot preserve or
+  weaken ownership. The complete local process matrix passed with the
+  SQLite-consistent Litestream double. Trusted gate
+  [30144835575](https://github.com/denoland/celld.dev/actions/runs/30144835575)
+  passed private commit `69a9d39` against exact public Cells commit `7edebe5`,
+  including the ordinary/privileged Worker suites, 206 private runtime tests,
+  CMCP/standalone matrix, lazy corpus, and 300,000 ownership schedules plus
+  300,000 lazy snapshots and transitions with zero violations. This changed
+  only private tests and documentation; no production Worker or runtime was
+  deployed.

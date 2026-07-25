@@ -597,6 +597,8 @@ Turn the architectural boundary into an executable contract.
     authoritative node-lease renewal in standalone, managed-online, and
     managed-offline modes. Every real process self-fences with exit code `3`;
     CMCP connectivity cannot preserve authority or change the failure result.
+    Trusted gate `30144835575` passed private commit `69a9d39` against exact
+    public commit `7edebe5`.
 - [ ] Run the same ownership, fencing, alarms, replication, crash recovery,
   WebSocket, and Workerd-derived compatibility suites against both storage
   origins.
