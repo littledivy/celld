@@ -161,9 +161,17 @@ for (const e of [0, 1, 2, 3, 4, 5]) for (let m = 2; m <= 9; m++) yminor.push(m *
 // and the chart, spec table, pricing and copy all move together.
 const SPEC = {
   rssMB: 4, //          MEASURED ~4 MB RSS per active cell (ry, 2026-07, still optimising)
-  boxRamGB: 8, //       reference node
+  boxRamGB: 8, //       reference node (spec-sheet density basis)
   usableFrac: 0.75, //  usable RAM after OS + celld base
-  boxUSD: 8, //         $/mo, 8 GB Hetzner-class box
+  // Hetzner-class list, 2026-07. A growing fleet moves to bigger machines,
+  // which are CHEAPER per GB — the model picks the cheapest tier per fleet
+  // size rather than stacking 8 GB boxes forever.
+  machines: [
+    { gb: 8, usd: 8 },
+    { gb: 64, usd: 52 },
+    { gb: 256, usd: 190 },
+  ],
+  boxUSD: 8, //         $/mo, the smallest tier above
   doPerCellMo: 4.15, // DO duration billing at 100% residency ($/cell-mo, their tariff)
   doFreeCellMo: 1.2, // DO free tier ≈ 1.2 always-resident cell-months (400k GB-s)
   // MEASURED, p0/RUNTIME-PERF.md 2026-07-23 — hello worker, bombardier -c20 -d12s,
@@ -186,6 +194,17 @@ const SPEC = {
 };
 const cellsPerBox = Math.floor(SPEC.boxRamGB * 1024 * SPEC.usableFrac / SPEC.rssMB);
 const ramPerCellUSD = SPEC.boxUSD / cellsPerBox;
+// Cheapest homogeneous fleet that fits n resident cells: try each machine
+// tier, take the least total cost (ties go to fewer boxes).
+const fleetFor = (n: number) => {
+  const neededGB = n * SPEC.rssMB / 1024 / SPEC.usableFrac;
+  return SPEC.machines
+    .map((tier) => {
+      const boxes = Math.max(1, Math.ceil(neededGB / tier.gb));
+      return { boxes, tier, usd: boxes * tier.usd };
+    })
+    .reduce((a, b) => (b.usd < a.usd || (b.usd === a.usd && b.boxes < a.boxes)) ? b : a);
+};
 // Per-node lease: one conditional PUT every leaseSecs (wiki: ≈ $0.43/node-mo).
 const SEC_MO = 2_592_000; // 30-day month, seconds
 const leasePerNodeUSD = SEC_MO / SPEC.leaseSecs / 1000 * SPEC.s3PutPer1k;
@@ -198,15 +217,17 @@ const wakerPerNodeUSD = SEC_MO / SPEC.wakerTickSecs / 1000 * SPEC.s3GetPer1k;
 // cell-months) is too small to plot on a 1–100k axis, and $0 has no place on a
 // log scale, so it lives in the caption rather than as a bend in the line.
 const DOc = (n: number) => n * SPEC.doPerCellMo;
-// Cells self-hosted: boxes (≥1) + the S3 costs that scale with the fleet —
-// bucket storage, the per-node lease, and the alarm-waker coordination
-// (fleet-flat LIST + per-node GET). Per-write request cost is workload-
-// driven (wiki/idle-economics.md) and deliberately excluded.
-const boxCost = (n: number) =>
-  Math.max(SPEC.boxUSD, n * ramPerCellUSD) +
-  Math.max(1, n / cellsPerBox) * (leasePerNodeUSD + wakerPerNodeUSD) +
-  wakerFleetUSD +
-  n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo;
+// Cells self-hosted: the cheapest machine fleet that fits + the S3 costs
+// that scale with it — bucket storage, the per-node lease, and the
+// alarm-waker coordination (fleet-flat LIST + per-node GET). Per-write
+// request cost is workload-driven (wiki/idle-economics.md) and excluded.
+const boxCost = (n: number) => {
+  const fleet = fleetFor(n);
+  return fleet.usd +
+    fleet.boxes * (leasePerNodeUSD + wakerPerNodeUSD) +
+    wakerFleetUSD +
+    n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo;
+};
 const CEc = (n: number) => boxCost(n); //         Cells, self-hosted
 const poly = (pts: [number, number][]) =>
   pts.map(([n, c]) => `${clx(n).toFixed(1)},${cly(c).toFixed(1)}`).join(" ");
@@ -271,13 +292,14 @@ function CostChart() {
             const ratio = Math.round(doC / ceC) + "×";
             const t = `${commas(n)} resident cells — DO ${money(doC)}/mo · Cells ${money(ceC)}/mo`;
             // the same terms boxCost() sums, itemized — rows add up to the dot
-            const nodes = Math.max(1, n / cellsPerBox);
-            const boxLabel = `${commas(Math.max(1, Math.ceil(n / cellsPerBox)))} × ${SPEC.boxRamGB} GB box`;
+            const fleet = fleetFor(n);
+            const boxLabel =
+              `${commas(fleet.boxes)} × ${fleet.tier.gb} GB box`;
             const inv = ([
-              [boxLabel, Math.max(SPEC.boxUSD, n * ramPerCellUSD)],
+              [boxLabel, fleet.usd],
               ["bucket storage", n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo],
-              ["node leases", nodes * leasePerNodeUSD],
-              ["alarm waker", wakerFleetUSD + nodes * wakerPerNodeUSD],
+              ["node leases", fleet.boxes * leasePerNodeUSD],
+              ["alarm waker", wakerFleetUSD + fleet.boxes * wakerPerNodeUSD],
             ] as [string, number][])
               .sort((a, b) => b[1] - a[1])
               .map(([label, usd]) => `${label}|${moneyFine(usd)}`).join(";");
