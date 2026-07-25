@@ -192,6 +192,8 @@ const SPEC = {
   cellStateMB: 5, //      assumed avg SQLite+LTX per resident cell in the bucket
   leaseSecs: 30, //       per-node lease renewal cadence (1 conditional PUT each)
   wakerTickSecs: 60, //   alarm waker cadence: 1 O(due) LIST/fleet + 1 GET/node
+  cpPer1k: 10, //         control plane: $ per 1,000 resident cells / mo
+  cpFreeCells: 1000, //   control-plane free tier
 };
 const cellsPerBox = Math.floor(SPEC.boxRamGB * 1024 * SPEC.usableFrac / SPEC.rssMB);
 const ramPerCellUSD = SPEC.boxUSD / cellsPerBox;
@@ -219,6 +221,10 @@ const boxCost = (n: number) =>
   wakerFleetUSD +
   n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo;
 const CEc = (n: number) => boxCost(n); //         Cells, self-hosted
+// the managed control plane is a fee on top — never part of the engine cost
+const cpFee = (n: number) =>
+  Math.max(0, n - SPEC.cpFreeCells) / 1000 * SPEC.cpPer1k;
+const CEcp = (n: number) => boxCost(n) + cpFee(n); // Cells + control plane
 const poly = (pts: [number, number][]) =>
   pts.map(([n, c]) => `${clx(n).toFixed(1)},${cly(c).toFixed(1)}`).join(" ");
 const commas = (x: number) => Math.round(x).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
@@ -298,10 +304,13 @@ function CostChart() {
             points={poly(sampleLine(DOc))} />
           <polyline className="c-cells" clipPath="url(#plot)"
             points={poly(sampleLine(CEc))} />
+          <polyline className="c-cellscp" clipPath="url(#plot)"
+            points={poly(sampleLine(CEcp))} />
           {DOTS.map((n) => {
-            const doC = DOc(n), ceC = CEc(n);
-            const ratio = Math.round(doC / ceC) + "×";
-            const t = `${commas(n)} resident cells — DO ${money(doC)}/mo · Cells ${money(ceC)}/mo`;
+            const doC = DOc(n), ceC = CEc(n), cpC = CEcp(n);
+            const ratio = Math.round(doC / cpC) + "×";
+            const t = `${commas(n)} resident cells — DO ${money(doC)}/mo · Cells ${
+              money(ceC)}/mo · with control plane ${money(cpC)}/mo`;
             const inv = cellsInvFor(n);
             const doInv = ([
               [`128 MB × wall-clock × ${commas(n)} − included`,
@@ -313,10 +322,12 @@ function CostChart() {
             return [
               <circle key={`do${n}`} cx={clx(n)} cy={cly(doC)} r={4} className="dot-do"
                 data-fleet={commas(n)} data-do={money(doC)} data-cells={money(ceC)}
-                data-ratio={ratio} data-inv={doInv}><title>{t}</title></circle>,
+                data-ratio={ratio} data-cellscp={money(cpC)}
+                data-inv={doInv}><title>{t}</title></circle>,
               <circle key={`ce${n}`} cx={clx(n)} cy={cly(ceC)} r={4} className="dot-cells"
                 data-fleet={commas(n)} data-do={money(doC)} data-cells={money(ceC)}
-                data-ratio={ratio} data-inv={inv}><title>{t}</title></circle>,
+                data-ratio={ratio} data-cellscp={money(cpC)}
+                data-inv={inv}><title>{t}</title></circle>,
             ];
           })}
           {/* break-even: the lines overlap here, so one dot — cells side,
@@ -333,7 +344,7 @@ function CostChart() {
             data-fleet={String(SPEC.doFreeCellMo)}
             data-do={moneyFine(SPEC.doPlanUSD)}
             data-cells={moneyFine(CEc(SPEC.doFreeCellMo))}
-            data-save="the plan's included duration runs out — metering starts"
+            data-save="included duration ends — metering starts"
             data-inv={`Workers Paid plan|${moneyFine(SPEC.doPlanUSD)};128 MB × wall-clock − included|$0.00`}>
             <title>{`${SPEC.doFreeCellMo} resident cells — DO's included duration runs out`}</title></circle>
           {/* the self-hosted floor: one box, no matter how small the fleet */}
@@ -342,7 +353,7 @@ function CostChart() {
             data-fleet="0.1"
             data-do={moneyFine(DOc(0.1))}
             data-cells={moneyFine(CEc(0.1))}
-            data-save="self-hosted floor — you run at least one machine"
+            data-save="self-hosted floor: one box minimum"
             data-inv={cellsInvFor(0.1)}>
             <title>0.1 resident cells — the self-hosted floor: one box minimum</title></circle>
           {/* the modelling assumption, stated where it matters */}
@@ -351,7 +362,7 @@ function CostChart() {
             data-fleet="0.1"
             data-do={moneyFine(DOc(0.1))}
             data-cells={moneyFine(CEc(0.1))}
-            data-save="modelled on the paid plan — toy scale fits DO's free plan at $0"
+            data-save="paid plan assumed — the free plan covers this at $0"
             data-inv={`Workers Paid plan|${moneyFine(SPEC.doPlanUSD)};128 MB × wall-clock − included|$0.00`}>
             <title>0.1 resident cells — paid plan assumed; the free plan covers this at $0</title></circle>
           <text className="c-lbl-do" x={clx(160)} y={cly(DOc(160)) - 11} textAnchor="middle"
@@ -369,20 +380,18 @@ function CostChart() {
       <div className="dlegend">
         <span><i className="do" />Durable Objects</span>
         <span><i className="cells" />Cells (self-hosted)</span>
+        <span><i className="cellscp" />+ managed control plane</span>
       </div>
-      <p className="dfoot">DO's line is the Workers Paid plan tariff, assumed
-        throughout: $5/mo including ~1 resident cell-month of duration, then
-        $4.15 per resident cell-month (128 MB × wall-clock). At toy scale
-        DO's free plan covers ~1 resident cell at $0 (see the left data
-        point) — a log axis cannot draw zero. Cells is modelled as 8 GB
-        Hetzner-class boxes (a real fleet would buy bigger, cheaper-per-GB
-        machines — the straight line is the conservative read)
-        plus S3 storage, per-node
-        coordination, and the alarm-waker ops (one fleet LIST + one GET per
-        node per minute); per-write request cost depends on your workload and
-        isn't shown. Idle cells — alarm-bearing ones included — hibernate to
-        bytes plus those coordination pennies; the comparison is resident
-        cells, where DO meters and self-hosting doesn't.</p>
+      <p className="dfoot">Two list-price models. DO: the Workers Paid
+        plan — $5/mo plus $4.15 per resident cell-month (128 MB ×
+        wall-clock); its free plan covers toy scale at $0 (left data point).
+        Cells: 8 GB boxes plus bucket coordination — conservative, since
+        bigger machines are cheaper per GB; the dashed line adds the managed
+        control plane ($10 per 1,000 resident cells/mo past the first
+        1,000). Per-write request costs vary by
+        workload and aren't shown. Idle cells hibernate to ~bytes; the
+        comparison is resident cells, where DO meters and self-hosting
+        doesn't. Click any dot for its itemized bill.</p>
     </div>
   );
 }

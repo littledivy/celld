@@ -361,7 +361,8 @@ tbody tr:hover td{background:var(--sunk)}
 .dtip{
   position:absolute; z-index:5; transform:translate(-50%, calc(-100% - 12px));
   pointer-events:none; background:#242420; border:1px solid #3f8a5c;
-  border-radius:6px; padding:9px 12px; white-space:nowrap; box-shadow:0 8px 24px rgba(0,0,0,.35);
+  border-radius:6px; padding:9px 12px; max-width:300px;
+  box-shadow:0 8px 24px rgba(0,0,0,.35);
   font-family:ui-monospace,Menlo,monospace; font-size:12px; line-height:1.5;
 }
 .dtip .h{color:#fff; font-weight:700; margin-bottom:4px}
