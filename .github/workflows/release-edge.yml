@@ -26,8 +26,6 @@ env:
   RUSTUP_TOOLCHAIN: 1.97.1
   DENO_VERSION: 2.9.4
   GO_VERSION: 1.25.12
-  LITESTREAM_VERSION: v0.5.15
-  LITESTREAM_SHA: 4e3f0c0f98a8808788c721b3637b41e7f9ce4a9c
 
 jobs:
   prepare:
@@ -36,6 +34,8 @@ jobs:
     outputs:
       sha: ${{ steps.release.outputs.sha }}
       needed: ${{ steps.release.outputs.needed }}
+      litestream_version: ${{ steps.release.outputs.litestream_version }}
+      litestream_sha: ${{ steps.release.outputs.litestream_sha }}
     steps:
       - name: Check out current runtime main
         uses: actions/checkout@v6
@@ -60,8 +60,16 @@ jobs:
             echo "requested SHA must be the current denoland/cells main ($main_sha)" >&2
             exit 1
           fi
+          source cells/crates/celld/litestream-release.env
+          if [[ ! "$LITESTREAM_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+             [[ ! "$LITESTREAM_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "invalid public Litestream release pin" >&2
+            exit 1
+          fi
           current=$(curl -fsSL https://celld.dev/releases/channels/edge 2>/dev/null || true)
           echo "sha=$main_sha" >> "$GITHUB_OUTPUT"
+          echo "litestream_version=$LITESTREAM_VERSION" >> "$GITHUB_OUTPUT"
+          echo "litestream_sha=$LITESTREAM_SHA" >> "$GITHUB_OUTPUT"
           if [[ "$current" == "$main_sha" ]]; then
             echo "needed=false" >> "$GITHUB_OUTPUT"
             echo "$main_sha is already the edge release"
@@ -75,6 +83,9 @@ jobs:
     if: needs.prepare.outputs.needed == 'true' || inputs.force_gate == true
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      LITESTREAM_VERSION: ${{ needs.prepare.outputs.litestream_version }}
+      LITESTREAM_SHA: ${{ needs.prepare.outputs.litestream_sha }}
     steps:
       - name: Check out private test corpus
         uses: actions/checkout@v6
@@ -164,6 +175,8 @@ jobs:
     timeout-minutes: 60
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
+      LITESTREAM_VERSION: ${{ needs.prepare.outputs.litestream_version }}
+      LITESTREAM_SHA: ${{ needs.prepare.outputs.litestream_sha }}
     steps:
       - name: Check out release tooling
         uses: actions/checkout@v6
@@ -178,10 +191,24 @@ jobs:
           path: cells
           ssh-key: ${{ secrets.CELLS_DEPLOY_KEY }}
 
+      - name: Check out pinned Litestream
+        uses: actions/checkout@v6
+        with:
+          repository: benbjohnson/litestream
+          ref: ${{ env.LITESTREAM_SHA }}
+          path: litestream
+          persist-credentials: false
+
       - name: Install Rust target
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           rustup target add --toolchain "$RUSTUP_TOOLCHAIN" "${{ matrix.target }}"
+
+      - name: Install Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: litestream/go.sum
 
       - name: Cache Cargo downloads
         uses: actions/cache@v5
@@ -206,14 +233,31 @@ jobs:
             *-apple-darwin) otool -L "$binary" >/dev/null ;;
           esac
 
-      - name: Package deterministic gzip
+      - name: Build and validate pinned Litestream
+        working-directory: litestream
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$LITESTREAM_SHA"
+          go build -trimpath \
+            -ldflags "-X main.Version=$LITESTREAM_VERSION" \
+            -o "$RUNNER_TEMP/litestream" \
+            ./cmd/litestream
+          test "$("$RUNNER_TEMP/litestream" version)" = "$LITESTREAM_VERSION"
+          file "$RUNNER_TEMP/litestream"
+
+      - name: Package deterministic runtime pair
         run: |
           celld.dev/scripts/package-release.sh \
             "cells/target/${{ matrix.target }}/release/celld" \
             "${{ matrix.target }}" \
             release-out
+          celld.dev/scripts/package-release.sh \
+            "$RUNNER_TEMP/litestream" \
+            "${{ matrix.target }}" \
+            release-out \
+            litestream
 
-      - name: Preserve private build artifact
+      - name: Preserve private build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: celld-${{ matrix.target }}

@@ -55,50 +55,62 @@ fi
 
 mkdir -p "$install_root/bin"
 celld_bin="$install_root/bin/celld"
-release_name="celld-$target.gz"
+litestream_bin="$install_root/bin/litestream"
 temporary_dir="$(mktemp -d)"
 trap 'rm -rf "$temporary_dir"' EXIT HUP INT TERM
-archive="$temporary_dir/$release_name"
 checksums="$temporary_dir/SHA256SUMS"
 
 echo "Downloading celld $release_id for $target"
 curl --proto '=https' --tlsv1.2 -fsSL \
   "$release_base/$release_id/SHA256SUMS" -o "$checksums"
-expected_sha256="$(awk -v name="$release_name" '$2 == name { print $1 }' "$checksums")"
-case "$expected_sha256" in
-  *[!0-9a-f]*)
-    echo "celld: release checksum file is invalid" >&2
+
+download_and_verify() {
+  component=$1
+  release_name="$component-$target.gz"
+  archive="$temporary_dir/$release_name"
+  expected_sha256="$(awk -v name="$release_name" '$2 == name { print $1 }' "$checksums")"
+  case "$expected_sha256" in
+    *[!0-9a-f]*)
+      echo "celld: release checksum file is invalid" >&2
+      exit 1
+      ;;
+  esac
+  if [ "${#expected_sha256}" -ne 64 ]; then
+    echo "celld: release checksum is missing or invalid for $release_name" >&2
     exit 1
-    ;;
-esac
-if [ "${#expected_sha256}" -ne 64 ]; then
-  echo "celld: release checksum is missing or invalid for $release_name" >&2
-  exit 1
-fi
+  fi
 
-curl --proto '=https' --tlsv1.2 -fsSL \
-  "$release_base/$release_id/$release_name" -o "$archive"
-if command -v sha256sum >/dev/null 2>&1; then
-  actual_sha256="$(sha256sum "$archive" | awk '{print $1}')"
-else
-  actual_sha256="$(shasum -a 256 "$archive" | awk '{print $1}')"
-fi
-if [ "$actual_sha256" != "$expected_sha256" ]; then
-  echo "celld: release checksum mismatch" >&2
-  exit 1
-fi
+  curl --proto '=https' --tlsv1.2 -fsSL \
+    "$release_base/$release_id/$release_name" -o "$archive"
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_sha256="$(sha256sum "$archive" | awk '{print $1}')"
+  else
+    actual_sha256="$(shasum -a 256 "$archive" | awk '{print $1}')"
+  fi
+  if [ "$actual_sha256" != "$expected_sha256" ]; then
+    echo "celld: release checksum mismatch for $release_name" >&2
+    exit 1
+  fi
+  gzip -dc "$archive" > "$temporary_dir/$component"
+  chmod 755 "$temporary_dir/$component"
+}
 
-gzip -dc "$archive" > "$temporary_dir/celld"
-chmod 755 "$temporary_dir/celld"
+download_and_verify celld
+download_and_verify litestream
+
+# Install the dependency first and celld last. Each rename is atomic; a process
+# that observes the new celld therefore also observes its pinned sibling.
+mv "$temporary_dir/litestream" "$litestream_bin"
 mv "$temporary_dir/celld" "$celld_bin"
 
-if [ ! -x "$celld_bin" ]; then
-  echo "celld: install completed but $celld_bin was not found" >&2
+if [ ! -x "$celld_bin" ] || [ ! -x "$litestream_bin" ]; then
+  echo "celld: install completed but its runtime files were not found" >&2
   exit 1
 fi
 
 echo
 echo "Installed celld at $celld_bin"
+echo "Installed its pinned Litestream at $litestream_bin"
 echo
 echo "Start celld with:"
 echo "  $celld_bin"

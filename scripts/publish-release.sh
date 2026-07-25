@@ -89,6 +89,10 @@ case "$action" in
       celld-x86_64-apple-darwin.gz \
       celld-aarch64-unknown-linux-gnu.gz \
       celld-x86_64-unknown-linux-gnu.gz \
+      litestream-aarch64-apple-darwin.gz \
+      litestream-x86_64-apple-darwin.gz \
+      litestream-aarch64-unknown-linux-gnu.gz \
+      litestream-x86_64-unknown-linux-gnu.gz \
       SHA256SUMS \
       release.json; do
       [[ -f "$artifact_directory/$name" ]] || {
@@ -114,7 +118,11 @@ case "$action" in
         celld-aarch64-apple-darwin.gz \
         celld-x86_64-apple-darwin.gz \
         celld-aarch64-unknown-linux-gnu.gz \
-        celld-x86_64-unknown-linux-gnu.gz; do
+        celld-x86_64-unknown-linux-gnu.gz \
+        litestream-aarch64-apple-darwin.gz \
+        litestream-x86_64-apple-darwin.gz \
+        litestream-aarch64-unknown-linux-gnu.gz \
+        litestream-x86_64-unknown-linux-gnu.gz; do
         if ! aws_r2 s3api head-object \
           --bucket "$R2_BUCKET" \
           --key "$release_prefix/$name" >/dev/null 2>&1; then
@@ -124,7 +132,7 @@ case "$action" in
       done
       echo "release $commit already exists with matching checksums"
     else
-      for archive in "$artifact_directory"/celld-*.gz; do
+      for archive in "$artifact_directory"/celld-*.gz "$artifact_directory"/litestream-*.gz; do
         aws_r2 s3 cp "$archive" \
           "s3://$R2_BUCKET/$release_prefix/$(basename "$archive")" \
           --content-type "application/gzip" \

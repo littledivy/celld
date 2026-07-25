@@ -6,8 +6,10 @@ const releaseTargets = [
 ] as const;
 
 export type ReleaseTarget = (typeof releaseTargets)[number];
+export type ReleaseComponent = "celld" | "litestream";
 
 interface ReleaseArtifact {
+  component: ReleaseComponent;
   target: ReleaseTarget;
   name: string;
   url: string;
@@ -16,7 +18,7 @@ interface ReleaseArtifact {
 }
 
 export interface ReleaseManifest {
-  schema: 1;
+  schema: 2;
   commit: string;
   published_at: string;
   artifacts: ReleaseArtifact[];
@@ -37,21 +39,24 @@ export async function createReleaseFiles(
   validateCommit(commit);
   const artifacts: ReleaseArtifact[] = [];
 
-  for (const target of releaseTargets) {
-    const name = `celld-${target}.gz`;
-    const bytes = await Deno.readFile(`${directory}/${name}`);
-    const digest = await crypto.subtle.digest("SHA-256", bytes);
-    artifacts.push({
-      target,
-      name,
-      url: `https://celld.dev/releases/${commit}/${name}`,
-      sha256: hex(new Uint8Array(digest)),
-      size: bytes.byteLength,
-    });
+  for (const component of ["celld", "litestream"] as const) {
+    for (const target of releaseTargets) {
+      const name = `${component}-${target}.gz`;
+      const bytes = await Deno.readFile(`${directory}/${name}`);
+      const digest = await crypto.subtle.digest("SHA-256", bytes);
+      artifacts.push({
+        component,
+        target,
+        name,
+        url: `https://celld.dev/releases/${commit}/${name}`,
+        sha256: hex(new Uint8Array(digest)),
+        size: bytes.byteLength,
+      });
+    }
   }
 
   const manifest: ReleaseManifest = {
-    schema: 1,
+    schema: 2,
     commit,
     published_at: publishedAt,
     artifacts,

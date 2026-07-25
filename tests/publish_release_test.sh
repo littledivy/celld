@@ -17,6 +17,7 @@ for target in \
   aarch64-unknown-linux-gnu \
   x86_64-unknown-linux-gnu; do
   printf '%s\n' "$target" > "$artifact_root/celld-$target.gz"
+  printf '%s\n' "$target" > "$artifact_root/litestream-$target.gz"
 done
 printf 'checksums\n' > "$artifact_root/SHA256SUMS"
 printf '{"commit":"%s"}\n' "$commit" > "$artifact_root/release.json"

@@ -9,15 +9,23 @@ release_id="eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 mkdir -p "$fixture_root/channels" "$fixture_root/$release_id" "$mock_bin"
 printf '%s\n' "$release_id" > "$fixture_root/channels/stable"
 
-payload="$test_root/celld"
-cat > "$payload" <<'EOF'
+celld_payload="$test_root/celld"
+cat > "$celld_payload" <<'EOF'
 #!/bin/sh
 if [ -n "${TEST_EXEC_MARKER:-}" ]; then
   printf 'executed\n' > "$TEST_EXEC_MARKER"
 fi
 exit 0
 EOF
-chmod 755 "$payload"
+litestream_payload="$test_root/litestream"
+cat > "$litestream_payload" <<'EOF'
+#!/bin/sh
+if [ -n "${TEST_LITESTREAM_EXEC_MARKER:-}" ]; then
+  printf 'executed\n' > "$TEST_LITESTREAM_EXEC_MARKER"
+fi
+exit 0
+EOF
+chmod 755 "$celld_payload" "$litestream_payload"
 
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -34,9 +42,12 @@ for target in \
   x86_64-apple-darwin \
   aarch64-unknown-linux-gnu \
   x86_64-unknown-linux-gnu; do
-  archive="$fixture_root/$release_id/celld-$target.gz"
-  gzip -9 -n -c "$payload" > "$archive"
-  printf '%s  %s\n' "$(sha256 "$archive")" "celld-$target.gz" >> "$checksums"
+  for component in celld litestream; do
+    eval "payload=\${${component}_payload}"
+    archive="$fixture_root/$release_id/$component-$target.gz"
+    gzip -9 -n -c "$payload" > "$archive"
+    printf '%s  %s\n' "$(sha256 "$archive")" "$component-$target.gz" >> "$checksums"
+  done
 done
 
 cat > "$mock_bin/uname" <<'EOF'
@@ -94,13 +105,19 @@ run_case() {
     TEST_UNAME_MACHINE="$machine" \
   TEST_RELEASE_ROOT="$fixture_root" \
     TEST_EXEC_MARKER="$test_root/executed-$target" \
+    TEST_LITESTREAM_EXEC_MARKER="$test_root/litestream-executed-$target" \
     PATH="$mock_bin:$PATH" \
     CELLD_RELEASES_URL="https://fixtures.invalid/releases" \
     CELLD_INSTALL_ROOT="$install_root" \
     sh landing/public/install.sh >/dev/null
-  cmp "$payload" "$install_root/bin/celld"
+  cmp "$celld_payload" "$install_root/bin/celld"
+  cmp "$litestream_payload" "$install_root/bin/litestream"
   if [ -e "$test_root/executed-$target" ]; then
     echo "installer executed the installed binary for $target" >&2
+    exit 1
+  fi
+  if [ -e "$test_root/litestream-executed-$target" ]; then
+    echo "installer executed Litestream for $target" >&2
     exit 1
   fi
 }
@@ -110,16 +127,22 @@ run_case Darwin x86_64 x86_64-apple-darwin
 run_case Linux aarch64 aarch64-unknown-linux-gnu
 run_case Linux x86_64 x86_64-unknown-linux-gnu
 
-printf 'corrupt' >> "$fixture_root/$release_id/celld-x86_64-unknown-linux-gnu.gz"
+printf 'corrupt' >> "$fixture_root/$release_id/litestream-x86_64-unknown-linux-gnu.gz"
+corrupt_install="$test_root/corrupt-install"
+mkdir -p "$corrupt_install/bin"
+printf 'previous celld\n' > "$corrupt_install/bin/celld"
+printf 'previous litestream\n' > "$corrupt_install/bin/litestream"
 if TEST_UNAME_SYSTEM=Linux \
   TEST_UNAME_MACHINE=x86_64 \
   TEST_RELEASE_ROOT="$fixture_root" \
   PATH="$mock_bin:$PATH" \
   CELLD_RELEASES_URL="https://fixtures.invalid/releases" \
-  CELLD_INSTALL_ROOT="$test_root/corrupt-install" \
+  CELLD_INSTALL_ROOT="$corrupt_install" \
   sh landing/public/install.sh >/dev/null 2>&1; then
   echo "installer accepted an artifact with the wrong checksum" >&2
   exit 1
 fi
+test "$(cat "$corrupt_install/bin/celld")" = "previous celld"
+test "$(cat "$corrupt_install/bin/litestream")" = "previous litestream"
 
-echo "installer matrix and checksum rejection passed"
+echo "installer runtime-pair matrix, non-execution, and checksum rejection passed"

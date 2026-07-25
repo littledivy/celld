@@ -10,8 +10,13 @@ Deno.test("release manifests cover every supported platform with verified hashes
       "aarch64-unknown-linux-gnu",
       "x86_64-unknown-linux-gnu",
     ];
-    for (const target of targets) {
-      await Deno.writeTextFile(`${directory}/celld-${target}.gz`, target);
+    for (const component of ["celld", "litestream"]) {
+      for (const target of targets) {
+        await Deno.writeTextFile(
+          `${directory}/${component}-${target}.gz`,
+          `${component}-${target}`,
+        );
+      }
     }
 
     const commit = "c".repeat(40);
@@ -21,11 +26,15 @@ Deno.test("release manifests cover every supported platform with verified hashes
       "2026-07-24T00:00:00.000Z",
     );
     assert.equal(manifest.commit, commit);
-    assert.deepEqual(manifest.artifacts.map((artifact) => artifact.target), targets);
+    assert.equal(manifest.schema, 2);
+    assert.deepEqual(
+      manifest.artifacts.map((artifact) => [artifact.component, artifact.target]),
+      ["celld", "litestream"].flatMap((component) => targets.map((target) => [component, target])),
+    );
     assert.ok(manifest.artifacts.every((artifact) => /^[0-9a-f]{64}$/.test(artifact.sha256)));
 
     const checksums = await Deno.readTextFile(`${directory}/SHA256SUMS`);
-    assert.equal(checksums.trim().split("\n").length, 4);
+    assert.equal(checksums.trim().split("\n").length, 8);
     assert.deepEqual(
       JSON.parse(await Deno.readTextFile(`${directory}/release.json`)),
       manifest,
