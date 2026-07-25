@@ -84,6 +84,36 @@ Deno.test("new fleets show storage and node progress before an installation exis
   assert.match(page, /This does not mean the fleet is down/);
 });
 
+Deno.test("console contains long deployment commands without widening the page", () => {
+  const fleet: FleetSummary = {
+    id: "fleet-1",
+    name: "My fleet",
+    apiTokenVersion: 1,
+    storage: {
+      origin: "managed_r2",
+      status: "ready",
+      bucket: "fleet-bucket",
+      endpoint: "https://example.r2.cloudflarestorage.com",
+    },
+    usage: null,
+    presenceAvailable: true,
+    nodes: [],
+    activity: [],
+    environments: [{
+      id: "environment-1",
+      slug: "prod",
+      instances: [],
+      deployments: [],
+    }],
+  };
+  const page = consolePage(user, fleet, "x".repeat(256));
+
+  assert.match(page, /grid-template-columns: minmax\(0, 1fr\)/);
+  assert.match(page, /\.stack \{[^}]*min-width: 0/);
+  assert.match(page, /\.terminal\.block \{[^}]*width: 100%;[^}]*max-width: 100%/);
+  assert.match(page, /\.terminal\.block code \{[^}]*width: max-content/);
+});
+
 Deno.test("fleet views keep presence and bucket authority distinct", () => {
   const fleet: FleetSummary = {
     id: "fleet-1",

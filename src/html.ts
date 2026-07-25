@@ -1085,12 +1085,14 @@ function shell(title: string, user: SessionUser | null, content: string): string
       background: #edf3ebee; display: flex; align-items: center; justify-content: space-between; }
     .brand { color: var(--ink); font-size: 19px; font-weight: 900; letter-spacing: .08em;
       text-decoration: none; }
-    main { min-height: calc(100vh - 68px); display: grid; place-items: start center; padding: 64px 24px; }
+    main { min-height: calc(100vh - 68px); display: grid; grid-template-columns: minmax(0, 1fr);
+      place-items: start center; padding: 64px 24px; }
     section, article.environment { width: min(760px, 100%); border: 1px solid var(--line);
       background: var(--panel); padding: clamp(28px, 6vw, 64px); box-shadow: 8px 8px 0 #173e2420; }
     .hero-card { margin-top: 5vh; }
-    .stack { width: min(900px, 100%); display: grid; gap: 24px; }
+    .stack { width: min(900px, 100%); min-width: 0; display: grid; gap: 24px; }
     .stack section, .stack article { width: 100%; }
+    .stack > *, .deploy-box { min-width: 0; }
     .eyebrow { margin: 0 0 16px; color: var(--accent); font-size: 12px;
       font-weight: 800; letter-spacing: .16em; }
     h1, h2 { margin: 0 0 18px; color: var(--ink); line-height: 1.08; letter-spacing: -.045em; }
@@ -1114,8 +1116,9 @@ function shell(title: string, user: SessionUser | null, content: string): string
     .terminal > div span { width: 8px; height: 8px; border-radius: 50%; background: #5e7d65; }
     .terminal code:before { content: "$ "; color: #66d486; }
     .terminal.compact { display: inline-block; margin-bottom: 0; }
-    .terminal.block { display: block; margin: 10px 0 18px; padding: 14px 16px;
-      white-space: nowrap; }
+    .terminal.block { display: block; width: 100%; max-width: 100%; min-width: 0;
+      margin: 10px 0 18px; padding: 14px 16px; white-space: nowrap; }
+    .terminal.block code { display: block; width: max-content; min-width: 100%; }
     .export-command code { display: block; white-space: pre; }
     .steps { display: grid; gap: 18px; padding: 0; list-style: none; counter-reset: steps; }
     .steps li { display: grid; grid-template-columns: 24px 110px 1fr; gap: 10px; align-items: start; }
