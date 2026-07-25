@@ -3231,3 +3231,24 @@
   managed_state="connected" against UNMODIFIED cells main — pre-existing,
   unrelated to this branch. Remaining for Phase 1 exit: clean-shutdown
   drain flush, counting-proxy churn run.
+- 2026-07-24 (Alarm wake Phase 2 + two pre-existing bugs) Implemented
+  CELLS_ALARM_WAKE=on on the engine `alarm-wake` branch: the sweep
+  hibernates alarm-bearing cells past the stay-resident threshold with a
+  durable entry (fail closed, activity re-checked after begin_close per the
+  sim), a tier-2 pass re-activates due cells at a fresh epoch with routes
+  held one tick, and a boot scan revives due alarms after restart. The new
+  real-minio/litestream e2e harness (tests/p0/alarm/wake-e2e.sh) passed the
+  full hibernate -> wake -> fire -> entry-cleanup cycle and found two
+  pre-existing bugs. (1) FIXED: alarm starvation — a cell under steady
+  sub-500ms traffic never reaches the recv_timeout alarm poll and the
+  reentrant path only covers in-flight requests, so alarms never fired
+  under load; each job now ends with a free atomic-mirror check. (2) OPEN,
+  SEVERE, macOS-only as far as observed: litestream-HEAD's sync loop does
+  not track WAL frames during a db's life on macOS (txid frozen, periodic
+  fstat 1802 errors); data reaches the bucket only in the shutdown flush,
+  which the unregister error sometimes kills — leaving NO replica, so ANY
+  post-hibernation activation (request or alarm) fails "no matching backup
+  files available". Hibernation round-trips have effectively never worked
+  on macOS; road-crib's Linux behavior is untested by this harness. Gate
+  before merging Phase 2: run wake-e2e.sh green on Linux (exe.dev VM), and
+  fail-closed hibernation should verify replica txid before unlink.
