@@ -4685,6 +4685,19 @@ async function shadowWakeEntriesMirrorCommittedAlarms(): Promise<void> {
     const fired = await waitForJson(port, "/");
     assert.equal(fired.fires, 1, "the alarm handler must have run exactly once");
     assert.equal(fired.pending, null);
+
+    // quiet-fleet gate: with no alarm armed, the flusher produces ZERO
+    // wake-prefix operations — cost is O(changed alarms), never O(time)
+    const wakeOps = () =>
+      bucket.requests.filter((request) => request.pathname.includes("/wake/"))
+        .length;
+    const quietBaseline = wakeOps();
+    await new Promise((resolve) => setTimeout(resolve, 12_000));
+    assert.equal(
+      wakeOps(),
+      quietBaseline,
+      "an alarmless fleet must produce no wake-prefix bucket operations",
+    );
   } finally {
     await stop([child], [bucket.server], [runtimeDirectory]);
   }

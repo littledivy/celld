@@ -295,6 +295,12 @@ degrades to lateness or a wasted wake, never a wrong fire.
    lesson). Hints flush at replication cadence so the hint-loss window
    collapses into the same RPO window. Goes in [[spec-sheet]] when
    published; users must not discover it.
+8a. **Runtime claim records deferred (2026-07-25).** Claim-then-run
+   stays sim-validated but is not implemented in the runtime: epoch-
+   lineage fencing already confines duplicate fires to at-least-once-
+   legal windows (sim I4'), DO's contract does not promise exactly-once,
+   and a bucket write per firing would tax every resident alarm.
+   Revisit only if measured duplicate fires matter to a real workload.
 8. **Simulation first — done 2026-07-24.** The p0f extension ran 100k
    adversarial schedules / 30M steps clean and changed this design four
    times before any runtime code existed (entry-with-truth commit, no waker
@@ -322,16 +328,19 @@ Exit: shadow disagreements = 0 over the sim corpus and a real churn run;
 counting proxy shows O(changed alarms) PUTs, zero on quiet fleets; a
 drain-then-restart cycle leaves no armed cell without an entry.
 
-*Status 2026-07-24: Phase 1 merged to main (dd92c50). Phase 2 implemented
-on the `alarm-wake` branch (pin lift behind CELLS_ALARM_WAKE=on, tier-2
-wake, boot scan) with the real-minio/litestream e2e
-(tests/p0/alarm/wake-e2e.sh) green through hibernate → wake → fire →
-cleanup locally. Found and fixed pre-existing alarm starvation under
-steady traffic; found an OPEN macOS litestream defect that breaks ALL
-post-hibernation restores (see log 2026-07-24). Merge gates for Phase 2:
-wake-e2e.sh green on Linux; replica-txid verification before unlink
-(fail-closed hibernation for data, not just hints); drain-flush on clean
-shutdown; counting-proxy churn run.*
+*Status 2026-07-25: Phases 1-3 merged to main (dd92c50, 983c005,
+9468873). Behind CELLS_ALARM_WAKE: shadow entries; pin lift with
+replica-verified fail-closed hibernation; tier-2 wake with one-tick route
+guards; boot scan; SIGTERM drain; per-fleet advisory waker with O(due)
+scans. Gates run green: full e2e (hibernate/wake/fire, entry cleanup,
+kill/restart/revive) 3x on Linux with real minio+litestream; 210 private
+conformance tests; 100k-schedule sim; quiet-fleet zero-wake-ops
+assertion in the black-box matrix. Fixed along the way: pre-existing
+alarm starvation under steady sub-500ms traffic (alarms never fired
+under load), and eviction can no longer discard local state the bucket
+does not hold. Remaining before flipping the default on: a real-fleet
+canary (road-crib/Dactyl), and the macOS litestream live-sync defect
+(hibernation now fails closed there instead of losing data).*
 
 **Phase 2 — tier-2 wake, pin lifted behind a flag.** Entry gate: the p0f
 hibernate/alarm/entry states exist and run clean (decision 8).

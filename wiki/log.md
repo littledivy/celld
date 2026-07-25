@@ -3252,3 +3252,20 @@
   on macOS; road-crib's Linux behavior is untested by this harness. Gate
   before merging Phase 2: run wake-e2e.sh green on Linux (exe.dev VM), and
   fail-closed hibernation should verify replica txid before unlink.
+- 2026-07-25 (Alarm wake complete through Phase 3, merged) Phases 1-3 are
+  on cells main behind CELLS_ALARM_WAKE: durable entries, replica-verified
+  pin lift, tier-2 wake, boot scan, SIGTERM drain, and the per-fleet
+  advisory waker with O(due) early-stop scans. Gates: the real
+  minio+litestream e2e green three consecutive runs on Linux (exe.dev VM)
+  through hibernate -> wake -> fire, entry cleanup, and kill -> restart ->
+  revive; 210 private conformance tests green; the 100k-schedule simulator
+  clean; and the black-box matrix now asserts an alarmless fleet produces
+  zero wake-prefix operations. Two more findings: the litestream
+  unregister error at hibernate ("ensure wal exists") occurs on Linux too
+  — it is the unlink-first handoff, benign there; and a killed node's
+  unexpired lease correctly defers boot-scan revival to the waker tick
+  (fencing working as designed — takeover latency is lease TTL, as
+  specified). Runtime claim records deferred with rationale (alarms.md
+  decision 8a). Default stays off pending a road-crib/Dactyl canary; on
+  macOS, hibernation now fails closed against the local litestream
+  live-sync defect instead of silently losing the write tail.

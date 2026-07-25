@@ -9,7 +9,7 @@
 # usage: wake-e2e.sh /path/to/celld
 set -uo pipefail
 BIN=${1:?usage: wake-e2e.sh /path/to/celld}
-RUN=$(mktemp -d -t cells-alarm-e2e)
+RUN=$(mktemp -d "${TMPDIR:-/tmp}/cells-alarm-e2e.XXXXXX")
 S3_PORT=9711
 CELLD_PORT=9712
 S3=http://127.0.0.1:$S3_PORT
@@ -18,7 +18,7 @@ export MC_HOST_alarm=http://minioadmin:minioadmin@127.0.0.1:$S3_PORT
 
 fail() { echo "FAIL: $1"; cat "$RUN/celld.log" 2>/dev/null | tail -30; exit 1; }
 cleanup() {
-  kill "$CELLD_PID" 2>/dev/null; kill "$MINIO_PID" 2>/dev/null
+  kill "${CELLD_PID:-}" 2>/dev/null; kill "${MINIO_PID:-}" 2>/dev/null
   wait 2>/dev/null; [ -n "${KEEP:-}" ] && echo "RUN=$RUN" || rm -rf "$RUN"
 }
 trap cleanup EXIT
@@ -75,7 +75,8 @@ start_celld() {
   AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \
   AWS_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true \
   CELLS_ALARM_WAKE=on CELLS_ALARM_RESIDENT_MS=2000 \
-  CELLS_IDLE_EVICT_S=3 CELLS_WORKERS=1 CELLS_TTL_MS=60000 \
+  CELLS_IDLE_EVICT_S=3 CELLS_WORKERS=1 CELLS_TTL_MS=5000 \
+  CELLS_WAKER_TICK_MS=5000 \
   TMPDIR="$RUN/runtime" RUST_LOG=info LITESTREAM_BIN="${LITESTREAM_BIN:-litestream}" \
   "$BIN" --no-control-plane --bucket "s3://$BUCKET" --endpoint "$S3" \
     --script hello --listen "127.0.0.1:$CELLD_PORT" \
@@ -115,7 +116,6 @@ fi
 
 echo "[3/3] kill mid-hibernation, restart, boot scan fires"
 curl -sf "http://127.0.0.1:$CELLD_PORT/arm/35000" >/dev/null || fail "re-arm"
-LOG_MARK=$(wc -l < "$RUN/celld.log")
 wait_log_after() { # pattern timeout_s
   for _ in $(seq 1 $(($2 * 10))); do
     tail -n "+$((LOG_MARK + 1))" "$RUN/celld.log" | grep -q "$1" && return 0
@@ -123,13 +123,22 @@ wait_log_after() { # pattern timeout_s
   done
   return 1
 }
+# the kill must land AFTER the new alarm's entry is durable — killing inside
+# the flush window is the declared crash exception, not this test's subject
+for _ in $(seq 1 100); do
+  mc ls --recursive alarm/$BUCKET/wake/ 2>/dev/null | grep -q Agent && break
+  sleep 0.2
+done
+mc ls --recursive alarm/$BUCKET/wake/ | grep -q Agent \
+  || fail "no wake entry after re-arm"
+LOG_MARK=$(wc -l < "$RUN/celld.log")
 wait_log_after "hibernated (idle)" 14 || fail "re-armed cell did not hibernate"
 kill -9 "$CELLD_PID"; wait "$CELLD_PID" 2>/dev/null
 sleep 26  # past the 35 s due time with no process running
 LOG_MARK=$(wc -l < "$RUN/celld.log")
 start_celld
-wait_log_after "boot scan woke cell with due alarm" 20 \
-  || fail "restart did not boot-scan the due alarm"
+wait_log_after "boot scan woke cell with due alarm\|waker revived orphaned alarm cell" 30 \
+  || fail "restart did not revive the due alarm"
 for _ in $(seq 1 100); do
   FIRES=$(curl -sf "http://127.0.0.1:$CELLD_PORT/" | sed 's/.*"fires":\([0-9]*\).*/\1/')
   [ "$FIRES" = "2" ] && break; sleep 0.2
