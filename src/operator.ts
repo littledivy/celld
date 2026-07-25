@@ -25,6 +25,21 @@ export interface OperatorFleetControl {
   activeCredentials: number;
   provisioningInProgress: boolean;
   rotationInProgress: boolean;
+  containmentStatus: string;
+  containmentId: string | null;
+  containmentCredentialCount: number;
+  containmentRevokedCount: number;
+  containmentFailedCount: number;
+  exportAcknowledged: boolean;
+}
+
+export interface OperatorContainmentTarget {
+  fleetId: string;
+  installationId: string;
+  credentialKind: string;
+  status: string;
+  attempts: number;
+  error: string | null;
 }
 
 export interface OperatorSummary {
@@ -46,6 +61,7 @@ export interface OperatorSummary {
   alertPolicy: UsageAlertPolicy;
   alerts: OperatorUsageAlert[];
   fleetControls: OperatorFleetControl[];
+  containmentTargets: OperatorContainmentTarget[];
 }
 
 interface CountsRow {
@@ -97,9 +113,10 @@ export async function readOperatorSummary(
   betaLimit: number,
   alertPolicy: UsageAlertPolicy,
 ): Promise<OperatorSummary> {
-  const [counts, operations, storage, alerts, fleetControls] = await Promise.all([
-    db.prepare(
-      `SELECT
+  const [counts, operations, storage, alerts, fleetControls, containmentTargets] = await Promise
+    .all([
+      db.prepare(
+        `SELECT
          (SELECT COUNT(*) FROM managed_storage_beta_admissions) AS admissions,
          (SELECT COUNT(*) FROM fleets) AS fleets,
          (SELECT COUNT(*) FROM fleets WHERE bucket_name IS NOT NULL) AS buckets,
@@ -112,32 +129,32 @@ export async function readOperatorSummary(
                 AND credential_id IS NOT NULL THEN 1 ELSE 0
              END +
              CASE
-               WHEN credential_status = 'rotating'
+               WHEN credential_status != 'revoked'
                 AND pending_credential_id IS NOT NULL THEN 1 ELSE 0
              END
            ), 0) FROM instances) AS active_credentials,
          (SELECT COUNT(*) FROM r2_usage_alerts WHERE status = 'open') AS open_alerts`,
-    ).first<CountsRow>(),
-    db.prepare(
-      `SELECT
+      ).first<CountsRow>(),
+      db.prepare(
+        `SELECT
          MAX(window_start) AS window_start,
          COALESCE(SUM(class_a_operations), 0) AS class_a_operations,
          COALESCE(SUM(class_b_operations), 0) AS class_b_operations,
          COALESCE(SUM(unclassified_operations), 0) AS unclassified_operations
        FROM r2_usage_windows
        WHERE window_start = (SELECT MAX(window_start) FROM r2_usage_windows)`,
-    ).first<OperationsRow>(),
-    db.prepare(
-      `SELECT COALESCE(SUM(payload_bytes + metadata_bytes), 0) AS stored_bytes
+      ).first<OperationsRow>(),
+      db.prepare(
+        `SELECT COALESCE(SUM(payload_bytes + metadata_bytes), 0) AS stored_bytes
        FROM r2_usage_windows AS usage
        WHERE window_end = (
          SELECT MAX(latest.window_end)
            FROM r2_usage_windows AS latest
           WHERE latest.fleet_id = usage.fleet_id
        )`,
-    ).first<StorageRow>(),
-    db.prepare(
-      `SELECT alerts.id, alerts.fleet_id, fleets.name AS fleet_name,
+      ).first<StorageRow>(),
+      db.prepare(
+        `SELECT alerts.id, alerts.fleet_id, fleets.name AS fleet_name,
               alerts.kind, alerts.observed_value, alerts.threshold,
               alerts.first_observed_at, alerts.last_observed_at
          FROM r2_usage_alerts AS alerts
@@ -145,26 +162,35 @@ export async function readOperatorSummary(
         WHERE alerts.status = 'open'
         ORDER BY alerts.last_observed_at DESC
         LIMIT 100`,
-    ).all<{
-      id: string;
-      fleet_id: string;
-      fleet_name: string;
-      kind: string;
-      observed_value: number;
-      threshold: number;
-      first_observed_at: number;
-      last_observed_at: number;
-    }>(),
-    db.prepare(
-      `SELECT fleets.id, fleets.name, fleets.storage_status,
+      ).all<{
+        id: string;
+        fleet_id: string;
+        fleet_name: string;
+        kind: string;
+        observed_value: number;
+        threshold: number;
+        first_observed_at: number;
+        last_observed_at: number;
+      }>(),
+      db.prepare(
+        `SELECT fleets.id, fleets.name, fleets.storage_status,
               fleets.storage_suspension_reason, fleets.storage_policy_version,
+              fleets.storage_containment_status, fleets.storage_containment_id,
+              COALESCE(containment.credential_count, 0) AS containment_credential_count,
+              COALESCE(containment.revoked_count, 0) AS containment_revoked_count,
+              COALESCE(containment.failed_count, 0) AS containment_failed_count,
+              EXISTS (
+                SELECT 1 FROM managed_storage_exports
+                 WHERE managed_storage_exports.fleet_id = fleets.id
+                   AND managed_storage_exports.status = 'acknowledged'
+              ) AS export_acknowledged,
               COALESCE(SUM(
                 CASE
                   WHEN instances.credential_status IN ('active', 'rotating')
                    AND instances.credential_id IS NOT NULL THEN 1 ELSE 0
                 END +
                 CASE
-                  WHEN instances.credential_status = 'rotating'
+                  WHEN instances.credential_status != 'revoked'
                    AND instances.pending_credential_id IS NOT NULL THEN 1 ELSE 0
                 END
               ), 0) AS active_credentials,
@@ -172,6 +198,11 @@ export async function readOperatorSummary(
                 SELECT 1 FROM provisioning_attempts
                  WHERE provisioning_attempts.fleet_id = fleets.id
                    AND provisioning_attempts.status = 'started'
+              ) OR EXISTS (
+                SELECT 1 FROM instance_claims
+                 WHERE instance_claims.fleet_id = fleets.id
+                   AND instance_claims.status = 'approved'
+                   AND instance_claims.credential_delivery_started_at IS NOT NULL
               ) AS provisioning_in_progress,
               EXISTS (
                 SELECT 1 FROM instances AS rotating
@@ -180,19 +211,44 @@ export async function readOperatorSummary(
               ) AS rotation_in_progress
          FROM fleets
          LEFT JOIN instances ON instances.fleet_id = fleets.id
+         LEFT JOIN managed_storage_containments AS containment
+           ON containment.id = fleets.storage_containment_id
         GROUP BY fleets.id
         ORDER BY fleets.created_at, fleets.id`,
-    ).all<{
-      id: string;
-      name: string;
-      storage_status: string;
-      storage_suspension_reason: string | null;
-      storage_policy_version: number;
-      active_credentials: number;
-      provisioning_in_progress: number;
-      rotation_in_progress: number;
-    }>(),
-  ]);
+      ).all<{
+        id: string;
+        name: string;
+        storage_status: string;
+        storage_suspension_reason: string | null;
+        storage_policy_version: number;
+        storage_containment_status: string;
+        storage_containment_id: string | null;
+        containment_credential_count: number;
+        containment_revoked_count: number;
+        containment_failed_count: number;
+        export_acknowledged: number;
+        active_credentials: number;
+        provisioning_in_progress: number;
+        rotation_in_progress: number;
+      }>(),
+      db.prepare(
+        `SELECT containment.fleet_id, target.installation_id,
+              target.credential_kind, target.status, target.attempts, target.error
+         FROM managed_storage_containment_credentials AS target
+         JOIN managed_storage_containments AS containment
+           ON containment.id = target.containment_id
+        ORDER BY containment.fleet_id, target.installation_id,
+                 target.credential_kind, target.id
+        LIMIT 500`,
+      ).all<{
+        fleet_id: string;
+        installation_id: string;
+        credential_kind: string;
+        status: string;
+        attempts: number;
+        error: string | null;
+      }>(),
+    ]);
   if (!counts || !operations || !storage) {
     throw new Error("operator storage summary query returned no row");
   }
@@ -242,6 +298,29 @@ export async function readOperatorSummary(
       activeCredentials: count(fleet.active_credentials, "fleet active credentials"),
       provisioningInProgress: Boolean(fleet.provisioning_in_progress),
       rotationInProgress: Boolean(fleet.rotation_in_progress),
+      containmentStatus: fleet.storage_containment_status,
+      containmentId: fleet.storage_containment_id,
+      containmentCredentialCount: count(
+        fleet.containment_credential_count,
+        "containment credential count",
+      ),
+      containmentRevokedCount: count(
+        fleet.containment_revoked_count,
+        "containment revoked count",
+      ),
+      containmentFailedCount: count(
+        fleet.containment_failed_count,
+        "containment failed count",
+      ),
+      exportAcknowledged: Boolean(fleet.export_acknowledged),
+    })),
+    containmentTargets: (containmentTargets.results ?? []).map((target) => ({
+      fleetId: target.fleet_id,
+      installationId: target.installation_id,
+      credentialKind: target.credential_kind,
+      status: target.status,
+      attempts: count(target.attempts, "containment target attempts"),
+      error: target.error,
     })),
   };
 }
@@ -315,13 +394,15 @@ export async function changeManagedStorageSuspension(
   }
 
   const fleet = await env.DB.prepare(
-    `SELECT storage_status, bucket_name, storage_suspension_reason
+    `SELECT storage_status, bucket_name, storage_suspension_reason,
+            storage_containment_status
        FROM fleets
       WHERE id = ?`,
   ).bind(fleetId).first<{
     storage_status: string;
     bucket_name: string | null;
     storage_suspension_reason: string | null;
+    storage_containment_status: string;
   }>();
   if (!fleet) return new Response("Fleet not found.", { status: 404 });
 
@@ -355,6 +436,12 @@ export async function changeManagedStorageSuspension(
               SELECT 1 FROM provisioning_attempts
                WHERE provisioning_attempts.fleet_id = fleets.id
                  AND provisioning_attempts.status = 'started'
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM instance_claims
+               WHERE instance_claims.fleet_id = fleets.id
+                 AND instance_claims.status = 'approved'
+                 AND instance_claims.credential_delivery_started_at IS NOT NULL
             )
             AND NOT EXISTS (
               SELECT 1 FROM instances
@@ -401,7 +488,15 @@ export async function changeManagedStorageSuspension(
     return operatorRedirect(request);
   }
 
-  if (fleet.storage_status === "ready") return operatorRedirect(request);
+  if (fleet.storage_status === "ready" && fleet.storage_containment_status === "none") {
+    return operatorRedirect(request);
+  }
+  if (fleet.storage_containment_status !== "none") {
+    return new Response(
+      "A fleet cannot resume managed provisioning after hard containment starts.",
+      { status: 409 },
+    );
+  }
   if (fleet.storage_status !== "suspended" || !fleet.bucket_name) {
     return new Response("Only a soft-suspended managed bucket can be resumed.", {
       status: 409,
@@ -415,7 +510,8 @@ export async function changeManagedStorageSuspension(
               storage_suspended_at = NULL,
               storage_suspension_reason = NULL,
               storage_policy_version = storage_policy_version + 1
-        WHERE id = ? AND storage_status = 'suspended' AND bucket_name IS NOT NULL`,
+        WHERE id = ? AND storage_status = 'suspended' AND bucket_name IS NOT NULL
+          AND storage_containment_status = 'none'`,
     ).bind(fleetId),
     env.DB.prepare(
       `INSERT OR IGNORE INTO audit_events (

@@ -2836,3 +2836,22 @@
   credential columns and zero rows before customer use, and no managed fleet
   existed on which to manufacture an owner-flow claim. Hard containment
   remains separately unshipped.
+- 2026-07-24 (Managed-storage hard-containment implementation) Added the
+  separate, exact-operator fleet-wide revocation coordinator behind a
+  soft-suspension prerequisite. Migration `0013` persists one immutable fleet
+  operation and one retry ledger row per distinct registered provider
+  credential; D1 stores no access-key secret. The operator must type the fleet
+  ID and displayed credential count and must have an acknowledged export,
+  unless confirmed compromise or a provider security incident explicitly
+  overrides recovery. Each target persists one provider operation ID before
+  the call, advances in bounded ten-target batches, exposes attempts and
+  redacted failures, and becomes stale-retryable after 60 seconds. Successful
+  targets never repeat, an installation control token is disabled only after
+  all of its targets succeed, and the fleet cannot resume ordinary
+  provisioning once containment starts. Six Miniflare cases inject partial
+  rejection, a lost provider response, process death after claim, stale
+  recovery, replay, fail-closed confirmation/export checks, and a
+  12-credential two-request operation. Review found and closed the narrow
+  provider-success/local-registration race for both soft suspension and hard
+  containment. Local check and the full private Worker suite pass; trusted-main
+  and production rollout remain pending.

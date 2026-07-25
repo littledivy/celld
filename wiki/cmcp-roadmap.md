@@ -1030,7 +1030,16 @@ Open managed provisioning beyond an allowlist with a quantified maximum loss.
     - [ ] Implement fleet-wide hard containment only after deterministic
       per-credential retry/progress, failure injection, and the read-only export
       gate are complete. It must remain a separate human-confirmed action and
-      must never trigger directly from delayed Analytics.
+      must never trigger directly from delayed Analytics. The implementation
+      and local gate now snapshot the exact credential set, bound work to ten
+      targets per request, retain one provider operation ID per target, expose
+      partial progress, recover stale in-flight claims, and inject provider
+      rejection, ambiguous response, process death, and replay. It requires an
+      acknowledged export unless a confirmed security incident explicitly
+      overrides it, and cannot race provider-to-D1 credential delivery.
+      Trusted-main, migration `0013`, and production route verification remain
+      before this item can be marked complete. See
+      [[managed-storage-containment]].
 - [x] Preserve a reasonable read/export path when write service is suspended.
   The owner-scoped workflow, metadata-only D1 lifecycle, isolated
   provisioner/DO handoff, seven-day bucket-scoped `object-read-only` session,

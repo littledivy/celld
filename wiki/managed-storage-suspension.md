@@ -1,8 +1,8 @@
 # Managed-storage suspension and containment
 
-**Status: soft suspension and read-only export deployed with local and
-real-provider gates complete; hard containment remains unshipped,
-2026-07-24.**
+**Status: soft suspension and read-only export deployed; hard-containment
+implementation and deterministic local gates complete with trusted-main and
+production rollout pending, 2026-07-24.**
 
 This policy separates a reversible CMCP provisioning hold from provider
 credential revocation. They have different reliability consequences and must
@@ -61,13 +61,13 @@ The private-beta operator sequence is:
 ## Hard containment
 
 Hard containment means revoking every live provider credential for a fleet.
-It is deliberately unshipped as an operator action. Revocation can make the
-bucket unavailable to every node, cause storage operations to fail and nodes
-to self-fence, and strand the newest acknowledged state on a machine until
-replication or recovery is completed. It is not an acceptable automatic
-response to delayed usage data.
+The implementation remains undeployed while its trusted-main gate runs.
+Revocation can make the bucket unavailable to every node, cause storage
+operations to fail and nodes to self-fence, and strand the newest acknowledged
+state on a machine until replication or recovery is completed. It is not an
+acceptable automatic response to delayed usage data.
 
-Before fleet-wide containment ships it needs:
+The implementation now provides:
 
 - a separate, explicit operation with the full fleet and credential count
   shown before confirmation;
@@ -82,6 +82,13 @@ Before fleet-wide containment ships it needs:
 - audit records for request, each provider result, completion, and any recovery
   credential;
 - no coupling to ownership, fencing, or the serving request path.
+
+The local failure matrix injects partial provider rejection, an ambiguous lost
+response, a process death after the durable target claim, stale retry,
+concurrent/replayed work, and a fleet larger than one request's bounded batch.
+The provider-success/local-registration gap also blocks both suspension and
+containment. See [[managed-storage-containment]] for the state machine and
+rollout boundary.
 
 Installation-level rotation and revocation remain available for ordinary
 credential lifecycle management. They are not a fleet-wide abuse-control
@@ -118,6 +125,6 @@ acknowledgement-erasure, and post-ack tombstone path also passed live. See
 [[managed-storage-export]] for the full lifecycle, rollout evidence, and the
 remaining first-customer exercise.
 
-Until that workflow and fleet-wide revocation are proven together, the product
-must say **soft-suspended provisioning**, not “write service suspended” or
-“storage disabled.”
+Until the hard-containment deployment gate passes, the product must say
+**soft-suspended provisioning**, not “write service suspended” or “storage
+disabled.”

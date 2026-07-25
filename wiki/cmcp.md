@@ -250,9 +250,10 @@ blocks creation of new managed credentials but leaves every current bucket
 credential and the bucket-backed runtime unchanged. It cannot race an active
 provisioning operation or rotation, and delayed usage alerts never apply it
 automatically. Fleet-wide provider revocation is a hard containment event with
-serving and recovery consequences; it remains unshipped until the retry,
-failure-injection, and read-only export gates in
-[[managed-storage-suspension]] are complete.
+serving and recovery consequences. Its separate coordinator snapshots every
+registered provider credential, persists per-credential retry progress, and
+cannot be entered automatically from delayed Analytics. See
+[[managed-storage-containment]] and [[managed-storage-suspension]].
 
 Sources:
 

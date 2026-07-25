@@ -103,8 +103,65 @@ export function operatorPage(user: SessionUser, summary: OperatorSummary): strin
     const status = fleet.storageStatus === "suspended"
       ? `soft-suspended · ${fleet.suspensionReason ?? "reason unavailable"}`
       : fleet.storageStatus;
+    const targets = summary.containmentTargets.filter((target) => target.fleetId === fleet.id);
+    const targetProgress = targets.length
+      ? `<div class="stack compact">${
+        targets.map((target) =>
+          `<p class="hint"><code>${escapeHtml(target.installationId)}</code> · ${
+            escapeHtml(target.credentialKind)
+          } · ${escapeHtml(target.status)} · ${escapeHtml(String(target.attempts))} attempt(s)${
+            target.error ? ` · ${escapeHtml(target.error)}` : ""
+          }</p>`
+        ).join("")
+      }</div>`
+      : "";
     let action = `<p class="hint">No policy action is available in this storage state.</p>`;
-    if (fleet.storageStatus === "suspended") {
+    if (
+      fleet.storageStatus === "suspended" &&
+      fleet.containmentStatus === "none" &&
+      !busy
+    ) {
+      const exportOptions = fleet.exportAcknowledged
+        ? `<option value="acknowledged_export">Acknowledged read-only export</option>
+           <option value="immediate_security_override">Immediate security override</option>`
+        : `<option value="immediate_security_override">Immediate security override</option>`;
+      const containment = fleet.activeCredentials > 0
+        ? `<form method="post" action="/control/operator/fleets/contain"
+            class="credential-action danger-zone">
+          <input type="hidden" name="fleet_id" value="${escapeAttribute(fleet.id)}">
+          <p class="hint"><strong>Hard containment permanently revokes all ${
+          escapeHtml(formatCount(fleet.activeCredentials))
+        } displayed provider credentials.</strong> Nodes may lose bucket access and self-fence.
+            This does not alter ownership or fencing records.</p>
+          ${
+          fleet.exportAcknowledged
+            ? ""
+            : `<p class="hint">No acknowledged export exists. Only an immediate confirmed
+              security incident may override the recovery handoff.</p>`
+        }
+          <label>Reason
+            <select name="reason" required>
+              <option value="confirmed_credential_compromise">Confirmed credential compromise</option>
+              <option value="provider_security_incident">Provider security incident</option>
+              <option value="approved_billing_containment">Approved billing containment</option>
+            </select>
+          </label>
+          <label>Recovery disposition
+            <select name="export_disposition" required>${exportOptions}</select>
+          </label>
+          <label>Type <code>${escapeHtml(fleet.id)}</code></label>
+          <input name="confirmation" required autocomplete="off"
+            aria-label="Fleet ID confirmation for hard containment">
+          <label>Type the displayed credential count <code>${
+          escapeHtml(String(fleet.activeCredentials))
+        }</code></label>
+          <div class="action-row">
+            <input name="credential_count" required inputmode="numeric" autocomplete="off"
+              aria-label="Credential count confirmation for hard containment">
+            <button type="submit">Revoke every provider credential</button>
+          </div>
+        </form>`
+        : `<p class="hint">No live provider credential is available to contain.</p>`;
       action =
         `<form method="post" action="/control/operator/fleets/resume" class="credential-action">
         <input type="hidden" name="fleet_id" value="${escapeAttribute(fleet.id)}">
@@ -114,7 +171,39 @@ export function operatorPage(user: SessionUser, summary: OperatorSummary): strin
             aria-label="Fleet ID confirmation for resume">
           <button type="submit">Resume provisioning</button>
         </div>
-      </form>`;
+      </form>
+      ${containment}`;
+    } else if (fleet.containmentStatus === "in_progress") {
+      action = `<div class="credential-action danger-zone">
+          <p class="hint"><strong>Hard containment ${
+        escapeHtml(`${fleet.containmentRevokedCount}/${fleet.containmentCredentialCount}`)
+      } revoked; ${escapeHtml(String(fleet.containmentFailedCount))} failed.</strong>
+            Successful results are never repeated. Failed or stale in-flight targets retain
+            their provider operation ID for retry.</p>
+          ${targetProgress}
+          <form method="post" action="/control/operator/fleets/contain/retry">
+            <input type="hidden" name="fleet_id" value="${escapeAttribute(fleet.id)}">
+            <label>Type <code>${escapeHtml(fleet.id)}</code> to retry unfinished targets</label>
+            <input name="confirmation" required autocomplete="off"
+              aria-label="Fleet ID confirmation for containment retry">
+            <label>Type the original credential count <code>${
+        escapeHtml(String(fleet.containmentCredentialCount))
+      }</code></label>
+            <div class="action-row">
+              <input name="credential_count" required inputmode="numeric" autocomplete="off"
+                aria-label="Credential count confirmation for containment retry">
+              <button type="submit">Retry unfinished revocations</button>
+            </div>
+          </form>
+        </div>`;
+    } else if (fleet.containmentStatus === "contained") {
+      action = `<div class="credential-action danger-zone">
+          <p class="hint"><strong>Hard containment complete.</strong> ${
+        escapeHtml(String(fleet.containmentRevokedCount))
+      } provider credential(s) were revoked. Managed provisioning cannot be resumed without a
+          separately audited recovery workflow.</p>
+          ${targetProgress}
+        </div>`;
     } else if (fleet.storageStatus === "ready" && !busy) {
       action =
         `<form method="post" action="/control/operator/fleets/suspend" class="credential-action">
@@ -145,6 +234,7 @@ export function operatorPage(user: SessionUser, summary: OperatorSummary): strin
       escapeHtml(String(fleet.storagePolicyVersion))
     }</small>
         <small>${escapeHtml(formatCount(fleet.activeCredentials))} live provider credentials</small>
+        <small>containment · ${escapeHtml(fleet.containmentStatus)}</small>
       </div>
       ${action}
     </div>`;

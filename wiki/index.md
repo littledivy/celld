@@ -71,6 +71,9 @@ boundary and the fast-path performance rule.
 - [managed-storage-suspension](managed-storage-suspension.md) — the implemented
   reversible provisioning hold, why delayed analytics never revoke live
   credentials, and the required hard-containment/read-export gates.
+- [managed-storage-containment](managed-storage-containment.md) — the explicit
+  fleet-wide provider-revocation state machine, per-credential retry ledger,
+  injected partial/process-death failures, and recovery boundary.
 - [managed-storage-export](managed-storage-export.md) — the expiring,
   bucket-scoped read-only recovery handoff, metadata-only D1 lifecycle,
   consistency boundary, failure matrix, and completed production provider

@@ -79,6 +79,12 @@ Deno.test("operator summary aggregates delayed provider observations without sec
       activeCredentials: 1,
       provisioningInProgress: false,
       rotationInProgress: false,
+      containmentStatus: "none",
+      containmentId: null,
+      containmentCredentialCount: 0,
+      containmentRevokedCount: 0,
+      containmentFailedCount: 0,
+      exportAcknowledged: false,
     }, {
       id: "fleet-two",
       name: "Second fleet",
@@ -88,7 +94,14 @@ Deno.test("operator summary aggregates delayed provider observations without sec
       activeCredentials: 2,
       provisioningInProgress: false,
       rotationInProgress: true,
+      containmentStatus: "none",
+      containmentId: null,
+      containmentCredentialCount: 0,
+      containmentRevokedCount: 0,
+      containmentFailedCount: 0,
+      exportAcknowledged: false,
     }]);
+    assert.deepEqual(summary.containmentTargets, []);
     assert.doesNotMatch(JSON.stringify(summary), /access-key|secret-value|bucket-credential/);
   } finally {
     await miniflare.dispose();
@@ -406,6 +419,27 @@ Deno.test("operator soft suspension refuses in-flight provisioning and rotation"
       "UPDATE provisioning_attempts SET status = 'succeeded', completed_at = 2",
     ).run();
     await db.prepare(
+      `INSERT INTO instance_claims (
+         id, device_code_hash, browser_code_hash, instance_id,
+         requested_environment, status, user_id, fleet_id, environment_id,
+         created_at, expires_at, approved_at, credential_delivery_started_at
+       ) VALUES (
+         'claim-provider-delivery', 'delivery-device-hash', 'delivery-browser-hash',
+         'installation-delivery', 'prod', 'approved', ?, 'fleet-one',
+         'environment-one', 1, 9999999999999, 2, 3
+       )`,
+    ).bind(operator.id).run();
+    assert.equal(
+      (await changeManagedStorageSuspension(request(), env, operator, "suspend")).status,
+      409,
+    );
+    assert.equal((await storagePolicyState(db, "fleet-one"))?.storage_status, "ready");
+    await db.prepare(
+      `UPDATE instance_claims
+          SET status = 'consumed', consumed_at = 4
+        WHERE id = 'claim-provider-delivery'`,
+    ).run();
+    await db.prepare(
       `UPDATE instances
           SET credential_status = 'rotating', rotation_operation_id = 'rotation-one',
               rotation_started_at = 2
@@ -505,6 +539,8 @@ async function testDatabase(): Promise<Miniflare> {
       "0009_managed_storage_beta.sql",
       "0010_r2_usage_alerts.sql",
       "0011_managed_storage_suspension.sql",
+      "0012_managed_storage_exports.sql",
+      "0013_managed_storage_containment.sql",
     ]
   ) {
     const sql = await Deno.readTextFile(

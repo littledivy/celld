@@ -18,6 +18,7 @@ import {
   cleanupAbandonedCredentialRotations,
   revokeInstallation,
 } from "./credentials.ts";
+import { changeManagedStorageContainment } from "./containment.ts";
 import { connectPage, consolePage, consoleView, operatorPage } from "./html.ts";
 import { html, json } from "./http.ts";
 import { configuredUsageAlertPolicy, ingestRecentR2Usage } from "./metering.ts";
@@ -157,7 +158,9 @@ async function route(request: Request, env: Env): Promise<Response> {
     (request.method === "GET" && url.pathname === "/control/operator") ||
     (request.method === "POST" && url.pathname === "/control/operator/alerts/ack") ||
     (request.method === "POST" && url.pathname === "/control/operator/fleets/suspend") ||
-    (request.method === "POST" && url.pathname === "/control/operator/fleets/resume")
+    (request.method === "POST" && url.pathname === "/control/operator/fleets/resume") ||
+    (request.method === "POST" && url.pathname === "/control/operator/fleets/contain") ||
+    (request.method === "POST" && url.pathname === "/control/operator/fleets/contain/retry")
   ) {
     const user = await currentUser(request, env);
     if (!user) {
@@ -178,6 +181,12 @@ async function route(request: Request, env: Env): Promise<Response> {
       }
       if (url.pathname === "/control/operator/fleets/resume") {
         return await changeManagedStorageSuspension(request, env, user, "resume");
+      }
+      if (url.pathname === "/control/operator/fleets/contain") {
+        return await changeManagedStorageContainment(request, env, user, "start");
+      }
+      if (url.pathname === "/control/operator/fleets/contain/retry") {
+        return await changeManagedStorageContainment(request, env, user, "retry");
       }
       return await acknowledgeUsageAlert(request, env, user);
     }

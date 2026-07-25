@@ -326,7 +326,14 @@ Deno.test("operator page labels delayed observations and acknowledgement boundar
       activeCredentials: 1,
       provisioningInProgress: false,
       rotationInProgress: false,
+      containmentStatus: "none",
+      containmentId: null,
+      containmentCredentialCount: 0,
+      containmentRevokedCount: 0,
+      containmentFailedCount: 0,
+      exportAcknowledged: false,
     }],
+    containmentTargets: [],
   };
 
   const page = operatorPage(user, summary);
@@ -347,4 +354,41 @@ Deno.test("operator page labels delayed observations and acknowledgement boundar
   assert.doesNotMatch(page, /value="alert_" onfocus=/);
   assert.doesNotMatch(page, /value="fleet_" onfocus=/);
   assert.doesNotMatch(page, /access-key-value|secret-value/);
+
+  summary.fleetControls[0] = {
+    ...summary.fleetControls[0],
+    id: "fleet-containment",
+    storageStatus: "suspended",
+    suspensionReason: "provider_incident",
+    activeCredentials: 2,
+  };
+  const containmentPage = operatorPage(user, summary);
+  assert.match(containmentPage, /Hard containment permanently revokes all 2/);
+  assert.match(containmentPage, /Nodes may lose bucket access and self-fence/);
+  assert.match(containmentPage, /This does not alter ownership or fencing records/);
+  assert.match(containmentPage, /No acknowledged export exists/);
+  assert.match(containmentPage, /Revoke every provider credential/);
+  assert.doesNotMatch(containmentPage, /value="acknowledged_export"/);
+
+  summary.fleetControls[0] = {
+    ...summary.fleetControls[0],
+    containmentStatus: "in_progress",
+    containmentId: "contain-operation",
+    containmentCredentialCount: 2,
+    containmentRevokedCount: 1,
+    containmentFailedCount: 1,
+  };
+  summary.containmentTargets = [{
+    fleetId: "fleet-containment",
+    installationId: "installation-one",
+    credentialKind: "active",
+    status: "failed",
+    attempts: 1,
+    error: "<script>provider failure</script>",
+  }];
+  const retryPage = operatorPage(user, summary);
+  assert.match(retryPage, /Hard containment 1\/2 revoked; 1 failed/);
+  assert.match(retryPage, /Retry unfinished revocations/);
+  assert.match(retryPage, /&lt;script&gt;provider failure&lt;\/script&gt;/);
+  assert.doesNotMatch(retryPage, /<script>provider failure<\/script>/);
 });

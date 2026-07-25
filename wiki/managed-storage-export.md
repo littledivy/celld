@@ -164,5 +164,6 @@ Completed on 2026-07-24:
 
 Rollback removes the customer route/UI and leaves existing temporary sessions
 to expire automatically. It does not revoke runtime credentials or change
-serving. Hard containment remains unshipped until its separate
-partial-revocation and process/provider-failure matrix passes.
+serving. Hard containment remains undeployed until its separate trusted-main
+gate passes; its local partial-revocation and process/provider-failure matrix
+is documented in [[managed-storage-containment]].

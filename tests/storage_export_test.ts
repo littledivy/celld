@@ -400,6 +400,7 @@ async function testDatabase(): Promise<Miniflare> {
       "0010_r2_usage_alerts.sql",
       "0011_managed_storage_suspension.sql",
       "0012_managed_storage_exports.sql",
+      "0013_managed_storage_containment.sql",
     ]
   ) {
     const sql = await Deno.readTextFile(
