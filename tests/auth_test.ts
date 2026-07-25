@@ -48,6 +48,18 @@ Deno.test("form origin accepts browser same-origin evidence and rejects cross-si
       new Request("https://celld.dev/control", {
         method: "POST",
         headers: {
+          Origin: "null",
+          "Sec-Fetch-Site": "same-origin",
+        },
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    sameOriginForm(
+      new Request("https://celld.dev/control", {
+        method: "POST",
+        headers: {
           Origin: "https://attacker.example",
           "Sec-Fetch-Site": "same-origin",
         },
@@ -60,6 +72,18 @@ Deno.test("form origin accepts browser same-origin evidence and rejects cross-si
       new Request("https://celld.dev/control", {
         method: "POST",
         headers: { "Sec-Fetch-Site": "cross-site" },
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    sameOriginForm(
+      new Request("https://celld.dev/control", {
+        method: "POST",
+        headers: {
+          Origin: "null",
+          "Sec-Fetch-Site": "cross-site",
+        },
       }),
     ),
     false,

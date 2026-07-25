@@ -50,9 +50,10 @@ export function normalizeReturnTo(value: string | null): string {
 export function sameOriginForm(request: Request): boolean {
   const requestOrigin = new URL(request.url).origin;
   const origin = request.headers.get("Origin");
-  if (origin !== null) return origin === requestOrigin;
+  if (origin !== null && origin !== "null") return origin === requestOrigin;
 
-  // Some browsers omit Origin on same-origin navigational form POSTs.
+  // Some browsers omit Origin or privacy-reduce it to the literal `null` on
+  // same-origin navigational form POSTs under `Referrer-Policy: no-referrer`.
   // Fetch Metadata is browser-controlled and preserves the CSRF boundary
   // even though our no-referrer policy deliberately suppresses Referer.
   return request.headers.get("Sec-Fetch-Site") === "same-origin";
