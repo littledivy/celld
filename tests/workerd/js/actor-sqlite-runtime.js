@@ -2441,11 +2441,13 @@ export default {
         typeof body !== "object" || body === null ||
         typeof body.name !== "string" ||
         typeof body.method !== "string" ||
-        !Array.isArray(body.args)
+        !Array.isArray(body.args) ||
+        ![undefined, "NS", "WS"].includes(body.binding)
       ) {
         return Response.json({ error: "invalid_request" }, { status: 400 });
       }
-      const stub = env.NS.getByName(body.name);
+      const namespace = body.binding === "WS" ? env.WS : env.NS;
+      const stub = namespace.getByName(body.name);
       return Response.json(await stub[body.method](...body.args));
     }
     if (url.pathname === "/__workerd-fetch") {

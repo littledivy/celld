@@ -1358,11 +1358,12 @@ async function callWorkerdRpc(
   name: string,
   method: string,
   args: unknown[] = [],
+  binding: "NS" | "WS" = "NS",
 ): Promise<unknown> {
   const response = await fetch(`http://127.0.0.1:${port}/__workerd-rpc`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name, method, args }),
+    body: JSON.stringify({ name, method, args, binding }),
     signal: AbortSignal.timeout(10_000),
   });
   const text = await response.text();
@@ -1462,13 +1463,121 @@ async function assertWorkerdRequestCancellation(
   );
 }
 
+async function assertWorkerdRequestSignalSemantics(
+  port: number,
+  mode: string,
+): Promise<void> {
+  assert.deepEqual(
+    await callWorkerdRpc(
+      port,
+      `${mode}-nested-request-cancellation`,
+      "exerciseRequestSignalCancellation",
+    ),
+    {
+      validState: {
+        aborted: false,
+        signalPresent: true,
+      },
+      validAfterState: {
+        aborted: false,
+        reason: null,
+      },
+      serverError: true,
+      errorState: {
+        aborted: false,
+        reason: null,
+      },
+      errorName: "TimeoutError",
+      errorMessage: "The operation was aborted due to timeout",
+      state: {
+        aborted: true,
+        reason: "The client has disconnected",
+      },
+    },
+  );
+  assert.deepEqual(
+    await callWorkerdRpc(
+      port,
+      `${mode}-subrequest-isolation`,
+      "exerciseRequestSignalSubrequestIsolation",
+    ),
+    {
+      errorName: "TimeoutError",
+      errorMessage: "The operation was aborted due to timeout",
+      parentState: {
+        aborted: true,
+        reason: "The client has disconnected",
+        subrequestCompleted: true,
+      },
+      childState: {
+        aborted: false,
+        completed: true,
+        signalPresent: true,
+      },
+    },
+  );
+  assert.deepEqual(
+    await callWorkerdRpc(
+      port,
+      `${mode}-response-cancellation`,
+      "exerciseRequestSignalResponseCancellation",
+    ),
+    {
+      completed: "hello world",
+      completedState: {
+        aborted: false,
+        bodyCancelled: false,
+        reason: null,
+      },
+      first: "hello world",
+      done: false,
+      state: {
+        aborted: true,
+        bodyCancelled: true,
+        reason: "The client has disconnected",
+      },
+    },
+  );
+  assert.deepEqual(
+    await callWorkerdRpc(
+      port,
+      `${mode}-forwarded-response-cancellation`,
+      "exerciseRequestSignalForwardedResponseCancellation",
+    ),
+    {
+      completed: "hello world",
+      completedForwarderState: {
+        aborted: false,
+        reason: null,
+      },
+      completedTargetState: {
+        aborted: false,
+        bodyCancelled: false,
+        reason: null,
+      },
+      first: "hello world",
+      done: false,
+      forwarderState: {
+        aborted: true,
+        reason: "The client has disconnected",
+      },
+      targetState: {
+        aborted: true,
+        bodyCancelled: true,
+        reason: "The client has disconnected",
+      },
+    },
+  );
+}
+
 async function assertWorkerdWebSocketPath(
   port: number,
   mode: string,
   hibernatable: boolean,
 ): Promise<void> {
   const kind = hibernatable ? "hibernation" : "regular";
-  const query = new URLSearchParams({ name: `${mode}-${kind}-websocket` });
+  const actorName = `${mode}-${kind}-websocket`;
+  const query = new URLSearchParams({ name: actorName });
   const socket = new WebSocket(
     `ws://127.0.0.1:${port}/__workerd-ws/${kind}?${query}`,
   );
@@ -1501,7 +1610,61 @@ async function assertWorkerdWebSocketPath(
     await message,
     hibernatable ? "Hibernatable message from DO." : "regular message from DO",
   );
+  if (hibernatable) {
+    assert.deepEqual(
+      await callWorkerdRpc(port, actorName, "socketInventory", [], "WS"),
+      {
+        count: 1,
+        attachment: { kind: "hibernation" },
+      },
+    );
+  }
+  const closed = new Promise<CloseEvent>((resolve, reject) => {
+    const timeout = setTimeout(
+      () => reject(new Error(`${mode} ${kind} WebSocket did not close`)),
+      5_000,
+    );
+    socket.addEventListener("close", (event) => {
+      clearTimeout(timeout);
+      resolve(event);
+    }, { once: true });
+  });
   socket.close(1000, `${kind} process compatibility complete`);
+  const close = await closed;
+  assert.equal(close.code, 1000);
+  assert.equal(
+    close.reason,
+    hibernatable ? "Hibernatable close from DO" : "regular close from DO",
+  );
+
+  const deadline = Date.now() + 5_000;
+  let observation: unknown = null;
+  while (Date.now() < deadline) {
+    observation = await callWorkerdRpc(
+      port,
+      actorName,
+      "closeObservation",
+      [],
+      "WS",
+    );
+    if (observation !== null) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.deepEqual(observation, {
+    kind: hibernatable ? "hibernatable" : "regular",
+    code: 1000,
+    reason: `${kind} process compatibility complete`,
+    wasClean: true,
+  });
+  if (hibernatable) {
+    assert.deepEqual(
+      await callWorkerdRpc(port, actorName, "socketInventory", [], "WS"),
+      {
+        count: 0,
+        attachment: null,
+      },
+    );
+  }
 }
 
 function availableLoopbackPort(): number {
@@ -1810,6 +1973,7 @@ async function workerdCompatibilityRunsAcrossRuntimeModes(): Promise<void> {
       await assertWorkerdProcessSemantics(port, mode.name);
       await assertWorkerdStreamingIngestion(port, mode.name);
       await assertWorkerdRequestCancellation(port, mode.name);
+      await assertWorkerdRequestSignalSemantics(port, mode.name);
       await assertWorkerdWebSocketPath(port, mode.name, false);
       await assertWorkerdWebSocketPath(port, mode.name, true);
       child.kill("SIGTERM");
