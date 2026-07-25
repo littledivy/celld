@@ -45,6 +45,7 @@ Deno.test("new fleets show storage and node progress before an installation exis
       bucket: null,
       endpoint: null,
     },
+    usage: null,
     presenceAvailable: true,
     nodes: [],
     activity: [],
@@ -71,6 +72,19 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
       status: "ready",
       bucket: "fleet-bucket",
       endpoint: "https://example.r2.cloudflarestorage.com",
+    },
+    usage: {
+      periodStart: 1,
+      periodEnd: 2,
+      latestObservedAt: 2,
+      classAOperations: 12_345,
+      classBOperations: 67_890,
+      freeOperations: 4,
+      unclassifiedOperations: 2,
+      payloadBytes: 1_048_576,
+      metadataBytes: 1_024,
+      objectCount: 321,
+      uploadCount: 0,
     },
     presenceAvailable: true,
     nodes: [{
@@ -150,6 +164,12 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
   const storage = consolePage(user, fleet, "deploy-token", false, "storage");
   assert.match(storage, /s3:\/\/fleet-bucket/);
   assert.match(storage, /CMCP provisioning and this page can be unavailable/);
+  assert.match(storage, /1\.00 MiB/);
+  assert.match(storage, /12,345/);
+  assert.match(storage, /67,890/);
+  assert.match(storage, /Private beta · no public allowance/);
+  assert.match(storage, /Export and bring-your-own-bucket migration are not shipped yet/);
+  assert.doesNotMatch(storage, /secret|access key/i);
 
   assert.equal(consoleView("installations"), "installations");
   assert.equal(consoleView("unknown"), "overview");
@@ -165,6 +185,7 @@ Deno.test("installation controls state the shared-credential blast radius", () =
       bucket: "fleet-bucket",
       endpoint: "https://example.r2.cloudflarestorage.com",
     },
+    usage: null,
     presenceAvailable: true,
     nodes: [{
       fleetId: "fleet-1",

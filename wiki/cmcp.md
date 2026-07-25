@@ -567,9 +567,20 @@ The first collector implementation runs hourly, queries the last 12 closed
 hourly windows, preserves raw action/status groups, and replaces each
 fleet/window transactionally. Unknown action types remain unclassified rather
 than becoming free. It rejects malformed or possibly truncated 10,000-group
-responses and records partial runs visibly. The two R2 datasets retain 31 days
-of history. Real-account schema/lag measurement, a durable cursor for outages
-longer than the rolling lookback, and invoice comparison remain open gates.
+responses and records partial runs visibly. A durable cursor backfills old
+closed windows in bounded batches while the rolling lookback refreshes delayed
+recent data; only contiguous success advances it. The two R2 datasets retain
+31 days of history. Real-account schema/lag measurement and invoice comparison
+remain open gates.
+
+The customer Storage screen reads this ledger directly. It shows the fleet
+bucket status and endpoint, the latest provider-observed bytes and object
+count, and trailing-30-day Class A, Class B, free, and unclassified operation
+totals with the sample timestamp. The page labels Analytics as delayed
+operational estimation rather than billing authority. Until the product has
+enforced limits and a tested migration path, the allowance and export/BYO
+sections remain visibly “not shipped”; they do not imply a limit, price, or
+safe migration workflow. The view model never contains bucket credentials.
 
 Exact pass-through billing is not clean. Cloudflare's free tier and million-unit
 rounding apply at account scope, while customers are isolated by bucket. CMCP

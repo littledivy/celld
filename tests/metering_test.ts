@@ -5,6 +5,7 @@ import {
   fetchR2AnalyticsWindow,
   ingestRecentR2Usage,
   meteringSchedule,
+  readFleetUsageSummary,
   replaceUsageWindow,
   summarizeUsage,
 } from "../src/metering.ts";
@@ -75,6 +76,39 @@ class FakeDb {
   }
 }
 
+class UsageStatement {
+  values: unknown[] = [];
+
+  constructor(readonly db: UsageDb, readonly sql: string) {}
+
+  bind(...values: unknown[]): UsageStatement {
+    this.values = values;
+    this.db.statements.push(this);
+    return this;
+  }
+
+  first<T>(): Promise<T | null> {
+    return Promise.resolve(
+      (this.sql.includes("SUM(class_a_operations)") ? this.db.operations : this.db.latest) as
+        | T
+        | null,
+    );
+  }
+}
+
+class UsageDb {
+  readonly statements: UsageStatement[] = [];
+
+  constructor(
+    readonly operations: Record<string, number | null>,
+    readonly latest: Record<string, number> | null,
+  ) {}
+
+  prepare(sql: string): UsageStatement {
+    return new UsageStatement(this, sql);
+  }
+}
+
 Deno.test("R2 operation classes follow the provider rate-card categories", () => {
   assert.equal(classifyR2Operation("PutObject"), "class_a");
   assert.equal(classifyR2Operation("ListObjects"), "class_a");
@@ -82,6 +116,68 @@ Deno.test("R2 operation classes follow the provider rate-card categories", () =>
   assert.equal(classifyR2Operation("HeadObject"), "class_b");
   assert.equal(classifyR2Operation("DeleteObject"), "free");
   assert.equal(classifyR2Operation("FutureNewOperation"), "unclassified");
+});
+
+Deno.test("customer usage summary separates operation classes from latest storage", async () => {
+  const now = Date.UTC(2026, 6, 24, 18);
+  const db = new UsageDb(
+    {
+      class_a_operations: 12,
+      class_b_operations: 34,
+      free_operations: 5,
+      unclassified_operations: 1,
+      latest_window_end: now - 60 * 60 * 1_000,
+    },
+    {
+      payload_bytes: 1_024,
+      metadata_bytes: 64,
+      object_count: 9,
+      upload_count: 2,
+      observed_at: now - 30 * 60 * 1_000,
+    },
+  );
+  const summary = await readFleetUsageSummary(
+    db as unknown as D1Database,
+    "fleet-usage",
+    now,
+  );
+  assert.deepEqual(summary, {
+    periodStart: now - 30 * 24 * 60 * 60 * 1_000,
+    periodEnd: now - 60 * 60 * 1_000,
+    latestObservedAt: now - 30 * 60 * 1_000,
+    classAOperations: 12,
+    classBOperations: 34,
+    freeOperations: 5,
+    unclassifiedOperations: 1,
+    payloadBytes: 1_024,
+    metadataBytes: 64,
+    objectCount: 9,
+    uploadCount: 2,
+  });
+  assert.deepEqual(db.statements[0].values, [
+    "fleet-usage",
+    now - 30 * 24 * 60 * 60 * 1_000,
+  ]);
+  assert.deepEqual(db.statements[1].values, ["fleet-usage"]);
+  assert.match(db.statements[0].sql, /window_start >= \?/);
+  assert.match(db.statements[1].sql, /ORDER BY window_end DESC/);
+});
+
+Deno.test("customer usage waits for a complete provider window", async () => {
+  const db = new UsageDb(
+    {
+      class_a_operations: 0,
+      class_b_operations: 0,
+      free_operations: 0,
+      unclassified_operations: 0,
+      latest_window_end: null,
+    },
+    null,
+  );
+  assert.equal(
+    await readFleetUsageSummary(db as unknown as D1Database, "fleet-empty", 10),
+    null,
+  );
 });
 
 Deno.test("metering retries fixed closed windows instead of moving intervals", () => {

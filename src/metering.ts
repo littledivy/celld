@@ -6,6 +6,7 @@ const DEFAULT_LOOKBACK_HOURS = 12;
 const MAX_LOOKBACK_HOURS = 24;
 const MAX_BACKFILL_HOURS_PER_RUN = 12;
 const GRAPHQL_GROUP_LIMIT = 10_000;
+const CUSTOMER_USAGE_WINDOW_MS = 30 * 24 * HOUR_MS;
 
 const CLASS_A = new Set([
   "listbuckets",
@@ -110,6 +111,20 @@ export interface FleetUsageWindow {
   actions: AnalyticsAction[];
 }
 
+export interface FleetUsageSummary {
+  periodStart: number;
+  periodEnd: number;
+  latestObservedAt: number;
+  classAOperations: number;
+  classBOperations: number;
+  freeOperations: number;
+  unclassifiedOperations: number;
+  payloadBytes: number;
+  metadataBytes: number;
+  objectCount: number;
+  uploadCount: number;
+}
+
 interface FleetBucketRow {
   id: string;
   bucket_name: string;
@@ -143,6 +158,69 @@ export function classifyR2Operation(actionType: string): OperationClass {
   if (CLASS_B.has(normalized)) return "class_b";
   if (FREE.has(normalized)) return "free";
   return "unclassified";
+}
+
+export async function readFleetUsageSummary(
+  db: D1Database,
+  fleetId: string,
+  now = Date.now(),
+): Promise<FleetUsageSummary | null> {
+  const periodStart = now - CUSTOMER_USAGE_WINDOW_MS;
+  const [operations, latest] = await Promise.all([
+    db.prepare(
+      `SELECT
+         COALESCE(SUM(class_a_operations), 0) AS class_a_operations,
+         COALESCE(SUM(class_b_operations), 0) AS class_b_operations,
+         COALESCE(SUM(free_operations), 0) AS free_operations,
+         COALESCE(SUM(unclassified_operations), 0) AS unclassified_operations,
+         MAX(window_end) AS latest_window_end
+       FROM r2_usage_windows
+       WHERE fleet_id = ? AND window_start >= ?`,
+    ).bind(fleetId, periodStart).first<{
+      class_a_operations: number;
+      class_b_operations: number;
+      free_operations: number;
+      unclassified_operations: number;
+      latest_window_end: number | null;
+    }>(),
+    db.prepare(
+      `SELECT payload_bytes, metadata_bytes, object_count, upload_count, observed_at
+       FROM r2_usage_windows
+       WHERE fleet_id = ?
+       ORDER BY window_end DESC
+       LIMIT 1`,
+    ).bind(fleetId).first<{
+      payload_bytes: number;
+      metadata_bytes: number;
+      object_count: number;
+      upload_count: number;
+      observed_at: number;
+    }>(),
+  ]);
+  if (!operations || operations.latest_window_end === null || !latest) return null;
+  return {
+    periodStart,
+    periodEnd: usageCount(operations.latest_window_end, "latest_window_end"),
+    latestObservedAt: usageCount(latest.observed_at, "observed_at"),
+    classAOperations: usageCount(operations.class_a_operations, "class_a_operations"),
+    classBOperations: usageCount(operations.class_b_operations, "class_b_operations"),
+    freeOperations: usageCount(operations.free_operations, "free_operations"),
+    unclassifiedOperations: usageCount(
+      operations.unclassified_operations,
+      "unclassified_operations",
+    ),
+    payloadBytes: usageCount(latest.payload_bytes, "payload_bytes"),
+    metadataBytes: usageCount(latest.metadata_bytes, "metadata_bytes"),
+    objectCount: usageCount(latest.object_count, "object_count"),
+    uploadCount: usageCount(latest.upload_count, "upload_count"),
+  };
+}
+
+function usageCount(value: number, field: string): number {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`R2 usage ${field} is invalid`);
+  }
+  return value;
 }
 
 export function closedHourlyWindows(now: number, lookbackHours: number): Array<[number, number]> {

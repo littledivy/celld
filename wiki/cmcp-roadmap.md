@@ -938,11 +938,13 @@ Open managed provisioning beyond an allowlist with a quantified maximum loss.
   classification are implemented. A durable account cursor now replays the
   oldest missing hours in bounded batches while independently refreshing the
   recent provider-delay window; only contiguous successful hours advance it,
-  and concurrent/repeated runs cannot regress it. Twelve deterministic tests
+  and concurrent/repeated runs cannot regress it. Fourteen deterministic tests
   and the complete local migration chain pass. Real-account schema/lag
   validation and comparison with a provider billing source are still required
-  before this item is complete. Cloudflare says GraphQL Analytics is observed
-  consumption, not billing authority.
+  before this item is complete. The customer Storage screen reads the same
+  ledger: it shows latest observed bytes/objects plus trailing-30-day Class A,
+  Class B, free, and unclassified operations. Cloudflare says GraphQL Analytics
+  is observed consumption, not billing authority.
 - [ ] Measure analytics delay and calculate the maximum unbilled abuse window.
 - [ ] Add verified-account requirements, anomaly alerts, rate limits, and
   deterministic suspension/revocation policy.
@@ -951,6 +953,14 @@ Open managed provisioning beyond an allowlist with a quantified maximum loss.
   failures, credential count, and estimated spend.
 - [ ] Add the customer Storage screen with allowance, storage, Class A/Class B
   usage, bucket status, and export/BYO migration. Never display bucket secrets.
+  - [x] Show bucket status/endpoint, latest provider-observed storage and object
+    count, trailing-30-day operation classes, the sample timestamp, and
+    analytics-delay/billing-authority warnings from the idempotent ledger.
+  - [x] Keep allowance and export/BYO sections visible but explicitly label
+    them private-beta/not-shipped rather than inventing limits, prices, or a
+    migration guarantee. No storage credential enters the view model.
+  - [ ] Replace those placeholders only after allowance enforcement and the
+    tested export/BYO migration workflow exist.
 - [ ] Run a bounded beta and compare actual per-user cost to the `$0.01`
   advisory-presence target plus bucket usage.
 - [ ] Make upgrade state visible before it is urgent: show allowance,

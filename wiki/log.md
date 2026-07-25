@@ -2694,3 +2694,14 @@
   because it could not preserve state across epochs; the accepted test uses
   the private SQLite/S3 replication double. Lazy defaults, shadow-disagreement
   corpus capture, and soak remain open.
+- 2026-07-24 (Customer storage usage view) Connected the dashboard's existing
+  Storage tab to the idempotent R2 usage ledger. It now presents the latest
+  provider-observed stored bytes and object count, trailing-30-day Class A,
+  Class B, free, and unclassified operations, and the provider sample time.
+  The query keeps operation sums separate from the newest storage snapshot and
+  validates every count before rendering. The page explicitly says Analytics
+  is delayed operational estimation rather than billing authority. Allowance
+  and export/BYO remain visible as private-beta/not-shipped placeholders, so
+  the UI does not invent limits, pricing, or migration safety; storage secrets
+  are absent from the view model. Two ledger-reader tests and the expanded HTML
+  test cover populated and pending states.

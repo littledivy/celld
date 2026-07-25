@@ -419,6 +419,36 @@ function deploymentsView(fleet: FleetSummary): string {
 }
 
 function storageView(fleet: FleetSummary): string {
+  const usage = fleet.usage
+    ? `<h2 class="subhead">Provider-observed usage</h2>
+      <dl class="details">
+        <div><dt>Stored data</dt><dd>${
+      escapeHtml(formatBytes(fleet.usage.payloadBytes + fleet.usage.metadataBytes))
+    }</dd></div>
+        <div><dt>Objects</dt><dd>${escapeHtml(formatCount(fleet.usage.objectCount))}</dd></div>
+        <div><dt>Class A</dt><dd>${
+      escapeHtml(formatCount(fleet.usage.classAOperations))
+    } operations · trailing 30 days</dd></div>
+        <div><dt>Class B</dt><dd>${
+      escapeHtml(formatCount(fleet.usage.classBOperations))
+    } operations · trailing 30 days</dd></div>
+        <div><dt>Free operations</dt><dd>${
+      escapeHtml(formatCount(fleet.usage.freeOperations))
+    }</dd></div>
+        <div><dt>Unclassified</dt><dd>${
+      escapeHtml(formatCount(fleet.usage.unclassifiedOperations))
+    } operations</dd></div>
+        <div><dt>Latest sample</dt><dd>${
+      escapeHtml(formatDate(fleet.usage.latestObservedAt))
+    }</dd></div>
+      </dl>
+      <p class="hint">These delayed Cloudflare Analytics observations are operational estimates,
+        not billing authority. Unknown operation types stay visible as unclassified rather than
+        being silently omitted.</p>`
+    : `<h2 class="subhead">Provider-observed usage</h2>
+      <p class="empty">Awaiting the first complete R2 Analytics window.</p>
+      <p class="hint">Usage can lag current bucket activity. Missing analytics never affects
+        serving or bucket access.</p>`;
   return `<section>
     <p class="eyebrow">STORAGE</p>
     <h2>Fleet bucket</h2>
@@ -433,7 +463,16 @@ function storageView(fleet: FleetSummary): string {
       <div><dt>Authority</dt><dd>leases, ownership, deployments, and durable cell data</dd></div>
     </dl>
     <p class="lede">celld talks directly to this bucket. CMCP provisioning and this page can be unavailable without entering the serving path.</p>
-    <p class="hint">Usage, export, and BYO-bucket migration controls arrive with the bounded free-tier accounting gate.</p>
+    ${usage}
+    <h2 class="subhead">Allowance</h2>
+    <p class="empty">Private beta · no public allowance or automatic enforcement yet.</p>
+    <p class="hint">The dashboard will publish the exact storage, Class A, and Class B allowance
+      before managed storage opens beyond the allowlist.</p>
+    <h2 class="subhead">Portability</h2>
+    <p class="empty">Export and bring-your-own-bucket migration are not shipped yet.</p>
+    <p class="hint">The bucket contains open SQLite/LTX data, but this page will not claim a safe
+      migration workflow until it is implemented and tested. Bucket credentials are never
+      displayed here.</p>
   </section>`;
 }
 
@@ -546,6 +585,22 @@ function formatDuration(milliseconds: number): string {
   return `${(milliseconds / 3_600_000).toFixed(1)}h lease time`;
 }
 
+function formatCount(value: number): string {
+  return new Intl.NumberFormat("en-US").format(value);
+}
+
+function formatBytes(value: number): string {
+  if (value < 1_024) return `${value} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let amount = value;
+  let unit = -1;
+  do {
+    amount /= 1_024;
+    unit++;
+  } while (amount >= 1_024 && unit < units.length - 1);
+  return `${amount >= 10 ? amount.toFixed(1) : amount.toFixed(2)} ${units[unit]}`;
+}
+
 function shell(title: string, user: SessionUser | null, content: string): string {
   const account = user
     ? `<div class="account">
@@ -587,6 +642,7 @@ function shell(title: string, user: SessionUser | null, content: string): string
     h1, h2 { margin: 0 0 18px; color: var(--ink); line-height: 1.08; letter-spacing: -.045em; }
     h1 { font: 800 clamp(34px, 6vw, 62px)/1.04 ui-sans-serif, system-ui, sans-serif; }
     h2 { font: 800 28px/1.1 ui-sans-serif, system-ui, sans-serif; }
+    h2.subhead { margin-top: 36px; }
     .lede { max-width: 60ch; color: var(--muted); font-size: 16px; }
     .button, button { display: inline-block; margin-top: 22px; border: 1px solid #174b2c;
       padding: 11px 16px; color: #fff; background: var(--accent); font: inherit;

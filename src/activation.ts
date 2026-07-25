@@ -9,6 +9,7 @@ import {
   provisioningOperationId,
   provisionManagedStorage,
 } from "./provisioning.ts";
+import { type FleetUsageSummary, readFleetUsageSummary } from "./metering.ts";
 import { normalizeEnvironment } from "./validation.ts";
 
 const CLAIM_TTL_MS = 10 * 60 * 1000;
@@ -79,6 +80,7 @@ export interface FleetSummary {
     bucket: string | null;
     endpoint: string | null;
   };
+  usage: FleetUsageSummary | null;
   presenceAvailable: boolean;
   nodes: NodeSession[];
   activity: ActivityEvent[];
@@ -543,7 +545,10 @@ export async function fleetForUser(env: Env, userId: string): Promise<FleetSumma
     bucket_endpoint: string | null;
   }>();
   if (!fleet) return null;
-  const presence = await fleetPresence(env, fleet.id);
+  const [presence, usage] = await Promise.all([
+    fleetPresence(env, fleet.id),
+    readFleetUsageSummary(env.DB, fleet.id),
+  ]);
 
   const environments = await env.DB.prepare(
     "SELECT id, slug FROM environments WHERE fleet_id = ? ORDER BY slug",
@@ -593,6 +598,7 @@ export async function fleetForUser(env: Env, userId: string): Promise<FleetSumma
       bucket: fleet.bucket_name,
       endpoint: fleet.bucket_endpoint,
     },
+    usage,
     presenceAvailable: presence.available,
     nodes: presence.nodes,
     activity: presence.activity,
