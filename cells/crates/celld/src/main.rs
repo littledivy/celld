@@ -2417,12 +2417,9 @@ async fn async_main() -> anyhow::Result<()> {
                 };
                 scx.owner_cache.lock().unwrap().remove(&scope);
                 let _ = cell.tx.send(CellJob::Shutdown);
-                if let Err(e) = scx.repl.hibernate(&scope, epoch).await {
-                    warn!(%e, %scope, "hibernate replication release failed");
-                } else {
-                    scx.lease_manager.release_cell();
-                    scx.owned_cells.fetch_sub(1, Ordering::Relaxed);
-                }
+                scx.repl.hibernate(&scope, epoch).await;
+                scx.lease_manager.release_cell();
+                scx.owned_cells.fetch_sub(1, Ordering::Relaxed);
                 info!(%scope, idle_s = idle, "hibernated (idle)");
             }
         }

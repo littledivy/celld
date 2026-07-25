@@ -80,3 +80,14 @@ export function html(value: string, init: ResponseInit = {}): Response {
   headers.set("X-Content-Type-Options", "nosniff");
   return new Response(value, { ...init, headers });
 }
+
+/** Structured log line. One JSON object per event, for wrangler tail. */
+export function logEvent(event: string, fields: Record<string, unknown>): void {
+  console.log(JSON.stringify({ event, ...fields }));
+}
+
+/** Error text safe to persist or log: bearer tokens stripped, length capped. */
+export function safeError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.replace(/Bearer\s+\S+/gi, "Bearer [redacted]").slice(0, 500);
+}

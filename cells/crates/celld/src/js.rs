@@ -188,6 +188,31 @@ pub struct WsTarget {
     pub scope: String,
 }
 
+/// Encode a cell/service response for the JS side. A text body crosses as a
+/// JS string (cheap, lossless), binary as a byte array, and a streaming body
+/// by id — serializing a Vec<u8> as a JSON number array is the dominant cost
+/// for real DO responses. `ws_target` is carried only by the DO path.
+fn encode_http_response(mut response: HttpResponse, ws_target: bool) -> String {
+    let mut obj = serde_json::json!({
+        "status": response.status,
+        "headers": response.headers,
+    });
+    if ws_target {
+        obj["wsTarget"] = serde_json::json!(response.ws);
+    }
+    if let Some(stream) = response.stream.take() {
+        let stream_id = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+        register_http_stream(stream_id, HttpStreamSource::Receiver(stream));
+        obj["streamId"] = serde_json::json!(stream_id);
+    } else {
+        match std::str::from_utf8(&response.body) {
+            Ok(text) => obj["body"] = serde_json::Value::String(text.into()),
+            Err(_) => obj["bodyBytes"] = serde_json::json!(response.body),
+        }
+    }
+    obj.to_string()
+}
+
 pub struct HttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
@@ -2109,7 +2134,6 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__op_timer" => op_timer,
         "__timer_alloc" => op_timer_alloc,
         "__timer_cancel" => op_timer_cancel,
-        "__crypto_random" => op_crypto_random,
         "__crypto_digest" => op_crypto_digest,
         "__crypto_operation" => op_crypto_operation,
         "$$randomValues" => op_webcrypto_random,
@@ -2249,31 +2273,7 @@ fn op_svc_call_impl(
             return Err("no service binding channel".into());
         }
         match rx.await {
-            Ok(Ok(mut response)) => {
-                let mut obj = serde_json::json!({
-                    "status": response.status,
-                    "headers": response.headers,
-                });
-                // Same body encoding as __do_call: text crosses as a JS
-                // string, binary as bytes, streams by id.
-                if let Some(stream) = response.stream.take() {
-                    let stream_id =
-                        NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
-                    register_http_stream(
-                        stream_id, HttpStreamSource::Receiver(stream));
-                    obj["streamId"] = serde_json::json!(stream_id);
-                } else {
-                    match std::str::from_utf8(&response.body) {
-                        Ok(text) => {
-                            obj["body"] = serde_json::Value::String(text.into())
-                        }
-                        Err(_) => {
-                            obj["bodyBytes"] = serde_json::json!(response.body)
-                        }
-                    }
-                }
-                Ok(obj.to_string())
-            }
+            Ok(Ok(response)) => Ok(encode_http_response(response, false)),
             Ok(Err(error)) => Err(format!("{error}")),
             Err(error) => Err(format!("service dropped: {error}")),
         }
@@ -2348,27 +2348,7 @@ fn op_do_call_impl(
         let _cancel_guard = cancel_guard;
         if !sent { return Err("no proxy channel".into()); }
         match rx.await {
-            Ok(Ok(mut response)) => {
-                // A text body crosses as a JS string (cheap, lossless); binary
-                // falls back to a byte array. Avoids serializing a Vec<u8> as a
-                // JSON number array — the dominant cost for real DO responses.
-                let mut obj = serde_json::json!({
-                    "status": response.status,
-                    "headers": response.headers,
-                    "wsTarget": response.ws,
-                });
-                if let Some(stream) = response.stream.take() {
-                    let stream_id = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
-                    register_http_stream(stream_id, HttpStreamSource::Receiver(stream));
-                    obj["streamId"] = serde_json::json!(stream_id);
-                } else {
-                    match std::str::from_utf8(&response.body) {
-                        Ok(s) => obj["body"] = serde_json::Value::String(s.to_string()),
-                        Err(_) => obj["bodyBytes"] = serde_json::json!(response.body),
-                    }
-                }
-                Ok(obj.to_string())
-            }
+            Ok(Ok(response)) => Ok(encode_http_response(response, true)),
             Ok(Err(e)) => Err(format!("{e}")),
             Err(e) => Err(format!("proxy dropped: {e}")),
         }
@@ -2765,20 +2745,6 @@ fn op_timer_cancel(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments
     if let Some(cancel) = timer_cancels().lock().unwrap().remove(&timer_id) {
         let _ = cancel.send(());
     }
-}
-
-fn op_crypto_random(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
-                    mut rv: v8::ReturnValue<v8::Value>) {
-    let len = args.get(0).uint32_value(scope).unwrap_or(0).min(65_536) as usize;
-    let mut bytes = vec![0_u8; len];
-    if getrandom::fill(&mut bytes).is_err() {
-        let msg = v8::String::new(scope, "secure random generation failed").unwrap();
-        let exc = v8::Exception::error(scope, msg);
-        scope.throw_exception(exc);
-        return;
-    }
-    let json = serde_json::to_string(&bytes).unwrap();
-    rv.set(v8::String::new(scope, &json).unwrap().into());
 }
 
 fn durable_object_id_key(namespace_key: &str) -> [u8; 32] {

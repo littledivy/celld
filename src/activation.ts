@@ -4,7 +4,7 @@ import type { SessionUser } from "./auth.ts";
 import type { ActivityEvent, NodeSession } from "./presence.ts";
 import { randomToken, sha256, signPayload } from "./crypto.ts";
 import { type BackgroundTasks, deferProductFunnelStage } from "./funnel.ts";
-import { json, sameOriginForm } from "./http.ts";
+import { json, logEvent, sameOriginForm } from "./http.ts";
 import {
   cancelManagedStorageRotation,
   ManagedStorageSoftSuspendedError,
@@ -971,8 +971,4 @@ function requestedStorage(body: CreateClaimBody): RequestedStorage | null {
     }
   }
   return { origin: "byo", bucket, endpoint, region };
-}
-
-function logEvent(event: string, fields: Record<string, unknown>): void {
-  console.log(JSON.stringify({ event, ...fields }));
 }

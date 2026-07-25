@@ -6,7 +6,7 @@ import {
   nextCredentialRotation,
   revokeAgentInstallation,
 } from "./credentials.ts";
-import { json } from "./http.ts";
+import { json, logEvent } from "./http.ts";
 
 const COMMAND_LEASE_MS = 5 * 60 * 1000;
 
@@ -410,8 +410,4 @@ async function completeCommand(
     completed_at: now,
   });
   return json({ ok: true, status: body.success ? "deployed" : "failed" });
-}
-
-function logEvent(event: string, fields: Record<string, unknown>): void {
-  console.log(JSON.stringify({ event, ...fields }));
 }

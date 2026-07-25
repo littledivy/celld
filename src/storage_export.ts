@@ -2,7 +2,7 @@
 
 import type { SessionUser } from "./auth.ts";
 import { managedStorageExportPage } from "./html.ts";
-import { html, sameOriginForm } from "./http.ts";
+import { html, safeError, sameOriginForm } from "./http.ts";
 
 const ID_PATTERN = /^[A-Za-z0-9_-]{8,100}$/;
 const EXPORT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -434,9 +434,4 @@ function storageRedirect(request: Request): Response {
 
 function compactId(value: string): string {
   return value.replaceAll(/[^A-Za-z0-9]/g, "").slice(0, 80);
-}
-
-function safeError(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.replace(/Bearer\s+\S+/gi, "Bearer [redacted]").slice(0, 500);
 }

@@ -1,5 +1,7 @@
 /// <reference path="../worker-configuration.d.ts" />
 
+import { safeError } from "./http.ts";
+
 export interface ManagedStorageCredential {
   handoffId: string;
   bucket: string;
@@ -283,9 +285,4 @@ function requiredString(value: unknown, field: string): string {
     throw new Error(`provisioner response omitted ${field}`);
   }
   return value;
-}
-
-function safeError(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.replace(/Bearer\s+\S+/gi, "Bearer [redacted]").slice(0, 500);
 }

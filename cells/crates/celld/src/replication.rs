@@ -369,14 +369,13 @@ dbs:
     /// classic footgun that loses the last writes. Cells hibernate only after
     /// idle_evict seconds, so the periodic sync (1s) has long since captured
     /// them; the wait below is belt-and-suspenders for a fresh write.
-    pub async fn hibernate(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+    pub async fn hibernate(&self, cell: &str, epoch: u64) {
         let db = self.db_path(cell, epoch);
         tokio::time::sleep(Duration::from_millis(1500)).await; // > sync-interval
         for suf in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suf}", db.display()));
         }
         info!(cell, epoch, "hibernated (replication released)");
-        Ok(())
     }
 }
 

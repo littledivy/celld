@@ -1,7 +1,7 @@
 /// <reference path="../worker-configuration.d.ts" />
 
 import type { SessionUser } from "./auth.ts";
-import { sameOriginForm } from "./http.ts";
+import { safeError, sameOriginForm } from "./http.ts";
 import { revokeManagedStorageCredential } from "./provisioning.ts";
 
 const FLEET_ID_PATTERN = /^[A-Za-z0-9_-]{8,100}$/;
@@ -577,11 +577,6 @@ function integer(value: FormDataEntryValue | null): number | null {
   if (typeof value !== "string" || !/^[0-9]+$/.test(value)) return null;
   const parsed = Number(value);
   return Number.isSafeInteger(parsed) ? parsed : null;
-}
-
-function safeError(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.replace(/Bearer\s+\S+/gi, "Bearer [redacted]").slice(0, 500);
 }
 
 function operatorRedirect(request: Request): Response {

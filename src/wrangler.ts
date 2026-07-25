@@ -2,7 +2,7 @@
 
 import { type DeployPrincipal, deployPrincipal, unauthorized } from "./deploy_auth.ts";
 import { type BackgroundTasks, deferProductFunnelStage } from "./funnel.ts";
-import { json } from "./http.ts";
+import { json, logEvent } from "./http.ts";
 
 const MAX_MODULES = 64;
 const MAX_MODULE_BYTES = 25 * 1024 * 1024;
@@ -549,8 +549,4 @@ function cloudflareError(code: number, message: string, status: number): Respons
     messages: [],
     result: null,
   }, { status });
-}
-
-function logEvent(event: string, fields: Record<string, unknown>): void {
-  console.log(JSON.stringify({ event, ...fields }));
 }

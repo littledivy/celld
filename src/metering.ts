@@ -1,6 +1,7 @@
 /// <reference path="../worker-configuration.d.ts" />
 
 import { recordProductFunnelStage } from "./funnel.ts";
+import { safeError } from "./http.ts";
 
 const GRAPHQL_URL = "https://api.cloudflare.com/client/v4/graphql";
 const HOUR_MS = 60 * 60 * 1000;
@@ -764,9 +765,4 @@ function count(value: unknown, field: string): number {
     throw new Error(`${field} must be a non-negative integer`);
   }
   return value;
-}
-
-function safeError(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.replace(/Bearer\s+\S+/gi, "Bearer [redacted]").slice(0, 500);
 }

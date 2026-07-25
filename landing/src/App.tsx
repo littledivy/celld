@@ -10,10 +10,10 @@ const GITHUB = "https://github.com/denoland/cells";
 const LOGIN = "/auth/google?return_to=%2Fcontrol";
 
 function Section(
-  { title, last, children }: { title: string; last?: boolean; children: ReactNode },
+  { title, children }: { title: string; children: ReactNode },
 ) {
   return (
-    <section className={last ? "last" : undefined}>
+    <section>
       <div className="wrap">
         <div className="shead"><h2 className="stitle">{title}</h2></div>
         {children}
