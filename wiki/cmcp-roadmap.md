@@ -261,8 +261,10 @@ not an acceptance criterion.
   into the fleet bucket.
 - [x] Runtime configuration is validated before the S3 client starts.
 - [x] User-facing `--bucket` and `--endpoint` configuration.
-- [x] Managed R2 bucket and credential provisioning implementation. Real-R2
-  release validation remains an exit gate.
+- [x] Managed R2 bucket and credential provisioning implementation. A deployed
+  provider-real gate verifies scoped S3 access, deliberately lost provision
+  and cancellation responses, retry recovery, provider revocation, and
+  terminal fencing against credential remint.
 - [x] Provisioning operations serialized per installation so simultaneous
   claim polls cannot create credentials concurrently.
 - [x] Multiple argument-free nodes from one managed installation enrollment.
@@ -403,9 +405,7 @@ become independent runtime nodes.
   - one or more nodes connected.
 - [x] If two processes share the first claim, transition from one installation
   approval to two connected nodes without a second approval.
-- [ ] Extend claim consumption to return the full installation payload. The
-  payload is implemented; ambiguous-response and exact-once credential
-  recovery still need the real-API failure matrix:
+- [x] Extend claim consumption to return the full installation payload:
   - fleet and environment identity;
   - bucket and endpoint;
   - the newly created installation bucket credential exactly once;
@@ -413,8 +413,14 @@ become independent runtime nodes.
   - [x] The local process matrix exercises a provisioning-pending poll followed
     by the complete payload, verifies every saved identity/storage field,
     requires one post-save handoff acknowledgement, and proves a repeated
-    `celld connect` makes no claim or poll request. Provider-real ambiguous
-    response injection remains the reason this parent item is open.
+    `celld connect` makes no claim or poll request.
+  - [x] The deployed provider-real matrix deliberately returns `504` only
+    after the isolated provisioner has completed a real Cloudflare operation.
+    A repeated provision returns the same staged credential without another
+    token, the credential lists its scoped R2 bucket, and an independently
+    lost cancellation response recovers idempotently. Provider access is then
+    denied, while delayed provision and acknowledgement attempts remain fenced
+    by a secret-free cancellation tombstone.
 - [x] Make one-time credential delivery retry-safe: the isolated operation
   object stages one handoff, repeated polls receive the identical credential,
   and `celld` acknowledges only after its atomic local save. D1 atomically

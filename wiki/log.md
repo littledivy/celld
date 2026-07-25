@@ -2871,3 +2871,30 @@
   authentication redirects for each start/retry path on each custom and
   workers.dev hostname—120 consecutive correct responses. No provider call or
   synthetic customer containment was performed.
+- 2026-07-24 (Managed provisioning provider-real recovery gate) A disposable,
+  authenticated service-binding probe exposed a persistent-handoff
+  cancellation race: revocation deleted the operation record, so a delayed
+  request with the same operation ID could mint a replacement credential.
+  Commit `b85fe3e` now retains a secret-free persistent cancellation tombstone
+  and rejects delayed provision, rotation-finalization, and acknowledgement
+  calls. Local verification passed 56 ordinary and 21 privileged Worker tests
+  plus installer and publisher matrices. Trusted gate
+  [30144091369](https://github.com/denoland/celld.dev/actions/runs/30144091369)
+  passed that private commit against exact public Cells commit `7edebe5`,
+  including 206 private runtime tests with two known ignores, the
+  CMCP/standalone matrix, four lazy corpus tests, and 300,000 schedules,
+  snapshots, and transitions with zero violations. Provisioner version
+  `dd1b8935-52f5-4226-a79b-7f424085eb42` was then deployed.
+
+  Two live Cloudflare/R2 matrices verified the boundary. Normal retry returned
+  a byte-identical staged credential, live S3 list access succeeded, provider
+  cancellation removed access, repeat cancellation was idempotent, and late
+  provision/acknowledgement returned the cancellation fence. The stricter
+  matrix deliberately completed upstream provision and its identical retry
+  before returning `504`; the caller recovered the same handoff. It likewise
+  completed cancellation and its idempotent retry before returning `504`; the
+  caller recovered, S3 access failed, and the old operation could not remint.
+  Provider activation and revocation each converged within two observations.
+  No secret was logged or retained. The temporary Worker was deleted and
+  verified `404`; all four probe buckets were confirmed at zero objects/zero
+  bytes and deleted, and a final account listing contained no probe bucket.
