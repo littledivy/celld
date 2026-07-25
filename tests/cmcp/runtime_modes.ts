@@ -1334,6 +1334,10 @@ function managedBucket(
       objects.set(key, object);
       return new Response(null, { status: 200, headers: { "ETag": object.etag } });
     }
+    if (request.method === "DELETE") {
+      objects.delete(key);
+      return new Response(null, { status: 204 });
+    }
     return new Response(null, { status: 405 });
   });
   return {
@@ -4551,6 +4555,142 @@ async function lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes(
   }
 }
 
+async function shadowWakeEntriesMirrorCommittedAlarms(): Promise<void> {
+  const source = `
+    export class Agent {
+      constructor(state) { this.state = state; }
+      async fetch(request) {
+        if (new URL(request.url).pathname === "/arm") {
+          // past the 5 s sweep tick, so at least one sweep sees it armed
+          const due = Date.now() + 8000;
+          await this.state.storage.setAlarm(due);
+          return new Response(String(due));
+        }
+        const fires = (await this.state.storage.get("fires")) ?? 0;
+        return new Response(JSON.stringify({
+          fires,
+          pending: await this.state.storage.getAlarm(),
+        }));
+      }
+      async alarm() {
+        const fires = (await this.state.storage.get("fires")) ?? 0;
+        await this.state.storage.put("fires", fires + 1);
+      }
+    }
+    export default {
+      fetch(request, env) {
+        return env.AGENT.getByName("wake-shadow").fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["Agent"],
+    sqliteClasses: ["Agent"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "AGENT",
+        class_name: "Agent",
+      }],
+    },
+  });
+  const runtimeDirectory = await Deno.makeTempDir({ prefix: "cells-wake-shadow-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--no-control-plane",
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--script",
+      "hello",
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: "true",
+      CELLS_WORKERS: "1",
+      CELLS_TTL_MS: "60000",
+      CELLS_ALARM_WAKE: "shadow",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+
+  const wakePuts = () =>
+    bucket.requests.filter((request) =>
+      request.method === "PUT" && request.pathname.includes("/wake/")
+    );
+  const wakeDeletes = () =>
+    bucket.requests.filter((request) =>
+      request.method === "DELETE" && request.pathname.includes("/wake/")
+    );
+  try {
+    const armed = await waitForJson(port, "/arm").catch(() => null);
+    // /arm returns a bare number; refetch as text via waitForBody-style poll
+    if (armed === null) {
+      const deadline = Date.now() + 20_000;
+      let ok = false;
+      while (Date.now() < deadline && !ok) {
+        try {
+          const response = await fetch(`http://127.0.0.1:${port}/arm`, {
+            signal: AbortSignal.timeout(500),
+          });
+          ok = /^\d+$/.test(await response.text());
+        } catch {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      }
+      assert.ok(ok, "the fixture must arm its alarm");
+    }
+    // one sweep tick (5 s) must mirror the committed alarm into the bucket
+    const putDeadline = Date.now() + 12_000;
+    while (wakePuts().length === 0 && Date.now() < putDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    const puts = wakePuts();
+    assert.ok(puts.length > 0, "an armed alarm must produce a wake entry");
+    const key = decodeURIComponent(
+      puts[0].pathname.replace("/managed-test/", ""),
+    );
+    assert.match(
+      key,
+      /^wake\/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}\/Agent:/,
+      "wake entries are time-bucketed by due minute",
+    );
+    const entry = bucket.readText(key);
+    assert.ok(entry !== undefined, "the wake entry must exist in the bucket");
+    assert.match(entry, /"due_ms":\d+/);
+
+    // the alarm fires ~8 s after arming; the consume must delete the entry
+    const deleteDeadline = Date.now() + 20_000;
+    while (wakeDeletes().length === 0 && Date.now() < deleteDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    assert.ok(
+      wakeDeletes().length > 0,
+      "a consumed alarm must delete its wake entry",
+    );
+    assert.equal(
+      bucket.readText(key),
+      undefined,
+      "the fired alarm's entry must be gone from the bucket",
+    );
+    const fired = await waitForJson(port, "/");
+    assert.equal(fired.fires, 1, "the alarm handler must have run exactly once");
+    assert.equal(fired.pending, null);
+  } finally {
+    await stop([child], [bucket.server], [runtimeDirectory]);
+  }
+}
+
+
 if (selectedSuite === "byo") {
   await byoEnrollmentColdStartsWithoutControlPlane();
 } else if (selectedSuite === "all") {
@@ -4582,9 +4722,9 @@ if (selectedSuite === "all") {
   await liveOwnerRoutingDoesNotCauseTakeover();
   await lazyShadowOnlyObservesRelease();
   await lazyIdleNodeStopsAuthoritativeLeaseWrites();
+  await shadowWakeEntriesMirrorCommittedAlarms();
 }
 if (selectedSuite === "all" || selectedSuite === "origins") {
   await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes("managed_r2");
   await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes("byo");
-}
-console.log("CMCP/standalone runtime mode matrix passed");
+}console.log("CMCP/standalone runtime mode matrix passed");

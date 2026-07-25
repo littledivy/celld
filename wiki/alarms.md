@@ -322,6 +322,14 @@ Exit: shadow disagreements = 0 over the sim corpus and a real churn run;
 counting proxy shows O(changed alarms) PUTs, zero on quiet fleets; a
 drain-then-restart cycle leaves no armed cell without an entry.
 
+*Status 2026-07-24: implemented on the `alarm-wake` branch in the engine
+repo (`wake.rs` + sweep wiring, `CELLS_ALARM_WAKE=shadow`, off by default)
+with the black-box gate green: `runtime_modes.ts` proves arm → time-bucketed
+`wake/` entry → fire → entry deleted, once. Remaining before merge: the
+drain-flush on clean shutdown, the counting-proxy churn run, and the
+pre-existing `managed_state="connected"` harness failure (unrelated,
+fails on unmodified main).*
+
 **Phase 2 — tier-2 wake, pin lifted behind a flag.** Entry gate: the p0f
 hibernate/alarm/entry states exist and run clean (decision 8).
 `CELLS_ALARM_WAKE=on`:

@@ -3219,3 +3219,15 @@
   [[alarms]] decisions 1 and the trusted-base statement amended; new
   decision 9 (renewal-observed liveness). Next: Phase 1 runtime code in an
   isolated worktree.
+- 2026-07-24 (Alarm wake Phase 1, shadow) Implemented durable wake entries
+  on the engine `alarm-wake` branch: `wake.rs` mirrors every committed
+  next-alarm change to `wake/<YYYY-MM-DDTHH:MM>/<cell>` within one sweep
+  tick, reading only the lock-free mirror; failed puts retry (late, never
+  silently absent), deletes drop state (stale = one spurious wake); the
+  residency pin stays and shadow-logs what it holds. Off by default. Added
+  the black-box gate to runtime_modes.ts (fake bucket gained DELETE): arm →
+  entry in the due-minute bucket → alarm fires once → entry deleted.
+  Found while gating: the runtime-mode matrix already fails at
+  managed_state="connected" against UNMODIFIED cells main — pre-existing,
+  unrelated to this branch. Remaining for Phase 1 exit: clean-shutdown
+  drain flush, counting-proxy churn run.
