@@ -17,11 +17,31 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use tracing::{info, warn};
 
-/// CELLS_ALARM_WAKE: "" (off, default) | "shadow" | "on" (Phase 2).
-pub fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        matches!(std::env::var("CELLS_ALARM_WAKE").as_deref(), Ok("shadow") | Ok("on"))
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mode { Off, Shadow, On }
+
+/// CELLS_ALARM_WAKE: "" (off, default) | "shadow" | "on".
+/// Shadow writes entries but keeps the residency pin; On lifts the pin for
+/// alarms far enough out and wakes hibernated cells when they come due.
+pub fn mode() -> Mode {
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("CELLS_ALARM_WAKE").as_deref() {
+        Ok("shadow") => Mode::Shadow,
+        Ok("on") => Mode::On,
+        _ => Mode::Off,
+    })
+}
+
+pub fn enabled() -> bool { mode() != Mode::Off }
+
+/// Stay-resident threshold: alarms due sooner than this keep their cell
+/// resident (residency is cheaper than a wake cycle below the break-even —
+/// wiki/alarms.md economics). Alarms further out hibernate behind an entry.
+pub fn resident_ms() -> i64 {
+    static MS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("CELLS_ALARM_RESIDENT_MS").ok()
+            .and_then(|v| v.parse().ok()).unwrap_or(3_600_000)
     })
 }
 
@@ -49,6 +69,60 @@ fn minute_bucket(due_ms: i64) -> String {
 
 pub fn entry_key(due_ms: i64, cell: &str) -> String {
     format!("wake/{}/{}", minute_bucket(due_ms), cell)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = i64::from(if m > 2 { m - 3 } else { m + 9 });
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// Inverse of `entry_key`: (due minute floor in ms, cell scope).
+pub fn parse_entry_key(key: &str) -> Option<(i64, String)> {
+    let rest = key.strip_prefix("wake/")?;
+    let (minute, cell) = rest.split_at(rest.char_indices().nth(16)?.0);
+    let cell = cell.strip_prefix('/')?;
+    let y: i64 = minute.get(0..4)?.parse().ok()?;
+    let mo: u32 = minute.get(5..7)?.parse().ok()?;
+    let d: u32 = minute.get(8..10)?.parse().ok()?;
+    let h: i64 = minute.get(11..13)?.parse().ok()?;
+    let mi: i64 = minute.get(14..16)?.parse().ok()?;
+    if minute.get(4..5)? != "-" || minute.get(10..11)? != "T" { return None; }
+    let mins = days_from_civil(y, mo, d) * 1440 + h * 60 + mi;
+    Some((mins * 60_000, cell.to_string()))
+}
+
+/// Boot-time orphan scan (wiki/alarms.md Phase 2): one paginated LIST of the
+/// wake prefix, returning cells whose entries are due. Closes the deploy /
+/// restart gap before the Phase 3 continuous waker exists.
+pub async fn boot_scan(c: &Client, bucket: &str, now_ms: i64) -> Vec<String> {
+    let mut due = Vec::new();
+    let mut token: Option<String> = None;
+    loop {
+        let mut req = c.list_objects_v2().bucket(bucket).prefix("wake/");
+        if let Some(t) = &token { req = req.continuation_token(t); }
+        let page = match req.send().await {
+            Ok(page) => page,
+            Err(e) => { warn!(error = %e, "wake boot scan list failed"); break; }
+        };
+        for object in page.contents() {
+            let Some(key) = object.key() else { continue };
+            if let Some((minute_ms, cell)) = parse_entry_key(key) {
+                // due within this minute or earlier
+                if minute_ms <= now_ms { due.push(cell); }
+            }
+        }
+        match page.next_continuation_token() {
+            Some(t) => token = Some(t.to_string()),
+            None => break,
+        }
+    }
+    due.sort();
+    due.dedup();
+    due
 }
 
 enum Op {
@@ -111,6 +185,29 @@ impl WakeFlusher {
         }
     }
 
+    /// Is this exact committed alarm durably covered by a bucket entry?
+    /// The fail-closed gate: eviction of an alarm-bearing cell requires it.
+    pub fn covered(&self, cell: &str, next_alarm_ms: i64) -> bool {
+        self.flushed.lock().unwrap()
+            .get(cell).map(|(ms, _)| *ms == next_alarm_ms).unwrap_or(false)
+    }
+
+    /// Entries whose cells this node hibernated and whose due time has
+    /// arrived — the tier-2 wake heap, derived from flusher state.
+    pub fn due_cells(&self, now_ms: i64) -> Vec<String> {
+        self.flushed.lock().unwrap().iter()
+            .filter(|(_, (due, _))| *due <= now_ms)
+            .map(|(cell, _)| cell.clone())
+            .collect()
+    }
+
+    /// A wake for `cell` resolved to a remote owner: its alarm is no longer
+    /// this node's to track.
+    pub fn forget(&self, cell: &str) {
+        self.flushed.lock().unwrap().remove(cell);
+        self.logged.lock().unwrap().remove(cell);
+    }
+
     /// Shadow log, once per (cell, arming): the pin held a cell resident that
     /// hibernation would otherwise have taken.
     pub fn log_pinned(&self, cell: &str, next_alarm_ms: i64, idle_s: u64) {
@@ -137,6 +234,18 @@ mod tests {
         assert_eq!(minute_bucket(1_784_896_496_789), "2026-07-24T12:34");
         // leap day
         assert_eq!(minute_bucket(1_709_164_800_000), "2024-02-29T00:00");
+    }
+
+    #[test]
+    fn entry_keys_round_trip() {
+        for due in [0i64, 1_784_896_496_789, 1_709_164_800_000] {
+            let key = entry_key(due, "Agent:abc/def");
+            let (minute_ms, cell) = parse_entry_key(&key).unwrap();
+            assert_eq!(cell, "Agent:abc/def");
+            assert_eq!(minute_ms, due.div_euclid(60_000) * 60_000);
+        }
+        assert_eq!(parse_entry_key("wake/garbage"), None);
+        assert_eq!(parse_entry_key("deploy/x"), None);
     }
 
     #[test]

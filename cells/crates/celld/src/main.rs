@@ -149,6 +149,12 @@ impl CellActivity {
             .compare_exchange(0, CELL_CLOSING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
+
+    /// Revert a `begin_close` that has not led to registry removal yet. Only
+    /// valid for the caller that won the CAS.
+    fn abort_close(&self) {
+        self.state.store(0, Ordering::Release);
+    }
 }
 
 impl Drop for CellActivityGuard {
@@ -713,6 +719,33 @@ fn spawn_worker_with(config: Arc<js::WorkerConfig>) -> mpsc::Sender<WorkerJob> {
 /// Spawn a cell's DO isolate on its own thread. It serves `dispatch_to` for its
 /// one scope and self-polls its alarm every 500ms between jobs. Thread exit
 /// (Shutdown / channel close) drops the isolate — that IS hibernation.
+/// Fire the cell's due alarm, if any, applying the retry policy. Called from
+/// the idle timeout AND after each job: a cell under steady sub-500ms traffic
+/// never hits the timeout, and the reentrant path only covers requests still
+/// in flight — without the post-job check, traffic starves alarms forever.
+fn fire_due_alarm(sc: &str, w: &mut js::Worker, rx: &mpsc::Receiver<CellJob>) {
+    let now = now_ms();
+    if let Some((scheduled_at, retry)) = storage::due_alarm_entry(sc, now) {
+        storage::begin_alarm_handler(sc, scheduled_at);
+        match w.fire_alarm(sc, retry, rx) {
+            Ok(()) => {
+                info!(cell = %sc, "alarm fired");
+                storage::finish_alarm_handler(sc, true, now);
+            }
+            Err(e) => {
+                let counts_against_limit = e.counts_against_limit();
+                warn!(%e, cell = %sc, counts_against_limit, "alarm failed; backing off");
+                storage::finish_alarm_handler_with_retry_policy(
+                    sc,
+                    false,
+                    now,
+                    counts_against_limit,
+                );
+            }
+        }
+    }
+}
+
 fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
     let (tx, rx) = mpsc::channel::<CellJob>();
     let activity = CellActivity::new();
@@ -745,6 +778,7 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                 return;
             }
         }
+        let alarm_mirror = thread_next_alarm_ms.clone();
         storage::watch_alarm(&sc, thread_next_alarm_ms);
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
@@ -836,36 +870,18 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                         }
                         CellJob::Shutdown => unreachable!("shutdown handled before activity pin"),
                     }
+                    // Steady traffic keeps recv_timeout from ever timing out;
+                    // the atomic mirror makes this per-job check free.
+                    let due = alarm_mirror.load(Ordering::Acquire);
+                    if due >= 0 && due <= now_ms() {
+                        fire_due_alarm(&sc, &mut w, &rx);
+                    }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let Some(_activity) = thread_activity.try_acquire() else {
                         break;
                     };
-                    let now = now_ms();
-                    if let Some((scheduled_at, retry)) = storage::due_alarm_entry(&sc, now) {
-                        storage::begin_alarm_handler(&sc, scheduled_at);
-                        match w.fire_alarm(&sc, retry, &rx) {
-                            Ok(()) => {
-                                info!(cell = %sc, "alarm fired");
-                                storage::finish_alarm_handler(&sc, true, now);
-                            }
-                            Err(e) => {
-                                let counts_against_limit = e.counts_against_limit();
-                                warn!(
-                                    %e,
-                                    cell = %sc,
-                                    counts_against_limit,
-                                    "alarm failed; backing off",
-                                );
-                                storage::finish_alarm_handler_with_retry_policy(
-                                    &sc,
-                                    false,
-                                    now,
-                                    counts_against_limit,
-                                );
-                            }
-                        }
-                    }
+                    fire_due_alarm(&sc, &mut w, &rx);
                 }
             }
         }
@@ -2178,8 +2194,15 @@ async fn async_main() -> anyhow::Result<()> {
     let flusher = std::sync::Arc::new(wake::WakeFlusher::new());
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
+        // Routes of cells this task woke last tick. Holding them one tick
+        // keeps the activity pin alive until the woken cell's thread has
+        // seeded next_alarm_ms and touched its idle clock — otherwise the
+        // eviction pass below can reap a cell in the same tick that woke it,
+        // before its first alarm poll ever runs.
+        let mut wake_guards: Vec<CellRoute> = Vec::new();
         loop {
             tick.tick().await;
+            wake_guards.clear();
             // Wake-entry mirror (wiki/alarms.md Phase 1, shadow): every
             // committed alarm change reaches the bucket within one tick, so a
             // wake hint survives fence, crash, and deploy. Reads only the
@@ -2191,6 +2214,28 @@ async fn async_main() -> anyhow::Result<()> {
                     .collect();
                 for (scope, ms) in alarms {
                     flusher.reconcile(&scx.c, &scx.bucket, &scope, ms).await;
+                }
+            }
+            // Tier-2 wake: re-activate hibernated cells whose flushed alarm
+            // is due. Activation is the normal CAS + restore + spawn path (a
+            // fresh epoch, like any wake); the spawned cell's own scheduler
+            // fires the alarm, and the flusher's next pass deletes the entry
+            // once the alarm is consumed.
+            if wake::mode() == wake::Mode::On {
+                let now = now_ms();
+                for scope in flusher.due_cells(now) {
+                    if scx.registry.lock().unwrap().contains_key(&scope) {
+                        continue; // resident again; its own scheduler owns it
+                    }
+                    match ensure_cell(&scx, &scope).await {
+                        Ok(route @ CellRoute::Local { .. }) => {
+                            js::touch(&scope);
+                            wake_guards.push(route);
+                            info!(%scope, "alarm wake activated hibernated cell");
+                        }
+                        Ok(CellRoute::Remote(_)) => flusher.forget(&scope),
+                        Err(e) => warn!(%scope, error = %e, "alarm wake failed"),
+                    }
                 }
             }
             let scopes: Vec<String> = scx.registry.lock().unwrap().keys().cloned().collect();
@@ -2220,21 +2265,34 @@ async fn async_main() -> anyhow::Result<()> {
                     let Some(cell) = registry.get(&scope) else {
                         continue;
                     };
-                    // The current scheduler is resident. Keep any actor with a
-                    // pending alarm resident until the alarm fires; otherwise
-                    // hibernation would discard the only wakeup source. Phase 2
-                    // (CELLS_ALARM_WAKE=on) lifts this pin once wake entries
-                    // are consumed; shadow mode records what the pin costs.
+                    // An armed alarm keeps its cell resident unless wake
+                    // mode is on, the alarm is beyond the stay-resident
+                    // break-even, and its wake entry is DURABLE in the bucket
+                    // (fail closed: no entry, no eviction). Shadow mode
+                    // records what the pin costs instead.
                     let next_alarm_ms = cell.next_alarm_ms.load(Ordering::Acquire);
                     if next_alarm_ms >= 0 {
-                        if wake::enabled() {
-                            flusher.log_pinned(&scope, next_alarm_ms, idle);
+                        let lift = wake::mode() == wake::Mode::On
+                            && next_alarm_ms - now_ms() > wake::resident_ms()
+                            && flusher.covered(&scope, next_alarm_ms);
+                        if !lift {
+                            if wake::enabled() {
+                                flusher.log_pinned(&scope, next_alarm_ms, idle);
+                            }
+                            continue;
                         }
-                        continue;
                     }
                     // Atomically exclude queued, running, waitUntil, RPC, and
                     // WebSocket events before removing the routing entry.
                     if !cell.activity.begin_close() {
+                        continue;
+                    }
+                    // Re-check AFTER winning the close: the alarm may have
+                    // fired or re-armed since the coverage check, and evicting
+                    // on stale coverage invites a stale-truth refire
+                    // (p0f seed 14641).
+                    if cell.next_alarm_ms.load(Ordering::Acquire) != next_alarm_ms {
+                        cell.activity.abort_close();
                         continue;
                     }
                     registry
@@ -2253,6 +2311,28 @@ async fn async_main() -> anyhow::Result<()> {
             }
         }
     });
+
+    // Boot-time orphan scan (wiki/alarms.md Phase 2): one paginated LIST of
+    // the wake prefix revives cells whose alarms came due while no process
+    // was watching — the deploy/restart gap, closed without a continuous
+    // waker. Entries are hints: a cell whose restored truth has nothing due
+    // simply re-hibernates on the next sweep.
+    if wake::mode() == wake::Mode::On {
+        let bcx = cx.clone();
+        tokio::spawn(async move {
+            let due = wake::boot_scan(&bcx.c, &bcx.bucket, now_ms()).await;
+            info!(count = due.len(), "wake boot scan complete");
+            for scope in due {
+                match ensure_cell(&bcx, &scope).await {
+                    Ok(CellRoute::Local { .. }) => {
+                        info!(%scope, "boot scan woke cell with due alarm");
+                    }
+                    Ok(CellRoute::Remote(_)) => {}
+                    Err(e) => warn!(%scope, error = %e, "boot scan wake failed"),
+                }
+            }
+        });
+    }
 
     let _keep = repl; // its Drop kills the node litestream
 
