@@ -174,6 +174,8 @@ const SPEC = {
   boxUSD: 8, //         $/mo, the smallest tier above
   doPerCellMo: 4.15, // DO duration billing at 100% residency ($/cell-mo, their tariff)
   doFreeCellMo: 1.2, // DO free tier ≈ 1.2 always-resident cell-months (400k GB-s)
+  doPlanUSD: 5, //    Workers Paid subscription — DO's price floor, and what
+  //                  lets the free-tier bend plot on a log axis (no $0 points)
   // MEASURED, p0/RUNTIME-PERF.md 2026-07-23 — hello worker, bombardier -c20 -d12s,
   // single cell / single JS thread, all 2xx.
   rps: 90357, p50ms: 0.21, p99ms: 0.5,
@@ -213,10 +215,12 @@ const leasePerNodeUSD = SEC_MO / SPEC.leaseSecs / 1000 * SPEC.s3PutPer1k;
 const wakerFleetUSD = SEC_MO / SPEC.wakerTickSecs / 1000 * SPEC.s3PutPer1k;
 const wakerPerNodeUSD = SEC_MO / SPEC.wakerTickSecs / 1000 * SPEC.s3GetPer1k;
 // n = resident cells — the only ones you pay for (idle cells hibernate ~free).
-// DO is a straight $4.15/cell-mo marginal line. Its free tier (~1.2 resident
-// cell-months) is too small to plot on a 1–100k axis, and $0 has no place on a
-// log scale, so it lives in the caption rather than as a bend in the line.
-const DOc = (n: number) => n * SPEC.doPerCellMo;
+// DO: the $5/mo Workers Paid plan floor, plus $4.15/cell-mo duration beyond
+// the ~1.2 free resident cell-months. The plan floor is what makes the
+// free-tier bend plottable on a log axis — the line starts flat at $5 and
+// curves up into the straight marginal line.
+const DOc = (n: number) =>
+  SPEC.doPlanUSD + Math.max(0, n - SPEC.doFreeCellMo) * SPEC.doPerCellMo;
 // Cells self-hosted: the cheapest machine fleet that fits + the S3 costs
 // that scale with it — bucket storage, the per-node lease, and the
 // alarm-waker coordination (fleet-flat LIST + per-node GET). Per-write
@@ -239,8 +243,10 @@ const moneyFine = (x: number) =>
   x >= 100 ? money(x) : "$" + (x >= 10 ? x.toFixed(1) : x.toFixed(2));
 const cellsPerBoxLabel = commas(Math.round(cellsPerBox / 100) * 100);
 const sampleLine = (f: (n: number) => number): [number, number][] => {
+  // 400 points: the Cells line is a genuine staircase (each step is one more
+  // box), and coarse sampling aliases it into a zigzag
   const pts: [number, number][] = [];
-  for (let i = 0; i <= 50; i++) { const n = 10 ** (i / 50 * 5); pts.push([n, f(n)]); }
+  for (let i = 0; i <= 400; i++) { const n = 10 ** (i / 400 * 5); pts.push([n, f(n)]); }
   return pts;
 };
 // On-screen angle (deg) of a cost line at n, from two nearby points — so a curve
@@ -303,8 +309,13 @@ function CostChart() {
             ] as [string, number][])
               .sort((a, b) => b[1] - a[1])
               .map(([label, usd]) => `${label}|${moneyFine(usd)}`).join(";");
-            const doInv = [[`128 MB × wall-clock × ${commas(n)}`, money(doC)]]
-              .map((row) => row.join("|")).join(";");
+            const doInv = ([
+              [`128 MB × wall-clock × ${commas(n)} − free tier`,
+                Math.max(0, n - SPEC.doFreeCellMo) * SPEC.doPerCellMo],
+              ["Workers Paid plan", SPEC.doPlanUSD],
+            ] as [string, number][])
+              .sort((a, b) => b[1] - a[1])
+              .map(([label, usd]) => `${label}|${moneyFine(usd)}`).join(";");
             return [
               <circle key={`do${n}`} cx={clx(n)} cy={cly(doC)} r={4} className="dot-do"
                 data-fleet={commas(n)} data-do={money(doC)} data-cells={money(ceC)}
@@ -330,9 +341,10 @@ function CostChart() {
         <span><i className="do" />Durable Objects</span>
         <span><i className="cells" />Cells (self-hosted)</span>
       </div>
-      <p className="dfoot">DO is billed at $4.15 per resident cell-month
-        (128 MB × wall-clock); its free tier of ~1 resident cell is too small to
-        plot and isn't shown. Cells includes box, S3 storage, per-node
+      <p className="dfoot">DO is the $5/mo Workers Paid plan plus $4.15 per
+        resident cell-month (128 MB × wall-clock) beyond the ~1-cell free
+        duration tier — the flat start of the orange line. Cells picks the
+        cheapest machine tier that fits and includes S3 storage, per-node
         coordination, and the alarm-waker ops (one fleet LIST + one GET per
         node per minute); per-write request cost depends on your workload and
         isn't shown. Idle cells — alarm-bearing ones included — hibernate to
