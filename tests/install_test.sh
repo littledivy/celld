@@ -127,6 +127,28 @@ run_case Darwin x86_64 x86_64-apple-darwin
 run_case Linux aarch64 aarch64-unknown-linux-gnu
 run_case Linux x86_64 x86_64-unknown-linux-gnu
 
+legacy_release_id="dddddddddddddddddddddddddddddddddddddddd"
+legacy_root="$fixture_root/$legacy_release_id"
+legacy_install="$test_root/legacy-install"
+mkdir -p "$legacy_root" "$legacy_install/bin"
+legacy_archive="$legacy_root/celld-x86_64-unknown-linux-gnu.gz"
+gzip -9 -n -c "$celld_payload" > "$legacy_archive"
+printf '%s  %s\n' \
+  "$(sha256 "$legacy_archive")" \
+  "celld-x86_64-unknown-linux-gnu.gz" > "$legacy_root/SHA256SUMS"
+printf '%s\n' "$legacy_release_id" > "$fixture_root/channels/stable"
+printf 'existing litestream\n' > "$legacy_install/bin/litestream"
+TEST_UNAME_SYSTEM=Linux \
+  TEST_UNAME_MACHINE=x86_64 \
+  TEST_RELEASE_ROOT="$fixture_root" \
+  PATH="$mock_bin:$PATH" \
+  CELLD_RELEASES_URL="https://fixtures.invalid/releases" \
+  CELLD_INSTALL_ROOT="$legacy_install" \
+  sh landing/public/install.sh >/dev/null
+cmp "$celld_payload" "$legacy_install/bin/celld"
+test "$(cat "$legacy_install/bin/litestream")" = "existing litestream"
+printf '%s\n' "$release_id" > "$fixture_root/channels/stable"
+
 printf 'corrupt' >> "$fixture_root/$release_id/litestream-x86_64-unknown-linux-gnu.gz"
 corrupt_install="$test_root/corrupt-install"
 mkdir -p "$corrupt_install/bin"

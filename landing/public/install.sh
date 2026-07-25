@@ -96,21 +96,37 @@ download_and_verify() {
 }
 
 download_and_verify celld
-download_and_verify litestream
+if awk -v name="litestream-$target.gz" '$2 == name { found = 1 } END { exit !found }' "$checksums"
+then
+  download_and_verify litestream
+  has_pinned_litestream=true
+else
+  has_pinned_litestream=false
+fi
 
 # Install the dependency first and celld last. Each rename is atomic; a process
 # that observes the new celld therefore also observes its pinned sibling.
-mv "$temporary_dir/litestream" "$litestream_bin"
+if [ "$has_pinned_litestream" = true ]; then
+  mv "$temporary_dir/litestream" "$litestream_bin"
+fi
 mv "$temporary_dir/celld" "$celld_bin"
 
-if [ ! -x "$celld_bin" ] || [ ! -x "$litestream_bin" ]; then
-  echo "celld: install completed but its runtime files were not found" >&2
+if [ ! -x "$celld_bin" ]; then
+  echo "celld: install completed but $celld_bin was not found" >&2
+  exit 1
+fi
+if [ "$has_pinned_litestream" = true ] && [ ! -x "$litestream_bin" ]; then
+  echo "celld: install completed but $litestream_bin was not found" >&2
   exit 1
 fi
 
 echo
 echo "Installed celld at $celld_bin"
-echo "Installed its pinned Litestream at $litestream_bin"
+if [ "$has_pinned_litestream" = true ]; then
+  echo "Installed its pinned Litestream at $litestream_bin"
+else
+  echo "This older release does not include pinned Litestream."
+fi
 echo
 echo "Start celld with:"
 echo "  $celld_bin"
