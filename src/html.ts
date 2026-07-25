@@ -306,6 +306,8 @@ function activityView(fleet: FleetSummary): string {
         return `Reported ${count} cell restore${count === 1 ? "" : "s"}`;
       case "epoch":
         return `Reported ${count} fencing epoch advance${count === 1 ? "" : "s"}`;
+      case "presence_disagreement":
+        return "Presence shadow disagreed with the bucket lease";
       case "disconnect":
         return "Control socket disconnected";
     }
@@ -356,11 +358,7 @@ function nodesView(fleet: FleetSummary): string {
       <span class="good">Connected</span>
       <span>Not probed</span>
       <span>${node.serving ? "Reported serving" : "Not reported serving"}</span>
-      <span>${
-    node.leaseActive
-      ? `Reported active (${node.leaseActiveCells} cells); bucket authoritative`
-      : "No active lease reported; bucket authoritative"
-  }</span>
+      <span>${escapeHtml(leaseAuthorityLabel(node))}</span>
       <time>${escapeHtml(formatDate(node.updatedAt))}</time>
     </div>`).join("");
   return `<section>
@@ -381,8 +379,32 @@ function nodesView(fleet: FleetSummary): string {
     }</p>`
   }
     </div>
-    <p class="hint">Peer reachability needs a direct signed probe. Lease and owner truth remain in the fleet bucket and are intentionally not inferred here.</p>
+    <p class="hint">Peer reachability needs a direct signed probe. Lease and owner truth remain in the fleet bucket. Optional shadow reads compare these hints with that truth, but a match or disagreement never changes routing, ownership, renewal, or fencing.</p>
   </section>`;
+}
+
+function leaseAuthorityLabel(node: FleetSummary["nodes"][number]): string {
+  const reported = node.leaseActive
+    ? `Reported active (${node.leaseActiveCells} cells); bucket authoritative`
+    : "No active lease reported; bucket authoritative";
+  const shadow = node.leaseShadow;
+  if (!shadow) return `${reported}. Shadow comparison off`;
+  if (shadow.agreement === "indeterminate") {
+    return `${reported}. Shadow comparison unavailable; no action taken`;
+  }
+  if (shadow.agreement === "agree") {
+    return `${reported}. Shadow agrees with bucket (${shadow.bucketStatus})`;
+  }
+  const reasons: Record<typeof shadow.reason, string> = {
+    active_matches_live_bucket: "unexpected agreement state",
+    inactive_matches_no_live_bucket: "unexpected agreement state",
+    presence_active_bucket_not_live: `presence active, bucket ${shadow.bucketStatus}`,
+    presence_inactive_bucket_live: "presence inactive, bucket live",
+    node_identity_mismatch: "node identity differs",
+    advertise_mismatch: "advertised address differs",
+    bucket_unavailable: "bucket comparison unavailable",
+  };
+  return `${reported}. Shadow disagreement: ${reasons[shadow.reason]}; no action taken`;
 }
 
 function deploymentsView(fleet: FleetSummary): string {

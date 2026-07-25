@@ -17,6 +17,7 @@ export interface NodeSession {
   leaseActiveMs: number;
   leaseClassAWrites: number;
   leaseClassBReads: number;
+  leaseShadow: LeaseShadowComparison | null;
   activity: ActivityCounters;
 }
 
@@ -34,6 +35,7 @@ export type ActivityKind =
   | "lease_expiry"
   | "restore"
   | "epoch"
+  | "presence_disagreement"
   | "disconnect";
 
 export interface ActivityEvent {
@@ -43,6 +45,27 @@ export interface ActivityEvent {
   kind: ActivityKind;
   count: number;
   observedAt: number;
+}
+
+export type LeaseShadowAgreement = "agree" | "disagree" | "indeterminate";
+
+export type LeaseShadowReason =
+  | "active_matches_live_bucket"
+  | "inactive_matches_no_live_bucket"
+  | "presence_active_bucket_not_live"
+  | "presence_inactive_bucket_live"
+  | "node_identity_mismatch"
+  | "advertise_mismatch"
+  | "bucket_unavailable";
+
+export interface LeaseShadowComparison {
+  bucketStatus: "live" | "expired" | "missing" | "unavailable";
+  bucketNodeSessionId: string | null;
+  bucketAdvertise: string | null;
+  bucketExpiresAt: number | null;
+  checkedAt: number;
+  agreement: LeaseShadowAgreement;
+  reason: LeaseShadowReason;
 }
 
 interface PresenceMessage {
@@ -61,6 +84,13 @@ interface PresenceMessage {
     expired_owner_leases?: unknown;
     restored?: unknown;
     advanced_epochs?: unknown;
+  };
+  lease_shadow?: null | {
+    bucket_status?: unknown;
+    node?: unknown;
+    advertise?: unknown;
+    expires_ms?: unknown;
+    checked_at_ms?: unknown;
   };
 }
 
@@ -130,14 +160,34 @@ export class FleetPresence {
     const previousActivity = current.activity ?? EMPTY_ACTIVITY;
     const nextActivity = decodeActivity(update.activity, previousActivity);
     this.recordActivityDeltas(current, previousActivity, nextActivity);
+    const leaseActive = typeof lease.active === "boolean"
+      ? lease.active
+      : current.leaseActive ?? false;
+    const leaseShadow = update.lease_shadow === null ? null : decodeLeaseShadow(
+      update.lease_shadow,
+      leaseActive,
+      current.nodeSessionId,
+      current.advertise,
+    ) ?? current.leaseShadow ?? null;
+    if (
+      leaseShadow?.agreement === "disagree" &&
+      current.leaseShadow?.agreement !== "disagree"
+    ) {
+      console.warn("Presence shadow disagrees with bucket lease", {
+        fleet_id: current.fleetId,
+        installation_id: current.installationId,
+        node_session_id: current.nodeSessionId,
+        reason: leaseShadow.reason,
+        bucket_status: leaseShadow.bucketStatus,
+      });
+      this.recordActivity(current, "presence_disagreement", 1);
+    }
     socket.serializeAttachment(
       {
         ...current,
         serving,
         ownedCells,
-        leaseActive: typeof lease.active === "boolean"
-          ? lease.active
-          : current.leaseActive ?? false,
+        leaseActive,
         leaseActiveCells: boundedCounter(
           lease.active_cells,
           current.leaseActiveCells ?? 0,
@@ -158,6 +208,7 @@ export class FleetPresence {
           current.leaseClassBReads ?? 0,
           Number.MAX_SAFE_INTEGER,
         ),
+        leaseShadow,
         activity: nextActivity,
         updatedAt: this.clock(),
       } satisfies NodeSession,
@@ -193,6 +244,7 @@ export class FleetPresence {
         leaseActiveMs: node.leaseActiveMs ?? 0,
         leaseClassAWrites: node.leaseClassAWrites ?? 0,
         leaseClassBReads: node.leaseClassBReads ?? 0,
+        leaseShadow: node.leaseShadow ?? null,
         activity: node.activity ?? { ...EMPTY_ACTIVITY },
       }))
       .sort((left, right) => left.nodeSessionId.localeCompare(right.nodeSessionId));
@@ -316,7 +368,68 @@ function decodeNode(headers: Headers): NodeSession {
     leaseActiveMs: 0,
     leaseClassAWrites: 0,
     leaseClassBReads: 0,
+    leaseShadow: null,
     activity: { ...EMPTY_ACTIVITY },
+  };
+}
+
+function decodeLeaseShadow(
+  value: PresenceMessage["lease_shadow"],
+  leaseActive: boolean,
+  nodeSessionId: string,
+  advertise: string,
+): LeaseShadowComparison | null {
+  if (!value) return null;
+  const bucketStatus = value.bucket_status;
+  if (
+    bucketStatus !== "live" &&
+    bucketStatus !== "expired" &&
+    bucketStatus !== "missing" &&
+    bucketStatus !== "unavailable"
+  ) {
+    return null;
+  }
+  const checkedAt = boundedCounter(value.checked_at_ms, -1, Number.MAX_SAFE_INTEGER);
+  if (checkedAt < 0) return null;
+  const bucketNodeSessionId = optionalBoundedString(value.node, 100);
+  const bucketAdvertise = optionalBoundedString(value.advertise, 200);
+  const bucketExpiresAt = value.expires_ms === null || value.expires_ms === undefined
+    ? null
+    : boundedCounter(value.expires_ms, -1, Number.MAX_SAFE_INTEGER);
+  if (bucketExpiresAt !== null && bucketExpiresAt < 0) return null;
+
+  let agreement: LeaseShadowAgreement;
+  let reason: LeaseShadowReason;
+  if (bucketStatus === "unavailable") {
+    agreement = "indeterminate";
+    reason = "bucket_unavailable";
+  } else if (!leaseActive) {
+    agreement = bucketStatus === "live" ? "disagree" : "agree";
+    reason = bucketStatus === "live"
+      ? "presence_inactive_bucket_live"
+      : "inactive_matches_no_live_bucket";
+  } else if (bucketStatus !== "live") {
+    agreement = "disagree";
+    reason = "presence_active_bucket_not_live";
+  } else if (bucketNodeSessionId !== nodeSessionId) {
+    agreement = "disagree";
+    reason = "node_identity_mismatch";
+  } else if (bucketAdvertise !== advertise) {
+    agreement = "disagree";
+    reason = "advertise_mismatch";
+  } else {
+    agreement = "agree";
+    reason = "active_matches_live_bucket";
+  }
+
+  return {
+    bucketStatus,
+    bucketNodeSessionId,
+    bucketAdvertise,
+    bucketExpiresAt,
+    checkedAt,
+    agreement,
+    reason,
   };
 }
 
@@ -418,6 +531,15 @@ function boundedCounter(value: unknown, fallback: number, maximum: number): numb
       Number(value) <= maximum
     ? Number(value)
     : fallback;
+}
+
+function optionalBoundedString(value: unknown, maximum: number): string | null {
+  return typeof value === "string" &&
+      value.length > 0 &&
+      value.length <= maximum &&
+      !/[\r\n]/.test(value)
+    ? value
+    : null;
 }
 
 function requiredHeader(headers: Headers, name: string, max: number): string {

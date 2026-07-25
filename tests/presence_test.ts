@@ -81,6 +81,7 @@ function node(overrides: Partial<NodeSession> = {}): NodeSession {
     leaseActiveMs: 1_000,
     leaseClassAWrites: 2,
     leaseClassBReads: 3,
+    leaseShadow: null,
     activity: {
       acquired: 0,
       proxied: 0,
@@ -322,6 +323,78 @@ Deno.test("activity is cumulative, replay-safe, and advisory", async () => {
     new Request("https://presence.internal/snapshot"),
   )).json() as { activity: Array<{ kind: string }> };
   assert.equal(closedSnapshot.activity.at(-1)?.kind, "disconnect");
+});
+
+Deno.test("presence shadow compares bucket truth without changing authority", async () => {
+  const socket = new FakeSocket(node());
+  const state = {
+    getWebSockets: () => [socket as unknown as WebSocket],
+  };
+  const presence = new FleetPresence(
+    state as unknown as DurableObjectState,
+    { DB: new FakeDb() as unknown as D1Database } as Env,
+    () => Date.UTC(2026, 6, 24, 15, 7),
+  );
+  const matching = {
+    lease: { active: true, active_cells: 1 },
+    lease_shadow: {
+      bucket_status: "live",
+      node: "node-session-test",
+      advertise: "127.0.0.1:8080",
+      expires_ms: Date.UTC(2026, 6, 24, 15, 8),
+      checked_at_ms: Date.UTC(2026, 6, 24, 15, 7),
+    },
+  };
+
+  await presence.webSocketMessage(
+    socket as unknown as WebSocket,
+    JSON.stringify(matching),
+  );
+  assert.equal(socket.attachment.leaseShadow?.agreement, "agree");
+  assert.equal(
+    socket.attachment.leaseShadow?.reason,
+    "active_matches_live_bucket",
+  );
+
+  const warn = console.warn;
+  const warnings: unknown[][] = [];
+  console.warn = (...values: unknown[]) => warnings.push(values);
+  try {
+    const mismatch = {
+      ...matching,
+      lease_shadow: {
+        ...matching.lease_shadow,
+        advertise: "127.0.0.1:9999",
+      },
+    };
+    await presence.webSocketMessage(
+      socket as unknown as WebSocket,
+      JSON.stringify(mismatch),
+    );
+    await presence.webSocketMessage(
+      socket as unknown as WebSocket,
+      JSON.stringify(mismatch),
+    );
+  } finally {
+    console.warn = warn;
+  }
+
+  assert.equal(socket.attachment.leaseShadow?.agreement, "disagree");
+  assert.equal(socket.attachment.leaseShadow?.reason, "advertise_mismatch");
+  assert.equal(socket.attachment.leaseActive, true);
+  assert.equal(socket.attachment.leaseActiveCells, 1);
+  assert.equal(socket.attachment.ownedCells, 1);
+  assert.equal(warnings.length, 1, "one disagreement transition should log once");
+  const disagreementEvents = socket.sent
+    .map((message) => JSON.parse(message))
+    .filter((message) => message.type === "activity")
+    .flatMap((message) => message.events)
+    .filter((event) => event.kind === "presence_disagreement");
+  assert.equal(
+    disagreementEvents.length,
+    1,
+    "a repeated shadow mismatch must not become an action or event storm",
+  );
 });
 
 Deno.test("lease-series failure does not fail presence or disconnect cleanup", async () => {

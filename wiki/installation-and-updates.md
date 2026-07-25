@@ -203,6 +203,12 @@ As of 2026-07-24:
   lease, or changing cell ownership;
 - one hibernating presence DO exists per fleet. Deployment notifications use
   that socket, with a durable low-frequency D1 poll as fallback;
+- optional `CELLS_PRESENCE_SHADOW=on` canaries compare each node's advisory
+  lease hint with an independent read of its authoritative bucket lease. The
+  Nodes screen reports agreement, disagreement, or an unavailable comparison,
+  but the result never changes routing, ownership, renewal, or fencing. The
+  switch is off by default and costs one Class B read per connected presence
+  heartbeat while enabled;
 - cached managed starts read the deployment and storage directly from the
   bucket before the advisory CMCP tasks start;
 - the explicit lease lifecycle manager is always used. Continuous leases remain

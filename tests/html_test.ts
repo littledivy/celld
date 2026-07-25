@@ -90,6 +90,15 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
       leaseActiveMs: 1_000,
       leaseClassAWrites: 2,
       leaseClassBReads: 1,
+      leaseShadow: {
+        bucketStatus: "live",
+        bucketNodeSessionId: "node-session-1",
+        bucketAdvertise: "127.0.0.1:8080",
+        bucketExpiresAt: 10_000,
+        checkedAt: 2,
+        agreement: "agree",
+        reason: "active_matches_live_bucket",
+      },
       activity: {
         acquired: 1,
         proxied: 2,
@@ -128,6 +137,8 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
   const nodes = consolePage(user, fleet, "deploy-token", false, "nodes");
   assert.match(nodes, /Peer reachability needs a direct signed probe/);
   assert.match(nodes, /Reported active \(1 cells\); bucket authoritative/);
+  assert.match(nodes, /Shadow agrees with bucket \(live\)/);
+  assert.match(nodes, /never changes routing, ownership, renewal, or fencing/);
   assert.match(nodes, /lease A 2 \/ B 1/);
   assert.doesNotMatch(nodes, /Nodes \(planned\)/);
 
@@ -172,6 +183,7 @@ Deno.test("installation controls state the shared-credential blast radius", () =
       leaseActiveMs: 0,
       leaseClassAWrites: 0,
       leaseClassBReads: 0,
+      leaseShadow: null,
       activity: {
         acquired: 0,
         proxied: 0,

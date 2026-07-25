@@ -2601,6 +2601,21 @@
   −1.2% hello, +1.1% direct DO, −0.1% small JSON, and +0.9% large JSON, with
   zero load-time bucket operations. Public tests/strict Clippy, 203 private
   tests, the process matrix, and 300,000 simulator schedules all pass.
+- 2026-07-24 (Presence shadow canary) Added the off-by-default
+  `CELLS_PRESENCE_SHADOW=on` diagnostic. The existing presence heartbeat
+  independently reads its authoritative node lease and sends the bucket
+  status, identity, address, and expiry beside its advisory hint. The
+  per-fleet presence DO classifies agreement without any command path to
+  routing, ownership, renewal, or fencing; disagreement produces one bounded
+  warning/activity transition, and the Nodes page makes the advisory-only
+  semantics explicit. Each enabled heartbeat costs one Class B read; disabled
+  payloads and request paths are unchanged. Fixed-host measurement rejected
+  two layouts that regressed hello or direct/small payload throughput. The
+  accepted public commit `a94b2ee` keeps only the diagnostic read cold and
+  measured +2.8% hello, +4.4% direct DO, +4.5% small JSON, and +0.7% large
+  JSON against `0201b84`, with zero load-time bucket operations. Public
+  tests/strict Clippy, all 42 CMCP tests, 203 private tests, the process
+  matrix, and 300,000 simulator schedules pass.
 - 2026-07-24 (R2 binding scope enforced in the runtime) Removed celld's
   filesystem-backed R2 shim; the runtime now matches the standing scope call
   ([[scope-beyond-do]]: R2 out, definitively). The shim stored objects in a

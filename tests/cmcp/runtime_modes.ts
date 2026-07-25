@@ -1170,6 +1170,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     CELLS_WORKERS: "1",
     CELLS_TTL_MS: "60000",
     CELLS_PRESENCE_HEARTBEAT_MS: "100",
+    CELLS_PRESENCE_SHADOW: "on",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
     AWS_EC2_METADATA_DISABLED: "true",
     RUST_LOG: "error",
@@ -1275,6 +1276,24 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     });
     assert.ok(onlineNodeKey, "managed node must publish its authoritative lease");
     const onlineNode = onlineNodeKey.slice("nodes/".length, -".json".length);
+    const shadowDeadline = Date.now() + 5_000;
+    while (
+      !onlinePresenceMessages.some((message) =>
+        (message.lease_shadow as Record<string, unknown> | undefined)
+          ?.bucket_status === "live"
+      ) &&
+      Date.now() < shadowDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    const shadow = onlinePresenceMessages.find((message) =>
+      (message.lease_shadow as Record<string, unknown> | undefined)
+        ?.bucket_status === "live"
+    )?.lease_shadow as Record<string, unknown> | undefined;
+    assert.ok(shadow, "shadow mode must independently read the bucket node lease");
+    assert.equal(shadow.node, onlineNode);
+    assert.equal(shadow.advertise, `127.0.0.1:${onlinePort}`);
+    assert.ok(Number(shadow.expires_ms) > Number(shadow.checked_at_ms));
     const controlRequestsBeforeDiagnostic = onlineRequests.length;
     const diagnosed = await new Deno.Command(binary, {
       args: [

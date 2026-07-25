@@ -375,6 +375,22 @@ reports are harmless. The dashboard labels every entry advisory, and there is
 no activity-stream action that can acquire ownership, advance an epoch, or
 trigger failover.
 
+Presence can be canaried against bucket truth without granting it authority.
+With `CELLS_PRESENCE_SHADOW=on`, each connected node's existing presence
+heartbeat independently reads `nodes/<node-session>.json` and reports whether
+the record is live, expired, missing, or unavailable. The per-fleet presence DO
+compares that record's node identity and advertised address with the presence
+hint. Nodes shows **agree**, **disagree**, or **comparison unavailable**, and a
+transition into disagreement adds one bounded advisory activity event.
+
+Nothing consumes the comparison as an instruction. Agreement cannot renew a
+lease or authorize service; disagreement cannot fence a node, redirect a
+request, or permit takeover. A bucket-read failure leaves the comparison
+indeterminate and cannot fail the presence socket. The switch is off by
+default and adds one R2 Class B read per connected heartbeat while enabled, so
+it is a bounded rollout diagnostic rather than the steady-state free-tier
+design.
+
 This means the presence endpoint does not by itself remove authoritative R2
 lease cost. The safe cost optimizations are:
 

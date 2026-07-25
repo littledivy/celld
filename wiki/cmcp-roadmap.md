@@ -655,8 +655,16 @@ operation is proven.
 - [x] Fall back to the bucket for deployment discovery and routing information
   whenever push/presence is unavailable. Routing never consumes presence, and
   startup loads an existing deployment directly from the bucket.
-- [ ] Run presence in shadow mode first and compare its hints with bucket
-  truth; never act on a disagreement.
+- [x] Run presence in shadow mode first and compare its hints with bucket
+  truth; never act on a disagreement. `CELLS_PRESENCE_SHADOW=on` makes the
+  existing per-process presence heartbeat independently read that node's
+  authoritative bucket lease and send the observation beside its advisory
+  lease hint. The presence DO classifies agreement, disagreement, or an
+  unavailable comparison, logs one bounded event per transition into
+  disagreement, and shows the result on Nodes. It has no command path back to
+  routing, ownership, lease renewal, or fencing. The switch is off by default;
+  while enabled it adds one Class B bucket read per connected presence
+  heartbeat and no request-path operation.
 - [x] Verify that the fleet socket adds no ordinary local-request work and no
   task per cell or request. Activity uses one process-global bank of relaxed
   atomics, sampled by the one existing per-process socket task. Acquisition,
@@ -696,6 +704,51 @@ Feature state: activity cannot drive a runtime or bucket transition, and its
 bounded current-window history may disappear with presence-DO memory. Rollback
 is a revert of `0201b84`; older CMCP readers ignore the added JSON object, and
 new CMCP readers default missing counters to zero.
+
+### Presence shadow release gate
+
+Public `cells` commit `a94b2ee` passed the 2026-07-24 gate against
+`0201b84`. Shadowing is explicitly enabled with
+`CELLS_PRESENCE_SHADOW=on`; absent that exact value, the heartbeat payload and
+bucket-operation profile are unchanged. An enabled heartbeat performs one
+independent GET of `nodes/<node-session>.json`. Missing, expired, and
+unavailable records are observations, not failures, and the comparison is
+performed only in the advisory presence DO.
+
+Measurement rejected two layouts before accepting this one. Leaving all new
+code in the ordinary layout correlated with 3.7% lower hello throughput.
+Marking the entire presence session cold moved unrelated hot code and measured
+2.3% lower direct-DO and 9.7% lower small-JSON throughput. The accepted layout
+keeps the original presence session layout and puts only the off-by-default
+bucket observation out of line.
+
+The fixed host used same-session Deno 2.9.4 and Bun 1.3.14 anchors of 142.6k
+and 142.5k RPS. Hello and large JSON are four-sample interleaved medians with
+30-second samples; direct DO is a 30-second reverse-order pair and small JSON
+is a 15-second reverse-order pair.
+
+| path | parent → candidate RPS | candidate / Deno · Bun | candidate p50 · p99 · max | idle · peak RSS | bucket ops during load |
+| --- | --- | --- | --- | --- | --- |
+| hello | 56.3k → 57.8k (+2.8%) | 40.5% · 40.6% | 0.304 · 1.04 · 14.25 ms | 38.5 · 59.2 MB | 0 |
+| direct Durable Object | 31.7k → 33.0k (+4.4%) | 23.2% · 23.2% | 0.496 · 1.74 · 24.78 ms | 43.3 · 63.1 MB | 0 |
+| small JSON | 19.7k → 20.6k (+4.5%) | 14.5% · 14.5% | 0.836 · 2.37 · 20.90 ms | 47.3 · 64.1 MB | 0 |
+| large JSON | 3.64k → 3.67k (+0.7%) | 2.57% · 2.58% | 5.00 · 8.57 · 26.94 ms | 55.3 · 66.8 MB | 0 |
+
+The exact candidate passed public workspace tests and strict Clippy, 203
+private runtime tests (two explicitly ignored), all 42 CMCP tests, the
+three-mode real-process matrix, and 300,000 deterministic simulator schedules
+with zero violations. The process test enables shadowing, observes a real
+bucket lease through the managed WebSocket, and matches its node identity,
+advertised address, and live expiry. The presence test injects a disagreement
+twice and proves that lease/activity ownership hints do not change and only
+one advisory warning/event is emitted.
+
+Feature state: shadowing is a canary diagnostic, not an alternate source of
+truth. The Nodes screen says when it is off, agrees, disagrees, or cannot read
+the bucket. Rollback is removal of `CELLS_PRESENCE_SHADOW=on` with no process
+restart dependency beyond the operator's normal configuration rollout; code
+rollback is a revert of `a94b2ee`. Older CMCP readers ignore the added JSON
+field, and newer readers treat its absence as shadowing off.
 
 ### Exit gate
 
