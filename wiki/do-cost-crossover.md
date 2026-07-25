@@ -10,13 +10,17 @@ resident. Crossover is at **~2 always-resident cells**, and at ~1,400 hourly-
 waking write-heavy cells. This corrects the headline proposed in
 [[idle-economics]], which competed on DO's strongest ground.
 
-## The DO meters that matter (2026-06-19 list, Workers Paid)
+## The DO tariff, exactly (2026-06-19 list)
 
 Full table in `raw/2026-06-19-cloudflare-do-pricing.md`.
 
-- Duration: **400,000 GB-s/month included**, then $12.50/M GB-s — billed on the
-  128 MB allocation "regardless of actual usage," for all wall-clock time the
-  object is active **or idle in memory but unable to hibernate**.
+- **Free plan**: 13,000 GB-s of duration per day — **≈1.2 always-resident
+  objects run at $0, permanently**.
+- **Workers Paid, $5/mo**: 400,000 GB-s/month included (again ≈1.2
+  always-resident objects), then $12.50/M GB-s — **~$4.15 per additional
+  always-resident cell per month**. Duration is billed on the 128 MB
+  allocation "regardless of actual usage," for all wall-clock time the object
+  is active **or idle in memory but unable to hibernate**.
 - Rows written: 50M/month included, then $1.00/M.
 - Rows read: **25 billion**/month included. Effectively never binds — reads are
   free on DO, and any pitch implying otherwise is dishonest.
@@ -48,8 +52,14 @@ Hibernating fleets, by contrast:
 | 10k idle cells (1 MB each)                   | **~$1/mo** (5 GB free + 5 GB × $0.20) | ~$6/mo      |
 | 10k cells, hourly wake, 50 rows written/wake | ~$310/mo (360M rows)                  | ~$20–60     |
 
-(Our column assumed hibernation between wakes — false under the resident-only
-scheduler, true since 2026-07-25 with alarm wake on by default, [[alarms]].)
+Both columns assume cells hibernate between wakes, and both sides now do:
+alarm-driven cells hibernate and are woken by the in-engine waker, on by
+default ([[alarms]]).
+
+> **History.** Until 2026-07-25 celld's scheduler pinned alarm-bearing cells
+> resident, so our column here was fiction for alarm-driven fleets — the
+> duty-cycle argument inverted against us by up to ~50×. Fixed by alarm wake
+> (tiers 1–3, [[alarms]]); the tables above now describe both systems.
 
 ## The sharpest version: you are billed for waiting
 
@@ -61,13 +71,16 @@ such waits. Agent workloads are almost entirely I/O wait on model providers.
 
 Self-hosted, a blocked isolate is RAM and zero CPU.
 
-### Conservative numbers (revised 2026-07-22)
+### Conservative numbers
 
 An earlier version of this page compared 100 agents at ~$410/mo against a €3.79
 4 GB box. That was two unfair moves at once: it assumed **24/7 residency** (the
 most expensive DO profile) _and_ a memory footprint thin enough to fit 100
-agents in 4 GB. Both corrected below, using ry's worst-case **30 MB per resident
-cell** and ~6 GB usable on an 8 GB box ⇒ ~200 cells/node.
+agents in 4 GB. Both corrected below, using a hostile **30 MB per resident
+cell** and ~6 GB usable on an 8 GB box ⇒ ~200 cells/node. The measured
+marginal is far better — **3.32 MB per trivial resident cell, ~1,800/box**
+(REMEASURE-2026-07-24 §2) — so 30 MB reads as "a cell holding ~27 MB of app
+state": the conservative case, kept deliberately.
 
 | 100 resident agents | DO duration | self-hosted                       | ratio |
 | ------------------- | ----------- | --------------------------------- | ----- |
@@ -81,29 +94,23 @@ tables above. A four-region worked example is in [[global-topology]].
 
 Worth stating the billing-unit gap separately: **DO charges 128 MB per object
 "regardless of actual usage."** At a 30 MB real footprint you pay for 4.3x the
-memory you use before any price comparison begins. If the plausible 10x
-engineering lands (~3 MB/cell), that gap becomes ~40x.
+memory you use before any price comparison begins; at the **measured 3.32 MB
+marginal, the gap is ~39x**.
 
-**Still open and load-bearing: measure resident isolates per GB.** 30 MB is ry's
-estimate (2026-07-22), not a measurement, and every ratio above scales directly
-with it ([[isolate-multitenancy]]). Measure before publishing any of this.
+### Two conditions attach to every ratio on this page
 
-> **Correction 2026-07-22 (b) — "always-resident" overstates real workloads.**
-> DO bills duration only while an object is _executing or unable to hibernate_;
-> objects idle and hibernation-eligible are not billed. A bursty agent (100
-> turns/day x 20s) has a ~2% duty cycle, so the $4.15/cell/month figure applies
-> only to genuinely continuous work. **Defensible ratio is ~5-10x, not 30-100x**
-> — see the correction in [[pricing]]. The tables below are a labelled upper
-> bound for non-hibernatable workloads, not the typical case.
->
-> **Correction 2026-07-22 (a) — bucket request costs were missing.** Every ratio
-> on this page counts compute only. Steady-state LTX replication was never
-> priced; it is noise for quiet fleets but reaches ~$2/cell/month for
-> continuously writing cells, which collapses the advantage on write-heavy
-> workloads from ~100x to **~3.5x**. Full model in [[spec-sheet]] §6 and
-> [[pricing]]. The ratios below remain valid **only with the condition
-> "residency-dominated, low write rate" attached** — which is the ambient-agent
-> workload we target, but must be stated rather than assumed.
+- **Duty cycle.** DO bills duration only while an object is _executing or
+  unable to hibernate_; idle, hibernation-eligible objects are free. A bursty
+  agent (100 turns/day x 20 s) has a ~2% duty cycle, so $4.15/cell/month
+  applies only to genuinely continuous work. **The defensible general ratio
+  is ~5-10x, not 30-100x** ([[pricing]]); the resident tables above are a
+  labelled upper bound for non-hibernatable workloads.
+- **Bucket request costs.** The ratios count compute only. Steady-state LTX
+  replication is noise for quiet fleets but reaches ~$2/cell/month for
+  continuously writing cells, collapsing the write-heavy advantage from ~100x
+  to **~3.5x**. Full model in [[spec-sheet]] §6. Every ratio holds with the
+  condition "residency-dominated, low write rate" attached — the
+  ambient-agent workload we target, stated rather than assumed.
 
 ## Consequences, stated plainly
 
@@ -121,21 +128,22 @@ practice is downstream of avoiding this meter.
 
 **3. Self-hosting has no duration meter at all.** You buy a box; residency is
 free; density is the only limit. This inverts the competitive picture from
-[[idle-economics]]: `linger=0` scale-to-zero competes on the ground where DO is
-free (viable for alarm-driven cells since 2026-07-25 — the waker covers
-unowned alarms, [[alarms]]), while `linger=∞` sticky residency competes
-where DO charges $4.15/cell/mo.
-DESIGN.md's sticky-ownership default is therefore the _competitively_ correct
+[[idle-economics]]: `linger=0` scale-to-zero competes on the ground where DO
+is free (viable for alarm-driven cells — the in-engine waker covers unowned
+alarms, [[alarms]]), while `linger=∞` sticky residency competes where DO
+charges $4.15/cell/mo. DESIGN.md's sticky-ownership default is therefore the
+_competitively_ correct
 choice, not just the latency-correct one — a point that section does not
 currently make.
 
 **4. The winning benchmark is the resident agent, not the idle one.** 100
 always-connected agents: DO ~$410/mo, self-hosted one small box. That is the
 number to lead with, and it is the ambient-agent workload this project targets
-([[agent-state-market]]) — long-lived connections, in-memory context, streaming,
-loops that cannot hibernate between turns. **Open: benchmark how many live
-isolates actually fit on a $10–20 box** ([[isolate-multitenancy]] has the
-density work); the claim is unshippable until measured.
+([[agent-state-market]]) — long-lived connections, in-memory context,
+streaming, loops that cannot hibernate between turns. Density is now
+**measured**: 3.32 MB marginal per trivial resident cell, ~1,800 on an 8 GB
+box (REMEASURE-2026-07-24 §2); the binding limit is application state, which
+the customer controls ([[isolate-multitenancy]]).
 
 **5. Below the crossover, do not pitch price.** For a user with a handful of
 hibernating cells, DO is free and a VPS is $5. Self-hosting's honest pitch there
@@ -165,7 +173,9 @@ gains.
 
 `raw/2026-06-19-cloudflare-do-pricing.md` (Cloudflare DO pricing, page updated
 2026-06-19, fetched 2026-07-22). Arithmetic is mine: 30-day month, 128 MB
-allocation, list prices, no committed-spend discounts. Self-hosted box prices
-are public list rates as of 2026-07 and were not re-verified this pass.
+allocation, list prices, no committed-spend discounts. Measured density:
+`p0/REMEASURE-2026-07-24.md` §2. Alarm-wake status: [[alarms]]. Self-hosted
+box prices are public list rates as of 2026-07 and were not re-verified this
+pass.
 
 

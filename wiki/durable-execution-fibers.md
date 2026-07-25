@@ -125,15 +125,16 @@ $4.15/mo/cell for the residency that makes the fiber possible at all.
 - **Two recovery paths**: request→`onStart()` (primary) and persisted alarm
   (fallback). The doc calls the alarm path "critical for background agents that
   have no incoming client connections" — i.e. the ambient-agent case, which is
-  our target ([[agent-state-market]]). Our waker ([[idle-economics]]) is the
-  component that serves this path; it is now load-bearing for fiber recovery,
-  not just for user alarms.
+  our target ([[agent-state-market]]). Our wake system serves this path —
+  durable wake entries plus the per-fleet advisory in-engine waker, shipped
+  and on by default ([[alarms]]) — and it is load-bearing for fiber
+  recovery, not just for user alarms.
 - **`startFiber` idempotency keys** give exactly-once _acceptance_ (dedupe on
   webhook redelivery) as distinct from exactly-once execution. Our CAS lease
   gives the second; this API is the ergonomic surface for the first.
-- **Sub-agents share the parent's single alarm slot** — a workaround for a DO
-  platform limit (one alarm per object). We have no such limit, so we can
-  implement it as a straightforward per-cell scheduler and stay compatible.
+- **Sub-agents share the parent's single alarm slot** — a workaround for the
+  one-alarm-per-object contract. Cells keep that contract for conformance
+  ([[alarms]]), so the SDK's slot-sharing pattern ports unchanged.
 - Table name `cf_agents_runs` — if we are schema-compatible as well as
   API-compatible, a DO SQLite export could be imported into a cell. Worth
   checking as a migration story; not yet investigated.
@@ -145,8 +146,8 @@ $4.15/mo/cell for the residency that makes the fiber possible at all.
   is the migration path off DO.
 - **Decide and document `stash()` durability before implementing it.** Default
   to flush-on-stash; expose an opt-out; simulate the crash window in M0.
-- The waker is now on the fiber-recovery critical path — raise its priority
-  accordingly in [[adding-nodes]]/[[idle-economics]] planning.
+- The waker is on the fiber-recovery critical path; it shipped with alarm
+  wake ([[alarms]]), so alarm-path recovery works for hibernated cells.
 - Add the 1-2×/day eviction disclosure to the DO positioning material. It is
   first-party, checkable, and more damaging than any third-party review.
 - **Open**: does the Agents SDK's `Agent` class have a documented storage/DO

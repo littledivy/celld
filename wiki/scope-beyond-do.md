@@ -49,10 +49,10 @@ compute, it is **what cells are built _on_** (the customer's bucket), and
 reselling object storage was already ruled out ([[design-principles]] #11: "not
 S3-resale"). Three independent reasons; no path to in-scope.
 
-Enforced in the runtime 2026-07-24: the temporary filesystem R2 shim was
-removed. Declared `r2_buckets` bindings still load, but every method throws
-`R2 is not implemented in celld` — loud failure, not silent node-local
-storage that masquerades as a bucket.
+Enforced in the runtime: declared `r2_buckets` bindings load, but every
+method throws `R2 is not implemented in celld` — loud failure, not silent
+node-local storage that masquerades as a bucket. History: a temporary
+filesystem-backed shim was removed 2026-07-24 for exactly that reason.
 
 ### KV — out (or degenerate)
 

@@ -1,21 +1,23 @@
 # Replication density: the litestream-per-cell wall
 
 **Summary.** ry, 2026-07-23, derisking phase: the load-bearing density
-claim is **10k+ cells/node** ([[design-principles]] #6, [[do-cost-crossover]]).
-The p0 runtime replicates **one litestream sidecar per cell**
-(`crates/celld/src/replication.rs`). I measured what that costs at scale on
-road-crib, and it surfaces a real blocker: **live replication is ~2.5 MB
-RSS per database**, so a node can actively replicate only hundreds-to-low-
-thousands of cells before RAM is dominated by replication overhead. 10k
-*actively-replicated* cells/node is not feasible. This does **not**
-contradict the spec sheet — which claims 10k *hibernated* cells (parked in
-the bucket, not replicating) — but it makes **hibernation-evicts-replication
-a required mechanism, not an optimisation**. The mechanism now exists:
-**litestream HEAD (post-0.5.15) adds runtime dynamic db membership**
-(directory-watch + an IPC socket), proven on road-crib below — so
-hibernation-evicts-replication is a few lines against litestream, and the
-in-process **LTX-in-Rust** rewrite drops from "likely necessary" back to an
-optional optimisation.
+claim was **10k+ cells/node** ([[design-principles]] #6,
+[[do-cost-crossover]]). The p0 runtime replicated **one litestream sidecar
+per cell**; measuring that at scale on road-crib surfaced a real blocker:
+**live replication is ~2.5 MB RSS per database**, so a node can actively
+replicate only hundreds-to-low-thousands of cells before RAM is dominated
+by replication overhead. 10k *actively-replicated* cells/node is not
+feasible, which makes **hibernation-evicts-replication a required
+mechanism, not an optimisation**. The mechanism is built: **litestream
+v0.5.15 provides runtime dynamic db membership** (directory-watch + an IPC
+socket), proven on road-crib below and now run as one process per node
+under celld's bundled supervisor
+(`cells/crates/celld/src/replication.rs`) — so the in-process
+**LTX-in-Rust** rewrite is an optional optimisation, not a prerequisite.
+Under this model **hibernation frees the isolate and its OS thread, not
+all RAM**: hibernated density is measured at **~6k cells per 8 GB,
+memory-bound** (2026-07-24 remeasure) — the 10k "disk-bound" figure is
+falsified.
 
 ## Measured — one litestream process, N databases, MinIO (road-crib)
 
@@ -49,31 +51,29 @@ replication.**
 
 ## Two blockers this surfaces
 
-1. **Hibernation must release replication.** The 10k/node figure only
+1. **Hibernation must release replication.** High hibernated density only
    holds if idle cells are *parked in the bucket* (final LTX flushed, db +
    isolate + litestream watch released) and only re-replicated on wake.
-   [[idle-economics]] already says "an idle cell costs bytes only" — this
-   measurement is the *why*: an idle cell that is still litestream-watched
-   costs ~2.5 MB, so "idle" must mean **evicted from replication**, not
-   merely "isolate hibernated." The current celld acquires cells at startup
-   and never evicts, so it would hit this wall; **eviction is a required
-   build-phase mechanism.**
+   [[idle-economics]] says "an idle cell costs zero bucket ops" — this
+   measurement is the RAM half: an idle cell that is still
+   litestream-watched costs ~2.5 MB, so "idle" must mean **evicted from
+   replication**, not merely "isolate hibernated." celld's idle sweep now
+   does exactly this (below).
 
-2. **Dynamic db membership — ~~blocker~~ SOLVED upstream (litestream
-   HEAD).** Activating a cell must *add* its db to the node's replication;
-   hibernating must *remove* it. **litestream 0.5.15 cannot do this** —
-   static config, and SIGHUP *kills* it (source: `main_notwindows.go`
-   catches only SIGINT/SIGTERM; verified empirically — the process dies on
-   HUP). But **litestream HEAD (post-0.5.15, git 4e3f0c0) adds exactly the
-   missing mechanism** and I proved it on road-crib (see below). This drops
-   **LTX-in-Rust** from "likely necessary" back to **optional hedge** — its
+2. **Dynamic db membership — solved in litestream v0.5.15.** Activating a
+   cell must *add* its db to the node's replication; hibernating must
+   *remove* it. Static-config litestream cannot — no reload, and SIGHUP
+   *kills* the process (source: `main_notwindows.go` catches only
+   SIGINT/SIGTERM; verified empirically). **v0.5.15 (git 4e3f0c0) adds
+   exactly the missing mechanism**, proven on road-crib below. This drops
+   **LTX-in-Rust** from "likely necessary" to **optional hedge** — its
    dynamic-membership motivation is gone; only the 2.5 MB/active-db shave
    remains, and that is an optimisation, not a blocker.
 
-## Dynamic membership works on litestream HEAD — measured, road-crib
+## Dynamic membership works on litestream v0.5.15 — measured, road-crib
 
-Two runtime add/remove mechanisms exist post-0.5.15, both driving the same
-new `Store.RegisterDB`/`UnregisterDB` API:
+Two runtime add/remove mechanisms exist, both driving the same
+`Store.RegisterDB`/`UnregisterDB` API:
 
 - **Directory-watch** (`cmd/litestream/directory_watcher.go`): a `dbs:`
   entry with `dir:`/`pattern:`/`recursive: true`/`watch: true` runs an
@@ -87,7 +87,7 @@ new `Store.RegisterDB`/`UnregisterDB` API:
   (`FindDB`→`EnableDB`). Good for pause/resume + querying the replicated
   TXID; not for adding new URLs (that's directory-watch's job).
 
-**Proven (litestream HEAD "development build", MinIO):**
+**Proven (litestream v0.5.15, MinIO):**
 
 - Started with an empty watched tree. Created `cells/cellA/db.db` at
   runtime → log `added database to replication`, objects appear at
@@ -108,27 +108,28 @@ epoch fence composes: encode the epoch in the watched path
 (`<cell>/e<N>/db.db` → prefix `<cell>/e<N>/db.db`), so a new epoch is a new
 db instance and the old one is dropped.
 
-**Caveat:** this is *unreleased* litestream (dev build off git HEAD). Using
-it means tracking HEAD or waiting for the release that ships directory-watch
-+ socket. The feature is upstream-tested (`TestDirectoryMonitor_*`) and
-works on our box, but it is a real "depend on an unreleased feature"
-decision — the alternative being LTX-in-Rust after all.
+The feature is upstream-tested (`TestDirectoryMonitor_*`) and the pin is a
+release: v0.5.15 = the proven commit (4e3f0c0), recorded in
+`cells/crates/celld/litestream-release.env` and shipped in our container.
+History: this began as a depend-on-unreleased-HEAD decision (ry: we bundle
+the binary, so "unreleased" just means pinning a known-good commit); the
+commit was later tagged v0.5.15, retiring the caveat.
 
-## Built + validated, 2026-07-23 (`crates/celld/src/replication.rs`)
+## Built + validated, 2026-07-23 (`cells/crates/celld/src/replication.rs`)
 
-Decision (ry): **adopt litestream HEAD** — we ship the litestream binary in
-our own container, so "unreleased" just means pinning a known-good commit,
-which we do for every dep. The per-cell sidecar is replaced by **one
-litestream process per node in directory-watch mode** (`NodeRepl`):
+The per-cell sidecar is replaced by **one litestream process per node in
+directory-watch mode** (`NodeRepl`):
 - `NodeRepl::start` writes a `dir:`-based quiet config and spawns the single
   watcher over `<watch>`.
 - `activate(cell, epoch)` restores the highest non-empty epoch to a temp
   file and atomically renames it into `<watch>/<cell>/ltx/e<epoch>/
   db.sqlite`; litestream registers it live. Returns the db path.
-- `hibernate(cell, epoch)` `wal_checkpoint(TRUNCATE)`s, waits > sync-interval
-  for the final flush, then removes the file; litestream unregisters it and
-  frees the ~2.5 MB. (Built; not yet wired to a trigger — that lands with
-  the on-demand / multi-cell host.)
+- `hibernate(cell, epoch)` waits > sync-interval for the final flush (no
+  external checkpoint — footgun 1 below), verifies the bucket actually
+  holds replica data at the epoch (`epoch_replicated`, fail closed — the
+  check the macOS live-sync defect trips, [[litestream-05]]), then removes
+  the file; litestream unregisters it and frees the ~2.5 MB. Wired to the
+  idle sweep of the multi-cell host (below).
 
 Proven through celld on road-crib: fresh activate replicates; **cold wake**
 (wipe local tree, same-node restart) restores state (sum 8→9); **cross-node
@@ -138,12 +139,11 @@ regression (bodytest) still green under the new layer.
 
 ## Recommendation
 
-- **Not a spec-sheet contradiction** — the sheet claims hibernated density;
-  loop continues. Add a spec row: *max actively-replicated cells/node
-  ≈ RAM / 2.5 MB (litestream) — the active/hibernated split is the real
-  density lever.*
+- Spec rows: *max actively-replicated cells/node ≈ RAM / 3 MB
+  (isolate + db); hibernated cells/node measured ~6k per 8 GB,
+  memory-bound.* The active/hibernated split is the real density lever.
 - **Both original verify-next questions answered:** SIGHUP does *not*
-  reload (it kills 0.5.15); wake-restore is ~50 ms. LTX-in-Rust is now an
+  reload (it kills the process); wake-restore is ~50 ms. LTX-in-Rust is an
   optional future optimisation to shave the 2.5 MB/active-db, not a
   prerequisite.
 ## Multi-cell host + hibernation built + validated, 2026-07-23
@@ -196,8 +196,9 @@ on-demand, 2 Worker isolates, N=100 cells (`~/specmeasure.sh`):
   OS thread + SQLite conn. Plus **litestream ~1–2 MB/db**. ⇒ **~2.5–3.5 MB
   total per ACTIVE cell.**
 - Active density is RAM-bound at **≈ RAM / 3 MB**: a 2 GB node ~600 active,
-  8 GB ~2500 active. Hibernated cells cost ~0 (bucket bytes) — the 10k/node
-  figure is and remains a *hibernated* number.
+  8 GB ~2500 active. Hibernated cells are cheaper but not free — measured
+  hibernated density is **~6k per 8 GB, memory-bound** (2026-07-24
+  remeasure), not the bucket-bytes-only 10k once claimed.
 - **Hibernation frees the isolate**: celld 177→97 MB as threads 106→6. But
   **~0.65 MB/cell does NOT return to the OS after churn** (97 vs 32 baseline
   after 100 activate→hibernate) — Rust allocator retention, not a leak (the
@@ -211,11 +212,10 @@ bytes only. The active/hibernated split is THE density lever, and per-cell
 isolates roughly doubled the active cost (~1.4 MB db-only → ~2.9 MB with
 isolate) — the price of real DO isolation + concurrency.
 
-## Density loop CLOSED: hibernation reclaims the RSS (measured)
+## Hibernation reclaims litestream's RSS (measured) — but not celld's
 
-The whole point of hibernation is that an idle cell must cost ~0 RAM, not
-just ~0 bucket ops. Measured on road-crib, one litestream process,
-directory-watch, 100 dbs (20 writes each):
+Litestream releases its per-db RSS on unregister. Measured on road-crib,
+one litestream process, directory-watch, 100 dbs (20 writes each):
 
 | state                    | litestream RSS |
 | ------------------------ | -------------- |
@@ -225,10 +225,14 @@ directory-watch, 100 dbs (20 writes each):
 
 Removing the db files individually (paced, as `NodeRepl::hibernate` does)
 **reclaims ~180 MB of the 204 MB** the 100 active dbs cost — litestream
-releases the per-db RSS on unregister. So the active/hibernated split is
-real at the RAM level: a node can cycle through many cells, holding RSS only
-for the currently-active set. This is the measurement the 10k-hibernated-
-cells/node claim needed.
+releases the per-db RSS on unregister. But that is only the litestream
+half. Full-system, hibernation frees the isolate and its OS thread while
+celld retains per-cell RSS (allocator retention above, plus per-cell
+bookkeeping), so **hibernated density is memory-bound at ~6k per 8 GB**
+(2026-07-24 remeasure). The active/hibernated split remains the density
+lever, at a smaller ratio than hoped. History: this section originally
+declared the density loop closed on the litestream probe alone; the
+full-system remeasure falsified the 10k "disk-bound" figure.
 
 Caveat — **bulk removal is missed**: `rm -rf` of whole cell *directories*
 (vs individual files) fires fsnotify events litestream drops, so it never
@@ -240,19 +244,23 @@ line) — trust RSS, not the log line.
 
 ### Known gaps (build-phase follow-ups)
 
-- ~~**Local-ingress wake:**~~ **CLOSED 2026-07-23** by the on-demand router
+- **Local-ingress wake: CLOSED 2026-07-23** by the on-demand router
   (throw-and-retry): a local-ingress request to a hibernated cell now wakes
   it (verified 7→107). See [[worker-do-dispatch]] "On-demand ingress router".
-- **Alarm staleness across epoch bumps:** `AlarmDb` handles are opened once at
-  startup against the initial epoch path; a woken cell's new-epoch db is not
-  yet re-attached to the scheduler.
+- **Alarms across hibernation: CLOSED.** Alarm scheduling is per-cell (the
+  lock-free `next_alarm_ms` mirror) plus the wake system — durable wake
+  entries and a per-fleet advisory waker, shipped and on by default
+  ([[alarms]]). The centralized `AlarmDb` sketch this gap referenced was
+  rejected and deleted.
 - **Bucket prefix accumulation:** each wake leaves an old `e<n>` prefix behind
   — needs periodic GC of superseded epochs.
 
 ## Sources
 
-Measured road-crib 2026-07-23, `~/densprobe.sh`, litestream 0.5.15, MinIO.
-Cross-ref [[idle-economics]], [[do-cost-crossover]], [[design-principles]]
-#6, [[object-storage-cas]]; `crates/celld/src/replication.rs`.
+Measured road-crib 2026-07-23, `~/densprobe.sh`, litestream v0.5.15,
+MinIO; hibernated-density remeasure 2026-07-24. Cross-ref
+[[idle-economics]], [[do-cost-crossover]], [[design-principles]] #6,
+[[object-storage-cas]], [[litestream-05]], [[alarms]];
+`cells/crates/celld/src/replication.rs`.
 
 

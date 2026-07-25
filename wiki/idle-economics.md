@@ -1,8 +1,9 @@
-# Idle economics: ownership linger, the waker, and why cheap = reliable
+# Idle economics: ownership linger, the wake system, and why cheap = reliable
 
-**Summary.** "Rock solid + very cheap" is not a trade-off in this design — it is
-the same requirement stated twice. Both are maximised by minimising what must be
-_running_: an idle cell that nobody owns cannot be taken down by a node dying,
+**Summary.** "Rock solid + very cheap" is not a trade-off in this design — it
+is the same requirement stated twice. Both are maximised by minimising what
+must be _running_: an idle cell that nobody owns cannot be taken down by a
+node dying,
 costs nothing but bytes, and has no failover path to get wrong. Reliability by
 subtraction. Where the two genuinely diverge is **latency**, and DESIGN.md has
 already silently picked latency over idle cost (§ Cold start, mechanism 1:
@@ -13,8 +14,8 @@ and resolves it with one policy knob instead of an architecture change.
 
 DESIGN.md's cold-start section optimises for warm activation: ownership is
 sticky, "moves only on node death or pressure, never per-request," and a
-sleeping fleet is "10k warm cells per node." That is the right call _if_ wake
-latency is the product metric. It has a cost that is nowhere written down:
+sleeping fleet is thousands of warm cells per node. That is the right call _if_
+wake latency is the product metric. It has a cost that is nowhere written down:
 
 **Sticky ownership means idle cells pin a running node.** A fleet that serves no
 requests for a week still needs its boxes up, holding NVMe replicas and renewing
@@ -33,137 +34,125 @@ release). Promote it to a policy:
 | ---------- | ------------------------------------ | ----------------------------- | ------------------------------------------------ |
 | ∞ (sticky) | node stays up per owned cell         | warm, <5ms                    | standing fleet (DESIGN.md default)               |
 | 30–60s     | node holds nothing after burst       | warm within burst, cool after | standing fleet, but shrinkable                   |
-| 0          | **zero** — cell is unowned when idle | cool, ~150ms                  | Cloud Run / Lambda / any scale-to-zero container |
+| 0          | **zero** — cell is unowned when idle | cool (see measured wake below) | Cloud Run / Lambda / any scale-to-zero container |
 
-Same binary, same protocol, same bucket layout. `linger` is per-deployment (and
-plausibly per-cell-class: an interactive chat cell wants ∞, a nightly-report
-agent wants 0). This is a small feature that buys the whole serverless story,
-and it should be in M2, not deferred.
+Cool-path latency is MEASURED (p0/REMEASURE-2026-07-24): wake from hibernation
+p50 1.9 ms / p99 68 ms; restore 0.72 s at 62 MB of state.
+
+Same binary, same protocol, same bucket layout. Shipped as
+`CELLS_LEASE_LINGER_MS` with the lazy-lease lifecycle ([[cmcp-roadmap]] M6):
+a lazy node stops renewing after its last cell hibernates and the linger
+expires. Per-cell-class linger (an interactive chat cell wants ∞, a
+nightly-report agent wants 0) remains a plausible follow-up.
 
 **Reliability dividend.** At `linger=0` an idle cell has _no owner_, so:
 
 - Node death is not an event for it. Nothing to detect, nothing to take over, no
   epoch race, no takeover herd. The failover machinery in [[regional-pinning]]
   only ever runs for cells that were actively serving.
-- The "orphaned ownership" background scan in [[design-a-runtime]] loses most of
-  its work.
+- The orphan-recovery machinery (boot scan, fleet waker — [[alarms]]) has less
+  to find.
 - The blast radius of losing a node is bounded by _concurrently active_ cells,
   not by cells resident. For an ambient-agent fleet that ratio is enormous.
 
-## The waker is NOT irreducible — corrected 2026-07-23, built 2026-07-25
+## The wake system (shipped 2026-07-25, on by default)
 
-> **Built 2026-07-25 ([[alarms]]), superseding the paragraph below in both
-> directions.** The per-node wake index exists (an in-memory heap over
-> durable `wake/<minute>/<cell>` bucket entries that commit with truth
-> replication), and the "ownership scan" never happened — orphaned alarms
-> are found by a per-fleet ADVISORY waker role doing an O(due) LIST per
-> tick, plus a boot scan after restart. The waker is required for any
-> fleet whose nodes can die or deploy, not only scale-to-zero; it ships in
-> the MIT engine, on by default (`CELLS_ALARM_WAKE=off` opts out).
+Alarms are a function inside celld, not a hosted service. Three tiers, one
+durable index ([[alarms]]):
 
-> **ry, 2026-07-23: "I don't understand the waker exactly — seems good if you're
-> deploying somewhere serverless, but unclear why it's necessary." Correct, and
-> the section below over-elevated it.** Alarms are a **function inside celld**,
-> not a service. A running node knows the next-alarm time for every cell it owns
-> (mirrored from each cell's SQLite into a per-node wake index), sets a timer,
-> and activates the cell when due — purely local, no external component. If the
-> owner dies with alarms pending, any surviving node finds them on its ownership
-> scan and takes over. **A standing fleet (the normal self-hosted case) needs no
-> separate waker; celld fires its own alarms.** A dedicated waker is needed ONLY
-> for scale-to-zero / serverless deployments where no node is always on — and
-> there a platform scheduler (Cloud Scheduler, EventBridge, cron) usually
-> substitutes for it. The "only always-on component" and "natural billing meter"
-> claims below are retracted: in a standing fleet the always-on component is
-> celld itself.
+- **Resident**: each cell's own scheduler fires from a cached deadline. ms
+  precision, zero bucket ops.
+- **Hibernated, node up**: the committed next-alarm time is written as a
+  durable wake entry (`wake/<YYYY-MM-DDTHH:MM>/<cell>`) that commits with the
+  truth replication itself; hibernation is replica-verified and fails closed.
+  The node keeps an in-memory heap of its entries and re-activates cells when
+  due. A boot scan after restart and a SIGTERM drain cover deploys.
+- **Orphaned**: a per-fleet ADVISORY waker role — one O(due) LIST of the due
+  time-bucket per tick, plus one waker-lease GET per node per tick — fires
+  alarms whose owner died. It ships in the MIT engine, on by default
+  (`CELLS_ALARM_WAKE=off` or `=shadow` opt out). There is no hosted waker and
+  no waker billing meter.
 
-## The waker (serverless-only convenience)
+The saving property: **the waker is allowed to be unreliable.** Alarm truth
+lives only in each cell's own SQLite — `setAlarm` transactionality requires
+it; there is no central alarm database — and never in the waker. A waker down
+for five minutes fires alarms five minutes late: degraded, never lost, never
+early. Contract: at-least-once, never early (within clock skew); alarm
+durability inherits the fleet RPO. The p0f simulator models hibernation,
+alarms, wake entries, and uncoordinated wakers — 100k adversarial schedules
+clean ([[p0/P0F-SIMULATION]]).
 
-Alarms are the only thing that forces something to be always-on;
-[[design-b-library]] already identified this as what unravels a library into a
-runtime. If a cell must wake at 03:00, something must be alive at 03:00.
+Its work is O(due alarms), not O(cells): one LIST per minute of the current
+time bucket = 43,200/mo ≈ **$0.22/fleet-mo on S3 Standard**, independent of
+fleet size, plus ~$0.017/node-mo of waker-lease GETs at a 60 s tick.
 
-The saving property: **the waker is allowed to be unreliable.** Alarm state
-lives in the cell's own SQLite and in the bucket, never in the waker. A waker
-down for five minutes fires alarms five minutes late — a degradation, not a
-correctness violation, and never a lost alarm. So the one always-on component is
-also the one component whose failure is benign. Design it as the cheapest, most
-disposable process in the system.
-
-Make its work O(due alarms), not O(cells): a **time-bucketed wake index** in the
-bucket (`wake/<YYYY-MM-DDTHH:MM>/<cell>`), so the waker does one LIST per minute
-of the current bucket. One LIST/min = 43,200/mo ≈ **$0.22/mo on S3 Standard**,
-independent of fleet size. A hosted deployment can substitute the platform
-scheduler (Cloud Scheduler, SQS delayed messages, a cron trigger) and have no
-process of its own at all.
+History: the waker was first sketched as "the only always-on component" and a
+natural hosted billing meter; retracted 2026-07-23 (ry: "seems good if you're
+deploying somewhere serverless, but unclear why it's necessary") in favor of
+celld firing its own alarms, with orphans found by an O(cells) ownership
+scan. The shipped design keeps the local-firing half, rejects the ownership
+scan, and restores a minimal waker as an advisory in-engine role — needed by
+any fleet whose nodes can die or deploy, not only scale-to-zero.
 
 ## What cheap actually costs (S3 Standard list, 2026-07)
 
 Storage $0.023/GB-mo; PUT $0.005/1k; GET $0.0004/1k.
 
-- **Idle cell**: bytes only. 1 MB of LTX ⇒ $0.000023/mo. 10k idle cells ⇒
-  **$0.23/mo**; 100k ⇒ $2.30/mo.
+- **Idle cell**: bytes only — MEASURED at 0 idle bucket ops per cell, with
+  three global litestream config keys quieting its timers
+  (p0/RESULTS.md:14,89; re-confirmed on real celld,
+  p0/REMEASURE-2026-07-24.md:128). 1 MB of LTX ⇒ $0.000023/mo. 10k idle
+  cells ⇒ **$0.23/mo**; 100k ⇒ $2.30/mo.
 - **Cool activation**: 1 CAS PUT + ~12 GETs ≈ $0.00001 ⇒ **~$10 per million
-  activations.**
+  activations** (arithmetic, PREDICTED).
 - **Node lease**: 1 PUT/30s = $0.43/mo/node ([[object-storage-cas]]).
-- **Waker**: $0.22/mo, flat — plus one waker-lease GET per node per tick
-  (~$0.02/node-mo at 60 s). Measured idle is therefore O(1) per fleet per
-  tick, not literally zero; a fleet next-wake pointer can restore near-zero
-  if it ever matters ([[alarms]]).
+- **Waker**: $0.22/fleet-mo flat + ~$0.017/node-mo of lease GETs. The
+  measured idle floor is therefore zero per cell plus O(1) per fleet per
+  wake tick; a fleet next-wake pointer can restore near-zero if it ever
+  matters ([[alarms]]).
 
-⇒ **A self-hosted fleet of 10k mostly-idle cells: one small box
-(~$5/mo) + ~$0.90 of bucket operations + $0.23 of storage — under $6/month all
-in.** Checkable arithmetic rather than a benchmark claim. (Density target of 10k
-hibernated cells/node is a DESIGN.md _target_, not yet a measurement — it must
-be benchmarked before the claim ships.)
+History: G0.1 first FAILED by ~35,000x — stock litestream 0.5.15 polls every
+LTX level of every database on a timer regardless of writes, 242-540 LIST ops
+per DB per hour at idle, pricing 10k idle cells at ~$8,000/mo, not $0.23 —
+until three config keys found the same day (2026-07-23) took the measurement
+to exactly 0 (p0/RESULTS.md).
 
-> **MEASURED 2026-07-23 — G0.1 FAILED. The arithmetic below is wrong by
-> ~35,000x.** Stock litestream 0.5.15 polls every LTX level of every database on
-> a timer, **independent of whether the DB changed**: 242-540 LIST ops per DB
-> per hour at idle, measured on a real box (`p0/RESULTS.md`). That is
-> ~$0.79-0.88 per idle
->
->> cell per month, so 10k idle cells cost **~$8,000/mo, not $0.23**. Idle cells
->> do NOT cost bytes only. The fix is to own the LTX write/compaction path
->> rather than shelling out to litestream (+4-6 weeks); until then every
->> idle-cost claim on this page is void.
->
-> **SUPERSEDED 2026-07-23 later the same day — G0.1 PASSES with
-> configuration.** Three global litestream config keys quiet the timers;
-> measured 0 idle ops (`p0/RESULTS.md:14,89`, re-confirmed on real celld in
-> `p0/REMEASURE-2026-07-24.md:128`). The claims on this page stand as
-> written, with the wake-tick amendment above.
+⇒ **A self-hosted fleet of ~6k mostly-idle cells — the measured density
+ceiling for one 8 GB box, memory-bound (REMEASURE-2026-07-24; hibernation
+frees threads, not RAM) — is one small box (~$5/mo) + ~$0.67 of bucket
+operations + $0.14 of storage: under $6/month all in.** Checkable arithmetic
+rather than a benchmark claim. Do not market this number: DO does the same
+idle fleet for ~$1/month (5 GB storage free, then $0.20/GB-mo), and
+self-hosting cannot beat free on idle fleets at any size. The engineering
+stands; the real wedge is resident cells, not idle ones
+([[do-cost-crossover]]; marketing claim retracted 2026-07-22).
 
-**Correction 2026-07-22 — do not use this as marketing.** I originally called
-the $6/month figure "the number the OSS README should lead with." It is a losing
-number: DO does the same 10k idle cells for ~$1/month (5 GB storage free, then
-$0.20/GB-mo). Self-hosting cannot beat free on idle fleets at any size. The
-engineering above stands; the marketing claim is retracted, and the real wedge
-is resident cells, not idle ones. See [[do-cost-crossover]].
-
-The important shape: **cost scales with activity and bytes, never with cells ×
-time.** That is the property DO cannot match on a self-hosted footprint, and it
-falls out of per-node (not per-cell) leases plus linger.
+The important shape: **cost scales with activity and bytes — plus O(1) per
+fleet per wake tick while hibernated alarms are pending — never with cells ×
+time.** That is the property DO cannot match on a self-hosted footprint, and
+it falls out of per-node (not per-cell) leases plus linger.
 
 ## Consequences for the two shapes
 
 **Open source / self-host.** Cheapness here is _density_, not scale-to-zero —
-given you already run one box for the waker, stickiness is free, so keep cells
-warm on it — and per [[do-cost-crossover]] that residency is also where the cost
-argument against DO actually lives. But `linger=0` still matters for the small
-user with three cells who does not want a daemon at all (the always-on toxicity
+given you already run a box, stickiness is free, so keep cells warm on it —
+and per [[do-cost-crossover]] that residency is also where the cost argument
+against DO actually lives. But `linger=0` still matters for the small user
+with three cells who does not want a daemon at all (the always-on toxicity
 [[agent-state-market]] recorded from OpenClaw); for them the answer is
 scale-to-zero container + platform scheduler.
 
 **Multitenant BaaS.** Sharpen which one is meant, because the two readings land
 on opposite sides of [[design-principles]] #11:
 
-- _Multitenant **state** plane_ (we hold buckets + coordination + waker;
-  customer runs the isolates) — **already the sanctioned plan**, principle #11
-  and DESIGN.md money §2. And the idle economics above make it materially
-  stronger than it looked: marginal cost of an idle cell ≈ bytes, and private
-  SQLite state has no fraud resale value. Near-zero COGS _and_ near-zero fraud
-  value is the rare combination that makes a **free tier actually safe** —
-  something that was structurally impossible when the product was compute.
+- _Multitenant **state** plane_ (we hold buckets + coordination; the customer
+  runs the isolates — and the waker, which lives in the engine) — **already
+  the sanctioned plan**, principle #11 and DESIGN.md money §2. And the idle
+  economics above make it materially stronger than it looked: marginal cost
+  of an idle cell ≈ bytes, and private SQLite state has no fraud resale
+  value. Near-zero COGS _and_ near-zero fraud value is the rare combination
+  that makes a **free tier actually safe** — something that was structurally
+  impossible when the product was compute.
 - _Multitenant **compute** plane_ (we run customer isolates) — ruled out
   2026-07-16 on Deploy fraud experience, and nothing in the cheapness argument
   changes that calculus; cheap compute is _more_ attractive to card-testers, not
@@ -174,24 +163,30 @@ on opposite sides of [[design-principles]] #11:
 - Add `linger` to the ownership record semantics and to the M2 milestone; write
   the idle-footprint row into the cold-start table so the latency/cost trade is
   explicit rather than assumed.
-- Design the wake index as time-bucketed keys from the start — it is the
-  difference between a waker that costs $0.22/mo and one that scans the fleet.
-- Benchmark hibernated-cells-per-node before publishing any density number.
+- The wake index shipped time-bucketed from the start ([[alarms]]) — the
+  difference between a waker that costs $0.22/fleet-mo and one that scans the
+  fleet.
+- Density is benchmarked: ~6k cells per 8 GB box, memory-bound; hibernated
+  RSS is ~3.58 MB, so hibernation frees threads, not RAM
+  (REMEASURE-2026-07-24). The 10k/node "disk-bound" target is falsified;
+  publish the measured number, never the target.
 - State the cost model as arithmetic (storage + ops), not as a benchmark — but
   lead with the **resident**-cell comparison, not the idle one
   ([[do-cost-crossover]]); idle is where DO is free.
-- The top threat to "rock solid" remains **not** architectural: it is the
-  litestream restore data-loss issue cluster ([[litestream-05]]), an external
-  dependency. Mandatory post-restore integrity check and the LTX-reader-in-Rust
-  hedge are reliability features, not nice-to-haves. Second: lease correctness
-  must rest on fencing epochs, never wall-clock, since litestream's lease has no
+- The top threat to "rock solid" remains **not** architectural: it is
+  litestream, an external dependency — the restore data-loss issue cluster
+  ([[litestream-05]]), plus a macOS live-sync defect against which
+  replica-verified hibernation fails closed (Linux is the verified platform).
+  Litestream is pinned at v0.5.15 and run via a bundled supervisor. The
+  mandatory post-restore integrity check and the LTX-reader-in-Rust hedge are
+  reliability features, not nice-to-haves. Second: lease correctness must
+  rest on fencing epochs, never wall-clock, since litestream's lease has no
   skew compensation ([[object-storage-cas]]).
 
 ## Sources
 
 Inference over [[design-a-runtime]], DESIGN.md § Cold start,
 [[object-storage-cas]] (pricing, lease economics), [[design-b-library]] (waker
-problem), [[design-principles]] #11. Prices are AWS S3 Standard list, us-east-1,
-as recorded 2026-07.
-
-
+problem), [[design-principles]] #11, [[alarms]] (the shipped wake system),
+p0/{RESULTS,REMEASURE-2026-07-24,P0F-SIMULATION}. Prices are AWS S3 Standard
+list, us-east-1, as recorded 2026-07.

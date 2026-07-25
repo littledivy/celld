@@ -213,7 +213,7 @@ validation.
 
 ## Current implementation state
 
-As of 2026-07-24:
+As of 2026-07-25:
 
 - browser enrollment provisions a deterministic per-fleet R2 bucket through a
   separate non-public Worker and returns one installation-scoped credential.
@@ -254,10 +254,13 @@ As of 2026-07-24:
   the default; `CELLS_LAZY_NODE_LEASE=shadow` records proposed idle releases,
   and `CELLS_LAZY_NODE_LEASE=on` enables the experimental acquire-before-first-
   ownership/release-after-last-hibernation path. Cell eviction atomically
-  excludes queued, running, and post-response work. Pending alarms stay
-  resident under the current scheduler, and lazy mode pins host-held
-  WebSockets, preferring correctness over idle savings until distributed alarm
-  wakeups and cross-owner socket forwarding exist.
+  excludes queued, running, and post-response work. Alarm-bearing cells
+  hibernate behind durable wake entries and are woken by the owner's timer
+  heap, the boot scan, or the per-fleet advisory waker ([[alarms]], on by
+  default); only an alarm due within `CELLS_ALARM_RESIDENT_MS` keeps its
+  cell resident. Lazy mode still pins host-held WebSockets, preferring
+  correctness over idle savings until cross-owner socket forwarding
+  exists.
 
 Real-R2 provisioning and credential lifecycle still need their provider
 failure matrix. Outage parity and the two-process failover scenario also remain
@@ -278,32 +281,32 @@ self-update path in the binary yet.
 
 ## Publishing a new version
 
-Pushing a runtime change to `denoland/cells` `main` is the source event. The
-private release gate polls every fifteen minutes, or it can be started
-immediately:
+Pushing a runtime change to this repository's `main` — the runtime lives
+in the `cells/` subdirectory — is the source event. The private release
+gate polls every fifteen minutes, or it can be started immediately:
 
 ```sh
 gh workflow run release-edge.yml -R denoland/celld.dev
 ```
 
-The gate checks the exact current `cells` `main` SHA, runs the public workspace
-tests plus the hidden Workerd-derived corpus and deterministic simulator,
-builds and validates four native `celld`/Litestream pairs, uploads the eight
-immutable artifacts to R2, and advances `edge`.
+The gate checks out the exact current `main` SHA in a single checkout,
+runs the workspace tests plus the hidden Workerd-derived corpus and
+deterministic simulator, builds and validates four native
+`celld`/Litestream pairs, uploads the eight immutable artifacts to R2, and
+advances `edge`. Release SHAs are celld.dev commits.
 
-When only the private CMCP implementation, hidden tests, or release tooling
-changes, the public SHA may already be on `edge`. Force the hidden gate without
-rebuilding or republishing the unchanged binary:
+To re-run the hidden gate for a SHA that is already on `edge`, without
+rebuilding or republishing the unchanged binaries:
 
 ```sh
-sha=$(git -C ../cells rev-parse origin/main)
+sha=$(git rev-parse origin/main)
 gh workflow run release-edge.yml -R denoland/celld.dev \
   -f sha="$sha" -f force_gate=true
 ```
 
-The workflow runs hidden conformance and simulation from the exact private
-commit that received the dispatch. Platform builds remain conditional on the
-public SHA not already being on `edge`.
+The workflow runs hidden conformance and simulation from the exact commit
+that received the dispatch. Platform builds remain conditional on that SHA
+not already being on `edge`.
 
 After inspecting the green run, promote those already-tested bytes:
 

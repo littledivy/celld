@@ -9,17 +9,13 @@ DO Spaces; (2) leases need monotonic fencing epochs AND conditional data-path
 writes, because S3 won't check your token for you; (3) naive per-cell lease
 renewal is ruinously expensive at scale — the design must use per-node leases.
 
-> **Verified against authoritative docs 2026-07-23**
-> (`raw/object-store-cas-2026-07-23/`): AWS 412-on-mismatch / 409-on-concurrent-
-> delete-race and the MD5-ETag ABA hazard **confirmed**; GCS generations are
-> monotonic and ABA-immune with 412 and `if-generation-match:0` for
-> create-if-absent **confirmed** (cleanest backend); R2 supports conditional
-> Put/Get but **conditional DELETE is not in its S3 feature table** — confirming
-> the CAS-to-tombstone release requirement below; Tigris strong global
-> consistency confirmed. The DST fake must inject the ABA case and the S3 409
-> concurrent-delete race.
-
 ## CAS support matrix (as of 2026-07)
+
+Verified against authoritative docs 2026-07-23
+(`raw/object-store-cas-2026-07-23/`): the AWS 412/409 behavior, the
+MD5-ETag ABA hazard, GCS generation semantics, R2's missing conditional
+DELETE, and Tigris's strong global consistency below are all confirmed,
+not just doc-claimed.
 
 Full CAS (If-None-Match create + If-Match overwrite + cond. DELETE): **AWS S3,
 S3 Express One Zone, GCS (generation preconditions — cleanest, ABA-immune),
@@ -50,7 +46,8 @@ operations are never atomic — commit through exactly ONE object per decision.
   increments on takeover (fencing counter), renew via If-Match (412 ⇒ you were
   fenced), release via conditional DELETE. **No clock-skew compensation** (raw
   time comparison); no built-in renewal loop yet (PR pending). Failover bounded
-  by TTL. [4]
+  by TTL. Dead code in practice: not wired into the `replicate` daemon as of
+  v0.5.15 ([[litestream-05]]) — prior art only, never a fencing layer. [4]
 - **SlateDB's lesson**: manifest CAS and data writes are separate objects, so
   fencing must extend into the data path (writer epoch stamped on WAL SSTs +
   "fencing SST" writes; zombie halts on losing a slot CAS). For Cells: every
@@ -75,14 +72,14 @@ pointing at the owner node's lease. Cell liveness = ownership record + owner's
 lease freshness. Handoff = CAS the ownership record (epoch++). Cost scales with
 nodes + activations, not cells × time. Fencing epoch from the ownership record
 is stamped into the cell's LTX stream so the data path self-fences (SlateDB
-pattern; litestream's own lease adds a second, independent layer at the replica
-destination).
+pattern; litestream's own lease is unwired dead code, [[litestream-05]] —
+there is no second layer).
 
-> **Hosted decision, 2026-07-24.** A hibernating DO WebSocket may carry
-> deployment commands and advisory presence, but does not replace the per-node
-> bucket lease. A DO outage must not interrupt serving or fencing. Hosted
-> economics instead depend on lazy lease acquisition/release and short
-> free-tier ownership linger. See [[hosted-coordination]].
+Hosted coordination does not change this: a hibernating DO WebSocket may
+carry deployment commands and advisory presence, but does not replace the
+per-node bucket lease — a DO outage must not interrupt serving or fencing.
+Hosted economics instead depend on lazy lease acquisition/release and short
+free-tier ownership linger. See [[hosted-coordination]].
 
 Latency reality: S3 Standard ~20-30ms p50 small PUT/GET (fine for activation
 path, irrelevant steady-state); Express single-digit-ms claims are marketing but
@@ -102,8 +99,12 @@ credible small-op numbers. [7]
    with remote compute; same-region AWS S3 only when compute is co-located.
    (Feeds the DESIGN.md COGS bounds.)
 3. Clock skew: bound it (skew budget in TTL) and rely on fencing epochs for
-   correctness, never on wall-clock alone. Litestream's own lease lacks skew
-   compensation — treat as availability aid, not correctness.
+   correctness, never on wall-clock alone. **Lease liveness is judged by
+   observed renewal, not claimed expiry**: an etag unmoved for a full TTL
+   on the observer's monotonic clock means the owner is dead — a recorded
+   design rule from the alarm-wake simulation ([[alarms]] decision 9),
+   applying to `acquire_cell` and the waker. Otherwise a fast-clocked
+   owner's death defers takeover by its skew.
 4. All coordination writes go through one CAS-KV trait ⇒ the DST fake
    ([[deterministic-sim-testing]]) simulates exactly this interface incl.
    412/409 races, stale reads off, ABA ETags, torn leases.

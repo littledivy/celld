@@ -133,8 +133,10 @@ going to the owner.
   serve reads from its NVMe replica with an explicit staleness label. "Readable,
   labelled stale, refusing writes" is a legible failure DO structurally cannot
   offer.
-- Failover bound (lease TTL + restore) is a **published number** and should be
-  benchmarked. It is the direct answer to "until placement recovers."
+- Failover bound (lease TTL + restore) is a **published number**. The
+  restore half is measured: p50 1.9 ms warm, 57 ms with LTX restore, 0.72 s
+  at 62 MB (REMEASURE-2026-07-24). It is the direct answer to "until
+  placement recovers."
 
 ## Sources
 

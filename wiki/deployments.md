@@ -19,23 +19,20 @@ deploy flow uses (script upload multipart, bindings metadata, DO class
 migrations), and the customer keeps `wrangler.jsonc`, `wrangler deploy`,
 `wrangler tail`, and the mental model they already have.
 
-**Caveat to verify before promising it**: a known historical bug class in
-wrangler-legacy was _"CF_API_BASE_URL not implemented in file upload"_ [2] —
-i.e. some code paths ignored the override. Modern wrangler is a rewrite, but the
-failure mode (one path silently hitting real Cloudflare) is exactly the sort of
-thing that makes a demo fail badly. **Verify against current wrangler across the
-whole deploy path before this appears in any README.**
-
-> **MEASURED 2026-07-23 — the deploy path works end to end**
-> (`p0/P0H-DEPLOY.md`). A ~230-line Rust receiver implementing the 9-endpoint
-> wrangler surface parsed a real `wrangler deploy` (multipart: a `metadata` JSON
-> part with DO classes + migrations, plus one module part per file) and landed a
-> versioned bundle + manifest + CAS'd `current.json` pointer in the bucket. The
-> stored module was the real DO class, byte-identical across redeploys of
-> unchanged code. **One fix found: version must hash module _contents_, not the
-> raw upload** — wrangler's multipart framing is non-deterministic, so hashing
-> the upload churns a new version on every identical redeploy. Not yet tested:
-> multi-module bundles, running the stored module, the localhost-shim variant.
+**The deploy path works end to end — measured 2026-07-23**
+(`p0/P0H-DEPLOY.md`). A ~230-line Rust receiver implementing the 9-endpoint
+wrangler surface parsed a real `wrangler deploy` (multipart: a `metadata`
+JSON part with DO classes + migrations, plus one module part per file) and
+landed a versioned bundle + manifest + CAS'd `current.json` pointer in the
+bucket. The stored module was the real DO class, byte-identical across
+redeploys of unchanged code. **One fix found: version must hash module
+_contents_, not the raw upload** — wrangler's multipart framing is
+non-deterministic, so hashing the upload churns a new version on every
+identical redeploy. Not yet tested: multi-module bundles, running the
+stored module, the localhost-shim variant. A historical wrangler-legacy bug
+class — _"CF_API_BASE_URL not implemented in file upload"_ [2], i.e. code
+paths silently hitting real Cloudflare — remains the reason to verify the
+untested paths before this appears in any README.
 
 ### `CF_API_BASE_URL` silently chooses the custody model
 
@@ -240,14 +237,15 @@ the control plane something to _do_ rather than merely display:
   — the console reads those from the bucket already.
 - Version-skew visibility: which cells are on which version, and which have been
   resident so long they are stale.
-- Paired with the hosted waker, the two together are an actual operations
-  product rather than a dashboard.
+- Deployment machinery makes the control plane an actual operations product
+  rather than a dashboard.
 
-**Metering note.** The waker also supplies the one natural billing unit this
-product has: **wake events are countable and correlate with fleet value**, and
-they flow through us by construction. A console alone has no meter — which is
-part of why "control-plane only" felt thin. ry's "as long as the pricing scales
-at load" is satisfiable on wakes (and/or cells under management), not on seats.
+**Metering note.** A console alone has no meter — part of why
+"control-plane only" felt thin. ry's "as long as the pricing scales at
+load" points at cells under management, not seats. History: an earlier
+draft made a hosted waker the natural meter (wake events flowing through
+us by construction); dead — the waker ships in the MIT engine, per-fleet
+and advisory ([[alarms]]), so no wake flows through the control plane.
 
 ## Consequences for v2 (inference)
 

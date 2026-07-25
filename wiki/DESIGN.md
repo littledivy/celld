@@ -1,53 +1,19 @@
 # Cells v2 — Design
 
-2026-07-16. Grounded in `wiki/` (sourced facts); candidates and scoring in
-`designs/`. This is the recommendation.
-
-> **Amendments — 2026-07-22–24.** The body below is the 2026-07-16 text. A week of
-> research has superseded parts of it; each is flagged inline at the relevant
-> section and detailed in the wiki page named. **This document has not yet been
-> rewritten to incorporate them.**
->
-> 1. **Single tenant** (ry). Deletes tenant-process/cgroup/seccomp, quotas,
->    spend caps, egress scoping, and most of § Abuse; retires the isolate
->    boundary from the risk register. Isolates are for density, not security. →
->    `wiki/product-shape.md`, principle #7 (rewritten).
-> 2. **Cost thesis corrected.** Idle is NOT our advantage — DO's idle is also
->    near-free. The wedge is **residency**: DO bills 128 MB × wall-clock
->    including time merely blocked on an LLM call (about $4.15 per resident cell
->    per month; roughly 9x on conservative assumptions). →
->    `wiki/do-cost-crossover.md`.
-> 3. **`linger` knob.** Sticky ownership pins idle cells to running nodes; a
->    release policy (∞ / 30-60s / 0) makes scale-to-zero possible and unifies
->    with shedding and deploys. → `wiki/idle-economics.md`.
-> 4. **Rebalance gap.** A new node absorbs no existing load until
->    load-publication + LRU shedding exist. → `wiki/adding-nodes.md`.
-> 5. **Region sharding.** Bucket-per-region with region-prefixed cell IDs is the
->    multi-region default; acquiring a cell outside its home bucket is a
->    correctness bug. → `wiki/global-topology.md`, `wiki/regional-pinning.md`.
-> 6. **Fiber API adopted verbatim**, and `stash()`'s synchronous-durability
->    contract costs us a bucket round-trip — unresolved. →
->    `wiki/durable-execution-fibers.md`.
-> 7. **Deploy tooling is now IN scope** (thin): wrangler via `CF_API_BASE_URL`,
->    bundles in the bucket, canary-by-population (red/green is impossible for
->    singletons). → `wiki/deployments.md`, principle #10 (amended).
-> 8. **Migration from existing DOs** is the adoption wedge; enumeration works,
->    `idFromName` is one-way, so lazy read-through is primary. →
->    `wiki/do-migration.md`.
-> 9. **Money §2 refined**: control-plane-only is now _forced_ by single-tenancy,
->    with the hosted waker as keystone and only natural billing meter. →
->    `wiki/product-shape.md`.
-> 10. **Runtime choice resolved.** The implementation embeds raw `rusty_v8`
->     directly, not `deno_core` or workerd. Real Wrangler bundles, Cloudflare
->     Agents, and the full Dactyl Worker now execute on this runtime. →
->     `wiki/runtime-choice.md`, `wiki/running-real-workers.md`.
+2026-07-16; rewritten 2026-07-25 to fold that week's amendments into present
+truth. Grounded in `wiki/` (sourced facts); candidates and scoring in
+`designs/`. This is the recommendation — and it is now partly built. The
+engine (`celld`, MIT) lives at `cells/` in this monorepo, embeds raw
+`rusty_v8`, and runs real Wrangler bundles, Cloudflare Agents, and the full
+Dactyl Worker ([[runtime-choice]], [[running-real-workers]]). Hibernation
+with wake-on-alarm is shipped and on by default ([[alarms]]).
 
 ## One sentence
 
 A single Rust binary (`celld`) that turns N stateless machines and one
 S3-compatible bucket into a fleet of addressable, exactly-once, durable JS/TS
-actors — the Durable Objects abstraction, self-hosted or hosted, with the bucket
-as the sole source of truth for both data and ownership.
+actors — the Durable Objects abstraction, self-hosted or partner-hosted, with
+the bucket as the sole source of truth for both data and ownership.
 
 ## Why this is important
 
@@ -55,15 +21,15 @@ as the sole source of truth for both data and ownership.
 converged on "one SQLite per entity, durable on object storage": Cloudflare DO,
 Fly Sprites, Rivet (wiki/competitors.md). Developers love the model. But the
 reference implementation is Cloudflare-only, and mid-2026 sentiment has turned:
-a 2/10 operability review ("never a system of record"), the June/Nov/ Dec 2025
-incident record, this week's DO outage, the "$34k in 8 days" billing story at
-307 points on HN, and a front-page "why we're moving off Durable Objects" exit
-post (wiki/durable-objects-reliability.md, wiki/agent-state-market.md).
+a 2/10 operability review ("never a system of record"), the June/Nov/Dec 2025
+incident record, the mid-July 2026 DO outage, the "$34k in 8 days" billing
+story at 307 points on HN, and a front-page "why we're moving off Durable
+Objects" exit post ([[durable-objects-reliability]], [[agent-state-market]]).
 Cloudflare's own escape hatch doesn't exist: workerd's DO storage is
 EXPERIMENTAL local-disk, no replication, no uniqueness (wiki/competitors.md).
 
 **Agents made the gap urgent.** A long-lived agent is a durable actor to the
-letter: identity, private memory, wake on schedule/webhook/ message, alive for
+letter: identity, private memory, wake on schedule/webhook/message, alive for
 months, idle 97% of the time. Demand is proven at freak scale — OpenClaw: 369k
 stars in 5 months, Mac mini shortages, a paid-hosting cottage industry in weeks
 — and the incumbent implementation is an always-on daemon whose security record
@@ -92,31 +58,50 @@ Full matrix in wiki/competitors.md.
 
 ## The design (candidate A; details in designs/design-a-runtime.md)
 
-Principles first (wiki/design-principles.md): the bucket is the only
-coordinator; nodes are cattle; every deleted mechanism is a mechanism you don't
-simulate; tiny in-cell surface, rich out-of-cell SDK; idle costs ~zero; legible
-failure over promised perfection.
+Principles first ([[design-principles]]): the bucket is the only coordinator;
+nodes are cattle; every deleted mechanism is a mechanism you don't simulate;
+tiny in-cell surface, rich out-of-cell SDK; idle costs ~zero; legible failure
+over promised perfection.
 
-- **Coordination = two object kinds, one pattern.** Per-NODE lease (CAS'd, TTL
-  30s, ~$0.43/node/mo) + per-CELL ownership record (CAS'd once per acquisition,
+Cost thesis: idle-cheapness is table stakes, not the wedge — DO's idle is also
+near-free. The wedge is **residency**: DO bills 128 MB × wall-clock including
+time merely blocked on an LLM call, about $4.15 per resident cell per month,
+roughly 9x at conservative assumptions ([[do-cost-crossover]]). The idle
+floor: zero bucket operations per idle cell (measured), plus O(1) per fleet
+per wake tick and a waker-lease GET per node per tick while any hibernated
+cell holds a pending alarm ([[idle-economics]], [[alarms]]).
+
+- **Coordination = two object kinds, one pattern.** Per-NODE lease (CAS'd;
+  the shipped default TTL is 10 s via `CELLS_TTL_MS` — ~$1.30/node-mo at S3
+  list, ~$0.43 at a 30 s TTL; the free-tier economics of the short TTL are
+  an open tension in [[design-principles]]) + per-CELL ownership record
+  (CAS'd once per acquisition,
   carries a fencing epoch). Liveness is derived, never gossiped. Per-cell lease
   renewal is banned: at 10k cells it's $4.3k/mo; per-node it's pennies
-  (wiki/object-storage-cas.md).
+  ([[object-storage-cas]]). Multi-region is bucket-per-region with
+  region-prefixed cell IDs; acquiring a cell outside its home bucket is a
+  correctness bug, not a slow path ([[global-topology]]). Open gap: sticky
+  ownership means a new node absorbs no existing load until load-publication
+  and shedding exist ([[adding-nodes]]).
 - **Fencing reaches the data path** (the SlateDB lesson): the epoch is in the
   LTX replica path, and litestream's own native lease guards the destination
   independently. A zombie's writes land dead at the bucket even if our lease
   logic is wrong. Correctness is anchored in S3, not in our code being right
   about time.
-- **Cell = V8 isolate (raw `rusty_v8`) + private SQLite.** Hibernation is eviction —
-  the only proven pattern; you cannot snapshot a live V8 heap
-  (wiki/isolate-multitenancy.md). Cells are pre-adapted: state lives in SQLite
-  by design, the heap is disposable. 10k sleeping cells/node = 10k SQLite files,
-  zero isolates; wake = snapshot context (<5ms) + open DB.
-- ~~**Tenant = OS process + cgroup + seccomp** — the industry floor; every
-  vendor treats the isolate boundary as one layer.~~ **Superseded 2026-07-22 by
-  single tenancy** (amendment 1): the tenant tier is deleted and isolates are
-  kept for density only. One reason to retain a process split regardless: stock
-  V8's 4GB-per-process pointer cage still bounds a single process.
+- **Cell = V8 isolate (raw `rusty_v8`) + private SQLite.** Hibernation is
+  eviction — the only proven pattern; you cannot snapshot a live V8 heap
+  ([[isolate-multitenancy]]). Cells are pre-adapted: state lives in SQLite by
+  design, the heap is disposable. Measured: ~3.32 MB marginal per resident
+  cell; hibernated RSS ~3.58 MB (eviction frees threads and the isolate, not
+  most RAM); density ceiling ~6k hibernated cells on an 8 GB node,
+  memory-bound. Wake p50 1.9 ms / p99 68 ms; 0.72 s restoring a 62 MB cell.
+- **Single tenant: isolates for density, not security** (ry, 2026-07-22). The
+  operator and the tenant are the same party, which deletes the tenant
+  process/cgroup/seccomp tier, per-tenant quotas, spend caps, and egress
+  scoping, and retires "the isolate is not a hard boundary" from the risk
+  register — isolate escape degrades to your own code reaching your own data.
+  One reason to retain a process split regardless: stock V8's 4GB-per-process
+  pointer cage still bounds a single process.
 - **In-cell API = exactly the Durable Objects class contract.** Not a
   cells-native API with a DO shim — the DO API IS the API: constructor(ctx,
   env), fetch/RPC, `ctx.storage` (KV + `sql.exec` + alarms), WebSocket
@@ -132,7 +117,22 @@ failure over promised perfection.
   db handle) lives in a separate extension namespace, x-amz-style; DO's
   PITR-bookmark API is fork's grafting point. Agent "computers" (fs, bash,
   tools) stay userland JS over SQLite — the just-bash thesis
-  (wiki/agent-tooling-signals.md). Workflows: userland library over alarms.
+  ([[agent-tooling-signals]]). Workflows: userland library over alarms; the
+  durable-execution fiber API is adopted verbatim, with `stash()`'s
+  synchronous-durability contract still unresolved
+  ([[durable-execution-fibers]]).
+- **Alarm wake — shipped 2026-07-25, on by default.** Alarms survive
+  hibernation: a durable wake entry commits with the cell's truth replication;
+  hibernation is replica-verified and fail-closed; a per-node heap wakes owned
+  cells; a boot scan plus SIGTERM drain covers restarts and deploys; and a
+  per-fleet advisory waker in the MIT engine covers orphaned and unowned
+  alarms — O(due) LIST per tick plus one lease GET per node per tick. Eviction
+  uses an explicit stay-resident threshold: alarms due within
+  `CELLS_ALARM_RESIDENT_MS` (default 1 h, from the measured break-even band)
+  keep the cell resident; later ones hibernate behind a wake entry. Fire-late
+  is legal, fire-early is not; delivery is at-least-once; alarm durability
+  inherits the fleet RPO — a declared divergence from DO's output-gate
+  durability ([[alarms]]).
 - **Runtime settled: raw `rusty_v8`.** The M2 comparison rejected both embedding
   workerd and adopting `deno_core`. celld owns module loading, the event loop,
   Durable Object gates, resets, timers, and Web-standard shims directly against
@@ -145,20 +145,26 @@ failure over promised perfection.
   it nearly free; DO cannot match it (30-day PITR, no fork). The single most
   demo-able agent feature.
 - **Complaint-driven defaults** (each maps to a sourced pain in
-  wiki/agent-state-market.md): hard spend caps on by default; hibernation
-  observable and testable; blob-pointer pattern documented; local dev = same
-  binary + `file://` store backend passing the same conformance suite (no silent
-  dev/prod divergence; also the answer to MinIO-community's death);
-  default-private networking with egress allowlists.
+  [[agent-state-market]]): hibernation observable and testable; blob-pointer
+  pattern documented; local dev = same binary + `file://` store backend passing
+  the same conformance suite (no silent dev/prod divergence; also the answer to
+  MinIO-community's death); default-private networking. Spend caps and egress
+  allowlists survive as operator equipment, not per-tenant enforcement (single
+  tenancy).
 - **DST is the product's credibility**: sans-IO lifecycle state machines over a
-  CAS-KV trait; simulator injects 412/409 races, ABA ETags, clock skew, torn
-  leases, crash-at-every-await. Public harness, seeds in bug reports, "10^9
-  simulated handoffs" in the README. The trust story a status page can't answer
-  (wiki/deterministic-sim-testing.md).
+  CAS-KV trait; the simulator injects 412/409 races, ABA ETags, clock skew,
+  torn leases, crash-at-every-await. The falsification corpus stays private
+  while the engine stays public (principle #14); what ships is reproducible
+  evidence — seeds, step counts, "300k schedules, zero violations" — the trust
+  story a status page can't answer ([[deterministic-sim-testing]]).
 
 What v1 had that v2 deletes: cluster_membership, heartbeat_service,
 peer_manager, consistent_hash, per-cell litestream processes, Host-header
-tenancy, static file serving (wiki/cells-v1-lessons.md).
+tenancy, static file serving ([[cells-v1-lessons]]).
+
+History: the 2026-07-16 text mandated a tenant OS-process/cgroup/seccomp tier
+(deleted by single tenancy) and claimed 10k disk-bound sleeping cells per node
+(measured ~6k, memory-bound).
 
 ## Cold start: the product metric
 
@@ -173,28 +179,32 @@ tiers overwhelmingly common:
 | cool | unowned, small DB in bucket    | < 150ms Standard / < 50ms Express-class | lease CAS (~25ms) + LTX restore (~dozen parallel GETs) + spawn       |
 | cold | unowned, large DB              | bounded by pages touched, not DB size   | lazy-page mode (below)                                               |
 
+Measured (REMEASURE-2026-07-24): wake p50 1.9 ms / p99 68 ms; 57 ms with LTX
+restore; 0.72 s at 62 MB.
+
 Mechanisms, in priority order:
 
-1. **Sticky ownership makes warm the common case.** Ownership moves only on node
-   death or pressure, never per-request. A sleeping fleet is 10k warm cells per
-   node, not 10k cool ones. v1 measured ~100ms cold starts; v2's warm path
-   removes the bucket from the loop entirely.
-   > **Amended 2026-07-22.** This table has a latency column and no idle-cost
-   > column, and stickiness has an unwritten price: **idle cells pin running
-   > nodes** — dense, not scale-to-zero. Make it the `linger` policy (∞ sticky /
-   > 30-60s / 0 = zero idle footprint, deployable on Cloud Run). Note the
-   > competitive twist: `linger=0` competes where DO is _free_, while sticky
-   > residency competes where DO charges $4.15/cell/mo — so the sticky default
-   > is competitively correct, not merely latency-correct. →
-   > `wiki/idle-economics.md`, `wiki/do-cost-crossover.md`.
-2. **Alarm pre-warm: the scheduler knows the future.** Due alarms are visible in
-   advance — restore BEFORE the deadline fires. For the ambient-agent workload
-   (cron/heartbeat wakes dominate), scheduled wakes have effectively zero
-   perceived cold start. (2026-07-25: the wake index this reads is real —
-   [[alarms]]; pre-warm itself is a waker scheduling choice, not yet done.)
+1. **Sticky ownership makes warm the common case.** Ownership moves only on
+   node death or pressure, never per-request. A sleeping fleet is thousands of
+   warm cells per node, not cool ones. v1 measured ~100ms cold starts; v2's
+   warm path removes the bucket from the loop entirely. Stickiness has a
+   price — idle cells pin running nodes — so residency is the `linger` policy
+   (∞ sticky / 30-60s / 0 = zero idle footprint, deployable on Cloud Run).
+   `linger=0` is viable even for alarm-driven cells: the fleet waker covers
+   unowned alarms ([[alarms]]). The competitive twist: `linger=0` competes
+   where DO is _free_, while sticky residency competes where DO charges
+   ~$4.15/cell-mo — the sticky default is competitively correct, not merely
+   latency-correct ([[idle-economics]], [[do-cost-crossover]]).
+2. **Alarm pre-warm: the scheduler knows the future.** Due alarms are visible
+   in advance in the wake index, which is real and shipped ([[alarms]]);
+   restoring BEFORE the deadline is a waker scheduling choice, not yet
+   implemented. Early wake is legal because activation is not firing — the
+   cell's own scheduler enforces the deadline. For the ambient-agent workload
+   (cron/heartbeat wakes dominate), this makes scheduled wakes effectively
+   free of perceived cold start.
 3. **WS hibernation hides wakes**: connections stay open in the gateway while
    the isolate is evicted (the DO pattern, part of the API contract); the
-   reconnect storm after node death is demand- paced by design — cells
+   reconnect storm after node death is demand-paced by design — cells
    reactivate on first request/alarm, never in a takeover herd.
 4. **Lazy-page activation for big DBs**: a Rust SQLite VFS in the host reading
    the LTX page index — serve the first queries from bucket pages while
@@ -206,9 +216,8 @@ Mechanisms, in priority order:
    Express-One-Zone/Tigris-class storage (~5ms GETs, $0.03/M), snapshots on
    Standard — cold-start SLA becomes a PAID feature without forking the
    architecture (wiki/object-storage-cas.md latency table).
-6. V8 boilerplate: shared startup snapshot + code cache per tenant (<5ms context
-   creation, wiki/isolate-multitenancy.md); pre-forked tenant process template
-   so tenant-process spawn is off the critical path.
+6. V8 boilerplate: shared startup snapshot + per-deployment code cache (<5ms
+   context creation, [[isolate-multitenancy]]).
 
 Anti-goal: we do not chase Workers' ~0ms edge cold starts. Cells are identities,
 not CDN functions; 5ms warm / 150ms cool with an honest table beats an
@@ -216,12 +225,10 @@ asterisked zero.
 
 ## Abuse: what the runtime can and cannot fix
 
-> **Superseded 2026-07-22 — largely moot under single tenancy.** The operator
-> and the tenant are now the same party, so per-tenant defenses (quotas, spend
-> caps, egress allowlists, cordons) are not our problem. What survives: this
-> section's _governing fact_ about fraud, which is why we do not sell compute
-> (principle #11) and why the control plane holds no execution. →
-> `wiki/product-shape.md`.
+Under single tenancy (principle #7) the operator and the tenant are the same
+party, so per-tenant defenses are not our problem to enforce — everything
+below is equipment celld ships for operators who choose the multi-tenant
+fight ([[product-shape]]).
 
 **The governing fact (Deploy scar tissue, ry 2026-07-16): the worst abuse
 problem in selling compute is not technical, it is FRAUD** — stolen credit cards
@@ -230,10 +237,8 @@ chargebacks, and the abuse team you are forced to become. No egress allowlist or
 CPU meter touches that problem; it is a property of being the MERCHANT. The only
 real fixes are heavy identity friction, sales-gated provisioning, or not being
 the merchant at all. This is a primary input to the GTM decision below (we do
-not operate self-serve hosted compute), and it demotes this section from "our
-moat" to "equipment we ship": celld's multi-tenant defenses exist so that
-OPERATORS — self-hosting platforms and hosting partners who choose the fraud
-fight — can survive it. With that frame, the technical posture:
+not operate self-serve hosted compute). With that frame, the technical
+posture:
 
 Free compute tiers die by mining, proxying, spam egress, and phishing hosting.
 The design is unusually well-positioned IF the defaults are right, because
@@ -259,7 +264,8 @@ several standard abuse vectors are structurally absent:
   budgets enforced node-side BEFORE the bucket is touched. The same spend-cap
   machinery that protects customers from the $34k alarm loop protects US from
   being the victim of it: free tier gets minimum alarm intervals and daily
-  CPU/alarm budgets that hard-stop, not bill.
+  CPU/alarm-frequency budgets that hard-stop, not bill (planned — not yet
+  enforced).
 - **Inbound economic DoS**: cells are default-private (auth token per cell
   unless explicitly exposed) + per-cell rate limits + spend caps — a firehose
   pointed at a victim's cell hits a cap, not an invoice.
@@ -290,8 +296,10 @@ Sequenced wedges, cheapest first, each riding a current wave:
    a config change and the code stays portable back. "Moving off Durable
    Objects" is front-page material NOW; be the answer to the post — and the
    Agents SDK ecosystem (732k dl/wk) potentially runs self-hosted, unmodified.
-   Positioning line: S3-compatible changed object storage; this is the same move
-   for stateful compute.
+   Positioning line: S3-compatible changed object storage; this is the same
+   move for stateful compute. Migration mechanics: enumeration works but
+   `idFromName` is one-way, so lazy read-through is the primary path
+   ([[do-migration]]).
 3. **Fork/PITR demos** — checkpoint an agent, fork it, run two futures, diff
    outcomes. Nobody else can show this.
 4. **One flagship demo: cell-drives-sandbox** — a durable agent whose SELF is a
@@ -313,7 +321,9 @@ cards, card testing, chargebacks, the permanent fraud/abuse team — and that
 business is not being rebuilt here. Every revenue path below is software or
 services revenue on OTHER people's infrastructure. This supersedes the earlier
 hosted-tier plan; it also deletes most of the ops burden and the entire fraud
-surface from the project. What remains:
+surface from the project. Single tenancy (principle #7) later made this
+structural rather than chosen: hosting cells would BE multi-tenancy, so
+control-plane-only is forced (principle #11). What remains:
 
 1. **The artifact, as OSS (primary).** M0-M3 never depended on a hosted tier.
    The goal that survives every business scenario is: the open DO implementation
@@ -345,7 +355,7 @@ surface from the project. What remains:
    analogy fails precisely here: Temporal has NO public ingress (server talks
    only to customers' authenticated SDKs). The gateway also violated principle
    #4 ("the stateless tier is not our problem; the client SDK is the ingress
-   story"): cell-as-public- URL is a Cloudflare-ism — DO needs public routing
+   story"): cell-as-public-URL is a Cloudflare-ism — DO needs public routing
    because on their platform Workers ARE the web tier. Our customer has a web
    tier by premise: webhooks land on THEIR /api/webhook and become SDK calls;
    browser WebSockets pass through THEIR app via an npm middleware
@@ -372,10 +382,10 @@ surface from the project. What remains:
    guaranteed-conformant CAS coordination (leases, fencing — the bucket here is
    the consensus layer, not passive bytes), per-cell PITR and forking,
    server-side compaction and retention (offloaded from customer nodes),
-   continuous restore drills with SIGNED attestation, hot-tier placement for the
-   cold-start SLA, upcoming-wake indexes. Two disciplines keep it from decaying
+   continuous restore drills with SIGNED attestation, hot-tier placement for
+   the cold-start SLA. Two disciplines keep it from decaying
    into actual resale: (a) NO DATA-PATH PROXY — we vend scoped credentials to
-   provider buckets we own (Tigris/R2/ Express-class under negotiated rates);
+   provider buckets we own (Tigris/R2/Express-class under negotiated rates);
    nodes talk straight to the provider, our services run out-of-band
    (compaction, drills, metering) — zero middleman latency/bandwidth COGS; (b)
    if the storage-services layer ever stalls at "tokens + markup," kill the SKU
@@ -383,8 +393,7 @@ surface from the project. What remains:
    honest fallback.
 
    What holding the bucket unlocks: **zero-setup onboarding**
-   (`celld
-   --token XYZ`, no AWS account, no IAM wrangling, no CAS-conformance
+   (`celld --token XYZ`, no AWS account, no IAM wrangling, no CAS-conformance
    anxiety — kills BYO-bucket's #1 friction, and free dev buckets replace the
    dead MinIO local-dev story); **the console becomes native** (no credential
    handshake — designs/console.md's biggest open question disappears for managed
@@ -415,7 +424,7 @@ surface from the project. What remains:
    (you must run Postgres/FDB for state) is our managed half. Isolation caveat,
    segment-aligned: embedded mode runs YOUR code in YOUR process — no isolate
    boundary needed; dedicated celld nodes are the graduation path for
-   isolation/density/ third-party code. Same bucket protocol, DO API, and
+   isolation/density/third-party code. Same bucket protocol, DO API, and
    console in both modes. The segmented ladder: OSS free (laptop/VPS, any
    bucket) → embedded mode + CMCP state (the volume product: attach,
    don't provision) → dedicated celld self-run or BYOC-MANAGED (one-click into
@@ -470,12 +479,11 @@ firm up with real quotes at M4):
 
 1. **Residency-vs-churn crossover: paging is an optimization, never a cost.** An
    awake 20MB isolate costs ~$0.0001/hr in RAM. A warm wake costs ~5ms of
-   CPU (~$0.00000005). A cool wake costs ~a dozen bucket GETs. The eviction
-   policy keeps a cell resident whenever expected-wake-interval makes residency
-   cheaper than churn (2026-07-25: implemented as an explicit threshold, not
-   an LRU — alarms due within CELLS_ALARM_RESIDENT_MS (default 1 h, the
-   measured break-even band) stay resident, later ones hibernate behind a
-   wake entry, [[alarms]]). Therefore per-cell COGS ≤ min(full residency, churn) — and
+   CPU (~$0.00000005). A cool wake costs ~a dozen bucket GETs. Eviction is an
+   explicit stay-resident threshold, not an LRU: a cell whose next alarm is
+   due within `CELLS_ALARM_RESIDENT_MS` (default 1 h, the measured break-even
+   band) stays resident; later ones hibernate behind a durable wake entry
+   ([[alarms]]). Therefore per-cell COGS ≤ min(full residency, churn) — and
    full residency is already tiny: a cell awake 24/7 at 20MB is ~$0.07/mo of
    RAM. Thrash is not a cost failure mode; forced-activation storms (an attacker
    waking many distinct cold cells) are an abuse vector, handled by activation
@@ -497,11 +505,10 @@ firm up with real quotes at M4):
    S3 supported when compute is co-located. Adaptive sync cadence (hot 1s,
    backoff when quiet) is a COGS feature, not a nicety.
 
-Worked personas (COGS per cell-month, estimates): ambient agent (48 wakes/day ×
-30s, warm) ≈ $0.001-0.01 (true again since 2026-07-25 — under the resident-
-only scheduler this persona was pinned resident 24/7 at 4-40x this figure;
-with alarm wake it hibernates between wakes, [[alarms]]). Session/chat cell (awake 8h/day, 30MB, light CPU) ≈
-$0.03-0.10. Hot cell (24/7, 128MB, 5% CPU duty) ≈ $1-2.50 — vs
+Worked personas (COGS per cell-month, estimates): ambient agent (48 wakes/day
+× 30s, warm) ≈ $0.001-0.01 — true under alarm wake, which hibernates the cell
+between wakes ([[alarms]]). Session/chat cell (awake 8h/day, 30MB, light CPU)
+≈ $0.03-0.10. Hot cell (24/7, 128MB, 5% CPU duty) ≈ $1-2.50 — vs
 DO's duration price alone for the same residency, ~$4/mo ($12.50/M GB-s ⇒
 $0.045/GB-hr), i.e. 10-25x price/COGS headroom even matching Cloudflare's hated
 pricing. Reference points: our awake-cell-hour floor at 2-5k awake cells/node on
@@ -534,6 +541,13 @@ milestone anymore; the enterprise-support motion starts only when inbound exists
 (kill criteria still apply). Cell-drives-sandbox resale margin noted as partner
 optionality, NOT scope.
 
+History: a mid-July 2026 framing made a "hosted waker" the control plane's
+keystone and its only natural billing meter; the waker shipped 2026-07-25 as a
+per-fleet advisory role inside the MIT engine — not hosted, not a meter. And
+the ambient-agent persona figure above was 4-40x understated while the old
+scheduler pinned alarm-bearing cells resident; alarm wake made it true again
+([[alarms]]).
+
 ## How agents build it (and why this project especially)
 
 This design is unusually agent-buildable, by construction:
@@ -543,11 +557,11 @@ This design is unusually agent-buildable, by construction:
   millions of steps/second with deterministic repro (seed in every failure). The
   DST harness IS the agent feedback loop — the same property that makes it
   trustworthy makes it cheap to build.
-- **Crate boundaries = task boundaries**: `store` (CAS trait, S3 + file impls,
-  conformance suite), `core` (lifecycle), `sim`, `host` (raw `rusty_v8`), `gateway`,
-  `celld`, `sdk` (TS), `cli`. Each independently verifiable; agents work in
-  parallel without contention; the human reviews two things — state-machine
-  transitions and public API surface.
+- **Crate boundaries = task boundaries**: `store` (CAS trait, S3 + file
+  impls, conformance suite), `core` (lifecycle), `sim`, `host` (raw
+  `rusty_v8`), `gateway`, `celld`, `sdk` (TS), `cli`. Each independently
+  verifiable; agents work in parallel without contention; the human reviews
+  two things — state-machine transitions and public API surface.
 - **The wiki is the shared memory** (this directory): agents load wiki pages as
   context instead of re-deriving decisions; contradictions get filed, not
   re-litigated. CLAUDE.md carries the scope contract so every session enforces
@@ -562,9 +576,10 @@ This design is unusually agent-buildable, by construction:
   (the already-simulated logic bound to real S3) + TS SDK + fork CLI → M4 DO-API
   conformance (cloudflare/agents + partyserver suites green) +
   cell-drives-sandbox demo + operator equipment (quotas, caps, metering hooks).
-  No hosted-tier milestone exists (see money section). M0-M1 are weeks, not
-  months; the schedule risk concentrates in M2's runtime work, not distributed
-  systems.
+  No hosted-tier milestone exists (see money section). The schedule risk
+  concentrated in M2's runtime work, which has since landed: raw `rusty_v8`
+  runs real Workers, and alarm wake through the fleet waker is merged and
+  default-on ([[runtime-choice]], [[alarms]]).
 
 ## How it does not become a sprawling nightmare
 
@@ -576,16 +591,18 @@ aspirationally:
    except CAS on the bucket. This single rule deletes membership, gossip,
    hashing, failure detectors — and caps the simulator's surface forever.
 2. **The NEVER list, in CLAUDE.md, enforced by every agent session**: no
-   stateless request tier, no static hosting, no deploy/build pipeline, no
+   stateless request tier, no static hosting, no build system or CI, no
    autoscaler, no service mesh, no npm-compat-in-cell, no consumer
-   channels/integrations. New in-cell APIs require a design-doc amendment, not a
-   PR.
+   channels/integrations. (Thin deploy tooling IS in scope — wrangler via
+   `CF_API_BASE_URL`, bundles in the bucket, canary-by-population;
+   [[deployments]], principle #10.) New in-cell APIs require a design-doc
+   amendment, not a PR.
 3. **Numbers, not vibes**: core (everything except tests/sim) ≤ 15k LoC Rust —
    v1 spent 9.5k and didn't ship; the frozen in-cell API fits on one page; two
    coordination object kinds, ever.
 4. **GTM decided before code** (the v1 failure, inverted): standalone OSS +
-   hosted BYO-bucket, decoupled from Deno Deploy. Written here, not revisited
-   per-feature.
+   managed state plane (CMCP), decoupled from Deno Deploy. Written here, not
+   revisited per-feature.
 5. **Kill criteria with teeth** (designs/comparison.md): no external adoption
    signal by end of M4 → archive, wiki intact. Litestream's restore-issue
    cluster still bleeding at M2 → hold at M1 (library + adapters remain useful
@@ -608,9 +625,9 @@ aspirationally:
 3. Category monetization stays thin — mitigated by near-zero cost structure and
    pre-committed kill criteria; this is an adoption play with revenue
    optionality, and is honest about it.
-4. V8 patch treadmill + isolate security for a hosted free tier — tenant-process
-   floor from day one; cordons later; QuickJS/Wasm corner documented as a
-   swappable host if ever needed.
+4. V8 patch treadmill — automated bump toil. Single tenancy retired
+   isolate-escape from the risk register; hardening belongs to operators who
+   choose multi-tenancy, using our equipment.
 5. Founder attention — the same risk that ended v1. The agent-built methodology
    is the mitigation, and M0-M1 are sized to prove or disprove it within weeks.
 

@@ -1,16 +1,15 @@
 # Dev environment + handoff (the road-crib box, build loop, where to pick up)
 
-> **2026-07-25 — monorepo.** The engine lives at `cells/` in this repo now
-> (`raw/cells-monorepo-design.md`); `~/src/cells` and `denoland/cells` are
-> frozen historical checkouts. `deno task test:private` and the release gate
-> build the in-repo engine; `CELLS_REPO` exists only for out-of-tree tests.
-
-**Summary.** ry, 2026-07-24: the celld runtime is developed locally
-(`~/src/cells`) but **built and run on `road-crib.exe.xyz`** — local rustc
-1.94 can't build the aws crates (needs 1.94.1+); the box has 1.97.1. This page
-records the box, the edit→build→test loop, what's deployed, and the current
-worker-compat example state, so the next session can resume without re-deriving
-any of it.
+**Summary.** The engine lives at `cells/` in this monorepo
+(`raw/cells-monorepo-design.md`): `deno task test:private` and the release
+gate build the in-repo engine, and `CELLS_REPO` exists only for out-of-tree
+tests. celld is edited here but **built and run on `road-crib.exe.xyz`** —
+local rustc 1.94 can't build the aws crates (needs 1.94.1+); the box has
+1.97.1. This page records the box, the edit→build→test loop, what's deployed,
+and the current worker-compat example state, so the next session can resume
+without re-deriving any of it. History: until 2026-07-25 the engine was the
+standalone `denoland/cells` repo at `~/src/cells`; that checkout is deleted
+and the repo frozen, imported here with full history.
 
 **Runtime decision:** celld embeds **raw `rusty_v8` directly, not
 `deno_core`**. This is deliberate: owning the V8 integration and event loop
@@ -28,12 +27,13 @@ bitrot and avoids publishing the private testing and research layout.
 - **Orient before broad changes:** read [[index]], then the relevant topic
   pages, then the most recent entries in [[log]]. The log records the latest
   measurements, regressions, and decisions that may supersede older prose.
-- **Preserve the repository boundary:** `~/src/cells` is the public runtime.
-  Workerd-derived conformance tests, the deterministic simulator, internal
-  research, raw sources, and authored project writing live in
-  `~/src/celld.dev`. The public runtime must remain independently buildable and
-  testable; it may expose a narrow injection point for private tests, but must
-  not copy the private corpus back into the public tree.
+- **Preserve the repository boundary:** `cells/` is the public engine tree
+  (exported at release). Workerd-derived conformance tests, the deterministic
+  simulator, internal research, raw sources, and authored project writing live
+  outside it in this repo — tests for cells live in `tests/` and never move
+  (root AGENTS.md carries the monorepo contract). The public tree must remain
+  independently buildable and testable; it may expose a narrow injection point
+  for private tests, but must not copy the private corpus back in.
 - **Protect established fast paths:** exceptional semantics pay their own
   costs. Buffered responses and unsignaled requests must not acquire
   streaming/cancellation-only allocations, channels, tasks, registries, or
@@ -61,7 +61,7 @@ bitrot and avoids publishing the private testing and research layout.
 
 ## Edit → build → test loop
 
-1. Edit locally in `~/src/cells/crates/celld/src/`.
+1. Edit locally in `cells/crates/celld/src/`.
 2. Sync the changed paths to `road-crib.exe.xyz:~/cells-v2/` (include the
    workspace `Cargo.toml` and `Cargo.lock` when dependencies change).
 3. Build on box: `ssh road-crib.exe.xyz 'cd ~/cells-v2 && ~/.cargo/bin/cargo
@@ -126,12 +126,12 @@ test instance is a manual MinIO upload, so a later pass must prove the same
 behavior from control-plane-produced metadata.
 
 **R2 bindings are deliberately not implemented** ([[scope-beyond-do]]: out,
-definitively). A filesystem-backed shim previously served Dactyl's `get`,
-`head`, `put`, and `delete`; it was removed 2026-07-24 because node-local
-durable-looking storage contradicts the bucket-as-authority model. Declared
-`r2_buckets` bindings still load but every method throws. Dactyl's R2 paths
-(image storage from the tool loop) now fail loudly instead of working
-node-locally; re-verify which Dactyl features this takes down.
+definitively). Declared `r2_buckets` bindings load but every method throws —
+the earlier filesystem-backed shim that served Dactyl's `get`/`head`/`put`/
+`delete` was removed because node-local durable-looking storage contradicts
+the bucket-as-authority model. Dactyl's R2 paths (image storage from the tool
+loop) fail loudly instead of working node-locally; re-verify which Dactyl
+features this takes down.
 
 **Streaming is proven end to end.** Outbound `fetch()` resolves after headers,
 its host body is exposed through the deno3 `ReadableStream` implementation,
@@ -155,7 +155,7 @@ failed Litestream restore now fails closed instead of opening an empty
 database. A same-node restart advanced the tested cells through fresh epochs
 and restored project state.
 
-**Alarm wake (2026-07-25)** is on by default (`CELLS_ALARM_WAKE=off|shadow`
+**Alarm wake** is on by default (`CELLS_ALARM_WAKE=off|shadow`
 to opt out/observe): alarm-bearing cells hibernate behind durable
 `wake/<minute>/<cell>` entries and wake via owner heap, boot scan, or the
 per-fleet waker ([[alarms]]). Knobs: `CELLS_ALARM_RESIDENT_MS` (stay-resident
@@ -193,7 +193,8 @@ Cells-specific algorithms and the Cells event loop.
 
 ## Sources
 
-State captured 2026-07-24 from `road-crib`. Cross-ref [[running-real-workers]]
+Box state captured 2026-07-24 from `road-crib`; monorepo layout 2026-07-25.
+Cross-ref [[running-real-workers]]
 (the compat work), [[replication-density]], [[worker-do-dispatch]],
 [[websocket-hibernation]]. Box artifacts: `~/cells-v2` (synced source),
 `~/bin/{litestream,mc,minio}`, `~/*.sh` (tests), `deploy/*` in MinIO.

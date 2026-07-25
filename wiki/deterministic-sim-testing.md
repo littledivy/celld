@@ -44,12 +44,13 @@ credibility (the FoundationDB effect).
 ## Position (inference)
 
 - **Architecture requirement, day one**: coordination core = pure state machines
-  (per-cell lifecycle: inactive → acquiring → restoring → active → draining;
-  per-node: lease renewal, takeover; since 2026-07-24 also hibernation,
-  alarm truth with replication lag, wake entries, and uncoordinated wakers —
-  see p0f and [[alarms]]) over traits for clock, CAS-store,
-  cell-runtime events. Production impl = tokio + real S3. Sim impl = in-memory
-  CAS store with injectable latency, 412/409 races, stale ETags, clock skew,
+  (per-cell lifecycle: inactive → acquiring → restoring → active → draining,
+  plus hibernation, alarm truth with replication lag, and wake entries;
+  per-node: lease renewal, takeover, and uncoordinated wakers — all modelled
+  in the p0f simulator, tests/p0/p0f, [[alarms]]) over traits for clock,
+  CAS-store, cell-runtime events. Production impl = tokio + real S3. Sim
+  impl = in-memory CAS store with injectable latency, 412/409 races, stale
+  ETags, clock skew,
   torn leases, node crashes at every await point.
 - Framework: Polar-Signals-style hand-rolled state-machine harness (the sim
   surface is small — ONE external interface) over adopting turmoil/madsim

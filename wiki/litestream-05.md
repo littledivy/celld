@@ -1,17 +1,18 @@
-# Litestream 0.5
+# Litestream 0.5.x: LTX, leases, VFS (state as of July 2026)
 
-> **MEASURED CORRECTION 2026-07-23 (`p0/P0C-FENCING.md`)**: the native S3 lease
-> shipped in v0.5.8 is **not wired into the `replicate` daemon** as of v0.5.15.
-> `NewLeaser()` is called only from its own test file; there is no config key.
-> Any design that treats it as a second fencing layer is relying on code that
-> never runs..x: LTX, leases, VFS (state as of July 2026)
-
-**Summary.** Litestream's 0.5.x line (latest v0.5.14, 2026-07-06) changes the
-build-vs-buy math for Cells v2. Shipped and relevant: LTX format with compaction
-(fast PITR + forking), wildcard/directory multi-DB replication from one process,
-native S3 CAS leases (single-replicator fencing), read VFS. Caveats that matter:
-VFS WRITE mode is experimental with open correctness bugs; the restore path has
-a cluster of open data-loss/TOCTOU issues under active hardening; the whole
+**Summary.** Litestream's 0.5.x line changes the build-vs-buy math for Cells
+v2. Shipped and relevant: LTX format with compaction (fast PITR + forking),
+wildcard/directory multi-DB replication from one process, read VFS. celld
+pins **v0.5.15** (git 4e3f0c0), bundled and launched under celld's own
+supervisor (`cells/crates/celld/src/replication.rs`,
+`litestream-release.env`). Caveats that matter: the native S3 lease is dead
+code — **not wired into the `replicate` daemon** as of v0.5.15
+(`NewLeaser()` is called only from its own test file, no config key exists;
+measured, `p0/P0C-FENCING.md`), so no design may treat it as a second
+fencing layer; VFS WRITE mode is experimental with open correctness bugs;
+the restore path has a cluster of open data-loss/TOCTOU issues under active
+hardening; on macOS the live-sync loop does not track WAL frames during a
+db's life, so celld hibernation fails closed there (below); and the whole
 thing is a Go sidecar — no mature embeddable Rust equivalent exists
 ([[object-storage-cas]] surveys alternatives).
 
@@ -24,12 +25,15 @@ thing is a Go sidecar — no mature embeddable Rust equivalent exists
   restore-from-0.3.x + runtime register/unregister. v0.5.9: follow mode
   (continuous restore), If-Match leasing. v0.5.10: post-restore integrity
   validation, VFS on PyPI/npm/RubyGems, idle CPU 0.7%→0.1%. v0.5.11: nightly
-  soak CI. v0.5.14 (2026-07-06): S3 storage classes, compaction resumption. [1]
+  soak CI. v0.5.14 (2026-07-06): S3 storage classes, compaction resumption.
+  v0.5.15 (git 4e3f0c0): the directory-watch + IPC-socket dynamic-membership
+  combination [[replication-density]] depends on; our pin. [1]
 - Lease design (verified from s3/leaser.go): single `lock.json`, TTL 30s,
   {generation, expires_at, owner}; acquire If-None-Match:* or If-Match takeover;
   generation = fencing counter; renew If-Match (412 ⇒ fenced); NO clock-skew
   compensation; renewal loop still a pending PR. Details in
-  [[object-storage-cas]]. [2]
+  [[object-storage-cas]]. But (summary above): none of this is reachable from
+  the `replicate` daemon as of v0.5.15 — dead code. [2]
 - LTX format: Apache-2.0 spec+Go lib (superfly/ltx). 100-byte header (page size,
   DB size, TXID range, timestamp, pre-apply CRC-64-ISO), page blocks, 24-byte
   trailer; TXID ranges → LSM-style compaction levels; snapshot = TXID 1. README
@@ -49,6 +53,15 @@ thing is a Go sidecar — no mature embeddable Rust equivalent exists
   dir fsync), #1310 (silent wedge on full disk), #1198/#1199, #1332, #1333. VFS
   write bugs: #1018 (buffer race → EOF), #1271 (FileSize race → malformed
   image). [5]
+- **macOS live-sync defect (open, known issue, found 2026-07-24)**: on macOS
+  the sync loop does not track WAL frames during a db's life (txid frozen,
+  periodic fstat errors); data reaches the bucket only in the shutdown
+  flush, which the unregister error can kill — leaving no replica. celld
+  therefore **fails hibernation closed on macOS**: the replica presence
+  check (`epoch_replicated`) refuses to delete local files when the bucket
+  holds nothing for the epoch. Linux is unaffected (its "ensure wal exists"
+  unregister error is the benign unlink-first handoff). Measured, alarm-wake
+  e2e harness.
 - Ben Johnson frames PITR + DB forking as primitives for AI agents. [6]
 - DO's storage layer is litestream-inspired (WAL to object storage, 16MB/10s
   batches; PITR 30 days). [7]
@@ -56,9 +69,9 @@ thing is a Go sidecar — no mature embeddable Rust equivalent exists
 ## Position (inference)
 
 - **Adopt**: LTX as the on-bucket format (spec is open, small, and becoming an
-  ecosystem standard); litestream binary per NODE with directory replication for
-  v2's write path; litestream leases as defense-in-depth under our own per-node
-  lease layer.
+  ecosystem standard); litestream binary per NODE with directory replication
+  for v2's write path. Fencing is entirely our per-node lease + epoch layer —
+  the litestream lease cannot serve as defense-in-depth while it is unwired.
 - **Do not adopt yet**: VFS write mode (open correctness bugs) — cells write to
   local SQLite, litestream replicates; hydrate-style instant activation can come
   later via read VFS or our own LTX reader.

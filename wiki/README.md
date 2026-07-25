@@ -1,15 +1,16 @@
-[![CI](https://github.com/denoland/cells/actions/workflows/ci.yml/badge.svg)](https://github.com/denoland/cells/actions/workflows/ci.yml)
+[![Private release gate](https://github.com/denoland/celld.dev/actions/workflows/release-edge.yml/badge.svg)](https://github.com/denoland/celld.dev/actions/workflows/release-edge.yml)
 
 # Cells
 
 **A self-hosted Durable Objects implementation, built around one Rust binary
 and an S3-compatible bucket.**
 
-> **Status: active prototype, not yet released.** The v2 runtime executes real
-> Wrangler bundles and implements a substantial Durable Objects surface. The
-> remaining correctness, compatibility, packaging, and migration gates are
-> tracked in [`PLAN.md`](PLAN.md). The archived v1 implementation remains in
-> the public Cells repository.
+> **Status: active prototype, not yet publicly released.** The engine lives
+> at `cells/` in this monorepo (MIT; `denoland/cells` is frozen — export
+> design in `raw/cells-monorepo-design.md`). It executes real Wrangler
+> bundles and implements a substantial Durable Objects surface; remaining
+> gates are tracked in [`PLAN.md`](PLAN.md) and
+> [`cmcp-roadmap.md`](cmcp-roadmap.md).
 
 Each cell is a uniquely addressed JS/TS isolate with its own private SQLite
 database, replicated to object storage. Cells hibernate when idle and wake on
@@ -24,19 +25,20 @@ membership list, routing table, ownership authority, and replication target.
 
 The prototype embeds raw `rusty_v8`, runs unmodified Wrangler uploads, and has
 been exercised with Cloudflare Agents and the full Dactyl Worker. Working paths
-include per-object SQLite storage, alarms, on-demand activation, multi-node
-routing, Litestream restore, hibernatable WebSockets, streaming responses,
-`waitUntil`, Web Crypto, and Workers AI bindings. R2 binding emulation is
-deliberately out of scope ([[scope-beyond-do]]); declared bindings load but
-throw on use.
+include per-object SQLite storage, alarms — including wake-from-hibernation
+via the durable bucket index and per-fleet waker ([[alarms]]) — on-demand
+activation, multi-node routing, Litestream restore, hibernatable WebSockets,
+streaming responses, `waitUntil`, Web Crypto, and Workers AI bindings. R2
+binding emulation is deliberately out of scope ([[scope-beyond-do]]);
+declared bindings load but throw on use.
 
 `cargo test` currently includes ports of Workerd's ActorCache and ActorSqlite
 storage semantics. `cargo build` and `cargo test` pass on the pinned toolchain.
 
-This is not yet a production release. The deterministic ownership simulator,
-bucket conformance command, complete compatibility suite, migration tooling,
-installable static binary, and published multi-region measurements remain
-unfinished. See [`dev-environment.md`](dev-environment.md) for the current
+This is not yet a production release. The deterministic simulator, the
+conformance corpus, the installable static binary, and the release train
+exist; migration tooling, the public repo export, and published
+multi-region measurements remain unfinished. See [`dev-environment.md`](dev-environment.md) for the current
 handoff and [`running-real-workers.md`](running-real-workers.md)
 for the compatibility evidence.
 
@@ -66,7 +68,7 @@ with state in a bucket you own and can read with your own tools.
 | [`../raw/`](../raw/) | immutable archived source documents |
 | [`../tests/p0/`](../tests/p0/) | executable Stage 0 harnesses |
 | [`../tests/workerd/`](../tests/workerd/) | attributed ports of upstream Durable Objects tests |
-| [`../../cells/`](../../cells/) | sibling open-source runtime checkout |
+| [`../cells/`](../cells/) | the MIT engine (exported verbatim on public release) |
 
 ## How this is being built
 

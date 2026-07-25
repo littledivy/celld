@@ -44,10 +44,11 @@ this behind a `Connection` abstraction.
 ## Why this forces a celld design decision
 
 Our model is "hibernation = eviction; the isolate is destroyed, SQLite persists"
-([[design-a-runtime]]). That works for request cells, and since 2026-07-25
-for alarm cells too ([[alarms]]). **A WebSocket cell
-adds a constraint we have not accounted for: the TCP connection must survive the
-isolate's destruction.** A destroyed V8 isolate cannot hold an open socket.
+([[design-a-runtime]]). That works for request cells and for alarm cells
+(alarm wake fires on hibernated and unowned cells, [[alarms]]). **A WebSocket
+cell adds a constraint we have not accounted for: the TCP connection must
+survive the isolate's destruction.** A destroyed V8 isolate cannot hold an
+open socket.
 
 So the socket has to live **in the celld host process (the gateway), not in the
 isolate** ([[adding-nodes]] already puts a gateway there). Concretely celld
@@ -156,12 +157,13 @@ in the **hundreds of thousands**, bound by fds / kernel socket memory (raise
 `ulimit -n`), NOT celld RAM. This is the chat-room / live-update workload DOs
 exist for, and celld now does it.
 
-**Not yet built (follow-ups):** the CF-faithful `acceptWebSocket`/101 handshake
-(this slice binds the socket to the scope via `/__ws/:scope` directly);
-`serializeAttachment` (per-socket ≤16KB state — we preserve DO *storage* across
-hibernation, not yet per-socket attachments); tags/`getWebSockets`;
-server-initiated push without an inbound message (needs a split reader/writer —
-outbound is currently drained after each inbound); cross-node WS (a WS to a
-non-owner is refused, not proxied).
+**Since built:** `acceptWebSocket(ws, tags)`, `serializeAttachment` /
+`deserializeAttachment`, and `getWebSockets(tag)` are implemented and
+exercised by the Dactyl target (hibernation/wake with serialized
+attachments, [[dev-environment]]).
+
+**Not yet built (follow-ups):** server-initiated push without an inbound
+message (needs a split reader/writer — outbound is currently drained after
+each inbound); cross-node WS (a WS to a non-owner is refused, not proxied).
 
 

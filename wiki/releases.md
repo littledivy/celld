@@ -1,22 +1,20 @@
 # Private release process
 
-> **2026-07-25 — monorepo.** Releases now build from this repo's `cells/`
-> subdirectory (single checkout; release SHAs are celld.dev commits). The
-> public-repo export — one squashed commit per release to an archived-name
-> `denoland/cells`, with leak gates and human-approved pushes — is designed
-> but not built: see `raw/cells-monorepo-design.md`.
-
 **Summary.** Users install a prebuilt `celld` plus its pinned Litestream
-sidecar; the installer never asks them to compile Rust, V8, or Go. The private
-`celld.dev` repository is the release
-authority: it tests an exact `denoland/cells` `main` commit with the hidden
-Workerd-derived corpus and deterministic simulator, builds four native runtime
-pairs (eight artifacts), and publishes them to R2. GitHub Releases are not
-required.
+sidecar; the installer never asks them to compile Rust, V8, or Go. This
+private `celld.dev` monorepo is the release authority: releases build from
+its `cells/` subdirectory in a single checkout, so release SHAs are
+celld.dev `main` commits (opaque — nothing leaks through the channel
+file). The gate tests an exact commit with the hidden Workerd-derived
+corpus and deterministic simulator, builds four native runtime pairs
+(eight artifacts), and publishes them to R2. GitHub Releases are not
+required. The public-repo export — one squashed commit per release to an
+archived-name `denoland/cells`, with leak gates and human-approved pushes
+— is designed but not built: see `raw/cells-monorepo-design.md`.
 
 ## Contract
 
-- A public commit is releasable only after the private gate passes.
+- A commit is releasable only after the private gate passes.
 - Test source, simulator source, logs, and intermediate artifacts remain in the
   private repository and private Actions run.
 - Release objects are addressed by the complete tested commit SHA and are
@@ -24,12 +22,16 @@ required.
 - `edge` and `stable` are the only mutable objects. They contain one complete
   commit SHA plus a newline and are updated last.
 - Stable promotion reuses the already-tested bytes. It never rebuilds.
-- The public runtime commit pins the exact Litestream version and source SHA
-  in `crates/celld/litestream-release.env`; the release identifier therefore
-  determines both executables.
-- The public `cells` repository remains independently buildable and testable;
-  releases add a private compatibility gate rather than a private runtime
+- The release commit pins the exact Litestream version and source SHA in
+  `cells/crates/celld/litestream-release.env`; the release identifier
+  therefore determines both executables.
+- The `cells/` tree remains independently buildable and testable; releases
+  add a private compatibility gate rather than a private runtime
   dependency.
+
+History: until 2026-07-25 the gate tested a separate public
+`denoland/cells` checkout beside this repo; the monorepo import moved that
+tree to `cells/` and froze `denoland/cells`.
 
 ## R2 layout
 
@@ -64,16 +66,17 @@ installer verifies.
 
 ### Private release gate
 
-`.github/workflows/release-edge.yml` polls public `main` every fifteen minutes
-and can also be dispatched manually. It:
+`.github/workflows/release-edge.yml` runs every fifteen minutes and can
+also be dispatched manually. It:
 
-1. resolves the exact current `denoland/cells` `main` SHA;
+1. resolves the exact current `main` SHA of this repository;
 2. stops immediately if `edge` already names that SHA;
-3. checks out the public commit and private repository side by side;
-4. runs `deno task check`, `deno task test`, the public Rust workspace tests,
-   the private conformance corpus, strict private Clippy, and the deterministic
-   simulator;
-5. builds `celld` and the publicly pinned Litestream on each native Linux
+3. checks out that one commit — the `cells/` runtime and the private
+   corpus arrive together;
+4. runs `deno task check`, `deno task test`, the `cells/` Rust workspace
+   tests, the private conformance corpus, strict private Clippy, and the
+   deterministic simulator;
+5. builds `celld` and the pinned Litestream on each native Linux
    x86-64, Linux ARM64, macOS Apple Silicon, or macOS Intel runner and validates
    their executable formats without starting either daemon;
 6. packages deterministic gzip envelopes, recomputes all checksums centrally,
@@ -193,7 +196,7 @@ standalone mode, and the maintainer update procedure.
 - Stable promotion fails if `release.json` does not exist.
 - Release runs serialize so the fifteen-minute schedule cannot repeatedly
   cancel a long native build. Before publication, the workflow verifies that
-  the tested SHA is still public `main`; a stale build cannot advance `edge`.
+  the tested SHA is still `main`; a stale build cannot advance `edge`.
   The next queued run then selects the newer commit.
 
 SHA-256 currently protects against corruption and accidental mismatch while

@@ -3304,3 +3304,27 @@
   added inside the exported tree. Open: archive timing for denoland/cells
   (other sessions may still point at ~/src/cells), crates.io question, and
   the export pipeline itself.
+- 2026-07-25 (Wiki compaction) ry: pages had accreted piecemeal dated
+  corrections; compact to present truth and make the wiki legible to new
+  agents. Eight parallel rewrites under one style contract (fold dated
+  corrections into prose; instructive falsifications become one History
+  line; measured values keep MEASURED/PREDICTED status; log.md, raw/, and
+  p0/ reports never compacted). index.md rewritten as the orientation
+  layer: what the system is, a six-step reading order, the house rules
+  that surprise newcomers. Heaviest folds: design-principles (hosted-waker
+  and billing-meter passages dead), idle-economics (the triple-nested
+  G0.1 blockquote stack), product-shape (the waker's six-appearance
+  lifecycle), pricing (five stacked decision layers -> the shipped
+  resident-cell metering, with the unit narrowing attributed to the
+  2026-07-25 landing-page decision), DESIGN (38-line amendments header
+  dissolved into sections; alarm wake and measured numbers as present
+  truth), spec-sheet (per-row MEASURED/PREDICTED; falsifications kept as
+  single History notes), alarms (499 -> 248 lines, settled reference).
+  Review fixes during the sweep: CELLS_ALARM_RESIDENT_MS is the
+  implemented knob; websocket-hibernation's not-yet-built list was two
+  days stale (acceptWebSocket/serializeAttachment/getWebSockets are
+  built); linger shipped as CELLS_LEASE_LINGER_MS; DESIGN's lease-TTL
+  figure updated to the shipped 10s default. Net -448 lines across 25
+  pages. Separately: the first monorepo-built release passed the full
+  gate and edge now serves 9d7e6cf (rustls provider fix + readable
+  startup logging).

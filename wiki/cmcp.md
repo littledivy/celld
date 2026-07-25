@@ -381,10 +381,13 @@ with lazy leases has no authoritative lease to probe until it activates a cell.
 
 Lazy mode acquires the node lease before it attempts cell ownership. A failed
 lease acquisition therefore cannot create or serve a cell. The lease remains
-live while a request is in flight, an alarm is pending, restore/replication is
-active, or the host holds a WebSocket. After the final cell is durably
-hibernated and the configured linger ends, renewal stops. A later activation
-reacquires the node lease and restores the cell under a fresh fencing epoch.
+live while a request is in flight, an alarm is due within the stay-resident
+threshold, restore/replication is active, or the host holds a WebSocket; an
+alarm-bearing cell past that threshold hibernates behind a durable wake
+entry, and its wake reacquires the lease ([[alarms]]). After the final cell
+is durably hibernated and the configured linger ends, renewal stops. A later
+activation reacquires the node lease and restores the cell under a fresh
+fencing epoch.
 Loss of lease storage while idle does not stop stateless serving; loss while
 owning a cell triggers the normal monotonic self-fence.
 
