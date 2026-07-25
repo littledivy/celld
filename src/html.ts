@@ -547,13 +547,9 @@ function fleetView(
 ): string {
   const environments = fleet.environments.map((environment, environmentIndex) => {
     const configCommandId = `wrangler-config-${environmentIndex}`;
+    const deployCommandId = `wrangler-deploy-${environmentIndex}`;
     const deployCommand = [
-      `CLOUDFLARE_API_TOKEN='${deployToken}'`,
-      "CLOUDFLARE_API_BASE_URL=https://celld.dev/client/v4",
-      "wrangler deploy",
-    ].join(" ");
-    const maskedDeployCommand = [
-      `CLOUDFLARE_API_TOKEN='${maskSecret(deployToken)}' \\`,
+      `CLOUDFLARE_API_TOKEN='${deployToken}' \\`,
       "CLOUDFLARE_API_BASE_URL=https://celld.dev/client/v4 \\",
       "wrangler deploy",
     ].join("\n");
@@ -629,12 +625,11 @@ function fleetView(
         </div>
         <p>Then deploy through the managed control plane:</p>
         <div class="copy-row">
-          <div class="terminal compact block command-lines"><code>${
-      escapeHtml(maskedDeployCommand)
+          <div class="terminal compact block command-lines"><code id="${deployCommandId}">${
+      escapeHtml(deployCommand)
     }</code></div>
-          <button type="button" class="copy-button" data-copy-value="${
-      escapeAttribute(deployCommand)
-    }" aria-label="Copy complete Wrangler deploy command">Copy</button>
+          <button type="button" class="copy-button" data-copy-target="${deployCommandId}"
+            aria-label="Copy complete Wrangler deploy command">Copy</button>
         </div>
       </div>
       ${deploymentHistory(environment.deployments)}
@@ -1221,24 +1216,54 @@ function shell(title: string, user: SessionUser | null, content: string): string
   <header><a class="brand" href="/">CELLS</a>${account}</header>
   <main>${content}</main>
   <script>
-    document.addEventListener("click", async (event) => {
-      if (!(event.target instanceof Element)) return;
-      const button = event.target.closest("[data-copy-target], [data-copy-value]");
-      if (!(button instanceof HTMLButtonElement)) return;
-      const targetId = button.dataset.copyTarget;
-      const target = targetId ? document.getElementById(targetId) : null;
-      const value = button.dataset.copyValue ?? target?.textContent;
-      if (!value) return;
-      const originalLabel = button.textContent;
+    function copyBySelection(value) {
+      const textarea = document.createElement("textarea");
+      textarea.value = value;
+      textarea.setAttribute("readonly", "");
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      let copied = false;
       try {
-        await navigator.clipboard.writeText(value);
-        button.textContent = "Copied";
+        copied = document.execCommand("copy");
       } catch {
-        button.textContent = "Copy failed";
+        copied = false;
+      } finally {
+        textarea.remove();
       }
+      return copied;
+    }
+
+    function showCopyResult(button, label) {
+      const originalLabel = button.textContent;
+      button.textContent = label;
       setTimeout(() => {
         button.textContent = originalLabel;
       }, 1500);
+    }
+
+    document.addEventListener("click", (event) => {
+      if (!(event.target instanceof Element)) return;
+      const button = event.target.closest("[data-copy-target]");
+      if (!(button instanceof HTMLButtonElement)) return;
+      const targetId = button.dataset.copyTarget;
+      const target = targetId ? document.getElementById(targetId) : null;
+      const value = target?.textContent;
+      if (!value) return;
+      if (copyBySelection(value)) {
+        showCopyResult(button, "Copied");
+        return;
+      }
+      if (!navigator.clipboard) {
+        showCopyResult(button, "Copy failed");
+        return;
+      }
+      navigator.clipboard.writeText(value).then(
+        () => showCopyResult(button, "Copied"),
+        () => showCopyResult(button, "Copy failed"),
+      );
     });
   </script>
 </body>
@@ -1277,10 +1302,6 @@ function escapeHtml(value: string): string {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#039;");
-}
-
-function maskSecret(value: string): string {
-  return value.length > 8 ? `${value.slice(0, 3)}…${value.slice(-4)}` : "••••";
 }
 
 function escapeAttribute(value: string): string {
