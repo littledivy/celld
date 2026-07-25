@@ -3061,4 +3061,14 @@
   installer and immutable-publication checks, 211 private runtime tests with
   two ignores, the three-mode process matrix, four lazy-corpus tests, and
   300,000 ownership schedules plus 300,000 lazy snapshots and transitions with
-  zero violations.
+  zero violations. Migration `0015` was applied reader-first, then Worker
+  version `21856803-a5eb-4450-9dff-5d8af33b65f7` deployed healthy. The
+  production backfill contained only three managed starts, one enrollment, and
+  one first deploy. Trusted gate
+  [30153535501](https://github.com/denoland/celld.dev/actions/runs/30153535501)
+  passed private `e48d39d` against exact public `c2f051f`: 58 ordinary and 28
+  privileged control-plane tests, 47 public tests with one ignore, 211 private
+  tests with two ignores, the full three-mode/real-Litestream matrix, four
+  lazy-corpus tests, and all three 300,000-case simulator sets with zero
+  violations. Release builds correctly skipped because unchanged public
+  `c2f051f` was already on `edge`.

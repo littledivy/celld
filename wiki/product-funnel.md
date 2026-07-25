@@ -1,8 +1,8 @@
 # Managed product funnel
 
-Status: implemented through the current usage-pressure proxy on 2026-07-25;
-the paid producer remains deliberately absent until paid managed storage
-exists.
+Status: implemented and deployed through the current usage-pressure proxy on
+2026-07-25; the paid producer remains deliberately absent until paid managed
+storage exists.
 
 ## Purpose
 
@@ -115,3 +115,21 @@ Remaining work:
 - emit `paid` only from a replay-safe, durable billing activation;
 - define retention/export policy before using event-level data beyond the
   bounded operator totals.
+
+## Production evidence
+
+Migration `0015` was applied before Worker version
+`21856803-a5eb-4450-9dff-5d8af33b65f7` deployed. The migration reported no
+remaining work, `https://celld.dev/healthz` remained healthy, and a post-deploy
+query showed the conservative historical backfill only: three managed starts,
+one enrollment, and one first deploy.
+
+Trusted private gate
+[30153535501](https://github.com/denoland/celld.dev/actions/runs/30153535501)
+passed private commit `e48d39d` against exact public commit `c2f051f`: 58
+ordinary and 28 privileged control-plane tests, 47 public tests with one
+ignore, 211 private runtime tests with two ignores, the complete three-mode
+process and real-Litestream matrix, four lazy-corpus tests, and 300,000
+ownership schedules plus 300,000 lazy snapshots and transitions with zero
+violations. Native release build and publication correctly skipped because
+the unchanged public commit was already on `edge`.
