@@ -95,24 +95,24 @@ pub fn parse_entry_key(key: &str) -> Option<(i64, String)> {
     Some((mins * 60_000, cell.to_string()))
 }
 
-/// Boot-time orphan scan (wiki/alarms.md Phase 2): one paginated LIST of the
-/// wake prefix, returning cells whose entries are due. Closes the deploy /
-/// restart gap before the Phase 3 continuous waker exists.
-pub async fn boot_scan(c: &Client, bucket: &str, now_ms: i64) -> Vec<String> {
+/// Scan the due wake buckets: used by the boot-time orphan scan and the
+/// Phase 3 waker tick. Keys sort by due minute, so paging stops at the first
+/// future bucket — the scan is O(due entries), never O(all entries).
+pub async fn due_scan(c: &Client, bucket: &str, now_ms: i64) -> Vec<String> {
     let mut due = Vec::new();
     let mut token: Option<String> = None;
-    loop {
+    'pages: loop {
         let mut req = c.list_objects_v2().bucket(bucket).prefix("wake/");
         if let Some(t) = &token { req = req.continuation_token(t); }
         let page = match req.send().await {
             Ok(page) => page,
-            Err(e) => { warn!(error = %e, "wake boot scan list failed"); break; }
+            Err(e) => { warn!(error = %e, "wake due scan list failed"); break; }
         };
         for object in page.contents() {
             let Some(key) = object.key() else { continue };
             if let Some((minute_ms, cell)) = parse_entry_key(key) {
-                // due within this minute or earlier
-                if minute_ms <= now_ms { due.push(cell); }
+                if minute_ms > now_ms { break 'pages; } // sorted: all later
+                due.push(cell);
             }
         }
         match page.next_continuation_token() {
@@ -123,6 +123,52 @@ pub async fn boot_scan(c: &Client, bucket: &str, now_ms: i64) -> Vec<String> {
     due.sort();
     due.dedup();
     due
+}
+
+/// Advisory waker-role lease: one holder per fleet to avoid N nodes polling.
+/// Correctness never depends on it — concurrent wakers race activation CAS
+/// harmlessly — so every failure path just returns false and skips a tick.
+pub async fn try_hold_waker(
+    c: &Client,
+    bucket: &str,
+    node: &str,
+    now_ms: i64,
+    ttl_ms: i64,
+) -> bool {
+    const KEY: &str = "wake/waker.json";
+    let body = |expires: i64| {
+        ByteStream::from(
+            format!("{{\"node\":{node:?},\"expires_ms\":{expires}}}").into_bytes(),
+        )
+    };
+    let current = c.get_object().bucket(bucket).key(KEY).send().await;
+    match current {
+        Err(_) => {
+            // absent (or unreadable): claim if absent
+            c.put_object().bucket(bucket).key(KEY)
+                .if_none_match("*")
+                .body(body(now_ms + ttl_ms)).send().await.is_ok()
+        }
+        Ok(resp) => {
+            let etag = resp.e_tag().unwrap_or_default().to_string();
+            let bytes = match resp.body.collect().await {
+                Ok(b) => b.into_bytes(),
+                Err(_) => return false,
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let held_by_us = text.contains(&format!("\"node\":{node:?}"));
+            let expires = text.rsplit("\"expires_ms\":").next()
+                .and_then(|t| t.trim_end_matches('}').trim().parse::<i64>().ok())
+                .unwrap_or(0);
+            if held_by_us || expires <= now_ms {
+                c.put_object().bucket(bucket).key(KEY)
+                    .if_match(etag)
+                    .body(body(now_ms + ttl_ms)).send().await.is_ok()
+            } else {
+                false
+            }
+        }
+    }
 }
 
 enum Op {

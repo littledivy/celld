@@ -2192,6 +2192,7 @@ async fn async_main() -> anyhow::Result<()> {
         .ok().and_then(|v| v.parse().ok()).unwrap_or(300);
     let scx = cx.clone();
     let flusher = std::sync::Arc::new(wake::WakeFlusher::new());
+    let sweep_flusher = flusher.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         // Routes of cells this task woke last tick. Holding them one tick
@@ -2213,7 +2214,7 @@ async fn async_main() -> anyhow::Result<()> {
                     .map(|(s, c)| (s.clone(), c.next_alarm_ms.load(Ordering::Acquire)))
                     .collect();
                 for (scope, ms) in alarms {
-                    flusher.reconcile(&scx.c, &scx.bucket, &scope, ms).await;
+                    sweep_flusher.reconcile(&scx.c, &scx.bucket, &scope, ms).await;
                 }
             }
             // Tier-2 wake: re-activate hibernated cells whose flushed alarm
@@ -2223,7 +2224,7 @@ async fn async_main() -> anyhow::Result<()> {
             // once the alarm is consumed.
             if wake::mode() == wake::Mode::On {
                 let now = now_ms();
-                for scope in flusher.due_cells(now) {
+                for scope in sweep_flusher.due_cells(now) {
                     if scx.registry.lock().unwrap().contains_key(&scope) {
                         continue; // resident again; its own scheduler owns it
                     }
@@ -2233,7 +2234,7 @@ async fn async_main() -> anyhow::Result<()> {
                             wake_guards.push(route);
                             info!(%scope, "alarm wake activated hibernated cell");
                         }
-                        Ok(CellRoute::Remote(_)) => flusher.forget(&scope),
+                        Ok(CellRoute::Remote(_)) => sweep_flusher.forget(&scope),
                         Err(e) => warn!(%scope, error = %e, "alarm wake failed"),
                     }
                 }
@@ -2260,6 +2261,14 @@ async fn async_main() -> anyhow::Result<()> {
                     continue;
                 }
                 let epoch = scx.epochs.lock().unwrap().get(&scope).copied().unwrap_or(1);
+                // Never delete local state the bucket does not hold. On a
+                // healthy node this LIST always passes; when replication is
+                // broken (wedged litestream, credentials, mac sync defect)
+                // the cell stays resident instead of becoming unrestorable.
+                if !replication::epoch_replicated(&scx.c, &scx.bucket, &scope, epoch).await {
+                    warn!(%scope, epoch, "hibernate blocked: no bucket replica for epoch");
+                    continue;
+                }
                 let cell = {
                     let mut registry = scx.registry.lock().unwrap();
                     let Some(cell) = registry.get(&scope) else {
@@ -2274,10 +2283,10 @@ async fn async_main() -> anyhow::Result<()> {
                     if next_alarm_ms >= 0 {
                         let lift = wake::mode() == wake::Mode::On
                             && next_alarm_ms - now_ms() > wake::resident_ms()
-                            && flusher.covered(&scope, next_alarm_ms);
+                            && sweep_flusher.covered(&scope, next_alarm_ms);
                         if !lift {
                             if wake::enabled() {
-                                flusher.log_pinned(&scope, next_alarm_ms, idle);
+                                sweep_flusher.log_pinned(&scope, next_alarm_ms, idle);
                             }
                             continue;
                         }
@@ -2312,6 +2321,77 @@ async fn async_main() -> anyhow::Result<()> {
         }
     });
 
+    // Drain on SIGTERM (wiki/alarms.md Phase 1 exit gate): every armed
+    // resident cell's wake entry reaches the bucket before the process dies,
+    // so a deploy/stop cannot orphan an alarm. Installed only when wake mode
+    // is active; default SIGTERM behavior is unchanged otherwise.
+    if wake::enabled() {
+        let dcx = cx.clone();
+        let dflusher = flusher.clone();
+        tokio::spawn(async move {
+            let mut term = match tokio::signal::unix::signal(
+                tokio::signal::unix::SignalKind::terminate(),
+            ) {
+                Ok(term) => term,
+                Err(e) => { warn!(%e, "sigterm drain unavailable"); return; }
+            };
+            term.recv().await;
+            let alarms: Vec<(String, i64)> = dcx.registry.lock().unwrap()
+                .iter()
+                .map(|(s, c)| (s.clone(), c.next_alarm_ms.load(Ordering::Acquire)))
+                .collect();
+            for (scope, ms) in &alarms {
+                dflusher.reconcile(&dcx.c, &dcx.bucket, scope, *ms).await;
+            }
+            info!(cells = alarms.len(), "wake entries drained; exiting on SIGTERM");
+            std::process::exit(0);
+        });
+    }
+
+    // Fleet waker (wiki/alarms.md Phase 3): one leased role per fleet LISTs
+    // the due wake buckets each tick and revives cells with no live owner.
+    // The lease is ADVISORY — it exists to avoid N nodes polling, never for
+    // correctness: concurrent wakers race activation CAS harmlessly
+    // (p0f runs every node as a waker with no lease at all).
+    if wake::mode() == wake::Mode::On {
+        let wcx = cx.clone();
+        tokio::spawn(async move {
+            let tick_ms: u64 = std::env::var("CELLS_WAKER_TICK_MS").ok()
+                .and_then(|v| v.parse().ok()).unwrap_or(60_000);
+            let mut tick = tokio::time::interval(Duration::from_millis(tick_ms));
+            let mut guards: Vec<CellRoute> = Vec::new();
+            loop {
+                tick.tick().await;
+                guards.clear();
+                if !wake::try_hold_waker(
+                    &wcx.c, &wcx.bucket, &wcx.node, now_ms(), (tick_ms * 3) as i64,
+                ).await {
+                    continue;
+                }
+                for scope in wake::due_scan(&wcx.c, &wcx.bucket, now_ms()).await {
+                    if wcx.registry.lock().unwrap().contains_key(&scope) {
+                        continue;
+                    }
+                    if matches!(
+                        ownership::resolve_owner(&wcx.c, &wcx.bucket, &scope).await,
+                        Ok(Some(_))
+                    ) {
+                        continue; // a live owner's heap or boot scan covers it
+                    }
+                    match ensure_cell(&wcx, &scope).await {
+                        Ok(route @ CellRoute::Local { .. }) => {
+                            js::touch(&scope);
+                            guards.push(route);
+                            info!(%scope, "waker revived orphaned alarm cell");
+                        }
+                        Ok(CellRoute::Remote(_)) => {}
+                        Err(e) => warn!(%scope, error = %e, "waker revival failed"),
+                    }
+                }
+            }
+        });
+    }
+
     // Boot-time orphan scan (wiki/alarms.md Phase 2): one paginated LIST of
     // the wake prefix revives cells whose alarms came due while no process
     // was watching — the deploy/restart gap, closed without a continuous
@@ -2320,14 +2400,18 @@ async fn async_main() -> anyhow::Result<()> {
     if wake::mode() == wake::Mode::On {
         let bcx = cx.clone();
         tokio::spawn(async move {
-            let due = wake::boot_scan(&bcx.c, &bcx.bucket, now_ms()).await;
+            let due = wake::due_scan(&bcx.c, &bcx.bucket, now_ms()).await;
             info!(count = due.len(), "wake boot scan complete");
             for scope in due {
                 match ensure_cell(&bcx, &scope).await {
                     Ok(CellRoute::Local { .. }) => {
                         info!(%scope, "boot scan woke cell with due alarm");
                     }
-                    Ok(CellRoute::Remote(_)) => {}
+                    Ok(CellRoute::Remote(_)) => {
+                        // a lease still looks live (possibly a dead node's,
+                        // until its TTL lapses) — the waker tick retries
+                        info!(%scope, "boot scan deferred to apparent owner");
+                    }
                     Err(e) => warn!(%scope, error = %e, "boot scan wake failed"),
                 }
             }

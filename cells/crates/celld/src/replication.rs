@@ -74,6 +74,27 @@ fn restore_url(
 }
 
 /// Highest epoch prefix under `cells/<cell>/ltx/` that contains objects.
+/// Fail-closed hibernation check: does the bucket hold ANY replica data for
+/// this cell at this epoch? Hibernation deletes the local files; doing that
+/// with an empty replica strands the cell (restore finds "no matching backup
+/// files"). One LIST per eviction attempt — evictions are rare.
+pub async fn epoch_replicated(
+    c: &Client,
+    bucket: &str,
+    cell: &str,
+    epoch: u64,
+) -> bool {
+    let prefix = format!("cells/{cell}/ltx/e{epoch}/");
+    match c.list_objects_v2().bucket(bucket).prefix(prefix).max_keys(1)
+        .send().await {
+        Ok(page) => !page.contents().is_empty(),
+        Err(error) => {
+            tracing::warn!(%error, cell, epoch, "replica check failed");
+            false
+        }
+    }
+}
+
 async fn highest_nonempty_epoch(
     c: &Client,
     bucket: &str,
