@@ -15,6 +15,23 @@ curl -fsSL https://celld.dev/install.sh | sh
 celld
 ```
 
+After the first process opens a browser link and enrollment is approved, a
+second terminal needs no new flags or approval:
+
+```sh
+# terminal 1
+celld
+
+# terminal 2
+celld
+```
+
+Both processes join the same managed fleet on distinct loopback ports. Requests
+through the non-owner proxy to the owner. If the owner exits, the survivor does
+not steal a still-live lease: it reports the owner as unreachable, waits for
+lease expiry, advances the fencing epoch, restores committed SQLite state, and
+then serves.
+
 `celld` with no arguments is the natural entrypoint. On a machine without
 configuration it prints:
 
@@ -648,6 +665,12 @@ the ownership outcome.
 15. **Two-process home demo:** run bare `celld` in two terminals; prove
     automatic loopback ports, remote-owner proxying, owner kill, lease-bounded
     takeover, restore, and committed-state preservation.
+
+The two-process home-demo test now exercises that sequence as a black-box
+process test with the real `celld` binary. Its counter returns `1` through the
+owner and `2` through the proxy; after `SIGKILL`, the survivor must return
+`owner_unreachable` until the lease expires and then restore and return `3`
+under the next ownership epoch.
 
 The private deterministic simulator should model CMCP presence as an arbitrary,
 lossy hint source and assert that no hint can affect the safety state machine.

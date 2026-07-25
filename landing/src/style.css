@@ -71,11 +71,37 @@ a{color:inherit}
 .hero-head{margin:0}
 /* claims row: the checklist on the left, the install command across from it */
 .hero-claims{display:flex; flex-wrap:wrap; justify-content:space-between;
-             align-items:center; gap:28px 48px; margin-top:52px}
+             align-items:flex-start; gap:28px 48px; margin-top:52px}
 .hero-claims .points{flex:1 1 320px; margin:0}
-.hero-actions{flex:0 0 auto; width:min(418px,100%)}
-.hero-actions .install{margin-top:0; width:100%}
+.hero-actions{flex:0 0 auto; width:min(450px,100%)}
+.hero-actions .install{margin-top:12px; width:100%}
 .hero-actions .install code{padding:16px 18px; flex:1; font-size:14px}
+.quickstart{
+  padding:16px; border:1px solid var(--line); border-radius:5px;
+  background:color-mix(in srgb,var(--panel) 78%,transparent); box-shadow:var(--shadow);
+}
+.quickstart-kicker{
+  color:var(--acc); font-size:11px; font-weight:700; letter-spacing:.09em;
+}
+.quickstart .install{box-shadow:none}
+.quickstart-nodes{display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:10px}
+.terminal{
+  padding:10px 12px; border:1px solid var(--line); border-radius:4px;
+  background:var(--ink); color:var(--panel);
+}
+.terminal>span{display:block; color:#9db5a3; font-size:9.5px; letter-spacing:.1em}
+.terminal code{
+  display:block; margin-top:4px; color:#f3f8f1;
+  font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace; font-size:14px;
+}
+.terminal code span{color:#7e9b85}
+.quickstart p{margin:12px 1px 0; color:var(--ink-soft); font-size:13px; line-height:1.45}
+.quickstart-link{
+  display:inline-block; margin:8px 1px 0; color:var(--ink); font-size:13px;
+  font-weight:650; text-decoration:none; border-bottom:1px solid var(--line);
+}
+.quickstart-link:hover{border-color:var(--ink)}
+@media(max-width:480px){.quickstart-nodes{grid-template-columns:1fr}}
 
 .hero-grid{display:grid; grid-template-columns:1fr 1fr; gap:40px;
            align-items:start; margin-top:68px}

@@ -2104,6 +2104,210 @@ async function warmManagedRestartUsesSavedEnrollment(): Promise<void> {
   }
 }
 
+async function twoBareManagedNodesProxyAndFailOver(): Promise<void> {
+  const healthBody = `two-node-demo-${crypto.randomUUID()}`;
+  const source = `
+    export class Counter {
+      constructor(state) {
+        this.storage = state.storage;
+      }
+      async fetch() {
+        const value = (await this.storage.get("value") ?? 0) + 1;
+        await this.storage.put("value", value);
+        return new Response(String(value));
+      }
+    }
+    export default {
+      async fetch(request, env) {
+        const url = new URL(request.url);
+        const id = env.COUNTER.idFromName("two-node-demo");
+        if (url.pathname === "/") return new Response(${JSON.stringify(healthBody)});
+        if (url.pathname === "/scope") {
+          return new Response("Counter:" + id.toString());
+        }
+        try {
+          const response = await env.COUNTER.get(id).fetch("http://counter/");
+          return new Response(await response.text());
+        } catch (error) {
+          return new Response(JSON.stringify({
+            name: error?.name,
+            code: error?.code,
+            retryable: error?.retryable,
+          }), {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          });
+        }
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["Counter"],
+    sqliteClasses: ["Counter"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "COUNTER",
+        class_name: "Counter",
+      }],
+    },
+  });
+  let presenceConnections = 0;
+  const control = localServer((request) => {
+    const pathname = new URL(request.url).pathname;
+    if (
+      pathname === "/api/agent/presence" &&
+      request.headers.get("Upgrade")?.toLowerCase() === "websocket"
+    ) {
+      const { socket, response } = Deno.upgradeWebSocket(request);
+      socket.onopen = () => presenceConnections++;
+      return response;
+    }
+    if (
+      pathname === "/api/agent/commands/next" &&
+      request.method === "POST"
+    ) {
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({ error: "not_found" }, { status: 404 });
+  });
+  const configDirectory = await Deno.makeTempDir({
+    prefix: "cells-two-node-demo-config-",
+  });
+  const runtimeDirectory = await Deno.makeTempDir({
+    prefix: "cells-two-node-demo-runtime-",
+  });
+  await Deno.writeTextFile(
+    `${configDirectory}/cloud.json`,
+    JSON.stringify({
+      version: 1,
+      installation_id: "inst_two_node_demo",
+      installation_token: "installation-secret",
+      credential_version: 1,
+      fleet_id: "fleet-two-node-demo",
+      environment_id: "environment-two-node-demo",
+      control_url: origin(control),
+      environment: "prod",
+      script_name: "hello",
+      storage: {
+        bucket: "managed-test",
+        endpoint: origin(bucket.server),
+        region: "auto",
+        access_key_id: "managed-access",
+        secret_access_key: "managed-secret",
+      },
+    }),
+  );
+  const environment = {
+    CELLD_CONFIG_DIR: configDirectory,
+    TMPDIR: runtimeDirectory,
+    LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
+    CELLS_WORKERS: "1",
+    CELLS_TTL_MS: "1000",
+    CELLS_PRESENCE_HEARTBEAT_MS: "100",
+    CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+    AWS_EC2_METADATA_DISABLED: "true",
+    RUST_LOG: "info",
+  };
+  const children: Deno.ChildProcess[] = [];
+  try {
+    const beforeA = await listeningDemoPorts();
+    const nodeA = new Deno.Command(binary, {
+      env: environment,
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+    const nodeALogs = Promise.all([
+      new Response(nodeA.stdout).text(),
+      new Response(nodeA.stderr).text(),
+    ]).then((parts) => parts.join("\n"));
+    children.push(nodeA);
+    const portA = await waitForNewDemoPort(beforeA);
+    await waitForBody(portA, healthBody);
+
+    const beforeB = await listeningDemoPorts();
+    const nodeB = new Deno.Command(binary, {
+      env: environment,
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+    const nodeBLogs = Promise.all([
+      new Response(nodeB.stdout).text(),
+      new Response(nodeB.stderr).text(),
+    ]).then((parts) => parts.join("\n"));
+    children.push(nodeB);
+    const portB = await waitForNewDemoPort(beforeB);
+    await waitForBody(portB, healthBody);
+    assert.notEqual(portA, portB);
+
+    const scope = await (await fetch(`http://127.0.0.1:${portA}/scope`)).text();
+    const ownershipKey = `cells/${scope}/own.json`;
+    const first = await fetch(`http://127.0.0.1:${portA}/cell`);
+    assert.equal(first.status, 200);
+    assert.equal(await first.text(), "1");
+    const ownershipBefore = bucket.readText(ownershipKey);
+    assert.ok(ownershipBefore, "node A must publish cell ownership");
+
+    const proxied = await fetch(`http://127.0.0.1:${portB}/cell`);
+    assert.equal(proxied.status, 200);
+    assert.equal(await proxied.text(), "2");
+    assert.equal(
+      bucket.readText(ownershipKey),
+      ownershipBefore,
+      "proxying through node B must not move ownership",
+    );
+
+    nodeA.kill("SIGKILL");
+    await nodeA.status;
+    const beforeExpiry = await fetch(`http://127.0.0.1:${portB}/cell`);
+    assert.equal(beforeExpiry.status, 503);
+    assert.deepEqual(await beforeExpiry.json(), {
+      name: "DurableObjectRoutingError",
+      code: "owner_unreachable",
+      retryable: true,
+    });
+    assert.equal(
+      bucket.readText(ownershipKey),
+      ownershipBefore,
+      "an unreachable owner with a live lease must not be displaced",
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    const deadline = Date.now() + 5_000;
+    let recovered: Response | null = null;
+    while (Date.now() < deadline) {
+      const response = await fetch(`http://127.0.0.1:${portB}/cell`);
+      if (response.status === 200) {
+        recovered = response;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.ok(recovered, "node B must take over after node A's lease expires");
+    assert.equal(await recovered.text(), "3");
+    const ownershipAfter = bucket.readText(ownershipKey);
+    assert.ok(ownershipAfter);
+    const beforeRecord = JSON.parse(ownershipBefore);
+    const afterRecord = JSON.parse(ownershipAfter);
+    assert.notEqual(afterRecord.node, beforeRecord.node);
+    assert.equal(afterRecord.epoch, beforeRecord.epoch + 1);
+
+    nodeB.kill("SIGTERM");
+    await nodeB.status;
+    const logsA = await nodeALogs;
+    const logsB = await nodeBLogs;
+    assert.match(logsB, /restored local crash epoch \+ activated/);
+    assert.match(logsA, /managed_state="connected"/);
+    assert.match(logsB, /managed_state="connected"/);
+    assert.ok(presenceConnections >= 2);
+  } finally {
+    await stop(
+      children,
+      [control, bucket.server],
+      [configDirectory, runtimeDirectory],
+    );
+  }
+}
+
 async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
   const objectBody = `routable-owner-${crypto.randomUUID()}`;
   const source = `
@@ -2403,6 +2607,7 @@ await managedStartupFailureStatesAreSpecific();
 await revokedControlCredentialDoesNotStopServing();
 await twoCachedManagedNodesStartWhileControlIsUnavailable();
 await warmManagedRestartUsesSavedEnrollment();
+await twoBareManagedNodesProxyAndFailOver();
 await liveOwnerRoutingDoesNotCauseTakeover();
 await lazyIdleNodeStopsAuthoritativeLeaseWrites();
 console.log("CMCP/standalone runtime mode matrix passed");

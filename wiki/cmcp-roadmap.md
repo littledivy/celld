@@ -277,9 +277,11 @@ not an acceptance criterion.
 - [x] Landing-page Managed Control Plane benefits updated from the former
   “Cells Cloud” story to the actual self-hosted-compute, managed-convenience
   product.
-- [ ] Keep the landing page synchronized with each release checkpoint:
-  the two-terminal demo becomes the primary quick start when checkpoint C
-  passes, and free/paid benefits become public only when checkpoints E/F pass.
+- [ ] Keep the landing page synchronized with each release checkpoint.
+  - [x] At checkpoint C, make the tested two-terminal demo the primary quick
+    start.
+  - [ ] At checkpoints E/F, publish only the free allowance and paid benefits
+    that the product actually enforces.
 
 ## Milestone 1 — one runtime settings path
 
@@ -462,10 +464,12 @@ become independent runtime nodes.
 - [x] Clearly label shipped, beta, and planned benefits. Do not advertise
   automatic R2 provisioning, presence, or outage guarantees as shipped until
   their corresponding gates pass.
-- [ ] At checkpoint C, promote the tested two-terminal flow to the landing-page
-  primary demo. At checkpoints E and F, replace private-beta copy with the
-  actual free allowance and paid benefits; do not pre-announce limits or
-  pricing that the product does not yet enforce.
+- [x] At checkpoint C, promote the tested two-terminal flow to the landing-page
+  primary demo. It shows installation, bare `celld` in two terminals, one
+  browser approval, shared-fleet operation, and lease-bounded failover.
+- [ ] At checkpoints E and F, replace private-beta copy with the actual free
+  allowance and paid benefits; do not pre-announce limits or pricing that the
+  product does not yet enforce.
 
 ### Exit gate
 
@@ -487,6 +491,15 @@ and serves the committed state.
 
 The landing-page demo and Managed Control Plane claims match this exact tested
 flow.
+
+Checkpoint C is covered by a black-box two-process test. With a saved managed
+enrollment, it starts both `celld` processes without arguments, verifies that
+the second process proxies to the first without moving ownership, kills the
+owner, and verifies that the survivor returns `owner_unreachable` while the
+old lease is live. Only after lease expiry may the survivor advance the epoch,
+restore the committed SQLite state, and continue the counter from `2` to `3`.
+The same release gate separately proves managed cold start while CMCP is
+unavailable and both immediate same-host and settled remote crash recovery.
 
 ## Milestone 3 — managed operation without CMCP
 

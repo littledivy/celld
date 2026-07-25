@@ -26,6 +26,34 @@ function Copy() {
   return <button className="copy mono" type="button" data-done="0">COPY</button>;
 }
 
+function QuickStart() {
+  return (
+    <div className="quickstart">
+      <div className="quickstart-kicker mono">PRIVATE BETA · TWO-NODE QUICK START</div>
+      <div className="install">
+        <code>
+          <span className="p">$</span> curl <span className="a">-fsSL</span>{" "}
+          celld.dev/install.sh <span className="p">|</span> sh
+        </code>
+        <Copy />
+      </div>
+      <div className="quickstart-nodes">
+        <div className="terminal">
+          <span className="mono">TERMINAL 1</span>
+          <code><span>$</span> celld</code>
+        </div>
+        <div className="terminal">
+          <span className="mono">TERMINAL 2</span>
+          <code><span>$</span> celld</code>
+        </div>
+      </div>
+      <p>Approve one browser link. Both processes join the same bucket-backed
+        fleet; if one exits, the other takes over after its lease expires.</p>
+      <a className="quickstart-link" href={LOGIN}>Get invited access →</a>
+    </div>
+  );
+}
+
 // Toy-packaging starburst for the $0 tier. Alternating outer/inner radius on a
 // 100×100 box, so it scales with the sticker.
 const burst = (n: number, ro: number, ri: number) =>
@@ -460,13 +488,7 @@ export default function App() {
               {points.map((p, i) => <li key={i}>{p}</li>)}
             </ul>
             <div className="hero-actions">
-              <div className="install">
-                <code id="cmd">
-                  <span className="p">$</span> curl <span className="a">-fsSL</span>{" "}
-                  celld.dev/install.sh <span className="p">|</span> sh
-                </code>
-                <Copy />
-              </div>
+              <QuickStart />
             </div>
           </div>
           <div className="hero-grid">

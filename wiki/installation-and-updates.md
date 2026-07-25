@@ -16,6 +16,21 @@ Install or update the current stable binary:
 curl -fsSL https://celld.dev/install.sh | sh
 ```
 
+For the managed two-node local demo, start the installed binary in two
+terminals:
+
+```sh
+# terminal 1
+celld
+
+# terminal 2
+celld
+```
+
+The first process prints the browser approval URL. After that one approval,
+both processes use the saved managed enrollment, bind distinct loopback ports,
+and join the same bucket-backed fleet. No bucket or peer flags are needed.
+
 The installer:
 
 1. detects macOS/Linux and x86-64/ARM64;

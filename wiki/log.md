@@ -2660,3 +2660,16 @@
   and is the next candidate for the same treatment. Also removed the unused
   local `crates/control-plane` deploy endpoint and the archived `old-v1/`
   implementation from the public repo.
+- 2026-07-24 (Checkpoint-C two-terminal demo) Added a black-box acceptance
+  test for the primary managed demo. Two real `celld` processes start without
+  arguments from one saved enrollment and bind distinct loopback ports. Node A
+  activates a SQLite counter; a request through node B proxies to A and
+  advances it without moving ownership. After A is killed with `SIGKILL`, B
+  must return the explicit retryable `owner_unreachable` error while A's lease
+  remains valid. Only after expiry may B take ownership in the next epoch,
+  restore the unlocked crash directory, and continue from `2` to `3`. The
+  landing-page hero now makes installation plus bare `celld` in two terminals
+  the primary private-beta quick start and states the same lease-bounded
+  behavior. The static landing build, 44 service tests, 206 private runtime
+  tests (2 ignored), the complete CMCP/standalone process matrix, and 300,000
+  simulator schedules pass.
