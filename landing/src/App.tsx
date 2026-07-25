@@ -148,15 +148,18 @@ const CH = { L: 74, T: 16, W: 390, H: 384, VBW: 506, VBH: 450 };
 // 0.1 .. 100k resident cells (6 decades) — the left decade exists so the DO
 // line can visibly dive toward its true $0 at sub-cell residency
 const clx = (n: number) => CH.L + (Math.log10(n) + 1) / 6 * CH.W;
-const cly = (c: number) => CH.T + CH.H * (1 - Math.log10(c) / 6); // $1 .. $1M
+// $0.1 .. $1M (7 decades): the bottom decade exists so DO's $0 free segment
+// can ride a floor visibly below every real price, since log has no zero
+const cly = (c: number) => CH.T + CH.H * (1 - (Math.log10(c) + 1) / 7);
 const DECADES: [number, string][] = [[0.1, "0.1"], [1, "1"], [10, "10"], [100, "100"],
   [1000, "1k"], [10000, "10k"], [100000, "100k"]];
-const YDEC: [number, string][] = [[1, "$1"], [10, "$10"], [100, "$100"], [1000, "$1k"],
-  [10000, "$10k"], [100000, "$100k"], [1000000, "$1M"]];
+const YDEC: [number, string][] = [[0.1, "$0.1"], [1, "$1"], [10, "$10"],
+  [100, "$100"], [1000, "$1k"], [10000, "$10k"], [100000, "$100k"],
+  [1000000, "$1M"]];
 const xminor: number[] = [];
 for (const e of [-1, 0, 1, 2, 3, 4]) for (let m = 2; m <= 9; m++) xminor.push(m * 10 ** e);
 const yminor: number[] = [];
-for (const e of [0, 1, 2, 3, 4, 5]) for (let m = 2; m <= 9; m++) yminor.push(m * 10 ** e);
+for (const e of [-1, 0, 1, 2, 3, 4, 5]) for (let m = 2; m <= 9; m++) yminor.push(m * 10 ** e);
 
 // ── Single source of truth ──────────────────────────────────────────────
 // State what we've measured (or will soon); derive the rest. Flip a number here
@@ -213,8 +216,8 @@ const DOc = (n: number) =>
   n <= SPEC.doFreeCellMo
     ? 0
     : SPEC.doPlanUSD + Math.max(0, n - SPEC.doFreeCellMo) * SPEC.doPerCellMo;
-// what the polyline draws: $0 clamps to the $1 axis floor
-const DOplot = (n: number) => Math.max(1, DOc(n));
+// what the polyline draws: $0 clamps to the $0.1 axis floor
+const DOplot = (n: number) => Math.max(0.1, DOc(n));
 // Cells self-hosted: boxes (≥1, linear in RAM) + the S3 costs that scale
 // with the fleet — bucket storage, the per-node lease, and the alarm-waker
 // coordination (fleet-flat LIST + per-node GET). Per-write request cost is
@@ -302,8 +305,6 @@ function CostChart() {
           <text className="reg-lbl" x={clx(crossN) + 5} y={CH.T + CH.H - 9}>◄ DO cheaper</text>
           <polyline className="c-do" clipPath="url(#plot)"
             points={poly(sampleLine(DOplot))} />
-          <text className="c-lbl-do" x={clx(0.34)} y={CH.T + CH.H - 7}
-            textAnchor="middle">$0 · FREE TIER</text>
           <polyline className="c-cells" clipPath="url(#plot)"
             points={poly(sampleLine(CEc))} />
           {DOTS.map((n) => {
@@ -361,8 +362,9 @@ function CostChart() {
         <span><i className="cells" />Cells (self-hosted)</span>
       </div>
       <p className="dfoot">DO's line is its published tariff, drawn exactly:
-        $0 on the free plan up to its ~1-resident-cell duration cap (on the
-        axis floor — a log scale has nowhere lower), then the $5/mo paid plan
+        $0 on the free plan up to its ~1-resident-cell duration cap (drawn
+        along the axis floor — a log scale cannot reach zero), then the
+        $5/mo paid plan
         including roughly the same allowance, then $4.15 per resident
         cell-month (128 MB × wall-clock). Cells is modelled as 8 GB
         Hetzner-class boxes (a real fleet would buy bigger, cheaper-per-GB
