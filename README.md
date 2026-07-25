@@ -25,9 +25,9 @@ Current foundation:
 ## Private runtime verification
 
 `tests/` contains the Workerd-derived compatibility corpus, deterministic simulator, and
-falsification harnesses. It drives those assets against a sibling Cells checkout without shipping
-them in the open-source engine repository. The rationale, coverage index, and results live in
-`wiki/`.
+falsification harnesses. They drive the engine at `cells/` — the MIT runtime lives in this monorepo
+(`raw/cells-monorepo-design.md`) and is exported to a public repo per release; tests never ship with
+it. The rationale, coverage index, and results live in `wiki/`.
 
 ```sh
 deno task test:runtime

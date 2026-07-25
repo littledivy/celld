@@ -3288,3 +3288,19 @@
   websocket-hibernation, adding-nodes, test-cluster,
   deterministic-sim-testing, dev-environment (alarm-wake knobs + macOS
   caveat). Landing-page ledger items remain open.
+- 2026-07-25 (Monorepo: cells imported) Per raw/cells-monorepo-design.md,
+  denoland/cells merged into this repo as cells/ with full history
+  (filter-repo --to-subdirectory-filter, then an unrelated-histories merge,
+  so blame and line numbers survive the boundary). celld.dev is now the
+  single working repo; the standalone repo stops receiving commits and is
+  to be archived read-only (name reserved for the eventual snapshot-export
+  public repo; export design deferred, recorded in raw/). Wired: tests/
+  run.ts defaults to the in-repo cells/; the private release gate builds
+  from ./cells with a single checkout (release SHAs are now celld.dev
+  commits — opaque, so nothing leaks via the channel file); root AGENTS.md
+  carries the monorepo contract including the loud rule that tests for
+  cells live in tests/ and never move; cells/AGENTS.md is the private
+  variant replaced at export; CLAUDE.md is a pointer; cells/LICENSE (MIT)
+  added inside the exported tree. Open: archive timing for denoland/cells
+  (other sessions may still point at ~/src/cells), crates.io question, and
+  the export pipeline itself.

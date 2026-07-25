@@ -1,5 +1,11 @@
 # Private release process
 
+> **2026-07-25 — monorepo.** Releases now build from this repo's `cells/`
+> subdirectory (single checkout; release SHAs are celld.dev commits). The
+> public-repo export — one squashed commit per release to an archived-name
+> `denoland/cells`, with leak gates and human-approved pushes — is designed
+> but not built: see `raw/cells-monorepo-design.md`.
+
 **Summary.** Users install a prebuilt `celld` plus its pinned Litestream
 sidecar; the installer never asks them to compile Rust, V8, or Go. The private
 `celld.dev` repository is the release

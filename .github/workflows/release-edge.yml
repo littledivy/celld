@@ -6,11 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: Exact denoland/cells main SHA; blank selects current main
+        description: Exact celld.dev main SHA; blank selects current main
         required: false
         type: string
       force_gate:
-        description: Run hidden conformance even when this public SHA is already on edge
+        description: Run hidden conformance even when this SHA is already on edge
         required: false
         default: false
         type: boolean
@@ -29,7 +29,7 @@ env:
 
 jobs:
   prepare:
-    name: Select public main
+    name: Select release commit
     runs-on: ubuntu-24.04
     outputs:
       sha: ${{ steps.release.outputs.sha }}
@@ -37,12 +37,9 @@ jobs:
       litestream_version: ${{ steps.release.outputs.litestream_version }}
       litestream_sha: ${{ steps.release.outputs.litestream_sha }}
     steps:
-      - name: Check out current runtime main
+      - name: Check out current main
         uses: actions/checkout@v6
         with:
-          repository: denoland/cells
-          ssh-key: ${{ secrets.CELLS_DEPLOY_KEY }}
-          path: cells
           fetch-depth: 1
 
       - id: release
@@ -51,13 +48,13 @@ jobs:
           REQUESTED_SHA: ${{ inputs.sha }}
         run: |
           set -euo pipefail
-          main_sha=$(git -C cells rev-parse HEAD)
+          main_sha=$(git rev-parse HEAD)
           if [[ ! "$main_sha" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "could not resolve denoland/cells main" >&2
+            echo "could not resolve main" >&2
             exit 1
           fi
           if [[ -n "${REQUESTED_SHA:-}" && "$REQUESTED_SHA" != "$main_sha" ]]; then
-            echo "requested SHA must be the current denoland/cells main ($main_sha)" >&2
+            echo "requested SHA must be the current main ($main_sha)" >&2
             exit 1
           fi
           source cells/crates/celld/litestream-release.env
@@ -87,18 +84,10 @@ jobs:
       LITESTREAM_VERSION: ${{ needs.prepare.outputs.litestream_version }}
       LITESTREAM_SHA: ${{ needs.prepare.outputs.litestream_sha }}
     steps:
-      - name: Check out private test corpus
+      - name: Check out exact commit
         uses: actions/checkout@v6
         with:
-          path: celld.dev
-
-      - name: Check out exact public commit
-        uses: actions/checkout@v6
-        with:
-          repository: denoland/cells
           ref: ${{ needs.prepare.outputs.sha }}
-          path: cells
-          ssh-key: ${{ secrets.CELLS_DEPLOY_KEY }}
 
       - name: Check out pinned Litestream
         uses: actions/checkout@v6
@@ -129,7 +118,7 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-          key: private-gate-${{ runner.os }}-${{ hashFiles('cells/Cargo.lock', 'celld.dev/tests/**/Cargo.lock') }}
+          key: private-gate-${{ runner.os }}-${{ hashFiles('cells/Cargo.lock', 'tests/**/Cargo.lock') }}
           restore-keys: private-gate-${{ runner.os }}-
 
       - name: Build pinned Litestream
@@ -144,15 +133,13 @@ jobs:
           test "$("$RUNNER_TEMP/litestream" version)" = "$LITESTREAM_VERSION"
 
       - name: Verify control plane and private runtime corpus
-        working-directory: celld.dev
         env:
-          CELLS_REPO: ${{ github.workspace }}/cells
           CELLS_REAL_LITESTREAM_BIN: ${{ runner.temp }}/litestream
           CELLS_REQUIRE_REAL_LITESTREAM: "1"
         run: |
           deno task check
           deno task test
-          cargo test --workspace --locked --manifest-path "$CELLS_REPO/Cargo.toml"
+          cargo test --workspace --locked --manifest-path cells/Cargo.toml
           deno task test:private
 
   build:
@@ -178,18 +165,10 @@ jobs:
       LITESTREAM_VERSION: ${{ needs.prepare.outputs.litestream_version }}
       LITESTREAM_SHA: ${{ needs.prepare.outputs.litestream_sha }}
     steps:
-      - name: Check out release tooling
+      - name: Check out exact commit
         uses: actions/checkout@v6
         with:
-          path: celld.dev
-
-      - name: Check out exact public commit
-        uses: actions/checkout@v6
-        with:
-          repository: denoland/cells
           ref: ${{ needs.prepare.outputs.sha }}
-          path: cells
-          ssh-key: ${{ secrets.CELLS_DEPLOY_KEY }}
 
       - name: Check out pinned Litestream
         uses: actions/checkout@v6
@@ -247,11 +226,11 @@ jobs:
 
       - name: Package deterministic runtime pair
         run: |
-          celld.dev/scripts/package-release.sh \
+          scripts/package-release.sh \
             "cells/target/${{ matrix.target }}/release/celld" \
             "${{ matrix.target }}" \
             release-out
-          celld.dev/scripts/package-release.sh \
+          scripts/package-release.sh \
             "$RUNNER_TEMP/litestream" \
             "${{ matrix.target }}" \
             release-out \
@@ -291,25 +270,17 @@ jobs:
         with:
           deno-version: ${{ env.DENO_VERSION }}
 
-      - name: Check out current runtime main
-        uses: actions/checkout@v6
-        with:
-          repository: denoland/cells
-          ssh-key: ${{ secrets.CELLS_DEPLOY_KEY }}
-          path: cells-main
-          fetch-depth: 1
-
       - name: Finalize checksums and manifest
         run: deno run --allow-read --allow-write scripts/release_manifest.ts release-out "${{ needs.prepare.outputs.sha }}"
 
-      - name: Confirm the tested commit is still public main
+      - name: Confirm the tested commit is still main
         env:
           RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
         run: |
           set -euo pipefail
-          current=$(git -C cells-main rev-parse HEAD)
+          current=$(git ls-remote origin refs/heads/main | cut -f1)
           if [[ "$current" != "$RELEASE_SHA" ]]; then
-            echo "denoland/cells main advanced to $current; refusing to publish stale $RELEASE_SHA" >&2
+            echo "main advanced to $current; refusing to publish stale $RELEASE_SHA" >&2
             exit 1
           fi
 

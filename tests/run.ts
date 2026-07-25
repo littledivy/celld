@@ -1,6 +1,6 @@
 const runtimeRoot = decodeURIComponent(new URL(".", import.meta.url).pathname).replace(/\/$/, "");
 const cellsRepo = Deno.env.get("CELLS_REPO") ??
-  decodeURIComponent(new URL("../../cells/", import.meta.url).pathname).replace(/\/$/, "");
+  decodeURIComponent(new URL("../cells/", import.meta.url).pathname).replace(/\/$/, "");
 
 const privateTestEnv = {
   ...Deno.env.toObject(),

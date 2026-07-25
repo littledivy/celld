@@ -5,6 +5,7 @@
   },
   "fmt": {
     "exclude": [
+      "cells",
       "landing",
       "raw",
       "tests/p0",
@@ -18,6 +19,7 @@
   },
   "lint": {
     "exclude": [
+      "cells",
       "landing",
       "raw",
       "tests/p0",

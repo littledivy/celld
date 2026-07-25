@@ -1,5 +1,10 @@
 # Dev environment + handoff (the road-crib box, build loop, where to pick up)
 
+> **2026-07-25 — monorepo.** The engine lives at `cells/` in this repo now
+> (`raw/cells-monorepo-design.md`); `~/src/cells` and `denoland/cells` are
+> frozen historical checkouts. `deno task test:private` and the release gate
+> build the in-repo engine; `CELLS_REPO` exists only for out-of-tree tests.
+
 **Summary.** ry, 2026-07-24: the celld runtime is developed locally
 (`~/src/cells`) but **built and run on `road-crib.exe.xyz`** — local rustc
 1.94 can't build the aws crates (needs 1.94.1+); the box has 1.97.1. This page

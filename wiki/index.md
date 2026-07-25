@@ -10,6 +10,12 @@ Core docs: [DESIGN](DESIGN.md) (what and why, with 2026-07-22 amendments),
 [full remeasurement](p0/REMEASURE-2026-07-24.md); their executable harnesses
 live in `../tests/p0/`.
 
+**Monorepo and public export:** the engine lives at `cells/` in this repo;
+`denoland/cells` is frozen. The export design — snapshot releases, leak
+gates, tag/version invariants, contribution policy — is recorded in
+[`raw/cells-monorepo-design.md`](../raw/cells-monorepo-design.md) and is
+the reference for that future work.
+
 **Managed product plan:** [CMCP](cmcp.md) — the complete `curl | sh` →
 argument-free `celld` onboarding flow, automatic per-fleet R2 provisioning,
 advisory presence, outage-independent serving, standalone parity, free-tier
