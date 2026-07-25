@@ -126,3 +126,11 @@ advanced to the exact public SHA.
 Rollback is a Worker rollback plus promotion of the prior immutable runtime
 `c2f051f`. Migration `0016` is additive and remains readable by the prior
 Worker; defaulted `managed_r2` rows preserve its behavior.
+
+The deeper origin-parity gate later passed in trusted run
+[30155889900](https://github.com/denoland/celld.dev/actions/runs/30155889900)
+at private commit `1f35d91`. The same public runtime executed the complete
+ownership, fencing, alarm, WebSocket, crash/bucket-restore, actor-failure, and
+Workerd-derived process suites with managed-R2 credentials and with the local
+BYO standard chain. The object-service double verified the expected SigV4 key
+and rejected cross-origin credential fallback.

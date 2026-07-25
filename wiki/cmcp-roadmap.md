@@ -271,7 +271,7 @@ not an acceptance criterion.
 - [x] Required black-box managed/standalone startup-mode matrix: standalone
   makes zero control-plane requests, and two cached managed nodes cold-start
   and serve from the bucket while CMCP returns errors. Full semantic parity
-  remains a Milestone 4 gate.
+  across managed R2 and managed + BYO is release-gated in Milestone 4.
 - [x] Per-fleet push/presence WebSocket implementation. Outage and load gates
   remain before broad rollout.
 - [ ] Lazy authoritative node leases.
@@ -567,7 +567,7 @@ Turn the architectural boundary into an executable contract.
 
 ### Work
 
-- [ ] Parameterize the runtime integration suite over:
+- [x] Parameterize the runtime integration suite over:
   - standalone/BYO bucket;
   - CMCP-provisioned bucket with CMCP reachable;
   - CMCP-provisioned bucket with CMCP blocked.
@@ -622,7 +622,7 @@ Turn the architectural boundary into an executable contract.
     configuration change to steal that target. Trusted run
     [30146960575](https://github.com/denoland/celld.dev/actions/runs/30146960575)
     passed private commit `f75c2e6` against exact public commit `787a973`.
-- [ ] Run the same ownership, fencing, alarms, replication, crash recovery,
+- [x] Run the same ownership, fencing, alarms, replication, crash recovery,
   WebSocket, and Workerd-derived compatibility suites against both storage
   origins.
   - [x] Parameterize the complete real-process parity layer over managed R2
@@ -637,8 +637,9 @@ Turn the architectural boundary into an executable contract.
     pass. Restart chains use one explicit stable listener so the harness cannot
     confuse a newly bound process with a recently exiting auto-port process;
     zero-argument port selection retains its separate process tests. This
-    parent remains open until the private trusted-main gate passes the
-    committed candidate.
+    Trusted run
+    [30155889900](https://github.com/denoland/celld.dev/actions/runs/30155889900)
+    passed private commit `1f35d91` against exact public runtime `de075e8`.
   - [x] Add the CMCP + BYO enrollment and cached-offline-start vertical slice.
     `celld --bucket` keeps CMCP enabled but uses the standard AWS credential
     chain; the claim contains only bucket/endpoint/region. The private API
@@ -855,8 +856,9 @@ artifact `7edebe5`; the prior runtime can read the same SQLite and LTX state.
 
 ### Exit gate
 
-No release can advance to `stable` unless standalone, managed-online, and
-managed-offline paths pass their shared behavior and failure matrix.
+No release can advance to `stable` unless standalone, managed-R2 online and
+offline, and managed + BYO online and offline paths pass their shared behavior
+and failure matrix.
 
 ## Milestone 5 — per-fleet deployment push and presence
 

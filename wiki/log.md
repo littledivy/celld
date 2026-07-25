@@ -3116,4 +3116,12 @@
   disappears; the dedicated zero-argument port tests remain unchanged. No
   request was retried and no runtime assertion was relaxed. Three pre-fix
   stress repetitions and the corrected focused origin matrix pass locally.
-  The corrected trusted private-only release gate is pending.
+  Corrected trusted run
+  [30155889900](https://github.com/denoland/celld.dev/actions/runs/30155889900)
+  passed private `1f35d91` against unchanged public
+  `de075e8e09f06f87fafe9c219f90517df9426f15`: 58 ordinary and 32 privileged
+  Worker tests, installer/publisher matrices, 50 public tests with one ignore,
+  214 private runtime tests with two ignores, both full storage-origin process
+  passes, the real Litestream matrix, four lazy-corpus tests, and all three
+  300,000-case simulator sets with zero violations. Build and publication
+  correctly skipped because that exact public runtime was already on `edge`.
