@@ -2756,3 +2756,14 @@
   customer-owned R2, or a provider-enforced hard quota. A synchronous DO/D1
   storage gateway remains rejected because its outage would become a Cells
   outage.
+- 2026-07-24 (Managed-storage beta cohort ceiling) Added an atomic admission
+  gate before fleet and bucket creation. Verified Google email, one fleet per
+  user, and the explicit allowlist already existed; the new D1 table adds a
+  durable operator ceiling of 25 admitted fleets and backfills existing
+  fleets. Its single `INSERT ... SELECT COUNT` statement prevents simultaneous
+  first approvals from exceeding the cap. Missing/invalid configuration fails
+  closed, lowering the cap preserves existing admissions, and a full cohort
+  creates no bucket or credential. A concurrent three-account test proves two
+  slots admit exactly two accounts, and a fresh full local migration chain
+  through `0009_managed_storage_beta.sql` passes. This is deliberately called
+  a cohort exposure bound, not a per-user R2 quota.

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { Miniflare } from "npm:miniflare@4.20260721.0";
 import {
+  admitManagedStorageBeta,
   approveInstanceClaim,
   cleanupAbandonedProvisioning,
   pollInstanceClaim,
@@ -418,6 +419,7 @@ Deno.test("initial provisioning cleanup only cancels a never-delivered handoff",
       PROVISIONER: provisioner,
       SESSION_SECRET: "provisioning-cleanup-session-secret-at-least-32-bytes",
       MANAGED_STORAGE_ALLOWLIST: "*",
+      MANAGED_STORAGE_BETA_MAX_FLEETS: "25",
     } as unknown as Env;
 
     const abandoned = await insertPendingClaim(
@@ -514,6 +516,100 @@ Deno.test("initial provisioning cleanup only cancels a never-delivered handoff",
   }
 });
 
+Deno.test("managed storage beta admission is atomic and durable", async () => {
+  const miniflare = new Miniflare({
+    compatibilityDate: "2026-07-24",
+    modules: true,
+    script: "export default { fetch() { return new Response('ok'); } }",
+    d1Databases: { DB: `beta-admission-${crypto.randomUUID()}` },
+  });
+  try {
+    const db = await miniflare.getD1Database("DB");
+    await applyMigrations(db);
+    const now = Date.now();
+    const users = ["beta-user-a", "beta-user-b", "beta-user-c"];
+    await db.batch(
+      users.map((id) =>
+        db.prepare(
+          `INSERT INTO users (
+             id, google_sub, email, email_verified, created_at, updated_at
+           ) VALUES (?, ?, ?, 1, ?, ?)`,
+        ).bind(id, `google-${id}`, `${id}@example.com`, now, now)
+      ),
+    );
+
+    const admitted = await Promise.all(
+      users.map((id) => admitManagedStorageBeta(db, id, "2", now)),
+    );
+    assert.equal(admitted.filter(Boolean).length, 2);
+    const admittedUser = users[admitted.findIndex(Boolean)];
+    const deniedUser = users[admitted.findIndex((value) => !value)];
+    assert.equal(
+      await admitManagedStorageBeta(db, admittedUser, "1", now + 1),
+      true,
+      "an existing admission survives a lower future cohort cap",
+    );
+    assert.equal(
+      await admitManagedStorageBeta(db, deniedUser, "2", now + 1),
+      false,
+      "a denied account cannot race past the full cohort",
+    );
+    assert.deepEqual(
+      await db.prepare(
+        "SELECT COUNT(*) AS count FROM managed_storage_beta_admissions",
+      ).first<{ count: number }>(),
+      { count: 2 },
+    );
+
+    const deniedClaim = await insertPendingClaim(
+      db,
+      "claim_beta_capacity_denied",
+      "inst_beta_capacity_denied",
+      "beta-capacity-device-code",
+      "beta-capacity-browser-code",
+      now,
+    );
+    let provisionerCalls = 0;
+    const denied = await approveInstanceClaim(
+      approvalRequest("beta-capacity-browser-code"),
+      {
+        DB: db,
+        MANAGED_STORAGE_ALLOWLIST: "*",
+        MANAGED_STORAGE_BETA_MAX_FLEETS: "2",
+        PROVISIONER: {
+          fetch(): Promise<Response> {
+            provisionerCalls++;
+            return Promise.resolve(Response.json({ error: "must_not_run" }, { status: 500 }));
+          },
+        },
+      } as unknown as Env,
+      {
+        id: deniedUser,
+        email: `${deniedUser}@example.com`,
+        name: "Denied Beta User",
+        pictureUrl: null,
+        expiresAt: now + 60_000,
+      },
+    );
+    assert.equal(denied.status, 503);
+    assert.equal(provisionerCalls, 0);
+    assert.equal(
+      await db.prepare("SELECT id FROM fleets WHERE owner_user_id = ?")
+        .bind(deniedUser)
+        .first(),
+      null,
+    );
+    assert.deepEqual(
+      await db.prepare("SELECT status FROM instance_claims WHERE id = ?")
+        .bind(deniedClaim.claimId)
+        .first(),
+      { status: "pending" },
+    );
+  } finally {
+    await miniflare.dispose();
+  }
+});
+
 async function applyMigrations(db: D1Database): Promise<void> {
   for (
     const migration of [
@@ -523,6 +619,7 @@ async function applyMigrations(db: D1Database): Promise<void> {
       "0004_managed_storage.sql",
       "0005_r2_usage.sql",
       "0006_credential_lifecycle.sql",
+      "0009_managed_storage_beta.sql",
     ]
   ) {
     const sql = await Deno.readTextFile(

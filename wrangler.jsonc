@@ -8,7 +8,8 @@
   "preview_urls": true,
   "vars": {
     "APP_ORIGIN": "https://celld.dev",
-    "R2_ANALYTICS_LOOKBACK_HOURS": "12"
+    "R2_ANALYTICS_LOOKBACK_HOURS": "12",
+    "MANAGED_STORAGE_BETA_MAX_FLEETS": "25"
   },
   "secrets": {
     "required": [

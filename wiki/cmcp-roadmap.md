@@ -995,6 +995,18 @@ Open managed provisioning beyond an allowlist with a quantified maximum loss.
   storage outage.
 - [ ] Add verified-account requirements, anomaly alerts, rate limits, and
   deterministic suspension/revocation policy.
+  - [x] Require Google `email_verified=true`, enforce one fleet per user with a
+    database uniqueness constraint, and retain the explicit storage allowlist.
+  - [x] Add a durable, atomic private-beta admission ceiling before fleet or
+    bucket creation. The current operator limit is 25 fleets; a migration
+    preserves existing fleets, concurrent first admissions cannot exceed the
+    cap, invalid/missing configuration fails closed, and lowering the cap does
+    not evict an already admitted account. This bounds cohort exposure only,
+    not one malicious credential's spend.
+  - [ ] Persist anomaly alerts from the usage ledger, expose them to operators,
+    and define acknowledgement/escalation.
+  - [ ] Define deterministic soft suspension and credential-revocation policy.
+    No asynchronous policy may be described as a hard request rate limit.
 - [ ] Preserve a reasonable read/export path when write service is suspended.
 - [ ] Add operator dashboards for bucket count, operation rate, provisioning
   failures, credential count, and estimated spend.

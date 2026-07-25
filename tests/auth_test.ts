@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
-import { browserClaimCode, browserClaimPath, managedStorageAllowed } from "../src/activation.ts";
+import {
+  browserClaimCode,
+  browserClaimPath,
+  managedStorageAllowed,
+  managedStorageBetaLimit,
+} from "../src/activation.ts";
 import { signPayload, verifyPayload } from "../src/crypto.ts";
 import { normalizeReturnTo, parseCookies } from "../src/http.ts";
 import { normalizeEnvironment } from "../src/validation.ts";
@@ -67,4 +72,14 @@ Deno.test("managed storage alpha requires an explicit account allowlist", () => 
   assert.equal(managedStorageAllowed(user, "person@example.com"), true);
   assert.equal(managedStorageAllowed(user, "USER-123"), true);
   assert.equal(managedStorageAllowed(user, "*"), true);
+});
+
+Deno.test("managed storage beta cohort limit fails closed", () => {
+  assert.equal(managedStorageBetaLimit("25"), 25);
+  for (const value of [undefined, "", "0", "-1", "1.5", "10001", "many"]) {
+    assert.throws(
+      () => managedStorageBetaLimit(value),
+      /MANAGED_STORAGE_BETA_MAX_FLEETS/,
+    );
+  }
 });

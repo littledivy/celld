@@ -563,6 +563,14 @@ until checkpoint E chooses recoverable billing, customer-owned R2, or a
 provider-enforced hard quota. A synchronous DO/D1 quota gateway is rejected as
 the default because its outage would become a Cells storage outage.
 
+The private beta has a separate cohort exposure bound. Google login accepts
+only verified email, the schema permits one fleet per user, and an atomic D1
+admission record is required before fleet or bucket creation. The initial
+operator cap is 25 fleets and existing admitted fleets survive a later lower
+cap. This prevents a configuration mistake such as a wildcard allowlist from
+silently provisioning an unlimited cohort; it does not pretend to limit what a
+single direct R2 credential can spend.
+
 ## Paid CMCP with managed R2
 
 Paid users should have two choices:

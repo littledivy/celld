@@ -93,11 +93,17 @@ by destroying availability.
 1. Keep direct bucket credentials and the bucket as authority.
 2. Keep automatic managed storage behind the operator allowlist.
 3. Require a verified account and one free fleet during the bounded beta.
+   This is implemented structurally: Google must return
+   `email_verified=true`, `fleets.owner_user_id` is unique, and provisioning is
+   still allowlisted.
 4. Record a distribution of real Analytics lag, collector lag, and revocation
    propagation—not only the 66-second smoke sample.
 5. Use the existing ledger for warnings, anomaly response, and a soft beta
    allowance, clearly labelled as delayed.
-6. Put an explicit global cohort/exposure ceiling around the beta.
+6. Put an explicit global cohort/exposure ceiling around the beta. This is now
+   implemented as an atomic D1 admission table, initially capped at 25 fleets
+   before fleet or bucket creation. It bounds cohort size, not adversarial
+   spend within one admitted bucket.
 7. Before public checkpoint E, choose either recoverable billing,
    customer-owned R2, or a provider-enforced hard quota. Do not call a delayed
    dashboard threshold a maximum liability bound.

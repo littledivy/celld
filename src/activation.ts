@@ -357,6 +357,22 @@ export async function approveInstanceClaim(
   if (claim.status !== "pending") {
     return Response.redirect(new URL("/control?connected=1", request.url).toString(), 303);
   }
+  if (
+    !await admitManagedStorageBeta(
+      env.DB,
+      user.id,
+      env.MANAGED_STORAGE_BETA_MAX_FLEETS,
+      now,
+    )
+  ) {
+    logEvent("managed_storage_beta_capacity_reached", {
+      user_id: user.id,
+    });
+    return new Response(
+      "The managed-storage beta is currently full. No bucket or credential was created.",
+      { status: 503 },
+    );
+  }
 
   const defaultName = user.name ? `${user.name}'s fleet` : "My fleet";
   await env.DB.prepare(
@@ -530,6 +546,33 @@ export function managedStorageAllowed(
   return entries.has("*") ||
     entries.has(user.id.toLowerCase()) ||
     entries.has(user.email.toLowerCase());
+}
+
+export async function admitManagedStorageBeta(
+  db: D1Database,
+  userId: string,
+  configuredLimit: string | undefined,
+  now = Date.now(),
+): Promise<boolean> {
+  const limit = managedStorageBetaLimit(configuredLimit);
+  await db.prepare(
+    `INSERT OR IGNORE INTO managed_storage_beta_admissions (user_id, admitted_at)
+     SELECT ?, ?
+      WHERE (SELECT COUNT(*) FROM managed_storage_beta_admissions) < ?`,
+  ).bind(userId, now, limit).run();
+  return await db.prepare(
+    `SELECT 1 AS admitted
+       FROM managed_storage_beta_admissions
+      WHERE user_id = ?`,
+  ).bind(userId).first<{ admitted: number }>() !== null;
+}
+
+export function managedStorageBetaLimit(value: string | undefined): number {
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 10_000) {
+    throw new Error("MANAGED_STORAGE_BETA_MAX_FLEETS must be an integer from 1 to 10000");
+  }
+  return parsed;
 }
 
 export async function fleetForUser(env: Env, userId: string): Promise<FleetSummary | null> {
