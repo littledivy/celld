@@ -619,7 +619,9 @@ Turn the architectural boundary into an executable contract.
     `blockConcurrencyWhile()` depth boundary. Each mode uses a distinct actor
     identity except for the deliberately stable named-stub target; the matrix
     waits for the prior authoritative lease to expire instead of allowing a
-    configuration change to steal that target.
+    configuration change to steal that target. Trusted run
+    [30146960575](https://github.com/denoland/celld.dev/actions/runs/30146960575)
+    passed private commit `f75c2e6` against exact public commit `787a973`.
 - [ ] Run the same ownership, fencing, alarms, replication, crash recovery,
   WebSocket, and Workerd-derived compatibility suites against both storage
   origins.
@@ -640,9 +642,9 @@ Turn the architectural boundary into an executable contract.
     cancellation/streaming, failure-injection, and Web-platform cases have not
     yet all been promoted into the three-mode process layer, so this parent
     remains open.
-- [ ] Gate the pinned production Litestream binary against deterministic
+- [x] Gate the pinned production Litestream binary against deterministic
   object-service failures.
-  - [x] The worktree candidate builds Litestream `v0.5.15` from exact commit
+  - [x] The release gate builds Litestream `v0.5.15` from exact commit
     `4e3f0c0f98a8808788c721b3637b41e7f9ce4a9c`, verifies the embedded version,
     and runs it with real `celld` and SQLite Durable Object state against a
     controlled S3-compatible service. Two injected `503` uploads must retry
@@ -662,11 +664,15 @@ Turn the architectural boundary into an executable contract.
     replicator after `celld` `SIGKILL`. A 250 ms node-level health poll
     self-fences with exit code 3 if the replicator later exits; it adds no
     request-path operation, per-cell task, or bucket request.
-  - [ ] Push the integrated public/private candidates and pass the complete
+  - [x] Push the integrated public/private candidates and pass the complete
     trusted Ubuntu gate. That gate must prove the Linux direct-parent
     relationship, reaping, sidecar-death self-fence, all runtime modes, the
     real-binary fault matrix, private compatibility, and simulation before
-    this parent item closes.
+    this parent item closes. Trusted run
+    [30146614842](https://github.com/denoland/celld.dev/actions/runs/30146614842)
+    passed private commit `99bbc04` against exact public commit `787a973`,
+    built all four release targets, published the immutable artifacts, and
+    advanced `edge` to the tested public SHA.
 - [x] Add packet-level assertions that `--no-control-plane` never contacts
   celld.dev.
 - [x] Test a routable two-node VPC/mesh path and an unreachable-NAT path. An
@@ -742,12 +748,10 @@ Each recovered process then runs long enough to replicate counter value `4`
 and is killed. Its successor uses a completely separate temporary root, so no
 local epoch exists; after lease expiry it must log replicated restore and
 return `5`. This settled host-loss phase also passes in all three modes. The
-worktree candidate now injects delayed, truncated, and failed uploads against
-pinned Litestream `v0.5.15` and a controlled S3-compatible object service. It
-also fences an unexpected post-start replicator exit and prevents orphaned
-replicators after `celld` `SIGKILL`. This closes neither the release gate nor
-the provider-compatibility claim until the integrated public/private commits
-pass the trusted Ubuntu workflow.
+release-gated implementation injects delayed, truncated, and failed uploads
+against pinned Litestream `v0.5.15` and a controlled S3-compatible object
+service. It also fences an unexpected post-start replicator exit and prevents
+orphaned replicators after `celld` `SIGKILL`.
 
 The fixed host used the same Deno 2.9.4 and Bun 1.3.14 session anchors of
 142.6k and 142.5k RPS. Hello is a four-sample interleaved median; other rows
@@ -773,6 +777,38 @@ remains the latest completed Litestream replication, whose settled restore is
 now exercised in every runtime mode. Rollback is a revert of `7edebe5`;
 existing lock files and crash directories are inert to older binaries, which
 continue using replicated restore only.
+
+### Production Litestream fault release gate
+
+Trusted run
+[30146614842](https://github.com/denoland/celld.dev/actions/runs/30146614842)
+passed private commit `99bbc04` against exact public commit `787a973`. The
+Ubuntu job built the exact pinned Litestream source and passed 56 ordinary
+plus 21 privileged Worker tests, installer and immutable-publisher matrices,
+46 public workspace tests with one known ignore, 210 private runtime tests
+with two known ignores, the CMCP/standalone process matrix, the real
+Litestream replication fault matrix, and four lazy-corpus unit tests.
+
+The deterministic smoke run executed 300,000 ownership schedules, 300,000
+lazy decision snapshots, and 300,000 lazy lifecycle transitions with zero
+violations. Because the trusted process runner is Linux, the lifecycle matrix
+also proved that Litestream's direct parent is `celld`, the kernel
+parent-death fence reaps a deliberately stubborn child after `SIGKILL`, and
+an unexpected later sidecar exit self-fences the node with code `3`. The
+real-binary matrix proved retry after transient upload rejection, isolation of
+a provider-completed upload from a dead epoch, and fail-closed restore from a
+truncated acknowledged LTX object.
+
+All four release builds passed, the immutable R2 artifacts were published,
+and the public `edge` channel resolved to
+`787a973f7b828747cb7d2f30ec7e8b415b030439`. Linux adds no helper process.
+macOS retains the measured 3.7 MiB physical-footprint supervisor because the
+platform has no parent-death primitive. The 250 ms health poll is one
+node-level task and adds no request-path, per-cell, or bucket work. The fixed
+benchmark host was not reused for this change because its filesystem was at
+99% capacity; this record therefore makes no new throughput claim. Rollback
+is a public revert of `787a973` and promotion of the prior immutable edge
+artifact `7edebe5`; the prior runtime can read the same SQLite and LTX state.
 
 ### Exit gate
 

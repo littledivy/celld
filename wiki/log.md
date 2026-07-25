@@ -2914,3 +2914,49 @@
   300,000 lazy snapshots and transitions with zero violations. This changed
   only private tests and documentation; no production Worker or runtime was
   deployed.
+- 2026-07-24 (Production Litestream failure gate and edge release) Public
+  commit `787a973` now owns the replication child lifecycle instead of
+  assuming Litestream dies with `celld`. Linux launches the child directly
+  with a race-closed `PR_SET_PDEATHSIG`; macOS uses a keepalive-pipe
+  supervisor. A node-level health poll self-fences with code `3` after an
+  unexpected post-start replicator exit. The private gate builds Litestream
+  `v0.5.15` from exact commit
+  `4e3f0c0f98a8808788c721b3637b41e7f9ce4a9c` and runs real SQLite Durable
+  Object state against a controlled S3-compatible service. It injects two
+  transient upload failures, a provider-completed upload delayed beyond
+  process death into a stale epoch, and an acknowledged half-LTX object that
+  must fail restore rather than manufacture empty state.
+
+  Trusted run
+  [30146614842](https://github.com/denoland/celld.dev/actions/runs/30146614842)
+  passed private commit `99bbc04` against exact public commit `787a973`:
+  56 ordinary and 21 privileged Worker tests, installer and publisher
+  matrices, 46 public tests with one ignore, 210 private runtime tests with
+  two ignores, all three runtime modes, the real Litestream fault matrix, four
+  lazy-corpus tests, 300,000 ownership schedules, 300,000 lazy snapshots, and
+  300,000 lazy transitions with zero violations. The Linux runner proved the
+  no-helper direct parent, orphan reaping, and sidecar-death fence. All four
+  native release targets built, immutable R2 artifacts published, and `edge`
+  advanced to `787a973f7b828747cb7d2f30ec7e8b415b030439`. The request path is
+  unchanged; no fixed-host throughput claim was added because `road-crib` was
+  at 99% filesystem capacity.
+- 2026-07-24 (Workerd semantics across CMCP modes) Private commit `f75c2e6`
+  promotes a representative Workerd-derived JavaScript semantic layer from
+  the direct raw-V8 harness into the real-process matrix. Standalone,
+  managed-online, and managed-offline now each exercise atomic batch
+  rollback, ordered async/sync KV ranges, actor KV, SQL restrictions and
+  cursors, structured clone values, alarm transactions, Durable Object IDs
+  and cross-object stubs, and the `blockConcurrencyWhile()` depth limit. The
+  stable named-stub target exposed an important harness boundary: the next
+  mode correctly returned `DurableObjectRoutingError` while the old node lease
+  remained live, so the matrix now waits for authoritative expiry instead of
+  permitting a configuration-path test to steal ownership. Local evidence is
+  56 ordinary plus 21 privileged Worker tests, 210 private runtime tests with
+  two ignores, and the complete expanded process matrix. Trusted run
+  [30146960575](https://github.com/denoland/celld.dev/actions/runs/30146960575)
+  passed the exact private commit against public `787a973`, including 46
+  public tests with one ignore, the real Litestream fault matrix, four lazy
+  corpus tests, 300,000 ownership schedules, 300,000 lazy snapshots, and
+  300,000 lazy transitions with zero violations. Because that public SHA was
+  already on `edge`, the workflow correctly skipped duplicate release builds
+  and publication after the forced hidden gate.
