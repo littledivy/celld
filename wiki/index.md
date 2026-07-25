@@ -73,7 +73,8 @@ boundary and the fast-path performance rule.
   credentials, and the required hard-containment/read-export gates.
 - [managed-storage-export](managed-storage-export.md) — the expiring,
   bucket-scoped read-only recovery handoff, metadata-only D1 lifecycle,
-  consistency boundary, failure matrix, and production validation gate.
+  consistency boundary, failure matrix, and completed production provider
+  validation.
 - [hosted-coordination](hosted-coordination.md) — design draft for a
   non-authoritative hibernating DO control channel, authoritative lazy R2
   leases, one dedicated managed bucket per fleet, free-tier economics, and

@@ -1031,14 +1031,19 @@ Open managed provisioning beyond an allowlist with a quantified maximum loss.
       per-credential retry/progress, failure injection, and the read-only export
       gate are complete. It must remain a separate human-confirmed action and
       must never trigger directly from delayed Analytics.
-- [ ] Preserve a reasonable read/export path when write service is suspended.
+- [x] Preserve a reasonable read/export path when write service is suspended.
   The owner-scoped workflow, metadata-only D1 lifecycle, isolated
   provisioner/DO handoff, seven-day bucket-scoped `object-read-only` session,
   direct `aws s3 sync` command, explicit consistency warning, acknowledgement,
-  expiry tombstones, and deterministic failure tests are complete. Production
-  remains gated on a dedicated read-only parent identity and a real-R2 probe
-  that proves list/read succeeds while put/delete fails. See
-  [[managed-storage-export]].
+  expiry tombstones, and deterministic failure tests are complete. A dedicated
+  read-only parent is installed; a disposable real-R2 probe proved
+  list/head/get and byte identity while put/delete returned `AccessDenied`;
+  and the live isolated-provisioner path proved same-session retry,
+  acknowledgement erasure, and post-ack irretrievability. Migration `0012`
+  and the authenticated customer route are deployed. No managed production
+  fleet existed at rollout, so the first real customer export remains an
+  explicit operational follow-up rather than fabricated production evidence.
+  See [[managed-storage-export]].
 - [x] Add an exact-allowlisted operator dashboard for cohort admissions,
   fleet/provisioned/ready bucket counts, latest closed-hour Class A/Class B
   and unknown operation rates, latest per-fleet stored bytes, provisioning
@@ -1054,10 +1059,10 @@ Open managed provisioning beyond an allowlist with a quantified maximum loss.
   - [x] Keep allowance and export/BYO sections visible but explicitly label
     them private-beta/not-shipped rather than inventing limits, prices, or a
     migration guarantee. No storage credential enters the view model.
-  - [ ] Replace those placeholders only as their gates complete. The read-only
-    object-export placeholder is replaced with the tested owner-confirmed
-    workflow; allowance enforcement and live BYO migration remain explicit
-    planned work.
+  - [x] Replace the read-only object-export placeholder with the tested,
+    owner-confirmed workflow after its local and real-provider gates pass.
+    Allowance enforcement and live BYO migration remain explicit planned work;
+    they are not implied by this completed subitem.
 - [ ] Run a bounded beta and compare actual per-user cost to the `$0.01`
   advisory-presence target plus bucket usage.
 - [ ] Make upgrade state visible before it is urgent: show allowance,

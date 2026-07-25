@@ -1,8 +1,7 @@
 # Managed-storage read-only export
 
-**Status: implementation and deterministic local gates complete; dedicated
-production parent credential and real-R2 read/write validation pending,
-2026-07-24.**
+**Status: deployed; deterministic local gates, isolated-provisioner handoff,
+and real-R2 permission validation complete, 2026-07-24.**
 
 This is the recovery path that must exist before CMCP can even consider
 fleet-wide credential containment. It gives a fleet owner direct, temporary
@@ -134,24 +133,34 @@ an explicit quiesce/snapshot and cutover/fencing protocol.
 The local gate covers the above state transitions, exact API request, seven-day
 TTL, API-caller/read-only-parent separation, operation-kind separation, full
 migration chain, metadata-only D1 persistence, and normal-page secret absence.
-The production gate must additionally prove against a disposable object that
-the derived credential can list/read and that `PutObject` and deletion are
-denied.
+The production provider gate used a disposable bucket and object. The derived
+session successfully listed the bucket, read object metadata, and returned the
+byte-identical object. `PutObject` and `DeleteObject` both failed with
+`AccessDenied`, and a second listing proved that no extra object was created.
+The object and bucket were then deleted with the provisioning identity and
+confirmed absent.
 
 ## Production rollout
 
-1. Create a dedicated account-owned R2 read-only parent token.
-2. Retain only its access-key ID as
-   `R2_EXPORT_PARENT_ACCESS_KEY_ID` on the isolated `celld-provisioner`
-   Worker. Do not retain the parent token value or S3 secret.
-3. Run the real-provider probe with a short-lived derived credential: list and
-   read a known disposable object, then prove write and delete fail.
-4. Deploy the isolated provisioner.
-5. Apply `0012_managed_storage_exports.sql`.
-6. Deploy the console Worker and exercise start, retry, copy, acknowledgement,
-   and post-ack irretrievability as an allowlisted owner.
-7. Inspect D1 and Worker logs for credential material; finding any is a
-   rollback condition.
+Completed on 2026-07-24:
+
+- [x] Created a dedicated account-owned R2 read-only parent.
+- [x] Retained only its access-key ID as
+  `R2_EXPORT_PARENT_ACCESS_KEY_ID` on the isolated `celld-provisioner`
+  Worker. The parent token value and S3 secret are not retained.
+- [x] Ran the disposable real-provider probe described above.
+- [x] Exercised the deployed isolated-provisioner path. Retry returned the
+  exact staged session, acknowledgement erased it, and a post-ack request
+  returned a secret-free conflict rather than reminting.
+- [x] Applied `0012_managed_storage_exports.sql` and deployed the console
+  Worker as version `d2e93d60-5028-438f-abad-0192004ba9d0`.
+- [x] Verified the public boundary: a signed-out export POST redirects to
+  authentication, the Storage page still renders safely, D1 contains no
+  export rows before customer use, and the table has metadata columns only.
+- [ ] Exercise the complete owner-facing production flow with the first real
+  managed fleet. No managed fleet existed at rollout, so production evidence
+  currently composes the local owner-route integration test with the live
+  provisioner/provider proof rather than inventing a customer operation.
 
 Rollback removes the customer route/UI and leaves existing temporary sessions
 to expire automatically. It does not revoke runtime credentials or change

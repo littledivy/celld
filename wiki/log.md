@@ -2818,3 +2818,21 @@
   dashboard/D1 state. Production rollout remains gated on a dedicated
   read-only parent identity and a real-R2 proof that read/list succeeds while
   write/delete fails.
+- 2026-07-24 (Managed-storage export production rollout) Passed trusted-main
+  gate
+  [30142880162](https://github.com/denoland/celld.dev/actions/runs/30142880162)
+  for private commit `42e8844` against exact public Cells commit `7edebe5`.
+  Installed a separate account-owned read-only R2 parent while keeping the
+  privileged API caller distinct; the provisioner retains only the parent's
+  access-key ID, not its token value or S3 secret. A disposable real-R2 probe
+  successfully listed, headed, and read a byte-identical object while
+  `PutObject` and `DeleteObject` failed with `AccessDenied`; cleanup was
+  confirmed. The deployed provisioner returned the exact same staged session
+  on retry, erased it on acknowledgement, and returned a secret-free conflict
+  after acknowledgement. Applied metadata-only migration
+  `0012_managed_storage_exports.sql` and deployed customer route version
+  `d2e93d60-5028-438f-abad-0192004ba9d0`. Production health remained green,
+  signed-out export POSTs redirect to authentication, the export table has no
+  credential columns and zero rows before customer use, and no managed fleet
+  existed on which to manufacture an owner-flow claim. Hard containment
+  remains separately unshipped.

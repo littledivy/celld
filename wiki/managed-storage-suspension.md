@@ -1,8 +1,8 @@
 # Managed-storage suspension and containment
 
-**Status: soft suspension implemented; read-only export implementation and
-local gates complete with production provider validation pending; hard
-containment remains unshipped, 2026-07-24.**
+**Status: soft suspension and read-only export deployed with local and
+real-provider gates complete; hard containment remains unshipped,
+2026-07-24.**
 
 This policy separates a reversible CMCP provisioning hold from provider
 credential revocation. They have different reliability consequences and must
@@ -111,9 +111,12 @@ staged copy, and expiry/cancellation retain secret-free tombstones so an old
 operation cannot remint. The customer then copies directly from R2, so CMCP is
 not on the copy path.
 
-Production rollout still requires a dedicated read-only parent identity and a
-real-R2 probe proving list/read succeeds while put/delete fails. See
-[[managed-storage-export]] for the full lifecycle and failure matrix.
+Production now uses a dedicated read-only parent identity. A disposable
+real-R2 probe proved list/head/get success and byte identity while put/delete
+failed with `AccessDenied`; the isolated-provisioner retry,
+acknowledgement-erasure, and post-ack tombstone path also passed live. See
+[[managed-storage-export]] for the full lifecycle, rollout evidence, and the
+remaining first-customer exercise.
 
 Until that workflow and fleet-wide revocation are proven together, the product
 must say **soft-suspended provisioning**, not “write service suspended” or
