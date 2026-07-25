@@ -99,9 +99,21 @@ interface CancelledExportHandoff {
   cancelledAt: number;
 }
 
+interface CancelledPersistentHandoff {
+  state: "cancelled";
+  kind: "persistent";
+  operationId: string;
+  fleetId: string;
+  installationId: string;
+  cancelledAt: number;
+}
+
 type PendingHandoff = PendingPersistentHandoff | PendingExportHandoff;
-type TerminalExportHandoff = ExpiredExportHandoff | CancelledExportHandoff;
-type Handoff = PendingHandoff | AcknowledgedHandoff | TerminalExportHandoff;
+type TerminalHandoff =
+  | ExpiredExportHandoff
+  | CancelledExportHandoff
+  | CancelledPersistentHandoff;
+type Handoff = PendingHandoff | AcknowledgedHandoff | TerminalHandoff;
 
 interface HandoffStorage {
   get<T>(key: string): Promise<T | undefined>;
@@ -299,6 +311,9 @@ export async function provisionHandoff(
     if (existing.state === "acknowledged") {
       return { status: 409, body: { error: "credential_handoff_already_acknowledged" } };
     }
+    if (existing.state === "cancelled") {
+      return { status: 409, body: { error: "credential_handoff_cancelled" } };
+    }
     if (existing.state !== "pending" || existing.kind === "temporary_export") {
       return { status: 409, body: { error: "operation_kind_mismatch" } };
     }
@@ -441,6 +456,9 @@ export async function finalizeHandoff(
   if (existing.state === "acknowledged") {
     return { status: 200, body: { ok: true, already_acknowledged: true } };
   }
+  if (existing.state === "cancelled") {
+    return { status: 409, body: { error: "credential_handoff_cancelled" } };
+  }
   if (existing.state !== "pending" || existing.kind === "temporary_export") {
     return { status: 409, body: { error: "operation_kind_mismatch" } };
   }
@@ -478,19 +496,18 @@ export async function cancelHandoff(
     // If the provider call fails, throwing leaves the handoff for caller retry.
     await deleteTokenIfPresent(env, handoff.credential.credential_id, requestFetch);
   }
-  if (handoff.kind === "temporary_export") {
-    const cancelled: CancelledExportHandoff = {
-      state: "cancelled",
-      kind: "temporary_export",
-      operationId: handoff.operationId,
-      fleetId: handoff.fleetId,
-      installationId: handoff.installationId,
-      cancelledAt: Date.now(),
-    };
-    await storage.put("handoff", cancelled);
-  } else {
-    await storage.delete("handoff");
-  }
+  const cancelled: CancelledExportHandoff | CancelledPersistentHandoff = {
+    state: "cancelled",
+    kind: handoff.kind === "temporary_export" ? "temporary_export" : "persistent",
+    operationId: handoff.operationId,
+    fleetId: handoff.fleetId,
+    installationId: handoff.installationId,
+    cancelledAt: Date.now(),
+  };
+  // Retain a secret-free terminal record. Deleting persistent handoff state
+  // would let a delayed retry with the same operation ID mint a new token
+  // after cancellation had already revoked the original.
+  await storage.put("handoff", cancelled);
   await storage.deleteAlarm();
   return { status: 200, body: { ok: true } };
 }

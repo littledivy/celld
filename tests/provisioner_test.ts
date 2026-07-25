@@ -820,7 +820,28 @@ Deno.test("explicit cancellation revokes only the unacknowledged replacement", a
   );
   assert.deepEqual(result, { status: 200, body: { ok: true } });
   assert.equal(revoked, true);
-  assert.equal(values.has("handoff"), false);
+  const tombstone = values.get("handoff") as Record<string, unknown>;
+  assert.equal(tombstone.state, "cancelled");
+  assert.equal(tombstone.kind, "persistent");
+  assert.equal(tombstone.operationId, "operation_12345678");
+  assert.equal(tombstone.fleetId, "12345678-1234-1234-1234-1234567890ab");
+  assert.equal(tombstone.installationId, "inst_1234567890abcdef");
+  assert.equal(typeof tombstone.cancelledAt, "number");
+  assert.deepEqual(
+    Object.keys(tombstone).sort(),
+    [
+      "cancelledAt",
+      "fleetId",
+      "installationId",
+      "kind",
+      "operationId",
+      "state",
+    ],
+  );
+  assert.doesNotMatch(
+    JSON.stringify(tombstone),
+    /credential-to-revoke|must-not-survive|old-credential-must-survive/,
+  );
   assert.deepEqual(
     await cancelHandoff(
       storage,
@@ -833,6 +854,55 @@ Deno.test("explicit cancellation revokes only the unacknowledged replacement", a
       mockFetch as typeof fetch,
     ),
     { status: 200, body: { ok: true, already_cancelled: true } },
+  );
+  assert.deepEqual(
+    await provisionHandoff(
+      storage,
+      env,
+      {
+        operationId: "operation_12345678",
+        fleetId: "12345678-1234-1234-1234-1234567890ab",
+        installationId: "inst_1234567890abcdef",
+      },
+      mockFetch as typeof fetch,
+      "old-credential-must-survive",
+    ),
+    {
+      status: 409,
+      body: { error: "credential_handoff_cancelled" },
+    },
+  );
+  assert.deepEqual(
+    await provisionHandoff(
+      storage,
+      env,
+      {
+        operationId: "operation_12345678",
+        fleetId: "12345678-1234-1234-1234-1234567890ab",
+        installationId: "inst_1234567890abcdef",
+      },
+      mockFetch as typeof fetch,
+    ),
+    {
+      status: 409,
+      body: { error: "credential_handoff_cancelled" },
+    },
+  );
+  assert.deepEqual(
+    await finalizeHandoff(
+      storage,
+      env,
+      {
+        operationId: "operation_12345678",
+        fleetId: "12345678-1234-1234-1234-1234567890ab",
+        installationId: "inst_1234567890abcdef",
+      },
+      mockFetch as typeof fetch,
+    ),
+    {
+      status: 409,
+      body: { error: "credential_handoff_cancelled" },
+    },
   );
 });
 
