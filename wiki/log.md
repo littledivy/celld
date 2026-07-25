@@ -2627,8 +2627,19 @@
   advances its durable counter from `2` to `3`, retains the committed alarm
   update, preserves the ownership-object count, and serves a fresh WebSocket.
   The helper's locked build and strict Clippy run in the private release gate.
-  This is a settled replication-window process-crash test, not evidence for
-  immediate post-acknowledgement machine loss or RPO zero.
+  The stronger follow-up added an exclusive lock to every runtime directory
+  and local SQLite-backup recovery after authoritative takeover. The matrix
+  now pauses remote replication, acknowledges a third write, kills
+  immediately, and requires a different node-session to restore that write
+  from the unlocked crash directory before returning `4`. A live directory is
+  never read, committed WAL state is included, and ambiguous/truncated R2
+  listings now fail activation instead of opening a fresh database. This
+  proves same-host process-kill recovery, not machine-loss RPO zero. Public
+  commit `7edebe5` passed 42 public tests, strict Clippy, 206 private tests, all
+  42 CMCP tests, the three-mode process matrix, and 300,000 simulator
+  schedules. Fixed-host parent→candidate throughput was −1.6% hello, +1.3%
+  direct DO, +5.0% small JSON, and +4.4% large JSON, with zero load-time
+  bucket operations.
 - 2026-07-24 (R2 binding scope enforced in the runtime) Removed celld's
   filesystem-backed R2 shim; the runtime now matches the standing scope call
   ([[scope-beyond-do]]: R2 out, definitively). The shim stored objects in a

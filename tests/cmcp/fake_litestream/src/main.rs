@@ -37,9 +37,14 @@ fn replicate(config_path: &Path) -> Result<(), String> {
         .ok_or_else(|| "replication config has no replica URL".to_string())?;
     let destination = http_url(&replica)?;
     let parent = unsafe { libc::getppid() };
+    let pause_file = std::env::var_os("CELLS_FAKE_LITESTREAM_PAUSE_FILE").map(PathBuf::from);
     let mut sequence = 0_u64;
 
     while unsafe { libc::getppid() } == parent {
+        if pause_file.as_ref().is_some_and(|path| path.exists()) {
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         let mut databases = Vec::new();
         collect_sqlite(&watch, &mut databases).map_err(|error| error.to_string())?;
         for database in databases {

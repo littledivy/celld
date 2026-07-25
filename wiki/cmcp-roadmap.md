@@ -558,13 +558,19 @@ Turn the architectural boundary into an executable contract.
   - [x] The same three-mode fixture now kills each real `celld` process with
     `SIGKILL`, waits for the old authoritative node lease to expire, starts a
     different node-session identity with a fresh epoch directory, restores the
-    highest replicated epoch, and requires the counter to advance from `2` to
-    `3`, the committed alarm update to remain `1`, the ownership-object count
-    to remain stable, and a new WebSocket echo to succeed. A private
+    highest available prior epoch, and requires an acknowledged counter value
+    of `3` to advance to `4` after restart, the committed alarm update to
+    remain `1`, the ownership-object count to remain stable, and a new
+    WebSocket echo to succeed. A private
     SQLite-backup-based Litestream double replicates through the same mock-S3
-    API; its build and strict Clippy are release-gated. The settled snapshot
-    boundary deliberately does not claim immediate post-write machine-loss or
-    RPO-zero coverage.
+    API; its build and strict Clippy are release-gated. The runtime also holds
+    an exclusive lock in each node directory. After takeover advances the
+    ownership epoch, it may copy the newest lower SQLite epoch only from an
+    unlocked sibling directory, using SQLite backup so committed WAL state is
+    included. The matrix pauses remote replication, acknowledges one more
+    write, kills immediately, and requires that write to reappear through this
+    local crash path. This proves same-host process-kill recovery, not
+    machine-loss RPO zero.
 - [ ] Run the same ownership, fencing, alarms, replication, crash recovery,
   WebSocket, and Workerd-derived compatibility suites against both storage
   origins.
@@ -574,8 +580,9 @@ Turn the architectural boundary into an executable contract.
     complete ownership/alarm/WebSocket suites.
   - [x] Settled process-crash recovery now runs in all three modes through the
     same replicated SQLite restore path and a different post-crash
-    node-session identity. Real Litestream fault injection, immediate
-    post-acknowledgement kill, and host loss remain open.
+    node-session identity. An immediate post-acknowledgement kill with remote
+    replication paused also runs through the locked local-crash path. Real
+    Litestream fault injection and host loss remain open.
 - [x] Add packet-level assertions that `--no-control-plane` never contacts
   celld.dev.
 - [x] Test a routable two-node VPC/mesh path and an unreachable-NAT path. An
@@ -622,6 +629,51 @@ Turn the architectural boundary into an executable contract.
   beside the private corpus and runs `deno task test:private`; that task
   includes private conformance, strict private Clippy, the process-level mode
   matrix, and the deterministic simulator before any platform build can run.
+
+### Same-host crash recovery release gate
+
+Public `cells` commit `7edebe5` passed the 2026-07-24 gate against
+`a94b2ee`. Every runtime directory now holds an exclusive process lock. After
+the old node lease expires and cell ownership advances, activation considers
+lower local epochs only from unlocked sibling directories. It uses SQLite
+backup rather than copying files, so committed WAL state is included. A local
+epoch is preferred only when it is at least as new as the latest replicated
+epoch; an unreadable sole local source fails activation. R2 listing and
+pagination errors also fail activation instead of being treated as an empty
+cell.
+
+The process matrix pauses its SQLite-consistent Litestream double, waits until
+the pause is observed, acknowledges counter value `3`, and immediately sends
+`SIGKILL`. After the old one-second authoritative lease expires, a different
+node-session and fresh epoch must log local crash recovery, return `4`, retain
+the committed alarm update, preserve the ownership-object count, and serve a
+fresh WebSocket. The sequence passes in standalone, managed-online, and
+managed-offline modes. A lock regression test proves a live sibling directory
+is ignored, and a SQLite test proves backup includes committed WAL state.
+
+The fixed host used the same Deno 2.9.4 and Bun 1.3.14 session anchors of
+142.6k and 142.5k RPS. Hello is a four-sample interleaved median; other rows
+are reverse-order pairs. Hello, direct DO, and large JSON use 30-second
+samples; small JSON uses 15-second samples.
+
+| path | parent → candidate RPS | candidate / Deno · Bun | candidate p50 · p99 · max | idle · peak RSS | bucket ops during load |
+| --- | --- | --- | --- | --- | --- |
+| hello | 56.6k → 55.7k (−1.6%) | 39.1% · 39.1% | 0.316 · 1.08 · 18.86 ms | 38.4 · 58.6 MB | 0 |
+| direct Durable Object | 33.4k → 33.9k (+1.3%) | 23.8% · 23.8% | 0.485 · 1.70 · 29.75 ms | 43.3 · 62.9 MB | 0 |
+| small JSON | 20.0k → 21.0k (+5.0%) | 14.8% · 14.8% | 0.816 · 2.38 · 14.66 ms | 50.0 · 64.3 MB | 0 |
+| large JSON | 3.58k → 3.74k (+4.4%) | 2.62% · 2.62% | 5.00 · 8.38 · 24.18 ms | 55.2 · 65.6 MB | 0 |
+
+The exact candidate passed 42 public tests (one explicitly ignored), strict
+workspace Clippy, 206 private runtime tests (two explicitly ignored), all 42
+CMCP tests, the expanded process matrix, and 300,000 deterministic simulator
+schedules with zero violations. Recovery is an activation-only path and adds
+no request task, channel, allocation, or bucket operation.
+
+Feature state: this closes same-host process-kill loss after authoritative
+takeover. It does not claim zero RPO after host or disk loss; that boundary
+remains the latest completed Litestream replication. Rollback is a revert of
+`7edebe5`; existing lock files and crash directories are inert to older
+binaries, which continue using replicated restore only.
 
 ### Exit gate
 

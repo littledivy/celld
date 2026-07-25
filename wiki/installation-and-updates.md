@@ -95,6 +95,14 @@ creates a random node-session identity, lease, presence session, loopback port,
 and local runtime directory. A lock serializes enrollment and credential
 rotation only; it does not prevent a second runtime node.
 
+Each runtime directory has a separate exclusive process lock. Crash leftovers
+are intentional: after the dead node's bucket lease expires and ownership
+advances, another local node can recover the newest prior SQLite epoch from an
+unlocked sibling directory, including committed WAL state. It never reads a
+directory still locked by a running process. This protects acknowledged writes
+from same-host process death; losing the machine still has the RPO of the
+latest completed Litestream replication.
+
 ### Managed installation record
 
 The managed record is an opaque secret-bearing file, not a general

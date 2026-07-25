@@ -427,6 +427,19 @@ A cold process restart during a CMCP outage must also work from cached bucket
 credentials and the deployment pointer in R2. This is stronger than merely
 keeping an already-running process alive.
 
+Each node's local runtime directory is exclusively locked while its process is
+alive. After a process dies and its authoritative lease expires, a different
+node-session may acquire the next cell epoch and recover the newest prior local
+SQLite epoch from an unlocked sibling directory. Recovery uses SQLite's backup
+API, so committed WAL state is included, and never reads a directory whose
+lock says another local process may still write it. This same-host path closes
+the remote-replication window for process death; host loss still depends on
+the latest completed Litestream replication.
+
+Remote restore discovery fails closed. An R2 listing or pagination error
+aborts activation; it is never interpreted as “no prior database,” because
+opening a fresh cell on an ambiguous listing would silently discard state.
+
 If CMCP presence is unavailable, failover correctness still follows bucket
 lease expiry. Discovery may be slower and the console stale, but serving is not
 coupled to celld.dev.

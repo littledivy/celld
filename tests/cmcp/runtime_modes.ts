@@ -1175,6 +1175,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     return Response.json({ error: "not_found" }, { status: 404 });
   });
   const standaloneRuntime = await Deno.makeTempDir({ prefix: "cells-parity-standalone-" });
+  const replicationPauseFile = `${standaloneRuntime}/pause-replication`;
   const onlineConfig = await Deno.makeTempDir({ prefix: "cells-parity-online-config-" });
   const onlineRuntime = await Deno.makeTempDir({ prefix: "cells-parity-online-runtime-" });
   const onlineDiagnosticRuntime = await Deno.makeTempDir({
@@ -1224,6 +1225,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
 
   const commonEnvironment = {
     LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
+    CELLS_FAKE_LITESTREAM_PAUSE_FILE: replicationPauseFile,
     CELLS_WORKERS: "1",
     CELLS_TTL_MS: "1000",
     CELLS_PRESENCE_HEARTBEAT_MS: "100",
@@ -1253,6 +1255,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
         AWS_ACCESS_KEY_ID: "standalone-access",
         AWS_SECRET_ACCESS_KEY: "standalone-secret",
         AWS_REGION: "auto",
+        RUST_LOG: "info",
       },
       stdout: "null",
       stderr: "inherit",
@@ -1264,9 +1267,12 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     await assertAlarmFires(standalonePort, "standalone");
     await assertWebSocketEcho(standalonePort, "standalone");
     assert.equal(ownershipRecordCount(), standaloneOwnership + 1);
-    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    await Deno.writeTextFile(replicationPauseFile, "paused");
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await assertCounterValue(standalonePort, "standalone", "3");
     standalone.kill("SIGKILL");
     await standalone.status;
+    await Deno.remove(replicationPauseFile);
     await new Promise((resolve) => setTimeout(resolve, 1_200));
     const standaloneRestart = new Deno.Command(binary, {
       args: [
@@ -1287,18 +1293,27 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
         AWS_ACCESS_KEY_ID: "standalone-access",
         AWS_SECRET_ACCESS_KEY: "standalone-secret",
         AWS_REGION: "auto",
+        RUST_LOG: "info",
       },
-      stdout: "null",
-      stderr: "inherit",
+      stdout: "piped",
+      stderr: "piped",
     }).spawn();
+    const standaloneRestartLogs = Promise.all([
+      new Response(standaloneRestart.stdout).text(),
+      new Response(standaloneRestart.stderr).text(),
+    ]).then((parts) => parts.join("\n"));
     children.push(standaloneRestart);
     await waitForBody(standalonePort, expectedBody);
-    await assertCounterValue(standalonePort, "standalone", "3");
+    await assertCounterValue(standalonePort, "standalone", "4");
     await assertAlarmValue(standalonePort, "standalone", "1");
     await assertWebSocketEcho(standalonePort, "standalone");
     assert.equal(ownershipRecordCount(), standaloneOwnership + 1);
     standaloneRestart.kill("SIGTERM");
     await standaloneRestart.status;
+    assert.match(
+      await standaloneRestartLogs,
+      /restored local crash epoch \+ activated/,
+    );
 
     const beforeOnline = await listeningDemoPorts();
     const online = new Deno.Command(binary, {
@@ -1324,9 +1339,12 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     await assertAlarmFires(onlinePort, "managed-online");
     await assertWebSocketEcho(onlinePort, "managed-online");
     assert.equal(ownershipRecordCount(), onlineOwnership + 1);
-    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    await Deno.writeTextFile(replicationPauseFile, "paused");
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await assertCounterValue(onlinePort, "managed-online", "3");
     online.kill("SIGKILL");
     await online.status;
+    await Deno.remove(replicationPauseFile);
     await new Promise((resolve) => setTimeout(resolve, 1_200));
     const onlineLogText = await onlineLogs;
     assert.match(
@@ -1353,7 +1371,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     children.push(onlineRestart);
     const onlineRestartPort = await waitForNewDemoPort(beforeOnlineRestart);
     await waitForBody(onlineRestartPort, expectedBody);
-    await assertCounterValue(onlineRestartPort, "managed-online", "3");
+    await assertCounterValue(onlineRestartPort, "managed-online", "4");
     await assertAlarmValue(onlineRestartPort, "managed-online", "1");
     await assertWebSocketEcho(onlineRestartPort, "managed-online");
     assert.equal(ownershipRecordCount(), onlineOwnership + 1);
@@ -1465,6 +1483,10 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
       /managed_state="connected"/,
       `managed-online restart must reconnect:\n${onlineRestartLogText}`,
     );
+    assert.match(
+      onlineRestartLogText,
+      /restored local crash epoch \+ activated/,
+    );
 
     const beforeOffline = await listeningDemoPorts();
     const offline = new Deno.Command(binary, {
@@ -1490,9 +1512,12 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     await assertAlarmFires(offlinePort, "managed-offline");
     await assertWebSocketEcho(offlinePort, "managed-offline");
     assert.equal(ownershipRecordCount(), offlineOwnership + 1);
-    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    await Deno.writeTextFile(replicationPauseFile, "paused");
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await assertCounterValue(offlinePort, "managed-offline", "3");
     offline.kill("SIGKILL");
     await offline.status;
+    await Deno.remove(replicationPauseFile);
     await new Promise((resolve) => setTimeout(resolve, 1_200));
     const offlineLogText = await offlineLogs;
     assert.match(
@@ -1519,7 +1544,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     children.push(offlineRestart);
     const offlineRestartPort = await waitForNewDemoPort(beforeOfflineRestart);
     await waitForBody(offlineRestartPort, expectedBody);
-    await assertCounterValue(offlineRestartPort, "managed-offline", "3");
+    await assertCounterValue(offlineRestartPort, "managed-offline", "4");
     await assertAlarmValue(offlineRestartPort, "managed-offline", "1");
     await assertWebSocketEcho(offlineRestartPort, "managed-offline");
     assert.equal(ownershipRecordCount(), offlineOwnership + 1);
@@ -1538,6 +1563,10 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
       offlineRestartLogText,
       /managed_state="control_plane_unavailable"/,
       `managed-offline restart must remain independent of CMCP:\n${offlineRestartLogText}`,
+    );
+    assert.match(
+      offlineRestartLogText,
+      /restored local crash epoch \+ activated/,
     );
   } finally {
     await stop(
