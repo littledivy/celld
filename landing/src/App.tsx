@@ -145,14 +145,16 @@ function BlockDiagram() {
 // X spans 5 decades, Y spans 6; the plot is drawn slightly wide of square so the
 // hero's two columns end up near the same height.
 const CH = { L: 74, T: 16, W: 390, H: 384, VBW: 506, VBH: 450 };
-const clx = (n: number) => CH.L + Math.log10(n) / 5 * CH.W; //  1 .. 100k resident cells
+// 0.1 .. 100k resident cells (6 decades) — the left decade exists so the DO
+// line can visibly dive toward its true $0 at sub-cell residency
+const clx = (n: number) => CH.L + (Math.log10(n) + 1) / 6 * CH.W;
 const cly = (c: number) => CH.T + CH.H * (1 - Math.log10(c) / 6); // $1 .. $1M
-const DECADES: [number, string][] = [[1, "1"], [10, "10"], [100, "100"], [1000, "1k"],
-  [10000, "10k"], [100000, "100k"]];
+const DECADES: [number, string][] = [[0.1, "0.1"], [1, "1"], [10, "10"], [100, "100"],
+  [1000, "1k"], [10000, "10k"], [100000, "100k"]];
 const YDEC: [number, string][] = [[1, "$1"], [10, "$10"], [100, "$100"], [1000, "$1k"],
   [10000, "$10k"], [100000, "$100k"], [1000000, "$1M"]];
 const xminor: number[] = [];
-for (const e of [0, 1, 2, 3, 4]) for (let m = 2; m <= 9; m++) xminor.push(m * 10 ** e);
+for (const e of [-1, 0, 1, 2, 3, 4]) for (let m = 2; m <= 9; m++) xminor.push(m * 10 ** e);
 const yminor: number[] = [];
 for (const e of [0, 1, 2, 3, 4, 5]) for (let m = 2; m <= 9; m++) yminor.push(m * 10 ** e);
 
@@ -167,9 +169,10 @@ const SPEC = {
   //                    real fleet would buy bigger machines (cheaper per GB),
   //                    so the straight line is mildly conservative for us
   doPerCellMo: 4.15, // DO duration billing at 100% residency ($/cell-mo, their tariff)
-  doFreeCellMo: 1.2, // DO free tier ≈ 1.2 always-resident cell-months (400k GB-s)
-  doPlanUSD: 5, //    Workers Paid subscription — DO's price floor, and what
-  //                  lets the free-tier bend plot on a log axis (no $0 points)
+  doFreeCellMo: 1.2, // paid plan: 400k GB-s included; free plan: 13k GB-s/day —
+  //                  both ≈ 1.2 always-resident cells. The $5/mo paid plan and
+  //                  that allowance nearly cancel ($5 ≈ 1.2 × $4.15), so the
+  //                  pure marginal line tracks the real bill on either plan
   // MEASURED, p0/RUNTIME-PERF.md 2026-07-23 — hello worker, bombardier -c20 -d12s,
   // single cell / single JS thread, all 2xx.
   rps: 90357, p50ms: 0.21, p99ms: 0.5,
@@ -199,12 +202,10 @@ const leasePerNodeUSD = SEC_MO / SPEC.leaseSecs / 1000 * SPEC.s3PutPer1k;
 const wakerFleetUSD = SEC_MO / SPEC.wakerTickSecs / 1000 * SPEC.s3PutPer1k;
 const wakerPerNodeUSD = SEC_MO / SPEC.wakerTickSecs / 1000 * SPEC.s3GetPer1k;
 // n = resident cells — the only ones you pay for (idle cells hibernate ~free).
-// DO: the $5/mo Workers Paid plan floor, plus $4.15/cell-mo duration beyond
-// the ~1.2 free resident cell-months. The plan floor is what makes the
-// free-tier bend plottable on a log axis — the line starts flat at $5 and
-// curves up into the straight marginal line.
-const DOc = (n: number) =>
-  SPEC.doPlanUSD + Math.max(0, n - SPEC.doFreeCellMo) * SPEC.doPerCellMo;
+// DO: the pure marginal line. The paid plan's $5/mo and its ~1.2-cell free
+// allowance nearly cancel, and below ~1 resident cell the free plan is $0 —
+// which the line shows by diving off the bottom-left of the log axis.
+const DOc = (n: number) => n * SPEC.doPerCellMo;
 // Cells self-hosted: boxes (≥1, linear in RAM) + the S3 costs that scale
 // with the fleet — bucket storage, the per-node lease, and the alarm-waker
 // coordination (fleet-flat LIST + per-node GET). Per-write request cost is
@@ -226,7 +227,7 @@ const moneyFine = (x: number) =>
 const cellsPerBoxLabel = commas(Math.round(cellsPerBox / 100) * 100);
 const sampleLine = (f: (n: number) => number): [number, number][] => {
   const pts: [number, number][] = [];
-  for (let i = 0; i <= 100; i++) { const n = 10 ** (i / 100 * 5); pts.push([n, f(n)]); }
+  for (let i = 0; i <= 100; i++) { const n = 10 ** (i / 100 * 6 - 1); pts.push([n, f(n)]); }
   return pts;
 };
 // On-screen angle (deg) of a cost line at n, from two nearby points — so a curve
@@ -237,8 +238,8 @@ const slopeDeg = (f: (n: number) => number, n: number) => {
 };
 const DOTS = [10, 100, 1000, 10000, 100000];
 // smallest resident count where Cells beats DO; left of it DO's free tier wins.
-let crossN = 1;
-for (let n = 1; n <= 1e5; n *= 1.02) { if (DOc(n) >= CEc(n)) { crossN = n; break; } }
+let crossN = 0.1;
+for (let n = 0.1; n <= 1e5; n *= 1.02) { if (DOc(n) >= CEc(n)) { crossN = n; break; } }
 
 function CostChart() {
   return (
@@ -247,6 +248,11 @@ function CostChart() {
       <div className="dscroll">
         <svg viewBox={`0 0 ${CH.VBW} ${CH.VBH}`} role="img"
           aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects and Cells. Durable Objects is cheaper for a handful of resident cells on its free tier; past that Cells is far cheaper and the gap widens with scale.">
+          <defs>
+            <clipPath id="plot">
+              <rect x={CH.L} y={CH.T} width={CH.W} height={CH.H} />
+            </clipPath>
+          </defs>
           <rect className="reg" x={CH.L} y={CH.T} width={clx(crossN) - CH.L} height={CH.H} />
           {xminor.map((n) => (
             <line key={"xm" + n} className="g-min" x1={clx(n)} y1={CH.T} x2={clx(n)}
@@ -271,8 +277,10 @@ function CostChart() {
           <rect className="g-frame" x={CH.L} y={CH.T} width={CH.W} height={CH.H} />
           <line className="x-line" x1={clx(crossN)} y1={CH.T} x2={clx(crossN)} y2={CH.T + CH.H} />
           <text className="reg-lbl" x={clx(crossN) + 5} y={CH.T + CH.H - 9}>◄ DO cheaper</text>
-          <polyline className="c-do" points={poly(sampleLine(DOc))} />
-          <polyline className="c-cells" points={poly(sampleLine(CEc))} />
+          <polyline className="c-do" clipPath="url(#plot)"
+            points={poly(sampleLine(DOc))} />
+          <polyline className="c-cells" clipPath="url(#plot)"
+            points={poly(sampleLine(CEc))} />
           {DOTS.map((n) => {
             const doC = DOc(n), ceC = CEc(n);
             const ratio = Math.round(doC / ceC) + "×";
@@ -289,13 +297,8 @@ function CostChart() {
             ] as [string, number][])
               .sort((a, b) => b[1] - a[1])
               .map(([label, usd]) => `${label}|${moneyFine(usd)}`).join(";");
-            const doInv = ([
-              [`128 MB × wall-clock × ${commas(n)} − free tier`,
-                Math.max(0, n - SPEC.doFreeCellMo) * SPEC.doPerCellMo],
-              ["Workers Paid plan", SPEC.doPlanUSD],
-            ] as [string, number][])
-              .sort((a, b) => b[1] - a[1])
-              .map(([label, usd]) => `${label}|${moneyFine(usd)}`).join(";");
+            const doInv = [[`128 MB × wall-clock × ${commas(n)}`, money(doC)]]
+              .map((row) => row.join("|")).join(";");
             return [
               <circle key={`do${n}`} cx={clx(n)} cy={cly(doC)} r={4} className="dot-do"
                 data-fleet={commas(n)} data-do={money(doC)} data-cells={money(ceC)}
@@ -321,11 +324,13 @@ function CostChart() {
         <span><i className="do" />Durable Objects</span>
         <span><i className="cells" />Cells (self-hosted)</span>
       </div>
-      <p className="dfoot">DO is the $5/mo Workers Paid plan plus $4.15 per
-        resident cell-month (128 MB × wall-clock) beyond the ~1-cell free
-        duration tier — the flat start of the orange line. Cells is modelled
-        as 8 GB Hetzner-class boxes (a real fleet would buy bigger,
-        cheaper-per-GB machines — the straight line is the conservative read)
+      <p className="dfoot">DO is billed at $4.15 per resident cell-month
+        (128 MB × wall-clock); its $5/mo paid plan and ~1-cell free duration
+        allowance nearly cancel, so the straight line tracks the real bill on
+        either plan — and below one resident cell the free plan takes it to
+        $0, where the line exits the axis. Cells is modelled as 8 GB
+        Hetzner-class boxes (a real fleet would buy bigger, cheaper-per-GB
+        machines — the straight line is the conservative read)
         plus S3 storage, per-node
         coordination, and the alarm-waker ops (one fleet LIST + one GET per
         node per minute); per-write request cost depends on your workload and
