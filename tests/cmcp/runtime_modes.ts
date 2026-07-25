@@ -746,11 +746,13 @@ function managedBucket(
   requests: RecordedRequest[];
   readText(key: string): string | undefined;
   keys(): string[];
+  setNodeLeaseWritesAvailable(available: boolean): void;
 } {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   const objects = new Map<string, StoredObject>();
   let etagSequence = 1;
+  let nodeLeaseWritesAvailable = true;
   const put = (key: string, body: string) => {
     objects.set(key, {
       body: encoder.encode(body).buffer as ArrayBuffer,
@@ -864,6 +866,15 @@ function managedBucket(
       });
     }
     if (request.method === "PUT") {
+      if (key.startsWith("nodes/") && !nodeLeaseWritesAvailable) {
+        return new Response(
+          "<Error><Code>ServiceUnavailable</Code><Message>lease store unavailable</Message></Error>",
+          {
+            status: 503,
+            headers: { "Content-Type": "application/xml" },
+          },
+        );
+      }
       const current = objects.get(key);
       const ifNoneMatch = request.headers.get("If-None-Match");
       const ifMatch = request.headers.get("If-Match");
@@ -888,6 +899,9 @@ function managedBucket(
     },
     keys(): string[] {
       return [...objects.keys()].sort();
+    },
+    setNodeLeaseWritesAvailable(available: boolean): void {
+      nodeLeaseWritesAvailable = available;
     },
   };
 }
@@ -2480,10 +2494,49 @@ async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
   const responseBody = `lazy-cell-${crypto.randomUUID()}`;
   const source = `
     export class TestObject {
-      fetch() { return new Response(${JSON.stringify(responseBody)}); }
+      constructor(state) {
+        this.state = state;
+        this.storage = state.storage;
+      }
+      async fetch(request) {
+        const url = new URL(request.url);
+        if (url.pathname === "/slow") {
+          await scheduler.wait(5500);
+          return new Response("slow-complete");
+        }
+        if (url.pathname === "/arm") {
+          await this.storage.put("alarm-fired", 0);
+          await this.storage.setAlarm(Date.now() + 5500);
+          return new Response("armed");
+        }
+        if (url.pathname === "/alarm-status") {
+          return new Response(String(await this.storage.get("alarm-fired") ?? 0));
+        }
+        if (url.pathname === "/ws") {
+          const pair = new WebSocketPair();
+          this.state.acceptWebSocket(pair[0], ["lazy-pin"]);
+          return new Response(null, { status: 101, webSocket: pair[1] });
+        }
+        const value = (await this.storage.get("value") ?? 0) + 1;
+        await this.storage.put("value", value);
+        return new Response(String(value));
+      }
+      async alarm() {
+        await this.storage.put("alarm-fired", 1);
+      }
+      webSocketMessage(socket, message) {
+        socket.send("echo:" + message);
+      }
     }
     export default {
-      fetch(request, env) { return env.OBJECT.getByName("demo").fetch(request); }
+      fetch(request, env) {
+        const url = new URL(request.url);
+        if (url.pathname === "/health") {
+          return new Response(${JSON.stringify(responseBody)});
+        }
+        const name = url.searchParams.get("name") ?? "demo";
+        return env.OBJECT.getByName(name).fetch(request);
+      }
     };`;
   const bucket = managedBucket(source, {
     doClasses: ["TestObject"],
@@ -2531,9 +2584,9 @@ async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: "true",
+      LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
       CELLS_WORKERS: "1",
-      CELLS_TTL_MS: "3000",
+      CELLS_TTL_MS: "1000",
       CELLS_IDLE_EVICT_S: "1",
       CELLS_LEASE_LINGER_MS: "0",
       CELLS_LAZY_NODE_LEASE: "on",
@@ -2555,38 +2608,264 @@ async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
       bucket.requests.filter((request) =>
         request.method === "PUT" && request.pathname.includes("/nodes/")
       ).length;
+    const waitForWriteAdvance = async (
+      before: number,
+      message: string,
+      timeoutMs = 4_000,
+    ): Promise<number> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const current = nodeLeaseWrites();
+        if (current > before) return current;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      throw new Error(message);
+    };
+    const waitForWritesToStop = async (
+      message: string,
+      timeoutMs = 12_000,
+    ): Promise<number> => {
+      const deadline = Date.now() + timeoutMs;
+      let previous = nodeLeaseWrites();
+      let unchangedSince = Date.now();
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const current = nodeLeaseWrites();
+        if (current !== previous) {
+          previous = current;
+          unchangedSince = Date.now();
+        } else if (current > 0 && Date.now() - unchangedSince >= 1_500) {
+          return current;
+        }
+      }
+      throw new Error(message);
+    };
     assert.equal(
       nodeLeaseWrites(),
       0,
       "an idle lazy node must not acquire an authoritative node lease",
     );
 
-    const response = await fetch(`http://127.0.0.1:${port}/`);
-    assert.equal(await response.text(), responseBody);
+    const response = await fetch(`http://127.0.0.1:${port}/?name=reacquire`);
+    assert.equal(await response.text(), "1");
     assert.ok(
       nodeLeaseWrites() >= 1,
       "first cell activation must acquire a node lease before serving",
     );
 
-    const deadline = Date.now() + 20_000;
-    let previous = -1;
-    let unchangedSince = Date.now();
-    while (Date.now() < deadline) {
-      const current = nodeLeaseWrites();
-      if (current !== previous) {
-        previous = current;
-        unchangedSince = Date.now();
-      } else if (current > 0 && Date.now() - unchangedSince >= 4_000) {
+    const firstReleasedCount = await waitForWritesToStop(
+      "lease writes must stop after the first cell hibernates",
+    );
+    const reacquired = await fetch(
+      `http://127.0.0.1:${port}/?name=reacquire`,
+    );
+    assert.equal(await reacquired.text(), "2");
+    await waitForWriteAdvance(
+      firstReleasedCount,
+      "reactivating a hibernated cell must reacquire the node lease",
+    );
+    await waitForWritesToStop(
+      "the reacquired node lease must release after the cell hibernates again",
+    );
+
+    const slow = fetch(`http://127.0.0.1:${port}/slow?name=slow`);
+    const slowLeaseStart = await waitForWriteAdvance(
+      nodeLeaseWrites(),
+      "a slow request must acquire the node lease",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    assert.ok(
+      nodeLeaseWrites() > slowLeaseStart,
+      "an in-flight request must keep the node lease renewing",
+    );
+    assert.equal(await (await slow).text(), "slow-complete");
+    await waitForWritesToStop(
+      "the lease must release after the slow request becomes durably idle",
+    );
+
+    const armed = await fetch(`http://127.0.0.1:${port}/arm?name=alarm`);
+    assert.equal(await armed.text(), "armed");
+    const alarmLeaseStart = nodeLeaseWrites();
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    assert.ok(
+      nodeLeaseWrites() > alarmLeaseStart,
+      "a pending alarm must keep the node lease renewing",
+    );
+    const alarmDeadline = Date.now() + 8_000;
+    let alarmFired = false;
+    while (Date.now() < alarmDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const status = await fetch(
+        `http://127.0.0.1:${port}/alarm-status?name=alarm`,
+      );
+      if (await status.text() === "1") {
+        alarmFired = true;
         break;
       }
-      await new Promise((resolve) => setTimeout(resolve, 100));
     }
+    assert.ok(alarmFired, "the pinned alarm must fire");
+    await waitForWritesToStop(
+      "the lease must release after the alarm fires and the cell hibernates",
+    );
+
+    const socket = new WebSocket(
+      `ws://127.0.0.1:${port}/ws?name=socket`,
+    );
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error("lazy WebSocket did not open")),
+        5_000,
+      );
+      socket.addEventListener("open", () => {
+        clearTimeout(timeout);
+        resolve();
+      }, { once: true });
+      socket.addEventListener("error", () => {
+        clearTimeout(timeout);
+        reject(new Error("lazy WebSocket failed to open"));
+      }, { once: true });
+    });
+    const echoed = new Promise<string>((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error("lazy WebSocket did not echo")),
+        5_000,
+      );
+      socket.addEventListener("message", (event) => {
+        clearTimeout(timeout);
+        resolve(String(event.data));
+      }, { once: true });
+    });
+    socket.send("pinned");
+    assert.equal(await echoed, "echo:pinned");
+    const socketLeaseStart = nodeLeaseWrites();
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    assert.ok(
+      nodeLeaseWrites() > socketLeaseStart,
+      "a host-held hibernatable WebSocket must keep the node lease renewing",
+    );
+    socket.close(1000, "lazy pin complete");
+    await waitForWritesToStop(
+      "the lease must release after the last host WebSocket closes",
+    );
+
     const releasedCount = nodeLeaseWrites();
+    bucket.setNodeLeaseWritesAvailable(false);
     await new Promise((resolve) => setTimeout(resolve, 2_000));
     assert.equal(
       nodeLeaseWrites(),
       releasedCount,
       "lease writes must stop after the final idle cell is durably hibernated",
+    );
+    const health = await fetch(`http://127.0.0.1:${port}/health`);
+    assert.equal(await health.text(), responseBody);
+
+    const ownershipBeforeBlockedActivation = bucket.keys().filter((key) =>
+      key.startsWith("cells/") && key.endsWith("/own.json")
+    ).length;
+    const blocked = await fetch(
+      `http://127.0.0.1:${port}/?name=blocked-activation`,
+    );
+    assert.equal(
+      blocked.status,
+      500,
+      "a cell must not serve when its node lease cannot be acquired",
+    );
+    assert.equal(
+      bucket.keys().filter((key) => key.startsWith("cells/") && key.endsWith("/own.json")).length,
+      ownershipBeforeBlockedActivation,
+      "failed node-lease acquisition must happen before cell ownership",
+    );
+    bucket.setNodeLeaseWritesAvailable(true);
+    const unblocked = await fetch(
+      `http://127.0.0.1:${port}/?name=blocked-activation`,
+    );
+    assert.equal(await unblocked.text(), "1");
+  } finally {
+    await stop(
+      [child],
+      [control, bucket.server],
+      [configDirectory, runtimeDirectory],
+    );
+  }
+}
+
+async function lazyActiveNodeSelfFencesOnLeaseFailure(): Promise<void> {
+  const source = `
+    export class TestObject {
+      fetch() { return new Response("active"); }
+    }
+    export default {
+      fetch(request, env) {
+        return env.OBJECT.getByName("active").fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const control = localServer(() => new Response(null, { status: 503 }));
+  const configDirectory = await Deno.makeTempDir({
+    prefix: "cells-lazy-fence-config-",
+  });
+  const runtimeDirectory = await Deno.makeTempDir({
+    prefix: "cells-lazy-fence-runtime-",
+  });
+  await Deno.writeTextFile(
+    `${configDirectory}/cloud.json`,
+    JSON.stringify({
+      version: 1,
+      installation_id: "inst_lazy_fence",
+      installation_token: "installation-secret",
+      fleet_id: "fleet-lazy-fence",
+      environment_id: "environment-lazy-fence",
+      control_url: origin(control),
+      environment: "prod",
+      script_name: "hello",
+      storage: {
+        bucket: "managed-test",
+        endpoint: origin(bucket.server),
+        region: "auto",
+        access_key_id: "managed-access",
+        secret_access_key: "managed-secret",
+      },
+    }),
+  );
+  const existingPorts = await listeningDemoPorts();
+  const child = new Deno.Command(binary, {
+    env: {
+      CELLD_CONFIG_DIR: configDirectory,
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: "true",
+      CELLS_WORKERS: "1",
+      CELLS_TTL_MS: "1000",
+      CELLS_IDLE_EVICT_S: "60",
+      CELLS_LEASE_LINGER_MS: "0",
+      CELLS_LAZY_NODE_LEASE: "on",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "null",
+  }).spawn();
+  try {
+    const port = await waitForNewDemoPort(existingPorts);
+    const response = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(await response.text(), "active");
+    bucket.setNodeLeaseWritesAvailable(false);
+    const status = await waitForExit(child, 5_000);
+    assert.equal(status.success, false);
+    assert.equal(
+      status.code,
+      3,
+      "an active owner must self-fence when its node lease cannot renew",
     );
   } finally {
     await stop(
@@ -2610,4 +2889,5 @@ await warmManagedRestartUsesSavedEnrollment();
 await twoBareManagedNodesProxyAndFailOver();
 await liveOwnerRoutingDoesNotCauseTakeover();
 await lazyIdleNodeStopsAuthoritativeLeaseWrites();
+await lazyActiveNodeSelfFencesOnLeaseFailure();
 console.log("CMCP/standalone runtime mode matrix passed");

@@ -2681,3 +2681,16 @@
   hidden conformance, the process matrix, and simulation from the dispatched
   private commit while leaving unchanged platform artifacts and channel
   pointers alone.
+- 2026-07-24 (Lazy-lease process fault matrix) Replaced the prior operation
+  count-only fixture with a stateful, replicated lifecycle test. It proves an
+  idle lazy node writes no lease, activation acquires before ownership,
+  hibernation stops renewal, and reacquisition restores SQLite state from `1`
+  to `2`. In-flight requests, pending alarms, and host-held hibernatable
+  WebSockets each span several renewal intervals and keep the lease live until
+  their pin clears. Injected node-lease PUT failures prove an idle process
+  continues stateless serving, a new cell fails before creating ownership, and
+  an active owner exits through the monotonic self-fence with code 3. The first
+  stronger run correctly rejected the old `LITESTREAM_BIN=true` fixture
+  because it could not preserve state across epochs; the accepted test uses
+  the private SQLite/S3 replication double. Lazy defaults, shadow-disagreement
+  corpus capture, and soak remain open.

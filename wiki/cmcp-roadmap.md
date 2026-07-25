@@ -869,7 +869,11 @@ Remove open-ended idle R2 write cost without moving safety into CMCP.
   closing/activity gate; pending alarms remain resident under the current
   scheduler; lazy mode pins host-held WebSockets; restore precedes registry
   insertion; and the lease reference is released only after successful durable
-  hibernation. Fault-injection and performance gates remain open.
+  hibernation. The black-box process matrix now holds an in-flight request, a
+  pending alarm, and a host-held hibernatable WebSocket across multiple renewal
+  intervals and proves each keeps the lease live. It also proves persisted
+  SQLite state survives release/reacquisition through the replicated restore
+  path. Broader deterministic lazy-lifecycle simulation and soak remain open.
 - [x] Instrument each node's active lease time plus node-lease Class A writes
   and Class B reads, report them over the existing advisory fleet socket, and
   expose them on Nodes without adding request-path telemetry.
@@ -900,8 +904,15 @@ Remove open-ended idle R2 write cost without moving safety into CMCP.
 The black-box private matrix now proves the first activation boundary and idle
 operation shape with `CELLS_LAZY_NODE_LEASE=on`: zero node-lease writes before
 the first cell request, at least one acquisition write before that request is
-served, and no further renewal writes after the final cell hibernates. This is
-necessary but not sufficient to enable the mode by default.
+served, and no further renewal writes after the final cell hibernates. A failed
+lease acquisition returns HTTP 500 without creating cell ownership; restoring
+the lease store permits a later activation. Stateful release/reacquisition
+advances the cell from `1` to `2`, proving the new epoch restores the replicated
+SQLite state. In-flight request, pending-alarm, and hibernatable-WebSocket
+cases continue renewing until their pin is gone. Once idle and released, lease
+storage failure does not stop stateless serving; while a cell is owned, the
+same failure self-fences the process with exit code 3. This is necessary but
+not sufficient to enable the mode by default.
 
 The fixed-host request-path gate also caught and removed an accidental
 per-event alarm query introduced with the lifecycle fence. Public commit

@@ -337,6 +337,15 @@ node authorized by that lease; CMCP presence alone never produces a successful
 peer result. The diagnostic performs no lease or ownership write. An idle node
 with lazy leases has no authoritative lease to probe until it activates a cell.
 
+Lazy mode acquires the node lease before it attempts cell ownership. A failed
+lease acquisition therefore cannot create or serve a cell. The lease remains
+live while a request is in flight, an alarm is pending, restore/replication is
+active, or the host holds a WebSocket. After the final cell is durably
+hibernated and the configured linger ends, renewal stops. A later activation
+reacquires the node lease and restores the cell under a fresh fencing epoch.
+Loss of lease storage while idle does not stop stateless serving; loss while
+owning a cell triggers the normal monotonic self-fence.
+
 The outbound CMCP WebSocket works through ordinary NAT, but **CMCP presence is
 not NAT traversal**. Seeing a node in the console does not prove another node
 can dial it. CMCP must label those states separately.
