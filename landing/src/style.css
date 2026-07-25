@@ -368,6 +368,11 @@ tbody tr:hover td{background:var(--sunk)}
 .dtip .r{color:#cfcfc6}
 .dtip .r b{color:#fff; font-weight:600}
 .dtip .save{color:#5fd08a; font-weight:700; margin-top:4px}
+.dtip .inv{margin:6px 0 2px; padding-top:6px; border-top:1px dashed #4a4a42;
+  color:#8f8f85; text-transform:uppercase; font-size:10px; letter-spacing:.06em}
+.dtip .i{display:flex; justify-content:space-between; gap:18px;
+  text-transform:none; font-size:12px; letter-spacing:0; color:#9a9a90}
+.dtip .i b{color:#cfcfc6; font-weight:600}
 
 /* ---- functional block diagram (datasheet schematic) ------------- */
 .sch{margin-top:6px; border:1px solid var(--line); border-radius:8px; background:var(--panel);

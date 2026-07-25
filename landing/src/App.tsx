@@ -212,6 +212,10 @@ const poly = (pts: [number, number][]) =>
   pts.map(([n, c]) => `${clx(n).toFixed(1)},${cly(c).toFixed(1)}`).join(" ");
 const commas = (x: number) => Math.round(x).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 const money = (x: number) => "$" + commas(x);
+// inventory rows need cents: the waker is real but small, and hiding it as $0
+// would defeat the point of itemizing it
+const moneyFine = (x: number) =>
+  x >= 100 ? money(x) : "$" + (x >= 10 ? x.toFixed(1) : x.toFixed(2));
 const cellsPerBoxLabel = commas(Math.round(cellsPerBox / 100) * 100);
 const sampleLine = (f: (n: number) => number): [number, number][] => {
   const pts: [number, number][] = [];
@@ -266,13 +270,24 @@ function CostChart() {
             const doC = DOc(n), ceC = CEc(n);
             const ratio = Math.round(doC / ceC) + "×";
             const t = `${commas(n)} resident cells — DO ${money(doC)}/mo · Cells ${money(ceC)}/mo`;
+            // the same terms boxCost() sums, itemized — rows add up to the dot
+            const nodes = Math.max(1, n / cellsPerBox);
+            const boxLabel = `${commas(Math.max(1, Math.ceil(n / cellsPerBox)))} × ${SPEC.boxRamGB} GB box`;
+            const inv = [
+              [boxLabel, moneyFine(Math.max(SPEC.boxUSD, n * ramPerCellUSD))],
+              ["bucket storage", moneyFine(n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo)],
+              ["node leases", moneyFine(nodes * leasePerNodeUSD)],
+              ["alarm waker", moneyFine(wakerFleetUSD + nodes * wakerPerNodeUSD)],
+            ].map((row) => row.join("|")).join(";");
+            const doInv = [[`128 MB × wall-clock × ${commas(n)}`, money(doC)]]
+              .map((row) => row.join("|")).join(";");
             return [
               <circle key={`do${n}`} cx={clx(n)} cy={cly(doC)} r={4} className="dot-do"
                 data-fleet={commas(n)} data-do={money(doC)} data-cells={money(ceC)}
-                data-ratio={ratio}><title>{t}</title></circle>,
+                data-ratio={ratio} data-inv={doInv}><title>{t}</title></circle>,
               <circle key={`ce${n}`} cx={clx(n)} cy={cly(ceC)} r={4} className="dot-cells"
                 data-fleet={commas(n)} data-do={money(doC)} data-cells={money(ceC)}
-                data-ratio={ratio}><title>{t}</title></circle>,
+                data-ratio={ratio} data-inv={inv}><title>{t}</title></circle>,
             ];
           })}
           <text className="c-lbl-do" x={clx(160)} y={cly(DOc(160)) - 11} textAnchor="middle"
