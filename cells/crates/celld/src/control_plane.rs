@@ -88,6 +88,7 @@ struct ConnectOptions {
     control_url: String,
     environment: String,
     force: bool,
+    byo_storage: Option<ByoStorageConfig>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -108,6 +109,8 @@ struct CloudConfig {
     script_name: Option<String>,
     #[serde(default)]
     storage: Option<ManagedStorageConfig>,
+    #[serde(default)]
+    byo_storage: Option<ByoStorageConfig>,
     #[serde(default)]
     credential_handoff_id: Option<String>,
     #[serde(default)]
@@ -140,6 +143,20 @@ pub struct ManagedStorageConfig {
     pub session_token: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ByoStorageConfig {
+    pub bucket: String,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    pub region: String,
+}
+
+#[derive(Clone)]
+pub enum InstallationStorageConfig {
+    Managed(ManagedStorageConfig),
+    Byo(ByoStorageConfig),
+}
+
 #[derive(Serialize)]
 struct CreateClaimRequest<'a> {
     instance_id: &'a str,
@@ -147,6 +164,13 @@ struct CreateClaimRequest<'a> {
     environment: &'a str,
     version: &'static str,
     platform: String,
+    storage_origin: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bucket: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    endpoint: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    region: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -165,6 +189,8 @@ struct PollClaimRequest<'a> {
 #[derive(Deserialize)]
 struct PollClaimResponse {
     status: String,
+    #[serde(default = "managed_storage_origin")]
+    storage_origin: String,
     credential_handoff_id: Option<String>,
     credential_version: Option<u64>,
     instance_token: Option<String>,
@@ -493,16 +519,25 @@ fn validate_credential_rotation(
     Ok(())
 }
 
-pub async fn connect_on_startup() -> anyhow::Result<()> {
-    let options = options_from_env()?;
+pub async fn connect_on_startup_with_storage(
+    byo_storage: Option<ByoStorageConfig>,
+) -> anyhow::Result<()> {
+    let mut options = options_from_env()?;
+    options.byo_storage = byo_storage;
     validate_environment(&options.environment)?;
     connect(options, true).await
 }
 
-pub fn managed_storage() -> anyhow::Result<ManagedStorageConfig> {
-    connected_config()?
-        .and_then(|config| config.storage)
-        .context("managed installation record has no storage credentials")
+pub fn installation_storage() -> anyhow::Result<InstallationStorageConfig> {
+    let config = connected_config()?.context("managed installation is not connected")?;
+    match (config.storage, config.byo_storage) {
+        (Some(storage), None) => Ok(InstallationStorageConfig::Managed(storage)),
+        (None, Some(storage)) => Ok(InstallationStorageConfig::Byo(storage)),
+        (None, None) => Err(anyhow!("managed installation record has no storage target")),
+        (Some(_), Some(_)) => Err(anyhow!(
+            "managed installation record contains conflicting storage targets"
+        )),
+    }
 }
 
 pub fn managed_script_name() -> anyhow::Result<Option<String>> {
@@ -1034,7 +1069,35 @@ async fn connect_at_path(path: PathBuf, options: ConnectOptions, wait: bool) -> 
         None => wait_for_shared_enrollment(&path).await?,
     };
     let mut config = load_or_create_config(&path, &options)?;
-    if config.installation_token.is_some() && config.storage.is_some() && !options.force {
+    let enrollment_byo = match (
+        config.storage.as_ref(),
+        config.byo_storage.as_ref(),
+        options.byo_storage.as_ref(),
+    ) {
+        (Some(_), None, Some(_)) => {
+            return Err(anyhow!(
+                "this installation is enrolled with managed storage; disconnect before changing storage origin"
+            ));
+        }
+        (None, Some(current), Some(requested)) if current != requested => {
+            return Err(anyhow!(
+                "the requested BYO bucket does not match this installation enrollment"
+            ));
+        }
+        (None, Some(current), _) => Some(current.clone()),
+        (None, None, requested) => requested.cloned(),
+        (Some(_), None, None) => None,
+        _ => {
+            return Err(anyhow!(
+                "managed installation record contains an invalid storage target"
+            ));
+        }
+    };
+    if config.installation_token.is_some()
+        && (config.storage.is_some() || config.byo_storage.is_some())
+        && !options.force
+    {
+        validate_requested_storage(&config, options.byo_storage.as_ref())?;
         retry_credential_handoff_ack(path.clone(), config.clone());
         info!(
             event = "control_plane_already_connected",
@@ -1053,6 +1116,8 @@ async fn connect_at_path(path: PathBuf, options: ConnectOptions, wait: bool) -> 
     config.environment_id = None;
     config.credential_handoff_id = None;
     config.pending_claim = None;
+    config.storage = None;
+    config.byo_storage = enrollment_byo;
     save_config(&path, &config)?;
 
     let client = reqwest::Client::builder()
@@ -1068,6 +1133,23 @@ async fn connect_at_path(path: PathBuf, options: ConnectOptions, wait: bool) -> 
             environment: &config.environment,
             version: env!("CARGO_PKG_VERSION"),
             platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            storage_origin: if config.byo_storage.is_some() {
+                "byo"
+            } else {
+                "managed_r2"
+            },
+            bucket: config
+                .byo_storage
+                .as_ref()
+                .map(|storage| storage.bucket.as_str()),
+            endpoint: config
+                .byo_storage
+                .as_ref()
+                .and_then(|storage| storage.endpoint.as_deref()),
+            region: config
+                .byo_storage
+                .as_ref()
+                .map(|storage| storage.region.as_str()),
         })
         .send()
         .await
@@ -1162,29 +1244,65 @@ async fn wait_for_approval(
                 .context("activation response omitted environment")?,
         );
         config.script_name = result.script_name;
-        config.storage = Some(ManagedStorageConfig {
-            bucket: result
-                .bucket
-                .context("activation response omitted bucket")?,
-            endpoint: result
-                .endpoint
-                .context("activation response omitted bucket endpoint")?,
-            region: result
-                .region
-                .context("activation response omitted bucket region")?,
-            access_key_id: result
-                .access_key_id
-                .context("activation response omitted storage access key")?,
-            secret_access_key: result
-                .secret_access_key
-                .context("activation response omitted storage secret key")?,
-            session_token: result.session_token,
-        });
-        config.credential_handoff_id = Some(
-            result
-                .credential_handoff_id
-                .context("activation response omitted credential handoff")?,
-        );
+        let bucket = result
+            .bucket
+            .context("activation response omitted bucket")?;
+        let region = result
+            .region
+            .context("activation response omitted bucket region")?;
+        match result.storage_origin.as_str() {
+            "managed_r2" => {
+                if config.byo_storage.is_some() {
+                    return Err(anyhow!(
+                        "activation changed the requested BYO bucket to managed storage"
+                    ));
+                }
+                config.storage = Some(ManagedStorageConfig {
+                    bucket,
+                    endpoint: result
+                        .endpoint
+                        .context("activation response omitted bucket endpoint")?,
+                    region,
+                    access_key_id: result
+                        .access_key_id
+                        .context("activation response omitted storage access key")?,
+                    secret_access_key: result
+                        .secret_access_key
+                        .context("activation response omitted storage secret key")?,
+                    session_token: result.session_token,
+                });
+                config.credential_handoff_id = Some(
+                    result
+                        .credential_handoff_id
+                        .context("activation response omitted credential handoff")?,
+                );
+            }
+            "byo" => {
+                let storage = ByoStorageConfig {
+                    bucket,
+                    endpoint: result.endpoint,
+                    region,
+                };
+                if config.byo_storage.as_ref() != Some(&storage) {
+                    return Err(anyhow!(
+                        "activation returned a different BYO storage target"
+                    ));
+                }
+                if result.credential_handoff_id.is_some()
+                    || result.access_key_id.is_some()
+                    || result.secret_access_key.is_some()
+                    || result.session_token.is_some()
+                {
+                    return Err(anyhow!(
+                        "activation returned managed credentials for a BYO bucket"
+                    ));
+                }
+                config.storage = None;
+                config.byo_storage = Some(storage);
+                config.credential_handoff_id = None;
+            }
+            origin => return Err(anyhow!("activation returned unknown storage origin: {origin}")),
+        }
         config.pending_claim = None;
         save_config(&path, &config)?;
         if let Some(handoff_id) = config.credential_handoff_id.clone() {
@@ -1226,6 +1344,7 @@ fn options_from_env() -> anyhow::Result<ConnectOptions> {
             .unwrap_or_else(|_| DEFAULT_CONTROL_URL.to_string()),
         environment: std::env::var("CELLD_ENV").unwrap_or_else(|_| DEFAULT_ENVIRONMENT.to_string()),
         force: false,
+        byo_storage: None,
     })
 }
 
@@ -1260,6 +1379,7 @@ fn load_or_create_config(path: &Path, options: &ConnectOptions) -> anyhow::Resul
         environment: options.environment.clone(),
         script_name: None,
         storage: None,
+        byo_storage: None,
         credential_handoff_id: None,
         previous_credential: None,
         pending_claim: None,
@@ -1378,6 +1498,29 @@ fn initial_credential_version() -> u64 {
     1
 }
 
+fn managed_storage_origin() -> String {
+    "managed_r2".to_string()
+}
+
+fn validate_requested_storage(
+    config: &CloudConfig,
+    requested: Option<&ByoStorageConfig>,
+) -> anyhow::Result<()> {
+    match (config.storage.as_ref(), config.byo_storage.as_ref(), requested) {
+        (Some(_), None, None) | (None, Some(_), None) => Ok(()),
+        (Some(_), None, Some(_)) => Err(anyhow!(
+            "this installation is enrolled with managed storage; disconnect before changing storage origin"
+        )),
+        (None, Some(current), Some(requested)) if current == requested => Ok(()),
+        (None, Some(_), Some(_)) => Err(anyhow!(
+            "the requested BYO bucket does not match this installation enrollment"
+        )),
+        _ => Err(anyhow!(
+            "managed installation record contains an invalid storage target"
+        )),
+    }
+}
+
 struct EnrollmentLock {
     _file: File,
 }
@@ -1429,7 +1572,9 @@ async fn wait_for_shared_enrollment(path: &Path) -> anyhow::Result<EnrollmentLoc
     loop {
         if let Ok(contents) = std::fs::read_to_string(path) {
             if let Ok(config) = serde_json::from_str::<CloudConfig>(&contents) {
-                if config.installation_token.is_some() && config.storage.is_some() {
+                if config.installation_token.is_some()
+                    && (config.storage.is_some() || config.byo_storage.is_some())
+                {
                     return acquire_enrollment_lock(path).await;
                 }
                 if let Some(pending) = config.pending_claim {
@@ -1557,6 +1702,77 @@ mod tests {
     }
 
     #[test]
+    fn byo_claim_contains_only_a_storage_descriptor() {
+        let storage = super::ByoStorageConfig {
+            bucket: "customer-bucket".to_string(),
+            endpoint: Some("https://objects.example.com".to_string()),
+            region: "us-west-2".to_string(),
+        };
+        let request = super::CreateClaimRequest {
+            instance_id: "inst_byo_test",
+            instance_name: "laptop",
+            environment: "prod",
+            version: "test",
+            platform: "test-platform".to_string(),
+            storage_origin: "byo",
+            bucket: Some(&storage.bucket),
+            endpoint: storage.endpoint.as_deref(),
+            region: Some(&storage.region),
+        };
+        let value = serde_json::to_value(request).unwrap();
+        assert_eq!(value["storage_origin"], "byo");
+        assert_eq!(value["bucket"], "customer-bucket");
+        assert_eq!(value["endpoint"], "https://objects.example.com");
+        assert_eq!(value["region"], "us-west-2");
+        assert!(value.get("access_key_id").is_none());
+        assert!(value.get("secret_access_key").is_none());
+        assert!(value.get("session_token").is_none());
+    }
+
+    #[test]
+    fn enrolled_storage_origin_and_byo_target_cannot_change_implicitly() {
+        let byo = super::ByoStorageConfig {
+            bucket: "customer-bucket".to_string(),
+            endpoint: Some("https://objects.example.com".to_string()),
+            region: "us-west-2".to_string(),
+        };
+        let mut config = CloudConfig {
+            version: super::installation_schema_version(),
+            installation_id: "inst_byo_test".to_string(),
+            installation_token: Some("control-token".to_string()),
+            credential_version: 1,
+            fleet_id: Some("fleet-byo".to_string()),
+            environment_id: Some("environment-byo".to_string()),
+            control_url: "https://celld.dev".to_string(),
+            environment: "prod".to_string(),
+            script_name: Some("hello".to_string()),
+            storage: None,
+            byo_storage: Some(byo.clone()),
+            credential_handoff_id: None,
+            previous_credential: None,
+            pending_claim: None,
+        };
+        assert!(super::validate_requested_storage(&config, None).is_ok());
+        assert!(super::validate_requested_storage(&config, Some(&byo)).is_ok());
+        let other = super::ByoStorageConfig {
+            bucket: "other-bucket".to_string(),
+            ..byo
+        };
+        assert!(super::validate_requested_storage(&config, Some(&other)).is_err());
+
+        config.byo_storage = None;
+        config.storage = Some(ManagedStorageConfig {
+            bucket: "managed-bucket".to_string(),
+            endpoint: "https://managed.example.com".to_string(),
+            region: "auto".to_string(),
+            access_key_id: "managed-access".to_string(),
+            secret_access_key: "managed-secret".to_string(),
+            session_token: None,
+        });
+        assert!(super::validate_requested_storage(&config, Some(&other)).is_err());
+    }
+
+    #[test]
     fn presence_request_contains_a_complete_websocket_handshake() {
         use tokio_tungstenite::tungstenite::http::header::{
             AUTHORIZATION, CONNECTION, HOST, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE,
@@ -1573,6 +1789,7 @@ mod tests {
             environment: "prod".to_string(),
             script_name: Some("hello".to_string()),
             storage: None,
+            byo_storage: None,
             credential_handoff_id: None,
             previous_credential: None,
             pending_claim: None,
@@ -1674,6 +1891,7 @@ mod tests {
                 secret_access_key: "storage-secret".to_string(),
                 session_token: None,
             }),
+            byo_storage: None,
             credential_handoff_id: Some("provision_pending_delivery".to_string()),
             previous_credential: None,
             pending_claim: None,
@@ -1686,6 +1904,7 @@ mod tests {
                 control_url: "http://127.0.0.1:1".to_string(),
                 environment: "prod".to_string(),
                 force: false,
+                byo_storage: None,
             },
             true,
         )
@@ -1786,6 +2005,7 @@ mod tests {
                 secret_access_key: "old-storage-secret".to_string(),
                 session_token: None,
             }),
+            byo_storage: None,
             credential_handoff_id: None,
             previous_credential: None,
             pending_claim: None,
@@ -1893,6 +2113,7 @@ mod tests {
                 secret_access_key: "storage-secret".to_string(),
                 session_token: None,
             }),
+            byo_storage: None,
             credential_handoff_id: None,
             previous_credential: None,
             pending_claim: None,

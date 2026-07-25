@@ -1275,28 +1275,36 @@ async fn run_diagnostics(
     );
     let _listener = bound.listener;
 
-    let managed_storage = if settings.control_plane {
-        Some(control_plane::managed_storage().context(
+    let installation_storage = if settings.control_plane {
+        Some(control_plane::installation_storage().context(
             "managed diagnostics require an existing enrollment; run `celld` to enroll first",
         )?)
     } else {
         None
     };
+    let managed_storage = installation_storage.as_ref().and_then(|storage| match storage {
+        control_plane::InstallationStorageConfig::Managed(storage) => Some(storage),
+        control_plane::InstallationStorageConfig::Byo(_) => None,
+    });
+    let enrolled_byo = installation_storage.as_ref().and_then(|storage| match storage {
+        control_plane::InstallationStorageConfig::Managed(_) => None,
+        control_plane::InstallationStorageConfig::Byo(storage) => Some(storage),
+    });
     let bucket = managed_storage
-        .as_ref()
         .map(|storage| storage.bucket.clone())
+        .or_else(|| enrolled_byo.map(|storage| storage.bucket.clone()))
         .or(settings.bucket)
         .context("no storage bucket is configured")?;
     let endpoint = managed_storage
-        .as_ref()
         .map(|storage| storage.endpoint.clone())
+        .or_else(|| enrolled_byo.and_then(|storage| storage.endpoint.clone()))
         .or(settings.endpoint);
     let region = managed_storage
-        .as_ref()
         .map(|storage| storage.region.clone())
+        .or_else(|| enrolled_byo.map(|storage| storage.region.clone()))
         .unwrap_or(settings.region);
-    let client = s3(endpoint.as_deref(), &region, managed_storage.as_ref()).await;
-    validate_bucket(&client, &bucket, settings.control_plane).await?;
+    let client = s3(endpoint.as_deref(), &region, managed_storage).await;
+    validate_bucket(&client, &bucket, managed_storage.is_some()).await?;
     println!("ok bucket s3://{bucket}");
 
     if peers.is_empty() {
@@ -1859,16 +1867,32 @@ async fn async_main() -> anyhow::Result<()> {
     let advertise = bound.advertise.to_string();
     let listener = bound.listener;
 
-    let managed_storage = if settings.control_plane {
-        control_plane::connect_on_startup().await?;
-        Some(control_plane::managed_storage()?)
+    let installation_storage = if settings.control_plane {
+        let requested_byo = settings
+            .bucket
+            .as_ref()
+            .map(|bucket| control_plane::ByoStorageConfig {
+                bucket: bucket.clone(),
+                endpoint: settings.endpoint.clone(),
+                region: settings.region.clone(),
+            });
+        control_plane::connect_on_startup_with_storage(requested_byo).await?;
+        Some(control_plane::installation_storage()?)
     } else {
         None
     };
+    let managed_storage = installation_storage.as_ref().and_then(|storage| match storage {
+        control_plane::InstallationStorageConfig::Managed(storage) => Some(storage),
+        control_plane::InstallationStorageConfig::Byo(_) => None,
+    });
+    let enrolled_byo = installation_storage.as_ref().and_then(|storage| match storage {
+        control_plane::InstallationStorageConfig::Managed(_) => None,
+        control_plane::InstallationStorageConfig::Byo(storage) => Some(storage),
+    });
 
     let bucket = managed_storage
-        .as_ref()
         .map(|storage| storage.bucket.clone())
+        .or_else(|| enrolled_byo.map(|storage| storage.bucket.clone()))
         .or_else(|| settings.bucket.clone())
         .context("no storage bucket is configured")?;
     let script = if settings.control_plane {
@@ -1880,22 +1904,22 @@ async fn async_main() -> anyhow::Result<()> {
         settings.script.clone()
     };
     let endpoint = managed_storage
-        .as_ref()
         .map(|storage| storage.endpoint.clone())
+        .or_else(|| enrolled_byo.and_then(|storage| storage.endpoint.clone()))
         .or_else(|| settings.endpoint.clone());
     let region = managed_storage
-        .as_ref()
         .map(|storage| storage.region.clone())
+        .or_else(|| enrolled_byo.map(|storage| storage.region.clone()))
         .unwrap_or_else(|| settings.region.clone());
-    let storage_credentials = managed_storage.as_ref().map(|storage| {
+    let storage_credentials = managed_storage.map(|storage| {
         replication::StorageCredentials {
             access_key_id: storage.access_key_id.clone(),
             secret_access_key: storage.secret_access_key.clone(),
             session_token: storage.session_token.clone(),
         }
     });
-    let c = s3(endpoint.as_deref(), &region, managed_storage.as_ref()).await;
-    validate_bucket(&c, &bucket, settings.control_plane).await?;
+    let c = s3(endpoint.as_deref(), &region, managed_storage).await;
+    validate_bucket(&c, &bucket, managed_storage.is_some()).await?;
     let script = match script {
         Some(script) => script,
         None if settings.control_plane => {

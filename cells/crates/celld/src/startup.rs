@@ -222,16 +222,17 @@ fn parse_action(
         validate_advertise(address)?;
     }
 
+    let credential_source = if !control_plane || bucket.is_some() {
+        CredentialSource::StandardAwsChain
+    } else {
+        CredentialSource::ManagedInstallation
+    };
     let settings = RuntimeSettings {
         control_plane,
         bucket,
         endpoint,
         region,
-        credential_source: if control_plane {
-            CredentialSource::ManagedInstallation
-        } else {
-            CredentialSource::StandardAwsChain
-        },
+        credential_source,
         script,
         listen,
         advertise,
@@ -379,7 +380,7 @@ pub fn print_help() {
     println!(
         "celld — self-hosted Durable Objects\n\n\
 USAGE:\n  celld [OPTIONS]\n  celld connect [OPTIONS]\n  celld diagnose [OPTIONS] [--peer NODE_ID]...\n  celld credentials refresh\n  celld disconnect --yes\n\n\
-OPTIONS:\n  --no-control-plane     Run standalone (requires --bucket and --script)\n  --bucket s3://NAME     Fleet storage bucket\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region (default: AWS_REGION or us-east-1)\n  --script NAME          Deployment to load from the bucket\n  --listen IP:PORT       Listener; explicit conflicts fail\n  --advertise IP:PORT    Address peers can reach (required for 0.0.0.0/::)\n  -h, --help             Show this help\n\n\
+OPTIONS:\n  --no-control-plane     Run standalone (requires --bucket and --script)\n  --bucket s3://NAME     Use a BYO bucket with the standard AWS credential chain\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region (default: AWS_REGION or us-east-1)\n  --script NAME          Deployment to load from the bucket\n  --listen IP:PORT       Listener; explicit conflicts fail\n  --advertise IP:PORT    Address peers can reach (required for 0.0.0.0/::)\n  -h, --help             Show this help\n\n\
 With no arguments, celld uses the Managed Control Plane and binds the first\n\
 free loopback port beginning at 8080. Run `celld connect --help` for\n\
 enrollment options."
@@ -425,6 +426,30 @@ mod tests {
             settings.credential_source,
             CredentialSource::ManagedInstallation
         );
+    }
+
+    #[test]
+    fn managed_byo_bucket_uses_the_standard_aws_credential_chain() {
+        let settings = run(parse_action(
+            vec![
+                "--bucket".to_string(),
+                "s3://customer-bucket".to_string(),
+                "--endpoint".to_string(),
+                "https://objects.example.com".to_string(),
+                "--region".to_string(),
+                "us-west-2".to_string(),
+            ],
+            &HashMap::new(),
+        )
+        .unwrap());
+        assert!(settings.control_plane);
+        assert_eq!(settings.bucket.as_deref(), Some("customer-bucket"));
+        assert_eq!(
+            settings.credential_source,
+            CredentialSource::StandardAwsChain
+        );
+        assert_eq!(settings.script, None);
+        assert_eq!(settings.listen, Listen::AutoLoopback);
     }
 
     #[test]
