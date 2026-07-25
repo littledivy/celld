@@ -145,12 +145,12 @@ function BlockDiagram() {
 // X spans 5 decades, Y spans 6; the plot is drawn slightly wide of square so the
 // hero's two columns end up near the same height.
 const CH = { L: 74, T: 16, W: 390, H: 384, VBW: 506, VBH: 450 };
-// 0.1 .. 100k resident cells (6 decades) — the left decade exists so the DO
-// line can visibly dive toward its true $0 at sub-cell residency
+// 0.1 .. 100k resident cells (6 decades); the left decade holds the
+// paid-plan floor and its "free plan fits here" data point
 const clx = (n: number) => CH.L + (Math.log10(n) + 1) / 6 * CH.W;
 const cly = (c: number) => CH.T + CH.H * (1 - Math.log10(c) / 6); // $1 .. $1M
-const DECADES: [number, string][] = [[0.1, "0.1"], [1, "1"], [10, "10"], [100, "100"],
-  [1000, "1k"], [10000, "10k"], [100000, "100k"]];
+const DECADES: [number, string][] = [[0.1, "0.1"], [1, "1"], [10, "10"],
+  [100, "100"], [1000, "1k"], [10000, "10k"], [100000, "100k"]];
 const YDEC: [number, string][] = [[1, "$1"], [10, "$10"], [100, "$100"],
   [1000, "$1k"], [10000, "$10k"], [100000, "$100k"], [1000000, "$1M"]];
 const xminor: number[] = [];
@@ -293,7 +293,7 @@ function CostChart() {
           ))}
           <rect className="g-frame" x={CH.L} y={CH.T} width={CH.W} height={CH.H} />
           <line className="x-line" x1={clx(crossN)} y1={CH.T} x2={clx(crossN)} y2={CH.T + CH.H} />
-          <text className="reg-lbl" x={clx(crossN) + 5} y={CH.T + CH.H - 9}>◄ DO cheaper</text>
+          <text className="reg-lbl" x={clx(crossN) + 5} y={CH.T + CH.H - 9}>◄ DO free / cheaper</text>
           <polyline className="c-do" clipPath="url(#plot)"
             points={poly(sampleLine(DOc))} />
           <polyline className="c-cells" clipPath="url(#plot)"
@@ -327,6 +327,33 @@ function CostChart() {
             data-inv={cellsInvFor(crossN)}>
             <title>{`break-even ≈${Math.round(crossN)} resident cells — both ${
               moneyFine(CEc(crossN))}/mo`}</title></circle>
+          {/* where the paid plan's included duration runs out */}
+          <circle cx={clx(SPEC.doFreeCellMo)} cy={cly(SPEC.doPlanUSD)}
+            r={4} className="dot-do"
+            data-fleet={String(SPEC.doFreeCellMo)}
+            data-do={moneyFine(SPEC.doPlanUSD)}
+            data-cells={moneyFine(CEc(SPEC.doFreeCellMo))}
+            data-save="the plan's included duration runs out — metering starts"
+            data-inv={`Workers Paid plan|${moneyFine(SPEC.doPlanUSD)};128 MB × wall-clock − included|$0.00`}>
+            <title>{`${SPEC.doFreeCellMo} resident cells — DO's included duration runs out`}</title></circle>
+          {/* the self-hosted floor: one box, no matter how small the fleet */}
+          <circle cx={clx(0.1)} cy={cly(CEc(0.1))}
+            r={4} className="dot-cells"
+            data-fleet="0.1"
+            data-do={moneyFine(DOc(0.1))}
+            data-cells={moneyFine(CEc(0.1))}
+            data-save="self-hosted floor — you run at least one machine"
+            data-inv={cellsInvFor(0.1)}>
+            <title>0.1 resident cells — the self-hosted floor: one box minimum</title></circle>
+          {/* the modelling assumption, stated where it matters */}
+          <circle cx={clx(0.1)} cy={cly(DOc(0.1))}
+            r={4} className="dot-do"
+            data-fleet="0.1"
+            data-do={moneyFine(DOc(0.1))}
+            data-cells={moneyFine(CEc(0.1))}
+            data-save="modelled on the paid plan — toy scale fits DO's free plan at $0"
+            data-inv={`Workers Paid plan|${moneyFine(SPEC.doPlanUSD)};128 MB × wall-clock − included|$0.00`}>
+            <title>0.1 resident cells — paid plan assumed; the free plan covers this at $0</title></circle>
           <text className="c-lbl-do" x={clx(160)} y={cly(DOc(160)) - 11} textAnchor="middle"
             transform={`rotate(${slopeDeg(DOc, 160)} ${clx(160)} ${cly(DOc(160)) - 11})`}>
             DURABLE OBJECTS</text>
@@ -343,10 +370,11 @@ function CostChart() {
         <span><i className="do" />Durable Objects</span>
         <span><i className="cells" />Cells (self-hosted)</span>
       </div>
-      <p className="dfoot">DO's line is the Workers Paid plan tariff: $5/mo
-        including ~1 resident cell-month of duration, then $4.15 per resident
-        cell-month (128 MB × wall-clock). Its free plan covers about one
-        resident cell at $0 — real, but a log axis cannot draw zero. Cells is modelled as 8 GB
+      <p className="dfoot">DO's line is the Workers Paid plan tariff, assumed
+        throughout: $5/mo including ~1 resident cell-month of duration, then
+        $4.15 per resident cell-month (128 MB × wall-clock). At toy scale
+        DO's free plan covers ~1 resident cell at $0 (see the left data
+        point) — a log axis cannot draw zero. Cells is modelled as 8 GB
         Hetzner-class boxes (a real fleet would buy bigger, cheaper-per-GB
         machines — the straight line is the conservative read)
         plus S3 storage, per-node
