@@ -1,9 +1,10 @@
-//! Durable wake entries for alarm-bearing cells (wiki/alarms.md Phase 1).
+//! Alarm wake for hibernated cells (wiki/alarms.md, on by default).
 //!
-//! Write-side shadow only: committed alarm state is mirrored into the bucket
-//! as `wake/<YYYY-MM-DDTHH:MM>/<cell>` so a wake hint survives fence, crash,
-//! and deploy. Nothing reads the entries yet and the residency pin stays;
-//! Phase 2 lifts the pin, Phase 3 adds the waker that LISTs due buckets.
+//! Committed alarm state is mirrored into the bucket as
+//! `wake/<YYYY-MM-DDTHH:MM>/<cell>` so a wake hint survives fence, crash,
+//! and deploy; the sweep hibernates alarm-bearing cells behind a durable
+//! entry, a per-node heap plus boot scan re-activates them, and a per-fleet
+//! advisory waker revives orphans whose owner died.
 //!
 //! Invariants (simulation-backed, p0f 2026-07-24):
 //! - arm durable ⟹ entry exists, within one sweep tick of the commit;
@@ -20,15 +21,16 @@ use tracing::{info, warn};
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode { Off, Shadow, On }
 
-/// CELLS_ALARM_WAKE: "" (off, default) | "shadow" | "on".
-/// Shadow writes entries but keeps the residency pin; On lifts the pin for
-/// alarms far enough out and wakes hibernated cells when they come due.
+/// CELLS_ALARM_WAKE: "on" (default) | "shadow" | "off".
+/// On hibernates alarm-bearing cells behind durable wake entries and wakes
+/// them when due; shadow writes entries but keeps the residency pin; off is
+/// the pre-wake behavior (pin forever, no entries, no waker).
 pub fn mode() -> Mode {
     static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("CELLS_ALARM_WAKE").as_deref() {
         Ok("shadow") => Mode::Shadow,
-        Ok("on") => Mode::On,
-        _ => Mode::Off,
+        Ok("off") => Mode::Off,
+        _ => Mode::On,
     })
 }
 
