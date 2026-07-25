@@ -2,6 +2,7 @@
 
 import type { SessionUser } from "./auth.ts";
 import { type ProductFunnelStageSummary, readProductFunnelSummary } from "./funnel.ts";
+import { sameOriginForm } from "./http.ts";
 import type { UsageAlertPolicy } from "./metering.ts";
 
 const HOURS_PER_STANDARD_MONTH = 365.25 / 12 * 24;
@@ -443,7 +444,7 @@ export async function acknowledgeUsageAlert(
   env: Env,
   user: SessionUser,
 ): Promise<Response> {
-  if (request.headers.get("Origin") !== new URL(request.url).origin) {
+  if (!sameOriginForm(request)) {
     return new Response("Invalid request origin.", { status: 403 });
   }
   const alertId = await request.formData().then((form) => form.get("alert_id"));
@@ -482,7 +483,7 @@ export async function markLazyShadowCorpusAdded(
   env: Env,
   user: SessionUser,
 ): Promise<Response> {
-  if (request.headers.get("Origin") !== new URL(request.url).origin) {
+  if (!sameOriginForm(request)) {
     return new Response("Invalid request origin.", { status: 403 });
   }
   const form = await request.formData();
@@ -571,7 +572,7 @@ export async function invalidateLazyShadowGapSession(
   env: Env,
   user: SessionUser,
 ): Promise<Response> {
-  if (request.headers.get("Origin") !== new URL(request.url).origin) {
+  if (!sameOriginForm(request)) {
     return new Response("Invalid request origin.", { status: 403 });
   }
   const form = await request.formData();
@@ -660,7 +661,7 @@ export async function changeManagedStorageSuspension(
   user: SessionUser,
   action: "suspend" | "resume",
 ): Promise<Response> {
-  if (request.headers.get("Origin") !== new URL(request.url).origin) {
+  if (!sameOriginForm(request)) {
     return new Response("Invalid request origin.", { status: 403 });
   }
   const form = await request.formData();

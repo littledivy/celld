@@ -1,6 +1,7 @@
 /// <reference path="../worker-configuration.d.ts" />
 
 import type { SessionUser } from "./auth.ts";
+import { sameOriginForm } from "./http.ts";
 import { revokeManagedStorageCredential } from "./provisioning.ts";
 
 const FLEET_ID_PATTERN = /^[A-Za-z0-9_-]{8,100}$/;
@@ -48,7 +49,7 @@ export async function changeManagedStorageContainment(
   user: SessionUser,
   action: ContainmentAction,
 ): Promise<Response> {
-  if (request.headers.get("Origin") !== new URL(request.url).origin) {
+  if (!sameOriginForm(request)) {
     return new Response("Invalid request origin.", { status: 403 });
   }
   const form = await request.formData();

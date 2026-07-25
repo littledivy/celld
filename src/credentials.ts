@@ -2,7 +2,7 @@
 
 import type { SessionUser } from "./auth.ts";
 import { sha256, signPayload } from "./crypto.ts";
-import { json } from "./http.ts";
+import { json, sameOriginForm } from "./http.ts";
 import {
   acknowledgeManagedStorage,
   cancelManagedStorageRotation,
@@ -60,7 +60,7 @@ export async function beginCredentialRotation(
   user: SessionUser,
   installationId: string,
 ): Promise<Response> {
-  if (!sameOrigin(request)) return new Response("Invalid request origin.", { status: 403 });
+  if (!sameOriginForm(request)) return new Response("Invalid request origin.", { status: 403 });
   if (!INSTALLATION_ID_PATTERN.test(installationId)) {
     return new Response("Invalid installation.", { status: 400 });
   }
@@ -297,7 +297,7 @@ export async function revokeInstallation(
   user: SessionUser,
   installationId: string,
 ): Promise<Response> {
-  if (!sameOrigin(request)) return new Response("Invalid request origin.", { status: 403 });
+  if (!sameOriginForm(request)) return new Response("Invalid request origin.", { status: 403 });
   if (!INSTALLATION_ID_PATTERN.test(installationId)) {
     return new Response("Invalid installation.", { status: 400 });
   }
@@ -627,8 +627,4 @@ async function recordCredentialError(
     "UPDATE instances SET credential_error = ? WHERE id = ?",
   ).bind(message.replace(/Bearer\s+\S+/gi, "Bearer [redacted]").slice(0, 500), installationId)
     .run();
-}
-
-function sameOrigin(request: Request): boolean {
-  return request.headers.get("Origin") === new URL(request.url).origin;
 }

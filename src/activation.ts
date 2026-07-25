@@ -4,7 +4,7 @@ import type { SessionUser } from "./auth.ts";
 import type { ActivityEvent, NodeSession } from "./presence.ts";
 import { randomToken, sha256, signPayload } from "./crypto.ts";
 import { type BackgroundTasks, deferProductFunnelStage } from "./funnel.ts";
-import { json } from "./http.ts";
+import { json, sameOriginForm } from "./http.ts";
 import {
   cancelManagedStorageRotation,
   ManagedStorageSoftSuspendedError,
@@ -409,7 +409,7 @@ export async function approveInstanceClaim(
   env: Env,
   user: SessionUser,
 ): Promise<Response> {
-  if (!sameOrigin(request)) return new Response("Invalid request origin.", { status: 403 });
+  if (!sameOriginForm(request)) return new Response("Invalid request origin.", { status: 403 });
 
   const form = await request.formData();
   const browserCode = stringValue(form.get("code"), 100);
@@ -940,11 +940,6 @@ function requestedStorage(body: CreateClaimBody): RequestedStorage | null {
     }
   }
   return { origin: "byo", bucket, endpoint, region };
-}
-
-function sameOrigin(request: Request): boolean {
-  const origin = request.headers.get("Origin");
-  return origin === new URL(request.url).origin;
 }
 
 function logEvent(event: string, fields: Record<string, unknown>): void {

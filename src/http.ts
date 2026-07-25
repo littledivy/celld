@@ -47,6 +47,17 @@ export function normalizeReturnTo(value: string | null): string {
   return `${target.pathname}${target.search}${target.hash}`;
 }
 
+export function sameOriginForm(request: Request): boolean {
+  const requestOrigin = new URL(request.url).origin;
+  const origin = request.headers.get("Origin");
+  if (origin !== null) return origin === requestOrigin;
+
+  // Some browsers omit Origin on same-origin navigational form POSTs.
+  // Fetch Metadata is browser-controlled and preserves the CSRF boundary
+  // even though our no-referrer policy deliberately suppresses Referer.
+  return request.headers.get("Sec-Fetch-Site") === "same-origin";
+}
+
 export function json(value: unknown, init: ResponseInit = {}): Response {
   const headers = new Headers(init.headers);
   headers.set("Content-Type", "application/json; charset=utf-8");

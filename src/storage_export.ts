@@ -2,7 +2,7 @@
 
 import type { SessionUser } from "./auth.ts";
 import { managedStorageExportPage } from "./html.ts";
-import { html } from "./http.ts";
+import { html, sameOriginForm } from "./http.ts";
 
 const ID_PATTERN = /^[A-Za-z0-9_-]{8,100}$/;
 const EXPORT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -63,7 +63,7 @@ export async function startManagedStorageExport(
   user: SessionUser,
   now = Date.now(),
 ): Promise<Response> {
-  if (!sameOrigin(request)) {
+  if (!sameOriginForm(request)) {
     return new Response("Invalid request origin.", { status: 403 });
   }
   const form = await request.formData();
@@ -217,7 +217,7 @@ export async function acknowledgeManagedStorageExport(
   user: SessionUser,
   now = Date.now(),
 ): Promise<Response> {
-  if (!sameOrigin(request)) {
+  if (!sameOriginForm(request)) {
     return new Response("Invalid request origin.", { status: 403 });
   }
   const form = await request.formData();
@@ -423,10 +423,6 @@ async function provisionerErrorCode(response: Response): Promise<string | null> 
     (): { error?: unknown } => ({}),
   );
   return typeof body.error === "string" && ID_PATTERN.test(body.error) ? body.error : null;
-}
-
-function sameOrigin(request: Request): boolean {
-  return request.headers.get("Origin") === new URL(request.url).origin;
 }
 
 function storageRedirect(request: Request): Response {

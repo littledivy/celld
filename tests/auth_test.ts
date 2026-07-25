@@ -6,7 +6,7 @@ import {
   managedStorageBetaLimit,
 } from "../src/activation.ts";
 import { signPayload, verifyPayload } from "../src/crypto.ts";
-import { normalizeReturnTo, parseCookies } from "../src/http.ts";
+import { normalizeReturnTo, parseCookies, sameOriginForm } from "../src/http.ts";
 import { normalizeEnvironment } from "../src/validation.ts";
 
 Deno.test("signed OAuth payload round trips", async () => {
@@ -21,6 +21,52 @@ Deno.test("signed OAuth payload round trips", async () => {
   assert.deepEqual(
     await verifyPayload(value, "a".repeat(32), "oauth", 1_000),
     payload,
+  );
+});
+
+Deno.test("form origin accepts browser same-origin evidence and rejects cross-site requests", () => {
+  assert.equal(
+    sameOriginForm(
+      new Request("https://celld.dev/control", {
+        method: "POST",
+        headers: { Origin: "https://celld.dev" },
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    sameOriginForm(
+      new Request("https://celld.dev/control", {
+        method: "POST",
+        headers: { "Sec-Fetch-Site": "same-origin" },
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    sameOriginForm(
+      new Request("https://celld.dev/control", {
+        method: "POST",
+        headers: {
+          Origin: "https://attacker.example",
+          "Sec-Fetch-Site": "same-origin",
+        },
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    sameOriginForm(
+      new Request("https://celld.dev/control", {
+        method: "POST",
+        headers: { "Sec-Fetch-Site": "cross-site" },
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    sameOriginForm(new Request("https://celld.dev/control", { method: "POST" })),
+    false,
   );
 });
 
