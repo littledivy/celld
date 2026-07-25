@@ -89,6 +89,18 @@ pub struct LeaseMetrics {
     pub class_b_reads: u64,
 }
 
+/// One independent read of this process's authoritative bucket lease for
+/// advisory presence shadowing. The control plane may compare this observation
+/// with the node's presence hint, but neither side may act on the result.
+#[derive(Serialize)]
+pub struct NodeLeaseShadowObservation {
+    pub bucket_status: &'static str,
+    pub node: Option<String>,
+    pub advertise: Option<String>,
+    pub expires_ms: Option<u64>,
+    pub checked_at_ms: u64,
+}
+
 pub struct ActivationPermit {
     manager: Arc<NodeLeaseManager>,
     committed: bool,
@@ -312,6 +324,43 @@ impl NodeLeaseManager {
                 .saturating_add(current_ms),
             class_a_writes: self.class_a_writes.load(Ordering::Relaxed),
             class_b_reads: self.class_b_reads.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Read bucket truth without changing the lease lifecycle. This is only
+    /// called by the off-by-default presence shadow task; an unavailable or
+    /// malformed record becomes an advisory `unavailable` observation.
+    #[cold]
+    #[inline(never)]
+    pub async fn shadow_observation(&self) -> NodeLeaseShadowObservation {
+        let checked_at_ms = now_ms();
+        self.class_b_reads.fetch_add(1, Ordering::Relaxed);
+        match read::<NodeRec>(&self.c, &self.bucket, &format!("nodes/{}.json", self.node)).await {
+            Ok(Some((record, _))) => NodeLeaseShadowObservation {
+                bucket_status: if record.expires_ms > checked_at_ms {
+                    "live"
+                } else {
+                    "expired"
+                },
+                node: Some(record.node),
+                advertise: Some(record.addr),
+                expires_ms: Some(record.expires_ms),
+                checked_at_ms,
+            },
+            Ok(None) => NodeLeaseShadowObservation {
+                bucket_status: "missing",
+                node: None,
+                advertise: None,
+                expires_ms: None,
+                checked_at_ms,
+            },
+            Err(_) => NodeLeaseShadowObservation {
+                bucket_status: "unavailable",
+                node: None,
+                advertise: None,
+                expires_ms: None,
+                checked_at_ms,
+            },
         }
     }
 

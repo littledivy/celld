@@ -612,12 +612,18 @@ async fn presence_session(
         .unwrap_or(Duration::from_secs(30));
     let mut heartbeat = tokio::time::interval(heartbeat_period);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let shadow_presence = std::env::var("CELLS_PRESENCE_SHADOW").as_deref() == Ok("on");
     loop {
         tokio::select! {
             _ = heartbeat.tick() => {
+                let lease_shadow = if shadow_presence {
+                    Some(lease_manager.shadow_observation().await)
+                } else {
+                    None
+                };
                 let lease = lease_manager.metrics().await;
                 let activity = crate::advisory_activity().snapshot();
-                let message = serde_json::json!({
+                let mut message = serde_json::json!({
                     "serving": runtime_ready.load(Ordering::Relaxed),
                     "owned_cells": owned_cells.load(Ordering::Relaxed),
                     "lease": {
@@ -635,6 +641,9 @@ async fn presence_session(
                         "advanced_epochs": activity.advanced_epochs,
                     },
                 });
+                if let Some(observation) = lease_shadow {
+                    message["lease_shadow"] = serde_json::to_value(observation)?;
+                }
                 socket
                     .send(tokio_tungstenite::tungstenite::Message::Text(
                         message.to_string().into(),
