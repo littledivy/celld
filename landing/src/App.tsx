@@ -675,7 +675,8 @@ export default function App() {
       <Section title="No lock-in">
         <div className="install mb24">
           <code id="cmd2">
-            <span className="p">$</span> CF_API_BASE_URL=<span className="a">https://celld.dev</span>{" "}
+            <span className="p">$</span> CLOUDFLARE_API_BASE_URL=
+            <span className="a">https://celld.dev/client/v4</span>{" "}
             wrangler deploy
           </code>
           <Copy />
