@@ -1,0 +1,140 @@
+use rusqlite::{backup::Backup, Connection, OpenFlags};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::thread;
+use std::time::Duration;
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("fake litestream: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    match args.as_slice() {
+        [command, flag, config] if command == "replicate" && flag == "-config" => {
+            replicate(Path::new(config))
+        }
+        [command, flag, output, source] if command == "restore" && flag == "-o" => {
+            restore(Path::new(output), source)
+        }
+        _ => Err("expected `replicate -config FILE` or `restore -o FILE URL`".into()),
+    }
+}
+
+fn replicate(config_path: &Path) -> Result<(), String> {
+    let config = fs::read_to_string(config_path).map_err(|error| error.to_string())?;
+    let watch = config_value(&config, "dir")
+        .map(PathBuf::from)
+        .ok_or_else(|| "replication config has no directory".to_string())?;
+    let replica = config_value(&config, "url")
+        .ok_or_else(|| "replication config has no replica URL".to_string())?;
+    let destination = http_url(&replica)?;
+    let parent = unsafe { libc::getppid() };
+    let mut sequence = 0_u64;
+
+    while unsafe { libc::getppid() } == parent {
+        let mut databases = Vec::new();
+        collect_sqlite(&watch, &mut databases).map_err(|error| error.to_string())?;
+        for database in databases {
+            sequence += 1;
+            let snapshot = std::env::temp_dir().join(format!(
+                "cells-fake-litestream-{}-{sequence}.snapshot",
+                std::process::id()
+            ));
+            if sqlite_snapshot(&database, &snapshot).is_ok() {
+                if let Ok(relative) = database.strip_prefix(&watch) {
+                    let relative = relative.to_string_lossy().replace('\\', "/");
+                    let target = format!(
+                        "{}/{relative}/snapshot.sqlite",
+                        destination.trim_end_matches('/')
+                    );
+                    let _ = curl_upload(&snapshot, &target);
+                }
+            }
+            let _ = fs::remove_file(snapshot);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+fn restore(output: &Path, source: &str) -> Result<(), String> {
+    let source = format!(
+        "{}/snapshot.sqlite",
+        http_url(source)?.trim_end_matches('/')
+    );
+    let status = Command::new("curl")
+        .args(["-fsS", "-o"])
+        .arg(output)
+        .arg(source)
+        .status()
+        .map_err(|error| error.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("restore request exited with {status}"))
+    }
+}
+
+fn config_value(config: &str, key: &str) -> Option<String> {
+    config.lines().find_map(|line| {
+        let line = line.trim().trim_start_matches("- ");
+        let (candidate, value) = line.split_once(':')?;
+        (candidate.trim() == key).then(|| value.trim().trim_matches('"').to_string())
+    })
+}
+
+fn http_url(storage_url: &str) -> Result<String, String> {
+    let (base, query) = storage_url
+        .split_once('?')
+        .ok_or_else(|| "test storage URL has no endpoint".to_string())?;
+    let endpoint = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("endpoint="))
+        .ok_or_else(|| "test storage URL has no endpoint".to_string())?;
+    let path = base
+        .strip_prefix("s3://")
+        .ok_or_else(|| "test storage URL is not s3://".to_string())?;
+    Ok(format!("http://{endpoint}/{path}"))
+}
+
+fn collect_sqlite(directory: &Path, output: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            collect_sqlite(&path, output)?;
+        } else if path.extension().and_then(|value| value.to_str()) == Some("sqlite") {
+            output.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn sqlite_snapshot(source: &Path, destination: &Path) -> Result<(), rusqlite::Error> {
+    let source = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut destination = Connection::open(destination)?;
+    let backup = Backup::new(&source, &mut destination)?;
+    backup.run_to_completion(64, Duration::from_millis(5), None)?;
+    Ok(())
+}
+
+fn curl_upload(source: &Path, destination: &str) -> Result<(), String> {
+    let status = Command::new("curl")
+        .args(["-fsS", "-X", "PUT", "--data-binary"])
+        .arg(format!("@{}", source.display()))
+        .arg(destination)
+        .status()
+        .map_err(|error| error.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("upload request exited with {status}"))
+    }
+}

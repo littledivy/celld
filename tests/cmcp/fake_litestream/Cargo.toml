@@ -1,0 +1,9 @@
+[package]
+name = "cells-fake-litestream"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+libc = "0.2"
+rusqlite = { version = "0.31", features = ["backup", "bundled"] }

@@ -799,11 +799,43 @@ function managedBucket(
       url.searchParams.get("list-type") === "2"
     ) {
       const prefix = url.searchParams.get("prefix") ?? "";
+      const delimiter = url.searchParams.get("delimiter");
+      const matching = [...objects.keys()].filter((key) => key.startsWith(prefix));
+      const commonPrefixes = delimiter
+        ? [
+          ...new Set(matching.flatMap((key) => {
+            const suffix = key.slice(prefix.length);
+            const boundary = suffix.indexOf(delimiter);
+            return boundary < 0 ? [] : [`${prefix}${suffix.slice(0, boundary + delimiter.length)}`];
+          })),
+        ].sort()
+        : [];
+      const contents = delimiter
+        ? matching.filter((key) => {
+          const suffix = key.slice(prefix.length);
+          return !suffix.includes(delimiter);
+        })
+        : matching;
+      const maxKeys = Number(url.searchParams.get("max-keys") ?? 1_000);
+      const entries = contents.slice(0, maxKeys);
+      const keyCount = entries.length + commonPrefixes.length;
       return new Response(
         `<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-  <Name>managed-test</Name><Prefix>${prefix}</Prefix><KeyCount>0</KeyCount>
-  <MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>
+  <Name>managed-test</Name><Prefix>${prefix}</Prefix><KeyCount>${keyCount}</KeyCount>
+  <MaxKeys>${maxKeys}</MaxKeys><IsTruncated>false</IsTruncated>
+  ${
+          entries.map((key) =>
+            `<Contents><Key>${key}</Key><Size>${
+              objects.get(key)?.body.byteLength ?? 0
+            }</Size></Contents>`
+          ).join("")
+        }
+  ${
+          commonPrefixes.map((value) =>
+            `<CommonPrefixes><Prefix>${value}</Prefix></CommonPrefixes>`
+          ).join("")
+        }
 </ListBucketResult>`,
         { headers: { "Content-Type": "application/xml" } },
       );
@@ -933,17 +965,42 @@ async function waitForBody(port: number, expectedBody: string): Promise<void> {
 
 async function assertCounterSequence(port: number, name: string): Promise<void> {
   for (const expected of ["1", "2"]) {
-    const response = await fetch(
-      `http://127.0.0.1:${port}/counter?name=${encodeURIComponent(name)}`,
-      { signal: AbortSignal.timeout(5_000) },
-    );
-    assert.equal(response.status, 200);
-    assert.equal(
-      await response.text(),
-      expected,
-      `${name} must retain Durable Object storage between requests`,
-    );
+    await assertCounterValue(port, name, expected);
   }
+}
+
+async function assertCounterValue(
+  port: number,
+  name: string,
+  expected: string,
+): Promise<void> {
+  const response = await fetch(
+    `http://127.0.0.1:${port}/counter?name=${encodeURIComponent(name)}`,
+    { signal: AbortSignal.timeout(5_000) },
+  );
+  assert.equal(response.status, 200);
+  assert.equal(
+    await response.text(),
+    expected,
+    `${name} must retain Durable Object storage`,
+  );
+}
+
+async function assertAlarmValue(
+  port: number,
+  name: string,
+  expected: string,
+): Promise<void> {
+  const response = await fetch(
+    `http://127.0.0.1:${port}/alarm-status?name=${encodeURIComponent(name)}`,
+    { signal: AbortSignal.timeout(5_000) },
+  );
+  assert.equal(response.status, 200);
+  assert.equal(
+    await response.text(),
+    expected,
+    `${name} must retain the committed alarm update`,
+  );
 }
 
 async function assertAlarmFires(port: number, name: string): Promise<void> {
@@ -1166,7 +1223,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
   );
 
   const commonEnvironment = {
-    LITESTREAM_BIN: "true",
+    LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
     CELLS_WORKERS: "1",
     CELLS_TTL_MS: "60000",
     CELLS_PRESENCE_HEARTBEAT_MS: "100",
@@ -1192,6 +1249,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
       env: {
         ...commonEnvironment,
         TMPDIR: standaloneRuntime,
+        CELLS_NODE: "parity-standalone",
         AWS_ACCESS_KEY_ID: "standalone-access",
         AWS_SECRET_ACCESS_KEY: "standalone-secret",
         AWS_REGION: "auto",
@@ -1206,8 +1264,40 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     await assertAlarmFires(standalonePort, "standalone");
     await assertWebSocketEcho(standalonePort, "standalone");
     assert.equal(ownershipRecordCount(), standaloneOwnership + 1);
-    standalone.kill("SIGTERM");
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    standalone.kill("SIGKILL");
     await standalone.status;
+    const standaloneRestart = new Deno.Command(binary, {
+      args: [
+        "--no-control-plane",
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--script",
+        "hello",
+        "--listen",
+        `127.0.0.1:${standalonePort}`,
+      ],
+      env: {
+        ...commonEnvironment,
+        TMPDIR: standaloneRuntime,
+        CELLS_NODE: "parity-standalone",
+        AWS_ACCESS_KEY_ID: "standalone-access",
+        AWS_SECRET_ACCESS_KEY: "standalone-secret",
+        AWS_REGION: "auto",
+      },
+      stdout: "null",
+      stderr: "inherit",
+    }).spawn();
+    children.push(standaloneRestart);
+    await waitForBody(standalonePort, expectedBody);
+    await assertCounterValue(standalonePort, "standalone", "3");
+    await assertAlarmValue(standalonePort, "standalone", "1");
+    await assertWebSocketEcho(standalonePort, "standalone");
+    assert.equal(ownershipRecordCount(), standaloneOwnership + 1);
+    standaloneRestart.kill("SIGTERM");
+    await standaloneRestart.status;
 
     const beforeOnline = await listeningDemoPorts();
     const online = new Deno.Command(binary, {
@@ -1215,6 +1305,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: onlineConfig,
         TMPDIR: onlineRuntime,
+        CELLS_NODE: "parity-managed-online",
         RUST_LOG: "info",
       },
       stdout: "piped",
@@ -1231,6 +1322,38 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     await assertCounterSequence(onlinePort, "managed-online");
     await assertAlarmFires(onlinePort, "managed-online");
     await assertWebSocketEcho(onlinePort, "managed-online");
+    assert.equal(ownershipRecordCount(), onlineOwnership + 1);
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    online.kill("SIGKILL");
+    await online.status;
+    const onlineLogText = await onlineLogs;
+    assert.match(
+      onlineLogText,
+      /managed_state="connected"/,
+      `managed-online mode must report its stable connected state:\n${onlineLogText}`,
+    );
+    const beforeOnlineRestart = await listeningDemoPorts();
+    const onlineRestart = new Deno.Command(binary, {
+      env: {
+        ...commonEnvironment,
+        CELLD_CONFIG_DIR: onlineConfig,
+        TMPDIR: onlineRuntime,
+        CELLS_NODE: "parity-managed-online",
+        RUST_LOG: "info",
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+    const onlineRestartLogs = Promise.all([
+      new Response(onlineRestart.stdout).text(),
+      new Response(onlineRestart.stderr).text(),
+    ]).then((parts) => parts.join("\n"));
+    children.push(onlineRestart);
+    const onlineRestartPort = await waitForNewDemoPort(beforeOnlineRestart);
+    await waitForBody(onlineRestartPort, expectedBody);
+    await assertCounterValue(onlineRestartPort, "managed-online", "3");
+    await assertAlarmValue(onlineRestartPort, "managed-online", "1");
+    await assertWebSocketEcho(onlineRestartPort, "managed-online");
     assert.equal(ownershipRecordCount(), onlineOwnership + 1);
     const activityDeadline = Date.now() + 5_000;
     while (
@@ -1272,7 +1395,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
       if (!key.startsWith("nodes/") || !key.endsWith(".json")) return false;
       const record = bucket.readText(key);
       return record !== undefined &&
-        JSON.parse(record).addr === `127.0.0.1:${onlinePort}`;
+        JSON.parse(record).addr === `127.0.0.1:${onlineRestartPort}`;
     });
     assert.ok(onlineNodeKey, "managed node must publish its authoritative lease");
     const onlineNode = onlineNodeKey.slice("nodes/".length, -".json".length);
@@ -1280,7 +1403,9 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     while (
       !onlinePresenceMessages.some((message) =>
         (message.lease_shadow as Record<string, unknown> | undefined)
-          ?.bucket_status === "live"
+            ?.bucket_status === "live" &&
+        (message.lease_shadow as Record<string, unknown> | undefined)
+            ?.advertise === `127.0.0.1:${onlineRestartPort}`
       ) &&
       Date.now() < shadowDeadline
     ) {
@@ -1288,11 +1413,13 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     }
     const shadow = onlinePresenceMessages.find((message) =>
       (message.lease_shadow as Record<string, unknown> | undefined)
-        ?.bucket_status === "live"
+          ?.bucket_status === "live" &&
+      (message.lease_shadow as Record<string, unknown> | undefined)
+          ?.advertise === `127.0.0.1:${onlineRestartPort}`
     )?.lease_shadow as Record<string, unknown> | undefined;
     assert.ok(shadow, "shadow mode must independently read the bucket node lease");
     assert.equal(shadow.node, onlineNode);
-    assert.equal(shadow.advertise, `127.0.0.1:${onlinePort}`);
+    assert.equal(shadow.advertise, `127.0.0.1:${onlineRestartPort}`);
     assert.ok(Number(shadow.expires_ms) > Number(shadow.checked_at_ms));
     const controlRequestsBeforeDiagnostic = onlineRequests.length;
     const diagnosed = await new Deno.Command(binary, {
@@ -1320,7 +1447,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     assert.match(
       diagnosticOutput,
       new RegExp(
-        `ok peer ${onlineNode} at 127\\.0\\.0\\.1:${onlinePort} \\(signed direct probe\\)`,
+        `ok peer ${onlineNode} at 127\\.0\\.0\\.1:${onlineRestartPort} \\(signed direct probe\\)`,
       ),
     );
     assert.equal(
@@ -1328,13 +1455,13 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
       controlRequestsBeforeDiagnostic,
       "managed diagnostics must use the cached installation and stay off CMCP",
     );
-    online.kill("SIGTERM");
-    await online.status;
-    const onlineLogText = await onlineLogs;
+    onlineRestart.kill("SIGTERM");
+    await onlineRestart.status;
+    const onlineRestartLogText = await onlineRestartLogs;
     assert.match(
-      onlineLogText,
+      onlineRestartLogText,
       /managed_state="connected"/,
-      `managed-online mode must report its stable connected state:\n${onlineLogText}`,
+      `managed-online restart must reconnect:\n${onlineRestartLogText}`,
     );
 
     const beforeOffline = await listeningDemoPorts();
@@ -1343,6 +1470,7 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: offlineConfig,
         TMPDIR: offlineRuntime,
+        CELLS_NODE: "parity-managed-offline",
         RUST_LOG: "info",
       },
       stdout: "piped",
@@ -1360,6 +1488,38 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
     await assertAlarmFires(offlinePort, "managed-offline");
     await assertWebSocketEcho(offlinePort, "managed-offline");
     assert.equal(ownershipRecordCount(), offlineOwnership + 1);
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    offline.kill("SIGKILL");
+    await offline.status;
+    const offlineLogText = await offlineLogs;
+    assert.match(
+      offlineLogText,
+      /managed_state="control_plane_unavailable"/,
+      `managed-offline mode must report outage without claiming a fleet outage:\n${offlineLogText}`,
+    );
+    const beforeOfflineRestart = await listeningDemoPorts();
+    const offlineRestart = new Deno.Command(binary, {
+      env: {
+        ...commonEnvironment,
+        CELLD_CONFIG_DIR: offlineConfig,
+        TMPDIR: offlineRuntime,
+        CELLS_NODE: "parity-managed-offline",
+        RUST_LOG: "info",
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+    const offlineRestartLogs = Promise.all([
+      new Response(offlineRestart.stdout).text(),
+      new Response(offlineRestart.stderr).text(),
+    ]).then((parts) => parts.join("\n"));
+    children.push(offlineRestart);
+    const offlineRestartPort = await waitForNewDemoPort(beforeOfflineRestart);
+    await waitForBody(offlineRestartPort, expectedBody);
+    await assertCounterValue(offlineRestartPort, "managed-offline", "3");
+    await assertAlarmValue(offlineRestartPort, "managed-offline", "1");
+    await assertWebSocketEcho(offlineRestartPort, "managed-offline");
+    assert.equal(ownershipRecordCount(), offlineOwnership + 1);
     assert.ok(
       offlineRequests.length > 0,
       "managed-offline mode must attempt but not depend on CMCP",
@@ -1368,13 +1528,13 @@ async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
       onlineRequests.some((request) => request.pathname === "/api/agent/presence"),
       "managed-online mode must exercise the advisory channel",
     );
-    offline.kill("SIGTERM");
-    await offline.status;
-    const offlineLogText = await offlineLogs;
+    offlineRestart.kill("SIGTERM");
+    await offlineRestart.status;
+    const offlineRestartLogText = await offlineRestartLogs;
     assert.match(
-      offlineLogText,
+      offlineRestartLogText,
       /managed_state="control_plane_unavailable"/,
-      `managed-offline mode must report outage without claiming a fleet outage:\n${offlineLogText}`,
+      `managed-offline restart must remain independent of CMCP:\n${offlineRestartLogText}`,
     );
   } finally {
     await stop(

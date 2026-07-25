@@ -555,6 +555,15 @@ Turn the architectural boundary into an executable contract.
     acquisition, in-process storage, the resident alarm path, and basic socket
     transport; replication, restart, fencing faults, hibernation, and the full
     semantic suites remain below.
+  - [x] The same three-mode fixture now kills each real `celld` process with
+    `SIGKILL`, restarts the same test node/runtime directory, restores the
+    highest replicated epoch, and requires the counter to advance from `2` to
+    `3`, the committed alarm update to remain `1`, the ownership-object count
+    to remain stable, and a new WebSocket echo to succeed. A private
+    SQLite-backup-based Litestream double replicates through the same mock-S3
+    API; its build and strict Clippy are release-gated. The 1.2-second settled
+    snapshot boundary deliberately does not claim immediate post-write
+    machine-loss or RPO-zero coverage.
 - [ ] Run the same ownership, fencing, alarms, replication, crash recovery,
   WebSocket, and Workerd-derived compatibility suites against both storage
   origins.
@@ -562,6 +571,10 @@ Turn the architectural boundary into an executable contract.
     Durable Object WebSocket echo now run in the shared three-mode process
     fixture. This is a vertical slice, not a substitute for parameterizing the
     complete ownership/alarm/WebSocket suites.
+  - [x] Settled process-crash recovery now runs in all three modes through the
+    same replicated SQLite restore path. Real Litestream fault injection,
+    immediate post-acknowledgement kill, host loss, and cross-node restore
+    remain open.
 - [x] Add packet-level assertions that `--no-control-plane` never contacts
   celld.dev.
 - [x] Test a routable two-node VPC/mesh path and an unreachable-NAT path. An

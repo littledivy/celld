@@ -2616,6 +2616,18 @@
   JSON against `0201b84`, with zero load-time bucket operations. Public
   tests/strict Clippy, all 42 CMCP tests, 203 private tests, the process
   matrix, and 300,000 simulator schedules pass.
+- 2026-07-24 (Three-mode process-crash recovery slice) Extended the shared
+  standalone, managed-online, and managed-offline runtime fixture through a
+  hard `SIGKILL` and restart. The first attempt correctly failed: the old
+  `LITESTREAM_BIN=true` fixture never replicated anything, so a fresh epoch
+  silently opened an empty SQLite database. Added a private
+  SQLite-backup-based Litestream double and dynamic mock-S3 prefix listings;
+  every mode now restores the highest replicated epoch, advances its durable
+  counter from `2` to `3`, retains the committed alarm update, preserves the
+  ownership-object count, and serves a fresh WebSocket. The helper's locked
+  build and strict Clippy run in the private release gate. This is a settled
+  1.2-second replication-window process-crash test, not evidence for
+  immediate post-acknowledgement machine loss or RPO zero.
 - 2026-07-24 (R2 binding scope enforced in the runtime) Removed celld's
   filesystem-backed R2 shim; the runtime now matches the standing scope call
   ([[scope-beyond-do]]: R2 out, definitively). The shim stored objects in a

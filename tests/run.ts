@@ -58,6 +58,22 @@ async function conformance() {
     cwd: cellsRepo,
     env: privateTestEnv,
   });
+  const fakeLitestreamManifest = `${runtimeRoot}/cmcp/fake_litestream/Cargo.toml`;
+  await run("cargo", [
+    "clippy",
+    "--manifest-path",
+    fakeLitestreamManifest,
+    "--locked",
+    "--",
+    "-D",
+    "warnings",
+  ]);
+  await run("cargo", [
+    "build",
+    "--manifest-path",
+    fakeLitestreamManifest,
+    "--locked",
+  ]);
   await run(
     "deno",
     [
@@ -66,7 +82,14 @@ async function conformance() {
       `${runtimeRoot}/cmcp/runtime_modes.ts`,
       `${cellsRepo}/target/debug/celld`,
     ],
-    { cwd: cellsRepo, env: privateTestEnv },
+    {
+      cwd: cellsRepo,
+      env: {
+        ...privateTestEnv,
+        CELLS_TEST_LITESTREAM_BIN:
+          `${runtimeRoot}/cmcp/fake_litestream/target/debug/cells-fake-litestream`,
+      },
+    },
   );
 }
 
