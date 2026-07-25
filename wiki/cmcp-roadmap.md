@@ -638,10 +638,24 @@ Turn the architectural boundary into an executable contract.
   - [x] A representative Workerd-derived storage/SQL/ID/stub/concurrency
     semantic layer now runs through each process configuration and its
     bucket-backed ownership path. The complete direct private corpus still
-    runs once per public SHA; its remaining alarm, WebSocket-hibernation,
-    cancellation/streaming, failure-injection, and Web-platform cases have not
-    yet all been promoted into the three-mode process layer, so this parent
+    runs once per public SHA. Alarm scheduling/deletion, regular and
+    hibernatable WebSockets, request/response cancellation, streaming SQL
+    ingestion, and actor-reset failure cases are also promoted below. The
+    test-hook-only critical SQLite exhaustion cases, corrupt-wire seeding, and
+    full Web-platform suites remain direct-harness tests, so this parent
     remains open.
+  - [x] Actor failure and recovery semantics now run through real `celld` in
+    standalone, managed-online, and managed-offline modes. The shared fixture
+    proves a failed `blockConcurrencyWhile()` poisons only the in-memory actor,
+    committed state survives the reset, `ctx.abort()` and `process.exit()` are
+    uncatchable, unflushed writes and `finally` effects are discarded, a
+    failed constructor retries with a fresh object, and abort/exit poison only
+    the observing stub until `namespace.get()` creates a replacement. SQL
+    CHECK/deferred-foreign-key failures are transactional in every mode. The
+    same bounded suite passes with inline dispatch enabled and with
+    `CELLS_NO_INLINE=1`. Critical `SQLITE_FULL` injection stays in the direct
+    private corpus because its `setMaxPageCountForTest` hook is intentionally
+    absent from the production process.
 - [x] Gate the pinned production Litestream binary against deterministic
   object-service failures.
   - [x] The release gate builds Litestream `v0.5.15` from exact commit

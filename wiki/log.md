@@ -2985,3 +2985,16 @@
   snapshots, and transitions with zero violations. All four native artifacts
   built, their published hashes were independently verified, and `edge`
   advanced to the exact public SHA.
+- 2026-07-25 (Three-mode actor failure parity) Promoted the Workerd-derived
+  actor reset boundary into the real-process standalone, managed-online, and
+  managed-offline matrix. Each mode now proves failed construction and
+  `blockConcurrencyWhile()` retry with a fresh actor, committed SQLite state
+  preservation, uncatchable `ctx.abort()` and `process.exit()`, rollback of
+  unflushed writes and `finally` effects, broken-stub poisoning until explicit
+  replacement, and transactional SQL CHECK/deferred-foreign-key failures. The
+  bounded process suite passes under both default inline dispatch and
+  `CELLS_NO_INLINE=1`; all 210 direct private tests and strict Clippy also
+  pass. A proposed production-process `SQLITE_FULL` case was rejected because
+  it requires the intentionally private `setMaxPageCountForTest` hook; those
+  exhaustion cases remain release-gated in the direct harness rather than
+  expanding the shipped API.

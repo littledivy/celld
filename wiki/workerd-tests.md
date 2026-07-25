@@ -34,6 +34,19 @@ An item is not complete merely because its source was copied. It becomes
 complete when the relevant assertions run against Cells. Large suites may be
 split into multiple Rust modules while retaining one suite-level status here.
 
+The trusted release gate adds a second, bounded layer beyond the direct
+raw-V8 corpus. A process driver runs representative storage, SQL, ID, stub,
+alarm, streaming, cancellation, regular/hibernatable WebSocket, and
+actor-reset cases through real `celld` in standalone, managed-online, and
+managed-offline modes. The actor-reset layer covers failed construction and
+`blockConcurrencyWhile()`, uncatchable `ctx.abort()`/`process.exit()`, durable
+versus unflushed writes, and broken-stub replacement; it also runs with
+`CELLS_NO_INLINE=1` locally. This mode-parity layer does not relabel unported
+upstream suites as complete. In particular, critical SQLite exhaustion stays
+in the direct harness because its test-only page-limit hook is not exposed by
+the production process, and the complete Web-platform suites still run once
+per public SHA rather than once per configuration mode.
+
 ## Provenance and license
 
 - Upstream: `cloudflare/workerd`

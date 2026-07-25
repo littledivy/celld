@@ -3,7 +3,12 @@ import assert from "node:assert/strict";
 Deno.env.set("NO_COLOR", "1");
 
 const binary = Deno.args[0];
-if (!binary) throw new Error("usage: runtime_modes.ts /path/to/celld");
+const selectedSuite = Deno.args[1] ?? "all";
+if (!binary || !["all", "workerd"].includes(selectedSuite)) {
+  throw new Error(
+    "usage: runtime_modes.ts /path/to/celld [all|workerd]",
+  );
+}
 
 interface RecordedRequest {
   method: string;
@@ -1358,7 +1363,7 @@ async function callWorkerdRpc(
   name: string,
   method: string,
   args: unknown[] = [],
-  binding: "NS" | "WS" = "NS",
+  binding: "NS" | "WS" | "FI" = "NS",
 ): Promise<unknown> {
   const response = await fetch(`http://127.0.0.1:${port}/__workerd-rpc`, {
     method: "POST",
@@ -1373,6 +1378,28 @@ async function callWorkerdRpc(
     `${name}.${method} failed with ${response.status}: ${text}`,
   );
   return JSON.parse(text);
+}
+
+async function callWorkerdRpcFailure(
+  port: number,
+  name: string,
+  method: string,
+  args: unknown[] = [],
+  binding: "NS" | "WS" | "FI" = "NS",
+): Promise<string> {
+  const response = await fetch(`http://127.0.0.1:${port}/__workerd-rpc`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, method, args, binding }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const text = await response.text();
+  assert.equal(
+    response.status,
+    500,
+    `${name}.${method} unexpectedly returned ${response.status}: ${text}`,
+  );
+  return text;
 }
 
 function workerdFetchUrl(
@@ -1744,6 +1771,14 @@ async function assertWorkerdProcessSemantics(
       after: "kept",
     },
   );
+  assert.deepEqual(
+    await rpc("nested-transactions", "exerciseNestedTransactions"),
+    {
+      outer: 1,
+      nested: 2,
+      after: 4,
+    },
+  );
   assert.deepEqual(await rpc("actor-kv", "exerciseActorKv"), {
     missing: null,
     manyKeys: ["foo2", "testKey1"],
@@ -1787,6 +1822,37 @@ async function assertWorkerdProcessSemantics(
   assert.deepEqual(sqlCursor.oneRow, { foo: 123, bar: "abc" });
   assert.match(String(sqlCursor.multipleError), /got multiple results/);
   assert.match(String(sqlCursor.emptyError), /got no results/);
+
+  const sqlConstraints = await rpc(
+    "sql-constraints",
+    "exerciseSqlConstraints",
+  ) as Record<string, unknown>;
+  assert.match(String(sqlConstraints.checkError), /CHECK constraint failed/);
+  assert.match(
+    String(sqlConstraints.alterCheckError),
+    /CHECK constraint failed/,
+  );
+  assert.deepEqual(sqlConstraints.quickCheck, [
+    { quick_check: "CHECK constraint failed in sql_checks" },
+    { quick_check: "CHECK constraint failed in sql_checks" },
+  ]);
+  assert.equal(sqlConstraints.foreignKeysEnabled, 1);
+  assert.match(
+    String(sqlConstraints.immediateForeignKeyError),
+    /FOREIGN KEY constraint failed/,
+  );
+  assert.match(
+    String(sqlConstraints.deferredCommitError),
+    /FOREIGN KEY constraint failed/,
+  );
+  assert.deepEqual(sqlConstraints.rowsAfterFailedCommit, [1]);
+  assert.deepEqual(sqlConstraints.violations, [{
+    table: "sql_fk_posts",
+    rowid: 3,
+    parent: "sql_fk_users",
+    fkid: 0,
+  }]);
+  assert.deepEqual(sqlConstraints.repairedViolations, []);
 
   assert.deepEqual(
     await rpc("structured-clone", "exerciseStructuredCloneValues"),
@@ -1844,6 +1910,121 @@ async function assertWorkerdProcessSemantics(
   );
 }
 
+async function assertWorkerdFailureSemantics(
+  port: number,
+  mode: string,
+): Promise<void> {
+  const rpc = (caseName: string, method: string, args: unknown[] = []) =>
+    callWorkerdRpc(port, `${mode}-${caseName}`, method, args);
+  const failure = (caseName: string, method: string, args: unknown[] = []) =>
+    callWorkerdRpcFailure(port, `${mode}-${caseName}`, method, args);
+
+  assert.deepEqual(
+    await rpc("broken-stub", "exerciseBrokenStub"),
+    {
+      beforeAbort: 0,
+      abortReason: "test abort reason",
+      brokenReason: "test abort reason",
+      replacementIsFresh: true,
+      afterReplacement: 0,
+    },
+  );
+  const processExitStub = await rpc(
+    "process-exit-stub",
+    "exerciseProcessExitBrokenStub",
+  ) as Record<string, unknown>;
+  assert.equal(processExitStub.beforeExit, 0);
+  assert.match(
+    String(processExitStub.exitReason),
+    /The Node\.js process\.exit\(123\)/,
+  );
+  assert.equal(processExitStub.brokenReason, processExitStub.exitReason);
+  assert.equal(processExitStub.replacementIsFresh, true);
+  assert.equal(processExitStub.afterReplacement, 0);
+
+  const concurrencyName = "failed-concurrency-block";
+  const concurrencyBefore = await rpc(
+    concurrencyName,
+    "concurrencyBlockGeneration",
+  ) as { generation: number; marker: unknown };
+  assert.equal(concurrencyBefore.marker, null);
+  assert.match(
+    await failure(concurrencyName, "failConcurrencyBlock"),
+    /test broken critical section/,
+  );
+  assert.deepEqual(
+    await rpc(concurrencyName, "concurrencyBlockGeneration"),
+    {
+      generation: concurrencyBefore.generation + 1,
+      marker: "persisted",
+    },
+  );
+  assert.equal(
+    await rpc(concurrencyName, "catchFailedConcurrencyBlock"),
+    concurrencyBefore.generation + 1,
+  );
+  assert.deepEqual(
+    await rpc(concurrencyName, "concurrencyBlockGeneration"),
+    {
+      generation: concurrencyBefore.generation + 2,
+      marker: "persisted",
+    },
+  );
+
+  const abortName = "actor-abort";
+  const abortGeneration = Number(await rpc(abortName, "seedAbortState"));
+  assert.match(await failure(abortName, "abortActor"), /test abort reason/);
+  assert.deepEqual(await rpc(abortName, "readAbortState"), {
+    generation: abortGeneration + 1,
+    committed: "persisted",
+    unflushed: null,
+  });
+  assert.match(
+    await failure(abortName, "catchActorAbort"),
+    /test caught abort reason/,
+  );
+  assert.deepEqual(await rpc(abortName, "readAbortState"), {
+    generation: abortGeneration + 2,
+    committed: "persisted",
+    unflushed: null,
+  });
+
+  const exitName = "actor-process-exit";
+  const exitGeneration = Number(await rpc(exitName, "seedProcessExitState"));
+  assert.match(
+    await failure(exitName, "processExitActor"),
+    /The Node\.js process\.exit\(123\)/,
+  );
+  assert.deepEqual(await rpc(exitName, "readProcessExitState"), {
+    generation: exitGeneration + 1,
+    committed: "persisted",
+    unflushed: null,
+    finallyRan: null,
+  });
+
+  const initializationName = `${mode}-failed-initialization`;
+  assert.match(
+    await callWorkerdRpcFailure(
+      port,
+      initializationName,
+      "status",
+      [],
+      "FI",
+    ),
+    /test initialization failure/,
+  );
+  assert.deepEqual(
+    await callWorkerdRpc(
+      port,
+      initializationName,
+      "status",
+      [],
+      "FI",
+    ),
+    { attempt: 2, ready: true },
+  );
+}
+
 async function workerdCompatibilityRunsAcrossRuntimeModes(): Promise<void> {
   const source = await Deno.readTextFile(
     new URL("../workerd/js/actor-sqlite-runtime.js", import.meta.url),
@@ -1868,6 +2049,10 @@ async function workerdCompatibilityRunsAcrossRuntimeModes(): Promise<void> {
         type: "durable_object_namespace",
         name: "WS",
         class_name: "WebSocketHibernationDO",
+      }, {
+        type: "durable_object_namespace",
+        name: "FI",
+        class_name: "FailingInitializationDO",
       }],
     },
   });
@@ -2018,6 +2203,7 @@ async function workerdCompatibilityRunsAcrossRuntimeModes(): Promise<void> {
       await assertWorkerdAlarmSemantics(port, mode.name);
       await assertWorkerdWebSocketPath(port, mode.name, false);
       await assertWorkerdWebSocketPath(port, mode.name, true);
+      await assertWorkerdFailureSemantics(port, mode.name);
       child.kill("SIGTERM");
       await child.status;
       // The fixture's stub case intentionally targets one stable named actor.
@@ -4081,23 +4267,27 @@ async function lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes(): Promise<void
   }
 }
 
-await standaloneNeverContactsControlPlane();
-await litestreamDiesAfterSigkill();
-await invalidLitestreamBinaryFailsBeforeServing();
-await replicationProcessExitSelfFences();
-await freshEnrollmentAndExpiredClaims();
-await simultaneousFirstEnrollment();
-await secondMachineEnrollment();
-await credentialLifecycleCommands();
-await sameWorkerServesAcrossRuntimeModes();
+if (selectedSuite === "all") {
+  await standaloneNeverContactsControlPlane();
+  await litestreamDiesAfterSigkill();
+  await invalidLitestreamBinaryFailsBeforeServing();
+  await replicationProcessExitSelfFences();
+  await freshEnrollmentAndExpiredClaims();
+  await simultaneousFirstEnrollment();
+  await secondMachineEnrollment();
+  await credentialLifecycleCommands();
+  await sameWorkerServesAcrossRuntimeModes();
+}
 await workerdCompatibilityRunsAcrossRuntimeModes();
-await managedStartupFailureStatesAreSpecific();
-await revokedControlCredentialDoesNotStopServing();
-await twoCachedManagedNodesStartWhileControlIsUnavailable();
-await warmManagedRestartUsesSavedEnrollment();
-await twoBareManagedNodesProxyAndFailOver();
-await liveOwnerRoutingDoesNotCauseTakeover();
-await lazyShadowOnlyObservesRelease();
-await lazyIdleNodeStopsAuthoritativeLeaseWrites();
-await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes();
+if (selectedSuite === "all") {
+  await managedStartupFailureStatesAreSpecific();
+  await revokedControlCredentialDoesNotStopServing();
+  await twoCachedManagedNodesStartWhileControlIsUnavailable();
+  await warmManagedRestartUsesSavedEnrollment();
+  await twoBareManagedNodesProxyAndFailOver();
+  await liveOwnerRoutingDoesNotCauseTakeover();
+  await lazyShadowOnlyObservesRelease();
+  await lazyIdleNodeStopsAuthoritativeLeaseWrites();
+  await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes();
+}
 console.log("CMCP/standalone runtime mode matrix passed");

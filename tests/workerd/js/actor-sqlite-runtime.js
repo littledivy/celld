@@ -2458,11 +2458,15 @@ export default {
         typeof body.name !== "string" ||
         typeof body.method !== "string" ||
         !Array.isArray(body.args) ||
-        ![undefined, "NS", "WS"].includes(body.binding)
+        ![undefined, "NS", "WS", "FI"].includes(body.binding)
       ) {
         return Response.json({ error: "invalid_request" }, { status: 400 });
       }
-      const namespace = body.binding === "WS" ? env.WS : env.NS;
+      const namespace = body.binding === "WS"
+        ? env.WS
+        : body.binding === "FI"
+        ? env.FI
+        : env.NS;
       const stub = namespace.getByName(body.name);
       return Response.json(await stub[body.method](...body.args));
     }
