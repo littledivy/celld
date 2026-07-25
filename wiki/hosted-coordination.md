@@ -223,7 +223,7 @@ Source: [R2 limits](https://developers.cloudflare.com/r2/platform/limits/).
 A plausible no-card starting contract:
 
 - one managed fleet;
-- one active node;
+- at least two active nodes, so the local cluster/failover demo is real;
 - one automatically provisioned R2 bucket;
 - a small storage and operation allowance;
 - short or zero idle ownership linger;
@@ -237,6 +237,11 @@ credentials or an S3 proxy improve enforcement while creating another hosted
 dependency. The first beta can use per-fleet credentials, account verification,
 anomaly detection, and asynchronous revocation; that is not sufficient for an
 unbounded public launch.
+
+The 2026-07-24 real-account probe measured one successful `PutObject` becoming
+visible in Analytics after 66 seconds, but R2 publishes no aggregate S3
+object-operation ceiling. The hard maximum is therefore not derivable while
+the customer holds direct credentials. See [[managed-storage-abuse-bound]].
 
 ## Alternatives
 

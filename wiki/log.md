@@ -2742,3 +2742,17 @@
   lazy mode keeps its one-TTL default linger; either path remains explicitly
   overridable. This closes the default/cost proof without changing rollout:
   lazy mode is still off unless explicitly enabled.
+- 2026-07-24 (Managed-storage liability audit) Ran an object-specific probe
+  against the real R2 account: a successful empty `PutObject` appeared in
+  `r2OperationsAdaptiveGroups` after 66 seconds, then the disposable object was
+  deleted and confirmed absent. The measurement validates the collector path
+  but exposed the more important product constraint. Direct bucket credentials
+  let a customer bypass `celld`; R2 publishes no aggregate high-throughput S3
+  object-operation limit; and Analytics is delayed observation. Therefore a
+  dashboard allowance and asynchronous revocation do not create a hard
+  per-user cost bound. Documented the options in
+  [[managed-storage-abuse-bound]] and kept automatic provisioning allowlisted.
+  Public checkpoint E now explicitly requires recoverable billing,
+  customer-owned R2, or a provider-enforced hard quota. A synchronous DO/D1
+  storage gateway remains rejected because its outage would become a Cells
+  outage.

@@ -65,6 +65,9 @@ boundary and the fast-path performance rule.
 - [cmcp-roadmap](cmcp-roadmap.md) — implementation order from the shared local
   configuration through managed provisioning, offline-proof, presence, lazy
   leases, bounded free storage, and paid managed R2.
+- [managed-storage-abuse-bound](managed-storage-abuse-bound.md) — why direct R2
+  credentials plus delayed analytics cannot provide a hard no-card free-tier
+  cost ceiling, including the measured lag probe and rollout options.
 - [hosted-coordination](hosted-coordination.md) — design draft for a
   non-authoritative hibernating DO control channel, authoritative lazy R2
   leases, one dedicated managed bucket per fleet, free-tier economics, and

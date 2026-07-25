@@ -979,6 +979,20 @@ Open managed provisioning beyond an allowlist with a quantified maximum loss.
   Class B, free, and unclassified operations. Cloudflare says GraphQL Analytics
   is observed consumption, not billing authority.
 - [ ] Measure analytics delay and calculate the maximum unbilled abuse window.
+  - [x] Validate the real-account query path with an object-specific probe. One
+    successful `PutObject` appeared in R2 Analytics after 66 seconds on
+    2026-07-24, and the disposable object was deleted and confirmed absent.
+  - [ ] Record a distribution across time and measure credential-revocation
+    propagation. One sample is not a provider maximum or SLO.
+  - [x] Establish that the current architecture has no hard per-user maximum:
+    direct credentials can bypass `celld`, Analytics is delayed, and R2
+    publishes no aggregate S3 object-operation limit. See
+    [[managed-storage-abuse-bound]].
+- [ ] Resolve the free-tier liability boundary before removing the allowlist:
+  require recoverable billing, use customer-owned R2, or obtain a
+  provider-enforced per-token/bucket quota. A synchronous CMCP/DO quota gateway
+  is not acceptable as the default because its outage would become a Cells
+  storage outage.
 - [ ] Add verified-account requirements, anomaly alerts, rate limits, and
   deterministic suspension/revocation policy.
 - [ ] Preserve a reasonable read/export path when write service is suspended.
@@ -1010,6 +1024,10 @@ Open managed provisioning beyond an allowlist with a quantified maximum loss.
 
 The maximum free-user liability is documented and acceptable even if one user
 consumes at the limit until delayed analytics detect it.
+
+This gate is **not met**. The current maximum is unbounded from published
+provider limits, so delayed enforcement may support a deliberately small
+verified beta but not a public no-card tier.
 
 ## Milestone 8 — paid managed R2
 

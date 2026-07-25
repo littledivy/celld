@@ -552,6 +552,17 @@ detection, delayed suspension/revocation, and conservative allowances. An
 unbounded public free tier needs a quantified maximum abuse window before
 launch.
 
+The first real-account lag probe observed a uniquely named `PutObject` in R2
+Analytics after 66 seconds. That proves the ingestion path is useful, not that
+66 seconds is a bound. More importantly, R2 publishes no aggregate
+high-throughput S3 object-operation limit, and a customer holding direct
+credentials can bypass `celld`. Delayed Analytics therefore cannot produce a
+hard per-user liability ceiling. [[managed-storage-abuse-bound]] records the
+constraint and options. Automatic managed storage must remain allowlisted
+until checkpoint E chooses recoverable billing, customer-owned R2, or a
+provider-enforced hard quota. A synchronous DO/D1 quota gateway is rejected as
+the default because its outage would become a Cells storage outage.
+
 ## Paid CMCP with managed R2
 
 Paid users should have two choices:
