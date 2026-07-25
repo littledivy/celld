@@ -500,26 +500,30 @@ const tiers = [
       <>Unlimited nodes, unlimited cells</>,
       <>Serving, ownership, hibernation & alarms — self-contained</>,
       <>State in your bucket, open format, yours to read</>,
+      <>Never touches our systems:{" "}
+        <span className="mono">celld --no-control-plane --bucket s3://…</span></>,
       <>Manual deploy & operate via maintained docs</>,
     ],
     cta: <a className="btn" href={GITHUB}>Download from GitHub</a>,
   },
   {
-    hi: true, badge: "Managed", name: "Managed Control Plane",
+    hi: true, badge: "Managed", name: "Control Plane",
     price: <>$10<small> / 1,000 resident cells / mo</small></>,
-    label: "Run celld on your own machines and network. The Managed Control Plane " +
+    priceAlt: <>+ managed storage: $0.15 / GB·mo · $45 / M writes
+      — R2 at 10× list</>,
+    label: "Run celld on your own machines and network. The Control Plane " +
       "removes setup and operational work without becoming part of the serving or " +
       "ownership path. The first 1,000 resident cells are free.",
     items: [
       <>Browser enrollment and Wrangler deployment history</>,
-      <>A managed R2 bucket — the first <span className="mono">celld</span> needs
+      <>A managed bucket — the first <span className="mono">celld</span> needs
         no storage setup</>,
       <>Any number of <span className="mono">celld</span> processes join the fleet
         from one enrollment</>,
       <>Live fleet visibility, credential rotation, restores, and team access</>,
       <>Your machines and traffic; bucket leases remain authoritative</>,
-      <>Complete <span className="mono">--no-control-plane</span> and
-        bring-your-own-bucket paths</>,
+      <>Or bring your own bucket — storage at your provider's list price, the
+        rest of the control plane unchanged</>,
     ],
     cta: <a className="btn primary" href={LOGIN}>Start free</a>,
   },
@@ -744,6 +748,9 @@ export default function App() {
                 <div className="badge">{t.badge}</div>
                 <h3>{t.name}</h3>
                 <div className="price">{t.price}</div>
+                {"priceAlt" in t
+                  ? <div className="price-alt mono">{(t as { priceAlt: ReactNode }).priceAlt}</div>
+                  : null}
                 <p className="plabel">{t.label}</p>
                 <ul>{t.items.map((it, i) => <li key={i}>{it}</li>)}</ul>
                 {t.cta}
