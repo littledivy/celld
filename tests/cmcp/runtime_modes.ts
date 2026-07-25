@@ -1353,11 +1353,354 @@ async function waitForJson(
   throw new Error(`runtime on port ${port} did not return JSON`);
 }
 
+async function callWorkerdRpc(
+  port: number,
+  name: string,
+  method: string,
+  args: unknown[] = [],
+): Promise<unknown> {
+  const response = await fetch(`http://127.0.0.1:${port}/__workerd-rpc`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, method, args }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const text = await response.text();
+  assert.equal(
+    response.status,
+    200,
+    `${name}.${method} failed with ${response.status}: ${text}`,
+  );
+  return JSON.parse(text);
+}
+
 function availableLoopbackPort(): number {
   const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
   const port = (listener.addr as Deno.NetAddr).port;
   listener.close();
   return port;
+}
+
+async function assertWorkerdProcessSemantics(
+  port: number,
+  mode: string,
+): Promise<void> {
+  const rpc = (caseName: string, method: string, args: unknown[] = []) =>
+    callWorkerdRpc(port, `${mode}-${caseName}`, method, args);
+
+  assert.deepEqual(await rpc("kv", "exerciseKv"), {
+    single: "one",
+    firstDelete: true,
+    secondDelete: false,
+    many: [["a", 1], ["c", 3]],
+    deleted: 1,
+    forward: [["b", 2], ["c", 3]],
+    reverse: [["pre2", 12], ["pre1", 11]],
+    prefix: [["pre1", 11], ["pre2", 12]],
+  });
+  assert.deepEqual(
+    await rpc("batch-atomicity", "exerciseBatchAtomicityInsideTransaction"),
+    {
+      threw: true,
+      deleteThrew: true,
+      good: null,
+      bad: null,
+      goodDelete: "must stay",
+      badDelete: "must stay",
+      after: "kept",
+    },
+  );
+  assert.deepEqual(await rpc("actor-kv", "exerciseActorKv"), {
+    missing: null,
+    manyKeys: ["foo2", "testKey1"],
+    manyFoo2: "bar2",
+    deleted: true,
+    afterDelete: null,
+    listedKeys: ["foo1", "foo2", "foo3", "foo4"],
+    remaining: 0,
+    hadAlarm: true,
+    alarmAfter: null,
+    txn: "test",
+  });
+
+  const syncKv = await rpc("sync-kv", "exerciseSyncKv") as Record<string, unknown>;
+  assert.deepEqual(syncKv.forward, [["bar", "abc"], ["foo", 123]]);
+  assert.deepEqual(syncKv.reverse, [["foo", 123], ["bar", "abc"]]);
+  assert.deepEqual(syncKv.range, [["bar", "abc"], ["baz", false]]);
+  assert.deepEqual(syncKv.startAfter, [["baz", false]]);
+  assert.equal(syncKv.rolledBack, null);
+  assert.equal(syncKv.cloneAnswer, 42);
+  assert.equal(syncKv.cloneIsolated, true);
+  assert.match(
+    String(syncKv.invalidationMessage),
+    /iterator was invalidated/,
+  );
+
+  assert.deepEqual(await rpc("sql-reserved", "exerciseSqlReservedNames"), {
+    blocked: [true, true, true, true, true],
+    ordinaryVirtualTableWorked: true,
+  });
+  const sqlCursor = await rpc(
+    "sql-cursor",
+    "exerciseSqlCursorBasics",
+  ) as Record<string, unknown>;
+  assert.deepEqual(sqlCursor.numberRows, [{ "123": 123 }]);
+  assert.deepEqual(sqlCursor.rawRows, [[123]]);
+  assert.equal(sqlCursor.singleBinding, 456);
+  assert.equal(sqlCursor.multipleBindings, 579);
+  assert.equal(sqlCursor.blobIsArrayBuffer, true);
+  assert.deepEqual(sqlCursor.blobBytes, [255]);
+  assert.deepEqual(sqlCursor.oneRow, { foo: 123, bar: "abc" });
+  assert.match(String(sqlCursor.multipleError), /got multiple results/);
+  assert.match(String(sqlCursor.emptyError), /got no results/);
+
+  assert.deepEqual(
+    await rpc("structured-clone", "exerciseStructuredCloneValues"),
+    {
+      date: "2026-07-23T12:34:56.789Z",
+      map: 42,
+      mapWasCloned: true,
+      set: "a,b",
+      bytes: "0,1,127,255",
+      big: "9007199254740993",
+      pattern: "cells/gi",
+      cycle: true,
+    },
+  );
+  assert.deepEqual(await rpc("alarm-transaction", "exerciseAlarmTransactions"), {
+    rolledBack: 2000,
+    nestedRollback: 3000,
+    committed: 3000,
+  });
+
+  const ids = await rpc("ids", "exerciseIds") as Record<string, unknown>;
+  assert.equal(String(ids.id).length, 64);
+  assert.match(String(ids.id), /^[0-9a-f]{64}$/);
+  assert.equal(ids.name, "foo");
+  assert.equal(ids.roundTripEquals, true);
+  assert.equal(ids.unique, true);
+  assert.equal(ids.invalidLength, true);
+  assert.equal(ids.invalidMac, true);
+  assert.equal(ids.unsupportedJurisdiction, true);
+  assert.equal(ids.getByNameEquivalent, true);
+
+  assert.deepEqual(await rpc("stub", "exerciseStub"), {
+    keys: ["id", "name"],
+    name: "stub-target",
+    idIdentity: true,
+    freshEquivalentStub: true,
+    foo: "foo from remote",
+    thisCheck: true,
+    fetch: "OK",
+    rejected: true,
+    nullishJurisdiction: true,
+    baz: "called baz",
+    keysAfterExtension: ["baz", "id", "name"],
+  });
+  assert.deepEqual(
+    await rpc("concurrency-depth", "probeBlockConcurrencyAtDepth", [63]),
+    { threw: false, message: "" },
+  );
+  assert.deepEqual(
+    await rpc("concurrency-depth", "probeBlockConcurrencyAtDepth", [64]),
+    {
+      threw: true,
+      message: "blockConcurrencyWhile() calls are nested too deeply.",
+    },
+  );
+}
+
+async function workerdCompatibilityRunsAcrossRuntimeModes(): Promise<void> {
+  const source = await Deno.readTextFile(
+    new URL("../workerd/js/actor-sqlite-runtime.js", import.meta.url),
+  );
+  const bucket = managedBucket(source, {
+    doClasses: [
+      "RuntimeStorageDO",
+      "FailingInitializationDO",
+      "WebSocketHibernationDO",
+    ],
+    sqliteClasses: [
+      "RuntimeStorageDO",
+      "FailingInitializationDO",
+      "WebSocketHibernationDO",
+    ],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "NS",
+        class_name: "RuntimeStorageDO",
+      }],
+    },
+  });
+  let onlinePresenceConnections = 0;
+  const onlineControl = localServer((request) => {
+    const pathname = new URL(request.url).pathname;
+    assert.equal(
+      request.headers.get("Authorization"),
+      "Bearer compatibility-secret",
+    );
+    if (
+      pathname === "/api/agent/presence" &&
+      request.headers.get("Upgrade")?.toLowerCase() === "websocket"
+    ) {
+      const { socket, response } = Deno.upgradeWebSocket(request);
+      socket.onopen = () => onlinePresenceConnections++;
+      return response;
+    }
+    if (
+      pathname === "/api/agent/commands/next" &&
+      request.method === "POST"
+    ) {
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({ error: "not_found" }, { status: 404 });
+  });
+  let offlineRequests = 0;
+  const offlineControl = localServer(() => {
+    offlineRequests++;
+    return new Response(null, { status: 503 });
+  });
+  const onlineConfig = await Deno.makeTempDir({
+    prefix: "cells-workerd-modes-online-config-",
+  });
+  const offlineConfig = await Deno.makeTempDir({
+    prefix: "cells-workerd-modes-offline-config-",
+  });
+  const standaloneConfig = await Deno.makeTempDir({
+    prefix: "cells-workerd-modes-standalone-config-",
+  });
+  const runtimeDirectories = await Promise.all(
+    ["standalone", "managed-online", "managed-offline"].map((mode) =>
+      Deno.makeTempDir({ prefix: `cells-workerd-modes-${mode}-runtime-` })
+    ),
+  );
+  const writeManagedConfig = async (
+    directory: string,
+    installationId: string,
+    controlUrl: string,
+  ) => {
+    await Deno.writeTextFile(
+      `${directory}/cloud.json`,
+      JSON.stringify({
+        version: 1,
+        credential_version: 1,
+        installation_id: installationId,
+        installation_token: "compatibility-secret",
+        fleet_id: "fleet-workerd-compatibility",
+        environment_id: "environment-workerd-compatibility",
+        control_url: controlUrl,
+        environment: "prod",
+        script_name: "hello",
+        storage: {
+          bucket: "managed-test",
+          endpoint: origin(bucket.server),
+          region: "auto",
+          access_key_id: "managed-access",
+          secret_access_key: "managed-secret",
+        },
+      }),
+    );
+  };
+  await writeManagedConfig(
+    onlineConfig,
+    "inst_workerd_compatibility_online",
+    origin(onlineControl),
+  );
+  await writeManagedConfig(
+    offlineConfig,
+    "inst_workerd_compatibility_offline",
+    origin(offlineControl),
+  );
+
+  const children: Deno.ChildProcess[] = [];
+  const commonEnvironment = {
+    LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
+    CELLS_WORKERS: "1",
+    CELLS_TTL_MS: "1000",
+    CELLS_PRESENCE_HEARTBEAT_MS: "100",
+    CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+    AWS_EC2_METADATA_DISABLED: "true",
+    RUST_LOG: "error",
+  };
+  try {
+    for (
+      const [index, mode] of [
+        {
+          name: "standalone",
+          config: undefined,
+        },
+        {
+          name: "managed-online",
+          config: onlineConfig,
+        },
+        {
+          name: "managed-offline",
+          config: offlineConfig,
+        },
+      ].entries()
+    ) {
+      const existingPorts = await listeningDemoPorts();
+      const standalonePort = availableLoopbackPort();
+      const child = new Deno.Command(binary, {
+        args: mode.config === undefined
+          ? [
+            "--no-control-plane",
+            "--bucket",
+            "s3://managed-test",
+            "--endpoint",
+            origin(bucket.server),
+            "--script",
+            "hello",
+            "--listen",
+            `127.0.0.1:${standalonePort}`,
+          ]
+          : [],
+        env: {
+          ...commonEnvironment,
+          CELLD_CONFIG_DIR: mode.config ?? standaloneConfig,
+          TMPDIR: runtimeDirectories[index],
+          CELLS_NODE: `workerd-compatibility-${mode.name}`,
+          AWS_ACCESS_KEY_ID: "standalone-access",
+          AWS_SECRET_ACCESS_KEY: "standalone-secret",
+          AWS_REGION: "auto",
+        },
+        stdout: "null",
+        stderr: "inherit",
+      }).spawn();
+      children.push(child);
+      const port = mode.config === undefined
+        ? standalonePort
+        : await waitForNewDemoPort(existingPorts);
+      await waitForBody(port, "ok");
+      await assertWorkerdProcessSemantics(port, mode.name);
+      child.kill("SIGTERM");
+      await child.status;
+      // The fixture's stub case intentionally targets one stable named actor.
+      // Let the prior node lease expire before the next configuration mode
+      // exercises that same identity from a new node session.
+      await new Promise((resolve) => setTimeout(resolve, 1_200));
+    }
+    assert.ok(
+      onlinePresenceConnections > 0,
+      "managed-online compatibility must use authenticated CMCP presence",
+    );
+    assert.ok(
+      offlineRequests > 0,
+      "managed-offline compatibility must attempt CMCP while serving",
+    );
+  } finally {
+    await stop(
+      children,
+      [onlineControl, offlineControl, bucket.server],
+      [
+        onlineConfig,
+        offlineConfig,
+        standaloneConfig,
+        ...runtimeDirectories,
+      ],
+    );
+  }
 }
 
 async function sameWorkerServesAcrossRuntimeModes(): Promise<void> {
@@ -3403,6 +3746,7 @@ await simultaneousFirstEnrollment();
 await secondMachineEnrollment();
 await credentialLifecycleCommands();
 await sameWorkerServesAcrossRuntimeModes();
+await workerdCompatibilityRunsAcrossRuntimeModes();
 await managedStartupFailureStatesAreSpecific();
 await revokedControlCredentialDoesNotStopServing();
 await twoCachedManagedNodesStartWhileControlIsUnavailable();

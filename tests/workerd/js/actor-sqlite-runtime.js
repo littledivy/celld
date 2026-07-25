@@ -2433,7 +2433,21 @@ export class WebSocketHibernationDO {
 }
 
 export default {
-  async fetch() {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/__workerd-rpc") {
+      const body = await request.json();
+      if (
+        typeof body !== "object" || body === null ||
+        typeof body.name !== "string" ||
+        typeof body.method !== "string" ||
+        !Array.isArray(body.args)
+      ) {
+        return Response.json({ error: "invalid_request" }, { status: 400 });
+      }
+      const stub = env.NS.getByName(body.name);
+      return Response.json(await stub[body.method](...body.args));
+    }
     return new Response("ok");
   },
 };

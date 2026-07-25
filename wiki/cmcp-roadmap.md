@@ -610,6 +610,16 @@ Turn the architectural boundary into an executable contract.
     CMCP connectivity cannot preserve authority or change the failure result.
     Trusted gate `30144835575` passed private commit `69a9d39` against exact
     public commit `7edebe5`.
+  - [x] The private Workerd-derived JavaScript storage fixture now has a
+    process-only RPC driver and runs through real `celld` in all three modes.
+    It checks atomic batch rollback, ordered async and synchronous KV ranges,
+    the complete actor-KV surface, reserved SQL names, SQL cursor bindings and
+    row forms, structured-clone values, alarm transaction rollback/commit,
+    Durable Object IDs and cross-object stubs, and the
+    `blockConcurrencyWhile()` depth boundary. Each mode uses a distinct actor
+    identity except for the deliberately stable named-stub target; the matrix
+    waits for the prior authoritative lease to expire instead of allowing a
+    configuration change to steal that target.
 - [ ] Run the same ownership, fencing, alarms, replication, crash recovery,
   WebSocket, and Workerd-derived compatibility suites against both storage
   origins.
@@ -623,6 +633,13 @@ Turn the architectural boundary into an executable contract.
     replication paused also runs through the locked local-crash path. A second
     takeover from a new local root proves settled bucket restore in all three
     modes. The pinned real-Litestream candidate below remains release-gated.
+  - [x] A representative Workerd-derived storage/SQL/ID/stub/concurrency
+    semantic layer now runs through each process configuration and its
+    bucket-backed ownership path. The complete direct private corpus still
+    runs once per public SHA; its remaining alarm, WebSocket-hibernation,
+    cancellation/streaming, failure-injection, and Web-platform cases have not
+    yet all been promoted into the three-mode process layer, so this parent
+    remains open.
 - [ ] Gate the pinned production Litestream binary against deterministic
   object-service failures.
   - [x] The worktree candidate builds Litestream `v0.5.15` from exact commit
