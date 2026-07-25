@@ -148,18 +148,15 @@ const CH = { L: 74, T: 16, W: 390, H: 384, VBW: 506, VBH: 450 };
 // 0.1 .. 100k resident cells (6 decades) — the left decade exists so the DO
 // line can visibly dive toward its true $0 at sub-cell residency
 const clx = (n: number) => CH.L + (Math.log10(n) + 1) / 6 * CH.W;
-// $0.1 .. $1M (7 decades): the bottom decade exists so DO's $0 free segment
-// can ride a floor visibly below every real price, since log has no zero
-const cly = (c: number) => CH.T + CH.H * (1 - (Math.log10(c) + 1) / 7);
+const cly = (c: number) => CH.T + CH.H * (1 - Math.log10(c) / 6); // $1 .. $1M
 const DECADES: [number, string][] = [[0.1, "0.1"], [1, "1"], [10, "10"], [100, "100"],
   [1000, "1k"], [10000, "10k"], [100000, "100k"]];
-const YDEC: [number, string][] = [[0.1, "$0.1"], [1, "$1"], [10, "$10"],
-  [100, "$100"], [1000, "$1k"], [10000, "$10k"], [100000, "$100k"],
-  [1000000, "$1M"]];
+const YDEC: [number, string][] = [[1, "$1"], [10, "$10"], [100, "$100"],
+  [1000, "$1k"], [10000, "$10k"], [100000, "$100k"], [1000000, "$1M"]];
 const xminor: number[] = [];
 for (const e of [-1, 0, 1, 2, 3, 4]) for (let m = 2; m <= 9; m++) xminor.push(m * 10 ** e);
 const yminor: number[] = [];
-for (const e of [-1, 0, 1, 2, 3, 4, 5]) for (let m = 2; m <= 9; m++) yminor.push(m * 10 ** e);
+for (const e of [0, 1, 2, 3, 4, 5]) for (let m = 2; m <= 9; m++) yminor.push(m * 10 ** e);
 
 // ── Single source of truth ──────────────────────────────────────────────
 // State what we've measured (or will soon); derive the rest. Flip a number here
@@ -207,17 +204,11 @@ const leasePerNodeUSD = SEC_MO / SPEC.leaseSecs / 1000 * SPEC.s3PutPer1k;
 const wakerFleetUSD = SEC_MO / SPEC.wakerTickSecs / 1000 * SPEC.s3PutPer1k;
 const wakerPerNodeUSD = SEC_MO / SPEC.wakerTickSecs / 1000 * SPEC.s3GetPer1k;
 // n = resident cells — the only ones you pay for (idle cells hibernate ~free).
-// DO's bill is exactly its two plans: free until the free-plan duration cap,
-// then the paid subscription plus marginal duration beyond what it includes.
-// The jump from $0 to $5 at ~1.2 cells is real — it is the moment you must
-// subscribe. $0 cannot exist on a log axis, so the plot draws the free
-// segment ON the axis floor, labeled $0.
+// DO, on the paid plan: the $5/mo subscription plus marginal duration beyond
+// the ~1.2 resident cells it includes. (The free plan covers ~1 resident
+// cell at $0 — stated in the caption; a log axis cannot draw zero.)
 const DOc = (n: number) =>
-  n <= SPEC.doFreeCellMo
-    ? 0
-    : SPEC.doPlanUSD + Math.max(0, n - SPEC.doFreeCellMo) * SPEC.doPerCellMo;
-// what the polyline draws: $0 clamps to the $0.1 axis floor
-const DOplot = (n: number) => Math.max(0.1, DOc(n));
+  SPEC.doPlanUSD + Math.max(0, n - SPEC.doFreeCellMo) * SPEC.doPerCellMo;
 // Cells self-hosted: boxes (≥1, linear in RAM) + the S3 costs that scale
 // with the fleet — bucket storage, the per-node lease, and the alarm-waker
 // coordination (fleet-flat LIST + per-node GET). Per-write request cost is
@@ -304,7 +295,7 @@ function CostChart() {
           <line className="x-line" x1={clx(crossN)} y1={CH.T} x2={clx(crossN)} y2={CH.T + CH.H} />
           <text className="reg-lbl" x={clx(crossN) + 5} y={CH.T + CH.H - 9}>◄ DO cheaper</text>
           <polyline className="c-do" clipPath="url(#plot)"
-            points={poly(sampleLine(DOplot))} />
+            points={poly(sampleLine(DOc))} />
           <polyline className="c-cells" clipPath="url(#plot)"
             points={poly(sampleLine(CEc))} />
           {DOTS.map((n) => {
@@ -336,15 +327,6 @@ function CostChart() {
             data-inv={cellsInvFor(crossN)}>
             <title>{`break-even ≈${Math.round(crossN)} resident cells — both ${
               moneyFine(CEc(crossN))}/mo`}</title></circle>
-          {/* the corner where the free plan runs out and the paid plan starts */}
-          <circle cx={clx(SPEC.doFreeCellMo)} cy={cly(SPEC.doPlanUSD)}
-            r={4} className="dot-do"
-            data-fleet={`>${SPEC.doFreeCellMo}`}
-            data-do={moneyFine(SPEC.doPlanUSD)}
-            data-cells={moneyFine(CEc(SPEC.doFreeCellMo))}
-            data-save="free plan cap — the $5/mo paid plan starts"
-            data-inv={`Workers Paid plan|${moneyFine(SPEC.doPlanUSD)};128 MB × wall-clock − included|$0.00`}>
-            <title>{`${SPEC.doFreeCellMo} resident cells — DO's free plan cap; paid starts at $5/mo`}</title></circle>
           <text className="c-lbl-do" x={clx(160)} y={cly(DOc(160)) - 11} textAnchor="middle"
             transform={`rotate(${slopeDeg(DOc, 160)} ${clx(160)} ${cly(DOc(160)) - 11})`}>
             DURABLE OBJECTS</text>
@@ -361,12 +343,10 @@ function CostChart() {
         <span><i className="do" />Durable Objects</span>
         <span><i className="cells" />Cells (self-hosted)</span>
       </div>
-      <p className="dfoot">DO's line is its published tariff, drawn exactly:
-        $0 on the free plan up to its ~1-resident-cell duration cap (drawn
-        along the axis floor — a log scale cannot reach zero), then the
-        $5/mo paid plan
-        including roughly the same allowance, then $4.15 per resident
-        cell-month (128 MB × wall-clock). Cells is modelled as 8 GB
+      <p className="dfoot">DO's line is the Workers Paid plan tariff: $5/mo
+        including ~1 resident cell-month of duration, then $4.15 per resident
+        cell-month (128 MB × wall-clock). Its free plan covers about one
+        resident cell at $0 — real, but a log axis cannot draw zero. Cells is modelled as 8 GB
         Hetzner-class boxes (a real fleet would buy bigger, cheaper-per-GB
         machines — the straight line is the conservative read)
         plus S3 storage, per-node
