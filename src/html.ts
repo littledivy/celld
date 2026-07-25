@@ -1,5 +1,6 @@
 import { type BrowserClaim, browserClaimPath, type FleetSummary } from "./activation.ts";
 import type { SessionUser } from "./auth.ts";
+import type { OperatorSummary } from "./operator.ts";
 
 export type ConsoleView =
   | "overview"
@@ -39,6 +40,85 @@ export function consolePage(
 
   const content = fleet ? fleetView(fleet, deployToken!, connected, view) : onboarding(connected);
   return shell("Managed Control Plane", user, content);
+}
+
+export function operatorPage(user: SessionUser, summary: OperatorSummary): string {
+  const alerts = summary.alerts.length
+    ? summary.alerts.map((alert) => `
+      <div class="installation-card">
+        <div>
+          <strong>${escapeHtml(alert.fleetName)}</strong>
+          <small>${escapeHtml(alert.kind)} · ${
+      escapeHtml(formatCount(alert.observedValue))
+    } observed / ${escapeHtml(formatCount(alert.threshold))} threshold</small>
+          <time>${escapeHtml(formatDate(alert.lastObservedAt))}</time>
+        </div>
+        <form method="post" action="/control/operator/alerts/ack">
+          <input type="hidden" name="alert_id" value="${escapeAttribute(alert.id)}">
+          <button type="submit">Acknowledge</button>
+        </form>
+      </div>`).join("")
+    : `<p class="empty">No open managed-storage alerts.</p>`;
+  const latestWindow = summary.latestWindowStart === null
+    ? "No complete provider window"
+    : formatDate(summary.latestWindowStart);
+  return shell(
+    "Operator · Managed Control Plane",
+    user,
+    `<div class="stack">
+      <section>
+        <p class="eyebrow">MANAGED STORAGE · OPERATOR</p>
+        <h1>Beta exposure</h1>
+        <p class="lede">Operational estimates are delayed and never authorize ownership, suspend a fleet, or replace provider billing.</p>
+        <dl class="details">
+          <div><dt>Admissions</dt><dd>${
+      escapeHtml(`${summary.admissions} / ${summary.betaLimit}`)
+    }</dd></div>
+          <div><dt>Fleets</dt><dd>${escapeHtml(formatCount(summary.fleets))}</dd></div>
+          <div><dt>Provisioned buckets</dt><dd>${
+      escapeHtml(formatCount(summary.buckets))
+    }</dd></div>
+          <div><dt>Ready buckets</dt><dd>${escapeHtml(formatCount(summary.readyBuckets))}</dd></div>
+          <div><dt>Credentials</dt><dd>${
+      escapeHtml(formatCount(summary.activeCredentials))
+    } active or rotating</dd></div>
+          <div><dt>Provision failures</dt><dd>${
+      escapeHtml(formatCount(summary.failedProvisioning))
+    }</dd></div>
+          <div><dt>Open alerts</dt><dd>${escapeHtml(formatCount(summary.openAlerts))}</dd></div>
+        </dl>
+      </section>
+      <section>
+        <p class="eyebrow">LATEST CLOSED PROVIDER WINDOW</p>
+        <h2>${escapeHtml(latestWindow)}</h2>
+        <dl class="details">
+          <div><dt>Class A</dt><dd>${escapeHtml(formatCount(summary.classAOperations))}</dd></div>
+          <div><dt>Class B</dt><dd>${escapeHtml(formatCount(summary.classBOperations))}</dd></div>
+          <div><dt>Unknown</dt><dd>${
+      escapeHtml(formatCount(summary.unclassifiedOperations))
+    }</dd></div>
+          <div><dt>Stored</dt><dd>${escapeHtml(formatBytes(summary.storedBytes))}</dd></div>
+          <div><dt>Window marginal estimate</dt><dd>${
+      escapeHtml(formatUsd(summary.marginalCostEstimateUsd))
+    }</dd></div>
+        </dl>
+        <p class="hint">The estimate applies current Standard marginal rates to this hour's operations and one hour of the latest stored-byte observation. It excludes account-wide free usage, unit rounding, taxes, and reconciliation. It is not an invoice.</p>
+      </section>
+      <section>
+        <p class="eyebrow">OPEN ALERTS</p>
+        <h2>Delayed anomaly signals</h2>
+        <p class="hint">Current thresholds: Class A ${
+      escapeHtml(formatCount(summary.alertPolicy.classAPerHour))
+    }/hour, Class B ${
+      escapeHtml(formatCount(summary.alertPolicy.classBPerHour))
+    }/hour, stored bytes ${
+      escapeHtml(formatBytes(summary.alertPolicy.storedBytes))
+    }, and any unknown operation. Alerts are reviewed manually during the private beta; acknowledgement is the only operator action in this view.</p>
+        <p class="hint">Acknowledge records operator review only. It does not change credentials, bucket access, or serving.</p>
+        ${alerts}
+      </section>
+    </div>`,
+  );
 }
 
 export function connectPage(
@@ -599,6 +679,15 @@ function formatBytes(value: number): string {
     unit++;
   } while (amount >= 1_024 && unit < units.length - 1);
   return `${amount >= 10 ? amount.toFixed(1) : amount.toFixed(2)} ${units[unit]}`;
+}
+
+function formatUsd(value: number): string {
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: 4,
+    maximumFractionDigits: 4,
+  }).format(value);
 }
 
 function shell(title: string, user: SessionUser | null, content: string): string {

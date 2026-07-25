@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import type { BrowserClaim, FleetSummary } from "../src/activation.ts";
 import type { SessionUser } from "../src/auth.ts";
-import { connectPage, consolePage, consoleView } from "../src/html.ts";
+import { connectPage, consolePage, consoleView, operatorPage } from "../src/html.ts";
+import type { OperatorSummary } from "../src/operator.ts";
 
 const user: SessionUser = {
   id: "user-1",
@@ -251,4 +252,53 @@ Deno.test("installation controls state the shared-credential blast radius", () =
   const revoked = consolePage(user, fleet, "deploy-token", false, "installations");
   assert.match(revoked, /This installation is revoked/);
   assert.doesNotMatch(revoked, /Revoke installation<\/summary>/);
+});
+
+Deno.test("operator page labels delayed observations and acknowledgement boundaries", () => {
+  const summary: OperatorSummary = {
+    betaLimit: 25,
+    admissions: 2,
+    fleets: 2,
+    buckets: 1,
+    readyBuckets: 1,
+    failedProvisioning: 1,
+    activeCredentials: 2,
+    openAlerts: 1,
+    latestWindowStart: Date.UTC(2026, 6, 24),
+    classAOperations: 12_345,
+    classBOperations: 67_890,
+    unclassifiedOperations: 3,
+    storedBytes: 1_048_576,
+    marginalCostEstimateUsd: 0.03,
+    alertPolicy: {
+      classAPerHour: 10_000,
+      classBPerHour: 100_000,
+      storedBytes: 1_000_000_000,
+    },
+    alerts: [{
+      id: `alert_" onfocus="bad`,
+      fleetId: "fleet-1",
+      fleetName: "<script>First fleet</script>",
+      kind: "class_a_hourly",
+      observedValue: 12_345,
+      threshold: 10_000,
+      firstObservedAt: Date.UTC(2026, 6, 24),
+      lastObservedAt: Date.UTC(2026, 6, 24),
+    }],
+  };
+
+  const page = operatorPage(user, summary);
+  assert.match(page, /2 \/ 25/);
+  assert.match(page, /12,345/);
+  assert.match(page, /67,890/);
+  assert.match(page, /1\.00 MiB/);
+  assert.match(page, /not an invoice/);
+  assert.match(page, /Class A 10,000\/hour/);
+  assert.match(page, /reviewed manually during the private beta/);
+  assert.match(page, /acknowledgement is the only operator action/);
+  assert.match(page, /does not change credentials, bucket access, or serving/);
+  assert.match(page, /&lt;script&gt;First fleet&lt;\/script&gt;/);
+  assert.match(page, /value="alert_&quot; onfocus=&quot;bad"/);
+  assert.doesNotMatch(page, /value="alert_" onfocus=/);
+  assert.doesNotMatch(page, /access-key-value|secret-value/);
 });

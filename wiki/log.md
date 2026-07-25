@@ -2777,3 +2777,15 @@
   now cover strict policy parsing, threshold boundaries, unknown actions, and
   replay-safe writes. These are delayed early-warning signals, not allowances,
   request-path rate limits, or automatic suspension.
+- 2026-07-24 (Managed-storage operator view) Added a separate,
+  exact-allowlisted operator surface for private-beta exposure. It reports
+  admissions versus the hard cohort ceiling, fleet/provisioned/ready bucket
+  counts, provider-credential count, provisioning failures, the latest closed
+  Class A/Class B/unknown operation window, latest per-fleet stored bytes, a
+  clearly non-billing marginal window estimate, and open anomaly alerts.
+  Alert acknowledgement is same-origin and atomically records a deterministic
+  audit event without changing bucket state or credentials; replay is
+  idempotent. The UI and runbook define escalation as manual provider-backed
+  incident review during beta. There is intentionally no suspension or
+  revocation control until deterministic policy and read/export semantics are
+  complete.

@@ -8,6 +8,7 @@ import {
   cleanupAbandonedProvisioning,
   createInstanceClaim,
   fleetForUser,
+  managedStorageBetaLimit,
   pollInstanceClaim,
 } from "./activation.ts";
 import { handleAgentRequest } from "./agent.ts";
@@ -17,9 +18,10 @@ import {
   cleanupAbandonedCredentialRotations,
   revokeInstallation,
 } from "./credentials.ts";
-import { connectPage, consolePage, consoleView } from "./html.ts";
+import { connectPage, consolePage, consoleView, operatorPage } from "./html.ts";
 import { json } from "./http.ts";
-import { ingestRecentR2Usage } from "./metering.ts";
+import { configuredUsageAlertPolicy, ingestRecentR2Usage } from "./metering.ts";
+import { acknowledgeUsageAlert, operatorAllowed, readOperatorSummary } from "./operator.ts";
 import { handleReleaseRequest } from "./releases.ts";
 import { handleWranglerRequest } from "./wrangler.ts";
 export { FleetPresence } from "./presence.ts";
@@ -121,6 +123,40 @@ async function route(request: Request, env: Env): Promise<Response> {
         deployToken,
         url.searchParams.get("connected") === "1",
         consoleView(url.searchParams.get("view")),
+      ),
+    );
+  }
+
+  if (
+    (request.method === "GET" && url.pathname === "/control/operator") ||
+    (request.method === "POST" && url.pathname === "/control/operator/alerts/ack")
+  ) {
+    const user = await currentUser(request, env);
+    if (!user) {
+      return Response.redirect(
+        new URL(
+          `/auth/google?return_to=${encodeURIComponent("/control/operator")}`,
+          request.url,
+        ).toString(),
+        303,
+      );
+    }
+    if (!operatorAllowed(user, env.CMCP_OPERATOR_ALLOWLIST)) {
+      return json({ error: "not_found" }, { status: 404 });
+    }
+    if (request.method === "POST") {
+      return await acknowledgeUsageAlert(request, env, user);
+    }
+    const alertPolicy = configuredUsageAlertPolicy(env);
+    if (!alertPolicy) throw new Error("managed storage alert policy is not configured");
+    return html(
+      operatorPage(
+        user,
+        await readOperatorSummary(
+          env.DB,
+          managedStorageBetaLimit(env.MANAGED_STORAGE_BETA_MAX_FLEETS),
+          alertPolicy,
+        ),
       ),
     );
   }

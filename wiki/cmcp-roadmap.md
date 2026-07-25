@@ -1008,12 +1008,25 @@ Open managed provisioning beyond an allowlist with a quantified maximum loss.
     100,000 Class B/hour, more than 1 GB observed storage, or any unclassified
     operation. Re-fetching a window updates the same deterministic alert and
     never duplicates it. These are early-warning thresholds, not allowances.
-  - [ ] Expose alerts to operators and define acknowledgement/escalation.
+  - [x] Expose alerts to operators and define acknowledgement/escalation. A
+    separate exact-allowlisted `/control/operator` view lists every open alert
+    with its fleet, source observation, threshold, and provider time. A
+    same-origin acknowledgement atomically changes only the alert status and
+    writes one replay-safe audit event; tests prove fleet storage state and
+    installation credentials are unchanged. During private beta, escalation
+    is deliberate human incident review against provider analytics/billing.
+    It is not automatic suspension, credential revocation, or storage-path
+    authority; repeated source windows create new visible alerts.
   - [ ] Define deterministic soft suspension and credential-revocation policy.
     No asynchronous policy may be described as a hard request rate limit.
 - [ ] Preserve a reasonable read/export path when write service is suspended.
-- [ ] Add operator dashboards for bucket count, operation rate, provisioning
-  failures, credential count, and estimated spend.
+- [x] Add an exact-allowlisted operator dashboard for cohort admissions,
+  fleet/provisioned/ready bucket counts, latest closed-hour Class A/Class B
+  and unknown operation rates, latest per-fleet stored bytes, provisioning
+  failures, live provider-credential count, open alerts, and an explicitly
+  non-billing marginal window estimate. The view reads delayed D1
+  observations only, exposes no storage secret, and has no ownership or
+  serving action.
 - [ ] Add the customer Storage screen with allowance, storage, Class A/Class B
   usage, bucket status, and export/BYO migration. Never display bucket secrets.
   - [x] Show bucket status/endpoint, latest provider-observed storage and object

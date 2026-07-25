@@ -101,7 +101,12 @@ by destroying availability.
 5. Use the existing ledger for warnings, anomaly response, and a soft beta
    allowance, clearly labelled as delayed. Replay-safe hourly alerts now fire
    at conservative Class A, Class B, storage, and unknown-operation
-   thresholds; operator presentation and escalation remain to be built.
+   thresholds. The exact-allowlisted operator view exposes those alerts and
+   the delayed cohort metrics. Acknowledgement is same-origin, replay-safe,
+   audited, and has no credential, bucket, ownership, or serving side effect.
+   Private-beta escalation is manual incident review against provider
+   analytics/billing; deterministic suspension remains intentionally
+   unimplemented until its policy and read/export behavior are settled.
 6. Put an explicit global cohort/exposure ceiling around the beta. This is now
    implemented as an atomic D1 admission table, initially capped at 25 fleets
    before fleet or bucket creation. It bounds cohort size, not adversarial
@@ -113,3 +118,23 @@ by destroying availability.
 This keeps the reliability promise intact while preserving the smooth
 two-terminal demo for invited users. It also means the website must not
 advertise a public free managed-storage allowance yet.
+
+## Private-beta alert runbook
+
+The alert lifecycle is deliberately smaller than a billing or enforcement
+system:
+
+1. Every closed provider window independently creates deterministic alerts for
+   configured threshold crossings. Replaying the same source window updates
+   its observation without duplicating or reopening an acknowledged alert.
+2. An operator compares the alert with the raw provider view and current
+   account exposure. Analytics delay and the marginal estimate are shown
+   explicitly; neither is treated as an invoice.
+3. Acknowledgement records that review in `audit_events` and removes the alert
+   from the open queue. It changes no fleet, bucket, credential, lease, or
+   serving state.
+4. Suspicious or repeated windows are escalated as a manual incident while the
+   cohort remains allowlisted. The operator does not improvise an automated
+   revoke from this screen. Any future suspension must first define
+   deterministic triggers, provider-revocation failure behavior, and a tested
+   read/export path.
