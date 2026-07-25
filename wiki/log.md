@@ -3029,3 +3029,15 @@
   snapshots and transitions with zero violations. The seven-day canary soak
   remains unperformed, so lazy release stays off by default. See
   [[lazy-lease-shadow-triage]] and [[http-performance]].
+  Migration `0014` and Worker version
+  `10a25d24-229c-465a-b372-6f5cabdfb923` were deployed reader-first. Trusted
+  run
+  [30152542135](https://github.com/denoland/celld.dev/actions/runs/30152542135)
+  then passed private `cb47c7b` against exact public
+  `c2f051fba0fd23b18e90b9ee8754b0e05d2c0482`: 57 ordinary and 22 privileged
+  Worker tests, installer/publisher matrices, 47 public tests with one ignore,
+  211 private runtime tests with two ignores, the three-mode process matrix,
+  real Litestream faults, four lazy-corpus tests, and 300,000 ownership
+  schedules plus 300,000 lazy snapshots and transitions with zero violations.
+  All four native artifacts were published and `edge` advanced to that exact
+  SHA.

@@ -1042,7 +1042,10 @@ Remove open-ended idle R2 write cost without moving safety into CMCP.
     logically cold. Keeping the advisory buffer after all authoritative lease
     fields preserved their existing offsets; the accepted binary measured
     +4.9% hello, -1.6% direct DO, +0.1% small JSON, and -0.5% large JSON with
-    matched latency/RSS and zero bucket operations during load.
+    matched latency/RSS and zero bucket operations during load. Trusted run
+    [30152542135](https://github.com/denoland/celld.dev/actions/runs/30152542135)
+    passed private `cb47c7b` against exact public `c2f051f`, built all four
+    native artifacts, and advanced `edge` to the exact public SHA.
   - [ ] Feed every new canary disagreement into that corpus automatically or
     through the required triage step, then complete the documented seven-day
     bounded shadow soak. The intake and required workflow are implemented; no
