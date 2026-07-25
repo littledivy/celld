@@ -1003,8 +1003,12 @@ Open managed provisioning beyond an allowlist with a quantified maximum loss.
     cap, invalid/missing configuration fails closed, and lowering the cap does
     not evict an already admitted account. This bounds cohort exposure only,
     not one malicious credential's spend.
-  - [ ] Persist anomaly alerts from the usage ledger, expose them to operators,
-    and define acknowledgement/escalation.
+  - [x] Persist replay-safe anomaly alerts from each closed usage window.
+    Initial private-beta signals are more than 10,000 Class A/hour, more than
+    100,000 Class B/hour, more than 1 GB observed storage, or any unclassified
+    operation. Re-fetching a window updates the same deterministic alert and
+    never duplicates it. These are early-warning thresholds, not allowances.
+  - [ ] Expose alerts to operators and define acknowledgement/escalation.
   - [ ] Define deterministic soft suspension and credential-revocation policy.
     No asynchronous policy may be described as a hard request rate limit.
 - [ ] Preserve a reasonable read/export path when write service is suspended.

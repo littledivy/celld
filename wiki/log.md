@@ -2767,3 +2767,13 @@
   slots admit exactly two accounts, and a fresh full local migration chain
   through `0009_managed_storage_beta.sql` passes. This is deliberately called
   a cohort exposure bound, not a per-user R2 quota.
+- 2026-07-24 (Managed-storage beta anomaly ledger) Added deterministic alerts
+  beside each closed R2 usage window. Initial private-beta thresholds are more
+  than 10,000 Class A operations/hour, 100,000 Class B/hour, 1 GB observed
+  storage, or any unclassified provider action. Alert IDs are derived from
+  fleet, source window, and kind; replay updates the maximum observed value and
+  last observation without duplicating the alert or resetting acknowledgement.
+  Partial configuration fails the metering run visibly. Fifteen metering tests
+  now cover strict policy parsing, threshold boundaries, unknown actions, and
+  replay-safe writes. These are delayed early-warning signals, not allowances,
+  request-path rate limits, or automatic suspension.

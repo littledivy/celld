@@ -99,7 +99,9 @@ by destroying availability.
 4. Record a distribution of real Analytics lag, collector lag, and revocation
    propagation—not only the 66-second smoke sample.
 5. Use the existing ledger for warnings, anomaly response, and a soft beta
-   allowance, clearly labelled as delayed.
+   allowance, clearly labelled as delayed. Replay-safe hourly alerts now fire
+   at conservative Class A, Class B, storage, and unknown-operation
+   thresholds; operator presentation and escalation remain to be built.
 6. Put an explicit global cohort/exposure ceiling around the beta. This is now
    implemented as an atomic D1 admission table, initially capped at 25 fleets
    before fleet or bucket creation. It bounds cohort size, not adversarial

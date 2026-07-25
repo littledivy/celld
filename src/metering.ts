@@ -125,6 +125,33 @@ export interface FleetUsageSummary {
   uploadCount: number;
 }
 
+export interface UsageAlertPolicy {
+  classAPerHour: number;
+  classBPerHour: number;
+  storedBytes: number;
+}
+
+export interface UsageAlertConfiguration {
+  R2_BETA_ALERT_CLASS_A_PER_HOUR?: string;
+  R2_BETA_ALERT_CLASS_B_PER_HOUR?: string;
+  R2_BETA_ALERT_STORED_BYTES?: string;
+}
+
+export type UsageAlertKind =
+  | "class_a_hourly"
+  | "class_b_hourly"
+  | "stored_bytes"
+  | "unclassified";
+
+export interface UsageAlert {
+  id: string;
+  fleetId: string;
+  windowStart: number;
+  kind: UsageAlertKind;
+  observedValue: number;
+  threshold: number;
+}
+
 interface FleetBucketRow {
   id: string;
   bucket_name: string;
@@ -158,6 +185,78 @@ export function classifyR2Operation(actionType: string): OperationClass {
   if (CLASS_B.has(normalized)) return "class_b";
   if (FREE.has(normalized)) return "free";
   return "unclassified";
+}
+
+export function configuredUsageAlertPolicy(
+  env: UsageAlertConfiguration,
+): UsageAlertPolicy | null {
+  const values = [
+    env.R2_BETA_ALERT_CLASS_A_PER_HOUR,
+    env.R2_BETA_ALERT_CLASS_B_PER_HOUR,
+    env.R2_BETA_ALERT_STORED_BYTES,
+  ];
+  if (values.every((value) => value === undefined)) return null;
+  if (values.some((value) => value === undefined)) {
+    throw new Error("R2 beta alert policy must configure every threshold");
+  }
+  return {
+    classAPerHour: alertThreshold(values[0], "R2_BETA_ALERT_CLASS_A_PER_HOUR"),
+    classBPerHour: alertThreshold(values[1], "R2_BETA_ALERT_CLASS_B_PER_HOUR"),
+    storedBytes: alertThreshold(values[2], "R2_BETA_ALERT_STORED_BYTES"),
+  };
+}
+
+export function usageAlerts(
+  usage: FleetUsageWindow,
+  policy: UsageAlertPolicy,
+): UsageAlert[] {
+  const candidates: Array<[UsageAlertKind, number, number]> = [
+    ["class_a_hourly", usage.classAOperations, policy.classAPerHour],
+    ["class_b_hourly", usage.classBOperations, policy.classBPerHour],
+    ["stored_bytes", usage.payloadBytes + usage.metadataBytes, policy.storedBytes],
+    ["unclassified", usage.unclassifiedOperations, 0],
+  ];
+  return candidates
+    .filter(([, observedValue, threshold]) => observedValue > threshold)
+    .map(([kind, observedValue, threshold]) => ({
+      id: `${usage.fleetId}:${usage.windowStart}:${kind}`,
+      fleetId: usage.fleetId,
+      windowStart: usage.windowStart,
+      kind,
+      observedValue,
+      threshold,
+    }));
+}
+
+export async function recordUsageAlerts(
+  db: D1Database,
+  alerts: UsageAlert[],
+  observedAt: number,
+): Promise<void> {
+  if (alerts.length === 0) return;
+  await db.batch(
+    alerts.map((alert) =>
+      db.prepare(
+        `INSERT INTO r2_usage_alerts (
+           id, fleet_id, window_start, kind, observed_value, threshold,
+           status, first_observed_at, last_observed_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           observed_value = MAX(r2_usage_alerts.observed_value, excluded.observed_value),
+           threshold = excluded.threshold,
+           last_observed_at = excluded.last_observed_at`,
+      ).bind(
+        alert.id,
+        alert.fleetId,
+        alert.windowStart,
+        alert.kind,
+        alert.observedValue,
+        alert.threshold,
+        observedAt,
+        observedAt,
+      )
+    ),
+  );
 }
 
 export async function readFleetUsageSummary(
@@ -388,6 +487,7 @@ export async function ingestRecentR2Usage(
   fetchImpl: typeof fetch = fetch,
 ): Promise<void> {
   const lookbackHours = parseLookback(env.R2_ANALYTICS_LOOKBACK_HOURS);
+  const alertPolicy = configuredUsageAlertPolicy(env);
   const fleetRows = await env.DB.prepare(
     `SELECT id, bucket_name
        FROM fleets
@@ -438,7 +538,15 @@ export async function ingestRecentR2Usage(
       );
       const usage = summarizeUsage(fleetBuckets, analytics, windowStart, windowEnd);
       for (const fleetUsage of usage) {
-        await replaceUsageWindow(env.DB, fleetUsage, Date.now());
+        const observedAt = Date.now();
+        await replaceUsageWindow(env.DB, fleetUsage, observedAt);
+        if (alertPolicy) {
+          await recordUsageAlerts(
+            env.DB,
+            usageAlerts(fleetUsage, alertPolicy),
+            observedAt,
+          );
+        }
       }
       succeeded++;
       successfulStarts.add(windowStart);
@@ -595,6 +703,14 @@ function parseLookback(value: string | undefined): number {
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_LOOKBACK_HOURS) {
     throw new Error(`R2_ANALYTICS_LOOKBACK_HOURS must be 1-${MAX_LOOKBACK_HOURS}`);
+  }
+  return parsed;
+}
+
+function alertThreshold(value: string | undefined, name: string): number {
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new Error(`${name} must be a non-negative integer`);
   }
   return parsed;
 }

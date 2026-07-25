@@ -9,7 +9,10 @@
   "vars": {
     "APP_ORIGIN": "https://celld.dev",
     "R2_ANALYTICS_LOOKBACK_HOURS": "12",
-    "MANAGED_STORAGE_BETA_MAX_FLEETS": "25"
+    "MANAGED_STORAGE_BETA_MAX_FLEETS": "25",
+    "R2_BETA_ALERT_CLASS_A_PER_HOUR": "10000",
+    "R2_BETA_ALERT_CLASS_B_PER_HOUR": "100000",
+    "R2_BETA_ALERT_STORED_BYTES": "1000000000"
   },
   "secrets": {
     "required": [

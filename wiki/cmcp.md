@@ -571,6 +571,13 @@ cap. This prevents a configuration mistake such as a wildcard allowlist from
 silently provisioning an unlimited cohort; it does not pretend to limit what a
 single direct R2 credential can spend.
 
+The hourly ledger also creates deterministic, replay-safe beta alerts for
+Class A above 10,000/hour, Class B above 100,000/hour, observed storage above
+1 GB, and any operation type the classifier does not recognize. Re-fetching a
+provider window updates the same alert ID and preserves acknowledgement state.
+These thresholds are deliberately early operational signals, not a published
+allowance and not an automatic suspension rule.
+
 ## Paid CMCP with managed R2
 
 Paid users should have two choices:

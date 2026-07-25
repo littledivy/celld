@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import {
   classifyR2Operation,
   closedHourlyWindows,
+  configuredUsageAlertPolicy,
   fetchR2AnalyticsWindow,
   ingestRecentR2Usage,
   meteringSchedule,
   readFleetUsageSummary,
+  recordUsageAlerts,
   replaceUsageWindow,
   summarizeUsage,
+  usageAlerts,
 } from "../src/metering.ts";
 
 class FakeStatement {
@@ -116,6 +119,58 @@ Deno.test("R2 operation classes follow the provider rate-card categories", () =>
   assert.equal(classifyR2Operation("HeadObject"), "class_b");
   assert.equal(classifyR2Operation("DeleteObject"), "free");
   assert.equal(classifyR2Operation("FutureNewOperation"), "unclassified");
+});
+
+Deno.test("beta usage alerts are deterministic, strict, and replay-safe", async () => {
+  const policy = configuredUsageAlertPolicy({
+    R2_BETA_ALERT_CLASS_A_PER_HOUR: "10",
+    R2_BETA_ALERT_CLASS_B_PER_HOUR: "20",
+    R2_BETA_ALERT_STORED_BYTES: "30",
+  });
+  assert.deepEqual(policy, {
+    classAPerHour: 10,
+    classBPerHour: 20,
+    storedBytes: 30,
+  });
+  const usage = {
+    fleetId: "fleet-alert",
+    windowStart: 1_000,
+    windowEnd: 2_000,
+    classAOperations: 11,
+    classBOperations: 20,
+    freeOperations: 0,
+    unclassifiedOperations: 1,
+    payloadBytes: 30,
+    metadataBytes: 1,
+    objectCount: 1,
+    uploadCount: 0,
+    actions: [],
+  };
+  const alerts = usageAlerts(usage, policy!);
+  assert.deepEqual(
+    alerts.map((alert) => [alert.kind, alert.observedValue, alert.threshold]),
+    [
+      ["class_a_hourly", 11, 10],
+      ["stored_bytes", 31, 30],
+      ["unclassified", 1, 0],
+    ],
+  );
+  const db = new FakeDb();
+  await recordUsageAlerts(db as unknown as D1Database, alerts, 3_000);
+  await recordUsageAlerts(db as unknown as D1Database, alerts, 4_000);
+  assert.equal(db.batches.length, 2);
+  for (const batch of db.batches) {
+    assert.equal(batch.length, 3);
+    assert.match(batch[0].sql, /ON CONFLICT\(id\) DO UPDATE/);
+    assert.match(batch[0].sql, /MAX\(r2_usage_alerts\.observed_value/);
+  }
+  assert.throws(
+    () =>
+      configuredUsageAlertPolicy({
+        R2_BETA_ALERT_CLASS_A_PER_HOUR: "10",
+      }),
+    /every threshold/,
+  );
 });
 
 Deno.test("customer usage summary separates operation classes from latest storage", async () => {
