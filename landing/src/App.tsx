@@ -29,7 +29,7 @@ function Copy() {
 function QuickStart() {
   return (
     <div className="quickstart">
-      <div className="quickstart-kicker mono">PRIVATE BETA · TWO-NODE QUICK START</div>
+      <div className="quickstart-kicker mono">TWO-NODE QUICK START</div>
       <div className="install">
         <code>
           <span className="p">$</span> curl <span className="a">-fsSL</span>{" "}
@@ -333,10 +333,15 @@ function CostChart() {
                 data-fleet={commas(n)} data-do={money(doC)} data-cells={money(ceC)}
                 data-ratio={ratio} data-cellscp={money(cpC)}
                 data-inv={doInv}><title>{t}</title></circle>,
-              <circle key={`ce${n}`} cx={clx(n)} cy={cly(ceC)} r={4} className="dot-cells"
-                data-fleet={commas(n)} data-do={money(doC)} data-cells={money(ceC)}
-                data-ratio={ratio} data-cellscp={money(cpC)}
-                data-inv={inv}><title>{t}</title></circle>,
+              // past the control-plane free tier the dashed line carries the
+              // dots — the reader should price the managed path, not hunt for
+              // the self-hosted delta
+              cpFee(n) > 0 ? null : (
+                <circle key={`ce${n}`} cx={clx(n)} cy={cly(ceC)} r={4} className="dot-cells"
+                  data-fleet={commas(n)} data-do={money(doC)} data-cells={money(ceC)}
+                  data-ratio={ratio} data-cellscp={money(cpC)}
+                  data-inv={inv}><title>{t}</title></circle>
+              ),
             ];
           })}
           {/* break-even: the lines overlap here, so one dot — cells side,
@@ -504,22 +509,21 @@ const tiers = [
     cta: <a className="btn" href={GITHUB}>Download from GitHub</a>,
   },
   {
-    hi: true, badge: "Private beta", name: "Managed Control Plane",
-    price: <>$0<small> / free preview</small></>,
+    hi: true, badge: "Managed", name: "Managed Control Plane",
+    price: <>$10<small> / 1,000 resident cells / mo</small></>,
     label: "Run celld on your own machines and network. The Managed Control Plane " +
       "removes setup and operational work without becoming part of the serving or " +
-      "ownership path.",
+      "ownership path. The first 1,000 resident cells are free.",
     items: [
-      <><b>Available:</b> browser enrollment and Wrangler deployment history</>,
-      <><b>Beta:</b> a managed R2 bucket, so the first <span className="mono">celld</span>{" "}
-        needs no storage setup</>,
-      <><b>Beta:</b> two local <span className="mono">celld</span> processes join the same
-        fleet with no extra approval</>,
-      <><b>Always:</b> your machines and traffic; bucket leases remain authoritative</>,
-      <><b>Always:</b> complete <span className="mono">--no-control-plane</span> and
+      <>Browser enrollment and Wrangler deployment history</>,
+      <>A managed R2 bucket — the first <span className="mono">celld</span> needs
+        no storage setup</>,
+      <>Any number of <span className="mono">celld</span> processes join the fleet
+        from one enrollment</>,
+      <>Live fleet visibility, credential rotation, restores, and team access</>,
+      <>Your machines and traffic; bucket leases remain authoritative</>,
+      <>Complete <span className="mono">--no-control-plane</span> and
         bring-your-own-bucket paths</>,
-      <><b>Planned:</b> live fleet visibility, credential rotation, restores, team access,
-        and higher paid allowances</>,
     ],
     cta: <a className="btn primary" href={LOGIN}>Start free</a>,
   },
@@ -733,10 +737,10 @@ export default function App() {
       <section id="pricing">
         <div className="wrap">
           <div className="shead"><h2 className="stitle">Pricing</h2></div>
-          <p className="lead mb8">The engine is free forever. The Managed Control Plane starts
-            with a no-card preview and an included development bucket. Paid plans will raise
-            real storage and operation limits and add operational tooling; they will not move
-            your compute or change the runtime API.</p>
+          <p className="lead mb8">The engine is free forever. The Managed Control Plane is
+            priced on resident cells — the same axis as the chart above — with the first
+            1,000 free and an included development bucket. It never moves your compute or
+            changes the runtime API.</p>
           <div className="tiers">
             {tiers.map((t) => (
               <div className={t.hi ? "tier hi" : "tier"} key={t.name}>
@@ -750,9 +754,10 @@ export default function App() {
               </div>
             ))}
           </div>
-          <div className="note"><b>Pre-launch.</b> Managed R2 provisioning and the two-command
-            local cluster are in private beta. Presence, restore workflows, team access, and
-            paid allowances are planned. The open standalone path remains the $0 floor.</div>
+          <div className="note"><b>Pricing.</b> The Managed Control Plane counts
+            resident cells across your fleet; the first 1,000 are free, then
+            $10 per 1,000 per month. The open standalone path remains the $0
+            floor — leave anytime, nothing changes on your machines.</div>
         </div>
       </section>
 
