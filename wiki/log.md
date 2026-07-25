@@ -3107,4 +3107,13 @@
   key. The focused origin matrix and complete local private gate pass: 214
   private runtime tests with two ignores, both dual-origin process passes, four
   lazy-corpus tests, and all three 300,000-case simulator sets with zero
-  violations. The trusted private-only release gate is pending.
+  violations. The first trusted attempt
+  [30155390606](https://github.com/denoland/celld.dev/actions/runs/30155390606)
+  exposed an auto-port harness ambiguity: a managed-offline restart served its
+  readiness request through port 8080, then the next request saw that listener
+  disappear. The semantic parity suite now assigns one explicit stable port to
+  each restart chain and captures process status/logs if a ready listener ever
+  disappears; the dedicated zero-argument port tests remain unchanged. No
+  request was retried and no runtime assertion was relaxed. Three pre-fix
+  stress repetitions and the corrected focused origin matrix pass locally.
+  The corrected trusted private-only release gate is pending.

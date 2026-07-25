@@ -634,8 +634,11 @@ Turn the architectural boundary into an executable contract.
     object-service double also inspects SigV4 credential IDs: managed R2 must
     use the delivered installation key and must not use the standard chain;
     managed + BYO must do the inverse. The focused and complete local gates
-    pass. This parent remains open until the private trusted-main gate passes
-    the committed candidate.
+    pass. Restart chains use one explicit stable listener so the harness cannot
+    confuse a newly bound process with a recently exiting auto-port process;
+    zero-argument port selection retains its separate process tests. This
+    parent remains open until the private trusted-main gate passes the
+    committed candidate.
   - [x] Add the CMCP + BYO enrollment and cached-offline-start vertical slice.
     `celld --bucket` keeps CMCP enabled but uses the standard AWS credential
     chain; the claim contains only bucket/endpoint/region. The private API

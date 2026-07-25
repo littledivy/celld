@@ -2698,8 +2698,9 @@ async function sameWorkerServesAcrossRuntimeModes(
     assert.match(standaloneRemoteLogText, /restored \+ activated/);
     assert.doesNotMatch(standaloneRemoteLogText, /restored local crash epoch/);
 
-    const beforeOnline = await listeningDemoPorts();
+    const onlinePort = availableLoopbackPort();
     const online = new Deno.Command(binary, {
+      args: ["--listen", `127.0.0.1:${onlinePort}`],
       env: {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: onlineConfig,
@@ -2715,7 +2716,6 @@ async function sameWorkerServesAcrossRuntimeModes(
       new Response(online.stderr).text(),
     ]).then((parts) => parts.join("\n"));
     children.push(online);
-    const onlinePort = await waitForNewDemoPort(beforeOnline);
     await waitForBody(onlinePort, expectedBody);
     const onlineOwnership = ownershipRecordCount();
     await assertCounterSequence(onlinePort, "managed-online");
@@ -2735,8 +2735,9 @@ async function sameWorkerServesAcrossRuntimeModes(
       /managed_state="connected"/,
       `managed-online mode must report its stable connected state:\n${onlineLogText}`,
     );
-    const beforeOnlineRestart = await listeningDemoPorts();
+    const onlineRestartPort = onlinePort;
     const onlineRestart = new Deno.Command(binary, {
+      args: ["--listen", `127.0.0.1:${onlineRestartPort}`],
       env: {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: onlineConfig,
@@ -2752,7 +2753,6 @@ async function sameWorkerServesAcrossRuntimeModes(
       new Response(onlineRestart.stderr).text(),
     ]).then((parts) => parts.join("\n"));
     children.push(onlineRestart);
-    const onlineRestartPort = await waitForNewDemoPort(beforeOnlineRestart);
     await waitForBody(onlineRestartPort, expectedBody);
     await assertCounterValue(onlineRestartPort, "managed-online", "4");
     await assertAlarmValue(onlineRestartPort, "managed-online", "1");
@@ -2836,6 +2836,9 @@ async function sameWorkerServesAcrossRuntimeModes(
       env: {
         CELLD_CONFIG_DIR: onlineConfig,
         TMPDIR: onlineDiagnosticRuntime,
+        AWS_ACCESS_KEY_ID: "standard-chain-access",
+        AWS_SECRET_ACCESS_KEY: "standard-chain-secret",
+        AWS_REGION: "auto",
         AWS_EC2_METADATA_DISABLED: "true",
         RUST_LOG: "error",
       },
@@ -2910,8 +2913,9 @@ async function sameWorkerServesAcrossRuntimeModes(
     );
     await new Promise((resolve) => setTimeout(resolve, 1_200));
     onlineControlAvailable = true;
-    const beforeOnlineRemote = await listeningDemoPorts();
+    const onlineRemotePort = onlinePort;
     const onlineRemote = new Deno.Command(binary, {
+      args: ["--listen", `127.0.0.1:${onlineRemotePort}`],
       env: {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: onlineConfig,
@@ -2927,7 +2931,6 @@ async function sameWorkerServesAcrossRuntimeModes(
       new Response(onlineRemote.stderr).text(),
     ]).then((parts) => parts.join("\n"));
     children.push(onlineRemote);
-    const onlineRemotePort = await waitForNewDemoPort(beforeOnlineRemote);
     await waitForBody(onlineRemotePort, expectedBody);
     await assertCounterValue(onlineRemotePort, "managed-online", "6");
     await assertAlarmValue(onlineRemotePort, "managed-online", "1");
@@ -2940,8 +2943,9 @@ async function sameWorkerServesAcrossRuntimeModes(
     assert.match(onlineRemoteLogText, /restored \+ activated/);
     assert.doesNotMatch(onlineRemoteLogText, /restored local crash epoch/);
 
-    const beforeOffline = await listeningDemoPorts();
+    const offlinePort = availableLoopbackPort();
     const offline = new Deno.Command(binary, {
+      args: ["--listen", `127.0.0.1:${offlinePort}`],
       env: {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: offlineConfig,
@@ -2957,7 +2961,6 @@ async function sameWorkerServesAcrossRuntimeModes(
       new Response(offline.stderr).text(),
     ]).then((parts) => parts.join("\n"));
     children.push(offline);
-    const offlinePort = await waitForNewDemoPort(beforeOffline);
     await waitForBody(offlinePort, expectedBody);
     const offlineOwnership = ownershipRecordCount();
     await assertCounterSequence(offlinePort, "managed-offline");
@@ -2977,8 +2980,9 @@ async function sameWorkerServesAcrossRuntimeModes(
       /managed_state="control_plane_unavailable"/,
       `managed-offline mode must report outage without claiming a fleet outage:\n${offlineLogText}`,
     );
-    const beforeOfflineRestart = await listeningDemoPorts();
+    const offlineRestartPort = offlinePort;
     const offlineRestart = new Deno.Command(binary, {
+      args: ["--listen", `127.0.0.1:${offlineRestartPort}`],
       env: {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: offlineConfig,
@@ -2994,11 +2998,26 @@ async function sameWorkerServesAcrossRuntimeModes(
       new Response(offlineRestart.stderr).text(),
     ]).then((parts) => parts.join("\n"));
     children.push(offlineRestart);
-    const offlineRestartPort = await waitForNewDemoPort(beforeOfflineRestart);
     await waitForBody(offlineRestartPort, expectedBody);
-    await assertCounterValue(offlineRestartPort, "managed-offline", "4");
-    await assertAlarmValue(offlineRestartPort, "managed-offline", "1");
-    await assertWebSocketEcho(offlineRestartPort, "managed-offline");
+    try {
+      await assertCounterValue(offlineRestartPort, "managed-offline", "4");
+      await assertAlarmValue(offlineRestartPort, "managed-offline", "1");
+      await assertWebSocketEcho(offlineRestartPort, "managed-offline");
+    } catch (cause) {
+      const status = await Promise.race([
+        offlineRestart.status,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1_000)),
+      ]);
+      if (status !== null) {
+        throw new Error(
+          `managed-offline restart exited with code ${status.code} after readiness:\n${await offlineRestartLogs}`,
+          { cause },
+        );
+      }
+      throw new Error("managed-offline restart stopped accepting requests after readiness", {
+        cause,
+      });
+    }
     assert.equal(ownershipRecordCount(), offlineOwnership + 1);
     assert.ok(
       offlineRequests.length > 0,
@@ -3022,8 +3041,9 @@ async function sameWorkerServesAcrossRuntimeModes(
       /restored local crash epoch \+ activated/,
     );
     await new Promise((resolve) => setTimeout(resolve, 1_200));
-    const beforeOfflineRemote = await listeningDemoPorts();
+    const offlineRemotePort = offlinePort;
     const offlineRemote = new Deno.Command(binary, {
+      args: ["--listen", `127.0.0.1:${offlineRemotePort}`],
       env: {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: offlineConfig,
@@ -3039,7 +3059,6 @@ async function sameWorkerServesAcrossRuntimeModes(
       new Response(offlineRemote.stderr).text(),
     ]).then((parts) => parts.join("\n"));
     children.push(offlineRemote);
-    const offlineRemotePort = await waitForNewDemoPort(beforeOfflineRemote);
     await waitForBody(offlineRemotePort, expectedBody);
     await assertCounterValue(offlineRemotePort, "managed-offline", "5");
     await assertAlarmValue(offlineRemotePort, "managed-offline", "1");
