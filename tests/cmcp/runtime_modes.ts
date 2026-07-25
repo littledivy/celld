@@ -1570,6 +1570,47 @@ async function assertWorkerdRequestSignalSemantics(
   );
 }
 
+async function assertWorkerdAlarmSemantics(
+  port: number,
+  mode: string,
+): Promise<void> {
+  const scheduled = await callWorkerdRpc(
+    port,
+    `${mode}-scheduled-alarm`,
+    "waitForScheduledAlarm",
+  ) as Record<string, unknown>;
+  assert.equal(scheduled.observedScheduledTime, scheduled.scheduledTime);
+  assert.equal(scheduled.retryCount, 0);
+  assert.equal(scheduled.isRetry, false);
+  assert.equal(scheduled.alarmAfterHandler, null);
+  assert.ok(
+    Number(scheduled.firedAt) >= Number(scheduled.scheduledTime),
+    `${mode} alarm fired before its scheduled time`,
+  );
+
+  const afterAsyncBoundary = await callWorkerdRpc(
+    port,
+    `${mode}-async-boundary-alarm`,
+    "waitForScheduledAlarmAfterAsyncBoundary",
+  ) as Record<string, unknown>;
+  assert.equal(
+    afterAsyncBoundary.observedScheduledTime,
+    afterAsyncBoundary.scheduledTime,
+  );
+  assert.equal(afterAsyncBoundary.alarmAfterHandler, null);
+
+  const deleted = await callWorkerdRpc(
+    port,
+    `${mode}-deleted-alarm`,
+    "waitForAlarmDeletion",
+  ) as Record<string, unknown>;
+  assert.equal(deleted.observedDuringHandler, null);
+  assert.equal(deleted.deletedBeforeRunning, null);
+  assert.equal(deleted.alarmsTriggered, 1);
+  assert.equal(deleted.alarmAfterHandler, null);
+  assert.equal(typeof deleted.scheduledTime, "number");
+}
+
 async function assertWorkerdWebSocketPath(
   port: number,
   mode: string,
@@ -1974,6 +2015,7 @@ async function workerdCompatibilityRunsAcrossRuntimeModes(): Promise<void> {
       await assertWorkerdStreamingIngestion(port, mode.name);
       await assertWorkerdRequestCancellation(port, mode.name);
       await assertWorkerdRequestSignalSemantics(port, mode.name);
+      await assertWorkerdAlarmSemantics(port, mode.name);
       await assertWorkerdWebSocketPath(port, mode.name, false);
       await assertWorkerdWebSocketPath(port, mode.name, true);
       child.kill("SIGTERM");

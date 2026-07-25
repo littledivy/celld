@@ -238,6 +238,17 @@ export class RuntimeStorageDO {
     };
   }
 
+  async _waitForRequestSignalState(stub, url, predicate) {
+    const deadline = Date.now() + 1_000;
+    let state;
+    do {
+      state = await (await stub.fetch(url)).json();
+      if (predicate(state)) return state;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    } while (Date.now() < deadline);
+    return state;
+  }
+
   async exerciseRequestSignalCancellation() {
     const namespace = this.env.NS;
     const target = namespace.get(namespace.idFromName("request-signal-target"));
@@ -330,13 +341,16 @@ export class RuntimeStorageDO {
       errorMessage = String(error && error.message || error);
     }
 
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    const parentState = await (
-      await parent.fetch("http://example.com/request-signal-parent-state")
-    ).json();
-    const childState = await (
-      await child.fetch("http://example.com/request-signal-child-state")
-    ).json();
+    const parentState = await this._waitForRequestSignalState(
+      parent,
+      "http://example.com/request-signal-parent-state",
+      (state) => state.subrequestCompleted,
+    );
+    const childState = await this._waitForRequestSignalState(
+      child,
+      "http://example.com/request-signal-child-state",
+      (state) => state.completed,
+    );
     return { errorName, errorMessage, parentState, childState };
   }
 
@@ -355,10 +369,11 @@ export class RuntimeStorageDO {
     const reader = response.body.getReader();
     const first = await reader.read();
     await reader.cancel();
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    const state = await (
-      await target.fetch("http://example.com/request-signal-stream-state")
-    ).json();
+    const state = await this._waitForRequestSignalState(
+      target,
+      "http://example.com/request-signal-stream-state",
+      (state) => state.aborted && state.bodyCancelled,
+    );
     return {
       completed,
       completedState,
@@ -392,15 +407,16 @@ export class RuntimeStorageDO {
     const reader = response.body.getReader();
     const first = await reader.read();
     await reader.cancel();
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    const forwarderState = await (
-      await forwarder.fetch(
-        "http://example.com/request-signal-forward-stream-state",
-      )
-    ).json();
-    const targetState = await (
-      await target.fetch("http://example.com/request-signal-stream-state")
-    ).json();
+    const forwarderState = await this._waitForRequestSignalState(
+      forwarder,
+      "http://example.com/request-signal-forward-stream-state",
+      (state) => state.aborted,
+    );
+    const targetState = await this._waitForRequestSignalState(
+      target,
+      "http://example.com/request-signal-stream-state",
+      (state) => state.aborted && state.bodyCancelled,
+    );
     return {
       completed,
       completedForwarderState,
