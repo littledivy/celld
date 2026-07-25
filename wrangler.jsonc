@@ -61,7 +61,9 @@
     }
   ],
   "assets": {
-    "directory": "./landing/dist"
+    // the @cloudflare/vite-plugin build writes the browser tree to
+    // dist/client; the dist root holds the worker bundle, not the site
+    "directory": "./landing/dist/client"
   },
   "routes": [
     {
