@@ -886,7 +886,10 @@ Remove open-ended idle R2 write cost without moving safety into CMCP.
 - [x] Ship the lifecycle manager behind an off-by-default switch; first record
   proposed acquire/release decisions in shadow mode while the existing lease
   remains continuously held. `CELLS_LAZY_NODE_LEASE=shadow` observes and
-  `CELLS_LAZY_NODE_LEASE=on` enables the experimental lazy path.
+  `CELLS_LAZY_NODE_LEASE=on` enables the experimental lazy path. The black-box
+  matrix now proves shadow mode keeps renewing while idle, emits one release
+  proposal per active lifecycle, resets that proposal after activation, and
+  never emits or executes an authoritative release.
 - [ ] Add every shadow disagreement to the simulator corpus before enabling
   lazy release.
 

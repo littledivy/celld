@@ -1,7 +1,7 @@
 use rusqlite::{backup::Backup, Connection, OpenFlags};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -131,10 +131,15 @@ fn sqlite_snapshot(source: &Path, destination: &Path) -> Result<(), rusqlite::Er
 }
 
 fn curl_upload(source: &Path, destination: &str) -> Result<(), String> {
+    // A SIGKILL test may remove its inherited TMPDIR while this orphaned
+    // replica is finishing one iteration. Open the snapshot before spawning
+    // curl and stream the held file descriptor; an unlink after this point is
+    // harmless and cannot make curl print an @file error during teardown.
+    let source = fs::File::open(source).map_err(|error| error.to_string())?;
     let status = Command::new("curl")
-        .args(["-fsS", "-X", "PUT", "--data-binary"])
-        .arg(format!("@{}", source.display()))
+        .args(["-fsS", "-X", "PUT", "--data-binary", "@-"])
         .arg(destination)
+        .stdin(Stdio::from(source))
         .status()
         .map_err(|error| error.to_string())?;
     if status.success() {

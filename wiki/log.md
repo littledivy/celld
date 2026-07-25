@@ -2705,3 +2705,16 @@
   the UI does not invent limits, pricing, or migration safety; storage secrets
   are absent from the view model. Two ledger-reader tests and the expanded HTML
   test cover populated and pending states.
+- 2026-07-24 (Lazy-lease shadow process gate) Added the missing black-box gate
+  for `CELLS_LAZY_NODE_LEASE=shadow`. With zero linger, a real process keeps
+  its continuous authoritative node lease renewing while idle, emits exactly
+  one proposed release, resets the proposal when a cell activates, emits one
+  more after that cell hibernates, and never logs or executes an authoritative
+  release. The release-proposal transition now has process evidence; turning
+  those observations into a committed deterministic corpus and completing the
+  canary soak remain open. The gate also exposed a teardown race in the private
+  replication double: an orphan finishing an upload could lose its inherited
+  temp path and make curl print an `@file` error after the test passed. The
+  double now opens the snapshot first and streams the held descriptor to curl,
+  so unlink-on-cleanup is harmless and replication failures remain observable
+  through state assertions rather than teardown noise.

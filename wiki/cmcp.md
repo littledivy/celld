@@ -346,6 +346,13 @@ reacquires the node lease and restores the cell under a fresh fencing epoch.
 Loss of lease storage while idle does not stop stateless serving; loss while
 owning a cell triggers the normal monotonic self-fence.
 
+`CELLS_LAZY_NODE_LEASE=shadow` runs the same lifecycle observation without
+changing authority. The continuous node lease keeps renewing while the
+process is idle; shadow mode emits at most one proposed release for that idle
+lifecycle, resets after a new activation, and never executes the proposal.
+`CELLS_LAZY_NODE_LEASE=on` remains experimental until the shadow corpus and
+soak gates pass.
+
 The outbound CMCP WebSocket works through ordinary NAT, but **CMCP presence is
 not NAT traversal**. Seeing a node in the console does not prove another node
 can dial it. CMCP must label those states separately.

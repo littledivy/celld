@@ -2490,6 +2490,121 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
   }
 }
 
+async function lazyShadowOnlyObservesRelease(): Promise<void> {
+  const responseBody = `lazy-shadow-${crypto.randomUUID()}`;
+  const source = `
+    export class TestObject {
+      fetch() { return new Response(${JSON.stringify(responseBody)}); }
+    }
+    export default {
+      fetch(request, env) {
+        return env.OBJECT.getByName("shadow").fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const control = localServer(() => new Response(null, { status: 503 }));
+  const configDirectory = await Deno.makeTempDir({
+    prefix: "cells-lazy-shadow-config-",
+  });
+  const runtimeDirectory = await Deno.makeTempDir({
+    prefix: "cells-lazy-shadow-runtime-",
+  });
+  await Deno.writeTextFile(
+    `${configDirectory}/cloud.json`,
+    JSON.stringify({
+      version: 1,
+      installation_id: "inst_lazy_shadow",
+      installation_token: "installation-secret",
+      fleet_id: "fleet-lazy-shadow",
+      environment_id: "environment-lazy-shadow",
+      control_url: origin(control),
+      environment: "prod",
+      script_name: "hello",
+      storage: {
+        bucket: "managed-test",
+        endpoint: origin(bucket.server),
+        region: "auto",
+        access_key_id: "managed-access",
+        secret_access_key: "managed-secret",
+      },
+    }),
+  );
+  const existingPorts = await listeningDemoPorts();
+  const child = new Deno.Command(binary, {
+    env: {
+      CELLD_CONFIG_DIR: configDirectory,
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: "true",
+      CELLS_WORKERS: "1",
+      CELLS_TTL_MS: "1000",
+      CELLS_IDLE_EVICT_S: "1",
+      CELLS_LEASE_LINGER_MS: "0",
+      CELLS_LAZY_NODE_LEASE: "shadow",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "info",
+    },
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  const logs = Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]).then((parts) => parts.join("\n"));
+  try {
+    const port = await waitForNewDemoPort(existingPorts);
+    const nodeLeaseWrites = () =>
+      bucket.requests.filter((request) =>
+        request.method === "PUT" && request.pathname.includes("/nodes/")
+      ).length;
+    const idleWrites = nodeLeaseWrites();
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    assert.ok(
+      nodeLeaseWrites() > idleWrites,
+      "shadow mode must retain the continuous authoritative lease while idle",
+    );
+
+    const response = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(await response.text(), responseBody);
+    const activeWrites = nodeLeaseWrites();
+    await new Promise((resolve) => setTimeout(resolve, 7_000));
+    assert.ok(
+      nodeLeaseWrites() > activeWrites,
+      "shadow release proposals must never stop authoritative renewal",
+    );
+
+    child.kill("SIGTERM");
+    await child.status;
+    const logText = await logs;
+    assert.equal(
+      [...logText.matchAll(/node_lease_shadow_release/g)].length,
+      2,
+      "shadow mode must emit one idle release proposal per active lifecycle",
+    );
+    assert.doesNotMatch(
+      logText,
+      /node_lease_released/,
+      "shadow mode must never execute its proposed release",
+    );
+  } finally {
+    await stop(
+      [child],
+      [control, bucket.server],
+      [configDirectory, runtimeDirectory],
+    );
+  }
+}
+
 async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
   const responseBody = `lazy-cell-${crypto.randomUUID()}`;
   const source = `
@@ -2888,6 +3003,7 @@ await twoCachedManagedNodesStartWhileControlIsUnavailable();
 await warmManagedRestartUsesSavedEnrollment();
 await twoBareManagedNodesProxyAndFailOver();
 await liveOwnerRoutingDoesNotCauseTakeover();
+await lazyShadowOnlyObservesRelease();
 await lazyIdleNodeStopsAuthoritativeLeaseWrites();
 await lazyActiveNodeSelfFencesOnLeaseFailure();
 console.log("CMCP/standalone runtime mode matrix passed");
