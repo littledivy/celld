@@ -1062,6 +1062,48 @@ per-event alarm query introduced with the lifecycle fence. Public commit
 sequence, with 520 µs p50, 1.65 ms p99, 42/62 MB idle/peak RSS, and zero bucket
 operations during load. Full lazy-mode fault injection and soak remain open.
 
+### Ingress-cancellation release gate
+
+Public commit `489192e` propagated a dropped HTTP ingress request into the
+Worker or Durable Object's `request.signal`. The semantic change passed the
+public and private suites, but the fixed-host gate rejected its first layout:
+every request allocated and formatted a 128-bit request ID, created a second
+abort controller, and inserted it into a JavaScript map before calling the
+handler. Across two 30-second hello pairs, throughput fell by about 7.6% and
+peak RSS rose from 66–67 MB to 98–101 MB.
+
+Public commit `8db972e` keeps request IDs lossless but leaves the synchronous
+path unsignaled. A request uses the signal it already owns; only a handler that
+returns a pending promise formats and registers its ID for cross-thread
+cancellation. The actual mid-flight abort test still observes the JavaScript
+`abort` event, and cancellation remains available to async Worker, inline
+Durable Object, non-inline pool, forwarded-response, nested-service, and
+streaming-response paths.
+
+Same-session anchors were Deno 2.9.4 at 156.8k RPS and Bun 1.3.14 at 151.5k
+RPS. Hello is the median of three interleaved 30-second samples; the other rows
+are reverse-order 20-second pairs.
+
+| path | parent → candidate RPS | candidate / Deno · Bun | candidate p50 · p99 · max | idle · peak RSS | bucket ops during load |
+| --- | --- | --- | --- | --- | --- |
+| hello | 59.1k → 60.0k (+1.5%) | 38.2% · 39.6% | 0.295 · 0.98 · 9.46 ms | 38.6 · 60.2 MB | 0 |
+| direct Durable Object | 33.4k → 34.0k (+1.7%) | 21.6% · 22.4% | 0.507 · 1.60 · 7.81 ms | 42.9 · 62.4 MB | 0 |
+| small JSON | 23.4k → 24.5k (+4.8%) | 15.6% · 16.2% | 0.726 · 2.05 · 11.48 ms | 52.5 · 64.9 MB | 0 |
+| large JSON | 5.70k → 5.87k (+2.9%) | 3.74% · 3.88% | 3.27 · 5.58 · 20.98 ms | 55.5 · 67.6 MB | 0 |
+
+The benchmark itself exposed a lease-identity hazard: assigning parent and
+candidate different node IDs while reusing one bucket and loopback address
+made the second process observe the first process's live cell lease and proxy
+recursively to itself. The private harness now gives a script's paired binaries
+one stable node identity. This is a harness correction, not a relaxation of
+the production ownership model.
+
+Local evidence for the corrected candidate is 46 public tests with one known
+ignore, strict workspace Clippy, 210 private runtime tests with two known
+ignores, and both the default and `CELLS_NO_INLINE=1` real-process matrices.
+The release remains gated on the exact-SHA private workflow; no performance
+result changes CMCP's advisory-only role or bucket authority.
+
 ## Milestone 7 — bounded free managed storage
 
 Open managed provisioning beyond an allowlist with a quantified maximum loss.

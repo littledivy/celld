@@ -1,0 +1,15 @@
+{
+  "version": "v1",
+  "script_name": "hello",
+  "main_module": "index.js",
+  "do_classes": [],
+  "sqlite_classes": [],
+  "modules": [
+    {
+      "name": "index.js",
+      "bytes": 68,
+      "sha256": "fixed-host-benchmark-fixture"
+    }
+  ],
+  "raw_metadata": {}
+}

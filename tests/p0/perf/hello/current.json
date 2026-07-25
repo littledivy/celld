@@ -1,0 +1,7 @@
+{
+  "version": "v1",
+  "prefix": "deploy/hello/v1",
+  "rollout": {
+    "percent": 100
+  }
+}

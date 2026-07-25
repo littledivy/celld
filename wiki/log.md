@@ -2960,3 +2960,20 @@
   300,000 lazy transitions with zero violations. Because that public SHA was
   already on `edge`, the workflow correctly skipped duplicate release builds
   and publication after the forced hidden gate.
+- 2026-07-24 (Ingress cancellation semantics and fixed-host correction) Public
+  `489192e` propagated dropped ingress requests into JavaScript
+  `request.signal`; private commits `8bf21b1`, `11c1fb7`, and `31f4ea4`
+  expanded real-process streaming, cancellation, regular/hibernatable
+  WebSocket, and scheduler-alarm parity. The first cancellation layout passed
+  46 public and 210 private tests plus both inline variants, but the fixed host
+  rejected it at about 7.6% lower hello throughput and 32 MB higher peak RSS.
+  Public `8db972e` registers the request's existing signal only after a handler
+  actually suspends. Three interleaved hello samples measured a 59.1k → 60.0k
+  median; direct DO 33.4k → 34.0k, small JSON 23.4k → 24.5k, and large JSON
+  5.70k → 5.87k, with accepted latency/RSS and zero bucket operations during
+  load. The benchmark also caught and corrected its own parent/candidate
+  node-identity hazard. Local public/private tests, strict Clippy, and default
+  plus `CELLS_NO_INLINE=1` real-process matrices pass. Forced hidden run
+  [30148817388](https://github.com/denoland/celld.dev/actions/runs/30148817388)
+  passed private `31f4ea4` against `489192e`; the corrected exact-SHA release
+  gate remains pending.

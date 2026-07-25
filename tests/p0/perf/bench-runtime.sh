@@ -22,7 +22,10 @@ CELLS_BUCKET=${CELLS_BUCKET:-cells-perf}
 LITESTREAM_BIN=${LITESTREAM_BIN:-litestream}
 BENCH_DURATION=${BENCH_DURATION:-15s}
 BENCH_CONNECTIONS=${BENCH_CONNECTIONS:-20}
-BENCH_NODE=${BENCH_NODE:-perf-${LABEL}-${SCRIPT}}
+# Parent/candidate pairs must present the same node identity. Otherwise the
+# second process can observe the first process's still-live cell lease at the
+# reused loopback address and proxy recursively to itself.
+BENCH_NODE=${BENCH_NODE:-perf-${SCRIPT}}
 RUN_DIR=$(mktemp -d "/tmp/celld-perf.${LABEL}.XXXXXX")
 PID=
 SAMPLER=

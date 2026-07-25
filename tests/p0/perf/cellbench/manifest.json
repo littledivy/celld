@@ -1,0 +1,27 @@
+{
+  "version": "v1",
+  "script_name": "cellbench",
+  "main_module": "index.js",
+  "do_classes": [
+    "Bench"
+  ],
+  "sqlite_classes": [
+    "Bench"
+  ],
+  "modules": [
+    {
+      "name": "index.js",
+      "bytes": 404,
+      "sha256": "fixed-host-benchmark-fixture"
+    }
+  ],
+  "raw_metadata": {
+    "bindings": [
+      {
+        "type": "durable_object_namespace",
+        "name": "BENCH",
+        "class_name": "Bench"
+      }
+    ]
+  }
+}

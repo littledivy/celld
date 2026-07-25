@@ -142,6 +142,27 @@ Harness: `tests/p0/perf/bench-runtime.sh` in the private repository. It accepts
 an exact binary, uses a process-scoped temporary directory and cleanup, reports
 the full latency/RSS set, and diffs bucket operation counters across the load.
 
+### Ingress-cancellation regression gate (`8db972e`, 2026-07-24)
+
+The first ingress-cancellation layout passed semantics but cost about 7.6%
+hello throughput and raised peak RSS by roughly 32 MB because every request
+formatted an ID, created an extra abort controller, and touched a JavaScript
+map. The accepted layout registers the request's existing signal only after
+the handler returns a pending promise. Synchronous handlers retain the prior
+unsignaled path.
+
+On the fixed host, the three-sample hello median was 59.1k → 60.0k RPS with
+0.295 ms p50, 0.98 ms p99, and 38.6/60.2 MB idle/peak RSS. Reverse-order pairs
+were also flat-or-better: direct DO 33.4k → 34.0k, small JSON 23.4k → 24.5k,
+and large JSON 5.70k → 5.87k. Every row performed zero bucket operations under
+load. Same-session Deno/Bun anchors were 156.8k/151.5k RPS.
+
+Paired processes must use one stable benchmark node identity. Giving the
+parent and candidate distinct identities while reusing a bucket and loopback
+address leaves the first cell lease live and can make the second process proxy
+to itself recursively. The private harness now enforces identity by script,
+independent of the result label.
+
 ## Learnings (the ones that keep recurring)
 
 1. **Measure before shipping — the reasoning "same pattern → same win" is
