@@ -273,12 +273,14 @@ function CostChart() {
             // the same terms boxCost() sums, itemized — rows add up to the dot
             const nodes = Math.max(1, n / cellsPerBox);
             const boxLabel = `${commas(Math.max(1, Math.ceil(n / cellsPerBox)))} × ${SPEC.boxRamGB} GB box`;
-            const inv = [
-              [boxLabel, moneyFine(Math.max(SPEC.boxUSD, n * ramPerCellUSD))],
-              ["bucket storage", moneyFine(n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo)],
-              ["node leases", moneyFine(nodes * leasePerNodeUSD)],
-              ["alarm waker", moneyFine(wakerFleetUSD + nodes * wakerPerNodeUSD)],
-            ].map((row) => row.join("|")).join(";");
+            const inv = ([
+              [boxLabel, Math.max(SPEC.boxUSD, n * ramPerCellUSD)],
+              ["bucket storage", n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo],
+              ["node leases", nodes * leasePerNodeUSD],
+              ["alarm waker", wakerFleetUSD + nodes * wakerPerNodeUSD],
+            ] as [string, number][])
+              .sort((a, b) => b[1] - a[1])
+              .map(([label, usd]) => `${label}|${moneyFine(usd)}`).join(";");
             const doInv = [[`128 MB × wall-clock × ${commas(n)}`, money(doC)]]
               .map((row) => row.join("|")).join(";");
             return [
