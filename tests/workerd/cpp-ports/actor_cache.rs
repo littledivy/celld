@@ -228,7 +228,7 @@ fn actor_cache_delete_all_preserves_or_deletes_alarm_as_requested() {
     let scope = database.scope();
 
     put_many(scope, &strings(&[("foo", "123"), ("bar", "456")])).unwrap();
-    set_alarm(scope, 12_345);
+    set_alarm(scope, 12_345).unwrap();
     delete_all_with_alarm(scope, false).unwrap();
 
     assert!(get_many(scope, &keys(&["foo", "bar"])).unwrap().is_empty());
@@ -1061,7 +1061,7 @@ fn actor_cache_alarm_get_put() {
     assert_eq!(get(scope, "foo").as_deref(), Some("bar"));
     assert_eq!(get_alarm(scope), Some(1));
 
-    set_alarm(scope, 2);
+    set_alarm(scope, 2).unwrap();
     assert_eq!(get_alarm(scope), Some(2));
     assert_eq!(due_alarm(scope, 1), None);
     assert_eq!(due_alarm(scope, 2), Some(0));
@@ -1079,7 +1079,7 @@ fn actor_cache_alarm_get_put() {
 fn actor_cache_alarm_and_kv_transaction_roll_back_together() {
     let database = TestDatabase::new();
     let scope = database.scope();
-    set_alarm(scope, 1);
+    set_alarm(scope, 1).unwrap();
     sql_exec(
         scope,
         "CREATE TRIGGER reject_bad_alarm_transaction \
@@ -1104,7 +1104,7 @@ fn actor_cache_alarm_and_kv_transaction_roll_back_together() {
 fn actor_cache_uncached_nonnull_alarm_get() {
     let database = TestDatabase::new();
     let scope = database.scope().to_string();
-    set_alarm(&scope, 1);
+    set_alarm(&scope, 1).unwrap();
 
     database.reopen();
 
@@ -1116,7 +1116,7 @@ fn actor_cache_delete_all_with_delete_alarm_deletes_alarm_after_success() {
     let database = TestDatabase::new();
     let scope = database.scope();
     put(scope, "foo", "bar");
-    set_alarm(scope, 1);
+    set_alarm(scope, 1).unwrap();
 
     delete_all_with_alarm(scope, true).unwrap();
 
@@ -1129,7 +1129,7 @@ fn actor_cache_delete_all_without_delete_alarm_preserves_alarm() {
     let database = TestDatabase::new();
     let scope = database.scope();
     put(scope, "foo", "bar");
-    set_alarm(scope, 1);
+    set_alarm(scope, 1).unwrap();
 
     delete_all_with_alarm(scope, false).unwrap();
 
@@ -1142,7 +1142,7 @@ fn actor_cache_delete_all_failure_with_delete_alarm_preserves_alarm() {
     let database = TestDatabase::new();
     let scope = database.scope();
     put(scope, "foo", "bar");
-    set_alarm(scope, 1);
+    set_alarm(scope, 1).unwrap();
     set_query_only_for_test(scope, true).unwrap();
 
     let result = delete_all_with_alarm(scope, true);
@@ -1157,13 +1157,13 @@ fn actor_cache_delete_all_failure_with_delete_alarm_preserves_alarm() {
 fn actor_cache_old_alarm_cleanup_preserves_newer_alarm() {
     let database = TestDatabase::new();
     let scope = database.scope();
-    set_alarm(scope, 1);
-    set_alarm(scope, 2);
+    set_alarm(scope, 1).unwrap();
+    set_alarm(scope, 2).unwrap();
 
     clear_alarm_if_due(scope, 1);
 
     assert_eq!(get_alarm(scope), Some(2));
-    delete_alarm(scope);
+    delete_alarm(scope).unwrap();
     assert_eq!(get_alarm(scope), None);
 }
 

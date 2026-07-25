@@ -68,7 +68,7 @@ fn initial_alarm_value_is_unset() {
 #[test]
 fn can_set_and_get_alarm() {
     let database = TestDatabase::new();
-    set_alarm(database.scope(), 1);
+    set_alarm(database.scope(), 1).unwrap();
     assert_eq!(get_alarm(database.scope()), Some(1));
 }
 
@@ -164,8 +164,8 @@ fn storage_op_without_alarm_change_leaves_alarm_unset() {
 #[test]
 fn can_clear_alarm() {
     let database = TestDatabase::new();
-    set_alarm(database.scope(), 1);
-    delete_alarm(database.scope());
+    set_alarm(database.scope(), 1).unwrap();
+    delete_alarm(database.scope()).unwrap();
     assert_eq!(get_alarm(database.scope()), None);
 }
 
@@ -174,11 +174,11 @@ fn can_set_alarm_twice_and_repeat_the_same_value() {
     let database = TestDatabase::new();
     let scope = database.scope();
 
-    set_alarm(scope, 1);
-    set_alarm(scope, 2);
+    set_alarm(scope, 1).unwrap();
+    set_alarm(scope, 2).unwrap();
     assert_eq!(get_alarm(scope), Some(2));
 
-    set_alarm(scope, 2);
+    set_alarm(scope, 2).unwrap();
     assert_eq!(get_alarm(scope), Some(2));
 }
 
@@ -186,7 +186,7 @@ fn can_set_alarm_twice_and_repeat_the_same_value() {
 fn overdue_alarm_is_due_immediately() {
     let database = TestDatabase::new();
     let scope = database.scope();
-    set_alarm(scope, 2);
+    set_alarm(scope, 2).unwrap();
 
     assert_eq!(due_alarm(scope, 1), None);
     assert_eq!(due_alarm(scope, 5), Some(0));
@@ -196,7 +196,7 @@ fn overdue_alarm_is_due_immediately() {
 fn successful_handler_cleanup_clears_due_alarm() {
     let database = TestDatabase::new();
     let scope = database.scope();
-    set_alarm(scope, 1);
+    set_alarm(scope, 1).unwrap();
 
     begin_alarm_handler(scope, 1);
     finish_alarm_handler(scope, true, 1);
@@ -208,9 +208,9 @@ fn successful_handler_cleanup_clears_due_alarm() {
 fn handler_cleanup_preserves_rearmed_alarm() {
     let database = TestDatabase::new();
     let scope = database.scope();
-    set_alarm(scope, 1);
+    set_alarm(scope, 1).unwrap();
     begin_alarm_handler(scope, 1);
-    set_alarm(scope, 2);
+    set_alarm(scope, 2).unwrap();
 
     finish_alarm_handler(scope, true, 1);
 
@@ -221,7 +221,7 @@ fn handler_cleanup_preserves_rearmed_alarm() {
 fn failed_handler_preserves_alarm_for_retry() {
     let database = TestDatabase::new();
     let scope = database.scope();
-    set_alarm(scope, 1);
+    set_alarm(scope, 1).unwrap();
 
     begin_alarm_handler(scope, 1);
     finish_alarm_handler(scope, false, 10);
@@ -235,7 +235,7 @@ fn failed_handler_preserves_alarm_for_retry() {
 fn counted_failures_abandon_original_alarm_after_retry_limit() {
     let database = TestDatabase::new();
     let scope = database.scope();
-    set_alarm(scope, 1);
+    set_alarm(scope, 1).unwrap();
 
     for expected_retry in 0..=6 {
         let (scheduled_at, retry) =
@@ -263,7 +263,7 @@ fn abandoning_absent_alarm_is_a_no_op() {
 fn uncounted_failures_do_not_abandon_alarm() {
     let database = TestDatabase::new();
     let scope = database.scope();
-    set_alarm(scope, 1);
+    set_alarm(scope, 1).unwrap();
 
     for _ in 0..100 {
         let (scheduled_at, _) =
@@ -279,7 +279,7 @@ fn uncounted_failures_do_not_abandon_alarm() {
 fn get_alarm_returns_null_during_handler() {
     let database = TestDatabase::new();
     let scope = database.scope();
-    set_alarm(scope, 1);
+    set_alarm(scope, 1).unwrap();
 
     begin_alarm_handler(scope, 1);
     assert_eq!(get_alarm(scope), None);
@@ -292,11 +292,11 @@ fn get_alarm_returns_null_during_handler() {
 fn alarm_changed_by_handler_wins_over_cleanup() {
     let database = TestDatabase::new();
     let scope = database.scope();
-    set_alarm(scope, 1);
+    set_alarm(scope, 1).unwrap();
 
     begin_alarm_handler(scope, 1);
     assert_eq!(get_alarm(scope), None);
-    set_alarm(scope, 2);
+    set_alarm(scope, 2).unwrap();
     assert_eq!(get_alarm(scope), Some(2));
     finish_alarm_handler(scope, true, 1);
 
@@ -307,10 +307,10 @@ fn alarm_changed_by_handler_wins_over_cleanup() {
 fn alarm_changed_by_failing_handler_wins_over_retry() {
     let database = TestDatabase::new();
     let scope = database.scope();
-    set_alarm(scope, 1);
+    set_alarm(scope, 1).unwrap();
 
     begin_alarm_handler(scope, 1);
-    set_alarm(scope, 2);
+    set_alarm(scope, 2).unwrap();
     finish_alarm_handler(scope, false, 10);
 
     assert_eq!(get_alarm(scope), Some(2));
@@ -321,7 +321,7 @@ fn alarm_changed_by_failing_handler_wins_over_retry() {
 fn rolled_back_alarm_change_does_not_cancel_handler_cleanup() {
     let database = TestDatabase::new();
     let scope = database.scope();
-    set_alarm(scope, 1);
+    set_alarm(scope, 1).unwrap();
     begin_alarm_handler(scope, 1);
 
     let result: anyhow::Result<()> = transaction(scope, |transaction| {

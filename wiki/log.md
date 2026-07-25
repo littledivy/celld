@@ -3328,3 +3328,27 @@
   pages. Separately: the first monorepo-built release passed the full
   gate and edge now serves 9d7e6cf (rustls provider fix + readable
   startup logging).
+- 2026-07-25 (Audit) ry: "wide ranging analysis for bugs and
+  simplifications" — five parallel reviews (engine core, engine JS/HTTP,
+  CMCP, test infra, landing), each finding verified against source before
+  recording. Full report in audit-2026-07-25.md. The headline: p0f's
+  main() printed VIOLATION lines and exited 0, so every I1-I7 violation
+  passed test:private and the release gate — the simulator has never
+  gated anything since that main() was written. Fixed, plus the I5 skew
+  companion moved per-seed (it compared maxima across seeds, so one
+  high-skew seed excused a genuinely early fire), plus the sabotage
+  features are now run automatically after every sim and must fail.
+  no_fail_closed still has no teeth: I6's crash-orphan exemption launders
+  exactly the losses it produces — recorded, not fixed. Also fixed:
+  set_alarm/delete_alarm/delete swallowed SQLite errors (a failed
+  setAlarm resolved its promise and persisted nothing); acquire_cell
+  mapped every S3 error to "lost the race", sending ensure_cell into an
+  unbounded HTTP self-proxy loop on a persistent write failure; and
+  cross-fleet installation takeover in the CMCP (client-chosen global
+  instance id + unconditional ON CONFLICT DO UPDATE re-pointed a victim's
+  row and orphaned their live R2 credential out of every revocation
+  path). Twelve findings left open, ranked in the report; the worst is
+  wake-entry cleanup, which is unimplemented for every cross-node and
+  cross-restart revival path and turns into a hibernate/revive loop under
+  lazy leases. Lesson recorded: a check that cannot fail is worse than no
+  check, because it is credited as coverage.

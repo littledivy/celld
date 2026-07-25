@@ -137,6 +137,47 @@ async function simulator(deep: boolean) {
     "--",
     ...parameters,
   ]);
+  await teeth(manifest);
+}
+
+// Meta-test: sabotage the runtime model and require the simulator to notice.
+// An invariant that cannot fail is worse than no invariant, and the failure is
+// invisible — the suite stays green either way. Each feature below breaks a
+// specific rule, so a green run here means the checks still bite.
+//
+// no_fail_closed is deliberately absent: it produces no violation at 20k seeds
+// because I6's crash-orphan exemption launders the alarms it loses. See
+// wiki/p0/P0F-SIMULATION.md.
+async function teeth(manifest: string) {
+  for (const feature of ["v1_alarm", "no_entry_with_truth", "eager_entry_delete"]) {
+    const child = new Deno.Command("cargo", {
+      args: [
+        "run",
+        "--manifest-path",
+        manifest,
+        "--release",
+        "--locked",
+        "--features",
+        feature,
+        "--",
+        "200",
+        "5",
+        "300",
+      ],
+      stdin: "null",
+      stdout: "null",
+      stderr: "inherit",
+    });
+    const status = await child.spawn().status;
+    if (status.success) {
+      console.error(
+        `teeth: sabotage "${feature}" did not violate any invariant — ` +
+          `the simulator's checks have gone vacuous`,
+      );
+      Deno.exit(1);
+    }
+    console.log(`teeth: ${feature} correctly violated`);
+  }
 }
 
 const mode = Deno.args[0] ?? "all";

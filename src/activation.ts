@@ -301,7 +301,8 @@ export async function pollInstanceClaim(
          credential_id = excluded.credential_id,
          credential_status = 'active',
          connected_at = excluded.connected_at,
-         last_seen_at = excluded.last_seen_at`,
+         last_seen_at = excluded.last_seen_at
+       WHERE instances.fleet_id = excluded.fleet_id`,
     ).bind(
       claim.instance_id,
       claim.fleet_id,
@@ -330,6 +331,16 @@ export async function pollInstanceClaim(
       ]
       : []),
   ]);
+
+  // The upsert above refuses to cross fleets; if a row was enrolled elsewhere
+  // between approval and now, nothing was written and the token we are about
+  // to hand out would not authenticate. Say so instead.
+  const written = await env.DB.prepare(
+    "SELECT fleet_id FROM instances WHERE id = ?",
+  ).bind(claim.instance_id).first<{ fleet_id: string }>();
+  if (written?.fleet_id !== claim.fleet_id) {
+    return json({ error: "instance_id_taken" }, { status: 409 });
+  }
 
   logEvent("instance_claim_consumed", {
     claim_id: claim.id,
@@ -528,6 +539,26 @@ export async function approveInstanceClaim(
   ) {
     return new Response(
       "This account's fleet uses a different storage origin or bucket. Storage migration must be explicit.",
+      { status: 409 },
+    );
+  }
+
+  // instances.id is a global primary key and the claim's instance_id arrives
+  // from an unauthenticated caller. Approving a claim for an id enrolled in
+  // someone else's fleet would re-point their row: their agent token stops
+  // authenticating and their live R2 credential is orphaned out of every
+  // revocation path.
+  const owner = await env.DB.prepare(
+    "SELECT fleet_id FROM instances WHERE id = ?",
+  ).bind(claim.instance_id).first<{ fleet_id: string }>();
+  if (owner && owner.fleet_id !== fleet.id) {
+    logEvent("instance_claim_foreign_id_rejected", {
+      claim_id: claim.id,
+      instance_id: claim.instance_id,
+      fleet_id: fleet.id,
+    });
+    return new Response(
+      "This installation ID is already enrolled in another fleet.",
       { status: 409 },
     );
   }

@@ -3924,8 +3924,10 @@ fn op_storage_delete(
     let s = args.get(0).to_rust_string_lossy(scope);
     let k = args.get(1).to_rust_string_lossy(scope);
     touch(&s);
-    let deleted = storage::delete(&s, &k);
-    rv.set(v8::Boolean::new(scope, deleted).into());
+    match storage::delete(&s, &k) {
+        Ok(deleted) => rv.set(v8::Boolean::new(scope, deleted).into()),
+        Err(error) => throw_storage_error(scope, "delete", error),
+    }
 }
 fn op_storage_delete_many(
     scope: &mut v8::PinScope,
@@ -4213,7 +4215,9 @@ fn op_atob(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
 fn op_alarm_set(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let s = args.get(0).to_rust_string_lossy(scope);
     let at = args.get(1).number_value(scope).unwrap_or(0.0) as i64;
-    storage::set_alarm(&s, at);
+    if let Err(error) = storage::set_alarm(&s, at) {
+        throw_storage_error(scope, "setAlarm", error);
+    }
 }
 fn op_alarm_get(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     let s = args.get(0).to_rust_string_lossy(scope);
@@ -4224,7 +4228,9 @@ fn op_alarm_get(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, m
 }
 fn op_alarm_delete(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let s = args.get(0).to_rust_string_lossy(scope);
-    storage::delete_alarm(&s);
+    if let Err(error) = storage::delete_alarm(&s) {
+        throw_storage_error(scope, "deleteAlarm", error);
+    }
 }
 
 fn op_btoa(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {

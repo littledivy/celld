@@ -111,6 +111,9 @@ historical records, never edited — with their executable harnesses in
 
 ## Verification
 
+- [audit-2026-07-25](audit-2026-07-25.md) — five-way code review: the
+  simulator gated nothing, silent alarm loss, cross-fleet takeover; open
+  findings ranked. Read before trusting a green suite.
 - [deterministic-sim-testing](deterministic-sim-testing.md) — sans-IO state
   machines, adversarial seeded schedules; the harness as credibility.
 - [workerd-tests](workerd-tests.md) — the Apache-2.0 port checklist across

@@ -1412,13 +1412,13 @@ pub fn put_many_serialized(
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
-pub fn delete(scope: &str, key: &str) -> bool {
-    let deleted = with(scope, |c| {
+pub fn delete(scope: &str, key: &str) -> anyhow::Result<bool> {
+    with(scope, |c| {
         c.execute("DELETE FROM kv WHERE scope=?1 AND k=?2", [scope, key])
+            .map(|n| n > 0)
+            .map_err(Into::into)
     })
-    .and_then(Result::ok)
-    .unwrap_or(0);
-    deleted > 0
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
 /// Atomically delete multiple keys and return the number that existed.
@@ -2027,7 +2027,10 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
     result
 }
 
-pub fn set_alarm(scope: &str, at_ms: i64) {
+// An alarm write that fails must reach the caller: setAlarm is a durability
+// promise, and a swallowed SQLITE_FULL here resolved the JS promise while
+// persisting nothing, then republished the stale committed state.
+pub fn set_alarm(scope: &str, at_ms: i64) -> anyhow::Result<()> {
     with(scope, |c| {
         c.execute(
             "INSERT INTO alarms(scope,at_ms,retry,counted_retry,generation) \
@@ -2036,8 +2039,12 @@ pub fn set_alarm(scope: &str, at_ms: i64) {
                at_ms=excluded.at_ms, retry=0, counted_retry=0, generation=random()",
             rusqlite::params![scope, at_ms],
         )
-    });
+        .map(|_| ())
+        .map_err(Into::into)
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))?;
     publish_alarm(scope);
+    Ok(())
 }
 
 pub fn get_alarm(scope: &str) -> Option<i64> {
@@ -2055,11 +2062,15 @@ pub fn get_alarm(scope: &str) -> Option<i64> {
     }
 }
 
-pub fn delete_alarm(scope: &str) {
+pub fn delete_alarm(scope: &str) -> anyhow::Result<()> {
     with(scope, |c| {
         c.execute("DELETE FROM alarms WHERE scope=?1", [scope])
-    });
+            .map(|_| ())
+            .map_err(Into::into)
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))?;
     publish_alarm(scope);
+    Ok(())
 }
 
 /// Publish alarm mutations to the owning cell thread's eviction state.
@@ -2321,16 +2332,16 @@ mod smoke_tests {
         transaction_control(&scope, "commit", false, "").expect("commit transaction");
         assert_eq!(watcher.load(Ordering::Acquire), i64::MIN);
 
-        set_alarm(&scope, 1234);
+        set_alarm(&scope, 1234).unwrap();
         assert_eq!(watcher.load(Ordering::Acquire), 1234);
 
         put(&scope, "unrelated", r#"{"value":1}"#);
         assert_eq!(watcher.load(Ordering::Acquire), 1234);
 
-        delete_alarm(&scope);
+        delete_alarm(&scope).unwrap();
         assert_eq!(watcher.load(Ordering::Acquire), -1);
 
-        set_alarm(&scope, 5678);
+        set_alarm(&scope, 5678).unwrap();
         delete_all_with_alarm(&scope, true).expect("delete all with alarm");
         assert_eq!(watcher.load(Ordering::Acquire), -1);
 
@@ -2353,25 +2364,25 @@ mod smoke_tests {
         open(&scope, path.to_str().expect("temporary path is UTF-8"))
             .expect("open alarm watcher database");
 
-        set_alarm(&scope, 100);
+        set_alarm(&scope, 100).unwrap();
         let watcher = Arc::new(AtomicI64::new(i64::MIN));
         watch_alarm(&scope, watcher.clone());
         assert_eq!(watcher.load(Ordering::Acquire), 100);
 
         transaction_control(&scope, "start", false, "").expect("start transaction");
-        delete_alarm(&scope);
+        delete_alarm(&scope).unwrap();
         assert_eq!(watcher.load(Ordering::Acquire), 100);
         transaction_control(&scope, "rollback", false, "").expect("roll back transaction");
         assert_eq!(watcher.load(Ordering::Acquire), 100);
 
         transaction_control(&scope, "start", false, "").expect("start transaction");
-        set_alarm(&scope, 200);
+        set_alarm(&scope, 200).unwrap();
         assert_eq!(watcher.load(Ordering::Acquire), 100);
         transaction_control(&scope, "commit", false, "").expect("commit transaction");
         assert_eq!(watcher.load(Ordering::Acquire), 200);
 
         transaction_control(&scope, "start", false, "").expect("start transaction");
-        delete_alarm(&scope);
+        delete_alarm(&scope).unwrap();
         assert_eq!(watcher.load(Ordering::Acquire), 200);
         transaction_control(&scope, "commit", false, "").expect("commit transaction");
         assert_eq!(watcher.load(Ordering::Acquire), -1);

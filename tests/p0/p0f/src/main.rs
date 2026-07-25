@@ -949,6 +949,16 @@ fn main() {
         total_presence += sim.presence_delivered;
         presence_disagreements += sim.presence_disagreements;
         let parity = sim.authority_fingerprint() == baseline.authority_fingerprint();
+        // I5 companion, per seed: this schedule's earliest firing is bounded by
+        // this schedule's own skew. Comparing maxima across seeds would let a
+        // high-skew seed excuse a genuinely early fire in a skew-free one.
+        if sim.max_true_early > sim.max_abs_skew {
+            failures += 1;
+            println!(
+                "{{\"seed\":{},\"VIOLATION\":\"early fire {}ms exceeds seed skew {}ms\"}}",
+                seed, sim.max_true_early, sim.max_abs_skew,
+            );
+        }
         if let Err(e) = r {
             failures += 1;
             println!("{{\"seed\":{},\"VIOLATION\":\"{}\"}}", seed, e);
@@ -965,15 +975,6 @@ fn main() {
             );
             if failures > 5 { break; }
         }
-    }
-    // I5 companion: true-time earliness is bounded by observed clock skew —
-    // skew can shift a firing, never create one
-    if worst_true_early > worst_skew {
-        failures += 1;
-        println!(
-            "{{\"VIOLATION\":\"early fire {}ms exceeds max skew {}ms\"}}",
-            worst_true_early, worst_skew,
-        );
     }
     let el = t0.elapsed().as_secs_f64();
     println!(
@@ -998,4 +999,10 @@ fn main() {
         lazy.lifecycle_fences, el,
         (runs * steps as u64) as f64 / el
     );
+    // The summary above is for humans; this is what gates the release. Without
+    // it a violating run printed VIOLATION lines and still exited 0, so every
+    // invariant in this simulator was advisory.
+    if failures > 0 {
+        std::process::exit(1);
+    }
 }

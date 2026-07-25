@@ -170,8 +170,8 @@ fn sqlite_kv_get_put_delete_and_ordered_ranges() {
         entries(&[("qux", b"321"), ("foo", b"abc")]),
     );
 
-    assert!(delete(scope, "baz"));
-    assert!(!delete(scope, "corge"));
+    assert!(delete(scope, "baz").unwrap());
+    assert!(!delete(scope, "corge").unwrap());
     put_serialized(scope, "foo", b"hello").expect("overwrite KV");
     assert_eq!(
         list(scope, None, None, None, false),

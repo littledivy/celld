@@ -205,7 +205,7 @@ impl NodeLease {
                     .send()
                     .await
                     .map(|r| r.e_tag().unwrap_or_default().to_string())
-                    .map_err(|_| anyhow::anyhow!("node lease create race"))?
+                    .map_err(|e| anyhow::anyhow!("node lease create: {e}"))?
             }
             Some((_, etag)) => {
                 class_a_writes.fetch_add(1, Ordering::Relaxed);
@@ -603,7 +603,13 @@ pub async fn acquire_cell(
                     crate::advisory_activity().record_acquisition(1, false);
                     Ok(Some(1))
                 }
-                Err(_) => Ok(None), // lost create race
+                // Only a precondition failure means someone else won. Mapping
+                // every error here to "lost the race" sent ensure_cell to
+                // resolve_owner, which answers with our own address — an HTTP
+                // POST to self, back into acquire_cell, forever.
+                Err(SdkError::ServiceError(e))
+                    if e.raw().status().as_u16() == 412 => Ok(None),
+                Err(e) => Err(e.into()),
             }
         }
         Some((cur, etag)) => {
@@ -625,7 +631,9 @@ pub async fn acquire_cell(
                         crate::advisory_activity().record_acquisition(next.epoch, false);
                         Ok(Some(next.epoch))
                     }
-                    Err(_) => Ok(None), // concurrent activation advanced it
+                    Err(SdkError::ServiceError(e))
+                        if e.raw().status().as_u16() == 412 => Ok(None),
+                    Err(e) => Err(e.into()),
                 };
             }
             // owned by another node — is that node still alive?
@@ -655,7 +663,9 @@ pub async fn acquire_cell(
                     crate::advisory_activity().record_acquisition(next.epoch, true);
                     Ok(Some(next.epoch))
                 }
-                Err(_) => Ok(None), // fenced by concurrent takeover
+                Err(SdkError::ServiceError(e))
+                    if e.raw().status().as_u16() == 412 => Ok(None), // fenced
+                Err(e) => Err(e.into()),
             }
         }
     }
