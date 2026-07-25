@@ -3352,3 +3352,27 @@
   cross-restart revival path and turns into a hibernate/revive loop under
   lazy leases. Lesson recorded: a check that cannot fail is worse than no
   check, because it is credited as coverage.
+- 2026-07-25 (Wake-entry adoption) ry: "let's address the wake entries
+  problem" (audit-2026-07-25.md finding 1). Diagnosis found a
+  model/implementation divergence that had hidden it: p0f models
+  RestoreOk as deleting every wake entry up to the restored alarm's
+  generation, so the simulator has always assumed activation cleans up
+  entries — the runtime only ever deleted through the in-process flusher
+  map, which exists solely in the process that hibernated the cell. The
+  runtime now matches the model. WakeFlusher entries carry a verified
+  flag: PUT-and-confirmed entries satisfy the fail-closed eviction gate,
+  adopted ones do not (so adoption can never manufacture coverage) but
+  can be deleted on consume. Adoption has two sources — the alarm a cell
+  restored with, latched into Cell::activation_alarm_ms at activation
+  because the live mirror already reads -1 by the time the sweep first
+  sees a cell whose alarm fired immediately; and the entry a waker or
+  boot scan acted on, now carried out of due_scan as (cell, minute_ms),
+  which covers the case where restored truth has no alarm at all. Entry
+  identity is the key, not the exact due, so two alarms in one minute
+  share an entry. Verified on Linux against real minio+litestream: the
+  new wake-e2e phase 4 fails on the pre-fix engine ("wake entry orphaned
+  after cross-restart revival") and passes on the fixed one. Also fixed
+  the audit's phase-3 complaints: the assertion no longer accepts the
+  waker as proof of the boot scan, and the restart delay is computed
+  from the arm rather than a fixed sleep that usually restarted before
+  the due time.

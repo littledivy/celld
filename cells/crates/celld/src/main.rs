@@ -52,6 +52,11 @@ struct Cell {
     tx: mpsc::Sender<CellJob>,
     activity: Arc<CellActivity>,
     next_alarm_ms: Arc<std::sync::atomic::AtomicI64>,
+    /// The alarm this cell restored with, latched once at activation. The
+    /// live mirror above is -1 by the time the sweep first sees a cell whose
+    /// alarm fired immediately, which is exactly when the wake entry that
+    /// woke it would otherwise be orphaned.
+    activation_alarm_ms: Arc<std::sync::atomic::AtomicI64>,
 }
 
 const CELL_CLOSING: usize = 1;
@@ -779,6 +784,8 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
     let thread_activity = activity.clone();
     let next_alarm_ms = Arc::new(std::sync::atomic::AtomicI64::new(-1));
     let thread_next_alarm_ms = next_alarm_ms.clone();
+    let activation_alarm_ms = Arc::new(std::sync::atomic::AtomicI64::new(-1));
+    let thread_activation_alarm_ms = activation_alarm_ms.clone();
     let (sc, db, config) = (
         scope.to_string(),
         db_path.to_string(),
@@ -807,6 +814,8 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
         }
         let alarm_mirror = thread_next_alarm_ms.clone();
         storage::watch_alarm(&sc, thread_next_alarm_ms);
+        thread_activation_alarm_ms
+            .store(alarm_mirror.load(Ordering::Acquire), Ordering::Release);
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(CellJob::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -926,6 +935,7 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
         tx,
         activity,
         next_alarm_ms,
+        activation_alarm_ms,
     }
 }
 
@@ -2316,11 +2326,22 @@ async fn async_main() -> anyhow::Result<()> {
             // wake hint survives fence, crash, and deploy. Reads only the
             // lock-free next_alarm_ms mirror; never the request path.
             if wake::enabled() {
-                let alarms: Vec<(String, i64)> = scx.registry.lock().unwrap()
+                let alarms: Vec<(String, i64, i64)> = scx.registry.lock().unwrap()
                     .iter()
-                    .map(|(s, c)| (s.clone(), c.next_alarm_ms.load(Ordering::Acquire)))
+                    .map(|(s, c)| (
+                        s.clone(),
+                        c.next_alarm_ms.load(Ordering::Acquire),
+                        c.activation_alarm_ms.load(Ordering::Acquire),
+                    ))
                     .collect();
-                for (scope, ms) in alarms {
+                for (scope, ms, activated_with) in alarms {
+                    // A cell this process did not hibernate carries an entry
+                    // it has no record of. Adopt it from the alarm the cell
+                    // restored with, so a consume deletes it instead of
+                    // leaving it to be re-LISTed and re-woken forever.
+                    if !sweep_flusher.tracks(&scope) {
+                        sweep_flusher.adopt(&scope, activated_with);
+                    }
                     sweep_flusher.reconcile(&scx.c, &scx.bucket, &scope, ms).await;
                 }
             }
@@ -2459,6 +2480,7 @@ async fn async_main() -> anyhow::Result<()> {
     // (p0f runs every node as a waker with no lease at all).
     if wake::mode() == wake::Mode::On {
         let wcx = cx.clone();
+        let wake_flusher = flusher.clone();
         tokio::spawn(async move {
             let tick_ms: u64 = std::env::var("CELLS_WAKER_TICK_MS").ok()
                 .and_then(|v| v.parse().ok()).unwrap_or(60_000);
@@ -2472,7 +2494,9 @@ async fn async_main() -> anyhow::Result<()> {
                 ).await {
                     continue;
                 }
-                for scope in wake::due_scan(&wcx.c, &wcx.bucket, now_ms()).await {
+                for (scope, entry_due) in
+                    wake::due_scan(&wcx.c, &wcx.bucket, now_ms()).await
+                {
                     if wcx.registry.lock().unwrap().contains_key(&scope) {
                         continue;
                     }
@@ -2485,6 +2509,10 @@ async fn async_main() -> anyhow::Result<()> {
                     match ensure_cell(&wcx, &scope).await {
                         Ok(route @ CellRoute::Local { .. }) => {
                             js::touch(&scope);
+                            // own the entry that woke us, so the sweep deletes
+                            // it whether the alarm fires or the truth turns
+                            // out to have nothing armed at all
+                            wake_flusher.adopt(&scope, entry_due);
                             guards.push(route);
                             info!(%scope, "waker revived orphaned alarm cell");
                         }
@@ -2503,6 +2531,7 @@ async fn async_main() -> anyhow::Result<()> {
     // simply re-hibernates on the next sweep.
     if wake::mode() == wake::Mode::On {
         let bcx = cx.clone();
+        let boot_flusher = flusher.clone();
         tokio::spawn(async move {
             let due = wake::due_scan(&bcx.c, &bcx.bucket, now_ms()).await;
             if due.is_empty() {
@@ -2510,9 +2539,10 @@ async fn async_main() -> anyhow::Result<()> {
             } else {
                 info!(count = due.len(), "wake boot scan found due alarms");
             }
-            for scope in due {
+            for (scope, entry_due) in due {
                 match ensure_cell(&bcx, &scope).await {
                     Ok(CellRoute::Local { .. }) => {
+                        boot_flusher.adopt(&scope, entry_due);
                         info!(%scope, "boot scan woke cell with due alarm");
                     }
                     Ok(CellRoute::Remote(_)) => {

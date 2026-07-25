@@ -100,7 +100,10 @@ pub fn parse_entry_key(key: &str) -> Option<(i64, String)> {
 /// Scan the due wake buckets: used by the boot-time orphan scan and the
 /// Phase 3 waker tick. Keys sort by due minute, so paging stops at the first
 /// future bucket — the scan is O(due entries), never O(all entries).
-pub async fn due_scan(c: &Client, bucket: &str, now_ms: i64) -> Vec<String> {
+/// Due entries as (cell, minute_ms). The minute is carried out so a reviving
+/// node can adopt the entry it acted on: without it, a cell whose restored
+/// truth has no alarm leaves the entry that woke it in the bucket forever.
+pub async fn due_scan(c: &Client, bucket: &str, now_ms: i64) -> Vec<(String, i64)> {
     let mut due = Vec::new();
     let mut token: Option<String> = None;
     'pages: loop {
@@ -114,7 +117,7 @@ pub async fn due_scan(c: &Client, bucket: &str, now_ms: i64) -> Vec<String> {
             let Some(key) = object.key() else { continue };
             if let Some((minute_ms, cell)) = parse_entry_key(key) {
                 if minute_ms > now_ms { break 'pages; } // sorted: all later
-                due.push(cell);
+                due.push((cell, minute_ms));
             }
         }
         match page.next_continuation_token() {
@@ -123,7 +126,7 @@ pub async fn due_scan(c: &Client, bucket: &str, now_ms: i64) -> Vec<String> {
         }
     }
     due.sort();
-    due.dedup();
+    due.dedup_by(|a, b| a.0 == b.0);
     due
 }
 
@@ -180,9 +183,18 @@ enum Op {
 
 /// Mirrors each resident cell's committed next-alarm into the bucket. One
 /// instance per node, driven from the eviction sweep tick.
+/// What the bucket is believed to hold for one cell.
+struct Entry {
+    due_ms: i64,
+    key: String,
+    /// True once this process PUT the object and saw it succeed. An adopted
+    /// entry is believed-present but unproven, so it may be deleted when the
+    /// alarm is consumed but may never satisfy the fail-closed gate.
+    verified: bool,
+}
+
 pub struct WakeFlusher {
-    /// cell -> (flushed due_ms, its key)
-    flushed: Mutex<HashMap<String, (i64, String)>>,
+    flushed: Mutex<HashMap<String, Entry>>,
     /// cells whose alarm pin was already shadow-logged this arming
     logged: Mutex<HashMap<String, i64>>,
 }
@@ -193,17 +205,49 @@ impl WakeFlusher {
     }
 
     /// Pure transition: what the bucket needs given the committed alarm state.
+    /// The entry key, not the exact due time, is the identity of an entry —
+    /// two alarms in the same minute share one.
     fn ops(&self, cell: &str, next_alarm_ms: i64) -> Vec<Op> {
         let flushed = self.flushed.lock().unwrap();
-        match (flushed.get(cell), next_alarm_ms) {
-            (None, ms) if ms >= 0 => vec![Op::Put { key: entry_key(ms, cell), due_ms: ms }],
-            (Some((old, old_key)), ms) if ms >= 0 && *old != ms => vec![
-                Op::Delete { key: old_key.clone() },
-                Op::Put { key: entry_key(ms, cell), due_ms: ms },
-            ],
-            (Some((_, old_key)), ms) if ms < 0 => vec![Op::Delete { key: old_key.clone() }],
-            _ => vec![],
+        let held = flushed.get(cell);
+        if next_alarm_ms < 0 {
+            return match held {
+                Some(e) => vec![Op::Delete { key: e.key.clone() }],
+                None => vec![],
+            };
         }
+        let want = entry_key(next_alarm_ms, cell);
+        match held {
+            None => vec![Op::Put { key: want, due_ms: next_alarm_ms }],
+            Some(e) if e.key != want => vec![
+                Op::Delete { key: e.key.clone() },
+                Op::Put { key: want, due_ms: next_alarm_ms },
+            ],
+            // adopted but never proven: assert it, so the cell can hibernate
+            Some(e) if !e.verified => vec![Op::Put { key: want, due_ms: next_alarm_ms }],
+            Some(_) => vec![],
+        }
+    }
+
+    /// Take responsibility for the entry that must exist for a restored
+    /// alarm. Without this, a cell revived anywhere but the process that
+    /// hibernated it has no record to delete from: its entry outlives the
+    /// alarm, is re-LISTed by every waker tick, and revives the cell again on
+    /// every lease lapse.
+    pub fn adopt(&self, cell: &str, due_ms: i64) {
+        if due_ms < 0 { return; }
+        self.flushed.lock().unwrap()
+            .entry(cell.to_string())
+            .or_insert_with(|| Entry {
+                due_ms,
+                key: entry_key(due_ms, cell),
+                verified: false,
+            });
+    }
+
+    /// Is this cell's entry state already known to this process?
+    pub fn tracks(&self, cell: &str) -> bool {
+        self.flushed.lock().unwrap().contains_key(cell)
     }
 
     /// Reconcile one cell. Failed PUTs keep local state unchanged so the next
@@ -217,8 +261,10 @@ impl WakeFlusher {
                     match c.put_object().bucket(bucket).key(&key)
                         .body(ByteStream::from(body.into_bytes())).send().await {
                         Ok(_) => {
-                            self.flushed.lock().unwrap()
-                                .insert(cell.to_string(), (due_ms, key));
+                            self.flushed.lock().unwrap().insert(
+                                cell.to_string(),
+                                Entry { due_ms, key, verified: true },
+                            );
                         }
                         Err(e) => warn!(%cell, %key, error = %e, "wake entry put failed"),
                     }
@@ -236,15 +282,15 @@ impl WakeFlusher {
     /// Is this exact committed alarm durably covered by a bucket entry?
     /// The fail-closed gate: eviction of an alarm-bearing cell requires it.
     pub fn covered(&self, cell: &str, next_alarm_ms: i64) -> bool {
-        self.flushed.lock().unwrap()
-            .get(cell).map(|(ms, _)| *ms == next_alarm_ms).unwrap_or(false)
+        self.flushed.lock().unwrap().get(cell)
+            .is_some_and(|e| e.verified && e.key == entry_key(next_alarm_ms, cell))
     }
 
     /// Entries whose cells this node hibernated and whose due time has
     /// arrived — the tier-2 wake heap, derived from flusher state.
     pub fn due_cells(&self, now_ms: i64) -> Vec<String> {
         self.flushed.lock().unwrap().iter()
-            .filter(|(_, (due, _))| *due <= now_ms)
+            .filter(|(_, e)| e.due_ms <= now_ms)
             .map(|(cell, _)| cell.clone())
             .collect()
     }
@@ -262,8 +308,7 @@ impl WakeFlusher {
         let mut logged = self.logged.lock().unwrap();
         if logged.get(cell) == Some(&next_alarm_ms) { return; }
         logged.insert(cell.to_string(), next_alarm_ms);
-        let covered = self.flushed.lock().unwrap()
-            .get(cell).map(|(ms, _)| *ms == next_alarm_ms).unwrap_or(false);
+        let covered = self.covered(cell, next_alarm_ms);
         info!(%cell, next_alarm_ms, idle_s, covered,
             "alarm pin held cell resident (shadow: would hibernate)");
     }
@@ -312,7 +357,9 @@ mod tests {
         // armed: put
         let ops = f.ops("c", 5_000);
         assert!(matches!(ops.as_slice(), [Op::Put { due_ms: 5_000, .. }]));
-        f.flushed.lock().unwrap().insert("c".into(), (5_000, entry_key(5_000, "c")));
+        f.flushed.lock().unwrap().insert("c".into(), Entry {
+            due_ms: 5_000, key: entry_key(5_000, "c"), verified: true,
+        });
         // unchanged: no ops
         assert!(f.ops("c", 5_000).is_empty());
         // re-armed: delete old, put new
@@ -322,5 +369,54 @@ mod tests {
         // consumed: delete
         let ops = f.ops("c", -1);
         assert!(matches!(ops.as_slice(), [Op::Delete { .. }]));
+    }
+
+    // A cell revived anywhere but the process that hibernated it (boot scan,
+    // waker, or a request landing on another node) has an entry this flusher
+    // never PUT. Before adoption, consuming that alarm produced no Delete and
+    // the entry outlived it forever.
+    #[test]
+    fn adopted_entry_is_deleted_when_its_alarm_is_consumed() {
+        let f = WakeFlusher::new();
+        assert!(f.ops("c", -1).is_empty(), "no record, nothing to delete");
+        f.adopt("c", 5_000);
+        assert!(f.tracks("c"));
+        assert!(matches!(f.ops("c", -1).as_slice(), [Op::Delete { .. }]));
+    }
+
+    #[test]
+    fn adopted_entry_is_unproven_until_asserted() {
+        let f = WakeFlusher::new();
+        f.adopt("c", 5_000);
+        // believed present, but this process never wrote it: the fail-closed
+        // eviction gate must not accept it...
+        assert!(!f.covered("c", 5_000));
+        // ...and reconcile re-asserts the same key rather than idling, so the
+        // cell can hibernate on a later tick.
+        assert!(matches!(f.ops("c", 5_000).as_slice(), [Op::Put { .. }]));
+        f.flushed.lock().unwrap().insert("c".into(), Entry {
+            due_ms: 5_000, key: entry_key(5_000, "c"), verified: true,
+        });
+        assert!(f.covered("c", 5_000));
+        assert!(f.ops("c", 5_000).is_empty());
+    }
+
+    #[test]
+    fn alarms_in_one_minute_share_an_entry() {
+        let f = WakeFlusher::new();
+        f.adopt("c", 5_000);
+        // re-armed 40s later, same minute bucket: the entry already covers it
+        assert!(f.ops("c", 45_000).iter().all(|op| matches!(op, Op::Put { .. })));
+        assert_eq!(entry_key(5_000, "c"), entry_key(45_000, "c"));
+    }
+
+    #[test]
+    fn adopt_never_overwrites_a_proven_entry() {
+        let f = WakeFlusher::new();
+        f.flushed.lock().unwrap().insert("c".into(), Entry {
+            due_ms: 5_000, key: entry_key(5_000, "c"), verified: true,
+        });
+        f.adopt("c", 999_000);
+        assert!(f.covered("c", 5_000), "adoption must not unverify a real PUT");
     }
 }
