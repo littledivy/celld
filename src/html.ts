@@ -1,6 +1,7 @@
 import { type BrowserClaim, browserClaimPath, type FleetSummary } from "./activation.ts";
 import type { SessionUser } from "./auth.ts";
 import type { OperatorSummary } from "./operator.ts";
+import type { ManagedStorageExportCredential } from "./storage_export.ts";
 
 export type ConsoleView =
   | "overview"
@@ -40,6 +41,44 @@ export function consolePage(
 
   const content = fleet ? fleetView(fleet, deployToken!, connected, view) : onboarding(connected);
   return shell("Managed Control Plane", user, content);
+}
+
+export function managedStorageExportPage(
+  user: SessionUser,
+  credential: ManagedStorageExportCredential,
+): string {
+  const command = [
+    `export AWS_ACCESS_KEY_ID=${shellQuote(credential.accessKeyId)}`,
+    `export AWS_SECRET_ACCESS_KEY=${shellQuote(credential.secretAccessKey)}`,
+    `export AWS_SESSION_TOKEN=${shellQuote(credential.sessionToken)}`,
+    `export AWS_DEFAULT_REGION=${shellQuote(credential.region)}`,
+    `aws s3 sync ${shellQuote(`s3://${credential.bucket}`)} ./cells-export ` +
+    `--endpoint-url ${shellQuote(credential.endpoint)}`,
+  ].join("\n");
+  return shell(
+    "Read-only storage export · Managed Control Plane",
+    user,
+    `<div class="stack">
+      <section>
+        <p class="eyebrow">STORAGE · READ-ONLY EXPORT</p>
+        <h1>Save this now.</h1>
+        <p class="lede">This bucket-scoped session expires ${
+      escapeHtml(formatDate(credential.expiresAt))
+    }. It can list and read objects but cannot write, delete, or change the fleet.</p>
+        <div class="notice">The session is shown only while this handoff remains unacknowledged.
+          After you acknowledge it, CMCP erases its staged copy and cannot display it again.</div>
+        <div class="terminal block export-command"><code>${escapeHtml(command)}</code></div>
+        <p class="hint">For a consistent export, stop every writer first or export a confirmed
+          snapshot. A soft provisioning suspension does not stop celld writers. Copying objects is
+          a recovery/export mechanism, not yet a live bring-your-own-bucket migration.</p>
+        <form method="post" action="/control/storage/export/ack">
+          <input type="hidden" name="export_id" value="${escapeAttribute(credential.handoffId)}">
+          <input type="hidden" name="fleet_id" value="${escapeAttribute(credential.fleetId)}">
+          <button type="submit">I saved the export session</button>
+        </form>
+      </section>
+    </div>`,
+  );
 }
 
 export function operatorPage(user: SessionUser, summary: OperatorSummary): string {
@@ -590,6 +629,19 @@ function storageView(fleet: FleetSummary): string {
       <p class="empty">Awaiting the first complete R2 Analytics window.</p>
       <p class="hint">Usage can lag current bucket activity. Missing analytics never affects
         serving or bucket access.</p>`;
+  const exportAction = fleet.storage.bucket &&
+      (fleet.storage.status === "ready" || fleet.storage.status === "suspended")
+    ? `<form method="post" action="/control/storage/export/start" class="credential-action">
+        <input type="hidden" name="fleet_id" value="${escapeAttribute(fleet.id)}">
+        <label>Type <code>${escapeHtml(fleet.id)}</code> to create a seven-day read-only export
+          session</label>
+        <div class="action-row">
+          <input name="confirmation" required autocomplete="off"
+            aria-label="Fleet ID confirmation for read-only export">
+          <button type="submit">Create read-only export</button>
+        </div>
+      </form>`
+    : `<p class="empty">A read-only export is available after the managed bucket is ready.</p>`;
   return `<section>
     <p class="eyebrow">STORAGE</p>
     <h2>Fleet bucket</h2>
@@ -610,10 +662,12 @@ function storageView(fleet: FleetSummary): string {
     <p class="hint">The dashboard will publish the exact storage, Class A, and Class B allowance
       before managed storage opens beyond the allowlist.</p>
     <h2 class="subhead">Portability</h2>
-    <p class="empty">Export and bring-your-own-bucket migration are not shipped yet.</p>
-    <p class="hint">The bucket contains open SQLite/LTX data, but this page will not claim a safe
-      migration workflow until it is implemented and tested. Bucket credentials are never
-      displayed here.</p>
+    <p class="lede">Create a temporary bucket-scoped session to copy the open SQLite/LTX data.
+      The session can read but cannot modify the bucket and expires automatically.</p>
+    ${exportAction}
+    <p class="hint">Stop every writer or use a confirmed snapshot before copying data. Soft
+      provisioning suspension does not freeze the fleet. Live bring-your-own-bucket migration is
+      still planned, and long-lived bucket credentials are never displayed here.</p>
   </section>`;
 }
 
@@ -812,6 +866,7 @@ function shell(title: string, user: SessionUser | null, content: string): string
     .terminal.compact { display: inline-block; margin-bottom: 0; }
     .terminal.block { display: block; margin: 10px 0 18px; padding: 14px 16px;
       white-space: nowrap; }
+    .export-command code { display: block; white-space: pre; }
     .steps { display: grid; gap: 18px; padding: 0; list-style: none; counter-reset: steps; }
     .steps li { display: grid; grid-template-columns: 24px 110px 1fr; gap: 10px; align-items: start; }
     .steps li:before { counter-increment: steps; content: counter(steps); width: 22px; height: 22px;
@@ -925,4 +980,8 @@ function escapeHtml(value: string): string {
 
 function escapeAttribute(value: string): string {
   return escapeHtml(value);
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
 }

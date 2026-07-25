@@ -4,6 +4,8 @@ interface ProvisionerCredentials {
   CLOUDFLARE_ACCOUNT_ID: string;
   CLOUDFLARE_PROVISIONER_TOKEN: string;
   R2_BUCKET_WRITE_PERMISSION_ID: string;
+  R2_EXPORT_PARENT_TOKEN: string;
+  R2_EXPORT_PARENT_ACCESS_KEY_ID: string;
 }
 
 interface ProvisionerEnv extends ProvisionerCredentials {
@@ -40,14 +42,36 @@ interface ProvisionedCredential {
   secret_access_key: string;
 }
 
-interface PendingHandoff {
+interface TemporaryExportCredential {
+  bucket: string;
+  endpoint: string;
+  region: string;
+  access_key_id: string;
+  secret_access_key: string;
+  session_token: string;
+  expires_at: number;
+}
+
+interface PendingPersistentHandoff {
   state: "pending";
+  kind?: "persistent";
   operationId: string;
   fleetId: string;
   installationId: string;
   createdAt: number;
   credential: ProvisionedCredential;
   previousCredentialId?: string;
+}
+
+interface PendingExportHandoff {
+  state: "pending";
+  kind: "temporary_export";
+  operationId: string;
+  fleetId: string;
+  installationId: string;
+  createdAt: number;
+  expiresAt: number;
+  credential: TemporaryExportCredential;
 }
 
 interface AcknowledgedHandoff {
@@ -58,7 +82,27 @@ interface AcknowledgedHandoff {
   acknowledgedAt: number;
 }
 
-type Handoff = PendingHandoff | AcknowledgedHandoff;
+interface ExpiredExportHandoff {
+  state: "expired";
+  kind: "temporary_export";
+  operationId: string;
+  fleetId: string;
+  installationId: string;
+  expiredAt: number;
+}
+
+interface CancelledExportHandoff {
+  state: "cancelled";
+  kind: "temporary_export";
+  operationId: string;
+  fleetId: string;
+  installationId: string;
+  cancelledAt: number;
+}
+
+type PendingHandoff = PendingPersistentHandoff | PendingExportHandoff;
+type TerminalExportHandoff = ExpiredExportHandoff | CancelledExportHandoff;
+type Handoff = PendingHandoff | AcknowledgedHandoff | TerminalExportHandoff;
 
 interface HandoffStorage {
   get<T>(key: string): Promise<T | undefined>;
@@ -78,6 +122,7 @@ export default {
       ["/finalize", "/finalize"],
       ["/cancel", "/cancel"],
       ["/revoke", "/revoke"],
+      ["/export", "/export"],
     ]);
     const target = routes.get(pathname);
     if (
@@ -125,7 +170,15 @@ export class ProvisioningOperation {
 
   async fetch(request: Request): Promise<Response> {
     const pathname = new URL(request.url).pathname;
-    const paths = new Set(["/execute", "/rotate", "/ack", "/finalize", "/cancel", "/revoke"]);
+    const paths = new Set([
+      "/execute",
+      "/rotate",
+      "/ack",
+      "/finalize",
+      "/cancel",
+      "/revoke",
+      "/export",
+    ]);
     if (
       request.method !== "POST" ||
       !paths.has(pathname)
@@ -181,6 +234,15 @@ export class ProvisioningOperation {
         const result = await acknowledgeHandoff(this.state.storage, operation);
         return Response.json(result.body, { status: result.status });
       }
+      if (pathname === "/export") {
+        const result = await exportHandoff(
+          this.state.storage,
+          this.env,
+          operation,
+          fetch,
+        );
+        return Response.json(result.body, { status: result.status });
+      }
       const result = await provisionHandoff(
         this.state.storage,
         this.env,
@@ -201,7 +263,18 @@ export class ProvisioningOperation {
     // for rotations the agent endpoint has never delivered.
     const pending = await this.state.storage.get<Handoff>("handoff");
     await this.state.storage.deleteAlarm();
-    if (pending?.state === "pending") {
+    if (
+      pending?.state === "pending" &&
+      pending.kind === "temporary_export" &&
+      pending.expiresAt <= Date.now()
+    ) {
+      await expireExportHandoff(this.state.storage, pending, Date.now());
+      console.log(JSON.stringify({
+        event: "managed_storage_export_handoff_expired",
+        operation_id: pending.operationId,
+        fleet_id: pending.fleetId,
+      }));
+    } else if (pending?.state === "pending") {
       console.log(JSON.stringify({
         event: "managed_storage_handoff_still_pending",
         operation_id: pending.operationId,
@@ -224,14 +297,14 @@ export async function provisionHandoff(
     if (!sameOperation(existing, request)) {
       return { status: 409, body: { error: "operation_identity_mismatch" } };
     }
-    if (
-      existing.state === "pending" &&
-      existing.previousCredentialId !== previousCredentialId
-    ) {
-      return { status: 409, body: { error: "previous_credential_mismatch" } };
-    }
     if (existing.state === "acknowledged") {
       return { status: 409, body: { error: "credential_handoff_already_acknowledged" } };
+    }
+    if (existing.state !== "pending" || existing.kind === "temporary_export") {
+      return { status: 409, body: { error: "operation_kind_mismatch" } };
+    }
+    if (existing.previousCredentialId !== previousCredentialId) {
+      return { status: 409, body: { error: "previous_credential_mismatch" } };
     }
     return {
       status: 200,
@@ -243,8 +316,9 @@ export async function provisionHandoff(
   }
 
   const credential = await provision(env, request, requestFetch);
-  const handoff: PendingHandoff = {
+  const handoff: PendingPersistentHandoff = {
     state: "pending",
+    kind: "persistent",
     operationId: request.operationId,
     fleetId: request.fleetId,
     installationId: request.installationId,
@@ -253,6 +327,67 @@ export async function provisionHandoff(
     previousCredentialId,
   };
   await storage.put("handoff", handoff);
+  return {
+    status: 200,
+    body: { ...credential, handoff_id: request.operationId },
+  };
+}
+
+export async function exportHandoff(
+  storage: HandoffStorage,
+  env: ProvisionerCredentials,
+  request: { operationId: string; fleetId: string; installationId: string },
+  requestFetch: typeof fetch,
+  now = Date.now(),
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const existing = await storage.get<Handoff>("handoff");
+  if (existing) {
+    if (!sameOperation(existing, request)) {
+      return { status: 409, body: { error: "operation_identity_mismatch" } };
+    }
+    if (existing.state === "acknowledged") {
+      return { status: 409, body: { error: "credential_handoff_already_acknowledged" } };
+    }
+    if (existing.state === "expired") {
+      return { status: 410, body: { error: "credential_handoff_expired" } };
+    }
+    if (existing.state === "cancelled") {
+      return { status: 409, body: { error: "credential_handoff_cancelled" } };
+    }
+    if (existing.kind !== "temporary_export") {
+      return { status: 409, body: { error: "operation_kind_mismatch" } };
+    }
+    if (existing.expiresAt <= now) {
+      await expireExportHandoff(storage, existing, now);
+      return { status: 410, body: { error: "credential_handoff_expired" } };
+    }
+    return {
+      status: 200,
+      body: {
+        ...existing.credential,
+        handoff_id: existing.operationId,
+      },
+    };
+  }
+
+  const credential = await createTemporaryExportCredential(
+    env,
+    request.fleetId,
+    requestFetch,
+    now,
+  );
+  const handoff: PendingExportHandoff = {
+    state: "pending",
+    kind: "temporary_export",
+    operationId: request.operationId,
+    fleetId: request.fleetId,
+    installationId: request.installationId,
+    createdAt: now,
+    expiresAt: credential.expires_at,
+    credential,
+  };
+  await storage.put("handoff", handoff);
+  await storage.setAlarm(credential.expires_at);
   return {
     status: 200,
     body: { ...credential, handoff_id: request.operationId },
@@ -272,6 +407,12 @@ export async function acknowledgeHandoff(
   }
   if (existing.state === "acknowledged") {
     return { status: 200, body: { ok: true, already_acknowledged: true } };
+  }
+  if (existing.state === "expired") {
+    return { status: 410, body: { error: "credential_handoff_expired" } };
+  }
+  if (existing.state === "cancelled") {
+    return { status: 409, body: { error: "credential_handoff_cancelled" } };
   }
   const acknowledged: AcknowledgedHandoff = {
     state: "acknowledged",
@@ -301,6 +442,9 @@ export async function finalizeHandoff(
   if (existing.state === "acknowledged") {
     return { status: 200, body: { ok: true, already_acknowledged: true } };
   }
+  if (existing.state !== "pending" || existing.kind === "temporary_export") {
+    return { status: 409, body: { error: "operation_kind_mismatch" } };
+  }
   if (existing.previousCredentialId) {
     await deleteTokenIfPresent(env, existing.previousCredentialId, requestFetch);
   }
@@ -324,12 +468,104 @@ export async function cancelHandoff(
   if (handoff.state === "acknowledged") {
     return { status: 409, body: { error: "credential_handoff_already_acknowledged" } };
   }
-  // Delete the durable credential before forgetting its only revocation ID.
-  // If the provider call fails, throwing leaves the handoff for caller retry.
-  await deleteTokenIfPresent(env, handoff.credential.credential_id, requestFetch);
-  await storage.delete("handoff");
+  if (handoff.state === "cancelled") {
+    return { status: 200, body: { ok: true, already_cancelled: true } };
+  }
+  if (handoff.state === "expired") {
+    return { status: 200, body: { ok: true, already_expired: true } };
+  }
+  if (handoff.kind !== "temporary_export") {
+    // Delete the durable credential before forgetting its only revocation ID.
+    // If the provider call fails, throwing leaves the handoff for caller retry.
+    await deleteTokenIfPresent(env, handoff.credential.credential_id, requestFetch);
+  }
+  if (handoff.kind === "temporary_export") {
+    const cancelled: CancelledExportHandoff = {
+      state: "cancelled",
+      kind: "temporary_export",
+      operationId: handoff.operationId,
+      fleetId: handoff.fleetId,
+      installationId: handoff.installationId,
+      cancelledAt: Date.now(),
+    };
+    await storage.put("handoff", cancelled);
+  } else {
+    await storage.delete("handoff");
+  }
   await storage.deleteAlarm();
   return { status: 200, body: { ok: true } };
+}
+
+async function expireExportHandoff(
+  storage: HandoffStorage,
+  handoff: PendingExportHandoff,
+  now: number,
+): Promise<void> {
+  const expired: ExpiredExportHandoff = {
+    state: "expired",
+    kind: "temporary_export",
+    operationId: handoff.operationId,
+    fleetId: handoff.fleetId,
+    installationId: handoff.installationId,
+    expiredAt: now,
+  };
+  await storage.put("handoff", expired);
+  await storage.deleteAlarm();
+}
+
+export async function createTemporaryExportCredential(
+  env: ProvisionerCredentials,
+  fleetId: string,
+  requestFetch: typeof fetch,
+  now = Date.now(),
+): Promise<TemporaryExportCredential> {
+  validateExportEnv(env);
+  const bucket = bucketName(fleetId);
+  const ttlSeconds = 7 * 24 * 60 * 60;
+  const response = await requestFetch(
+    `${API_ROOT}/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/r2/temp-access-credentials`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.R2_EXPORT_PARENT_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        bucket,
+        parentAccessKeyId: env.R2_EXPORT_PARENT_ACCESS_KEY_ID,
+        permission: "object-read-only",
+        ttlSeconds,
+      }),
+    },
+  );
+  if (!response.ok) {
+    await throwCloudflare(response, "create temporary R2 export credential");
+  }
+  const envelope = await response.json() as CloudflareEnvelope<{
+    accessKeyId?: unknown;
+    secretAccessKey?: unknown;
+    sessionToken?: unknown;
+  }>;
+  if (!envelope.success || !envelope.result) {
+    throw new Error(
+      `Cloudflare API rejected temporary R2 export credential: ${formatErrors(envelope.errors)}`,
+    );
+  }
+  const accessKeyId = credentialString(envelope.result.accessKeyId, "accessKeyId");
+  const secretAccessKey = credentialString(
+    envelope.result.secretAccessKey,
+    "secretAccessKey",
+  );
+  const sessionToken = credentialString(envelope.result.sessionToken, "sessionToken", 10_000);
+  return {
+    bucket,
+    endpoint: `https://${env.CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+    region: "auto",
+    access_key_id: accessKeyId,
+    secret_access_key: secretAccessKey,
+    session_token: sessionToken,
+    expires_at: now + ttlSeconds * 1000,
+  };
 }
 
 export function revokeCredential(
@@ -526,6 +762,25 @@ function validateEnv(env: ProvisionerCredentials): void {
   if (!env.CLOUDFLARE_PROVISIONER_TOKEN || !env.R2_BUCKET_WRITE_PERMISSION_ID) {
     throw new Error("provisioner credentials are incomplete");
   }
+}
+
+function validateExportEnv(env: ProvisionerCredentials): void {
+  if (!/^[a-f0-9]{32}$/.test(env.CLOUDFLARE_ACCOUNT_ID)) {
+    throw new Error("CLOUDFLARE_ACCOUNT_ID must be a 32-character lowercase hex ID");
+  }
+  if (
+    !env.R2_EXPORT_PARENT_TOKEN ||
+    !/^[A-Za-z0-9_-]{8,100}$/.test(env.R2_EXPORT_PARENT_ACCESS_KEY_ID)
+  ) {
+    throw new Error("temporary export credential configuration is incomplete");
+  }
+}
+
+function credentialString(value: unknown, field: string, maxLength = 500): string {
+  if (typeof value !== "string" || !value || value.length > maxLength) {
+    throw new Error(`Cloudflare temporary credential response omitted ${field}`);
+  }
+  return value;
 }
 
 function formatErrors(errors: CloudflareEnvelope<unknown>["errors"]): string {

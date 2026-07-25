@@ -53,3 +53,17 @@ export function json(value: unknown, init: ResponseInit = {}): Response {
   headers.set("Cache-Control", "no-store");
   return new Response(JSON.stringify(value), { ...init, headers });
 }
+
+export function html(value: string, init: ResponseInit = {}): Response {
+  const headers = new Headers(init.headers);
+  headers.set("Content-Type", "text/html; charset=utf-8");
+  headers.set("Cache-Control", "no-store");
+  headers.set(
+    "Content-Security-Policy",
+    "default-src 'none'; img-src https://lh3.googleusercontent.com; " +
+      "style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  );
+  headers.set("Referrer-Policy", "no-referrer");
+  headers.set("X-Content-Type-Options", "nosniff");
+  return new Response(value, { ...init, headers });
+}

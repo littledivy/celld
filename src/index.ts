@@ -19,7 +19,7 @@ import {
   revokeInstallation,
 } from "./credentials.ts";
 import { connectPage, consolePage, consoleView, operatorPage } from "./html.ts";
-import { json } from "./http.ts";
+import { html, json } from "./http.ts";
 import { configuredUsageAlertPolicy, ingestRecentR2Usage } from "./metering.ts";
 import {
   acknowledgeUsageAlert,
@@ -28,6 +28,7 @@ import {
   readOperatorSummary,
 } from "./operator.ts";
 import { handleReleaseRequest } from "./releases.ts";
+import { acknowledgeManagedStorageExport, startManagedStorageExport } from "./storage_export.ts";
 import { handleWranglerRequest } from "./wrangler.ts";
 export { FleetPresence } from "./presence.ts";
 
@@ -133,6 +134,26 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
 
   if (
+    request.method === "POST" &&
+    (url.pathname === "/control/storage/export/start" ||
+      url.pathname === "/control/storage/export/ack")
+  ) {
+    const user = await currentUser(request, env);
+    if (!user) {
+      return Response.redirect(
+        new URL(
+          `/auth/google?return_to=${encodeURIComponent("/control?view=storage")}`,
+          request.url,
+        ).toString(),
+        303,
+      );
+    }
+    return url.pathname.endsWith("/start")
+      ? await startManagedStorageExport(request, env, user)
+      : await acknowledgeManagedStorageExport(request, env, user);
+  }
+
+  if (
     (request.method === "GET" && url.pathname === "/control/operator") ||
     (request.method === "POST" && url.pathname === "/control/operator/alerts/ack") ||
     (request.method === "POST" && url.pathname === "/control/operator/fleets/suspend") ||
@@ -195,17 +216,4 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
 
   return json({ error: "not_found" }, { status: 404 });
-}
-
-function html(body: string): Response {
-  return new Response(body, {
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store",
-      "Content-Security-Policy": "default-src 'none'; img-src https://lh3.googleusercontent.com; " +
-        "style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-      "Referrer-Policy": "no-referrer",
-      "X-Content-Type-Options": "nosniff",
-    },
-  });
 }

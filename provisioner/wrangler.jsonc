@@ -8,7 +8,9 @@
     "required": [
       "CLOUDFLARE_ACCOUNT_ID",
       "CLOUDFLARE_PROVISIONER_TOKEN",
-      "R2_BUCKET_WRITE_PERMISSION_ID"
+      "R2_BUCKET_WRITE_PERMISSION_ID",
+      "R2_EXPORT_PARENT_TOKEN",
+      "R2_EXPORT_PARENT_ACCESS_KEY_ID"
     ]
   },
   "durable_objects": {

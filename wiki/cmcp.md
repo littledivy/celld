@@ -217,7 +217,10 @@ CMCP never needs to retain or redisclose the first machine's secret.
 R2 supports API-created, bucket-scoped tokens that remain valid until revoked.
 That is preferable to temporary credentials, whose maximum lifetime is seven
 days: periodic credential refresh would turn CMCP availability into a storage
-dependency.
+dependency. Temporary credentials are appropriate for the separate
+destination-neutral export workflow: they are bucket-scoped,
+`object-read-only`, include a standard S3 session token, and expire
+automatically after the bounded copy window. See [[managed-storage-export]].
 
 The provisioning service necessarily has a highly privileged Cloudflare token
 capable of creating buckets and scoped tokens. Isolate it from the console
@@ -639,9 +642,12 @@ bucket status and endpoint, the latest provider-observed bytes and object
 count, and trailing-30-day Class A, Class B, free, and unclassified operation
 totals with the sample timestamp. The page labels Analytics as delayed
 operational estimation rather than billing authority. Until the product has
-enforced limits and a tested migration path, the allowance and export/BYO
-sections remain visibly “not shipped”; they do not imply a limit, price, or
-safe migration workflow. The view model never contains bucket credentials.
+enforced limits and a tested live migration path, the allowance and BYO-cutover
+sections remain visibly planned; they do not imply a limit, price, or safe
+migration guarantee. The Storage page now starts a separate one-time read-only
+export handoff. Its ordinary view model still contains no bucket credential;
+the secret-bearing response is owner-only, no-store, and staged outside D1.
+See [[managed-storage-export]].
 
 Exact pass-through billing is not clean. Cloudflare's free tier and million-unit
 rounding apply at account scope, while customers are isolated by bucket. CMCP

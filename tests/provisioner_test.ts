@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import provisioner, {
   acknowledgeHandoff,
   cancelHandoff,
+  createTemporaryExportCredential,
+  exportHandoff,
   finalizeHandoff,
   provision,
   provisionHandoff,
+  ProvisioningOperation,
   revokeCredential,
 } from "../provisioner/src/index.ts";
 
@@ -12,7 +15,41 @@ const env = {
   CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
   CLOUDFLARE_PROVISIONER_TOKEN: "provisioner-secret",
   R2_BUCKET_WRITE_PERMISSION_ID: "bucket-write",
+  R2_EXPORT_PARENT_TOKEN: "export-parent-secret",
+  R2_EXPORT_PARENT_ACCESS_KEY_ID: "export-parent-key",
 };
+
+function memoryHandoffStorage(initial?: unknown) {
+  const values = new Map<string, unknown>();
+  if (initial !== undefined) values.set("handoff", initial);
+  let alarm: number | null = null;
+  return {
+    values,
+    get alarm(): number | null {
+      return alarm;
+    },
+    storage: {
+      get<T>(key: string): Promise<T | undefined> {
+        return Promise.resolve(values.get(key) as T | undefined);
+      },
+      put(key: string, value: unknown): Promise<void> {
+        values.set(key, value);
+        return Promise.resolve();
+      },
+      delete(key: string): Promise<boolean> {
+        return Promise.resolve(values.delete(key));
+      },
+      setAlarm(scheduledTime: number): Promise<void> {
+        alarm = scheduledTime;
+        return Promise.resolve();
+      },
+      deleteAlarm(): Promise<void> {
+        alarm = null;
+        return Promise.resolve();
+      },
+    },
+  };
+}
 
 Deno.test("provisioner routes each operation through its deterministic serializer", async () => {
   const calls: Array<{ name: string; request: Request }> = [];
@@ -78,6 +115,35 @@ Deno.test("provisioner routes each operation through its deterministic serialize
   assert.equal(new URL(calls[1].request.url).pathname, "/rotate");
   const rotateBody = await calls[1].request.json() as { credential_id: string };
   assert.equal(rotateBody.credential_id, "old_credential_123");
+
+  const exportResponse = await provisioner.fetch(
+    new Request("https://provisioner.internal/export", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        operation_id: "export_12345678",
+        fleet_id: "12345678-1234-1234-1234-1234567890ab",
+        installation_id: "inst_1234567890abcdef",
+      }),
+    }),
+    {
+      ...env,
+      PROVISIONING_OPERATIONS: {
+        getByName(name: string) {
+          return {
+            fetch(input: RequestInfo | URL, init?: RequestInit) {
+              const request = new Request(input, init);
+              calls.push({ name, request });
+              return Promise.resolve(Response.json({ serialized: true }));
+            },
+          };
+        },
+      } as unknown as DurableObjectNamespace,
+    },
+  );
+  assert.deepEqual(await exportResponse.json(), { serialized: true });
+  assert.equal(calls[2].name, "export_12345678");
+  assert.equal(new URL(calls[2].request.url).pathname, "/export");
 });
 
 Deno.test("provisioner creates a deterministic bucket and scoped credential", async () => {
@@ -196,6 +262,346 @@ Deno.test("provisioner rejects malformed account configuration before network ac
       ),
     /CLOUDFLARE_ACCOUNT_ID/,
   );
+});
+
+Deno.test("temporary export credential is bucket-scoped, read-only, and expires in seven days", async () => {
+  const now = Date.UTC(2026, 6, 24, 12);
+  const requests: Array<{ url: string; init: RequestInit }> = [];
+  const result = await createTemporaryExportCredential(
+    env,
+    "12345678-1234-1234-1234-1234567890ab",
+    ((input: string | URL | Request, init?: RequestInit) => {
+      requests.push({ url: String(input), init: init ?? {} });
+      return Promise.resolve(Response.json({
+        success: true,
+        result: {
+          accessKeyId: "temporary-access-key",
+          secretAccessKey: "temporary-secret-key",
+          sessionToken: "temporary-session-token",
+        },
+      }));
+    }) as typeof fetch,
+    now,
+  );
+
+  assert.equal(requests.length, 1);
+  assert.equal(
+    requests[0].url,
+    "https://api.cloudflare.com/client/v4/accounts/" +
+      "0123456789abcdef0123456789abcdef/r2/temp-access-credentials",
+  );
+  assert.equal(
+    new Headers(requests[0].init.headers).get("Authorization"),
+    "Bearer export-parent-secret",
+  );
+  assert.notEqual(
+    new Headers(requests[0].init.headers).get("Authorization"),
+    "Bearer provisioner-secret",
+  );
+  assert.deepEqual(JSON.parse(String(requests[0].init.body)), {
+    bucket: "cells-123456781234123412341234567890ab",
+    parentAccessKeyId: "export-parent-key",
+    permission: "object-read-only",
+    ttlSeconds: 604800,
+  });
+  assert.deepEqual(result, {
+    bucket: "cells-123456781234123412341234567890ab",
+    endpoint: "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
+    region: "auto",
+    access_key_id: "temporary-access-key",
+    secret_access_key: "temporary-secret-key",
+    session_token: "temporary-session-token",
+    expires_at: now + 604800000,
+  });
+});
+
+Deno.test("temporary export configuration fails closed before provider access", async () => {
+  for (
+    const invalid of [
+      { ...env, R2_EXPORT_PARENT_TOKEN: "" },
+      { ...env, R2_EXPORT_PARENT_ACCESS_KEY_ID: "bad" },
+      { ...env, CLOUDFLARE_ACCOUNT_ID: "bad" },
+    ]
+  ) {
+    await assert.rejects(
+      () =>
+        createTemporaryExportCredential(
+          invalid,
+          "12345678-1234-1234-1234-1234567890ab",
+          (() => {
+            throw new Error("network should not be called");
+          }) as typeof fetch,
+        ),
+      /configuration|CLOUDFLARE_ACCOUNT_ID/,
+    );
+  }
+});
+
+Deno.test("malformed temporary credential response is never staged", async () => {
+  const fixture = memoryHandoffStorage();
+  await assert.rejects(
+    () =>
+      exportHandoff(
+        fixture.storage,
+        env,
+        {
+          operationId: "export_12345678",
+          fleetId: "12345678-1234-1234-1234-1234567890ab",
+          installationId: "inst_1234567890abcdef",
+        },
+        (() =>
+          Promise.resolve(Response.json({
+            success: true,
+            result: {
+              accessKeyId: "temporary-access-key",
+              secretAccessKey: "temporary-secret-key",
+            },
+          }))) as typeof fetch,
+      ),
+    /sessionToken/,
+  );
+  assert.equal(fixture.values.has("handoff"), false);
+  assert.equal(fixture.alarm, null);
+});
+
+Deno.test("temporary export handoff retries without minting another credential", async () => {
+  const fixture = memoryHandoffStorage();
+  const now = Date.UTC(2026, 6, 24, 12);
+  let createCalls = 0;
+  const mockFetch = ((_input: string | URL | Request, init?: RequestInit) => {
+    assert.equal(init?.method, "POST");
+    createCalls++;
+    return Promise.resolve(Response.json({
+      success: true,
+      result: {
+        accessKeyId: "temporary-access-key",
+        secretAccessKey: "temporary-secret-key",
+        sessionToken: "temporary-session-token",
+      },
+    }));
+  }) as typeof fetch;
+  const operation = {
+    operationId: "export_12345678",
+    fleetId: "12345678-1234-1234-1234-1234567890ab",
+    installationId: "inst_1234567890abcdef",
+  };
+
+  const first = await exportHandoff(fixture.storage, env, operation, mockFetch, now);
+  const retry = await exportHandoff(fixture.storage, env, operation, mockFetch, now + 1);
+  assert.equal(first.status, 200);
+  assert.deepEqual(retry, first);
+  assert.equal(createCalls, 1);
+  assert.equal(fixture.alarm, now + 604800000);
+  assert.match(JSON.stringify(fixture.values.get("handoff")), /temporary-session-token/);
+
+  assert.deepEqual(
+    await acknowledgeHandoff(fixture.storage, operation),
+    { status: 200, body: { ok: true } },
+  );
+  assert.equal(fixture.alarm, null);
+  assert.doesNotMatch(
+    JSON.stringify(fixture.values.get("handoff")),
+    /temporary-(access|secret|session)/,
+  );
+  assert.deepEqual(
+    await exportHandoff(fixture.storage, env, operation, mockFetch, now + 2),
+    {
+      status: 409,
+      body: { error: "credential_handoff_already_acknowledged" },
+    },
+  );
+  assert.equal(createCalls, 1);
+});
+
+Deno.test("persistent and temporary handoffs cannot reuse one operation", async () => {
+  const operation = {
+    operationId: "export_12345678",
+    fleetId: "12345678-1234-1234-1234-1234567890ab",
+    installationId: "inst_1234567890abcdef",
+  };
+  const fixture = memoryHandoffStorage({
+    state: "pending",
+    operationId: operation.operationId,
+    fleetId: operation.fleetId,
+    installationId: operation.installationId,
+    createdAt: 1,
+    credential: {
+      bucket: "bucket",
+      endpoint: "https://example.invalid",
+      region: "auto",
+      credential_id: "credential-id",
+      access_key_id: "access-key",
+      secret_access_key: "secret",
+    },
+  });
+  const noProvider = (() => {
+    throw new Error("provider should not be called");
+  }) as typeof fetch;
+  assert.deepEqual(
+    await exportHandoff(fixture.storage, env, operation, noProvider),
+    { status: 409, body: { error: "operation_kind_mismatch" } },
+  );
+
+  fixture.values.set("handoff", {
+    state: "pending",
+    kind: "temporary_export",
+    operationId: operation.operationId,
+    fleetId: operation.fleetId,
+    installationId: operation.installationId,
+    createdAt: 1,
+    expiresAt: Date.now() + 60_000,
+    credential: {
+      bucket: "bucket",
+      endpoint: "https://example.invalid",
+      region: "auto",
+      access_key_id: "temporary-access",
+      secret_access_key: "temporary-secret",
+      session_token: "temporary-session",
+      expires_at: Date.now() + 60_000,
+    },
+  });
+  assert.deepEqual(
+    await provisionHandoff(fixture.storage, env, operation, noProvider),
+    { status: 409, body: { error: "operation_kind_mismatch" } },
+  );
+});
+
+Deno.test("expired temporary export is erased and cannot be reminted", async () => {
+  const now = Date.UTC(2026, 6, 24, 12);
+  const operation = {
+    operationId: "export_12345678",
+    fleetId: "12345678-1234-1234-1234-1234567890ab",
+    installationId: "inst_1234567890abcdef",
+  };
+  const fixture = memoryHandoffStorage({
+    state: "pending",
+    kind: "temporary_export",
+    operationId: operation.operationId,
+    fleetId: operation.fleetId,
+    installationId: operation.installationId,
+    createdAt: now - 604800001,
+    expiresAt: now - 1,
+    credential: {
+      bucket: "cells-123456781234123412341234567890ab",
+      endpoint: "https://example.invalid",
+      region: "auto",
+      access_key_id: "must-be-erased",
+      secret_access_key: "must-be-erased",
+      session_token: "must-be-erased",
+      expires_at: now - 1,
+    },
+  });
+  await fixture.storage.setAlarm(now - 1);
+  let providerCalls = 0;
+  const noProvider = (() => {
+    providerCalls++;
+    throw new Error("provider should not be called");
+  }) as typeof fetch;
+
+  const first = await exportHandoff(fixture.storage, env, operation, noProvider, now);
+  const retry = await exportHandoff(fixture.storage, env, operation, noProvider, now + 1);
+  assert.deepEqual(first, {
+    status: 410,
+    body: { error: "credential_handoff_expired" },
+  });
+  assert.deepEqual(retry, first);
+  assert.equal(providerCalls, 0);
+  assert.equal(fixture.alarm, null);
+  assert.deepEqual(fixture.values.get("handoff"), {
+    state: "expired",
+    kind: "temporary_export",
+    operationId: operation.operationId,
+    fleetId: operation.fleetId,
+    installationId: operation.installationId,
+    expiredAt: now,
+  });
+});
+
+Deno.test("temporary export alarm erases staged material and keeps an expiry tombstone", async () => {
+  const operation = {
+    operationId: "export_alarm_12345678",
+    fleetId: "12345678-1234-1234-1234-1234567890ab",
+    installationId: "inst_1234567890abcdef",
+  };
+  const fixture = memoryHandoffStorage({
+    state: "pending",
+    kind: "temporary_export",
+    operationId: operation.operationId,
+    fleetId: operation.fleetId,
+    installationId: operation.installationId,
+    createdAt: 0,
+    expiresAt: 1,
+    credential: {
+      bucket: "cells-123456781234123412341234567890ab",
+      endpoint: "https://example.invalid",
+      region: "auto",
+      access_key_id: "must-be-erased",
+      secret_access_key: "must-be-erased",
+      session_token: "must-be-erased",
+      expires_at: 1,
+    },
+  });
+  await fixture.storage.setAlarm(1);
+  const durableObject = new ProvisioningOperation(
+    { storage: fixture.storage } as unknown as DurableObjectState,
+    {
+      ...env,
+      PROVISIONING_OPERATIONS: {} as DurableObjectNamespace,
+    },
+  );
+
+  await durableObject.alarm();
+
+  assert.equal(fixture.alarm, null);
+  const stored = fixture.values.get("handoff") as Record<string, unknown>;
+  assert.equal(stored.state, "expired");
+  assert.equal(stored.kind, "temporary_export");
+  assert.equal(stored.operationId, operation.operationId);
+  assert.doesNotMatch(JSON.stringify(stored), /must-be-erased/);
+});
+
+Deno.test("cancelling a temporary export erases it without touching the parent token", async () => {
+  const fixture = memoryHandoffStorage();
+  const now = Date.UTC(2026, 6, 24, 12);
+  let providerCalls = 0;
+  const mockFetch = ((_input: string | URL | Request, init?: RequestInit) => {
+    assert.equal(init?.method, "POST");
+    providerCalls++;
+    return Promise.resolve(Response.json({
+      success: true,
+      result: {
+        accessKeyId: "temporary-access-key",
+        secretAccessKey: "temporary-secret-key",
+        sessionToken: "temporary-session-token",
+      },
+    }));
+  }) as typeof fetch;
+  const operation = {
+    operationId: "export_12345678",
+    fleetId: "12345678-1234-1234-1234-1234567890ab",
+    installationId: "inst_1234567890abcdef",
+  };
+
+  await exportHandoff(fixture.storage, env, operation, mockFetch, now);
+  assert.deepEqual(
+    await cancelHandoff(fixture.storage, env, operation, mockFetch),
+    { status: 200, body: { ok: true } },
+  );
+  assert.equal(providerCalls, 1);
+  assert.equal(fixture.alarm, null);
+  assert.doesNotMatch(JSON.stringify(fixture.values.get("handoff")), /temporary-(access|secret)/);
+  assert.deepEqual(
+    await cancelHandoff(fixture.storage, env, operation, mockFetch),
+    { status: 200, body: { ok: true, already_cancelled: true } },
+  );
+  assert.deepEqual(
+    await exportHandoff(fixture.storage, env, operation, mockFetch, now + 1),
+    {
+      status: 409,
+      body: { error: "credential_handoff_cancelled" },
+    },
+  );
+  assert.equal(providerCalls, 1);
 });
 
 Deno.test("credential handoff survives an ambiguous response and is erased after acknowledgement", async () => {

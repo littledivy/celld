@@ -2801,3 +2801,19 @@
   provisioner call occurs. Documented fleet-wide revocation as a separate,
   unshipped containment action requiring deterministic retries, failure
   injection, and a read-only export path.
+- 2026-07-24 (Managed-storage read-only export) Implemented the recovery gate
+  that must precede any fleet-wide containment. An authenticated fleet owner
+  types the fleet ID to receive a seven-day, bucket-scoped
+  `object-read-only` R2 session and a direct `aws s3 sync` command. The
+  isolated provisioner Durable Object stages the one-time access key, secret,
+  and session token; D1 and audit events retain metadata only. Retry reuses one
+  operation and staged result, acknowledgement erases the staged material, and
+  expiry/cancellation preserve secret-free tombstones so an old operation
+  cannot remint. The UI warns that writers must stop or a confirmed snapshot
+  must be selected and does not claim live BYO migration. Sixteen provisioner
+  tests plus six Miniflare workflow tests cover exact least-privilege API
+  input, parent-token separation, malformed responses, retry, origin/owner
+  checks, full migration chain, failure recovery, acknowledgement, expiry,
+  cancellation, and absence from ordinary dashboard/D1 state. Production
+  rollout remains gated on a dedicated read-only parent and a real-R2 proof
+  that read/list succeeds while write/delete fails.

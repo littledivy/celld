@@ -161,9 +161,13 @@ installations in the fleet are unaffected. If the active record is lost or
 corrupt, revoke the old installation from the control panel and run bare
 `celld` to enroll a new one; CMCP cannot redisclose the old R2 secret.
 
-Configuration backup is not a data export. Managed-R2 bucket export and
-in-place migration to a BYO bucket remain release-gated roadmap work. Until
-that ships, do not describe copying `cloud.json` as an exit path.
+Configuration backup is not a data export. For a managed bucket, the Storage
+screen can mint a seven-day, bucket-scoped read-only session and show an
+`aws s3 sync` command. Save the session before acknowledging it; CMCP then
+erases its staged copy. Stop writers or use a confirmed snapshot boundary
+before treating the copied object namespace as consistent. This is a recovery
+export, not yet an in-place migration to a BYO bucket. See
+[[managed-storage-export]]. Copying `cloud.json` is never a data exit path.
 
 In standalone mode, the operator supplies the bucket, deployment selector, and
 applicable standard AWS/S3 credential chain:

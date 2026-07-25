@@ -1,7 +1,8 @@
 # Managed-storage suspension and containment
 
-**Status: soft suspension implemented for the private beta; hard containment
-and read-only export remain unshipped, 2026-07-24.**
+**Status: soft suspension implemented; read-only export implementation and
+local gates complete with production provider validation pending; hard
+containment remains unshipped, 2026-07-24.**
 
 This policy separates a reversible CMCP provisioning hold from provider
 credential revocation. They have different reliability consequences and must
@@ -88,22 +89,32 @@ mechanism.
 
 ## Read and export
 
-The reasonable exit path is not yet implemented. The intended operation is an
-expiring, bucket-scoped, read-only credential plus a destination-neutral export
-workflow. It must:
+The implemented recovery operation is an expiring, bucket-scoped,
+`object-read-only` R2 session plus a destination-neutral object-copy workflow.
+It:
 
-- preserve the existing bucket and public fleet identity;
-- disclose a recovery secret once and never store it in D1 or logs;
-- list and copy the complete bucket namespace, including deployment and LTX
+- preserves the existing bucket and public fleet identity;
+- discloses a recovery secret once and never stores it in D1 or logs;
+- lists and copies the complete bucket namespace, including deployment and LTX
   state;
-- explain that a consistent point-in-time export requires writers to quiesce
+- explains that a consistent point-in-time export requires writers to quiesce
   or a verified snapshot boundary;
-- support copying into customer-owned R2 or another S3-compatible bucket;
-- remain usable long enough to finish a bounded export without making CMCP a
+- supports copying into customer-owned R2 or another S3-compatible bucket;
+- remains usable long enough to finish a bounded export without making CMCP a
   live data-path dependency;
-- expire or be explicitly revoked and leave an audit trail.
+- expires automatically and leaves a metadata-only audit trail.
+
+The temporary session is staged only in the isolated provisioner Durable
+Object. D1 and normal dashboard state contain lifecycle metadata but no
+credential. Retry returns the same staged result, acknowledgement erases the
+staged copy, and expiry/cancellation retain secret-free tombstones so an old
+operation cannot remint. The customer then copies directly from R2, so CMCP is
+not on the copy path.
+
+Production rollout still requires a dedicated read-only parent token and a
+real-R2 probe proving list/read succeeds while put/delete fails. See
+[[managed-storage-export]] for the full lifecycle and failure matrix.
 
 Until that workflow and fleet-wide revocation are proven together, the product
 must say **soft-suspended provisioning**, not “write service suspended” or
 “storage disabled.”
-

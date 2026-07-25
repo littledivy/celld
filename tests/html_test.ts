@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import type { BrowserClaim, FleetSummary } from "../src/activation.ts";
 import type { SessionUser } from "../src/auth.ts";
-import { connectPage, consolePage, consoleView, operatorPage } from "../src/html.ts";
+import {
+  connectPage,
+  consolePage,
+  consoleView,
+  managedStorageExportPage,
+  operatorPage,
+} from "../src/html.ts";
 import type { OperatorSummary } from "../src/operator.ts";
 
 const user: SessionUser = {
@@ -169,11 +175,36 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
   assert.match(storage, /12,345/);
   assert.match(storage, /67,890/);
   assert.match(storage, /Private beta · no public allowance/);
-  assert.match(storage, /Export and bring-your-own-bucket migration are not shipped yet/);
+  assert.match(storage, /Create read-only export/);
+  assert.match(storage, /seven-day read-only export/);
+  assert.match(storage, /Live bring-your-own-bucket migration is\s+still planned/);
   assert.doesNotMatch(storage, /secret|access key/i);
 
   assert.equal(consoleView("installations"), "installations");
   assert.equal(consoleView("unknown"), "overview");
+});
+
+Deno.test("read-only export page makes expiry and one-time acknowledgement explicit", () => {
+  const page = managedStorageExportPage(user, {
+    handoffId: "export_12345678",
+    fleetId: "fleet_12345678",
+    bucket: "cells-fleet-12345678",
+    endpoint: "https://example.r2.cloudflarestorage.com",
+    region: "auto",
+    accessKeyId: "temporary-access",
+    secretAccessKey: "temporary-secret",
+    sessionToken: "temporary-session",
+    expiresAt: Date.UTC(2026, 6, 31, 12),
+  });
+  assert.match(page, /STORAGE · READ-ONLY EXPORT/);
+  assert.match(page, /cannot write, delete, or change the fleet/);
+  assert.match(page, /AWS_ACCESS_KEY_ID=&#039;temporary-access&#039;/);
+  assert.match(page, /AWS_SECRET_ACCESS_KEY=&#039;temporary-secret&#039;/);
+  assert.match(page, /AWS_SESSION_TOKEN=&#039;temporary-session&#039;/);
+  assert.match(page, /AWS_DEFAULT_REGION=&#039;auto&#039;/);
+  assert.match(page, /action="\/control\/storage\/export\/ack"/);
+  assert.match(page, /After you acknowledge it, CMCP erases its staged copy/);
+  assert.match(page, /soft provisioning suspension does not stop celld writers/i);
 });
 
 Deno.test("installation controls state the shared-credential blast radius", () => {
