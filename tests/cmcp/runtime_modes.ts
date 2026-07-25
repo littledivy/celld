@@ -2917,7 +2917,7 @@ async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
   }
 }
 
-async function lazyActiveNodeSelfFencesOnLeaseFailure(): Promise<void> {
+async function lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes(): Promise<void> {
   const source = `
     export class TestObject {
       fetch() { return new Response("active"); }
@@ -2927,80 +2927,157 @@ async function lazyActiveNodeSelfFencesOnLeaseFailure(): Promise<void> {
         return env.OBJECT.getByName("active").fetch(request);
       }
     };`;
-  const bucket = managedBucket(source, {
-    doClasses: ["TestObject"],
-    sqliteClasses: ["TestObject"],
-    rawMetadata: {
-      bindings: [{
-        type: "durable_object_namespace",
-        name: "OBJECT",
-        class_name: "TestObject",
-      }],
-    },
-  });
-  const control = localServer(() => new Response(null, { status: 503 }));
-  const configDirectory = await Deno.makeTempDir({
-    prefix: "cells-lazy-fence-config-",
-  });
-  const runtimeDirectory = await Deno.makeTempDir({
-    prefix: "cells-lazy-fence-runtime-",
-  });
-  await Deno.writeTextFile(
-    `${configDirectory}/cloud.json`,
-    JSON.stringify({
-      version: 1,
-      installation_id: "inst_lazy_fence",
-      installation_token: "installation-secret",
-      fleet_id: "fleet-lazy-fence",
-      environment_id: "environment-lazy-fence",
-      control_url: origin(control),
-      environment: "prod",
-      script_name: "hello",
-      storage: {
-        bucket: "managed-test",
-        endpoint: origin(bucket.server),
-        region: "auto",
-        access_key_id: "managed-access",
-        secret_access_key: "managed-secret",
+  for (
+    const mode of [
+      { name: "standalone", managed: false, controlAvailable: false },
+      { name: "managed-online", managed: true, controlAvailable: true },
+      { name: "managed-offline", managed: true, controlAvailable: false },
+    ]
+  ) {
+    const bucket = managedBucket(source, {
+      doClasses: ["TestObject"],
+      sqliteClasses: ["TestObject"],
+      rawMetadata: {
+        bindings: [{
+          type: "durable_object_namespace",
+          name: "OBJECT",
+          class_name: "TestObject",
+        }],
       },
-    }),
-  );
-  const existingPorts = await listeningDemoPorts();
-  const child = new Deno.Command(binary, {
-    env: {
-      CELLD_CONFIG_DIR: configDirectory,
-      TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: "true",
-      CELLS_WORKERS: "1",
-      CELLS_TTL_MS: "1000",
-      CELLS_IDLE_EVICT_S: "60",
-      CELLS_LEASE_LINGER_MS: "0",
-      CELLS_LAZY_NODE_LEASE: "on",
-      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
-      AWS_EC2_METADATA_DISABLED: "true",
-      RUST_LOG: "error",
-    },
-    stdout: "null",
-    stderr: "null",
-  }).spawn();
-  try {
-    const port = await waitForNewDemoPort(existingPorts);
-    const response = await fetch(`http://127.0.0.1:${port}/`);
-    assert.equal(await response.text(), "active");
-    bucket.setNodeLeaseWritesAvailable(false);
-    const status = await waitForExit(child, 5_000);
-    assert.equal(status.success, false);
-    assert.equal(
-      status.code,
-      3,
-      "an active owner must self-fence when its node lease cannot renew",
-    );
-  } finally {
-    await stop(
-      [child],
-      [control, bucket.server],
-      [configDirectory, runtimeDirectory],
-    );
+    });
+    let controlRequests = 0;
+    let presenceConnected = false;
+    const control = localServer((request) => {
+      controlRequests++;
+      const url = new URL(request.url);
+      if (
+        mode.controlAvailable &&
+        url.pathname === "/api/agent/presence" &&
+        request.headers.get("Upgrade")?.toLowerCase() === "websocket"
+      ) {
+        assert.equal(
+          request.headers.get("Authorization"),
+          "Bearer installation-secret",
+        );
+        const { socket, response } = Deno.upgradeWebSocket(request);
+        socket.onopen = () => {
+          presenceConnected = true;
+        };
+        socket.onmessage = () => {};
+        return response;
+      }
+      if (
+        mode.controlAvailable &&
+        url.pathname === "/api/agent/commands/next" &&
+        request.method === "POST"
+      ) {
+        return new Response(null, { status: 204 });
+      }
+      return new Response(null, { status: 503 });
+    });
+    const configDirectory = await Deno.makeTempDir({
+      prefix: `cells-lazy-fence-${mode.name}-config-`,
+    });
+    const runtimeDirectory = await Deno.makeTempDir({
+      prefix: `cells-lazy-fence-${mode.name}-runtime-`,
+    });
+    if (mode.managed) {
+      await Deno.writeTextFile(
+        `${configDirectory}/cloud.json`,
+        JSON.stringify({
+          version: 1,
+          installation_id: `inst_lazy_fence_${mode.name.replace("-", "_")}`,
+          installation_token: "installation-secret",
+          fleet_id: `fleet-lazy-fence-${mode.name}`,
+          environment_id: `environment-lazy-fence-${mode.name}`,
+          control_url: origin(control),
+          environment: "prod",
+          script_name: "hello",
+          storage: {
+            bucket: "managed-test",
+            endpoint: origin(bucket.server),
+            region: "auto",
+            access_key_id: "managed-access",
+            secret_access_key: "managed-secret",
+          },
+        }),
+      );
+    }
+    const existingPorts = await listeningDemoPorts();
+    const standalonePort = availableLoopbackPort();
+    const child = new Deno.Command(binary, {
+      args: mode.managed ? [] : [
+        "--no-control-plane",
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--script",
+        "hello",
+        "--listen",
+        `127.0.0.1:${standalonePort}`,
+      ],
+      env: {
+        CELLD_CONFIG_DIR: configDirectory,
+        TMPDIR: runtimeDirectory,
+        LITESTREAM_BIN: "true",
+        CELLS_NODE: `lazy-fence-${mode.name}`,
+        CELLS_WORKERS: "1",
+        CELLS_TTL_MS: "1000",
+        CELLS_IDLE_EVICT_S: "60",
+        CELLS_LEASE_LINGER_MS: "0",
+        CELLS_LAZY_NODE_LEASE: "on",
+        CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+        AWS_ACCESS_KEY_ID: "standalone-access",
+        AWS_SECRET_ACCESS_KEY: "standalone-secret",
+        AWS_REGION: "auto",
+        AWS_EC2_METADATA_DISABLED: "true",
+        RUST_LOG: "error",
+      },
+      stdout: "null",
+      stderr: "piped",
+    }).spawn();
+    try {
+      const port = mode.managed ? await waitForNewDemoPort(existingPorts) : standalonePort;
+      await waitForBody(port, "active");
+      if (mode.controlAvailable) {
+        const presenceDeadline = Date.now() + 5_000;
+        while (!presenceConnected && Date.now() < presenceDeadline) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        assert.equal(
+          presenceConnected,
+          true,
+          "managed-online must connect to CMCP before the bucket failure",
+        );
+      } else if (mode.managed) {
+        assert.ok(
+          controlRequests > 0,
+          "managed-offline must attempt CMCP before the bucket failure",
+        );
+      } else {
+        assert.equal(
+          controlRequests,
+          0,
+          "standalone must not contact CMCP before the bucket failure",
+        );
+      }
+      bucket.setNodeLeaseWritesAvailable(false);
+      const status = await waitForExit(child, 8_000);
+      const errors = await new Response(child.stderr).text();
+      assert.equal(status.success, false, `${mode.name} stayed live:\n${errors}`);
+      assert.equal(
+        status.code,
+        3,
+        `${mode.name} must self-fence identically when its authoritative node lease cannot renew:\n${errors}`,
+      );
+    } finally {
+      await stop(
+        [child],
+        [control, bucket.server],
+        [configDirectory, runtimeDirectory],
+      );
+    }
   }
 }
 
@@ -3018,5 +3095,5 @@ await twoBareManagedNodesProxyAndFailOver();
 await liveOwnerRoutingDoesNotCauseTakeover();
 await lazyShadowOnlyObservesRelease();
 await lazyIdleNodeStopsAuthoritativeLeaseWrites();
-await lazyActiveNodeSelfFencesOnLeaseFailure();
+await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes();
 console.log("CMCP/standalone runtime mode matrix passed");

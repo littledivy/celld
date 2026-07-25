@@ -104,9 +104,12 @@ by destroying availability.
    thresholds. The exact-allowlisted operator view exposes those alerts and
    the delayed cohort metrics. Acknowledgement is same-origin, replay-safe,
    audited, and has no credential, bucket, ownership, or serving side effect.
-   Private-beta escalation is manual incident review against provider
-   analytics/billing; deterministic suspension remains intentionally
-   unimplemented until its policy and read/export behavior are settled.
+   Private-beta escalation remains a manual incident review against provider
+   analytics/billing. An operator may apply the deployed replay-safe soft
+   provisioning hold. Fleet-wide credential containment is a separate,
+   human-confirmed operation with deterministic per-target retry and a
+   read-only export prerequisite; delayed Analytics never triggers either
+   action automatically.
 6. Put an explicit global cohort/exposure ceiling around the beta. This is now
    implemented as an atomic D1 admission table, initially capped at 25 fleets
    before fleet or bucket creation. It bounds cohort size, not adversarial
@@ -134,7 +137,9 @@ system:
    from the open queue. It changes no fleet, bucket, credential, lease, or
    serving state.
 4. Suspicious or repeated windows are escalated as a manual incident while the
-   cohort remains allowlisted. The operator does not improvise an automated
-   revoke from this screen. Any future suspension must first define
-   deterministic triggers, provider-revocation failure behavior, and a tested
-   read/export path.
+   cohort remains allowlisted. The operator may apply the separate soft
+   provisioning hold after reviewing provider evidence. Hard containment
+   requires its own typed fleet and credential-count confirmation,
+   deterministic retry ledger, and acknowledged read-only export unless a
+   confirmed security incident explicitly overrides recovery. No alert or
+   acknowledgement invokes either action automatically.

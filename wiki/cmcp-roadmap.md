@@ -593,6 +593,10 @@ Turn the architectural boundary into an executable contract.
     to restore from mock S3 and return `5`. This proves same-host
     process-kill recovery plus settled host-loss recovery, not machine-loss
     RPO zero.
+  - [x] With experimental lazy leases enabled, an active owner now loses
+    authoritative node-lease renewal in standalone, managed-online, and
+    managed-offline modes. Every real process self-fences with exit code `3`;
+    CMCP connectivity cannot preserve authority or change the failure result.
 - [ ] Run the same ownership, fencing, alarms, replication, crash recovery,
   WebSocket, and Workerd-derived compatibility suites against both storage
   origins.
@@ -938,8 +942,10 @@ advances the cell from `1` to `2`, proving the new epoch restores the replicated
 SQLite state. In-flight request, pending-alarm, and hibernatable-WebSocket
 cases continue renewing until their pin is gone. Once idle and released, lease
 storage failure does not stop stateless serving; while a cell is owned, the
-same failure self-fences the process with exit code 3. This is necessary but
-not sufficient to enable the mode by default.
+same failure self-fences the process with exit code 3. The process-level gate
+now proves that identical fence in standalone, managed-online, and
+managed-offline modes, so CMCP availability cannot weaken or strengthen bucket
+authority. This is necessary but not sufficient to enable the mode by default.
 
 The private deterministic gate supplements that process evidence with ten
 committed decision cases, 300,000 arbitrary decision snapshots, and 300,000
@@ -1023,7 +1029,7 @@ Open managed provisioning beyond an allowlist with a quantified maximum loss.
     is deliberate human incident review against provider analytics/billing.
     It is not automatic suspension, credential revocation, or storage-path
     authority; repeated source windows create new visible alerts.
-  - [ ] Define deterministic soft suspension and credential-revocation policy.
+  - [x] Define deterministic soft suspension and credential-revocation policy.
     No asynchronous policy may be described as a hard request rate limit.
     - [x] Implement an operator-only, replay-safe soft provisioning hold.
       Same-origin requests require an exact fleet confirmation and fixed reason;
