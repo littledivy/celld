@@ -14,16 +14,23 @@ use aws_sdk_s3::Client;
 use fs2::FileExt;
 use rusqlite::Connection;
 use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{mpsc, Mutex};
+use std::thread;
 use std::time::Duration;
+#[cfg(not(target_os = "linux"))]
+use std::time::Instant;
 use tracing::{info, warn};
 
 const RUNTIME_LOCK: &str = ".celld-runtime.lock";
+const SUPERVISOR_ARGUMENT: &str = "__litestream-supervisor";
 
 pub struct NodeRepl {
     watch: PathBuf,
-    child: Option<Child>,
+    child: Mutex<Option<Child>>,
+    supervisor_stdin: Option<ChildStdin>,
     _runtime_lock: File,
 }
 
@@ -182,17 +189,13 @@ dbs:
                 watch.display(),
             ),
         )?;
-        let mut command = Command::new(litestream);
-        command
-            .args(["replicate", "-config"])
-            .arg(&cfg)
-            .env("AWS_REGION", region);
-        apply_credentials(&mut command, credentials);
-        let child = command.spawn()?;
+        let (child, supervisor_stdin) =
+            spawn_replicator(litestream, &cfg, &watch, region, credentials)?;
         info!(watch = %watch.display(), "node litestream watching");
         Ok(NodeRepl {
             watch,
-            child: Some(child),
+            child: Mutex::new(Some(child)),
+            supervisor_stdin,
             _runtime_lock: runtime_lock,
         })
     }
@@ -203,6 +206,18 @@ dbs:
             .join("ltx")
             .join(format!("e{epoch}"))
             .join("db.sqlite")
+    }
+
+    /// Poll the node-level replicator without blocking. A returned status is
+    /// terminal: directory-watch replication is expected to live as long as
+    /// celld, so the runtime must stop serving rather than silently extend its
+    /// host-loss durability window.
+    pub fn process_status(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let mut child = self.child.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match child.as_mut() {
+            Some(child) => child.try_wait(),
+            None => Ok(None),
+        }
     }
 
     /// Find the newest prior epoch left by a dead process on this host.
@@ -425,11 +440,157 @@ fn apply_credentials(command: &mut Command, credentials: Option<&StorageCredenti
     }
 }
 
+#[cfg(target_os = "linux")]
+fn spawn_replicator(
+    litestream: &str,
+    cfg: &std::path::Path,
+    _watch: &std::path::Path,
+    region: &str,
+    credentials: Option<&StorageCredentials>,
+) -> anyhow::Result<(Child, Option<ChildStdin>)> {
+    use anyhow::Context;
+    use std::os::unix::process::CommandExt;
+
+    let parent = unsafe { libc::getpid() };
+    let mut command = Command::new(litestream);
+    command
+        .args(["replicate", "-config"])
+        .arg(cfg)
+        .env("AWS_REGION", region);
+    apply_credentials(&mut command, credentials);
+    // SAFETY: this closure runs after fork and before exec. It invokes only
+    // libc syscalls and constructs an io::Error on the immediate failure path.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // Close the fork-to-prctl race: if celld died before the kernel
+            // installed the signal, terminate before exec instead.
+            if libc::getppid() != parent {
+                libc::raise(libc::SIGKILL);
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().context("litestream failed to start")?;
+    Ok((child, None))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn_replicator(
+    litestream: &str,
+    cfg: &std::path::Path,
+    watch: &std::path::Path,
+    region: &str,
+    credentials: Option<&StorageCredentials>,
+) -> anyhow::Result<(Child, Option<ChildStdin>)> {
+    let supervisor_ready = watch.join(".litestream-supervisor-ready");
+    let _ = std::fs::remove_file(&supervisor_ready);
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .arg(SUPERVISOR_ARGUMENT)
+        .arg(&supervisor_ready)
+        .arg(litestream)
+        .args(["replicate", "-config"])
+        .arg(cfg)
+        .env("AWS_REGION", region)
+        .stdin(Stdio::piped());
+    apply_credentials(&mut command, credentials);
+    let mut child = command.spawn()?;
+    let supervisor_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("litestream supervisor stdin was not piped"))?;
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if supervisor_ready.is_file() {
+            std::fs::remove_file(&supervisor_ready)?;
+            break;
+        }
+        if let Some(status) = child.try_wait()? {
+            anyhow::bail!("litestream supervisor exited before startup completed: {status}");
+        }
+        if Instant::now() >= ready_deadline {
+            drop(supervisor_stdin);
+            let _ = child.wait();
+            anyhow::bail!("litestream supervisor did not report startup within 5s");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok((child, Some(supervisor_stdin)))
+}
+
 impl Drop for NodeRepl {
     fn drop(&mut self) {
-        if let Some(mut ch) = self.child.take() {
-            let _ = ch.kill();
+        // On platforms without a parent-death signal, closing the keepalive
+        // pipe asks the supervisor to kill and reap Litestream. Linux launches
+        // Litestream directly with PR_SET_PDEATHSIG instead.
+        let supervised = self.supervisor_stdin.take().is_some();
+        let child = self
+            .child
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(mut ch) = child.take() {
+            if !supervised {
+                let _ = ch.kill();
+            }
+            let _ = ch.wait();
         }
+    }
+}
+
+pub fn is_litestream_supervisor_invocation() -> bool {
+    std::env::args().nth(1).as_deref() == Some(SUPERVISOR_ARGUMENT)
+}
+
+pub fn run_litestream_supervisor() -> anyhow::Result<()> {
+    let mut arguments = std::env::args_os().skip(2);
+    let ready_path = arguments
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("litestream supervisor omitted the readiness path"))?;
+    let litestream = arguments
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("litestream supervisor omitted the executable"))?;
+    let mut child = Command::new(litestream)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .spawn()?;
+    if let Err(error) = std::fs::write(&ready_path, b"ready\n") {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error.into());
+    }
+
+    let (keepalive_closed_tx, keepalive_closed_rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut buffer = [0_u8; 64];
+        loop {
+            match stdin.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        let _ = keepalive_closed_tx.send(());
+    });
+
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if status.success() {
+                return Ok(());
+            }
+            anyhow::bail!("litestream exited with {status}");
+        }
+        match keepalive_closed_rx.try_recv() {
+            Ok(()) | Err(mpsc::TryRecvError::Disconnected) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(());
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -511,7 +672,8 @@ mod tests {
         let live_lock = lock_runtime(&live);
         let repl = NodeRepl {
             watch: current,
-            child: None,
+            child: Mutex::new(None),
+            supervisor_stdin: None,
             _runtime_lock: current_lock,
         };
 

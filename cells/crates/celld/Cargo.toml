@@ -44,3 +44,6 @@ rand = "0.8"
 fs2 = "0.4"
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

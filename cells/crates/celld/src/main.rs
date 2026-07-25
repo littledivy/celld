@@ -1758,6 +1758,9 @@ async fn run_ws_closed(
 }
 
 fn main() -> anyhow::Result<()> {
+    if replication::is_litestream_supervisor_invocation() {
+        return replication::run_litestream_supervisor();
+    }
     // Configurable worker-thread count so the thread-local-pool model can be
     // swept (CELLS_TOKIO_THREADS); defaults to tokio's num_cpus.
     let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -1906,6 +1909,31 @@ async fn async_main() -> anyhow::Result<()> {
         &region,
         storage_credentials.as_ref(),
     )?);
+    let repl_health = Arc::downgrade(&repl);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            tick.tick().await;
+            let Some(repl) = repl_health.upgrade() else {
+                return;
+            };
+            match repl.process_status() {
+                Ok(None) => {}
+                Ok(Some(status)) => {
+                    eprintln!(
+                        "SELF-FENCE: replication process exited unexpectedly: {status}"
+                    );
+                    std::process::exit(3);
+                }
+                Err(source) => {
+                    eprintln!(
+                        "SELF-FENCE: replication process health check failed: {source}"
+                    );
+                    std::process::exit(3);
+                }
+            }
+        }
+    });
     let bindings = worker_do_bindings(&manifest);
     let r2_bindings = worker_r2_bindings(&manifest);
     let ai_binding = worker_ai_binding(&manifest)
