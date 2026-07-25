@@ -3199,3 +3199,23 @@
   Phase 2 entry gate. Trusted base named: the fail-closed hibernate hook
   and claim-then-run; everything else fails toward lateness, never a wrong
   fire.
+- 2026-07-24 (Alarm-wake simulation, Phase 2 gate passed) Extended p0f with
+  the full [[alarms]] lifecycle and ran 100,000 adversarial schedules
+  (30M steps) to zero violations; teeth builds (v1 ordering, hint severed
+  from truth, eager entry deletion) each fail within 300 seeds. The
+  simulator changed the design four times before any runtime code: the wake
+  entry now commits with truth replication (arm-durable implies
+  entry-exists — hibernate-only entries leave self-fenced owners' alarms
+  uncovered); the waker never deletes entries (deletion on hint is a
+  liveness hole; only completed activation or durable consume deletes);
+  eviction re-checks cell activity after the wake-entry PUT round trip (an
+  alarm firing inside the window plus eviction produces a stale-truth
+  refire — seed 14641); and lease liveness is judged by observed renewal
+  (etag unmoved for TTL = dead), bounding alarm lateness to O(TTL) instead
+  of O(clock skew). Also invariant-backed: every wake re-acquires at
+  epoch+1, and the hibernate sync-wait flushes pending consumes before
+  release. Measured in sim: at-least-once refires occur only inside RPO
+  windows; early firing is bounded by skew and never created by it.
+  [[alarms]] decisions 1 and the trusted-base statement amended; new
+  decision 9 (renewal-observed liveness). Next: Phase 1 runtime code in an
+  isolated worktree.

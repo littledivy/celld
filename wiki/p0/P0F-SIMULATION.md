@@ -216,3 +216,67 @@ cargo run --release -- 400000 5 300     # the 120M-step run
 
 A violation prints its seed; re-running that seed reproduces it exactly.
 
+
+
+## 2026-07-24 — alarm wake for hibernated cells (wiki/alarms.md Phase 2 gate)
+
+The "no hibernation, no alarms" limitation above is closed. The simulator now
+models the full [[alarms]] lifecycle: alarm truth in the cell's replicated
+storage (commit-lagged; a hard kill inside the lag loses the write — the
+declared RPO window), wake entries, fail-closed hibernation, tier-2 heap
+self-wake, tier-3 wakers running on EVERY node with no waker lease (the
+worst case decision 4 permits), crash / clean-shutdown (deploys) / restart
+with boot scan, demand-gated activation, and DO's 6-counted-retry
+abandonment. Sticky and lazy linger alternate by seed; a third of schedules
+run with zero background demand so liveness has to come from the wake
+machinery alone.
+
+New invariants: **I4'** — no (gen, attempt) runs twice and no alarm reruns
+after its success is durable in the current lineage; **I5** — a claim never
+happens before the due time by the claimant's clock (a backward step after
+the decision cannot un-make it); **I6** — at quiescence every durable armed
+alarm has fired, been abandoned, or is a declared crash-window orphan;
+**I7** — a durable armed alarm is always held by a live node or covered by a
+wake entry.
+
+**Result: 100,000 adversarial schedules x 300 steps (30M steps), zero
+violations.** 165,327 handler firings, 6,202 legal at-least-once refires
+(all inside RPO windows), 72 abandonment paths, zero crash orphans, zero
+advisory-presence authority divergence. Max true-time-early fire 24.6 s
+against max clock skew 31.3 s — skew shifts firings, never creates them.
+
+Teeth: `--features v1_alarm` (run-then-reconcile), `no_entry_with_truth`
+(hint severed from truth durability), and `eager_entry_delete` (waker
+deletes before the wake completes) each produce violations within 300 seeds.
+
+**Design findings — the simulator changed the design four times before any
+runtime code exists:**
+
+1. **The wake entry must commit with the truth replication itself** (arm
+   durable ⟹ entry exists). Writing entries only at hibernate/drain leaves a
+   self-fenced resident owner's alarm permanently uncovered (found at seed 4
+   of the first run). This replaces the sweep-flush; the hibernate-time PUT
+   remains as belt-and-braces.
+2. **The waker never deletes entries** — deletion on hint is a liveness hole
+   when the activation attempt fails. Entries are consumed by completed
+   activation or durable consume only; stale entries cost one spurious wake.
+3. **Eviction must re-check cell activity AFTER the wake-entry PUT round
+   trip** (seed 14641): the alarm can start firing inside the PUT window,
+   and completing eviction anyway hibernates a mid-handler cell, whose
+   re-wake restores stale truth and refires after the consume lands. For
+   celld: `begin_close()` re-verified after the entry write, before
+   `registry.remove`.
+4. **Lease liveness must be judged by observed renewal, not claimed
+   expiry**: a fast-clocked node writes a lease expiring far in everyone's
+   future, dies, and defers takeover by its skew. Rule: if the same etag has
+   not moved for a full TTL on the observer's monotonic clock, the owner is
+   dead. Bounds alarm lateness to O(TTL) instead of O(skew); belongs in
+   `acquire_cell` and the waker.
+
+Also confirmed load-bearing: every wake re-acquires at epoch+1 (a same-epoch
+restore lets a superseded lineage's late replication land in the new one),
+and the hibernate sync-wait makes pending consumes durable before release —
+both already celld behavior, now invariant-backed.
+
+Reproduce: `P0F_TRACE=1 cargo run --release -- 1 5 300 <seed>` traces one
+seed's full alarm lifecycle.

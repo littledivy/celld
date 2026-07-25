@@ -249,17 +249,23 @@ triggers (separate feature, [[runtime-choice]] scope line).
 
 ## Pre-implementation decisions (defaults adopted 2026-07-24)
 
-The trusted base — the only code that must be perfect — is the fail-closed
-hibernate hook (entry durable before eviction) and the claim-then-run check.
-Every decision below is arranged so that anything else failing degrades to
-lateness or a wasted wake, never a wrong fire.
+The trusted base — the only code that must be perfect — is the
+entry-commits-with-truth coupling in the replication path, the eviction
+sweep's activity re-check AFTER the wake-entry PUT returns (the alarm can
+start firing inside that window — p0f seed 14641), and the claim-then-run
+check. Every decision below is arranged so that anything else failing
+degrades to lateness or a wasted wake, never a wrong fire.
 
-1. **Entry lifecycle: consumed by whoever processes it.** Tier-2 heap wakes
-   delete the key they wrote; the waker deletes every entry it processes,
-   including wakes that find nothing due. Request-woken cells that re-arm
-   leave garbage entries costing one spurious wake each — accepted. Entry
-   schema is `due_ms` only: retry state is truth-side, and an epoch field
-   would be untrustworthy by the time the waker read it.
+1. **Entry lifecycle (amended by simulation, 2026-07-24): the entry
+   commits with the truth replication itself, and only completed activation
+   or durable consume deletes it.** Arm-durable ⟹ entry-exists — writing
+   entries only at hibernate leaves a self-fenced owner's alarm uncovered,
+   and letting the waker delete on hint is a liveness hole when its
+   activation attempt fails (both found and teeth-verified in p0f). The
+   hibernate-time fail-closed PUT stays as belt-and-braces. Stale entries
+   cost one spurious wake each — accepted. Entry schema is `due_ms` only:
+   retry state is truth-side, and an epoch field would be untrustworthy by
+   the time the waker read it.
 2. **Clock skew: a documented tolerance, not an assumption.** Wake timing
    may be sloppy (early wake is legal). "Never fires early" holds within
    cross-node NTP skew — alarms are inherently wall-clock; this does not
@@ -289,10 +295,16 @@ lateness or a wasted wake, never a wrong fire.
    lesson). Hints flush at replication cadence so the hint-loss window
    collapses into the same RPO window. Goes in [[spec-sheet]] when
    published; users must not discover it.
-8. **Simulation first.** The p0f extension (hibernate/wake/entry/waker
-   states) is an entry gate for Phase 2 code, not Phase 3 work — the entry-
-   lifecycle races in decision 1 are exactly what adversarial schedules are
-   for, and every other subsystem earned its confidence this way.
+8. **Simulation first — done 2026-07-24.** The p0f extension ran 100k
+   adversarial schedules / 30M steps clean and changed this design four
+   times before any runtime code existed (entry-with-truth commit, no waker
+   deletion, post-PUT eviction re-check, renewal-observed lease liveness).
+   Full results in [[p0/P0F-SIMULATION]].
+9. **Lease liveness is judged by observed renewal, not claimed expiry**
+   (found by simulation): a fast-clocked node's lease expiry defers takeover
+   by its skew after it dies. Rule: an etag unmoved for a full TTL on the
+   observer's monotonic clock means the owner is dead. Bounds alarm lateness
+   to O(TTL) instead of O(skew); applies to `acquire_cell` and the waker.
 
 ## Engineering roadmap
 
