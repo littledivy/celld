@@ -1867,6 +1867,7 @@ async fn async_main() -> anyhow::Result<()> {
     let listen = bound.listen.to_string();
     let advertise = bound.advertise.to_string();
     let listener = bound.listener;
+    println!("Reserved listener {listen} (serving begins after a deployment is loaded).");
 
     let installation_storage = if settings.control_plane {
         let requested_byo = settings

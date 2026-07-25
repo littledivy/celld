@@ -842,6 +842,10 @@ pub async fn wait_for_initial_deployment(s3: &S3Client, bucket: &str) -> anyhow:
         .timeout(Duration::from_secs(30))
         .build()?;
     println!("Waiting for the first Managed Control Plane deployment...");
+    println!(
+        "Deploy from {}/control; this process will start automatically.",
+        config.control_url.trim_end_matches('/')
+    );
     loop {
         if let Some(script_name) = discover_single_deployment(s3, bucket).await? {
             persist_script_name(script_name.clone()).await?;
