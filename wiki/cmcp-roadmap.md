@@ -1101,8 +1101,16 @@ the production ownership model.
 Local evidence for the corrected candidate is 46 public tests with one known
 ignore, strict workspace Clippy, 210 private runtime tests with two known
 ignores, and both the default and `CELLS_NO_INLINE=1` real-process matrices.
-The release remains gated on the exact-SHA private workflow; no performance
-result changes CMCP's advisory-only role or bucket authority.
+Trusted run
+[30149867285](https://github.com/denoland/celld.dev/actions/runs/30149867285)
+then passed the exact public SHA: 56 ordinary and 21 privileged Worker tests,
+the installer/publisher matrices, the three-mode process matrix, real
+Litestream faults, four lazy-corpus tests, and 300,000 ownership schedules,
+300,000 lazy snapshots, and 300,000 lazy transitions with zero violations. All
+four native artifacts built, their published hashes were independently
+verified, and `edge` advanced to
+`8db972e0f386f0134df779ba9ae4191a4b7a8d44`. No performance result changes
+CMCP's advisory-only role or bucket authority.
 
 ## Milestone 7 — bounded free managed storage
 

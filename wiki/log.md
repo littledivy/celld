@@ -2975,5 +2975,13 @@
   node-identity hazard. Local public/private tests, strict Clippy, and default
   plus `CELLS_NO_INLINE=1` real-process matrices pass. Forced hidden run
   [30148817388](https://github.com/denoland/celld.dev/actions/runs/30148817388)
-  passed private `31f4ea4` against `489192e`; the corrected exact-SHA release
-  gate remains pending.
+  passed private `31f4ea4` against `489192e`. Trusted run
+  [30149867285](https://github.com/denoland/celld.dev/actions/runs/30149867285)
+  then passed private `c322e9a` against corrected public
+  `8db972e0f386f0134df779ba9ae4191a4b7a8d44`: 56 ordinary and 21 privileged
+  Worker tests, installer/publisher matrices, 46 public tests with one ignore,
+  210 private runtime tests with two ignores, three runtime modes, real
+  Litestream faults, four lazy-corpus tests, and 300,000 ownership schedules,
+  snapshots, and transitions with zero violations. All four native artifacts
+  built, their published hashes were independently verified, and `edge`
+  advanced to the exact public SHA.
