@@ -9,7 +9,9 @@
 import assert from "node:assert/strict";
 import puppeteer from "npm:puppeteer-core@23";
 
-const WIDTH = 390;
+// 390 = common iPhone; 320 = the narrowest phone still in circulation, where
+// labels and price lines break first.
+const WIDTHS = [390, 320];
 const root = decodeURIComponent(new URL("..", import.meta.url).pathname);
 
 function chromePath(): string {
@@ -32,7 +34,7 @@ function chromePath(): string {
   );
 }
 
-Deno.test("landing page holds its mobile layout at 390px", async () => {
+Deno.test("landing page holds its mobile layout at phone widths", async () => {
   const build = await new Deno.Command("deno", {
     args: ["task", "build"],
     cwd: `${root}landing`,
@@ -70,22 +72,23 @@ Deno.test("landing page holds its mobile layout at 390px", async () => {
   });
   try {
     const page = await browser.newPage();
-    await page.setViewport({ width: WIDTH, height: 844 });
-    await page.goto(origin, { waitUntil: "networkidle0" });
+    for (const WIDTH of WIDTHS) {
+      await page.setViewport({ width: WIDTH, height: 844 });
+      await page.goto(origin, { waitUntil: "networkidle0" });
 
-    // 1. Nothing forces the page wider than the phone.
-    const docWidth = await page.evaluate(
-      "document.documentElement.scrollWidth",
-    ) as number;
-    assert.ok(
-      docWidth <= WIDTH,
-      `page is ${docWidth}px wide at a ${WIDTH}px viewport`,
-    );
+      // 1. Nothing forces the page wider than the phone.
+      const docWidth = await page.evaluate(
+        "document.documentElement.scrollWidth",
+      ) as number;
+      assert.ok(
+        docWidth <= WIDTH,
+        `page is ${docWidth}px wide at a ${WIDTH}px viewport`,
+      );
 
-    // 2. No real horizontal scroll containers, and nothing protruding past
-    //    the viewport edges. (Raw scrollWidth comparisons would false-flag
-    //    the full-bleed cards' negative margins.)
-    const bad = await page.evaluate(`
+      // 2. No real horizontal scroll containers, and nothing protruding past
+      //    the viewport edges. (Raw scrollWidth comparisons would false-flag
+      //    the full-bleed cards' negative margins.)
+      const bad = await page.evaluate(`
       [...document.querySelectorAll("*")].flatMap((el) => {
         const name = el.tagName + "." + [...el.classList].join(".");
         const out = [];
@@ -101,21 +104,21 @@ Deno.test("landing page holds its mobile layout at 390px", async () => {
         return out;
       }).slice(0, 8)
     `) as string[];
-    assert.deepEqual(
-      bad,
-      [],
-      `mobile layout violations at ${WIDTH}px: ${bad.join("; ")}`,
-    );
+      assert.deepEqual(
+        bad,
+        [],
+        `mobile layout violations at ${WIDTH}px: ${bad.join("; ")}`,
+      );
 
-    // 3. The cost chart renders inside the viewport…
-    const chartWidth = await page.evaluate(`
+      // 3. The cost chart renders inside the viewport…
+      const chartWidth = await page.evaluate(`
       document.querySelector(".dchart svg").getBoundingClientRect().width
     `) as number;
-    assert.ok(chartWidth <= WIDTH, `chart svg is ${chartWidth}px wide`);
+      assert.ok(chartWidth <= WIDTH, `chart svg is ${chartWidth}px wide`);
 
-    // 4. …and its card is full-bleed (the gutters are reclaimed on phones).
-    for (const selector of [".dchart", ".sch", ".dossier"]) {
-      const card = await page.evaluate(`
+      // 4. …and its card is full-bleed (the gutters are reclaimed on phones).
+      for (const selector of [".dchart", ".sch", ".dossier"]) {
+        const card = await page.evaluate(`
         (() => {
           const el = document.querySelector(${JSON.stringify(selector)});
           el.scrollIntoView();
@@ -123,15 +126,15 @@ Deno.test("landing page holds its mobile layout at 390px", async () => {
           return { left: r.left, right: r.right };
         })()
       `) as { left: number; right: number };
-      assert.ok(
-        card.left <= 1 && card.right >= WIDTH - 1,
-        `${selector} is not full-bleed: [${card.left}, ${card.right}]`,
-      );
-    }
+        assert.ok(
+          card.left <= 1 && card.right >= WIDTH - 1,
+          `${selector} is not full-bleed: [${card.left}, ${card.right}]`,
+        );
+      }
 
-    // 5. Tapping the worst-placed dot yields a tooltip fully inside the
-    //    viewport (the clamping that regressed twice while hand-built).
-    const tip = await page.evaluate(`
+      // 5. Tapping the worst-placed dot yields a tooltip fully inside the
+      //    viewport (the clamping that regressed twice while hand-built).
+      const tip = await page.evaluate(`
       (() => {
         document.querySelector(".dchart").scrollIntoView();
         const dots = [...document.querySelectorAll(".dot-cells, .dot-do")];
@@ -142,11 +145,12 @@ Deno.test("landing page holds its mobile layout at 390px", async () => {
         return { hidden: el.hidden, left: r.left, right: r.right, top: r.top };
       })()
     `) as { hidden: boolean; left: number; right: number; top: number };
-    assert.equal(tip.hidden, false, "tooltip did not open");
-    assert.ok(
-      tip.left >= 0 && tip.right <= WIDTH && tip.top >= 0,
-      `tooltip escapes the viewport: [${tip.left}, ${tip.right}, ${tip.top}]`,
-    );
+      assert.equal(tip.hidden, false, "tooltip did not open");
+      assert.ok(
+        tip.left >= 0 && tip.right <= WIDTH && tip.top >= 0,
+        `tooltip escapes the viewport: [${tip.left}, ${tip.right}, ${tip.top}]`,
+      );
+    }
   } finally {
     await browser.close();
     await server.shutdown();

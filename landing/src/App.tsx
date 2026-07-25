@@ -642,7 +642,7 @@ export default function App() {
                 <a className={`exhibit ${e.cls}`} key={e.tag} href={e.href} target="_blank"
                   rel="noreferrer">
                   <span className="pin">{e.tag}</span>
-                  <img src={e.img} alt={e.alt} loading="lazy" width={900} height={715} />
+                  <img src={e.img} alt={e.alt} loading="lazy" decoding="async" width={900} height={715} />
                 </a>
               ))}
             </div>

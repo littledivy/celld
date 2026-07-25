@@ -21,8 +21,21 @@ if (chart) {
   tip.hidden = true;
   document.body.appendChild(tip);
   const hide = () => { tip.hidden = true; };
+  // phones: the tooltip becomes a bottom sheet — a floating tip lands under
+  // the finger that tapped it
+  const sheet = matchMedia("(max-width: 640px)");
   chart.addEventListener("click", (e) => {
-    const dot = e.target.closest?.("[data-fleet]");
+    let dot = e.target.closest?.("[data-fleet]");
+    if (!dot) {
+      // fat touch targets: a miss within 24px snaps to the nearest dot
+      let best = 24 * 24;
+      for (const c of chart.querySelectorAll("[data-fleet]")) {
+        const r = c.getBoundingClientRect();
+        const dx = e.clientX - (r.left + r.width / 2);
+        const dy = e.clientY - (r.top + r.height / 2);
+        if (dx * dx + dy * dy < best) { best = dx * dx + dy * dy; dot = c; }
+      }
+    }
     if (!dot) return hide();
     const d = dot.dataset;
     const isCells = dot.classList.contains("dot-cells");
@@ -41,6 +54,13 @@ if (chart) {
         ? `<div class="inv">${d.side || (isCells ? "cells" : "durable objects")} breakdown${inv}</div>`
         : "") +
       `<div class="save">${d.save || `${d.ratio} cheaper`}</div>`;
+    if (sheet.matches) {
+      tip.classList.add("sheet");
+      tip.style.left = tip.style.top = tip.style.transform = "";
+      tip.hidden = false;
+      return;
+    }
+    tip.classList.remove("sheet");
     // position:fixed = viewport coordinates, clamped to the viewport —
     // free to extend past the chart card, which is overflow:hidden
     const cr = dot.getBoundingClientRect();
@@ -61,4 +81,8 @@ if (chart) {
   });
   addEventListener("scroll", hide, { passive: true });
   addEventListener("resize", hide, { passive: true });
+  // a tap anywhere outside the chart dismisses the sheet/tip
+  document.addEventListener("click", (e) => {
+    if (!chart.contains(e.target)) hide();
+  });
 }

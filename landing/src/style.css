@@ -551,4 +551,16 @@ section.last{border-bottom:0}
   .casefile{padding-left:16px; padding-right:16px}
   .tier .price{font-size:25px}
   .tier .price small{font-size:12.5px}
+  /* the tooltip becomes a bottom sheet: a floating tip would appear under
+     the finger that tapped the dot */
+  .dtip.sheet{
+    left:0; right:0; top:auto; bottom:0; transform:none;
+    max-width:none; border-radius:10px 10px 0 0; border-bottom:0;
+    padding:12px 16px calc(12px + env(safe-area-inset-bottom));
+    font-size:13px; animation:dtip-up .18s ease-out;
+  }
+}
+@keyframes dtip-up{
+  from{transform:translateY(14px); opacity:0}
+  to{transform:none; opacity:1}
 }
