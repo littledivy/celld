@@ -1,0 +1,744 @@
+//! Cell ownership using per-node leases: the ONLY thing renewed is one
+//! `nodes/<node>.json` lease per NODE. `cells/<cell>/own.json` is written ONCE
+//! on acquisition and references the node. A cell is live iff its ownership
+//! record exists AND the owner node's lease is fresh. Cost scales with nodes +
+//! activations, not cells × time — so an idle cell generates zero bucket ops
+//! of its own.
+//!
+//! The self-fence is per-NODE and monotonic: a node halts (dropping all its
+//! cells) when it cannot renew its own lease within the TTL — immune to
+//! wall-clock steps.
+use aws_sdk_s3::error::SdkError;
+use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::Client;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tracing::{info, warn};
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct NodeRec {
+    pub node: String,
+    pub expires_ms: u64,
+    /// Reachable HTTP address (host:port) for cross-node dispatch.
+    #[serde(default)]
+    pub addr: String,
+    /// Ed25519 public key for direct, challenge-bound reachability probes.
+    #[serde(default)]
+    pub probe_public_key: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Own {
+    pub node: String,
+    pub epoch: u64,
+}
+
+/// The per-node lease — the single heartbeat for a node, shared by all its cells.
+pub struct NodeLease {
+    c: Client,
+    bucket: String,
+    node: String,
+    addr: String,
+    probe_public_key: String,
+    ttl_ms: u64,
+    etag: String,
+    last_ok: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseLifecycleMode {
+    Continuous,
+    Shadow,
+    Lazy,
+}
+
+pub struct NodeLeaseManager {
+    c: Client,
+    bucket: String,
+    node: String,
+    addr: String,
+    probe_public_key: String,
+    ttl_ms: u64,
+    linger: Duration,
+    mode: LeaseLifecycleMode,
+    active_cells: AtomicUsize,
+    last_inactive: Mutex<Instant>,
+    shadow_release_reported: AtomicBool,
+    lease: tokio::sync::Mutex<Option<NodeLease>>,
+    lease_started: Mutex<Option<Instant>>,
+    completed_lease_ms: AtomicU64,
+    class_a_writes: AtomicU64,
+    class_b_reads: AtomicU64,
+    // Keep advisory-only state after the authoritative lease fields. Besides
+    // making the trust boundary visible, this preserves the established
+    // offsets of fields touched by the ownership lifecycle.
+    shadow_decisions: Mutex<ShadowDecisionBuffer>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaseMetrics {
+    pub active: bool,
+    pub active_cells: usize,
+    pub active_ms: u64,
+    pub class_a_writes: u64,
+    pub class_b_reads: u64,
+}
+
+/// One independent read of this process's authoritative bucket lease for
+/// advisory presence shadowing. The control plane may compare this observation
+/// with the node's presence hint, but neither side may act on the result.
+#[derive(Serialize)]
+pub struct NodeLeaseShadowObservation {
+    pub bucket_status: &'static str,
+    pub node: Option<String>,
+    pub advertise: Option<String>,
+    pub expires_ms: Option<u64>,
+    pub checked_at_ms: u64,
+}
+
+const MAX_SHADOW_DECISIONS: usize = 8;
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeaseLifecycleShadowDecision {
+    sequence: u64,
+    observed_at_ms: u64,
+    snapshot: LeaseLifecycleShadowSnapshot,
+    expected: LeaseLifecycleShadowExpected,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+struct LeaseLifecycleShadowSnapshot {
+    mode: &'static str,
+    active_cells: usize,
+    serving_cells: usize,
+    idle_ms: u64,
+    linger_ms: u64,
+    lease_active: bool,
+    elapsed_since_ok_ms: u64,
+    elapsed_since_renew_ms: u64,
+    ttl_ms: u64,
+    shadow_release_reported: bool,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+struct LeaseLifecycleShadowExpected {
+    shadow_release: bool,
+    authority_action: &'static str,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeaseLifecycleShadowBatch {
+    pub dropped: u64,
+    pub decisions: Vec<LeaseLifecycleShadowDecision>,
+}
+
+#[derive(Default)]
+struct ShadowDecisionBuffer {
+    next_sequence: u64,
+    dropped: u64,
+    decisions: VecDeque<LeaseLifecycleShadowDecision>,
+}
+
+pub struct ActivationPermit {
+    manager: Arc<NodeLeaseManager>,
+    committed: bool,
+}
+
+async fn read<T: for<'de> Deserialize<'de>>(
+    c: &Client,
+    bucket: &str,
+    key: &str,
+) -> anyhow::Result<Option<(T, String)>> {
+    match c.get_object().bucket(bucket).key(key).send().await {
+        Ok(o) => {
+            let etag = o.e_tag().unwrap_or_default().to_string();
+            let v: T = serde_json::from_slice(&o.body.collect().await?.into_bytes())?;
+            Ok(Some((v, etag)))
+        }
+        Err(SdkError::ServiceError(e)) if e.err().is_no_such_key() => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl NodeLease {
+    /// Acquire (or take over a stale) node lease.
+    pub async fn acquire(
+        c: &Client,
+        bucket: &str,
+        node: &str,
+        addr: &str,
+        probe_public_key: &str,
+        ttl_ms: u64,
+        class_a_writes: &AtomicU64,
+        class_b_reads: &AtomicU64,
+    ) -> anyhow::Result<NodeLease> {
+        let key = format!("nodes/{node}.json");
+        let rec = NodeRec {
+            node: node.into(),
+            expires_ms: now_ms() + ttl_ms,
+            addr: addr.into(),
+            probe_public_key: probe_public_key.into(),
+        };
+        let body = || ByteStream::from(serde_json::to_vec(&rec).unwrap());
+        // create-if-absent, else overwrite our own (nodes are singletons by id)
+        class_b_reads.fetch_add(1, Ordering::Relaxed);
+        let etag = match read::<NodeRec>(c, bucket, &key).await? {
+            None => {
+                class_a_writes.fetch_add(1, Ordering::Relaxed);
+                c.put_object()
+                    .bucket(bucket)
+                    .key(&key)
+                    .if_none_match("*")
+                    .body(body())
+                    .send()
+                    .await
+                    .map(|r| r.e_tag().unwrap_or_default().to_string())
+                    .map_err(|_| anyhow::anyhow!("node lease create race"))?
+            }
+            Some((_, etag)) => {
+                class_a_writes.fetch_add(1, Ordering::Relaxed);
+                c.put_object()
+                    .bucket(bucket)
+                    .key(&key)
+                    .if_match(&etag)
+                    .body(body())
+                    .send()
+                    .await
+                    .map(|r| r.e_tag().unwrap_or_default().to_string())?
+            }
+        };
+        Ok(NodeLease {
+            c: c.clone(),
+            bucket: bucket.into(),
+            node: node.into(),
+            addr: addr.into(),
+            probe_public_key: probe_public_key.into(),
+            ttl_ms,
+            etag,
+            last_ok: Instant::now(),
+        })
+    }
+
+    pub async fn renew(&mut self, class_a_writes: &AtomicU64) -> anyhow::Result<bool> {
+        let key = format!("nodes/{}.json", self.node);
+        let rec = NodeRec {
+            node: self.node.clone(),
+            expires_ms: now_ms() + self.ttl_ms,
+            addr: self.addr.clone(),
+            probe_public_key: self.probe_public_key.clone(),
+        };
+        class_a_writes.fetch_add(1, Ordering::Relaxed);
+        match self
+            .c
+            .put_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .if_match(&self.etag)
+            .body(ByteStream::from(serde_json::to_vec(&rec)?))
+            .send()
+            .await
+        {
+            Ok(r) => {
+                self.etag = r.e_tag().unwrap_or_default().into();
+                self.last_ok = Instant::now();
+                Ok(true)
+            }
+            Err(SdkError::ServiceError(e)) if e.raw().status().as_u16() == 412 => Ok(false), // someone else took our id
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Monotonic self-fence: too long since our own last successful renewal.
+    pub fn should_fence(&self) -> bool {
+        self.last_ok.elapsed().as_millis() as u64 > self.ttl_ms
+    }
+}
+
+impl ShadowDecisionBuffer {
+    fn push(
+        &mut self,
+        snapshot: LeaseLifecycleShadowSnapshot,
+        expected: LeaseLifecycleShadowExpected,
+    ) {
+        self.next_sequence = self.next_sequence.saturating_add(1);
+        if self.decisions.len() == MAX_SHADOW_DECISIONS {
+            self.decisions.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.decisions.push_back(LeaseLifecycleShadowDecision {
+            sequence: self.next_sequence,
+            observed_at_ms: now_ms(),
+            snapshot,
+            expected,
+        });
+    }
+
+    fn snapshot(&self) -> LeaseLifecycleShadowBatch {
+        LeaseLifecycleShadowBatch {
+            dropped: self.dropped,
+            decisions: self.decisions.iter().cloned().collect(),
+        }
+    }
+}
+
+impl NodeLeaseManager {
+    pub async fn start(
+        c: &Client,
+        bucket: &str,
+        node: &str,
+        addr: &str,
+        probe_public_key: &str,
+        ttl_ms: u64,
+        linger_ms: u64,
+        mode: LeaseLifecycleMode,
+    ) -> anyhow::Result<Arc<Self>> {
+        let manager = Arc::new(Self {
+            c: c.clone(),
+            bucket: bucket.to_string(),
+            node: node.to_string(),
+            addr: addr.to_string(),
+            probe_public_key: probe_public_key.to_string(),
+            ttl_ms,
+            linger: Duration::from_millis(linger_ms),
+            mode,
+            active_cells: AtomicUsize::new(0),
+            last_inactive: Mutex::new(Instant::now()),
+            shadow_release_reported: AtomicBool::new(false),
+            lease: tokio::sync::Mutex::new(None),
+            lease_started: Mutex::new(None),
+            completed_lease_ms: AtomicU64::new(0),
+            class_a_writes: AtomicU64::new(0),
+            class_b_reads: AtomicU64::new(0),
+            shadow_decisions: Mutex::new(ShadowDecisionBuffer::default()),
+        });
+        if mode != LeaseLifecycleMode::Lazy {
+            manager.ensure_lease().await?;
+        }
+        tokio::spawn(manager.clone().renewal_loop());
+        Ok(manager)
+    }
+
+    /// Reserve the node lease before attempting cell ownership. Dropping an
+    /// uncommitted permit rolls the reservation back; committing it keeps one
+    /// active-cell reference until hibernation completes durably.
+    pub async fn begin_activation(self: &Arc<Self>) -> anyhow::Result<ActivationPermit> {
+        self.active_cells.fetch_add(1, Ordering::SeqCst);
+        self.shadow_release_reported.store(false, Ordering::Relaxed);
+        if let Err(error) = self.ensure_lease().await {
+            self.release_reference();
+            return Err(error);
+        }
+        Ok(ActivationPermit {
+            manager: self.clone(),
+            committed: false,
+        })
+    }
+
+    pub fn release_cell(&self) {
+        self.release_reference();
+    }
+
+    async fn ensure_lease(&self) -> anyhow::Result<()> {
+        let mut lease = self.lease.lock().await;
+        if lease.is_none() {
+            *lease = Some(
+                NodeLease::acquire(
+                    &self.c,
+                    &self.bucket,
+                    &self.node,
+                    &self.addr,
+                    &self.probe_public_key,
+                    self.ttl_ms,
+                    &self.class_a_writes,
+                    &self.class_b_reads,
+                )
+                .await?,
+            );
+            *self.lease_started.lock().unwrap() = Some(Instant::now());
+            info!(
+                node = %self.node,
+                mode = ?self.mode,
+                "acquired node lease"
+            );
+        }
+        Ok(())
+    }
+
+    fn release_reference(&self) {
+        let previous = self.active_cells.fetch_sub(1, Ordering::SeqCst);
+        assert!(previous > 0, "node lease active-cell reference underflow");
+        if previous == 1 {
+            *self.last_inactive.lock().unwrap() = Instant::now();
+        }
+    }
+
+    pub async fn metrics(&self) -> LeaseMetrics {
+        let active = self.lease.lock().await.is_some();
+        let current_ms = self
+            .lease_started
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|started| started.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        LeaseMetrics {
+            active,
+            active_cells: self.active_cells.load(Ordering::Relaxed),
+            active_ms: self
+                .completed_lease_ms
+                .load(Ordering::Relaxed)
+                .saturating_add(current_ms),
+            class_a_writes: self.class_a_writes.load(Ordering::Relaxed),
+            class_b_reads: self.class_b_reads.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Return the bounded, replayed decision history for advisory CMCP
+    /// ingestion. Repetition is intentional: the receiver deduplicates by
+    /// node session and sequence, while any local overflow remains an explicit
+    /// rollout blocker rather than silently losing canary evidence.
+    pub fn shadow_decisions(&self) -> LeaseLifecycleShadowBatch {
+        self.shadow_decisions.lock().unwrap().snapshot()
+    }
+
+    /// Read bucket truth without changing the lease lifecycle. This is only
+    /// called by the off-by-default presence shadow task; an unavailable or
+    /// malformed record becomes an advisory `unavailable` observation.
+    #[cold]
+    #[inline(never)]
+    pub async fn shadow_observation(&self) -> NodeLeaseShadowObservation {
+        let checked_at_ms = now_ms();
+        self.class_b_reads.fetch_add(1, Ordering::Relaxed);
+        match read::<NodeRec>(&self.c, &self.bucket, &format!("nodes/{}.json", self.node)).await {
+            Ok(Some((record, _))) => NodeLeaseShadowObservation {
+                bucket_status: if record.expires_ms > checked_at_ms {
+                    "live"
+                } else {
+                    "expired"
+                },
+                node: Some(record.node),
+                advertise: Some(record.addr),
+                expires_ms: Some(record.expires_ms),
+                checked_at_ms,
+            },
+            Ok(None) => NodeLeaseShadowObservation {
+                bucket_status: "missing",
+                node: None,
+                advertise: None,
+                expires_ms: None,
+                checked_at_ms,
+            },
+            Err(_) => NodeLeaseShadowObservation {
+                bucket_status: "unavailable",
+                node: None,
+                advertise: None,
+                expires_ms: None,
+                checked_at_ms,
+            },
+        }
+    }
+
+    fn record_lease_end(&self) {
+        let Some(started) = self.lease_started.lock().unwrap().take() else {
+            return;
+        };
+        self.completed_lease_ms.fetch_add(
+            started.elapsed().as_millis() as u64,
+            Ordering::Relaxed,
+        );
+    }
+
+    async fn renewal_loop(self: Arc<Self>) {
+        let interval_ms = (self.ttl_ms / 5).max(50);
+        let mut tick = tokio::time::interval(Duration::from_millis(interval_ms));
+        let mut since_renew = Instant::now();
+        loop {
+            tick.tick().await;
+            let active = self.active_cells.load(Ordering::SeqCst);
+            let idle = self.last_inactive.lock().unwrap().elapsed();
+            let idle_long_enough = active == 0 && idle >= self.linger;
+            let shadow_release = self.mode == LeaseLifecycleMode::Shadow
+                && idle_long_enough
+                && !self.shadow_release_reported.swap(true, Ordering::Relaxed);
+
+            let mut lease = self.lease.lock().await;
+            if shadow_release {
+                let elapsed_since_renew_ms = since_renew.elapsed().as_millis() as u64;
+                let (lease_active, elapsed_since_ok_ms) = lease
+                    .as_ref()
+                    .map(|current| (true, current.last_ok.elapsed().as_millis() as u64))
+                    .unwrap_or((false, 0));
+                let authority_action = if !lease_active {
+                    "no_lease"
+                } else if elapsed_since_ok_ms > self.ttl_ms {
+                    "fence"
+                } else if elapsed_since_renew_ms >= self.ttl_ms / 3 {
+                    "renew"
+                } else {
+                    "hold"
+                };
+                self.shadow_decisions.lock().unwrap().push(
+                    LeaseLifecycleShadowSnapshot {
+                        mode: "shadow",
+                        active_cells: active,
+                        serving_cells: 0,
+                        idle_ms: idle.as_millis() as u64,
+                        linger_ms: self.linger.as_millis() as u64,
+                        lease_active,
+                        elapsed_since_ok_ms,
+                        elapsed_since_renew_ms,
+                        ttl_ms: self.ttl_ms,
+                        shadow_release_reported: false,
+                    },
+                    LeaseLifecycleShadowExpected {
+                        shadow_release: true,
+                        authority_action,
+                    },
+                );
+                info!(
+                    event = "node_lease_shadow_release",
+                    node = %self.node,
+                    "lazy lease shadow mode would stop renewal"
+                );
+            }
+            let Some(current) = lease.as_mut() else {
+                continue;
+            };
+            if self.mode == LeaseLifecycleMode::Lazy && idle_long_enough {
+                info!(
+                    event = "node_lease_released",
+                    node = %self.node,
+                    "no locally owned cells; stopping node lease renewal"
+                );
+                lease.take();
+                self.record_lease_end();
+                continue;
+            }
+            if current.should_fence() {
+                if active > 0 || self.mode != LeaseLifecycleMode::Lazy {
+                    warn!("SELF-FENCE: node lease not renewed within TTL — halting");
+                    std::process::exit(3);
+                }
+                lease.take();
+                self.record_lease_end();
+                continue;
+            }
+            if since_renew.elapsed().as_millis() as u64 >= self.ttl_ms / 3 {
+                since_renew = Instant::now();
+                match current.renew(&self.class_a_writes).await {
+                    Ok(true) => {}
+                    Ok(false) if active > 0 || self.mode != LeaseLifecycleMode::Lazy => {
+                        warn!("node id taken by another process — halting");
+                        std::process::exit(3);
+                    }
+                    Ok(false) => {
+                        lease.take();
+                        self.record_lease_end();
+                    }
+                    Err(error) => {
+                        warn!(%error, "node-lease renew failed; fence fires if it persists")
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl ActivationPermit {
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for ActivationPermit {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.manager.release_reference();
+        }
+    }
+}
+
+/// Acquire a cell for a NEW activation on `node`. Writes `own.json` once on
+/// first acquisition and advances its epoch on every subsequent activation,
+/// including process restarts that reuse the same node ID. Litestream must
+/// never open a new db file under an epoch prefix used by an earlier
+/// activation.
+///
+/// Returns the fresh epoch if acquired, or None if a live peer owns the cell.
+pub async fn acquire_cell(
+    c: &Client,
+    bucket: &str,
+    cell: &str,
+    node: &str,
+) -> anyhow::Result<Option<u64>> {
+    let key = format!("cells/{cell}/own.json");
+    match read::<Own>(c, bucket, &key).await? {
+        None => {
+            let own = Own {
+                node: node.into(),
+                epoch: 1,
+            };
+            match c
+                .put_object()
+                .bucket(bucket)
+                .key(&key)
+                .if_none_match("*")
+                .body(ByteStream::from(serde_json::to_vec(&own)?))
+                .send()
+                .await
+            {
+                Ok(_) => {
+                    crate::advisory_activity().record_acquisition(1, false);
+                    Ok(Some(1))
+                }
+                Err(_) => Ok(None), // lost create race
+            }
+        }
+        Some((cur, etag)) => {
+            if cur.node == node {
+                let next = Own {
+                    node: node.into(),
+                    epoch: cur.epoch + 1,
+                };
+                return match c
+                    .put_object()
+                    .bucket(bucket)
+                    .key(&key)
+                    .if_match(&etag)
+                    .body(ByteStream::from(serde_json::to_vec(&next)?))
+                    .send()
+                    .await
+                {
+                    Ok(_) => {
+                        crate::advisory_activity().record_acquisition(next.epoch, false);
+                        Ok(Some(next.epoch))
+                    }
+                    Err(_) => Ok(None), // concurrent activation advanced it
+                };
+            }
+            // owned by another node — is that node still alive?
+            let owner_live =
+                match read::<NodeRec>(c, bucket, &format!("nodes/{}.json", cur.node)).await? {
+                    Some((rec, _)) => rec.expires_ms > now_ms(),
+                    None => false,
+                };
+            if owner_live {
+                return Ok(None); // live owner; back off
+            }
+            // stale owner — take over, epoch++
+            let next = Own {
+                node: node.into(),
+                epoch: cur.epoch + 1,
+            };
+            match c
+                .put_object()
+                .bucket(bucket)
+                .key(&key)
+                .if_match(&etag)
+                .body(ByteStream::from(serde_json::to_vec(&next)?))
+                .send()
+                .await
+            {
+                Ok(_) => {
+                    crate::advisory_activity().record_acquisition(next.epoch, true);
+                    Ok(Some(next.epoch))
+                }
+                Err(_) => Ok(None), // fenced by concurrent takeover
+            }
+        }
+    }
+}
+
+/// Resolve the reachable address of the node currently owning `cell` — the
+/// cross-node routing lookup. `None` if unowned or the owner's lease is stale.
+/// Two bucket GETs; the caller caches so the warm local path stays at zero ops.
+pub async fn resolve_owner(c: &Client, bucket: &str, cell: &str) -> anyhow::Result<Option<String>> {
+    let own = match read::<Own>(c, bucket, &format!("cells/{cell}/own.json")).await? {
+        Some((o, _)) => o,
+        None => return Ok(None),
+    };
+    match read::<NodeRec>(c, bucket, &format!("nodes/{}.json", own.node)).await? {
+        Some((rec, _)) if rec.expires_ms > now_ms() && !rec.addr.is_empty() => Ok(Some(rec.addr)),
+        _ => Ok(None),
+    }
+}
+
+/// Read one live node lease for a non-mutating direct reachability diagnostic.
+pub async fn diagnostic_node(c: &Client, bucket: &str, node: &str) -> anyhow::Result<NodeRec> {
+    let key = format!("nodes/{node}.json");
+    let Some((record, _)) = read::<NodeRec>(c, bucket, &key).await? else {
+        return Err(anyhow::anyhow!("node {node} has no lease in s3://{bucket}"));
+    };
+    if record.node != node {
+        return Err(anyhow::anyhow!(
+            "node lease {key} identifies unexpected node {:?}",
+            record.node
+        ));
+    }
+    if record.expires_ms <= now_ms() {
+        return Err(anyhow::anyhow!("node {node} lease is expired"));
+    }
+    if record.addr.is_empty() {
+        return Err(anyhow::anyhow!("node {node} lease has no advertised address"));
+    }
+    Ok(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shadow_decision_buffer_replays_bounded_sequences_and_reports_overflow() {
+        let mut buffer = ShadowDecisionBuffer::default();
+        for idle_ms in 0..(MAX_SHADOW_DECISIONS as u64 + 2) {
+            buffer.push(
+                LeaseLifecycleShadowSnapshot {
+                    mode: "shadow",
+                    active_cells: 0,
+                    serving_cells: 0,
+                    idle_ms,
+                    linger_ms: 0,
+                    lease_active: true,
+                    elapsed_since_ok_ms: idle_ms,
+                    elapsed_since_renew_ms: idle_ms,
+                    ttl_ms: 1_000,
+                    shadow_release_reported: false,
+                },
+                LeaseLifecycleShadowExpected {
+                    shadow_release: true,
+                    authority_action: "hold",
+                },
+            );
+        }
+
+        let batch = buffer.snapshot();
+        assert_eq!(batch.dropped, 2);
+        assert_eq!(batch.decisions.len(), MAX_SHADOW_DECISIONS);
+        assert_eq!(batch.decisions.first().unwrap().sequence, 3);
+        assert_eq!(
+            batch.decisions.last().unwrap().sequence,
+            MAX_SHADOW_DECISIONS as u64 + 2
+        );
+        assert!(
+            serde_json::to_vec(&batch).unwrap().len() < 3_000,
+            "the maximum replay batch must fit beside the ordinary presence payload"
+        );
+        let encoded = serde_json::to_value(batch).unwrap();
+        assert_eq!(encoded["decisions"][0]["snapshot"]["mode"], "shadow");
+        assert_eq!(
+            encoded["decisions"][0]["expected"]["authority_action"],
+            "hold"
+        );
+    }
+}
