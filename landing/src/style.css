@@ -358,13 +358,16 @@ tbody tr:hover td{background:var(--sunk)}
         background:#fff; padding:0; overflow:hidden; box-shadow:0 1px 4px rgba(20,30,20,.14)}
 .dot-do, .dot-cells{cursor:pointer}
 .dot-do:hover, .dot-cells:hover{r:6}
+/* Rendered on <body> with position:fixed so no ancestor overflow can clip
+   it — the chart card is overflow:hidden and tooltips were getting cut. */
 .dtip{
-  position:absolute; z-index:5; transform:translate(-50%, calc(-100% - 12px));
+  position:fixed; z-index:50; transform:translate(-50%, calc(-100% - 12px));
   pointer-events:none; background:#242420; border:1px solid #3f8a5c;
-  border-radius:6px; padding:9px 12px; max-width:300px;
+  border-radius:6px; padding:9px 12px; max-width:min(92vw, 400px);
   box-shadow:0 8px 24px rgba(0,0,0,.35);
   font-family:ui-monospace,Menlo,monospace; font-size:12px; line-height:1.5;
 }
+.dtip .i span{white-space:nowrap}
 .dtip .h{color:#fff; font-weight:700; margin-bottom:4px}
 .dtip .r{color:#cfcfc6}
 .dtip .r b{color:#fff; font-weight:600}
