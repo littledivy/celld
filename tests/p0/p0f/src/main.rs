@@ -1,14 +1,40 @@
-//! Deterministic simulation of the ownership protocol.
+//! Deterministic simulation of the ownership + alarm-wake protocol.
 //!
 //! Addresses wiki/v1-failure-modes.md class 6: v1 found concurrency bugs by
 //! watching CI fail intermittently. Here every run is seeded and reproducible,
 //! and the schedule is chosen adversarially rather than by luck.
+//!
+//! 2026-07-24: extended per wiki/alarms.md. New machinery under test: alarm
+//! truth in the cell's replicated storage (commit-lagged, crash-lossy inside
+//! the lag = the declared RPO window), fail-closed hibernation behind a
+//! durable wake entry, tier-2 heap self-wake (sticky owners), tier-3
+//! uncoordinated wakers (every node wakes, no waker lease — the worst case),
+//! crash / clean-shutdown / restart with boot scan, demand-gated activation.
+//! New invariants: I4' (no rerun after durable success; no duplicate
+//! (gen,attempt)), I5 (a handler never fires before its scheduled time by the
+//! firing node's clock), I6 (liveness: at cooldown every durable armed alarm
+//! has fired, been abandoned, or is a crash-window orphan), I7 (a hibernated
+//! armed cell always has a wake entry unless orphaned by crash-before-flush).
 mod core;
 mod lazy;
 use crate::core::*;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+const TTL: Ms = 1000;
+/// replication lag: a truth write is durable this long after commit intent.
+/// Crash of the writer inside the window loses the write — the RPO window.
+const REPL_LAG: Ms = 150;
+/// how residency over an armed alarm most recently ended (I7 origin check)
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End { Crash, Clean, Hibernate, Fence }
+
+#[derive(Clone, Debug)]
+enum TruthWrite { Arm { gen: Gen, due: Ms }, Consume { gen: Gen } }
+
+#[derive(Debug)]
+struct PendingTruth { commit_at: Ms, node: usize, epoch: Epoch, write: TruthWrite }
 
 /// A modelled object store with real conditional-write semantics.
 struct Bucket {
@@ -16,20 +42,33 @@ struct Bucket {
     next_etag: Etag,
     /// every epoch ever written, to detect reuse
     epochs_written: Vec<(Epoch, u8)>,
-    /// alarm id -> (epoch, node) that durably claimed it. A claim is a
+    /// (gen, attempt) -> (epoch, node) that durably claimed it. A claim is a
     /// create-if-absent: the FIRST writer wins and everyone else is rejected.
-    alarm_claims: HashMap<u64, (Epoch, u8)>,
+    alarm_claims: BTreeMap<(Gen, u32), (Epoch, u8)>,
+    /// DURABLE alarm truth (the cell's replicated alarm row)
+    truth: Option<(Gen, Ms)>,
+    /// durable success records: gen -> durable_at (sim time)
+    done: BTreeMap<Gen, Ms>,
+    /// the time-bucketed wake index, flattened: gen -> due
+    wake_entries: BTreeMap<Gen, Ms>,
+    /// epoch of the current storage lineage. A fenced node's late replication
+    /// lands in its old epoch prefix, invisible to the new lineage — modelled
+    /// by rejecting truth commits below this epoch.
+    lineage_epoch: Epoch,
 }
 
 impl Bucket {
     fn new() -> Self {
-        Bucket { obj: None, next_etag: 1, epochs_written: vec![], alarm_claims: HashMap::new() }
+        Bucket { obj: None, next_etag: 1, epochs_written: vec![],
+                 alarm_claims: BTreeMap::new(), truth: None,
+                 done: BTreeMap::new(), wake_entries: BTreeMap::new(),
+                 lineage_epoch: 0 }
     }
 
-    /// create-if-absent on the alarm's completion record
-    fn claim_alarm(&mut self, id: u64, epoch: Epoch, node: u8) -> bool {
-        if self.alarm_claims.contains_key(&id) { return false; }
-        self.alarm_claims.insert(id, (epoch, node));
+    /// create-if-absent on the (gen, attempt) claim record
+    fn claim_alarm(&mut self, gen: Gen, attempt: u32, epoch: Epoch, node: u8) -> bool {
+        if self.alarm_claims.contains_key(&(gen, attempt)) { return false; }
+        self.alarm_claims.insert((gen, attempt), (epoch, node));
         true
     }
 
@@ -67,6 +106,18 @@ struct PresenceHint {
     reported_epoch: Epoch,
 }
 
+/// per-gen accounting for the RPO / orphan-origin invariants
+#[derive(Clone, Debug, Default)]
+struct GenLog {
+    armed_at: Ms,
+    durable: bool,
+    entry_ever: bool,
+    last_end: Option<End>,
+    end_at: Ms,
+    succeeded: bool,
+    abandoned: bool,
+}
+
 struct Sim {
     rng: ChaCha8Rng,
     presence_rng: ChaCha8Rng,
@@ -80,16 +131,27 @@ struct Sim {
     queue: Vec<Pending>,
     now: u64,
     partitioned: Vec<bool>,
+    down_until: Vec<Option<Ms>>,
+    pending_truth: Vec<PendingTruth>,
+    /// waker-side lease observation memory per node: (etag, first seen)
+    waker_seen: Vec<Option<(Etag, Ms)>>,
+    next_gen: Gen,
+    gens: BTreeMap<Gen, GenLog>,
+    demand_enabled: bool,
+    calm: bool,
     serving_epoch: HashMap<usize, Epoch>,
-    /// I4: every RunAlarmHandler ever emitted. The headline claim is that an
-    /// alarm's externally visible handler runs AT MOST ONCE across the fleet,
-    /// even while ownership is moving — this is where v1 died.
-    alarm_runs: HashMap<u64, Vec<(usize, Epoch)>>,
-    pub alarm_double_fires: u64,
+    /// I4': every RunAlarmHandler ever emitted, keyed (gen, attempt)
+    alarm_runs: BTreeMap<(Gen, u32), Vec<(usize, Epoch, Ms)>>,
     pub alarms_run: u64,
+    pub rpo_lost: u64,
+    pub rpo_refires: u64,
+    pub abandons: u64,
+    pub crash_orphans: u64,
+    pub spurious_wakes: u64,
+    pub max_fire_late: Ms,
+    pub max_true_early: Ms,
+    pub max_abs_skew: u64,
     /// the duplicate-side-effect window: how far past TTL a node ever served.
-    /// The fence can only fire on an event, so this is bounded by the tick gap
-    /// rather than zero — measuring it IS the deliverable (p0/P0D-PROTOCOL §4).
     pub max_overshoot: Ms,
     /// how often two nodes served simultaneously at DIFFERENT epochs (allowed,
     /// but it is the window in which side effects can duplicate)
@@ -101,31 +163,44 @@ struct Sim {
     pub presence_disagreements: u64,
 }
 
-const TTL: Ms = 1000;
-
 impl Sim {
     fn new(seed: u64, nodes: usize, presence_enabled: bool) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let skew: Vec<i64> = (0..nodes)
             .map(|_| if rng.gen_bool(0.3) { rng.gen_range(-5000..5000) } else { 0 })
             .collect();
+        let sticky = seed % 2 == 1; // even seeds: lazy linger=0; odd: sticky
         Sim {
             rng,
             presence_rng: ChaCha8Rng::seed_from_u64(seed ^ 0xc311_c311_c311_c311),
             presence_enabled,
             bucket: Bucket::new(),
-            cells: (0..nodes).map(|i| Cell::new(i as u8, TTL, 0)).collect(),
+            cells: (0..nodes).map(|i| Cell::new(i as u8, TTL, 0, sticky)).collect(),
             skew,
             mono: vec![0; nodes],
             queue: vec![],
             now: 0,
             partitioned: vec![false; nodes],
+            down_until: vec![None; nodes],
+            pending_truth: vec![],
+            waker_seen: vec![None; nodes],
+            next_gen: 1,
+            gens: BTreeMap::new(),
+            demand_enabled: seed % 3 != 0, // a third of schedules: alarms only
+            calm: false,
             serving_epoch: HashMap::new(),
+            alarm_runs: BTreeMap::new(),
+            alarms_run: 0,
+            rpo_lost: 0,
+            rpo_refires: 0,
+            abandons: 0,
+            crash_orphans: 0,
+            spurious_wakes: 0,
+            max_fire_late: 0,
+            max_true_early: 0,
+            max_abs_skew: 0,
             max_overshoot: 0,
             concurrent_serving: 0,
-            alarm_runs: HashMap::new(),
-            alarm_double_fires: 0,
-            alarms_run: 0,
             presence_queue: vec![],
             presence_latest: HashMap::new(),
             presence_delivered: 0,
@@ -196,42 +271,22 @@ impl Sim {
     }
 
     fn authority_fingerprint(&self) -> String {
-        let mut alarm_claims = self
-            .bucket
-            .alarm_claims
-            .iter()
-            .map(|(id, value)| (*id, *value))
-            .collect::<Vec<_>>();
-        alarm_claims.sort_unstable();
         let mut serving = self
             .serving_epoch
             .iter()
             .map(|(node, epoch)| (*node, *epoch))
             .collect::<Vec<_>>();
         serving.sort_unstable();
-        let mut alarm_runs = self
-            .alarm_runs
-            .iter()
-            .map(|(id, runs)| {
-                let mut runs = runs.clone();
-                runs.sort_unstable();
-                (*id, runs)
-            })
-            .collect::<Vec<_>>();
-        alarm_runs.sort_unstable_by_key(|(id, _)| *id);
         let cells = self
             .cells
             .iter()
-            .map(|cell| {
-                (
-                    cell.node,
-                    cell.state,
-                    cell.serving,
-                    cell.last_ok_mono,
-                    cell.inflight,
-                    cell.claiming.clone(),
-                )
-            })
+            .map(|cell| format!(
+                "{}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{}",
+                cell.node, cell.state, cell.serving, cell.last_ok_mono,
+                cell.inflight, cell.resident, cell.alarm, cell.hibernating,
+                cell.restore_inflight, cell.claim_inflight, cell.running,
+                cell.seen_lease, cell.wake_pending,
+            ))
             .collect::<Vec<_>>();
         let mut queue = self
             .queue
@@ -246,26 +301,53 @@ impl Sim {
             .collect::<Vec<_>>();
         queue.sort_unstable();
         format!(
-            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}",
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}",
             self.bucket.obj,
             self.bucket.epochs_written,
-            alarm_claims,
+            self.bucket.alarm_claims,
+            self.bucket.truth,
+            self.bucket.done,
+            self.bucket.wake_entries,
+            self.bucket.lineage_epoch,
             serving,
-            alarm_runs,
+            self.alarm_runs,
             cells,
             queue,
             self.partitioned,
+            self.down_until,
             self.now,
             self.max_overshoot,
             self.concurrent_serving,
-            self.alarm_double_fires,
             self.alarms_run,
+            self.rpo_lost,
+            self.rpo_refires,
+            self.abandons,
         )
     }
 
     fn wall(&self, n: usize) -> Ms { (self.now as i64 + self.skew[n]).max(0) as u64 }
 
-    fn apply(&mut self, n: usize, actions: Vec<Action>) {
+    fn up(&self, n: usize) -> bool { self.down_until[n].is_none() }
+
+    /// does any node currently hold the armed alarm's fate? (resident, mid-
+    /// restore, mid-hibernate-flush, or a heap entry on a live owner)
+    fn alarm_held(&self, gen: Gen) -> bool {
+        self.cells.iter().enumerate().any(|(i, c)| {
+            self.up(i)
+                && matches!(c.state, State::Owned { .. })
+                && (c.resident || c.restore_inflight || c.hibernating
+                    || c.alarm.map(|a| a.gen == gen).unwrap_or(false))
+        })
+    }
+
+    fn record_end(&mut self, gen: Gen, end: End) {
+        let at = self.now;
+        let g = self.gens.entry(gen).or_default();
+        g.last_end = Some(end);
+        g.end_at = at;
+    }
+
+    fn apply(&mut self, n: usize, actions: Vec<Action>) -> Result<(), String> {
         for a in actions {
             // network delay, drops and reordering all come from the seed
             let delay = self.rng.gen_range(1..60);
@@ -301,37 +383,262 @@ impl Sim {
                 }
                 Action::StartServing { epoch } => { self.serving_epoch.insert(n, epoch); continue; }
                 Action::StopServing => { self.serving_epoch.remove(&n); continue; }
-                Action::ClaimAlarm { id, epoch } => {
-                    if drop { Event::AlarmCommitFailed { id } } else {
-                        // the claim is only valid if we still hold the epoch of record
-                        let holds = matches!(self.bucket.obj, Some((o, _)) if o.epoch == epoch && o.node == n as u8);
-                        if holds && self.bucket.claim_alarm(id, epoch, n as u8) {
-                            Event::AlarmCommitted { id, epoch }
+                Action::ArmDurable { gen, due_wall_ms } => {
+                    let g = self.gens.entry(gen).or_default();
+                    g.armed_at = self.now;
+                    let epoch = match self.cells[n].state {
+                        State::Owned { epoch, .. } => epoch, _ => 0 };
+                    self.pending_truth.push(PendingTruth {
+                        commit_at: self.now + REPL_LAG, node: n, epoch,
+                        write: TruthWrite::Arm { gen, due: due_wall_ms } });
+                    continue;
+                }
+                Action::ConsumeAlarm { gen } => {
+                    let epoch = match self.cells[n].state {
+                        State::Owned { epoch, .. } => epoch, _ => 0 };
+                    self.pending_truth.push(PendingTruth {
+                        commit_at: self.now + REPL_LAG, node: n, epoch,
+                        write: TruthWrite::Consume { gen } });
+                    continue;
+                }
+                Action::PutWakeEntry { gen, due_wall_ms } => {
+                    if drop { Event::WakeEntryFailed } else {
+                        self.bucket.wake_entries.insert(gen, due_wall_ms);
+                        self.gens.entry(gen).or_default().entry_ever = true;
+                        // the hibernate sync wait: this node's replication
+                        // reaches the bucket before the cell is released
+                        let flush: Vec<usize> = self.pending_truth.iter()
+                            .enumerate()
+                            .filter(|(_, pt)| pt.node == n)
+                            .map(|(i, _)| i).rev().collect();
+                        for i in flush {
+                            let mut pt = self.pending_truth.remove(i);
+                            pt.commit_at = self.now;
+                            self.pending_truth.push(pt);
+                        }
+                        self.commit_pending_truth();
+                        Event::WakeEntryOk
+                    }
+                }
+                Action::DeleteWakeEntries { upto_gen } => {
+                    if !drop {
+                        self.bucket.wake_entries.retain(|g, _| *g > upto_gen);
+                    } // a dropped delete = a stale entry = one spurious wake
+                    continue;
+                }
+                Action::RestoreTruth => {
+                    if let State::Owned { epoch, .. } = self.cells[n].state {
+                        if epoch > self.bucket.lineage_epoch {
+                            self.bucket.lineage_epoch = epoch;
+                        }
+                    }
+                    if drop {
+                        // restore failed; the cell is not resident. Clear the
+                        // latch so a later hint can retry.
+                        self.cells[n].restore_inflight = false;
+                        continue;
+                    }
+                    if std::env::var("P0F_TRACE").is_ok() {
+                        eprintln!("t={} n{} RESTORE truth={:?} lineage={}",
+                            self.now, n, self.bucket.truth, self.bucket.lineage_epoch);
+                    }
+                    let alarm = self.bucket.truth.map(|(gen, due)| {
+                        // resume at the attempt after the last claimed one
+                        let attempt = self.bucket.alarm_claims.keys().rev()
+                            .find(|(g, _)| *g == gen).map(|(_, a)| a + 1).unwrap_or(0);
+                        AlarmLocal { gen, due_wall_ms: due, attempt }
+                    });
+                    if alarm.is_none() { self.spurious_wakes += 1; }
+                    Event::RestoreOk { alarm }
+                }
+                Action::ClaimAlarm { gen, attempt, epoch } => {
+                    if let Some(a) = self.cells[n].alarm {
+                        if a.gen == gen && self.wall(n) < a.due_wall_ms {
+                            return Err(format!(
+                                "I5 VIOLATED: alarm {} claimed at wall {} before due {}",
+                                gen, self.wall(n), a.due_wall_ms));
+                        }
+                    }
+                    if drop { Event::AlarmCommitFailed { gen, attempt } } else {
+                        // the claim is only valid if we still hold the epoch
+                        let holds = matches!(self.bucket.obj,
+                            Some((o, _)) if o.epoch == epoch && o.node == n as u8);
+                        if holds && self.bucket.claim_alarm(gen, attempt, epoch, n as u8) {
+                            Event::AlarmCommitted { gen, attempt, epoch }
                         } else {
-                            Event::AlarmCommitFailed { id }
+                            Event::AlarmCommitFailed { gen, attempt }
                         }
                     }
                 }
-                Action::RunAlarmHandler { id, epoch } => {
-                    // THE side effect. Record every occurrence.
-                    let e = self.alarm_runs.entry(id).or_default();
-                    e.push((n, epoch));
+                Action::RunAlarmHandler { gen, attempt, epoch } => {
+                    if std::env::var("P0F_TRACE").is_ok() {
+                        eprintln!("t={} n{} RUN gen={} att={} ep={} done={:?} truth={:?}",
+                            self.now, n, gen, attempt, epoch,
+                            self.bucket.done.get(&gen), self.bucket.truth);
+                    }
+                    // THE side effect. Record every occurrence and check the
+                    // timing invariants at the moment of firing.
+                    let due = self.bucket.truth
+                        .filter(|(g, _)| *g == gen).map(|(_, d)| d)
+                        .or_else(|| self.cells[n].alarm
+                            .filter(|a| a.gen == gen).map(|a| a.due_wall_ms));
+                    if let Some(due) = due {
+                        if self.now < due {
+                            let early = due - self.now;
+                            if early > self.max_true_early { self.max_true_early = early; }
+                        } else {
+                            let late = self.now - due;
+                            if late > self.max_fire_late { self.max_fire_late = late; }
+                        }
+                    }
+                    if let Some(done_at) = self.bucket.done.get(&gen) {
+                        return Err(format!(
+                            "I4' VIOLATED: alarm {} reran after durable success at {}",
+                            gen, done_at));
+                    }
+                    if self.gens.get(&gen).map(|g| g.succeeded).unwrap_or(false) {
+                        self.rpo_refires += 1; // success existed, not yet durable
+                    }
+                    let runs = self.alarm_runs.entry((gen, attempt)).or_default();
+                    runs.push((n, epoch, self.now));
                     self.alarms_run += 1;
-                    if e.len() > 1 { self.alarm_double_fires += 1; }
+                    if runs.len() > 1 {
+                        return Err(format!(
+                            "I4' VIOLATED: alarm ({},{}) ran {} times: {:?}",
+                            gen, attempt, runs.len(), runs));
+                    }
+                    // sample the handler outcome; failures retry with backoff
+                    let ok = self.rng.gen_bool(0.75);
+                    if ok { self.gens.entry(gen).or_default().succeeded = true; }
+                    self.queue.push(Pending {
+                        at: self.now + self.rng.gen_range(1..40), node: n,
+                        ev: Event::AlarmOutcome { gen, ok } });
                     continue;
                 }
             };
             self.queue.push(Pending { at, node: n, ev });
+        }
+        Ok(())
+    }
+
+    fn commit_pending_truth(&mut self) {
+        let now = self.now;
+        let mut i = 0;
+        while i < self.pending_truth.len() {
+            if self.pending_truth[i].commit_at <= now {
+                let p = self.pending_truth.remove(i);
+                if std::env::var("P0F_TRACE").is_ok() {
+                    eprintln!("t={} COMMIT n{} ep={} lineage={} {:?}",
+                        self.now, p.node, p.epoch, self.bucket.lineage_epoch, p.write);
+                }
+                if p.epoch < self.bucket.lineage_epoch { continue; }
+                if p.epoch > self.bucket.lineage_epoch {
+                    self.bucket.lineage_epoch = p.epoch;
+                }
+                match p.write {
+                    TruthWrite::Arm { gen, due } => {
+                        self.bucket.truth = Some((gen, due));
+                        if !cfg!(feature = "no_entry_with_truth") {
+                            self.bucket.wake_entries.insert(gen, due);
+                            self.gens.entry(gen).or_default().entry_ever = true;
+                        }
+                        self.gens.entry(gen).or_default().durable = true;
+                    }
+                    TruthWrite::Consume { gen } => {
+                        if self.bucket.truth.map(|(g, _)| g == gen).unwrap_or(false) {
+                            self.bucket.truth = None;
+                        }
+                        self.bucket.done.insert(gen, now);
+                        self.bucket.wake_entries.remove(&gen);
+                        let g = self.gens.entry(gen).or_default();
+                        if !g.succeeded { g.abandoned = true; self.abandons += 1; }
+                    }
+                }
+            } else { i += 1; }
+        }
+    }
+
+    fn crash_node(&mut self, n: usize, clean: bool) {
+        if std::env::var("P0F_TRACE").is_ok() {
+            eprintln!("t={} n{} {} resident={} alarm={:?}", self.now, n,
+                if clean { "CLEAN" } else { "CRASH" },
+                self.cells[n].resident, self.cells[n].alarm);
+        }
+        if clean {
+            // drain: pending truth flushes, and an armed resident cell gets
+            // its wake entry written (retried until success — the deploy path)
+            let flush: Vec<PendingTruth> = {
+                let mut kept = vec![];
+                let mut fl = vec![];
+                for p in self.pending_truth.drain(..) {
+                    if p.node == n { fl.push(p) } else { kept.push(p) }
+                }
+                self.pending_truth = kept;
+                fl
+            };
+            for p in flush {
+                if p.epoch < self.bucket.lineage_epoch { continue; }
+                match p.write {
+                    TruthWrite::Arm { gen, due } => {
+                        self.bucket.truth = Some((gen, due));
+                        if !cfg!(feature = "no_entry_with_truth") {
+                            self.bucket.wake_entries.insert(gen, due);
+                            self.gens.entry(gen).or_default().entry_ever = true;
+                        }
+                        self.gens.entry(gen).or_default().durable = true;
+                    }
+                    TruthWrite::Consume { gen } => {
+                        if self.bucket.truth.map(|(g, _)| g == gen).unwrap_or(false) {
+                            self.bucket.truth = None;
+                        }
+                        self.bucket.done.insert(gen, self.now);
+                        self.bucket.wake_entries.remove(&gen);
+                    }
+                }
+            }
+            if self.cells[n].resident {
+                if let Some(a) = self.cells[n].alarm {
+                    self.bucket.wake_entries.insert(a.gen, a.due_wall_ms);
+                    self.gens.entry(a.gen).or_default().entry_ever = true;
+                }
+            }
+        } else {
+            // hard kill: in-flight truth writes from this node are lost
+            let before = self.pending_truth.len();
+            self.pending_truth.retain(|p| p.node != n);
+            let lost = before - self.pending_truth.len();
+            for _ in 0..lost { self.rpo_lost += 1; }
+        }
+        if let Some((gen, _)) = self.bucket.truth {
+            let held_here = self.cells[n].resident
+                || self.cells[n].alarm.map(|a| a.gen == gen).unwrap_or(false);
+            if held_here {
+                self.record_end(gen, if clean { End::Clean } else { End::Crash });
+            }
+        }
+        let sticky = self.cells[n].sticky;
+        self.cells[n] = Cell::new(n as u8, TTL, self.mono[n], sticky);
+        self.serving_epoch.remove(&n);
+        self.queue.retain(|p| p.node != n);
+        self.down_until[n] = Some(self.now + self.rng.gen_range(200..3000));
+    }
+
+    fn restart_node(&mut self, n: usize) {
+        self.down_until[n] = None;
+        // boot scan: one LIST of the due wake buckets (wiki/alarms.md
+        // decision 8 companion — closes the deploy/restart gap at tier-2)
+        let wall = self.wall(n);
+        if self.bucket.wake_entries.values().any(|due| *due <= wall) {
+            self.queue.push(Pending { at: self.now + 1, node: n, ev: Event::WakeHint });
         }
     }
 
     /// I1: no two nodes serve the SAME epoch (that would be two writers to one
     ///     LTX prefix — the silent-corruption case measured in P0C finding 2)
     /// I2: epochs never decrease, and any CHANGE OF OWNER strictly increments
-    ///     (a renewal legitimately rewrites the same epoch)
-    /// I3: the fence bounds overshoot. A node may serve slightly past TTL
-    ///     (the fence fires on the next event, not continuously), but never by
-    ///     more than a whole TTL — that would mean the fence is not working.
+    /// I3: the fence bounds overshoot past TTL
+    /// I7: a durable armed alarm is held by a live node, covered by a wake
+    ///     entry, or is a crash-window orphan — never silently uncovered
     fn check(&mut self) -> Result<(), String> {
         let mut seen: HashMap<Epoch, usize> = HashMap::new();
         for (n, ep) in &self.serving_epoch {
@@ -358,7 +665,7 @@ impl Sim {
         }
         if self.serving_epoch.len() > 1 { self.concurrent_serving += 1; }
         let mut worst = 0;
-        for n in self.serving_epoch.keys() {
+        for (n, _) in &self.serving_epoch {
             let c = &self.cells[*n];
             let elapsed = self.mono[*n].saturating_sub(c.last_ok_mono);
             if elapsed > TTL {
@@ -372,21 +679,36 @@ impl Sim {
             }
         }
         if worst > self.max_overshoot { self.max_overshoot = worst; }
-        // I4: an alarm handler must never run twice
-        for (id, runs) in &self.alarm_runs {
-            if runs.len() > 1 {
-                return Err(format!("I4 VIOLATED: alarm {} ran {} times: {:?}", id, runs.len(), runs));
+        // I7
+        if let Some((gen, _)) = self.bucket.truth {
+            let covered = self.alarm_held(gen)
+                || self.bucket.wake_entries.contains_key(&gen);
+            if !covered {
+                let g = self.gens.entry(gen).or_default();
+                match g.last_end {
+                    Some(End::Crash) if !g.entry_ever => { /* declared window */ }
+                    _ => {
+                        return Err(format!(
+                            "I7 VIOLATED: armed alarm {} uncovered (entry_ever={}, end={:?})",
+                            gen, g.entry_ever, g.last_end));
+                    }
+                }
             }
         }
         Ok(())
     }
 
-    fn run(&mut self, steps: usize) -> Result<(), String> {
-        for _ in 0..steps {
-            self.now += self.rng.gen_range(1..40);
-            for i in 0..self.cells.len() { self.mono[i] = self.now; }
-            self.advance_presence();
+    fn step(&mut self) -> Result<(), String> {
+        self.now += self.rng.gen_range(1..40);
+        for i in 0..self.cells.len() { self.mono[i] = self.now; }
+        for i in 0..self.cells.len() {
+            let s = self.skew[i].unsigned_abs();
+            if s > self.max_abs_skew { self.max_abs_skew = s; }
+        }
+        self.commit_pending_truth();
+        self.advance_presence();
 
+        if !self.calm {
             // adversary: partitions come and go
             if self.rng.gen_bool(0.02) {
                 let n = self.rng.gen_range(0..self.cells.len());
@@ -397,40 +719,180 @@ impl Sim {
                 let n = self.rng.gen_range(0..self.cells.len());
                 self.skew[n] += self.rng.gen_range(-8000..8000);
             }
-
-            // deliver everything due, in a randomised order
-            let mut due: Vec<Pending> = vec![];
-            let mut keep: Vec<Pending> = vec![];
-            for p in self.queue.drain(..) {
-                if p.at <= self.now { due.push(p) } else { keep.push(p) }
+            // adversary: hard kill / clean shutdown (deploys are the common
+            // case — wiki/alarms.md)
+            if self.rng.gen_bool(0.012) {
+                let n = self.rng.gen_range(0..self.cells.len());
+                if self.up(n) { self.crash_node(n, false); }
             }
-            self.queue = keep;
-            for i in (1..due.len()).rev() {
-                let j = self.rng.gen_range(0..=i);
-                due.swap(i, j);
+            if self.rng.gen_bool(0.008) {
+                let n = self.rng.gen_range(0..self.cells.len());
+                if self.up(n) { self.crash_node(n, true); }
             }
-            for p in due {
-                let (now_mono, wall) = (self.mono[p.node], self.wall(p.node));
-                let acts = self.cells[p.node].on_event(now_mono, wall, p.ev);
-                self.apply(p.node, acts);
-                self.check()?;
-            }
-            // alarms come due at random, delivered to every node that might serve
-            if self.rng.gen_bool(0.05) {
-                let id = self.rng.gen_range(0..8u64);
-                for n in 0..self.cells.len() {
-                    let (now_mono, wall) = (self.mono[n], self.wall(n));
-                    let acts = self.cells[n].on_event(now_mono, wall, Event::AlarmDue { id });
-                    self.apply(n, acts);
-                    self.check()?;
+            // adversary: the eviction sweep hibernates a resident owner
+            if self.rng.gen_bool(0.04) {
+                let n = self.rng.gen_range(0..self.cells.len());
+                if self.up(n) {
+                    self.queue.push(Pending {
+                        at: self.now + 1, node: n, ev: Event::BeginHibernate });
                 }
             }
-            // ticks
-            for n in 0..self.cells.len() {
-                let (now_mono, wall) = (self.mono[n], self.wall(n));
-                let acts = self.cells[n].on_event(now_mono, wall, Event::Tick);
-                self.apply(n, acts);
-                self.check()?;
+            // user code arms an alarm on a resident serving owner
+            if self.bucket.truth.is_none()
+                && !self.pending_truth.iter().any(|p| matches!(p.write, TruthWrite::Arm { .. }))
+                && self.rng.gen_bool(0.06) {
+                let candidates: Vec<usize> = self.cells.iter().enumerate()
+                    .filter(|(i, c)| self.up(*i) && c.resident && c.serving
+                        && c.alarm.is_none())
+                    .map(|(i, _)| i).collect();
+                if !candidates.is_empty() {
+                    let n = candidates[self.rng.gen_range(0..candidates.len())];
+                    let gen = self.next_gen; self.next_gen += 1;
+                    let due = self.wall(n) + self.rng.gen_range(100..2500);
+                    self.queue.push(Pending {
+                        at: self.now + 1, node: n,
+                        ev: Event::ArmAlarm { gen, due_wall_ms: due } });
+                }
+            }
+            // background demand (off in a third of schedules and in cooldown:
+            // liveness must come from the wake machinery alone)
+            if self.demand_enabled && self.rng.gen_bool(0.03) {
+                let n = self.rng.gen_range(0..self.cells.len());
+                if self.up(n) {
+                    self.queue.push(Pending {
+                        at: self.now + 1, node: n, ev: Event::WakeHint });
+                }
+            }
+        }
+
+        // the waker: EVERY up node, uncoordinated (no waker lease — decision 4
+        // says the lease is advisory, so the safety case is all-at-once)
+        for n in 0..self.cells.len() {
+            if self.up(n) && self.rng.gen_bool(0.15) {
+                let wall = self.wall(n);
+                let due_entry = self.bucket.wake_entries.iter()
+                    .find(|(_, due)| **due <= wall).map(|(g, _)| *g);
+                if let Some(gen) = due_entry {
+                    let owner_live = match self.bucket.get() {
+                        Some((o, etag)) => {
+                            let stale = match self.waker_seen[n] {
+                                Some((e, first)) if e == etag =>
+                                    self.mono[n].saturating_sub(first) > TTL,
+                                _ => {
+                                    self.waker_seen[n] = Some((etag, self.mono[n]));
+                                    false
+                                }
+                            };
+                            o.expires_wall_ms > wall && !stale
+                        }
+                        None => false,
+                    };
+                    let mine = matches!(self.cells[n].state, State::Owned { .. });
+                    if !owner_live || mine {
+                        self.queue.push(Pending {
+                            at: self.now + 1, node: n, ev: Event::WakeHint });
+                    }
+                    if cfg!(feature = "eager_entry_delete") {
+                        // teeth: delete on hint, before the wake completed
+                        self.bucket.wake_entries.remove(&gen);
+                    }
+                }
+            }
+        }
+
+        // node restarts
+        for n in 0..self.cells.len() {
+            if let Some(t) = self.down_until[n] {
+                if t <= self.now { self.restart_node(n); }
+            }
+        }
+
+        // deliver everything due, in a randomised order
+        let mut due: Vec<Pending> = vec![];
+        let mut keep: Vec<Pending> = vec![];
+        for p in self.queue.drain(..) {
+            if p.at <= self.now { due.push(p) } else { keep.push(p) }
+        }
+        self.queue = keep;
+        for i in (1..due.len()).rev() {
+            let j = self.rng.gen_range(0..=i);
+            due.swap(i, j);
+        }
+        for p in due {
+            if !self.up(p.node) { continue; } // its channel died with it
+            if std::env::var("P0F_TRACE").is_ok() {
+                match &p.ev {
+                    Event::Tick | Event::GetFailed => {}
+                    ev => eprintln!("t={} n{} EV {:?} (res={} st={:?} alarm={:?})",
+                        self.now, p.node, ev, self.cells[p.node].resident,
+                        self.cells[p.node].state, self.cells[p.node].alarm),
+                }
+            }
+            let (now_mono, wall) = (self.mono[p.node], self.wall(p.node));
+            let acts = self.cells[p.node].on_event(now_mono, wall, p.ev);
+            self.apply(p.node, acts)?;
+            self.check()?;
+        }
+        // hibernation completions surface through End bookkeeping
+        if let Some((gen, _)) = self.bucket.truth {
+            if self.cells.iter().enumerate().any(|(i, c)| self.up(i)
+                && matches!(c.state, State::Owned { .. }) && !c.resident
+                && c.alarm.map(|a| a.gen == gen).unwrap_or(false)) {
+                self.record_end(gen, End::Hibernate);
+            }
+        }
+        // ticks
+        for n in 0..self.cells.len() {
+            if !self.up(n) { continue; }
+            let (now_mono, wall) = (self.mono[n], self.wall(n));
+            let acts = self.cells[n].on_event(now_mono, wall, Event::Tick);
+            self.apply(n, acts)?;
+            self.check()?;
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, steps: usize) -> Result<(), String> {
+        for _ in 0..steps {
+            self.step()?;
+        }
+        // cooldown: heal everything, keep the wake machinery running, and
+        // demand OFF — liveness must come from alarms alone (I6)
+        self.calm = true;
+        self.demand_enabled = false;
+        for n in 0..self.cells.len() { self.partitioned[n] = false; }
+        for n in 0..self.cells.len() { self.skew[n] = 0; } // NTP converges
+        for n in 0..self.cells.len() {
+            if !self.up(n) { self.restart_node(n); }
+        }
+        let cooldown = steps / 2 + 400;
+        for _ in 0..cooldown {
+            self.step()?;
+        }
+        // I6: every durable armed alarm has fired-and-consumed, been
+        // abandoned, or is a declared crash-window orphan
+        if let Some((gen, due)) = self.bucket.truth {
+            let g = self.gens.entry(gen).or_default();
+            let orphan = matches!(g.last_end, Some(End::Crash)) && !g.entry_ever
+                && !self.alarm_held(gen);
+            if orphan {
+                self.crash_orphans += 1;
+            } else if (due as i64) < self.now as i64 - 12_000 {
+                return Err(format!(
+                    "I6 VIOLATED: durable alarm {} still armed {}ms past due at quiescence",
+                    gen, self.now - due));
+            }
+        }
+        // RPO accounting: every lost arm must have died young
+        for (gen, g) in &self.gens {
+            if !g.durable && g.armed_at > 0 && !self.pending_truth.iter().any(
+                |p| matches!(p.write, TruthWrite::Arm { gen: pg, .. } if pg == *gen)) {
+                let age_ok = g.end_at.saturating_sub(g.armed_at) <= REPL_LAG + 80;
+                if g.last_end == Some(End::Crash) && !age_ok {
+                    return Err(format!(
+                        "RPO VIOLATED: alarm {} lost {}ms after arming (window {}ms)",
+                        gen, g.end_at.saturating_sub(g.armed_at), REPL_LAG));
+                }
             }
         }
         Ok(())
@@ -442,11 +904,20 @@ fn main() {
     let runs: u64 = a.get(1).and_then(|s| s.parse().ok()).unwrap_or(100_000);
     let nodes: usize = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
     let steps: usize = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(300);
+    let start: u64 = a.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
 
     let mut failures = 0u64;
     let mut worst_overshoot = 0u64;
     let mut dual_serving = 0u64;
     let mut total_alarms = 0u64;
+    let mut total_rpo_lost = 0u64;
+    let mut total_rpo_refires = 0u64;
+    let mut total_abandons = 0u64;
+    let mut total_orphans = 0u64;
+    let mut total_spurious = 0u64;
+    let mut worst_late = 0u64;
+    let mut worst_true_early = 0u64;
+    let mut worst_skew = 0u64;
     let mut total_presence = 0u64;
     let mut presence_disagreements = 0u64;
     let lazy = match lazy::run(runs, steps) {
@@ -457,7 +928,7 @@ fn main() {
         }
     };
     let t0 = std::time::Instant::now();
-    for seed in 0..runs {
+    for seed in start..start + runs {
         let mut sim = Sim::new(seed, nodes, true);
         let r = sim.run(steps);
         let mut baseline = Sim::new(seed, nodes, false);
@@ -465,6 +936,14 @@ fn main() {
         if sim.max_overshoot > worst_overshoot { worst_overshoot = sim.max_overshoot; }
         dual_serving += sim.concurrent_serving;
         total_alarms += sim.alarms_run;
+        total_rpo_lost += sim.rpo_lost;
+        total_rpo_refires += sim.rpo_refires;
+        total_abandons += sim.abandons;
+        total_orphans += sim.crash_orphans;
+        total_spurious += sim.spurious_wakes;
+        if sim.max_fire_late > worst_late { worst_late = sim.max_fire_late; }
+        if sim.max_true_early > worst_true_early { worst_true_early = sim.max_true_early; }
+        if sim.max_abs_skew > worst_skew { worst_skew = sim.max_abs_skew; }
         total_presence += sim.presence_delivered;
         presence_disagreements += sim.presence_disagreements;
         let parity = sim.authority_fingerprint() == baseline.authority_fingerprint();
@@ -485,11 +964,23 @@ fn main() {
             if failures > 5 { break; }
         }
     }
+    // I5 companion: true-time earliness is bounded by observed clock skew —
+    // skew can shift a firing, never create one
+    if worst_true_early > worst_skew {
+        failures += 1;
+        println!(
+            "{{\"VIOLATION\":\"early fire {}ms exceeds max skew {}ms\"}}",
+            worst_true_early, worst_skew,
+        );
+    }
     let el = t0.elapsed().as_secs_f64();
     println!(
         "{{\"runs\":{},\"nodes\":{},\"steps_per_run\":{},\"schedules\":{},\
          \"violations\":{},\"max_fence_overshoot_ms\":{},\"ttl_ms\":{},\
          \"dual_serving_observations\":{},\"alarm_handlers_run\":{},\
+         \"rpo_lost_arms\":{},\"rpo_refires\":{},\"abandons\":{},\
+         \"crash_window_orphans\":{},\"spurious_wakes\":{},\
+         \"max_fire_late_ms\":{},\"max_true_early_ms\":{},\"max_skew_ms\":{},\
          \"presence_hints\":{},\"presence_disagreements\":{},\
          \"lazy_corpus_cases\":{},\"lazy_random_snapshots\":{},\
          \"lazy_random_transitions\":{},\"lazy_shadow_releases\":{},\
@@ -497,8 +988,10 @@ fn main() {
          \"elapsed_s\":{:.1},\"steps_per_s\":{:.0}}}",
         runs, nodes, steps, runs * steps as u64, failures,
         worst_overshoot, TTL, dual_serving, total_alarms,
-        total_presence, presence_disagreements, lazy.corpus_cases,
-        lazy.random_snapshots, lazy.random_transitions,
+        total_rpo_lost, total_rpo_refires, total_abandons,
+        total_orphans, total_spurious, worst_late, worst_true_early,
+        worst_skew, total_presence, presence_disagreements,
+        lazy.corpus_cases, lazy.random_snapshots, lazy.random_transitions,
         lazy.shadow_releases, lazy.lifecycle_releases,
         lazy.lifecycle_fences, el,
         (runs * steps as u64) as f64 / el

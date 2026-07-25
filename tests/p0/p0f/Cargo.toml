@@ -11,6 +11,9 @@ serde_json = "1"
 
 [features]
 v1_alarm = []
+no_fail_closed = []
+no_entry_with_truth = []
+eager_entry_delete = []
 
 [profile.release]
 opt-level = 3

@@ -1,19 +1,27 @@
-//! The ownership state machine — SANS-IO.
+//! The ownership + alarm-wake state machine — SANS-IO.
 //!
 //! v1's lock became a 2,175-line async actor that owned the Deno process and
 //! litestream, and deadlocked twice (wiki/v1-failure-modes.md class 5). The
 //! discipline that prevents that: this module has no async, no I/O, no clock
 //! reads, no channels, no locks. It is a pure function of (state, event) ->
 //! actions. It cannot deadlock because there is nothing here to await.
+//!
+//! Extended 2026-07-24 with the wiki/alarms.md lifecycle: alarm truth in the
+//! cell's own storage (replication-lagged), fail-closed hibernation behind a
+//! durable wake entry, tier-2 heap wake (sticky owner), tier-3 waker hints
+//! (advisory, uncoordinated), claim-then-run with owner retries.
 #![allow(dead_code)]
 
 /// Set at build time to reproduce v1's run-then-reconcile alarm ordering, to
-/// prove the exactly-once invariant actually has teeth.
+/// prove the at-most-once invariant actually has teeth.
 pub const V1_RUN_FIRST: bool = cfg!(feature = "v1_alarm");
+/// Teeth: hibernate even when the wake-entry PUT failed. Breaks I6/I7.
+pub const NO_FAIL_CLOSED: bool = cfg!(feature = "no_fail_closed");
 
 pub type Ms = u64;
 pub type Etag = u64;
 pub type Epoch = u64;
+pub type Gen = u64;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Own {
@@ -22,15 +30,36 @@ pub struct Own {
     pub expires_wall_ms: Ms, // wall clock: advisory only, may be skewed
 }
 
+/// The node's in-memory view of the cell's alarm row (tier-2 "heap" entry
+/// while hibernated; the live scheduler row while resident).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AlarmLocal {
+    pub gen: Gen,
+    pub due_wall_ms: Ms,
+    pub attempt: u32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Tick,
-    /// the waker (or a local scan) says this alarm is due
-    AlarmDue { id: u64 },
-    /// the durable record of "this alarm ran" was committed at this epoch
-    AlarmCommitted { id: u64, epoch: Epoch },
-    /// committing the alarm record failed — we were fenced, or the write lost
-    AlarmCommitFailed { id: u64 },
+    /// user code on a resident cell called setAlarm (gen assigned durably
+    /// unique by the harness)
+    ArmAlarm { gen: Gen, due_wall_ms: Ms },
+    /// the fail-closed hibernate hook's wake-entry PUT result
+    WakeEntryOk,
+    WakeEntryFailed,
+    /// activation finished restoring the cell's storage; alarm is the
+    /// DURABLE truth at restore time (None = no alarm / not yet durable)
+    RestoreOk { alarm: Option<AlarmLocal> },
+    /// a waker or demand says: this cell may need to be owned/activated here
+    WakeHint,
+    /// eviction-sweep policy decision (harness-driven adversary)
+    BeginHibernate,
+    /// the durable claim record of "attempt N of alarm gen runs at epoch E"
+    AlarmCommitted { gen: Gen, attempt: u32, epoch: Epoch },
+    AlarmCommitFailed { gen: Gen, attempt: u32 },
+    /// the handler finished (harness sampled the outcome)
+    AlarmOutcome { gen: Gen, ok: bool },
     GetOk { own: Own, etag: Etag },
     GetNotFound,
     GetFailed,
@@ -42,12 +71,22 @@ pub enum Event {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Get,
-    /// Claim the alarm by writing its completion record BEFORE running the
+    /// Claim the alarm attempt by writing its record BEFORE running the
     /// handler. v1 ran the handler first and reconciled after; that is what
     /// makes an alarm fire twice when ownership moves mid-flight.
-    ClaimAlarm { id: u64, epoch: Epoch },
-    /// the externally visible part — the thing that must not happen twice
-    RunAlarmHandler { id: u64, epoch: Epoch },
+    ClaimAlarm { gen: Gen, attempt: u32, epoch: Epoch },
+    /// the externally visible part — the thing that must not happen after a
+    /// durable success, and never twice for one (gen, attempt)
+    RunAlarmHandler { gen: Gen, attempt: u32, epoch: Epoch },
+    /// durable truth writes into the cell's replicated storage (lagged)
+    ArmDurable { gen: Gen, due_wall_ms: Ms },
+    ConsumeAlarm { gen: Gen },
+    /// the fail-closed hibernate hook
+    PutWakeEntry { gen: Gen, due_wall_ms: Ms },
+    /// activation consumed the hints — delete every entry for this cell
+    DeleteWakeEntries { upto_gen: Gen },
+    /// load durable truth (activation restore, or tier-2 self-wake)
+    RestoreTruth,
     CasCreate { epoch: Epoch, expires_wall_ms: Ms },
     CasTakeover { etag: Etag, epoch: Epoch, expires_wall_ms: Ms },
     CasRenew { etag: Etag, epoch: Epoch, expires_wall_ms: Ms },
@@ -74,14 +113,39 @@ pub struct Cell {
     pub last_ok_mono: Ms,
     pub ttl: Ms,
     pub inflight: bool,
-    /// alarms this node has claimed but not yet run
-    pub claiming: Vec<u64>,
+    /// isolate live + truth loaded. Owned && !resident == hibernated-owned.
+    pub resident: bool,
+    /// sticky: keep renewing while hibernated (tier-2 heap wake).
+    /// lazy (!sticky): stop renewing once hibernated — linger=0, tier-3.
+    pub sticky: bool,
+    pub alarm: Option<AlarmLocal>,
+    /// wake-entry PUT in flight (fail-closed hibernate)
+    pub hibernating: bool,
+    pub restore_inflight: bool,
+    pub claim_inflight: Option<(Gen, u32)>,
+    /// handler in flight: no re-claim, no hibernate until the outcome lands
+    pub running: Option<Gen>,
+    /// lease-liveness memory: (etag, first seen at mono). If the etag has not
+    /// moved for a full TTL on MY monotonic clock, the owner is dead no matter
+    /// what its (possibly skew-inflated) expiry timestamp claims.
+    pub seen_lease: Option<(Etag, Ms)>,
+    pub backoff_until_mono: Ms,
+    /// demand gate: probing only happens on a hint (celld activation is
+    /// demand-driven; nodes do not spontaneously acquire cells)
+    pub wake_pending: bool,
 }
 
 impl Cell {
-    pub fn new(node: u8, ttl: Ms, now_mono: Ms) -> Self {
-        Cell { node, state: State::Idle, serving: false, last_ok_mono: now_mono, ttl,
-               inflight: false, claiming: Vec::new() }
+    pub fn new(node: u8, ttl: Ms, now_mono: Ms, sticky: bool) -> Self {
+        Cell { node, state: State::Idle, serving: false, last_ok_mono: now_mono,
+               ttl, inflight: false, resident: false, sticky, alarm: None,
+               hibernating: false, restore_inflight: false, claim_inflight: None,
+               running: None, seen_lease: None,
+               backoff_until_mono: 0, wake_pending: false }
+    }
+
+    fn backoff_for(attempt: u32) -> Ms {
+        100u64 << attempt.min(4)
     }
 
     /// The whole protocol. Pure: no I/O, no awaits, no clock reads.
@@ -89,16 +153,20 @@ impl Cell {
         let mut out = Vec::new();
 
         // THE SELF-FENCE, evaluated before anything else and on every event.
-        // Monotonic only, so a wall-clock step cannot suppress it.
+        // Monotonic only, so a wall-clock step cannot suppress it. A fenced
+        // node drops its heap: it may not fire alarms it no longer owns.
         if self.serving && now_mono.saturating_sub(self.last_ok_mono) > self.ttl {
             self.serving = false;
+            self.resident = false;
+            self.alarm = None;
             self.state = State::Fenced;
             out.push(Action::StopServing);
             return out;
         }
 
         match (self.state, ev) {
-            (State::Idle, Event::Tick) if !self.inflight => {
+            (State::Idle, Event::WakeHint) => { self.wake_pending = true; }
+            (State::Idle, Event::Tick) if !self.inflight && self.wake_pending => {
                 self.state = State::Probing;
                 self.inflight = true;
                 out.push(Action::Get);
@@ -111,15 +179,24 @@ impl Cell {
             }
             (State::Probing, Event::GetOk { own, etag }) => {
                 self.inflight = false;
-                // Only contend if the lease looks expired by WALL clock. Being
-                // wrong here costs a rejected CAS, never a second writer.
-                if own.expires_wall_ms <= wall_ms {
+                let stale_etag = match self.seen_lease {
+                    Some((e, first)) if e == etag =>
+                        now_mono.saturating_sub(first) > self.ttl,
+                    _ => { self.seen_lease = Some((etag, now_mono)); false }
+                };
+                // Contend if the lease looks expired by WALL clock, or if it
+                // has visibly stopped renewing for a full TTL (a skew-inflated
+                // expiry must not defer takeover by the skew — wiki/alarms.md).
+                // Being wrong costs a rejected CAS, never a second writer.
+                if own.expires_wall_ms <= wall_ms || stale_etag {
                     let epoch = own.epoch + 1;
                     self.state = State::Claiming { epoch };
                     self.inflight = true;
                     out.push(Action::CasTakeover { etag, epoch, expires_wall_ms: wall_ms + self.ttl });
                 } else {
+                    // a live owner exists; the hint is its problem now
                     self.state = State::Idle;
+                    self.wake_pending = false;
                 }
             }
             (State::Probing, Event::GetFailed) => {
@@ -131,60 +208,173 @@ impl Cell {
                 self.state = State::Owned { epoch, etag };
                 self.last_ok_mono = now_mono;
                 self.serving = true;
+                self.wake_pending = false;
+                // activation includes restore; resident only after RestoreOk
+                self.restore_inflight = true;
                 out.push(Action::StartServing { epoch });
+                out.push(Action::RestoreTruth);
             }
             (State::Claiming { .. }, Event::CasRejected) | (State::Claiming { .. }, Event::CasFailed) => {
                 self.inflight = false;
                 self.state = State::Idle;
             }
-            (State::Owned { epoch, etag }, Event::Tick) if !self.inflight => {
-                self.inflight = true;
-                out.push(Action::CasRenew { etag, epoch, expires_wall_ms: wall_ms + self.ttl });
+            (State::Owned { epoch, etag }, Event::Tick) => {
+                // Lazy hibernated owners stop renewing — linger=0. The lease
+                // lapses and tier-3 revives the cell elsewhere.
+                let renews = self.resident || self.sticky || self.restore_inflight
+                    || self.hibernating;
+                if !self.inflight && renews {
+                    self.inflight = true;
+                    out.push(Action::CasRenew { etag, epoch, expires_wall_ms: wall_ms + self.ttl });
+                }
+                // tier-1: the resident scheduler
+                if self.resident && self.serving && self.claim_inflight.is_none()
+                    && self.running.is_none() && !self.hibernating
+                    && now_mono >= self.backoff_until_mono {
+                    if let Some(a) = self.alarm {
+                        if wall_ms >= a.due_wall_ms {
+                            if V1_RUN_FIRST {
+                                // v1's order: run on the belief we own the
+                                // cell, reconcile after. This is the bug.
+                                self.running = Some(a.gen);
+                                out.push(Action::RunAlarmHandler {
+                                    gen: a.gen, attempt: a.attempt, epoch });
+                            } else {
+                                self.claim_inflight = Some((a.gen, a.attempt));
+                                out.push(Action::ClaimAlarm {
+                                    gen: a.gen, attempt: a.attempt, epoch });
+                            }
+                        }
+                    }
+                }
+                // tier-2: hibernated-owned with a due heap entry — self-wake.
+                // Re-acquisition at epoch+1, exactly like any activation:
+                // a same-epoch restore would let a superseded lineage's late
+                // replication land in ours.
+                if !self.resident && !self.restore_inflight && !self.hibernating
+                    && !self.inflight {
+                    if let Some(a) = self.alarm {
+                        if wall_ms >= a.due_wall_ms {
+                            self.inflight = true;
+                            out.push(Action::CasTakeover { etag, epoch: epoch + 1,
+                                expires_wall_ms: wall_ms + self.ttl });
+                        }
+                    }
+                }
             }
-            (State::Owned { epoch, .. }, Event::CasOk { etag, .. }) => {
+            (State::Owned { epoch: old, .. }, Event::CasOk { epoch, etag }) => {
                 self.inflight = false;
                 self.state = State::Owned { epoch, etag };
                 self.last_ok_mono = now_mono; // monotonic
+                if epoch != old {
+                    // re-acquired at a fresh epoch: activation restores truth
+                    self.restore_inflight = true;
+                    out.push(Action::StartServing { epoch });
+                    out.push(Action::RestoreTruth);
+                }
             }
             (State::Owned { .. }, Event::CasRejected) => {
                 // Someone fenced us. Stop immediately; do not wait for the TTL.
                 self.inflight = false;
                 self.serving = false;
+                self.resident = false;
+                self.alarm = None;
                 self.state = State::Fenced;
                 out.push(Action::StopServing);
             }
             (State::Owned { .. }, Event::CasFailed) => {
                 self.inflight = false; // retry next tick; fence handles the deadline
             }
-            // ---- alarms ----
-            // An alarm may only be claimed while serving, and the claim is a
-            // CAS at our epoch. If we have been fenced the claim fails, so the
-            // handler never runs. Claim-then-run, never run-then-reconcile.
-            (State::Owned { epoch, .. }, Event::AlarmDue { id }) => {
-                if self.serving && !self.claiming.contains(&id) {
-                    if V1_RUN_FIRST {
-                        // v1's order: run the handler on the belief that we own
-                        // the cell, reconcile afterwards. This is the bug.
-                        out.push(Action::RunAlarmHandler { id, epoch });
-                    } else {
-                        self.claiming.push(id);
-                        out.push(Action::ClaimAlarm { id, epoch });
+            // ---- residency and truth ----
+            (State::Owned { .. }, Event::ArmAlarm { gen, due_wall_ms }) if self.resident => {
+                self.alarm = Some(AlarmLocal { gen, due_wall_ms, attempt: 0 });
+                out.push(Action::ArmDurable { gen, due_wall_ms });
+            }
+            (State::Owned { .. }, Event::BeginHibernate)
+                if self.resident && !self.hibernating && self.claim_inflight.is_none()
+                    && self.running.is_none() => {
+                match self.alarm {
+                    Some(a) => {
+                        // FAIL CLOSED: no eviction until the entry is durable
+                        self.hibernating = true;
+                        out.push(Action::PutWakeEntry { gen: a.gen, due_wall_ms: a.due_wall_ms });
+                    }
+                    None => { self.resident = false; }
+                }
+            }
+            (State::Owned { .. }, Event::WakeEntryOk) if self.hibernating => {
+                self.hibernating = false;
+                // Re-check activity AFTER the entry PUT round trip: the alarm
+                // may have started firing inside the window. Completing the
+                // eviction anyway hibernates a mid-handler cell and invites a
+                // stale-truth refire on re-wake (found by seed 14641).
+                if self.running.is_none() && self.claim_inflight.is_none() {
+                    self.resident = false; // heap keeps self.alarm (tier-2)
+                }
+            }
+            (State::Owned { .. }, Event::WakeEntryFailed) if self.hibernating => {
+                self.hibernating = false;
+                if NO_FAIL_CLOSED {
+                    self.resident = false; // teeth: evict anyway — loses wakes
+                }
+                // else: stay resident; the pin is the fallback
+            }
+            (State::Owned { .. }, Event::RestoreOk { alarm }) => {
+                self.restore_inflight = false;
+                self.resident = true;
+                self.alarm = alarm; // durable truth wins over any heap value
+                let upto = alarm.map(|a| a.gen).unwrap_or(Gen::MAX);
+                out.push(Action::DeleteWakeEntries { upto_gen: upto.saturating_sub(1) });
+            }
+            (State::Owned { epoch, etag }, Event::WakeHint) if !self.resident
+                && !self.restore_inflight && !self.hibernating && !self.inflight => {
+                // a waker noticed our hibernated cell has a due entry:
+                // re-acquire at epoch+1, then restore — never a stale-epoch
+                // restore
+                self.inflight = true;
+                out.push(Action::CasTakeover { etag, epoch: epoch + 1,
+                    expires_wall_ms: wall_ms + self.ttl });
+            }
+            // ---- alarm claim-then-run ----
+            (State::Owned { epoch, .. }, Event::AlarmCommitted { gen, attempt, epoch: e }) => {
+                self.claim_inflight = None;
+                // only run if the claim landed at the epoch we still hold AND
+                // we are still serving+resident — re-checked after the trip
+                if e == epoch && self.serving && self.resident {
+                    self.running = Some(gen);
+                    out.push(Action::RunAlarmHandler { gen, attempt, epoch });
+                }
+            }
+            (_, Event::AlarmCommitFailed { gen, attempt }) => {
+                self.claim_inflight = None;
+                // attempt collided (or we were fenced): bump and back off
+                if let Some(a) = &mut self.alarm {
+                    if a.gen == gen && a.attempt == attempt {
+                        a.attempt += 1;
+                        self.backoff_until_mono = now_mono + Self::backoff_for(a.attempt);
                     }
                 }
             }
-            (State::Owned { epoch, .. }, Event::AlarmCommitted { id, epoch: e }) => {
-                self.claiming.retain(|x| *x != id);
-                // only run if the claim landed at the epoch we still hold AND
-                // we are still serving — re-checked after the round trip
-                if e == epoch && self.serving {
-                    out.push(Action::RunAlarmHandler { id, epoch });
+            (State::Owned { .. }, Event::AlarmOutcome { gen, ok }) => {
+                if self.running == Some(gen) { self.running = None; }
+                if let Some(a) = self.alarm {
+                    if a.gen == gen {
+                        if ok {
+                            self.alarm = None;
+                            out.push(Action::ConsumeAlarm { gen });
+                        } else if a.attempt + 1 >= 6 {
+                            // DO's retry ceiling: counted failures abandon the
+                            // alarm (a durable delete), api__alarms.md:25
+                            self.alarm = None;
+                            out.push(Action::ConsumeAlarm { gen });
+                        } else if let Some(a) = &mut self.alarm {
+                            a.attempt += 1;
+                            self.backoff_until_mono =
+                                now_mono + Self::backoff_for(a.attempt);
+                        }
+                    }
                 }
             }
-            (_, Event::AlarmCommitFailed { id }) => {
-                self.claiming.retain(|x| *x != id); // someone else owns it now
-            }
-            (_, Event::AlarmDue { .. }) => {} // not serving: ignore
-
             (State::Fenced, _) => {}
             _ => {
                 // any other combination is a no-op, but never a block
@@ -193,5 +383,3 @@ impl Cell {
         out
     }
 }
-
-
