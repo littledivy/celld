@@ -509,8 +509,7 @@ const tiers = [
   {
     hi: true, badge: "Managed", name: "Control Plane",
     price: <>$10<small> / 1,000 resident cells / mo</small></>,
-    priceAlt: <>+ managed storage: $0.15 / GB·mo · $45 / M writes
-      — R2 at 10× list</>,
+    priceAlt: <>+ managed storage: $0.15 / GB·mo · $45 / M writes</>,
     label: "Run celld on your own machines and network. The Control Plane " +
       "removes setup and operational work without becoming part of the serving or " +
       "ownership path. The first 1,000 resident cells are free.",
