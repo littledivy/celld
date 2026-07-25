@@ -3084,4 +3084,16 @@
   Fleet target/origin changes are explicit migration work, not enrollment side
   effects. Dashboard, revocation, metering, export, suspension, containment,
   and rotation paths distinguish customer-owned storage. See
-  [[cmcp-byo-storage]]. The trusted release gate is still pending.
+  [[cmcp-byo-storage]]. Migration `0016` was applied reader-first and Worker
+  version `c23c2c12-2b1b-4b35-8b90-3e7532c9e1e7` deployed healthy. Production
+  backfilled its existing fleet and claims to `managed_r2`, and a deployed
+  negative probe rejected a credential-bearing endpoint without creating a
+  claim. Trusted run
+  [30154518722](https://github.com/denoland/celld.dev/actions/runs/30154518722)
+  passed private `a4b39dd` against exact public
+  `de075e8e09f06f87fafe9c219f90517df9426f15`: 58 ordinary and 32 privileged
+  Worker tests, installer/publisher matrices, 50 public tests with one ignore,
+  214 private runtime tests with two ignores, the complete process and real
+  Litestream fault matrices, four lazy-corpus tests, and all three 300,000-case
+  simulator sets with zero violations. All four native artifacts were
+  published and `edge` advanced to that exact SHA.

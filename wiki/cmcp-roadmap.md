@@ -632,8 +632,12 @@ Turn the architectural boundary into an executable contract.
     serves the same Worker after a bare restart with CMCP unavailable. Target
     and origin changes fail explicitly. Managed-R2 metering, export,
     suspension, containment, and provider credential controls reject BYO
-    fleets. See [[cmcp-byo-storage]]. Full semantic parameterization remains
-    open.
+    fleets. Migration `0016`, Worker version
+    `c23c2c12-2b1b-4b35-8b90-3e7532c9e1e7`, and public runtime
+    `de075e8` are deployed. Trusted run
+    [30154518722](https://github.com/denoland/celld.dev/actions/runs/30154518722)
+    passed and advanced `edge` to that exact runtime. See
+    [[cmcp-byo-storage]]. Full semantic parameterization remains open.
   - [x] Basic acquisition, one committed alarm-handler update, and a regular
     Durable Object WebSocket echo now run in the shared three-mode process
     fixture. This is a vertical slice, not a substitute for parameterizing the
@@ -1334,13 +1338,15 @@ Sell managed storage only after its accounting and exit semantics are clear.
 
 ### Work
 
-- [ ] Offer both Managed Control Plane + BYO bucket and Managed Control Plane +
+- [x] Offer both Managed Control Plane + BYO bucket and Managed Control Plane +
   managed R2.
   - [x] Implement the CMCP + BYO product path through CLI mode selection,
     descriptor-only enrollment, local credential resolution, dashboard
     labeling, control-token-only revocation, and cached offline restart.
-    Managed R2 remains the argument-free default. This parent stays open until
-    the trusted release gate deploys the migration/API/runtime together.
+    Managed R2 remains the argument-free default. Migration `0016`, the API,
+    dashboard, and exact public runtime `de075e8` passed trusted run
+    [30154518722](https://github.com/denoland/celld.dev/actions/runs/30154518722)
+    and are deployed together.
 - [ ] Publish a versioned Cells rate card and included allowance rather than
   attempting exact Cloudflare invoice pass-through.
 - [ ] Bill average Standard GB-month, Class A operations, Class B operations,

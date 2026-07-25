@@ -101,3 +101,26 @@ The release gate requires:
 The initial vertical slice proves enrollment, direct serving, cached offline
 restart, dashboard separation, and credential ownership. Full semantic-suite
 parameterization over both storage origins remains a separate roadmap gate.
+
+## Release record
+
+Migration `0016_byo_storage.sql` was applied before Worker version
+`c23c2c12-2b1b-4b35-8b90-3e7532c9e1e7` deployed. The existing production
+fleet and claims backfilled to `managed_r2`; no ambiguous storage-origin row
+exists. The deployed API rejects credential-bearing endpoint URLs before
+creating a claim.
+
+Trusted run
+[30154518722](https://github.com/denoland/celld.dev/actions/runs/30154518722)
+passed private commit `a4b39dd` against exact public commit
+`de075e8e09f06f87fafe9c219f90517df9426f15`: 58 ordinary and 32 privileged
+Worker tests, installer and immutable-publication matrices, 50 public tests
+with one ignore, 214 private runtime tests with two ignores, the complete
+CMCP/standalone process matrix, real Litestream faults, four lazy-corpus tests,
+and 300,000 ownership schedules plus 300,000 lazy snapshots and transitions
+with zero violations. All four native artifacts were published and `edge`
+advanced to the exact public SHA.
+
+Rollback is a Worker rollback plus promotion of the prior immutable runtime
+`c2f051f`. Migration `0016` is additive and remains readable by the prior
+Worker; defaulted `managed_r2` rows preserve its behavior.
