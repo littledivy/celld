@@ -46,6 +46,35 @@ Deno.test("first accepted deployment records one advisory fleet milestone", asyn
     await Promise.all(tasks);
     assert.equal(artifacts.size, 1);
 
+    for (
+      const path of [
+        "workers/scripts/hello",
+        "workers/services/hello",
+      ]
+    ) {
+      const metadataResponse = await handleWranglerRequest(
+        new Request(
+          `https://celld.dev/client/v4/accounts/environment-wrangler/${path}`,
+          { headers: { Authorization: `Bearer ${token}` } },
+        ),
+        env,
+      );
+      assert.equal(metadataResponse?.status, 200);
+      const body = await metadataResponse?.json() as {
+        result: {
+          last_deployed_from?: string;
+          default_environment?: {
+            script?: { last_deployed_from?: string };
+          };
+        };
+      };
+      assert.equal(
+        body.result.last_deployed_from ??
+          body.result.default_environment?.script?.last_deployed_from,
+        "wrangler",
+      );
+    }
+
     const event = await db.prepare(
       `SELECT stage, subject_kind, subject_id, fleet_id, source
          FROM product_funnel_events`,

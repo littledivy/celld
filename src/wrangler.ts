@@ -373,7 +373,7 @@ async function getScript(
     id: scriptName,
     etag: deployment.version,
     handlers: ["fetch"],
-    last_deployed_from: "api",
+    last_deployed_from: "wrangler",
   });
 }
 
@@ -393,7 +393,7 @@ async function getService(
         etag: deployment?.version ?? "",
         handlers: ["fetch"],
         migration_tag: "",
-        last_deployed_from: "api",
+        last_deployed_from: "wrangler",
       },
     },
   });

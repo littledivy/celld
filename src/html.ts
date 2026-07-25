@@ -545,7 +545,18 @@ function fleetView(
   connected: boolean,
   view: ConsoleView,
 ): string {
-  const environments = fleet.environments.map((environment) => {
+  const environments = fleet.environments.map((environment, environmentIndex) => {
+    const configCommandId = `wrangler-config-${environmentIndex}`;
+    const deployCommand = [
+      `CLOUDFLARE_API_TOKEN='${deployToken}'`,
+      "CLOUDFLARE_API_BASE_URL=https://celld.dev/client/v4",
+      "wrangler deploy",
+    ].join(" ");
+    const maskedDeployCommand = [
+      `CLOUDFLARE_API_TOKEN='${maskSecret(deployToken)}' \\`,
+      "CLOUDFLARE_API_BASE_URL=https://celld.dev/client/v4 \\",
+      "wrangler deploy",
+    ].join("\n");
     const nodes = fleet.nodes.filter((node) => node.environmentId === environment.id);
     const nodeList = nodes.length
       ? `<div class="node-list">${
@@ -609,13 +620,22 @@ function fleetView(
       <div class="deploy-box">
         <p class="eyebrow">WRANGLER DEPLOY</p>
         <p>Add this environment to <code>wrangler.toml</code>:</p>
-        <div class="terminal compact block"><code>account_id = "${
+        <div class="copy-row">
+          <div class="terminal compact block"><code id="${configCommandId}">account_id = "${
       escapeHtml(environment.id)
     }"</code></div>
+          <button type="button" class="copy-button" data-copy-target="${configCommandId}"
+            aria-label="Copy Wrangler configuration">Copy</button>
+        </div>
         <p>Then deploy through the managed control plane:</p>
-        <div class="terminal compact block"><code>CLOUDFLARE_API_TOKEN='${
-      escapeHtml(deployToken)
-    }' CF_API_BASE_URL=https://celld.dev/client/v4 wrangler deploy</code></div>
+        <div class="copy-row">
+          <div class="terminal compact block command-lines"><code>${
+      escapeHtml(maskedDeployCommand)
+    }</code></div>
+          <button type="button" class="copy-button" data-copy-value="${
+      escapeAttribute(deployCommand)
+    }" aria-label="Copy complete Wrangler deploy command">Copy</button>
+        </div>
       </div>
       ${deploymentHistory(environment.deployments)}
     </article>`;
@@ -1119,6 +1139,11 @@ function shell(title: string, user: SessionUser | null, content: string): string
     .terminal.block { display: block; width: 100%; max-width: 100%; min-width: 0;
       margin: 10px 0 18px; padding: 14px 16px; white-space: nowrap; }
     .terminal.block code { display: block; width: max-content; min-width: 100%; }
+    .terminal.command-lines code { white-space: pre; }
+    .copy-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px;
+      min-width: 0; align-items: start; }
+    .copy-row .terminal { margin-right: 0; }
+    .copy-button { min-width: 72px; margin: 10px 0 0; padding: 10px 12px; }
     .export-command code { display: block; white-space: pre; }
     .steps { display: grid; gap: 18px; padding: 0; list-style: none; counter-reset: steps; }
     .steps li { display: grid; grid-template-columns: 24px 110px 1fr; gap: 10px; align-items: start; }
@@ -1184,6 +1209,8 @@ function shell(title: string, user: SessionUser | null, content: string): string
       header { padding: 12px 16px; } .account > div { display: none; } main { padding: 32px 14px; }
       .steps li { grid-template-columns: 24px 1fr; } .steps li span { grid-column: 2; }
       .field-row { display: block; } .field-row input, .field-row button { width: 100%; }
+      .copy-row { grid-template-columns: minmax(0, 1fr); }
+      .copy-button { width: 100%; margin: -8px 0 18px; }
       .node, .instance { grid-template-columns: 12px 1fr; }
       .node time, .instance time { grid-column: 2; }
       .deployment { grid-template-columns: 88px 1fr; } .deployment time { grid-column: 2; }
@@ -1193,6 +1220,27 @@ function shell(title: string, user: SessionUser | null, content: string): string
 <body>
   <header><a class="brand" href="/">CELLS</a>${account}</header>
   <main>${content}</main>
+  <script>
+    document.addEventListener("click", async (event) => {
+      if (!(event.target instanceof Element)) return;
+      const button = event.target.closest("[data-copy-target], [data-copy-value]");
+      if (!(button instanceof HTMLButtonElement)) return;
+      const targetId = button.dataset.copyTarget;
+      const target = targetId ? document.getElementById(targetId) : null;
+      const value = button.dataset.copyValue ?? target?.textContent;
+      if (!value) return;
+      const originalLabel = button.textContent;
+      try {
+        await navigator.clipboard.writeText(value);
+        button.textContent = "Copied";
+      } catch {
+        button.textContent = "Copy failed";
+      }
+      setTimeout(() => {
+        button.textContent = originalLabel;
+      }, 1500);
+    });
+  </script>
 </body>
 </html>`;
 }
@@ -1229,6 +1277,10 @@ function escapeHtml(value: string): string {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#039;");
+}
+
+function maskSecret(value: string): string {
+  return value.length > 8 ? `${value.slice(0, 3)}…${value.slice(-4)}` : "••••";
 }
 
 function escapeAttribute(value: string): string {

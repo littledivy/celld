@@ -112,6 +112,12 @@ Deno.test("console contains long deployment commands without widening the page",
   assert.match(page, /\.stack \{[^}]*min-width: 0/);
   assert.match(page, /\.terminal\.block \{[^}]*width: 100%;[^}]*max-width: 100%/);
   assert.match(page, /\.terminal\.block code \{[^}]*width: max-content/);
+  assert.equal(page.match(/class="copy-button"/g)?.length, 2);
+  assert.match(page, /navigator\.clipboard\.writeText/);
+  assert.match(page, /CLOUDFLARE_API_BASE_URL=https:\/\/celld\.dev\/client\/v4/);
+  assert.doesNotMatch(page, /\bCF_API_BASE_URL=/);
+  assert.match(page, /CLOUDFLARE_API_TOKEN=&#039;xxx…xxxx&#039;/);
+  assert.doesNotMatch(page, />x{256}</);
 });
 
 Deno.test("fleet views keep presence and bucket authority distinct", () => {

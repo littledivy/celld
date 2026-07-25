@@ -10,12 +10,18 @@ const GITHUB = "https://github.com/denoland/cells";
 const LOGIN = "/auth/google?return_to=%2Fcontrol";
 
 function Section(
-  { title, last, children }: { title: string; last?: boolean; children: ReactNode },
+  { title, last, children }: {
+    title: string;
+    last?: boolean;
+    children: ReactNode;
+  },
 ) {
   return (
     <section className={last ? "last" : undefined}>
       <div className="wrap">
-        <div className="shead"><h2 className="stitle">{title}</h2></div>
+        <div className="shead">
+          <h2 className="stitle">{title}</h2>
+        </div>
         {children}
       </div>
     </section>
@@ -23,16 +29,23 @@ function Section(
 }
 
 function Copy() {
-  return <button className="copy mono" type="button" data-done="0">COPY</button>;
+  return (
+    <button className="copy mono" type="button" data-done="0">
+      COPY
+    </button>
+  );
 }
 
 function QuickStart() {
   return (
     <div className="quickstart">
-      <div className="quickstart-kicker mono">PRIVATE BETA · TWO-NODE QUICK START</div>
+      <div className="quickstart-kicker mono">
+        PRIVATE BETA · TWO-NODE QUICK START
+      </div>
       <div className="install">
         <code>
-          <span className="p">$</span> curl <span className="a">-fsSL</span>{" "}
+          <span className="p">$</span> curl <span className="a">-fsSL</span>
+          {" "}
           celld.dev/install.sh <span className="p">|</span> sh
         </code>
         <Copy />
@@ -40,15 +53,21 @@ function QuickStart() {
       <div className="quickstart-nodes">
         <div className="terminal">
           <span className="mono">TERMINAL 1</span>
-          <code><span>$</span> celld</code>
+          <code>
+            <span>$</span> celld
+          </code>
         </div>
         <div className="terminal">
           <span className="mono">TERMINAL 2</span>
-          <code><span>$</span> celld</code>
+          <code>
+            <span>$</span> celld
+          </code>
         </div>
       </div>
-      <p>Approve one browser link. Both processes join the same bucket-backed
-        fleet; if one exits, the other takes over after its lease expires.</p>
+      <p>
+        Approve one browser link. Both processes join the same bucket-backed
+        fleet; if one exits, the other takes over after its lease expires.
+      </p>
       <a className="quickstart-link" href={LOGIN}>Get invited access →</a>
     </div>
   );
@@ -60,7 +79,9 @@ const burst = (n: number, ro: number, ri: number) =>
   Array.from({ length: n * 2 }, (_, i) => {
     const a = i / (n * 2) * Math.PI * 2 - Math.PI / 2;
     const r = i % 2 ? ri : ro;
-    return `${(50 + r * Math.cos(a)).toFixed(1)},${(50 + r * Math.sin(a)).toFixed(1)}`;
+    return `${(50 + r * Math.cos(a)).toFixed(1)},${
+      (50 + r * Math.sin(a)).toFixed(1)
+    }`;
   }).join(" ");
 
 function Sticker() {
@@ -81,52 +102,176 @@ function BlockDiagram() {
     <div className="sch">
       <div className="sch-cap">The bucket is the coordinator</div>
       <div className="dscroll">
-        <svg viewBox="0 0 760 300" role="img"
-          aria-label="Functional block diagram: two celld nodes, stacked on the left, each hold live cells. Their only wires join a single bus that reaches one shared S3 bucket holding ownership, state and leases. There is no node-to-node link and no consensus; a request or alarm wakes a cell.">
+        <svg
+          viewBox="0 0 760 300"
+          role="img"
+          aria-label="Functional block diagram: two celld nodes, stacked on the left, each hold live cells. Their only wires join a single bus that reaches one shared S3 bucket holding ownership, state and leases. There is no node-to-node link and no consensus; a request or alarm wakes a cell."
+        >
           <defs>
-            <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto">
+            <marker
+              id="ah"
+              markerWidth="9"
+              markerHeight="9"
+              refX="6.5"
+              refY="3"
+              orient="auto"
+            >
               <path className="ah-f" d="M0,0 L6.5,3 L0,6 Z" />
             </marker>
-            <marker id="ahg" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto">
+            <marker
+              id="ahg"
+              markerWidth="9"
+              markerHeight="9"
+              refX="6.5"
+              refY="3"
+              orient="auto"
+            >
               <path className="ah-g" d="M0,0 L6.5,3 L0,6 Z" />
             </marker>
           </defs>
-          <rect className="sch-box" x="24" y="44" width="240" height="96" rx="6" />
+          <rect
+            className="sch-box"
+            x="24"
+            y="44"
+            width="240"
+            height="96"
+            rx="6"
+          />
           <text className="sch-lbl" x="40" y="68">celld — node A</text>
-          <rect className="sch-cell" x="40" y="84" width="22" height="22" rx="3" />
-          <rect className="sch-cell" x="72" y="84" width="22" height="22" rx="3" />
-          <rect className="sch-cell idle" x="104" y="84" width="22" height="22" rx="3" />
+          <rect
+            className="sch-cell"
+            x="40"
+            y="84"
+            width="22"
+            height="22"
+            rx="3"
+          />
+          <rect
+            className="sch-cell"
+            x="72"
+            y="84"
+            width="22"
+            height="22"
+            rx="3"
+          />
+          <rect
+            className="sch-cell idle"
+            x="104"
+            y="84"
+            width="22"
+            height="22"
+            rx="3"
+          />
           <text className="sch-sub" x="40" y="128">live cells + SQLite</text>
 
-          <rect className="sch-box" x="24" y="176" width="240" height="96" rx="6" />
+          <rect
+            className="sch-box"
+            x="24"
+            y="176"
+            width="240"
+            height="96"
+            rx="6"
+          />
           <text className="sch-lbl" x="40" y="200">celld — node B</text>
-          <rect className="sch-cell" x="40" y="216" width="22" height="22" rx="3" />
-          <rect className="sch-cell idle" x="72" y="216" width="22" height="22" rx="3" />
-          <rect className="sch-cell idle" x="104" y="216" width="22" height="22" rx="3" />
+          <rect
+            className="sch-cell"
+            x="40"
+            y="216"
+            width="22"
+            height="22"
+            rx="3"
+          />
+          <rect
+            className="sch-cell idle"
+            x="72"
+            y="216"
+            width="22"
+            height="22"
+            rx="3"
+          />
+          <rect
+            className="sch-cell idle"
+            x="104"
+            y="216"
+            width="22"
+            height="22"
+            rx="3"
+          />
           <text className="sch-sub" x="40" y="260">live cells + SQLite</text>
 
-          <rect className="sch-bucket" x="500" y="68" width="180" height="180" rx="8" />
-          <text className="sch-lbl" x="590" y="96" textAnchor="middle">S3 BUCKET</text>
-          <text className="sch-sub" x="590" y="122" textAnchor="middle">ownership · CAS</text>
-          <text className="sch-sub" x="590" y="142" textAnchor="middle">state · LTX</text>
-          <text className="sch-sub" x="590" y="162" textAnchor="middle">leases + wakes</text>
-          <rect className="sch-cell idle" x="579" y="180" width="22" height="22" rx="3" />
-          <text className="sch-sub" x="590" y="220" textAnchor="middle">hibernated</text>
+          <rect
+            className="sch-bucket"
+            x="500"
+            y="68"
+            width="180"
+            height="180"
+            rx="8"
+          />
+          <text className="sch-lbl" x="590" y="96" textAnchor="middle">
+            S3 BUCKET
+          </text>
+          <text className="sch-sub" x="590" y="122" textAnchor="middle">
+            ownership · CAS
+          </text>
+          <text className="sch-sub" x="590" y="142" textAnchor="middle">
+            state · LTX
+          </text>
+          <text className="sch-sub" x="590" y="162" textAnchor="middle">
+            leases + wakes
+          </text>
+          <rect
+            className="sch-cell idle"
+            x="579"
+            y="180"
+            width="22"
+            height="22"
+            rx="3"
+          />
+          <text className="sch-sub" x="590" y="220" textAnchor="middle">
+            hibernated
+          </text>
 
           {/* both nodes join one bus at x=390; only the bus touches the bucket */}
-          <polyline className="sch-wire" points="390,158 390,92 264,92"
-            markerEnd="url(#ah)" />
-          <polyline className="sch-wire" points="390,158 390,224 264,224"
-            markerEnd="url(#ah)" />
-          <line className="sch-wire" x1="390" y1="158" x2="496" y2="158"
-            markerStart="url(#ah)" markerEnd="url(#ah)" />
-          <text className="sch-wlbl" x="322" y="84" textAnchor="middle">CAS · LTX</text>
-          <text className="sch-wlbl" x="322" y="216" textAnchor="middle">CAS · LTX</text>
-          <text className="sch-wlbl" x="443" y="150" textAnchor="middle">one bucket</text>
+          <polyline
+            className="sch-wire"
+            points="390,158 390,92 264,92"
+            markerEnd="url(#ah)"
+          />
+          <polyline
+            className="sch-wire"
+            points="390,158 390,224 264,224"
+            markerEnd="url(#ah)"
+          />
+          <line
+            className="sch-wire"
+            x1="390"
+            y1="158"
+            x2="496"
+            y2="158"
+            markerStart="url(#ah)"
+            markerEnd="url(#ah)"
+          />
+          <text className="sch-wlbl" x="322" y="84" textAnchor="middle">
+            CAS · LTX
+          </text>
+          <text className="sch-wlbl" x="322" y="216" textAnchor="middle">
+            CAS · LTX
+          </text>
+          <text className="sch-wlbl" x="443" y="150" textAnchor="middle">
+            one bucket
+          </text>
 
-          <line className="sch-wire hot" x1="124" y1="4" x2="124" y2="42"
-            markerEnd="url(#ahg)" />
-          <text className="sch-wlbl" x="188" y="24" textAnchor="middle">request / alarm</text>
+          <line
+            className="sch-wire hot"
+            x1="124"
+            y1="4"
+            x2="124"
+            y2="42"
+            markerEnd="url(#ahg)"
+          />
+          <text className="sch-wlbl" x="188" y="24" textAnchor="middle">
+            request / alarm
+          </text>
         </svg>
       </div>
     </div>
@@ -145,14 +290,31 @@ function BlockDiagram() {
 const CH = { L: 74, T: 16, W: 390, H: 384, VBW: 506, VBH: 450 };
 const clx = (n: number) => CH.L + Math.log10(n) / 5 * CH.W; //  1 .. 100k resident cells
 const cly = (c: number) => CH.T + CH.H * (1 - Math.log10(c) / 6); // $1 .. $1M
-const DECADES: [number, string][] = [[1, "1"], [10, "10"], [100, "100"], [1000, "1k"],
-  [10000, "10k"], [100000, "100k"]];
-const YDEC: [number, string][] = [[1, "$1"], [10, "$10"], [100, "$100"], [1000, "$1k"],
-  [10000, "$10k"], [100000, "$100k"], [1000000, "$1M"]];
+const DECADES: [number, string][] = [
+  [1, "1"],
+  [10, "10"],
+  [100, "100"],
+  [1000, "1k"],
+  [10000, "10k"],
+  [100000, "100k"],
+];
+const YDEC: [number, string][] = [
+  [1, "$1"],
+  [10, "$10"],
+  [100, "$100"],
+  [1000, "$1k"],
+  [10000, "$10k"],
+  [100000, "$100k"],
+  [1000000, "$1M"],
+];
 const xminor: number[] = [];
-for (const e of [0, 1, 2, 3, 4]) for (let m = 2; m <= 9; m++) xminor.push(m * 10 ** e);
+for (const e of [0, 1, 2, 3, 4]) {
+  for (let m = 2; m <= 9; m++) xminor.push(m * 10 ** e);
+}
 const yminor: number[] = [];
-for (const e of [0, 1, 2, 3, 4, 5]) for (let m = 2; m <= 9; m++) yminor.push(m * 10 ** e);
+for (const e of [0, 1, 2, 3, 4, 5]) {
+  for (let m = 2; m <= 9; m++) yminor.push(m * 10 ** e);
+}
 
 // ── Single source of truth ──────────────────────────────────────────────
 // State what we've measured (or will soon); derive the rest. Flip a number here
@@ -166,12 +328,17 @@ const SPEC = {
   doFreeCellMo: 1.2, // DO free tier ≈ 1.2 always-resident cell-months (400k GB-s)
   // MEASURED, p0/RUNTIME-PERF.md 2026-07-23 — hello worker, bombardier -c20 -d12s,
   // single cell / single JS thread, all 2xx.
-  rps: 90357, p50ms: 0.21, p99ms: 0.5,
+  rps: 90357,
+  p50ms: 0.21,
+  p99ms: 0.5,
   // MEASURED, p0/RESULTS.md — G0.6 wake (isolate+context+script, excludes SQLite
   // open and LTX restore); G0.1 dispatch floor.
-  wakeMs: 1.28, dispatchUs: 0.14,
+  wakeMs: 1.28,
+  dispatchUs: 0.14,
   binaryMB: 21, //      single static celld binary
-  restoreS: 1.0, casMs: 6, failoverS: 32,
+  restoreS: 1.0,
+  casMs: 6,
+  failoverS: 32,
   // S3 Standard list, us-east-1 (wiki/idle-economics.md). Storage + the per-node
   // lease renewal are the only bucket costs that scale with the fleet; per-write
   // request cost is workload-driven and deliberately not modelled here.
@@ -180,7 +347,9 @@ const SPEC = {
   cellStateMB: 5, //      assumed avg SQLite+LTX per resident cell in the bucket
   leaseSecs: 30, //       per-node lease renewal cadence (1 conditional PUT each)
 };
-const cellsPerBox = Math.floor(SPEC.boxRamGB * 1024 * SPEC.usableFrac / SPEC.rssMB);
+const cellsPerBox = Math.floor(
+  SPEC.boxRamGB * 1024 * SPEC.usableFrac / SPEC.rssMB,
+);
 const ramPerCellUSD = SPEC.boxUSD / cellsPerBox;
 // Per-node lease: one conditional PUT every leaseSecs (wiki: ≈ $0.43/node-mo).
 const SEC_MO = 2_592_000; // 30-day month, seconds
@@ -200,12 +369,16 @@ const boxCost = (n: number) =>
 const CEc = (n: number) => boxCost(n); //         Cells, self-hosted
 const poly = (pts: [number, number][]) =>
   pts.map(([n, c]) => `${clx(n).toFixed(1)},${cly(c).toFixed(1)}`).join(" ");
-const commas = (x: number) => Math.round(x).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+const commas = (x: number) =>
+  Math.round(x).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 const money = (x: number) => "$" + commas(x);
 const cellsPerBoxLabel = commas(Math.round(cellsPerBox / 100) * 100);
 const sampleLine = (f: (n: number) => number): [number, number][] => {
   const pts: [number, number][] = [];
-  for (let i = 0; i <= 50; i++) { const n = 10 ** (i / 50 * 5); pts.push([n, f(n)]); }
+  for (let i = 0; i <= 50; i++) {
+    const n = 10 ** (i / 50 * 5);
+    pts.push([n, f(n)]);
+  }
   return pts;
 };
 // On-screen angle (deg) of a cost line at n, from two nearby points — so a curve
@@ -217,125 +390,272 @@ const slopeDeg = (f: (n: number) => number, n: number) => {
 const DOTS = [10, 100, 1000, 10000, 100000];
 // smallest resident count where Cells beats DO; left of it DO's free tier wins.
 let crossN = 1;
-for (let n = 1; n <= 1e5; n *= 1.02) { if (DOc(n) >= CEc(n)) { crossN = n; break; } }
+for (let n = 1; n <= 1e5; n *= 1.02) {
+  if (DOc(n) >= CEc(n)) {
+    crossN = n;
+    break;
+  }
+}
 
 function CostChart() {
   return (
     <div className="dchart">
       <div className="dchart-cap">Monthly cost vs resident fleet size</div>
       <div className="dscroll">
-        <svg viewBox={`0 0 ${CH.VBW} ${CH.VBH}`} role="img"
-          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects and Cells. Durable Objects is cheaper for a handful of resident cells on its free tier; past that Cells is far cheaper and the gap widens with scale.">
-          <rect className="reg" x={CH.L} y={CH.T} width={clx(crossN) - CH.L} height={CH.H} />
+        <svg
+          viewBox={`0 0 ${CH.VBW} ${CH.VBH}`}
+          role="img"
+          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects and Cells. Durable Objects is cheaper for a handful of resident cells on its free tier; past that Cells is far cheaper and the gap widens with scale."
+        >
+          <rect
+            className="reg"
+            x={CH.L}
+            y={CH.T}
+            width={clx(crossN) - CH.L}
+            height={CH.H}
+          />
           {xminor.map((n) => (
-            <line key={"xm" + n} className="g-min" x1={clx(n)} y1={CH.T} x2={clx(n)}
-              y2={CH.T + CH.H} />
+            <line
+              key={"xm" + n}
+              className="g-min"
+              x1={clx(n)}
+              y1={CH.T}
+              x2={clx(n)}
+              y2={CH.T + CH.H}
+            />
           ))}
           {yminor.map((c) => (
-            <line key={"ym" + c} className="g-min" x1={CH.L} y1={cly(c)} x2={CH.L + CH.W}
-              y2={cly(c)} />
+            <line
+              key={"ym" + c}
+              className="g-min"
+              x1={CH.L}
+              y1={cly(c)}
+              x2={CH.L + CH.W}
+              y2={cly(c)}
+            />
           ))}
           {DECADES.map(([n, l]) => (
             <g key={"x" + n}>
-              <line className="g-maj" x1={clx(n)} y1={CH.T} x2={clx(n)} y2={CH.T + CH.H} />
-              <text className="g-txt" x={clx(n)} y={CH.T + CH.H + 18} textAnchor="middle">{l}</text>
+              <line
+                className="g-maj"
+                x1={clx(n)}
+                y1={CH.T}
+                x2={clx(n)}
+                y2={CH.T + CH.H}
+              />
+              <text
+                className="g-txt"
+                x={clx(n)}
+                y={CH.T + CH.H + 18}
+                textAnchor="middle"
+              >
+                {l}
+              </text>
             </g>
           ))}
           {YDEC.map(([c, l]) => (
             <g key={"y" + c}>
-              <line className="g-maj" x1={CH.L} y1={cly(c)} x2={CH.L + CH.W} y2={cly(c)} />
-              <text className="g-txt" x={CH.L - 9} y={cly(c) + 3.5} textAnchor="end">{l}</text>
+              <line
+                className="g-maj"
+                x1={CH.L}
+                y1={cly(c)}
+                x2={CH.L + CH.W}
+                y2={cly(c)}
+              />
+              <text
+                className="g-txt"
+                x={CH.L - 9}
+                y={cly(c) + 3.5}
+                textAnchor="end"
+              >
+                {l}
+              </text>
             </g>
           ))}
-          <rect className="g-frame" x={CH.L} y={CH.T} width={CH.W} height={CH.H} />
-          <line className="x-line" x1={clx(crossN)} y1={CH.T} x2={clx(crossN)} y2={CH.T + CH.H} />
-          <text className="reg-lbl" x={clx(crossN) + 5} y={CH.T + CH.H - 9}>◄ DO cheaper</text>
+          <rect
+            className="g-frame"
+            x={CH.L}
+            y={CH.T}
+            width={CH.W}
+            height={CH.H}
+          />
+          <line
+            className="x-line"
+            x1={clx(crossN)}
+            y1={CH.T}
+            x2={clx(crossN)}
+            y2={CH.T + CH.H}
+          />
+          <text className="reg-lbl" x={clx(crossN) + 5} y={CH.T + CH.H - 9}>
+            ◄ DO cheaper
+          </text>
           <polyline className="c-do" points={poly(sampleLine(DOc))} />
           <polyline className="c-cells" points={poly(sampleLine(CEc))} />
           {DOTS.map((n) => {
             const doC = DOc(n), ceC = CEc(n);
             const ratio = Math.round(doC / ceC) + "×";
-            const t = `${commas(n)} resident cells — DO ${money(doC)}/mo · Cells ${money(ceC)}/mo`;
+            const t = `${commas(n)} resident cells — DO ${
+              money(doC)
+            }/mo · Cells ${money(ceC)}/mo`;
             return [
-              <circle key={`do${n}`} cx={clx(n)} cy={cly(doC)} r={4} className="dot-do"
-                data-fleet={commas(n)} data-do={money(doC)} data-cells={money(ceC)}
-                data-ratio={ratio}><title>{t}</title></circle>,
-              <circle key={`ce${n}`} cx={clx(n)} cy={cly(ceC)} r={4} className="dot-cells"
-                data-fleet={commas(n)} data-do={money(doC)} data-cells={money(ceC)}
-                data-ratio={ratio}><title>{t}</title></circle>,
+              <circle
+                key={`do${n}`}
+                cx={clx(n)}
+                cy={cly(doC)}
+                r={4}
+                className="dot-do"
+                data-fleet={commas(n)}
+                data-do={money(doC)}
+                data-cells={money(ceC)}
+                data-ratio={ratio}
+              >
+                <title>{t}</title>
+              </circle>,
+              <circle
+                key={`ce${n}`}
+                cx={clx(n)}
+                cy={cly(ceC)}
+                r={4}
+                className="dot-cells"
+                data-fleet={commas(n)}
+                data-do={money(doC)}
+                data-cells={money(ceC)}
+                data-ratio={ratio}
+              >
+                <title>{t}</title>
+              </circle>,
             ];
           })}
-          <text className="c-lbl-do" x={clx(160)} y={cly(DOc(160)) - 11} textAnchor="middle"
-            transform={`rotate(${slopeDeg(DOc, 160)} ${clx(160)} ${cly(DOc(160)) - 11})`}>
-            DURABLE OBJECTS</text>
-          <text className="c-lbl-cells" x={clx(9000)} y={cly(CEc(9000)) + 18} textAnchor="middle"
-            transform={`rotate(${slopeDeg(CEc, 9000)} ${clx(9000)} ${cly(CEc(9000)) + 18})`}>
-            CELLS</text>
-          <text className="g-title" x={CH.L + CH.W / 2} y={CH.VBH - 6} textAnchor="middle">
-            RESIDENT CELLS</text>
-          <text className="g-title" transform={`translate(15,${CH.T + CH.H / 2}) rotate(-90)`}
-            textAnchor="middle">MONTHLY COST</text>
+          <text
+            className="c-lbl-do"
+            x={clx(160)}
+            y={cly(DOc(160)) - 11}
+            textAnchor="middle"
+            transform={`rotate(${slopeDeg(DOc, 160)} ${clx(160)} ${
+              cly(DOc(160)) - 11
+            })`}
+          >
+            DURABLE OBJECTS
+          </text>
+          <text
+            className="c-lbl-cells"
+            x={clx(9000)}
+            y={cly(CEc(9000)) + 18}
+            textAnchor="middle"
+            transform={`rotate(${slopeDeg(CEc, 9000)} ${clx(9000)} ${
+              cly(CEc(9000)) + 18
+            })`}
+          >
+            CELLS
+          </text>
+          <text
+            className="g-title"
+            x={CH.L + CH.W / 2}
+            y={CH.VBH - 6}
+            textAnchor="middle"
+          >
+            RESIDENT CELLS
+          </text>
+          <text
+            className="g-title"
+            transform={`translate(15,${CH.T + CH.H / 2}) rotate(-90)`}
+            textAnchor="middle"
+          >
+            MONTHLY COST
+          </text>
         </svg>
       </div>
       <div className="dlegend">
-        <span><i className="do" />Durable Objects</span>
-        <span><i className="cells" />Cells (self-hosted)</span>
+        <span>
+          <i className="do" />Durable Objects
+        </span>
+        <span>
+          <i className="cells" />Cells (self-hosted)
+        </span>
       </div>
-      <p className="dfoot">DO is billed at $4.15 per resident cell-month
-        (128 MB × wall-clock); its free tier of ~1 resident cell is too small to
-        plot and isn't shown. Cells includes box, S3 storage, and per-node
-        coordination;
-        per-write request cost depends on your workload and isn't shown. Idle
-        cells hibernate to bytes — the comparison is resident cells, where DO
-        meters and self-hosting doesn't.</p>
+      <p className="dfoot">
+        DO is billed at $4.15 per resident cell-month (128 MB × wall-clock); its
+        free tier of ~1 resident cell is too small to plot and isn't shown.
+        Cells includes box, S3 storage, and per-node coordination; per-write
+        request cost depends on your workload and isn't shown. Idle cells
+        hibernate to bytes — the comparison is resident cells, where DO meters
+        and self-hosting doesn't.
+      </p>
     </div>
   );
 }
 
 // Hero claims, one line each — the whole pitch, scannable, no paragraph.
 const points = [
-  <>Exact <b>Workers and Durable Objects API</b> — no app changes</>,
+  <>
+    Exact <b>Workers and Durable Objects API</b> — no app changes
+  </>,
   <>MIT licensed and self-hostable</>,
-  <>State in <b>your own S3 bucket</b>, an open format</>,
+  <>
+    State in <b>your own S3 bucket</b>, an open format
+  </>,
   <>Orders of magnitude cheaper at scale</>,
   <>Managed setup and operations, with compute still on your machines</>,
 ];
 
 const exhibits = [
   {
-    cls: "a", tag: "Exhibit A", img: "/evidence/orangecloud.webp",
+    cls: "a",
+    tag: "Exhibit A",
+    img: "/evidence/orangecloud.webp",
     href: "https://orangecloud.report/products/durable-objects/",
     alt: "The Orange Cloud Report — Durable Objects review, scored 2 out of 10",
-    src: "orangecloud.report", note: "Durable Objects · 2/10",
+    src: "orangecloud.report",
+    note: "Durable Objects · 2/10",
   },
   {
-    cls: "b", tag: "Exhibit B", img: "/evidence/cf-status.webp",
+    cls: "b",
+    tag: "Exhibit B",
+    img: "/evidence/cf-status.webp",
     href: "https://new.cloudflarestatus.com/incidents/kdnfshk5vs51",
-    alt: "Cloudflare status page — Durable Objects Increased Errors, Major Impact",
-    src: "cloudflarestatus.com", note: "“Increased Errors” · 7 products",
+    alt:
+      "Cloudflare status page — Durable Objects Increased Errors, Major Impact",
+    src: "cloudflarestatus.com",
+    note: "“Increased Errors” · 7 products",
   },
 ];
 
 const receipts = [
   {
-    n: "PLACEMENT", h: "No shared machine to lose",
-    p: <>A cell's identity isn't fused to a machine — ownership is a lease in your bucket,
-      granted by compare-and-swap. Lose a node and another acquires the lease and restores
-      the cell in seconds: your fleet reading your storage, not a vendor restoring a
-      placement you can't see.</>,
+    n: "PLACEMENT",
+    h: "No shared machine to lose",
+    p: (
+      <>
+        A cell's identity isn't fused to a machine — ownership is a lease in
+        your bucket, granted by compare-and-swap. Lose a node and another
+        acquires the lease and restores the cell in seconds: your fleet reading
+        your storage, not a vendor restoring a placement you can't see.
+      </>
+    ),
   },
   {
-    n: "BLAST RADIUS", h: "Nothing shared to take you down",
-    p: <>Your fleet is single-tenant: your bucket, your nodes, no layer shared with other
-      customers or products. No common component whose bad day becomes yours — the failure
-      domain stops at your account, by construction.</>,
+    n: "BLAST RADIUS",
+    h: "Nothing shared to take you down",
+    p: (
+      <>
+        Your fleet is single-tenant: your bucket, your nodes, no layer shared
+        with other customers or products. No common component whose bad day
+        becomes yours — the failure domain stops at your account, by
+        construction.
+      </>
+    ),
   },
   {
-    n: "LEGIBILITY", h: "A failure you can read",
-    p: <>When a cell misbehaves the evidence is on your disk — the ownership record, the
-      SQLite and LTX files, logs, and per-cell traces to your own collector. You answer
-      “what happened to my cell” with sqlite3 and grep, not a status page that declines to
-      say.</>,
+    n: "LEGIBILITY",
+    h: "A failure you can read",
+    p: (
+      <>
+        When a cell misbehaves the evidence is on your disk — the ownership
+        record, the SQLite and LTX files, logs, and per-cell traces to your own
+        collector. You answer “what happened to my cell” with sqlite3 and grep,
+        not a status page that declines to say.
+      </>
+    ),
   },
 ];
 
@@ -349,27 +669,66 @@ const stack = [
 ];
 
 const lockin = [
-  { n: "OPEN", h: "MIT engine", p: <><span className="mono">celld</span> runs your whole
-      fleet on its own — serving, coordinating, firing its own alarms. Nothing proprietary
-      sits on the data path.</> },
-  { n: "YOURS", h: "Your data, open format", p: <>State is SQLite + LTX in a bucket on your
-      account, readable with <span className="mono">sqlite3</span> or DuckDB while the fleet
-      runs.</> },
-  { n: "COMPATIBLE", h: "Drop-in for Durable Objects", p: <>Same class contract. Point{" "}
-      <span className="mono">wrangler deploy</span> at your fleet; existing objects migrate
-      lazily, on first touch.</> },
-  { n: "ESCAPE", h: "Leave anytime", p: <>Deploy and operate by hand from documented steps —
-      a bundle to the bucket plus one conditional write. The control plane is convenience,
-      never a gate.</> },
+  {
+    n: "OPEN",
+    h: "MIT engine",
+    p: (
+      <>
+        <span className="mono">celld</span>{" "}
+        runs your whole fleet on its own — serving, coordinating, firing its own
+        alarms. Nothing proprietary sits on the data path.
+      </>
+    ),
+  },
+  {
+    n: "YOURS",
+    h: "Your data, open format",
+    p: (
+      <>
+        State is SQLite + LTX in a bucket on your account, readable with{" "}
+        <span className="mono">sqlite3</span> or DuckDB while the fleet runs.
+      </>
+    ),
+  },
+  {
+    n: "COMPATIBLE",
+    h: "Drop-in for Durable Objects",
+    p: (
+      <>
+        Same class contract. Point <span className="mono">wrangler deploy</span>
+        {" "}
+        at your fleet; existing objects migrate lazily, on first touch.
+      </>
+    ),
+  },
+  {
+    n: "ESCAPE",
+    h: "Leave anytime",
+    p: (
+      <>
+        Deploy and operate by hand from documented steps — a bundle to the
+        bucket plus one conditional write. The control plane is convenience,
+        never a gate.
+      </>
+    ),
+  },
 ];
 
 const tiers = [
   {
-    hi: false, badge: "Open source", name: "Engine",
-    price: <>$0<small> / forever</small></>,
+    hi: false,
+    badge: "Open source",
+    name: "Engine",
+    price: (
+      <>
+        $0<small>/ forever</small>
+      </>
+    ),
     label: "Everything you need to run a production fleet, self-hosted.",
     items: [
-      <>The <span className="mono">celld</span> engine, MIT licensed</>,
+      <>
+        The <span className="mono">celld</span> engine, MIT licensed
+      </>,
       <>Unlimited nodes, unlimited cells</>,
       <>Serving, ownership, hibernation & alarms — self-contained</>,
       <>State in your bucket, open format, yours to read</>,
@@ -378,22 +737,44 @@ const tiers = [
     cta: <a className="btn" href={GITHUB}>Download from GitHub</a>,
   },
   {
-    hi: true, badge: "Private beta", name: "Managed Control Plane",
-    price: <>$0<small> / free preview</small></>,
-    label: "Run celld on your own machines and network. The Managed Control Plane " +
+    hi: true,
+    badge: "Private beta",
+    name: "Managed Control Plane",
+    price: (
+      <>
+        $0<small>/ free preview</small>
+      </>
+    ),
+    label:
+      "Run celld on your own machines and network. The Managed Control Plane " +
       "removes setup and operational work without becoming part of the serving or " +
       "ownership path.",
     items: [
-      <><b>Available:</b> browser enrollment and Wrangler deployment history</>,
-      <><b>Beta:</b> a managed R2 bucket, so the first <span className="mono">celld</span>{" "}
-        needs no storage setup</>,
-      <><b>Beta:</b> two local <span className="mono">celld</span> processes join the same
-        fleet with no extra approval</>,
-      <><b>Always:</b> your machines and traffic; bucket leases remain authoritative</>,
-      <><b>Always:</b> complete <span className="mono">--no-control-plane</span> and
-        bring-your-own-bucket paths</>,
-      <><b>Planned:</b> live fleet visibility, credential rotation, restores, team access,
-        and higher paid allowances</>,
+      <>
+        <b>Available:</b> browser enrollment and Wrangler deployment history
+      </>,
+      <>
+        <b>Beta:</b> a managed R2 bucket, so the first{" "}
+        <span className="mono">celld</span> needs no storage setup
+      </>,
+      <>
+        <b>Beta:</b> two local <span className="mono">celld</span>{" "}
+        processes join the same fleet with no extra approval
+      </>,
+      <>
+        <b>Always:</b>{" "}
+        your machines and traffic; bucket leases remain authoritative
+      </>,
+      <>
+        <b>Always:</b> complete <span className="mono">--no-control-plane</span>
+        {" "}
+        and bring-your-own-bucket paths
+      </>,
+      <>
+        <b>Planned:</b>{" "}
+        live fleet visibility, credential rotation, restores, team access, and
+        higher paid allowances
+      </>,
     ],
     cta: <a className="btn primary" href={LOGIN}>Start free</a>,
   },
@@ -409,28 +790,36 @@ const tiers = [
 // number the cost chart also uses.
 const KEYCHAR: { g: string; rows: [string, string, string][] }[] = [
   {
-    g: "Density — measured slope, extrapolated fleet", rows: [
+    g: "Density — measured slope, extrapolated fleet",
+    rows: [
       ["RAM per resident cell", String(SPEC.rssMB), "MB"],
-      [`Resident cells / ${SPEC.boxRamGB} GB box`, `~${cellsPerBoxLabel}`, "cells"],
+      [
+        `Resident cells / ${SPEC.boxRamGB} GB box`,
+        `~${cellsPerBoxLabel}`,
+        "cells",
+      ],
     ],
   },
   {
     // §4 fencing harness: one-writer holds at 500-way (5,500 attempts, 0
     // violations); RPO 0 to 1,387 rows/s; restore 62 MB / 11 LTX objs in 1.35s.
-    g: "Measured — durability under fault injection", rows: [
+    g: "Measured — durability under fault injection",
+    rows: [
       ["Writers per cell, guaranteed", "1", ""],
       ["Committed writes lost, hard kill", "0", "rows"],
       ["Restore a 62 MB cell from bucket", "1.35", "s"],
     ],
   },
   {
-    g: "Predicted — tolerance stated", rows: [
+    g: "Predicted — tolerance stated",
+    rows: [
       ["Hibernated cells / node, disk-bound", "~10k", "cells"],
       ["Failover, lease TTL + restore", `~${SPEC.failoverS}`, "s"],
     ],
   },
   {
-    g: "Measured — hello-world cell, 2 vCPU / 8 GB", rows: [
+    g: "Measured — hello-world cell, 2 vCPU / 8 GB",
+    rows: [
       ["Single static binary, no deps", String(SPEC.binaryMB), "MB"],
       ["Throughput, one cell / one JS thread", commas(SPEC.rps), "req/s"],
       ["Request latency, p50", SPEC.p50ms.toFixed(2), "ms"],
@@ -466,7 +855,9 @@ export default function App() {
     <>
       <div className="bar">
         <div className="wrap">
-          <span className="mono bar-rev">REV 0.1 · <b className="prelim">PRELIMINARY</b></span>
+          <span className="mono bar-rev">
+            REV 0.1 · <b className="prelim">PRELIMINARY</b>
+          </span>
           <span className="mono bar-right">
             <a href={GITHUB}>GITHUB</a>
             <a href="/control">LOG IN</a>
@@ -481,7 +872,9 @@ export default function App() {
               <span className="mark hero" aria-hidden="true" />
               <h1 className="partno mono">CELLS</h1>
             </div>
-            <h2 className="tagline">Self-hosted <b>Durable Objects</b></h2>
+            <h2 className="tagline">
+              Self-hosted <b>Durable Objects</b>
+            </h2>
           </div>
           <div className="hero-claims">
             <ul className="points">
@@ -506,19 +899,35 @@ export default function App() {
         <div className="wrap">
           <div className="dossier casefile">
             <span className="folder-tab">More reliable</span>
-            <p className="lead mb8">An independent review of Durable Objects, and the incident
-              that followed. Same model — run it yourself and it fails differently.</p>
+            <p className="lead mb8">
+              An independent review of Durable Objects, and the incident that
+              followed. Same model — run it yourself and it fails differently.
+            </p>
             <div className="exhibits">
               {exhibits.map((e) => (
-                <a className={`exhibit ${e.cls}`} key={e.tag} href={e.href} target="_blank"
-                  rel="noreferrer">
+                <a
+                  className={`exhibit ${e.cls}`}
+                  key={e.tag}
+                  href={e.href}
+                  target="_blank"
+                  rel="noreferrer"
+                >
                   <span className="pin">{e.tag}</span>
-                  <img src={e.img} alt={e.alt} loading="lazy" width={900} height={715} />
+                  <img
+                    src={e.img}
+                    alt={e.alt}
+                    loading="lazy"
+                    width={900}
+                    height={715}
+                  />
                 </a>
               ))}
             </div>
-            <p className="lead mb24" style={{ marginTop: 32 }}><b>Why Cells doesn't fail this
-              way.</b></p>
+            <p className="lead mb24" style={{ marginTop: 32 }}>
+              <b>
+                Why Cells doesn't fail this way.
+              </b>
+            </p>
             <div className="cards">
               {receipts.map((c) => (
                 <div className="card" key={c.n}>
@@ -528,17 +937,23 @@ export default function App() {
                 </div>
               ))}
             </div>
-            <div className="note">We won't promise zero incidents. What we promise is
-              structural: a blast radius that stops at your account, and a failure you can
-              inspect — both checked by a simulation harness we publish, not asserted on a
-              status page.</div>
-            <div className="note"><b>And to be clear about the tone:</b> we love Cloudflare.
-              The Durable Objects model — a single-threaded object with its own storage,
-              addressed by name — is one of the best primitives distributed systems has been
-              handed in years, and that design is <b>Kenton Varda</b>'s and the{" "}
-              <b>Cloudflare Workers</b> team's. Pointing at one bad day isn't hate; Cells is a
-              love letter to their idea. We just think a primitive this good deserves to run
-              anywhere.</div>
+            <div className="note">
+              We won't promise zero incidents. What we promise is structural: a
+              blast radius that stops at your account, and a failure you can
+              inspect — both checked by a simulation harness we publish, not
+              asserted on a status page.
+            </div>
+            <div className="note">
+              <b>And to be clear about the tone:</b>{" "}
+              we love Cloudflare. The Durable Objects model — a single-threaded
+              object with its own storage, addressed by name — is one of the
+              best primitives distributed systems has been handed in years, and
+              that design is <b>Kenton Varda</b>'s and the{" "}
+              <b>Cloudflare Workers</b>{" "}
+              team's. Pointing at one bad day isn't hate; Cells is a love letter
+              to their idea. We just think a primitive this good deserves to run
+              anywhere.
+            </div>
           </div>
         </div>
       </section>
@@ -546,18 +961,24 @@ export default function App() {
       <Section title="No lock-in">
         <div className="install mb24">
           <code id="cmd2">
-            <span className="p">$</span> CF_API_BASE_URL=<span className="a">https://celld.dev</span>{" "}
+            <span className="p">$</span> CLOUDFLARE_API_BASE_URL=
+            <span className="a">https://celld.dev/client/v4</span>{" "}
             wrangler deploy
           </code>
           <Copy />
         </div>
-        <p className="lead mb8">That's the migration. One env var, and{" "}
-          <span className="mono">wrangler deploy</span> ships the app you already have to a
-          fleet you already own.</p>
-        <p className="lead mb24">The MIT engine runs that fleet alone, and your state is SQLite
-          in a bucket <b>on your account</b> — an open format you can read while the fleet
-          runs. Nothing here is ours to hold over you: the engine is four pieces of
-          infrastructure the industry already runs on, none of them under our control.</p>
+        <p className="lead mb8">
+          That's the migration. One env var, and{" "}
+          <span className="mono">wrangler deploy</span>{" "}
+          ships the app you already have to a fleet you already own.
+        </p>
+        <p className="lead mb24">
+          The MIT engine runs that fleet alone, and your state is SQLite in a
+          bucket <b>on your account</b>{" "}
+          — an open format you can read while the fleet runs. Nothing here is
+          ours to hold over you: the engine is four pieces of infrastructure the
+          industry already runs on, none of them under our control.
+        </p>
         <div className="stack mb24">
           {stack.map((s) => (
             <div className="stack-item" key={s.n}>
@@ -578,39 +999,54 @@ export default function App() {
       </Section>
 
       <Section title="How it works">
-        <p className="lead mb24">The bucket is the coordinator — no membership protocol, no
-          failure detector, no consensus. Ownership is a record, arbitrated by compare-and-swap
-          on object storage.</p>
+        <p className="lead mb24">
+          The bucket is the coordinator — no membership protocol, no failure
+          detector, no consensus. Ownership is a record, arbitrated by
+          compare-and-swap on object storage.
+        </p>
         <BlockDiagram />
         <div className="flow" style={{ marginTop: 26 }}>
           <div className="step">
             <div className="n mono">A</div>
             <h4>One binary, one bucket</h4>
-            <p>Run <span className="mono">celld</span> on any machine, point it at an
-              S3-compatible bucket — S3, R2, GCS, Tigris, MinIO. That's the whole install.</p>
+            <p>
+              Run <span className="mono">celld</span>{" "}
+              on any machine, point it at an S3-compatible bucket — S3, R2, GCS,
+              Tigris, MinIO. That's the whole install.
+            </p>
           </div>
           <div className="step">
             <div className="n mono">B</div>
             <h4>There is no join</h4>
-            <p>The second machine is the same two commands. No seed list, no quorum — the
-              bucket is the rendezvous, membership list, and routing table at once.</p>
+            <p>
+              The second machine is the same two commands. No seed list, no
+              quorum — the bucket is the rendezvous, membership list, and
+              routing table at once.
+            </p>
           </div>
           <div className="step">
             <div className="n mono">C</div>
             <h4>Hibernate & wake</h4>
-            <p>Idle cells evict to the bucket and cost only bytes. They wake on request or
-              alarm in milliseconds, exactly once — one writer per ID, guaranteed.</p>
+            <p>
+              Idle cells evict to the bucket and cost only bytes. They wake on
+              request or alarm in milliseconds, exactly once — one writer per
+              ID, guaranteed.
+            </p>
           </div>
         </div>
       </Section>
 
       <section id="pricing">
         <div className="wrap">
-          <div className="shead"><h2 className="stitle">Pricing</h2></div>
-          <p className="lead mb8">The engine is free forever. The Managed Control Plane starts
-            with a no-card preview and an included development bucket. Paid plans will raise
-            real storage and operation limits and add operational tooling; they will not move
-            your compute or change the runtime API.</p>
+          <div className="shead">
+            <h2 className="stitle">Pricing</h2>
+          </div>
+          <p className="lead mb8">
+            The engine is free forever. The Managed Control Plane starts with a
+            no-card preview and an included development bucket. Paid plans will
+            raise real storage and operation limits and add operational tooling;
+            they will not move your compute or change the runtime API.
+          </p>
           <div className="tiers">
             {tiers.map((t) => (
               <div className={t.hi ? "tier hi" : "tier"} key={t.name}>
@@ -624,18 +1060,26 @@ export default function App() {
               </div>
             ))}
           </div>
-          <div className="note"><b>Pre-launch.</b> Managed R2 provisioning and the two-command
-            local cluster are in private beta. Presence, restore workflows, team access, and
-            paid allowances are planned. The open standalone path remains the $0 floor.</div>
+          <div className="note">
+            <b>Pre-launch.</b>{" "}
+            Managed R2 provisioning and the two-command local cluster are in
+            private beta. Presence, restore workflows, team access, and paid
+            allowances are planned. The open standalone path remains the $0
+            floor.
+          </div>
         </div>
       </section>
 
       <footer>
         <div className="wrap">
           <span className="mono">CELLS · open source · MIT · Rev 0.1</span>
-          <span className="mono"><b className="prelim">PRELIMINARY</b> — figures measured
-            2026-07 on 2 vCPU / 8 GB, single tenant</span>
-          <span className="mono"><a href={GITHUB}>github.com/denoland/cells</a></span>
+          <span className="mono">
+            <b className="prelim">PRELIMINARY</b>{" "}
+            — figures measured 2026-07 on 2 vCPU / 8 GB, single tenant
+          </span>
+          <span className="mono">
+            <a href={GITHUB}>github.com/denoland/cells</a>
+          </span>
         </div>
       </footer>
     </>
