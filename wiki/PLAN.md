@@ -62,7 +62,7 @@ arms), `p0-wrangler` (a stub HTTP server + firewall rules).
 
 | gate     | measurement                                          | pass                       |
 | -------- | ---------------------------------------------------- | -------------------------- |
-| **G0.1** | litestream idle bucket ops per DB per hour, N=10,000 | **== 0**                   |
+| **G0.1** | litestream idle bucket ops per DB per hour, N=10,000 | **== 0** (per cell; fleet adds O(1)/wake-tick since 2026-07-25, [[alarms]]) |
 | G0.2     | litestream RSS per DB at N=10,000                    | ≤ 500 KB                   |
 | G0.3     | litestream startup to steady, N=10,000               | ≤ 300 s                    |
 | G0.4     | isolate dRSS/dN, 100 KB retained heap                | ≤ 100 MB                   |
@@ -104,7 +104,7 @@ Crates: `host`, `gateway`, `celld`. SQLite + replication + hibernation + alarms
 | **G2.1** | bucket ops during a warm request | **== 0**                                         |
 | G2.2     | warm request p50                 | ≤ 5 ms                                           |
 | G2.3     | cool activation p50, same region | ≤ 400 ms                                         |
-| G2.4     | hibernated cells on one 8 GB box | ≥ 5,000                                          |
+| G2.4     | hibernated cells on one 8 GB box | ≥ 5,000 (ceiling measured ~6k, litestream RSS-bound; alarm-bearing cells count since 2026-07-25) |
 | G2.5     | resident cells on one 8 GB box   | ≥ 60                                             |
 | **G2.6** | LTX PUTs/cell/hour vs write rate | **flat above the sync cap** (bounded-cost claim) |
 
@@ -158,7 +158,8 @@ Hetzner us-west + eu-west, Vultr tokyo + sydney, R2 bucket in us-west. ~$112/mo.
 
 Cloudflare Workers + D1 at `console.celld.dev`, with Google OAuth. Console
 (fleet, cells, alarms, stuck fibers, version skew), deploy history + rollback,
-node connections, hosted waker. The closed-source implementation lives in the
+node connections. (The "hosted waker" is dead: the waker is in-engine,
+[[alarms]].) The closed-source implementation lives in the
 separate `celld.dev` repository; the Rust workspace retains only the open
 local deploy shim.
 

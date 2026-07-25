@@ -45,7 +45,9 @@ credibility (the FoundationDB effect).
 
 - **Architecture requirement, day one**: coordination core = pure state machines
   (per-cell lifecycle: inactive → acquiring → restoring → active → draining;
-  per-node: lease renewal, takeover) over traits for clock, CAS-store,
+  per-node: lease renewal, takeover; since 2026-07-24 also hibernation,
+  alarm truth with replication lag, wake entries, and uncoordinated wakers —
+  see p0f and [[alarms]]) over traits for clock, CAS-store,
   cell-runtime events. Production impl = tokio + real S3. Sim impl = in-memory
   CAS store with injectable latency, 412/409 races, stale ETags, clock skew,
   torn leases, node crashes at every await point.

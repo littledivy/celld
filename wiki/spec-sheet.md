@@ -36,13 +36,13 @@ Exceeding these is a design violation, not a performance question.
 | parameter                     | min    | typ     | max      | unit  | conditions                                                                                                                            |
 | ----------------------------- | ------ | ------- | -------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------- |
 | Resident cell RSS             | 3      | **30**  | 100      | MB    | min = post-optimisation target (ry: "possibly 10× less"); typ = ry's estimate 2026-07-22; max = agent holding large in-memory history |
-| Hibernated cell RSS           | 0.5    | 2       | 10       | KB    | bookkeeping only: id, owner, next alarm                                                                                               |
+| Hibernated cell RSS           | 0.5    | 2       | 10       | KB    | bookkeeping only: id, owner, next alarm. **FALSIFIED 2026-07-24: measured 3,582 kB/cell under litestream-per-node (REMEASURE); hibernation frees threads, not RAM, until the replication model changes** |
 | Hibernated cell disk          | 0.1    | 1       | —        | MB    | = its SQLite; unbounded by user data                                                                                                  |
 | celld base process RSS        | 40     | 80      | 150      | MB    | Rust + V8 + startup snapshot                                                                                                          |
 | Shared V8 snapshot            | 5      | 10      | 20       | MB    | amortised across all isolates in a process                                                                                            |
 | Usable fraction of box RAM    | 60     | 75      | 85       | %     | remainder: OS, page cache, celld base                                                                                                 |
 | **Resident cells / 8 GB box** | **60** | **200** | **2000** | cells | derived from resident RSS at 6 GB usable                                                                                              |
-| Hibernated cells / node       | 5k     | **10k** | 50k      | cells | DESIGN.md target; disk-bound, not RAM-bound                                                                                           |
+| Hibernated cells / node       | 5k     | **10k** | 50k      | cells | DESIGN.md target. **FALSIFIED 2026-07-24: memory-bound at ~6k on 8 GB (litestream ~1 MB/db, RESULTS:126); the disk-bound mechanism was wrong** |
 
 **If typ resident RSS measures materially above 30 MB**, rewrite
 [[do-cost-crossover]], [[pricing]], [[market-size]] and [[global-topology]] —
@@ -101,7 +101,7 @@ every cost ratio and the entire pricing argument scale inversely with it.
 | $ / resident cell / month    | 0.004   | **0.04** | 0.13  | USD    | 8 GB box at $8, at min/typ/max density                                                                                                           |
 | $ / hibernated cell / month  | 0.00002 | 0.0001   | 0.001 | USD    | bucket storage dominated                                                                                                                         |
 | $ / million activations      | 5       | 10       | 20    | USD    | 1 CAS PUT + ~12 GETs                                                                                                                             |
-| Waker cost (serverless only) | 0.2     | 0.22     | 0.3   | USD/mo | one LIST/min, flat. **Standing fleets need no waker — celld fires its own alarms ([[idle-economics]]); this line applies only to scale-to-zero** |
+| Waker cost (per fleet)       | 0.2     | 0.22     | 0.3   | USD/mo | one O(due) LIST/tick + a lease GET/node/tick. **Corrected 2026-07-25: every fleet runs the waker (in-engine, advisory) — orphaned alarms after node death or deploy need it, not just scale-to-zero ([[alarms]])** |
 | DO equivalent, resident cell | —       | **4.15** | —     | USD/mo | 331,776 GB-s × $12.50/M ([[do-cost-crossover]])                                                                                                  |
 
 ### Density sensitivity — why this section is the whole argument
@@ -301,7 +301,7 @@ product.** Publish both, in that order.
 | CP→bucket reads                    | —          | per page view           | —                      | —      | must not scale with fleet size                                                       |
 | Impact of CP unreachable: serving  | **0**      | **0**                   | 0                      | —      | hard requirement                                                                     |
 | Impact of CP unreachable: deploys  | —          | degraded to CLI         | —                      | —      | local shim → bucket path                                                             |
-| Impact of CP unreachable: alarms   | —          | 0 (celld fires its own) | late (serverless only) | —      | standing fleet: unaffected; serverless: late, never lost                             |
+| Impact of CP unreachable: alarms   | —          | 0 (celld fires its own) | 0 | —      | the waker is in-engine and bucket-only; CMCP has no role in alarm delivery ([[alarms]]) |
 | Deploy nudge → all nodes serving   | 1          | 10                      | 60                     | s      | with nudge channel                                                                   |
 | Same, poll-only backstop           | —          | 60                      | 300                    | s      | the cost of losing the CP                                                            |
 | CP credential read of LTX data     | **denied** | **denied**              | denied                 | —      | scoped vending; CP-4                                                                 |

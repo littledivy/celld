@@ -172,7 +172,8 @@ Block celld.dev at the firewall on all nodes and assert **zero impact**:
 - serving continues (warm and cool paths unaffected);
 - `cells deploy` still works via the local shim → bucket → pointer path
   ([[deployments]]);
-- alarms still fire via the self-hosted waker ([[idle-economics]]);
+- alarms still fire — resident scheduler, wake heap, and the in-engine
+  per-fleet waker are all bucket-only, no CMCP involvement ([[alarms]]);
 - nodes reconnect cleanly when it returns.
 
 If any of these fail, the control plane is a hard dependency and the claim in

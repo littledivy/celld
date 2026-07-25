@@ -150,6 +150,17 @@ failed Litestream restore now fails closed instead of opening an empty
 database. A same-node restart advanced the tested cells through fresh epochs
 and restored project state.
 
+**Alarm wake (2026-07-25)** is on by default (`CELLS_ALARM_WAKE=off|shadow`
+to opt out/observe): alarm-bearing cells hibernate behind durable
+`wake/<minute>/<cell>` entries and wake via owner heap, boot scan, or the
+per-fleet waker ([[alarms]]). Knobs: `CELLS_ALARM_RESIDENT_MS` (stay-resident
+threshold, default 1 h), `CELLS_WAKER_TICK_MS` (default 60 s). **macOS
+caveat**: litestream-HEAD's live sync loop does not track WAL frames on
+macOS (fstat 1802; only the shutdown flush uploads), so replica-verified
+hibernation fails closed there — cells stay resident with a "hibernate
+blocked: no bucket replica" warning. Full wake cycles need Linux
+(tests/p0/alarm/wake-e2e.sh, green on exe.dev).
+
 Other honest gaps: aborting a signal does not cancel a host fetch; cross-node
 WebSocket message/close routing is incomplete; generic Node streams, multipart
 FormData serialization, and arbitrary binary ingress are partial. `setInterval`

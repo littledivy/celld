@@ -44,7 +44,8 @@ this behind a `Connection` abstraction.
 ## Why this forces a celld design decision
 
 Our model is "hibernation = eviction; the isolate is destroyed, SQLite persists"
-([[design-a-runtime]]). That works for request/alarm cells. **A WebSocket cell
+([[design-a-runtime]]). That works for request cells, and since 2026-07-25
+for alarm cells too ([[alarms]]). **A WebSocket cell
 adds a constraint we have not accounted for: the TCP connection must survive the
 isolate's destruction.** A destroyed V8 isolate cannot hold an open socket.
 

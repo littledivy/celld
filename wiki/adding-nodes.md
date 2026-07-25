@@ -157,8 +157,10 @@ viable fix, in keeping with principle #1 (no node↔node coordination):
   memory pressure). It is already writing that object every 30s; this is free.
 - An overloaded node **releases** its least-recently-used cells — drops
   ownership, does not hand off to a chosen peer. Released cells are re-acquired
-  on next demand, by whichever node the next request or alarm reaches. Demand
-  re-pins them, and a fresh node with spare capacity is the natural winner.
+  on next demand, by whichever node the next request or alarm reaches
+  (alarm-driven re-acquisition real since 2026-07-25 — heap, boot scan, or
+  waker, [[alarms]]). Demand re-pins them, and a fresh node with spare
+  capacity is the natural winner.
 - No rebalancer service, no placement authority, no node talking to a node. The
   bucket stays the only coordinator; shedding is a local decision.
 

@@ -3269,3 +3269,22 @@
   decision 8a). Default stays off pending a road-crib/Dactyl canary; on
   macOS, hibernation now fails closed against the local litestream
   live-sync defect instead of silently losing the write tail.
+- 2026-07-25 (Alarm wake on by default; wiki reconciled) ry: "just turn it
+  on - there's no prod yet." CELLS_ALARM_WAKE now defaults to on
+  (off/shadow opt-outs); the Linux e2e passed with the flag entirely unset
+  (cells 17367fd, rebased over the BYO-bucket commit). Executed the
+  [[alarms]] wiki corrections ledger: design-principles #6/#11 (hosted
+  waker and billing-meter claims dead — the waker is in-engine, MIT),
+  idle-economics (stale G0.1-void blockquote superseded; waker section
+  rewritten as built; idle floor now O(1)/fleet/tick + lease GET/node),
+  design-a-runtime (O(cells) ownership-scan waker replaced by the built
+  time-bucketed index), spec-sheet (hibernated-RSS and density rows marked
+  FALSIFIED with measured values; waker row per-fleet; CP-unreachable
+  alarms row now unconditionally zero), product-shape (waker corrections
+  re-corrected; wake index real), cmcp-roadmap M6 (invariant amended; the
+  alarm pin note replaced — alarm cells hibernate now), DESIGN.md (LRU
+  crossover -> explicit threshold; ambient-agent persona true again;
+  pre-warm marked index-real), PLAN.md, do-cost-crossover,
+  websocket-hibernation, adding-nodes, test-cluster,
+  deterministic-sim-testing, dev-environment (alarm-wake knobs + macOS
+  caveat). Landing-page ledger items remain open.

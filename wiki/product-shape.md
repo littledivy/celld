@@ -9,8 +9,9 @@ abuse surface. It also _forces_ the revenue shape: if we are never multi-tenant,
 we can never host cells, so control-plane-only is not a preference but a
 consequence. The honest caveat: ry called control-plane-only "too thin"
 (2026-07-16) and that objection was never answered, only sidestepped. It stays
-open. The one asset that is genuinely operationally essential and still runs no
-customer code is **the hosted waker**.
+open. **(Corrected 2026-07-25: the "hosted waker" is gone as an asset — the
+waker shipped inside the MIT engine as a per-fleet advisory role,
+[[alarms]]. Nothing operationally essential is hosted.)**
 
 ## What single-tenancy deletes
 
@@ -68,9 +69,10 @@ Ranked by how defensible each is:
    fleet-wide rollback, canary-by-population, version-skew visibility, and the
    fleet view over the customer's bucket ([[deployments]]). This is the
    convenience worth paying for; the manual alternative is docs. **(Corrected
-   2026-07-23: the "hosted waker" previously listed first is NOT the keystone —
-   a standing fleet needs no waker, celld fires its own alarms. The hosted waker
-   is a narrow serverless-only convenience, [[idle-economics]].)**
+   2026-07-23, re-corrected 2026-07-25: the waker is neither a hosted
+   keystone nor unnecessary — it is an in-engine per-fleet advisory role
+   every fleet runs, required for orphaned alarms after node death or
+   deploy. It ships MIT, so it is not a product asset at all, [[alarms]].)**
 2. **Fleet console, read-only over the customer's bucket.** Which cells exist,
    which are hot, cost attribution, alarms due, fibers stuck in `interrupted`,
    nodes with expired leases, restore-integrity results. Near-zero COGS, no
@@ -87,8 +89,9 @@ Ranked by how defensible each is:
 5. **Invoiced enterprise support.** Already the standing plan.
 
 **The metering problem, and its answer (revised 2026-07-23).** An earlier
-version proposed the waker as the natural billing meter. Retracted — the waker
-is not a standing-fleet component at all. The billing answer is the closed
+version proposed the waker as the natural billing meter. Retracted — and
+doubly dead 2026-07-25: the waker is in-engine and MIT, so there is nothing
+of ours to meter. The billing answer is the closed
 convenience layer priced flat and self-serve, Tailscale-style ([[pricing]]): not
 metered on infrastructure (so not gameable, no density/idle penalty), grows with
 the org, checkout is a button.
@@ -106,8 +109,9 @@ the org, checkout is a button.
 Added 2026-07-22 (ry: "make sure it's not being pinged endlessly"). The
 chattiness question has an architectural answer that largely dissolves it:
 **everything the console needs is already in the customer's bucket** — ownership
-records, node leases and their freshness, the wake index, LTX metadata, the
-deploy pointer. All of it is written there by design ([[design-principles]] #1).
+records, node leases and their freshness, the wake index (real since
+2026-07-25: `wake/<minute>/<cell>`, [[alarms]]), LTX metadata, the deploy
+pointer. All of it is written there by design ([[design-principles]] #1).
 
 ⇒ **Nodes should push almost nothing.** The control plane is just another reader
 of the bucket, using vended credentials. Three properties worth having follow:
@@ -146,9 +150,9 @@ reason [[pricing]] lands on workflow features rather than infrastructure.
 Two layers, drawn deliberately:
 
 - **The engine (`celld`) is open, MIT, and complete on its own** — serving,
-  ownership, fencing, hibernation, and **alarms (celld fires its own; there is
-  no separate waker for a standing fleet, [[idle-economics]])**. State is LTX +
-  SQLite in the customer's bucket. A DO user can run a full production fleet
+  ownership, fencing, hibernation, and **alarms including wake-from-
+  hibernation and the per-fleet waker, all in-engine ([[alarms]])**. State
+  is LTX + SQLite in the customer's bucket. A DO user can run a full production fleet
   with the engine alone.
 - **The control plane (console, deploy orchestration, serverless waker) is
   closed and hosted.** It holds no data and is not on the serving path.

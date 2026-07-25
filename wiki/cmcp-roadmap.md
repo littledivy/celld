@@ -202,7 +202,9 @@ is not sufficient by itself.
   - zero acknowledged writes lost under process kill;
   - self-fence within the established TTL/evaluation bound;
   - zero warm-request bucket operations;
-  - zero idle per-cell bucket operations;
+  - zero idle per-cell bucket operations (amended 2026-07-25: plus O(1) per
+    fleet per wake tick while hibernated alarms are pending — the wake
+    index and advisory waker, [[alarms]]);
   - bounded async operations with no orphan tasks or unresolved promises.
 - Every bug found during development becomes a deterministic regression test
   or a permanent simulator seed before the fix merges.
@@ -1040,8 +1042,7 @@ Remove open-ended idle R2 write cost without moving safety into CMCP.
   without enabling lazy mode by default before its canary/soak gates pass.
 - [x] Ensure alarms, WebSockets, in-flight requests, restore, and replication
   prevent premature release in the implementation. Eviction uses an atomic
-  closing/activity gate; pending alarms remain resident under the current
-  scheduler; lazy mode pins host-held WebSockets; restore precedes registry
+  closing/activity gate; lazy mode pins host-held WebSockets; restore precedes registry
   insertion; and the lease reference is released only after successful durable
   hibernation. The black-box process matrix now holds an in-flight request, a
   pending alarm, and a host-held hibernatable WebSocket across multiple renewal
@@ -1051,7 +1052,11 @@ Remove open-ended idle R2 write cost without moving safety into CMCP.
   activations, aborts, hibernation, acquisition failure, renewal success,
   renewal error, lease takeover, release, restart, and self-fencing. It is a
   model rather than the real process, so multi-node lazy soak remains open.
-- [x] Instrument each node's active lease time plus node-lease Class A writes
+  (2026-07-25: alarm-bearing cells no longer pin — they hibernate behind
+  durable wake entries with replica-verified fail-closed eviction and wake
+  via heap/boot-scan/waker, on by default, [[alarms]]. The matrix's
+  pending-alarm-keeps-lease case now applies only within the stay-resident
+  threshold.)- [x] Instrument each node's active lease time plus node-lease Class A writes
   and Class B reads, report them over the existing advisory fleet socket, and
   expose them on Nodes without adding request-path telemetry.
 - [x] Aggregate and persist the per-node lease measurements into a
@@ -1104,7 +1109,9 @@ Remove open-ended idle R2 write cost without moving safety into CMCP.
   lease writes.
 - First activation cannot serve before lease acquisition.
 - Last-cell release stops renewal without creating overlapping owners under
-  crash, partition, delayed replication, or alarm races.
+  crash, partition, delayed replication, or alarm races (alarm wake now
+  exists to exercise this gate — [[alarms]]; the p0f corpus covers the
+  hibernate/wake/waker schedules).
 - The deterministic simulator preserves the one-writer invariant.
 - Request-path throughput, latency, and RSS remain inside the accepted
   baseline, and idle-node Class A operations fall as predicted.

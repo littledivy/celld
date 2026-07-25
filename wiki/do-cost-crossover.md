@@ -48,6 +48,9 @@ Hibernating fleets, by contrast:
 | 10k idle cells (1 MB each)                   | **~$1/mo** (5 GB free + 5 GB × $0.20) | ~$6/mo      |
 | 10k cells, hourly wake, 50 rows written/wake | ~$310/mo (360M rows)                  | ~$20–60     |
 
+(Our column assumed hibernation between wakes — false under the resident-only
+scheduler, true since 2026-07-25 with alarm wake on by default, [[alarms]].)
+
 ## The sharpest version: you are billed for waiting
 
 Duration is **wall-clock**, not CPU. An agent blocked on a 60-second LLM
@@ -119,7 +122,9 @@ practice is downstream of avoiding this meter.
 **3. Self-hosting has no duration meter at all.** You buy a box; residency is
 free; density is the only limit. This inverts the competitive picture from
 [[idle-economics]]: `linger=0` scale-to-zero competes on the ground where DO is
-free, while `linger=∞` sticky residency competes where DO charges $4.15/cell/mo.
+free (viable for alarm-driven cells since 2026-07-25 — the waker covers
+unowned alarms, [[alarms]]), while `linger=∞` sticky residency competes
+where DO charges $4.15/cell/mo.
 DESIGN.md's sticky-ownership default is therefore the _competitively_ correct
 choice, not just the latency-correct one — a point that section does not
 currently make.

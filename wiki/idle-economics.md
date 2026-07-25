@@ -50,7 +50,16 @@ and it should be in M2, not deferred.
 - The blast radius of losing a node is bounded by _concurrently active_ cells,
   not by cells resident. For an ambient-agent fleet that ratio is enormous.
 
-## The waker is NOT irreducible — corrected 2026-07-23
+## The waker is NOT irreducible — corrected 2026-07-23, built 2026-07-25
+
+> **Built 2026-07-25 ([[alarms]]), superseding the paragraph below in both
+> directions.** The per-node wake index exists (an in-memory heap over
+> durable `wake/<minute>/<cell>` bucket entries that commit with truth
+> replication), and the "ownership scan" never happened — orphaned alarms
+> are found by a per-fleet ADVISORY waker role doing an O(due) LIST per
+> tick, plus a boot scan after restart. The waker is required for any
+> fleet whose nodes can die or deploy, not only scale-to-zero; it ships in
+> the MIT engine, on by default (`CELLS_ALARM_WAKE=off` opts out).
 
 > **ry, 2026-07-23: "I don't understand the waker exactly — seems good if you're
 > deploying somewhere serverless, but unclear why it's necessary." Correct, and
@@ -96,7 +105,10 @@ Storage $0.023/GB-mo; PUT $0.005/1k; GET $0.0004/1k.
 - **Cool activation**: 1 CAS PUT + ~12 GETs ≈ $0.00001 ⇒ **~$10 per million
   activations.**
 - **Node lease**: 1 PUT/30s = $0.43/mo/node ([[object-storage-cas]]).
-- **Waker**: $0.22/mo, flat.
+- **Waker**: $0.22/mo, flat — plus one waker-lease GET per node per tick
+  (~$0.02/node-mo at 60 s). Measured idle is therefore O(1) per fleet per
+  tick, not literally zero; a fleet next-wake pointer can restore near-zero
+  if it ever matters ([[alarms]]).
 
 ⇒ **A self-hosted fleet of 10k mostly-idle cells: one small box
 (~$5/mo) + ~$0.90 of bucket operations + $0.23 of storage — under $6/month all
@@ -114,6 +126,12 @@ be benchmarked before the claim ships.)
 >> do NOT cost bytes only. The fix is to own the LTX write/compaction path
 >> rather than shelling out to litestream (+4-6 weeks); until then every
 >> idle-cost claim on this page is void.
+>
+> **SUPERSEDED 2026-07-23 later the same day — G0.1 PASSES with
+> configuration.** Three global litestream config keys quiet the timers;
+> measured 0 idle ops (`p0/RESULTS.md:14,89`, re-confirmed on real celld in
+> `p0/REMEASURE-2026-07-24.md:128`). The claims on this page stand as
+> written, with the wake-tick amendment above.
 
 **Correction 2026-07-22 — do not use this as marketing.** I originally called
 the $6/month figure "the number the OSS README should lead with." It is a losing

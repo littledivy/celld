@@ -328,19 +328,23 @@ Exit: shadow disagreements = 0 over the sim corpus and a real churn run;
 counting proxy shows O(changed alarms) PUTs, zero on quiet fleets; a
 drain-then-restart cycle leaves no armed cell without an entry.
 
-*Status 2026-07-25: Phases 1-3 merged to main (dd92c50, 983c005,
-9468873). Behind CELLS_ALARM_WAKE: shadow entries; pin lift with
-replica-verified fail-closed hibernation; tier-2 wake with one-tick route
-guards; boot scan; SIGTERM drain; per-fleet advisory waker with O(due)
-scans. Gates run green: full e2e (hibernate/wake/fire, entry cleanup,
-kill/restart/revive) 3x on Linux with real minio+litestream; 210 private
-conformance tests; 100k-schedule sim; quiet-fleet zero-wake-ops
-assertion in the black-box matrix. Fixed along the way: pre-existing
-alarm starvation under steady sub-500ms traffic (alarms never fired
-under load), and eviction can no longer discard local state the bucket
-does not hold. Remaining before flipping the default on: a real-fleet
-canary (road-crib/Dactyl), and the macOS litestream live-sync defect
-(hibernation now fails closed there instead of losing data).*
+*Status 2026-07-25: COMPLETE AND ON BY DEFAULT (no production fleets
+exist; `CELLS_ALARM_WAKE=off` opts out, `=shadow` observes). Phases 1-3
+merged to cells main (dd92c50, 983c005, 9468873, 17367fd): durable wake
+entries, replica-verified fail-closed pin lift, tier-2 wake with one-tick
+route guards, boot scan, SIGTERM drain, per-fleet advisory waker with
+O(due) early-stop scans. Gates green: full e2e (hibernate/wake/fire,
+entry cleanup, kill/restart/revive) 4x on Linux with real
+minio+litestream — including once with the flag entirely unset; 210
+private conformance tests; 100k-schedule sim; quiet-fleet
+zero-wake-write assertion in the black-box matrix. Fixed along the way:
+pre-existing alarm starvation under steady sub-500ms traffic, and
+eviction discarding local state the bucket does not hold. Known: idle
+floor is now O(1)/fleet/tick plus a waker-lease GET/node/tick (the p0
+zero-idle baselines need re-baselining; a fleet next-wake pointer can
+restore near-zero); on macOS hibernation fails closed against the
+litestream live-sync defect. The wiki corrections ledger below was
+executed 2026-07-25; the landing-page items remain.*
 
 **Phase 2 — tier-2 wake, pin lifted behind a flag.** Entry gate: the p0f
 hibernate/alarm/entry states exist and run clean (decision 8).
@@ -405,7 +409,7 @@ cmcp-roadmap.md:605-610 (the two accurate statements of the stopgap).
   one alarm failure class" is stale; the user/infrastructure split exists
   (`js.rs:1295-1318`) and is tested.
 
-### wiki — highest priority first
+### wiki — highest priority first (EXECUTED 2026-07-25; kept for anchors)
 
 - **[[design-principles]] #11 (:96-101)** — the hosted-waker
   "keystone/billing-meter" text stands verbatim despite being retracted in

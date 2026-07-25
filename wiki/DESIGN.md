@@ -190,7 +190,8 @@ Mechanisms, in priority order:
 2. **Alarm pre-warm: the scheduler knows the future.** Due alarms are visible in
    advance — restore BEFORE the deadline fires. For the ambient-agent workload
    (cron/heartbeat wakes dominate), scheduled wakes have effectively zero
-   perceived cold start.
+   perceived cold start. (2026-07-25: the wake index this reads is real —
+   [[alarms]]; pre-warm itself is a waker scheduling choice, not yet done.)
 3. **WS hibernation hides wakes**: connections stay open in the gateway while
    the isolate is evicted (the DO pattern, part of the API contract); the
    reconnect storm after node death is demand- paced by design — cells
@@ -471,8 +472,10 @@ firm up with real quotes at M4):
    awake 20MB isolate costs ~$0.0001/hr in RAM. A warm wake costs ~5ms of
    CPU (~$0.00000005). A cool wake costs ~a dozen bucket GETs. The eviction
    policy keeps a cell resident whenever expected-wake-interval makes residency
-   cheaper than churn (an LRU with frequency approximates this crossover
-   automatically). Therefore per-cell COGS ≤ min(full residency, churn) — and
+   cheaper than churn (2026-07-25: implemented as an explicit threshold, not
+   an LRU — alarms due within CELLS_ALARM_RESIDENT_MS (default 1 h, the
+   measured break-even band) stay resident, later ones hibernate behind a
+   wake entry, [[alarms]]). Therefore per-cell COGS ≤ min(full residency, churn) — and
    full residency is already tiny: a cell awake 24/7 at 20MB is ~$0.07/mo of
    RAM. Thrash is not a cost failure mode; forced-activation storms (an attacker
    waking many distinct cold cells) are an abuse vector, handled by activation
@@ -495,7 +498,9 @@ firm up with real quotes at M4):
    backoff when quiet) is a COGS feature, not a nicety.
 
 Worked personas (COGS per cell-month, estimates): ambient agent (48 wakes/day ×
-30s, warm) ≈ $0.001-0.01. Session/chat cell (awake 8h/day, 30MB, light CPU) ≈
+30s, warm) ≈ $0.001-0.01 (true again since 2026-07-25 — under the resident-
+only scheduler this persona was pinned resident 24/7 at 4-40x this figure;
+with alarm wake it hibernates between wakes, [[alarms]]). Session/chat cell (awake 8h/day, 30MB, light CPU) ≈
 $0.03-0.10. Hot cell (24/7, 128MB, 5% CPU duty) ≈ $1-2.50 — vs
 DO's duration price alone for the same residency, ~$4/mo ($12.50/M GB-s ⇒
 $0.045/GB-hr), i.e. 10-25x price/COGS headroom even matching Cloudflare's hated

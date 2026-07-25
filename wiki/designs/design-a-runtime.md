@@ -102,11 +102,14 @@ celld (node 1)          celld (node 2)            celld (node N)
   cell's target version on activation via a stable hash of the cell ID. Modes:
   `--now` / `--drain` / `--canary N%`. Red/green is impossible for singletons;
   this is canary-by-population ([[deployments]]).
-- **Alarms**: each cell's next-wake in its SQLite + mirrored into a per-node
-  wake index; node fires alarms for owned cells. Orphaned due alarms (owner
-  died) found by a periodic bucket scan of ownership records — the ONLY
-  background scan in the system. Workflows = userland TS library over alarms
-  (v1's workflow API ports over).
+- **Alarms** (built 2026-07-25, [[alarms]]): truth in the cell's SQLite;
+  durable `wake/<minute>/<cell>` entries commit with truth replication; the
+  owner's in-memory heap fires owned cells. Orphans are found by a
+  per-fleet advisory waker doing an O(due) LIST of the time-bucketed index
+  per tick — NOT the O(cells) ownership scan this page originally
+  sketched, which was rejected (cost shape, and own.json cannot carry
+  alarm state without a hot-path PUT). Workflows = userland TS library
+  over alarms (v1's workflow API ports over).
 - **In-cell API (frozen small)**: `cell.id`, `cell.db` (SQLite),
   `cell.request/ws` handlers, `cell.alarm`, `fetch` (egress-scoped), timers.
   Nothing else. Agent "computers" (fs/bash) are userland JS over SQLite

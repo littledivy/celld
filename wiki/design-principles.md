@@ -47,7 +47,10 @@ held as principles to test candidate designs against. These are OURS
    ~free (10k idle cells ≈ $1/mo). Our cost advantage is **residency** — DO
    bills 128 MB × wall-clock including time merely blocked on an LLM response,
    ~9× at conservative assumptions ([[do-cost-crossover]]). Idle-cheapness is
-   table stakes; resident-cheapness is the wedge.
+   table stakes; resident-cheapness is the wedge. **Amended 2026-07-25**: the
+   idle invariant is zero bucket ops per cell plus O(1) per fleet per wake
+   tick while hibernated alarms are pending ([[alarms]]); alarm-bearing
+   cells hibernate behind `CELLS_ALARM_WAKE=on` instead of pinning resident.
 7. **Single tenant: isolates for density, not security** (REWRITTEN 2026-07-22,
    ry: "this is clearly a single tenant thing"). The operator and the tenant are
    the same party — cells run the operator's own code against the operator's own
@@ -93,14 +96,14 @@ held as principles to test candidate designs against. These are OURS
     under #7 this is no longer a policy choice but a _consequence_ —
     single-tenancy means hosting cells would BE multi-tenancy, so
     control-plane-only is forced. The control plane's contents, in order of
-    defensibility: **hosted waker** (only always-on component, runs no customer
-    code, nodes dial out so no ingress, failure is late-not-lost = a soft
-    pager), **deployment orchestration** ([[deployments]]), fleet console,
-    bucket-side maintenance, support. The waker is also the only **natural
-    billing meter** — wake events are countable and scale with load, where a
-    console can only sell seats ([[product-shape]]). ry's own "control-plane
-    only is too thin" (2026-07-16) remains formally unanswered; Litestream is
-    the cautionary precedent.
+    defensibility: **deployment orchestration** ([[deployments]]), fleet
+    console, bucket-side maintenance, support. **Corrected 2026-07-25: the
+    "hosted waker" entry and the "natural billing meter" claim are dead.**
+    The waker shipped 2026-07-25 as an in-engine per-fleet advisory role in
+    the MIT runtime ([[alarms]]) — a bucket LIST any node runs; it is not a
+    hosted component, not always-on for us, and not a meter. ry's own
+    "control-plane only is too thin" (2026-07-16) remains formally
+    unanswered; Litestream is the cautionary precedent.
 
 12. **Concurrency is owned, never detached** (2026-07-23, from the async-op
     layer + the asupersync read). Every spawned future belongs to a scope that
