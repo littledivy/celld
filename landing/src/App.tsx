@@ -243,6 +243,20 @@ const DOTS = [10, 100, 1000, 10000, 100000];
 // smallest resident count where Cells beats DO; left of it DO's free tier wins.
 let crossN = 0.1;
 for (let n = 0.1; n <= 1e5; n *= 1.02) { if (DOc(n) >= CEc(n)) { crossN = n; break; } }
+// the same terms boxCost() sums, itemized — rows add up to the plotted total
+const cellsInvFor = (n: number) => {
+  const nodes = Math.max(1, n / cellsPerBox);
+  const boxLabel =
+    `${commas(Math.max(1, Math.ceil(n / cellsPerBox)))} × ${SPEC.boxRamGB} GB box`;
+  return ([
+    [boxLabel, Math.max(SPEC.boxUSD, n * ramPerCellUSD)],
+    ["bucket storage", n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo],
+    ["node leases", nodes * leasePerNodeUSD],
+    ["alarm waker", wakerFleetUSD + nodes * wakerPerNodeUSD],
+  ] as [string, number][])
+    .sort((a, b) => b[1] - a[1])
+    .map(([label, usd]) => `${label}|${moneyFine(usd)}`).join(";");
+};
 
 function CostChart() {
   return (
@@ -290,18 +304,7 @@ function CostChart() {
             const doC = DOc(n), ceC = CEc(n);
             const ratio = Math.round(doC / ceC) + "×";
             const t = `${commas(n)} resident cells — DO ${money(doC)}/mo · Cells ${money(ceC)}/mo`;
-            // the same terms boxCost() sums, itemized — rows add up to the dot
-            const nodes = Math.max(1, n / cellsPerBox);
-            const boxLabel =
-              `${commas(Math.max(1, Math.ceil(n / cellsPerBox)))} × ${SPEC.boxRamGB} GB box`;
-            const inv = ([
-              [boxLabel, Math.max(SPEC.boxUSD, n * ramPerCellUSD)],
-              ["bucket storage", n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo],
-              ["node leases", nodes * leasePerNodeUSD],
-              ["alarm waker", wakerFleetUSD + nodes * wakerPerNodeUSD],
-            ] as [string, number][])
-              .sort((a, b) => b[1] - a[1])
-              .map(([label, usd]) => `${label}|${moneyFine(usd)}`).join(";");
+            const inv = cellsInvFor(n);
             const doInv = [[`128 MB × wall-clock × ${commas(n)}`, money(doC)]]
               .map((row) => row.join("|")).join(";");
             return [
@@ -313,6 +316,24 @@ function CostChart() {
                 data-ratio={ratio} data-inv={inv}><title>{t}</title></circle>,
             ];
           })}
+          {/* break-even: the lines overlap here, so one dot — cells side,
+              so the click shows the full cost inventory at the crossover */}
+          <circle cx={clx(crossN)} cy={cly(CEc(crossN))} r={4} className="dot-cells"
+            data-fleet={`≈${Math.round(crossN)}`} data-do={moneyFine(DOc(crossN))}
+            data-cells={moneyFine(CEc(crossN))} data-save="break-even"
+            data-inv={cellsInvFor(crossN)}>
+            <title>{`break-even ≈${Math.round(crossN)} resident cells — both ${
+              moneyFine(CEc(crossN))}/mo`}</title></circle>
+          {/* the corner where DO's free tier ends and metering starts */}
+          <circle cx={clx(SPEC.doFreeCellMo)} cy={cly(DOc(SPEC.doFreeCellMo))}
+            r={4} className="dot-do"
+            data-fleet={String(SPEC.doFreeCellMo)}
+            data-do={moneyFine(DOc(SPEC.doFreeCellMo))}
+            data-cells={moneyFine(CEc(SPEC.doFreeCellMo))}
+            data-save="free tier ends — DO starts metering"
+            data-inv={`128 MB × wall-clock × ${SPEC.doFreeCellMo}|${
+              moneyFine(DOc(SPEC.doFreeCellMo))}`}>
+            <title>{`${SPEC.doFreeCellMo} resident cells — DO's free tier ends`}</title></circle>
           <text className="c-lbl-do" x={clx(160)} y={cly(DOc(160)) - 11} textAnchor="middle"
             transform={`rotate(${slopeDeg(DOc, 160)} ${clx(160)} ${cly(DOc(160)) - 11})`}>
             DURABLE OBJECTS</text>

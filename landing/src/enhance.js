@@ -37,7 +37,7 @@ if (chart) {
       (inv
         ? `<div class="inv">${isCells ? "cells" : "durable objects"} breakdown${inv}</div>`
         : "") +
-      `<div class="save">${d.ratio} cheaper</div>`;
+      `<div class="save">${d.save || `${d.ratio} cheaper`}</div>`;
     const cr = dot.getBoundingClientRect();
     const pr = chart.getBoundingClientRect();
     tip.style.transform = "";
