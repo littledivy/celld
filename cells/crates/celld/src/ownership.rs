@@ -16,7 +16,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tracing::{info, warn};
+use tracing::debug;
+use tracing::info;
+use tracing::warn;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -365,7 +367,7 @@ impl NodeLeaseManager {
                 .await?,
             );
             *self.lease_started.lock().unwrap() = Some(Instant::now());
-            info!(
+            debug!(
                 node = %self.node,
                 mode = ?self.mode,
                 "acquired node lease"

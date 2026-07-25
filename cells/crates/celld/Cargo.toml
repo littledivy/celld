@@ -44,6 +44,9 @@ rand = "0.8"
 fs2 = "0.4"
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+# process-level TLS provider selection: two providers exist in the graph
+# (aws-lc-rs via the AWS SDK, ring via reqwest), so main() must install one
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

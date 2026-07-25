@@ -34,7 +34,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::debug;
+use tracing::info;
+use tracing::warn;
 
 /// A request for one Worker isolate (stateless; any isolate serves any request).
 enum WorkerJob {
@@ -1813,6 +1815,13 @@ fn main() -> anyhow::Result<()> {
     if replication::is_litestream_supervisor_invocation() {
         return replication::run_litestream_supervisor();
     }
+    // Two TLS stacks are in the dependency graph (aws-lc-rs via the AWS SDK,
+    // ring via reqwest/tungstenite), so rustls cannot pick a process default
+    // by itself — without this, the first TLS handshake on a worker thread
+    // (the presence WebSocket to https://celld.dev) panics in release builds.
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .ok();
     // Configurable worker-thread count so the thread-local-pool model can be
     // swept (CELLS_TOKIO_THREADS); defaults to tokio's num_cpus.
     let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -1934,8 +1943,9 @@ async fn async_main() -> anyhow::Result<()> {
         .with_context(|| format!("load deployment {script:?} from s3://{bucket}"))?;
 
     let runtime_ready = Arc::new(AtomicBool::new(false));
-    info!(script = %script, version = %manifest.version, main = %manifest.main_module,
-          do_classes = ?manifest.do_classes, text_modules = text.len(), "loaded deploy from bucket");
+    let deploy_version = manifest.version.clone();
+    debug!(script = %script, version = %manifest.version, main = %manifest.main_module,
+           do_classes = ?manifest.do_classes, text_modules = text.len(), "loaded deploy from bucket");
 
     // --- per-node lease (the only heartbeat) ---
     let node = std::env::var("CELLS_NODE").unwrap_or_else(|_| random_node_session_id());
@@ -2011,7 +2021,7 @@ async fn async_main() -> anyhow::Result<()> {
     let vars = worker_vars(&manifest);
     let delete_all_deletes_alarm = delete_all_deletes_alarm(&manifest.raw_metadata);
     let owned_cells = Arc::new(AtomicUsize::new(0));
-    info!(vars = vars.len(), "loaded worker variable bindings");
+    debug!(vars = vars.len(), "loaded worker variable bindings");
 
     js::Engine::init(); // V8 global init — ONCE per process, before any isolate
 
@@ -2058,7 +2068,7 @@ async fn async_main() -> anyhow::Result<()> {
         txs: (0..n_workers).map(|_| spawn_worker(&cx)).collect(),
         next: AtomicUsize::new(0),
     });
-    info!(n_workers, "worker pool up");
+    debug!(n_workers, "worker pool up");
 
     // Pre-activate the configured cell set (CELLS_CELLS; empty ⇒ pure on-demand).
     let cells: Vec<String> = std::env::var("CELLS_CELLS")
@@ -2498,7 +2508,11 @@ async fn async_main() -> anyhow::Result<()> {
         let bcx = cx.clone();
         tokio::spawn(async move {
             let due = wake::due_scan(&bcx.c, &bcx.bucket, now_ms()).await;
-            info!(count = due.len(), "wake boot scan complete");
+            if due.is_empty() {
+                debug!("wake boot scan complete: no due entries");
+            } else {
+                info!(count = due.len(), "wake boot scan found due alarms");
+            }
             for scope in due {
                 match ensure_cell(&bcx, &scope).await {
                     Ok(CellRoute::Local { .. }) => {
@@ -2560,7 +2574,7 @@ async fn async_main() -> anyhow::Result<()> {
             lease_manager,
         );
     }
-    info!("celld serving {script} on {listen} (advertise {advertise})");
+    info!("serving {script}@{deploy_version} — http://{listen}/");
     axum::serve(listener, app).await?;
     Ok(())
 }

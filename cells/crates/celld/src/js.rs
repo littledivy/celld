@@ -7851,7 +7851,7 @@ fn register_stubs(scope: &mut v8::PinScope, src: &str, text: &[(String, String)]
         let s = format!("export default {};", serde_json::to_string(content).unwrap());
         reg(spec.clone(), s, scope);
     }
-    tracing::info!(mods = MODREG.with(|r| r.borrow().len()), "registered import stubs + text modules");
+    tracing::debug!(mods = MODREG.with(|r| r.borrow().len()), "registered import stubs + text modules");
 }
 
 /// Module resolve callback: serve a registered stub for `cloudflare:*`/`node:*`.

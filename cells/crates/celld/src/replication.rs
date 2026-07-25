@@ -22,7 +22,9 @@ use std::thread;
 use std::time::Duration;
 #[cfg(not(target_os = "linux"))]
 use std::time::Instant;
-use tracing::{info, warn};
+use tracing::debug;
+use tracing::info;
+use tracing::warn;
 
 const RUNTIME_LOCK: &str = ".celld-runtime.lock";
 const SUPERVISOR_ARGUMENT: &str = "__litestream-supervisor";
@@ -191,7 +193,7 @@ dbs:
         )?;
         let (child, supervisor_stdin) =
             spawn_replicator(litestream, &cfg, &watch, region, credentials)?;
-        info!(watch = %watch.display(), "node litestream watching");
+        debug!(watch = %watch.display(), "node litestream watching");
         Ok(NodeRepl {
             watch,
             child: Mutex::new(Some(child)),
@@ -495,13 +497,28 @@ fn spawn_replicator(
         .args(["replicate", "-config"])
         .arg(cfg)
         .env("AWS_REGION", region)
-        .stdin(Stdio::piped());
+        .stdin(Stdio::piped())
+        // litestream's own logging is operational detail: forward it at debug
+        // so a default RUST_LOG=info startup stays readable
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     apply_credentials(&mut command, credentials);
     let mut child = command.spawn()?;
     let supervisor_stdin = child
         .stdin
         .take()
         .ok_or_else(|| anyhow::anyhow!("litestream supervisor stdin was not piped"))?;
+    for pipe in [
+        child.stdout.take().map(|out| Box::new(out) as Box<dyn std::io::Read + Send>),
+        child.stderr.take().map(|err| Box::new(err) as Box<dyn std::io::Read + Send>),
+    ].into_iter().flatten() {
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(pipe).lines().map_while(Result::ok) {
+                debug!(target: "litestream", "{line}");
+            }
+        });
+    }
     let ready_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if supervisor_ready.is_file() {

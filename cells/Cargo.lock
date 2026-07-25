@@ -800,6 +800,7 @@ dependencies = [
  "reqwest",
  "rsa",
  "rusqlite",
+ "rustls 0.23.42",
  "serde",
  "serde_json",
  "sha1 0.10.7",
