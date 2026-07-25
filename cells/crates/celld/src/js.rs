@@ -394,6 +394,10 @@ pub fn abort_request(request_id: RequestId) {
     }
 }
 
+fn clear_request_cancellation(request_id: RequestId) {
+    let _ = take_pending_abort(request_id);
+}
+
 fn take_pending_abort(request_id: RequestId) -> bool {
     if PENDING_ABORT_COUNT.load(Ordering::Relaxed) == 0 {
         return false;
@@ -760,9 +764,6 @@ fn complete_fetch_event<'s>(
                 tracing::warn!(%error, "post-response event work failed");
             }
         }
-    }
-    if let Some(request_id) = request_id {
-        finish_incoming_request(tc, request_id);
     }
 }
 
@@ -1804,7 +1805,7 @@ impl Worker {
         let tc = &mut tc.init();
 
         let built = match request_id {
-            Some(id) => make_incoming_request(tc, url, method, body, headers, id),
+            Some(_) => make_incoming_request(tc, url, method, body, headers),
             None => make_request(tc, url, method, body, headers),
         };
         let req = match built {
@@ -1818,9 +1819,6 @@ impl Worker {
         let env = match harness_env(tc) {
             Ok(env) => env,
             Err(error) => {
-                if let Some(request_id) = request_id {
-                    finish_incoming_request(tc, request_id);
-                }
                 let _ = reply.send(Err(error));
                 return;
             }
@@ -1830,9 +1828,6 @@ impl Worker {
         let execution_ctx = match begin_event_context(tc) {
             Ok(execution_ctx) => execution_ctx,
             Err(error) => {
-                if let Some(request_id) = request_id {
-                    finish_incoming_request(tc, request_id);
-                }
                 let _ = reply.send(Err(error));
                 return;
             }
@@ -1841,13 +1836,33 @@ impl Worker {
             let error = take_execution_termination(tc)
                 .unwrap_or_else(|| anyhow!("fetch threw: {}", exc!(tc)));
             let _ = end_event_context(tc);
-            if let Some(request_id) = request_id {
-                finish_incoming_request(tc, request_id);
-            }
             let _ = reply.send(Err(error));
             return;
         };
-        complete_fetch_event(tc, ret, None, None, request_id, reply);
+        let active_request_id = match request_id {
+            Some(request_id)
+                if ret
+                    .try_cast::<v8::Promise>()
+                    .is_ok_and(|promise| promise.state() == v8::PromiseState::Pending) =>
+            {
+                if let Err(error) = register_incoming_request(tc, request_id, req) {
+                    clear_request_cancellation(request_id);
+                    let _ = end_event_context(tc);
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+                Some(request_id)
+            }
+            Some(request_id) => {
+                clear_request_cancellation(request_id);
+                None
+            }
+            None => None,
+        };
+        complete_fetch_event(tc, ret, None, None, active_request_id, reply);
+        if let Some(request_id) = active_request_id {
+            finish_incoming_request(tc, request_id);
+        }
     }
 
     /// Cooperative dispatch: start the worker `fetch` and hand control back
@@ -1959,7 +1974,7 @@ impl Worker {
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
         let built = match request_id {
-            Some(id) => make_incoming_request(tc, url, method, body, headers, id),
+            Some(_) => make_incoming_request(tc, url, method, body, headers),
             None => make_request(tc, url, method, body, headers),
         };
         let req = match built {
@@ -1969,9 +1984,6 @@ impl Worker {
         let env = match harness_env(tc) {
             Ok(env) => env,
             Err(error) => {
-                if let Some(request_id) = request_id {
-                    finish_incoming_request(tc, request_id);
-                }
                 let _ = reply.send(Err(error));
                 return;
             }
@@ -1981,9 +1993,6 @@ impl Worker {
         let execution_ctx = match begin_event_context(tc) {
             Ok(execution_ctx) => execution_ctx,
             Err(error) => {
-                if let Some(request_id) = request_id {
-                    finish_incoming_request(tc, request_id);
-                }
                 let _ = reply.send(Err(error));
                 return;
             }
@@ -1992,13 +2001,33 @@ impl Worker {
             let error = take_execution_termination(tc)
                 .unwrap_or_else(|| anyhow!("fetch threw: {}", exc!(tc)));
             let _ = end_event_context(tc);
-            if let Some(request_id) = request_id {
-                finish_incoming_request(tc, request_id);
-            }
             let _ = reply.send(Err(error));
             return;
         };
-        complete_fetch_event(tc, ret, Some(rx), None, request_id, reply);
+        let active_request_id = match request_id {
+            Some(request_id)
+                if ret
+                    .try_cast::<v8::Promise>()
+                    .is_ok_and(|promise| promise.state() == v8::PromiseState::Pending) =>
+            {
+                if let Err(error) = register_incoming_request(tc, request_id, req) {
+                    clear_request_cancellation(request_id);
+                    let _ = end_event_context(tc);
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+                Some(request_id)
+            }
+            Some(request_id) => {
+                clear_request_cancellation(request_id);
+                None
+            }
+            None => None,
+        };
+        complete_fetch_event(tc, ret, Some(rx), None, active_request_id, reply);
+        if let Some(request_id) = active_request_id {
+            finish_incoming_request(tc, request_id);
+        }
     }
 }
 
@@ -5064,17 +5093,26 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         return inst;
       }
       const __actorEventStack = [];
-      const __incomingRequestControllers = new Map();
+      const __incomingRequestSignals = new Map();
+      const __abortSignal = (signal, reason) => {
+        if (signal.aborted) return;
+        signal.aborted = true;
+        signal.reason = reason;
+        signal.dispatchEvent(new Event("abort"));
+      };
       globalThis.__abortIncomingRequest = (requestId) => {
-        const controller = __incomingRequestControllers.get(String(requestId));
-        if (controller && !controller.signal.aborted) {
-          controller.abort(new Error("The client has disconnected"));
+        const signal = __incomingRequestSignals.get(String(requestId));
+        if (signal && !signal.aborted) {
+          __abortSignal(signal, new Error("The client has disconnected"));
           return true;
         }
         return false;
       };
+      globalThis.__registerIncomingRequest = (requestId, request) => {
+        __incomingRequestSignals.set(String(requestId), request.signal);
+      };
       globalThis.__finishIncomingRequest = (requestId) => {
-        __incomingRequestControllers.delete(String(requestId));
+        __incomingRequestSignals.delete(String(requestId));
       };
       globalThis.__endTerminatedActorEvent = (scope) => {
         for (let index = __actorEventStack.length - 1; index >= 0; index--) {
@@ -5352,14 +5390,9 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       // disconnected HTTP or service-binding caller reaches the target's
       // `request.signal`.
       globalThis.__makeIncomingRequest = (
-        url, method, body, headersJson, requestId,
-      ) => {
-        const controller = new AbortController();
-        if (requestId !== null && requestId !== undefined)
-          __incomingRequestControllers.set(String(requestId), controller);
-        return __makeRequest(
-          url, method, body, headersJson, controller.signal, true);
-      };
+        url, method, body, headersJson,
+      ) => __makeRequest(
+        url, method, body, headersJson, undefined, true);
       globalThis.__dispatchTo = async (
         scope, url, method, body, headersJson, requestId = null, inline = false,
       ) => {
@@ -5368,7 +5401,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         // cancellation after the handler has returned.
         const requestController = new AbortController();
         if (requestId !== null)
-          __incomingRequestControllers.set(String(requestId), requestController);
+          __incomingRequestSignals.set(
+            String(requestId), requestController.signal);
         __actorEventStack.push(scope);
         try {
           const inst = await _readyInstance(scope);
@@ -5401,7 +5435,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           return response;
         } finally {
           if (requestId !== null)
-            __incomingRequestControllers.delete(String(requestId));
+            __incomingRequestSignals.delete(String(requestId));
           if (__actorEventStack[__actorEventStack.length - 1] === scope)
             __actorEventStack.pop();
         }
@@ -5840,10 +5874,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         globalThis.AbortController = class AbortController {
           constructor() { this.signal = new AbortSignal(); }
           abort(reason = new DOMException("This operation was aborted", "AbortError")) {
-            if (this.signal.aborted) return;
-            this.signal.aborted = true;
-            this.signal.reason = reason;
-            this.signal.dispatchEvent(new Event("abort"));
+            __abortSignal(this.signal, reason);
           }
         };
       }
@@ -7838,15 +7869,15 @@ fn resolve_external<'s>(
     m
 }
 
-/// Like `make_request`, but the request's signal is registered under
-/// `request_id` so another thread can abort it mid-flight.
+/// Like `make_request`, but marks the request as incoming. Its signal is
+/// registered only if the handler actually suspends, preserving the
+/// synchronous request path.
 fn make_incoming_request<'s>(
     tc: &mut v8::PinScope<'s, '_>,
     url: &str,
     method: &str,
     body: &str,
     headers: &[(String, String)],
-    request_id: RequestId,
 ) -> Result<v8::Local<'s, v8::Value>> {
     let global = tc.get_current_context().global(tc);
     let key = v8::String::new(tc, "__makeIncomingRequest").unwrap();
@@ -7860,11 +7891,29 @@ fn make_incoming_request<'s>(
     let body = v8::String::new(tc, body).unwrap();
     let headers = v8::String::new(
         tc, &serde_json::to_string(headers).unwrap_or_else(|_| "[]".into())).unwrap();
+    let recv = v8::undefined(tc).into();
+    f.call(tc, recv, &[url.into(), method.into(), body.into(), headers.into()])
+        .ok_or_else(|| anyhow!("__makeIncomingRequest threw"))
+}
+
+fn register_incoming_request(
+    tc: &mut v8::PinScope,
+    request_id: RequestId,
+    request: v8::Local<v8::Value>,
+) -> Result<()> {
+    let global = tc.get_current_context().global(tc);
+    let key = v8::String::new(tc, "__registerIncomingRequest").unwrap();
+    let function: v8::Local<v8::Function> = global
+        .get(tc, key.into())
+        .ok_or_else(|| anyhow!("no __registerIncomingRequest"))?
+        .try_into()
+        .map_err(|_| anyhow!("__registerIncomingRequest is not a function"))?;
     let id = v8::String::new(tc, &request_id_string(request_id)).unwrap();
     let recv = v8::undefined(tc).into();
-    f.call(tc, recv, &[url.into(), method.into(), body.into(), headers.into(),
-        id.into()])
-        .ok_or_else(|| anyhow!("__makeIncomingRequest threw"))
+    function
+        .call(tc, recv, &[id.into(), request])
+        .ok_or_else(|| anyhow!("__registerIncomingRequest threw"))?;
+    Ok(())
 }
 
 fn finish_incoming_request(tc: &mut v8::PinScope, request_id: RequestId) {
