@@ -655,7 +655,9 @@ Turn the architectural boundary into an executable contract.
     same bounded suite passes with inline dispatch enabled and with
     `CELLS_NO_INLINE=1`. Critical `SQLITE_FULL` injection stays in the direct
     private corpus because its `setMaxPageCountForTest` hook is intentionally
-    absent from the production process.
+    absent from the production process. Trusted run
+    [30151069382](https://github.com/denoland/celld.dev/actions/runs/30151069382)
+    passed private commit `98f28de` against exact public commit `8db972e`.
 - [x] Gate the pinned production Litestream binary against deterministic
   object-service failures.
   - [x] The release gate builds Litestream `v0.5.15` from exact commit

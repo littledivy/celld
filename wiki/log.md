@@ -2998,3 +2998,12 @@
   it requires the intentionally private `setMaxPageCountForTest` hook; those
   exhaustion cases remain release-gated in the direct harness rather than
   expanding the shipped API.
+- 2026-07-25 (Actor failure parity trusted gate) Trusted run
+  [30151069382](https://github.com/denoland/celld.dev/actions/runs/30151069382)
+  passed private commit `98f28de` against exact public commit `8db972e`. It
+  completed 56 ordinary and 21 privileged control-plane tests, 46 public
+  runtime tests with one ignore, 210 private runtime tests with two ignores,
+  the full three-mode process matrix, the real-Litestream fault matrix, four
+  lazy-corpus tests, and 300,000 ownership schedules plus 300,000 lazy
+  snapshots and transitions with zero violations. Build and publish correctly
+  skipped because the exact public runtime was already released.
