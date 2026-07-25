@@ -6,6 +6,7 @@
   "fmt": {
     "exclude": [
       "cells",
+      "litestream",
       "landing",
       "raw",
       "tests/p0",
@@ -20,6 +21,7 @@
   "lint": {
     "exclude": [
       "cells",
+      "litestream",
       "landing",
       "raw",
       "tests/p0",
