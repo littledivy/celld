@@ -62,6 +62,30 @@ struct CellActivityGuard {
     activity: Arc<CellActivity>,
 }
 
+/// Cancels the Worker request if Hyper drops the ingress future because the
+/// client disconnected before a response was published. This adds no task or
+/// channel to the request path: dropping the stack guard only marks the
+/// request id for the isolate's existing event-loop poll.
+struct IngressAbortGuard(Option<js::RequestId>);
+
+impl IngressAbortGuard {
+    fn new(request_id: js::RequestId) -> Self {
+        Self(Some(request_id))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for IngressAbortGuard {
+    fn drop(&mut self) {
+        if let Some(request_id) = self.0 {
+            js::abort_request(request_id);
+        }
+    }
+}
+
 #[derive(Default)]
 struct AdvisoryActivity {
     acquired: AtomicU64,
@@ -816,6 +840,7 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                             );
                         }
                         CellJob::WorkerFetch {
+                            request_id,
                             url,
                             method,
                             body,
@@ -823,7 +848,13 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                             reply,
                         } => {
                             if let Err(error) = w.worker_fetch_and_reply(
-                                &url, &method, &body, &headers, &rx, reply,
+                                &url,
+                                &method,
+                                &body,
+                                &headers,
+                                &rx,
+                                Some(request_id),
+                                reply,
                             ) {
                                 warn!(%error, cell = %sc, "cell worker isolate reload failed");
                                 break;
@@ -1411,6 +1442,7 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
         return pool_fetch(&st.cx, url, method, body, headers);
     }
     let (reply, rx) = tokio::sync::oneshot::channel();
+    let request_id = js::next_request_id();
     // Fast path (CELLS_INLINE_WORKER): run the worker `fetch` inside a resident
     // cell isolate, so `env.NS.get(ownScope)` resolves in-isolate with no
     // `__do_call` hop. Falls back to the stateless worker pool otherwise.
@@ -1428,17 +1460,28 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
         }
     } else { None };
     let sent = match cell_tx {
-        Some(tx) => tx.send(CellJob::WorkerFetch { url, method, body, headers, reply })
+        Some(tx) => tx
+            .send(CellJob::WorkerFetch {
+                request_id,
+                url,
+                method,
+                body,
+                headers,
+                reply,
+            })
             .map_err(|_| ()),
         None => st.workers.pick().send(WorkerJob::Fetch {
-            url, method, body, headers, request_id: None, reply,
+            url, method, body, headers, request_id: Some(request_id), reply,
         })
             .map_err(|_| ()),
     };
     if sent.is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, "worker gone").into_response();
     }
-    match rx.await {
+    let mut abort_guard = IngressAbortGuard::new(request_id);
+    let result = rx.await;
+    abort_guard.disarm();
+    match result {
         Ok(Ok(result)) => {
             if let (101, Some(target), Some((response, fut))) =
                 (result.status, result.ws.clone(), upgrade)

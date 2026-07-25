@@ -81,7 +81,8 @@ pub fn set_do_call_tx(tx: tokio::sync::mpsc::UnboundedSender<DoCallReq>) { let _
 
 pub type RequestId = u128;
 
-/// Allocate an id for a service-binding call so it can be aborted mid-flight.
+/// Allocate an id for an ingress or service-binding request so it can be
+/// aborted mid-flight.
 pub fn next_request_id() -> RequestId { next_do_request_id() }
 
 static NEXT_DO_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -215,6 +216,7 @@ pub enum CellJob {
     /// the worker routes `env.NS.get(id)` to a scope this isolate owns, the DO
     /// call resolves in-isolate, avoiding the `__do_call` host round trip.
     WorkerFetch {
+        request_id: RequestId,
         url: String,
         method: String,
         body: String,
@@ -368,11 +370,11 @@ fn handler_budget() -> Duration {
     ))
 }
 
-/// Aborts raised on another thread — a service-binding caller disconnecting
-/// while the target runs in a worker pool. Durable Object aborts arrive as a
-/// reentrant `CellJob::AbortFetch` instead, since a cell thread can service
-/// its own channel; a pool worker is blocked inside its handler, so the abort
-/// has to be visible from wherever the loop happens to be.
+/// Aborts raised on another thread — an HTTP or service-binding caller
+/// disconnecting while the target runs in a worker pool. Durable Object aborts
+/// also arrive as a reentrant `CellJob::AbortFetch` when a cell thread can
+/// service its own channel; a pool worker is blocked inside its handler, so
+/// the abort has to be visible from wherever the loop happens to be.
 ///
 /// The counter keeps the common path to one relaxed atomic load per loop turn:
 /// with nothing pending, the mutex is never taken.
@@ -614,10 +616,10 @@ where
         // block until one op completes (or the remaining budget elapses). The
         // timeout must be built INSIDE the runtime context, hence the async {}.
         let remaining = budget - elapsed;
-        // An abortable request (a service-binding call carrying an id) has to
-        // notice a cancellation raised on another thread, so its wait is
-        // bounded the same way an actor's is. An ordinary ingress fetch has no
-        // id and keeps the uncapped wait, so it pays nothing for this.
+        // An abortable ingress or service-binding request has to notice a
+        // cancellation raised on another thread, so its wait is bounded the
+        // same way an actor's is. Non-abortable internal fetches retain the
+        // uncapped wait.
         let mut wait = if cell_rx.is_some() || request_id.is_some() {
             remaining.min(Duration::from_millis(10))
         } else {
@@ -644,7 +646,7 @@ where
                 }
             }
             Ok(None) => {}          // region drained concurrently; loop re-checks
-            Err(_) if cell_rx.is_some() => continue,
+            Err(_) if cell_rx.is_some() || request_id.is_some() => continue,
             Err(_) => break Err(anyhow!("handler exceeded {}s budget", budget.as_secs())),
         }
     };
@@ -758,6 +760,9 @@ fn complete_fetch_event<'s>(
                 tracing::warn!(%error, "post-response event work failed");
             }
         }
+    }
+    if let Some(request_id) = request_id {
+        finish_incoming_request(tc, request_id);
     }
 }
 
@@ -1766,8 +1771,8 @@ impl Worker {
     }
 
     /// As `fetch_and_reply`, but the request's signal is registered under
-    /// `request_id` so a service-binding caller that disconnects reaches the
-    /// target's `request.signal` mid-flight.
+    /// `request_id` so an HTTP or service-binding caller that disconnects
+    /// reaches the target's `request.signal` mid-flight.
     pub fn fetch_and_reply_id(
         &mut self,
         url: &str,
@@ -1813,6 +1818,9 @@ impl Worker {
         let env = match harness_env(tc) {
             Ok(env) => env,
             Err(error) => {
+                if let Some(request_id) = request_id {
+                    finish_incoming_request(tc, request_id);
+                }
                 let _ = reply.send(Err(error));
                 return;
             }
@@ -1822,6 +1830,9 @@ impl Worker {
         let execution_ctx = match begin_event_context(tc) {
             Ok(execution_ctx) => execution_ctx,
             Err(error) => {
+                if let Some(request_id) = request_id {
+                    finish_incoming_request(tc, request_id);
+                }
                 let _ = reply.send(Err(error));
                 return;
             }
@@ -1830,6 +1841,9 @@ impl Worker {
             let error = take_execution_termination(tc)
                 .unwrap_or_else(|| anyhow!("fetch threw: {}", exc!(tc)));
             let _ = end_event_context(tc);
+            if let Some(request_id) = request_id {
+                finish_incoming_request(tc, request_id);
+            }
             let _ = reply.send(Err(error));
             return;
         };
@@ -1920,9 +1934,10 @@ impl Worker {
         body: &str,
         headers: &[(String, String)],
         rx: &std::sync::mpsc::Receiver<CellJob>,
+        request_id: Option<RequestId>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     ) -> Result<()> {
-        self.worker_fetch_and_reply_inner(url, method, body, headers, rx, reply);
+        self.worker_fetch_and_reply_inner(url, method, body, headers, rx, request_id, reply);
         self.reload_after_process_exit()
     }
 
@@ -1933,6 +1948,7 @@ impl Worker {
         body: &str,
         headers: &[(String, String)],
         rx: &std::sync::mpsc::Receiver<CellJob>,
+        request_id: Option<RequestId>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     ) {
         let context_g = self.context.clone();
@@ -1942,28 +1958,47 @@ impl Worker {
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
-        let req = match make_request(tc, url, method, body, headers) {
+        let built = match request_id {
+            Some(id) => make_incoming_request(tc, url, method, body, headers, id),
+            None => make_request(tc, url, method, body, headers),
+        };
+        let req = match built {
             Ok(req) => req,
             Err(error) => { let _ = reply.send(Err(error)); return; }
         };
         let env = match harness_env(tc) {
             Ok(env) => env,
-            Err(error) => { let _ = reply.send(Err(error)); return; }
+            Err(error) => {
+                if let Some(request_id) = request_id {
+                    finish_incoming_request(tc, request_id);
+                }
+                let _ = reply.send(Err(error));
+                return;
+            }
         };
         let recv = v8::undefined(tc).into();
         let f = v8::Local::new(tc, fetch);
         let execution_ctx = match begin_event_context(tc) {
             Ok(execution_ctx) => execution_ctx,
-            Err(error) => { let _ = reply.send(Err(error)); return; }
+            Err(error) => {
+                if let Some(request_id) = request_id {
+                    finish_incoming_request(tc, request_id);
+                }
+                let _ = reply.send(Err(error));
+                return;
+            }
         };
         let Some(ret) = f.call(tc, recv, &[req, env, execution_ctx]) else {
             let error = take_execution_termination(tc)
                 .unwrap_or_else(|| anyhow!("fetch threw: {}", exc!(tc)));
             let _ = end_event_context(tc);
+            if let Some(request_id) = request_id {
+                finish_incoming_request(tc, request_id);
+            }
             let _ = reply.send(Err(error));
             return;
         };
-        complete_fetch_event(tc, ret, Some(rx), None, None, reply);
+        complete_fetch_event(tc, ret, Some(rx), None, request_id, reply);
     }
 }
 
@@ -5038,6 +5073,9 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         }
         return false;
       };
+      globalThis.__finishIncomingRequest = (requestId) => {
+        __incomingRequestControllers.delete(String(requestId));
+      };
       globalThis.__endTerminatedActorEvent = (scope) => {
         for (let index = __actorEventStack.length - 1; index >= 0; index--) {
           if (__actorEventStack[index] === scope) {
@@ -5311,7 +5349,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       // called on the owner node by the /__do/<scope> endpoint: run one object.
       // Returns the Response; Rust's read_response unwraps it (don't double-wrap).
       // A top-level (non-actor) request whose signal can be aborted by id, so a
-      // service-binding caller disconnecting reaches the target's
+      // disconnected HTTP or service-binding caller reaches the target's
       // `request.signal`.
       globalThis.__makeIncomingRequest = (
         url, method, body, headersJson, requestId,
@@ -6659,10 +6697,14 @@ mod smoke_tests {
         init_engine_for_tests();
         asyncrt::init();
         let script = r#"
+          globalThis.__abortSeen = false;
           export default {
             async fetch(request) {
               await new Promise((resolve) => {
-                request.signal.addEventListener("abort", resolve, { once: true });
+                request.signal.addEventListener("abort", () => {
+                  globalThis.__abortSeen = true;
+                  resolve();
+                }, { once: true });
                 setTimeout(resolve, 5000);
               });
               return new Response(request.signal.aborted ? "aborted" : "timeout");
@@ -6690,15 +6732,32 @@ mod smoke_tests {
             .expect("dispatch hanging fetch");
         let outcome = result.blocking_recv().expect("reply channel");
         let elapsed = started.elapsed();
+        let outcome_description = match &outcome {
+            Ok(response) => format!("Ok(status={})", response.status),
+            Err(error) => format!("Err({error:#})"),
+        };
 
         // Well under the handler's own 5s timer: the abort, not the timeout,
         // ended it.
         assert!(
             elapsed < std::time::Duration::from_secs(3),
-            "abort did not reach the target: took {elapsed:?}",
+            "abort did not reach the target: took {elapsed:?}; {outcome_description}",
         );
         // The run loop reports the cancellation rather than a response.
         assert!(outcome.is_err(), "cancelled request should not reply normally");
+        let context_g = worker.context.clone();
+        v8::scope!(let hs, &mut worker.isolate);
+        let context = v8::Local::new(hs, context_g);
+        let scope = &mut v8::ContextScope::new(hs, context);
+        let key = v8::String::new(scope, "__abortSeen").unwrap();
+        let seen = context
+            .global(scope)
+            .get(scope, key.into())
+            .expect("abort observation");
+        assert!(
+            seen.boolean_value(scope),
+            "the target request.signal did not fire; took {elapsed:?}; {outcome_description}",
+        );
     }
 
     /// `entrypoint = "Name"` turns the binding into an RPC stub over that
@@ -7801,11 +7860,25 @@ fn make_incoming_request<'s>(
     let body = v8::String::new(tc, body).unwrap();
     let headers = v8::String::new(
         tc, &serde_json::to_string(headers).unwrap_or_else(|_| "[]".into())).unwrap();
-    let id = v8::String::new(tc, &request_id.to_string()).unwrap();
+    let id = v8::String::new(tc, &request_id_string(request_id)).unwrap();
     let recv = v8::undefined(tc).into();
     f.call(tc, recv, &[url.into(), method.into(), body.into(), headers.into(),
         id.into()])
         .ok_or_else(|| anyhow!("__makeIncomingRequest threw"))
+}
+
+fn finish_incoming_request(tc: &mut v8::PinScope, request_id: RequestId) {
+    let global = tc.get_current_context().global(tc);
+    let key = v8::String::new(tc, "__finishIncomingRequest").unwrap();
+    let Some(value) = global.get(tc, key.into()) else {
+        return;
+    };
+    let Ok(function) = value.try_cast::<v8::Function>() else {
+        return;
+    };
+    let id = v8::String::new(tc, &request_id_string(request_id)).unwrap();
+    let recv = v8::undefined(tc).into();
+    let _ = function.call(tc, recv, &[id.into()]);
 }
 
 fn make_request<'s>(tc: &mut v8::PinScope<'s, '_>, url: &str, method: &str, body: &str,
@@ -7881,12 +7954,3 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>,
     }
     Ok(HttpResponse { status, body, stream, headers, ws })
 }
-
-
-
-
-
-
-
-
-
