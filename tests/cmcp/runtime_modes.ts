@@ -1374,6 +1374,136 @@ async function callWorkerdRpc(
   return JSON.parse(text);
 }
 
+function workerdFetchUrl(
+  port: number,
+  name: string,
+  path: string,
+): string {
+  const query = new URLSearchParams({ name, path });
+  return `http://127.0.0.1:${port}/__workerd-fetch?${query}`;
+}
+
+async function assertWorkerdStreamingIngestion(
+  port: number,
+  mode: string,
+): Promise<void> {
+  const rows = Array.from(
+    { length: 64 },
+    (_, id) =>
+      `INSERT INTO sql_streaming_ingest VALUES (${id}, 'row-${id}-😳-${"x".repeat(1024)}');`,
+  ).join("");
+  const response = await fetch(
+    workerdFetchUrl(port, `${mode}-streaming-ingestion`, "/streaming-ingestion"),
+    {
+      method: "POST",
+      body: rows,
+      signal: AbortSignal.timeout(10_000),
+    },
+  );
+  const text = await response.text();
+  assert.equal(
+    response.status,
+    200,
+    `${mode} streaming ingestion failed: ${text}`,
+  );
+  const result = JSON.parse(text) as Record<string, unknown>;
+  assert.ok(Number(result.chunkCount) >= 1);
+  assert.equal(result.rowsWritten, 64);
+  assert.equal(result.statementCount, 64);
+  assert.equal(result.remainder, "");
+  assert.equal(result.count, 64);
+  assert.equal(result.corrupted, 0);
+  assert.match(String(result.first), /^row-0-😳-/);
+  assert.match(String(result.last), /^row-63-😳-/);
+}
+
+async function assertWorkerdRequestCancellation(
+  port: number,
+  mode: string,
+): Promise<void> {
+  const name = `${mode}-request-cancellation`;
+  const controller = new AbortController();
+  const request = fetch(
+    workerdFetchUrl(port, name, "/request-signal-hang"),
+    { signal: controller.signal },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  controller.abort(new Error(`${mode} client disconnected`));
+  await assert.rejects(request);
+
+  const deadline = Date.now() + 5_000;
+  let lastResponse = "no state response";
+  while (Date.now() < deadline) {
+    const response = await fetch(
+      workerdFetchUrl(port, name, "/request-signal-state"),
+      { signal: AbortSignal.timeout(1_000) },
+    );
+    const text = await response.text();
+    lastResponse = `${response.status}: ${text}`;
+    if (response.status !== 200) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      continue;
+    }
+    const state = JSON.parse(text) as {
+      aborted: boolean;
+      reason: string | null;
+    };
+    if (state.aborted) {
+      assert.ok(
+        typeof state.reason === "string" && state.reason.length > 0,
+        `${mode} cancellation must preserve an abort reason`,
+      );
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(
+    `${mode} did not propagate client cancellation into the actor; last=${lastResponse}`,
+  );
+}
+
+async function assertWorkerdWebSocketPath(
+  port: number,
+  mode: string,
+  hibernatable: boolean,
+): Promise<void> {
+  const kind = hibernatable ? "hibernation" : "regular";
+  const query = new URLSearchParams({ name: `${mode}-${kind}-websocket` });
+  const socket = new WebSocket(
+    `ws://127.0.0.1:${port}/__workerd-ws/${kind}?${query}`,
+  );
+  await new Promise<void>((resolve, reject) => {
+    const timeout = setTimeout(
+      () => reject(new Error(`${mode} ${kind} WebSocket did not open`)),
+      5_000,
+    );
+    socket.addEventListener("open", () => {
+      clearTimeout(timeout);
+      resolve();
+    }, { once: true });
+    socket.addEventListener("error", () => {
+      clearTimeout(timeout);
+      reject(new Error(`${mode} ${kind} WebSocket failed to open`));
+    }, { once: true });
+  });
+  const message = new Promise<string>((resolve, reject) => {
+    const timeout = setTimeout(
+      () => reject(new Error(`${mode} ${kind} WebSocket did not reply`)),
+      5_000,
+    );
+    socket.addEventListener("message", (event) => {
+      clearTimeout(timeout);
+      resolve(String(event.data));
+    }, { once: true });
+  });
+  socket.send("private process compatibility");
+  assert.equal(
+    await message,
+    hibernatable ? "Hibernatable message from DO." : "regular message from DO",
+  );
+  socket.close(1000, `${kind} process compatibility complete`);
+}
+
 function availableLoopbackPort(): number {
   const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
   const port = (listener.addr as Deno.NetAddr).port;
@@ -1530,6 +1660,10 @@ async function workerdCompatibilityRunsAcrossRuntimeModes(): Promise<void> {
         type: "durable_object_namespace",
         name: "NS",
         class_name: "RuntimeStorageDO",
+      }, {
+        type: "durable_object_namespace",
+        name: "WS",
+        class_name: "WebSocketHibernationDO",
       }],
     },
   });
@@ -1674,6 +1808,10 @@ async function workerdCompatibilityRunsAcrossRuntimeModes(): Promise<void> {
         : await waitForNewDemoPort(existingPorts);
       await waitForBody(port, "ok");
       await assertWorkerdProcessSemantics(port, mode.name);
+      await assertWorkerdStreamingIngestion(port, mode.name);
+      await assertWorkerdRequestCancellation(port, mode.name);
+      await assertWorkerdWebSocketPath(port, mode.name, false);
+      await assertWorkerdWebSocketPath(port, mode.name, true);
       child.kill("SIGTERM");
       await child.status;
       // The fixture's stub case intentionally targets one stable named actor.

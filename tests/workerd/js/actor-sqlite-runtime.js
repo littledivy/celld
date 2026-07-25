@@ -2448,6 +2448,28 @@ export default {
       const stub = env.NS.getByName(body.name);
       return Response.json(await stub[body.method](...body.args));
     }
+    if (url.pathname === "/__workerd-fetch") {
+      const name = url.searchParams.get("name");
+      const path = url.searchParams.get("path");
+      if (name === null || path === null || !path.startsWith("/")) {
+        return Response.json({ error: "invalid_request" }, { status: 400 });
+      }
+      return env.NS.getByName(name).fetch(
+        new Request(`http://actor.test${path}`, request),
+      );
+    }
+    if (url.pathname.startsWith("/__workerd-ws/")) {
+      const name = url.searchParams.get("name");
+      if (name === null) {
+        return Response.json({ error: "invalid_request" }, { status: 400 });
+      }
+      const path = url.pathname.endsWith("/hibernation")
+        ? "/hibernation"
+        : "/regular";
+      return env.WS.getByName(name).fetch(
+        new Request(`http://actor.test${path}`, request),
+      );
+    }
     return new Response("ok");
   },
 };
