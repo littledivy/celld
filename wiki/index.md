@@ -68,6 +68,9 @@ boundary and the fast-path performance rule.
 - [managed-storage-abuse-bound](managed-storage-abuse-bound.md) — why direct R2
   credentials plus delayed analytics cannot provide a hard no-card free-tier
   cost ceiling, including the measured lag probe and rollout options.
+- [managed-storage-suspension](managed-storage-suspension.md) — the implemented
+  reversible provisioning hold, why delayed analytics never revoke live
+  credentials, and the required hard-containment/read-export gates.
 - [hosted-coordination](hosted-coordination.md) — design draft for a
   non-authoritative hibernating DO control channel, authoritative lazy R2
   leases, one dedicated managed bucket per fleet, free-tier economics, and

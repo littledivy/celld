@@ -16,12 +16,24 @@ export interface OperatorUsageAlert {
   lastObservedAt: number;
 }
 
+export interface OperatorFleetControl {
+  id: string;
+  name: string;
+  storageStatus: string;
+  suspensionReason: string | null;
+  storagePolicyVersion: number;
+  activeCredentials: number;
+  provisioningInProgress: boolean;
+  rotationInProgress: boolean;
+}
+
 export interface OperatorSummary {
   betaLimit: number;
   admissions: number;
   fleets: number;
   buckets: number;
   readyBuckets: number;
+  suspendedBuckets: number;
   failedProvisioning: number;
   activeCredentials: number;
   openAlerts: number;
@@ -33,6 +45,7 @@ export interface OperatorSummary {
   marginalCostEstimateUsd: number;
   alertPolicy: UsageAlertPolicy;
   alerts: OperatorUsageAlert[];
+  fleetControls: OperatorFleetControl[];
 }
 
 interface CountsRow {
@@ -40,10 +53,19 @@ interface CountsRow {
   fleets: number;
   buckets: number;
   ready_buckets: number;
+  suspended_buckets: number;
   failed_provisioning: number;
   active_credentials: number;
   open_alerts: number;
 }
+
+const FLEET_ID_PATTERN = /^[A-Za-z0-9_-]{8,100}$/;
+const SUSPENSION_REASONS = new Set([
+  "usage_review",
+  "billing_review",
+  "provider_incident",
+  "manual_safety_hold",
+]);
 
 interface OperationsRow {
   window_start: number | null;
@@ -75,13 +97,14 @@ export async function readOperatorSummary(
   betaLimit: number,
   alertPolicy: UsageAlertPolicy,
 ): Promise<OperatorSummary> {
-  const [counts, operations, storage, alerts] = await Promise.all([
+  const [counts, operations, storage, alerts, fleetControls] = await Promise.all([
     db.prepare(
       `SELECT
          (SELECT COUNT(*) FROM managed_storage_beta_admissions) AS admissions,
          (SELECT COUNT(*) FROM fleets) AS fleets,
          (SELECT COUNT(*) FROM fleets WHERE bucket_name IS NOT NULL) AS buckets,
          (SELECT COUNT(*) FROM fleets WHERE storage_status = 'ready') AS ready_buckets,
+         (SELECT COUNT(*) FROM fleets WHERE storage_status = 'suspended') AS suspended_buckets,
          (SELECT COUNT(*) FROM fleets WHERE storage_status = 'failed') AS failed_provisioning,
          (SELECT COALESCE(SUM(
              CASE
@@ -132,6 +155,43 @@ export async function readOperatorSummary(
       first_observed_at: number;
       last_observed_at: number;
     }>(),
+    db.prepare(
+      `SELECT fleets.id, fleets.name, fleets.storage_status,
+              fleets.storage_suspension_reason, fleets.storage_policy_version,
+              COALESCE(SUM(
+                CASE
+                  WHEN instances.credential_status IN ('active', 'rotating')
+                   AND instances.credential_id IS NOT NULL THEN 1 ELSE 0
+                END +
+                CASE
+                  WHEN instances.credential_status = 'rotating'
+                   AND instances.pending_credential_id IS NOT NULL THEN 1 ELSE 0
+                END
+              ), 0) AS active_credentials,
+              EXISTS (
+                SELECT 1 FROM provisioning_attempts
+                 WHERE provisioning_attempts.fleet_id = fleets.id
+                   AND provisioning_attempts.status = 'started'
+              ) AS provisioning_in_progress,
+              EXISTS (
+                SELECT 1 FROM instances AS rotating
+                 WHERE rotating.fleet_id = fleets.id
+                   AND rotating.credential_status = 'rotating'
+              ) AS rotation_in_progress
+         FROM fleets
+         LEFT JOIN instances ON instances.fleet_id = fleets.id
+        GROUP BY fleets.id
+        ORDER BY fleets.created_at, fleets.id`,
+    ).all<{
+      id: string;
+      name: string;
+      storage_status: string;
+      storage_suspension_reason: string | null;
+      storage_policy_version: number;
+      active_credentials: number;
+      provisioning_in_progress: number;
+      rotation_in_progress: number;
+    }>(),
   ]);
   if (!counts || !operations || !storage) {
     throw new Error("operator storage summary query returned no row");
@@ -145,6 +205,7 @@ export async function readOperatorSummary(
     fleets: count(counts.fleets, "fleets"),
     buckets: count(counts.buckets, "buckets"),
     readyBuckets: count(counts.ready_buckets, "ready buckets"),
+    suspendedBuckets: count(counts.suspended_buckets, "suspended buckets"),
     failedProvisioning: count(counts.failed_provisioning, "failed provisioning"),
     activeCredentials: count(counts.active_credentials, "active credentials"),
     openAlerts: count(counts.open_alerts, "open alerts"),
@@ -171,6 +232,16 @@ export async function readOperatorSummary(
       threshold: count(alert.threshold, "alert threshold"),
       firstObservedAt: count(alert.first_observed_at, "alert first observed"),
       lastObservedAt: count(alert.last_observed_at, "alert last observed"),
+    })),
+    fleetControls: (fleetControls.results ?? []).map((fleet) => ({
+      id: fleet.id,
+      name: fleet.name,
+      storageStatus: fleet.storage_status,
+      suspensionReason: fleet.storage_suspension_reason,
+      storagePolicyVersion: count(fleet.storage_policy_version, "storage policy version"),
+      activeCredentials: count(fleet.active_credentials, "fleet active credentials"),
+      provisioningInProgress: Boolean(fleet.provisioning_in_progress),
+      rotationInProgress: Boolean(fleet.rotation_in_progress),
     })),
   };
 }
@@ -211,6 +282,170 @@ export async function acknowledgeUsageAlert(
       ),
     ]);
   }
+  return Response.redirect(new URL("/control/operator", request.url).toString(), 303);
+}
+
+export async function changeManagedStorageSuspension(
+  request: Request,
+  env: Env,
+  user: SessionUser,
+  action: "suspend" | "resume",
+): Promise<Response> {
+  if (request.headers.get("Origin") !== new URL(request.url).origin) {
+    return new Response("Invalid request origin.", { status: 403 });
+  }
+  const form = await request.formData();
+  const fleetId = form.get("fleet_id");
+  const confirmation = form.get("confirmation");
+  if (
+    typeof fleetId !== "string" ||
+    !FLEET_ID_PATTERN.test(fleetId) ||
+    confirmation !== fleetId
+  ) {
+    return new Response("Type the fleet ID exactly to confirm the policy change.", {
+      status: 400,
+    });
+  }
+  const reason = form.get("reason");
+  if (
+    action === "suspend" &&
+    (typeof reason !== "string" || !SUSPENSION_REASONS.has(reason))
+  ) {
+    return new Response("Select a valid suspension reason.", { status: 400 });
+  }
+
+  const fleet = await env.DB.prepare(
+    `SELECT storage_status, bucket_name, storage_suspension_reason
+       FROM fleets
+      WHERE id = ?`,
+  ).bind(fleetId).first<{
+    storage_status: string;
+    bucket_name: string | null;
+    storage_suspension_reason: string | null;
+  }>();
+  if (!fleet) return new Response("Fleet not found.", { status: 404 });
+
+  if (action === "suspend") {
+    if (fleet.storage_status === "suspended") {
+      if (fleet.storage_suspension_reason !== reason) {
+        return new Response(
+          "Resume the existing suspension before changing its reason.",
+          { status: 409 },
+        );
+      }
+      return operatorRedirect(request);
+    }
+    if (fleet.storage_status !== "ready" || !fleet.bucket_name) {
+      return new Response("Only a ready managed bucket can be soft-suspended.", {
+        status: 409,
+      });
+    }
+    const now = Date.now();
+    const results = await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE fleets
+            SET storage_status = 'suspended',
+                storage_suspended_at = ?,
+                storage_suspension_reason = ?,
+                storage_policy_version = storage_policy_version + 1
+          WHERE id = ?
+            AND storage_status = 'ready'
+            AND bucket_name IS NOT NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM provisioning_attempts
+               WHERE provisioning_attempts.fleet_id = fleets.id
+                 AND provisioning_attempts.status = 'started'
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM instances
+               WHERE instances.fleet_id = fleets.id
+                 AND instances.credential_status = 'rotating'
+            )`,
+      ).bind(now, reason, fleetId),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO audit_events (
+           id, fleet_id, installation_id, actor_user_id, event, details_json, created_at
+         )
+         SELECT 'storage_policy_' || id || '_v' || storage_policy_version,
+                id, NULL, ?, 'managed_storage_soft_suspended', ?, ?
+           FROM fleets
+          WHERE id = ? AND storage_status = 'suspended'
+            AND storage_suspended_at = ?`,
+      ).bind(
+        user.id,
+        JSON.stringify({ reason }),
+        now,
+        fleetId,
+        now,
+      ),
+    ]);
+    if (!results[0]?.meta.changes) {
+      const current = await env.DB.prepare(
+        `SELECT storage_status, storage_suspension_reason
+           FROM fleets WHERE id = ?`,
+      ).bind(fleetId).first<{
+        storage_status: string;
+        storage_suspension_reason: string | null;
+      }>();
+      if (
+        current?.storage_status === "suspended" &&
+        current.storage_suspension_reason === reason
+      ) {
+        return operatorRedirect(request);
+      }
+      return new Response(
+        "Managed storage cannot be suspended while provisioning or credential rotation is active.",
+        { status: 409 },
+      );
+    }
+    return operatorRedirect(request);
+  }
+
+  if (fleet.storage_status === "ready") return operatorRedirect(request);
+  if (fleet.storage_status !== "suspended" || !fleet.bucket_name) {
+    return new Response("Only a soft-suspended managed bucket can be resumed.", {
+      status: 409,
+    });
+  }
+  const now = Date.now();
+  const results = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE fleets
+          SET storage_status = 'ready',
+              storage_suspended_at = NULL,
+              storage_suspension_reason = NULL,
+              storage_policy_version = storage_policy_version + 1
+        WHERE id = ? AND storage_status = 'suspended' AND bucket_name IS NOT NULL`,
+    ).bind(fleetId),
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO audit_events (
+         id, fleet_id, installation_id, actor_user_id, event, details_json, created_at
+       )
+       SELECT 'storage_policy_' || id || '_v' || storage_policy_version,
+              id, NULL, ?, 'managed_storage_soft_resumed', ?, ?
+         FROM fleets
+        WHERE id = ? AND storage_status = 'ready'
+          AND storage_policy_version > 0`,
+    ).bind(
+      user.id,
+      JSON.stringify({ previous_reason: fleet.storage_suspension_reason }),
+      now,
+      fleetId,
+    ),
+  ]);
+  if (!results[0]?.meta.changes) {
+    const current = await env.DB.prepare(
+      "SELECT storage_status FROM fleets WHERE id = ?",
+    ).bind(fleetId).first<{ storage_status: string }>();
+    if (current?.storage_status === "ready") return operatorRedirect(request);
+    return new Response("Managed storage policy changed concurrently; retry.", {
+      status: 409,
+    });
+  }
+  return operatorRedirect(request);
+}
+
+function operatorRedirect(request: Request): Response {
   return Response.redirect(new URL("/control/operator", request.url).toString(), 303);
 }
 

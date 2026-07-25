@@ -1019,6 +1019,18 @@ Open managed provisioning beyond an allowlist with a quantified maximum loss.
     authority; repeated source windows create new visible alerts.
   - [ ] Define deterministic soft suspension and credential-revocation policy.
     No asynchronous policy may be described as a hard request rate limit.
+    - [x] Implement an operator-only, replay-safe soft provisioning hold.
+      Same-origin requests require an exact fleet confirmation and fixed reason;
+      each real transition increments a durable policy version and writes one
+      audit event. It atomically refuses to race provider provisioning or
+      credential rotation. Existing bucket credentials, presence, deployments,
+      leases, ownership, and serving are unchanged, and tests prove an enrolled
+      agent still authenticates while the hold is active. This is not a hard
+      storage-write or spend limit. See [[managed-storage-suspension]].
+    - [ ] Implement fleet-wide hard containment only after deterministic
+      per-credential retry/progress, failure injection, and the read-only export
+      gate are complete. It must remain a separate human-confirmed action and
+      must never trigger directly from delayed Analytics.
 - [ ] Preserve a reasonable read/export path when write service is suspended.
 - [x] Add an exact-allowlisted operator dashboard for cohort admissions,
   fleet/provisioned/ready bucket counts, latest closed-hour Class A/Class B

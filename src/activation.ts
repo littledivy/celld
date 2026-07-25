@@ -6,6 +6,7 @@ import { randomToken, sha256, signPayload } from "./crypto.ts";
 import { json } from "./http.ts";
 import {
   cancelManagedStorageRotation,
+  ManagedStorageSoftSuspendedError,
   provisioningOperationId,
   provisionManagedStorage,
 } from "./provisioning.ts";
@@ -218,7 +219,18 @@ export async function pollInstanceClaim(request: Request, env: Env): Promise<Res
   }
 
   const token = await instanceToken(claim, env.SESSION_SECRET);
-  const storage = await provisionManagedStorage(env, claim.fleet_id, claim.instance_id);
+  let storage;
+  try {
+    storage = await provisionManagedStorage(env, claim.fleet_id, claim.instance_id);
+  } catch (error) {
+    if (error instanceof ManagedStorageSoftSuspendedError) {
+      return json({
+        status: "suspended",
+        error: "managed_storage_soft_suspended",
+      }, { status: 423 });
+    }
+    throw error;
+  }
   const now = Date.now();
   await env.DB.batch([
     env.DB.prepare(

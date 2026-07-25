@@ -261,6 +261,7 @@ Deno.test("operator page labels delayed observations and acknowledgement boundar
     fleets: 2,
     buckets: 1,
     readyBuckets: 1,
+    suspendedBuckets: 0,
     failedProvisioning: 1,
     activeCredentials: 2,
     openAlerts: 1,
@@ -285,6 +286,16 @@ Deno.test("operator page labels delayed observations and acknowledgement boundar
       firstObservedAt: Date.UTC(2026, 6, 24),
       lastObservedAt: Date.UTC(2026, 6, 24),
     }],
+    fleetControls: [{
+      id: `fleet_" onfocus="bad`,
+      name: "<script>First fleet</script>",
+      storageStatus: "ready",
+      suspensionReason: null,
+      storagePolicyVersion: 0,
+      activeCredentials: 1,
+      provisioningInProgress: false,
+      rotationInProgress: false,
+    }],
   };
 
   const page = operatorPage(user, summary);
@@ -297,8 +308,12 @@ Deno.test("operator page labels delayed observations and acknowledgement boundar
   assert.match(page, /reviewed manually during the private beta/);
   assert.match(page, /acknowledgement is the only operator action/);
   assert.match(page, /does not change credentials, bucket access, or serving/);
+  assert.match(page, /Existing credentials, bucket reads and writes/);
+  assert.match(page, /Soft-suspend provisioning/);
   assert.match(page, /&lt;script&gt;First fleet&lt;\/script&gt;/);
   assert.match(page, /value="alert_&quot; onfocus=&quot;bad"/);
+  assert.match(page, /value="fleet_&quot; onfocus=&quot;bad"/);
   assert.doesNotMatch(page, /value="alert_" onfocus=/);
+  assert.doesNotMatch(page, /value="fleet_" onfocus=/);
   assert.doesNotMatch(page, /access-key-value|secret-value/);
 });

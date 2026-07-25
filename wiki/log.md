@@ -2789,3 +2789,15 @@
   incident review during beta. There is intentionally no suspension or
   revocation control until deterministic policy and read/export semantics are
   complete.
+- 2026-07-24 (Managed-storage soft suspension) Added a reversible,
+  exact-operator provisioning hold without making CMCP a storage authority.
+  Same-origin requests require the fleet ID and a fixed reason; successful
+  suspend/resume transitions increment a durable policy version and create one
+  replay-safe audit event. D1 serialization closes both races: a hold refuses
+  while provider provisioning or rotation is active, and neither operation can
+  start after the hold lands. Existing provider credentials, bucket access,
+  presence, deployments, ownership, and serving remain unchanged; integration
+  tests prove a suspended fleet's enrolled agent still authenticates and no
+  provisioner call occurs. Documented fleet-wide revocation as a separate,
+  unshipped containment action requiring deterministic retries, failure
+  injection, and a read-only export path.

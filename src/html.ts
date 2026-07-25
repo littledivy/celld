@@ -59,6 +59,57 @@ export function operatorPage(user: SessionUser, summary: OperatorSummary): strin
         </form>
       </div>`).join("")
     : `<p class="empty">No open managed-storage alerts.</p>`;
+  const fleetControls = summary.fleetControls.map((fleet) => {
+    const busy = fleet.provisioningInProgress || fleet.rotationInProgress;
+    const status = fleet.storageStatus === "suspended"
+      ? `soft-suspended · ${fleet.suspensionReason ?? "reason unavailable"}`
+      : fleet.storageStatus;
+    let action = `<p class="hint">No policy action is available in this storage state.</p>`;
+    if (fleet.storageStatus === "suspended") {
+      action =
+        `<form method="post" action="/control/operator/fleets/resume" class="credential-action">
+        <input type="hidden" name="fleet_id" value="${escapeAttribute(fleet.id)}">
+        <label>Type <code>${escapeHtml(fleet.id)}</code> to resume managed provisioning</label>
+        <div class="action-row">
+          <input name="confirmation" required autocomplete="off"
+            aria-label="Fleet ID confirmation for resume">
+          <button type="submit">Resume provisioning</button>
+        </div>
+      </form>`;
+    } else if (fleet.storageStatus === "ready" && !busy) {
+      action =
+        `<form method="post" action="/control/operator/fleets/suspend" class="credential-action">
+        <input type="hidden" name="fleet_id" value="${escapeAttribute(fleet.id)}">
+        <label>Reason
+          <select name="reason" required>
+            <option value="usage_review">Usage review</option>
+            <option value="billing_review">Billing review</option>
+            <option value="provider_incident">Provider incident</option>
+            <option value="manual_safety_hold">Manual safety hold</option>
+          </select>
+        </label>
+        <label>Type <code>${escapeHtml(fleet.id)}</code> to pause new managed credentials</label>
+        <div class="action-row">
+          <input name="confirmation" required autocomplete="off"
+            aria-label="Fleet ID confirmation for suspension">
+          <button type="submit">Soft-suspend provisioning</button>
+        </div>
+      </form>`;
+    } else if (busy) {
+      action =
+        `<p class="hint">Policy change unavailable while provisioning or credential rotation is active.</p>`;
+    }
+    return `<div class="installation-card">
+      <div>
+        <strong>${escapeHtml(fleet.name)}</strong>
+        <small>${escapeHtml(fleet.id)} · ${escapeHtml(status)} · policy v${
+      escapeHtml(String(fleet.storagePolicyVersion))
+    }</small>
+        <small>${escapeHtml(formatCount(fleet.activeCredentials))} live provider credentials</small>
+      </div>
+      ${action}
+    </div>`;
+  }).join("");
   const latestWindow = summary.latestWindowStart === null
     ? "No complete provider window"
     : formatDate(summary.latestWindowStart);
@@ -79,6 +130,9 @@ export function operatorPage(user: SessionUser, summary: OperatorSummary): strin
       escapeHtml(formatCount(summary.buckets))
     }</dd></div>
           <div><dt>Ready buckets</dt><dd>${escapeHtml(formatCount(summary.readyBuckets))}</dd></div>
+          <div><dt>Soft-suspended</dt><dd>${
+      escapeHtml(formatCount(summary.suspendedBuckets))
+    }</dd></div>
           <div><dt>Credentials</dt><dd>${
       escapeHtml(formatCount(summary.activeCredentials))
     } active or rotating</dd></div>
@@ -116,6 +170,13 @@ export function operatorPage(user: SessionUser, summary: OperatorSummary): strin
     }, and any unknown operation. Alerts are reviewed manually during the private beta; acknowledgement is the only operator action in this view.</p>
         <p class="hint">Acknowledge records operator review only. It does not change credentials, bucket access, or serving.</p>
         ${alerts}
+      </section>
+      <section>
+        <p class="eyebrow">MANAGED PROVISIONING POLICY</p>
+        <h2>Reversible soft holds</h2>
+        <p class="hint">A soft suspension blocks new managed bucket credentials. Existing credentials, bucket reads and writes, node presence, ownership, and serving continue unchanged. It is not a hard storage limit or credential revocation.</p>
+        <p class="hint">Fleet-wide provider revocation is a separate containment operation and is not automated from delayed analytics.</p>
+        ${fleetControls || `<p class="empty">No managed fleets.</p>`}
       </section>
     </div>`,
   );

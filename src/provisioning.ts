@@ -10,6 +10,13 @@ export interface ManagedStorageCredential {
   secretAccessKey: string;
 }
 
+export class ManagedStorageSoftSuspendedError extends Error {
+  constructor() {
+    super("managed storage provisioning is soft-suspended");
+    this.name = "ManagedStorageSoftSuspendedError";
+  }
+}
+
 interface ProvisionerResponse {
   handoff_id?: unknown;
   bucket?: unknown;
@@ -28,7 +35,7 @@ export async function provisionManagedStorage(
 ): Promise<ManagedStorageCredential> {
   const operationId = provisioningOperationId(fleetId, installationId);
   const now = Date.now();
-  await env.DB.batch([
+  const started = await env.DB.batch([
     env.DB.prepare(
       `UPDATE fleets
           SET storage_status = CASE
@@ -38,16 +45,28 @@ export async function provisionManagedStorage(
               provisioning_operation_id = COALESCE(provisioning_operation_id, ?),
               provisioning_attempts = provisioning_attempts + 1,
               provisioning_error = NULL
-        WHERE id = ?`,
+        WHERE id = ? AND storage_status != 'suspended'`,
     ).bind(operationId, fleetId),
     env.DB.prepare(
       `INSERT INTO provisioning_attempts (
          id, fleet_id, installation_id, operation_id, status, created_at
-       ) VALUES (?, ?, NULL, ?, 'started', ?)
+       )
+       SELECT ?, id, NULL, ?, 'started', ?
+         FROM fleets
+        WHERE id = ? AND storage_status != 'suspended'
        ON CONFLICT(operation_id) DO UPDATE SET
          status = 'started', error = NULL, completed_at = NULL`,
-    ).bind(crypto.randomUUID(), fleetId, operationId, now),
+    ).bind(crypto.randomUUID(), operationId, now, fleetId),
   ]);
+  if (!started[0]?.meta.changes) {
+    const fleet = await env.DB.prepare(
+      "SELECT storage_status FROM fleets WHERE id = ?",
+    ).bind(fleetId).first<{ storage_status: string }>();
+    if (fleet?.storage_status === "suspended") {
+      throw new ManagedStorageSoftSuspendedError();
+    }
+    throw new Error("managed storage fleet does not exist");
+  }
 
   try {
     const response = await env.PROVISIONER.fetch("https://provisioner.internal/provision", {
@@ -71,7 +90,7 @@ export async function provisionManagedStorage(
             SET storage_status = 'ready', bucket_name = ?, bucket_endpoint = ?,
                 bucket_region = ?, provisioning_error = NULL,
                 provisioned_at = COALESCE(provisioned_at, ?)
-          WHERE id = ?`,
+          WHERE id = ? AND storage_status != 'suspended'`,
       ).bind(result.bucket, result.endpoint, result.region, completedAt, fleetId),
       env.DB.prepare(
         `UPDATE provisioning_attempts

@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
 import { Miniflare } from "npm:miniflare@4.20260721.0";
 import cmcpWorker from "../src/index.ts";
+import { pollInstanceClaim } from "../src/activation.ts";
 import type { SessionUser } from "../src/auth.ts";
 import { sha256 } from "../src/crypto.ts";
-import { acknowledgeUsageAlert, operatorAllowed, readOperatorSummary } from "../src/operator.ts";
+import { beginCredentialRotation } from "../src/credentials.ts";
+import {
+  acknowledgeUsageAlert,
+  changeManagedStorageSuspension,
+  operatorAllowed,
+  readOperatorSummary,
+} from "../src/operator.ts";
+import { ManagedStorageSoftSuspendedError, provisionManagedStorage } from "../src/provisioning.ts";
 
 const operator: SessionUser = {
   id: "user-operator",
@@ -39,6 +47,7 @@ Deno.test("operator summary aggregates delayed provider observations without sec
     assert.equal(summary.fleets, 2);
     assert.equal(summary.buckets, 1);
     assert.equal(summary.readyBuckets, 1);
+    assert.equal(summary.suspendedBuckets, 0);
     assert.equal(summary.failedProvisioning, 1);
     assert.equal(summary.activeCredentials, 3);
     assert.equal(summary.openAlerts, 1);
@@ -60,6 +69,25 @@ Deno.test("operator summary aggregates delayed provider observations without sec
       threshold: 10,
       firstObservedAt: 400,
       lastObservedAt: 500,
+    }]);
+    assert.deepEqual(summary.fleetControls, [{
+      id: "fleet-one",
+      name: "First fleet",
+      storageStatus: "ready",
+      suspensionReason: null,
+      storagePolicyVersion: 0,
+      activeCredentials: 1,
+      provisioningInProgress: false,
+      rotationInProgress: false,
+    }, {
+      id: "fleet-two",
+      name: "Second fleet",
+      storageStatus: "failed",
+      suspensionReason: null,
+      storagePolicyVersion: 0,
+      activeCredentials: 2,
+      provisioningInProgress: false,
+      rotationInProgress: true,
     }]);
     assert.doesNotMatch(JSON.stringify(summary), /access-key|secret-value|bucket-credential/);
   } finally {
@@ -187,12 +215,243 @@ Deno.test("operator alert acknowledgement is same-origin, audited, and has no au
   }
 });
 
+Deno.test("operator soft suspension is replay-safe and leaves serving credentials active", async () => {
+  const miniflare = await testDatabase();
+  try {
+    const db = await miniflare.getD1Database("DB");
+    await seedOperatorState(db);
+    const agentToken = "agent-token";
+    await db.prepare(
+      "UPDATE instances SET token_hash = ? WHERE id = 'installation-one'",
+    ).bind(await sha256(agentToken)).run();
+    let provisionerCalls = 0;
+    const env = {
+      DB: db,
+      SESSION_SECRET: "operator-test-session-secret",
+      PROVISIONER: {
+        fetch() {
+          provisionerCalls++;
+          throw new Error("provisioner must not be called while suspended");
+        },
+      },
+    } as unknown as Env;
+
+    const crossOrigin = await changeManagedStorageSuspension(
+      suspensionRequest("suspend", "fleet-one", "fleet-one", "usage_review", "https://evil.test"),
+      env,
+      operator,
+      "suspend",
+    );
+    assert.equal(crossOrigin.status, 403);
+
+    const unconfirmed = await changeManagedStorageSuspension(
+      suspensionRequest("suspend", "fleet-one", "wrong", "usage_review"),
+      env,
+      operator,
+      "suspend",
+    );
+    assert.equal(unconfirmed.status, 400);
+
+    const concurrentSuspensions = await Promise.all([
+      changeManagedStorageSuspension(
+        suspensionRequest("suspend", "fleet-one", "fleet-one", "usage_review"),
+        env,
+        operator,
+        "suspend",
+      ),
+      changeManagedStorageSuspension(
+        suspensionRequest("suspend", "fleet-one", "fleet-one", "usage_review"),
+        env,
+        operator,
+        "suspend",
+      ),
+    ]);
+    assert.deepEqual(concurrentSuspensions.map((response) => response.status), [303, 303]);
+    assert.equal(
+      concurrentSuspensions[0].headers.get("location"),
+      "https://celld.dev/control/operator",
+    );
+    assert.deepEqual(await storagePolicyState(db, "fleet-one"), {
+      storage_status: "suspended",
+      bucket_name: "bucket-one",
+      storage_suspension_reason: "usage_review",
+      storage_policy_version: 1,
+    });
+    assert.deepEqual(
+      await db.prepare(
+        `SELECT credential_status, credential_id
+           FROM instances WHERE id = 'installation-one'`,
+      ).first(),
+      { credential_status: "active", credential_id: "access-key" },
+    );
+
+    await assert.rejects(
+      () => provisionManagedStorage(env, "fleet-one", "new-installation"),
+      ManagedStorageSoftSuspendedError,
+    );
+    assert.equal(provisionerCalls, 0);
+    const deviceCode = "soft-suspended-device-code";
+    await db.prepare(
+      `INSERT INTO instance_claims (
+         id, device_code_hash, browser_code_hash, instance_id,
+         requested_environment, status, created_at, expires_at, approved_at,
+         user_id, fleet_id, environment_id
+       ) VALUES (
+         'claim-soft-suspended', ?, 'unused-browser-hash', 'new-installation',
+         'prod', 'approved', 1, ?, 2, ?, 'fleet-one', 'environment-one'
+       )`,
+    ).bind(
+      await sha256(deviceCode),
+      Date.now() + 60_000,
+      operator.id,
+    ).run();
+    const poll = await pollInstanceClaim(
+      new Request("https://celld.dev/api/instances/claims/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ device_code: deviceCode }),
+      }),
+      env,
+    );
+    assert.equal(poll.status, 423);
+    assert.deepEqual(await poll.json(), {
+      status: "suspended",
+      error: "managed_storage_soft_suspended",
+    });
+    assert.equal(provisionerCalls, 0);
+
+    const rotation = await beginCredentialRotation(
+      suspensionRequest("rotate", "fleet-one", "installation-one", null),
+      env,
+      operator,
+      "installation-one",
+    );
+    assert.equal(rotation.status, 409);
+    assert.match(await rotation.text(), /soft-suspended/);
+    assert.equal(provisionerCalls, 0);
+
+    const heartbeat = await cmcpWorker.fetch(
+      new Request("https://celld.dev/api/agent/heartbeat", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${agentToken}` },
+      }),
+      env,
+    );
+    assert.equal(heartbeat.status, 200);
+    assert.equal((await heartbeat.json() as { ok: boolean }).ok, true);
+
+    await changeManagedStorageSuspension(
+      suspensionRequest("suspend", "fleet-one", "fleet-one", "usage_review"),
+      env,
+      operator,
+      "suspend",
+    );
+    assert.equal((await storagePolicyState(db, "fleet-one"))?.storage_policy_version, 1);
+    assert.equal(await policyAuditCount(db, "fleet-one"), 1);
+
+    const changedReason = await changeManagedStorageSuspension(
+      suspensionRequest("suspend", "fleet-one", "fleet-one", "billing_review"),
+      env,
+      operator,
+      "suspend",
+    );
+    assert.equal(changedReason.status, 409);
+
+    const resumed = await changeManagedStorageSuspension(
+      suspensionRequest("resume", "fleet-one", "fleet-one", null),
+      env,
+      operator,
+      "resume",
+    );
+    assert.equal(resumed.status, 303);
+    assert.deepEqual(await storagePolicyState(db, "fleet-one"), {
+      storage_status: "ready",
+      bucket_name: "bucket-one",
+      storage_suspension_reason: null,
+      storage_policy_version: 2,
+    });
+    await changeManagedStorageSuspension(
+      suspensionRequest("resume", "fleet-one", "fleet-one", null),
+      env,
+      operator,
+      "resume",
+    );
+    assert.equal((await storagePolicyState(db, "fleet-one"))?.storage_policy_version, 2);
+    assert.equal(await policyAuditCount(db, "fleet-one"), 2);
+  } finally {
+    await miniflare.dispose();
+  }
+});
+
+Deno.test("operator soft suspension refuses in-flight provisioning and rotation", async () => {
+  const miniflare = await testDatabase();
+  try {
+    const db = await miniflare.getD1Database("DB");
+    await seedOperatorState(db);
+    const env = { DB: db } as unknown as Env;
+    await db.prepare(
+      `INSERT INTO provisioning_attempts (
+         id, fleet_id, installation_id, operation_id, status, created_at
+       ) VALUES ('attempt-one', 'fleet-one', NULL, 'operation-one', 'started', 1)`,
+    ).run();
+    const request = () =>
+      suspensionRequest("suspend", "fleet-one", "fleet-one", "manual_safety_hold");
+    assert.equal(
+      (await changeManagedStorageSuspension(request(), env, operator, "suspend")).status,
+      409,
+    );
+    assert.equal((await storagePolicyState(db, "fleet-one"))?.storage_status, "ready");
+
+    await db.prepare(
+      "UPDATE provisioning_attempts SET status = 'succeeded', completed_at = 2",
+    ).run();
+    await db.prepare(
+      `UPDATE instances
+          SET credential_status = 'rotating', rotation_operation_id = 'rotation-one',
+              rotation_started_at = 2
+        WHERE id = 'installation-one'`,
+    ).run();
+    assert.equal(
+      (await changeManagedStorageSuspension(request(), env, operator, "suspend")).status,
+      409,
+    );
+    assert.equal((await storagePolicyState(db, "fleet-one"))?.storage_status, "ready");
+    assert.equal(await policyAuditCount(db, "fleet-one"), 0);
+  } finally {
+    await miniflare.dispose();
+  }
+});
+
 function acknowledgementRequest(alertId: string, origin: string): Request {
   return new Request("https://celld.dev/control/operator/alerts/ack", {
     method: "POST",
     headers: { Origin: origin },
     body: new URLSearchParams({ alert_id: alertId }),
   });
+}
+
+function suspensionRequest(
+  action: "suspend" | "resume" | "rotate",
+  fleetId: string,
+  confirmation: string,
+  reason: string | null,
+  origin = "https://celld.dev",
+): Request {
+  const body = new URLSearchParams({
+    fleet_id: fleetId,
+    confirmation,
+  });
+  if (reason) body.set("reason", reason);
+  return new Request(
+    action === "rotate"
+      ? "https://celld.dev/control/installations/installation-one/rotate"
+      : `https://celld.dev/control/operator/fleets/${action}`,
+    {
+      method: "POST",
+      headers: { Origin: origin },
+      body,
+    },
+  );
 }
 
 function operatorRequest(sessionToken: string): Request {
@@ -206,6 +465,25 @@ async function alertStatus(db: D1Database, alertId: string): Promise<string | nu
     .bind(alertId)
     .first<{ status: string }>()
     .then((row) => row?.status ?? null);
+}
+
+async function storagePolicyState(
+  db: D1Database,
+  fleetId: string,
+): Promise<Record<string, unknown> | null> {
+  return await db.prepare(
+    `SELECT storage_status, bucket_name, storage_suspension_reason, storage_policy_version
+       FROM fleets WHERE id = ?`,
+  ).bind(fleetId).first<Record<string, unknown>>();
+}
+
+async function policyAuditCount(db: D1Database, fleetId: string): Promise<number> {
+  return await db.prepare(
+    `SELECT COUNT(*) AS count FROM audit_events
+      WHERE fleet_id = ? AND event IN (
+        'managed_storage_soft_suspended', 'managed_storage_soft_resumed'
+      )`,
+  ).bind(fleetId).first<{ count: number }>().then((row) => row?.count ?? 0);
 }
 
 async function testDatabase(): Promise<Miniflare> {
@@ -226,6 +504,7 @@ async function testDatabase(): Promise<Miniflare> {
       "0006_credential_lifecycle.sql",
       "0009_managed_storage_beta.sql",
       "0010_r2_usage_alerts.sql",
+      "0011_managed_storage_suspension.sql",
     ]
   ) {
     const sql = await Deno.readTextFile(

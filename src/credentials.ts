@@ -89,11 +89,30 @@ export async function beginCredentialRotation(
               rotation_cleanup_started_at = NULL, pending_credential_id = NULL,
               pending_token_hash = NULL, credential_error = NULL
         WHERE id = ? AND fleet_id = ? AND credential_status = 'active'
-          AND credential_id IS NOT NULL`,
+          AND credential_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM fleets
+             WHERE fleets.id = instances.fleet_id
+               AND fleets.storage_status != 'suspended'
+          )`,
     ).bind(operationId, now, row.id, row.fleet_id).run();
     started = Boolean(result.meta.changes);
     row = await credentialForUser(env, user.id, installationId);
     if (!row) throw new Error("Installation disappeared during credential rotation");
+    if (!started && row.credential_status === "active") {
+      const fleet = await env.DB.prepare(
+        "SELECT storage_status FROM fleets WHERE id = ?",
+      ).bind(row.fleet_id).first<{ storage_status: string }>();
+      if (fleet?.storage_status === "suspended") {
+        return new Response(
+          "Managed storage is soft-suspended; no replacement credential was created.",
+          { status: 409 },
+        );
+      }
+      return new Response("Credential rotation changed concurrently; retry.", {
+        status: 409,
+      });
+    }
   }
 
   try {

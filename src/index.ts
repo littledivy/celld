@@ -21,7 +21,12 @@ import {
 import { connectPage, consolePage, consoleView, operatorPage } from "./html.ts";
 import { json } from "./http.ts";
 import { configuredUsageAlertPolicy, ingestRecentR2Usage } from "./metering.ts";
-import { acknowledgeUsageAlert, operatorAllowed, readOperatorSummary } from "./operator.ts";
+import {
+  acknowledgeUsageAlert,
+  changeManagedStorageSuspension,
+  operatorAllowed,
+  readOperatorSummary,
+} from "./operator.ts";
 import { handleReleaseRequest } from "./releases.ts";
 import { handleWranglerRequest } from "./wrangler.ts";
 export { FleetPresence } from "./presence.ts";
@@ -129,7 +134,9 @@ async function route(request: Request, env: Env): Promise<Response> {
 
   if (
     (request.method === "GET" && url.pathname === "/control/operator") ||
-    (request.method === "POST" && url.pathname === "/control/operator/alerts/ack")
+    (request.method === "POST" && url.pathname === "/control/operator/alerts/ack") ||
+    (request.method === "POST" && url.pathname === "/control/operator/fleets/suspend") ||
+    (request.method === "POST" && url.pathname === "/control/operator/fleets/resume")
   ) {
     const user = await currentUser(request, env);
     if (!user) {
@@ -145,6 +152,12 @@ async function route(request: Request, env: Env): Promise<Response> {
       return json({ error: "not_found" }, { status: 404 });
     }
     if (request.method === "POST") {
+      if (url.pathname === "/control/operator/fleets/suspend") {
+        return await changeManagedStorageSuspension(request, env, user, "suspend");
+      }
+      if (url.pathname === "/control/operator/fleets/resume") {
+        return await changeManagedStorageSuspension(request, env, user, "resume");
+      }
       return await acknowledgeUsageAlert(request, env, user);
     }
     const alertPolicy = configuredUsageAlertPolicy(env);
