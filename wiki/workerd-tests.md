@@ -681,12 +681,14 @@ than skipped, and the harness fails if one starts passing.
   instead of a native one-pending-read byte stream (no BYOB/`readAtLeast`),
   and `Response` consumers ignoring a cancelled body stream. See
   [`../tests/workerd/js/streams-cases.md`](../tests/workerd/js/streams-cases.md).
-- [x] `http-test.js` — 3 groups, 2 passing, via the `SERVICE` self-binding
+- [x] `http-test.js` — 3 groups, all passing, via the `SERVICE` self-binding
   plus a `CACHE_ENABLED` json binding. Found and fixed `Request` silently
   accepting the `cache` init field (Workerd's cache-disabled path throws);
   `__defaultSuite` came later with stream request bodies and
-  `env.SERVICE.scheduled()`. The `test` group needs Workerd's exact
-  `util.inspect` rendering of platform objects. The upstream's second,
+  `env.SERVICE.scheduled()`; the `test` group (Workerd's exact
+  `util.inspect` rendering of platform objects) was cleared by the real
+  `node:util` port plus fetch-shaped service-binding responses and an
+  in-isolate WebSocketPair message path. The upstream's second,
   `cache_option_enabled` service configuration is an explicit skip. See
   [`../tests/workerd/js/http-cases.md`](../tests/workerd/js/http-cases.md).
 - [x] `fetch-test` — all groups pass. Found missing
@@ -786,8 +788,11 @@ Cells state (`crates/celld/src/js.rs`):
   ported from Workerd's `src/node/internal/events.ts`; suite in
   `tests/workerd/js/node-events-test.js`), `node:path` (+`/posix`; posix and
   win32, ported from Workerd's `src/node/internal/internal_path.ts`),
-  `node:util` (+`/types`), `node:timers/promises`, `node:test` (mock
-  surface).
+  `node:util` (+`/types`; port of Workerd's `util.ts` +
+  `internal_inspect.ts` + `internal_comparisons.ts`, with the C++
+  `node-internal:util` builtin mapped onto `__util_*` host ops and a
+  per-class inspect registry standing in for JSG's generated inspect data),
+  `node:timers/promises`, `node:test` (mock surface).
 - Partial: `node:crypto` (`__cryptoModule` / `__crypto_*`).
 - Shim: `node:fs` (`__fs`), `node:async_hooks` (`__asyncHooks`), `node:zlib`
   (`__zlibModule`).
@@ -795,7 +800,7 @@ Cells state (`crates/celld/src/js.rs`):
   that no-ops so evaluation never crashes on an unsupported `node:*` API.
 
 Hazard: `__nodeStub` makes an unsupported import **silently no-op** rather than
-error. A bundle calling e.g. `node:util`.`promisify` gets a returning-itself
+error. A bundle calling e.g. `node:stream`.`Readable` gets a returning-itself
 proxy, not a failure — so breakage surfaces as wrong behavior downstream, not at
 import. Porting Workerd's node tests turns these silent gaps into explicit
 red/green.
@@ -821,8 +826,22 @@ Priority for Wrangler compat (what real bundles actually import):
   `test/parallel/test-event-emitter-*` corpus instead. See
   [`../tests/workerd/js/node-events-cases.md`](../tests/workerd/js/node-events-cases.md).
 - [ ] `node:stream` — Node streams; not implemented.
-- [ ] `node:util` — `promisify`, `inspect`, `TextEncoder` re-export; not
-  implemented.
+- [x] `node:util` — implemented (port of Workerd's `util.ts` +
+  `internal_inspect.ts` + `internal_comparisons.ts`; `promisify`,
+  `callbackify`, `format`, a faithful `inspect` with per-platform-class
+  registry data, `types.*` over V8-native checks, `MIMEType`/`MIMEParams`,
+  `styleText`, `parseEnv`, `getCallSites`, `isDeepStrictEqual`).
+  `util-nodejs-test.js` vendored verbatim as
+  [`../tests/workerd/js/node-util-test.js`](../tests/workerd/js/node-util-test.js):
+  22 groups, 19 passing — the three failures need dynamic `import()` of
+  builtins, `KeyObject`, and Workerd's `.wd-test` module naming. Clearing
+  http-test's `test` group (exact platform-object inspect) came with real
+  runtime fixes: service-binding responses are now fetch-shaped
+  (immutable-marked headers, default reason phrase, request URL, body
+  stream), FormData wraps Blobs into Files per spec, runtime WebSocket
+  events are trusted, and an in-isolate upgraded WebSocketPair has a
+  message path. See
+  [`../tests/workerd/js/node-util-cases.md`](../tests/workerd/js/node-util-cases.md).
 - [ ] `node:async_hooks` — `AsyncLocalStorage` (`als-test.js`, `bound-als-test.js`);
   currently a shim, and Cloudflare Agents depend on it.
 - [x] `node:path` — implemented (port of Workerd's

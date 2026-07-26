@@ -3677,3 +3677,43 @@
   found and fixed in a day. The species of mistake is the same, the cost
   of detection is orders of magnitude lower — but the immune system was
   not running until today, so that is an event, not yet a property.
+- 2026-07-25 (real node:util, http-test fully green) ry: replace the
+  hand-rolled ~170-line node:util with a real port of Workerd's at the
+  pinned commit — util.ts, internal_inspect.ts (Workerd's port of
+  Node's inspect), internal_comparisons.ts, internal_utils.ts, plus
+  the validators/internal_errors subsets and debuglog, types stripped
+  mechanically (tsc) and the node-internal imports inlined
+  (prelude/node_util.js, ~4.6k lines, still one LAZY_MODULES seam —
+  zero cost unimported; node:util/types became its own entry off the
+  same source). Workerd's C++ node-internal:util builtin maps onto
+  five new host ops (__util_type_flags bitmask over V8's Value
+  checks, __util_constructor_name, __util_proxy_details,
+  __util_promise_details, __util_preview_entries) — registration-only
+  boot cost. Workerd's JSG-generated per-resource inspect data
+  became a hand-declared registry stamped on platform prototypes
+  (URL, URLSearchParams, Headers, FormData, Blob, File, Request,
+  Response, AbortSignal, ReadableStream, WebSocket, MessageEvent),
+  field order matching Workerd byte-for-byte. util-nodejs-test.js
+  vendored verbatim (node-util-test.js): 22 groups, 19 passing;
+  ledgered: getCallSitesTest (module is worker.js, not Workerd's
+  'worker'), makeSureUtilTypesIsExported + testTypes (dynamic
+  import() of builtins; testTypes also KeyObject). That corpus and
+  http-test's `test` group flushed out real runtime bugs, all fixed:
+  service-binding responses were the callee's own object (now a
+  fresh fetch-shaped Response: immutable-marked headers, kj-style
+  default reason phrase, request URL, body stream even when
+  buffered/empty); FormData stored raw Blobs (now wrapped as File
+  "blob" per spec); Event.isTrusted was hardwired false (runtime ws
+  events now trusted); WebSocket lacked binaryType; an in-isolate
+  upgraded WebSocketPair over a same-script service binding had no
+  message path at all (ws_emit only reaches external clients) — the
+  two ends now link directly; structuredClone ignored
+  options.transfer (now detaches via ArrayBuffer.transfer); Buffer
+  had no <Buffer xx> inspect and was publicly named NodeBuffer.
+  http-test: 3/3 groups green, HTTP_KNOWN_FAILURES emptied. Harness:
+  suite groups now run as startGroup/groupResult (fire through a
+  bound-function microtask trampoline, then await in a second RPC) so
+  in-group Errors carry neither harness frames nor `at async`
+  continuations — Workerd invokes tests from C++ and several groups
+  assert on stack shape; group failures now report error.stack.
+  Conformance green: 231 passed, clippy clean.

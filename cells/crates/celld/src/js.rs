@@ -2214,6 +2214,11 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "$$hmacVerify" => op_webcrypto_hmac_verify,
         "$$aesEncrypt" => op_webcrypto_aes_encrypt,
         "$$aesDecrypt" => op_webcrypto_aes_decrypt,
+        "__util_type_flags" => op_util_type_flags,
+        "__util_constructor_name" => op_util_constructor_name,
+        "__util_proxy_details" => op_util_proxy_details,
+        "__util_promise_details" => op_util_promise_details,
+        "__util_preview_entries" => op_util_preview_entries,
         "__zlib" => op_zlib,
         "__zlib_stream_new" => op_zlib_stream_new,
         "__zlib_stream_push" => op_zlib_stream_push,
@@ -4453,6 +4458,122 @@ fn op_atob(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
     }
 }
 
+// node:util introspection seam: V8-level queries that JS cannot perform,
+// mirroring Workerd's C++ `node-internal:util` builtin. Only the lazy
+// node:util prelude calls these; registration is the sole per-isolate cost.
+
+/// Type-check bitmask. Bit order must match `T` in prelude/node_util.js.
+fn op_util_type_flags(
+    _scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let v = args.get(0);
+    let checks: [bool; 27] = [
+        v.is_external(),
+        v.is_date(),
+        v.is_arguments_object(),
+        v.is_big_int_object(),
+        v.is_boolean_object(),
+        v.is_number_object(),
+        v.is_string_object(),
+        v.is_symbol_object(),
+        v.is_native_error(),
+        v.is_reg_exp(),
+        v.is_async_function(),
+        v.is_generator_function(),
+        v.is_generator_object(),
+        v.is_promise(),
+        v.is_map(),
+        v.is_set(),
+        v.is_map_iterator(),
+        v.is_set_iterator(),
+        v.is_weak_map(),
+        v.is_weak_set(),
+        v.is_array_buffer(),
+        v.is_data_view(),
+        v.is_shared_array_buffer(),
+        v.is_proxy(),
+        v.is_module_namespace_object(),
+        v.is_typed_array(),
+        v.is_array_buffer_view(),
+    ];
+    let mut flags: u32 = 0;
+    for (i, hit) in checks.iter().enumerate() {
+        if *hit { flags |= 1 << i; }
+    }
+    rv.set_uint32(flags);
+}
+
+fn op_util_constructor_name(
+    _scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Ok(obj) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
+        return; // undefined
+    };
+    rv.set(obj.get_constructor_name().into());
+}
+
+/// `[target, handler]` for a proxy, undefined otherwise.
+fn op_util_proxy_details(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Ok(proxy) = v8::Local::<v8::Proxy>::try_from(args.get(0)) else {
+        return;
+    };
+    let target = proxy.get_target(scope);
+    let handler = proxy.get_handler(scope);
+    rv.set(v8::Array::new_with_elements(scope, &[target, handler]).into());
+}
+
+/// `[state]` for a pending promise, `[state, result]` otherwise,
+/// undefined for a non-promise. States: 0 pending, 1 fulfilled, 2 rejected.
+fn op_util_promise_details(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Ok(promise) = v8::Local::<v8::Promise>::try_from(args.get(0)) else {
+        return;
+    };
+    let state = match promise.state() {
+        v8::PromiseState::Pending => 0,
+        v8::PromiseState::Fulfilled => 1,
+        v8::PromiseState::Rejected => 2,
+    };
+    let pending = state == 0;
+    let state: v8::Local<v8::Value> = v8::Integer::new(scope, state).into();
+    let elements = if pending {
+        vec![state]
+    } else {
+        vec![state, promise.result(scope)]
+    };
+    rv.set(v8::Array::new_with_elements(scope, &elements).into());
+}
+
+/// `[entries, isKeyValue]` for collections and their iterators (V8's
+/// PreviewEntries), undefined when V8 has no preview.
+fn op_util_preview_entries(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Ok(obj) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
+    let (entries, is_key_value) = obj.preview_entries(scope);
+    let Some(entries) = entries else { return };
+    let flag: v8::Local<v8::Value> =
+        v8::Boolean::new(scope, is_key_value).into();
+    rv.set(
+        v8::Array::new_with_elements(scope, &[entries.into(), flag]).into(),
+    );
+}
+
 fn op_alarm_set(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let s = args.get(0).to_rust_string_lossy(scope);
     let at = args.get(1).number_value(scope).unwrap_or(0.0) as i64;
@@ -5537,6 +5658,73 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           );
         });
       };
+      // Workerd semantics: a Response crossing a service binding is a fresh
+      // fetch-shaped Response — immutable headers, default reason phrase,
+      // the request URL, and a real body stream — never the callee's own
+      // mutable object.
+      const __STATUS_TEXT = {
+        100: "Continue", 101: "Switching Protocols", 102: "Processing",
+        103: "Early Hints", 200: "OK", 201: "Created", 202: "Accepted",
+        203: "Non-Authoritative Information", 204: "No Content",
+        205: "Reset Content", 206: "Partial Content", 207: "Multi-Status",
+        208: "Already Reported", 226: "IM Used", 300: "Multiple Choices",
+        301: "Moved Permanently", 302: "Found", 303: "See Other",
+        304: "Not Modified", 305: "Use Proxy", 307: "Temporary Redirect",
+        308: "Permanent Redirect", 400: "Bad Request", 401: "Unauthorized",
+        402: "Payment Required", 403: "Forbidden", 404: "Not Found",
+        405: "Method Not Allowed", 406: "Not Acceptable",
+        407: "Proxy Authentication Required", 408: "Request Timeout",
+        409: "Conflict", 410: "Gone", 411: "Length Required",
+        412: "Precondition Failed", 413: "Payload Too Large",
+        414: "URI Too Long", 415: "Unsupported Media Type",
+        416: "Range Not Satisfiable", 417: "Expectation Failed",
+        418: "I'm a teapot", 421: "Misdirected Request",
+        422: "Unprocessable Entity", 423: "Locked", 424: "Failed Dependency",
+        425: "Too Early", 426: "Upgrade Required",
+        428: "Precondition Required", 429: "Too Many Requests",
+        431: "Request Header Fields Too Large",
+        451: "Unavailable For Legal Reasons", 500: "Internal Server Error",
+        501: "Not Implemented", 502: "Bad Gateway",
+        503: "Service Unavailable", 504: "Gateway Timeout",
+        505: "HTTP Version Not Supported", 506: "Variant Also Negotiates",
+        507: "Insufficient Storage", 508: "Loop Detected",
+        510: "Not Extended", 511: "Network Authentication Required",
+      };
+      const __wrapServiceResponse = (res, url) => {
+        const wrapped = new Response(
+          // Buffered bodies re-stream (an empty buffer still yields a
+          // stream, as over real HTTP); a streaming body passes through.
+          res._bodyBytes !== null ? res._bodyBytes : res.body,
+          {
+            status: res.status,
+            statusText:
+              res.statusText || __STATUS_TEXT[res.status] || "",
+            headers: res.headers,
+            webSocket: res.webSocket,
+            __wsTarget: res._wsTarget,
+          },
+        );
+        // The constructor copies headers, so mark the copy.
+        Object.defineProperty(wrapped.headers, "_immutable", { value: true });
+        wrapped.url = url;
+        // An upgraded pair whose both ends live in this isolate: link them
+        // directly — the host connection seam only reaches external
+        // clients. Frames the handler queued before linking flush first.
+        const client = wrapped.webSocket;
+        if (wrapped.status === 101 && client && client._peer) {
+          const server = client._peer;
+          client._loopback = server;
+          server._loopback = client;
+          for (const frame of server._pending.splice(0)) {
+            if (frame[0] === "send")
+              queueMicrotask(() => client._dispatchMessage(frame[1]));
+            else
+              queueMicrotask(
+                () => client._dispatchClose(frame[1], frame[2], true));
+          }
+        }
+        return wrapped;
+      };
       // `[[services]]` binding: a Fetcher pointed at another Worker in this
       // process. No identity to resolve, so it goes straight to __svc_call.
       globalThis.__makeServiceBinding = (script, entrypoint = null) => {
@@ -5560,7 +5748,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           // inside its own event so the target's waitUntil does not attach to
           // the caller's. Cross-script targets still need their own isolate.
           if (script === __cell.script && entrypoint !== null)
-            return await __dispatchEntrypointFetch(entrypoint, req);
+            return __wrapServiceResponse(
+              await __dispatchEntrypointFetch(entrypoint, req), req.url);
           if (entrypoint !== null)
             throw new Error(
               "Cross-script service bindings with an entrypoint do not " +
@@ -5572,7 +5761,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             __cell.svcDepth = (__cell.svcDepth || 0) + 1;
             const ctx = __beginEvent();
             try {
-              return await __cell.selfFetch(req, __cell.env, ctx);
+              return __wrapServiceResponse(
+                await __cell.selfFetch(req, __cell.env, ctx), req.url);
             } finally {
               __cell.svcDepth--;
               __endEvent();
@@ -5595,7 +5785,9 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             : r.body !== undefined
               ? r.body
               : Uint8Array.from(r.bodyBytes || []);
-          return new Response(body, { status: r.status, headers: r.headers });
+          return __wrapServiceResponse(
+            new Response(body, { status: r.status, headers: r.headers }),
+            req.url);
         },
         // Workerd's test-visible Fetcher.scheduled(): invoke the target's
         // scheduled handler and report the outcome.
@@ -6094,6 +6286,9 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           #eventPhase = 0;
           #target; #currentTarget; #path;
           #stop = false; #stopImmediate = false; #dispatching = false;
+          // Workerd: events the runtime delivers are trusted; events a
+          // script constructs and dispatches itself are not.
+          #trusted = false;
           constructor(type, init = {}) {
             if (arguments.length === 0)
               throw new TypeError(
@@ -6120,7 +6315,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           get eventPhase() { return this.#eventPhase; }
           get target() { return this.#target; }
           get currentTarget() { return this.#currentTarget; }
-          get isTrusted() { return false; }
+          get isTrusted() { return this.#trusted; }
           get timeStamp() { return 0; }
           get returnValue() { return !this.#defaultPrevented; }
           // The one writable member, per the DOM standard.
@@ -6138,6 +6333,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           // Internal dispatch hooks used by EventTarget.
           get _dispatching() { return this.#dispatching; }
           get _stopImmediate() { return this.#stopImmediate; }
+          _trust() { this.#trusted = true; }
           _begin(target) {
             this.#dispatching = true;
             this.#target = target;
@@ -6514,19 +6710,30 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         }
         return form;
       };
+        // Spec entry conversion: strings stay strings; a Blob becomes a
+        // File named "blob" (or `filename`); a File is renamed only when a
+        // filename is supplied.
+        const __formDataValue = (value, filename) => {
+          if (!(value instanceof Blob)) return String(value);
+          if (value instanceof File && filename === undefined) return value;
+          return new File(
+            [value],
+            filename === undefined ? "blob" : String(filename),
+            {
+              type: value.type,
+              lastModified:
+                value instanceof File ? value.lastModified : undefined,
+            },
+          );
+        };
         globalThis.FormData = class FormData {
           constructor() { this._entries = []; }
           append(name, value, filename) {
-            if (filename !== undefined && value instanceof Blob && !(value instanceof File))
-              value = new File([value], filename, { type: value.type });
-            // Non-Blob values are converted to strings per the spec.
-            else if (!(value instanceof Blob)) value = String(value);
-            this._entries.push([String(name), value]);
+            this._entries.push(
+              [String(name), __formDataValue(value, filename)]);
           }
           set(name, value, filename) {
-            if (filename !== undefined && value instanceof Blob && !(value instanceof File))
-              value = new File([value], filename, { type: value.type });
-            else if (!(value instanceof Blob)) value = String(value);
+            value = __formDataValue(value, filename);
             const key = String(name);
             // Spec: replace the first match in place, keeping its position,
             // and drop any later matches.
@@ -6681,6 +6888,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         toJSON() { return { type: "Buffer", data: Array.from(this) }; }
       }
       Object.defineProperty(NodeBuffer, Symbol.species, { value: NodeBuffer });
+      // The public class name: inspect and error messages must say Buffer.
+      Object.defineProperty(NodeBuffer, "name", { value: "Buffer" });
       globalThis.Buffer = NodeBuffer;
       globalThis.__buffer = {
         Buffer: NodeBuffer,
@@ -6719,11 +6928,21 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           this._accepted = false;
           this._hibernatable = false;
           this._pending = [];
+          // The other end of an in-isolate upgrade (a WebSocketPair served
+          // over a same-script service binding); frames route to it
+          // directly instead of through the host connection.
+          this._loopback = null;
           this.readyState = 1;
+          this.binaryType = "arraybuffer";
         }
         accept() { this._accepted = true; }
         send(data) {
           const text = typeof data === "string" ? data : JSON.stringify(data);
+          if (this._loopback) {
+            const peer = this._loopback;
+            queueMicrotask(() => peer._dispatchMessage(text));
+            return;
+          }
           if (this._accepted && !this._target) {
             this._pending.push(["send", text]);
             return;
@@ -6732,6 +6951,11 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         }
         close(code = 1000, reason = "") {
           this.readyState = 3;
+          if (this._loopback) {
+            const peer = this._loopback;
+            queueMicrotask(() => peer._dispatchClose(code, reason, true));
+            return;
+          }
           if (this._accepted && !this._target) {
             this._pending.push(["close", code, reason]);
             return;
@@ -6751,11 +6975,15 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         }
         deserializeAttachment() { return this._attachment; }
         _dispatchMessage(data) {
-          this.dispatchEvent(new MessageEvent("message", { data }));
+          const event = new MessageEvent("message", { data });
+          event._trust();
+          this.dispatchEvent(event);
         }
         _dispatchClose(code, reason, wasClean) {
           this.readyState = WebSocket.READY_STATE_CLOSED;
-          this.dispatchEvent(new CloseEvent("close", { code, reason, wasClean }));
+          const event = new CloseEvent("close", { code, reason, wasClean });
+          event._trust();
+          this.dispatchEvent(event);
         }
       };
       globalThis.__makeSocket = (id) => new WebSocket(id);
@@ -6793,7 +7021,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           wait: (ms) => new Promise((resolve) => setTimeout(resolve, Number(ms) || 0)),
         };
       if (!globalThis.structuredClone) {
-        globalThis.structuredClone = (value) => {
+        globalThis.structuredClone = (value, options) => {
           const seen = new Map();
           const clone = (input) => {
             if (input === null || typeof input !== "object") return input;
@@ -6819,7 +7047,14 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             for (const key of Reflect.ownKeys(input)) out[key] = clone(input[key]);
             return out;
           };
-          return clone(value);
+          const result = clone(value);
+          // Transfer semantics: the source buffer is detached. The clone
+          // above already copied its bytes, which is what the spec's
+          // "transferred" clone observes.
+          for (const item of (options && options.transfer) || []) {
+            if (item instanceof ArrayBuffer) item.transfer();
+          }
+          return result;
         };
       }
       // Web Crypto is installed after the rest of the harness so the lifted
@@ -8184,8 +8419,16 @@ const LAZY_MODULES: &[LazyModule] = &[
         source: include_str!("../prelude/node_test.js"),
     },
     LazyModule {
-        specs: &["util", "node:util", "util/types", "node:util/types"],
+        specs: &["util", "node:util"],
         global: "__utilModule",
+        source: include_str!("../prelude/node_util.js"),
+    },
+    // Same source, different namespace: node:util/types has the type
+    // predicates as its named exports. The shared source defines both
+    // globals, so either entry's guard covers the other.
+    LazyModule {
+        specs: &["util/types", "node:util/types"],
+        global: "__utilTypesModule",
         source: include_str!("../prelude/node_util.js"),
     },
     LazyModule {

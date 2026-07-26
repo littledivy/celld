@@ -30,6 +30,7 @@ const __groups = () => Object.keys(__selfExports).filter((name) => {
   const group = __selfExports[name];
   return group && typeof group.test === "function";
 });
+const __running = new Map();
 export class SuiteDO {
   constructor(ctx) { this.ctx = ctx; }
   groups() { return __groups(); }
@@ -39,18 +40,37 @@ export class SuiteDO {
   doScope(binding, name) {
     return __cell.env[binding].idFromName(name)._scope();
   }
-  async runGroup(name) {
-    try {
-      // The real env and an execution context: suites reach for bindings and
-      // ctx.waitUntil, and an empty object makes those undefined rather than
-      // failing loudly.
-      await __selfExports[name].test(null, __cell.env, {
+  // Groups run in two RPC phases so their stack shape matches Workerd's,
+  // where tests are invoked from C++: startGroup fires the test through a
+  // bound-function microtask trampoline (no JS caller frames) and does NOT
+  // await it (no `at async` continuation frames while the body runs);
+  // groupResult then awaits the stored promise. Several groups assert on
+  // stack shape (inspect of Error stacks, breakLength thresholds on them).
+  startGroup(name) {
+    // The real env and an execution context: suites reach for bindings and
+    // ctx.waitUntil, and an empty object makes those undefined rather than
+    // failing loudly.
+    const promise = Promise.resolve().then(
+      __selfExports[name].test.bind(__selfExports[name], null, __cell.env, {
         waitUntil: globalThis.__registerWaitUntil,
         passThroughOnException() {},
-      });
+      }));
+    // A rejection before groupResult attaches must not trip the engine's
+    // unhandled-rejection signal; the no-op sink is a plain callback, so it
+    // adds no async frame.
+    promise.catch(() => {});
+    __running.set(name, promise);
+    return "started";
+  }
+  async groupResult(name) {
+    const promise = __running.get(name);
+    __running.delete(name);
+    try {
+      await promise;
       return "pass";
     } catch (error) {
-      return "FAIL: " + ((error && error.message) || String(error));
+      return "FAIL: " +
+        ((error && (error.stack || error.message)) || String(error));
     }
   }
 }
@@ -419,7 +439,15 @@ fn run_suite_with(
         let dispatched = worker
             .as_mut()
             .unwrap()
-            .dispatch_rpc(&scope, "runGroup", &args, &receiver);
+            .dispatch_rpc(&scope, "startGroup", &args, &receiver)
+            .and_then(|_| {
+                worker.as_mut().unwrap().dispatch_rpc(
+                    &scope,
+                    "groupResult",
+                    &args,
+                    &receiver,
+                )
+            });
         let status = match dispatched {
             Ok(raw) => serde_json::from_str(&raw)
                 .unwrap_or(serde_json::Value::String(raw)),
@@ -822,9 +850,23 @@ fn workerd_http_suite_runs_through_raw_v8() {
     check_suite(&results, HTTP_KNOWN_FAILURES);
 }
 
-/// 3 groups, 2 passing. `test` needs Workerd's exact `util.inspect`
-/// output for platform objects. See `http-cases.md`.
-const HTTP_KNOWN_FAILURES: &[&str] = &["test"];
+/// 3 groups, all passing. The `test` group (Workerd's exact `util.inspect`
+/// of platform objects) was cleared by the real node:util port. See
+/// `http-cases.md`.
+const HTTP_KNOWN_FAILURES: &[&str] = &[];
+
+#[test]
+fn workerd_node_util_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("node-util-test.js"));
+    check_suite(&results, NODE_UTIL_KNOWN_FAILURES);
+}
+
+/// See `node-util-cases.md` for per-group diagnoses.
+const NODE_UTIL_KNOWN_FAILURES: &[&str] = &[
+    "getCallSitesTest",
+    "makeSureUtilTypesIsExported",
+    "testTypes",
+];
 
 #[test]
 fn workerd_streams_js_suite_runs_through_raw_v8() {

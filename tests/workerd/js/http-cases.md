@@ -17,7 +17,7 @@ else.
 
 ## Status
 
-3 groups, 2 passing.
+3 groups, all passing.
 
 ## Fixed by this port
 
@@ -38,13 +38,20 @@ else.
   same-script bindings whose target exports a `scheduled` handler, with
   `ctrl.scheduledTime`/`cron`/`noRetry()` and an `{outcome, noRetry}`
   result.
-
-## Not implemented
-
-- [~] `test` — asserts Workerd's exact `util.inspect` rendering for `URL`,
-  `FormData`, `Request`, `Response`, `WebSocket` and `MessageEvent`.
-  Cells' `node:util` inspect has no custom inspect hooks for these
-  platform objects (a `URL` renders as `URL {}`). Behind that, the group
-  drives a WebSocket upgrade through the service binding. Structural:
-  needs per-class inspect hooks matching Workerd's field order and
-  formatting.
+- [x] **`test`** — asserts Workerd's exact `util.inspect` rendering for
+  `URL`, `FormData`, `Request`, `Response`, `WebSocket` and `MessageEvent`.
+  Cleared by the real `node:util` port (see
+  [`node-util-cases.md`](node-util-cases.md)) plus the runtime gaps it
+  exposed, all fixed:
+  - A `Response` crossing a service binding was the callee's own object;
+    it is now a fresh fetch-shaped Response (immutable-marked headers,
+    default reason phrase — `statusText: 'Not Found'` — the request URL,
+    and a body stream even for a buffered/empty body).
+  - `FormData` stored a raw `Blob`; per spec it now wraps non-`File` blobs
+    in a `File` named `"blob"` (or the supplied filename).
+  - `Event.isTrusted` was hardwired false; runtime-delivered WebSocket
+    events are now trusted, user-dispatched ones are not.
+  - `WebSocket` gained `binaryType` (`"arraybuffer"`).
+  - An upgraded `WebSocketPair` served over a same-script service binding
+    had no message path (the host connection seam only reaches external
+    clients); the two in-isolate ends are now linked directly.
