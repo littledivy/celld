@@ -1191,13 +1191,11 @@ fn workerd_js_rpc_suite_runs_through_raw_v8() {
     check_suite(&results, JS_RPC_KNOWN_FAILURES);
 }
 
-/// 25/29 groups pass. Capability-grouped ledger with one line per failure
+/// 27/29 groups pass. Capability-grouped ledger with one line per failure
 /// in `js-rpc-cases.md`.
 const JS_RPC_KNOWN_FAILURES: &[&str] = &[
     "connectBinding",
-    "eOrderTest",
     "namedServiceBinding",
-    "streams",
 ];
 
 /// The other half of js-rpc-flag, which the upstream suite leaves to

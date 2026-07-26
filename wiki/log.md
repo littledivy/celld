@@ -4213,3 +4213,46 @@
   plain-data RPC unchanged (host work runs only inside the lift that
   had already run); HTTP paths pay one brand store per
   Headers/Blob construction. 250 crate tests green.
+- 2026-07-26 (streams over RPC + live AbortSignal handles; streams and
+  eOrderTest green, 27/29) ry: live `ReadableStream`/`WritableStream`
+  values now cross DO and entrypoint RPC as handles in the caps table.
+  The lift (which still runs only after a plain clone failed) locks
+  the origin — reader/writer acquired; a locked stream rejects with
+  Workerd's TypeError and stays usable — behind a bridge object in
+  the existing stub-entry table, and the receiver revives an ordinary
+  `ReadableStream`/`WritableStream` built with the existing
+  constructors whose pulls/writes are `__stubOp` reverse calls
+  (`read`/`cancel`, `write`/`close`/`abort`) against the bridge: one
+  bounded reverse call per chunk, the clone the one wire copy, on the
+  same transports stubs support; cross-node bytes revive as streams
+  that error loudly on first use. Backpressure is the op in flight
+  (hwm-0 readable pulls on demand; the writable carries one chunk per
+  op, so writeToStreamExpectingError sees exactly one sink write).
+  Write errors propagate as real envelope errors; a failed pull
+  errors the receiver with Workerd's generic "disconnected
+  prematurely", and teardown of an unfinished received handle —
+  remote abort, param disposal at call end, context end/abort (stream
+  metas ride `__ctxStubs`/`__disposeStub` like stubs) — aborts or
+  cancels the origin with Workerd's generic disconnect ("endeded"
+  typo verbatim); reasons don't propagate, matching Workerd's TODOs.
+  Re-lifting a received, untouched wrapper forwards the original
+  handle id (the reference moves, like a stub transfer), so
+  roundTrip() stays one hop. Two adjacent seams closed: `__liftBody`'s
+  live-stream DataCloneError is now a stream handle in the
+  Request/Response marker (`b`), revived as a stream-bodied
+  Request/Response; and `__entrypointOp` no longer awaits the
+  waitUntil drain before a tag-1 (capability) reply — a returned
+  stream's chunks may be produced by that very waitUntil work
+  (returnReadableStream), which cannot finish until the caller pulls;
+  plain replies still drain before answering. `AbortSignal` now
+  carries the `__celldHost` brand (one property store per signal
+  construction) so it can never silently flatten; it lifts to a
+  signal handle the receiver wires to a fresh local signal via a
+  same-isolate abort listener (foreign bytes revive an
+  aborted-flag snapshot). New marker keys `__celld$rs`/`__celld$ws`/
+  `__celld$sig`. Dispatch-path cost: plain-data RPC untouched (new
+  branches sit inside the lift/revive that only run for lifted
+  trees); per-chunk cost is one reverse call plus its clone.
+  Promoted `streams` and `eOrderTest` (27/29; connectBinding and
+  namedServiceBinding stay ledgered — sockets over RPC and the
+  serialization-rejection value walk). 250 crate tests green.

@@ -6479,22 +6479,94 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             !(value instanceof __cf.RpcProperty)
           ? value.bind(target) : value;
       };
+      // ---- streams over RPC ------------------------------------------
+      // A live stream crosses as a handle in the caps table: the sender
+      // locks the origin (reader/writer acquired at lift) behind a
+      // bridge entry, and the receiver's endpoint is an ordinary
+      // ReadableStream/WritableStream whose pulls and writes are stub
+      // ops against the bridge — one bounded reverse call per chunk,
+      // the clone being the one wire copy. Backpressure is the op in
+      // flight: hwm 0 pulls only on demand, and the writable carries
+      // one chunk per op. EOF, close, and errors cross as op results;
+      // teardown (param disposal, context end, context abort) runs the
+      // bridge disposer, which cancels or aborts an unfinished origin
+      // with Workerd's generic disconnect errors — reasons do not
+      // propagate, matching Workerd's own TODOs (and its verbatim
+      // "endeded" typo).
+      const __wsDisconnect = () => new Error(
+        "WritableStream received over RPC was disconnected because " +
+        "the remote execution context has endeded.");
+      const __rsDisconnect = () => new Error(
+        "ReadableStream received over RPC disconnected prematurely.");
+      // Receiver wrapper stream -> its handle meta, for forwarding.
+      const __rpcStreamMeta = new WeakMap();
+      const __readableBridge = (reader) => {
+        const bridge = {
+          done: false,
+          async read() {
+            let result;
+            try {
+              result = await reader.read();
+            } catch (error) {
+              bridge.done = true;
+              throw error;
+            }
+            if (result.done) bridge.done = true;
+            return result;
+          },
+          cancel() {
+            if (bridge.done) return;
+            bridge.done = true;
+            reader.cancel(__rsDisconnect()).catch(() => {});
+          },
+          [Symbol.dispose]() { bridge.cancel(); },
+        };
+        return bridge;
+      };
+      const __writableBridge = (writer) => {
+        const bridge = {
+          done: false,
+          write: (chunk) => writer.write(chunk),
+          close() {
+            bridge.done = true;
+            return writer.close();
+          },
+          abort() {
+            bridge.done = true;
+            return writer.abort(__wsDisconnect());
+          },
+          [Symbol.dispose]() {
+            if (!bridge.done) bridge.abort().catch(() => {});
+          },
+        };
+        return bridge;
+      };
+      const __liftStream = (v) => {
+        const readable = v instanceof ReadableStream;
+        const key = readable ? "__celld$rs" : "__celld$ws";
+        const meta = __rpcStreamMeta.get(v);
+        if (meta !== undefined && !meta.disposed && !v.locked) {
+          // Re-serializing a received, untouched stream forwards the
+          // original handle: the reference moves (like a stub) and
+          // the local wrapper is dead — a round trip stays one hop.
+          meta.disposed = true;
+          __ctxUnregister(meta);
+          return { [key]: meta.entry.id, t: __stubIsolate };
+        }
+        if (v.locked)
+          throw new TypeError(readable
+            ? "The ReadableStream has been locked to a reader."
+            : "The WritableStream has been locked to a writer.");
+        const bridge = readable
+          ? __readableBridge(v.getReader())
+          : __writableBridge(v.getWriter());
+        return { [key]: __newEntry(bridge).id, t: __stubIsolate };
+      };
       // Replace stub-able values with wire markers. Runs only after a
       // plain clone failed, so plain-data serialization never pays for
       // it. Passing an existing stub transfers its reference: the
       // sender's handle is disposed (dup() first to keep one) and the
       // receiver adopts it. Returns null when nothing was liftable.
-      // A Request/Response body that is still a live stream cannot
-      // cross until streams-over-RPC exist; fail loudly, like Workerd's
-      // unserializable types, instead of silently dropping the body.
-      const __liftBody = (v, kind) => {
-        if (v._bodyBytes === null)
-          throw new DOMException(
-            'Could not serialize object of type "' + kind + '": its ' +
-            "body is a ReadableStream, which does not support " +
-            "serialization yet.", "DataCloneError");
-        return v._bodyBytes;
-      };
       const __stubLift = (value) => {
         let lifted = false;
         // Capabilities (stubs, disposers) root the callee context;
@@ -6502,6 +6574,14 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         let caps = false;
         const seen = new Map();
         const ctx = __ctxNow();
+        // A buffered body crosses as its bytes; a live-stream body
+        // crosses as a stream handle (a capability, so the reply
+        // roots its callee context and the pulls keep working).
+        const liftBody = (v) => {
+          if (v._bodyBytes !== null) return v._bodyBytes;
+          caps = true;
+          return __liftStream(v.body);
+        };
         const lift = (v) => {
           if (v === null ||
               (typeof v !== "object" && typeof v !== "function")) return v;
@@ -6575,14 +6655,24 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           } else if (v instanceof Request) {
             marker = { "__celld$req": v.url, m: v.method,
                        h: [...v.headers], r: v.redirect, c: v.cf,
-                       b: __liftBody(v, "Request") };
+                       b: liftBody(v) };
           } else if (v instanceof Response) {
             marker = { "__celld$res": v.status,
                        t: v.statusText ||
                           __STATUS_TEXT[v.status] || "",
                        h: [...v.headers], c: v.cf,
-                       b: v.body === null
-                         ? null : __liftBody(v, "Response") };
+                       b: v.body === null ? null : liftBody(v) };
+          } else if (v instanceof ReadableStream ||
+                     v instanceof WritableStream) {
+            caps = true;
+            marker = __liftStream(v);
+          } else if (v instanceof AbortSignal) {
+            // A live signal handle: the receiver mints a fresh signal
+            // wired to this one (same isolate); foreign bytes revive
+            // a snapshot of the aborted flag.
+            caps = true;
+            marker = { "__celld$sig": __newEntry(v).id,
+                       t: __stubIsolate, a: v.aborted };
           }
           if (marker !== undefined) {
             lifted = true;
@@ -6637,18 +6727,83 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           body._expectedLength = bytes.byteLength;
         }
       };
-      const __reviveRequest = (marker, url) => {
+      // A non-bytes `b` is a live-stream body marker: revive it and
+      // let the constructor adopt it as a streaming body.
+      const __reviveRequest = (marker, url, revive) => {
+        if (!(marker.b instanceof Uint8Array))
+          return new Request(url, { method: marker.m,
+            headers: marker.h, redirect: marker.r, cf: marker.c,
+            body: revive(marker.b) });
         const req = new Request(url, { method: marker.m,
           headers: marker.h, redirect: marker.r, cf: marker.c });
         __adoptBody(req, marker.b);
         return req;
       };
-      const __reviveResponse = (marker) => {
-        const res = new Response(marker.b === null ? null : "", {
-          status: marker["__celld$res"], statusText: marker.t,
-          headers: marker.h, cf: marker.c });
-        if (marker.b !== null) __adoptBody(res, marker.b);
+      const __reviveResponse = (marker, revive) => {
+        const bytes = marker.b instanceof Uint8Array;
+        const res = new Response(
+          marker.b === null ? null : bytes ? "" : revive(marker.b), {
+            status: marker["__celld$res"], statusText: marker.t,
+            headers: marker.h, cf: marker.c });
+        if (bytes) __adoptBody(res, marker.b);
         return res;
+      };
+      // Wire a received stream handle to a local endpoint built with
+      // the ordinary constructors — nothing new threads through the
+      // stream hot paths. Read errors surface as Workerd's generic
+      // premature-disconnect; write errors propagate (Workerd sends
+      // real errors back through the write loop).
+      const __foreignStreamOp = () => Promise.reject(new Error(
+        "RPC streams cannot cross isolate boundaries yet."));
+      const __reviveStream = (marker, id, readable, handles) => {
+        const entry = marker.t === __stubIsolate
+          ? __stubEntries.get(id) : undefined;
+        if (entry === undefined)
+          return readable
+            ? new ReadableStream({ pull: __foreignStreamOp })
+            : new WritableStream({ write: __foreignStreamOp,
+                close: __foreignStreamOp, abort: __foreignStreamOp });
+        const meta = { entry, disposed: false, ctx: __ctxNow() };
+        __ctxRegister(meta);
+        handles.push(meta);
+        const stream = readable
+          ? new ReadableStream({
+              async pull(controller) {
+                let result;
+                try {
+                  result = await __stubOp(meta, ["read"], []);
+                } catch {
+                  throw __rsDisconnect();
+                }
+                if (result.done) controller.close();
+                else controller.enqueue(result.value);
+              },
+              cancel: () =>
+                __stubOp(meta, ["cancel"], []).catch(() => {}),
+            }, { highWaterMark: 0 })
+          : new WritableStream({
+              write: (chunk) => __stubOp(meta, ["write"], [chunk]),
+              close: () => __stubOp(meta, ["close"], []),
+              abort: () =>
+                __stubOp(meta, ["abort"], []).catch(() => {}),
+            });
+        __rpcStreamMeta.set(stream, meta);
+        return stream;
+      };
+      const __reviveSignal = (marker, id) => {
+        const entry = marker.t === __stubIsolate
+          ? __stubEntries.get(id) : undefined;
+        const controller = new AbortController();
+        if (entry === undefined) {
+          if (marker.a) controller.abort();
+          return controller.signal;
+        }
+        __stubEntries.delete(id);
+        const signal = entry.target;
+        if (signal.aborted) controller.abort(signal.reason);
+        else signal.addEventListener("abort",
+          () => controller.abort(signal.reason), { once: true });
+        return controller.signal;
       };
       // The inverse: markers become live handles. `handles` collects the
       // revived stubs (for call-end param disposal or result-tree
@@ -6686,8 +6841,18 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           const blobBytes = v["__celld$blob"];
           if (blobBytes !== undefined) return __reviveBlob(v, blobBytes);
           const reqUrl = v["__celld$req"];
-          if (reqUrl !== undefined) return __reviveRequest(v, reqUrl);
-          if (v["__celld$res"] !== undefined) return __reviveResponse(v);
+          if (reqUrl !== undefined)
+            return __reviveRequest(v, reqUrl, revive);
+          if (v["__celld$res"] !== undefined)
+            return __reviveResponse(v, revive);
+          const rsId = v["__celld$rs"];
+          if (rsId !== undefined)
+            return __reviveStream(v, rsId, true, handles);
+          const wsId = v["__celld$ws"];
+          if (wsId !== undefined)
+            return __reviveStream(v, wsId, false, handles);
+          const sigId = v["__celld$sig"];
+          if (sigId !== undefined) return __reviveSignal(v, sigId);
           if (seen.has(v)) return v;
           seen.add(v);
           if (Array.isArray(v)) {
@@ -7549,6 +7714,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         const id = __nextCtxId++;
         return __ctxRun(id, () => (async () => {
         const decoded = argsSc === null ? null : __rpcDesArgs(argsSc);
+        let drain = null;
         try {
           const reply = await __rpcRun(async () => {
             // The handler's synchronous part runs inside its own event so
@@ -7556,10 +7722,9 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             // event pops before the first await — the event stack is
             // strictly LIFO and an event held across an await would be
             // popped by whichever event settles next — and its registered
-            // work drains before the reply.
+            // work drains before a plain reply (below).
             __beginEvent();
             let result;
-            let drain;
             try {
               const handler = __cell.objectEntrypoints[name];
               if (handler !== undefined && makeInst === undefined) {
@@ -7578,10 +7743,14 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             } finally {
               drain = __endEvent();
             }
-            const value = await result;
-            if (drain) await drain;
-            return value;
+            return await result;
           }, local);
+          // Registered work drains before a plain reply. A
+          // capability-bearing reply (tag 1) must not wait: a returned
+          // stream's chunks may be produced by that very work, which
+          // cannot finish until the caller pulls (returnReadableStream's
+          // waitUntil writer would deadlock behind its own reply).
+          if (reply[0] !== 1 && drain !== null) await drain;
           // ctx.abort() during the call supersedes its result; the raw
           // reason rejects the caller (same isolate — identity holds).
           if (__abortedCtxs.size !== 0) {
@@ -7962,7 +8131,15 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       }
       if (!globalThis.AbortSignal) {
         globalThis.AbortSignal = class AbortSignal extends EventTarget {
-          constructor() { super(); this.aborted = false; this.reason = undefined; }
+          // The Headers/Blob clone-poisoning brand: V8's structured
+          // clone throws on functions, so a live signal reaches the
+          // RPC lift instead of silently flattening to plain data.
+          constructor() {
+            super();
+            this.aborted = false;
+            this.reason = undefined;
+            this.__celldHost = __rpcNoClone;
+          }
           throwIfAborted() { if (this.aborted) throw this.reason; }
           static abort(reason = new DOMException("This operation was aborted", "AbortError")) {
             const c = new AbortController(); c.abort(reason); return c.signal;

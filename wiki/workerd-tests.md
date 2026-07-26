@@ -327,7 +327,7 @@ small companion/tail modules used exclusively by that suite.
   restoration, redirection, disposal, and failure behavior for RPC stubs and
   DO facets stored in Durable Object storage.
 - [~] `src/workerd/api/tests/js-rpc-test.{wd-test,js}` — broad JS RPC
-  behavior. Vendored verbatim; 25/29 groups pass through the raw-V8 harness:
+  behavior. Vendored verbatim; 27/29 groups pass through the raw-V8 harness:
   entrypoint and DO RPC (class and non-class), error-object fidelity
   (`.remote`, custom props, local stacks), RpcTarget/function stubs over
   same-isolate transports (including the routed DO host channel, whose
@@ -340,12 +340,16 @@ small companion/tail modules used exclusively by that suite.
   entrypoints, abort-driven stub teardown, hung-call rejection via
   pending-op racing, prompt context teardown on stub-free replies), DO
   `ctx.abort`/failed-`blockConcurrencyWhile` breakage visible to
-  same-isolate stub callers, host HTTP types by value
-  (Blob/File, Headers, Request/Response with buffered bodies; signals
-  dropped, live-stream bodies refused loudly), and `waitUntil`. The 4
-  known failures group into live streams/sockets over RPC and Workerd's
-  serialization rejections for class instances/null-prototype objects
-  (needs a value walk the plain-data fast path avoids). See
+  same-isolate stub callers, host HTTP types by value (Blob/File,
+  Headers, Request/Response — buffered bodies as bytes, live-stream
+  bodies as stream handles; signals dropped from Requests), live
+  `ReadableStream`/`WritableStream` over RPC (handles with on-demand
+  pull/write ops, generic disconnect teardown, locked-stream
+  rejection, one-hop round trips), live `AbortSignal` handles, e-order
+  with stream/signal arguments, and `waitUntil`. The 2 known failures
+  group into `connect()` sockets over RPC and Workerd's serialization
+  rejections for class instances/null-prototype objects (needs a value
+  walk the plain-data fast path avoids). See
   [`../tests/workerd/js/js-rpc-cases.md`](../tests/workerd/js/js-rpc-cases.md).
 - [ ] `src/workerd/api/tests/js-rpc-socket-test.wd-test` with
   `js-rpc-test.js` — run the same JS RPC surface across real socket
@@ -566,14 +570,14 @@ Runtime gaps these ports found, in rough value order:
   properties (a property-GET wire op with receiver-side path
   resolution), `ctx.exports`/`ctx.props` loopback service stubs,
   cross-request I/O-context confinement, abortable request contexts
-  (`ctx.abort`), and host HTTP types by value (Blob/File, Headers,
-  Request/Response — signals dropped, live-stream bodies refused) all
-  landed (below); js-rpc-test is vendored at 25/29. What remains, per
-  the js-rpc ledger: stubs across isolate/node boundaries (a stub
-  table only resolves in its origin isolate; the wire needs stub ids
-  plus a reverse-call channel — the routed DO host channel now carries
+  (`ctx.abort`), host HTTP types by value, and live
+  streams/`AbortSignal` handles all landed (below); js-rpc-test is
+  vendored at 27/29. What remains, per the js-rpc ledger: stubs and
+  stream handles across isolate/node boundaries (a stub table only
+  resolves in its origin isolate; the wire needs stub ids plus a
+  reverse-call channel — the routed DO host channel now carries
   markers, valid only when dispatch re-enters the origin isolate),
-  live streams and sockets over RPC, and Workerd's rejection of
+  `connect()` sockets over RPC, and Workerd's rejection of
   non-RpcTarget class instances and null-prototype objects (V8 clones
   both to plain objects; catching them needs a value walk the
   plain-data fast path avoids). js-rpc-socket-test stays unported
@@ -582,6 +586,24 @@ Runtime gaps these ports found, in rough value order:
 
 Landed since this list was written:
 
+- [x] **Streams over RPC + live AbortSignal handles** (js-rpc-test
+  27/29) — a live `ReadableStream`/`WritableStream` crosses RPC as a
+  handle in the caps table: the sender locks the origin behind a
+  bridge stub entry (lifting a locked stream rejects with Workerd's
+  TypeError), and the receiver gets an ordinary stream built with the
+  existing constructors whose pulls/writes are stub ops — one bounded
+  reverse call per chunk, hwm-0 on-demand backpressure, on the same
+  transports stubs support (cross-node stays a loud error). Write
+  errors propagate; failed pulls and teardown of unfinished handles
+  (param disposal, context end/abort — handles ride `__ctxStubs`)
+  produce Workerd's generic disconnect errors. Re-serializing a
+  received stream forwards the original handle, so round trips stay
+  one hop; stream-bearing replies root their callee context and skip
+  the pre-reply waitUntil drain (a returned stream's chunks may be
+  produced by that work). Stream-bodied Request/Response now cross
+  (`__liftBody`'s DataCloneError seam removed). `AbortSignal` carries
+  the `__celldHost` brand and lifts to a live signal handle. Promoted
+  `streams` and `eOrderTest`.
 - [x] **Routed-channel stub markers + stub-visible DO abort**
   (js-rpc-test 23/29) — the routed DO host channel
   (`__rpc_call`/`__dispatchRpc` bytes) lifts stub-able values like the

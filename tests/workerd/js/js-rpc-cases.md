@@ -14,28 +14,23 @@ the runner constructs it), `MyActor`/`ActorNoExtends` are DO namespaces
 routed reentrantly, `twelve` is a json binding. Named `idFromName` actors
 get pre-opened databases; `newUniqueId()` actors cannot be pre-opened.
 
-## Passing (25/29)
+## Passing (27/29)
 
 `actorWithoutExtendsRejectsRpc`, `basicServiceBinding`, `canUseGetPutDelete`,
 `crossContextSharingDoesntWork`, `defaultExportClass`, `disposal`,
-`extendingEntrypointClasses`, `logging`, `loopbackJsRpcTarget`,
-`namedActorBinding`, `portAbortCall`, `promisePipelining`,
-`promisePipeliningProxy`, `proxiedRpcTarget`, `receiveStubOverRpc`,
-`sendServiceStubOverRpc`, `sendStubOverRpc`, `serializeBlob`,
-`serializeHttpTypes`, `serializeRpcPromiseOrProprety`,
-`stubDepthLimitTest`, `testAsyncStackTrace`, `testConstructEntrypoint`,
-`testExceptionProperties`, `waitUntilWorks`.
+`eOrderTest`, `extendingEntrypointClasses`, `logging`,
+`loopbackJsRpcTarget`, `namedActorBinding`, `portAbortCall`,
+`promisePipelining`, `promisePipeliningProxy`, `proxiedRpcTarget`,
+`receiveStubOverRpc`, `sendServiceStubOverRpc`, `sendStubOverRpc`,
+`serializeBlob`, `serializeHttpTypes`, `serializeRpcPromiseOrProprety`,
+`streams`, `stubDepthLimitTest`, `testAsyncStackTrace`,
+`testConstructEntrypoint`, `testExceptionProperties`, `waitUntilWorks`.
 
-## Known failures (4/29), by missing capability
+## Known failures (2/29), by missing capability
 
-Live streams / sockets over RPC:
+Sockets over RPC:
 
-- [ ] `streams` — live `ReadableStream`/`WritableStream` values crossing
-  RPC with incremental pumping; the client-side clone failure leaves the
-  paired reader pending, so the group stalls instead of rejecting.
 - [ ] `connectBinding` — `connect()` sockets on service bindings.
-- [ ] `eOrderTest` — live `AbortSignal`/`ReadableStream` as extra
-  stub-call arguments fail the clone.
 
 Entrypoint property surface:
 
@@ -61,21 +56,50 @@ Entrypoint property surface:
 - Host HTTP types cross by value, as Workerd serializes them: `Headers`
   as its flattened entry list (`set-cookie` kept split), `Blob`/`File`
   as bytes + type (+ name/lastModified), `Request` as url/method/
-  headers/redirect/cf plus its buffered body bytes — never the signal;
-  the receiver revives a fresh non-aborted one — and `Response` as
-  status/statusText (reason phrase filled from the status like the
-  service-binding wrapper)/headers/cf/body. Markers alias the sender's
-  live buffers; the clone is the one wire copy, and revival adopts the
-  decoded bytes without another (`__adoptBody`, `__reviveBlob`). A
-  Request/Response whose body is a live stream throws DataCloneError
-  ("does not support serialization yet") instead of silently dropping
-  the body. These classes are plain-JS here, so V8's clone would
-  silently flatten them; like RpcTarget they carry an enumerable
+  headers/redirect/cf plus its body — never the signal; the receiver
+  revives a fresh non-aborted one — and `Response` as status/statusText
+  (reason phrase filled from the status like the service-binding
+  wrapper)/headers/cf/body. A buffered body crosses as its bytes:
+  markers alias the sender's live buffers, the clone is the one wire
+  copy, and revival adopts the decoded bytes without another
+  (`__adoptBody`, `__reviveBlob`). A body that is still a live stream
+  crosses as a stream handle (below) and revives as a stream-bodied
+  Request/Response. These classes are plain-JS here, so V8's clone
+  would silently flatten them; like RpcTarget they carry an enumerable
   function-valued brand (`__celldHost`, hidden from the stamped
   inspect output) that forces the clone to throw and reach the lift.
-  Host markers carry no isolate token — they are pure data and revive
-  on any transport that lifts (cross-script `__svc_rpc` still refuses,
-  as before).
+  Bytes-only host markers carry no isolate token — they are pure data
+  and revive on any transport that lifts (cross-script `__svc_rpc`
+  still refuses, as before).
+- Live streams cross as handles in the caps table. The sender locks
+  the origin at lift (reader/writer acquired; lifting an
+  already-locked stream rejects with Workerd's TypeError and leaves
+  the stream usable) behind a bridge stub entry; the receiver's
+  endpoint is an ordinary `ReadableStream`/`WritableStream` built with
+  the existing constructors, whose pulls/writes are stub ops against
+  the bridge — one bounded reverse call per chunk, the clone being the
+  one wire copy, on the same transports stubs support (same-isolate
+  and routed same-process; cross-node bytes revive as streams that
+  error loudly on first use). Backpressure is the op in flight (hwm 0
+  readable pulls on demand; the writable carries one chunk per op, so
+  a sink error stops the sender after exactly one write). Write errors
+  propagate as real errors; a failed pull errors the receiver with
+  Workerd's generic "ReadableStream received over RPC disconnected
+  prematurely.", and teardown of an unfinished received writable
+  (remote abort, param disposal, context end/abort — stream handles
+  ride `__ctxStubs` like stubs) aborts the origin with Workerd's
+  generic disconnect error, "endeded" typo and all; reasons do not
+  propagate, matching Workerd's TODOs. Re-serializing a received,
+  untouched stream forwards the original handle (the reference moves,
+  like a stub), so a round trip stays one hop. A stream in a reply is
+  a capability: it roots the callee context, and `__entrypointOp` no
+  longer awaits the drained waitUntil work before a tag-1 reply — a
+  returned stream's chunks may be produced by that very work, which
+  cannot finish until the caller pulls.
+- A live `AbortSignal` lifts to a signal handle (`AbortSignal` carries
+  the `__celldHost` brand now, so it can never silently flatten): the
+  receiver mints a fresh signal wired to the sender's via a listener
+  (same isolate); foreign bytes revive a snapshot of the aborted flag.
 - Errors cross every path (owned fast path, `__rpc_call`, `__svc_rpc`,
   cross-node bytes) as real Error objects: V8 serializes the Error, own
   properties and a non-standard `name` ride beside it, the receiver gets
@@ -168,5 +192,6 @@ Entrypoint property surface:
   `__cell.objectEntrypoints`.
 - Reserved marker keys inside RPC payloads: `__celld$stub`,
   `__celld$svc`, `__celld$do`, `__celld$disp`, `__celld$hdr`,
-  `__celld$blob`, `__celld$req`, `__celld$res` (and `__celldRpcTarget`
-  on RpcTarget instances, `__celldHost` on Headers/Blob instances).
+  `__celld$blob`, `__celld$req`, `__celld$res`, `__celld$rs`,
+  `__celld$ws`, `__celld$sig` (and `__celldRpcTarget` on RpcTarget
+  instances, `__celldHost` on Headers/Blob/AbortSignal instances).
