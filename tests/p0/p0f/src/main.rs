@@ -26,6 +26,15 @@ const TTL: Ms = 1000;
 /// replication lag: a truth write is durable this long after commit intent.
 /// Crash of the writer inside the window loses the write — the RPO window.
 const REPL_LAG: Ms = 150;
+/// The wake entry is NOT written atomically with the arm commit. In the
+/// runtime it is written by the eviction sweep's reconcile pass, over
+/// RESIDENT cells only, "within one sweep tick of the commit" (wake.rs).
+/// Modelling that window as zero-width made fail-closed hibernation
+/// decorative: the entry the gate guarantees already existed before any cell
+/// could hibernate, so removing the gate cost nothing and the no_fail_closed
+/// sabotage produced no violation at 20k seeds
+/// (wiki/test-vacuity-2026-07-25.md).
+const SWEEP_LAG: Ms = 400;
 /// how residency over an armed alarm most recently ended (I7 origin check)
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[allow(dead_code)] // Fence kept for trace clarity in End debug output
@@ -134,6 +143,10 @@ struct Sim {
     partitioned: Vec<bool>,
     down_until: Vec<Option<Ms>>,
     pending_truth: Vec<PendingTruth>,
+    /// entry writes owed by the reconcile sweep: (attempt_at, gen, due)
+    pending_entries: Vec<(Ms, Gen, Ms)>,
+    /// I7 duration bound: when the armed alarm first went uncovered
+    uncovered_since: Option<Ms>,
     /// waker-side lease observation memory per node: (etag, first seen)
     waker_seen: Vec<Option<(Etag, Ms)>>,
     next_gen: Gen,
@@ -185,6 +198,8 @@ impl Sim {
             partitioned: vec![false; nodes],
             down_until: vec![None; nodes],
             pending_truth: vec![],
+            pending_entries: vec![],
+            uncovered_since: None,
             waker_seen: vec![None; nodes],
             next_gen: 1,
             gens: BTreeMap::new(),
@@ -533,6 +548,35 @@ impl Sim {
         Ok(())
     }
 
+    /// The reconcile sweep. Mirrors the runtime: it runs over cells that are
+    /// RESIDENT on this node, and a dropped write is retried on the next
+    /// tick rather than abandoned. A cell that hibernates before its entry
+    /// lands is exactly the case fail-closed hibernation exists to refuse.
+    fn run_entry_sweep(&mut self) {
+        let now = self.now;
+        let mut due: Vec<(Ms, Gen, Ms)> = vec![];
+        self.pending_entries.retain(|e| {
+            if e.0 <= now { due.push(*e); false } else { true }
+        });
+        for (_, gen, entry_due) in due {
+            // only the resident owner reconciles, and only while the alarm is
+            // still the committed truth
+            let holder = self.cells.iter().enumerate().position(|(i, c)| {
+                self.up(i) && matches!(c.state, State::Owned { .. }) && c.resident
+                    && c.alarm.map(|a| a.gen == gen).unwrap_or(false)
+            });
+            let still_truth = self.bucket.truth.map(|(g, _)| g == gen).unwrap_or(false);
+            if !still_truth { continue; }
+            let Some(n) = holder else { continue };
+            if self.partitioned[n] || self.rng.gen_bool(0.06) {
+                self.pending_entries.push((now + SWEEP_LAG, gen, entry_due)); // retry
+                continue;
+            }
+            self.bucket.wake_entries.insert(gen, entry_due);
+            self.gens.entry(gen).or_default().entry_ever = true;
+        }
+    }
+
     fn commit_pending_truth(&mut self) {
         let now = self.now;
         let mut i = 0;
@@ -551,8 +595,15 @@ impl Sim {
                     TruthWrite::Arm { gen, due } => {
                         self.bucket.truth = Some((gen, due));
                         if !cfg!(feature = "no_entry_with_truth") {
-                            self.bucket.wake_entries.insert(gen, due);
-                            self.gens.entry(gen).or_default().entry_ever = true;
+                            if cfg!(feature = "sweep_lag") {
+                                // faithful: the owner's next reconcile sweep
+                                // writes it, over resident cells only
+                                self.pending_entries.push((now + SWEEP_LAG, gen, due));
+                            } else {
+                                // legacy zero-width model — see the header
+                                self.bucket.wake_entries.insert(gen, due);
+                                self.gens.entry(gen).or_default().entry_ever = true;
+                            }
                         }
                         self.gens.entry(gen).or_default().durable = true;
                     }
@@ -691,21 +742,46 @@ impl Sim {
             }
         }
         if worst > self.max_overshoot { self.max_overshoot = worst; }
-        // I7
-        if let Some((gen, _)) = self.bucket.truth {
-            let covered = self.alarm_held(gen)
-                || self.bucket.wake_entries.contains_key(&gen);
-            if !covered {
-                let g = self.gens.entry(gen).or_default();
-                match g.last_end {
-                    Some(End::Crash) if !g.entry_ever => { /* declared window */ }
-                    _ => {
+        // I7, as a duration bound. A momentary gap is legitimate: the sweep
+        // writes the entry a tick after the arm commits, and a fenced owner's
+        // successor is uncovered until it restores. The design property is
+        // that no gap OUTLIVES RECOVERY. Asserting the instantaneous form
+        // required a crash exemption broad enough to launder real losses, and
+        // was only satisfiable at all because the entry used to appear
+        // atomically with the arm (wiki/test-vacuity-2026-07-25.md).
+        match self.bucket.truth {
+            Some((gen, _)) => {
+                let covered = self.alarm_held(gen)
+                    || self.bucket.wake_entries.contains_key(&gen);
+                if covered {
+                    self.uncovered_since = None;
+                } else {
+                    let since = *self.uncovered_since.get_or_insert(self.now);
+                    // The one declared window: the owner died before its first
+                    // reconcile sweep could write the entry, so the arm never
+                    // had a chance to become discoverable. Narrow on purpose —
+                    // it asks WHEN the owner died relative to the arm, which
+                    // the old exemption did not, and so it cannot excuse a
+                    // cell that lived for sweeps with a durable arm and no
+                    // entry. That is the state fail-closed hibernation exists
+                    // to refuse, and it is what gives no_fail_closed teeth.
+                    let g = self.gens.get(&gen).cloned().unwrap_or_default();
+                    let died_before_first_sweep = !g.entry_ever
+                        && g.last_end.is_some()
+                        && g.end_at.saturating_sub(g.armed_at) <= SWEEP_LAG + REPL_LAG;
+                    if died_before_first_sweep {
+                        self.crash_orphans += 1;
+                        self.uncovered_since = None;
+                    } else if self.now.saturating_sub(since) > 2 * TTL {
+                        let g = self.gens.entry(gen).or_default();
                         return Err(format!(
-                            "I7 VIOLATED: armed alarm {} uncovered (entry_ever={}, end={:?})",
-                            gen, g.entry_ever, g.last_end));
+                            "I7 VIOLATED: armed alarm {} uncovered for {}ms \
+                             (entry_ever={}, end={:?})",
+                            gen, self.now - since, g.entry_ever, g.last_end));
                     }
                 }
             }
+            None => self.uncovered_since = None,
         }
         Ok(())
     }
@@ -718,6 +794,7 @@ impl Sim {
             if s > self.max_abs_skew { self.max_abs_skew = s; }
         }
         self.commit_pending_truth();
+        self.run_entry_sweep();
         self.advance_presence();
 
         if !self.calm {

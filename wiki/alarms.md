@@ -61,13 +61,27 @@ against per-cell truth. A missing hint means a late alarm, and hints
 can only be missing inside the same window where the alarm data itself
 has not replicated: wake hints inherit the fleet's RPO.
 
-- **Entries commit with truth replication.** Every committed
-  `next_alarm_ms` change mirrors to the wake bucket within one sweep
-  tick, read from the lock-free mirror (`publish_alarm` semantics) —
-  zero hot-path reads. Arm-durable implies entry-exists. (Sim finding:
-  hibernate-only entries leave a self-fenced owner's alarm uncovered.)
-  Entry schema is `due_ms` only; retry state is truth-side. Failed PUTs
-  retry — late, never silently absent.
+- **Entries follow truth within one sweep tick.** Every committed
+  `next_alarm_ms` change mirrors to the wake bucket on the eviction
+  sweep, read from the lock-free mirror (`publish_alarm` semantics) —
+  zero hot-path reads. Entry schema is `due_ms` only; retry state is
+  truth-side. Failed PUTs retry — late, never silently absent. (Sim
+  finding: hibernate-only entries leave a self-fenced owner's alarm
+  uncovered, which is why the sweep mirrors proactively rather than only
+  at hibernation.)
+
+  **This is weaker than "arm-durable implies entry-exists", which this
+  page claimed until 2026-07-25.** `reconcile()` iterates the registry,
+  so it writes entries for *resident* cells only. An owner that dies or
+  is fenced between the arm commit and its next sweep leaves a durable
+  armed alarm with no entry, and nothing will ever write one — every
+  recovery path (waker, boot scan) discovers work by LISTing entries, so
+  the alarm fires only if a request later activates the cell. The gap
+  was invisible because the simulator modelled the entry write as
+  atomic with the arm; `--features sweep_lag` reproduces it. Open:
+  triggering a reconcile on arm shrinks the window to a PUT latency,
+  comparable to the declared RPO window. See
+  [test-vacuity-2026-07-25](test-vacuity-2026-07-25.md).
 - **Replica-verified fail-closed eviction.** The sweep hibernates an
   alarm-bearing cell past the stay-resident threshold only after the
   wake-entry PUT succeeds and the replica txid is verified, and

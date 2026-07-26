@@ -42,7 +42,9 @@ Three redundancies hide it, in order of importance:
 
 Until a realistic sweep lag exists in the model, one of the four named
 mechanisms in the simulator's own header is asserted by nothing. This is
-the most important open item in the repo.
+the most important open item in the repo. **Update, same day:** the sweep
+lag now exists behind `--features sweep_lag`, and modelling it exposed a
+real hole in alarm discovery — see the section below.
 
 ## Model and runtime disagree about ownership
 
@@ -192,6 +194,60 @@ own verification had missed, which is the argument for the gate. And the
 tighter formulation the audit recommends — `|skew[arming]| +
 |skew[firing]|` captured at the moment of the fire, rather than a
 whole-seed maximum — remains the right check and is still open.
+
+## What the faithful model found: a real hole in alarm discovery
+
+Making the simulator honest about entry timing did more than give the
+gate teeth — it exposed a genuine gap in the shipped runtime.
+
+The old model inserted the wake entry in the same statement that
+committed the arm. The runtime does not: `reconcile()` writes entries on
+the 5 s eviction sweep, **iterating the registry — resident cells only**.
+Model that (`--features sweep_lag`) and the *correct* build violates I7,
+repeatedly, with `entry_ever=false`.
+
+The scenario is not a transient window. An owner arms an alarm; the
+truth replicates; the owner crashes or is fenced **before its next sweep
+tick**. The cell now has a durable armed alarm and no wake entry. Nothing
+will ever write one, because the only code that writes entries runs over
+cells that are resident on the writing node, and this cell is resident
+nowhere. Discovery is entry-driven — the waker LISTs entries, the boot
+scan LISTs entries — so the alarm is invisible to every recovery path and
+fires only if a request happens to activate the cell.
+
+This is the fence-orphan class that [alarms](alarms.md) records as
+*fixed*, by the decision "entries commit WITH truth replication". The
+implementation does not achieve that. It writes the entry within one
+sweep tick of the commit, which is a different and weaker property, and
+the zero-width model is why no test ever noticed the difference.
+
+Three ways out, none free:
+
+1. **PUT the entry when the alarm is armed**, synchronously with
+   `setAlarm`. Achieves the stated design property and closes the hole
+   completely. Costs a bucket write on the request path — which
+   `wake.rs` explicitly set out to avoid ("the flusher never touches the
+   request path") — and a Class A op per arm.
+2. **Trigger a reconcile immediately on arm** instead of waiting for the
+   next tick. The write still happens on the sweep task, off the request
+   path, but the window shrinks from ~5 s to the PUT latency, which is
+   the same order as the already-declared replication window. Does not
+   eliminate the hole; makes it comparable to RPO.
+3. **Declare it.** State plainly that an alarm armed within one sweep
+   tick of its owner's death is discoverable only by a request. This is
+   the honest version of the status quo, and it is a larger and
+   differently-caused window than the RPO divergence currently declared.
+
+Recommendation: (2), and update [alarms](alarms.md) to describe what the
+code does rather than what the decision intended. (1) is the only
+complete fix, and worth it only if alarms must survive owner death with
+the same guarantee as committed state.
+
+The faithful model ships behind `--features sweep_lag` rather than as
+the default, so the gate stays green and the demonstration is
+reproducible: `cargo run --release --features sweep_lag -- 3000 5 300`.
+It is deliberately **not** wired into the teeth list — it is a known
+failure documenting an open bug, not a check that must pass.
 
 ## The rule this produces
 

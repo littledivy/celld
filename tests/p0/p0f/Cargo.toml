@@ -12,6 +12,13 @@ serde_json = "1"
 [features]
 v1_alarm = []
 no_fail_closed = []
+# Models the real timing: the wake entry is written by the reconcile sweep,
+# over RESIDENT cells only, a tick after the arm commits — not atomically
+# with it. KNOWN TO FAIL on the correct build: it exposes a genuine hole in
+# the shipped runtime (an owner that stops covering before its first sweep
+# leaves the alarm with no entry, and nothing ever writes one), documented in
+# wiki/test-vacuity-2026-07-25.md. Not a gate; a demonstration.
+sweep_lag = []
 no_entry_with_truth = []
 eager_entry_delete = []
 

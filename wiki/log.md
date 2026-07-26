@@ -3459,3 +3459,26 @@
   readableStreamCancelReads and readableStreamReleaseLock. streams-js
   is 53/59 (was 36/59); the six left are default-stream details listed
   in the ledger.
+- 2026-07-25 (Faithful sweep model) ry: "let's work on your next
+  worry" — the fail-closed hibernation gate being asserted by nothing.
+  Modelled the real entry timing in p0f: the wake entry is written by
+  the reconcile sweep over RESIDENT cells a tick after the arm commits,
+  not atomically with it, and I7 became a duration bound (uncovered
+  continuously past 2x TTL) instead of an instantaneous check needing a
+  crash exemption broad enough to launder real losses. The faithful
+  model immediately failed on the CORRECT build, and the failure is
+  real: an owner that dies or is fenced before its first sweep leaves a
+  durable armed alarm with no entry, and nothing ever writes one,
+  because the only code that writes entries iterates resident cells.
+  Discovery is entry-driven, so that alarm is invisible to the waker and
+  the boot scan and fires only if a request activates the cell. This is
+  the fence-orphan class alarms.md recorded as FIXED by "entries commit
+  with truth replication" — the implementation never achieved that
+  property, and the zero-width model is why nothing noticed. alarms.md
+  corrected to describe the code. The faithful model ships behind
+  --features sweep_lag (not in the teeth list, not a gate) so the
+  default stays green and the demonstration is reproducible; recommended
+  fix is to trigger a reconcile on arm, shrinking the window to a PUT
+  latency, with a synchronous arm-time PUT as the only complete fix.
+  no_fail_closed still has no teeth in the default model and now has an
+  understood reason rather than a guess.
