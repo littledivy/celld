@@ -223,8 +223,10 @@ class WritableStream {
       const hwm = queuingStrategy.highWaterMark;
       if (hwm !== undefined) {
         const n = Number(hwm);
+        // Workerd throws TypeError here, not the spec's
+        // RangeError.
         if (Number.isNaN(n) || n < 0)
-          throw new RangeError(
+          throw new TypeError(
             'highWaterMark must be non-negative');
         this._hwm = n;
       }

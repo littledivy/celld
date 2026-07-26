@@ -122,6 +122,31 @@ work described in [[service-bindings]].
   operator` synchronously, and `jsStreamsObjectsNotConstructable`
   forced a brand check on `ReadableStreamDefaultController`, matching
   the writable controller's.
+- [x] **Default-stream details** (the final six groups; streams-js is
+  59/59). `asyncIteratorGc`: `values(options)` exists and is the same
+  function object as `@@asyncIterator`, with `preventCancel` honored.
+  `highWaterMarkValidated`: an invalid `highWaterMark` throws TypeError
+  on both stream constructors — Workerd's deviation from the spec's
+  RangeError. `newReadableStreamSyncAlgorithmErrorsHandled`: a sync
+  `start()` throw becomes a start rejection and errors the stream
+  instead of escaping the constructor (the writable and byte
+  controllers already did this). `queuingStrategies`:
+  `ByteLengthQueuingStrategy.size` optional-chains, so
+  `size(undefined)` returns undefined rather than throwing.
+  `sizeAlgorithmCalled`: a source with no `start()` is started
+  synchronously — the third controller to adopt the Workerd deviation
+  the writable sink and byte controller already carry — so a strategy
+  `size()` runs before the constructor returns; a non-number `size()`
+  result (e.g. an async size returning a promise) errors the stream
+  with Workerd's `The value cannot be converted because it is not an
+  integer.`. `readableStreamDefaultTee`: tee's cancel machinery
+  returned a promise that resolved only when *both* branches had
+  cancelled (spec tee), so `await reader1.cancel()` hung forever —
+  Workerd settles each branch's cancel immediately and cancels the
+  source with the composite reason once both are cancelled, and tee is
+  now built that way. Tee branches of a byte stream are byte streams
+  (BYOB reads work); byte enqueue transfers the chunk's buffer, so the
+  first branch enqueues a copy when both branches are live.
 - [x] **Walking `globalThis` could kill the actor.** `for (const k in
   globalThis) new globalThis[k]()` reached `__actor_abort` and terminated
   execution — and, once that was fixed, tripped over internals holding
@@ -139,24 +164,10 @@ work described in [[service-bindings]].
 
 `transform-streams-test` (15 groups): all 15 pass.
 
-`streams-js-test` (59 groups, 6 still failing), all default-stream details:
-
-- [~] `asyncIteratorGc` — `values()` is missing (only
-  `Symbol.asyncIterator` exists).
-- [~] `highWaterMarkValidated` — an invalid `highWaterMark` throws
-  RangeError; Workerd throws TypeError.
-- [~] `newReadableStreamSyncAlgorithmErrorsHandled` — a sync `start()`
-  throw escapes the ReadableStream constructor instead of erroring the
-  stream (the writable and byte controllers already capture it).
-- [~] `queuingStrategies` — `ByteLengthQueuingStrategy.size(undefined)`
-  throws instead of returning undefined.
-- [~] `readableStreamDefaultTee` — tee stalls rather than failing.
-- [~] `sizeAlgorithmCalled` — pull is not called synchronously when the
-  source has no `start()`, and a promise-valued `size()` must reject
-  with Workerd's not-an-integer message.
+`streams-js-test` (59 groups): all 59 pass.
 
 The passing groups are still protected: the harness fails if a listed failure
-starts passing, so landing byte streams forces this ledger to be updated.
+starts passing, so any regression trips the ledger.
 
 ## Performance
 
@@ -191,6 +202,13 @@ streams, so the shared prototype paths carry no byte branches. The only
 shared-code changes are constructor-time (brand argument, hwm defaulting,
 the `type: 'bytes'` dispatch in the existing type check) plus pipeTo's
 destination validation.
+
+The default-stream fixes add no per-read or per-enqueue work: the
+non-number size check sits inside the existing `_sizeFn` branch (a
+stream with no strategy size never reaches it), `values()` and the tee
+rebuild only run when called, hwm validation changed an error type
+only, and the start-less-source path replaced a queued microtask with
+a synchronous call.
 
 `cargo test -p celld isolate_load_cost -- --ignored --nocapture` is the
 measurement, kept in-tree so the next addition to the prelude has a number to

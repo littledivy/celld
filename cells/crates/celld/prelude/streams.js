@@ -44,6 +44,15 @@ class ReadableStreamDefaultController {
     if (this.#stream._sizeFn) {
       try { size = this.#stream._sizeFn(chunk); }
       catch (e) { this.error(e); throw e; }
+      // Workerd's message for a non-number size —
+      // e.g. an async size() returning a promise.
+      if (typeof size !== 'number') {
+        const err = new TypeError(
+          "The value cannot be converted because " +
+          "it is not an integer.");
+        this.error(err);
+        throw err;
+      }
       if (!Number.isFinite(size) || size < 0) {
         const err = new RangeError(
           "invalid strategy size: " + size);
@@ -226,8 +235,10 @@ class ReadableStream {
       const h = queuingStrategy.highWaterMark;
       if (h !== undefined) {
         const n = Number(h);
+        // Workerd throws TypeError here, not the spec's
+        // RangeError.
         if (Number.isNaN(n) || n < 0)
-          throw new RangeError(
+          throw new TypeError(
             'highWaterMark must be non-negative');
         hwm = n;
       }
@@ -278,9 +289,24 @@ class ReadableStream {
     this._controller =
       new ReadableStreamDefaultController(
         _rsc_brand, this);
-    const startResult = this._startFn
-      ? this._startFn.call(this._source, this._controller)
-      : undefined;
+    if (!this._startFn) {
+      // Workerd starts a source with no start()
+      // synchronously (mirrors the byte controller and
+      // the writable's sink), so a strategy size() runs
+      // before the constructor returns.
+      this._started = true;
+      this._maybePull();
+      return;
+    }
+    // A sync start() throw must error the stream, not
+    // escape the constructor.
+    let startResult;
+    try {
+      startResult =
+        this._startFn.call(this._source, this._controller);
+    } catch (e) {
+      startResult = Promise.reject(e);
+    }
     Promise.resolve(startResult).then(
       () => {
         this._started = true;
@@ -420,75 +446,62 @@ class ReadableStream {
   }
 
   tee(cloneForBranch2 = false) {
+    // Branches of a byte stream are byte streams, so
+    // they support BYOB reads; the source is still read
+    // through a default reader (coalesced chunks).
+    const isBytes = this._byteCtl !== undefined;
     const reader = this.getReader();
     let closed = false;
     let canceled1 = false, canceled2 = false;
     let reason1, reason2;
-    let cancelResolve;
+    let reading = false;
 
-    let cancelReject1, cancelReject2;
-    const branch1 = new ReadableStream({
-      pull: (c) => pullAlgorithm(c, 0),
-      cancel: (reason) => {
-        canceled1 = true;
-        reason1 = reason;
-        if (canceled2) {
-          const composite = [reason1, reason2];
-          const p = reader.cancel(composite);
-          if (cancelResolve) cancelResolve(p);
-          return p;
-        }
-        return new Promise((res, rej) => {
-          cancelResolve = res;
-          cancelReject1 = rej;
-        });
-      }
-    });
-    const branch2 = new ReadableStream({
-      pull: (c) => pullAlgorithm(c, 1),
-      cancel: (reason) => {
-        canceled2 = true;
-        reason2 = reason;
-        if (canceled1) {
-          const composite = [reason1, reason2];
-          const p = reader.cancel(composite);
-          if (cancelResolve) cancelResolve(p);
-          return p;
-        }
-        return new Promise((res, rej) => {
-          cancelResolve = res;
-          cancelReject2 = rej;
-        });
-      }
-    });
-
+    // Workerd deviation from spec tee: a branch's cancel
+    // settles immediately rather than waiting for the
+    // other branch; the source is cancelled (with the
+    // composite reason) once both have cancelled.
+    const makeBranch = (first) => {
+      const src = {
+        pull: pullAlgorithm,
+        cancel: (reason) => {
+          if (first) { canceled1 = true; reason1 = reason; }
+          else { canceled2 = true; reason2 = reason; }
+          if (canceled1 && canceled2)
+            return reader.cancel([reason1, reason2]);
+        },
+      };
+      if (isBytes) src.type = 'bytes';
+      return new ReadableStream(src);
+    };
+    const branch1 = makeBranch(true);
+    const branch2 = makeBranch(false);
     const controllers = [
       branch1._controller,
       branch2._controller,
     ];
-    let reading = false;
 
-    function pullAlgorithm(_c, branch) {
+    function pullAlgorithm() {
       if (reading || closed) return Promise.resolve();
       reading = true;
       return reader.read().then(
         ({ value, done }) => {
           reading = false;
-          if (done && !closed) {
+          if (done) {
+            if (closed) return;
             closed = true;
             if (!canceled1) controllers[0].close();
             if (!canceled2) controllers[1].close();
-            if (cancelResolve) cancelResolve();
             return;
           }
-          if (done) return;
+          // Byte enqueue transfers the chunk's buffer,
+          // so when both branches are live the first
+          // gets a copy.
           if (!canceled1)
-            controllers[0].enqueue(value);
-          if (!canceled2) {
-            const v2 = cloneForBranch2
-              ? structuredClone(value) : value;
-            controllers[1].enqueue(v2);
-          }
+            controllers[0].enqueue(isBytes && !canceled2
+              ? new Uint8Array(value) : value);
+          if (!canceled2)
+            controllers[1].enqueue(cloneForBranch2
+              ? structuredClone(value) : value);
         },
         (e) => {
           reading = false;
@@ -673,7 +686,9 @@ class ReadableStream {
     return transform.readable;
   }
 
-  async *[Symbol.asyncIterator]() {
+  async *values(options) {
+    const preventCancel =
+      !!(options && options.preventCancel);
     const reader = this.getReader();
     let drained = false;
     try {
@@ -691,13 +706,18 @@ class ReadableStream {
       // upstream source. Cancel is a no-op once the
       // stream's `done` has been observed, so we
       // skip it on natural drain.
-      if (!drained) {
+      if (!drained && !preventCancel) {
         try { await reader.cancel(); } catch { /* swallow — cancel errors don't block release */ }
       }
       reader.releaseLock();
     }
   }
 }
+
+// Spec: @@asyncIterator is the same function object as
+// values().
+ReadableStream.prototype[Symbol.asyncIterator] =
+  ReadableStream.prototype.values;
 
 ReadableStream.from = function(asyncIterable) {
   let iterator, nextMethod, isAsync;
@@ -792,7 +812,9 @@ class ByteLengthQueuingStrategy {
   constructor({ highWaterMark }) {
     this.highWaterMark = highWaterMark;
   }
-  size(chunk) { return chunk.byteLength; }
+  // Optional chain: size(undefined) returns undefined
+  // rather than throwing (Workerd behavior).
+  size(chunk) { return chunk?.byteLength; }
 }
 
 globalThis.ReadableStream = ReadableStream;

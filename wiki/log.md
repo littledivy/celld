@@ -3482,3 +3482,30 @@
   latency, with a synchronous arm-time PUT as the only complete fix.
   no_fail_closed still has no teeth in the default model and now has an
   understood reason rather than a guess.
+- 2026-07-25 (default-stream details) ry: clear the final six
+  streams-js known failures; the suite is 59/59 and the ledger is
+  empty. values(options) exists and is the same function object as
+  @@asyncIterator, with preventCancel honored (asyncIteratorGc). An
+  invalid highWaterMark throws TypeError on both stream constructors,
+  Workerd's deviation from the spec's RangeError
+  (highWaterMarkValidated). A sync start() throw becomes a start
+  rejection and errors the stream instead of escaping the constructor
+  (newReadableStreamSyncAlgorithmErrorsHandled), mirroring the
+  writable and byte controllers. ByteLengthQueuingStrategy.size
+  optional-chains, so size(undefined) returns undefined
+  (queuingStrategies). A default source with no start() starts
+  synchronously — the third controller to adopt that Workerd deviation
+  — so a strategy size() runs before the constructor returns, and a
+  non-number size() result errors the stream with Workerd's
+  not-an-integer message (sizeAlgorithmCalled). tee was rebuilt: the
+  old cancel machinery returned a promise that resolved only when both
+  branches had cancelled (spec semantics), so `await
+  reader1.cancel()` hung forever; Workerd settles each branch's cancel
+  immediately and cancels the source with the composite reason once
+  both are cancelled. Tee branches of a byte stream are byte streams
+  now, so BYOB reads on a teed byte stream work; byte enqueue
+  transfers the chunk's buffer, so the first branch enqueues a copy
+  when both branches are live (readableStreamDefaultTee). No per-read
+  or per-enqueue work added: the size check sits inside the existing
+  _sizeFn branch, values/tee only run when called, and the start-less
+  path replaced a queued microtask with a synchronous call.

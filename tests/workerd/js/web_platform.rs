@@ -431,23 +431,12 @@ fn workerd_streams_js_suite_runs_through_raw_v8() {
     check_suite(&results, STREAMS_JS_KNOWN_FAILURES);
 }
 
-/// The BYOB/byte-stream cluster landed (17 groups; see `streams-cases.md`),
-/// as did the WritableStream abort/close cluster before it. What is left is
-/// default-stream details: `values()` on the async-iterator path
-/// (`asyncIteratorGc`), TypeError-vs-RangeError on an invalid
-/// `highWaterMark`, a sync start() throw escaping the constructor, a
-/// `ByteLengthQueuingStrategy.size` that throws on undefined, a pull that
-/// is not called synchronously when there is no start() (`sizeAlgorithmCalled`,
-/// which also wants a specific message for a promise-valued size), and a
-/// tee() that stalls rather than failing.
-const STREAMS_JS_KNOWN_FAILURES: &[&str] = &[
-    "asyncIteratorGc",
-    "highWaterMarkValidated",
-    "newReadableStreamSyncAlgorithmErrorsHandled",
-    "queuingStrategies",
-    "readableStreamDefaultTee",
-    "sizeAlgorithmCalled",
-];
+/// All 59 groups pass. The last cluster was default-stream details:
+/// `values()`, TypeError on an invalid `highWaterMark`, sync start()
+/// throws, `ByteLengthQueuingStrategy.size(undefined)`, sync pull for a
+/// start-less source, and a tee() rebuilt on Workerd's cancel semantics
+/// (with byte-stream branches). See `streams-cases.md`.
+const STREAMS_JS_KNOWN_FAILURES: &[&str] = &[];
 
 #[test]
 #[ignore = "hangs: see request-signal-cases.md"]

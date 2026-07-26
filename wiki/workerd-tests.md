@@ -484,12 +484,6 @@ Harness capabilities, built as suites demanded them:
 
 Runtime gaps these ports found, in rough value order:
 
-- [ ] **Default-stream details** — the 6 `streams-js-test` groups still
-  failing: `values()` on the async-iterator path, TypeError vs RangeError on
-  an invalid `highWaterMark`, a sync `start()` throw escaping the
-  `ReadableStream` constructor, `ByteLengthQueuingStrategy.size(undefined)`,
-  synchronous pull for a start-less source, and `tee` (which stalls rather
-  than failing).
 - [ ] **WHATWG legacy decoders** — windows-1252, Big5, GBK/GB18030,
   ISO-2022-JP, x-user-defined, IBM866. 15 `encoding-test` groups. Each carries
   an index table; worth scoping against real bundles first, since
@@ -508,6 +502,20 @@ Runtime gaps these ports found, in rough value order:
 
 Landed since this list was written:
 
+- [x] **Default-stream details** — the final 6 `streams-js-test` groups;
+  streams-js is 59/59. `values(options)` (same function object as
+  `@@asyncIterator`, `preventCancel` honored), TypeError on an invalid
+  `highWaterMark` (Workerd's deviation from the spec's RangeError), a
+  sync `start()` throw errors the stream instead of escaping the
+  constructor, `ByteLengthQueuingStrategy.size(undefined)` returns
+  undefined, a start-less source starts synchronously (the third
+  controller to adopt that Workerd deviation), a non-number strategy
+  `size()` result errors with Workerd's not-an-integer message, and
+  `tee` was rebuilt on Workerd's cancel semantics — each branch's
+  cancel settles immediately, the source is cancelled once both
+  branches cancel — with byte-stream branches so BYOB reads on a teed
+  byte stream work. All constructor-/call-time; no per-read or
+  per-enqueue work added ([[streams-cases]]).
 - [x] **BYOB / byte streams** — `type: 'bytes'` sources get a real
   `ReadableByteStreamController` (byte-length accounting, hwm default 0,
   `byobRequest` respond/respondWithNewView, `autoAllocateChunkSize`,
@@ -518,8 +526,8 @@ Landed since this list was written:
   touches byte streams pays nothing. 17 `streams-js-test` groups — the 11
   byte/BYOB groups plus the six blocked only by their byte sub-cases,
   including `readableStreamCancelReads` and `readableStreamReleaseLock`.
-  streams-js is 53/59 passing (was 36/59); what is left is the
-  default-stream detail list above ([[streams-cases]]).
+  streams-js was 53/59 passing after this (was 36/59); the
+  default-stream entry above finished it ([[streams-cases]]).
 - [x] **WritableStream abort/close semantics** — the old writable errored
   eagerly on abort; rebuilt as the spec state machine (`erroring` state,
   in-flight write/close tracking, pending abort request), so abort waits
