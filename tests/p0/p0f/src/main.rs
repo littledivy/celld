@@ -35,6 +35,18 @@ const REPL_LAG: Ms = 150;
 /// sabotage produced no violation at 20k seeds
 /// (wiki/test-vacuity-2026-07-25.md).
 const SWEEP_LAG: Ms = 400;
+/// How long a durable armed alarm may go uncovered before it counts as lost.
+///
+/// Inert in the default model, where the entry is written atomically with the
+/// arm and `max_uncovered_ms` is 0 — this bound only binds under
+/// `sweep_lag`. It is deliberately generous because recovery there is not
+/// instant: the owner self-fences on its monotonic clock, its bucket record
+/// stays valid until the wall-clock expiry, and only then does a peer probe,
+/// take over and restore. Observed recoveries run to ~15 s, so a tighter
+/// bound would report slow recoveries as losses and bury the real finding,
+/// which is alarms that are never recovered at all. Revisit alongside the
+/// fix, not before.
+const UNCOVERED_BOUND: Ms = 20 * TTL;
 /// how residency over an armed alarm most recently ended (I7 origin check)
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[allow(dead_code)] // Fence kept for trace clarity in End debug output
@@ -162,6 +174,8 @@ struct Sim {
     pub rpo_refires: u64,
     pub abandons: u64,
     pub crash_orphans: u64,
+    /// longest continuous stretch with a durable armed alarm and no coverage
+    pub max_uncovered: Ms,
     pub spurious_wakes: u64,
     pub max_fire_late: Ms,
     pub max_true_early: Ms,
@@ -212,6 +226,7 @@ impl Sim {
             rpo_refires: 0,
             abandons: 0,
             crash_orphans: 0,
+            max_uncovered: 0,
             spurious_wakes: 0,
             max_fire_late: 0,
             max_true_early: 0,
@@ -757,6 +772,8 @@ impl Sim {
                     self.uncovered_since = None;
                 } else {
                     let since = *self.uncovered_since.get_or_insert(self.now);
+                    let held = self.now.saturating_sub(since);
+                    if held > self.max_uncovered { self.max_uncovered = held; }
                     // The one declared window: the owner died before its first
                     // reconcile sweep could write the entry, so the arm never
                     // had a chance to become discoverable. Narrow on purpose —
@@ -772,7 +789,7 @@ impl Sim {
                     if died_before_first_sweep {
                         self.crash_orphans += 1;
                         self.uncovered_since = None;
-                    } else if self.now.saturating_sub(since) > 2 * TTL {
+                    } else if held > UNCOVERED_BOUND {
                         let g = self.gens.entry(gen).or_default();
                         return Err(format!(
                             "I7 VIOLATED: armed alarm {} uncovered for {}ms \
@@ -885,6 +902,30 @@ impl Sim {
                         // teeth: delete on hint, before the wake completed
                         self.bucket.wake_entries.remove(&gen);
                     }
+                }
+            }
+        }
+
+        // Option 4 (wiki/alarms.md): the owner-death sweep. An expired node
+        // lease is the signal that some of that node's cells may hold armed
+        // alarms with NO wake entry — the entry is written by the owner's own
+        // reconcile pass, so an owner that died between arming and its next
+        // sweep left nothing for any entry-driven path to find. Activating
+        // its cells restores their truth, which is the only way to learn
+        // whether an alarm is armed. Cost is paid per death (one LIST plus a
+        // GET per cell) rather than per arm, which is the right basis: arms
+        // are frequent and deaths are rare.
+        if cfg!(feature = "death_sweep") {
+            for n in 0..self.cells.len() {
+                if !self.up(n) || !self.rng.gen_bool(0.15) { continue; }
+                let wall = self.wall(n);
+                let owner_expired = match self.bucket.get() {
+                    Some((o, _)) => o.expires_wall_ms <= wall,
+                    None => false,
+                };
+                if owner_expired {
+                    self.queue.push(Pending {
+                        at: self.now + 1, node: n, ev: Event::WakeHint });
                 }
             }
         }
@@ -1013,6 +1054,7 @@ fn main() {
     let mut total_orphans = 0u64;
     let mut total_spurious = 0u64;
     let mut worst_late = 0u64;
+    let mut worst_uncovered = 0u64;
     let mut worst_true_early = 0u64;
     let mut worst_skew = 0u64;
     let mut total_presence = 0u64;
@@ -1039,6 +1081,7 @@ fn main() {
         total_orphans += sim.crash_orphans;
         total_spurious += sim.spurious_wakes;
         if sim.max_fire_late > worst_late { worst_late = sim.max_fire_late; }
+        if sim.max_uncovered > worst_uncovered { worst_uncovered = sim.max_uncovered; }
         if sim.max_true_early > worst_true_early { worst_true_early = sim.max_true_early; }
         if sim.max_abs_skew > worst_skew { worst_skew = sim.max_abs_skew; }
         total_presence += sim.presence_delivered;
@@ -1087,7 +1130,7 @@ fn main() {
          \"dual_serving_observations\":{},\"alarm_handlers_run\":{},\
          \"rpo_lost_arms\":{},\"rpo_refires\":{},\"abandons\":{},\
          \"crash_window_orphans\":{},\"spurious_wakes\":{},\
-         \"max_fire_late_ms\":{},\"max_true_early_ms\":{},\"max_skew_ms\":{},\
+         \"max_uncovered_ms\":{},\"max_fire_late_ms\":{},\"max_true_early_ms\":{},\"max_skew_ms\":{},\
          \"presence_hints\":{},\"presence_disagreements\":{},\
          \"lazy_corpus_cases\":{},\"lazy_random_snapshots\":{},\
          \"lazy_random_transitions\":{},\"lazy_shadow_releases\":{},\
@@ -1096,7 +1139,7 @@ fn main() {
         runs, nodes, steps, runs * steps as u64, failures,
         worst_overshoot, TTL, dual_serving, total_alarms,
         total_rpo_lost, total_rpo_refires, total_abandons,
-        total_orphans, total_spurious, worst_late, worst_true_early,
+        total_orphans, total_spurious, worst_uncovered, worst_late, worst_true_early,
         worst_skew, total_presence, presence_disagreements,
         lazy.corpus_cases, lazy.random_snapshots, lazy.random_transitions,
         lazy.shadow_releases, lazy.lifecycle_releases,

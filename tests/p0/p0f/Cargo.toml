@@ -19,6 +19,10 @@ no_fail_closed = []
 # leaves the alarm with no entry, and nothing ever writes one), documented in
 # wiki/test-vacuity-2026-07-25.md. Not a gate; a demonstration.
 sweep_lag = []
+# Option 4: activate a dead owner's cells when its node lease expires, so an
+# armed alarm with no wake entry is still discovered. Paid per death, not per
+# arm. Validates the fix for the hole sweep_lag exposes.
+death_sweep = []
 no_entry_with_truth = []
 eager_entry_delete = []
 

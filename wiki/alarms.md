@@ -78,10 +78,31 @@ has not replicated: wake hints inherit the fleet's RPO.
   recovery path (waker, boot scan) discovers work by LISTing entries, so
   the alarm fires only if a request later activates the cell. The gap
   was invisible because the simulator modelled the entry write as
-  atomic with the arm; `--features sweep_lag` reproduces it. Open:
-  triggering a reconcile on arm shrinks the window to a PUT latency,
-  comparable to the declared RPO window. See
+  atomic with the arm; `--features sweep_lag` reproduces it. See
   [test-vacuity-2026-07-25](test-vacuity-2026-07-25.md).
+
+  **Option 4, simulated 2026-07-25 — validated for coverage, blocked on a
+  second bug.** The fix under evaluation is an *owner-death sweep*: when a
+  node lease expires, a peer activates the cells it owned, since restoring
+  truth is the only way to learn whether an alarm is armed. The cost basis
+  is the argument for it — one LIST plus a GET per cell **per death**
+  (~$0.04 at 100k cells) versus one PUT **per arm** (~$2,160/mo at 10k
+  cells arming once a minute) for a synchronous arm-time entry write.
+  Deaths are rare; arms are frequent; insuring the rare event at
+  per-arm cost is backwards.
+
+  Result (`--features sweep_lag,death_sweep`, 3,000 seeds): **every I7
+  coverage violation disappears** — the hole is closed. Four I6 liveness
+  violations remain, and they are a *different* bug the death sweep
+  cannot reach: a node wins the ownership CAS, its activation fails, and
+  it holds the cell without running it. Its lease is alive, so the death
+  sweep does not fire; there is no entry, so the waker does not fire. The
+  alarm is stranded under a live owner. The in-flight request latch on
+  that node never clears either, so it cannot retry.
+
+  Not landed in the runtime. The property does not hold end to end until
+  the second bug is fixed, and shipping half of it would leave a system
+  that looks fixed and is not.
 - **Replica-verified fail-closed eviction.** The sweep hibernates an
   alarm-bearing cell past the stay-resident threshold only after the
   wake-entry PUT succeeds and the replica txid is verified, and

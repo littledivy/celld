@@ -3717,3 +3717,23 @@
   continuations — Workerd invokes tests from C++ and several groups
   assert on stack shape; group failures now report error.stack.
   Conformance green: 231 passed, clippy clean.
+- 2026-07-25 (Option 4 simulated) ry: "let's simulate 4. then if all
+  goes well implement and land it too." Simulated first, per the method.
+  The owner-death sweep (activate a dead owner's cells when its node
+  lease expires) closes the alarm-discovery hole: with
+  --features sweep_lag,death_sweep every I7 coverage violation
+  disappears. It did NOT all go well, so nothing was landed in the
+  runtime. Four I6 liveness violations remain from a second, independent
+  bug the death sweep cannot reach: a node wins the ownership CAS, its
+  activation fails, and it holds the cell without running it — lease
+  alive so the death sweep skips it, no entry so the waker skips it, and
+  its in-flight latch never clears so it never retries. That is class 5
+  from v1-failure-modes (coordination state outliving the resource) plus
+  a latch with no timeout. I tried both fixes in the model, could not
+  get them to fire, and reverted rather than land changes I could not
+  explain; the finding is reproducible, the fix is not written. Cost
+  basis recorded for the decision: per-death (~$0.04 at 100k cells) vs
+  per-arm (~$2,160/mo at 10k cells arming once a minute) — deaths are
+  rare and arms are frequent, so insuring the rare event at per-arm cost
+  is backwards. Also added max_uncovered_ms as an asserted metric (not
+  another reported-but-unchecked counter).

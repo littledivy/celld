@@ -249,6 +249,32 @@ reproducible: `cargo run --release --features sweep_lag -- 3000 5 300`.
 It is deliberately **not** wired into the teeth list — it is a known
 failure documenting an open bug, not a check that must pass.
 
+## Simulating the fix found a second bug
+
+Option 4 was modelled before any runtime change (`--features
+sweep_lag,death_sweep`). It does what it was designed to do: **all I7
+coverage violations go away.** What remains is four I6 liveness
+failures with a different cause, and they are worth stating plainly
+because the death sweep cannot reach them.
+
+A node wins the ownership CAS and its activation fails. It now holds the
+cell without running it: not resident, no alarm in memory, lease alive
+and renewing. The waker cannot find the cell (no entry). The death sweep
+cannot find it (the lease is not expired). The alarm is stranded under a
+live owner, and the node's in-flight request latch is still set, so it
+never retries on its own.
+
+Two lessons. First, *acquiring ownership and then failing to activate
+must not leave the cell owned* — this is class 5 from
+[v1-failure-modes](v1-failure-modes.md), coordination state outliving
+the resource it is supposed to represent. Second, an in-flight latch
+with no timeout is a wedge; real clients time out, and a model that
+never does will hide the state a real system reaches.
+
+I attempted both fixes in the model, could not make them fire, and
+reverted rather than land changes I could not explain. The finding is
+reproducible; the fix is not written yet.
+
 ## The rule this produces
 
 [design-principles](design-principles.md) already says no retry makes a
