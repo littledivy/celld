@@ -14,10 +14,10 @@ the runner constructs it), `MyActor`/`ActorNoExtends` are DO namespaces
 routed reentrantly, `twelve` is a json binding. Named `idFromName` actors
 get pre-opened databases; `newUniqueId()` actors cannot be pre-opened.
 
-## Passing (21/29)
+## Passing (22/29)
 
 `actorWithoutExtendsRejectsRpc`, `basicServiceBinding`, `canUseGetPutDelete`,
-`crossContextSharingDoesntWork`, `defaultExportClass`,
+`crossContextSharingDoesntWork`, `defaultExportClass`, `disposal`,
 `extendingEntrypointClasses`, `logging`, `loopbackJsRpcTarget`,
 `namedActorBinding`, `promisePipelining`, `promisePipeliningProxy`,
 `proxiedRpcTarget`, `receiveStubOverRpc`, `sendServiceStubOverRpc`,
@@ -25,7 +25,7 @@ get pre-opened databases; `newUniqueId()` actors cannot be pre-opened.
 `testAsyncStackTrace`, `testConstructEntrypoint`,
 `testExceptionProperties`, `waitUntilWorks`.
 
-## Known failures (8/29), by missing capability
+## Known failures (7/29), by missing capability
 
 Streams / host types over RPC:
 
@@ -43,17 +43,16 @@ Cross-isolate stubs:
 
 - [ ] `portAbortCall` — stubs cross same-isolate transports only; an
   `RpcTarget` returned over the routed DO host channel still throws
-  DataCloneError. Also needs post-abort call rejection semantics
-  (`ctx.abort` reasons reaching every outstanding stub call).
-
-Execution-context semantics:
-
-- [ ] `disposal` — five of six sections pass (return/param/dup disposal,
-  `Symbol.dispose` trees, prompt plain-object teardown); fails at
-  `ctx.abort()` on a `WorkerEntrypoint` and abort-driven disposal of
-  leaked stubs — request contexts exist now (they confine stubs and
-  pipeline nodes) but are not yet abortable, and hold no stub registry
-  to tear down.
+  DataCloneError (the channel serializes with lift off, since its bytes
+  may land in another isolate). Request contexts are abortable now, so
+  the entrypoint half of the abort semantics exists, but this group
+  additionally needs: stub markers over the routed channel, a DO
+  `ctx.abort` visible to same-isolate stub callers without
+  `terminate_execution` (which would unwind the caller too when the
+  route re-enters the isolate), rejection of *hung* in-flight calls
+  (settlement checks cannot reach a never-settling promise), and
+  Workerd's post-abort "execution context which hosts this callback is
+  no longer running" message.
 
 Entrypoint property surface:
 
@@ -118,6 +117,22 @@ Entrypoint property surface:
   cross-context error (`I/O type: Client`); awaiting a foreign
   property node fails with `Pipeline`; calling through a foreign node
   fails with `JsRpcPromise`.
+- Abortable contexts: a context lazily tracks the stub handles it
+  holds; `ctx.abort(reason)` on an entrypoint/simple-handler ctx
+  aborts the *current* frame's context (instances are cached across
+  calls, so the construction-time ctx cannot pin a request id —
+  Workerd constructs per request; observably equivalent), rejecting
+  the in-flight call with the raw reason and disposing every handle
+  the context holds (a leaked `dup()` reaches the sender's disposal
+  callback). Stubs rooted in an aborted context reject with the
+  reason on later use. An entrypoint reply that exports no stubs
+  (plain or error envelope) tears its context down at call end —
+  Workerd's prompt teardown — while a stub-bearing reply roots it.
+  Aborted ids persist; happy paths gate every abort lookup on one
+  `Map.size` field read. Not modelled: cancelling `waitUntil` work,
+  and rejecting *hung* in-flight calls (needs pending-op racing).
+  DO `ctx.abort` keeps its own machinery (uncatchable
+  `terminate_execution` + broken-actor markers), untouched.
 - Entrypoint dispatch runs its synchronous part inside its own event so
   `ctx.waitUntil` and the imported `waitUntil` have a target; the event
   pops before the first await (the event stack is strictly LIFO — holding

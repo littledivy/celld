@@ -327,18 +327,20 @@ small companion/tail modules used exclusively by that suite.
   restoration, redirection, disposal, and failure behavior for RPC stubs and
   DO facets stored in Durable Object storage.
 - [~] `src/workerd/api/tests/js-rpc-test.{wd-test,js}` — broad JS RPC
-  behavior. Vendored verbatim; 21/29 groups pass through the raw-V8 harness:
+  behavior. Vendored verbatim; 22/29 groups pass through the raw-V8 harness:
   entrypoint and DO RPC (class and non-class), error-object fidelity
   (`.remote`, custom props, local stacks), RpcTarget/function stubs over
   same-isolate transports with transfer/dup/dispose semantics, promise
   pipelining with receiver-side path resolution and Workerd's depth cap,
   awaitable entrypoint properties (a property-GET wire op),
   `ctx.exports`/`ctx.props` loopback service stubs, cross-request
-  I/O-context confinement (Workerd's exact errors), and `waitUntil`. The
-  8 known failures group into streams/host types over RPC, cross-isolate
-  stubs, `ctx.abort`, and Workerd's serialization rejections for class
-  instances/null-prototype objects (needs a value walk the plain-data
-  fast path avoids). See
+  I/O-context confinement (Workerd's exact errors), abortable request
+  contexts (`ctx.abort` on entrypoints, abort-driven stub teardown,
+  prompt context teardown on stub-free replies), and `waitUntil`. The
+  7 known failures group into streams/host types over RPC, cross-isolate
+  stubs + DO-abort call rejection, and Workerd's serialization rejections
+  for class instances/null-prototype objects (needs a value walk the
+  plain-data fast path avoids). See
   [`../tests/workerd/js/js-rpc-cases.md`](../tests/workerd/js/js-rpc-cases.md).
 - [ ] `src/workerd/api/tests/js-rpc-socket-test.wd-test` with
   `js-rpc-test.js` — run the same JS RPC surface across real socket
@@ -557,21 +559,35 @@ Runtime gaps these ports found, in rough value order:
 - [ ] **RPC extensions beyond plain data** — error-object fidelity,
   same-isolate `RpcTarget`/function stubs, awaitable entrypoint
   properties (a property-GET wire op with receiver-side path
-  resolution), `ctx.exports`/`ctx.props` loopback service stubs, and
-  cross-request I/O-context confinement all landed (below); js-rpc-test
-  is vendored at 21/29. What remains, per the js-rpc ledger: stubs
-  across isolate/node boundaries (a stub table only resolves in its
-  origin isolate; the wire needs stub ids plus a reverse-call channel),
-  streams over RPC, `Headers`/`Request`/`Response`/`Blob` values,
-  `ctx.abort` + hung-call cancellation (contexts exist but are not yet
-  abortable), and Workerd's rejection of non-RpcTarget class instances
-  and null-prototype objects (V8 clones both to plain objects; catching
-  them needs a value walk the plain-data fast path avoids).
-  js-rpc-socket-test stays unported until stubs cross the wire.
+  resolution), `ctx.exports`/`ctx.props` loopback service stubs,
+  cross-request I/O-context confinement, and abortable request contexts
+  (`ctx.abort`) all landed (below); js-rpc-test is vendored at 22/29.
+  What remains, per the js-rpc ledger: stubs across isolate/node
+  boundaries (a stub table only resolves in its origin isolate; the
+  wire needs stub ids plus a reverse-call channel), streams over RPC,
+  `Headers`/`Request`/`Response`/`Blob` values, hung-call cancellation
+  and a DO `ctx.abort` visible to same-isolate stub callers without
+  `terminate_execution`, and Workerd's rejection of non-RpcTarget class
+  instances and null-prototype objects (V8 clones both to plain
+  objects; catching them needs a value walk the plain-data fast path
+  avoids). js-rpc-socket-test stays unported until stubs cross the
+  wire.
 
 
 Landed since this list was written:
 
+- [x] **`ctx.abort` + abortable request contexts** (js-rpc-test 22/29) —
+  each request context lazily tracks the stub handles it holds;
+  `ctx.abort(reason)` on an entrypoint or simple-handler ctx aborts the
+  current frame's context, rejecting the in-flight call with the raw
+  reason and disposing every held handle, so a `dup()` the callee
+  leaked reaches the sender's disposal callback. Stubs rooted in an
+  aborted context reject with the reason on later use, and an
+  entrypoint reply that exports no stubs tears its context down at call
+  end (Workerd's prompt teardown; a stub-bearing reply roots it). All
+  abort lookups on call paths gate on one `Map.size` field read, and
+  no allocation was added to plain-data dispatch. Promoted `disposal`.
+  DO `ctx.abort` (uncatchable termination) is untouched.
 - [x] **Entrypoint property GETs, `ctx.exports`/`ctx.props`, request
   contexts** (js-rpc-test 21/29) — pipeline nodes now carry a *path*
   resolved at the far end in one op, so bare property access on

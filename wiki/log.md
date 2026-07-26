@@ -4108,3 +4108,34 @@
   user ALS stores still flow), two extra ctx properties per event; the
   plain-data envelope and its no-walk guarantee are untouched. 250
   crate tests green.
+- 2026-07-26 (ctx.abort + abortable request contexts; disposal promoted)
+  ry: request contexts (the per-dispatch async-frame ids from the
+  previous slice) are now abortable. A context lazily tracks the stub
+  handles it holds (`__ctxStubs`, populated only on stub revive/dup —
+  never on plain-data dispatch); `ctx.abort(reason)` on the entrypoint
+  and simple-handler ctx aborts the *current* frame's context —
+  instances are cached across calls, so the construction-time ctx
+  cannot pin a request id; Workerd constructs per request, and
+  abort-at-call-time is observably equivalent because the abort closure
+  always runs under the frame of the request that minted it. Abort
+  records the reason in `__abortedCtxs` (persistent — dead-context
+  stubs must keep rejecting), rejects the in-flight call with the raw
+  reason (same isolate, identity holds), and disposes every handle the
+  context holds, so a leaked `dup()` reaches the sender's disposal
+  callback — js-rpc disposal's ctx.abort section verbatim. Entrypoint
+  ops also gained Workerd's prompt teardown: a reply that exports no
+  stubs (plain or error envelope, one tag-byte compare) tears its
+  context down at op end, disposing leaked dups; a stub-bearing reply
+  roots the context open — which is what made disposal's
+  leakButReturnPlainObject section pass. Dispatch-path cost: happy
+  paths pay one `Map.size` field read at stub-op start/settlement and
+  entrypoint-op settlement; zero new allocations on plain-data
+  dispatch (the ctx id that `__ctxRun` already allocated is simply
+  hoisted so the op can check itself). DO `ctx.abort` (uncatchable
+  terminate_execution + broken-actor markers) untouched. Promoted
+  `disposal` (22/29); portAbortCall stays ledgered with a tightened
+  reason — it needs stub markers over the routed DO host channel, a DO
+  abort visible to same-isolate stub callers without terminating the
+  reentrant caller, hung-call rejection (settlement checks cannot
+  reach a never-settling promise), and the post-abort "execution
+  context ... no longer running" message. 250 crate tests green.

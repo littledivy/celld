@@ -6303,6 +6303,51 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         "accessed from a different request's handler. This is a " +
         "limitation of Cloudflare Workers which allows us to improve " +
         "overall performance. (I/O type: " + kind + ")");
+      // ---- abortable request contexts --------------------------------
+      // Workerd's ctx.abort(reason) on an entrypoint aborts the request's
+      // IoContext: the in-flight call rejects with the reason, and stubs
+      // the context holds are disposed (their disposal callbacks fire).
+      // State is allocated only when a context first holds a stub handle
+      // or aborts, so plain-data dispatch pays nothing; call paths gate
+      // every abort lookup on `__abortedCtxs.size` (one field read).
+      // Aborted ids stay recorded: a stub rooted in a dead context must
+      // keep rejecting with the reason.
+      const __abortedCtxs = new Map();
+      // ctx id -> Set of live stub handles (metas) the context holds.
+      const __ctxStubs = new Map();
+      const __ctxRegister = (meta) => {
+        if (meta.ctx === undefined) return;
+        let set = __ctxStubs.get(meta.ctx);
+        if (set === undefined) __ctxStubs.set(meta.ctx, set = new Set());
+        set.add(meta);
+      };
+      const __ctxUnregister = (meta) => {
+        const set = __ctxStubs.get(meta.ctx);
+        if (set === undefined) return;
+        set.delete(meta);
+        if (set.size === 0) __ctxStubs.delete(meta.ctx);
+      };
+      // Tear down a context: dispose every handle it still holds, so a
+      // dup() leaked into it reaches the sender's disposal callback.
+      const __ctxEnd = (id) => {
+        const set = __ctxStubs.get(id);
+        if (set === undefined) return;
+        __ctxStubs.delete(id);
+        for (const meta of set) __disposeStub(meta);
+      };
+      const __ctxAbort = (id, reason) => {
+        if (id === undefined || __abortedCtxs.has(id)) return;
+        __abortedCtxs.set(id, reason === undefined
+          ? new Error("The execution context has been aborted.")
+          : reason);
+        __ctxEnd(id);
+      };
+      // The entrypoint ctx.abort. Instances are cached across calls, so
+      // the construction-time ctx cannot pin a request id (Workerd
+      // constructs per request); the current frame's id at abort() time
+      // is the request being served, which matches Workerd observably.
+      const __ctxAbortCurrent =
+        (reason) => __ctxAbort(__ctxNow(), reason);
       // ---- same-process RPC stubs ------------------------------------
       // A stub entry owns a local target; `refs` counts live handles
       // across dup()s. When the last handle is disposed the target's own
@@ -6326,6 +6371,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       const __disposeStub = (meta) => {
         if (meta.disposed) return;
         meta.disposed = true;
+        __ctxUnregister(meta);
         const entry = meta.entry;
         if (--entry.refs > 0) return;
         __stubEntries.delete(entry.id);
@@ -6382,6 +6428,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             // request cannot serialize it (Workerd's IoContext rule).
             if (meta.ctx !== ctx) throw __ctxError("Client");
             meta.disposed = true; // the ref moves to the receiver
+            __ctxUnregister(meta);
             const marker = { "__celld$stub": meta.entry.id,
                              t: __stubIsolate, c: meta.callable };
             seen.set(v, marker);
@@ -6587,21 +6634,35 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       // (Workerd's param-disposal rule).
       const __stubOp = (meta, path, args) => {
         if (meta.disposed) return Promise.reject(__stubDisposedError());
-        const argsSc = args === null ? null : __rpcOut(args, true);
         const entry = meta.entry;
-        return (async () => __rpcDes(await __ctxRun(entry.ctx,
-          () => __rpcRun(async () => {
-            const decoded =
-              argsSc === null ? null : __rpcDesArgs(argsSc);
-            try {
-              return await __rpcWalk(entry.target, path,
-                decoded === null ? null : decoded.args, false);
-            } finally {
-              if (decoded !== null)
-                for (const handle of decoded.received)
-                  __disposeStub(handle);
-            }
-          }, true))))();
+        // A stub rooted in an aborted context is broken: reject with the
+        // abort reason, before and after the dispatch (the target may
+        // abort its own context mid-call). Gated on one field read.
+        if (__abortedCtxs.size !== 0) {
+          const reason = __abortedCtxs.get(entry.ctx);
+          if (reason !== undefined) return Promise.reject(reason);
+        }
+        const argsSc = args === null ? null : __rpcOut(args, true);
+        return (async () => {
+          const reply = await __ctxRun(entry.ctx,
+            () => __rpcRun(async () => {
+              const decoded =
+                argsSc === null ? null : __rpcDesArgs(argsSc);
+              try {
+                return await __rpcWalk(entry.target, path,
+                  decoded === null ? null : decoded.args, false);
+              } finally {
+                if (decoded !== null)
+                  for (const handle of decoded.received)
+                    __disposeStub(handle);
+              }
+            }, true));
+          if (__abortedCtxs.size !== 0) {
+            const reason = __abortedCtxs.get(entry.ctx);
+            if (reason !== undefined) throw reason;
+          }
+          return __rpcDes(reply);
+        })();
       };
       // Resolve a path against a local, already-revived value. A hop
       // landing on a same-isolate stub delegates the rest of the path
@@ -6716,6 +6777,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       const __makeStub = (entry, callable) => {
         const meta =
           { entry, callable, disposed: false, ctx: __ctxNow() };
+        __ctxRegister(meta);
         const stub = new Proxy(function () {}, {
           getPrototypeOf: () => __cf.RpcStub.prototype,
           get: (_b, prop) => {
@@ -7279,6 +7341,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         const ctx = {
           waitUntil: globalThis.__registerWaitUntil,
           passThroughOnException() {},
+          abort: __ctxAbortCurrent,
           props: __defaultProps,
           get exports() { return __ctxExports(); },
         };
@@ -7287,11 +7350,12 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       // One entrypoint op (a call, or a property GET when argsSc is
       // null), inside a fresh request context — the callee owns stubs
       // revived from its params, and stubs it mints belong to it.
-      const __entrypointOp = (name, path, argsSc, local, makeInst) =>
-        __ctxRun(undefined, () => (async () => {
+      const __entrypointOp = (name, path, argsSc, local, makeInst) => {
+        const id = __nextCtxId++;
+        return __ctxRun(id, () => (async () => {
         const decoded = argsSc === null ? null : __rpcDesArgs(argsSc);
         try {
-          return await __rpcRun(async () => {
+          const reply = await __rpcRun(async () => {
             // The handler's synchronous part runs inside its own event so
             // ctx.waitUntil and the imported waitUntil have a target. The
             // event pops before the first await — the event stack is
@@ -7323,11 +7387,25 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             if (drain) await drain;
             return value;
           }, local);
+          // ctx.abort() during the call supersedes its result; the raw
+          // reason rejects the caller (same isolate — identity holds).
+          if (__abortedCtxs.size !== 0) {
+            const reason = __abortedCtxs.get(id);
+            if (reason !== undefined) throw reason;
+          }
+          // A reply that exports no stubs (tag 0xff plain, tag 0 error)
+          // leaves nothing rooting this context: tear it down now, so a
+          // dup() the callee leaked reaches its disposal callback
+          // promptly (Workerd tears the IoContext down at call end
+          // unless returned capabilities hold it open).
+          if (reply[0] !== 1) __ctxEnd(id);
+          return reply;
         } finally {
           if (decoded !== null)
             for (const handle of decoded.received) __disposeStub(handle);
         }
       })());
+      };
       // Cross-isolate and host callers still pass a single method name.
       globalThis.__dispatchEntrypointRpc =
         (name, path, argsSc, local = false) => __entrypointOp(
@@ -8217,6 +8295,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         return {
           waitUntil: globalThis.__registerWaitUntil,
           passThroughOnException() {},
+          abort: __ctxAbortCurrent,
           props,
           get exports() { return __ctxExports(); },
         };
