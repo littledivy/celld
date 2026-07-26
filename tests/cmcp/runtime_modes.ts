@@ -1630,12 +1630,58 @@ async function assertWorkerdRequestCancellation(
   mode: string,
 ): Promise<void> {
   const name = `${mode}-request-cancellation`;
+  // Entry capacity: the hang below pins whichever isolate serves its entry
+  // request for the whole test, and a busy cell refuses reentrant entry
+  // work ("reentrant worker-fetch unsupported"). With resident cells the
+  // node routes every entry request inline to a cell (round-robin), so two
+  // prewarmed buddies guarantee a free entry lane for the state polls and
+  // keep the hang entry off both the single pool worker and the target
+  // actor's own isolate (whose in-isolate fast path is not under test).
+  for (const buddy of ["-warm-a", "-warm-b"]) {
+    const warm = await fetch(
+      workerdFetchUrl(port, `${name}${buddy}`, "/request-signal-state"),
+      { signal: AbortSignal.timeout(10_000) },
+    );
+    assert.equal(warm.status, 200, `${mode} buddy prewarm failed`);
+    await warm.body?.cancel();
+  }
   const controller = new AbortController();
+  let settled = false;
   const request = fetch(
     workerdFetchUrl(port, name, "/request-signal-hang"),
     { signal: controller.signal },
-  );
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  ).finally(() => {
+    settled = true;
+  });
+  request.catch(() => {});
+  // Abort only once the hang handler is provably in flight. An abort
+  // that lands during actor cold start may legitimately cancel the
+  // dispatch before the handler ever runs, and an abort delivered after
+  // a fixed-length hang has returned is a no-op — both made the old
+  // 5ms-abort/50ms-hang timing nondeterministic. The handler now hangs
+  // until its signal aborts, so a synchronized abort must be observed.
+  const startedDeadline = Date.now() + 10_000;
+  while (true) {
+    assert.ok(
+      !settled,
+      `${mode} hang handler settled before the client aborted`,
+    );
+    const response = await fetch(
+      workerdFetchUrl(port, name, "/request-signal-started"),
+      { signal: AbortSignal.timeout(1_000) },
+    ).catch(() => null);
+    if (response !== null) {
+      const text = await response.text();
+      if (response.status === 200 && JSON.parse(text).started === true) {
+        break;
+      }
+    }
+    assert.ok(
+      Date.now() < startedDeadline,
+      `${mode} hang handler never started`,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
   controller.abort(new Error(`${mode} client disconnected`));
   await assert.rejects(request);
 

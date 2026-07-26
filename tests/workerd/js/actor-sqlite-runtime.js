@@ -701,18 +701,34 @@ export class RuntimeStorageDO {
     if (request.url.endsWith("/request-signal-hang")) {
       this.requestSignalAborted = false;
       this.requestSignalReason = null;
-      request.signal.onabort = () => {
-        const reason = request.signal.reason?.message;
-        this.ctx.waitUntil(new Promise((resolve) => {
-          setTimeout(() => {
-            this.requestSignalAborted = true;
-            this.requestSignalReason = reason;
-            resolve();
-          }, 1);
-        }));
-      };
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      this.requestSignalHangStarted = true;
+      const aborted = new Promise((resolve) => {
+        request.signal.onabort = () => {
+          const reason = request.signal.reason?.message;
+          this.ctx.waitUntil(new Promise((resolve_) => {
+            setTimeout(() => {
+              this.requestSignalAborted = true;
+              this.requestSignalReason = reason;
+              resolve_();
+            }, 1);
+          }));
+          resolve();
+        };
+      });
+      // Hang until the abort lands rather than for a fixed interval: the
+      // harness synchronizes on /request-signal-started before it
+      // disconnects, and a fixed sleep races abort delivery. The timeout
+      // only bounds a runtime that never delivers the abort at all.
+      await Promise.race([
+        aborted,
+        new Promise((resolve) => setTimeout(resolve, 10_000)),
+      ]);
       return new Response("completed");
+    }
+    if (request.url.endsWith("/request-signal-started")) {
+      return Response.json({
+        started: this.requestSignalHangStarted === true,
+      });
     }
     if (request.url.endsWith("/request-signal-error")) {
       this.requestSignalAborted = false;

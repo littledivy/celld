@@ -4373,3 +4373,36 @@
   death sweep's burst cost at deploy scale is unmeasured (verified
   against a single cell), and owed_activations retries forever with no
   backoff or give-up.
+- 2026-07-26 (gate flake: workerd request-cancellation across runtime
+  modes) agent: `assertWorkerdRequestCancellation` failed ~3 of 4 gate
+  runs (`{"aborted":false}`, mode varying). Two defects, one per layer.
+  Test: the old 5ms-client-abort/50ms-handler-sleep raced actor cold
+  start — the abort could land before the handler ran (legitimately
+  cancelling the dispatch) or after the fixed sleep returned (a no-op),
+  both nondeterministically green/red. The helper now synchronizes
+  Workerd-style: the hang handler hangs until its signal aborts and
+  reports readiness via /request-signal-started; the client aborts only
+  once the handler is provably in flight, so a delivered abort MUST be
+  observed. Instrumenting the whole chain (ingress guard → entry
+  run-loop poll → __do_call_cancel → AbortFetch → reentrant
+  __abortIncomingRequest) showed it working — and exposed two deeper
+  facts. First, a node with resident cells routes every entry request
+  inline to a cell (the pool is bypassed), and a busy cell refuses
+  reentrant WorkerFetch; with CELLS_WORKERS=1 a hanging handler plus
+  its entry isolate can wedge ALL entry lanes. The helper prewarms two
+  buddy actors so the hang entry lands on a buddy cell (not the pool
+  worker, not the target's own isolate) and polls always find a free
+  lane. Second, the real runtime bug (fixed in run_loop_then): reentrant
+  jobs were serviced back-to-back without adopting freshly enqueued ops
+  in between, so a reentrant dispatch's nested run loop would
+  drain_spawns() the OUTER event's just-queued op into its own region
+  and abort it on exit, purging the resolver — the abort listener's
+  waitUntil timer died silently and the cancelled event waited on its
+  aggregate forever (observed: state polls arriving reentrant forever,
+  aborted:false). Fix: drain spawns into the current region after every
+  reentrant job. Control-path only. Verified 60/60 iterations (10 per
+  mode × 3 modes × 2 origins), then 4 clean full workerd-suite runs and
+  the full gate. Open item spotted while tracing, not addressed: the
+  owned in-isolate DO fast path (`__cell.owned[scope]` in doFetch)
+  passes requestId null and never watches the caller's signal, so an
+  entry abort does not reach a nested owned actor's request.signal.

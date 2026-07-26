@@ -544,6 +544,18 @@ where
             let mut serviced_event = false;
             while service_reentrant(tc, rx)? {
                 serviced_event = true;
+                // Adopt ops the job just enqueued (an AbortFetch's abort
+                // listener registering waitUntil work, say) BEFORE the next
+                // job runs: a reentrant dispatch drains the shared spawn
+                // queue into its own region and aborts the survivors on
+                // exit, so an op left queued here would be silently killed
+                // and its promise purged — this event then waits on it
+                // forever.
+                for (id, fut) in asyncrt::drain_spawns() {
+                    let h = region
+                        .spawn_on(async move { (id, fut.await) }, &asyncrt::op_handle());
+                    idmap.insert(h.id(), id);
+                }
             }
             if output.is_none()
                 && !request_cancelled
