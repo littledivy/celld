@@ -309,12 +309,12 @@
       const chunks = [];
       return {
         update(data, encoding) {
-          chunks.push(NodeBuffer.from(data, encoding));
+          chunks.push(Buffer.from(data, encoding));
           return this;
         },
         digest(encoding) {
-          const bytes = NodeBuffer.concat(chunks);
-          const out = NodeBuffer.from(JSON.parse(__crypto_digest(
+          const bytes = Buffer.concat(chunks);
+          const out = Buffer.from(JSON.parse(__crypto_digest(
             String(algorithm),
             JSON.stringify(Array.from(bytes)),
           )));
@@ -324,7 +324,7 @@
     },
     randomUUID: () => crypto.randomUUID(),
     randomBytes(size) {
-      const out = NodeBuffer.alloc(Number(size));
+      const out = Buffer.alloc(Number(size));
       crypto.getRandomValues(out);
       return out;
     },

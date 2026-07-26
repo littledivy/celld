@@ -643,9 +643,9 @@ Harness/porting work left:
 - [x] `blob-test`'s `test2` — unblocked by the `request-blob` self-binding;
   blob-test is 5/5. Fixed `Request`/`Response.blob()`, Blob bodies, and
   Blob-typed `Content-Type` defaulting on the way.
-- [ ] `node:` modules still stubbed, each blocking suites: `node:stream`,
-  `node:buffer` (validating the existing `Buffer`), and the
-  `node:crypto` surface.
+- [ ] `node:` modules still stubbed, each blocking suites: `node:stream`
+  and the `node:crypto` surface. (`node:buffer` is validated — see the
+  priority list below.)
 
 ### Ported so far
 
@@ -815,7 +815,17 @@ Node upstream for EventEmitter coverage.)
 
 Priority for Wrangler compat (what real bundles actually import):
 
-- [ ] `node:buffer` — `buffer-nodejs-test.js` (validate the existing `Buffer`).
+- [x] `node:buffer` — `buffer-nodejs-test.js` (64 groups) and
+  `buffer-effective-size-concat-test.js` vendored; all groups pass after
+  upgrading `Buffer` to Node's encoding/validation/error-code semantics
+  (argument dances adapted from Deno's `internal/buffer.mjs`, MIT). The
+  grown script moved out of the eager boot path behind the lazy seam
+  (`prelude/node_buffer.js`, shared by a `LAZY_GLOBALS` entry and the
+  `node:buffer` `LAZY_MODULES` entry) after an A/B showed the eager form
+  cost ~10% of isolate load. `buffer-base64-large-test.js` is
+  deliberately not vendored — it asserts Workerd's C++ `js.str()` guard
+  and its exact error message over 403 MB allocations. See
+  [`../tests/workerd/js/node-buffer-cases.md`](../tests/workerd/js/node-buffer-cases.md).
 - [ ] `node:crypto` — the `crypto_*-test.js` set (validate/extend the partial
   impl).
 - [x] `node:events` — implemented (port of Workerd's
@@ -833,8 +843,11 @@ Priority for Wrangler compat (what real bundles actually import):
   `styleText`, `parseEnv`, `getCallSites`, `isDeepStrictEqual`).
   `util-nodejs-test.js` vendored verbatim as
   [`../tests/workerd/js/node-util-test.js`](../tests/workerd/js/node-util-test.js):
-  22 groups, 19 passing — the three failures need dynamic `import()` of
-  builtins, `KeyObject`, and Workerd's `.wd-test` module naming. Clearing
+  22 groups, 20 passing — dynamic `import()` of builtin specifiers landed
+  (a `HostImportModuleDynamicallyCallback` resolving through the same
+  table static imports use, plus `process.getBuiltinModule`), clearing
+  `makeSureUtilTypesIsExported`; the two left need `KeyObject`/
+  `createSecretKey` and Workerd's `.wd-test` module naming. Clearing
   http-test's `test` group (exact platform-object inspect) came with real
   runtime fixes: service-binding responses are now fetch-shaped
   (immutable-marked headers, default reason phrase, request URL, body
@@ -848,8 +861,9 @@ Priority for Wrangler compat (what real bundles actually import):
   `src/node/internal/internal_path.ts`, posix + win32); `path-test.js`
   vendored verbatim as
   [`../tests/workerd/js/node-path-test.js`](../tests/workerd/js/node-path-test.js),
-  12 groups, 11 passing — the last needs dynamic `import()` +
-  `process.getBuiltinModule`. See
+  12 groups, all passing — the last cleared when dynamic `import()` +
+  `process.getBuiltinModule` landed (with `path/win32` registered as an
+  importable specifier). See
   [`../tests/workerd/js/node-path-cases.md`](../tests/workerd/js/node-path-cases.md).
 - [x] `node:assert` — implemented earlier as the prerequisite for this whole
   family (see above).

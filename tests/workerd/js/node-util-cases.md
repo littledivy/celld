@@ -23,7 +23,7 @@ matching Workerd's inspect output byte-for-byte.
 
 ## Status
 
-22 groups, 19 passing.
+22 groups, 20 passing.
 
 ## Harness notes
 
@@ -57,11 +57,10 @@ result in a second RPC (`groupResult`).
   implementation itself (via `Error.prepareStackTrace`) returns the
   documented shape: functionName, scriptName, lineNumber, column,
   columnNumber.
-- [~] `makeSureUtilTypesIsExported` — needs dynamic `import()` of builtin
-  specifiers, which Cells does not support (same gap as node-path's
-  `make_sure_posix_win32_works`). Static
-  `import { … } from 'node:util/types'` works.
-- [~] `testTypes` — needs dynamic `import()` (same gap), plus
-  `node:crypto.createSecretKey` returning a `KeyObject` (`types.isKeyObject`
-  is a stub returning false — Cells has no KeyObject). The type predicates
+- [x] `makeSureUtilTypesIsExported` — cleared when dynamic `import()` of
+  builtin specifiers landed.
+- [~] `testTypes` — dynamic `import()` now works (the group reaches the
+  crypto section), but `node:crypto` has no `createSecretKey`, so the
+  destructured binding is undefined and calling it throws; a real fix also
+  needs a `KeyObject` for `types.isKeyObject`. The type predicates
   themselves are exercised heavily by `utilInspect`, which passes.

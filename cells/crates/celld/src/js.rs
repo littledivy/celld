@@ -1450,6 +1450,9 @@ impl Worker {
         let delete_all_deletes_alarm = config.delete_all_deletes_alarm;
         let params = v8::CreateParams::default().heap_limits(0, v8_heap_limit_bytes());
         let mut isolate = v8::Isolate::new(params);
+        // Dynamic `import()` of builtin specifiers; per-import()-call only.
+        isolate.set_host_import_module_dynamically_callback(
+            host_import_module_dynamically);
         let original_heap_limit = isolate.get_heap_statistics().heap_size_limit();
         let heap_limit_state = Arc::new(HeapLimitState::default());
         let runtime_state = Arc::new(ActorRuntimeState::default());
@@ -2219,6 +2222,7 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__util_proxy_details" => op_util_proxy_details,
         "__util_promise_details" => op_util_promise_details,
         "__util_preview_entries" => op_util_preview_entries,
+        "__builtin_module" => op_builtin_module,
         "__zlib" => op_zlib,
         "__zlib_stream_new" => op_zlib_stream_new,
         "__zlib_stream_push" => op_zlib_stream_push,
@@ -6612,13 +6616,29 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         };
       }
       if (!globalThis.File) {
+        // WebIDL-ish per Workerd: name is required, name/lastModified are
+        // brand-checked prototype getters (enumerable, matching the
+        // workers_api_getters_setters_on_prototype flag), and lastModified
+        // coerces via ToNumber (throws for BigInt), NaN becoming 0.
         globalThis.File = class File extends Blob {
+          #name;
+          #lastModified;
           constructor(parts, name, options = {}) {
+            if (arguments.length < 2)
+              throw new TypeError(
+                "Failed to construct 'File': 2 arguments required, but " +
+                `only ${arguments.length} present.`);
             super(parts, options);
-            this.name = String(name);
-            this.lastModified = options.lastModified === undefined ? Date.now() : Number(options.lastModified);
-            this.webkitRelativePath = "";
+            this.#name = String(name);
+            const lm = options == null ? undefined : options.lastModified;
+            if (lm === undefined) this.#lastModified = Date.now();
+            else {
+              const n = +lm; // ToNumber: throws for BigInt, like WebIDL
+              this.#lastModified = Number.isFinite(n) ? Math.trunc(n) : 0;
+            }
           }
+          get name() { return this.#name; }
+          get lastModified() { return this.#lastModified; }
           get [Symbol.toStringTag]() { return "File"; }
           [Symbol.for("nodejs.util.inspect.custom")]() {
             return `File { name: '${this.name}', ` +
@@ -6626,6 +6646,12 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               `type: '${this.type}' }`;
           }
         };
+        for (const key of ["name", "lastModified"]) {
+          const desc =
+            Object.getOwnPropertyDescriptor(File.prototype, key);
+          desc.enumerable = true;
+          Object.defineProperty(File.prototype, key, desc);
+        }
       }
       if (!globalThis.FormData) {
       // Body -> FormData for multipart/form-data and
@@ -6789,118 +6815,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           }
         };
       }
-      // Node's Buffer is part of Cloudflare's nodejs_compat contract and is
-      // used at module scope by undici/pi-agent. Keep it Uint8Array-backed so
-      // Web APIs accept it naturally.
-      class NodeBuffer extends Uint8Array {
-        static from(value, encodingOrOffset, length) {
-          if (typeof value === "string") {
-            const enc = String(encodingOrOffset || "utf8").toLowerCase();
-            let bytes;
-            if (enc === "base64" || enc === "base64url") {
-              let s = value.replace(/-/g, "+").replace(/_/g, "/");
-              while (s.length % 4) s += "=";
-              const raw = atob(s);
-              bytes = Uint8Array.from(raw, (c) => c.charCodeAt(0));
-            } else if (enc === "hex") {
-              const n = Math.floor(value.length / 2);
-              bytes = new Uint8Array(n);
-              for (let i = 0; i < n; i++) bytes[i] = parseInt(value.slice(i * 2, i * 2 + 2), 16);
-            } else if (enc === "latin1" || enc === "binary" || enc === "ascii") {
-              bytes = Uint8Array.from(value, (c) => c.charCodeAt(0) & 255);
-            } else {
-              bytes = new TextEncoder().encode(value);
-            }
-            return new NodeBuffer(bytes);
-          }
-          if (value instanceof ArrayBuffer ||
-              (typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer)) {
-            const offset = Number(encodingOrOffset || 0);
-            const len = length === undefined ? value.byteLength - offset : Number(length);
-            return new NodeBuffer(value, offset, len);
-          }
-          if (ArrayBuffer.isView(value))
-            return new NodeBuffer(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
-          if (value && typeof value.length === "number") return new NodeBuffer(value);
-          if (value && value.type === "Buffer" && Array.isArray(value.data))
-            return new NodeBuffer(value.data);
-          throw new TypeError("unsupported Buffer.from input");
-        }
-        static alloc(size, fill = 0, encoding) {
-          const b = new NodeBuffer(Number(size));
-          if (fill !== 0) b.fill(fill, 0, b.length, encoding);
-          return b;
-        }
-        static allocUnsafe(size) { return new NodeBuffer(Number(size)); }
-        static allocUnsafeSlow(size) { return new NodeBuffer(Number(size)); }
-        static isBuffer(value) { return value instanceof NodeBuffer; }
-        static byteLength(value, encoding) {
-          return typeof value === "string" ? NodeBuffer.from(value, encoding).length : value.byteLength;
-        }
-        static concat(list, totalLength) {
-          const n = totalLength === undefined
-            ? list.reduce((sum, b) => sum + b.length, 0) : Number(totalLength);
-          const out = new NodeBuffer(n);
-          let off = 0;
-          for (const item of list) {
-            const b = NodeBuffer.from(item);
-            out.set(b.subarray(0, Math.max(0, n - off)), off);
-            off += b.length;
-            if (off >= n) break;
-          }
-          return out;
-        }
-        static compare(a, b) {
-          a = NodeBuffer.from(a); b = NodeBuffer.from(b);
-          const n = Math.min(a.length, b.length);
-          for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
-          return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
-        }
-        toString(encoding = "utf8", start = 0, end = this.length) {
-          const bytes = this.subarray(start >>> 0, end >>> 0);
-          const enc = String(encoding).toLowerCase();
-          if (enc === "base64" || enc === "base64url") {
-            let raw = "";
-            for (let i = 0; i < bytes.length; i += 0x8000)
-              raw += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-            const s = btoa(raw);
-            return enc === "base64url" ? s.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") : s;
-          }
-          if (enc === "hex") return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-          if (enc === "latin1" || enc === "binary" || enc === "ascii")
-            return Array.from(bytes, (b) => String.fromCharCode(b)).join("");
-          return new TextDecoder().decode(bytes);
-        }
-        equals(other) { return NodeBuffer.compare(this, other) === 0; }
-        compare(other) { return NodeBuffer.compare(this, other); }
-        copy(target, targetStart = 0, sourceStart = 0, sourceEnd = this.length) {
-          const src = this.subarray(sourceStart, sourceEnd);
-          target.set(src.subarray(0, Math.max(0, target.length - targetStart)), targetStart);
-          return Math.min(src.length, Math.max(0, target.length - targetStart));
-        }
-        write(string, offset = 0, length, encoding = "utf8") {
-          if (typeof length === "string") { encoding = length; length = undefined; }
-          const src = NodeBuffer.from(string, encoding);
-          const n = Math.min(src.length, length === undefined ? this.length - offset : length);
-          this.set(src.subarray(0, n), offset);
-          return n;
-        }
-        toJSON() { return { type: "Buffer", data: Array.from(this) }; }
-      }
-      Object.defineProperty(NodeBuffer, Symbol.species, { value: NodeBuffer });
-      // The public class name: inspect and error messages must say Buffer.
-      Object.defineProperty(NodeBuffer, "name", { value: "Buffer" });
-      globalThis.Buffer = NodeBuffer;
-      globalThis.__buffer = {
-        Buffer: NodeBuffer,
-        SlowBuffer: (size) => NodeBuffer.alloc(size),
-        INSPECT_MAX_BYTES: 50,
-        kMaxLength: 0x7fffffff,
-        Blob: globalThis.Blob,
-        File: globalThis.File,
-        atob: globalThis.atob,
-        btoa: globalThis.btoa,
-      };
+      // Node's Buffer lives in prelude/node_buffer.js, compiled
+      // lazily (LAZY_GLOBALS / LAZY_MODULES) on first use.
       // Web API globals a real bundle references at module scope but that the
       // prelude doesn't provide. Stub as empty classes (guarded so we never
       // clobber a real prelude implementation). Enough to LOAD; runtime use of
@@ -7058,10 +6974,11 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         };
       }
       // Web Crypto is installed after the rest of the harness so the lifted
-      // deno3 module can use DOMException, structuredClone, and NodeBuffer.
-      const __zlibSync = (mode, data) => NodeBuffer.from(JSON.parse(__zlib(
+      // deno3 module can use DOMException, structuredClone, and Buffer.
+      // `Buffer` is read at call time, which materializes the lazy global.
+      const __zlibSync = (mode, data) => Buffer.from(JSON.parse(__zlib(
         mode,
-        JSON.stringify(Array.from(NodeBuffer.from(data))),
+        JSON.stringify(Array.from(Buffer.from(data))),
       )));
       globalThis.__zlibModule = {
         constants: {
@@ -7097,6 +7014,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         }
         __process_exit(Number(code) || 0, actorScope);
       };
+      globalThis.process.getBuiltinModule =
+        (id) => __builtin_module(String(id));
       if (!globalThis.global) globalThis.global = globalThis;
       const __eventStack = [];
       globalThis.__registerWaitUntil = (promise) => {
@@ -8441,6 +8360,20 @@ const LAZY_MODULES: &[LazyModule] = &[
         global: "__pathModule",
         source: include_str!("../prelude/node_path.js"),
     },
+    // Same source; either entry's guard covers the other.
+    LazyModule {
+        specs: &["path/win32", "node:path/win32"],
+        global: "__pathWin32Module",
+        source: include_str!("../prelude/node_path.js"),
+    },
+    // Shares its source with the `Buffer` LAZY_GLOBALS entry; the script
+    // is self-guarded, so whichever seam runs first wins and the other
+    // reuses the same classes.
+    LazyModule {
+        specs: &["buffer", "node:buffer"],
+        global: "__buffer",
+        source: include_str!("../prelude/node_buffer.js"),
+    },
 ];
 
 /// A global whose definition only compiles when something reads the name.
@@ -8469,6 +8402,10 @@ const LAZY_GLOBALS: &[LazyGlobal] = &[
             "ReadableStreamBYOBRequest",
         ],
         source: include_str!("../prelude/byte_streams.js"),
+    },
+    LazyGlobal {
+        names: &["Buffer"],
+        source: include_str!("../prelude/node_buffer.js"),
     },
 ];
 
@@ -8527,7 +8464,6 @@ fn eager_module_global(spec: &str) -> Option<&'static str> {
     Some(match spec {
         "fs" | "node:fs" | "fs/promises" | "node:fs/promises" => "globalThis.__fs",
         "async_hooks" | "node:async_hooks" => "globalThis.__asyncHooks",
-        "buffer" | "node:buffer" => "globalThis.__buffer",
         "crypto" | "node:crypto" => "globalThis.__cryptoModule",
         "zlib" | "node:zlib" => "globalThis.__zlibModule",
         _ => return None,
@@ -8604,6 +8540,127 @@ fn resolve_external<'s>(
     let m = MODREG.with(|r| r.borrow().get(&spec).map(|g| v8::Local::new(scope, g)));
     if m.is_none() { tracing::warn!(%spec, "resolve: no stub for specifier"); }
     m
+}
+
+/// The (guarded setup script, backing-object expression) pair for a builtin
+/// specifier, or None if `spec` is not one. The setup materializes a lazy
+/// module's source at most once; the expression then names its global.
+fn builtin_source(spec: &str) -> Option<(String, String)> {
+    if spec == "cloudflare:workers" {
+        return Some((String::new(), "globalThis.__cf".into()));
+    }
+    if let Some(m) = LAZY_MODULES.iter().find(|m| m.specs.contains(&spec)) {
+        return Some((
+            format!("if (!globalThis.{}) {{\n{}}}\n", m.global, m.source),
+            format!("globalThis.{}", m.global),
+        ));
+    }
+    if let Some(global) = eager_module_global(spec) {
+        return Some((String::new(), global.to_string()));
+    }
+    is_external(spec)
+        .then(|| (String::new(), "globalThis.__nodeStub".to_string()))
+}
+
+/// `process.getBuiltinModule(id)`: the builtin's backing object, or
+/// undefined for anything that is not a node builtin.
+fn op_builtin_module(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let spec = args.get(0).to_rust_string_lossy(scope);
+    if spec.starts_with("cloudflare:") {
+        return; // not a node builtin
+    }
+    let Some((setup, expr)) = builtin_source(&spec) else { return };
+    let code = v8::String::new(scope, &format!("{setup}{expr}")).unwrap();
+    if let Some(script) = v8::Script::compile(scope, code, None) {
+        if let Some(value) = script.run(scope) {
+            rv.set(value);
+        }
+    }
+}
+
+/// Evaluate (once per isolate) a full-namespace module for a builtin
+/// specifier. Unlike the static stubs, whose exports are the statically
+/// scanned import names, this re-exports every enumerable key of the
+/// backing object — a dynamic import's consumer can reach for any of them.
+/// Cached in MODREG under a `dyn:` key so later import() calls are a
+/// table lookup.
+fn dynamic_namespace<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    spec: &str,
+) -> Result<v8::Local<'s, v8::Value>> {
+    let key = format!("dyn:{spec}");
+    let cached = MODREG
+        .with(|r| r.borrow().get(&key).map(|g| v8::Local::new(scope, g)));
+    if let Some(module) = cached {
+        return Ok(module.get_module_namespace());
+    }
+    let (setup, expr) = builtin_source(spec).ok_or_else(
+        || anyhow!("dynamic import of \"{spec}\" is not supported"))?;
+    let probe = format!("{setup}JSON.stringify(Object.keys(Object({expr})))");
+    let code = v8::String::new(scope, &probe)
+        .ok_or_else(|| anyhow!("builtin probe too large"))?;
+    let script = v8::Script::compile(scope, code, None)
+        .ok_or_else(|| anyhow!("builtin probe failed to compile"))?;
+    let keys = script.run(scope)
+        .ok_or_else(|| anyhow!("builtin probe threw"))?
+        .to_rust_string_lossy(scope);
+    let names: Vec<String> = serde_json::from_str(&keys).unwrap_or_default();
+    // String export names sidestep identifier restrictions.
+    let mut src = format!("const __b = {expr};\nexport default __b;\n");
+    for (i, name) in names.iter().enumerate() {
+        if name == "default" { continue; }
+        let name = serde_json::to_string(name).unwrap();
+        src.push_str(&format!(
+            "const __e{i} = __b[{name}]; export {{ __e{i} as {name} }};\n"));
+    }
+    let module = compile_module(scope, spec, &src)
+        .ok_or_else(|| anyhow!("dynamic module for {spec} did not compile"))?;
+    module.instantiate_module(scope, resolve_external)
+        .ok_or_else(|| anyhow!("dynamic module for {spec} did not link"))?;
+    module.evaluate(scope)
+        .ok_or_else(|| anyhow!("dynamic module for {spec} threw"))?;
+    if module.get_status() != v8::ModuleStatus::Evaluated {
+        return Err(anyhow!("dynamic module for {spec} failed to evaluate"));
+    }
+    MODREG.with(|r| {
+        r.borrow_mut().insert(key, v8::Global::new(scope, module))
+    });
+    Ok(module.get_module_namespace())
+}
+
+/// Dynamic `import()` host hook. Builtin specifiers resolve through the same
+/// table static imports use; anything else rejects — celld bundles are
+/// single-file, so there is nothing else to load.
+fn host_import_module_dynamically<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _host_defined_options: v8::Local<'s, v8::Data>,
+    _resource_name: v8::Local<'s, v8::Value>,
+    specifier: v8::Local<'s, v8::String>,
+    _import_attributes: v8::Local<'s, v8::FixedArray>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let resolver = v8::PromiseResolver::new(scope)?;
+    let promise = resolver.get_promise(scope);
+    let spec = specifier.to_rust_string_lossy(scope);
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let tc = &mut tc.init();
+    match dynamic_namespace(tc, &spec) {
+        Ok(namespace) => { resolver.resolve(tc, namespace); }
+        Err(error) => {
+            let caught = tc.exception();
+            tc.reset();
+            let exception = caught.unwrap_or_else(|| {
+                let message =
+                    v8::String::new(tc, &error.to_string()).unwrap();
+                v8::Exception::error(tc, message)
+            });
+            resolver.reject(tc, exception);
+        }
+    }
+    Some(promise)
 }
 
 /// Like `make_request`, but marks the request as incoming. Its signal is

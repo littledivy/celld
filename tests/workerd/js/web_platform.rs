@@ -105,6 +105,7 @@ const REAL_MODULES: &[&str] = &[
     "events",
     "util",
     "path",
+    "buffer",
 ];
 
 /// Refuse to run a suite that imports a module Cells only stubs. Bare and
@@ -601,11 +602,10 @@ fn workerd_node_path_suite_runs_through_raw_v8() {
     check_suite(&results, NODE_PATH_KNOWN_FAILURES);
 }
 
-/// `make_sure_posix_win32_works` needs dynamic `import()` of builtin
-/// specifiers and `process.getBuiltinModule`, neither of which Cells
-/// supports; the path functions it would reach are covered by the other
-/// groups. See `node-path-cases.md`.
-const NODE_PATH_KNOWN_FAILURES: &[&str] = &["make_sure_posix_win32_works"];
+/// All 12 groups pass; `make_sure_posix_win32_works` was cleared by dynamic
+/// `import()` of builtins plus `process.getBuiltinModule`. See
+/// `node-path-cases.md`.
+const NODE_PATH_KNOWN_FAILURES: &[&str] = &[];
 
 #[test]
 fn workerd_settimeout_suite_runs_through_raw_v8() {
@@ -864,9 +864,24 @@ fn workerd_node_util_suite_runs_through_raw_v8() {
 /// See `node-util-cases.md` for per-group diagnoses.
 const NODE_UTIL_KNOWN_FAILURES: &[&str] = &[
     "getCallSitesTest",
-    "makeSureUtilTypesIsExported",
     "testTypes",
 ];
+
+#[test]
+fn workerd_node_buffer_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("node-buffer-test.js"));
+    check_suite(&results, NODE_BUFFER_KNOWN_FAILURES);
+}
+
+/// All 64 groups pass; see `node-buffer-cases.md` for what the suite forced
+/// out of the (lazily compiled) `Buffer` implementation.
+const NODE_BUFFER_KNOWN_FAILURES: &[&str] = &[];
+
+#[test]
+fn workerd_node_buffer_concat_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("node-buffer-concat-test.js"));
+    check_suite(&results, &[]);
+}
 
 #[test]
 fn workerd_streams_js_suite_runs_through_raw_v8() {

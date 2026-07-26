@@ -3737,3 +3737,43 @@
   rare and arms are frequent, so insuring the rare event at per-arm cost
   is backwards. Also added max_uncovered_ms as an asserted metric (not
   another reported-but-unchecked counter).
+- 2026-07-25 (dynamic import() of builtins; node:buffer validated) ry:
+  two runtime features plus the first unchecked node-suite priority.
+  (1) Dynamic `import()` now works for builtin specifiers: a
+  HostImportModuleDynamicallyCallback on the isolate resolves through
+  the same LAZY_MODULES/eager-global table static imports use — it
+  synthesizes (once per isolate, cached in MODREG under a dyn: key) a
+  module re-exporting every enumerable key of the builtin's backing
+  object, so the per-import() cost is a table lookup; anything
+  non-builtin rejects. `process.getBuiltinModule(id)` rides the same
+  table via a __builtin_module host op, and path/win32 became an
+  importable specifier (__pathWin32Module + a LAZY_MODULES entry).
+  Cleared node-path's make_sure_posix_win32_works (12/12) and
+  node-util's makeSureUtilTypesIsExported (20/22); testTypes stays
+  ledgered with the reduced reason (no createSecretKey/KeyObject).
+  (2) node:buffer: Workerd's buffer-nodejs-test.js (64 groups) and
+  buffer-effective-size-concat-test.js vendored verbatim at the
+  pinned commit; "buffer" admitted to REAL_MODULES. The suite drove
+  Buffer from 14/64 to 64/64 via an upgrade to
+  Node semantics — callable Buffer(…) proxy, view-not-copy
+  from(ArrayBuffer) with ERR_BUFFER_OUT_OF_BOUNDS, the full DataView
+  numeric-accessor family with Node's ERR_* validation, forgiving
+  base64/hex, ucs2, Node's fill/write/copy/compare argument dances
+  (adapted from Deno's internal/buffer.mjs, MIT), search delegated to
+  V8's string search over latin1 strings (survives the 5 MB
+  lastIndexOf stress a naive scan cannot), swap16/32/64, transcode
+  with Workerd's 128 MiB cap, SlowBuffer/constants/isAscii/isUtf8,
+  and a WebIDL-shaped File (required name, enumerable brand-checked
+  prototype getters, ToNumber lastModified). No known failures;
+  buffer-base64-large-test.js deliberately not vendored (asserts
+  Workerd's C++ js.str() guard message over 403 MB allocations) —
+  see node-buffer-cases.md. Perf: the grown Buffer initially lived in
+  the eager boot script and cost ~10% of isolate load (A/B median
+  4390us -> 4815us); it now compiles lazily from
+  prelude/node_buffer.js — a self-guarded script shared by a
+  LAZY_GLOBALS ["Buffer"] entry and the node:buffer LAZY_MODULES
+  entry, with the harness/crypto internals reading the global at call
+  time — bringing load back to ~4331-4362us median. Lesson from the
+  diff: isUtf8 originally swallowed its own type-check error inside
+  the try/catch — the vendored corpus caught it. Conformance green:
+  233 passed.
