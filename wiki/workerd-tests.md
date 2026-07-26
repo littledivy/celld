@@ -327,20 +327,23 @@ small companion/tail modules used exclusively by that suite.
   restoration, redirection, disposal, and failure behavior for RPC stubs and
   DO facets stored in Durable Object storage.
 - [~] `src/workerd/api/tests/js-rpc-test.{wd-test,js}` — broad JS RPC
-  behavior. Vendored verbatim; 22/29 groups pass through the raw-V8 harness:
+  behavior. Vendored verbatim; 23/29 groups pass through the raw-V8 harness:
   entrypoint and DO RPC (class and non-class), error-object fidelity
   (`.remote`, custom props, local stacks), RpcTarget/function stubs over
-  same-isolate transports with transfer/dup/dispose semantics, promise
-  pipelining with receiver-side path resolution and Workerd's depth cap,
-  awaitable entrypoint properties (a property-GET wire op),
-  `ctx.exports`/`ctx.props` loopback service stubs, cross-request
-  I/O-context confinement (Workerd's exact errors), abortable request
-  contexts (`ctx.abort` on entrypoints, abort-driven stub teardown,
-  prompt context teardown on stub-free replies), and `waitUntil`. The
-  7 known failures group into streams/host types over RPC, cross-isolate
-  stubs + DO-abort call rejection, and Workerd's serialization rejections
-  for class instances/null-prototype objects (needs a value walk the
-  plain-data fast path avoids). See
+  same-isolate transports (including the routed DO host channel, whose
+  markers revive when dispatch re-enters the origin isolate) with
+  transfer/dup/dispose semantics, promise pipelining with receiver-side
+  path resolution and Workerd's depth cap, awaitable entrypoint
+  properties (a property-GET wire op), `ctx.exports`/`ctx.props`
+  loopback service stubs, cross-request I/O-context confinement
+  (Workerd's exact errors), abortable request contexts (`ctx.abort` on
+  entrypoints, abort-driven stub teardown, hung-call rejection via
+  pending-op racing, prompt context teardown on stub-free replies), DO
+  `ctx.abort`/failed-`blockConcurrencyWhile` breakage visible to
+  same-isolate stub callers, and `waitUntil`. The 6 known failures
+  group into streams/host types over RPC and Workerd's serialization
+  rejections for class instances/null-prototype objects (needs a value
+  walk the plain-data fast path avoids). See
   [`../tests/workerd/js/js-rpc-cases.md`](../tests/workerd/js/js-rpc-cases.md).
 - [ ] `src/workerd/api/tests/js-rpc-socket-test.wd-test` with
   `js-rpc-test.js` — run the same JS RPC surface across real socket
@@ -561,21 +564,35 @@ Runtime gaps these ports found, in rough value order:
   properties (a property-GET wire op with receiver-side path
   resolution), `ctx.exports`/`ctx.props` loopback service stubs,
   cross-request I/O-context confinement, and abortable request contexts
-  (`ctx.abort`) all landed (below); js-rpc-test is vendored at 22/29.
+  (`ctx.abort`) all landed (below); js-rpc-test is vendored at 23/29.
   What remains, per the js-rpc ledger: stubs across isolate/node
   boundaries (a stub table only resolves in its origin isolate; the
-  wire needs stub ids plus a reverse-call channel), streams over RPC,
-  `Headers`/`Request`/`Response`/`Blob` values, hung-call cancellation
-  and a DO `ctx.abort` visible to same-isolate stub callers without
-  `terminate_execution`, and Workerd's rejection of non-RpcTarget class
-  instances and null-prototype objects (V8 clones both to plain
-  objects; catching them needs a value walk the plain-data fast path
-  avoids). js-rpc-socket-test stays unported until stubs cross the
-  wire.
+  wire needs stub ids plus a reverse-call channel — the routed DO host
+  channel now carries markers, valid only when dispatch re-enters the
+  origin isolate), streams over RPC,
+  `Headers`/`Request`/`Response`/`Blob` values, and Workerd's rejection
+  of non-RpcTarget class instances and null-prototype objects (V8
+  clones both to plain objects; catching them needs a value walk the
+  plain-data fast path avoids). js-rpc-socket-test stays unported until
+  stubs cross the wire.
 
 
 Landed since this list was written:
 
+- [x] **Routed-channel stub markers + stub-visible DO abort**
+  (js-rpc-test 23/29) — the routed DO host channel
+  (`__rpc_call`/`__dispatchRpc` bytes) lifts stub-able values like the
+  owned fast path; markers carry the isolate token and revive when the
+  same-process dispatch re-enters the origin isolate (elsewhere they
+  fail loudly on use). DO `ctx.abort` under a same-isolate stub caller
+  breaks the actor in JS instead of `terminate_execution` (which would
+  unwind the caller): in-flight stub ops — including hung ones, via
+  pending-op racing on the hosting context — reject with the reason,
+  later stub ops get Workerd's post-abort "no longer running" message,
+  and RPC dispatch to the scope rejects with the reason. A failed
+  `blockConcurrencyWhile` under a stub caller breaks the same way.
+  Stub-op callees now run one microtask deferred (Workerd's async
+  delivery; e-order holds). Promoted `portAbortCall`.
 - [x] **`ctx.abort` + abortable request contexts** (js-rpc-test 22/29) —
   each request context lazily tracks the stub handles it holds;
   `ctx.abort(reason)` on an entrypoint or simple-handler ctx aborts the

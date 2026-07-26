@@ -14,18 +14,19 @@ the runner constructs it), `MyActor`/`ActorNoExtends` are DO namespaces
 routed reentrantly, `twelve` is a json binding. Named `idFromName` actors
 get pre-opened databases; `newUniqueId()` actors cannot be pre-opened.
 
-## Passing (22/29)
+## Passing (23/29)
 
 `actorWithoutExtendsRejectsRpc`, `basicServiceBinding`, `canUseGetPutDelete`,
 `crossContextSharingDoesntWork`, `defaultExportClass`, `disposal`,
 `extendingEntrypointClasses`, `logging`, `loopbackJsRpcTarget`,
-`namedActorBinding`, `promisePipelining`, `promisePipeliningProxy`,
-`proxiedRpcTarget`, `receiveStubOverRpc`, `sendServiceStubOverRpc`,
-`sendStubOverRpc`, `serializeRpcPromiseOrProprety`, `stubDepthLimitTest`,
+`namedActorBinding`, `portAbortCall`, `promisePipelining`,
+`promisePipeliningProxy`, `proxiedRpcTarget`, `receiveStubOverRpc`,
+`sendServiceStubOverRpc`, `sendStubOverRpc`,
+`serializeRpcPromiseOrProprety`, `stubDepthLimitTest`,
 `testAsyncStackTrace`, `testConstructEntrypoint`,
 `testExceptionProperties`, `waitUntilWorks`.
 
-## Known failures (7/29), by missing capability
+## Known failures (6/29), by missing capability
 
 Streams / host types over RPC:
 
@@ -38,21 +39,6 @@ Streams / host types over RPC:
 - [ ] `connectBinding` — `connect()` sockets on service bindings.
 - [ ] `eOrderTest` — `AbortSignal`/`ReadableStream` as extra stub-call
   arguments fail the clone.
-
-Cross-isolate stubs:
-
-- [ ] `portAbortCall` — stubs cross same-isolate transports only; an
-  `RpcTarget` returned over the routed DO host channel still throws
-  DataCloneError (the channel serializes with lift off, since its bytes
-  may land in another isolate). Request contexts are abortable now, so
-  the entrypoint half of the abort semantics exists, but this group
-  additionally needs: stub markers over the routed channel, a DO
-  `ctx.abort` visible to same-isolate stub callers without
-  `terminate_execution` (which would unwind the caller too when the
-  route re-enters the isolate), rejection of *hung* in-flight calls
-  (settlement checks cannot reach a never-settling promise), and
-  Workerd's post-abort "execution context which hosts this callback is
-  no longer running" message.
 
 Entrypoint property surface:
 
@@ -82,7 +68,13 @@ Entrypoint property surface:
   elsewhere they fail loudly on use. RpcTarget instances get an
   enumerable function-valued brand at construction so V8's clone can
   never silently flatten them into plain objects (Workerd rejects them
-  from plain serialization).
+  from plain serialization). Every byte transport lifts now — the
+  owned fast path *and* the routed DO host channel
+  (`__rpc_call`/`__dispatchRpc`): same-process routed dispatch
+  re-enters the origin isolate, where the markers revive; bytes that
+  land in another isolate revive as loud foreign stubs. Stub-op
+  callees run one microtask deferred (Workerd delivers RPC
+  asynchronously; bodies queue in call order so e-order holds).
 - Transfer semantics: passing or returning a stub moves its reference
   (`dup()` first to keep one); params received by the callee are disposed
   when the call ends; a result tree containing stubs gets a
@@ -129,10 +121,25 @@ Entrypoint property surface:
   (plain or error envelope) tears its context down at call end —
   Workerd's prompt teardown — while a stub-bearing reply roots it.
   Aborted ids persist; happy paths gate every abort lookup on one
-  `Map.size` field read. Not modelled: cancelling `waitUntil` work,
-  and rejecting *hung* in-flight calls (needs pending-op racing).
-  DO `ctx.abort` keeps its own machinery (uncatchable
-  `terminate_execution` + broken-actor markers), untouched.
+  `Map.size` field read. Pending stub ops race the hosting context's
+  abort (`__ctxPendingOps`): a hung callee never settles, so the
+  abort rejects its in-flight callers directly. Not modelled:
+  cancelling `waitUntil` work, and hung *entrypoint* calls
+  (`neverReturn` needs PendingEvent cancellation).
+- DO `ctx.abort` has two flavors. A direct host-dispatched event on
+  the actor keeps the uncatchable `terminate_execution` +
+  broken-actor-marker machinery. Under a same-isolate stub caller
+  (the actor is not the current event), termination would unwind the
+  caller too — the routed dispatch re-enters the isolate — so the
+  actor breaks in JS instead (`__brokenActors`): contexts hosting its
+  exported stubs abort (each stub entry records the actor event that
+  minted it), in-flight stub ops reject with the reason, later stub
+  ops get Workerd's "execution context which hosts this callback is
+  no longer running" (upstream TODO: should propagate the reason),
+  and RPC dispatch to the scope rejects with the reason via the error
+  envelope. A failed `blockConcurrencyWhile` under a stub caller
+  breaks the same way (Workerd joins it into the on-abort promise);
+  under a direct event it keeps reset-only semantics.
 - Entrypoint dispatch runs its synchronous part inside its own event so
   `ctx.waitUntil` and the imported `waitUntil` have a target; the event
   pops before the first await (the event stack is strictly LIFO — holding

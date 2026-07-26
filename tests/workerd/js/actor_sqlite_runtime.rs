@@ -1798,9 +1798,10 @@ fn workerd_durable_object_stub_dispatch_matches_remote_contract() {
 }
 
 /// The shape `exerciseRpcClone` reports when every js-rpc structured-clone
-/// slice survives the round trip. `fn_crossing` differs by transport: the
-/// owned same-isolate fast path carries functions as callable stubs, the
-/// host channel still refuses the clone.
+/// slice survives the round trip. `fn_crossing` names the transport's stub
+/// story: both the owned fast path and the routed host channel carry
+/// functions as callable stub markers now — the routed dispatch re-enters
+/// the origin isolate, where the isolate-tokened markers revive.
 fn rpc_clone_ok(fn_crossing: &str) -> serde_json::Value {
     json!({
         "date": true,
@@ -1845,7 +1846,7 @@ fn structured_clone_do_rpc_survives_the_host_channel() {
             r#"["rpc-clone-routed"]"#,
             &receiver,
         ),
-        rpc_clone_ok("DataCloneError"),
+        rpc_clone_ok("stub:42"),
     );
 
     drop(receiver);

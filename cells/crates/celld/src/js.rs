@@ -5886,7 +5886,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             result = f();
           } catch (error) {
             this._blockDepth--;
-            this._resetAfterConcurrencyFailure();
+            this._resetAfterConcurrencyFailure(error);
             throw error;
           }
           const timerId = __timer_alloc();
@@ -5913,17 +5913,24 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               settled = true;
               __timer_cancel(timerId);
               this._blockDepth--;
-              this._resetAfterConcurrencyFailure();
+              this._resetAfterConcurrencyFailure(error);
               throw error;
             },
           );
         }
-        _resetAfterConcurrencyFailure() {
+        _resetAfterConcurrencyFailure(error) {
           this._aborted = true;
           __storage_cancel_pending_puts(this._scope);
           const instance = __cell.instances[this._scope];
           if (instance && instance.__celldState === this)
             delete __cell.instances[this._scope];
+          // Under a stub-mediated caller (this scope is not the current
+          // event) the failure breaks the actor, as Workerd joins it
+          // into the on-abort promise; a direct event keeps reset-only
+          // semantics — its caller sees the rejection itself.
+          if (__actorEventStack[__actorEventStack.length - 1] !==
+              this._scope)
+            __actorBreak(this._scope, error);
         }
         abort(reason) {
           this._aborted = true;
@@ -5934,7 +5941,16 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           const message = reason instanceof Error
             ? reason.message
             : String(reason);
-          __actor_abort(this._scope, message);
+          // Direct host-dispatched event on this actor: the uncatchable
+          // terminate_execution path. Under a same-isolate stub caller,
+          // termination would unwind the caller too, so break in JS.
+          if (__actorEventStack[__actorEventStack.length - 1] ===
+              this._scope) {
+            __actor_abort(this._scope, message);
+            return;
+          }
+          __actorBreak(this._scope,
+            reason instanceof Error ? reason : new Error(message));
         }
         _ready() { return this._gate; }
         getWebSockets(tag) {
@@ -6313,8 +6329,29 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       // Aborted ids stay recorded: a stub rooted in a dead context must
       // keep rejecting with the reason.
       const __abortedCtxs = new Map();
+      // An actor-flavored abort reason: in-flight ops reject with the
+      // wrapped reason, later ops with Workerd's post-abort message
+      // (upstream TODO(bug): should propagate the reason, but doesn't).
+      class __ActorAbort { constructor(reason) { this.reason = reason; } }
+      const __postAbortError = (aborted) => aborted instanceof __ActorAbort
+        ? new Error("The execution context which hosts this callback " +
+            "is no longer running.")
+        : aborted;
       // ctx id -> Set of live stub handles (metas) the context holds.
       const __ctxStubs = new Map();
+      // ctx id -> Set of reject callbacks for stub ops in flight against
+      // that context. A hung callee never settles, so a context abort
+      // must reject its pending callers directly.
+      const __ctxPendingOps = new Map();
+      const __opTrack = (ctx, reject) => {
+        let set = __ctxPendingOps.get(ctx);
+        if (set === undefined) __ctxPendingOps.set(ctx, set = new Set());
+        set.add(reject);
+        return () => {
+          set.delete(reject);
+          if (set.size === 0) __ctxPendingOps.delete(ctx);
+        };
+      };
       const __ctxRegister = (meta) => {
         if (meta.ctx === undefined) return;
         let set = __ctxStubs.get(meta.ctx);
@@ -6337,10 +6374,17 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       };
       const __ctxAbort = (id, reason) => {
         if (id === undefined || __abortedCtxs.has(id)) return;
-        __abortedCtxs.set(id, reason === undefined
+        const stored = reason === undefined
           ? new Error("The execution context has been aborted.")
-          : reason);
+          : reason;
+        __abortedCtxs.set(id, stored);
         __ctxEnd(id);
+        const pending = __ctxPendingOps.get(id);
+        if (pending === undefined) return;
+        __ctxPendingOps.delete(id);
+        const live =
+          stored instanceof __ActorAbort ? stored.reason : stored;
+        for (const reject of pending) reject(live);
       };
       // The entrypoint ctx.abort. Instances are cached across calls, so
       // the construction-time ctx cannot pin a request id (Workerd
@@ -6363,10 +6407,32 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       let __nextStubId = 1;
       const __stubIsolate = Math.random().toString(36).slice(2);
       const __newEntry = (target) => {
-        const entry =
-          { id: __nextStubId++, target, refs: 1, ctx: __ctxNow() };
+        // `scope` records the actor event that minted the entry (top of
+        // the event stack at lift time), so an actor breakage can find
+        // and abort the contexts hosting its exported stubs.
+        const entry = {
+          id: __nextStubId++, target, refs: 1, ctx: __ctxNow(),
+          scope: __actorEventStack[__actorEventStack.length - 1],
+        };
         __stubEntries.set(entry.id, entry);
         return entry;
+      };
+      // Actors broken in JS: scope -> reason. Workerd's DO ctx.abort
+      // rejects in-flight and future calls; when the abort fires under a
+      // same-isolate stub caller, terminate_execution would unwind that
+      // caller too (the routed dispatch re-enters the isolate), so the
+      // breakage is recorded here instead: contexts hosting the actor's
+      // exported stubs abort (in-flight ops reject with the reason,
+      // later ops with the post-abort message) and RPC dispatch to the
+      // scope rejects with the reason. Direct host-dispatched DO events
+      // keep the uncatchable terminate_execution path.
+      const __brokenActors = new Map();
+      const __actorBreak = (scope, reason) => {
+        if (__brokenActors.has(scope)) return;
+        __brokenActors.set(scope, reason);
+        for (const entry of __stubEntries.values())
+          if (entry.scope === scope)
+            __ctxAbort(entry.ctx, new __ActorAbort(reason));
       };
       const __disposeStub = (meta) => {
         if (meta.disposed) return;
@@ -6639,11 +6705,18 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         // abort reason, before and after the dispatch (the target may
         // abort its own context mid-call). Gated on one field read.
         if (__abortedCtxs.size !== 0) {
-          const reason = __abortedCtxs.get(entry.ctx);
-          if (reason !== undefined) return Promise.reject(reason);
+          const aborted = __abortedCtxs.get(entry.ctx);
+          if (aborted !== undefined)
+            return Promise.reject(__postAbortError(aborted));
         }
         const argsSc = args === null ? null : __rpcOut(args, true);
-        return (async () => {
+        const dispatch = (async () => {
+          // Workerd delivers RPC asynchronously: the callee must not run
+          // before the caller's synchronous code. A call made just after
+          // a not-yet-delivered ctx.abort counts as in flight (rejects
+          // with the reason, not the post-abort message). Bodies queue
+          // in call order, so e-order holds.
+          await null;
           const reply = await __ctxRun(entry.ctx,
             () => __rpcRun(async () => {
               const decoded =
@@ -6658,11 +6731,23 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               }
             }, true));
           if (__abortedCtxs.size !== 0) {
-            const reason = __abortedCtxs.get(entry.ctx);
-            if (reason !== undefined) throw reason;
+            const aborted = __abortedCtxs.get(entry.ctx);
+            if (aborted !== undefined)
+              throw aborted instanceof __ActorAbort
+                ? aborted.reason : aborted;
           }
           return __rpcDes(reply);
         })();
+        if (entry.ctx === undefined) return dispatch;
+        // Race the op against its hosting context's abort: a hung callee
+        // never settles, so the settlement check above cannot reach it.
+        // A late settlement lands on an already-settled promise (no-op).
+        return new Promise((resolve, reject) => {
+          const untrack = __opTrack(entry.ctx, reject);
+          dispatch.then(
+            (value) => { untrack(); resolve(value); },
+            (error) => { untrack(); reject(error); });
+        });
       };
       // Resolve a path against a local, already-revived value. A hop
       // landing on a same-isolate stub delegates the rest of the path
@@ -7095,11 +7180,14 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               if (__cell.owned[scope])
                 return async (...args) => invoke(
                   async () => __rpcDes(await __dispatchRpc(
-                    scope, prop, __rpcOut(args, true), true)),
+                    scope, prop, __rpcOut(args, true))),
                 );
+              // The routed channel also lifts: same-process dispatch
+              // re-enters this isolate, where the markers revive; bytes
+              // that land elsewhere revive as loud foreign stubs.
               return async (...args) => invoke(
                 async () => __rpcDes(await __rpc_call(
-                  scope, dispatchName ?? null, prop, __rpcOut(args, false),
+                  scope, dispatchName ?? null, prop, __rpcOut(args, true),
                 )),
               );
             }});
@@ -7223,10 +7311,12 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           throw new TypeError(method + " is not a function");
         return [inst, fn];
       };
-      // `local` marks a same-isolate caller (the owned fast path): the
-      // reply may lift stub-able values, and a callee exception crosses in
-      // the error envelope rather than as a host-channel message string.
-      globalThis.__dispatchRpc = async (scope, method, args, local = false) => {
+      // The byte path always lifts stub-able values into the reply: the
+      // markers carry the isolate token, so they revive only back in this
+      // isolate (the owned fast path and same-process routed dispatch)
+      // and fail loudly on use anywhere else. Callee exceptions cross in
+      // the error envelope on every flavor.
+      globalThis.__dispatchRpc = async (scope, method, args) => {
         __actorEventStack.push(scope);
         try {
           // A string is the legacy JSON flavor (test harness, old cross-node
@@ -7240,9 +7330,15 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             const decoded = __rpcDesArgs(args);
             try {
               return await __rpcRun(async () => {
+                // A broken actor (JS-flavored ctx.abort) rejects every
+                // later call with the reason. One gated field read.
+                if (__brokenActors.size !== 0) {
+                  const broken = __brokenActors.get(scope);
+                  if (broken !== undefined) throw broken;
+                }
                 const [inst, fn] = await __rpcTargetMethod(scope, method);
                 return fn.apply(inst, decoded.args);
-              }, local);
+              }, true);
             } finally {
               for (const handle of decoded.received) __disposeStub(handle);
             }

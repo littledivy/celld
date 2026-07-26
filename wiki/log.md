@@ -4139,3 +4139,41 @@
   reentrant caller, hung-call rejection (settlement checks cannot
   reach a never-settling promise), and the post-abort "execution
   context ... no longer running" message. 250 crate tests green.
+- 2026-07-26 (routed-channel stub markers + stub-visible DO abort;
+  portAbortCall promoted) ry: the routed DO host channel
+  (`__rpc_call` -> `RpcCallReq` -> `__dispatchRpc` bytes) now lifts
+  stub-able values exactly like the owned fast path — the `local`
+  parameter is gone; every byte flavor lifts, and the isolate-tokened
+  markers revive when same-process dispatch re-enters the origin
+  isolate (anywhere else they revive as loud foreign stubs, as
+  designed). Each stub entry records the actor event that minted it
+  (top of the event stack at lift time — lift-path-only work), which
+  is what lets DO abort find its stubs. DO `ctx.abort` grew a second
+  flavor: when the aborting actor is *not* the current event (a
+  same-isolate stub-mediated caller — terminate_execution would
+  unwind the caller too, since the routed dispatch re-enters the
+  isolate), the actor breaks in JS: `__brokenActors` records the
+  reason; every context hosting one of the actor's exported stubs
+  aborts with an `__ActorAbort`-wrapped reason, so in-flight stub ops
+  reject with the reason while later ones get Workerd's post-abort
+  "execution context which hosts this callback is no longer running"
+  (upstream TODO: should propagate the reason); and `__dispatchRpc`
+  rejects new calls to the scope with the reason through the error
+  envelope. Hung in-flight calls reject too: stub ops register a
+  reject hook in `__ctxPendingOps` (stub-op path only) and a context
+  abort drains it — a never-settling callee can no longer strand its
+  caller, which also covers entrypoint `ctx.abort`. A failed
+  `blockConcurrencyWhile` under a stub caller breaks the actor the
+  same way (Workerd joins it into the on-abort promise); under a
+  direct event both paths keep the existing semantics untouched
+  (uncatchable terminate_execution; reset-only concurrency failure —
+  the actor-sqlite reuse tests still pass). Stub-op callees now start
+  one microtask deferred: Workerd delivers RPC asynchronously, and
+  portAbortCall's ping-right-after-abort must count as in flight;
+  bodies queue in call order so e-order holds. Dispatch-path cost:
+  one gated `__brokenActors.size` field read per byte-flavor DO RPC
+  dispatch; plain-data serialization still never walks values.
+  Updated the routed structured-clone harness test: functions now
+  cross the host channel as callable stubs ("stub:42") instead of
+  DataCloneError. Promoted `portAbortCall` (23/29). 250 crate tests
+  green.

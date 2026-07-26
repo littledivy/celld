@@ -227,9 +227,8 @@ export class RuntimeStorageDO {
 
   // js-rpc-test slice: stub arguments and returns cross by V8 structured
   // clone, so undefined, Date, Map, Set, BigInt, typed arrays, and cycles
-  // survive; a function argument throws DataCloneError. The Rust caller
-  // decides whether `name` routes through the host RPC channel or the
-  // owned-scope in-isolate fast path.
+  // survive. The Rust caller decides whether `name` routes through the
+  // host RPC channel or the owned-scope in-isolate fast path.
   async exerciseRpcClone(name) {
     const stub = this.env.NS.get(this.env.NS.idFromName(name));
     const date = await stub.rpcEcho(new Date(1234567890123));
@@ -239,8 +238,8 @@ export class RuntimeStorageDO {
     const cyclic = { name: "loop" };
     cyclic.self = cyclic;
     const cycle = await stub.rpcEcho(cyclic);
-    // On the owned fast path (same isolate) a function crosses as a
-    // callable stub; over the host channel it still fails the clone.
+    // Both transports carry a function as a callable stub marker: the
+    // routed dispatch re-enters this isolate, where markers revive.
     let fnCrossing = "";
     try {
       const echoed = await stub.rpcEcho((n) => n * 7);
