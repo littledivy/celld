@@ -2143,6 +2143,10 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "$$aesEncrypt" => op_webcrypto_aes_encrypt,
         "$$aesDecrypt" => op_webcrypto_aes_decrypt,
         "__zlib" => op_zlib,
+        "__zlib_stream_new" => op_zlib_stream_new,
+        "__zlib_stream_push" => op_zlib_stream_push,
+        "__zlib_stream_end" => op_zlib_stream_end,
+        "__zlib_stream_drop" => op_zlib_stream_drop,
         "__asset_get" => op_asset_get,
     }
     #[cfg(all(test, feature = "private-tests"))]
@@ -3331,6 +3335,173 @@ fn op_zlib(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
             scope.throw_exception(exception);
         }
     }
+}
+
+/// One live `CompressionStream`/`DecompressionStream`: a stateful flate2
+/// writer whose `Vec` sink is drained after every push, so output streams
+/// chunk by chunk instead of arriving once at close.
+enum ZlibStream {
+    GzipEncode(flate2::write::GzEncoder<Vec<u8>>),
+    GzipDecode(flate2::write::GzDecoder<Vec<u8>>),
+    ZlibEncode(flate2::write::ZlibEncoder<Vec<u8>>),
+    ZlibDecode(flate2::write::ZlibDecoder<Vec<u8>>),
+    RawEncode(flate2::write::DeflateEncoder<Vec<u8>>),
+    RawDecode(flate2::write::DeflateDecoder<Vec<u8>>),
+}
+
+/// The six writer types share `write`/`flush`/`get_mut`/`finish` but no
+/// trait, so dispatch once here.
+macro_rules! zlib_each {
+    ($stream:expr, $w:ident => $body:expr) => {
+        match $stream {
+            ZlibStream::GzipEncode($w) => $body,
+            ZlibStream::GzipDecode($w) => $body,
+            ZlibStream::ZlibEncode($w) => $body,
+            ZlibStream::ZlibDecode($w) => $body,
+            ZlibStream::RawEncode($w) => $body,
+            ZlibStream::RawDecode($w) => $body,
+        }
+    };
+}
+
+impl ZlibStream {
+    fn new(format: &str, decompress: bool) -> Option<ZlibStream> {
+        use flate2::write as z;
+        let level = flate2::Compression::default();
+        let sink = Vec::new;
+        Some(match (format, decompress) {
+            ("gzip", false) =>
+                Self::GzipEncode(z::GzEncoder::new(sink(), level)),
+            ("gzip", true) => Self::GzipDecode(z::GzDecoder::new(sink())),
+            ("deflate", false) =>
+                Self::ZlibEncode(z::ZlibEncoder::new(sink(), level)),
+            ("deflate", true) => Self::ZlibDecode(z::ZlibDecoder::new(sink())),
+            ("deflate-raw", false) =>
+                Self::RawEncode(z::DeflateEncoder::new(sink(), level)),
+            ("deflate-raw", true) =>
+                Self::RawDecode(z::DeflateDecoder::new(sink())),
+            _ => return None,
+        })
+    }
+
+    fn decompress(&self) -> bool {
+        matches!(self, Self::GzipDecode(_) | Self::ZlibDecode(_)
+            | Self::RawDecode(_))
+    }
+
+    /// Workerd's canonical message, matched by its conformance suite.
+    fn failure(&self) -> &'static str {
+        if self.decompress() { "Decompression failed." }
+        else { "Compression failed." }
+    }
+
+    /// Write one chunk and return whatever output it produced. Decoded
+    /// output flows per chunk; encoders hold theirs until a full buffer
+    /// accumulates (matching Workerd, whose suite reads a small message
+    /// back as one chunk), with the rest arriving from `finish`. A
+    /// decoder that stops consuming input has hit the end of the
+    /// compressed stream, so leftover bytes are trailing garbage —
+    /// Workerd's strict_compression_checks.
+    fn push(&mut self, mut input: &[u8]) -> Result<Vec<u8>> {
+        use std::io::Write;
+        const ENCODER_CHUNK: usize = 32 * 1024;
+        let failure = self.failure();
+        let held = if self.decompress() { 0 } else { ENCODER_CHUNK };
+        zlib_each!(self, w => {
+            while !input.is_empty() {
+                let n = w.write(input).map_err(|_| anyhow!(failure))?;
+                if n == 0 { return Err(anyhow!(failure)); }
+                input = &input[n..];
+            }
+            if w.get_ref().len() < held { return Ok(Vec::new()); }
+            Ok(std::mem::take(w.get_mut()))
+        })
+    }
+
+    /// Terminate the stream and return the final output. For gzip this
+    /// also validates the trailer, so a truncated stream errors here.
+    fn finish(self) -> Result<Vec<u8>> {
+        let failure = self.failure();
+        zlib_each!(self, w => w.finish().map_err(|_| anyhow!(failure)))
+    }
+}
+
+thread_local! {
+    static ZLIB_STREAMS: std::cell::RefCell<
+        std::collections::HashMap<u64, ZlibStream>> = Default::default();
+    static ZLIB_STREAM_NEXT: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(1) };
+}
+
+fn zlib_stream_return(scope: &mut v8::PinScope,
+                      rv: v8::ReturnValue<v8::Value>,
+                      result: Result<Vec<u8>>) {
+    match result {
+        Ok(bytes) => webcrypto_return_bytes(scope, rv, &bytes),
+        Err(error) => {
+            let message =
+                v8::String::new(scope, &error.to_string()).unwrap();
+            let exception = v8::Exception::type_error(scope, message);
+            scope.throw_exception(exception);
+        }
+    }
+}
+
+/// `__zlib_stream_new(format, decompress)` -> id. JS validates the format
+/// and throws the spec TypeError, so an unknown one here is a bug.
+fn op_zlib_stream_new(scope: &mut v8::PinScope,
+                      args: v8::FunctionCallbackArguments,
+                      mut rv: v8::ReturnValue<v8::Value>) {
+    let format = args.get(0).to_rust_string_lossy(scope);
+    let decompress = args.get(1).boolean_value(scope);
+    let stream = ZlibStream::new(&format, decompress)
+        .expect("JS validated the compression format");
+    let id = ZLIB_STREAM_NEXT.with(|next| {
+        let id = next.get();
+        next.set(id + 1);
+        id
+    });
+    ZLIB_STREAMS.with(|streams| streams.borrow_mut().insert(id, stream));
+    rv.set(v8::Number::new(scope, id as f64).into());
+}
+
+/// `__zlib_stream_push(id, view)` -> Uint8Array (possibly empty). An
+/// error poisons the stream: its native state is dropped and the
+/// TypeError errors both sides of the transform.
+fn op_zlib_stream_push(scope: &mut v8::PinScope,
+                       args: v8::FunctionCallbackArguments,
+                       rv: v8::ReturnValue<v8::Value>) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    let bytes = webcrypto_view_bytes(args.get(1)).unwrap_or_default();
+    let result = ZLIB_STREAMS.with(|streams| {
+        let mut streams = streams.borrow_mut();
+        let stream = streams.get_mut(&id)
+            .ok_or_else(|| anyhow!("zlib stream already closed"))?;
+        let out = stream.push(&bytes);
+        if out.is_err() { streams.remove(&id); }
+        out
+    });
+    zlib_stream_return(scope, rv, result);
+}
+
+/// `__zlib_stream_end(id)` -> the final Uint8Array. Consumes the stream.
+fn op_zlib_stream_end(scope: &mut v8::PinScope,
+                      args: v8::FunctionCallbackArguments,
+                      rv: v8::ReturnValue<v8::Value>) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    let result = ZLIB_STREAMS.with(|streams| {
+        streams.borrow_mut().remove(&id)
+            .ok_or_else(|| anyhow!("zlib stream already closed"))
+    });
+    zlib_stream_return(scope, rv, result.and_then(ZlibStream::finish));
+}
+
+/// `__zlib_stream_drop(id)` — cancelled/aborted transform cleanup.
+fn op_zlib_stream_drop(scope: &mut v8::PinScope,
+                       args: v8::FunctionCallbackArguments,
+                       _rv: v8::ReturnValue<v8::Value>) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    ZLIB_STREAMS.with(|streams| streams.borrow_mut().remove(&id));
 }
 
 fn op_asset_get(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
@@ -6214,8 +6385,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       // an unimplemented one is a separate gap.
       for (const n of ["WebSocket", "EventTarget", "Event", "MessageEvent",
         "CloseEvent", "ErrorEvent", "EventSource", "MessageChannel",
-        "MessagePort", "BroadcastChannel", "CompressionStream",
-        "DecompressionStream", "SubtleCrypto", "TransformStream",
+        "MessagePort", "BroadcastChannel", "SubtleCrypto", "TransformStream",
         "ReadableStream", "WritableStream", "ReadableStreamDefaultReader",
         "ReadableStreamBYOBReader", "WritableStreamDefaultWriter",
         "ByteLengthQueuingStrategy", "CountQueuingStrategy",
@@ -7702,10 +7872,16 @@ struct LazyGlobal {
     source: &'static str,
 }
 
-const LAZY_GLOBALS: &[LazyGlobal] = &[LazyGlobal {
-    names: &["IdentityTransformStream", "FixedLengthStream"],
-    source: include_str!("../prelude/identity_transform_stream.js"),
-}];
+const LAZY_GLOBALS: &[LazyGlobal] = &[
+    LazyGlobal {
+        names: &["IdentityTransformStream", "FixedLengthStream"],
+        source: include_str!("../prelude/identity_transform_stream.js"),
+    },
+    LazyGlobal {
+        names: &["CompressionStream", "DecompressionStream"],
+        source: include_str!("../prelude/compression_streams.js"),
+    },
+];
 
 /// Runs once per group, the first time one of its names is read. V8 then
 /// replaces the accessor with the returned value, so the script never

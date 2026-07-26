@@ -460,7 +460,7 @@ Surface Cells implements today (globals in `crates/celld/src/js.rs` plus the
 
 ### Status
 
-14 suites vendored, 13 running green (196 tests in the crate overall);
+15 suites vendored, 14 running green (222 tests in the crate overall);
 `request-signal-enabled` is landed but `#[ignore]`d. The harness is
 `tests/workerd/js/web_platform.rs`.
 
@@ -487,9 +487,6 @@ Runtime gaps these ports found, in rough value order:
 - [ ] **BYOB / byte streams** — `ReadableByteStreamController` is undefined and
   reader mode `'byob'` is rejected outright. ~11 groups in `streams-js-test`;
   the single largest hole in Cells' streams.
-- [ ] **`CompressionStream` / `DecompressionStream`** — stubbed as empty
-  classes; the last `transform-streams-test` group needs gzip round-tripping.
-  The `__zlib` op already exists, so this is a prelude gap.
 - [ ] **WritableStream semantics** — abort timing, abort-while-writing,
   double-close, promise ordering, release-lock-while-aborting (~9 groups).
 - [ ] **Default-stream details** — `highWaterMark` default and validation,
@@ -514,6 +511,14 @@ Runtime gaps these ports found, in rough value order:
 
 Landed since this list was written:
 
+- [x] **`CompressionStream` / `DecompressionStream`** — were empty-class
+  stubs; now TransformStreams over stateful native zlib streams
+  (`__zlib_stream_*` ops), second entry in `LAZY_GLOBALS` so an unused
+  global costs nothing. gzip/deflate/deflate-raw, chunked both ways,
+  strict gzip trailer/trailing-data errors. `transform-streams-test` is
+  all green and the full upstream `compression-streams-test.js` is
+  vendored: 23/24 groups pass, the last blocked on the tracked
+  cancel/abort semantics cluster ([[compression-streams-cases]]).
 - [x] **`IdentityTransformStream` / `FixedLengthStream`** — 12 groups wanted
   only the constructor to exist; both are implemented for real rather than
   stubbed. First entry in `LAZY_GLOBALS`, so a bundle that never names them
@@ -531,9 +536,11 @@ Harness/porting work left:
 - [ ] **`request-signal-enabled` hangs** — see its case ledger. Blocks the
   suite that would validate service-binding cancellation end to end.
 - [ ] Suites needing service bindings to *other* scripts (`streams-test`,
-  `http-test`, `compression-streams-test`) — the runtime supports co-hosting
-  now, but the harness runs a single worker, so only same-script bindings
-  work.
+  `http-test`) — the runtime supports co-hosting now, but the harness runs
+  a single worker, so only same-script bindings work.
+  `compression-streams-test` binds itself, so it is vendored: the runner's
+  default export now delegates to the suite's own hoisted default fetch
+  handler, which any self-binding suite can reuse.
 - [ ] `blob-test`'s `test2` needs `env.subrequest`, same limitation.
 - [ ] `node:` modules still stubbed, each blocking suites: `node:stream`,
   `node:path`, `node:buffer` (validating the existing `Buffer`), and the
@@ -565,6 +572,12 @@ than skipped, and the harness fails if one starts passing.
   unvalidated HTTP methods. `transform-streams-test` and `streams-js-test` are
   ported with their gaps recorded. See
   [`../tests/workerd/js/streams-cases.md`](../tests/workerd/js/streams-cases.md).
+- [x] `compression-streams-test.js` — 24 groups, 23 passing, including the
+  four that fetch compressed fixtures through a same-script `SERVICE`
+  binding. Drove the real `CompressionStream`/`DecompressionStream`
+  implementation; the one failure is the tracked cancel/abort semantics
+  cluster. See
+  [`../tests/workerd/js/compression-streams-cases.md`](../tests/workerd/js/compression-streams-cases.md).
 - [~] `request-signal-enabled` — landed `#[ignore]`d; hangs. Fixed an
   entrypoint-fetch routing bug in the runtime on the way. See
   [`../tests/workerd/js/request-signal-cases.md`](../tests/workerd/js/request-signal-cases.md).
@@ -582,9 +595,9 @@ these suites would have reported green while testing nothing.
 
 Known gaps this family will expose:
 
-- [ ] `CompressionStream`/`DecompressionStream` — only a `__zlibModule` shim
-  exists; `compression-streams-test.js` (and WPT `compression`) should fail
-  until implemented.
+- [x] `CompressionStream`/`DecompressionStream` — implemented;
+  `compression-streams-test.js` is vendored and green apart from the
+  cancel/abort group. WPT `compression` remains a future runner target.
 - [ ] `URLPattern` — not in the current global surface; tracked under WPT
   `urlpattern`.
 - [ ] `EventSource`, `HTMLRewriter` — Workerd has `eventsource-test.js` /

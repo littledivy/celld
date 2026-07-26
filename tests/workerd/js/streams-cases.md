@@ -52,6 +52,12 @@ work described in [[service-bindings]].
   underlying streams defaulted to, and a strategy `size()` callback never
   ran. Passed through now, with the readable side defaulting to a
   `highWaterMark` of 0 per spec rather than a bare `ReadableStream`'s 1.
+- [x] **`transformRoundtrip` — `CompressionStream`/`DecompressionStream`
+  were empty-class stubs.** Both are real now: TransformStreams over
+  stateful native zlib streams, a `LAZY_GLOBALS` entry so a bundle that
+  never names them pays nothing. The full upstream
+  `compression-streams-test.js` is vendored alongside — see
+  [`compression-streams-cases.md`](compression-streams-cases.md).
 - [x] **Walking `globalThis` could kill the actor.** `for (const k in
   globalThis) new globalThis[k]()` reached `__actor_abort` and terminated
   execution — and, once that was fixed, tripped over internals holding
@@ -67,11 +73,7 @@ work described in [[service-bindings]].
 - [~] `fetchGen` — `Request`/`Response` bodies built from async iterables, sync
   iterables, arrays of views, or boxed strings. Cells stringifies them.
 
-`transform-streams-test` (15 groups): 14 pass.
-
-- [~] `transformRoundtrip` — needs `CompressionStream`/`DecompressionStream`,
-  which Cells stubs as empty classes. The `__zlib` op already exists, so this
-  is a prelude gap rather than a missing capability.
+`transform-streams-test` (15 groups): all 15 pass.
 
 `streams-js-test` (35 groups) clusters into:
 

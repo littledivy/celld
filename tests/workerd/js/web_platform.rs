@@ -52,7 +52,16 @@ export class SuiteDO {
     }
   }
 }
-export default { fetch() { return new Response("ok"); } };
+// A suite's own default export (hoisted to __defaultSuite) may be a fetch
+// handler its service bindings target; delegate so those bindings work.
+export default {
+  fetch(request, env, ctx) {
+    const suite = __selfExports.__defaultSuite;
+    if (suite && typeof suite.fetch === "function")
+      return suite.fetch(request, env, ctx);
+    return new Response("ok");
+  },
+};
 "#;
 
 /// Modules Cells really implements, so a suite importing one is meaningfully
@@ -396,9 +405,31 @@ fn workerd_transform_streams_suite_runs_through_raw_v8() {
     check_suite(&results, TRANSFORM_STREAMS_KNOWN_FAILURES);
 }
 
-/// Needs `CompressionStream`/`DecompressionStream`, which Cells stubs as
-/// empty classes. See `streams-cases.md`.
-const TRANSFORM_STREAMS_KNOWN_FAILURES: &[&str] = &["transformRoundtrip"];
+const TRANSFORM_STREAMS_KNOWN_FAILURES: &[&str] = &[];
+
+#[test]
+fn workerd_compression_streams_suite_runs_through_raw_v8() {
+    // Mirrors compression-streams-test.wd-test: SERVICE bound to the suite
+    // itself, whose default fetch handler serves the compressed fixtures.
+    let results = run_suite_with(
+        include_str!("compression-streams-test.js"),
+        SuiteBindings {
+            services: vec![
+                ("SERVICE".to_string(), SUITE_SCRIPT.to_string(), None),
+            ],
+            ..Default::default()
+        },
+    );
+    check_suite(&results, COMPRESSION_STREAMS_KNOWN_FAILURES);
+}
+
+/// Expects a pending `read()` to reject when the writer aborts or the
+/// reader cancels. That is the same cancel/abort semantics cluster already
+/// tracked as `readableStreamCancelReads` and the `writableStreamAbort*`
+/// groups in `STREAMS_JS_KNOWN_FAILURES`, not a compression gap. See
+/// `compression-streams-cases.md`.
+const COMPRESSION_STREAMS_KNOWN_FAILURES: &[&str] =
+    &["compressionCancelAbort"];
 
 #[test]
 fn workerd_streams_js_suite_runs_through_raw_v8() {
