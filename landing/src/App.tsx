@@ -175,22 +175,21 @@ function SchLandscape() {
       <SchDefs v="l" />
       <rect className="sch-yours" x="14" y="46" width="584" height="336"
         rx="10" />
-      <text className="sch-lbl" x="582" y="72" textAnchor="end">
-        YOUR INFRASTRUCTURE</text>
-      <line className="sch-wire hot" x1="96" y1="6" x2="96" y2="86"
+      <text className="sch-lbl" x="30" y="72">YOUR INFRASTRUCTURE</text>
+      <line className="sch-wire hot" x1="368" y1="6" x2="368" y2="86"
         markerEnd="url(#ahg-l)" />
-      <line className="sch-wire hot" x1="208" y1="88" x2="208" y2="8"
+      <line className="sch-wire hot" x1="480" y1="88" x2="480" y2="8"
         markerEnd="url(#ahg-l)" />
-      <text className="sch-wlbl" x="108" y="26">requests</text>
-      <text className="sch-wlbl" x="220" y="26">responses</text>
-      <SchNode v="l" x={36} y={88} w={252} cols={27} rows={5}
+      <text className="sch-wlbl" x="380" y="26">requests</text>
+      <text className="sch-wlbl" x="492" y="26">responses</text>
+      <SchBucket v="l" x={36} y={140} w={200} cols={32} rows={8} />
+      <SchNode v="l" x={308} y={88} w={252} cols={27} rows={5}
         name="celld — node A" />
-      <SchNode v="l" x={36} y={232} w={252} cols={27} rows={5}
+      <SchNode v="l" x={308} y={232} w={252} cols={27} rows={5}
         name="celld — node B" />
-      <SchBucket v="l" x={376} y={140} w={200} cols={32} rows={8} />
-      <line className="sch-wire" x1="288" y1="150" x2="376" y2="150"
+      <line className="sch-wire" x1="236" y1="150" x2="308" y2="150"
         markerStart="url(#ah-l)" markerEnd="url(#ah-l)" />
-      <line className="sch-wire" x1="288" y1="284" x2="376" y2="284"
+      <line className="sch-wire" x1="236" y1="284" x2="308" y2="284"
         markerStart="url(#ah-l)" markerEnd="url(#ah-l)" />
       <text className="sch-note" x="36" y="366">
         the full data path — request to response — runs here</text>
@@ -211,9 +210,9 @@ function SchLandscape() {
         at a reasonable cost</text>
       <text className="sch-sub" x="751" y="286" textAnchor="middle">
         never on the data path</text>
-      {/* management link reaches the nodes, passing over the bucket — the
-          control plane never touches your storage */}
-      <line className="sch-mgmt" x1="636" y1="110" x2="294" y2="110"
+      {/* management link goes straight to the nodes — the control plane
+          never touches your storage */}
+      <line className="sch-mgmt" x1="636" y1="140" x2="566" y2="140"
         markerEnd="url(#ah-l)" />
     </svg>
   );
@@ -221,47 +220,47 @@ function SchLandscape() {
 
 function SchPortrait() {
   return (
-    <svg className="sch-p" viewBox="0 0 420 690" role="img"
+    <svg className="sch-p" viewBox="0 0 420 634" role="img"
       aria-label={SCH_ALT}>
       <SchDefs v="p" />
-      <rect className="sch-yours" x="10" y="44" width="400" height="416"
+      <rect className="sch-yours" x="10" y="44" width="400" height="360"
         rx="10" />
-      <text className="sch-lbl" x="396" y="70" textAnchor="end">
+      <text className="sch-lbl" x="396" y="61" textAnchor="end">
         YOUR INFRASTRUCTURE</text>
-      <line className="sch-wire hot" x1="84" y1="6" x2="84" y2="86"
+      {/* traffic drops down the clear channel left of the bucket */}
+      <line className="sch-wire hot" x1="36" y1="6" x2="36" y2="258"
         markerEnd="url(#ahg-p)" />
-      <line className="sch-wire hot" x1="168" y1="88" x2="168" y2="8"
+      <line className="sch-wire hot" x1="66" y1="264" x2="66" y2="8"
         markerEnd="url(#ahg-p)" />
-      <text className="sch-wlbl" x="96" y="26">requests</text>
-      <text className="sch-wlbl" x="180" y="26">responses</text>
-      <SchNode v="p" x={20} y={88} w={180} cols={17} rows={4}
+      <text className="sch-wlbl" x="80" y="24">requests / responses</text>
+      <SchBucket v="p" x={100} y={68} w={290} cols={40} rows={8} />
+      <line className="sch-wire" x1="150" y1="229" x2="150" y2="260"
+        markerStart="url(#ah-p)" markerEnd="url(#ah-p)" />
+      <line className="sch-wire" x1="310" y1="229" x2="310" y2="260"
+        markerStart="url(#ah-p)" markerEnd="url(#ah-p)" />
+      <SchNode v="p" x={20} y={264} w={180} cols={17} rows={4}
         name="celld — node A" />
-      <SchNode v="p" x={212} y={88} w={180} cols={17} rows={4}
+      <SchNode v="p" x={220} y={264} w={180} cols={17} rows={4}
         name="celld — node B" />
-      <line className="sch-wire" x1="110" y1="184" x2="110" y2="244"
-        markerStart="url(#ah-p)" markerEnd="url(#ah-p)" />
-      <line className="sch-wire" x1="302" y1="184" x2="302" y2="244"
-        markerStart="url(#ah-p)" markerEnd="url(#ah-p)" />
-      <SchBucket v="p" x={60} y={248} w={300} cols={40} rows={8} />
-      <text className="sch-note" x="24" y="440">
+      <text className="sch-note" x="24" y="388">
         the whole data path runs here</text>
 
-      <rect className="sch-cp" x="40" y="488" width="340" height="190"
+      <rect className="sch-cp" x="40" y="432" width="340" height="190"
         rx="10" />
-      <text className="sch-lbl" x="210" y="514" textAnchor="middle">
+      <text className="sch-lbl" x="210" y="458" textAnchor="middle">
         CONTROL PLANE</text>
-      <text className="sch-side" x="210" y="532" textAnchor="middle">
+      <text className="sch-side" x="210" y="476" textAnchor="middle">
         OPTIONAL · MANAGED</text>
-      <text className="sch-sub" x="58" y="558">deploys &amp; enrollment</text>
-      <text className="sch-sub" x="58" y="578">dashboard &amp; alerts</text>
-      <text className="sch-sub" x="58" y="598">automated security updates</text>
-      <text className="sch-sub" x="58" y="618">can host your bucket</text>
-      <text className="sch-sub" x="210" y="644" textAnchor="middle">
+      <text className="sch-sub" x="58" y="502">deploys &amp; enrollment</text>
+      <text className="sch-sub" x="58" y="522">dashboard &amp; alerts</text>
+      <text className="sch-sub" x="58" y="542">automated security updates</text>
+      <text className="sch-sub" x="58" y="562">can host your bucket</text>
+      <text className="sch-sub" x="210" y="588" textAnchor="middle">
         everything easier, at a reasonable cost</text>
-      <text className="sch-sub" x="210" y="662" textAnchor="middle">
+      <text className="sch-sub" x="210" y="606" textAnchor="middle">
         never on the data path</text>
-      {/* management link runs up past the bucket to the nodes */}
-      <line className="sch-mgmt" x1="368" y1="488" x2="368" y2="190"
+      {/* management link goes straight up to the nodes */}
+      <line className="sch-mgmt" x1="368" y1="432" x2="368" y2="366"
         markerEnd="url(#ah-p)" />
     </svg>
   );
