@@ -142,6 +142,9 @@ historical records, never edited — with their executable harnesses in
   universes; promotion is a pointer flip.
 - [deployments](deployments.md) — wrangler as deploy client; canary by cell
   population; schema is the hard part.
+- [designs/deploy-without-cmcp](designs/deploy-without-cmcp.md) — research:
+  how self-hosters deploy with no control plane, what the bucket contract
+  already gives them, and why the tooling is punted.
 
 ## Verification
 

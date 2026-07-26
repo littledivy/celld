@@ -4692,3 +4692,51 @@
   coming they are just open items, and the sweep would have survived the
   rewrite anyway since the prototype needed the same scan as its
   correctness backstop.
+- 2026-07-26 (Deploy without CMCP: researched, punted, written up) ry:
+  "there are no users of any kind yet, not even myself testing it."
+  New designs/deploy-without-cmcp.md, labelled RESEARCH, no final design.
+  Verified in code, not inferred: celld loads code ONLY from the bucket
+  (load_deploy, main.rs:1421-1439 — pointer, manifest, modules), so a
+  deploy is four object writes and the self-host path already works today
+  by hand; load_deploy runs ONCE at boot (main.rs:2018), nothing polls, so
+  flipping the pointer does nothing until a restart and the exit(75)
+  restart path only fires in managed mode; DeployPointer.rollout.percent
+  is DEAD on both sides (unread by celld, hardcoded to 100 at
+  src/wrangler.ts:200), so canary-by-cell-population is unbuilt
+  everywhere; and nothing in cells/ can receive a wrangler deploy — the
+  only two receivers are closed src/wrangler.ts and the unwired prototype
+  tests/p0/p0h. Also recorded: the shipped managed flow is
+  control-plane-first (CMCP queues, celld's agent writes the bucket
+  objects), which INVERTS the bucket-first design in deployments.md:57-80,
+  and that doc's own "two paths carrying the same data is a bug farm"
+  objection applies to what shipped. Credentials: CMCP only supplies them
+  in managed-R2; standalone and managed+BYO both use the standard AWS
+  chain (startup.rs:225-229), so deploy tooling is only coherent for BYO —
+  and the consequence to design around is that whoever deploys holds a
+  credential that is read/write over all cell state and LTX, wanting a
+  scoped deploy-prefix credential (backend-dependent; R2 scoping is
+  coarser than S3 IAM). Options: (A) docs only, (B) bucket-only celld
+  deploy, (C) local wrangler shim. C REJECTED though most faithful — not
+  bucket-only (needs node+wrangler), and it depends on wrangler's
+  undocumented private API where the failure mode is customer source
+  silently uploading to real Cloudflare; CI has no wrangler/npm/node at
+  all today, so ci.md:93's "wrangler leak check" is aspirational like
+  CP-3. If B is ever built the constraints are recorded, notably that
+  version identity must move into the MIT protocol crate with shared test
+  vectors so two receivers cannot compute different versions for identical
+  code — worth doing on its own, since that function currently lives only
+  in closed TypeScript and still hashes the raw upload (the P0H bug).
+  FINDING THAT UNDERCUTS MY OWN EARLIER ADVICE: I had named rolling
+  restart with drain and version-skew visibility as CMCP's moat. ry
+  pushed back — cells are singletons — and he is right. Red/green is
+  structurally impossible, deploy is release+reacquire, and rolling nodes
+  one at a time with a health check is a shell loop, not a product. More
+  importantly version skew is a problem CANARY CREATES, not one deploys
+  have: skew is unbounded only under lazy per-cell adoption, which is what
+  rollout.percent requires. So for a singleton architecture the cheaper
+  answer may be to SKIP CANARY AND MAKE ROLLBACK FAST — rollback is a
+  pointer CAS plus another node roll, costing about what rolling forward
+  costs. Untested, recorded as the question to settle before anyone builds
+  rollout.percent. Consequence: the CMCP moat is thinner than "deploy
+  orchestration" implies; what is genuinely hard to replicate is storage
+  provisioning and credential lifecycle (provisioner/), not restarts.
