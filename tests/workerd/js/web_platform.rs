@@ -107,6 +107,10 @@ const REAL_MODULES: &[&str] = &[
     "path",
     "buffer",
     "crypto",
+    "stream",
+    "stream/promises",
+    "stream/web",
+    "stream/consumers",
 ];
 
 /// Refuse to run a suite that imports a module Cells only stubs. Bare and
@@ -890,17 +894,13 @@ fn workerd_node_buffer_concat_suite_runs_through_raw_v8() {
 
 #[test]
 fn workerd_crypto_hash_suite_runs_through_raw_v8() {
-    // Upstream imports node:stream only for hash_pipe_test's PassThrough;
-    // that group fails loudly against the stub and is ledgered.
-    let results = run_suite_with(
-        include_str!("crypto-hash-test.js"),
-        SuiteBindings { stubbed_ok: vec!["stream"], ..Default::default() },
-    );
+    let results = run_suite(include_str!("crypto-hash-test.js"));
     check_suite(&results, CRYPTO_HASH_KNOWN_FAILURES);
 }
 
-/// See `crypto-hash-cases.md`.
-const CRYPTO_HASH_KNOWN_FAILURES: &[&str] = &["hash_pipe_test"];
+/// All 6 groups pass; `hash_pipe_test` was cleared by the real node:stream
+/// (Hash is a real Transform now). See `crypto-hash-cases.md`.
+const CRYPTO_HASH_KNOWN_FAILURES: &[&str] = &[];
 
 #[test]
 fn workerd_crypto_hmac_suite_runs_through_raw_v8() {
@@ -976,6 +976,24 @@ const CRYPTO_KEYS_KNOWN_FAILURES: &[&str] = &[
     "export_encrypted_private_key",
     "export_encrypted_ec_private_key",
 ];
+
+#[test]
+fn workerd_streams_nodejs_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("streams-nodejs-test.js"));
+    check_suite(&results, STREAMS_NODEJS_KNOWN_FAILURES);
+}
+
+/// See `streams-nodejs-cases.md`.
+const STREAMS_NODEJS_KNOWN_FAILURES: &[&str] = &[];
+
+#[test]
+fn workerd_streams_v24_nodejs_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("streams-v24-nodejs-test.js"));
+    check_suite(&results, STREAMS_V24_NODEJS_KNOWN_FAILURES);
+}
+
+/// See `streams-v24-nodejs-cases.md`.
+const STREAMS_V24_NODEJS_KNOWN_FAILURES: &[&str] = &[];
 
 #[test]
 fn workerd_streams_js_suite_runs_through_raw_v8() {

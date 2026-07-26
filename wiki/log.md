@@ -3814,3 +3814,44 @@
   Perf: eager surface net shrank; isolate load A/B vs parent
   d97732e: 4329us -> 4317us median (band ~4200-4600 holds).
   Conformance green: 239 passed.
+- 2026-07-26 (real node:stream; workerd stream suites; hash_pipe
+  cleared) ry: the __nodeStub silent pass-through for node:stream is
+  gone — node:stream is a real LAZY_MODULES entry,
+  prelude/node_stream.js: the readable-stream@4.2.0 esbuild bundle
+  Deno ships as ext/node/polyfills/_stream.mjs (MIT), vendored
+  verbatim between markers (it is the same Node
+  Readable/Writable/Duplex/Transform/PassThrough port Workerd carries
+  as streams_*.js, and the bundle form was the terser adaptation:
+  ~5.2k lines, zero TS to strip). The header maps its external
+  imports onto Cells seams: EventEmitter via
+  process.getBuiltinModule("node:events"), process.nextTick,
+  { Buffer }, a StringDecoder shim (TextDecoder streaming for
+  utf8/utf16le, base64 remainder buffering), internal/util helpers,
+  and a node-errors subset as constructable factories (the bundle
+  news some and bare-calls others — a factory serves both; it also
+  bare-calls ERR_ILLEGAL_CONSTRUCTOR, which Deno's bundle references
+  but never defines). One code change, marked inline and
+  Workerd-matching: Duplex.prototype.destroy =
+  Writable.prototype.destroy, without which a destroyed Duplex never
+  errors buffered write callbacks (testStreamDuplexDestroy stalls;
+  Workerd's streams_duplex.js has the same line). Registered
+  specifiers: stream, stream/promises (the bundle's promisified
+  pipeline/finished), stream/web (lazy getters over the web-stream
+  globals, so importing node:stream does not materialize
+  byte-stream/compression lazies), stream/consumers
+  (arrayBuffer/blob/buffer/json/text over async iterables); all four
+  in REAL_MODULES. setImmediate/clearImmediate joined LAZY_GLOBALS
+  (prelude/set_immediate.js, zero-delay timeout) for the v24 suite's
+  write callbacks. Vendored verbatim and green:
+  streams-nodejs-test.js (5/5) and streams-v24-nodejs-test.js (1/1,
+  the v24 needDrain backpressure regression over a 6.4MB pipe).
+  Ripple: crypto's Hash/Hmac dropped their stream-lite stand-in and
+  extend the real Transform (Transform.call in the constructors plus
+  a prototype rebase; node:crypto materializes node:stream
+  lazy-on-lazy, mirroring Workerd's module graph) — crypto-hash's
+  hash_pipe_test cleared, crypto-hash is 6/6, and the suite's
+  stubbed_ok: ["stream"] escape hatch is gone (the mechanism stays
+  for the next suite that needs it). Perf: nothing hot-path; the
+  only eager touch is two SetLazyDataProperty names — isolate load
+  A/B same tree, parent js.rs vs changed: 4338us -> 4307us median
+  (band ~4200-4600 holds). Conformance green: 241 passed.

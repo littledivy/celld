@@ -8475,6 +8475,28 @@ const LAZY_MODULES: &[LazyModule] = &[
         global: "__cryptoModule",
         source: include_str!("../prelude/node_crypto.js"),
     },
+    // One source defines the whole stream family; whichever entry runs
+    // first, its guard covers the others.
+    LazyModule {
+        specs: &["stream", "node:stream"],
+        global: "__streamModule",
+        source: include_str!("../prelude/node_stream.js"),
+    },
+    LazyModule {
+        specs: &["stream/promises", "node:stream/promises"],
+        global: "__streamPromises",
+        source: include_str!("../prelude/node_stream.js"),
+    },
+    LazyModule {
+        specs: &["stream/web", "node:stream/web"],
+        global: "__streamWeb",
+        source: include_str!("../prelude/node_stream.js"),
+    },
+    LazyModule {
+        specs: &["stream/consumers", "node:stream/consumers"],
+        global: "__streamConsumers",
+        source: include_str!("../prelude/node_stream.js"),
+    },
 ];
 
 /// A global whose definition only compiles when something reads the name.
@@ -8507,6 +8529,10 @@ const LAZY_GLOBALS: &[LazyGlobal] = &[
     LazyGlobal {
         names: &["Buffer"],
         source: include_str!("../prelude/node_buffer.js"),
+    },
+    LazyGlobal {
+        names: &["setImmediate", "clearImmediate"],
+        source: include_str!("../prelude/set_immediate.js"),
     },
 ];
 

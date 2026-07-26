@@ -643,9 +643,10 @@ Harness/porting work left:
 - [x] `blob-test`'s `test2` — unblocked by the `request-blob` self-binding;
   blob-test is 5/5. Fixed `Request`/`Response.blob()`, Blob bodies, and
   Blob-typed `Content-Type` defaulting on the way.
-- [ ] `node:` modules still stubbed, each blocking suites: `node:stream`.
-  (`node:buffer` and the core `node:crypto` surface are validated — see the
-  priority list below.)
+- [x] `node:` modules still stubbed, each blocking suites — none left on the
+  vendored-suite path. `node:stream` was the last; it is real now (see the
+  priority list below). Remaining stubs (`net`, `tls`, `dns`, …) block no
+  vendored suite.
 
 ### Ported so far
 
@@ -794,14 +795,17 @@ Cells state (`crates/celld/src/js.rs`):
   per-class inspect registry standing in for JSG's generated inspect data),
   `node:timers/promises`, `node:test` (mock surface), `node:crypto`
   (`prelude/node_crypto.js` — hash/hmac/KDFs/random/primes/secret keys; the
-  asymmetric surface validates then throws, see the priority list).
+  asymmetric surface validates then throws, see the priority list),
+  `node:stream` (+`/promises`, `/web`, `/consumers`;
+  `prelude/node_stream.js`, the readable-stream@4.2.0 bundle Deno ships,
+  which is the same Node port Workerd's `streams_*.js` carries).
 - Shim: `node:fs` (`__fs`), `node:async_hooks` (`__asyncHooks`), `node:zlib`
   (`__zlibModule`).
 - Everything else → `__nodeStub`, a callable/constructable pass-through `Proxy`
   that no-ops so evaluation never crashes on an unsupported `node:*` API.
 
 Hazard: `__nodeStub` makes an unsupported import **silently no-op** rather than
-error. A bundle calling e.g. `node:stream`.`Readable` gets a returning-itself
+error. A bundle calling e.g. `node:net`.`connect` gets a returning-itself
 proxy, not a failure — so breakage surfaces as wrong behavior downstream, not at
 import. Porting Workerd's node tests turns these silent gaps into explicit
 red/green.
@@ -831,8 +835,9 @@ Priority for Wrangler compat (what real bundles actually import):
   (`prelude/node_crypto.js`, port of Workerd's `crypto_{hash,keys,pbkdf2,
   hkdf,random,util}.ts` + `crypto.ts`, LAZY_MODULES seam; the old eager
   `__cryptoModule` block left the boot script). Six of the twelve upstream
-  suites are vendored: `crypto_hash` (6 groups, 5 pass — `hash_pipe_test`
-  needs node:stream), `crypto_hmac` (3/3), `crypto_random` (7/7, primes
+  suites are vendored: `crypto_hash` (6/6 — `hash_pipe_test` cleared when
+  node:stream landed and Hash/Hmac became real `Transform` streams),
+  `crypto_hmac` (3/3), `crypto_random` (7/7, primes
   as pure-JS BigInt Miller–Rabin mirroring `prime.c++`), `crypto_pbkdf2`
   (8/8, `$$pbkdf2` host op), `crypto_hkdf` (3/3, `$$hkdf` host op), and
   `crypto_keys` (33 groups, 6 pass — the whole secret-key surface:
@@ -859,7 +864,22 @@ Priority for Wrangler compat (what real bundles actually import):
   25 groups, all passing) is ported from Node's own
   `test/parallel/test-event-emitter-*` corpus instead. See
   [`../tests/workerd/js/node-events-cases.md`](../tests/workerd/js/node-events-cases.md).
-- [ ] `node:stream` — Node streams; not implemented.
+- [x] `node:stream` — real lazy module (`prelude/node_stream.js`): the
+  readable-stream@4.2.0 esbuild bundle Deno ships as `_stream.mjs` (MIT;
+  the same Node Readable/Writable/Duplex/Transform/PassThrough port
+  Workerd carries as `streams_*.js`), vendored verbatim with its external
+  imports mapped onto Cells seams (EventEmitter via `getBuiltinModule`,
+  `process.nextTick`, a StringDecoder shim, a node-errors subset) plus one
+  Workerd-matching fix (`Duplex.prototype.destroy`). Registers `stream`,
+  `stream/promises`, `stream/web` (lazy getters over the web-stream
+  globals), and `stream/consumers` in `LAZY_MODULES`; `setImmediate` /
+  `clearImmediate` joined `LAZY_GLOBALS` (isolate load A/B unchanged,
+  4307us vs 4338us medians). Both upstream suites are vendored and green:
+  `streams-nodejs-test.js` (5/5) and `streams-v24-nodejs-test.js` (1/1,
+  the v24 backpressure regression). Hash/Hmac now extend the real
+  `Transform` (crypto pays the stream compile lazily, as in Workerd's
+  module graph), which cleared crypto-hash's `hash_pipe_test`. See
+  [`../tests/workerd/js/streams-nodejs-cases.md`](../tests/workerd/js/streams-nodejs-cases.md).
 - [x] `node:util` — implemented (port of Workerd's `util.ts` +
   `internal_inspect.ts` + `internal_comparisons.ts`; `promisify`,
   `callbackify`, `format`, a faithful `inspect` with per-platform-class

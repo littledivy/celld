@@ -3,9 +3,7 @@
 Upstream `crypto_hash-test.js` at commit
 `191a27f941300dd8956f2afeb66c10a651108c0b`, vendored verbatim. Run through
 [`web_platform.rs`](web_platform.rs) with no extra bindings (the upstream
-`.wd-test` declares none). The upstream file imports `node:stream`, which
-Cells only stubs; the suite runs with `stubbed_ok: ["stream"]` because the
-single group touching it fails loudly (see below).
+`.wd-test` declares none).
 
 The module under test is `node:crypto` in
 `cells/crates/celld/prelude/node_crypto.js`: Workerd's `crypto_hash.ts`
@@ -17,7 +15,7 @@ were added to the host op (RustCrypto `md-5`, `sha2::Sha224`).
 
 ## Status
 
-6 groups, 5 passing.
+6 groups, all passing.
 
 ## What the suite forced
 
@@ -27,13 +25,13 @@ were added to the host op (RustCrypto `md-5`, `sha2::Sha224`).
   `Hash('sha256') instanceof Hash` without `new`.
 - `HashCopyAfterDigest` reaches inside for `Symbol(kHandle)` and finalizes
   the handle directly — the JS handle keeps the same symbol-keyed layout.
-- A minimal write/end/read stream surface on Hash/Hmac (`node:stream`'s
-  Transform is not implemented; the stand-in covers the documented hash
-  usage: `h.end(data); h.read()`).
-
-## Not implemented
-
-- [~] `hash_pipe_test` — needs a real `node:stream` PassThrough to pipe
-  through the hash. The stub namespace has no `PassThrough`, so the group
-  throws immediately (loud, not silently green). Unblocks when
-  `node:stream` lands.
+- Hash/Hmac as real streams. They started as a minimal write/end/read
+  stand-in ("stream-lite"); when `node:stream` landed as a real lazy
+  module, both were rebased onto the real `Transform` (as in Node and
+  Workerd — `Transform.call(this, options)` plus a prototype rebase),
+  which cleared `hash_pipe_test`: a real `PassThrough` pipes into the
+  hash, `_flush` pushes the digest, and `digest('hex')` after the flush
+  returns the cached result instead of throwing. Materializing
+  `node:stream` inside `node:crypto` is lazy-on-lazy — only isolates that
+  import crypto pay for the stream compile, mirroring Workerd's module
+  graph where crypto imports node:stream.

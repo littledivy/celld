@@ -344,33 +344,15 @@
   }
 
   // ---- Hash / Hmac (crypto_hash.ts) ---------------------------------------
-  // node:stream is not implemented, so Transform is a minimal stand-in
-  // covering the write/end/read surface the Node hash API documents.
-  function streamLite(proto) {
-    proto.push = function (chunk) {
-      (this.__readq ??= []).push(chunk);
-      return true;
-    };
-    proto.read = function () {
-      const q = this.__readq;
-      return q && q.length ? q.shift() : null;
-    };
-    proto.write = function (chunk, encoding, callback) {
-      if (typeof encoding === "function") { callback = encoding; encoding = undefined; }
-      this._transform(chunk, encoding, callback || (() => {}));
-      return true;
-    };
-    proto.end = function (chunk, encoding, callback) {
-      if (typeof chunk === "function") { callback = chunk; chunk = undefined; }
-      else if (typeof encoding === "function") { callback = encoding; encoding = undefined; }
-      if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
-      if (!this.__flushed) {
-        this.__flushed = true;
-        this._flush(callback || (() => {}));
-      }
-      return this;
-    };
-  }
+  // Real Transform streams, as in Node and Workerd: hashes are pipe targets
+  // and readable sources (crypto-hash's hash_pipe_test pipes a PassThrough
+  // into one and reads the digest back out). Materializing node:stream here
+  // is lazy-on-lazy: only isolates that import node:crypto pay for it.
+  const { Transform } = process.getBuiltinModule("node:stream");
+  const streamify = (klass) => {
+    Object.setPrototypeOf(klass.prototype, Transform.prototype);
+    Object.setPrototypeOf(klass, Transform);
+  };
 
   function createHash(algorithm, options) {
     return new Hash(algorithm, options);
@@ -386,6 +368,7 @@
       validateString(algorithm, "algorithm");
       this[kHandle] = new HashHandle(algorithm, xofLen);
     }
+    Transform.call(this, options);
     this[kState] = { [kFinalized]: false };
     return this;
   }
@@ -423,7 +406,7 @@
       return ret.toString(outputEncoding);
     return ret;
   };
-  streamLite(Hash.prototype);
+  streamify(Hash);
 
   function createHmac(hmac, key, options) {
     return new Hmac(hmac, key, options);
@@ -455,6 +438,7 @@
       this[kHandle] =
         new HmacHandle(hmac, getArrayBufferOrView(key, "key", encoding));
     }
+    Transform.call(this, options);
     this[kState] = { [kFinalized]: false };
     return this;
   }
@@ -472,7 +456,7 @@
   };
   Hmac.prototype._flush = Hash.prototype._flush;
   Hmac.prototype._transform = Hash.prototype._transform;
-  streamLite(Hmac.prototype);
+  streamify(Hmac);
 
   function hash(algorithm, data, outputEncoding = "hex") {
     validateString(algorithm, "algorithm");
