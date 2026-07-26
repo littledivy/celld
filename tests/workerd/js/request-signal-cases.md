@@ -43,8 +43,11 @@ routed isolates and through the inline owner fast path.
 ## Remaining upstream behavior
 
 - [ ] Serializing an incoming `Request` over RPC omits its signal when
-  `request_signal_passthrough` is disabled. Cells' native RPC still transports
-  JSON rather than structured-cloned `Request` objects.
+  `request_signal_passthrough` is disabled, and the receiver sees a fresh
+  non-aborted one. Cells' native RPC structured-clones arguments and has no
+  `Request` serialization; the aborted signal's listener makes the clone
+  throw, so the receiver never observes a request at all. This is the
+  suite's one known failure, `requestPassedOverRpcDoesNotIncludeSignal`.
 - [ ] The corresponding passthrough-enabled suite, which serializes the
   signal and reason, remains separate work.
 
@@ -74,19 +77,18 @@ existing response bridge and do not add that wrapper. Host stream reads carry
 a cancellation watch so an in-flight read can be interrupted instead of
 pinning its receiver. None of these allocations occur for buffered responses.
 
-## Suite port status (in progress)
+## Suite port status
 
 `request-signal-enabled.js` is vendored and wired in `web_platform.rs` as
-`workerd_request_signal_suite_runs_through_raw_v8`, but marked `#[ignore]`: it
-currently **hangs** rather than failing, and a hanging test is worse than an
-absent one. Run it explicitly with `--ignored` when picking this back up.
+`workerd_request_signal_suite_runs_through_raw_v8`. Five of six groups pass;
+`requestPassedOverRpcDoesNotIncludeSignal` is the known failure above.
 
 It binds `AbortTracker` as a Durable Object plus `Server`/`OtherServer` as
 service bindings with entrypoints and `defaultExport` as a plain service
 binding — all targeting the suite itself, so they exercise the same-script
 path.
 
-Getting this far fixed four real defects:
+Getting it running fixed four real defects, then two more for the hang:
 
 - `env.NAME.fetch()` on an entrypoint-bound binding invoked the module's
   default export instead of the entrypoint's own handler (a runtime bug, fixed
@@ -98,7 +100,19 @@ Getting this far fixed four real defects:
 - Durable Object databases were opened on a helper thread, which is invisible
   to the isolate because the storage registry is thread-local.
 
-Remaining: the run hangs. The suite tests client-disconnect semantics and this
-harness has no real client, so the likely cause is a group awaiting an abort
-that never arrives, not failing fast because the handler budget is 300s. That
-is a theory, not a diagnosis — instrument per group before assuming.
+The hang itself had two layers, both runtime-adjacent:
+
+- The same-script entrypoint `fetch()` fast path ignored the caller's abort
+  signal entirely: an abandoned call never rejected, the target never saw a
+  client disconnect, and a hung target pinned the caller forever. Fixed in
+  cells by mirroring `__dispatchTo` — the target now gets a fresh incoming
+  signal aborted with `The client has disconnected` on abandonment or body
+  cancellation, and the caller's signal races the dispatch
+  (`__raceCallerAbort`, shared with the cancellable DO-call path).
+- The suite runner dispatched groups as DO RPC, whose event loop *drains* all
+  spawned ops before returning — an abandoned handler's eternal
+  `scheduler.wait(86400)` timer pinned every dispatch until the 300 s handler
+  budget. The runner now dispatches groups as DO fetch events, which drop
+  leftover ops once the group and its waitUntil work settle. The run loop
+  also had to service reentrant cell jobs after the response publishes, or
+  post-response work calling back into the same cell stalled.

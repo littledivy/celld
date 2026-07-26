@@ -40,37 +40,64 @@ export class SuiteDO {
   doScope(binding, name) {
     return __cell.env[binding].idFromName(name)._scope();
   }
-  // Groups run in two RPC phases so their stack shape matches Workerd's,
-  // where tests are invoked from C++: startGroup fires the test through a
+  // Groups run in two fetch phases so their stack shape matches Workerd's,
+  // where tests are invoked from C++: /start fires the test through a
   // bound-function microtask trampoline (no JS caller frames) and does NOT
   // await it (no `at async` continuation frames while the body runs);
-  // groupResult then awaits the stored promise. Several groups assert on
-  // stack shape (inspect of Error stacks, breakLength thresholds on them).
-  startGroup(name) {
-    // The real env and an execution context: suites reach for bindings and
-    // ctx.waitUntil, and an empty object makes those undefined rather than
-    // failing loudly.
-    const promise = Promise.resolve().then(
-      __selfExports[name].test.bind(__selfExports[name], null, __cell.env, {
-        waitUntil: globalThis.__registerWaitUntil,
+  // /result then awaits the stored promise. Several groups assert on stack
+  // shape (inspect of Error stacks, breakLength thresholds on them).
+  //
+  // Fetch events rather than RPC on purpose: once a fetch event's waitUntil
+  // work settles its region drops whatever ops are still pending, while a DO
+  // RPC drains them all. A group that deliberately abandons a hung handler
+  // (request-signal cancellation) leaves that handler's eternal timers
+  // behind, and draining those would pin the dispatch until the handler
+  // budget expires.
+  async fetch(request) {
+    const [, phase, name] = new URL(request.url).pathname.split("/");
+    if (phase === "start") {
+      // The real env and an execution context: suites reach for bindings and
+      // ctx.waitUntil, and an empty object makes those undefined rather than
+      // failing loudly. waitUntil work joins the drain below, so it settles
+      // before /result reports.
+      const waits = [];
+      const ctx = {
+        waitUntil(promise) {
+          waits.push(Promise.resolve(promise).catch(() => {}));
+        },
         passThroughOnException() {},
+      };
+      const promise = Promise.resolve().then(
+        __selfExports[name].test.bind(
+          __selfExports[name], null, __cell.env, ctx));
+      // A rejection before /result attaches must not trip the engine's
+      // unhandled-rejection signal; the no-op sink is a plain callback, so it
+      // adds no async frame.
+      waits.push(promise.catch(() => {}));
+      __running.set(name, promise);
+      // Keep this event open until the group and its waitUntil work settle;
+      // entries appended while draining are picked up by the index walk. The
+      // gate touches the group promise only through plain callbacks — an
+      // `await` (or allSettled) on it would thread `at async` frames into
+      // stacks the inspect groups assert on.
+      globalThis.__registerWaitUntil(new Promise((resolve) => {
+        let index = 0;
+        const step = () => {
+          if (index === waits.length) { resolve(); return; }
+          waits[index++].then(step, step);
+        };
+        step();
       }));
-    // A rejection before groupResult attaches must not trip the engine's
-    // unhandled-rejection signal; the no-op sink is a plain callback, so it
-    // adds no async frame.
-    promise.catch(() => {});
-    __running.set(name, promise);
-    return "started";
-  }
-  async groupResult(name) {
+      return new Response("started");
+    }
     const promise = __running.get(name);
     __running.delete(name);
     try {
       await promise;
-      return "pass";
+      return new Response("pass");
     } catch (error) {
-      return "FAIL: " +
-        ((error && (error.stack || error.message)) || String(error));
+      return new Response("FAIL: " +
+        ((error && (error.stack || error.message)) || String(error)));
     }
   }
 }
@@ -447,22 +474,30 @@ fn run_suite_with(
     // failure the worker is reloaded so later groups still run.
     let mut results = serde_json::Map::new();
     for name in names {
-        let args = serde_json::to_string(&[&name]).unwrap();
-        let dispatched = worker
-            .as_mut()
-            .unwrap()
-            .dispatch_rpc(&scope, "startGroup", &args, &receiver)
-            .and_then(|_| {
-                worker.as_mut().unwrap().dispatch_rpc(
-                    &scope,
-                    "groupResult",
-                    &args,
-                    &receiver,
-                )
-            });
+        let fetch_phase = |worker: &mut Worker, phase: &str| {
+            let (reply_sender, reply_receiver) =
+                tokio::sync::oneshot::channel();
+            worker.dispatch_to_and_reply(
+                &scope,
+                &format!("http://suite/{phase}/{name}"),
+                "GET",
+                "",
+                &[],
+                &receiver,
+                None,
+                reply_sender,
+            );
+            let response = reply_receiver
+                .blocking_recv()
+                .map_err(|_| anyhow::anyhow!("suite fetch reply dropped"))??;
+            anyhow::Ok(
+                String::from_utf8_lossy(&response.body).into_owned(),
+            )
+        };
+        let dispatched = fetch_phase(worker.as_mut().unwrap(), "start")
+            .and_then(|_| fetch_phase(worker.as_mut().unwrap(), "result"));
         let status = match dispatched {
-            Ok(raw) => serde_json::from_str(&raw)
-                .unwrap_or(serde_json::Value::String(raw)),
+            Ok(raw) => serde_json::Value::String(raw),
             Err(error) => {
                 worker.take();
                 worker = Some(load());
@@ -1024,7 +1059,6 @@ fn workerd_streams_js_suite_runs_through_raw_v8() {
 const STREAMS_JS_KNOWN_FAILURES: &[&str] = &[];
 
 #[test]
-#[ignore = "hangs: see request-signal-cases.md"]
 fn workerd_request_signal_suite_runs_through_raw_v8() {
     // Mirrors request-signal-enabled.wd-test: an AbortTracker Durable Object
     // plus Server/OtherServer bound as service bindings with entrypoints, and
@@ -1053,7 +1087,13 @@ fn workerd_request_signal_suite_runs_through_raw_v8() {
     check_suite(&results, REQUEST_SIGNAL_KNOWN_FAILURES);
 }
 
-const REQUEST_SIGNAL_KNOWN_FAILURES: &[&str] = &[];
+/// Serializing an incoming `Request` over RPC should omit its signal, giving
+/// the receiver a fresh non-aborted one. Cells' native RPC structured-clones
+/// arguments and has no `Request` serialization at all — the aborted signal's
+/// listener makes the clone throw — so the receiver never observes a request.
+/// See `request-signal-cases.md`.
+const REQUEST_SIGNAL_KNOWN_FAILURES: &[&str] =
+    &["requestPassedOverRpcDoesNotIncludeSignal"];
 
 /// `urlConstructorTests` runs the whole WPT URL corpus and stops at the first
 /// mismatch: input `C|/` against base `file://host/dir/file` should keep the

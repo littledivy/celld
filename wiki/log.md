@@ -3976,3 +3976,35 @@
   delta is two ops! registrations. The withExports [~] deferral now has
   its primitive but still needs exports-masking getters in
   populate_cf_exports — ledger updated, still deferred.
+- 2026-07-26 (request-signal suite un-ignored; entrypoint cancellation)
+  ry: diagnosed and fixed the `request-signal-enabled` hang. Two layers.
+  Runtime bug: the same-script entrypoint `fetch()` fast path passed the
+  caller's Request straight to the target and never observed the
+  caller's abort signal — an abandoned call could never reject and a
+  hung target pinned the caller forever. It now mirrors `__dispatchTo`:
+  fresh incoming signal per dispatch (aborted with `The client has
+  disconnected` on abandonment or response-body cancellation, via the
+  existing `__attachResponseRequestCancellation`), and the caller's
+  signal races the dispatch through `__raceCallerAbort`, which
+  `__awaitCancellableDoCall` now shares (net code removed there).
+  Control-path only: an unsignaled call costs one AbortController — the
+  same one Request allocated for itself before. Harness gap: the runner
+  dispatched groups as DO RPC, whose loop *drains* all spawned ops, so
+  an abandoned handler's `scheduler.wait(86400)` pinned every dispatch
+  until the 300 s budget — the observed "hang". Groups now run as two
+  DO fetch events (`/start`, `/result`): fetch regions drop leftover
+  ops once the group and its ctx.waitUntil work settle (tracked in a
+  per-group list, drained by a gate promise that touches the group
+  promise only through plain callbacks — an await or allSettled would
+  thread `at async` frames into stacks node-util's inspect groups
+  assert on; that regression was hit and fixed). One more runtime fix
+  this exposed: `run_loop_then` only serviced reentrant cell jobs
+  before the response published, so post-response work calling back
+  into the same cell (A→A waitUntil RPC) stalled until budget; it now
+  services them after publish too. Also ended the leaked
+  `__beginEvent()` that entrypoint construction left on the event stack
+  forever. Result: suite un-ignored, 5/6 groups pass in ~1.3 s; the one
+  known failure is `requestPassedOverRpcDoesNotIncludeSignal`, which
+  needs `Request` values over native RPC (ledgered under "RPC
+  extensions beyond plain data"). All 18 web-platform suites green
+  (246 crate tests); workspace tests green.

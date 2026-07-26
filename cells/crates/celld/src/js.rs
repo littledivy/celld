@@ -537,13 +537,18 @@ where
                 v8::PromiseState::Pending => {}
             }
         }
-        if output.is_none() {
-            if let Some(rx) = cell_rx {
+        // Reentrant jobs are serviced before AND after the response publishes:
+        // post-response waitUntil work may call back into this cell (A→A), and
+        // a pending job would otherwise stall until the handler budget.
+        if let Some(rx) = cell_rx {
             let mut serviced_event = false;
             while service_reentrant(tc, rx)? {
                 serviced_event = true;
             }
-            if !request_cancelled && take_request_cancellation(request_id) {
+            if output.is_none()
+                && !request_cancelled
+                && take_request_cancellation(request_id)
+            {
                 request_cancelled = true;
                 if let Some(id) = request_id {
                     let _ = abort_incoming_request(tc, id);
@@ -571,7 +576,6 @@ where
                     v8::PromiseState::Pending => {}
                 }
             }
-        }
         }
         // Response marshalling can start a bounded JS-to-host body pump and
         // register it with waitUntil. Drive the pump once and move its native
@@ -5987,21 +5991,22 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           }
         }
       };
-      const __awaitCancellableDoCall = (operation, signal) => {
-        if (signal.aborted) {
-          __do_call_cancel(operation.__celldCancelId);
-          return Promise.reject(signal.reason);
-        }
-        return new Promise((resolve, reject) => {
+      // Race a pending dispatch against the caller's abort signal: on abort,
+      // run `abandon` (which reaches the target's side) and reject with the
+      // caller's reason. The dispatch keeps its settle handlers, so a late
+      // settlement after abandonment cannot trip the unhandled-rejection
+      // signal.
+      const __raceCallerAbort = (dispatch, signal, abandon) =>
+        new Promise((resolve, reject) => {
           let settled = false;
           const onAbort = () => {
             if (settled) return;
             settled = true;
-            __do_call_cancel(operation.__celldCancelId);
+            abandon();
             reject(signal.reason);
           };
           signal.addEventListener("abort", onAbort, { once: true });
-          operation.then(
+          dispatch.then(
             (value) => {
               if (settled) return;
               settled = true;
@@ -6016,6 +6021,13 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             },
           );
         });
+      const __awaitCancellableDoCall = (operation, signal) => {
+        if (signal.aborted) {
+          __do_call_cancel(operation.__celldCancelId);
+          return Promise.reject(signal.reason);
+        }
+        return __raceCallerAbort(operation, signal,
+          () => __do_call_cancel(operation.__celldCancelId));
       };
       // Workerd semantics: a Response crossing a service binding is a fresh
       // fetch-shaped Response — immutable headers, default reason phrase,
@@ -6106,9 +6118,28 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           // this isolate. Skip the op + pool-thread hop and call it directly,
           // inside its own event so the target's waitUntil does not attach to
           // the caller's. Cross-script targets still need their own isolate.
-          if (script === __cell.script && entrypoint !== null)
-            return __wrapServiceResponse(
-              await __dispatchEntrypointFetch(entrypoint, req), req.url);
+          if (script === __cell.script && entrypoint !== null) {
+            // Mirror __dispatchTo: the target sees a fresh incoming signal,
+            // aborted with "The client has disconnected" when the caller
+            // abandons the call or cancels the response body; the caller's
+            // own signal races the dispatch so an abandoned call rejects
+            // immediately instead of pinning on a hung target.
+            const requestController = new AbortController();
+            const dispatch = __dispatchEntrypointFetch(
+              entrypoint,
+              new Request(req, {
+                signal: requestController.signal,
+                __celldIncomingSignal: true,
+              }));
+            const response = signal
+              ? await __raceCallerAbort(dispatch, signal, () =>
+                  requestController.abort(
+                    new Error("The client has disconnected")))
+              : await dispatch;
+            __attachResponseRequestCancellation(
+              response, requestController, true);
+            return __wrapServiceResponse(response, req.url);
+          }
           if (entrypoint !== null)
             throw new Error(
               "Cross-script service bindings with an entrypoint do not " +
@@ -6471,7 +6502,16 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         }
         let inst = __entrypointInstances.get(name);
         if (inst === undefined) {
-          inst = new cls(__beginEvent(), __cell.env);
+          // End the construction event immediately: ctx.waitUntil registers
+          // into whichever event is current at call time, so leaving this
+          // event on the stack would swallow every later registration in the
+          // isolate.
+          const ctx = __beginEvent();
+          try {
+            inst = new cls(ctx, __cell.env);
+          } finally {
+            __endEvent();
+          }
           __entrypointInstances.set(name, inst);
         }
         return inst;

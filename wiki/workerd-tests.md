@@ -365,8 +365,9 @@ small companion/tail modules used exclusively by that suite.
   it. Cells does not expose Queue consumer dispatch or `QueueController`, so
   translating this today would test a private mock rather than runtime
   behavior. Reopen it with the Queue API instead of adding a test-only surface.
-- [ ] `src/workerd/api/tests/request-signal-enabled.{wd-test,js}` — partially
-  translated through the production DO stub-fetch route. Successful and
+- [~] `src/workerd/api/tests/request-signal-enabled.{wd-test,js}` — the
+  vendored suite runs (5/6 groups) on top of the earlier translation through
+  the production DO stub-fetch route. Successful and
   throwing requests do not spuriously abort; caller abandonment preserves the
   caller's timeout reason, aborts the target with `The client has disconnected`,
   and drains asynchronous abort-listener `waitUntil()` cleanup. Parent
@@ -375,9 +376,10 @@ small companion/tail modules used exclusively by that suite.
   streamed EOF does neither; cross-node streaming preserves incremental
   delivery and backpressure. Forwarded streams propagate cancellation through
   every producing request across separate isolates and the inline owner fast
-  path, while forwarded EOF leaves all signals live. Request-over-RPC signal
-  serialization and the exact `WorkerEntrypoint` service-binding surface
-  remain open. See
+  path, while forwarded EOF leaves all signals live. The `WorkerEntrypoint`
+  service-binding surface now carries the same cancellation semantics;
+  Request-over-RPC signal serialization remains open (the suite's one known
+  failure). See
   [`../tests/workerd/js/request-signal-cases.md`](../tests/workerd/js/request-signal-cases.md).
 - [ ] `src/workerd/api/tests/tail-worker-test.wd-test` and its DO-related
   sources — trace trees and event metadata for DO fetches, alarms,
@@ -486,8 +488,8 @@ Surface Cells implements today (globals in `crates/celld/src/js.rs` plus the
 
 ### Status
 
-18 suites vendored, 17 running green (244 tests in the crate overall);
-`request-signal-enabled` is landed but `#[ignore]`d. The harness is
+18 suites vendored, 18 running green (246 tests in the crate overall);
+`request-signal-enabled` runs with one ledgered known failure. The harness is
 `tests/workerd/js/web_platform.rs`.
 
 Harness capabilities, built as suites demanded them:
@@ -495,9 +497,14 @@ Harness capabilities, built as suites demanded them:
 - vendored suites are used **verbatim** — an appended runner enumerates their
   exports through `cloudflare:workers` `exports`, so files stay diffable
   against upstream
-- **one dispatch per group**, so a stalled or actor-aborting group is
-  attributed rather than taking the suite down with one opaque error; a failed
-  group reloads the worker (dropping the old isolate first, as V8 requires)
+- **one dispatch pair per group** (a `/start` and `/result` fetch event), so
+  a stalled or actor-aborting group is attributed rather than taking the
+  suite down with one opaque error; a failed group reloads the worker
+  (dropping the old isolate first, as V8 requires). Fetch events, not RPC:
+  once a group and its waitUntil work settle, ops abandoned by deliberately
+  canceled handlers are dropped instead of drained, and the group promise is
+  only ever touched through plain callbacks so no `at async` frames leak
+  into stacks the inspect groups assert on
 - known failures are **listed, not skipped**, and the harness fails if one
   starts passing, so a ledger cannot silently drift
 - suites that import a `node:` module Cells only stubs are **refused**, since
@@ -643,8 +650,15 @@ Landed since this list was written:
 
 Harness/porting work left:
 
-- [ ] **`request-signal-enabled` hangs** — see its case ledger. Blocks the
-  suite that would validate service-binding cancellation end to end.
+- [x] **`request-signal-enabled` hangs** — diagnosed and fixed. Two layers:
+  the same-script entrypoint `fetch()` fast path ignored the caller's abort
+  signal (runtime bug — the target now gets a fresh incoming signal aborted
+  with `The client has disconnected`, and the caller's signal races the
+  dispatch), and the runner's RPC dispatch drained all spawned ops, so an
+  abandoned handler's eternal timer pinned each group until the 300 s
+  budget (the runner now uses fetch events, which drop leftover ops). The
+  run loop also services reentrant cell jobs after the response publishes.
+  See the case ledger.
 - [x] Multi-worker service bindings. The premise of the old entry was wrong:
   `streams-test` and `http-test` do **not** bind other scripts — at the
   pinned commit every `.wd-test` in `api/tests` self-binds (`subrequest`,
@@ -724,8 +738,13 @@ than skipped, and the harness fails if one starts passing.
   implementation; the one failure is the tracked cancel/abort semantics
   cluster. See
   [`../tests/workerd/js/compression-streams-cases.md`](../tests/workerd/js/compression-streams-cases.md).
-- [~] `request-signal-enabled` — landed `#[ignore]`d; hangs. Fixed an
-  entrypoint-fetch routing bug in the runtime on the way. See
+- [x] `request-signal-enabled` — 6 groups, 5 passing. Un-ignored after
+  fixing the hang: same-script entrypoint `fetch()` now carries
+  caller-abandonment cancellation (runtime bug), and the runner dispatches
+  groups as fetch events so abandoned handlers' eternal timers are dropped
+  rather than drained. Also fixed an entrypoint-fetch routing bug on the
+  way. The failure is Request-over-RPC signal serialization, which needs
+  `Request` values over native RPC. See
   [`../tests/workerd/js/request-signal-cases.md`](../tests/workerd/js/request-signal-cases.md).
 - [x] `url-test.js` — 20 groups, 19 passing (the three `urlPattern*`
   groups joined when `URLPattern` landed). Found five real spec bugs, all in
