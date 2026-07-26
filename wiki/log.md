@@ -4278,3 +4278,40 @@
   the fail-closed hibernation gate has teeth for the first time. Model
   results: sweep_lag alone 6 violations, sweep_lag+death_sweep clean at
   3k with one slow-recovery seed at 20k, default clean at 100k.
+- 2026-07-26 (stub-storage-test vendored; stored stubs as durable
+  identity) ry: DO KV storage can now hold `ctx.exports` service stubs
+  (with props) and Durable Object stubs. The deliberate decision: a
+  stored stub persists as durable identity — entrypoint name + lifted
+  props for a loopback service stub, HMAC'd id + class + name for a DO
+  stub — never as a transient handle id, which dies with its isolate;
+  a transient handle (received RPC stub / RpcTarget) is refused with a
+  DataCloneError naming the rule, so nothing irrevocable or dangling is
+  ever written and Workerd's `allow_irrevocable_stub_storage` flag has
+  nothing to gate. Write path: the put ops serialize exactly as before;
+  only after the plain clone throws does the wrapper run `__storedLift`
+  (svc/DO markers only, ordering mirrors `__stubLift` so proxies are
+  identified by side tables before any property read mints an
+  RpcProperty node) and write `0x01 + clone(tree)` through new
+  `__storage_{,queue_}put_serialized` ops; a mixed batch re-encodes
+  per entry only in the fallback. Read path: `deserialize_stored`
+  returns tagged rows as `[sentinel, tree]` — the sentinel is a
+  closure-private object the storage wrapper passes into the op, so
+  user bytes can never spoof a revival — and maps are wrapped only when
+  they actually contain a tagged row; async get/multi-get/list, sync
+  `kv.get`, and the sync iterator all revive. The RPC envelope's
+  `__celld$svc` marker now lifts/revives its props recursively (stubs
+  nested in props previously failed the clone at the hop), and
+  `DurableObjectState` gained Workerd's `exports` property. Vendored
+  `stub-storage-test.js` verbatim: both upstream groups are ledgered
+  known failures — each dies at `ctx.exports.MyFacet`/`ctx.facets`
+  (first-class DurableObjectClass values and facets are a pending
+  decision, not built here) — while Cells-side mirrors in the upstream
+  shape assert the facet-free halves (3/3) plus an isolate-restart
+  revive case the in-memory upstream config cannot express. Harness:
+  suites sharing a DO class name (js-rpc-test and stub-storage both
+  configure MyActor) now serialize on a lock — the `{class}:*` route
+  key is process-global and the second registration stole the first
+  suite's dispatches; the web-platform runner's fake test ctx gained
+  `exports`/`props`. Storage fast paths: one extra op argument and one
+  is-array check per read, nothing else — plain rows never walk. See
+  tests/workerd/js/stub-storage-cases.md.

@@ -2191,6 +2191,8 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__storage_put_many" => op_storage_put_many,
         "__storage_queue_put" => op_storage_queue_put,
         "__storage_queue_put_many" => op_storage_queue_put_many,
+        "__storage_put_serialized" => op_storage_put_serialized,
+        "__storage_queue_put_serialized" => op_storage_queue_put_serialized,
         "__storage_flush_pending_puts" => op_storage_flush_pending_puts,
         "__storage_cancel_pending_puts" => op_storage_cancel_pending_puts,
         "__actor_abort" => op_actor_abort,
@@ -3869,7 +3871,9 @@ fn op_storage_get(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
     touch(&scope_s);
     match storage::get_stored(&scope_s, &key) {
         Ok(Some(value)) => {
-            if let Some(value) = deserialize_storage_value(scope, value) {
+            if let Some((value, _)) =
+                deserialize_stored(scope, value, args.get(2))
+            {
                 rv.set(value);
             }
         }
@@ -3893,8 +3897,15 @@ fn op_storage_get_many(
     touch(&cell);
     match storage::get_many_stored(&cell, &keys) {
         Ok(entries) => {
-            if let Some(map) = storage_entries_map(scope, entries) {
-                rv.set(map.into());
+            let sentinel = args.get(2);
+            if let Some((map, tagged)) =
+                storage_entries_map(scope, entries, sentinel)
+            {
+                rv.set(if tagged {
+                    wrap_stored(scope, sentinel, map.into())
+                } else {
+                    map.into()
+                });
             }
         }
         Err(error) => throw_storage_error(scope, "get", error),
@@ -3945,6 +3956,43 @@ fn op_storage_put_many(
     if let Err(error) = storage::put_many_serialized(&cell, &serialized) {
         throw_storage_error(scope, "put", error);
     }
+}
+
+/// `__storage_put_serialized(cell, key, bytes)`: write pre-encoded row
+/// bytes verbatim — the stored-stub envelope (or a plain clone) built by
+/// the JS storage wrapper after a plain clone failed. Never on the fast
+/// path.
+fn op_storage_put_serialized(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let key = args.get(1).to_rust_string_lossy(scope);
+    let Some(bytes) = view_bytes(args.get(2)) else {
+        throw_storage_error(scope, "put", "serialized row must be bytes");
+        return;
+    };
+    touch(&cell);
+    if let Err(error) = storage::put_serialized(&cell, &key, &bytes) {
+        throw_storage_error(scope, "put", error);
+    }
+}
+
+/// The queued flavor of [`op_storage_put_serialized`], joining the same
+/// pending-puts batch the plain queue ops feed.
+fn op_storage_queue_put_serialized(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let key = args.get(1).to_rust_string_lossy(scope);
+    let Some(bytes) = view_bytes(args.get(2)) else {
+        throw_storage_error(scope, "put", "serialized row must be bytes");
+        return;
+    };
+    queue_serialized_puts(scope, cell, vec![(key, bytes)]);
 }
 
 fn actor_runtime_state(scope: &mut v8::PinScope) -> Arc<ActorRuntimeState> {
@@ -4327,8 +4375,15 @@ fn op_storage_list(
         options.reverse,
     ) {
         Ok(entries) => {
-            if let Some(map) = storage_entries_map(scope, entries) {
-                rv.set(map.into());
+            let sentinel = args.get(2);
+            if let Some((map, tagged)) =
+                storage_entries_map(scope, entries, sentinel)
+            {
+                rv.set(if tagged {
+                    wrap_stored(scope, sentinel, map.into())
+                } else {
+                    map.into()
+                });
             }
         }
         Err(error) => throw_storage_error(scope, "list", error),
@@ -4373,7 +4428,9 @@ fn op_storage_sync_list_next(
     let cursor = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     match storage::sync_list_next(cursor) {
         Ok(Some((key, value))) => {
-            let Some(decoded) = deserialize_storage_value(scope, value) else {
+            let Some((decoded, _)) =
+                deserialize_stored(scope, value, args.get(1))
+            else {
                 throw_storage_error(
                     scope,
                     "kv.list",
@@ -4450,6 +4507,45 @@ fn deserialize_storage_value<'s>(
     }
 }
 
+/// First byte of a stored-stub row: a durable stub marker tree follows
+/// as an ordinary V8 clone. Plain rows keep V8's own 0xff prefix, so
+/// the tag branch never runs for them.
+const STORED_STUB_TAG: u8 = 0x01;
+
+fn wrap_stored<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    sentinel: v8::Local<v8::Value>,
+    value: v8::Local<v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let pair = v8::Array::new(scope, 2);
+    pair.set_index(scope, 0, sentinel);
+    pair.set_index(scope, 1, value);
+    pair.into()
+}
+
+/// Decode one stored row for JS. A stub-tagged row comes back as
+/// `[sentinel, tree]` (plus `true`), which only the storage wrapper —
+/// holder of the closure-private sentinel — turns back into live stubs.
+fn deserialize_stored<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: storage::StoredValue,
+    sentinel: v8::Local<v8::Value>,
+) -> Option<(v8::Local<'s, v8::Value>, bool)> {
+    match value {
+        storage::StoredValue::V8(bytes)
+            if bytes.first() == Some(&STORED_STUB_TAG) =>
+        {
+            let tree = deserialize_storage_value(
+                scope,
+                storage::StoredValue::V8(bytes[1..].to_vec()),
+            )?;
+            Some((wrap_stored(scope, sentinel, tree), true))
+        }
+        value => deserialize_storage_value(scope, value)
+            .map(|value| (value, false)),
+    }
+}
+
 /// `__sc_encode(value)` -> Uint8Array: V8 structured clone, sharing the
 /// storage serializer (same delegate, same pinned wire version). The RPC
 /// marshalling seam — a failed clone leaves the delegate's throw pending.
@@ -4489,17 +4585,23 @@ fn storage_string_array(
     Ok(keys)
 }
 
+/// The `bool` reports whether any entry was a stored-stub row, so the
+/// caller wraps the whole map only then — plain maps cross unwrapped and
+/// the JS side never walks them.
 fn storage_entries_map<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     entries: Vec<(String, storage::StoredValue)>,
-) -> Option<v8::Local<'s, v8::Map>> {
+    sentinel: v8::Local<v8::Value>,
+) -> Option<(v8::Local<'s, v8::Map>, bool)> {
     let map = v8::Map::new(scope);
+    let mut any_tagged = false;
     for (key, value) in entries {
         let key = v8::String::new(scope, &key)?;
-        let value = deserialize_storage_value(scope, value)?;
+        let (value, tagged) = deserialize_stored(scope, value, sentinel)?;
+        any_tagged |= tagged;
         map.set(scope, key.into(), value)?;
     }
-    Some(map)
+    Some((map, any_tagged))
 }
 
 fn throw_storage_error(
@@ -5606,10 +5708,11 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               "Only one kv.list() iterator can exist at a time.",
             );
           }
-          const value = __storage_sync_list_next(this._cursor);
-          return value === null
-            ? { done: true, value: undefined }
-            : { done: false, value };
+          const value =
+            __storage_sync_list_next(this._cursor, __storedSentinel);
+          if (value === null) return { done: true, value: undefined };
+          value[1] = __unwrapStored(value[1]);
+          return { done: false, value };
         }
       }
       class SyncKvStorage {
@@ -5619,13 +5722,20 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         }
         get(key) {
           key = String(key);
-          return __readStoredValue(
+          return __unwrapStored(__readStoredValue(
             this._storage._scope, key,
-            () => __storage_get(this._storage._scope, key),
-          );
+            () => __storage_get(this._storage._scope, key,
+                                __storedSentinel),
+          ));
         }
         put(key, value) {
-          __storage_put(this._storage._scope, String(key), value);
+          key = String(key);
+          try {
+            __storage_put(this._storage._scope, key, value);
+          } catch (error) {
+            __storage_put_serialized(this._storage._scope, key,
+                                     __storedBytes(value, error));
+          }
         }
         delete(key) {
           return __storage_delete(this._storage._scope, String(key));
@@ -5672,23 +5782,47 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           if (!this._flushPendingPuts()) return;
           const key = Array.isArray(k) ? JSON.stringify(k) : String(k);
           return __readStoredValue(this._scope, key, () => {
-            if (Array.isArray(k)) return __storage_get_many(this._scope, k);
-            return __storage_get(this._scope, k);
+            if (Array.isArray(k))
+              return __unwrapStoredMap(
+                __storage_get_many(this._scope, k, __storedSentinel));
+            return __unwrapStored(
+              __storage_get(this._scope, k, __storedSentinel));
           });
         }
         async put(k, val) {
           if (typeof k === "string") {
-            __storage_queue_put(this._scope, k, val);
+            try {
+              __storage_queue_put(this._scope, k, val);
+            } catch (error) {
+              __storage_queue_put_serialized(this._scope, k,
+                                             __storedBytes(val, error));
+            }
             await Promise.resolve();
             this._flushPendingPuts();
             return;
           }
           const source = k instanceof Map ? Array.from(k) : Object.entries(k);
           if (source.length === 0) return;
-          __storage_queue_put_many(
-            this._scope,
-            source.map(([key, value]) => [String(key), value]),
-          );
+          const entries =
+            source.map(([key, value]) => [String(key), value]);
+          try {
+            __storage_queue_put_many(this._scope, entries);
+          } catch (error) {
+            // A batch with a stub entry: encode every entry first (plain
+            // entries keep their native clone bytes, stub entries take
+            // the stored-stub envelope), then queue — so a genuinely
+            // uncloneable entry still queues nothing, like the batch op,
+            // which serializes fully before queueing.
+            const encoded = entries.map(([key, value]) => {
+              try {
+                return [key, __sc_encode(value)];
+              } catch (error_) {
+                return [key, __storedBytes(value, error_)];
+              }
+            });
+            for (const [key, bytes] of encoded)
+              __storage_queue_put_serialized(this._scope, key, bytes);
+          }
           await Promise.resolve();
           this._flushPendingPuts();
         }
@@ -5704,7 +5838,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         async list(options = {}) {
           await Promise.resolve();
           if (!this._flushPendingPuts()) return new Map();
-          return __storage_list(this._scope, JSON.stringify(options));
+          return __unwrapStoredMap(__storage_list(
+            this._scope, JSON.stringify(options), __storedSentinel));
         }
         async deleteAll() {
           await Promise.resolve();
@@ -5871,6 +6006,9 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             className, value, __cell.idNames[scope],
           );
         }
+        // Workerd's DurableObjectState.exports (actor-state.h): the same
+        // loopback surface as ctx.exports on stateless entrypoints.
+        get exports() { return __ctxExports(); }
         blockConcurrencyWhile(f) {
           if (typeof f !== "function")
             throw new TypeError("blockConcurrencyWhile() requires a function");
@@ -6605,12 +6743,14 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           const svc = __svcMeta.get(v);
           if (svc !== undefined) {
             // A loopback service stub (ctx.exports): name + props cross
-            // as plain data and revive as a fresh loopback stub.
+            // as plain data and revive as a fresh loopback stub. Props
+            // are lifted too — they may nest further stubs (Workerd's
+            // nested channel tokens).
             lifted = true;
             caps = true;
-            const marker = { "__celld$svc": svc.name,
-                             t: __stubIsolate, p: svc.props };
+            const marker = { "__celld$svc": svc.name, t: __stubIsolate };
             seen.set(v, marker);
+            if (svc.props !== undefined) marker.p = lift(svc.props);
             return marker;
           }
           // Workerd refuses to serialize its promise/property handles.
@@ -6828,7 +6968,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           const svcName = v["__celld$svc"];
           if (svcName !== undefined)
             return v.t === __stubIsolate
-              ? __entrypointStub(svcName, v.p)
+              ? __entrypointStub(svcName, revive(v.p))
               : __foreignStub();
           const doClass = v["__celld$do"];
           if (doClass !== undefined) {
@@ -7183,6 +7323,124 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         });
         __svcMeta.set(stub, { name, props });
         return stub;
+      };
+      // ---- stored stubs ----------------------------------------------
+      // Durable Object storage accepts only stubs with durable identity:
+      // loopback service stubs (entrypoint name + props re-mint a fresh
+      // stub on read) and Durable Object stubs (HMAC'd id + class revive
+      // in any isolate). A transient handle — a received RPC stub, a
+      // function, an RpcTarget — dies with its isolate; persisting its
+      // entry id would revive garbage after a restart, so it is refused.
+      // A stub-bearing row is written as 0x01 + clone(marker tree), off
+      // the plain-clone fast path (the lift runs only after the plain
+      // clone already threw, exactly like the RPC envelope). Reads hand
+      // tagged rows to JS as [sentinel, tree]; the sentinel never leaves
+      // this script and no user value can decode to it, so revival
+      // cannot be spoofed by data shaped like a marker.
+      const __storedSentinel = {};
+      const __storedLift = (value) => {
+        let lifted = false;
+        const seen = new Map();
+        const lift = (v) => {
+          if (v === null ||
+              (typeof v !== "object" && typeof v !== "function")) return v;
+          const cached = seen.get(v);
+          if (cached !== undefined) return cached;
+          // Ordering mirrors __stubLift: identify proxies by their
+          // side tables and brands before touching any property — a
+          // stub or pipeline proxy answers every property read with a
+          // fresh RpcProperty node.
+          if (__stubMeta.has(v) || v instanceof __cf.RpcTarget)
+            throw new DOMException(
+              "Durable Object storage can only store stubs with " +
+              "durable identity: service stubs from ctx.exports and " +
+              "Durable Object stubs. This value is a transient RPC " +
+              "handle that would not survive a restart.",
+              "DataCloneError");
+          const svc = __svcMeta.get(v);
+          if (svc !== undefined) {
+            lifted = true;
+            const marker = { "__celld$svc": svc.name };
+            seen.set(v, marker);
+            if (svc.props !== undefined) marker.p = lift(svc.props);
+            return marker;
+          }
+          if (v instanceof __cf.RpcPromise ||
+              v instanceof __cf.RpcProperty)
+            throw new DOMException(
+              'Could not serialize object of type "' +
+              (v instanceof __cf.RpcPromise ? "RpcPromise" : "RpcProperty") +
+              '". This type does not support serialization.',
+              "DataCloneError");
+          if (typeof v === "function") return v; // leave to the clone
+          const doId = v.__celldDo;
+          if (doId !== undefined) {
+            lifted = true;
+            const marker = { "__celld$do": doId._className,
+                             v: doId._value, n: v.name ?? null };
+            seen.set(v, marker);
+            return marker;
+          }
+          if (Array.isArray(v)) {
+            const out = [];
+            seen.set(v, out);
+            for (let i = 0; i < v.length; i++) out[i] = lift(v[i]);
+            return out;
+          }
+          const proto = Object.getPrototypeOf(v);
+          if (proto !== Object.prototype && proto !== null)
+            return v; // host/other: leave to the clone
+          const out = {};
+          seen.set(v, out);
+          for (const key of Object.keys(v)) out[key] = lift(v[key]);
+          return out;
+        };
+        const tree = lift(value);
+        return lifted ? tree : null;
+      };
+      // Encode one stub-bearing value for storage. Rethrows the original
+      // clone error when nothing was liftable, so plain uncloneables
+      // fail exactly as they always did.
+      const __storedBytes = (value, error) => {
+        const tree = __storedLift(value);
+        if (tree === null) throw error;
+        return __tagged(1, __sc_encode(tree));
+      };
+      const __storedRevive = (value) => {
+        const seen = new Set();
+        const revive = (v) => {
+          if (v === null || typeof v !== "object") return v;
+          const svcName = v["__celld$svc"];
+          if (svcName !== undefined)
+            return __entrypointStub(svcName, revive(v.p));
+          const doClass = v["__celld$do"];
+          if (doClass !== undefined)
+            return __cell.makeNamespace(doClass).get(
+              new DurableObjectId(doClass, v.v, v.n ?? undefined));
+          if (seen.has(v)) return v;
+          seen.add(v);
+          if (Array.isArray(v)) {
+            for (let i = 0; i < v.length; i++) v[i] = revive(v[i]);
+            return v;
+          }
+          const proto = Object.getPrototypeOf(v);
+          if (proto !== Object.prototype && proto !== null) return v;
+          for (const key of Object.keys(v)) v[key] = revive(v[key]);
+          return v;
+        };
+        return revive(value);
+      };
+      const __unwrapStored = (v) =>
+        Array.isArray(v) && v[0] === __storedSentinel
+          ? __storedRevive(v[1]) : v;
+      // A map result is wrapped as a whole only when it holds at least
+      // one tagged row, so the per-entry walk never runs on plain data.
+      const __unwrapStoredMap = (v) => {
+        if (!Array.isArray(v) || v[0] !== __storedSentinel) return v;
+        const map = v[1];
+        for (const [key, value] of map)
+          map.set(key, __unwrapStored(value));
+        return map;
       };
       // ctx.exports: loopback stubs for every exported entrypoint plus
       // this worker's Durable Object namespaces. Built once, on first

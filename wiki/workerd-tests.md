@@ -177,9 +177,10 @@ support). Provenance and layout rules above apply to all of them.
   `src/workerd/server/channel-token-test.c++` — all 6 cases test
   `ChannelTokenHandler`'s encrypted, MAC-authenticated capnp tokens for
   persisting live capability channels, a mechanism Cells does not have: DO
-  references revive from the HMAC'd actor ID plus namespace key, and storing
-  stubs in DO storage is unimplemented (tracked by `stub-storage-test` /
-  `persistent-stubs-test` above). The durable behaviors underneath are
+  references revive from the HMAC'd actor ID plus namespace key, and stubs
+  stored in DO storage persist as durable identity markers rather than
+  channel tokens (see `stub-storage-test` below; `persistent-stubs-test`
+  remains open). The durable behaviors underneath are
   asserted through Cells' surfaces — ID authentication/corruption rejection
   and identity round-trip (actor-id-impl), `ctx.id.name` recovery with the
   1024-byte cap (server lifecycle), and DO-class-versus-entrypoint type
@@ -259,9 +260,26 @@ small companion/tail modules used exclusively by that suite.
   [`../tests/workerd/js/sync-kv-cases.md`](../tests/workerd/js/sync-kv-cases.md).
 - [ ] `src/workerd/api/tests/sync-kv-instrumentation-test.js` — Workerd's
   streaming-tail KV spans and tags remain an observability gap.
-- [ ] `src/workerd/api/tests/stub-storage-test.{wd-test,js}` — storing and
+- [~] `src/workerd/api/tests/stub-storage-test.{wd-test,js}` — storing and
   retrieving service stubs and Durable Object classes in DO KV, including
-  use through facets and `ctx.props`.
+  use through facets and `ctx.props`. Vendored verbatim; both upstream
+  groups (0/2) are known failures because each reaches
+  `ctx.exports.MyFacet`/`ctx.facets` — Workerd's first-class
+  `DurableObjectClass` value and facet manager, which Cells does not have
+  (pending a facets decision, not built as a side effect of this port).
+  The storage contract underneath landed and is asserted by Cells-side
+  mirrors in the upstream shape (3/3): a `ctx.exports` service stub with
+  props stores into DO KV and revives on every read surface (async get,
+  multi-get, list, sync kv get, sync iterator); stubs nested in
+  `ctx.props` survive an RPC hop (nested markers) before being stored;
+  and a restart case the in-memory upstream config cannot express — a
+  fresh isolate revives a stored service stub (props intact) and a stored
+  DO stub (id/name round-trip) from bytes alone. A stored stub persists
+  as durable identity (entrypoint name + props / HMAC'd DO id), never as
+  a transient handle id; transient handles (RpcTarget entry ids) are
+  refused with a DataCloneError, so Workerd's
+  `allow_irrevocable_stub_storage` consent flag has nothing to gate. See
+  [`../tests/workerd/js/stub-storage-cases.md`](../tests/workerd/js/stub-storage-cases.md).
 - [ ] `src/workerd/api/tests/sql-test.{wd-test,js}` with `sql-test-tail.js` —
   the main JS SQL conformance/regression suite: result types, cursors, raw
   rows, parameters/blobs, schema and transactions, ingest/prepare, foreign

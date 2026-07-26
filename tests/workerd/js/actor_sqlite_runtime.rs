@@ -344,18 +344,19 @@ fn workerd_actor_kv_full_surface_runs_through_raw_v8() {
 #[test]
 fn workerd_importable_exports_surface_runs_through_raw_v8() {
     // importable-exports-test: `cloudflare:workers` `exports` exposes the
-    // module's own exports. The three DO classes appear as namespaces and the
-    // plain `marker` export by value; `default` (the fetch entrypoint) is
-    // omitted; the surface persists across `scheduler.wait()`. Namespace RPC
-    // itself is covered by actor-stub-test.
+    // module's own exports. The three DO classes appear as namespaces, the
+    // `StoredStubGreeter` entrypoint class and the plain `marker` export by
+    // value; `default` (the fetch entrypoint) is omitted; the surface
+    // persists across `scheduler.wait()`. Namespace RPC itself is covered
+    // by actor-stub-test.
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);
 
     assert_eq!(
         rpc(&mut worker, &database.scope, "exerciseExports"),
         json!({
-            "keys": ["FailingInitializationDO", "RuntimeStorageDO", "WebSocketHibernationDO", "marker"],
-            "persistedAfterWait": ["FailingInitializationDO", "RuntimeStorageDO", "WebSocketHibernationDO", "marker"],
+            "keys": ["FailingInitializationDO", "RuntimeStorageDO", "StoredStubGreeter", "WebSocketHibernationDO", "marker"],
+            "persistedAfterWait": ["FailingInitializationDO", "RuntimeStorageDO", "StoredStubGreeter", "WebSocketHibernationDO", "marker"],
             "hasNamespace": true,
             "idIsHex64": true,
             "idStable": true,
@@ -1885,6 +1886,31 @@ fn structured_clone_do_rpc_survives_the_owned_fast_path() {
             &receiver,
         ),
         rpc_clone_ok("stub:42"),
+    );
+}
+
+/// stub-storage-test slice: stored stubs revive in a fresh isolate. A
+/// loopback service stub persists as entrypoint name + props and a
+/// Durable Object stub as its HMAC'd id — never as a transient handle
+/// id — so a restart re-mints working stubs from the row alone.
+#[test]
+fn workerd_stored_stubs_survive_isolate_restart() {
+    let database = TestDatabase::new();
+    {
+        let mut worker = test_worker(&database.scope, false);
+        assert_eq!(
+            rpc(&mut worker, &database.scope, "storeDurableStubs"),
+            json!(true),
+        );
+    }
+    let mut worker = test_worker(&database.scope, false);
+    assert_eq!(
+        rpc(&mut worker, &database.scope, "useStoredStubs"),
+        json!({
+            "greeting": "Yo, Alice!",
+            "peerIdMatches": true,
+            "peerName": "stub-store-peer",
+        }),
     );
 }
 

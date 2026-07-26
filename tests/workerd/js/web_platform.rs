@@ -19,6 +19,19 @@ use std::sync::{Mutex, Once, OnceLock};
 
 static NEXT_SUITE: AtomicU64 = AtomicU64::new(1);
 
+/// Durable Object calls route through the process-global test route map
+/// keyed by `{class}:*`, so two suites configuring the same DO class
+/// name must not run concurrently — the second registration would steal
+/// the first suite's dispatches. Suites that share a class name hold
+/// this lock for their whole run.
+static SHARED_DO_CLASS_SUITES: Mutex<()> = Mutex::new(());
+
+fn shared_do_class_guard() -> std::sync::MutexGuard<'static, ()> {
+    SHARED_DO_CLASS_SUITES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Suites bind services to themselves, so they need a stable script name.
 const SUITE_SCRIPT: &str = "web-platform-suite";
 
@@ -71,6 +84,15 @@ export class SuiteDO extends __DurableObject {
           waits.push(Promise.resolve(promise).catch(() => {}));
         },
         passThroughOnException() {},
+        // Workerd's test controller hands groups a real
+        // ExecutionContext; suites like stub-storage-test reach its
+        // loopback exports surface and default (empty) props.
+        get exports() {
+          const event = __beginEvent();
+          __endEvent();
+          return event.exports;
+        },
+        props: {},
       };
       const promise = Promise.resolve().then(
         __selfExports[name].test.bind(
@@ -1151,6 +1173,7 @@ fn workerd_js_rpc_suite_runs_through_raw_v8() {
     // default), MyActor and ActorNoExtends are DO namespaces, twelve is a
     // json binding. Named DO instances get pre-opened databases; groups
     // using newUniqueId() are ledgered. See `js-rpc-cases.md`.
+    let _guard = shared_do_class_guard(); // MyActor is also stub-storage's
     let actor = |name: &str| ("MyActor".to_string(), name.to_string());
     let results = run_suite_with(
         include_str!("js-rpc-test.js"),
@@ -1197,6 +1220,158 @@ const JS_RPC_KNOWN_FAILURES: &[&str] = &[
     "connectBinding",
     "namedServiceBinding",
 ];
+
+#[test]
+fn workerd_stub_storage_suite_runs_through_raw_v8() {
+    // Mirrors stub-storage-test.wd-test: MyActor is the only configured
+    // Durable Object namespace; Greeter/MyFacet/UsePropsTest are reached
+    // through ctx.exports only. Both upstream groups die at Cells'
+    // missing facet surface — `ctx.exports.MyFacet` (an unconfigured DO
+    // class as a first-class DurableObjectClass value) and `ctx.facets`
+    // — so they are ledgered. The reachable halves are asserted by
+    // `stored_stubs_round_trip_through_do_kv` below and the
+    // isolate-restart case in the actor-sqlite harness. See
+    // `stub-storage-cases.md`.
+    let _guard = shared_do_class_guard(); // MyActor is also js-rpc-test's
+    let results = run_suite_with(
+        include_str!("stub-storage-test.js"),
+        SuiteBindings {
+            do_classes: vec!["MyActor".to_string()],
+            do_bindings: vec![
+                ("MyActor".to_string(), "MyActor".to_string()),
+            ],
+            do_instances: vec![
+                ("MyActor".to_string(), "foo".to_string()),
+                ("MyActor".to_string(), "bar".to_string()),
+            ],
+            compat: crate::js::Compat {
+                delete_all_deletes_alarm: false,
+                js_rpc: true,
+                fetcher_get_put_delete: false,
+            },
+            ..Default::default()
+        },
+    );
+    check_suite(&results, STUB_STORAGE_KNOWN_FAILURES);
+}
+
+/// Both groups fail at facet territory: `storeServiceBinding` stores a
+/// Greeter service stub and uses it (that half works, asserted below),
+/// then reaches `ctx.exports.MyFacet` / `ctx.facets`;
+/// `bindingsInProps` builds its props from `ctx.exports.MyFacet` on its
+/// first line. See `stub-storage-cases.md`.
+const STUB_STORAGE_KNOWN_FAILURES: &[&str] =
+    &["storeServiceBinding", "bindingsInProps"];
+
+/// stub-storage-test slice: the facet-free halves of the upstream
+/// groups, plus Cells' storage-durability rule. A `ctx.exports` service
+/// stub (with props) stored in DO KV revives on every read surface —
+/// async get, multi-get, list, sync kv get, and the sync kv iterator —
+/// and stubs nested in `ctx.props` survive an RPC hop before being
+/// stored. A transient handle (an RpcTarget stub) is refused with a
+/// DataCloneError: its entry id dies with the isolate, and persisting
+/// it would revive garbage after a restart.
+#[test]
+fn stored_stubs_round_trip_through_do_kv() {
+    let suite = r#"
+      import { strictEqual, rejects, match } from 'node:assert';
+      import {
+        WorkerEntrypoint,
+        DurableObject,
+        RpcTarget,
+      } from 'cloudflare:workers';
+      export class StubStoreActor extends DurableObject {
+        async get(name) { return await this.ctx.storage.get(name); }
+        async put(name, value) { await this.ctx.storage.put(name, value); }
+        async readEverywhere(name) {
+          const single = await this.ctx.storage.get(name);
+          const many =
+            (await this.ctx.storage.get([name, 'absent'])).get(name);
+          const listed =
+            (await this.ctx.storage.list({ prefix: name })).get(name);
+          const sync = this.ctx.storage.kv.get(name);
+          let iterated;
+          for (const [key, value] of
+               this.ctx.storage.kv.list({ prefix: name }))
+            if (key === name) iterated = value;
+          return [single, many, listed, sync, iterated];
+        }
+      }
+      export class Greeter extends WorkerEntrypoint {
+        async greet(name) {
+          return `${this.ctx.props.greeting}, ${name}!`;
+        }
+      }
+      export class UsePropsTest extends WorkerEntrypoint {
+        async run() {
+          const id = this.ctx.exports.StubStoreActor.idFromName('bar');
+          const stub = this.ctx.exports.StubStoreActor.get(id);
+          await stub.put('foo', this.ctx.props.Greeter);
+          const greeter = await stub.get('foo');
+          strictEqual(await greeter.greet('Alice'), 'Yo, Alice!');
+        }
+      }
+      export const storeServiceBinding = {
+        async test(controller, env, ctx) {
+          const id = ctx.exports.StubStoreActor.idFromName('foo');
+          const stub = ctx.exports.StubStoreActor.get(id);
+          await stub.put(
+            'foo', ctx.exports.Greeter({ props: { greeting: 'Yo' } }));
+          const revived = await stub.readEverywhere('foo');
+          strictEqual(revived.length, 5);
+          for (const greeter of revived)
+            strictEqual(await greeter.greet('Alice'), 'Yo, Alice!');
+        },
+      };
+      export const bindingsInProps = {
+        async test(controller, env, ctx) {
+          const stub = ctx.exports.UsePropsTest({
+            props: {
+              Greeter: ctx.exports.Greeter({ props: { greeting: 'Yo' } }),
+            },
+          });
+          // Send the stub over RPC so the props are encoded as nested
+          // markers and revived on the far side.
+          await ctx.exports.bindingsInProps.run(stub);
+        },
+        async run(stub) { await stub.run(); },
+      };
+      export const transientStubsRejected = {
+        async test(controller, env, ctx) {
+          class Counter extends RpcTarget { value() { return 1; } }
+          const id = ctx.exports.StubStoreActor.idFromName('reject');
+          const stub = ctx.exports.StubStoreActor.get(id);
+          await rejects(stub.put('bad', new Counter()), (error) => {
+            strictEqual(error.name, 'DataCloneError');
+            match(error.message, /durable identity/);
+            return true;
+          });
+          strictEqual(await stub.get('bad'), undefined);
+        },
+      };
+    "#;
+    let results = run_suite_with(
+        suite,
+        SuiteBindings {
+            do_classes: vec!["StubStoreActor".to_string()],
+            do_bindings: vec![
+                ("StubStoreActor".to_string(), "StubStoreActor".to_string()),
+            ],
+            do_instances: vec![
+                ("StubStoreActor".to_string(), "foo".to_string()),
+                ("StubStoreActor".to_string(), "bar".to_string()),
+                ("StubStoreActor".to_string(), "reject".to_string()),
+            ],
+            compat: crate::js::Compat {
+                delete_all_deletes_alarm: false,
+                js_rpc: true,
+                fetcher_get_put_delete: false,
+            },
+            ..Default::default()
+        },
+    );
+    check_suite(&results, &[]);
+}
 
 /// The other half of js-rpc-flag, which the upstream suite leaves to
 /// js-rpc-test: without the js_rpc flag, RPC on a class that does not extend

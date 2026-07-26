@@ -15,14 +15,24 @@
 //   src/workerd/api/tests/actor-stub-test.js
 //   src/workerd/api/tests/actor-alarms-name-test.js
 //   src/workerd/api/tests/actor-block-concurrency-depth-test.js
+//   src/workerd/api/tests/stub-storage-test.js
 //   commit 191a27f941300dd8956f2afeb66c10a651108c0b
 
 // importable-exports-test: the worker's own exports are reachable through
 // `cloudflare:workers` `exports`; a plain export appears by value, a Durable
 // Object class as its namespace.
 import { exports } from "cloudflare:workers";
+import { WorkerEntrypoint } from "cloudflare:workers";
 
 export const marker = { hello: "world" };
+
+// stub-storage-test: a service stub carrying props, revived from a
+// stored row in a later isolate.
+export class StoredStubGreeter extends WorkerEntrypoint {
+  greet(name) {
+    return `${this.ctx.props.greeting}, ${name}!`;
+  }
+}
 
 let runtimeStorageInstanceCount = 0;
 
@@ -152,6 +162,33 @@ export class RuntimeStorageDO {
         await optionNull.foo() === "foo from remote",
       baz: stub.baz(),
       keysAfterExtension: Object.keys(stub).sort(),
+    };
+  }
+
+  // stub-storage-test: a stored stub persists as durable identity — a
+  // loopback service stub as entrypoint name + props, a Durable Object
+  // stub as its HMAC'd id — never as a transient handle id. The pair of
+  // methods below runs in two different isolates.
+  async storeDurableStubs() {
+    await this.ctx.storage.put(
+      "stored-greeter",
+      this.ctx.exports.StoredStubGreeter({ props: { greeting: "Yo" } }),
+    );
+    await this.ctx.storage.put(
+      "stored-peer",
+      this.env.NS.get(this.env.NS.idFromName("stub-store-peer")),
+    );
+    return true;
+  }
+
+  async useStoredStubs() {
+    const greeter = await this.ctx.storage.get("stored-greeter");
+    const peer = await this.ctx.storage.get("stored-peer");
+    const expected = this.env.NS.idFromName("stub-store-peer");
+    return {
+      greeting: await greeter.greet("Alice"),
+      peerIdMatches: peer.id.toString() === expected.toString(),
+      peerName: peer.name,
     };
   }
 
