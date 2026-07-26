@@ -7864,6 +7864,11 @@ const LAZY_MODULES: &[LazyModule] = &[
         global: "__eventsModule",
         source: include_str!("../prelude/node_events.js"),
     },
+    LazyModule {
+        specs: &["path", "node:path", "path/posix", "node:path/posix"],
+        global: "__pathModule",
+        source: include_str!("../prelude/node_path.js"),
+    },
 ];
 
 /// A global whose definition only compiles when something reads the name.

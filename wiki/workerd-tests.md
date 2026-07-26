@@ -683,6 +683,13 @@ Cells state (`crates/celld/src/js.rs`):
 
 - Real: `Buffer` (the `nodejs_compat` contract), `process` shim
   (`versions.node = 20`, `argv`, `cwd`).
+- Real, lazily injected (`LAZY_MODULES`, so a bundle that never imports them
+  pays nothing): `node:assert` (+`/strict`), `node:events` (EventEmitter
+  ported from Workerd's `src/node/internal/events.ts`; suite in
+  `tests/workerd/js/node-events-test.js`), `node:path` (+`/posix`; posix and
+  win32, ported from Workerd's `src/node/internal/internal_path.ts`),
+  `node:util` (+`/types`), `node:timers/promises`, `node:test` (mock
+  surface).
 - Partial: `node:crypto` (`__cryptoModule` / `__crypto_*`).
 - Shim: `node:fs` (`__fs`), `node:async_hooks` (`__asyncHooks`), `node:zlib`
   (`__zlibModule`).
@@ -697,22 +704,38 @@ red/green.
 
 Workerd's node surface (from `src/workerd/api/node/tests/`): `buffer`,
 `crypto` (`cipher`, `dh`, `hash`, `hkdf`, `hmac`, `keys`, `pbkdf2`, `scrypt`,
-`sign`, `spkac`, `x509`, `random`), `events`, `stream`, `util`, `assert`,
+`sign`, `spkac`, `x509`, `random`), `stream`, `util`, `assert`,
 `async_hooks`, `path`, `dns`, `net`, `tls`, `dgram`, `zlib`, `string_decoder`,
 `url`, `querystring`, `os`, `timers`, `diagnostics_channel`, `console`.
+(`events` is implemented there but has no test of its own — Workerd leans on
+Node upstream for EventEmitter coverage.)
 
 Priority for Wrangler compat (what real bundles actually import):
 
 - [ ] `node:buffer` — `buffer-nodejs-test.js` (validate the existing `Buffer`).
 - [ ] `node:crypto` — the `crypto_*-test.js` set (validate/extend the partial
   impl).
-- [ ] `node:events` — `EventEmitter`; not implemented.
+- [x] `node:events` — implemented (port of Workerd's
+  `src/node/internal/events.ts`). Caveat: Workerd has **no** node:events test
+  at the pinned commit — the suite
+  ([`../tests/workerd/js/node-events-test.js`](../tests/workerd/js/node-events-test.js),
+  25 groups, all passing) is ported from Node's own
+  `test/parallel/test-event-emitter-*` corpus instead. See
+  [`../tests/workerd/js/node-events-cases.md`](../tests/workerd/js/node-events-cases.md).
 - [ ] `node:stream` — Node streams; not implemented.
 - [ ] `node:util` — `promisify`, `inspect`, `TextEncoder` re-export; not
   implemented.
 - [ ] `node:async_hooks` — `AsyncLocalStorage` (`als-test.js`, `bound-als-test.js`);
   currently a shim, and Cloudflare Agents depend on it.
-- [ ] `node:path`, `node:assert` — small, high-frequency; not implemented.
+- [x] `node:path` — implemented (port of Workerd's
+  `src/node/internal/internal_path.ts`, posix + win32); `path-test.js`
+  vendored verbatim as
+  [`../tests/workerd/js/node-path-test.js`](../tests/workerd/js/node-path-test.js),
+  12 groups, 11 passing — the last needs dynamic `import()` +
+  `process.getBuiltinModule`. See
+  [`../tests/workerd/js/node-path-cases.md`](../tests/workerd/js/node-path-cases.md).
+- [x] `node:assert` — implemented earlier as the prerequisite for this whole
+  family (see above).
 
 Out of scope unless a concrete bundle needs them: `dns`, `net`, `tls`, `dgram`
 (no raw sockets in the Cells model), `child_process`, `cluster`, `os` beyond

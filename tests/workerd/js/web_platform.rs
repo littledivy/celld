@@ -76,6 +76,7 @@ const REAL_MODULES: &[&str] = &[
     "test",
     "events",
     "util",
+    "path",
 ];
 
 /// Refuse to run a suite that imports a module Cells only stubs. Bare and
@@ -372,6 +373,28 @@ fn workerd_events_suite_runs_through_raw_v8() {
 }
 
 const EVENTS_KNOWN_FAILURES: &[&str] = &[];
+
+#[test]
+fn node_events_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("node-events-test.js"));
+    check_suite(&results, NODE_EVENTS_KNOWN_FAILURES);
+}
+
+/// Workerd has no node:events suite at the pinned commit; these groups are
+/// ported from Node's own corpus. See `node-events-cases.md`.
+const NODE_EVENTS_KNOWN_FAILURES: &[&str] = &[];
+
+#[test]
+fn workerd_node_path_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("node-path-test.js"));
+    check_suite(&results, NODE_PATH_KNOWN_FAILURES);
+}
+
+/// `make_sure_posix_win32_works` needs dynamic `import()` of builtin
+/// specifiers and `process.getBuiltinModule`, neither of which Cells
+/// supports; the path functions it would reach are covered by the other
+/// groups. See `node-path-cases.md`.
+const NODE_PATH_KNOWN_FAILURES: &[&str] = &["make_sure_posix_win32_works"];
 
 #[test]
 fn workerd_settimeout_suite_runs_through_raw_v8() {

@@ -3509,3 +3509,31 @@
   or per-enqueue work added: the size check sits inside the existing
   _sizeFn branch, values/tee only run when called, and the start-less
   path replaced a queued microtask with a synchronous call.
+- 2026-07-25 (node:events for real, node:path vendored) ry: replace the
+  hand-rolled EventEmitter in prelude/node_events.js with a port of
+  Workerd's src/node/internal/events.ts: Node-compatible _events /
+  _eventsCount / _maxListeners internals (bare function for one
+  listener, array beyond, null-prototype storage), function-style
+  constructor so EventEmitter.call(this) inheritance works, newListener
+  / removeListener meta-events with Node's exact ordering, errorMonitor,
+  captureRejections (option + static toggle + rejection symbol),
+  unhandled-'error' ERR_UNHANDLED_ERROR semantics with inspected
+  messages, and the full static surface: once/on (AbortSignal-aware,
+  EventTarget-agnostic), getEventListeners, get/setMaxListeners,
+  addAbortListener, listenerCount, EventEmitterAsyncResource, init.
+  Surprise: Workerd has no node:events test at the pinned commit — its
+  emitter is a Node port and leans on Node upstream for coverage (the
+  only one in its history is 15 lines on an unmerged branch). So
+  node-events-test.js is ported from Node's own
+  test-event-emitter-*/test-events-* corpus into the Workerd suite
+  shape, with per-group source citations: 25 groups, all passing, one
+  first-run failure (a mustCall arrow wrapper eating `this`) that was in
+  the test helper, not the runtime. Stretch: node:path landed the same
+  way — prelude/node_path.js is Workerd's internal_path.ts (posix +
+  win32) with types stripped and constants/validators inlined,
+  path-test.js vendored verbatim; 12 groups, 11 passing, the last
+  needing dynamic import() + process.getBuiltinModule (ledgered). Both
+  modules ride the existing LAZY_MODULES seam, so a bundle that never
+  imports them pays nothing; no hot-path or shared-machinery changes
+  beyond the two LAZY_MODULES entries and REAL_MODULES additions in the
+  harness. Ledgers: node-events-cases.md, node-path-cases.md.
