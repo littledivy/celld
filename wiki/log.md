@@ -4460,3 +4460,26 @@
   it. Net: v1 failed for four reasons, three of which v2 already deleted
   (membership, leader, hash relocation) — a narrower bet than v1's, but
   still a bet.
+- 2026-07-26 (owned fast path now propagates caller abort) agent:
+  resolves the open item from the gate-flake entry above. The owned in-isolate stub fetch
+  (`__cell.owned[scope]` in doFetch) dispatched with requestId null and
+  ignored the caller's signal entirely, so an entry abort never reached
+  a nested owned actor's request.signal — the routed channel had the
+  full contract since 388caff, the inline shortcut silently dropped it.
+  Fix in js.rs, control-path only: doFetch passes the caller's
+  `_signalForSubrequests` into `__dispatchTo` as a new trailing
+  `callerSignal` param, and `__dispatchTo` races the dispatch with
+  `__raceCallerAbort` (shared with the cancellable DO-call and
+  same-script entrypoint paths) — on abandonment the target's fresh
+  incoming signal aborts with "The client has disconnected", the caller
+  rejects with its own reason (e.g. its TimeoutError), the abandoned
+  dispatch keeps its settle handlers, and the abort listener's
+  waitUntil cleanup still drains. Unsignaled dispatch pays one
+  null check; no per-chunk or per-call additions. Coverage:
+  `workerd_abort_signal_cancels_an_owned_inline_durable_object_fetch`
+  (actor_sqlite_runtime.rs) reuses the routed test's exercise body over
+  an owned target scope and asserts the same shape — completed and
+  throwing inline calls never spuriously abort, the caller sees its own
+  timeout reason, the nested signal carries the disconnect message.
+  Verified the test fails without the fix. Ledger updated in
+  request-signal-cases.md.

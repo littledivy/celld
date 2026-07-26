@@ -7672,6 +7672,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
                     JSON.stringify(Array.from(req.headers)),
                     null,
                     true,
+                    signal,
                   ));
                 }
                 const r = JSON.parse(await invoke(() => {
@@ -7785,6 +7786,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         url, method, body, headersJson, undefined, true);
       globalThis.__dispatchTo = async (
         scope, url, method, body, headersJson, requestId = null, inline = false,
+        callerSignal = null,
       ) => {
         // Request already allocates a default controller for an absent signal.
         // Retain that same allocation so a streamed response can report reader
@@ -7795,16 +7797,30 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             String(requestId), requestController.signal);
         __actorEventStack.push(scope);
         try {
-          const inst = await _readyInstance(scope);
-          const response = await __ctxRun(undefined, () => inst.fetch(
-            __makeRequest(
-              url,
-              method,
-              body,
-              headersJson,
-              requestController.signal,
-              true,
-            )));
+          const dispatch = (async () => {
+            const inst = await _readyInstance(scope);
+            return await __ctxRun(undefined, () => inst.fetch(
+              __makeRequest(
+                url,
+                method,
+                body,
+                headersJson,
+                requestController.signal,
+                true,
+              )));
+          })();
+          // The owned in-isolate fast path carries the caller's signal here
+          // directly (the routed channel reaches this signal through
+          // __do_call_cancel/__abortIncomingRequest instead). Mirror those
+          // semantics: abandonment aborts the target's fresh incoming signal
+          // with the canonical disconnect reason and rejects the caller with
+          // its own reason; the abandoned dispatch keeps its settle handlers
+          // and drains its waitUntil work.
+          const response = callerSignal === null
+            ? await dispatch
+            : await __raceCallerAbort(dispatch, callerSignal, () =>
+                requestController.abort(
+                  new Error("The client has disconnected")));
           __attachResponseRequestCancellation(
             response,
             requestController,

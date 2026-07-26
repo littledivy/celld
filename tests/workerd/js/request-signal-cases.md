@@ -39,6 +39,14 @@ routed isolates and through the inline owner fast path.
   internal transport marker before returning the response.
 - [x] Cancellation IDs are unique across source processes and survive the
   JavaScript and HTTP boundaries without numeric precision loss.
+- [x] The owned in-isolate fast path (`__cell.owned[scope]` stub fetch)
+  carries the caller's signal into `__dispatchTo`: abandonment aborts the
+  nested actor's `request.signal` with `The client has disconnected`,
+  rejects the caller with its own reason, and drains the abort listener's
+  `waitUntil()` cleanup. A completed or throwing inline call never
+  spuriously aborts. Asserted by
+  `workerd_abort_signal_cancels_an_owned_inline_durable_object_fetch`,
+  sharing the routed test's exercise body over an owned target scope.
 
 ## Remaining upstream behavior
 
@@ -62,6 +70,10 @@ entry, monitor task, or remote tombstone. Dispatch supplies the one
 controller count is unchanged. Its added work is limited to predictable
 absent-signal/`Option::None` checks. Explicitly cancellable calls pay for a
 128-bit process-prefix-plus-counter ID and cancellation state.
+
+The owned inline fast path pays one absent-signal check and, only when the
+caller supplied a signal, a single abort-race listener; unsignaled inline
+dispatch allocates nothing new.
 
 Remote cancellation is exceptional-path-only. The owner records a short-lived
 tombstone so an abort arriving ahead of its proxy request cannot be lost, and

@@ -2141,6 +2141,60 @@ fn workerd_abort_signal_cancels_a_routed_durable_object_fetch() {
     test_routes().lock().unwrap().remove(&target_scope);
 }
 
+// The owned in-isolate fast path (`__cell.owned[scope]` in doFetch) must
+// carry the same cancellation contract as the routed channel above: a
+// completed nested call never spuriously aborts, an abandoned call rejects
+// the caller with its own timeout reason, and the nested actor's
+// `request.signal` aborts with the canonical disconnect message.
+#[test]
+fn workerd_abort_signal_cancels_an_owned_inline_durable_object_fetch() {
+    let source_database = TestDatabase::new();
+    let mut bootstrap = test_worker(&source_database.scope, false);
+    let target_id = rpc(
+        &mut bootstrap,
+        &source_database.scope,
+        "requestSignalInlineTargetId",
+    )
+    .as_str()
+    .expect("request-signal inline target ID")
+    .to_string();
+    let target_scope = format!("RuntimeStorageDO:{target_id}");
+    drop(bootstrap);
+    let _target_database = TestDatabase::for_scope(target_scope.clone());
+    let owned = vec![source_database.scope.clone(), target_scope];
+    let mut worker =
+        test_worker_for_script_with_owned("workerd-test-script", false, &owned);
+
+    assert_eq!(
+        rpc(
+            &mut worker,
+            &source_database.scope,
+            "exerciseRequestSignalInlineCancellation",
+        ),
+        json!({
+            "validState": {
+                "aborted": false,
+                "signalPresent": true,
+            },
+            "validAfterState": {
+                "aborted": false,
+                "reason": null,
+            },
+            "serverError": true,
+            "errorState": {
+                "aborted": false,
+                "reason": null,
+            },
+            "errorName": "TimeoutError",
+            "errorMessage": "The operation was aborted due to timeout",
+            "state": {
+                "aborted": true,
+                "reason": "The client has disconnected",
+            },
+        }),
+    );
+}
+
 #[test]
 fn workerd_aborted_parent_request_does_not_abort_its_wait_until_subrequest() {
     install_test_routes();

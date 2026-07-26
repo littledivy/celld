@@ -311,6 +311,10 @@ export class RuntimeStorageDO {
     return this.env.NS.idFromName("request-signal-target").toString();
   }
 
+  requestSignalInlineTargetId() {
+    return this.env.NS.idFromName("request-signal-inline-target").toString();
+  }
+
   requestSignalSubrequestIds() {
     return {
       parent: this.env.NS.idFromName("request-signal-subrequest-parent")
@@ -357,9 +361,22 @@ export class RuntimeStorageDO {
     return state;
   }
 
-  async exerciseRequestSignalCancellation() {
+  exerciseRequestSignalCancellation() {
+    return this._exerciseRequestSignalCancellation("request-signal-target");
+  }
+
+  // Same contract over the owned-scope in-isolate fast path: the Rust
+  // caller owns the target scope, so `target.fetch` never leaves the
+  // isolate.
+  exerciseRequestSignalInlineCancellation() {
+    return this._exerciseRequestSignalCancellation(
+      "request-signal-inline-target",
+    );
+  }
+
+  async _exerciseRequestSignalCancellation(name) {
     const namespace = this.env.NS;
-    const target = namespace.get(namespace.idFromName("request-signal-target"));
+    const target = namespace.get(namespace.idFromName(name));
 
     const validController = new AbortController();
     const valid = await target.fetch("http://example.com/request-signal-valid", {
