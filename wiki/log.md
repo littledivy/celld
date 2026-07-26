@@ -4574,3 +4574,85 @@
   error"), reopen shows only the committed row. Ledgered in
   sql-test-cases.md; wiki entry rescoped to bookmarks/sessions +
   instrumentation, residual complex-query coverage, ingress streaming.
+- 2026-07-26 (Variant B modelled in p0f — the rewrite is not recommended)
+  Did the work wake-index-per-node.md handed off: modelled the per-node
+  replicated index alongside the current design in p0f under an identical
+  adversary and ownership core, then counted mechanisms. THE CLAIM WAS
+  ~11 -> ~5 WITH A STATED STOPPING RULE OF EIGHT. It lands at TEN, and the
+  count does not fall: nine discovery mechanisms today versus ten for
+  variant B. Full results, numbers and seeds:
+  designs/wake-index-per-node-p0f.md. Two central claims of the design
+  died. (1) "Wholesale rewrite, so no deletion protocol, nothing to
+  orphan" — false: a publication derived from live memory is catastrophic,
+  because a restarted node has forgotten what it owned and republishes its
+  ignorance, erasing its own record of still-armed alarms (seed 11). The
+  index must be durable state maintained incrementally, same shape as what
+  it replaces; what genuinely improves is the failure domain (local
+  single-writer sqlite, so a stale row costs a spurious wake rather than a
+  lost alarm). (2) "A dead node costs one object read instead of a
+  fleet-wide scan" — only in the common case: a node can commit alarm
+  truth and die before its index row replicates (two databases, two
+  independent syncs), leaving an alarm durable and unlisted, which no
+  publication can reveal because the publication is what is missing. The
+  owner-death O(all cells) scan is REQUIRED (no_index_death_scan violates
+  at seed 7847) and so is a second boot-time ownership scan (seed 161).
+  WHAT DID SURVIVE, and is the actionable result: publishing at the ARM
+  instead of on the sweep cut crash-window orphans 259 -> 43 and worst
+  uncovered window 17.4s -> 3.4s, measured against the current design's
+  124 orphans / 17.4s. That is affordable only because the write is a
+  local sqlite transaction (the current entry is a bucket PUT, ~$2,160/mo
+  at 10k cells arming once a minute) — but it needs a local durable
+  record, NOT the whole redesign. Recommendation: take that one change;
+  do not do the rewrite. Six design rules the model forced, each from a
+  specific lost alarm, are listed on the results page; rules 4-6 collapse
+  to one principle — exactly one publication is authoritative per cell and
+  coverage may only be handed off, never dropped — which is
+  deletion-only-on-completion restated per node, i.e. the very mechanism
+  the design set out to delete. Four of five sabotages bite;
+  no_index_publish_gate survives 15k seeds, so variant B's fail-closed
+  hibernation gate is redundant given the two scans (candidate for
+  deletion, not proven — single-cell model). ALSO FIXED IN THE SHARED
+  MODEL, affecting the current design too: tier-2 self-wake was dead code
+  (gated on !inflight, and a sticky owner renews nearly every tick, so
+  hibernated cells only ever woke via tier-3 hints — the baseline's
+  constant waker traffic hid it, and deleting the waker exposed it, seed
+  7); replication was unordered, letting a consume commit before its own
+  arm and re-arm a completed alarm forever (seed 1046); the early-fire
+  check sampled max_abs_skew at the top of a step while the adversary
+  mutated skew at the bottom, reporting legitimate skewed fires as
+  violations; and the failure model was too gentle — added ephemeral
+  disks, long outages, permanent host loss and replication stalls that
+  hold truth and index back TOGETHER (one process, one directory, one
+  bucket), without which three of four variant-B sabotages produced no
+  violation. Both designs now clean at 10k seeds / 3M schedules.
+  LITESTREAM, verified hands-on against the pinned v0.5.15 binary and
+  resolving litestream.md's "assumed, not yet confirmed": runtime add and
+  remove BOTH work — directory watch auto-discovers (~268ms debounce) and
+  register/start/stop/unregister over the control socket manage membership
+  independently, with unregister additionally suppressing fsnotify
+  rediscovery; note databases/status read the config and do NOT reflect
+  dynamic membership, only socket list/info do. Restore of a 12 KB index
+  db: p50 53.8ms, max 56.6ms, with no daemon running (the pull-based
+  multi-reader claim demonstrated end to end); ~31ms of that is Go
+  start-up. TWO WIKI CLAIMS NEED RE-CHECKING: dev-environment.md says
+  v0.5.15 lacks dynamic directory-watch membership (the commits are
+  ancestors of our pin and it demonstrably works), and more importantly
+  THE MACOS LIVE-SYNC DEFECT DID NOT REPRODUCE — live writes synced
+  cleanly and repeatedly. That was via the sqlite3 CLI, not celld, so it
+  does NOT clear the defect (may be specific to celld's rusqlite
+  handling); do not relax macOS fail-closed behaviour without re-testing
+  with real celld.
+  CAUGHT LATE, AND THE MOST IMPORTANT PROCESS NOTE: my first tier-2 timer
+  drove the heap from the cell's IN-MEMORY alarm, which silently disarmed
+  the shipped fail-closed gate — no_fail_closed produced no violation at
+  20,000 seeds, because the owner woke the cell whether or not a durable
+  entry existed. The runtime does not work that way: wake.rs due_cells()
+  iterates WakeFlusher::flushed (entries whose writes LANDED) and
+  covered() reads that same map, so a cell hibernating without a durable
+  entry has no heap entry and does not self-wake. Gating the modelled heap
+  on the flushed entry restored all four baseline teeth. That is failure
+  class 7 — model written from the design doc rather than the code —
+  caught in the act, and it is the concrete argument for the model-vs-code
+  diff process test-vacuity-2026-07-25.md asks for. Anyone touching tier-2
+  in p0f should read that section of designs/wake-index-per-node-p0f.md
+  first.

@@ -1,14 +1,21 @@
 # Alarms: wake-on-alarm for hibernated cells
 
-> **Under active redesign.** Discovery — how a hibernated cell's due
-> alarm is found — is the one subsystem that has not converged
-> ([[alarm-index-convergence]]). Two candidates are written up and
-> scored against v1's failure modes:
-> [[designs/wake-index-per-node]] (preferred; variant B leans on
-> litestream's replicated multi-reader databases) and
-> [[designs/wake-index-cell]]. **Do not add a mechanism to the current
-> per-cell entry design without reading those first** — it has grown one
-> every time anyone has looked at it.
+> **Redesign evaluated 2026-07-26; the rewrite is not recommended.** The
+> preferred candidate ([[designs/wake-index-per-node]] variant B) was
+> modelled in p0f against this design under an identical adversary. It
+> does not reduce the mechanism count — ten versus nine on the discovery
+> axis — and two of its central claims are false. Full results and the
+> six design rules the model forced:
+> [[designs/wake-index-per-node-p0f]].
+>
+> What it *did* establish is worth acting on: **publishing the alarm's
+> discoverability record at the arm rather than on the reconcile sweep**
+> cut crash-window orphans 259 → 43 and the worst uncovered window
+> 17.4 s → 3.4 s. That is affordable only if the record is a local durable
+> write rather than a bucket PUT, and it is a far smaller change than
+> replacing the index. **Still do not add a mechanism to the per-cell
+> entry design casually** — it has grown one every time anyone looked —
+> but the case for wholesale replacement is now measured, and weak.
 
 **Summary.** Alarm wake is shipped and **on by default**
 (`CELLS_ALARM_WAKE=off` opts out entirely; `=shadow` observes without

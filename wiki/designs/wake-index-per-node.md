@@ -1,5 +1,16 @@
 # Wake index published per node
 
+> **Status: MODELLED, and the central claims did not survive.** Results in
+> [wake-index-per-node-p0f](wake-index-per-node-p0f.md). Mechanism count
+> lands at **ten, not five** — the stopping rule this page set ("above
+> eight, stop shrinking it") has been met. Two specific claims below are
+> now known to be false: that a wholesale-rewritten publication needs no
+> deletion protocol, and that a dead node costs one object read instead of
+> a scan. Quality does improve — 5x tighter uncovered window, 3x fewer
+> orphans — and **the change that carried that result is publishing at the
+> arm rather than on the sweep**, which does not require this redesign.
+> Read the results page before acting on anything here.
+
 Status: proposed, not prototyped. Sibling of
 [wake-index-cell](wake-index-cell.md); both are candidates to replace the
 per-cell bucket entries described in [alarms](../alarms.md).

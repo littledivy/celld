@@ -23,5 +23,32 @@ no_entry_with_truth = []
 no_death_sweep = []
 eager_entry_delete = []
 
+# ---- variant B: the per-node replicated index -------------------------
+# wiki/designs/wake-index-per-node.md. Discovery becomes a small index
+# database per node on the litestream path, replicated to the bucket and
+# read by a peer only when the publisher's node lease lapses. Per-cell wake
+# entries, their deletion rules, the wake-prefix LIST and the O(all cells)
+# owner-death scan do not exist in this build.
+per_node_index = []
+# Within variant B: publish on the reconcile sweep instead of at the arm.
+# The arm-time write is affordable ONLY because the index write is local
+# sqlite; today's entry is a bucket PUT and cannot be done per arm. This
+# flag measures what that difference buys.
+index_at_sweep = []
+# Teeth for variant B, one per surviving mechanism.
+# Hibernate without the index row having replicated to the bucket.
+no_index_publish_gate = []
+# Never read a dead node's publication.
+no_index_death_read = []
+# A node forgets its own index on restart (no boot path).
+no_index_boot_scan = []
+# Delete a dead node's publication on read, before its cells are covered
+# elsewhere — the per-node form of eager_entry_delete.
+eager_index_delete = []
+# Trust the publication as complete and drop the owner-death scan. It is
+# NOT complete: a node can commit alarm truth and die before its index row
+# replicates, and only restoring the cell's truth can reveal that.
+no_index_death_scan = []
+
 [profile.release]
 opt-level = 3

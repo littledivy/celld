@@ -35,6 +35,30 @@ const REPL_LAG: Ms = 150;
 /// sabotage produced no violation at 20k seeds
 /// (wiki/test-vacuity-2026-07-25.md).
 const SWEEP_LAG: Ms = 400;
+/// Variant B (wiki/designs/wake-index-per-node.md): discovery is a small
+/// index database per node, sitting in the directory litestream already
+/// replicates, read by a peer straight from the bucket only when the
+/// publisher's node lease lapses. In this build the per-cell wake entries,
+/// their deletion rules, the wake-prefix LIST and the O(all cells)
+/// owner-death scan do not exist.
+const PER_NODE_INDEX: bool = cfg!(feature = "per_node_index");
+/// Within variant B: publish on the reconcile sweep rather than at the arm.
+/// Arm-time publication is affordable only because the write is a LOCAL
+/// sqlite transaction — today's wake entry is a bucket PUT and cannot be
+/// paid per arm. This flag exists to measure what that difference buys.
+const INDEX_AT_SWEEP: bool = cfg!(feature = "index_at_sweep");
+/// How long after an arm commits the alarm may still be undiscoverable —
+/// the window in which losing the writer orphans it. Today: the reconcile
+/// sweep writes the entry a tick after the commit. Variant B publishing at
+/// arm time: only the index database's own replication lag, which is the
+/// window alarm truth already has. Variant B is deliberately NOT graded on
+/// the wider curve; if it needed the same exemption it would have bought
+/// nothing.
+const PUBLISH_WINDOW: Ms = if PER_NODE_INDEX && !INDEX_AT_SWEEP {
+    REPL_LAG
+} else {
+    SWEEP_LAG
+};
 /// How long a durable armed alarm may go uncovered before it counts as lost.
 ///
 /// Deliberately generous, because recovery is not instant: the owner
@@ -74,6 +98,16 @@ struct Bucket {
     done: BTreeMap<Gen, Ms>,
     /// the time-bucketed wake index, flattened: gen -> due
     wake_entries: BTreeMap<Gen, Ms>,
+    /// Variant B: node -> that node's published index AS VISIBLE IN THE
+    /// BUCKET. Rewritten wholesale by every publish, so there is no
+    /// per-entry deletion protocol and nothing to orphan at alarm
+    /// granularity. The whole object is still deletable — see the sweep.
+    node_index: BTreeMap<usize, BTreeMap<Gen, Ms>>,
+    /// Variant B: node -> (etag, claimed expiry). The node lease already
+    /// exists in the runtime (`ownership::dead_nodes`); death detection
+    /// LISTs it, which is why "steady-state read cost is zero" is not
+    /// literally true — it is O(nodes) per tick and flat in cell count.
+    node_leases: BTreeMap<usize, (Etag, Ms)>,
     /// epoch of the current storage lineage. A fenced node's late replication
     /// lands in its old epoch prefix, invisible to the new lineage — modelled
     /// by rejecting truth commits below this epoch.
@@ -85,7 +119,22 @@ impl Bucket {
         Bucket { obj: None, next_etag: 1, epochs_written: vec![],
                  alarm_claims: BTreeMap::new(), truth: None,
                  done: BTreeMap::new(), wake_entries: BTreeMap::new(),
+                 node_index: BTreeMap::new(), node_leases: BTreeMap::new(),
                  lineage_epoch: 0 }
+    }
+
+    /// Variant B coverage: is this alarm listed in the published index of a
+    /// node that will actually act on it? Mere presence in SOME node's
+    /// publication is not coverage — a live node keeps stale rows for cells
+    /// it has since lost, and nobody ever reads a live node's publication,
+    /// so counting those would launder a genuinely uncovered alarm.
+    ///
+    /// It counts when the publisher is DOWN (a death-triggered read will
+    /// find it) or when the publisher is up and still holds this alarm in
+    /// its heap (the publication is the durable backing for that heap).
+    fn indexed(&self, gen: Gen, acts: &dyn Fn(usize) -> bool) -> bool {
+        self.node_index.iter()
+            .any(|(d, ix)| ix.contains_key(&gen) && acts(*d))
     }
 
     /// create-if-absent on the (gen, attempt) claim record
@@ -158,6 +207,33 @@ struct Sim {
     pending_truth: Vec<PendingTruth>,
     /// entry writes owed by the reconcile sweep: (attempt_at, gen, due)
     pending_entries: Vec<(Ms, Gen, Ms)>,
+    /// Variant B: index snapshots written locally and replicating to the
+    /// bucket — (visible_at, node, snapshot). A hard kill of the writer
+    /// loses these exactly as it loses pending truth, which is the claim
+    /// the design makes and this is where it is actually tested.
+    pending_index: Vec<(Ms, usize, BTreeMap<Gen, Ms>)>,
+    /// Variant B: what each node has written to its LOCAL index database.
+    /// Survives a process restart (it is a file), which is what makes the
+    /// boot path possible without reading the bucket.
+    local_index: Vec<BTreeMap<Gen, Ms>>,
+    /// Sim time until which this node's REPLICATION is stalled — a
+    /// litestream backlog or a bucket brownout. It applies to alarm truth
+    /// and to the index alike, because under variant B they are two
+    /// databases in one watched directory carried by one litestream
+    /// process: a backlog cannot stall one without the other. Stalling only
+    /// the index would manufacture a failure that cannot happen, and it is
+    /// the whole structural claim of the design that these two now fail
+    /// together instead of separately.
+    repl_stall: Vec<Ms>,
+    /// Nodes that are never coming back: host terminated, scale-down. Their
+    /// published index is the ONLY remaining record of what they owned,
+    /// which is what makes the death-triggered read load-bearing rather
+    /// than merely redundant with each node's own boot restore.
+    permanent: Vec<bool>,
+    /// Variant B: per-observer node-lease memory, for decision 4's
+    /// observed-renewal rule — an etag unmoved for a TTL means dead, no
+    /// matter what the (skewable) expiry claims.
+    node_seen: Vec<HashMap<usize, (Etag, Ms)>>,
     /// I7 duration bound: when the armed alarm first went uncovered
     uncovered_since: Option<Ms>,
     /// generations already counted as declared crash-window orphans, so the
@@ -217,6 +293,11 @@ impl Sim {
             down_until: vec![None; nodes],
             pending_truth: vec![],
             pending_entries: vec![],
+            pending_index: vec![],
+            local_index: vec![BTreeMap::new(); nodes],
+            repl_stall: vec![0; nodes],
+            permanent: vec![false; nodes],
+            node_seen: vec![HashMap::new(); nodes],
             uncovered_since: None,
             orphans_counted: std::collections::BTreeSet::new(),
             waker_seen: vec![None; nodes],
@@ -435,40 +516,75 @@ impl Sim {
                     g.armed_at = self.now;
                     let epoch = match self.cells[n].state {
                         State::Owned { epoch, .. } => epoch, _ => 0 };
+                    let at = self.truth_commit_at(n);
                     self.pending_truth.push(PendingTruth {
-                        commit_at: self.now + REPL_LAG, node: n, epoch,
+                        commit_at: at, node: n, epoch,
                         write: TruthWrite::Arm { gen, due: due_wall_ms } });
+                    // the index row, written alongside the arm
+                    self.index_write(n, |ix| { ix.insert(gen, due_wall_ms); });
                     continue;
                 }
                 Action::ConsumeAlarm { gen } => {
                     let epoch = match self.cells[n].state {
                         State::Owned { epoch, .. } => epoch, _ => 0 };
+                    let at = self.truth_commit_at(n);
                     self.pending_truth.push(PendingTruth {
-                        commit_at: self.now + REPL_LAG, node: n, epoch,
+                        commit_at: at, node: n, epoch,
                         write: TruthWrite::Consume { gen } });
+                    // The row is dropped when the consume COMMITS, not here
+                    // — see commit_pending_truth. Dropping it on intent
+                    // loses the alarm whenever the consume itself is lost to
+                    // the RPO window: truth still says armed, the node
+                    // believes it finished, and the index was the only
+                    // remaining way to find it (seed 893).
                     continue;
                 }
                 Action::PutWakeEntry { gen, due_wall_ms } => {
-                    if drop { Event::WakeEntryFailed } else {
-                        self.bucket.wake_entries.insert(gen, due_wall_ms);
-                        self.gens.entry(gen).or_default().entry_ever = true;
-                        // the hibernate sync wait: this node's replication
-                        // reaches the bucket before the cell is released
-                        let flush: Vec<usize> = self.pending_truth.iter()
+                    // The hibernate sync wait, kept by BOTH designs: this
+                    // node's replication reaches the bucket before the cell
+                    // is released, so a pending consume cannot be lost.
+                    let sync_truth = |s: &mut Self| {
+                        let flush: Vec<usize> = s.pending_truth.iter()
                             .enumerate()
                             .filter(|(_, pt)| pt.node == n)
                             .map(|(i, _)| i).rev().collect();
                         for i in flush {
-                            let mut pt = self.pending_truth.remove(i);
-                            pt.commit_at = self.now;
-                            self.pending_truth.push(pt);
+                            let mut pt = s.pending_truth.remove(i);
+                            pt.commit_at = s.now;
+                            s.pending_truth.push(pt);
                         }
-                        self.commit_pending_truth();
+                        s.commit_pending_truth();
+                    };
+                    if PER_NODE_INDEX {
+                        // Variant B's fail-closed gate. There is no PUT to
+                        // make: the row was written locally when the alarm
+                        // was armed. The gate asks whether it has REPLICATED
+                        // — the same replica-txid check hibernation already
+                        // performs for cell state, against one more database
+                        // in the same watched directory.
+                        let published = self.bucket.node_index.get(&n)
+                            .map(|ix| ix.contains_key(&gen)).unwrap_or(false);
+                        if published { self.gens.entry(gen).or_default().entry_ever = true; }
+                        if published || cfg!(feature = "no_index_publish_gate") {
+                            sync_truth(self);
+                            Event::WakeEntryOk
+                        } else {
+                            // not replicated yet: stay resident and retry.
+                            Event::WakeEntryFailed
+                        }
+                    } else if drop { Event::WakeEntryFailed } else {
+                        self.bucket.wake_entries.insert(gen, due_wall_ms);
+                        self.gens.entry(gen).or_default().entry_ever = true;
+                        sync_truth(self);
                         Event::WakeEntryOk
                     }
                 }
                 Action::DeleteWakeEntries { upto_gen } => {
-                    if !drop {
+                    // Variant B has NO per-alarm deletion. A publication is
+                    // rewritten wholesale by its owner, so a superseded row
+                    // simply stops being republished. This branch doing
+                    // nothing is the mechanism being absent, not skipped.
+                    if !PER_NODE_INDEX && !drop {
                         self.bucket.wake_entries.retain(|g, _| *g > upto_gen);
                     } // a dropped delete = a stale entry = one spurious wake
                     continue;
@@ -509,6 +625,11 @@ impl Sim {
                     Event::RestoreOk { alarm }
                 }
                 Action::ClaimAlarm { gen, attempt, epoch } => {
+                    if std::env::var("P0F_TRACE").is_ok() {
+                        eprintln!("t={} n{} CLAIM gen={} att={} wall={} alarm={:?}",
+                            self.now, n, gen, attempt, self.wall(n),
+                            self.cells[n].alarm);
+                    }
                     if let Some(a) = self.cells[n].alarm {
                         if a.gen == gen && self.wall(n) < a.due_wall_ms {
                             return Err(format!(
@@ -607,6 +728,277 @@ impl Sim {
         }
     }
 
+    /// When this node's next truth write becomes durable. Writes to ONE
+    /// database commit in order — litestream applies LTX frames by txid —
+    /// so a replication stall that delays an arm must delay everything
+    /// behind it. Letting a consume overtake its own arm re-armed an alarm
+    /// that had already completed, and left it armed forever (seed 1506).
+    fn truth_commit_at(&self, n: usize) -> Ms {
+        let mut at = (self.now + REPL_LAG).max(self.repl_stall[n]);
+        if let Some(last) = self.pending_truth.iter()
+            .filter(|p| p.node == n).map(|p| p.commit_at).max() {
+            at = at.max(last + 1);
+        }
+        at
+    }
+
+    /// A write to this node's own index database: an ordinary local sqlite
+    /// transaction, which litestream then carries to the bucket on the same
+    /// cadence as cell state.
+    ///
+    /// This is the whole difference from the current design. A wake entry is
+    /// a bucket PUT and cannot be paid per arm (~$2,160/mo at 10k cells
+    /// arming once a minute), which is why today's entry is deferred to the
+    /// reconcile sweep and why an owner dying in that window orphans the
+    /// alarm. A local write costs nothing to do eagerly, so it happens AT
+    /// THE ARM and the orphan window collapses to replication lag — the
+    /// window alarm truth already has. `index_at_sweep` re-imposes the old
+    /// timing to measure exactly what that buys.
+    ///
+    /// The index is NOT a projection of live memory. A node that restarts
+    /// has forgotten which cells it owns, and republishing a projection
+    /// would erase its own record of still-armed alarms — found at seed 11,
+    /// and the reason the "wholesale rewrite, so no deletion protocol"
+    /// framing in the design document does not survive contact.
+    fn index_write(&mut self, n: usize, f: impl FnOnce(&mut BTreeMap<Gen, Ms>)) {
+        if !PER_NODE_INDEX { return; }
+        let mut ix = self.local_index[n].clone();
+        f(&mut ix);
+        if ix == self.local_index[n] { return; }
+        if std::env::var("P0F_TRACE").is_ok() {
+            eprintln!("t={} n{} IXWRITE {:?} -> {:?}", self.now, n,
+                self.local_index[n], ix);
+        }
+        self.local_index[n] = ix.clone();
+        // The index is a SEPARATE database from the cell's, so even sharing
+        // one litestream process the two syncs are not atomic with each
+        // other. The jitter is that residual gap — the dual write the design
+        // document admits it still has — and it is what the fail-closed
+        // hibernation gate has to stand in front of.
+        let jitter = self.rng.gen_range(0..REPL_LAG);
+        let delay = if INDEX_AT_SWEEP { SWEEP_LAG + REPL_LAG } else { REPL_LAG };
+        let mut at = (self.now + delay + jitter).max(self.repl_stall[n]);
+        // Replication of one database is ORDERED: litestream applies LTX
+        // frames in txid order, so a later snapshot can never land before an
+        // earlier one. Letting per-write jitter reorder them resurrected
+        // deleted rows and produced failures that cannot happen.
+        if let Some(last) = self.pending_index.iter()
+            .filter(|p| p.1 == n).map(|p| p.0).max() {
+            at = at.max(last + 1);
+        }
+        self.pending_index.push((at, n, ix));
+    }
+
+    /// Replication of the index databases, on the same cadence and with the
+    /// same loss window as alarm truth. This is the design's central claim
+    /// — both are lost the same way — and modelling them with one lag is
+    /// how the claim gets tested rather than asserted.
+    fn commit_pending_index(&mut self) {
+        let now = self.now;
+        let mut i = 0;
+        while i < self.pending_index.len() {
+            if self.pending_index[i].0 <= now {
+                let (_, n, snap) = self.pending_index.remove(i);
+                for gen in snap.keys() {
+                    self.gens.entry(*gen).or_default().entry_ever = true;
+                }
+                self.bucket.node_index.insert(n, snap);
+            } else { i += 1; }
+        }
+    }
+
+    /// Variant B's index maintenance, on the node's existing reconcile tick.
+    /// Three rules, and each one is here because the model produced a lost
+    /// alarm without it:
+    ///
+    /// - ADD what I own. Writing the row only when user code calls setAlarm
+    ///   is not enough: discovery is keyed on the OWNER's publication and
+    ///   ownership moves, so a node that inherits an armed alarm through
+    ///   activation and then dies publishes nothing (seed 62).
+    /// - PRUNE only on positive evidence that a live OTHER node owns the
+    ///   cell. Never prune by forgetting — a restarted node has forgotten
+    ///   everything, and republishing its ignorance erases its own record of
+    ///   still-armed alarms (seed 11).
+    /// - DRIVE due rows, repeatedly. The index is a durable work list, not a
+    ///   one-shot timer: a node that probes once and finds a live owner —
+    ///   including its OWN pre-restart ownership record, which has not yet
+    ///   expired — must come back, or the alarm is stranded (seed 77).
+    fn run_index_maintenance(&mut self) {
+        if !PER_NODE_INDEX { return; }
+        for n in 0..self.cells.len() {
+            if !self.up(n) { continue; }
+            let owned = matches!(self.cells[n].state, State::Owned { .. });
+            if let Some(a) = self.cells[n].alarm.filter(|_| owned) {
+                self.index_write(n, |ix| { ix.insert(a.gen, a.due_wall_ms); });
+            }
+            let wall = self.wall(n);
+            // The cell's current live owner, if it is somebody else. Pruning
+            // must be judged against THAT node's publication specifically,
+            // never against "some other node" — two nodes each seeing the
+            // other's row would both prune and the alarm would vanish from
+            // every index at once (seed 3026). Anchoring on the owner makes
+            // the rule asymmetric: the owner never prunes what it holds, so
+            // there is always exactly one index that must not drop the row.
+            let owner = match self.bucket.get() {
+                Some((o, _)) if o.node != n as u8 && o.expires_wall_ms > wall =>
+                    Some(o.node as usize),
+                _ => None,
+            };
+            // ACTIVATION DEBT, rediscovered from the bucket. A cell whose
+            // ownership record names me while I am not running it is debt —
+            // `Ctx::owed_activations` in the runtime — and after a restart
+            // the node has no memory of owing it. The index cannot supply
+            // this: on a fresh host with an unreplicated row both copies are
+            // gone while alarm truth is durable, and a node that restarts
+            // faster than its own lease lapses is never swept by a peer
+            // either. So the node asks the bucket what it owns, O(my cells),
+            // and keeps asking until the cell is running (seed 161). This is
+            // the SECOND scan this design does not delete.
+            let owns_idle = matches!(self.bucket.get(), Some((o, _))
+                if o.node == n as u8) && !owned;
+            if owns_idle && self.rng.gen_bool(0.15) {
+                self.queue.push(Pending {
+                    at: self.now + 1, node: n, ev: Event::WakeHint });
+            }
+            let held = self.cells[n].alarm.map(|a| a.gen);
+            let rows: Vec<(Gen, Ms)> = self.local_index[n].iter()
+                .map(|(g, d)| (*g, *d)).collect();
+            for (gen, due) in rows {
+                // Prune only once the alarm is DURABLY published by someone
+                // else. "Another node appears to own the cell" is not
+                // enough: that node may not have replicated its own row yet,
+                // and dropping ours in that window loses the alarm when it
+                // crashes (seed 280). This is the same rule that governs
+                // deleting a dead node's publication, and stating it once is
+                // the point — a row may leave an index only when the alarm
+                // it names is durably held by another index or durably
+                // consumed.
+                let owner_has = owner.map(|o| self.bucket.node_index.get(&o)
+                    .map(|ix| ix.contains_key(&gen)).unwrap_or(false))
+                    .unwrap_or(false);
+                if owner_has && held != Some(gen) {
+                    self.index_write(n, |ix| { ix.remove(&gen); });
+                    continue;
+                }
+                if due <= wall && !owned && self.rng.gen_bool(0.3) {
+                    self.queue.push(Pending {
+                        at: self.now + 1, node: n, ev: Event::WakeHint });
+                }
+            }
+        }
+    }
+
+    /// Variant B discovery. Every live node renews a lease; a lapsed lease
+    /// is the only trigger that makes anyone read anyone else's index. In a
+    /// healthy fleet nothing is read at all — the cost is the O(nodes)
+    /// lease scan, not an O(cells) or O(due) index scan.
+    fn run_index_discovery(&mut self) {
+        if !PER_NODE_INDEX { return; }
+        // A self-fenced node has HALTED. It must therefore STOP RENEWING its
+        // node lease, and that is a load-bearing design rule rather than a
+        // detail: variant B's discovery is death-triggered, so a node that
+        // is halted but still advertising itself as alive is invisible to
+        // every recovery path, and the alarms named only in its publication
+        // are stranded (seed 94). The current design is insensitive to this
+        // because its wake entries sit in a shared prefix that every waker
+        // lists regardless of who owns what. Under variant B, "halt" and
+        // "stop renewing the node lease" have to be the same act.
+        for n in 0..self.cells.len() {
+            let halted = matches!(self.cells[n].state, State::Fenced);
+            if self.up(n) && !self.partitioned[n] && !halted {
+                let etag = self.bucket.next_etag;
+                self.bucket.next_etag += 1;
+                let exp = self.wall(n) + TTL;
+                self.bucket.node_leases.insert(n, (etag, exp));
+            }
+        }
+        if cfg!(feature = "no_index_death_read") { return; }
+        for obs in 0..self.cells.len() {
+            if !self.up(obs) || !self.rng.gen_bool(0.15) { continue; }
+            let wall = self.wall(obs);
+            let leases: Vec<(usize, Etag, Ms)> = self.bucket.node_leases.iter()
+                .map(|(d, (e, x))| (*d, *e, *x)).collect();
+            for (dead, etag, expires) in leases {
+                if dead == obs { continue; }
+                // decision 4: judge by observed renewal, not claimed expiry,
+                // so a fast-clocked node's far-future expiry cannot defer
+                // takeover by its skew.
+                let stale = match self.node_seen[obs].get(&dead) {
+                    Some((e, first)) if *e == etag =>
+                        self.mono[obs].saturating_sub(*first) > TTL,
+                    _ => {
+                        self.node_seen[obs].insert(dead, (etag, self.mono[obs]));
+                        false
+                    }
+                };
+                if expires > wall && !stale { continue; }
+                let listed: Vec<(Gen, Ms)> = self.bucket.node_index
+                    .get(&dead).map(|ix| ix.iter().map(|(g, d)| (*g, *d)).collect())
+                    .unwrap_or_default();
+                // THE BACKSTOP, and the reason this design does not delete
+                // the owner-death sweep. A node can die having committed
+                // alarm truth but not yet replicated its index row — the two
+                // are separate databases and their syncs are not atomic with
+                // each other, so a backlog between them leaves an alarm that
+                // is durable and unlisted. Nothing in the publication can
+                // reveal that, because the publication is what is missing.
+                // The only way to learn it is to restore the cell's truth,
+                // which is exactly what the existing sweep does.
+                //
+                // What the index buys is not the sweep's deletion but its
+                // PRECISION: in the overwhelmingly common case the reader
+                // already knows which cells to wake and the scan is a
+                // formality. The scan stays as the correctness path.
+                if !cfg!(feature = "no_index_death_scan") {
+                    self.queue.push(Pending {
+                        at: self.now + 1, node: obs, ev: Event::WakeHint });
+                }
+                if listed.is_empty() { continue; }
+                // One read of one small database names exactly the cells to
+                // wake. No LIST of a wake prefix, and no scan of every cell
+                // the dead node owned.
+                //
+                // Every listed cell is activated, due or not. Adopting the
+                // not-yet-due ones into the reader's own heap instead would
+                // preserve hibernation, but only by making the reader
+                // durably responsible for another node's alarms — which is
+                // entry adoption, the mechanism this design exists to
+                // delete. Activating is simpler and self-correcting: the new
+                // owner publishes the row in its OWN index and the cell
+                // re-hibernates. The cost is a transient loss of hibernation
+                // for one dead node's armed cells.
+                self.queue.push(Pending {
+                    at: self.now + 1, node: obs, ev: Event::WakeHint });
+                // Deleting a dead node's publication is the ONE deletion
+                // this design keeps, and it obeys the same rule the per-cell
+                // entries did: only once the work it describes is covered
+                // elsewhere. Deleting on read is eager_entry_delete's bug in
+                // per-node clothing.
+                //
+                // "Covered elsewhere" must mean DURABLY — published, not
+                // merely held in some node's RAM (seed 13) — and it must be
+                // published by THE CELL'S CURRENT OWNER, not by any node
+                // that happens to still list it. A node that has pruned its
+                // row locally still shows the old row in the bucket until
+                // the removal replicates, and honouring that phantom lets it
+                // authorise deleting the one real publication (seed 1506).
+                // One cell, one authoritative publisher.
+                let owner = self.bucket.get()
+                    .filter(|(o, _)| o.expires_wall_ms > wall)
+                    .map(|(o, _)| o.node as usize);
+                let covered = owner.map(|o| o != dead && listed.iter().all(|(g, _)|
+                    self.bucket.node_index.get(&o)
+                        .map(|ix| ix.contains_key(g)).unwrap_or(false)))
+                    .unwrap_or(false);
+                if covered || cfg!(feature = "eager_index_delete") {
+                    self.bucket.node_index.remove(&dead);
+                    self.bucket.node_leases.remove(&dead);
+                    self.node_seen[obs].remove(&dead);
+                }
+            }
+        }
+    }
+
     fn commit_pending_truth(&mut self) {
         let now = self.now;
         let mut i = 0;
@@ -624,7 +1016,7 @@ impl Sim {
                 match p.write {
                     TruthWrite::Arm { gen, due } => {
                         self.bucket.truth = Some((gen, due));
-                        if !cfg!(feature = "no_entry_with_truth") {
+                        if !cfg!(feature = "no_entry_with_truth") && !PER_NODE_INDEX {
                             // The owner's next reconcile sweep writes it, over
                             // resident cells only — the entry does NOT appear
                             // atomically with the arm. This model wrote it
@@ -642,6 +1034,8 @@ impl Sim {
                         }
                         self.bucket.done.insert(gen, now);
                         self.bucket.wake_entries.remove(&gen);
+                        // Now — and only now — the index row may go.
+                        self.index_write(p.node, |ix| { ix.remove(&gen); });
                         let g = self.gens.entry(gen).or_default();
                         if !g.succeeded { g.abandoned = true; self.abandons += 1; }
                     }
@@ -688,11 +1082,29 @@ impl Sim {
                     }
                 }
             }
-            if self.cells[n].resident {
+            if self.cells[n].resident && !PER_NODE_INDEX {
                 if let Some(a) = self.cells[n].alarm {
                     self.bucket.wake_entries.insert(a.gen, a.due_wall_ms);
                     self.gens.entry(a.gen).or_default().entry_ever = true;
                 }
+            }
+            // Variant B's drain is litestream's own shutdown flush, not a
+            // wake-entry sweep: the index database is flushed like every
+            // other database in the watched directory.
+            let flush_ix: Vec<(Ms, usize, BTreeMap<Gen, Ms>)> = {
+                let mut kept = vec![];
+                let mut fl = vec![];
+                for p in self.pending_index.drain(..) {
+                    if p.1 == n { fl.push(p) } else { kept.push(p) }
+                }
+                self.pending_index = kept;
+                fl
+            };
+            for (_, node, snap) in flush_ix {
+                for gen in snap.keys() {
+                    self.gens.entry(*gen).or_default().entry_ever = true;
+                }
+                self.bucket.node_index.insert(node, snap);
             }
         } else {
             // hard kill: in-flight truth writes from this node are lost
@@ -700,6 +1112,19 @@ impl Sim {
             self.pending_truth.retain(|p| p.node != n);
             let lost = before - self.pending_truth.len();
             for _ in 0..lost { self.rpo_lost += 1; }
+            // ...and so are in-flight index writes. The design's claim is
+            // that discoverability is now lost in the SAME window and the
+            // SAME way as truth, rather than in a separate sweep-shaped
+            // window. Dropping both here is what puts that under test.
+            self.pending_index.retain(|p| p.1 != n);
+            // Host replacement, or simply a container with a fresh volume:
+            // the local index FILE does not survive. Without this the model
+            // let every node recover from its own disk, so the published
+            // copy was never load-bearing and three of the four variant-B
+            // sabotages produced no violation at 1,500 seeds. A design whose
+            // safety rests on a local file surviving is not a distributed
+            // design.
+            if self.rng.gen_bool(0.5) { self.local_index[n].clear(); }
         }
         if let Some((gen, _)) = self.bucket.truth {
             let held_here = self.cells[n].resident
@@ -712,14 +1137,74 @@ impl Sim {
         self.cells[n] = Cell::new(n as u8, TTL, self.mono[n], sticky);
         self.serving_epoch.remove(&n);
         self.queue.retain(|p| p.node != n);
-        self.down_until[n] = Some(self.now + self.rng.gen_range(200..3000));
+        // Most outages are short (a restart); some are long enough that the
+        // node cannot recover its own alarms and a PEER has to. Without the
+        // long tail every node came back inside a few seconds and the
+        // death-triggered read was never the path that mattered.
+        // Some hosts never come back. Kept rare, and never applied to the
+        // second-to-last survivor, so schedules still have a fleet to
+        // recover with. A permanently lost node's published index is the
+        // only surviving record of the cells it owned.
+        let survivors = (0..self.cells.len())
+            .filter(|i| *i != n && self.up(*i) && !self.permanent[*i]).count();
+        if !clean && survivors >= 2 && self.rng.gen_bool(0.08) {
+            self.permanent[n] = true;
+            self.down_until[n] = Some(Ms::MAX);
+            return;
+        }
+        let outage = if self.rng.gen_bool(0.15) {
+            self.rng.gen_range(3_000..30_000)
+        } else {
+            self.rng.gen_range(200..3_000)
+        };
+        self.down_until[n] = Some(self.now + outage);
     }
 
     fn restart_node(&mut self, n: usize) {
         self.down_until[n] = None;
+        let wall = self.wall(n);
+        if PER_NODE_INDEX {
+            // Variant B's boot path. The insight that makes it cheap: the
+            // index database IS the tier-2 timer heap, made durable. A
+            // restarting node reads its own index — the local file, which
+            // survived — and re-arms one timer per row. No LIST, no
+            // fleet-wide scan, and no dependence on a peer having noticed:
+            // a node that restarts faster than its own lease TTL is
+            // invisible to every peer, so without this nothing covers it.
+            //
+            // It RESTORES from its own replica rather than trusting the
+            // local file, because on a fresh host there is no local file —
+            // and litestream restore is already how every other database in
+            // this system comes back, so the index is not a special case.
+            // The union of the two matters in both directions: the replica
+            // holds what a wiped disk lost, and the local file holds writes
+            // that had not replicated when the process died.
+            //
+            // Driving the rows is `run_index_maintenance`'s job, not a
+            // one-shot timer set here — see seed 77.
+            if cfg!(feature = "no_index_boot_scan") {
+                self.local_index[n] = BTreeMap::new();
+                return;
+            }
+            let restored = self.bucket.node_index.get(&n).cloned()
+                .unwrap_or_default();
+            for (g, d) in restored {
+                self.local_index[n].entry(g).or_insert(d);
+            }
+            // The boot OWNERSHIP scan is not set up here as a one-shot: it
+            // is standing activation debt, driven by run_index_maintenance
+            // until the cell is actually running. A single probe is not
+            // enough, because a node that restarts inside its own lease
+            // finds an ownership record naming itself, still unexpired, and
+            // backs off from its own ghost (seeds 77, 161).
+            if !self.local_index[n].is_empty() {
+                let snap = self.local_index[n].clone();
+                self.pending_index.push((self.now + REPL_LAG, n, snap));
+            }
+            return;
+        }
         // boot scan: one LIST of the due wake buckets (wiki/alarms.md
         // decision 8 companion — closes the deploy/restart gap at tier-2)
-        let wall = self.wall(n);
         if self.bucket.wake_entries.values().any(|due| *due <= wall) {
             self.queue.push(Pending { at: self.now + 1, node: n, ev: Event::WakeHint });
         }
@@ -780,8 +1265,21 @@ impl Sim {
         // atomically with the arm (wiki/test-vacuity-2026-07-25.md).
         match self.bucket.truth {
             Some((gen, _)) => {
-                let covered = self.alarm_held(gen)
-                    || self.bucket.wake_entries.contains_key(&gen);
+                let covered = self.alarm_held(gen) || if PER_NODE_INDEX {
+                    // Covered when a node's PUBLISHED index lists the alarm
+                    // AND that node will still act on it: either it is down,
+                    // so a death-triggered read finds the row, or its own
+                    // durable local index still holds it, so it has a timer
+                    // for it and its publication outlives it. A published row
+                    // the publisher has since dropped locally is stale and
+                    // covers nothing — counting those would let a live node's
+                    // leftovers launder a genuinely uncovered alarm.
+                    let acts = |d: usize|
+                        !self.up(d) || self.local_index[d].contains_key(&gen);
+                    self.bucket.indexed(gen, &acts)
+                } else {
+                    self.bucket.wake_entries.contains_key(&gen)
+                };
                 if covered {
                     self.uncovered_since = None;
                 } else {
@@ -799,18 +1297,25 @@ impl Sim {
                     let g = self.gens.get(&gen).cloned().unwrap_or_default();
                     let died_before_first_sweep = !g.entry_ever
                         && g.last_end.is_some()
-                        && g.end_at.saturating_sub(g.armed_at) <= SWEEP_LAG + REPL_LAG;
+                        && g.end_at.saturating_sub(g.armed_at)
+                            <= PUBLISH_WINDOW + REPL_LAG;
                     if died_before_first_sweep {
                         if self.orphans_counted.insert(gen) {
                             self.crash_orphans += 1;
                         }
                         self.uncovered_since = None;
                     } else if held > UNCOVERED_BOUND {
+                        let ix = if PER_NODE_INDEX {
+                            format!(" pub={:?} local={:?} up={:?}",
+                                self.bucket.node_index, self.local_index,
+                                (0..self.cells.len()).map(|i| self.up(i))
+                                    .collect::<Vec<_>>())
+                        } else { String::new() };
                         let g = self.gens.entry(gen).or_default();
                         return Err(format!(
                             "I7 VIOLATED: armed alarm {} uncovered for {}ms \
-                             (entry_ever={}, end={:?})",
-                            gen, self.now - since, g.entry_ever, g.last_end));
+                             (entry_ever={}, end={:?}){}",
+                            gen, self.now - since, g.entry_ever, g.last_end, ix));
                     }
                 }
             }
@@ -827,6 +1332,7 @@ impl Sim {
             if s > self.max_abs_skew { self.max_abs_skew = s; }
         }
         self.commit_pending_truth();
+        self.commit_pending_index();
         self.run_entry_sweep();
         self.advance_presence();
 
@@ -840,6 +1346,15 @@ impl Sim {
             if self.rng.gen_bool(0.01) {
                 let n = self.rng.gen_range(0..self.cells.len());
                 self.skew[n] += self.rng.gen_range(-8000..8000);
+                // Record it HERE, not only at the top of the next step.
+                // Events later in this same step already read the new skew
+                // through wall(), so a skew step applied on the last step
+                // before cooldown — which zeroes skew — was used to fire an
+                // alarm and then never counted. The per-seed early-fire
+                // check compares against this maximum, so the omission
+                // reported a legitimate skewed fire as a spec violation.
+                let s = self.skew[n].unsigned_abs();
+                if s > self.max_abs_skew { self.max_abs_skew = s; }
             }
             // A self-fenced node has HALTED (design-principles: on renewal
             // failure, halt and refuse requests without waiting to be told).
@@ -849,12 +1364,19 @@ impl Sim {
             // no alarm can ever fire — a liveness "failure" that says nothing
             // about the design. This was invisible until I6 was given a bound
             // it could actually reach (2026-07-26).
-            for n in 0..self.cells.len() {
-                if self.up(n)
-                    && matches!(self.cells[n].state, State::Fenced)
-                    && self.rng.gen_bool(0.08)
-                {
-                    self.crash_node(n, false);
+
+            // adversary: this node's replication stalls (litestream backlog,
+            // bucket brownout). It holds back alarm truth and the index
+            // together — one process, one directory, one bucket.
+            if self.rng.gen_bool(0.01) {
+                let n = self.rng.gen_range(0..self.cells.len());
+                let until = self.now + self.rng.gen_range(500..4000);
+                self.repl_stall[n] = until;
+                for p in self.pending_index.iter_mut().filter(|p| p.1 == n) {
+                    p.0 = p.0.max(until);
+                }
+                for p in self.pending_truth.iter_mut().filter(|p| p.node == n) {
+                    p.commit_at = p.commit_at.max(until);
                 }
             }
             // adversary: hard kill / clean shutdown (deploys are the common
@@ -903,10 +1425,75 @@ impl Sim {
             }
         }
 
+        // A self-fenced node has HALTED (design-principles: on renewal
+        // failure, halt and refuse requests without waiting to be told).
+        // Its supervisor restarts it and it rejoins as a fresh process.
+        // This runs in cooldown too: supervisors do not stop working when
+        // the network heals, and leaving halted nodes halted at quiescence
+        // made I6 report a stuck process as a lost alarm.
+        for n in 0..self.cells.len() {
+            if self.up(n)
+                && matches!(self.cells[n].state, State::Fenced)
+                && self.rng.gen_bool(0.08)
+            {
+                self.crash_node(n, false);
+            }
+        }
+
+        self.run_index_maintenance();
+
+        // TIER 2: the owning node's own in-memory timer heap. A hibernated
+        // cell whose alarm comes due wakes on its owner's timer, with no
+        // bucket read by anyone — this is why a healthy fleet pays nothing
+        // for discovery under either design.
+        //
+        // The model reached this path only through a tier-3 waker hint
+        // until 2026-07-26, because the core's tier-2 branch is gated on
+        // `!inflight` and a sticky owner has a lease renewal outstanding
+        // almost every tick. The baseline masked it: its waker hints
+        // constantly, so the cell woke anyway and the starvation was
+        // invisible. Variant B deletes the waker and the alarm simply never
+        // fired (seed 7). The runtime's tier-2 is a real sleeping timer,
+        // so this is the faithful shape; it applies to BOTH designs, and
+        // adding it to only one would have rigged the comparison.
+        // The heap is derived from what this node actually FLUSHED, not from
+        // whatever alarm it happens to hold in memory. In the runtime it is
+        // `WakeFlusher::due_cells`, which iterates `self.flushed` — the
+        // entries whose writes landed — and the fail-closed gate
+        // (`covered`) reads that same map. So a cell that hibernated
+        // without a durable entry has NO heap entry and does not self-wake.
+        //
+        // Modelling the heap from the in-memory alarm instead made the
+        // no_fail_closed sabotage produce no violation at 20,000 seeds: the
+        // owner woke the cell anyway and the gate it removes stopped
+        // mattering. That is model-vs-code divergence, failure class 7, and
+        // it disarmed a gate the 2026-07-26 work existed to arm.
+        for n in 0..self.cells.len() {
+            if !self.up(n) || !self.rng.gen_bool(0.3) { continue; }
+            let c = &self.cells[n];
+            if !matches!(c.state, State::Owned { .. }) || c.resident { continue; }
+            let Some(a) = c.alarm else { continue };
+            if self.wall(n) < a.due_wall_ms { continue; }
+            let flushed = if PER_NODE_INDEX {
+                self.local_index[n].contains_key(&a.gen)
+            } else {
+                self.bucket.wake_entries.contains_key(&a.gen)
+            };
+            if flushed {
+                self.queue.push(Pending {
+                    at: self.now + 1, node: n, ev: Event::WakeHint });
+            }
+        }
+
+        // Variant B replaces BOTH loops below — the wake-prefix waker and
+        // the owner-death cell scan — with one lease scan plus a read of
+        // the dead node's own publication.
+        self.run_index_discovery();
+
         // the waker: EVERY up node, uncoordinated (no waker lease — decision 4
         // says the lease is advisory, so the safety case is all-at-once)
         for n in 0..self.cells.len() {
-            if self.up(n) && self.rng.gen_bool(0.15) {
+            if !PER_NODE_INDEX && self.up(n) && self.rng.gen_bool(0.15) {
                 let wall = self.wall(n);
                 let due_entry = self.bucket.wake_entries.iter()
                     .find(|(_, due)| **due <= wall).map(|(g, _)| *g);
@@ -947,7 +1534,7 @@ impl Sim {
         // whether an alarm is armed. Cost is paid per death (one LIST plus a
         // GET per cell) rather than per arm, which is the right basis: arms
         // are frequent and deaths are rare.
-        if !cfg!(feature = "no_death_sweep") {
+        if !cfg!(feature = "no_death_sweep") && !PER_NODE_INDEX {
             for n in 0..self.cells.len() {
                 if !self.up(n) || !self.rng.gen_bool(0.15) { continue; }
                 let wall = self.wall(n);
@@ -1025,7 +1612,7 @@ impl Sim {
         for n in 0..self.cells.len() { self.partitioned[n] = false; }
         for n in 0..self.cells.len() { self.skew[n] = 0; } // NTP converges
         for n in 0..self.cells.len() {
-            if !self.up(n) { self.restart_node(n); }
+            if !self.up(n) && !self.permanent[n] { self.restart_node(n); }
         }
         // Long enough that recovery COMPLETES, so I6 measures liveness and
         // not speed. Under the faithful entry timing an alarm whose owner
