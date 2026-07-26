@@ -486,9 +486,9 @@ Runtime gaps these ports found, in rough value order:
 
 - [ ] **BYOB / byte streams** — `ReadableByteStreamController` is undefined and
   reader mode `'byob'` is rejected outright. ~11 groups in `streams-js-test`;
-  the single largest hole in Cells' streams.
-- [ ] **WritableStream semantics** — abort timing, abort-while-writing,
-  double-close, promise ordering, release-lock-while-aborting (~9 groups).
+  the single largest hole in Cells' streams. Also the only remaining blocker
+  for `readableStreamCancelReads` and `readableStreamReleaseLock`, whose
+  non-BYOB cases pass.
 - [ ] **Default-stream details** — `highWaterMark` default and validation,
   `desiredSize`, `tee` (which stalls rather than failing). `TransformStream`
   now honours both queuing strategies; a bare `ReadableStream` still does not
@@ -511,14 +511,21 @@ Runtime gaps these ports found, in rough value order:
 
 Landed since this list was written:
 
+- [x] **WritableStream abort/close semantics** — the old writable errored
+  eagerly on abort; rebuilt as the spec state machine (`erroring` state,
+  in-flight write/close tracking, pending abort request), so abort waits
+  for the in-flight sink operation, queued writes reject in order before
+  close/closed, double close rejects, and `releaseLock` while aborting
+  rejects the writer's promises. 12 `streams-js-test` groups plus
+  `compressionCancelAbort` — the whole cancel/abort cluster, including
+  the deliberate Workerd deviations ([[streams-cases]]).
 - [x] **`CompressionStream` / `DecompressionStream`** — were empty-class
   stubs; now TransformStreams over stateful native zlib streams
   (`__zlib_stream_*` ops), second entry in `LAZY_GLOBALS` so an unused
   global costs nothing. gzip/deflate/deflate-raw, chunked both ways,
-  strict gzip trailer/trailing-data errors. `transform-streams-test` is
-  all green and the full upstream `compression-streams-test.js` is
-  vendored: 23/24 groups pass, the last blocked on the tracked
-  cancel/abort semantics cluster ([[compression-streams-cases]]).
+  strict gzip trailer/trailing-data errors. `transform-streams-test` and
+  the full vendored upstream `compression-streams-test.js` are all green
+  ([[compression-streams-cases]]).
 - [x] **`IdentityTransformStream` / `FixedLengthStream`** — 12 groups wanted
   only the constructor to exist; both are implemented for real rather than
   stubbed. First entry in `LAZY_GLOBALS`, so a bundle that never names them

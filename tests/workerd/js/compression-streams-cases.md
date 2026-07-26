@@ -8,7 +8,7 @@ and the appended runner now delegates the default fetch export to the
 suite's own handler (hoisted to `__defaultSuite`), so the compressed
 fixtures the service groups fetch are served by the vendored code.
 
-24 groups: 23 pass.
+24 groups: all 24 pass.
 
 ## What the port exercised
 
@@ -25,14 +25,15 @@ accumulates (the suite reads a small message back as a single chunk);
 decoders emit as input arrives. A cancelled or aborted stream drops its
 native state through the transformer `cancel` hook.
 
-## Not implemented
-
-- [~] `compressionCancelAbort` — expects a pending `read()` to reject when
-  the writer aborts or the reader cancels. That is the cancel/abort
-  semantics cluster already tracked as `readableStreamCancelReads` and the
-  `writableStreamAbort*` groups in
-  [`streams-cases.md`](streams-cases.md), not a compression gap; fixing
-  those promotes this entry too.
+`compressionCancelAbort` landed with the WritableStream abort/close
+semantics cluster ([[streams-cases]]): a writer abort now errors the
+readable side, rejecting its pending `read()`. The reader-cancel half
+needed one deviation from the WHATWG default: Workerd's compression
+streams are *internal* streams whose pending `read()` rejects with the
+cancel reason, where a spec JS stream resolves it `{done: true}`. The
+readable side opts in via a `_cancelRejectsReads` flag checked only on
+the cancel path, so plain `ReadableStream` cancel semantics (asserted by
+`readableStreamCancelReads`) are untouched.
 
 ## Known lenience
 

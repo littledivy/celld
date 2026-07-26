@@ -1,7 +1,16 @@
 // WritableStream (WHATWG subset)
+//
+// The stream follows the spec state machine: 'writable' | 'erroring' |
+// 'errored' | 'closed'. An abort or controller error while a sink
+// write/close is in flight (or before start settles) parks the stream in
+// 'erroring'; the in-flight operation completes normally, then
+// _finishErroring rejects the queued writes in order, runs the sink
+// abort, and rejects close/closed. Two deliberate Workerd deviations
+// from the current spec text: abort() on an errored stream rejects with
+// the stored error (spec resolves), and repeated abort() calls return
+// the same promise even after it settles.
 
 // Brand-check sentinel for internal construction.
-const _ws_brand = Symbol("WritableStream");
 const _wsc_brand = Symbol("WritableStreamController");
 
 class WritableStreamDefaultController {
@@ -28,11 +37,7 @@ class WritableStreamDefaultController {
   }
 
   error(e) {
-    const s = this.#stream;
-    if (s._state === 'writable' ||
-        s._state === 'waiting') {
-      s._errorStream(e);
-    }
+    this.#stream._errorStream(e);
   }
 
   get signal() {
@@ -72,20 +77,20 @@ class WritableStreamDefaultWriter {
       this.#closedReject = rej;
     });
     this.#closedPromise.catch(() => {});
-    if (stream._state === 'closed') {
-      this.#closedResolve();
-    } else if (stream._state === 'errored') {
-      this.#closedReject(stream._storedError);
-    }
 
-    // Ready promise.
     this._resetReady();
-    if (stream._state === 'writable' &&
-        stream._queueSize < stream._hwm) {
+    const state = stream._state;
+    if (state === 'writable') {
+      if (stream._closing() || !stream._backpressure)
+        this.#readyResolve();
+    } else if (state === 'closed') {
       this.#readyResolve();
-    } else if (stream._state === 'closed' ||
-               stream._state === 'errored') {
-      this.#readyResolve();
+      this._resolveClosed();
+    } else if (state === 'erroring') {
+      this._rejectReady(stream._storedError);
+    } else { // errored
+      this._rejectReady(stream._storedError);
+      this._rejectClosed(stream._storedError);
     }
   }
 
@@ -97,7 +102,7 @@ class WritableStreamDefaultWriter {
     // Same pattern the constructor uses for the
     // closed promise: attach a no-op rejection sink
     // so V8 doesn't report an unhandled rejection
-    // when ready is rejected by `_errorStream` and
+    // when ready is rejected by the erroring path and
     // the user never touched `writer.ready`. The
     // user awaiting writer.ready still sees the
     // rejection — the promise is shared. Without
@@ -143,74 +148,41 @@ class WritableStreamDefaultWriter {
     if (this.#released)
       return Promise.reject(
         new TypeError("Writer released"));
-    const s = this.#stream;
-    if (s._state === 'errored')
-      return Promise.reject(s._storedError);
-    if (s._state === 'closed' ||
-        s._state === 'closing')
-      return Promise.reject(new TypeError(
-        "Cannot write to a closing/closed stream"));
-    let size = 1;
-    if (s._sizeFn) {
-      try { size = s._sizeFn(chunk); }
-      catch (e) {
-        s._errorStream(e);
-        return Promise.reject(e);
-      }
-      if (!Number.isFinite(size) || size < 0) {
-        const err = new RangeError(
-          "invalid strategy size: " + size);
-        s._errorStream(err);
-        return Promise.reject(err);
-      }
-    }
-    return new Promise((resolve, reject) => {
-      s._queue.push({ chunk, resolve, reject, size });
-      s._queueSize += size;
-      // If over HWM, set ready to pending.
-      if (s._queueSize >= s._hwm && s._writer)
-        s._writer._resetReady();
-      s._advanceQueue();
-    });
+    return this.#stream._write(chunk);
   }
 
   close() {
     if (this.#released)
       return Promise.reject(
         new TypeError("Writer released"));
-    const s = this.#stream;
-    if (s._state === 'errored')
-      return Promise.reject(new TypeError(
-        "Cannot close an errored stream"));
-    if (s._state === 'closed' ||
-        s._state === 'closing')
-      return Promise.reject(new TypeError(
-        "Stream already closing/closed"));
-    s._state = 'closing';
-    return new Promise((resolve, reject) => {
-      s._closeRequest = { resolve, reject };
-      s._advanceQueue();
-    });
+    return this.#stream._close();
   }
 
   abort(reason) {
     if (this.#released)
       return Promise.reject(
         new TypeError("Writer released"));
-    return this.#stream.abort(reason);
+    return this.#stream._abort(reason);
   }
 
   releaseLock() {
-    if (!this.#released && this.#stream) {
-      this.#stream._locked = false;
-      this.#stream._writer = null;
-      this.#released = true;
-    }
+    if (this.#released) return;
+    const s = this.#stream;
+    // Spec §4.6.9: releasing rejects the writer's ready
+    // and (still-pending) closed promises with a fresh
+    // TypeError, even while an abort is in flight.
+    const err = new TypeError("Writer released");
+    this._rejectReady(err);
+    this._rejectClosed(err);
+    s._locked = false;
+    s._writer = null;
+    this.#released = true;
   }
 
   get desiredSize() {
     const s = this.#stream;
-    if (s._state === 'errored') return null;
+    if (s._state === 'errored' ||
+        s._state === 'erroring') return null;
     if (s._state === 'closed') return 0;
     return s._hwm - s._queueSize;
   }
@@ -222,15 +194,18 @@ class WritableStreamDefaultWriter {
 class WritableStream {
   _sink = null;
   _locked = false;
-  _state = 'writable'; // writable|waiting|closing|closed|errored
-  _storedError = null;
+  _state = 'writable'; // writable|erroring|errored|closed
+  _storedError = undefined;
   _controller = null;
   _writer = null;
-  _queue = [];
+  _queue = []; // of {chunk, size, resolve, reject}
   _queueSize = 0;
-  _writing = false;
   _inFlightWrite = null;
+  _inFlightClose = null;
   _closeRequest = null;
+  _pendingAbort = null;
+  _abortPromise = null;
+  _backpressure = false;
   _hwm = 1;
   _started = false;
 
@@ -265,112 +240,283 @@ class WritableStream {
     this._abortFn = sink.abort;
     this._controller = new WritableStreamDefaultController(
       _wsc_brand, this);
-    const startResult = this._startFn
-      ? this._startFn.call(sink, this._controller)
-      : undefined;
-    Promise.resolve(startResult).then(
+    this._backpressure = this._queueSize >= this._hwm;
+    if (this._startFn) {
+      // A sync start throw becomes a rejection rather
+      // than escaping the constructor; per spec it
+      // errors the stream once started is recorded.
+      let result;
+      try {
+        result = this._startFn.call(sink, this._controller);
+      } catch (e) { result = Promise.reject(e); }
+      Promise.resolve(result).then(
+        () => { this._started = true; this._advanceQueue(); },
+        (e) => { this._started = true; this._dealWithRejection(e); },
+      );
+    } else {
+      // Workerd starts a sink with no start() synchronously:
+      // a write dispatched before the next microtask is
+      // already in flight when an abort arrives, so it
+      // completes instead of being rejected with the queue.
+      this._started = true;
+    }
+  }
+
+  _closing() {
+    return this._closeRequest !== null ||
+           this._inFlightClose !== null;
+  }
+
+  // Backpressure flips only on a threshold crossing, so
+  // ready is reset (or resolved) once per transition
+  // rather than on every write.
+  _updateBackpressure() {
+    const bp = this._queueSize >= this._hwm;
+    if (bp === this._backpressure) return;
+    this._backpressure = bp;
+    const w = this._writer;
+    if (!w) return;
+    if (bp) w._resetReady();
+    else w._resolveReady();
+  }
+
+  _write(chunk) {
+    // Spec: the size algorithm runs before the state
+    // checks; a throw or invalid size errors the stream
+    // and the checks below then reject with it.
+    let size = 1;
+    if (this._sizeFn) {
+      try {
+        size = this._sizeFn(chunk);
+        if (!Number.isFinite(size) || size < 0)
+          throw new RangeError(
+            "invalid strategy size: " + size);
+      } catch (e) {
+        this._errorStream(e);
+      }
+    }
+    if (this._state === 'errored')
+      return Promise.reject(this._storedError);
+    if (this._closing() || this._state === 'closed')
+      return Promise.reject(new TypeError(
+        "Cannot write to a closing/closed stream"));
+    if (this._state === 'erroring')
+      return Promise.reject(this._storedError);
+    return new Promise((resolve, reject) => {
+      this._queue.push({ chunk, size, resolve, reject });
+      this._queueSize += size;
+      this._updateBackpressure();
+      this._advanceQueue();
+    });
+  }
+
+  _close() {
+    if (this._state === 'closed' ||
+        this._state === 'errored')
+      return Promise.reject(new TypeError(
+        "Stream already closed/errored"));
+    if (this._closing())
+      return Promise.reject(new TypeError(
+        "Stream already closing"));
+    return new Promise((resolve, reject) => {
+      this._closeRequest = { resolve, reject };
+      if (this._backpressure &&
+          this._state === 'writable' && this._writer)
+        this._writer._resolveReady();
+      this._advanceQueue();
+    });
+  }
+
+  _abort(reason) {
+    // Workerd: repeated abort() returns the same promise,
+    // settled or not.
+    if (this._abortPromise) return this._abortPromise;
+    if (this._state === 'closed')
+      return Promise.resolve();
+    // Workerd deviation from the current spec: aborting an
+    // errored stream rejects with the stored error.
+    if (this._state === 'errored')
+      return Promise.reject(this._storedError);
+    // Fire the controller's AbortSignal so sinks watching
+    // controller.signal can cancel in-flight work.
+    if (this._signalAbort) this._signalAbort(reason);
+    const wasErroring = this._state === 'erroring';
+    if (wasErroring) reason = undefined;
+    const p = new Promise((resolve, reject) => {
+      this._pendingAbort =
+        { resolve, reject, reason, wasErroring };
+    });
+    this._abortPromise = p;
+    // No-op sink: a dropped abort() that ends up rejecting
+    // must not fire the unhandled-rejection hook.
+    p.catch(() => {});
+    if (!wasErroring) this._startErroring(reason);
+    return p;
+  }
+
+  // WritableStreamDefaultControllerErrorIfNeeded.
+  _errorStream(e) {
+    if (this._state === 'writable') this._startErroring(e);
+  }
+
+  _startErroring(reason) {
+    this._storedError = reason;
+    this._state = 'erroring';
+    if (this._writer) this._writer._rejectReady(reason);
+    if (this._started && !this._inFlightWrite &&
+        !this._inFlightClose)
+      this._finishErroring();
+  }
+
+  _finishErroring() {
+    this._state = 'errored';
+    const err = this._storedError;
+    // Reject queued writes in order, then settle abort,
+    // then reject close/closed — the spec's promise
+    // resolution order.
+    for (const entry of this._queue) entry.reject(err);
+    this._queue = [];
+    this._queueSize = 0;
+    const abortReq = this._pendingAbort;
+    this._pendingAbort = null;
+    if (!abortReq) {
+      this._rejectCloseAndClosed();
+      return;
+    }
+    if (abortReq.wasErroring) {
+      // The stream was already erroring when abort() was
+      // called: the sink abort is not run.
+      abortReq.reject(err);
+      this._rejectCloseAndClosed();
+      return;
+    }
+    let result;
+    try {
+      result = this._abortFn
+        ? this._abortFn.call(this._sink, abortReq.reason)
+        : undefined;
+    } catch (e) { result = Promise.reject(e); }
+    Promise.resolve(result).then(
       () => {
-        this._started = true;
-        this._advanceQueue();
+        abortReq.resolve();
+        this._rejectCloseAndClosed();
       },
-      (e) => this._errorStream(e)
+      (e) => {
+        abortReq.reject(e);
+        this._rejectCloseAndClosed();
+      },
     );
+  }
+
+  _rejectCloseAndClosed() {
+    if (this._closeRequest) {
+      this._closeRequest.reject(this._storedError);
+      this._closeRequest = null;
+    }
+    if (this._writer)
+      this._writer._rejectClosed(this._storedError);
+  }
+
+  _dealWithRejection(e) {
+    if (this._state === 'writable') {
+      this._startErroring(e);
+      return;
+    }
+    if (this._state === 'erroring') this._finishErroring();
   }
 
   _advanceQueue() {
     if (!this._started) return;
-    if (this._writing) return;
-    if (this._state === 'errored') return;
-
-    // If closing and queue empty, finish close.
-    if (this._state === 'closing' &&
-        this._queue.length === 0) {
-      this._finishClose();
+    if (this._inFlightWrite || this._inFlightClose) return;
+    const state = this._state;
+    if (state === 'errored' || state === 'closed') return;
+    if (state === 'erroring') {
+      this._finishErroring();
       return;
     }
+    if (this._queue.length > 0)
+      this._startWrite(this._queue.shift());
+    else if (this._closeRequest)
+      this._startClose();
+  }
 
-    if (this._queue.length === 0) return;
-
-    const entry = this._queue.shift();
-    this._writing = true;
-
+  _startWrite(entry) {
+    this._inFlightWrite = entry;
+    // A sync throw is deferred into a rejection so an
+    // abort() issued between write() and the microtask
+    // still sees the write as in flight (Workerd runs the
+    // sink abort in that case; a sync error path would
+    // reach the errored state first and skip it).
     let result;
     try {
       result = this._writeFn
         ? this._writeFn.call(
             this._sink, entry.chunk, this._controller)
         : undefined;
-    } catch (e) {
-      this._writing = false;
-      this._queueSize -= entry.size ?? 1;
-      if (this._queueSize < 0) this._queueSize = 0;
-      entry.reject(e);
-      this._errorStream(e);
-      return;
-    }
+    } catch (e) { result = Promise.reject(e); }
     Promise.resolve(result).then(
       () => {
-        this._writing = false;
-        this._queueSize -= entry.size ?? 1;
-        if (this._queueSize < 0) this._queueSize = 0;
+        this._inFlightWrite = null;
         entry.resolve(undefined);
-        if (this._writer &&
-            this._queueSize < this._hwm) {
-          this._writer._resolveReady();
-        }
+        this._queueSize -= entry.size;
+        if (this._queueSize < 0) this._queueSize = 0;
+        if (this._state === 'writable' && !this._closing())
+          this._updateBackpressure();
         this._advanceQueue();
       },
       (e) => {
-        this._writing = false;
-        this._queueSize -= entry.size ?? 1;
+        this._inFlightWrite = null;
+        this._queueSize -= entry.size;
         if (this._queueSize < 0) this._queueSize = 0;
         entry.reject(e);
-        this._errorStream(e);
-      }
+        this._dealWithRejection(e);
+      },
+    );
+  }
+
+  _startClose() {
+    this._inFlightClose = this._closeRequest;
+    this._closeRequest = null;
+    let result;
+    try {
+      result = this._closeFn
+        ? this._closeFn.call(this._sink)
+        : undefined;
+    } catch (e) { result = Promise.reject(e); }
+    Promise.resolve(result).then(
+      () => this._finishClose(),
+      (e) => this._finishCloseWithError(e),
     );
   }
 
   _finishClose() {
-    if (this._state === 'closed') return;
-    const doClose = () => {
-      this._state = 'closed';
-      if (this._closeRequest)
-        this._closeRequest.resolve();
-      if (this._writer)
-        this._writer._resolveClosed();
-    };
-    if (this._closeFn) {
-      Promise.resolve(
-        this._closeFn.call(this._sink)).then(
-        doClose,
-        (e) => {
-          if (this._closeRequest)
-            this._closeRequest.reject(e);
-          this._errorStream(e);
-        }
-      );
-    } else {
-      doClose();
+    this._inFlightClose.resolve();
+    this._inFlightClose = null;
+    if (this._state === 'erroring') {
+      // An abort raced the close and lost: the close wins,
+      // the abort fulfills, the stream closes cleanly.
+      this._storedError = undefined;
+      const abortReq = this._pendingAbort;
+      if (abortReq) {
+        this._pendingAbort = null;
+        abortReq.resolve();
+      }
     }
+    this._state = 'closed';
+    if (this._writer) this._writer._resolveClosed();
   }
 
-  _errorStream(e) {
-    if (this._state === 'errored') return;
-    this._state = 'errored';
-    this._storedError = e;
-    // Reject all queued writes.
-    for (const entry of this._queue)
-      entry.reject(e);
-    this._queue = [];
-    this._queueSize = 0;
-    if (this._closeRequest) {
-      this._closeRequest.reject(e);
-      this._closeRequest = null;
+  _finishCloseWithError(e) {
+    this._inFlightClose.reject(e);
+    this._inFlightClose = null;
+    // A pending abort is rejected with the close error;
+    // the sink abort is not run.
+    const abortReq = this._pendingAbort;
+    if (abortReq) {
+      this._pendingAbort = null;
+      abortReq.reject(e);
     }
-    if (this._writer) {
-      this._writer._rejectReady(e);
-      this._writer._rejectClosed(e);
-    }
+    this._dealWithRejection(e);
   }
 
   getWriter() {
@@ -383,38 +529,14 @@ class WritableStream {
     if (this._locked)
       return Promise.reject(new TypeError(
         "Cannot close a locked stream"));
-    if (this._state === 'closed' ||
-        this._state === 'closing')
-      return Promise.reject(new TypeError(
-        "Stream already closing/closed"));
-    this._state = 'closing';
-    return new Promise((resolve, reject) => {
-      this._closeRequest = { resolve, reject };
-      this._advanceQueue();
-    });
+    return this._close();
   }
 
   abort(reason) {
-    if (this._state === 'closed')
-      return Promise.resolve();
-    if (this._state === 'errored')
-      return Promise.reject(this._storedError);
-    // Fire the controller's AbortSignal so sinks
-    // watching controller.signal can cancel in-flight
-    // work. Spec §4.4.7.
-    if (this._signalAbort) this._signalAbort(reason);
-    this._errorStream(reason);
-    if (this._abortFn) {
-      let result;
-      try {
-        result = this._abortFn.call(this._sink, reason);
-      } catch (e) {
-        return Promise.reject(e);
-      }
-      return Promise.resolve(result)
-        .then(() => undefined);
-    }
-    return Promise.resolve();
+    if (this._locked)
+      return Promise.reject(new TypeError(
+        "Cannot abort a locked stream"));
+    return this._abort(reason);
   }
 }
 

@@ -368,6 +368,15 @@ class ReadableStream {
     this._queueSizes = [];
     this._queueTotalSize = 0;
     this._disturbed = true;
+    // Workerd's internal (native) streams reject a pending
+    // read() when the stream is cancelled; spec JS streams
+    // resolve it {done: true}. Compression streams opt in
+    // to the internal behavior (compression_streams.js).
+    if (this._cancelRejectsReads) {
+      for (const r of this._readRequests)
+        r.reject(reason);
+      this._readRequests = [];
+    }
     this._finishClose();
     if (this._cancelFn) {
       let result;

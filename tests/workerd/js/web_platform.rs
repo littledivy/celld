@@ -423,13 +423,7 @@ fn workerd_compression_streams_suite_runs_through_raw_v8() {
     check_suite(&results, COMPRESSION_STREAMS_KNOWN_FAILURES);
 }
 
-/// Expects a pending `read()` to reject when the writer aborts or the
-/// reader cancels. That is the same cancel/abort semantics cluster already
-/// tracked as `readableStreamCancelReads` and the `writableStreamAbort*`
-/// groups in `STREAMS_JS_KNOWN_FAILURES`, not a compression gap. See
-/// `compression-streams-cases.md`.
-const COMPRESSION_STREAMS_KNOWN_FAILURES: &[&str] =
-    &["compressionCancelAbort"];
+const COMPRESSION_STREAMS_KNOWN_FAILURES: &[&str] = &[];
 
 #[test]
 fn workerd_streams_js_suite_runs_through_raw_v8() {
@@ -438,8 +432,11 @@ fn workerd_streams_js_suite_runs_through_raw_v8() {
 }
 
 /// Cells has no BYOB/byte-stream support (no `ReadableByteStreamController`,
-/// reader mode 'byob' rejected), plus a set of real spec bugs in default
-/// stream and WritableStream semantics. See `streams-cases.md`.
+/// reader mode 'byob' rejected — this also blocks
+/// `readableStreamCancelReads`, whose value-stream case passes), plus a
+/// set of default-stream detail gaps.
+/// The WritableStream abort/close semantics cluster landed; see
+/// `streams-cases.md`.
 const STREAMS_JS_KNOWN_FAILURES: &[&str] = &[
     "asyncIteratorGc",
     "byobreaderRegression",
@@ -448,9 +445,6 @@ const STREAMS_JS_KNOWN_FAILURES: &[&str] = &[
     "jsStreamsObjectsNotConstructable",
     "newReadableStreamControllerType",
     "newReadableStreamSyncAlgorithmErrorsHandled",
-    "newWritableStreamAbortError",
-    "newWritableStreamCloseError",
-    "newWritableStreamStartError",
     "queuingStrategies",
     "readableGetDesiredSize",
     "readableStreamAutoAllocateChunkSize",
@@ -467,15 +461,6 @@ const STREAMS_JS_KNOWN_FAILURES: &[&str] = &[
     "readableStreamReleaseLock",
     "sizeAlgorithmCalled",
     "userStreamsGlobalsExist",
-    "writableStreamAbortedTwice",
-    "writableStreamAbortTiming",
-    "writableStreamAbortWhileWriting",
-    "writableStreamAbortWriteClosePending",
-    "writableStreamCloseThrowRejectsPromises",
-    "writableStreamPromisesResolvedInOrder",
-    "writableStreamReleaseLockWhileAborting",
-    "writableStreamWriterWithPendingAbort",
-    "writerDoubleClose",
 ];
 
 #[test]

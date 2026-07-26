@@ -58,6 +58,34 @@ work described in [[service-bindings]].
   never names them pays nothing. The full upstream
   `compression-streams-test.js` is vendored alongside — see
   [`compression-streams-cases.md`](compression-streams-cases.md).
+- [x] **WritableStream abort/close/cancel semantics** (the
+  `writableStreamAbort*`, `writableStreamCloseThrowRejectsPromises`,
+  `writableStreamPromisesResolvedInOrder`,
+  `writableStreamReleaseLockWhileAborting`, `writerDoubleClose` and
+  `newWritableStream{Start,Close,Abort}Error` groups — 12 in all, plus
+  `compressionCancelAbort` in [[compression-streams-cases]]). The old
+  WritableStream errored eagerly: `abort()` ran the sink abort and
+  rejected every queued write immediately, even mid-write. Rebuilt as
+  the spec state machine (`writable | erroring | errored | closed` with
+  in-flight write/close tracking and a pending abort request): an abort
+  or controller error while a sink operation is in flight parks the
+  stream in `erroring`, the in-flight operation completes first, then
+  queued writes reject in order, the sink abort runs, and close/closed
+  reject — the spec's promise-resolution order. Two deliberate Workerd
+  deviations from current spec text are kept: `abort()` on an errored
+  stream rejects with the stored error, and repeated `abort()` returns
+  the same promise even after it settles. A third Workerd behavior is
+  load-bearing for the timing groups: a sink with no `start()` is
+  started synchronously, so a write dispatched before the next
+  microtask is already in flight when an abort arrives (spec-strict
+  one-microtask start deferral fails `writableStreamPromisesResolvedInOrder`
+  and passes `writableStreamWriteAbort` for the wrong reason).
+  `writer.releaseLock()` now rejects the writer's pending ready and
+  closed promises with a fresh TypeError, and `ws.abort()`/`ws.close()`
+  on a locked stream reject. `writerDoubleClose` also needed
+  `Cloudflare.compatibilityFlags.capture_async_api_throws` reported as
+  true, which is simply honest: Cells' async stream methods return
+  rejected promises rather than throwing synchronously.
 - [x] **Walking `globalThis` could kill the actor.** `for (const k in
   globalThis) new globalThis[k]()` reached `__actor_abort` and terminated
   execution — and, once that was fixed, tripped over internals holding
@@ -75,14 +103,13 @@ work described in [[service-bindings]].
 
 `transform-streams-test` (15 groups): all 15 pass.
 
-`streams-js-test` (35 groups) clusters into:
+`streams-js-test` (59 groups, 23 still failing) clusters into:
 
 - [~] **No BYOB/byte streams** — `ReadableByteStreamController` is undefined
   and reader mode `'byob'` is rejected outright (~11 groups). This is the
-  single largest gap in Cells' streams implementation.
-- [~] **WritableStream semantics** — abort timing, abort-while-writing,
-  double-close, promise resolution order, release-lock-while-aborting (~9
-  groups).
+  single largest gap in Cells' streams implementation. It also blocks
+  `readableStreamCancelReads` and `readableStreamReleaseLock`, whose
+  non-BYOB cases pass.
 - [~] **Default-stream details** — `highWaterMark` default and validation,
   queuing strategies, `desiredSize`, tee (which stalls rather than failing),
   constructability checks.

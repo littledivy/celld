@@ -3407,3 +3407,27 @@
   a constant had left all 95 tests green). CI is now two tiers: quick on
   every push/PR, full before release with deep sim and the Linux e2e.
   New rule: a test earns its place by failing.
+- 2026-07-25 (WritableStream abort/close semantics) ry: clear the
+  cancel/abort cluster from workerd-tests.md. The old WritableStream
+  errored eagerly — abort() ran the sink abort and rejected every queued
+  write immediately, even with a sink write in flight. Rebuilt as the
+  spec state machine (writable | erroring | errored | closed, in-flight
+  write/close tracking, pending abort request): abort now waits for the
+  in-flight operation, queued writes reject in order before close and
+  closed, releaseLock while aborting rejects the writer's promises with
+  a TypeError, double close rejects. Three Workerd behaviors are kept
+  deliberately over current spec text: abort() on an errored stream
+  rejects with the stored error, repeated abort() returns the same
+  settled promise, and a sink with no start() starts synchronously (the
+  timing groups distinguish it — spec-strict start deferral fails
+  writableStreamPromisesResolvedInOrder). Compression streams got the
+  one extra Workerd-internal-stream behavior compressionCancelAbort
+  needs: their readable rejects a pending read() on cancel, opted in via
+  a flag checked only on the cancel path, so plain ReadableStream cancel
+  still resolves {done: true}. capture_async_api_throws is now reported
+  true, which is simply honest. Net: 12 streams-js groups plus
+  compressionCancelAbort promoted; streams-js is 36/59 passing (was
+  24/59), compression-streams 24/24. Hot path untouched: per-write work is
+  the same try/catch + promise chain, and the backpressure ready-promise
+  reset is now transition-guarded (strictly less allocation than the
+  old per-write reset past the high-water mark).

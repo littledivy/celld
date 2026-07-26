@@ -7583,6 +7583,10 @@ fn inject_compatibility_flags(
         flags.set(scope, key.into(), value.into());
     };
     set_flag(scope, "upper_case_all_http_methods", true);
+    // Cells' async stream/pipe methods return rejected promises
+    // rather than throwing synchronously, which is exactly the
+    // behavior this flag names.
+    set_flag(scope, "capture_async_api_throws", true);
     set_flag(scope, "delete_all_deletes_alarm", delete_all_deletes_alarm);
     let cloudflare = v8::Object::new(scope);
     let key = v8::String::new(scope, "compatibilityFlags").unwrap();

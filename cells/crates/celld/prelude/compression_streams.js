@@ -28,7 +28,7 @@ function make(format, decompress) {
     throw new TypeError(
       `Unsupported compression format: '${format}'`);
   const id = __zlib_stream_new(format, decompress);
-  return new TransformStream({
+  const ts = new TransformStream({
     transform(chunk, controller) {
       const out = __zlib_stream_push(id, bytes(chunk));
       if (out.byteLength) controller.enqueue(out);
@@ -39,6 +39,11 @@ function make(format, decompress) {
     },
     cancel() { __zlib_stream_drop(id); },
   });
+  // Workerd's compression streams are internal streams: a
+  // pending read() rejects with the cancel reason instead
+  // of resolving {done: true}.
+  ts.readable._cancelRejectsReads = true;
+  return ts;
 }
 
 class CompressionStream {
