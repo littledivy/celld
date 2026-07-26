@@ -17,11 +17,20 @@ function _readResult(value, done) {
   return r;
 }
 
+// Brand-check sentinel for internal construction.
+const _rsc_brand = Symbol("ReadableStreamController");
+
 class ReadableStreamDefaultController {
   #stream;
   #closeRequested = false;
   #errored = false;
-  constructor(stream) { this.#stream = stream; }
+  constructor(brand, stream) {
+    if (brand !== _rsc_brand)
+      throw new TypeError(
+        "ReadableStreamDefaultController cannot be " +
+        "constructed directly");
+    this.#stream = stream;
+  }
   enqueue(chunk) {
     if (this.#closeRequested || this.#errored ||
         this.#stream._closed)
@@ -203,8 +212,10 @@ class ReadableStream {
     this._closedPromise.catch(() => {});
     // Spec: extract strategy fields first. Size is read
     // and validated before highWaterMark; an invalid size
-    // must beat an invalid highWaterMark.
-    let hwm = 1;
+    // must beat an invalid highWaterMark. hwm stays
+    // undefined when defaulted: byte streams default to 0
+    // where default streams use 1.
+    let hwm;
     let sizeFn;
     if (queuingStrategy !== undefined) {
       const s = queuingStrategy.size;
@@ -221,7 +232,7 @@ class ReadableStream {
         hwm = n;
       }
     }
-    this._hwm = hwm;
+    this._hwm = hwm === undefined ? 1 : hwm;
     this._sizeFn = sizeFn;
     if (underlyingSource === null ||
         (underlyingSource !== undefined &&
@@ -233,6 +244,14 @@ class ReadableStream {
       if (t !== 'bytes')
         throw new TypeError(
           `Invalid type '${t}'`);
+      // Byte-stream machinery lives in a lazy prelude;
+      // naming the global compiles it on first use. It
+      // installs the byte controller plus instance
+      // overrides for getReader/_cancel, so nothing
+      // below (default controller, pull wiring) runs.
+      ReadableByteStreamController
+        ._setup(this, src, hwm);
+      return;
     }
     // Read each getter once per spec — extracting
     // pull/start/cancel algorithms happens at
@@ -257,7 +276,8 @@ class ReadableStream {
     this._pullFn = pullFn;
     this._cancelFn = cancelFn;
     this._controller =
-      new ReadableStreamDefaultController(this);
+      new ReadableStreamDefaultController(
+        _rsc_brand, this);
     const startResult = this._startFn
       ? this._startFn.call(this._source, this._controller)
       : undefined;
@@ -500,7 +520,9 @@ class ReadableStream {
         !(this instanceof ReadableStream))
       return Promise.reject(new TypeError(
         "pipeTo called on non-ReadableStream"));
-    if (!('_sink' in destination) ||
+    if (destination === null ||
+        typeof destination !== 'object' ||
+        !('_sink' in destination) ||
         !(destination instanceof WritableStream))
       return Promise.reject(new TypeError(
         "pipeTo destination must be WritableStream"));

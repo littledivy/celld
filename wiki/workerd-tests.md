@@ -484,15 +484,12 @@ Harness capabilities, built as suites demanded them:
 
 Runtime gaps these ports found, in rough value order:
 
-- [ ] **BYOB / byte streams** — `ReadableByteStreamController` is undefined and
-  reader mode `'byob'` is rejected outright. ~11 groups in `streams-js-test`;
-  the single largest hole in Cells' streams. Also the only remaining blocker
-  for `readableStreamCancelReads` and `readableStreamReleaseLock`, whose
-  non-BYOB cases pass.
-- [ ] **Default-stream details** — `highWaterMark` default and validation,
-  `desiredSize`, `tee` (which stalls rather than failing). `TransformStream`
-  now honours both queuing strategies; a bare `ReadableStream` still does not
-  validate its own.
+- [ ] **Default-stream details** — the 6 `streams-js-test` groups still
+  failing: `values()` on the async-iterator path, TypeError vs RangeError on
+  an invalid `highWaterMark`, a sync `start()` throw escaping the
+  `ReadableStream` constructor, `ByteLengthQueuingStrategy.size(undefined)`,
+  synchronous pull for a start-less source, and `tee` (which stalls rather
+  than failing).
 - [ ] **WHATWG legacy decoders** — windows-1252, Big5, GBK/GB18030,
   ISO-2022-JP, x-user-defined, IBM866. 15 `encoding-test` groups. Each carries
   an index table; worth scoping against real bundles first, since
@@ -511,6 +508,18 @@ Runtime gaps these ports found, in rough value order:
 
 Landed since this list was written:
 
+- [x] **BYOB / byte streams** — `type: 'bytes'` sources get a real
+  `ReadableByteStreamController` (byte-length accounting, hwm default 0,
+  `byobRequest` respond/respondWithNewView, `autoAllocateChunkSize`,
+  element-aligned pull-into fills) and `getReader({mode:'byob'})` returns a
+  working `ReadableStreamBYOBReader`. Third `LAZY_GLOBALS` entry, triggered
+  by naming a byte-stream global or declaring `type: 'bytes'`, so default
+  streams gained no per-read/per-enqueue work and an isolate that never
+  touches byte streams pays nothing. 17 `streams-js-test` groups — the 11
+  byte/BYOB groups plus the six blocked only by their byte sub-cases,
+  including `readableStreamCancelReads` and `readableStreamReleaseLock`.
+  streams-js is 53/59 passing (was 36/59); what is left is the
+  default-stream detail list above ([[streams-cases]]).
 - [x] **WritableStream abort/close semantics** — the old writable errored
   eagerly on abort; rebuilt as the spec state machine (`erroring` state,
   in-flight write/close tracking, pending abort request), so abort waits

@@ -3431,3 +3431,31 @@
   the same try/catch + promise chain, and the backpressure ready-promise
   reset is now transition-guarded (strictly less allocation than the
   old per-write reset past the high-water mark).
+- 2026-07-25 (BYOB / byte streams) ry: clear the largest streams hole
+  from workerd-tests.md. `type: 'bytes'` sources now get a real
+  `ReadableByteStreamController` — byte-length queue accounting with a
+  default highWaterMark of 0, `byobRequest` with respond and
+  respondWithNewView, autoAllocateChunkSize, pull-into descriptors with
+  element-aligned fills and unaligned-tail requeue, buffer transfer on
+  read/enqueue — and `getReader({mode:'byob'})` returns a working
+  `ReadableStreamBYOBReader` (min option, zero-length views from a
+  closed stream, cancel resolving pending BYOB reads {done: true}).
+  Everything lives in byte_streams.js, the third LAZY_GLOBALS entry,
+  triggered either by naming one of the three new globals or by the
+  `type: 'bytes'` branch of the ReadableStream constructor;
+  ReadableStreamBYOBReader left the eager stub list so the boot-time
+  guard read cannot force the compile. Default streams gained no
+  per-read or per-enqueue work: the byte default reader subclasses
+  ReadableStreamDefaultReader and overrides read(), and getReader and
+  _cancel are instance overrides installed only on byte streams — the
+  shared changes are constructor-time only (controller brand check,
+  hwm-defaulting, byte dispatch, pipeTo destination validation).
+  Isolate load 4207us median, inside the historical band. Two Workerd
+  deviations implemented deliberately: a default-reader read on a byte
+  stream drains the whole queue as one coalesced chunk, and a source
+  with no start() starts synchronously (matching the writable's sink).
+  Net: 17 streams-js groups promoted — the 11 byte/BYOB groups plus the
+  six blocked only by their byte sub-cases, including
+  readableStreamCancelReads and readableStreamReleaseLock. streams-js
+  is 53/59 (was 36/59); the six left are default-stream details listed
+  in the ledger.

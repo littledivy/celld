@@ -431,36 +431,22 @@ fn workerd_streams_js_suite_runs_through_raw_v8() {
     check_suite(&results, STREAMS_JS_KNOWN_FAILURES);
 }
 
-/// Cells has no BYOB/byte-stream support (no `ReadableByteStreamController`,
-/// reader mode 'byob' rejected — this also blocks
-/// `readableStreamCancelReads`, whose value-stream case passes), plus a
-/// set of default-stream detail gaps.
-/// The WritableStream abort/close semantics cluster landed; see
-/// `streams-cases.md`.
+/// The BYOB/byte-stream cluster landed (17 groups; see `streams-cases.md`),
+/// as did the WritableStream abort/close cluster before it. What is left is
+/// default-stream details: `values()` on the async-iterator path
+/// (`asyncIteratorGc`), TypeError-vs-RangeError on an invalid
+/// `highWaterMark`, a sync start() throw escaping the constructor, a
+/// `ByteLengthQueuingStrategy.size` that throws on undefined, a pull that
+/// is not called synchronously when there is no start() (`sizeAlgorithmCalled`,
+/// which also wants a specific message for a promise-valued size), and a
+/// tee() that stalls rather than failing.
 const STREAMS_JS_KNOWN_FAILURES: &[&str] = &[
     "asyncIteratorGc",
-    "byobreaderRegression",
     "highWaterMarkValidated",
-    "hwmDefault",
-    "jsStreamsObjectsNotConstructable",
-    "newReadableStreamControllerType",
     "newReadableStreamSyncAlgorithmErrorsHandled",
     "queuingStrategies",
-    "readableGetDesiredSize",
-    "readableStreamAutoAllocateChunkSize",
-    "readableStreamByteRespond",
-    "readableStreamByteRespondWithNewView",
-    "readableStreamBytesEnqueueSubarray",
-    "readableStreamBytesMismatchedSizes",
-    "readableStreamBytesMismatchedViewTypes",
-    "readableStreamCancelReads",
-    "readableStreamDefaultClosePromise",
-    "readableStreamDefaultNoByob",
     "readableStreamDefaultTee",
-    "readableStreamReferencesHold",
-    "readableStreamReleaseLock",
     "sizeAlgorithmCalled",
-    "userStreamsGlobalsExist",
 ];
 
 #[test]

@@ -86,6 +86,42 @@ work described in [[service-bindings]].
   `Cloudflare.compatibilityFlags.capture_async_api_throws` reported as
   true, which is simply honest: Cells' async stream methods return
   rejected promises rather than throwing synchronously.
+- [x] **BYOB / byte streams** (17 groups: the 11 byte/BYOB groups —
+  `userStreamsGlobalsExist`, `jsStreamsObjectsNotConstructable`,
+  `newReadableStreamControllerType`, `byobreaderRegression`,
+  `readableStreamAutoAllocateChunkSize`, `readableStreamByteRespond`,
+  `readableStreamByteRespondWithNewView`,
+  `readableStreamBytesEnqueueSubarray`,
+  `readableStreamBytesMismatchedSizes`,
+  `readableStreamBytesMismatchedViewTypes`,
+  `readableStreamDefaultNoByob` — plus the six that were only blocked
+  by their byte sub-cases: `hwmDefault`, `readableGetDesiredSize`,
+  `readableStreamCancelReads`, `readableStreamDefaultClosePromise`,
+  `readableStreamReferencesHold`, `readableStreamReleaseLock`).
+  `type: 'bytes'` sources now get a real `ReadableByteStreamController`
+  (byte-length queue accounting, hwm defaulting to 0, `byobRequest`
+  with `respond`/`respondWithNewView`, `autoAllocateChunkSize`,
+  pull-into descriptors with element-aligned fills and unaligned-tail
+  requeue) and `getReader({ mode: 'byob' })` returns a working
+  `ReadableStreamBYOBReader` (including `min`, buffer transfer on
+  read/enqueue, zero-length views from a closed stream, cancel
+  resolving pending BYOB reads `{done: true}`). The machinery lives in
+  `byte_streams.js`, a `LAZY_GLOBALS` entry triggered either by naming
+  one of the three globals or by constructing a `type: 'bytes'` stream —
+  see Performance below. Two Workerd deviations over current spec text
+  are implemented deliberately: a default-reader read on a byte stream
+  drains the whole queue as one coalesced chunk
+  (`readableGetDesiredSize` asserts 2+1 enqueued bytes come back as one
+  3-byte read), and a source with no `start()` is started synchronously,
+  mirroring the writable's sink handling. A second `respond()` on an
+  invalidated request throws the exact Workerd message (`This
+  ReadableStreamBYOBRequest has been invalidated.`), which errors the
+  stream via the pull-rejection path — that is what
+  `readableStreamByteRespond` awaits. `readableStreamReleaseLock` also
+  needed `pipeTo(undefined)` to reject instead of throwing `'in'
+  operator` synchronously, and `jsStreamsObjectsNotConstructable`
+  forced a brand check on `ReadableStreamDefaultController`, matching
+  the writable controller's.
 - [x] **Walking `globalThis` could kill the actor.** `for (const k in
   globalThis) new globalThis[k]()` reached `__actor_abort` and terminated
   execution — and, once that was fixed, tripped over internals holding
@@ -103,16 +139,21 @@ work described in [[service-bindings]].
 
 `transform-streams-test` (15 groups): all 15 pass.
 
-`streams-js-test` (59 groups, 23 still failing) clusters into:
+`streams-js-test` (59 groups, 6 still failing), all default-stream details:
 
-- [~] **No BYOB/byte streams** — `ReadableByteStreamController` is undefined
-  and reader mode `'byob'` is rejected outright (~11 groups). This is the
-  single largest gap in Cells' streams implementation. It also blocks
-  `readableStreamCancelReads` and `readableStreamReleaseLock`, whose
-  non-BYOB cases pass.
-- [~] **Default-stream details** — `highWaterMark` default and validation,
-  queuing strategies, `desiredSize`, tee (which stalls rather than failing),
-  constructability checks.
+- [~] `asyncIteratorGc` — `values()` is missing (only
+  `Symbol.asyncIterator` exists).
+- [~] `highWaterMarkValidated` — an invalid `highWaterMark` throws
+  RangeError; Workerd throws TypeError.
+- [~] `newReadableStreamSyncAlgorithmErrorsHandled` — a sync `start()`
+  throw escapes the ReadableStream constructor instead of erroring the
+  stream (the writable and byte controllers already capture it).
+- [~] `queuingStrategies` — `ByteLengthQueuingStrategy.size(undefined)`
+  throws instead of returning undefined.
+- [~] `readableStreamDefaultTee` — tee stalls rather than failing.
+- [~] `sizeAlgorithmCalled` — pull is not called synchronously when the
+  source has no `start()`, and a promise-valued `size()` must reject
+  with Workerd's not-an-integer message.
 
 The passing groups are still protected: the harness fails if a listed failure
 starts passing, so landing byte streams forces this ledger to be updated.
@@ -137,6 +178,19 @@ measured 4412-4557 us against a 4568 us control on the same tree — inside the
 noise. `install_ops` moved from 75 hand-written triples to a macro over a
 name/op list at the same time, which removed 140 lines and made every op
 non-enumerable for free.
+
+Byte streams follow the same recipe: `byte_streams.js` is a `LAZY_GLOBALS`
+entry (and `ReadableStreamBYOBReader` left the eager stub list, which would
+otherwise have forced the compile at boot), so an isolate that never names
+the globals or declares `type: 'bytes'` pays nothing — isolate load measured
+4207 us median after the change, inside the historical 4200-4600 us band.
+Default streams gained no per-read or per-enqueue work: the byte controller
+is its own class, the byte default reader is a subclass overriding `read()`,
+and `getReader`/`_cancel` are instance overrides installed only on byte
+streams, so the shared prototype paths carry no byte branches. The only
+shared-code changes are constructor-time (brand argument, hwm defaulting,
+the `type: 'bytes'` dispatch in the existing type check) plus pipeTo's
+destination validation.
 
 `cargo test -p celld isolate_load_cost -- --ignored --nocapture` is the
 measurement, kept in-tree so the next addition to the prelude has a number to

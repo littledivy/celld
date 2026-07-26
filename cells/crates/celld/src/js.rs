@@ -6387,7 +6387,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         "CloseEvent", "ErrorEvent", "EventSource", "MessageChannel",
         "MessagePort", "BroadcastChannel", "SubtleCrypto", "TransformStream",
         "ReadableStream", "WritableStream", "ReadableStreamDefaultReader",
-        "ReadableStreamBYOBReader", "WritableStreamDefaultWriter",
+        "WritableStreamDefaultWriter",
         "ByteLengthQueuingStrategy", "CountQueuingStrategy",
         "TextEncoderStream", "TextDecoderStream", "FileReader"]) {
         if (!globalThis[n]) globalThis[n] = class {};
@@ -7884,6 +7884,14 @@ const LAZY_GLOBALS: &[LazyGlobal] = &[
     LazyGlobal {
         names: &["CompressionStream", "DecompressionStream"],
         source: include_str!("../prelude/compression_streams.js"),
+    },
+    LazyGlobal {
+        names: &[
+            "ReadableByteStreamController",
+            "ReadableStreamBYOBReader",
+            "ReadableStreamBYOBRequest",
+        ],
+        source: include_str!("../prelude/byte_streams.js"),
     },
 ];
 
