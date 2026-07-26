@@ -9,7 +9,7 @@
 # record of the entry and used to orphan it forever.
 #
 # usage: wake-e2e.sh /path/to/celld
-set -uo pipefail
+set -euo pipefail
 BIN=${1:?usage: wake-e2e.sh /path/to/celld}
 RUN=$(mktemp -d "${TMPDIR:-/tmp}/cells-alarm-e2e.XXXXXX")
 S3_PORT=9711
@@ -18,19 +18,60 @@ S3=http://127.0.0.1:$S3_PORT
 BUCKET=cells-alarm
 export MC_HOST_alarm=http://minioadmin:minioadmin@127.0.0.1:$S3_PORT
 
-fail() { echo "FAIL: $1"; cat "$RUN/celld.log" 2>/dev/null | tail -30; exit 1; }
+fail() { echo "FAIL: $1"; tail -30 "$RUN/celld.log" 2>/dev/null; exit 1; }
+# Negative assertions must distinguish "the bucket has no entries" from "the
+# bucket could not be listed". `mc ls | grep -q` silently reports the former
+# when mc is missing, minio has died, or the bucket was never created.
+wake_entries() {
+  mc ls --recursive alarm/$BUCKET/wake/ || fail "could not list wake entries"
+}
+no_wake_entries() { # message
+  local listing
+  listing=$(wake_entries)
+  if printf '%s' "$listing" | grep -q Agent; then fail "$1"; fi
+}
+read_fires() { # never fails the script: the process may be restarting
+  curl -sf "http://127.0.0.1:$CELLD_PORT/" 2>/dev/null \
+    | sed 's/.*"fires":\([0-9]*\).*/\1/' || true
+}
+expect_fires() { # count label
+  local want=$1 label=$2 got=""
+  for _ in $(seq 1 150); do
+    got=$(read_fires)
+    if [ "$got" = "$want" ]; then break; fi
+    sleep 0.2
+  done
+  [ "$got" = "$want" ] || fail "$label (fires=$got want=$want)"
+  # hold: reaching the count is not the claim, STAYING there is. Breaking the
+  # instant the counter arrives cannot see a double fire one tick later.
+  sleep 2
+  got=$(read_fires)
+  [ "$got" = "$want" ] || fail "$label fired again (fires=$got want=$want)"
+}
 cleanup() {
-  kill "${CELLD_PID:-}" 2>/dev/null; kill "${MINIO_PID:-}" 2>/dev/null
-  wait 2>/dev/null; [ -n "${KEEP:-}" ] && echo "RUN=$RUN" || rm -rf "$RUN"
+  kill "${CELLD_PID:-}" 2>/dev/null || true
+  kill "${MINIO_PID:-}" 2>/dev/null || true
+  wait 2>/dev/null || true; [ -n "${KEEP:-}" ] && echo "RUN=$RUN" || rm -rf "$RUN"
 }
 trap cleanup EXIT
+
+# A leftover minio or celld from a killed run would answer on these ports and
+# the whole test would silently exercise the wrong process against the wrong
+# bucket. Refuse to start rather than produce a confident wrong result.
+for port in $S3_PORT $CELLD_PORT; do
+  if curl -sf -o /dev/null --max-time 2 "http://127.0.0.1:$port/" \
+     || nc -z 127.0.0.1 "$port" 2>/dev/null; then
+    echo "FAIL: port $port is already in use; kill the stale run first" >&2
+    exit 1
+  fi
+done
 
 MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin \
   minio server "$RUN/minio" --address "127.0.0.1:$S3_PORT" --quiet \
   >"$RUN/minio.log" 2>&1 &
 MINIO_PID=$!
 for _ in $(seq 1 50); do
-  curl -sf "$S3/minio/health/ready" >/dev/null && break; sleep 0.2
+  if curl -sf "$S3/minio/health/ready" >/dev/null; then break; fi; sleep 0.2
 done
 mc mb --quiet alarm/$BUCKET >/dev/null || fail "bucket create"
 
@@ -87,41 +128,34 @@ start_celld() {
 }
 wait_log() { # pattern timeout_s
   for _ in $(seq 1 $(($2 * 10))); do
-    grep -q "$1" "$RUN/celld.log" && return 0; sleep 0.1
+    if grep -q "$1" "$RUN/celld.log"; then return 0; fi; sleep 0.1
   done
   return 1
 }
 mkdir -p "$RUN/runtime"
 start_celld
 for _ in $(seq 1 100); do
-  curl -sf "http://127.0.0.1:$CELLD_PORT/" >/dev/null && break; sleep 0.2
+  if curl -sf "http://127.0.0.1:$CELLD_PORT/" >/dev/null; then break; fi; sleep 0.2
 done
 
 echo "[1/3] hibernate with armed alarm, tier-2 wake, fire"
 DUE=$(curl -sf "http://127.0.0.1:$CELLD_PORT/arm/18000") || fail "arm"
 wait_log "hibernated (idle)" 14 || fail "armed cell did not hibernate"
-mc ls --recursive alarm/$BUCKET/wake/ | grep -q Agent \
-  || fail "no wake entry while hibernated"
+wake_entries | grep -q Agent || fail "no wake entry while hibernated"
 wait_log "alarm wake activated hibernated cell" 20 \
   || fail "no tier-2 wake at due time"
-for _ in $(seq 1 100); do
-  FIRES=$(curl -sf "http://127.0.0.1:$CELLD_PORT/" | sed 's/.*"fires":\([0-9]*\).*/\1/')
-  [ "$FIRES" = "1" ] && break; sleep 0.2
-done
-[ "$FIRES" = "1" ] || fail "alarm did not fire exactly once (fires=$FIRES)"
+expect_fires 1 "alarm did not fire exactly once"
 
 echo "[2/3] consumed alarm leaves no wake entries"
 sleep 6  # one sweep tick for the flusher delete
-if mc ls --recursive alarm/$BUCKET/wake/ 2>/dev/null | grep -q Agent; then
-  fail "stale wake entry after consume"
-fi
+no_wake_entries "stale wake entry after consume"
 
 echo "[3/4] kill mid-hibernation, restart, boot scan fires"
 curl -sf "http://127.0.0.1:$CELLD_PORT/arm/35000" >/dev/null || fail "re-arm"
 ARM_AT=$(date +%s)
 wait_log_after() { # pattern timeout_s
   for _ in $(seq 1 $(($2 * 10))); do
-    tail -n "+$((LOG_MARK + 1))" "$RUN/celld.log" | grep -q "$1" && return 0
+    if tail -n "+$((LOG_MARK + 1))" "$RUN/celld.log" | grep -q "$1"; then return 0; fi
     sleep 0.1
   done
   return 1
@@ -129,14 +163,14 @@ wait_log_after() { # pattern timeout_s
 # the kill must land AFTER the new alarm's entry is durable — killing inside
 # the flush window is the declared crash exception, not this test's subject
 for _ in $(seq 1 100); do
-  mc ls --recursive alarm/$BUCKET/wake/ 2>/dev/null | grep -q Agent && break
+  if wake_entries | grep -q Agent; then break; fi
   sleep 0.2
 done
-mc ls --recursive alarm/$BUCKET/wake/ | grep -q Agent \
-  || fail "no wake entry after re-arm"
+wake_entries | grep -q Agent || fail "no wake entry after re-arm"
 LOG_MARK=$(wc -l < "$RUN/celld.log")
 wait_log_after "hibernated (idle)" 14 || fail "re-armed cell did not hibernate"
-kill -9 "$CELLD_PID"; wait "$CELLD_PID" 2>/dev/null
+kill -9 "$CELLD_PID"
+wait "$CELLD_PID" 2>/dev/null || true # SIGKILL exits 137; that is the point
 # restart strictly after the due time, so the alarm came due with no process
 # running. Computed from the arm, not a fixed sleep: hibernation latency
 # varies and a guessed delay silently tested the wrong scenario.
@@ -145,11 +179,7 @@ LOG_MARK=$(wc -l < "$RUN/celld.log")
 start_celld
 wait_log_after "boot scan woke cell with due alarm" 30 \
   || fail "boot scan did not revive the due alarm"
-for _ in $(seq 1 100); do
-  FIRES=$(curl -sf "http://127.0.0.1:$CELLD_PORT/" | sed 's/.*"fires":\([0-9]*\).*/\1/')
-  [ "$FIRES" = "2" ] && break; sleep 0.2
-done
-[ "$FIRES" = "2" ] || fail "boot-scan alarm did not fire (fires=$FIRES)"
+expect_fires 2 "boot-scan alarm did not fire exactly once"
 
 # The restarted process never hibernated this cell, so it holds no flusher
 # record for the entry that woke it. It must adopt that entry from the alarm
@@ -157,11 +187,9 @@ done
 # re-LISTed by every waker tick and revives the cell on every lease lapse.
 echo "[4/4] entry adopted across restart is deleted after the consume"
 for _ in $(seq 1 40); do
-  mc ls --recursive alarm/$BUCKET/wake/ 2>/dev/null | grep -q Agent || break
+  if ! wake_entries | grep -q Agent; then break; fi
   sleep 0.5
 done
-if mc ls --recursive alarm/$BUCKET/wake/ 2>/dev/null | grep -q Agent; then
-  fail "wake entry orphaned after cross-restart revival"
-fi
+no_wake_entries "wake entry orphaned after cross-restart revival"
 
 echo "alarm wake e2e passed"

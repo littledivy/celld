@@ -3376,3 +3376,34 @@
   waker as proof of the boot scan, and the restart delay is computed
   from the arm rather than a fixed sleep that usually restarted before
   the due time.
+- 2026-07-25 (Vacuity audit + tiered CI) ry: "spend a good amount of
+  time to alleviate these worries... segment CI into a quick subset then
+  full before release". Four parallel mutation audits asking one question
+  of every test: can it fail? Full report in
+  test-vacuity-2026-07-25.md. Headline: the fail-closed hibernation gate
+  has never been tested by anything — and the earlier hypothesis (the I6
+  crash-orphan exemption) was disproved by implementing it. The real
+  cause is that the model writes the wake entry atomically with the arm
+  commit, so the entry the gate guarantees already exists before any cell
+  hibernates; the exemption is unreachable in the shipping build because
+  entry_ever is set in the same statement that makes an arm durable. Also
+  found: I6's threshold (12s) exceeds the cooldown (~11s) so it is
+  arithmetically dead; I5's claim-time check is unfalsifiable; I1/I2
+  restate the bucket's CAS semantics; lazy.rs validate() cannot fail for
+  any input, so 1.8M reported "cases" are guaranteed-passing; the
+  presence parity check is a tautology because nothing reads presence.
+  Ownership divergence worth flagging loudly: the sim's seen_lease
+  etag-staleness rule must NOT be ported literally — own.json is never
+  renewed in the runtime, so "etag unmoved for TTL" would make every
+  long-owned cell stealable. Fixed today: the teeth meta-test now
+  requires a real VIOLATION line (a compile error previously printed
+  "correctly violated" — the same vacuity, reintroduced by my own fix for
+  it); alarm_held requires resident + matching gen; the I6 orphan
+  exemption is age-bounded; wake-e2e runs under set -e with a port guard,
+  honest negative assertions (mc failure was indistinguishable from "no
+  entries"), and a hold-check so a double fire cannot be raced past;
+  mutation-verified regression tests for the cross-fleet takeover fix and
+  for the signing secret actually keying the HMAC (replacing the key with
+  a constant had left all 95 tests green). CI is now two tiers: quick on
+  every push/PR, full before release with deep sim and the Linux e2e.
+  New rule: a test earns its place by failing.

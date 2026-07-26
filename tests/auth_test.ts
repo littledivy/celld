@@ -22,6 +22,14 @@ Deno.test("signed OAuth payload round trips", async () => {
     await verifyPayload(value, "a".repeat(32), "oauth", 1_000),
     payload,
   );
+  // The secret must actually key the HMAC. Signing and verifying with the
+  // same call is satisfied by an implementation that ignores SESSION_SECRET
+  // entirely — under which anyone who knows the algorithm forges any session
+  // or OAuth state. Verified with a different secret, it must not.
+  assert.equal(
+    await verifyPayload(value, "b".repeat(32), "oauth", 1_000),
+    null,
+  );
 });
 
 Deno.test("form origin accepts browser same-origin evidence and rejects cross-site requests", () => {

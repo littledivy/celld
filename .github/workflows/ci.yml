@@ -1,0 +1,85 @@
+name: CI
+
+# The fast tier. Runs on every push and pull request so main is never
+# quietly broken; the full corpus (private conformance, deep simulation,
+# the real minio+litestream alarm e2e, four-platform builds) runs in
+# "Private release gate" before anything is published.
+#
+# Budget: this workflow should stay under ~5 minutes. Anything slower than
+# that belongs in the release gate, not here — a slow quick tier gets
+# ignored, and an ignored gate is the same as no gate.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: 1.97.1
+  DENO_VERSION: 2.9.4
+
+jobs:
+  control-plane:
+    name: Control plane and landing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: ${{ env.DENO_VERSION }}
+      - run: deno task check
+      - run: deno task test
+
+  simulator:
+    name: Ownership and alarm simulation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: ${{ env.DENO_VERSION }}
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            tests/p0/p0f/target/
+          key: p0f-${{ runner.os }}-${{ hashFiles('tests/p0/p0f/Cargo.lock') }}
+          restore-keys: p0f-${{ runner.os }}-
+      # Includes the teeth meta-test: each sabotage feature must still
+      # violate an invariant. A simulator whose checks have gone vacuous
+      # fails here rather than silently certifying everything.
+      - run: deno task test:sim
+
+  engine:
+    name: Engine unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            cells/target/
+          key: engine-${{ runner.os }}-${{ hashFiles('cells/Cargo.lock') }}
+          restore-keys: engine-${{ runner.os }}-
+      # Public tree only: the private corpus needs the conformance harness
+      # and runs in the release gate.
+      - run: cargo test --workspace --locked --manifest-path cells/Cargo.toml

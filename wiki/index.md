@@ -111,6 +111,9 @@ historical records, never edited — with their executable harnesses in
 
 ## Verification
 
+- [test-vacuity-2026-07-25](test-vacuity-2026-07-25.md) — mutation audit of
+  the corpus: which tests can actually fail, and which invariants cannot.
+  Read with the audit below.
 - [audit-2026-07-25](audit-2026-07-25.md) — five-way code review: the
   simulator gated nothing, silent alarm loss, cross-fleet takeover; open
   findings ranked. Read before trusting a green suite.

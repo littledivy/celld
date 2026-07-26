@@ -10,14 +10,34 @@ invisible** — the ones that pass every functional test while silently costing
 money or losing data. A third job is new: **CI produces the published spec
 sheet**, so the datasheet is generated evidence rather than a claim.
 
+## Two tiers (2026-07-25)
+
+Until today the only automated test execution was the release cron, so
+`main` could sit broken for fifteen minutes before anything noticed, and
+nothing ran on a pull request at all. CI is now tiered by cost:
+
+- **Quick — `.github/workflows/ci.yml`, every push and pull request.**
+  Control-plane check + worker tests, engine unit tests, and the
+  simulator at 1,000 seeds *including the teeth meta-test*. Budget: five
+  minutes. Anything slower belongs in the release gate — a slow quick
+  tier gets ignored, and an ignored gate is the same as no gate.
+- **Full — `release-edge.yml`, before anything is published.** Everything
+  above plus the private conformance corpus, the deep simulation
+  (100,000 seeds), and the alarm wake end-to-end against real minio and
+  litestream. The e2e cannot run on macOS — litestream does not live-sync
+  there, so hibernation correctly fails closed — which is precisely why
+  it has to run in CI; before today it ran nowhere.
+
+The teeth meta-test deserves its place in the *quick* tier despite being
+a simulation of a simulation: it is what stands between the project and
+a corpus that certifies everything because it can no longer fail
+([[test-vacuity-2026-07-25]]). It requires an actual violation line, not
+merely a non-zero exit — a compile error must not read as a caught bug.
+
 ## Implemented baseline (2026-07-24)
 
 Public and private CI have deliberately different jobs:
 
-- `cells/.github/workflows/ci.yml` runs on pull requests and pushes to `main`.
-  It uses Rust 1.97.1, fetches exactly `Cargo.lock`, runs strict workspace
-  Clippy, and runs the public workspace tests. It has no access to private
-  source or credentials.
 - `celld.dev/.github/workflows/release-edge.yml` polls trusted public `main`.
   For each new exact SHA it runs the private Workerd-derived conformance corpus
   and deterministic simulator in this private repository, then builds four

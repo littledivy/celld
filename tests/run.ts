@@ -145,9 +145,15 @@ async function simulator(deep: boolean) {
 // invisible — the suite stays green either way. Each feature below breaks a
 // specific rule, so a green run here means the checks still bite.
 //
-// no_fail_closed is deliberately absent: it produces no violation at 20k seeds
-// because I6's crash-orphan exemption launders the alarms it loses. See
-// wiki/p0/P0F-SIMULATION.md.
+// no_fail_closed is deliberately absent: it produces no violation at 20k
+// seeds, and the reason is NOT the I6 exemption (that hypothesis was tested
+// and disproved). The model writes the wake entry atomically with the arm
+// commit, so the entry the fail-closed gate guarantees already exists by the
+// time any cell hibernates — the gate is decorative in the model and the
+// sabotage costs nothing. Until the model has a realistic sweep lag, this
+// mechanism is asserted by nothing. See wiki/test-vacuity-2026-07-25.md.
+const SABOTAGE_SEEDS = 2000;
+
 async function teeth(manifest: string) {
   for (const feature of ["v1_alarm", "no_entry_with_truth", "eager_entry_delete"]) {
     const child = new Deno.Command("cargo", {
@@ -160,23 +166,38 @@ async function teeth(manifest: string) {
         "--features",
         feature,
         "--",
-        "200",
+        String(SABOTAGE_SEEDS),
         "5",
         "300",
       ],
       stdin: "null",
-      stdout: "null",
-      stderr: "inherit",
+      stdout: "piped",
+      stderr: "piped",
     });
-    const status = await child.spawn().status;
-    if (status.success) {
+    const out = await child.output();
+    const stdout = new TextDecoder().decode(out.stdout);
+    const stderr = new TextDecoder().decode(out.stderr);
+    // A non-zero exit is NOT proof: a compile error, a renamed feature, or a
+    // cfg block that stopped building also exits non-zero, and would have
+    // printed "correctly violated" — the meta-test that exists to prove the
+    // invariants can fail must itself fail for the right reason only.
+    const violations = stdout.match(/"VIOLATION"/g)?.length ?? 0;
+    if (violations === 0) {
       console.error(
-        `teeth: sabotage "${feature}" did not violate any invariant — ` +
-          `the simulator's checks have gone vacuous`,
+        `teeth: sabotage "${feature}" produced no VIOLATION line ` +
+          `(exit ${out.code}). Either the simulator's checks have gone ` +
+          `vacuous, or the sabotage build is broken:\n${stderr.slice(-2000)}`,
       );
       Deno.exit(1);
     }
-    console.log(`teeth: ${feature} correctly violated`);
+    if (out.code === 0) {
+      console.error(
+        `teeth: sabotage "${feature}" printed ${violations} violation(s) ` +
+          `but exited 0 — the gate is not wired to the checks`,
+      );
+      Deno.exit(1);
+    }
+    console.log(`teeth: ${feature} correctly violated (${violations})`);
   }
 }
 

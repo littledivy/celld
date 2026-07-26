@@ -142,6 +142,37 @@ jobs:
           cargo test --workspace --locked --manifest-path cells/Cargo.toml
           deno task test:private
 
+      # 100k seeds. The push tier runs 1k; the long tail of adversarial
+      # schedules is where fencing and alarm-coverage bugs have actually
+      # been found, and 90s before a release is the right place to pay for
+      # it.
+      - name: Deep simulation
+        run: deno task test:sim:deep
+
+      # The alarm wake cycle against real object storage and real
+      # replication — hibernate, tier-2 wake, kill/restart/boot scan, and
+      # entry cleanup after a revival by a process that never hibernated
+      # the cell. Cannot run on macOS (litestream does not live-sync
+      # there, so hibernation correctly fails closed), which is exactly
+      # why it has to run here.
+      - name: Install minio for the alarm e2e
+        run: |
+          set -euo pipefail
+          curl -fsSLo "$RUNNER_TEMP/minio" \
+            https://dl.min.io/server/minio/release/linux-amd64/minio
+          curl -fsSLo "$RUNNER_TEMP/mc" \
+            https://dl.min.io/client/mc/release/linux-amd64/mc
+          chmod +x "$RUNNER_TEMP/minio" "$RUNNER_TEMP/mc"
+
+      - name: Alarm wake end to end
+        env:
+          LITESTREAM_BIN: ${{ runner.temp }}/litestream
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP:$PATH"
+          cargo build -p celld --locked --manifest-path cells/Cargo.toml
+          bash tests/p0/alarm/wake-e2e.sh cells/target/debug/celld
+
   build:
     name: Build ${{ matrix.target }}
     needs: [prepare, gate]

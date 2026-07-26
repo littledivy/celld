@@ -405,9 +405,11 @@ mod tests {
     fn alarms_in_one_minute_share_an_entry() {
         let f = WakeFlusher::new();
         f.adopt("c", 5_000);
-        // re-armed 40s later, same minute bucket: the entry already covers it
-        assert!(f.ops("c", 45_000).iter().all(|op| matches!(op, Op::Put { .. })));
+        // re-armed 40s later, same minute bucket: one key covers both, so the
+        // adopted entry is asserted rather than deleted and rewritten.
+        // (`.all()` here would pass on an empty vec — bind the shape.)
         assert_eq!(entry_key(5_000, "c"), entry_key(45_000, "c"));
+        assert!(matches!(f.ops("c", 45_000).as_slice(), [Op::Put { .. }]));
     }
 
     #[test]

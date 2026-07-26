@@ -811,3 +811,105 @@ function agentRequest(path: string, token: string, body: unknown): Request {
     body: JSON.stringify(body),
   });
 }
+
+// audit-2026-07-25: instances.id is a global primary key and the claim's
+// instance_id arrives from an unauthenticated caller, so claim consumption
+// used to re-point a victim's row at the attacker's fleet — killing their
+// agent token and orphaning their live R2 credential out of every revocation
+// path. The fix shipped without a test that attempts the attack; this is it.
+Deno.test("a claim cannot capture an installation enrolled in another fleet", async () => {
+  const miniflare = new Miniflare({
+    compatibilityDate: "2026-07-24",
+    modules: true,
+    script: "export default { fetch() { return new Response('ok'); } }",
+    d1Databases: { DB: `takeover-test-${crypto.randomUUID()}` },
+  });
+  try {
+    const db = await miniflare.getD1Database("DB");
+    await applyMigrations(db);
+    const now = Date.now();
+
+    const victimInstallation = "inst_victim_installation";
+    const victimFleet = "fleet_victim";
+    const victimEnvironment = "environment_victim";
+    const victimToken = "victim-installation-control-token";
+    const victimCredential = "victim-provider-credential";
+    await db.batch([
+      db.prepare(
+        `INSERT INTO users (
+           id, google_sub, email, email_verified, name, created_at, updated_at
+         ) VALUES (?, ?, ?, 1, ?, ?, ?)`,
+      ).bind("user-victim", "google-victim", "victim@example.com", "Victim", now, now),
+      db.prepare(
+        `INSERT INTO users (
+           id, google_sub, email, email_verified, name, created_at, updated_at
+         ) VALUES (?, ?, ?, 1, ?, ?, ?)`,
+      ).bind(
+        "user-attacker",
+        "google-attacker",
+        "attacker@example.com",
+        "Attacker",
+        now,
+        now,
+      ),
+      db.prepare(
+        "INSERT INTO fleets (id, owner_user_id, name, created_at) VALUES (?, ?, ?, ?)",
+      ).bind(victimFleet, "user-victim", "Victim fleet", now),
+    ]);
+    await db.prepare(
+      "INSERT INTO environments (id, fleet_id, slug, created_at) VALUES (?, ?, ?, ?)",
+    ).bind(victimEnvironment, victimFleet, "prod", now).run();
+    await insertInstallation(
+      db,
+      victimInstallation,
+      victimFleet,
+      victimEnvironment,
+      victimToken,
+      victimCredential,
+      now,
+    );
+
+    // the attacker claims the victim's installation id from their own session
+    const claim = await insertPendingClaim(
+      db,
+      "claim_takeover_attempt",
+      victimInstallation,
+      "takeover-device-code",
+      "takeover-browser-code",
+      now,
+    );
+    const env = {
+      DB: db,
+      SESSION_SECRET: "takeover-test-session-secret-at-least-32-bytes-long",
+      MANAGED_STORAGE_ALLOWLIST: "*",
+      MANAGED_STORAGE_BETA_MAX_FLEETS: "25",
+    } as unknown as Env;
+
+    const approval = await approveInstanceClaim(
+      approvalRequest("takeover-browser-code"),
+      env,
+      { ...user, id: "user-attacker", email: "attacker@example.com" },
+    );
+    assert.equal(approval.status, 409, "approval must refuse a foreign id");
+
+    // the victim's row is untouched: same fleet, same token, same credential
+    const row = await db.prepare(
+      `SELECT fleet_id, environment_id, token_hash, credential_id, credential_status
+         FROM instances WHERE id = ?`,
+    ).bind(victimInstallation).first<Record<string, unknown>>();
+    assert.deepEqual(row, {
+      fleet_id: victimFleet,
+      environment_id: victimEnvironment,
+      token_hash: await sha256(victimToken),
+      credential_id: victimCredential,
+      credential_status: "active",
+    });
+    // and the claim did not consume
+    const claimRow = await db.prepare(
+      "SELECT status FROM instance_claims WHERE id = ?",
+    ).bind(claim.claimId).first<{ status: string }>();
+    assert.equal(claimRow?.status, "pending");
+  } finally {
+    await miniflare.dispose();
+  }
+});

@@ -333,12 +333,22 @@ impl Sim {
 
     /// does any node currently hold the armed alarm's fate? (resident, mid-
     /// restore, mid-hibernate-flush, or a heap entry on a live owner)
+    /// Is this exact alarm held in a live owner's memory — the residency pin?
+    ///
+    /// Coverage from this source is volatile: it dies with the process. It
+    /// counts only while the owner is actually resident AND holds THIS
+    /// generation. The older form accepted `c.resident || c.restore_inflight
+    /// || c.hibernating` regardless of which alarm the cell held, so any
+    /// live owner covered every alarm — which let a cell hibernate with no
+    /// durable entry and still satisfy I7. That is precisely the state
+    /// fail-closed hibernation exists to prevent, and it is why the
+    /// no_fail_closed sabotage produced no violation at 20k seeds.
     fn alarm_held(&self, gen: Gen) -> bool {
         self.cells.iter().enumerate().any(|(i, c)| {
             self.up(i)
                 && matches!(c.state, State::Owned { .. })
-                && (c.resident || c.restore_inflight || c.hibernating
-                    || c.alarm.map(|a| a.gen == gen).unwrap_or(false))
+                && c.resident
+                && c.alarm.map(|a| a.gen == gen).unwrap_or(false)
         })
     }
 
@@ -875,8 +885,16 @@ impl Sim {
         // abandoned, or is a declared crash-window orphan
         if let Some((gen, due)) = self.bucket.truth {
             let g = self.gens.entry(gen).or_default();
+            // The declared gap is narrow: a node that died before its entry
+            // could reach the bucket, inside the replication window. A cell
+            // that lived well past that window with a durable arm and no
+            // entry is not an accepted orphan — it is uncovered, which is
+            // what fail-closed hibernation exists to prevent. Bounding this
+            // the same way the RPO check below does is what gives the
+            // no_fail_closed sabotage teeth.
+            let died_young = g.end_at.saturating_sub(g.armed_at) <= REPL_LAG + 80;
             let orphan = matches!(g.last_end, Some(End::Crash)) && !g.entry_ever
-                && !self.alarm_held(gen);
+                && !self.alarm_held(gen) && died_young;
             if orphan {
                 self.crash_orphans += 1;
             } else if (due as i64) < self.now as i64 - 12_000 {
