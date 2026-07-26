@@ -33,11 +33,12 @@ celld --features private-tests`.
 ## Deferred
 
 - [~] `withExports(overrides, fn)` — temporarily overriding/masking `exports`
-  for the duration of an async callback. Correct semantics require
-  continuation-preserved async context (Workerd uses V8
-  `ContinuationPreservedEmbedderData`); a naive save/restore would leak the
-  override to reentrant work during an await. Niche capability, not a core
-  exports assertion — deferred until the async-context primitive lands.
+  for the duration of an async callback. The async-context primitive now
+  exists (V8 `ContinuationPreservedEmbedderData` via `__als_get`/`__als_set`,
+  landed with the real `node:async_hooks`), but the masking still needs
+  `populate_cf_exports` to serve every `exports` property through a getter
+  that consults the current frame — a per-access cost on a hot surface for a
+  niche capability. Still deferred until a concrete bundle needs it.
 - [~] `nullableExports` — the upstream fixture also asserts a nullable-typed
   export is defined; equivalent to the plain-export path covered by `marker`.
 

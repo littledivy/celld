@@ -100,6 +100,7 @@ export default {
 const REAL_MODULES: &[&str] = &[
     "assert",
     "assert/strict",
+    "async_hooks",
     "timers/promises",
     "test",
     "events",
@@ -623,6 +624,29 @@ fn workerd_node_path_suite_runs_through_raw_v8() {
 /// `import()` of builtins plus `process.getBuiltinModule`. See
 /// `node-path-cases.md`.
 const NODE_PATH_KNOWN_FAILURES: &[&str] = &[];
+
+// node:async_hooks. `bound-als-test.js` is vendored but not wired: its
+// module-scope assert requires the compat flag
+// `bind_asynclocalstorage_snapshot_to_request` and the per-request
+// IoContext validation Cells does not model. See `async-hooks-cases.md`.
+
+#[test]
+fn workerd_als_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("als-test.js"));
+    check_suite(&results, &[]);
+}
+
+#[test]
+fn workerd_als_gc_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("als-gc-test.js"));
+    check_suite(&results, &[]);
+}
+
+#[test]
+fn workerd_async_hooks_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("async_hooks-nodejs-test.js"));
+    check_suite(&results, &[]);
+}
 
 #[test]
 fn workerd_settimeout_suite_runs_through_raw_v8() {

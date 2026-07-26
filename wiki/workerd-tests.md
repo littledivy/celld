@@ -408,8 +408,10 @@ small companion/tail modules used exclusively by that suite.
   and `default` (the fetch entrypoint) is omitted. `scheduler.wait()` was added
   and the surface persists across it. Asserted by
   `workerd_importable_exports_surface_runs_through_raw_v8`. The niche
-  `withExports()` async-scoped override is a `[~]` deferral — it needs
-  continuation-preserved async context and is not a core exports assertion. See
+  `withExports()` async-scoped override is a `[~]` deferral — the
+  continuation-preserved async context it needs now exists (real
+  `node:async_hooks`), but the exports-masking wiring does not, and it is not
+  a core exports assertion. See
   [`../tests/workerd/js/importable-exports-cases.md`](../tests/workerd/js/importable-exports-cases.md).
 - [ ] Durable Object portions of
   `src/workerd/api/tests/worker-loader-test.{wd-test,js}` — dynamic DO class
@@ -819,9 +821,12 @@ Cells state (`crates/celld/src/js.rs`):
   asymmetric surface validates then throws, see the priority list),
   `node:stream` (+`/promises`, `/web`, `/consumers`;
   `prelude/node_stream.js`, the readable-stream@4.2.0 bundle Deno ships,
-  which is the same Node port Workerd's `streams_*.js` carries).
-- Shim: `node:fs` (`__fs`), `node:async_hooks` (`__asyncHooks`), `node:zlib`
-  (`__zlibModule`).
+  which is the same Node port Workerd's `streams_*.js` carries),
+  `node:async_hooks` (`prelude/node_async_hooks.js` —
+  `AsyncLocalStorage`/`AsyncResource` over V8 continuation-preserved
+  embedder data, the primitive Workerd's `AsyncContextFrame` uses; no
+  promise hooks).
+- Shim: `node:fs` (`__fs`), `node:zlib` (`__zlibModule`).
 - Everything else → `__nodeStub`, a callable/constructable pass-through `Proxy`
   that no-ops so evaluation never crashes on an unsupported `node:*` API.
 
@@ -921,8 +926,20 @@ Priority for Wrangler compat (what real bundles actually import):
   events are trusted, and an in-isolate upgraded WebSocketPair has a
   message path. See
   [`../tests/workerd/js/node-util-cases.md`](../tests/workerd/js/node-util-cases.md).
-- [ ] `node:async_hooks` — `AsyncLocalStorage` (`als-test.js`, `bound-als-test.js`);
-  currently a shim, and Cloudflare Agents depend on it.
+- [x] `node:async_hooks` — real `AsyncLocalStorage`/`AsyncResource`
+  (`prelude/node_async_hooks.js`, replacing the `__asyncHooks` shim
+  Cloudflare Agents leaned on) over V8 continuation-preserved embedder
+  data via two ops (`__als_get`/`__als_set`) — Workerd's own mechanism,
+  so context flows through `await`, `.then`, and custom thenables with
+  no promise hooks and zero cost for bundles that never import it.
+  Vendored and passing: `als-test.js` (customthenable),
+  `als-gc-test.js`, `async_hooks-nodejs-test.js`. `bound-als-test.js`
+  is vendored but not run (needs the
+  `bind_asynclocalstorage_snapshot_to_request` flag and per-request
+  IoContext identity Cells does not model); `als-only-test.js` not
+  vendored (compat-split mode). As in Workerd, `enterWith`/`disable`
+  throw. See
+  [`../tests/workerd/js/async-hooks-cases.md`](../tests/workerd/js/async-hooks-cases.md).
 - [x] `node:path` — implemented (port of Workerd's
   `src/node/internal/internal_path.ts`, posix + win32); `path-test.js`
   vendored verbatim as

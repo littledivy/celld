@@ -2224,6 +2224,8 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "$$aesDecrypt" => op_webcrypto_aes_decrypt,
         "$$pbkdf2" => op_node_pbkdf2,
         "$$hkdf" => op_node_hkdf,
+        "__als_get" => op_als_get,
+        "__als_set" => op_als_set,
         "__util_type_flags" => op_util_type_flags,
         "__util_constructor_name" => op_util_constructor_name,
         "__util_proxy_details" => op_util_proxy_details,
@@ -4652,6 +4654,29 @@ fn op_atob(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
 
 // node:util introspection seam: V8-level queries that JS cannot perform,
 // mirroring Workerd's C++ `node-internal:util` builtin. Only the lazy
+// node:async_hooks prelude calls these. The value is V8's
+// continuation-preserved embedder data — the primitive Workerd's
+// AsyncContextFrame rides — which V8 itself captures and restores
+// around every promise reaction. No promise hooks are installed, and an
+// isolate that never touches AsyncLocalStorage never sets the value, so
+// a bundle that does not import async_hooks pays nothing per promise.
+
+fn op_als_get(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    rv.set(scope.get_continuation_preserved_embedder_data());
+}
+
+fn op_als_set(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    scope.set_continuation_preserved_embedder_data(args.get(0));
+}
+
 // node:util prelude calls these; registration is the sole per-isolate cost.
 
 /// Type-check bitmask. Bit order must match `T` in prelude/node_util.js.
@@ -6559,56 +6584,6 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         apply: () => globalThis.__nodeStub,
         construct: () => globalThis.__nodeStub,
       });
-      // Cloudflare Agents uses node:async_hooks to carry its current-agent
-      // context through onStart/onRequest. A generic callable proxy becomes a
-      // never-settling thenable here, so provide the small usable subset.
-      globalThis.__asyncHooks = {
-        AsyncLocalStorage: class AsyncLocalStorage {
-          constructor() { this._store = undefined; this._disabled = false; }
-          getStore() { return this._disabled ? undefined : this._store; }
-          run(store, callback, ...args) {
-            const prior = this._store;
-            this._disabled = false;
-            this._store = store;
-            let result;
-            try {
-              result = callback(...args);
-            } catch (e) {
-              this._store = prior;
-              throw e;
-            }
-            if (result && typeof result.then === "function")
-              return Promise.resolve(result).finally(() => { this._store = prior; });
-            this._store = prior;
-            return result;
-          }
-          enterWith(store) { this._disabled = false; this._store = store; }
-          exit(callback, ...args) {
-            const prior = this._store;
-            this._store = undefined;
-            try { return callback(...args); } finally { this._store = prior; }
-          }
-          disable() { this._disabled = true; this._store = undefined; }
-          static bind(fn) { return fn; }
-          static snapshot() { return (fn, ...args) => fn(...args); }
-        },
-        AsyncResource: class AsyncResource {
-          constructor(type) { this.type = type; }
-          runInAsyncScope(fn, thisArg, ...args) { return fn.apply(thisArg, args); }
-          emitDestroy() { return this; }
-          asyncId() { return 0; }
-          triggerAsyncId() { return 0; }
-          bind(fn, thisArg) { return (...args) => fn.apply(thisArg, args); }
-          static bind(fn, type, thisArg) {
-            void type;
-            return (...args) => fn.apply(thisArg, args);
-          }
-        },
-        executionAsyncId: () => 0,
-        triggerAsyncId: () => 0,
-        executionAsyncResource: () => ({}),
-        createHook: () => ({ enable() { return this; }, disable() { return this; } }),
-      };
       if (!globalThis.Event) {
         globalThis.Event = class Event {
           // Private fields: stored in the object itself, so an Event costs no
@@ -8715,6 +8690,11 @@ const LAZY_MODULES: &[LazyModule] = &[
         global: "__cryptoModule",
         source: include_str!("../prelude/node_crypto.js"),
     },
+    LazyModule {
+        specs: &["async_hooks", "node:async_hooks"],
+        global: "__asyncHooksModule",
+        source: include_str!("../prelude/node_async_hooks.js"),
+    },
     // One source defines the whole stream family; whichever entry runs
     // first, its guard covers the others.
     LazyModule {
@@ -8834,7 +8814,6 @@ fn install_lazy_globals(scope: &mut v8::PinScope) -> Result<()> {
 fn eager_module_global(spec: &str) -> Option<&'static str> {
     Some(match spec {
         "fs" | "node:fs" | "fs/promises" | "node:fs/promises" => "globalThis.__fs",
-        "async_hooks" | "node:async_hooks" => "globalThis.__asyncHooks",
         "zlib" | "node:zlib" => "globalThis.__zlibModule",
         _ => return None,
     })

@@ -3945,3 +3945,34 @@
   (band ~4200-4600 holds). STREAMS_KNOWN_FAILURES is empty; streams-js
   59/59, transform-streams 15/15, compression, http, fetch all still
   green (242 passed in the crate).
+- 2026-07-26 (real node:async_hooks; ALS over CPED) ry: replaced the
+  eager `__asyncHooks` boot-script shim with a real lazy
+  `node:async_hooks` (prelude/node_async_hooks.js, LAZY_MODULES +
+  REAL_MODULES), implementing Workerd's exact surface:
+  AsyncLocalStorage (run/exit/getStore, `{defaultValue, name}` options,
+  static bind/snapshot; enterWith/disable throw "not implemented" as in
+  Workerd — note the old shim allowed enterWith, but no bundle that ran
+  on real Workerd can be using it), AsyncResource
+  (runInAsyncScope/bind/static bind, ids 0), plus the
+  createHook/executionAsyncId/executionAsyncResource/asyncWrapProviders
+  stubs. Mechanism is NOT promise hooks: V8
+  ContinuationPreservedEmbedderData, the same primitive Workerd's
+  jsg::AsyncContextFrame rides. The frame is a Map from ALS instance to
+  store; run() clones it (Workerd's frame constructor) and enters it;
+  V8 captures/restores the value around every promise reaction and
+  thenable job natively. The whole native surface is two ops,
+  __als_get/__als_set — an isolate that never imports async_hooks never
+  sets the value, so it pays exactly nothing per promise, and nothing
+  installs a promise hook anywhere. Vendored suites (191a27f):
+  als-test.js (customthenable — proves thenable-job CPED propagation in
+  the denoland v8 build), als-gc-test.js, async_hooks-nodejs-test.js —
+  4 groups, all passing. bound-als-test.js vendored but unwired (its
+  module-scope assert needs bind_asynclocalstorage_snapshot_to_request
+  and per-request IoContext identity; marking every dispatch in CPED
+  would tax all workers for a niche validation); als-only-test.js not
+  vendored (nodejs_als-only compat split). Perf: isolate load A/B same
+  tree, parent 4324/4339us vs changed 4314/4338us medians (band
+  ~4200-4600 holds); the boot script shrank by the shim, the eager
+  delta is two ops! registrations. The withExports [~] deferral now has
+  its primitive but still needs exports-masking getters in
+  populate_cf_exports — ledger updated, still deferred.
