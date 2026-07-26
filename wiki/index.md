@@ -37,7 +37,9 @@ in three pages, in this order:
 1. [alarm-index-convergence](alarm-index-convergence.md) — is the
    distributed-systems problem converging? Two subsystems yes, one no,
    with the evidence and a concrete proposal. **Has the ranked next
-   steps.** Read before adding anything to the alarm path.
+   steps.** Read before adding anything to the alarm path — then read
+   [designs/wake-index-cell](designs/wake-index-cell.md), which is the
+   proposal scored against what v1 already tried and paid for.
 2. [test-vacuity-2026-07-25](test-vacuity-2026-07-25.md) — which tests
    can actually fail. Several could not, including the simulator's own
    gate. Most findings are still open.

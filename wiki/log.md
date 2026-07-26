@@ -4432,3 +4432,31 @@
   needed), shared fate (the rebuild-from-truth path must be real and
   tested — an index is reconstructible, alarm truth is not), and that
   degradation is toward residency rather than lost alarms.
+- 2026-07-26 (v1 archaeology on the index cell) ry: "in old-v1/ we did
+  this - it was not a panacea. perhaps you can do some archeology in the
+  commits." He is right, and the record is specific. Recovered v1 from
+  cells-archive-20260725.bundle (old-v1/ was deleted in ac52cc3).
+  v1 PR #14 (e3aac8c, 2025-05-21) shipped a global_alarms table
+  (scheduled_time_unix_ms, tenant, cell_id) in the _system tenant's
+  main.db with its OWN SqliteReplica to S3 — the index-as-cell idea,
+  already built. Writes were forwarded to a cluster scheduler leader.
+  It needed bespoke lifecycle code: system_cell.rs (130 lines) plus
+  system_cell_takeover.rs (82 lines), both deleted in PR #43 (0e6524a)
+  which also cut SystemCell out of AlarmScheduler. The scheduler polled
+  the table every 1s (#108). Recursive alarms deadlocked (#106, 6f77884
+  — "deadlock if the handler sends a message back to the channel and
+  awaits it") and were worked around with more worker threads (#117,
+  cefe7df). The v2 commit reintroducing alarms calls them "the
+  capability that killed v1". Wrote designs/wake-index-cell.md scoring
+  each failure mode: system-cell ownership machinery is AVOIDED (v2 has
+  a uniform primitive; v1 special-cased it because ownership was hashing
+  plus distributed_lock); leader election is AVOIDED as a concept but
+  the cross-node write traffic is INHERITED (mitigate by batching at the
+  sweep, never per setAlarm, then sharding by cell-hash); polling is
+  AVOIDED (the index cell setAlarms itself); re-entrancy deadlock is NOT
+  avoided and becomes the single thing the design must get right;
+  shared fate is ACCEPTED with a rebuild path, which is what demotes the
+  death sweep from recovery path to rebuild path rather than deleting
+  it. Net: v1 failed for four reasons, three of which v2 already deleted
+  (membership, leader, hash relocation) — a narrower bet than v1's, but
+  still a bet.

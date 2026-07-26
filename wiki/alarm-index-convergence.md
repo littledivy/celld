@@ -127,6 +127,24 @@ becomes an RPC ack rather than a PUT plus a replica check, which is
 simpler and synchronous — and the owner-death sweep as the backstop for
 a lost index write. Roughly eleven down to five.
 
+### v1 already tried this — read the archaeology first
+
+**`old-v1` shipped exactly this in PR #14 (2025-05-21)**: a
+`global_alarms` table in the `_system` tenant's database, with its own
+litestream replica, written through a scheduler leader. It needed a
+dedicated `system_cell_takeover.rs`, it polled every second, and its
+alarm processor deadlocked on recursive alarms (#106) badly enough to be
+"fixed" by adding worker threads (#117).
+
+It was not a panacea, and the reasons are specific enough to design
+against. **Do not act on this section without reading
+[designs/wake-index-cell](designs/wake-index-cell.md)**, which scores
+each v1 failure mode as avoided-by-construction, must-be-designed-
+against, or accepted. Short version: v2 avoids three of them only
+because it first deleted membership, leader election and hash
+relocation — and the fourth, re-entrancy deadlock, is not avoided at all
+and becomes the single thing this design must get right.
+
 ### What to check before believing it
 
 - **Write contention.** Every arm in the fleet touches one cell. Batch
