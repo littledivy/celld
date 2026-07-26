@@ -2,18 +2,18 @@
 // build time (prerender.ts). No client-side React — the only shipped script is
 // src/enhance.js (copy button + chart tooltip), pure progressive enhancement.
 //
-// Structure follows the pitch: cheaper, more reliable, no lock-in — the hero
-// strip and the first three sections.
+// Structure follows the pitch: the hero datasheet (cheaper), how it works,
+// more reliable, no lock-in, pricing.
 import type { ReactNode } from "react";
 
 const GITHUB = "https://github.com/denoland/cells";
 const LOGIN = "/auth/google?return_to=%2Fcontrol";
 
 function Section(
-  { title, children }: { title: string; children: ReactNode },
+  { id, title, children }: { id?: string; title: string; children: ReactNode },
 ) {
   return (
-    <section>
+    <section id={id}>
       <div className="wrap">
         <div className="shead"><h2 className="stitle">{title}</h2></div>
         {children}
@@ -73,61 +73,206 @@ function Sticker() {
   );
 }
 
-// Datasheet functional-block diagram: both celld nodes stacked on one side,
-// their wires merging into a single bus that reaches only the bucket — the point
-// being there is no node-to-node link and no consensus. Static SVG, themed.
+// Boundary schematic. Everything on the data path — nodes dense with cells,
+// the bucket, request and response — sits inside one solid boundary marked
+// YOURS; the managed control plane sits outside in a dashed box, wired only
+// to the nodes by a thin management link. Hand-laid twice, landscape and
+// portrait, swapped by CSS at 640px so phones get a readable drawing instead
+// of a scaled-down or sideways-scrolling one.
+const SCH_ALT =
+  "Schematic. A boundary labelled 'your infrastructure' contains two celld " +
+  "nodes, each dense with hundreds of live cells, and your S3 bucket, which " +
+  "records who owns each cell and holds cell state as SQLite plus tens of " +
+  "thousands of hibernated cells. Requests and responses enter and leave " +
+  "only through this boundary. Outside it, an optional managed control " +
+  "plane talks only to the nodes — deploys, enrollment, dashboards — can " +
+  "host the bucket, and is never on the data path.";
+
+// Cell-grid pitch. Grid origins stay multiples of 8 so the shared <pattern>
+// tiles align with each grid's edge.
+const CELL = 8;
+
+// The hibernated grid tiles at a finer pitch than the live one — the bucket
+// should read as holding far more cells than a node keeps resident.
+function Grid({ v, x, y, cols, rows, idle }: {
+  v: string; x: number; y: number; cols: number; rows: number; idle?: boolean;
+}) {
+  const pitch = idle ? 5 : CELL, sq = idle ? 3.4 : 5.5;
+  return (
+    <rect fill={`url(#${idle ? "hib" : "live"}-${v})`} x={x} y={y}
+      width={cols * pitch - (pitch - sq)}
+      height={rows * pitch - (pitch - sq)} />
+  );
+}
+
+function SchDefs({ v }: { v: string }) {
+  return (
+    <defs>
+      <marker id={`ah-${v}`} markerWidth="9" markerHeight="9" refX="6.5"
+        refY="3" orient="auto">
+        <path className="ah-f" d="M0,0 L6.5,3 L0,6 Z" />
+      </marker>
+      <marker id={`ahg-${v}`} markerWidth="9" markerHeight="9" refX="6.5"
+        refY="3" orient="auto">
+        <path className="ah-g" d="M0,0 L6.5,3 L0,6 Z" />
+      </marker>
+      <pattern id={`live-${v}`} width={CELL} height={CELL}
+        patternUnits="userSpaceOnUse">
+        <rect className="sch-dot" width="5.5" height="5.5" rx="1.2" />
+      </pattern>
+      <pattern id={`hib-${v}`} width={5} height={5}
+        patternUnits="userSpaceOnUse">
+        <rect className="sch-dot idle" width="3.4" height="3.4" rx=".8" />
+      </pattern>
+    </defs>
+  );
+}
+
+function SchNode({ v, x, y, w, cols, rows, name }: {
+  v: string; x: number; y: number; w: number; cols: number; rows: number;
+  name: string;
+}) {
+  const gx = x + 20, gy = y + 40; // gx, gy multiples of 8
+  return (
+    <g>
+      <rect className="sch-box" x={x} y={y} width={w}
+        height={rows * CELL + 64} rx="6" />
+      <text className="sch-lbl" x={gx} y={y + 24}>{name}</text>
+      <Grid v={v} x={gx} y={gy} cols={cols} rows={rows} />
+      <text className="sch-sub" x={gx} y={gy + rows * CELL + 14}>
+        100s of live cells</text>
+    </g>
+  );
+}
+
+function SchBucket({ v, x, y, w, cols, rows }: {
+  v: string; x: number; y: number; w: number; cols: number; rows: number;
+}) {
+  const cx = x + w / 2;
+  const gx = Math.ceil((cx - cols * 5 / 2) / 5) * 5; // multiples of 5, the
+  const gy = Math.ceil((y + 84) / 5) * 5; //            hibernated-grid pitch
+  return (
+    <g>
+      <rect className="sch-bucket" x={x} y={y} width={w}
+        height={gy - y + rows * 5 + 30} rx="8" />
+      <text className="sch-lbl" x={cx} y={y + 28} textAnchor="middle">
+        YOUR S3 BUCKET</text>
+      <text className="sch-sub" x={cx} y={y + 52} textAnchor="middle">
+        who owns each cell</text>
+      <text className="sch-sub" x={cx} y={y + 70} textAnchor="middle">
+        cell state · SQLite</text>
+      <Grid v={v} x={gx} y={gy} cols={cols} rows={rows} idle />
+      <text className="sch-sub" x={cx} y={gy + rows * 5 + 16}
+        textAnchor="middle">10,000s of hibernated cells</text>
+    </g>
+  );
+}
+
+function SchLandscape() {
+  return (
+    <svg className="sch-l" viewBox="0 0 880 396" role="img"
+      aria-label={SCH_ALT}>
+      <SchDefs v="l" />
+      <rect className="sch-yours" x="14" y="46" width="584" height="336"
+        rx="10" />
+      <text className="sch-lbl" x="582" y="72" textAnchor="end">
+        YOUR INFRASTRUCTURE</text>
+      <line className="sch-wire hot" x1="96" y1="6" x2="96" y2="86"
+        markerEnd="url(#ahg-l)" />
+      <line className="sch-wire hot" x1="208" y1="88" x2="208" y2="8"
+        markerEnd="url(#ahg-l)" />
+      <text className="sch-wlbl" x="108" y="26">requests</text>
+      <text className="sch-wlbl" x="220" y="26">responses</text>
+      <SchNode v="l" x={36} y={88} w={252} cols={27} rows={5}
+        name="celld — node A" />
+      <SchNode v="l" x={36} y={232} w={252} cols={27} rows={5}
+        name="celld — node B" />
+      <SchBucket v="l" x={376} y={140} w={200} cols={32} rows={8} />
+      <line className="sch-wire" x1="288" y1="150" x2="376" y2="150"
+        markerStart="url(#ah-l)" markerEnd="url(#ah-l)" />
+      <line className="sch-wire" x1="288" y1="284" x2="376" y2="284"
+        markerStart="url(#ah-l)" markerEnd="url(#ah-l)" />
+      <text className="sch-note" x="36" y="366">
+        the full data path — request to response — runs here</text>
+
+      <rect className="sch-cp" x="636" y="88" width="230" height="214"
+        rx="10" />
+      <text className="sch-lbl" x="751" y="116" textAnchor="middle">
+        CONTROL PLANE</text>
+      <text className="sch-side" x="751" y="136" textAnchor="middle">
+        OPTIONAL · MANAGED</text>
+      <text className="sch-sub" x="654" y="164">deploys &amp; enrollment</text>
+      <text className="sch-sub" x="654" y="184">dashboard &amp; alerts</text>
+      <text className="sch-sub" x="654" y="204">automated security updates</text>
+      <text className="sch-sub" x="654" y="224">can host your bucket</text>
+      <text className="sch-sub" x="751" y="250" textAnchor="middle">
+        makes everything easier</text>
+      <text className="sch-sub" x="751" y="268" textAnchor="middle">
+        at a reasonable cost</text>
+      <text className="sch-sub" x="751" y="286" textAnchor="middle">
+        never on the data path</text>
+      {/* management link reaches the nodes, passing over the bucket — the
+          control plane never touches your storage */}
+      <line className="sch-mgmt" x1="636" y1="110" x2="294" y2="110"
+        markerEnd="url(#ah-l)" />
+    </svg>
+  );
+}
+
+function SchPortrait() {
+  return (
+    <svg className="sch-p" viewBox="0 0 420 690" role="img"
+      aria-label={SCH_ALT}>
+      <SchDefs v="p" />
+      <rect className="sch-yours" x="10" y="44" width="400" height="416"
+        rx="10" />
+      <text className="sch-lbl" x="396" y="70" textAnchor="end">
+        YOUR INFRASTRUCTURE</text>
+      <line className="sch-wire hot" x1="84" y1="6" x2="84" y2="86"
+        markerEnd="url(#ahg-p)" />
+      <line className="sch-wire hot" x1="168" y1="88" x2="168" y2="8"
+        markerEnd="url(#ahg-p)" />
+      <text className="sch-wlbl" x="96" y="26">requests</text>
+      <text className="sch-wlbl" x="180" y="26">responses</text>
+      <SchNode v="p" x={20} y={88} w={180} cols={17} rows={4}
+        name="celld — node A" />
+      <SchNode v="p" x={212} y={88} w={180} cols={17} rows={4}
+        name="celld — node B" />
+      <line className="sch-wire" x1="110" y1="184" x2="110" y2="244"
+        markerStart="url(#ah-p)" markerEnd="url(#ah-p)" />
+      <line className="sch-wire" x1="302" y1="184" x2="302" y2="244"
+        markerStart="url(#ah-p)" markerEnd="url(#ah-p)" />
+      <SchBucket v="p" x={60} y={248} w={300} cols={40} rows={8} />
+      <text className="sch-note" x="24" y="440">
+        the whole data path runs here</text>
+
+      <rect className="sch-cp" x="40" y="488" width="340" height="190"
+        rx="10" />
+      <text className="sch-lbl" x="210" y="514" textAnchor="middle">
+        CONTROL PLANE</text>
+      <text className="sch-side" x="210" y="532" textAnchor="middle">
+        OPTIONAL · MANAGED</text>
+      <text className="sch-sub" x="58" y="558">deploys &amp; enrollment</text>
+      <text className="sch-sub" x="58" y="578">dashboard &amp; alerts</text>
+      <text className="sch-sub" x="58" y="598">automated security updates</text>
+      <text className="sch-sub" x="58" y="618">can host your bucket</text>
+      <text className="sch-sub" x="210" y="644" textAnchor="middle">
+        everything easier, at a reasonable cost</text>
+      <text className="sch-sub" x="210" y="662" textAnchor="middle">
+        never on the data path</text>
+      {/* management link runs up past the bucket to the nodes */}
+      <line className="sch-mgmt" x1="368" y1="488" x2="368" y2="190"
+        markerEnd="url(#ah-p)" />
+    </svg>
+  );
+}
+
 function BlockDiagram() {
   return (
     <div className="sch">
-      <div className="sch-cap">The bucket is the coordinator</div>
       <div className="dscroll">
-        <svg viewBox="0 0 760 300" role="img"
-          aria-label="Functional block diagram: two celld nodes, stacked on the left, each hold live cells. Their only wires join a single bus that reaches one shared S3 bucket holding ownership, state and leases. There is no node-to-node link and no consensus; a request or alarm wakes a cell.">
-          <defs>
-            <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto">
-              <path className="ah-f" d="M0,0 L6.5,3 L0,6 Z" />
-            </marker>
-            <marker id="ahg" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto">
-              <path className="ah-g" d="M0,0 L6.5,3 L0,6 Z" />
-            </marker>
-          </defs>
-          <rect className="sch-box" x="24" y="44" width="240" height="96" rx="6" />
-          <text className="sch-lbl" x="40" y="68">celld — node A</text>
-          <rect className="sch-cell" x="40" y="84" width="22" height="22" rx="3" />
-          <rect className="sch-cell" x="72" y="84" width="22" height="22" rx="3" />
-          <rect className="sch-cell idle" x="104" y="84" width="22" height="22" rx="3" />
-          <text className="sch-sub" x="40" y="128">live cells + SQLite</text>
-
-          <rect className="sch-box" x="24" y="176" width="240" height="96" rx="6" />
-          <text className="sch-lbl" x="40" y="200">celld — node B</text>
-          <rect className="sch-cell" x="40" y="216" width="22" height="22" rx="3" />
-          <rect className="sch-cell idle" x="72" y="216" width="22" height="22" rx="3" />
-          <rect className="sch-cell idle" x="104" y="216" width="22" height="22" rx="3" />
-          <text className="sch-sub" x="40" y="260">live cells + SQLite</text>
-
-          <rect className="sch-bucket" x="500" y="68" width="180" height="180" rx="8" />
-          <text className="sch-lbl" x="590" y="96" textAnchor="middle">S3 BUCKET</text>
-          <text className="sch-sub" x="590" y="122" textAnchor="middle">ownership · CAS</text>
-          <text className="sch-sub" x="590" y="142" textAnchor="middle">state · LTX</text>
-          <text className="sch-sub" x="590" y="162" textAnchor="middle">leases + wakes</text>
-          <rect className="sch-cell idle" x="579" y="180" width="22" height="22" rx="3" />
-          <text className="sch-sub" x="590" y="220" textAnchor="middle">hibernated</text>
-
-          {/* both nodes join one bus at x=390; only the bus touches the bucket */}
-          <polyline className="sch-wire" points="390,158 390,92 264,92"
-            markerEnd="url(#ah)" />
-          <polyline className="sch-wire" points="390,158 390,224 264,224"
-            markerEnd="url(#ah)" />
-          <line className="sch-wire" x1="390" y1="158" x2="496" y2="158"
-            markerStart="url(#ah)" markerEnd="url(#ah)" />
-          <text className="sch-wlbl" x="322" y="84" textAnchor="middle">CAS · LTX</text>
-          <text className="sch-wlbl" x="322" y="216" textAnchor="middle">CAS · LTX</text>
-          <text className="sch-wlbl" x="443" y="150" textAnchor="middle">one bucket</text>
-
-          <line className="sch-wire hot" x1="124" y1="4" x2="124" y2="42"
-            markerEnd="url(#ahg)" />
-          <text className="sch-wlbl" x="188" y="24" textAnchor="middle">request / alarm</text>
-        </svg>
+        <SchLandscape />
+        <SchPortrait />
       </div>
     </div>
   );
@@ -631,6 +776,13 @@ export default function App() {
         </div>
       </header>
 
+      <Section id="how" title="How it works">
+        <p className="lead mb24">The bucket is the coordinator — no membership
+          protocol, no failure detector, no consensus. Ownership is a record in
+          your bucket, claimed with one atomic write.</p>
+        <BlockDiagram />
+      </Section>
+
       <section id="reliable">
         <div className="wrap">
           <div className="dossier casefile">
@@ -704,33 +856,6 @@ export default function App() {
               <p>{c.p}</p>
             </div>
           ))}
-        </div>
-      </Section>
-
-      <Section title="How it works">
-        <p className="lead mb24">The bucket is the coordinator — no membership protocol, no
-          failure detector, no consensus. Ownership is a record, arbitrated by compare-and-swap
-          on object storage.</p>
-        <BlockDiagram />
-        <div className="flow" style={{ marginTop: 26 }}>
-          <div className="step">
-            <div className="n mono">A</div>
-            <h4>One binary, one bucket</h4>
-            <p>Run <span className="mono">celld</span> on any machine, point it at an
-              S3-compatible bucket — S3, R2, GCS, Tigris, MinIO. That's the whole install.</p>
-          </div>
-          <div className="step">
-            <div className="n mono">B</div>
-            <h4>There is no join</h4>
-            <p>The second machine is the same two commands. No seed list, no quorum — the
-              bucket is the rendezvous, membership list, and routing table at once.</p>
-          </div>
-          <div className="step">
-            <div className="n mono">C</div>
-            <h4>Hibernate & wake</h4>
-            <p>Idle cells evict to the bucket and cost only bytes. They wake on request or
-              alarm in milliseconds, exactly once — one writer per ID, guaranteed.</p>
-          </div>
         </div>
       </Section>
 
