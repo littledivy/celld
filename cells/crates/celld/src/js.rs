@@ -4465,7 +4465,10 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       globalThis.Response = class Response {
         constructor(body, init = {}) {
           const streaming = body instanceof ReadableStream;
-          this._bodyBytes = streaming ? null : __bodyBytes(body);
+          const blob = globalThis.Blob && body instanceof Blob ? body : null;
+          this._bodyBytes = streaming
+            ? null
+            : blob ? blob._bytes.slice() : __bodyBytes(body);
           this._body = streaming
             ? null
             : new TextDecoder().decode(this._bodyBytes);
@@ -4480,6 +4483,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           this.status = init.status === undefined ? 200 : Number(init.status);
           this.statusText = init.statusText === undefined ? "" : String(init.statusText);
           this.headers = new Headers(init.headers);
+          if (blob && blob.type && !this.headers.has("content-type"))
+            this.headers.set("content-type", blob.type);
           this.webSocket = init.webSocket;
           this._wsTarget = init.__wsTarget || init._wsTarget || null;
           this.ok = this.status >= 200 && this.status <= 299;
@@ -4528,6 +4533,10 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           this.bodyUsed = true;
           return (await this._consume()).slice().buffer;
         }
+        async blob() {
+          return new Blob([await this.arrayBuffer()],
+            { type: this.headers.get("content-type") || "" });
+        }
         clone() {
           if (this.bodyUsed) throw new TypeError("Body has already been consumed");
           if (this._bodyBytes === null)
@@ -4546,6 +4555,11 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         constructor(input, init = {}) {
           const prior = input instanceof Request ? input : null;
           const suppliedSignal = init.signal !== undefined;
+          // The cache option needs the cache_option_enabled compat flag,
+          // which Cells does not implement (Workerd's cache-disabled path).
+          if (init.cache !== undefined)
+            throw new Error("The 'cache' field on 'RequestInitializerDict' " +
+              "is not implemented.");
           this.url = prior ? prior.url : String(input);
           {
             // Workers upper-cases every method (the
@@ -4558,11 +4572,15 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               throw new TypeError(`Invalid HTTP method string: ${raw}`);
             this.method = upper;
           }
+          const blob = globalThis.Blob && init.body instanceof Blob
+            ? init.body : null;
           this._bodyBytes = Object.prototype.hasOwnProperty.call(init, "body")
-            ? __bodyBytes(init.body)
+            ? (blob ? blob._bytes.slice() : __bodyBytes(init.body))
             : (prior ? prior._bodyBytes.slice() : new Uint8Array());
           this._body = new TextDecoder().decode(this._bodyBytes);
           this.headers = new Headers(init.headers === undefined && prior ? prior.headers : init.headers);
+          if (blob && blob.type && !this.headers.has("content-type"))
+            this.headers.set("content-type", blob.type);
           this.bodyUsed = false;
           this.body = ["GET", "HEAD"].includes(this.method)
             ? null : new CelldBodyStream(this._bodyBytes);
@@ -4585,6 +4603,10 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         async arrayBuffer() {
           this.bodyUsed = true;
           return this._bodyBytes.slice().buffer;
+        }
+        async blob() {
+          return new Blob([await this.arrayBuffer()],
+            { type: this.headers.get("content-type") || "" });
         }
         clone() {
           if (this.bodyUsed) throw new TypeError("Body has already been consumed");

@@ -54,7 +54,9 @@ class IdentityTransformStream extends TransformStream {
 
 class FixedLengthStream extends IdentityTransformStream {
   constructor(expectedLength, queuingStrategy) {
-    const length = Number(expectedLength);
+    // Workerd coerces through jsg's integer conversion, so
+    // a fraction truncates (0.00001 → 0) and -0 is 0.
+    const length = Math.trunc(Number(expectedLength));
     if (!Number.isInteger(length) || length < 0 ||
         length > Number.MAX_SAFE_INTEGER)
       throw new TypeError(

@@ -3537,3 +3537,31 @@
   imports them pays nothing; no hot-path or shared-machinery changes
   beyond the two LAZY_MODULES entries and REAL_MODULES additions in the
   harness. Ledgers: node-events-cases.md, node-path-cases.md.
+- 2026-07-25 (multi-worker bindings; streams-test + http-test vendored)
+  ry: the harness TODO claimed streams-test and http-test need service
+  bindings to *other* scripts. Wrong: at the pinned commit every
+  api/tests .wd-test self-binds (subrequest, SERVICE, request-blob all
+  target the suite's own script). Built the cross-script seam anyway —
+  SuiteBindings.workers co-hosts extra worker scripts, one isolate per
+  thread, behind a process-wide router feeding the runtime's real
+  __svc_call/__svc_rpc channels — proven by a harness self-test, ready
+  for the first genuinely cross-script suite. SuiteBindings.env_json
+  mirrors .wd-test json bindings. Vendored streams-test.js (52 groups,
+  35 passing) and http-test.js (3 groups, 1 passing) verbatim, and
+  enabled blob-test's test2 via its request-blob self-binding
+  (blob-test is 5/5). Cheap runtime fixes on the way, all cold-path:
+  Request/Response.blob(), Blob bodies contributing bytes and their
+  Content-Type, Workerd's exact reader/writer release messages,
+  writer.releaseLock() rejecting queued writes, FixedLengthStream
+  length coercion, and Request throwing on the unimplemented cache
+  init field (Workerd's cache-disabled path). Ledgered as structural:
+  ReadableStream request bodies (stringified today, same as fetchGen;
+  blocks the Content-Length groups), IdentityTransformStream not being
+  a native one-pending-read byte stream (no BYOB/readAtLeast,
+  spec-queued reads, shared closed promise, no cancel-reason
+  conversion), Response consumers ignoring a cancelled body stream,
+  util.inspect of platform objects, and scheduled() on service
+  bindings. http-test's second service re-runs the suite under
+  cache_option_enabled, which Cells does not implement — explicit
+  skip. Ledgers: http-cases.md, streams-cases.md (streams-test
+  section), blob-cases.md.

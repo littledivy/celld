@@ -460,7 +460,7 @@ Surface Cells implements today (globals in `crates/celld/src/js.rs` plus the
 
 ### Status
 
-15 suites vendored, 14 running green (222 tests in the crate overall);
+17 suites vendored, 16 running green (225 tests in the crate overall);
 `request-signal-enabled` is landed but `#[ignore]`d. The harness is
 `tests/workerd/js/web_platform.rs`.
 
@@ -479,6 +479,13 @@ Harness capabilities, built as suites demanded them:
 - `SuiteBindings` gives a suite the Durable Object classes and `[[services]]`
   its upstream `.wd-test` declares; `doScope` resolves a hashed actor scope so
   its database can be opened on the isolate's own thread
+- `SuiteBindings.workers` **co-hosts additional worker scripts**, each in its
+  own isolate on its own thread, with a process-wide router feeding the
+  runtime's real `__svc_call`/`__svc_rpc` channels — so `[[services]]` can
+  target scripts other than the suite's own. Proven by a cross-script
+  harness self-test (Workerd's suites at the pinned commit all self-bind).
+  `SuiteBindings.env_json` mirrors `.wd-test` `json = "..."` bindings by
+  injecting the value verbatim onto the suite's env.
 
 ### TODO
 
@@ -559,15 +566,22 @@ Harness/porting work left:
 
 - [ ] **`request-signal-enabled` hangs** — see its case ledger. Blocks the
   suite that would validate service-binding cancellation end to end.
-- [ ] Suites needing service bindings to *other* scripts (`streams-test`,
-  `http-test`) — the runtime supports co-hosting now, but the harness runs
-  a single worker, so only same-script bindings work.
-  `compression-streams-test` binds itself, so it is vendored: the runner's
-  default export now delegates to the suite's own hoisted default fetch
-  handler, which any self-binding suite can reuse.
-- [ ] `blob-test`'s `test2` needs `env.subrequest`, same limitation.
+- [x] Multi-worker service bindings. The premise of the old entry was wrong:
+  `streams-test` and `http-test` do **not** bind other scripts — at the
+  pinned commit every `.wd-test` in `api/tests` self-binds (`subrequest`,
+  `SERVICE`, `request-blob` all target the suite's own script). Both suites
+  are vendored on the self-binding path. The cross-script seam was built
+  anyway (`SuiteBindings.workers` co-hosts scripts behind the runtime's
+  real svc-call router) and is proven by a harness self-test; the next
+  genuinely cross-script suite plugs in. `http-test`'s second service
+  re-runs the same script under `cache_option_enabled`, which Cells does
+  not implement — explicit skip in
+  [`../tests/workerd/js/http-cases.md`](../tests/workerd/js/http-cases.md).
+- [x] `blob-test`'s `test2` — unblocked by the `request-blob` self-binding;
+  blob-test is 5/5. Fixed `Request`/`Response.blob()`, Blob bodies, and
+  Blob-typed `Content-Type` defaulting on the way.
 - [ ] `node:` modules still stubbed, each blocking suites: `node:stream`,
-  `node:path`, `node:buffer` (validating the existing `Buffer`), and the
+  `node:buffer` (validating the existing `Buffer`), and the
   `node:crypto` surface.
 
 ### Ported so far
@@ -588,10 +602,30 @@ than skipped, and the harness fails if one starts passing.
 - [x] `events-test`, `settimeout-test` — 10 Event/EventTarget gaps, all fixed;
   unblocked by implementing `node:test` (mock) and `node:timers/promises`. See
   [`../tests/workerd/js/events-cases.md`](../tests/workerd/js/events-cases.md).
-- [x] `blob-test` — `Blob` was **broken** for parts over ~100 KB (a spread of
-  every byte into a plain array, which throws above V8's argument limit), plus
-  resizable-ArrayBuffer, size-limit, `stream()` and type-validation gaps. See
+- [x] `blob-test` — 5 groups, all passing. `Blob` was **broken** for parts
+  over ~100 KB (a spread of every byte into a plain array, which throws above
+  V8's argument limit), plus resizable-ArrayBuffer, size-limit, `stream()`
+  and type-validation gaps. `test2` came later via the `request-blob`
+  self-binding: `Request`/`Response` had no `blob()`, and a `Blob` body was
+  stringified instead of contributing its bytes and its `Content-Type`. See
   [`../tests/workerd/js/blob-cases.md`](../tests/workerd/js/blob-cases.md).
+- [x] `streams-test.js` — 52 groups, 35 passing, via the `subrequest`
+  self-binding. Fixed Workerd's exact reader/writer release messages,
+  queued-write rejection on `writer.releaseLock()`, and `FixedLengthStream`
+  length coercion. The 17 known failures are three clusters: stringified
+  `ReadableStream` request bodies (which also blocks the Content-Length
+  groups), `IdentityTransformStream` built on the standard `TransformStream`
+  instead of a native one-pending-read byte stream (no BYOB/`readAtLeast`),
+  and `Response` consumers ignoring a cancelled body stream. See
+  [`../tests/workerd/js/streams-cases.md`](../tests/workerd/js/streams-cases.md).
+- [x] `http-test.js` — 3 groups, 1 passing, via the `SERVICE` self-binding
+  plus a `CACHE_ENABLED` json binding. Found and fixed `Request` silently
+  accepting the `cache` init field (Workerd's cache-disabled path throws).
+  The other two groups need stream request bodies with a computed
+  `Content-Length`, `scheduled()` on service bindings, and Workerd's exact
+  `util.inspect` rendering of platform objects. The upstream's second,
+  `cache_option_enabled` service configuration is an explicit skip. See
+  [`../tests/workerd/js/http-cases.md`](../tests/workerd/js/http-cases.md).
 - [x] `fetch-test` — missing `globalThis.Cloudflare.compatibilityFlags` and
   unvalidated HTTP methods. `transform-streams-test` and `streams-js-test` are
   ported with their gaps recorded. See

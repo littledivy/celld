@@ -1,11 +1,13 @@
-# fetch / transform-streams / streams-js case ledger
+# fetch / transform-streams / streams-js / streams-test case ledger
 
-Upstream `fetch-test.js`, `transform-streams-test.js` and `streams-js-test.js`
-at commit `191a27f941300dd8956f2afeb66c10a651108c0b`, vendored verbatim. Run
-through [`web_platform.rs`](web_platform.rs).
+Upstream `fetch-test.js`, `transform-streams-test.js`, `streams-js-test.js`
+and `streams-test.js` at commit
+`191a27f941300dd8956f2afeb66c10a651108c0b`, vendored verbatim. Run through
+[`web_platform.rs`](web_platform.rs).
 
-These three need no bindings, so they were portable without the service-binding
-work described in [[service-bindings]].
+The first three need no bindings; `streams-test.js` mirrors its `.wd-test`'s
+`subrequest` self-binding (its own default fetch handler serves the chunked
+fixture and echoes request bodies).
 
 ## Harness changes this port forced
 
@@ -165,6 +167,38 @@ work described in [[service-bindings]].
 `transform-streams-test` (15 groups): all 15 pass.
 
 `streams-js-test` (59 groups): all 59 pass.
+
+`streams-test` (52 groups, 35 passing). Fixed by this port: reader/writer
+release messages now match Workerd's exact text (`This ReadableStream
+reader has been released.` / `This WritableStream writer has been
+released.`), `writer.releaseLock()` rejects queued (not in-flight) writes
+instead of leaving them pending forever, and `FixedLengthStream` coerces
+its expected length like jsg (a fraction truncates, `-0` is 0) rather than
+rejecting non-integers. The 17 remaining failures are three clusters:
+
+- [~] **Request bodies built from a `ReadableStream` are stringified**
+  (`readAllTextRequestSmall`, `readAllTextRequestBig`) — the same gap as
+  `fetchGen` above; `new Request(url, { body: rs })` produces
+  `[object ReadableStream]` bytes. This also blocks `rs`, `ts`,
+  `rsRequest`, `tsRequest` and the suite's Content-Length assertions: even
+  before the missing `Content-Length` a `FixedLengthStream` or
+  `expectedLength` body should imply, the handler never sees real bytes.
+- [~] **`IdentityTransformStream` is built on the standard
+  `TransformStream`** rather than a native one-pending-read byte stream:
+  no BYOB reader on its readable (`finalReadOnInternalStreamReturnsBuffer`,
+  `captureSyncThrows`, `byobReaderDetachesBuffer`,
+  `readableStreamByobReaderConstructor`), no `readAtLeast()` extension
+  (`readAtLeastByobReader`), spec-queued concurrent reads instead of
+  rejecting the second (`concurrentReadsRejected`), a shared closed
+  promise that never rejects on reader release
+  (`closedPromiseUnderLockRelease`), and reader-cancel reasons are not
+  converted and propagated to the writer's pending write/close
+  (`cancelErrorTypePropagation`).
+- [~] **`Response` consumers ignore a cancelled body stream**
+  (`cancelStreamRejectsBodyConsume`, `cancelReaderResolvesClosedPromise`,
+  `byobReaderConstraints`): a non-streaming Response captures its bytes at
+  construction, so `response.text()` succeeds after `body.cancel()`, and
+  the captured-body stream is a default stream with no BYOB mode.
 
 The passing groups are still protected: the harness fails if a listed failure
 starts passing, so any regression trips the ledger.

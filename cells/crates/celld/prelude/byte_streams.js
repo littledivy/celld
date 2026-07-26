@@ -17,6 +17,8 @@
 const _brand = Symbol('ReadableByteStreamController');
 const INVALIDATED =
   'This ReadableStreamBYOBRequest has been invalidated.';
+const RELEASED =
+  'This ReadableStream reader has been released.';
 
 // Same shape streams.js returns from reads: shadow `then` so a user
 // override of Object.prototype.then cannot intercept the result.
@@ -483,7 +485,7 @@ class ByteDefaultReader extends ReadableStreamDefaultReader {
   read() {
     const s = this._s;
     if (s._reader !== this)
-      return Promise.reject(new TypeError('Reader released'));
+      return Promise.reject(new TypeError(RELEASED));
     s._disturbed = true;
     if (s._errored) return Promise.reject(s._error);
     const c = s._byteCtl;
@@ -529,7 +531,7 @@ class ReadableStreamBYOBReader {
 
   read(view, options) {
     if (this._released)
-      return Promise.reject(new TypeError('Reader released'));
+      return Promise.reject(new TypeError(RELEASED));
     if (!ArrayBuffer.isView(view) || view.byteLength === 0 ||
         view.buffer.byteLength === 0)
       return Promise.reject(new TypeError(
@@ -550,13 +552,13 @@ class ReadableStreamBYOBReader {
 
   cancel(reason) {
     if (this._released)
-      return Promise.reject(new TypeError('Reader released'));
+      return Promise.reject(new TypeError(RELEASED));
     return this._s._cancel(reason);
   }
 
   get closed() {
     if (this._released)
-      return Promise.reject(new TypeError('Reader released'));
+      return Promise.reject(new TypeError(RELEASED));
     return this._s._closedPromise;
   }
 
@@ -564,7 +566,7 @@ class ReadableStreamBYOBReader {
     if (this._released) return;
     const s = this._s;
     const c = s._byteCtl;
-    const err = new TypeError('Reader released');
+    const err = new TypeError(RELEASED);
     for (const d of c._pendingPullIntos)
       if (d.req) d.req.reject(err);
     c._pendingPullIntos = [];

@@ -147,21 +147,21 @@ class WritableStreamDefaultWriter {
   write(chunk) {
     if (this.#released)
       return Promise.reject(
-        new TypeError("Writer released"));
+        new TypeError("This WritableStream writer has been released."));
     return this.#stream._write(chunk);
   }
 
   close() {
     if (this.#released)
       return Promise.reject(
-        new TypeError("Writer released"));
+        new TypeError("This WritableStream writer has been released."));
     return this.#stream._close();
   }
 
   abort(reason) {
     if (this.#released)
       return Promise.reject(
-        new TypeError("Writer released"));
+        new TypeError("This WritableStream writer has been released."));
     return this.#stream._abort(reason);
   }
 
@@ -171,9 +171,15 @@ class WritableStreamDefaultWriter {
     // Spec §4.6.9: releasing rejects the writer's ready
     // and (still-pending) closed promises with a fresh
     // TypeError, even while an abort is in flight.
-    const err = new TypeError("Writer released");
+    const err = new TypeError(
+      "This WritableStream writer has been released.");
     this._rejectReady(err);
     this._rejectClosed(err);
+    // Workerd also rejects queued (not in-flight) writes
+    // with the same error; the chunks are dropped.
+    for (const entry of s._queue) entry.reject(err);
+    s._queue = [];
+    s._queueSize = 0;
     s._locked = false;
     s._writer = null;
     this.#released = true;

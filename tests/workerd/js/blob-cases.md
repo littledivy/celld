@@ -36,9 +36,15 @@ module so an isolate that never imports it pays nothing.
 
 ## Not implemented
 
-- [~] `test2` — fetches through `env.subrequest`. The harness runs suites with
-  no service bindings, so this needs binding support in the harness rather
-  than a runtime change.
+(none — all 5 groups pass)
+
+- [x] `test2` — previously blocked on the harness running suites with no
+  service bindings. The harness now mirrors the `.wd-test`'s `request-blob`
+  self-binding, which exposed three real gaps, all fixed:
+  `Request.prototype.blob()` and `Response.prototype.blob()` did not exist,
+  a `Blob` body was stringified to `[object Blob]` instead of contributing
+  its bytes, and a typed Blob body did not default the `Content-Type`
+  header (while a typeless one must not set it).
 
 ## Performance
 

@@ -13,7 +13,9 @@
 
 use super::{init_engine_for_tests, Worker};
 use crate::{asyncrt, storage};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, Once, OnceLock};
 
 static NEXT_SUITE: AtomicU64 = AtomicU64::new(1);
 
@@ -131,12 +133,149 @@ struct SuiteBindings {
     /// Durable Object classes the suite exports, and their `env` names.
     do_classes: Vec<String>,
     do_bindings: Vec<(String, String)>,
-    /// `[[services]]` as (binding, target script, entrypoint). Suites bind
-    /// themselves, so the target script is always the suite's own.
+    /// `[[services]]` as (binding, target script, entrypoint). A target of
+    /// `SUITE_SCRIPT` is the suite itself (in-isolate fast path); any other
+    /// script must appear in `workers` below.
     services: Vec<(String, String, Option<String>)>,
     /// (binding, id name) pairs the suite instantiates, so their databases can
     /// be opened before the groups run.
     do_instances: Vec<(String, String)>,
+    /// `json = "..."` bindings from the `.wd-test`, injected verbatim as JS
+    /// expressions onto the suite's `env`.
+    env_json: Vec<(String, String)>,
+    /// Worker scripts co-hosted alongside the suite, so `[[services]]` can
+    /// target scripts other than the suite's own. Each runs its own isolate
+    /// on its own thread; the process-wide service router dispatches to it
+    /// by script name.
+    workers: Vec<ExtraWorker>,
+}
+
+/// One co-hosted worker script, mirroring an additional `services` entry in
+/// the upstream `.wd-test`.
+struct ExtraWorker {
+    script: String,
+    source: String,
+    /// The co-hosted worker's own `[[services]]`, if any.
+    services: Vec<(String, String, Option<String>)>,
+}
+
+type HttpReply =
+    tokio::sync::oneshot::Sender<anyhow::Result<super::HttpResponse>>;
+type SvcRoutes = HashMap<String, std::sync::mpsc::Sender<SvcJob>>;
+
+/// A job for a co-hosted worker's thread. Reply senders are forwarded from
+/// the runtime's service-binding requests unchanged.
+enum SvcJob {
+    Fetch {
+        url: String,
+        method: String,
+        body: String,
+        headers: Vec<(String, String)>,
+        reply: HttpReply,
+    },
+    Rpc {
+        entrypoint: String,
+        method: String,
+        args: String,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<String>>,
+    },
+}
+
+static SVC_ROUTES: OnceLock<Mutex<SvcRoutes>> = OnceLock::new();
+static INSTALL_SVC_ROUTES: Once = Once::new();
+
+fn svc_routes() -> &'static Mutex<SvcRoutes> {
+    SVC_ROUTES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Install the process-wide service-binding router. Cross-script
+/// `env.NAME.fetch()` and entrypoint RPC arrive on the runtime's global
+/// channels (`__svc_call` / `__svc_rpc`); this routes them to co-hosted
+/// workers by script name. Caller-abandonment cancellation is not modelled —
+/// no vendored suite exercises it through this seam.
+fn install_svc_routes() {
+    INSTALL_SVC_ROUTES.call_once(|| {
+        let (sender, mut receiver) =
+            tokio::sync::mpsc::unbounded_channel::<super::SvcCallReq>();
+        super::set_svc_call_tx(sender);
+        std::thread::spawn(move || {
+            while let Some(request) = receiver.blocking_recv() {
+                let route =
+                    svc_routes().lock().unwrap().get(&request.script).cloned();
+                let Some(route) = route else {
+                    let _ = request.reply.send(Err(anyhow::anyhow!(
+                        "no co-hosted worker for script {}",
+                        request.script,
+                    )));
+                    continue;
+                };
+                let _ = route.send(SvcJob::Fetch {
+                    url: request.url,
+                    method: request.method,
+                    body: request.body,
+                    headers: request.headers,
+                    reply: request.reply,
+                });
+            }
+        });
+
+        let (sender, mut receiver) =
+            tokio::sync::mpsc::unbounded_channel::<super::SvcRpcReq>();
+        super::set_svc_rpc_tx(sender);
+        std::thread::spawn(move || {
+            while let Some(request) = receiver.blocking_recv() {
+                let route =
+                    svc_routes().lock().unwrap().get(&request.script).cloned();
+                let Some(route) = route else {
+                    let _ = request.reply.send(Err(anyhow::anyhow!(
+                        "no co-hosted worker for script {}",
+                        request.script,
+                    )));
+                    continue;
+                };
+                let _ = route.send(SvcJob::Rpc {
+                    entrypoint: request.entrypoint,
+                    method: request.method,
+                    args: request.args,
+                    reply: request.reply,
+                });
+            }
+        });
+    });
+}
+
+/// Host one co-hosted worker on its own thread. Dropping the returned sender
+/// ends the loop and drops the isolate on that thread.
+fn spawn_extra_worker(
+    config: std::sync::Arc<crate::js::WorkerConfig>,
+) -> std::sync::mpsc::Sender<SvcJob> {
+    let (sender, receiver) = std::sync::mpsc::channel::<SvcJob>();
+    std::thread::spawn(move || {
+        asyncrt::init();
+        let mut worker = Worker::load_config(config, &[])
+            .expect("load co-hosted suite worker");
+        for job in receiver {
+            match job {
+                SvcJob::Fetch { url, method, body, headers, reply } => {
+                    // An Err is a failed post-exit isolate reload; dropping
+                    // the loop drops later callers' reply channels, which
+                    // reject rather than hang.
+                    if worker
+                        .fetch_and_reply(&url, &method, &body, &headers, reply)
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                SvcJob::Rpc { entrypoint, method, args, reply } => {
+                    let _ = reply.send(worker.dispatch_entrypoint_rpc(
+                        &entrypoint, &method, &args,
+                    ));
+                }
+            }
+        }
+    });
+    sender
 }
 
 /// Load one vendored suite and run every exported group.
@@ -160,7 +299,37 @@ fn run_suite_with(
     storage::open(&scope, path.to_str().expect("temporary path is UTF-8"))
         .expect("open suite database");
 
-    let script = format!("{}\n{RUNNER}", hoist_default_export(source));
+    // Co-hosted workers first, so a service binding evaluated during the
+    // suite's module load already has a live target.
+    if !extra.workers.is_empty() {
+        install_svc_routes();
+        let mut routes = svc_routes().lock().unwrap();
+        for worker in &extra.workers {
+            let config = std::sync::Arc::new(
+                crate::js::WorkerConfig::new(
+                    worker.source.clone(),
+                    worker.script.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                    "test-node".to_string(),
+                    Vec::new(),
+                    false,
+                )
+                .with_services(worker.services.clone()),
+            );
+            routes.insert(worker.script.clone(), spawn_extra_worker(config));
+        }
+    }
+
+    let mut script = format!("{}\n{RUNNER}", hoist_default_export(source));
+    // `.wd-test` `json = "..."` bindings: the value is a JSON document, which
+    // is also a JS expression, so it is injected verbatim onto the env.
+    for (name, value) in &extra.env_json {
+        script.push_str(&format!("__cell.env[{name:?}] = {value};\n"));
+    }
     let mut do_classes = vec!["SuiteDO".to_string()];
     do_classes.extend(extra.do_classes.iter().cloned());
     let mut bindings = vec![("NS".to_string(), "SuiteDO".to_string())];
@@ -258,6 +427,14 @@ fn run_suite_with(
     }
 
     drop(worker);
+    if !extra.workers.is_empty() {
+        let mut routes = svc_routes().lock().unwrap();
+        for worker_ in &extra.workers {
+            // Dropping the sender ends the worker's thread, which drops its
+            // isolate there.
+            routes.remove(&worker_.script);
+        }
+    }
     if !extra.do_classes.is_empty() {
         let mut routes = super::private_runtime_tests::test_routes()
             .lock()
@@ -406,13 +583,21 @@ const SETTIMEOUT_KNOWN_FAILURES: &[&str] = &[];
 
 #[test]
 fn workerd_blob_suite_runs_through_raw_v8() {
-    let results = run_suite(include_str!("blob-test.js"));
+    // Mirrors blob-test.wd-test: `request-blob` bound to the suite itself,
+    // which unblocked `test2`.
+    let results = run_suite_with(
+        include_str!("blob-test.js"),
+        SuiteBindings {
+            services: vec![
+                ("request-blob".to_string(), SUITE_SCRIPT.to_string(), None),
+            ],
+            ..Default::default()
+        },
+    );
     check_suite(&results, BLOB_KNOWN_FAILURES);
 }
 
-/// `test2` fetches through `env.subrequest`; the harness runs suites with
-/// no service bindings. See `blob-cases.md`.
-const BLOB_KNOWN_FAILURES: &[&str] = &["test2"];
+const BLOB_KNOWN_FAILURES: &[&str] = &[];
 
 #[test]
 fn workerd_fetch_suite_runs_through_raw_v8() {
@@ -447,6 +632,128 @@ fn workerd_compression_streams_suite_runs_through_raw_v8() {
 }
 
 const COMPRESSION_STREAMS_KNOWN_FAILURES: &[&str] = &[];
+
+/// The multi-worker seam itself: a suite whose `[[services]]` targets a
+/// script other than its own, co-hosted by the harness. Not a vendored
+/// upstream suite — Workerd's suites at the pinned commit all bind
+/// themselves — but the seam the next cross-script suite will need, proven
+/// against the real `__svc_call` path rather than the in-isolate fast path.
+#[test]
+fn cross_script_service_binding_reaches_cohosted_worker() {
+    let suite = r#"
+      import { strictEqual } from 'node:assert';
+      export const crossScript = {
+        async test(ctrl, env) {
+          const res = await env.HELPER.fetch('http://helper/echo', {
+            method: 'POST',
+            body: 'marco',
+          });
+          strictEqual(res.status, 200);
+          strictEqual(res.headers.get('x-helper'), 'yes');
+          strictEqual(await res.text(), 'polo:marco');
+        },
+      };
+    "#;
+    let helper = r#"
+      export default {
+        async fetch(request) {
+          return new Response('polo:' + await request.text(), {
+            headers: { 'x-helper': 'yes' },
+          });
+        },
+      };
+    "#;
+    let results = run_suite_with(
+        suite,
+        SuiteBindings {
+            services: vec![
+                ("HELPER".to_string(), "suite-helper-script".to_string(), None),
+            ],
+            workers: vec![ExtraWorker {
+                script: "suite-helper-script".to_string(),
+                source: helper.to_string(),
+                services: Vec::new(),
+            }],
+            ..Default::default()
+        },
+    );
+    check_suite(&results, &[]);
+}
+
+#[test]
+fn workerd_streams_suite_runs_through_raw_v8() {
+    // Mirrors streams-test.wd-test: `subrequest` bound to the suite itself,
+    // whose default fetch handler serves the chunked fixture and echoes
+    // request bodies.
+    let results = run_suite_with(
+        include_str!("streams-test.js"),
+        SuiteBindings {
+            services: vec![
+                ("subrequest".to_string(), SUITE_SCRIPT.to_string(), None),
+            ],
+            ..Default::default()
+        },
+    );
+    check_suite(&results, STREAMS_KNOWN_FAILURES);
+}
+
+/// 52 groups, 35 passing. Diagnoses in `streams-cases.md` (the
+/// streams-test.js section). Clusters: Request bodies built from a
+/// ReadableStream are stringified (also blocks the Content-Length groups,
+/// whose handler-side assertion never sees real bytes);
+/// `IdentityTransformStream` is built on the standard `TransformStream`
+/// rather than a native one-pending-read byte stream (no BYOB reader, no
+/// readAtLeast, spec-queued concurrent reads, no reader-release closed
+/// rejection, no cancel-reason conversion to the writer); and `Response`
+/// consumers ignore a cancelled body stream because the bytes were
+/// captured at construction.
+const STREAMS_KNOWN_FAILURES: &[&str] = &[
+    "byobReaderConstraints",
+    "byobReaderDetachesBuffer",
+    "cancelErrorTypePropagation",
+    "cancelReaderResolvesClosedPromise",
+    "cancelStreamRejectsBodyConsume",
+    "captureSyncThrows",
+    "closedPromiseUnderLockRelease",
+    "concurrentReadsRejected",
+    "finalReadOnInternalStreamReturnsBuffer",
+    "readAllTextRequestBig",
+    "readAllTextRequestSmall",
+    "readAtLeastByobReader",
+    "readableStreamByobReaderConstructor",
+    "rs",
+    "rsRequest",
+    "ts",
+    "tsRequest",
+];
+
+#[test]
+fn workerd_http_suite_runs_through_raw_v8() {
+    // Mirrors http-test.wd-test's first service: SERVICE bound to the suite
+    // itself, CACHE_ENABLED a json binding of false. The upstream's second
+    // service re-runs the same script under the `cache_option_enabled`
+    // compat flag, which Cells does not implement; see `http-cases.md`.
+    let results = run_suite_with(
+        include_str!("http-test.js"),
+        SuiteBindings {
+            services: vec![
+                ("SERVICE".to_string(), SUITE_SCRIPT.to_string(), None),
+            ],
+            env_json: vec![
+                ("CACHE_ENABLED".to_string(), "false".to_string()),
+            ],
+            ..Default::default()
+        },
+    );
+    check_suite(&results, HTTP_KNOWN_FAILURES);
+}
+
+/// 3 groups, 1 passing (`cacheMode`, after implementing Workerd's
+/// cache-disabled Request validation). `__defaultSuite` needs stream
+/// Request bodies with a computed Content-Length plus `scheduled()` on a
+/// service binding; `test` needs Workerd's exact `util.inspect` output for
+/// platform objects. See `http-cases.md`.
+const HTTP_KNOWN_FAILURES: &[&str] = &["__defaultSuite", "test"];
 
 #[test]
 fn workerd_streams_js_suite_runs_through_raw_v8() {
@@ -485,6 +792,7 @@ fn workerd_request_signal_suite_runs_through_raw_v8() {
             do_instances: vec![
                 ("AbortTracker".to_string(), "AbortTracker".to_string()),
             ],
+            ..Default::default()
         },
     );
     check_suite(&results, REQUEST_SIGNAL_KNOWN_FAILURES);

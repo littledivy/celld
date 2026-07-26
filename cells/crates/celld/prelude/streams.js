@@ -20,6 +20,9 @@ function _readResult(value, done) {
 // Brand-check sentinel for internal construction.
 const _rsc_brand = Symbol("ReadableStreamController");
 
+const RELEASED =
+  "This ReadableStream reader has been released.";
+
 class ReadableStreamDefaultController {
   #stream;
   #closeRequested = false;
@@ -119,7 +122,7 @@ class ReadableStreamDefaultReader {
   read() {
     if (this.#released)
       return Promise.reject(
-        new TypeError("Reader released"));
+        new TypeError(RELEASED));
     const s = this.#stream;
     s._disturbed = true;
     if (s._errored)
@@ -155,7 +158,7 @@ class ReadableStreamDefaultReader {
       const s = this.#stream;
       // Reject pending read requests per spec.
       for (const r of s._readRequests)
-        r.reject(new TypeError("Reader released"));
+        r.reject(new TypeError(RELEASED));
       s._readRequests = [];
       s._locked = false;
       s._reader = null;
@@ -166,14 +169,14 @@ class ReadableStreamDefaultReader {
   get closed() {
     if (this.#released)
       return Promise.reject(
-        new TypeError("Reader released"));
+        new TypeError(RELEASED));
     return this.#stream._closedPromise;
   }
 
   cancel(reason) {
     if (this.#released)
       return Promise.reject(
-        new TypeError("Reader released"));
+        new TypeError(RELEASED));
     return this.#stream._cancel(reason);
   }
 }
