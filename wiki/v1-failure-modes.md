@@ -196,11 +196,10 @@ were the easy cases; the hard ones are unreachable this way.
 | 5 | lock-as-actor owning resources → deadlocks | **ours to repeat**; sans-IO is the discipline that prevents it           |
 | 6 | bugs found via CI flakiness                | **unchanged** unless DST actually ships                                  |
 
-**All six are now addressed** (2026-07-23). **Three of six are structural wins**
-— they are properties of "the bucket records ownership" rather than things we
-must get right repeatedly. **Two are disciplines** that the design names but
-that no architecture enforces. **One, clock skew, is a genuine open risk** with
-no test yet.
+**Superseded 2026-07-25** — see "Recurrence check" below. Three of six are
+structural wins and have not recurred. Two are disciplines that no
+architecture enforces, and both recurred. Class 6 recurred in a stronger
+form than v1's. A seventh class, which v1 could not have had, now exists.
 
 The 89-commit churn on `distributed_lock.rs` is the strongest available evidence
 for the v2 thesis: that file existed because ownership was _computed and
@@ -218,4 +217,109 @@ reading of `old-v1/src/distributed_lock.rs` (2,175 lines) and
 [`p0/P0C-FENCING.md`](p0/P0C-FENCING.md) and
 [`p0/P0D-PROTOCOL.md`](p0/P0D-PROTOCOL.md).
 
+---
 
+## Recurrence check, 2026-07-25
+
+Prompted by a day of audits ([audit-2026-07-25](audit-2026-07-25.md),
+[test-vacuity-2026-07-25](test-vacuity-2026-07-25.md)). Scored honestly:
+**three of the six are recurring, and two of those were marked fixed.**
+
+### Class 1 recurred twice — the pattern, not the mechanism
+
+Class 1 is scored "structurally impossible." That is true of the
+mechanism it was written about: cell-ownership takeover is one
+`PUT if_match`, and there is no window. It is **not** true of the
+pattern, which is *a multi-step write where correctness requires one
+atomic step*. This page's own sentence applies verbatim to both
+recurrences: "the bug is not in the logic, it is in the gap between
+reading and acting."
+
+- **CMCP installation claims.** Consumption ran
+  `INSERT ... ON CONFLICT(id) DO UPDATE SET fleet_id = ...` with no
+  predicate — an unconditional write to a row the writer had never
+  established it owned. v1's step 3 was an unconditional `DELETE`. Same
+  bug, different language, 2026. The fix was to add the comparison:
+  `WHERE instances.fleet_id = excluded.fleet_id` — i.e. to make it a
+  compare-and-swap, which is what class 1 said to do.
+- **Alarm arm vs wake entry.** The alarm commits to durable truth; the
+  entry that makes it *discoverable* is written later, by a sweep, over
+  resident cells only. Two writes that must both land, with a window
+  between them, and death in the window loses the property permanently.
+  The design decision recorded in [alarms](alarms.md) — "entries commit
+  with truth replication" — is exactly the instruction to collapse them;
+  the implementation did not.
+
+### Class 5 is recurring, mildly
+
+"The thing that decides ownership must not also own the process." Two
+live violations, neither a deadlock:
+
+- A cell whose thread dies during `storage::open` keeps its committed
+  lease permit and its `owned_cells` increment. A **dead resource pins
+  the coordination state** — a lazy node lease renews indefinitely for a
+  cell that does not exist, and the sweep never evicts it because
+  `idle_secs` returns `unwrap_or(0)`.
+- `acquire_cell` conflating every S3 error with a lost CAS made
+  `ensure_cell` resolve the owner as *itself* and POST to itself,
+  re-entering `acquire_cell` — the coordination path calling into the
+  serving path, unbounded. Fixed.
+
+### Class 6 recurred in a stronger form than v1's
+
+Scored "unchanged unless DST actually ships." DST shipped — and then:
+
+- the simulator's `main()` returned normally on violations, so nothing it
+  found could fail the build; and
+- when it was finally wired to the gate, it was checking a model that
+  diverged from the runtime.
+
+v1 found concurrency bugs by watching CI fail intermittently: the slowest
+and least reliable oracle available, but a **real** one. v2 built a fast,
+reliable oracle and did not connect it, then connected it to a fiction.
+The failure mode is no longer "found late by flakiness" — it is "not
+found at all, and reported as verified." That is worse per unit of
+confidence, which is the currency this project trades in.
+
+### Class 7 — the oracle can diverge from the system (new)
+
+v1 could not have this failure: its oracle was a real cluster. v2's
+method — sans-IO model plus deterministic simulation — creates it, and
+two instances surfaced the same day:
+
+- the model deleted wake entries on restore; the runtime never did, which
+  hid a permanent entry leak;
+- the model renews a per-cell lease; the runtime writes `own.json` once
+  and never renews it, so the model's `seen_lease` staleness rule would
+  be **catastrophic** if ported literally — every long-held cell would
+  become stealable.
+
+Mitigation is not more simulation. It is periodically diffing the model
+against the code it claims to model, and treating any divergence as a
+defect in one or the other. Both instances above were found by reading
+them side by side.
+
+### What has genuinely improved
+
+v1 spent **89 commits across 45% of its history** on `distributed_lock.rs`
+and never structurally fixed class 1. Today's two class-1 recurrences
+were found and fixed in a day — by reading and mutation testing, not by
+watching CI. The species of mistake is unchanged; the cost of detection
+fell by orders of magnitude.
+
+The caveat that keeps this from being reassuring: the immune system was
+not running. The gate had never gated, so "found in a day" describes an
+event, not yet a property of the system. It becomes a property when the
+gates that now exist have caught something no human went looking for.
+
+### Scorecard, corrected
+
+| # | v1 failure class | 2026-07-25 status |
+| - | ---------------- | ----------------- |
+| 1 | delete-then-create takeover window | mechanism impossible; **pattern recurred twice** |
+| 2 | dual TTL as correctness | still reduced; skew now tested, and the first test was wrong |
+| 3 | consistent-hash relocation | deleted, no recurrence |
+| 4 | cluster membership convergence | deleted, no recurrence |
+| 5 | coordination owning resources | **recurring** — dead cell pins lease; self-proxy loop |
+| 6 | failures invisible | **recurred, stronger** — the oracle could not fail |
+| 7 | oracle diverges from the system | **new**, two instances |

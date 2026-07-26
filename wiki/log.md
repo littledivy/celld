@@ -3657,3 +3657,23 @@
   and workerd_api_rtti_durable_object_id_surface_is_exposed in
   actor_sqlite_runtime.rs. Conformance green: 230 passed, clippy
   clean, runtime mode matrix passed.
+- 2026-07-25 (Recurrence check) ry: "are any of these recurring? i'm a
+  little disturbed by these new findings". Scored the day's findings
+  against v1-failure-modes.md. Three of six recur, two of them scored
+  fixed. Class 1 is impossible only for the mechanism it was written
+  about (cell takeover is one CAS) — the PATTERN recurred twice: the
+  CMCP's unconditional ON CONFLICT DO UPDATE is v1's unconditional
+  DELETE in TypeScript, and the alarm arm/entry pair is two writes where
+  the design says one. Class 5 recurs mildly: a dead cell thread pins the
+  node lease, and acquire_cell's error conflation had coordination
+  POSTing to itself. Class 6 recurred in a STRONGER form than v1's —
+  v1's oracle was flaky but real; ours could not fail at all, then
+  checked a fiction. Added class 7, which v1 could not have had: the
+  oracle diverging from the system (wake entries, and the seen_lease rule
+  that would be catastrophic if ported literally). Classes 2-4 clean. The
+  page's "All six are now addressed" line was false and is corrected.
+  Counterweight recorded honestly: v1 spent 89 commits on
+  distributed_lock.rs and never fixed class 1; today's recurrences were
+  found and fixed in a day. The species of mistake is the same, the cost
+  of detection is orders of magnitude lower — but the immune system was
+  not running until today, so that is an event, not yet a property.
