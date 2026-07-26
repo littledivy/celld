@@ -47,3 +47,10 @@ celld --features private-tests`.
 Namespace RPC (get(id).method()) through an exports-derived namespace uses the
 same routing as [`actor-stub-test`](../js/) — see its cases. DurableObjectId
 opacity/stability is also covered by the `actor-id-impl` cpp-port.
+
+`ctx.exports` (asserted by js-rpc-test's `sendServiceStubOverRpc`, see
+[`js-rpc-cases.md`](js-rpc-cases.md)) is a *separate* surface: it serves
+loopback service stubs for entrypoint exports (callable with
+`{ props }`), while the importable `exports` here deliberately keeps
+plain exports by value — the suite runner and this ledger depend on
+that. Workerd serves stubs on both; unify only with a ledger update.

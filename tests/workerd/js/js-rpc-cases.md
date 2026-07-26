@@ -14,16 +14,18 @@ the runner constructs it), `MyActor`/`ActorNoExtends` are DO namespaces
 routed reentrantly, `twelve` is a json binding. Named `idFromName` actors
 get pre-opened databases; `newUniqueId()` actors cannot be pre-opened.
 
-## Passing (18/29)
+## Passing (21/29)
 
 `actorWithoutExtendsRejectsRpc`, `basicServiceBinding`, `canUseGetPutDelete`,
-`defaultExportClass`, `extendingEntrypointClasses`, `logging`,
-`loopbackJsRpcTarget`, `namedActorBinding`, `promisePipelining`,
-`promisePipeliningProxy`, `proxiedRpcTarget`, `receiveStubOverRpc`,
-`sendStubOverRpc`, `stubDepthLimitTest`, `testAsyncStackTrace`,
-`testConstructEntrypoint`, `testExceptionProperties`, `waitUntilWorks`.
+`crossContextSharingDoesntWork`, `defaultExportClass`,
+`extendingEntrypointClasses`, `logging`, `loopbackJsRpcTarget`,
+`namedActorBinding`, `promisePipelining`, `promisePipeliningProxy`,
+`proxiedRpcTarget`, `receiveStubOverRpc`, `sendServiceStubOverRpc`,
+`sendStubOverRpc`, `serializeRpcPromiseOrProprety`, `stubDepthLimitTest`,
+`testAsyncStackTrace`, `testConstructEntrypoint`,
+`testExceptionProperties`, `waitUntilWorks`.
 
-## Known failures (11/29), by missing capability
+## Known failures (8/29), by missing capability
 
 Streams / host types over RPC:
 
@@ -49,24 +51,21 @@ Execution-context semantics:
 - [ ] `disposal` — five of six sections pass (return/param/dup disposal,
   `Symbol.dispose` trees, prompt plain-object teardown); fails at
   `ctx.abort()` on a `WorkerEntrypoint` and abort-driven disposal of
-  leaked stubs — Cells has no per-call I/O context to tear down.
-- [ ] `crossContextSharingDoesntWork` — same root: no I/O-context
-  confinement, so sharing stubs across requests succeeds where Workerd
-  deliberately fails; also needs awaitable properties on service stubs.
+  leaked stubs — request contexts exist now (they confine stubs and
+  pipeline nodes) but are not yet abortable, and hold no stub registry
+  to tear down.
 
 Entrypoint property surface:
 
-- [ ] `namedServiceBinding` — awaitable properties on entrypoint stubs (a
-  property-get wire op), `getRpcMethodForTestOnly`, hung-call detection
-  (Workerd's PendingEvent cancellation), and Workerd's serialization
-  rejections for non-RpcTarget class instances and null-prototype objects
-  (V8 clones both as plain objects).
-- [ ] `sendServiceStubOverRpc` — `ctx.exports` / `ctx.props` (service
-  stubs carrying per-instance props).
-- [ ] `serializeRpcPromiseOrProprety` — direct returns and nested
-  rejection of `RpcPromise`/`RpcProperty` match Workerd; remote-nested
-  property semantics differ (ours resolve where Workerd rejects with
-  "does not implement").
+- [ ] `namedServiceBinding` — the whole awaitable-property /
+  pipelined-path surface passes (property-GET wire op,
+  `getRpcMethodForTestOnly`, reserved-method and env/ctx-hiding
+  errors); fails at Workerd's serialization rejections for
+  non-RpcTarget class instances and null-prototype objects — V8 clones
+  both silently as plain objects, and catching them needs a value walk
+  the plain-data fast path deliberately avoids. Also still missing:
+  hung-call detection for `neverReturn` (Workerd's PendingEvent
+  cancellation), unreached behind the serialization asserts.
 
 ## Implementation notes
 
@@ -94,9 +93,31 @@ Entrypoint property surface:
   the dup.
 - Pipelining: calls return `RpcPromise` proxies and property access
   returns `RpcProperty` nodes (callable and awaitable), capped at
-  Workerd's depth 5120 with its "too deep" TypeError. Awaiting a stub
-  member clones its value through the envelope; getters on lifted objects
-  can run twice (clone attempt, then lift walk).
+  Workerd's depth 5120 with its "too deep" TypeError. A node carries a
+  *path* resolved at the far end in one op (`__rpcWalk`), so
+  intermediates obey Workerd's receiver rules: only plain data,
+  functions, RpcTargets, and stubs may be walked through; a hop landing
+  on an `RpcPromise`/`RpcProperty` or a class instance rejects with
+  "does not implement", and a non-function final callee names the whole
+  path (`"a.b" is not a function.`). Getters on lifted objects can run
+  twice (clone attempt, then lift walk).
+- Entrypoint stubs: bare property access is a property-GET wire op
+  (same-isolate transport; cross-script gets stay unsupported), with
+  Workerd's entrypoint visibility (prototype accessors only, own state
+  and `Object.prototype` hidden, reserved names refused) and
+  `getRpcMethodForTestOnly`. A property path rooted directly at a
+  service binding is context-free and starts a fresh session per await.
+- `ctx.exports` / `ctx.props`: every event ctx lazily exposes loopback
+  service stubs for the worker's own entrypoints (plus DO namespaces);
+  calling a stub (`ctx.exports.Name({ props })`) returns a stub whose
+  per-stub instance is constructed with `ctx.props`. Loopback stubs
+  cross the envelope as `__celld$svc` markers (name + props).
+- Request-context confinement: each dispatched event enters an
+  async-context frame (the CPED the ALS rides) carrying a context id.
+  Serializing another request's stub fails with Workerd's
+  cross-context error (`I/O type: Client`); awaiting a foreign
+  property node fails with `Pipeline`; calling through a foreign node
+  fails with `JsRpcPromise`.
 - Entrypoint dispatch runs its synchronous part inside its own event so
   `ctx.waitUntil` and the imported `waitUntil` have a target; the event
   pops before the first await (the event stack is strictly LIFO — holding
@@ -106,5 +127,6 @@ Entrypoint property surface:
 - Non-class (object) entrypoints dispatch as `fn(arg, env, ctx)` with
   Workerd's verbatim arity errors; plain-object exports register in
   `__cell.objectEntrypoints`.
-- Reserved marker keys inside RPC payloads: `__celld$stub`, `__celld$do`,
-  `__celld$disp` (and `__celldRpcTarget` on RpcTarget instances).
+- Reserved marker keys inside RPC payloads: `__celld$stub`,
+  `__celld$svc`, `__celld$do`, `__celld$disp` (and `__celldRpcTarget`
+  on RpcTarget instances).

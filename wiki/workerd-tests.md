@@ -327,15 +327,18 @@ small companion/tail modules used exclusively by that suite.
   restoration, redirection, disposal, and failure behavior for RPC stubs and
   DO facets stored in Durable Object storage.
 - [~] `src/workerd/api/tests/js-rpc-test.{wd-test,js}` — broad JS RPC
-  behavior. Vendored verbatim; 18/29 groups pass through the raw-V8 harness:
+  behavior. Vendored verbatim; 21/29 groups pass through the raw-V8 harness:
   entrypoint and DO RPC (class and non-class), error-object fidelity
   (`.remote`, custom props, local stacks), RpcTarget/function stubs over
   same-isolate transports with transfer/dup/dispose semantics, promise
-  pipelining with Workerd's depth cap, and `waitUntil`. The 11 known
-  failures group into streams/host types over RPC, cross-isolate stubs,
-  I/O-context semantics (`ctx.abort`, cross-request confinement), and the
-  entrypoint property surface (`ctx.exports`/`ctx.props`, awaitable
-  properties). See
+  pipelining with receiver-side path resolution and Workerd's depth cap,
+  awaitable entrypoint properties (a property-GET wire op),
+  `ctx.exports`/`ctx.props` loopback service stubs, cross-request
+  I/O-context confinement (Workerd's exact errors), and `waitUntil`. The
+  8 known failures group into streams/host types over RPC, cross-isolate
+  stubs, `ctx.abort`, and Workerd's serialization rejections for class
+  instances/null-prototype objects (needs a value walk the plain-data
+  fast path avoids). See
   [`../tests/workerd/js/js-rpc-cases.md`](../tests/workerd/js/js-rpc-cases.md).
 - [ ] `src/workerd/api/tests/js-rpc-socket-test.wd-test` with
   `js-rpc-test.js` — run the same JS RPC surface across real socket
@@ -551,21 +554,41 @@ Runtime gaps these ports found, in rough value order:
   the op registrations (A/B within band).
 - [ ] **`urlConstructorTests`** — gates on the Rust `url` crate dropping the
   host from a file URL with a Windows drive letter. Cases behind it unknown.
-- [ ] **RPC extensions beyond plain data** — error-object fidelity and
-  same-isolate `RpcTarget`/function stubs landed (below); js-rpc-test is
-  vendored at 18/29. What remains, per the js-rpc ledger: stubs across
-  isolate/node boundaries (a stub table only resolves in its origin
-  isolate; the wire needs stub ids plus a reverse-call channel), streams
-  over RPC, `Headers`/`Request`/`Response`/`Blob` values, `ctx.exports`/
-  `ctx.props` service stubs, awaitable properties on entrypoint stubs (a
-  property-get wire op), per-call I/O-context semantics (`ctx.abort`,
-  cross-request confinement, hung-call cancellation), and Workerd's
-  rejection of non-RpcTarget class instances (V8 clones them to plain
-  objects). js-rpc-socket-test stays unported until stubs cross the wire.
+- [ ] **RPC extensions beyond plain data** — error-object fidelity,
+  same-isolate `RpcTarget`/function stubs, awaitable entrypoint
+  properties (a property-GET wire op with receiver-side path
+  resolution), `ctx.exports`/`ctx.props` loopback service stubs, and
+  cross-request I/O-context confinement all landed (below); js-rpc-test
+  is vendored at 21/29. What remains, per the js-rpc ledger: stubs
+  across isolate/node boundaries (a stub table only resolves in its
+  origin isolate; the wire needs stub ids plus a reverse-call channel),
+  streams over RPC, `Headers`/`Request`/`Response`/`Blob` values,
+  `ctx.abort` + hung-call cancellation (contexts exist but are not yet
+  abortable), and Workerd's rejection of non-RpcTarget class instances
+  and null-prototype objects (V8 clones both to plain objects; catching
+  them needs a value walk the plain-data fast path avoids).
+  js-rpc-socket-test stays unported until stubs cross the wire.
 
 
 Landed since this list was written:
 
+- [x] **Entrypoint property GETs, `ctx.exports`/`ctx.props`, request
+  contexts** (js-rpc-test 21/29) — pipeline nodes now carry a *path*
+  resolved at the far end in one op, so bare property access on
+  entrypoint stubs is awaitable (a property-GET wire op with Workerd's
+  entrypoint visibility, reserved-name errors, dotted-path "is not a
+  function" messages, and `getRpcMethodForTestOnly`), and intermediate
+  hops obey Workerd's receiver rules (an `RpcPromise`/`RpcProperty` or
+  class-instance hop rejects with "does not implement"). Every event
+  ctx lazily exposes `ctx.exports` loopback service stubs
+  (`ctx.exports.Name({ props })` constructs per-stub instances seeing
+  `ctx.props`; stubs cross the envelope as `__celld$svc` markers), and
+  each dispatched event enters an async-context frame (the CPED the ALS
+  rides) whose context id confines stubs and pipeline nodes with
+  Workerd's exact cross-context errors (`Client`/`Pipeline`/
+  `JsRpcPromise` I/O types). Promoted `namedServiceBinding`'s whole
+  property surface plus `sendServiceStubOverRpc`,
+  `serializeRpcPromiseOrProprety`, and `crossContextSharingDoesntWork`.
 - [x] **RPC error fidelity + same-isolate stubs** (js-rpc-test 18/29) —
   the RPC envelope grew a one-byte tag: plain clones stay untouched (the
   common case pays a single byte-compare), a `0x00` frame carries

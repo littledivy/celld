@@ -1191,19 +1191,16 @@ fn workerd_js_rpc_suite_runs_through_raw_v8() {
     check_suite(&results, JS_RPC_KNOWN_FAILURES);
 }
 
-/// 18/29 groups pass. Capability-grouped ledger with one line per failure
+/// 21/29 groups pass. Capability-grouped ledger with one line per failure
 /// in `js-rpc-cases.md`.
 const JS_RPC_KNOWN_FAILURES: &[&str] = &[
     "connectBinding",
-    "crossContextSharingDoesntWork",
     "disposal",
     "eOrderTest",
     "namedServiceBinding",
     "portAbortCall",
-    "sendServiceStubOverRpc",
     "serializeBlob",
     "serializeHttpTypes",
-    "serializeRpcPromiseOrProprety",
     "streams",
 ];
 

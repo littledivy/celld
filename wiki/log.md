@@ -4072,3 +4072,39 @@
   DataCloneError), Object.keys(stub) stays [id, name] via a
   non-enumerable brand, and the entrypoint unknown-method error is now
   Workerd's canonical receiver message. 250 crate tests green.
+- 2026-07-26 (RPC extensions: property GETs, ctx.exports/ctx.props,
+  request contexts) ry-agent: js-rpc-test 18/29 -> 21/29. Pipeline
+  nodes rebuilt around receiver-side path resolution: a node carries a
+  path resolved in one op (`__rpcWalk`), so bare property access on
+  entrypoint stubs is a first-class property-GET wire op (awaitable,
+  callable, pipelined) with Workerd's entrypoint visibility (prototype
+  accessors only; own state, env/ctx, Object.prototype hidden;
+  reserved names refused verbatim), dotted-path "is not a function"
+  errors, and `getRpcMethodForTestOnly`. Intermediate hops obey
+  Workerd's receiver rules — a hop landing on an RpcPromise/
+  RpcProperty or class instance rejects "does not implement"; a stub
+  hop delegates the rest of the path to its target in the target's
+  context — which fixed serializeRpcPromiseOrProprety's remote-nested
+  divergence for free. ctx.exports: every event ctx lazily exposes
+  loopback service stubs for the worker's own entrypoints (built once
+  per isolate, on first access); `ctx.exports.Name({props})` returns a
+  stub whose per-stub instance is constructed with ctx.props, and
+  loopback stubs cross the envelope as `__celld$svc` markers (name +
+  props ride the lifted clone). Request-context confinement: each
+  dispatched event enters an async-context frame (the same CPED the
+  ALS rides, so it survives awaits) carrying a context id; serializing
+  a foreign stub throws Workerd's cross-context error (I/O type:
+  Client), awaiting a foreign property node Pipeline, calling through
+  a foreign node JsRpcPromise; property paths rooted directly at a
+  service binding stay context-free (fresh session per await), exactly
+  Workerd's carve-outs. Promoted sendServiceStubOverRpc,
+  serializeRpcPromiseOrProprety, crossContextSharingDoesntWork;
+  namedServiceBinding stays ledgered on one honest gap — Workerd
+  rejects non-RpcTarget class instances and null-prototype objects
+  from serialization, V8 clones both silently, and catching them needs
+  a value walk the plain-data fast path deliberately avoids (hung-call
+  detection sits unreached behind those asserts). Dispatch-path cost:
+  one Map clone + two CPED ops per dispatched event (frames cloned so
+  user ALS stores still flow), two extra ctx properties per event; the
+  plain-data envelope and its no-walk guarantee are untouched. 250
+  crate tests green.

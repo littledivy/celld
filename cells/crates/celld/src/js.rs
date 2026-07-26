@@ -6172,7 +6172,9 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             const ctx = __beginEvent();
             try {
               return __wrapServiceResponse(
-                await __cell.selfFetch(req, __cell.env, ctx), req.url);
+                await __ctxRun(undefined,
+                  () => __cell.selfFetch(req, __cell.env, ctx)),
+                req.url);
             } finally {
               __cell.svcDepth--;
               __endEvent();
@@ -6224,30 +6226,27 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         },
         };
         if (entrypoint === null) return target;
-        // With `entrypoint = "Name"`, any property other than fetch is an RPC
-        // method on that class. A Proxy avoids materialising method wrappers
-        // for a surface we cannot enumerate ahead of time. Same-script
-        // dispatch stays in this isolate, so stub-able values may cross.
-        const local = script === __cell.script;
+        // With `entrypoint = "Name"`, any property other than fetch is an
+        // awaitable/callable pipeline node rooted at that class: awaiting
+        // resolves the property remotely (a property-GET wire op), calling
+        // invokes it, and deeper access extends the path, resolved on the
+        // receiver side in one op. Same-script dispatch stays in this
+        // isolate, so stub-able values may cross. A property path rooted
+        // directly at the binding is context-free (ctx null): awaiting it
+        // starts a fresh session, as in Workerd.
+        const session =
+          __entrypointSession(entrypoint, script === __cell.script, script);
         return new Proxy(target, {
           getPrototypeOf: () => __cf.ServiceStub.prototype,
           get: (base, prop) => {
           if (prop === "then") return undefined; // a stub is not a thenable
           if (Reflect.has(base, prop)) return Reflect.get(base, prop);
           if (typeof prop !== "string") return undefined;
-          // Calls return pipeline nodes, so pipelined property access and
-          // chained calls work before the promise settles.
-          return (...args) => {
-            const call = (async () => {
-              const argsSc = __rpcOut(args, local);
-              if (local)
-                return __rpcDes(await __dispatchEntrypointRpc(
-                  entrypoint, prop, argsSc, true));
-              return __rpcDes(
-                await __svc_rpc(script, entrypoint, prop, argsSc));
-            })();
-            return __pipeNode(() => call, null, __cf.RpcPromise, 1);
-          };
+          // Workerd's test hook: the named method as a callable handle,
+          // resolved — and refused — on the receiver side.
+          if (prop === "getRpcMethodForTestOnly")
+            return (name) => __makeNode(session, [String(name)], null);
+          return __makeNode(session, [prop], null);
         }});
       };
       // RPC marshalling: V8 structured clone (Workerd js-rpc semantics), so
@@ -6269,6 +6268,41 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         out.set(sc, 1);
         return out;
       };
+      // ---- request-context confinement -------------------------------
+      // Workerd ties I/O objects to the IoContext of the event that made
+      // them. Cells' equivalent: each dispatched event enters an
+      // async-context frame (the same CPED the ALS rides, so it survives
+      // awaits) carrying a context id. Stubs remember their owning
+      // context and refuse to serialize elsewhere; pipeline nodes refuse
+      // foreign awaits and calls — each with Workerd's exact error.
+      let __nextCtxId = 1;
+      const __ctxKey = Symbol("celld.ctx");
+      const __ctxNow = () => {
+        const frame = __als_get();
+        return frame === undefined ? undefined : frame.get(__ctxKey);
+      };
+      // Run `fn` under context `id` (undefined = a fresh one). An async
+      // fn started inside keeps the frame across its awaits. The prior
+      // frame is cloned so user AsyncLocalStorage stores still flow into
+      // same-isolate callees, as they did before contexts existed.
+      const __ctxRun = (id, fn) => {
+        const prior = __als_get();
+        const frame = new Map(prior);
+        frame.set(__ctxKey, id ?? __nextCtxId++);
+        __als_set(frame);
+        try {
+          return fn();
+        } finally {
+          __als_set(prior);
+        }
+      };
+      const __ctxError = (kind) => new Error(
+        "Cannot perform I/O on behalf of a different request. I/O " +
+        "objects (such as streams, request/response bodies, and others) " +
+        "created in the context of one request handler cannot be " +
+        "accessed from a different request's handler. This is a " +
+        "limitation of Cloudflare Workers which allows us to improve " +
+        "overall performance. (I/O type: " + kind + ")");
       // ---- same-process RPC stubs ------------------------------------
       // A stub entry owns a local target; `refs` counts live handles
       // across dup()s. When the last handle is disposed the target's own
@@ -6276,12 +6310,16 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       // Stubs cross same-isolate transports only (the DO owned fast path
       // and same-script entrypoint RPC); a marker revived elsewhere fails
       // loudly on use instead of aliasing an unrelated local entry.
+      // `ctx` records the owning request context: the entry's for
+      // running its target, the handle's for the serialize-elsewhere
+      // check.
       const __stubEntries = new Map();
       const __stubMeta = new WeakMap();
       let __nextStubId = 1;
       const __stubIsolate = Math.random().toString(36).slice(2);
       const __newEntry = (target) => {
-        const entry = { id: __nextStubId++, target, refs: 1 };
+        const entry =
+          { id: __nextStubId++, target, refs: 1, ctx: __ctxNow() };
         __stubEntries.set(entry.id, entry);
         return entry;
       };
@@ -6330,6 +6368,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       const __stubLift = (value) => {
         let lifted = false;
         const seen = new Map();
+        const ctx = __ctxNow();
         const lift = (v) => {
           if (v === null ||
               (typeof v !== "object" && typeof v !== "function")) return v;
@@ -6339,9 +6378,22 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           if (meta) {
             lifted = true;
             if (meta.disposed) throw __stubDisposedError();
+            // A stub belongs to the request that received it; another
+            // request cannot serialize it (Workerd's IoContext rule).
+            if (meta.ctx !== ctx) throw __ctxError("Client");
             meta.disposed = true; // the ref moves to the receiver
             const marker = { "__celld$stub": meta.entry.id,
                              t: __stubIsolate, c: meta.callable };
+            seen.set(v, marker);
+            return marker;
+          }
+          const svc = __svcMeta.get(v);
+          if (svc !== undefined) {
+            // A loopback service stub (ctx.exports): name + props cross
+            // as plain data and revive as a fresh loopback stub.
+            lifted = true;
+            const marker = { "__celld$svc": svc.name,
+                             t: __stubIsolate, p: svc.props };
             seen.set(v, marker);
             return marker;
           }
@@ -6414,6 +6466,11 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             if (meta) handles.push(meta);
             return stub;
           }
+          const svcName = v["__celld$svc"];
+          if (svcName !== undefined)
+            return v.t === __stubIsolate
+              ? __entrypointStub(svcName, v.p)
+              : __foreignStub();
           const doClass = v["__celld$do"];
           if (doClass !== undefined) {
             const namespace = __cell.makeNamespace(doClass);
@@ -6451,88 +6508,214 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         apply: () => Promise.reject(new Error(
           "RPC stubs cannot cross isolate boundaries yet.")),
       });
-      // One stub-mediated call: clone through the RPC envelope both ways,
+      // Workerd's entrypoint method-visibility rules (worker-rpc.c++):
+      // reserved lifecycle names are refused outright; only prototype
+      // methods and accessors are visible — never own instance state
+      // (env/ctx live there) and never Object.prototype.
+      const __entrypointReserved = new Set([
+        "constructor", "fetch", "connect", "alarm", "scheduled",
+        "webSocketMessage", "webSocketClose", "webSocketError", "dup",
+      ]);
+      const __entrypointResolve = (inst, prop) => {
+        if (__entrypointReserved.has(prop))
+          throw new TypeError("'" + prop +
+            "' is a reserved method and cannot be called over RPC.");
+        if (Object.hasOwn(inst, prop) || !(prop in inst) ||
+            prop in Object.prototype)
+          throw __rpcNoSuchMethod(prop);
+        const value = inst[prop];
+        return typeof value === "function" && !__stubMeta.has(value) &&
+            !(value instanceof __cf.RpcPromise) &&
+            !(value instanceof __cf.RpcProperty)
+          ? value.bind(inst) : value;
+      };
+      // A pipeline hop may continue only through plain data, functions,
+      // RpcTargets, and stubs — never through an RPC promise/property
+      // handle or a class instance (Workerd's receiver rules).
+      const __walkable = (v) =>
+        v instanceof __cf.RpcPromise || v instanceof __cf.RpcProperty
+          ? false
+          : typeof v === "function" || v instanceof __cf.RpcTarget ||
+            (typeof v === "object" && v !== null &&
+              (Object.getPrototypeOf(v) === Object.prototype ||
+                Array.isArray(v)));
+      // Receiver-side pipeline walk: resolve `path` from `root`, then
+      // GET the final member (`args` null) or CALL it. Errors name the
+      // path walked so far, as Workerd's do. A stub mid-walk continues
+      // against its own target, in the stub's owning context.
+      const __rpcWalk = async (root, path, args, entrypointRoot) => {
+        let value = root;
+        for (let i = 0; i < path.length; i++) {
+          const meta = __stubMeta.get(value);
+          if (meta) {
+            if (meta.disposed) throw __stubDisposedError();
+            const rest = path.slice(i);
+            return await __ctxRun(meta.entry.ctx,
+              () => __rpcWalk(meta.entry.target, rest, args, false));
+          }
+          if (i > 0 && !__walkable(value))
+            throw __rpcNoSuchMethod(path[i - 1]);
+          const prop = path[i];
+          const next = entrypointRoot && i === 0
+            ? __entrypointResolve(value, prop)
+            : __stubResolve(value, prop);
+          if (i === path.length - 1) {
+            if (args === null) return next;
+            if (typeof next !== "function")
+              throw new TypeError(
+                '"' + path.join(".") + '" is not a function.');
+            return next(...args);
+          }
+          if (next instanceof __cf.RpcPromise ||
+              next instanceof __cf.RpcProperty)
+            throw __rpcNoSuchMethod(prop);
+          value = next;
+        }
+        // An empty path applies the root itself (a callable stub).
+        if (args === null) return value;
+        if (typeof value !== "function")
+          throw new TypeError("The RPC stub is not callable.");
+        return value(...args);
+      };
+      // One stub-mediated op: clone through the RPC envelope both ways,
       // so nested stubs, errors, and uncloneables behave exactly as a
-      // dispatched call; params received by the target are disposed when
-      // the call ends (Workerd's param-disposal rule).
-      const __stubCall = (meta, resolve, args) => (async () => {
-        if (meta.disposed) throw __stubDisposedError();
-        const decoded = __rpcDesArgs(__rpcOut(args, true));
-        try {
-          return __rpcDes(await __rpcRun(async () => {
-            const fn = resolve();
-            if (typeof fn !== "function")
-              throw new TypeError("The RPC stub is not callable.");
-            return fn(...decoded.args);
-          }, true));
-        } finally {
-          for (const handle of decoded.received) __disposeStub(handle);
-        }
-      })();
-      // Workerd's JsRpcPromise/JsRpcProperty: a call result or property
-      // handle is awaitable AND supports further pipelined property
-      // access and calls before settling. Awaiting a stub member clones
-      // its value through the RPC envelope; awaiting a plain member just
-      // reads it (promise-valued members settle by assimilation). Depth
-      // is capped like Workerd's MAX_PROPERTY_DEPTH.
-      const __memberValue = async (parent, prop) => {
-        const meta = __stubMeta.get(parent);
-        if (meta) {
-          if (meta.disposed) throw __stubDisposedError();
-          return __rpcDes(await __rpcRun(
-            async () => __stubResolve(meta.entry.target, prop), true));
-        }
-        return parent?.[prop];
+      // dispatched call. Args serialize in the caller's context (its
+      // stubs must be its own to transfer); the decode, the walk, and
+      // the reply serialization run in the stub's owning context, so
+      // stubs minted by the target belong to the target's context.
+      // Params received by the target are disposed when the op ends
+      // (Workerd's param-disposal rule).
+      const __stubOp = (meta, path, args) => {
+        if (meta.disposed) return Promise.reject(__stubDisposedError());
+        const argsSc = args === null ? null : __rpcOut(args, true);
+        const entry = meta.entry;
+        return (async () => __rpcDes(await __ctxRun(entry.ctx,
+          () => __rpcRun(async () => {
+            const decoded =
+              argsSc === null ? null : __rpcDesArgs(argsSc);
+            try {
+              return await __rpcWalk(entry.target, path,
+                decoded === null ? null : decoded.args, false);
+            } finally {
+              if (decoded !== null)
+                for (const handle of decoded.received)
+                  __disposeStub(handle);
+            }
+          }, true))))();
       };
-      const __memberCall = (parent, prop, args) => {
+      // Resolve a path against a local, already-revived value. A hop
+      // landing on a same-isolate stub delegates the rest of the path
+      // to the stub's target; everything else is a plain [[Get]] so
+      // Durable Object stubs and Proxies participate.
+      const __walkLocal = (parent, path, args) => {
+        for (let i = 0; i < path.length; i++) {
+          const meta = __stubMeta.get(parent);
+          if (meta) return __stubOp(meta, path.slice(i), args);
+          const prop = path[i];
+          const member = parent == null ? undefined : parent[prop];
+          if (i < path.length - 1) {
+            parent = member;
+            continue;
+          }
+          if (args === null) return member;
+          if (typeof member !== "function") {
+            if (member === undefined) throw __rpcNoSuchMethod(prop);
+            throw new TypeError('"' + prop + '" is not a function.');
+          }
+          // [[Call]] directly: `.apply` on a stub proxy would be a
+          // remote property access, not an invocation.
+          return Reflect.apply(member, parent, args);
+        }
+        if (args === null) return parent;
         const meta = __stubMeta.get(parent);
-        if (prop === null) {
-          if (meta) return __stubCall(meta, () => meta.entry.target, args);
-          if (typeof parent !== "function")
-            throw new TypeError("The RPC value is not callable.");
-          return parent(...args);
-        }
-        if (meta) return __stubCall(
-          meta, () => __stubResolve(meta.entry.target, prop), args);
-        const member = parent == null ? undefined : parent[prop];
-        if (typeof member !== "function") {
-          if (member === undefined) throw __rpcNoSuchMethod(prop);
-          throw new TypeError('"' + prop + '" is not a function.');
-        }
-        // [[Call]] directly: `.apply` on a stub proxy would be a remote
-        // property access, not an invocation.
-        return Reflect.apply(member, parent, args);
+        if (meta) return __stubOp(meta, [], args);
+        if (typeof parent !== "function")
+          throw new TypeError("The RPC value is not callable.");
+        return parent(...args);
       };
-      const __pipeNode = (parentValue, prop, brand, depth) => {
+      // A session is one place pipeline ops resolve: the local value a
+      // call returned, a same-isolate stub's target, or a named
+      // entrypoint (whose paths resolve receiver-side in one op).
+      const __valueSession = (promise) => ({
+        root: () => promise,
+        get: (path) => promise.then((v) => __walkLocal(v, path, null)),
+        call: (path, args) =>
+          promise.then((v) => __walkLocal(v, path, args)),
+      });
+      const __stubSession = (meta) => ({
+        get: (path) => __stubOp(meta, path, null),
+        call: (path, args) => __stubOp(meta, path, args),
+      });
+      const __entrypointSession = (name, local, script, makeInst) => ({
+        get: (path) => local
+          ? (async () => __rpcDes(
+              await __entrypointOp(name, path, null, true, makeInst)))()
+          : Promise.reject(new Error(
+              "Awaitable properties on cross-script service bindings " +
+              "are not supported yet.")),
+        call: (path, args) => (async () => {
+          const argsSc = __rpcOut(args, local);
+          if (local)
+            return __rpcDes(await __entrypointOp(
+              name, path, argsSc, true, makeInst));
+          if (path.length !== 1)
+            throw new Error(
+              "Pipelined property paths on cross-script service " +
+              "bindings are not supported yet.");
+          return __rpcDes(
+            await __svc_rpc(script, name, path[0], argsSc));
+        })(),
+      });
+      // Workerd's JsRpcPromise/JsRpcProperty: awaitable, callable, and
+      // property access extends a path resolved at the far end, so
+      // intermediates obey Workerd's receiver rules. `ctx` is the node's
+      // owning request context — null marks a context-free node (a
+      // property path rooted directly at a service binding, which
+      // starts a fresh session per await); a foreign context awaiting a
+      // property or calling through the node gets Workerd's
+      // cross-context error. Depth is capped like Workerd's
+      // MAX_PROPERTY_DEPTH.
+      const __makeNode = (session, path, ctx) => {
         let promise;
-        const value = () => promise ??= (async () => {
-          const parent = await parentValue();
-          return prop === null ? parent : __memberValue(parent, prop);
+        const value = () => promise ??= (() => {
+          if (path.length === 0) return session.root();
+          if (ctx !== null && ctx !== __ctxNow())
+            return Promise.reject(__ctxError("Pipeline"));
+          return session.get(path);
         })();
+        const brand =
+          path.length === 0 ? __cf.RpcPromise : __cf.RpcProperty;
         return new Proxy(function () {}, {
           getPrototypeOf: () => brand.prototype,
           get: (_b, p) => {
-            if (p === "then") return (onOk, onErr) => value().then(onOk, onErr);
+            if (p === "then")
+              return (onOk, onErr) => value().then(onOk, onErr);
             if (p === "catch") return (onErr) => value().catch(onErr);
-            if (p === "finally") return (onDone) => value().finally(onDone);
+            if (p === "finally")
+              return (onDone) => value().finally(onDone);
             if (typeof p !== "string") return undefined;
-            if (depth >= 5120)
+            if (path.length >= 5120)
               throw new TypeError(
                 "RPC pipelined property chain is too deep.");
-            return __pipeNode(value, p, __cf.RpcProperty, depth + 1);
+            return __makeNode(session, [...path, p], ctx);
           },
           apply: (_b, _this, args) => {
-            // Eager, so concurrent calls keep e-order.
-            const call = (async () => {
-              const parent = await parentValue();
-              return __memberCall(parent, prop, args);
-            })();
-            return __pipeNode(() => call, null, __cf.RpcPromise, depth + 1);
+            let call;
+            if (ctx !== null && ctx !== __ctxNow()) {
+              call = Promise.reject(__ctxError("JsRpcPromise"));
+              call.catch(() => {});
+            } else {
+              // Eager, so concurrent calls keep e-order.
+              call = session.call(path, args);
+            }
+            return __makeNode(
+              __valueSession(call), [], ctx ?? __ctxNow());
           },
         });
       };
       const __makeStub = (entry, callable) => {
-        const meta = { entry, callable, disposed: false };
+        const meta =
+          { entry, callable, disposed: false, ctx: __ctxNow() };
         const stub = new Proxy(function () {}, {
           getPrototypeOf: () => __cf.RpcStub.prototype,
           get: (_b, prop) => {
@@ -6544,17 +6727,68 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               return __makeStub(entry, callable);
             };
             if (typeof prop !== "string") return undefined;
-            return __pipeNode(
-              () => Promise.resolve(stub), prop, __cf.RpcProperty, 1);
+            return __makeNode(__stubSession(meta), [prop], __ctxNow());
           },
-          apply: (_b, _this, args) => {
-            const call = __stubCall(meta, () => entry.target, args);
-            return __pipeNode(() => call, null, __cf.RpcPromise, 1);
-          },
+          apply: (_b, _this, args) => __makeNode(
+            __valueSession(__stubOp(meta, [], args)), [], __ctxNow()),
         });
         __stubMeta.set(stub, meta);
         return stub;
       };
+      // A loopback service stub for one of this worker's own
+      // entrypoints — the ctx.exports surface. Calling the stub itself
+      // returns a new stub carrying per-instance props, delivered to
+      // the class constructor as ctx.props (Workerd's
+      // ctx.exports.Name({ props })).
+      const __svcMeta = new WeakMap();
+      const __entrypointStub = (name, props) => {
+        let inst;
+        const makeInst = props === undefined ? undefined : () => {
+          if (inst !== undefined) return inst;
+          const cls = __cell.entrypoints[name];
+          if (typeof cls !== "function")
+            throw new TypeError(
+              "The entrypoint " + name + " cannot carry props.");
+          // Construction gets its own event, like __entrypointInstance.
+          const ctx = __beginEvent(props);
+          try {
+            inst = new cls(ctx, __cell.env);
+          } finally {
+            __endEvent();
+          }
+          return inst;
+        };
+        const session = __entrypointSession(name, true, null, makeInst);
+        const stub = new Proxy(function () {}, {
+          getPrototypeOf: () => __cf.ServiceStub.prototype,
+          get: (_b, prop) => {
+            if (prop === "then") return undefined;
+            if (typeof prop !== "string") return undefined;
+            if (prop === "getRpcMethodForTestOnly")
+              return (n) => __makeNode(session, [String(n)], null);
+            return __makeNode(session, [prop], null);
+          },
+          apply: (_b, _this, args) =>
+            __entrypointStub(name, args[0]?.props),
+        });
+        __svcMeta.set(stub, { name, props });
+        return stub;
+      };
+      // ctx.exports: loopback stubs for every exported entrypoint plus
+      // this worker's Durable Object namespaces. Built once, on first
+      // access — ctx construction itself only carries the getter.
+      let __ctxExportsCache;
+      const __ctxExports = () => __ctxExportsCache ??= (() => {
+        const out = {};
+        for (const name of Object.keys(__cell.entrypoints))
+          out[name] = __entrypointStub(name, undefined);
+        for (const name of Object.keys(__cell.objectEntrypoints))
+          if (name !== "default")
+            out[name] = __entrypointStub(name, undefined);
+        for (const name of Object.keys(__cell.namespaceKeys))
+          out[name] = __cell.makeNamespace(name);
+        return out;
+      })();
       // ---- RPC envelope ----------------------------------------------
       // Serialize one payload. `lift` marks a same-isolate transport,
       // where stub-able values may cross as markers; elsewhere they stay
@@ -6878,14 +7112,15 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         __actorEventStack.push(scope);
         try {
           const inst = await _readyInstance(scope);
-          const response = await inst.fetch(__makeRequest(
-            url,
-            method,
-            body,
-            headersJson,
-            requestController.signal,
-            true,
-          ));
+          const response = await __ctxRun(undefined, () => inst.fetch(
+            __makeRequest(
+              url,
+              method,
+              body,
+              headersJson,
+              requestController.signal,
+              true,
+            )));
           __attachResponseRequestCancellation(
             response,
             requestController,
@@ -6939,15 +7174,17 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             const result = await fn.apply(inst, JSON.parse(args));
             return JSON.stringify(result) ?? "null";
           }
-          const decoded = __rpcDesArgs(args);
-          try {
-            return await __rpcRun(async () => {
-              const [inst, fn] = await __rpcTargetMethod(scope, method);
-              return fn.apply(inst, decoded.args);
-            }, local);
-          } finally {
-            for (const handle of decoded.received) __disposeStub(handle);
-          }
+          return await __ctxRun(undefined, () => (async () => {
+            const decoded = __rpcDesArgs(args);
+            try {
+              return await __rpcRun(async () => {
+                const [inst, fn] = await __rpcTargetMethod(scope, method);
+                return fn.apply(inst, decoded.args);
+              }, local);
+            } finally {
+              for (const handle of decoded.received) __disposeStub(handle);
+            }
+          })());
         } finally {
           if (__actorEventStack[__actorEventStack.length - 1] === scope)
             __actorEventStack.pop();
@@ -7000,7 +7237,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               `Entrypoint ${JSON.stringify(name)} has no fetch handler`);
           const ctx = __beginEvent();
           try {
-            return await handler.fetch(request, __cell.env, ctx);
+            return await __ctxRun(undefined,
+              () => handler.fetch(request, __cell.env, ctx));
           } finally {
             __endEvent();
           }
@@ -7009,7 +7247,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         if (typeof inst.fetch !== "function")
           throw new TypeError(
             `Entrypoint ${JSON.stringify(name)} has no fetch handler`);
-        return await inst.fetch(request);
+        return await __ctxRun(undefined, () => inst.fetch(request));
       };
       // Workerd's simple-handler RPC rules (worker-rpc.c++): a non-class
       // handler method is called as fn(arg, env, ctx), the client must send
@@ -7041,12 +7279,17 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         const ctx = {
           waitUntil: globalThis.__registerWaitUntil,
           passThroughOnException() {},
+          props: __defaultProps,
+          get exports() { return __ctxExports(); },
         };
         return fn.call(handler, args[0], __cell.env, ctx);
       };
-      globalThis.__dispatchEntrypointRpc =
-          async (name, method, argsSc, local = false) => {
-        const decoded = __rpcDesArgs(argsSc);
+      // One entrypoint op (a call, or a property GET when argsSc is
+      // null), inside a fresh request context — the callee owns stubs
+      // revived from its params, and stubs it mints belong to it.
+      const __entrypointOp = (name, path, argsSc, local, makeInst) =>
+        __ctxRun(undefined, () => (async () => {
+        const decoded = argsSc === null ? null : __rpcDesArgs(argsSc);
         try {
           return await __rpcRun(async () => {
             // The handler's synchronous part runs inside its own event so
@@ -7060,17 +7303,18 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             let drain;
             try {
               const handler = __cell.objectEntrypoints[name];
-              if (handler !== undefined) {
-                result =
-                  __callObjectEntrypoint(handler, method, decoded.args);
+              if (handler !== undefined && makeInst === undefined) {
+                // Simple-handler entrypoints expose single-method calls
+                // only; property GETs and deeper paths are refused.
+                if (argsSc === null || path.length !== 1)
+                  throw __rpcNoSuchMethod(path[0]);
+                result = __callObjectEntrypoint(
+                  handler, path[0], decoded.args);
               } else {
-                const inst = __entrypointInstance(name);
-                const fn = inst[method];
-                if (typeof fn !== "function")
-                  throw new TypeError(
-                    'The RPC receiver does not implement the method "' +
-                    method + '".');
-                result = fn.apply(inst, decoded.args);
+                const inst = makeInst === undefined
+                  ? __entrypointInstance(name) : makeInst();
+                result = __rpcWalk(inst, path,
+                  decoded === null ? null : decoded.args, true);
               }
             } finally {
               drain = __endEvent();
@@ -7080,9 +7324,15 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             return value;
           }, local);
         } finally {
-          for (const handle of decoded.received) __disposeStub(handle);
+          if (decoded !== null)
+            for (const handle of decoded.received) __disposeStub(handle);
         }
-      };
+      })());
+      // Cross-isolate and host callers still pass a single method name.
+      globalThis.__dispatchEntrypointRpc =
+        (name, path, argsSc, local = false) => __entrypointOp(
+          name, typeof path === "string" ? [path] : path, argsSc, local,
+          undefined);
       // WebSocket: the host holds the socket; these deliver events into the DO.
       // `ws` is a lightweight stub whose send/close route back to the host task
       // by wsId — so the isolate can be hibernated between messages.
@@ -7958,12 +8208,17 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         });
         if (event) event.waitUntil.push(tracked);
       };
-      globalThis.__beginEvent = () => {
+      // `props` are the per-stub props a loopback service stub carries
+      // (ctx.props); `exports` is built once, on first access.
+      const __defaultProps = {};
+      globalThis.__beginEvent = (props = __defaultProps) => {
         const event = { waitUntil: [] };
         __eventStack.push(event);
         return {
           waitUntil: globalThis.__registerWaitUntil,
           passThroughOnException() {},
+          props,
+          get exports() { return __ctxExports(); },
         };
       };
       globalThis.__endEvent = () => {
