@@ -3885,3 +3885,28 @@
   eager touches are four ops! entries and a slightly longer prelude —
   isolate load A/B: parent 4378us vs changed 4321us median (band
   ~4200-4600 holds).
+- 2026-07-26 (URLPattern; url-test 19/20) ry: implemented the standard
+  URLPattern interface and cleared the three ledgered url-test groups
+  (urlPatternBasics, urlPatternFun, urlPatternExecWithNestedRegexGroups).
+  Route: the urlpattern crate (=0.4.2, the one Deno pins), following
+  Deno's split — pattern parsing and match-input canonicalization in
+  Rust behind two host ops ($$urlPatternParse returns per-component
+  patternString/regexpString/groupNameList + hasRegexpGroups;
+  $$urlPatternMatchInput returns the 8 canonicalized component values
+  or null), while per-match regex execution stays in JS RegExp inside a
+  new lazy-global prelude (prelude/url_pattern.js, LAZY_GLOBALS entry
+  ["URLPattern"]). JSON is the op boundary; both ops run only at
+  construct/match-canonicalize time, never per-regex. The crate added
+  exactly one package to Cargo.lock — its icu_properties/regex/url/serde
+  deps were already in the graph via idna and the crypto stack. The
+  prelude keeps webidl semantics small: USVString via
+  String().toWellFormed() (so lone surrogates survive JSON into the
+  op), null/undefined → empty init, dictionary members read in IDL
+  order, second-arg string → baseURL else options, subclass-safe
+  prototype getters, and the generic groupNameList→match[j+1] mapping,
+  which is what makes the nested-regex-group case (own capture groups
+  inside a component pattern) index safely. URL_KNOWN_FAILURES is down
+  to urlConstructorTests (Rust url crate drops the host on Windows
+  drive-letter file URLs; parser-level, still recorded). Perf: eager
+  surface is two ops! registrations — isolate load A/B parent 4380us
+  vs changed 4357us median, band ~4200-4600 holds.

@@ -27,6 +27,9 @@ reqwest.workspace = true
 v8 = "150"
 rusqlite = { version = "0.31", features = ["backup", "bundled", "hooks"] }
 url = "2"
+# URLPattern parsing (same crate Deno uses); its icu_properties/regex/url
+# deps are already in the graph via idna and the crypto stack.
+urlpattern = "=0.4.2"
 base64 = "0.22"
 fastwebsockets = { version = "0.8", default-features = false, features = ["upgrade", "with_axum"] }
 deno_core_icudata = "0.77"

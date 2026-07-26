@@ -1047,19 +1047,13 @@ fn workerd_request_signal_suite_runs_through_raw_v8() {
 
 const REQUEST_SIGNAL_KNOWN_FAILURES: &[&str] = &[];
 
-/// `urlPattern*` need the `URLPattern` global, which Cells does not implement.
 /// `urlConstructorTests` runs the whole WPT URL corpus and stops at the first
 /// mismatch: input `C|/` against base `file://host/dir/file` should keep the
 /// host (`file://host/C:/`) but the Rust `url` crate drops it to
 /// `file:///C:/`. That is parser-level, not the JS layer, and Windows drive
 /// letters are not meaningful to a server-side Workers runtime. See
 /// `url-cases.md`.
-const URL_KNOWN_FAILURES: &[&str] = &[
-    "urlConstructorTests",
-    "urlPatternBasics",
-    "urlPatternExecWithNestedRegexGroups",
-    "urlPatternFun",
-];
+const URL_KNOWN_FAILURES: &[&str] = &["urlConstructorTests"];
 
 /// All 19 groups pass since the WHATWG legacy decoders landed
 /// (encoding_rs host ops behind the pure-JS utf-8/utf-16 fast path).

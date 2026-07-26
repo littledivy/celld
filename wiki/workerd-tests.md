@@ -520,8 +520,12 @@ Runtime gaps these ports found, in rough value order:
   the whole suite (19 groups) is green and `ENCODING_KNOWN_FAILURES` is
   empty. The utf-8/utf-16 decode paths stay pure JS with no op calls;
   legacy labels are the slow path with native streaming state per decoder.
-- [ ] **`URLPattern`** — 3 `url-test` groups; a standalone interface, not a
-  gap in `URL`.
+- [x] **`URLPattern`** — landed: the `urlpattern` crate (Deno's) parses
+  patterns and canonicalizes match inputs behind two host ops
+  (`$$urlPatternParse` / `$$urlPatternMatchInput`); a lazy-global JS
+  prelude executes the compiled component regexes as plain `RegExp`. All
+  3 ledgered `url-test` groups pass; zero eager isolate-load cost beyond
+  the op registrations (A/B within band).
 - [ ] **`urlConstructorTests`** — gates on the Rust `url` crate dropping the
   host from a file URL with a Windows drive letter. Cases behind it unknown.
 - [ ] **RPC extensions beyond plain data** — structured-clone marshalling
@@ -711,12 +715,13 @@ than skipped, and the harness fails if one starts passing.
 - [~] `request-signal-enabled` — landed `#[ignore]`d; hangs. Fixed an
   entrypoint-fetch routing bug in the runtime on the way. See
   [`../tests/workerd/js/request-signal-cases.md`](../tests/workerd/js/request-signal-cases.md).
-- [x] `url-test.js` — 20 groups, 16 passing. Found five real spec bugs, all in
+- [x] `url-test.js` — 20 groups, 19 passing (the three `urlPattern*`
+  groups joined when `URLPattern` landed). Found five real spec bugs, all in
   the JS accessor layer: scheme-default ports never dropped by the `protocol` /
   `port` / `host` setters, a `search` setter that did not percent-encode,
   `URLSearchParams` rejecting callable record inits, `DOMException` missing all
   25 WebIDL legacy constants, and an under-escaping form-urlencoded serializer.
-  `URLPattern` and the WPT constructor corpus remain. See
+  The WPT constructor corpus remains. See
   [`../tests/workerd/js/url-cases.md`](../tests/workerd/js/url-cases.md).
 
 Prerequisite for this whole family: `node:assert`. It previously resolved to
@@ -728,8 +733,9 @@ Known gaps this family will expose:
 - [x] `CompressionStream`/`DecompressionStream` — implemented;
   `compression-streams-test.js` is vendored and green apart from the
   cancel/abort group. WPT `compression` remains a future runner target.
-- [ ] `URLPattern` — not in the current global surface; tracked under WPT
-  `urlpattern`.
+- [x] `URLPattern` — implemented as a lazy global over the `urlpattern`
+  crate; the three `url-test` groups pass. WPT `urlpattern` remains a
+  future runner target.
 - [ ] `EventSource`, `HTMLRewriter` — Workerd has `eventsource-test.js` /
   `htmlrewriter-test.js`; `HTMLRewriter` is a Cloudflare extension, `EventSource`
   is standard. Mark scope explicitly when reached.

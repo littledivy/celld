@@ -2183,6 +2183,8 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__storage_sync_list_next" => op_storage_sync_list_next,
         "__storage_delete_all" => op_storage_delete_all,
         "$$urlParse" => op_url_parse,
+        "$$urlPatternParse" => op_urlpattern_parse,
+        "$$urlPatternMatchInput" => op_urlpattern_match_input,
         "$$atob" => op_atob,
         "$$btoa" => op_btoa,
         "$$textDecoderLabel" => op_text_decoder_label,
@@ -4536,6 +4538,98 @@ fn op_url_parse(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, m
     set("hash", u.fragment().unwrap_or(""));
     set("href", u.as_str());
     rv.set(o.into());
+}
+
+// URLPattern host seam, split like Deno's: pattern parsing and match-input
+// canonicalization run in Rust via the `urlpattern` crate; per-match regex
+// execution stays in JS `RegExp` (prelude/url_pattern.js). JSON is the
+// boundary — both ops run at construct/match-canonicalize time only.
+
+/// `$$urlPatternParse(inputJson, baseURL?, ignoreCase)` -> json. Input is a
+/// pattern string or an init object of string components. Returns
+/// per-component `{ patternString, regexpString, groupNameList }` plus
+/// `hasRegexpGroups`. Throws TypeError on an invalid pattern.
+fn op_urlpattern_parse(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    use urlpattern::quirks;
+    let input = args.get(0).to_rust_string_lossy(scope);
+    let input: quirks::StringOrInit = serde_json::from_str(&input).unwrap();
+    let base = args.get(1);
+    let base = (!base.is_undefined())
+        .then(|| base.to_rust_string_lossy(scope));
+    let options = urlpattern::UrlPatternOptions {
+        ignore_case: args.get(2).boolean_value(scope),
+    };
+    let pattern = quirks::process_construct_pattern_input(
+        input, base.as_deref())
+        .and_then(|init| quirks::parse_pattern(init, options));
+    let p = match pattern {
+        Ok(p) => p,
+        Err(e) => {
+            let msg = v8::String::new(scope, &e.to_string()).unwrap();
+            let exc = v8::Exception::type_error(scope, msg);
+            scope.throw_exception(exc);
+            return;
+        }
+    };
+    let component = |c: &quirks::UrlPatternComponent| {
+        serde_json::json!({
+            "patternString": c.pattern_string,
+            "regexpString": c.regexp_string,
+            "groupNameList": c.group_name_list,
+        })
+    };
+    let out = serde_json::json!({
+        "protocol": component(&p.protocol),
+        "username": component(&p.username),
+        "password": component(&p.password),
+        "hostname": component(&p.hostname),
+        "port": component(&p.port),
+        "pathname": component(&p.pathname),
+        "search": component(&p.search),
+        "hash": component(&p.hash),
+        "hasRegexpGroups": p.has_regexp_groups,
+    });
+    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+}
+
+/// `$$urlPatternMatchInput(inputJson, baseURL?)` -> json `[8 strings]` in
+/// component order (protocol..hash), or `null` when the input does not parse
+/// as a URL. Throws TypeError for an init combined with a baseURL argument.
+fn op_urlpattern_match_input(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    use urlpattern::quirks;
+    let input = args.get(0).to_rust_string_lossy(scope);
+    let input: quirks::StringOrInit = serde_json::from_str(&input).unwrap();
+    let base = args.get(1);
+    let base = (!base.is_undefined())
+        .then(|| base.to_rust_string_lossy(scope));
+    let null = v8::null(scope).into();
+    let m = match quirks::process_match_input(input, base.as_deref()) {
+        Ok(Some((input_, _inputs))) => match quirks::parse_match_input(input_)
+        {
+            Some(m) => m,
+            None => return rv.set(null),
+        },
+        Ok(None) => return rv.set(null),
+        Err(e) => {
+            let msg = v8::String::new(scope, &e.to_string()).unwrap();
+            let exc = v8::Exception::type_error(scope, msg);
+            scope.throw_exception(exc);
+            return;
+        }
+    };
+    let out = serde_json::json!([
+        m.protocol, m.username, m.password, m.hostname,
+        m.port, m.pathname, m.search, m.hash,
+    ]);
+    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
 }
 
 fn op_atob(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
@@ -8651,6 +8745,10 @@ const LAZY_GLOBALS: &[LazyGlobal] = &[
     LazyGlobal {
         names: &["setImmediate", "clearImmediate"],
         source: include_str!("../prelude/set_immediate.js"),
+    },
+    LazyGlobal {
+        names: &["URLPattern"],
+        source: include_str!("../prelude/url_pattern.js"),
     },
 ];
 

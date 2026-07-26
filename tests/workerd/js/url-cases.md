@@ -11,10 +11,14 @@ the setters had no spec-conformance coverage before this port.
 
 ## Passing
 
-All 20 groups except those listed under *Not implemented*, including the
-`constructAndGet` corpus, all `urlSearchParams*` groups, `urlToJson`,
-`urlSetSearch`, `urlParseStatic`, `urlSegfaultRegression` and
-`urlSearchParamsPipe`.
+All 20 groups except `urlConstructorTests`, including the `constructAndGet`
+corpus, all `urlSearchParams*` groups, `urlToJson`, `urlSetSearch`,
+`urlParseStatic`, `urlSegfaultRegression`, `urlSearchParamsPipe`, and the
+three `urlPattern*` groups (`urlPatternBasics`, `urlPatternFun`,
+`urlPatternExecWithNestedRegexGroups`) since `URLPattern` landed: the
+`urlpattern` crate parses patterns and canonicalizes match inputs behind
+two host ops, and a lazy JS prelude executes the compiled component
+regexes as plain `RegExp` (Deno's split).
 
 ## Fixed by this port
 
@@ -48,10 +52,6 @@ path carries none of the added work.
 
 ## Not implemented
 
-- [~] `urlPatternBasics`, `urlPatternFun`,
-  `urlPatternExecWithNestedRegexGroups` — `URLPattern` is not implemented. It
-  is a standalone pattern-matching interface (a parser plus regex compilation
-  per component), not a gap in `URL` itself.
 - [~] `urlConstructorTests` — runs the full WPT URL constructor corpus and
   aborts at the first mismatch, so it gates on the *parser*, not the JS layer.
   Current first mismatch: input `C|/` with base `file://host/dir/file` should
