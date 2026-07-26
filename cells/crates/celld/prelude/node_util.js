@@ -25,7 +25,9 @@
 //   types and are never probed for entries().
 // - MIMEType/MIMEParams (native in Workerd) are a compact JS equivalent.
 // - getCallSites uses Error.prepareStackTrace instead of a C++ stack walk.
-// - `types.isKeyObject` is always false: Cells has no KeyObject.
+// - `types.isKeyObject` checks node:crypto's KeyObject class through the
+//   `__nodeKeyObjectClass` hidden global (false until node:crypto loads —
+//   no KeyObject can exist before that).
 //
 // Injected lazily into the generated stub module, so an isolate that never
 // imports node:util (or node:util/types) pays nothing.
@@ -103,7 +105,10 @@
 
   const isCryptoKey = (v) =>
     typeof CryptoKey === "function" && v instanceof CryptoKey;
-  const isKeyObject = (_v) => false;
+  // node:crypto (lazy) publishes its KeyObject class on this hidden global.
+  const isKeyObject = (v) =>
+    typeof globalThis.__nodeKeyObjectClass === "function" &&
+    v instanceof globalThis.__nodeKeyObjectClass;
 
   // Byte compare for internal_comparisons (Workerd imports Buffer.compare).
   const compare = (a, b) => globalThis.Buffer.compare(a, b);

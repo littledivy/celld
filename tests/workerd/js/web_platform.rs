@@ -106,12 +106,15 @@ const REAL_MODULES: &[&str] = &[
     "util",
     "path",
     "buffer",
+    "crypto",
 ];
 
 /// Refuse to run a suite that imports a module Cells only stubs. Bare and
 /// `node:`-prefixed specifiers are both checked: Workerd suites use each form,
-/// and a bare `util` would otherwise slip past.
-fn reject_stubbed_imports(source: &str) {
+/// and a bare `util` would otherwise slip past. `stubbed_ok` allows a suite to
+/// import a listed stub anyway — only for suites where every group touching it
+/// fails loudly and is ledgered (a stub import must never turn a group green).
+fn reject_stubbed_imports(source: &str, stubbed_ok: &[&str]) {
     for line in source.lines() {
         let line = line.trim_start();
         if !line.starts_with("import") {
@@ -124,7 +127,7 @@ fn reject_stubbed_imports(source: &str) {
             continue;
         }
         let bare = spec.strip_prefix("node:").unwrap_or(spec);
-        if REAL_MODULES.contains(&bare) {
+        if REAL_MODULES.contains(&bare) || stubbed_ok.contains(&bare) {
             continue;
         }
         panic!(
@@ -170,6 +173,9 @@ struct SuiteBindings {
     /// `json = "..."` bindings from the `.wd-test`, injected verbatim as JS
     /// expressions onto the suite's `env`.
     env_json: Vec<(String, String)>,
+    /// Stubbed modules this suite may import anyway; see
+    /// `reject_stubbed_imports`.
+    stubbed_ok: Vec<&'static str>,
     /// Worker scripts co-hosted alongside the suite, so `[[services]]` can
     /// target scripts other than the suite's own. Each runs its own isolate
     /// on its own thread; the process-wide service router dispatches to it
@@ -314,7 +320,7 @@ fn run_suite_with(
     source: &str,
     extra: SuiteBindings,
 ) -> serde_json::Map<String, serde_json::Value> {
-    reject_stubbed_imports(source);
+    reject_stubbed_imports(source, &extra.stubbed_ok);
     init_engine_for_tests();
     asyncrt::init();
     let sequence = NEXT_SUITE.fetch_add(1, Ordering::Relaxed);
@@ -864,7 +870,6 @@ fn workerd_node_util_suite_runs_through_raw_v8() {
 /// See `node-util-cases.md` for per-group diagnoses.
 const NODE_UTIL_KNOWN_FAILURES: &[&str] = &[
     "getCallSitesTest",
-    "testTypes",
 ];
 
 #[test]
@@ -882,6 +887,95 @@ fn workerd_node_buffer_concat_suite_runs_through_raw_v8() {
     let results = run_suite(include_str!("node-buffer-concat-test.js"));
     check_suite(&results, &[]);
 }
+
+#[test]
+fn workerd_crypto_hash_suite_runs_through_raw_v8() {
+    // Upstream imports node:stream only for hash_pipe_test's PassThrough;
+    // that group fails loudly against the stub and is ledgered.
+    let results = run_suite_with(
+        include_str!("crypto-hash-test.js"),
+        SuiteBindings { stubbed_ok: vec!["stream"], ..Default::default() },
+    );
+    check_suite(&results, CRYPTO_HASH_KNOWN_FAILURES);
+}
+
+/// See `crypto-hash-cases.md`.
+const CRYPTO_HASH_KNOWN_FAILURES: &[&str] = &["hash_pipe_test"];
+
+#[test]
+fn workerd_crypto_hmac_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("crypto-hmac-test.js"));
+    check_suite(&results, CRYPTO_HMAC_KNOWN_FAILURES);
+}
+
+/// See `crypto-hmac-cases.md`.
+const CRYPTO_HMAC_KNOWN_FAILURES: &[&str] = &[];
+
+#[test]
+fn workerd_crypto_random_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("crypto-random-test.js"));
+    check_suite(&results, CRYPTO_RANDOM_KNOWN_FAILURES);
+}
+
+/// See `crypto-random-cases.md`.
+const CRYPTO_RANDOM_KNOWN_FAILURES: &[&str] = &[];
+
+#[test]
+fn workerd_crypto_pbkdf2_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("crypto-pbkdf2-test.js"));
+    check_suite(&results, CRYPTO_PBKDF2_KNOWN_FAILURES);
+}
+
+/// See `crypto-pbkdf2-cases.md`.
+const CRYPTO_PBKDF2_KNOWN_FAILURES: &[&str] = &[];
+
+#[test]
+fn workerd_crypto_hkdf_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("crypto-hkdf-test.js"));
+    check_suite(&results, CRYPTO_HKDF_KNOWN_FAILURES);
+}
+
+/// See `crypto-hkdf-cases.md`.
+const CRYPTO_HKDF_KNOWN_FAILURES: &[&str] = &[];
+
+#[test]
+fn workerd_crypto_keys_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("crypto-keys-test.js"));
+    check_suite(&results, CRYPTO_KEYS_KNOWN_FAILURES);
+}
+
+/// Secret-key surface is real; every failure below needs asymmetric key
+/// machinery (PEM/DER/JWK parse, key generation, WebCrypto asymmetric
+/// import) Cells does not implement. See `crypto-keys-cases.md`.
+const CRYPTO_KEYS_KNOWN_FAILURES: &[&str] = &[
+    "asymmetric_key_equals_test",
+    "create_private_key_test_generic",
+    "private_key_import_type",
+    "private_key_import_rsa_der",
+    "private_key_jwk_export",
+    "rsa_private_key_jwk_import",
+    "ec_private_key_jwk_import",
+    "ed_private_key_jwk_import",
+    "private_key_hmac_fails",
+    "private_key_tocryptokey",
+    "create_public_key",
+    "public_key_tocryptokey",
+    "export_public_key_jwk",
+    "rsa_public_key_jwk_import",
+    "ec_public_key_jwk_import",
+    "ed_public_key_jwk_import",
+    "generate_rsa_key_pair_modulus_cap",
+    "generate_dh_key_pair_prime_size_cap",
+    "generate_rsa_key_pair",
+    "generate_rsa_key_pair_enc",
+    "generate_ec_key_pair",
+    "generate_ed25519_key_pair",
+    "generate_x25519_key_pair",
+    "generate_dh_key_pair_by_length",
+    "generate_ed_keypair_promisified",
+    "export_encrypted_private_key",
+    "export_encrypted_ec_private_key",
+];
 
 #[test]
 fn workerd_streams_js_suite_runs_through_raw_v8() {

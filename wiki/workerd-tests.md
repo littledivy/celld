@@ -643,8 +643,8 @@ Harness/porting work left:
 - [x] `blob-test`'s `test2` — unblocked by the `request-blob` self-binding;
   blob-test is 5/5. Fixed `Request`/`Response.blob()`, Blob bodies, and
   Blob-typed `Content-Type` defaulting on the way.
-- [ ] `node:` modules still stubbed, each blocking suites: `node:stream`
-  and the `node:crypto` surface. (`node:buffer` is validated — see the
+- [ ] `node:` modules still stubbed, each blocking suites: `node:stream`.
+  (`node:buffer` and the core `node:crypto` surface are validated — see the
   priority list below.)
 
 ### Ported so far
@@ -792,8 +792,9 @@ Cells state (`crates/celld/src/js.rs`):
   `internal_inspect.ts` + `internal_comparisons.ts`, with the C++
   `node-internal:util` builtin mapped onto `__util_*` host ops and a
   per-class inspect registry standing in for JSG's generated inspect data),
-  `node:timers/promises`, `node:test` (mock surface).
-- Partial: `node:crypto` (`__cryptoModule` / `__crypto_*`).
+  `node:timers/promises`, `node:test` (mock surface), `node:crypto`
+  (`prelude/node_crypto.js` — hash/hmac/KDFs/random/primes/secret keys; the
+  asymmetric surface validates then throws, see the priority list).
 - Shim: `node:fs` (`__fs`), `node:async_hooks` (`__asyncHooks`), `node:zlib`
   (`__zlibModule`).
 - Everything else → `__nodeStub`, a callable/constructable pass-through `Proxy`
@@ -826,8 +827,31 @@ Priority for Wrangler compat (what real bundles actually import):
   deliberately not vendored — it asserts Workerd's C++ `js.str()` guard
   and its exact error message over 403 MB allocations. See
   [`../tests/workerd/js/node-buffer-cases.md`](../tests/workerd/js/node-buffer-cases.md).
-- [ ] `node:crypto` — the `crypto_*-test.js` set (validate/extend the partial
-  impl).
+- [~] `node:crypto` — the partial impl was replaced by a real lazy module
+  (`prelude/node_crypto.js`, port of Workerd's `crypto_{hash,keys,pbkdf2,
+  hkdf,random,util}.ts` + `crypto.ts`, LAZY_MODULES seam; the old eager
+  `__cryptoModule` block left the boot script). Six of the twelve upstream
+  suites are vendored: `crypto_hash` (6 groups, 5 pass — `hash_pipe_test`
+  needs node:stream), `crypto_hmac` (3/3), `crypto_random` (7/7, primes
+  as pure-JS BigInt Miller–Rabin mirroring `prime.c++`), `crypto_pbkdf2`
+  (8/8, `$$pbkdf2` host op), `crypto_hkdf` (3/3, `$$hkdf` host op), and
+  `crypto_keys` (33 groups, 6 pass — the whole secret-key surface:
+  `createSecretKey`/`KeyObject`/`generateKeySync` + full generateKeyPair
+  validation; the 27 ledgered failures all need asymmetric PEM/DER/JWK
+  parse/generate, see
+  [`../tests/workerd/js/crypto-keys-cases.md`](../tests/workerd/js/crypto-keys-cases.md)).
+  This also cleared node-util's `testTypes` (22 groups, 21 passing).
+  Deferred, each needing machinery Cells lacks:
+  - [ ] `crypto_scrypt` (+`-limits`) — needs the `scrypt` KDF (new Rust
+    dependency; RustCrypto `scrypt` crate) and `node:test`'s `mock`.
+  - [ ] `crypto_dh` — Diffie–Hellman over arbitrary/bignum groups (no
+    engine support; would ride a bignum backend like the prime port).
+  - [ ] `crypto_sign` — createSign/createVerify over PEM/DER keys; blocked
+    on the same asymmetric key parsing as the crypto_keys failures.
+  - [ ] `crypto_cipher` — CBC/CTR/GCM Cipheriv/Decipheriv (engine has
+    AES-GCM only, via WebCrypto shapes) and private/publicEncrypt.
+  - [ ] `crypto_spkac`, `crypto_x509` — SPKAC and X.509 parsing; nothing
+    in the engine reads certificates today.
 - [x] `node:events` — implemented (port of Workerd's
   `src/node/internal/events.ts`). Caveat: Workerd has **no** node:events test
   at the pinned commit — the suite
@@ -843,11 +867,12 @@ Priority for Wrangler compat (what real bundles actually import):
   `styleText`, `parseEnv`, `getCallSites`, `isDeepStrictEqual`).
   `util-nodejs-test.js` vendored verbatim as
   [`../tests/workerd/js/node-util-test.js`](../tests/workerd/js/node-util-test.js):
-  22 groups, 20 passing — dynamic `import()` of builtin specifiers landed
+  22 groups, 21 passing — dynamic `import()` of builtin specifiers landed
   (a `HostImportModuleDynamicallyCallback` resolving through the same
   table static imports use, plus `process.getBuiltinModule`), clearing
-  `makeSureUtilTypesIsExported`; the two left need `KeyObject`/
-  `createSecretKey` and Workerd's `.wd-test` module naming. Clearing
+  `makeSureUtilTypesIsExported`; `testTypes` cleared with node:crypto's
+  `KeyObject`/`createSecretKey`; the one left needs Workerd's `.wd-test`
+  module naming (`getCallSitesTest`). Clearing
   http-test's `test` group (exact platform-object inspect) came with real
   runtime fixes: service-binding responses are now fetch-shaped
   (immutable-marked headers, default reason phrase, request URL, body

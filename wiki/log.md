@@ -3777,3 +3777,40 @@
   diff: isUtf8 originally swallowed its own type-check error inside
   the try/catch — the vendored corpus caught it. Conformance green:
   233 passed.
+- 2026-07-25 (node:crypto validated; six workerd crypto suites) ry:
+  the "partial node:crypto" line item is gone — the eager
+  __cryptoModule block (createHash-via-JSON, randomBytes) left the
+  boot script and node:crypto became a real LAZY_MODULES entry,
+  prelude/node_crypto.js: a port of Workerd's crypto_{hash,keys,
+  pbkdf2,hkdf,random,util}.ts + crypto.ts at the pinned commit, with
+  the C++ builtin mapped onto host ops ($$digest/$$hmacSign grew
+  MD5+SHA-224 via the RustCrypto md-5 crate; new $$pbkdf2/$$hkdf ops
+  are manual RFC 2898/5869 over the hmac crate — no KDF dependency)
+  and checkPrime/generatePrime as pure-JS BigInt Miller–Rabin
+  mirroring prime.c++ (8192-bit cap, {12,11}/{24,23}/{60,59} add/rem
+  allowlist, top-two-bits candidates — a 3-bit prime is always 7 and
+  the suite asserts it). Vendored verbatim: crypto_hash (6 groups,
+  5 pass; hash_pipe_test ledgered — needs node:stream), crypto_hmac
+  (3/3), crypto_random (7/7), crypto_pbkdf2 (8/8), crypto_hkdf (3/3),
+  crypto_keys (33 groups, 6 pass: the full secret-key surface —
+  createSecretKey/KeyObject/SecretKeyObject/generateKeySync +
+  Workerd's complete generateKeyPair validation; the 27 ledgered
+  failures all need asymmetric PEM/DER/JWK machinery, see
+  crypto-keys-cases.md). Deferred with reasons in workerd-tests.md:
+  scrypt (new dep), dh (bignum groups), sign (asymmetric parse),
+  cipher (CBC/CTR), spkac/x509. This cleared node-util's testTypes
+  (22 groups, 21 passing) — types.isKeyObject checks the KeyObject
+  class through a __nodeKeyObjectClass hidden global. Runtime fixes
+  the corpus forced: `import * as x` of a builtin now exports the
+  module's full probed surface (it used to bind an empty namespace —
+  same probe the dynamic-import path uses, now shared), the import
+  scanner no longer treats commented-out bindings inside braces as
+  names, createSecretKey copies via new Uint8Array (Buffer#slice is
+  a view — the suite's fill(0) immutability check caught it), the
+  eager webcrypto getRandomValues got its Web IDL brand check, and
+  raw AES-CBC secret-key import joined the eager set. "crypto" is in
+  REAL_MODULES; crypto-hash runs with a per-suite stubbed_ok:
+  ["stream"] escape because its one stream group fails loudly.
+  Perf: eager surface net shrank; isolate load A/B vs parent
+  d97732e: 4329us -> 4317us median (band ~4200-4600 holds).
+  Conformance green: 239 passed.

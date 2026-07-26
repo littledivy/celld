@@ -2209,7 +2209,6 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__op_timer" => op_timer,
         "__timer_alloc" => op_timer_alloc,
         "__timer_cancel" => op_timer_cancel,
-        "__crypto_digest" => op_crypto_digest,
         "__crypto_operation" => op_crypto_operation,
         "$$randomValues" => op_webcrypto_random,
         "$$digest" => op_webcrypto_digest,
@@ -2217,6 +2216,8 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "$$hmacVerify" => op_webcrypto_hmac_verify,
         "$$aesEncrypt" => op_webcrypto_aes_encrypt,
         "$$aesDecrypt" => op_webcrypto_aes_decrypt,
+        "$$pbkdf2" => op_node_pbkdf2,
+        "$$hkdf" => op_node_hkdf,
         "__util_type_flags" => op_util_type_flags,
         "__util_constructor_name" => op_util_constructor_name,
         "__util_proxy_details" => op_util_proxy_details,
@@ -3026,28 +3027,6 @@ fn op_do_id(
     rv.set(v8::String::new(scope, &durable_object_id_hex(&id)).unwrap().into());
 }
 
-fn op_crypto_digest(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
-                    mut rv: v8::ReturnValue<v8::Value>) {
-    use sha2::Digest;
-    let algorithm = args.get(0).to_rust_string_lossy(scope).to_ascii_uppercase();
-    let bytes: Vec<u8> = serde_json::from_str(&args.get(1).to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let digest = match algorithm.as_str() {
-        "SHA-1" | "SHA1" => sha1::Sha1::digest(&bytes).to_vec(),
-        "SHA-256" | "SHA256" => sha2::Sha256::digest(&bytes).to_vec(),
-        "SHA-384" | "SHA384" => sha2::Sha384::digest(&bytes).to_vec(),
-        "SHA-512" | "SHA512" => sha2::Sha512::digest(&bytes).to_vec(),
-        _ => {
-            let msg = v8::String::new(scope, "unsupported digest algorithm").unwrap();
-            let exc = v8::Exception::type_error(scope, msg);
-            scope.throw_exception(exc);
-            return;
-        }
-    };
-    let json = serde_json::to_string(&digest).unwrap();
-    rv.set(v8::String::new(scope, &json).unwrap().into());
-}
-
 fn crypto_bytes(value: &serde_json::Value, name: &str) -> Result<Vec<u8>> {
     serde_json::from_value(value.get(name).cloned().unwrap_or_default())
         .map_err(|_| anyhow!("invalid {name} bytes"))
@@ -3242,7 +3221,9 @@ fn op_webcrypto_digest(
     let algorithm = args.get(0).to_rust_string_lossy(scope).to_ascii_uppercase();
     let Some(bytes) = view_bytes(args.get(1)) else { return };
     let digest = match algorithm.as_str() {
+        "MD5" => md5::Md5::digest(&bytes).to_vec(),
         "SHA-1" => sha1::Sha1::digest(&bytes).to_vec(),
+        "SHA-224" => sha2::Sha224::digest(&bytes).to_vec(),
         "SHA-256" => sha2::Sha256::digest(&bytes).to_vec(),
         "SHA-384" => sha2::Sha384::digest(&bytes).to_vec(),
         "SHA-512" => sha2::Sha512::digest(&bytes).to_vec(),
@@ -3272,13 +3253,122 @@ fn op_webcrypto_hmac_sign(
         }};
     }
     let signature = match algorithm.as_str() {
+        "MD5" => sign!(md5::Md5),
         "SHA-1" => sign!(sha1::Sha1),
+        "SHA-224" => sign!(sha2::Sha224),
         "SHA-256" => sign!(sha2::Sha256),
         "SHA-384" => sign!(sha2::Sha384),
         "SHA-512" => sign!(sha2::Sha512),
         _ => return,
     };
     webcrypto_return_bytes(scope, rv, &signature);
+}
+
+/// HMAC-based KDF cores for node:crypto. Manual PBKDF2 (RFC 2898) and HKDF
+/// (RFC 5869) over the hmac crate — no extra dependencies. The JS layer has
+/// already validated the digest name and the 255×hashLen output cap.
+fn hmac_once<D>(key: &[u8], parts: &[&[u8]]) -> Vec<u8>
+where
+    D: hmac::digest::Digest + hmac::digest::core_api::BlockSizeUser,
+{
+    use hmac::Mac;
+    let mut mac = <hmac::SimpleHmac<D> as hmac::Mac>::new_from_slice(key)
+        .expect("HMAC accepts any key length");
+    for part in parts {
+        mac.update(part);
+    }
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn pbkdf2_kdf<D>(password: &[u8], salt: &[u8], iterations: u32, keylen: usize)
+    -> Vec<u8>
+where
+    D: hmac::digest::Digest + hmac::digest::core_api::BlockSizeUser,
+{
+    let mut out = Vec::with_capacity(keylen);
+    let mut block: u32 = 1;
+    while out.len() < keylen {
+        let mut u = hmac_once::<D>(
+            password, &[salt, &block.to_be_bytes()]);
+        let mut t = u.clone();
+        for _ in 1..iterations {
+            u = hmac_once::<D>(password, &[&u]);
+            for (t_, u_) in t.iter_mut().zip(&u) {
+                *t_ ^= u_;
+            }
+        }
+        out.extend_from_slice(&t);
+        block += 1;
+    }
+    out.truncate(keylen);
+    out
+}
+
+fn hkdf_kdf<D>(ikm: &[u8], salt: &[u8], info: &[u8], length: usize) -> Vec<u8>
+where
+    D: hmac::digest::Digest + hmac::digest::core_api::BlockSizeUser,
+{
+    let prk = hmac_once::<D>(salt, &[ikm]);
+    let mut out = Vec::with_capacity(length);
+    let mut t: Vec<u8> = Vec::new();
+    let mut counter: u8 = 1;
+    while out.len() < length {
+        t = hmac_once::<D>(&prk, &[&t, info, &[counter]]);
+        out.extend_from_slice(&t);
+        counter += 1;
+    }
+    out.truncate(length);
+    out
+}
+
+macro_rules! dispatch_digest {
+    ($name:expr, $fn:ident, ($($arg:expr),*)) => {
+        match $name {
+            "MD5" => Some($fn::<md5::Md5>($($arg),*)),
+            "SHA-1" => Some($fn::<sha1::Sha1>($($arg),*)),
+            "SHA-224" => Some($fn::<sha2::Sha224>($($arg),*)),
+            "SHA-256" => Some($fn::<sha2::Sha256>($($arg),*)),
+            "SHA-384" => Some($fn::<sha2::Sha384>($($arg),*)),
+            "SHA-512" => Some($fn::<sha2::Sha512>($($arg),*)),
+            _ => None,
+        }
+    };
+}
+
+/// `$$pbkdf2(algorithm, password, salt, iterations, keylen)` -> Uint8Array
+fn op_node_pbkdf2(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    let algorithm = args.get(0).to_rust_string_lossy(scope);
+    let Some(password) = view_bytes(args.get(1)) else { return };
+    let Some(salt) = view_bytes(args.get(2)) else { return };
+    let iterations = args.get(3).uint32_value(scope).unwrap_or(0).max(1);
+    let keylen = args.get(4).uint32_value(scope).unwrap_or(0) as usize;
+    let out = dispatch_digest!(
+        algorithm.as_str(), pbkdf2_kdf, (&password, &salt, iterations, keylen));
+    if let Some(out) = out {
+        webcrypto_return_bytes(scope, rv, &out);
+    }
+}
+
+/// `$$hkdf(algorithm, ikm, salt, info, length)` -> Uint8Array
+fn op_node_hkdf(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    let algorithm = args.get(0).to_rust_string_lossy(scope);
+    let Some(ikm) = view_bytes(args.get(1)) else { return };
+    let Some(salt) = view_bytes(args.get(2)) else { return };
+    let Some(info) = view_bytes(args.get(3)) else { return };
+    let length = args.get(4).uint32_value(scope).unwrap_or(0) as usize;
+    let out = dispatch_digest!(
+        algorithm.as_str(), hkdf_kdf, (&ikm, &salt, &info, length));
+    if let Some(out) = out {
+        webcrypto_return_bytes(scope, rv, &out);
+    }
 }
 
 fn op_webcrypto_hmac_verify(
@@ -8292,12 +8382,18 @@ fn scan_external_imports(src: &str)
         if let Some(b) = braces.captures(clause) {
             for part in b[1].split(',') {
                 let name = part.split_whitespace().next().unwrap_or("");
-                if !name.is_empty() { set.insert(name.to_string()); }
+                // A commented-out binding inside the braces is not a name.
+                if !name.is_empty() && !name.starts_with("//") {
+                    set.insert(name.to_string());
+                }
             }
         }
         let head = clause.split(['{', '*']).next().unwrap_or("")
             .trim().trim_end_matches(',').trim();
         if !head.is_empty() { set.insert("default".into()); } // default import
+        // `import * as x` consumes the whole namespace; the stub must then
+        // export the module's full surface, not just the scanned names.
+        if clause.contains('*') { set.insert("*".into()); }
     }
     map
 }
@@ -8373,6 +8469,11 @@ const LAZY_MODULES: &[LazyModule] = &[
         specs: &["buffer", "node:buffer"],
         global: "__buffer",
         source: include_str!("../prelude/node_buffer.js"),
+    },
+    LazyModule {
+        specs: &["crypto", "node:crypto"],
+        global: "__cryptoModule",
+        source: include_str!("../prelude/node_crypto.js"),
     },
 ];
 
@@ -8464,7 +8565,6 @@ fn eager_module_global(spec: &str) -> Option<&'static str> {
     Some(match spec {
         "fs" | "node:fs" | "fs/promises" | "node:fs/promises" => "globalThis.__fs",
         "async_hooks" | "node:async_hooks" => "globalThis.__asyncHooks",
-        "crypto" | "node:crypto" => "globalThis.__cryptoModule",
         "zlib" | "node:zlib" => "globalThis.__zlibModule",
         _ => return None,
     })
@@ -8491,7 +8591,9 @@ fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String
         out.push_str("}\n");
     }
     for n in names {
-        if n == "default" {
+        if n == "*" {
+            continue; // namespace imports take the full-surface path
+        } else if n == "default" {
             out.push_str(&format!("export default {base};\n"));
         } else if cf && matches!(n.as_str(),
                 "DurableObject" | "RpcTarget" | "WorkerEntrypoint" | "env"
@@ -8516,7 +8618,15 @@ fn register_stubs(scope: &mut v8::PinScope, src: &str, text: &[(String, String)]
         } else { tracing::warn!(%spec, "module stub failed to compile"); }
     };
     for (spec, names) in scan_external_imports(src) {
-        let s = stub_source(&spec, &names);
+        // `import * as x` binds the whole namespace, so the stub's exports
+        // must be the module's full surface — probed from the backing
+        // object, like dynamic import() — not just the scanned names.
+        let s = if names.contains("*") {
+            full_surface_source(scope, &spec, &names)
+                .unwrap_or_else(|| stub_source(&spec, &names))
+        } else {
+            stub_source(&spec, &names)
+        };
         reg(spec, s, scope);
     }
     // sibling text modules (wrangler Text rule: `import md from './x.md'`)
@@ -8562,6 +8672,37 @@ fn builtin_source(spec: &str) -> Option<(String, String)> {
         .then(|| (String::new(), "globalThis.__nodeStub".to_string()))
 }
 
+/// Full-surface module source for a builtin: run the (guarded) setup, probe
+/// the backing object's enumerable keys, and re-export each one. Serves both
+/// `import * as x` stubs and dynamic import(). `extra` adds statically
+/// scanned names the probe may have missed, so mixed named + namespace
+/// imports still link. String export names sidestep identifier restrictions.
+fn full_surface_source(
+    scope: &mut v8::PinScope,
+    spec: &str,
+    extra: &std::collections::BTreeSet<String>,
+) -> Option<String> {
+    let (setup, expr) = builtin_source(spec)?;
+    let probe = format!("{setup}JSON.stringify(Object.keys(Object({expr})))");
+    let code = v8::String::new(scope, &probe)?;
+    let script = v8::Script::compile(scope, code, None)?;
+    let keys = script.run(scope)?.to_rust_string_lossy(scope);
+    let mut names: Vec<String> = serde_json::from_str(&keys).unwrap_or_default();
+    for name in extra {
+        if name != "*" && !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    let mut src = format!("const __b = {expr};\nexport default __b;\n");
+    for (i, name) in names.iter().enumerate() {
+        if name == "default" { continue; }
+        let name = serde_json::to_string(name).unwrap();
+        src.push_str(&format!(
+            "const __e{i} = __b[{name}]; export {{ __e{i} as {name} }};\n"));
+    }
+    Some(src)
+}
+
 /// `process.getBuiltinModule(id)`: the builtin's backing object, or
 /// undefined for anything that is not a node builtin.
 fn op_builtin_module(
@@ -8598,25 +8739,8 @@ fn dynamic_namespace<'s>(
     if let Some(module) = cached {
         return Ok(module.get_module_namespace());
     }
-    let (setup, expr) = builtin_source(spec).ok_or_else(
-        || anyhow!("dynamic import of \"{spec}\" is not supported"))?;
-    let probe = format!("{setup}JSON.stringify(Object.keys(Object({expr})))");
-    let code = v8::String::new(scope, &probe)
-        .ok_or_else(|| anyhow!("builtin probe too large"))?;
-    let script = v8::Script::compile(scope, code, None)
-        .ok_or_else(|| anyhow!("builtin probe failed to compile"))?;
-    let keys = script.run(scope)
-        .ok_or_else(|| anyhow!("builtin probe threw"))?
-        .to_rust_string_lossy(scope);
-    let names: Vec<String> = serde_json::from_str(&keys).unwrap_or_default();
-    // String export names sidestep identifier restrictions.
-    let mut src = format!("const __b = {expr};\nexport default __b;\n");
-    for (i, name) in names.iter().enumerate() {
-        if name == "default" { continue; }
-        let name = serde_json::to_string(name).unwrap();
-        src.push_str(&format!(
-            "const __e{i} = __b[{name}]; export {{ __e{i} as {name} }};\n"));
-    }
+    let src = full_surface_source(scope, spec, &Default::default())
+        .ok_or_else(|| anyhow!("dynamic import of \"{spec}\" is not supported"))?;
     let module = compile_module(scope, spec, &src)
         .ok_or_else(|| anyhow!("dynamic module for {spec} did not compile"))?;
     module.instantiate_module(scope, resolve_external)

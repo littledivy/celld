@@ -23,7 +23,7 @@ matching Workerd's inspect output byte-for-byte.
 
 ## Status
 
-22 groups, 20 passing.
+22 groups, 21 passing.
 
 ## Harness notes
 
@@ -59,8 +59,7 @@ result in a second RPC (`groupResult`).
   columnNumber.
 - [x] `makeSureUtilTypesIsExported` — cleared when dynamic `import()` of
   builtin specifiers landed.
-- [~] `testTypes` — dynamic `import()` now works (the group reaches the
-  crypto section), but `node:crypto` has no `createSecretKey`, so the
-  destructured binding is undefined and calling it throws; a real fix also
-  needs a `KeyObject` for `types.isKeyObject`. The type predicates
-  themselves are exercised heavily by `utilInspect`, which passes.
+- [x] `testTypes` — cleared when `node:crypto` grew a real
+  `createSecretKey`/`KeyObject` (`prelude/node_crypto.js`);
+  `types.isKeyObject` now checks that class through the
+  `__nodeKeyObjectClass` hidden global.

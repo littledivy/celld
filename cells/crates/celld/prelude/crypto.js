@@ -14,7 +14,7 @@
   const _DIGEST_ALGS = new Set([
     "SHA-1", "SHA-256", "SHA-384", "SHA-512",
   ]);
-  const _SECRET_KEY_ALGS = new Set(["HMAC", "AES-GCM"]);
+  const _SECRET_KEY_ALGS = new Set(["HMAC", "AES-GCM", "AES-CBC"]);
 
   function _toBuf(data) {
     if (data instanceof ArrayBuffer) return new Uint8Array(data);
@@ -255,6 +255,8 @@
   const subtle = new SubtleCrypto();
   const crypto = {
     getRandomValues(array) {
+      // Web IDL brand check, observable via node:crypto's webcrypto alias.
+      if (this !== crypto) throw new TypeError("Illegal invocation");
       if (
         !(array instanceof Int8Array) &&
         !(array instanceof Uint8Array) &&
@@ -300,37 +302,6 @@
   globalThis.CryptoKey = CryptoKey;
   globalThis.SubtleCrypto = SubtleCrypto;
   globalThis.crypto = crypto;
-
-  // Cloudflare's nodejs_compat exposes the same Web Crypto object through
-  // node:crypto.webcrypto. The small synchronous helpers here are the subset
-  // exercised by the current Dactyl bundle.
-  globalThis.__cryptoModule = {
-    createHash(algorithm) {
-      const chunks = [];
-      return {
-        update(data, encoding) {
-          chunks.push(Buffer.from(data, encoding));
-          return this;
-        },
-        digest(encoding) {
-          const bytes = Buffer.concat(chunks);
-          const out = Buffer.from(JSON.parse(__crypto_digest(
-            String(algorithm),
-            JSON.stringify(Array.from(bytes)),
-          )));
-          return encoding === undefined ? out : out.toString(encoding);
-        },
-      };
-    },
-    randomUUID: () => crypto.randomUUID(),
-    randomBytes(size) {
-      const out = Buffer.alloc(Number(size));
-      crypto.getRandomValues(out);
-      return out;
-    },
-    getHashes: () => ["sha1", "sha256", "sha384", "sha512"],
-    webcrypto: crypto,
-  };
 })();
 
 // Last harness script, so this sees every internal the others declared.
