@@ -177,6 +177,55 @@ fixture and echoes request bodies).
   DO stub, outbound fetch) drain the stream first, since their wire is
   already materialized. See Performance below for the hot-path accounting.
 
+- [x] **Internal streams: the last 11 `streams-test` groups.**
+  `IdentityTransformStream`/`FixedLengthStream` were built on the
+  standard `TransformStream`; Workerd's are native ("internal") byte
+  pipes, and the suite pins that contract. Rebuilt in
+  `identity_transform_stream.js` as an `InternalController` — at most
+  one unconsumed write and one pending read, a write's promise resolving
+  only when its bytes are read, zero buffering and zero copies on the
+  default path. What each group forced:
+  - `concurrentReadsRejected`: a second read while one is pending
+    rejects with TypeError instead of queueing.
+  - `closedPromiseUnderLockRelease`: per-reader closed promises
+    (`InternalDefaultReader`) that reject with TypeError on
+    `releaseLock()` — the shared `_closedPromise` cannot express that.
+  - `cancelErrorTypePropagation`: `reader.cancel(reason)` converts the
+    reason (`Error` instances pass through, anything else becomes
+    `Error(String(reason))`, undefined becomes `Error: Stream was
+    cancelled.`) and errors the writable with it, so the pending write
+    and `writer.close()` both reject with the converted error.
+  - `finalReadOnInternalStreamReturnsBuffer`, `captureSyncThrows`,
+    `byobReaderDetachesBuffer`, `readableStreamByobReaderConstructor`:
+    the readable exposes `_ictl`, the `_pullInto` protocol the global
+    `ReadableStreamBYOBReader` drives — its constructor now accepts
+    `_byteCtl` (byte streams) or `_ictl` (internal streams), so a BYOB
+    reader over an identity readable transfers (detaches) the caller's
+    buffer, returns views over the transferred buffer, and post-close
+    reads hand the buffer back as a zero-length done view.
+  - `readAtLeastByobReader`: `readAtLeast(min, view)` on
+    `ReadableStreamBYOBReader` — sugar for `read(view, { min })` — plus
+    Workerd's close semantics: closing with a parked, partially filled
+    descriptor commits what arrived with `done: false` (spec would park
+    it until `respond(0)`); the empty read after that is `done: true`.
+    This group runs against a service-binding response body (a JS byte
+    stream passed through), so the close-commit lives in
+    `byte_streams.js` (`_closeCommit`, also used by `_handleDrain`).
+  - `cancelStreamRejectsBodyConsume`, `cancelReaderResolvesClosedPromise`,
+    `byobReaderConstraints`: materialized bodies are internal streams
+    too. `CelldBodyStream` keeps its cursor in a shared `{bytes, off}`
+    object; `getReader({mode:'byob'})` builds a
+    `BufferedInternalController` over it (in `byte_streams.js`, so the
+    eager harness carries none of the machinery) and cancelling the body
+    stream sets a `_cancelled` flag that `Response._consume` turns into
+    the Workerd body-already-used TypeError.
+  The writable side is a real `WritableStream` whose sink write returns
+  the pipe's consumed-promise; an instance `_abort` wrapper unparks an
+  in-flight write with the abort reason so abort cannot deadlock behind
+  it. `IdentityTransformStream` stays an `instanceof TransformStream`
+  (the public engine test pins this) via a direct prototype wire —
+  the `TransformStream` constructor never runs.
+
 ## Not implemented
 
 `fetch-test`: all groups pass.
@@ -185,34 +234,14 @@ fixture and echoes request bodies).
 
 `streams-js-test` (59 groups): all 59 pass.
 
-`streams-test` (52 groups, 41 passing). Fixed by this port: reader/writer
-release messages now match Workerd's exact text (`This ReadableStream
-reader has been released.` / `This WritableStream writer has been
-released.`), `writer.releaseLock()` rejects queued (not in-flight) writes
-instead of leaving them pending forever, and `FixedLengthStream` coerces
-its expected length like jsg (a fraction truncates, `-0` is 0) rather than
-rejecting non-integers. Stream request bodies landed later (the `[x]`
-entry above). The 11 remaining failures are two clusters:
-
-- [~] **`IdentityTransformStream` is built on the standard
-  `TransformStream`** rather than a native one-pending-read byte stream:
-  no BYOB reader on its readable (`finalReadOnInternalStreamReturnsBuffer`,
-  `captureSyncThrows`, `byobReaderDetachesBuffer`,
-  `readableStreamByobReaderConstructor`), no `readAtLeast()` extension
-  (`readAtLeastByobReader`), spec-queued concurrent reads instead of
-  rejecting the second (`concurrentReadsRejected`), a shared closed
-  promise that never rejects on reader release
-  (`closedPromiseUnderLockRelease`), and reader-cancel reasons are not
-  converted and propagated to the writer's pending write/close
-  (`cancelErrorTypePropagation`).
-- [~] **`Response` consumers ignore a cancelled body stream**
-  (`cancelStreamRejectsBodyConsume`, `cancelReaderResolvesClosedPromise`,
-  `byobReaderConstraints`): a non-streaming Response captures its bytes at
-  construction, so `response.text()` succeeds after `body.cancel()`, and
-  the captured-body stream is a default stream with no BYOB mode.
-
-The passing groups are still protected: the harness fails if a listed failure
-starts passing, so any regression trips the ledger.
+`streams-test` (52 groups): all 52 pass. Earlier fixed by this port:
+reader/writer release messages match Workerd's exact text (`This
+ReadableStream reader has been released.` / `This WritableStream writer
+has been released.`), `writer.releaseLock()` rejects queued (not
+in-flight) writes instead of leaving them pending forever, and
+`FixedLengthStream` coerces its expected length like jsg (a fraction
+truncates, `-0` is 0) rather than rejecting non-integers. Stream request
+bodies and the internal-stream rebuild are the `[x]` entries above.
 
 ## Performance
 
@@ -271,6 +300,25 @@ constructor. Forwarding seams gained a single `_bodyBytes === null`
 comparison on the non-stream path (svc binding, DO stub, outbound
 fetch); the drain-and-forward work happens only when the body really is
 a stream.
+
+The internal-stream rebuild keeps the write→read pump zero-copy on the
+default path: a default read hands back the writer's own view (as
+before), and the only per-chunk copy is the BYOB fill into the caller's
+buffer, which is what a BYOB read is. Identity construction is heavier
+than the old `TransformStream` subclass (a bare readable + writable pair
+plus the controller object) but stays inside the lazily compiled script;
+the readable's internal behaviors are instance overrides
+(`getReader`/`_cancel`) and reader subclasses, so shared stream
+prototypes gained no branches. The eager harness changed in two places:
+`CelldBodyStream` moved its cursor into one `{bytes, off}` object (same
+allocation count as the old closure pair) and grew prototype
+`getReader`/`_cancel` overrides (per-class, not per-instance);
+`Response._consume` gained one `this.body._cancelled` check on the
+buffered path. The BYOB-on-body and internal-BYOB machinery lives in the
+lazy `byte_streams.js`/`identity_transform_stream.js` scripts, compiled
+only when a worker asks for byob mode or names the identity globals.
+Isolate load A/B on this tree: 4358 us median with the change against
+4337 us for the parent — inside the noise of the 4200-4600 us band.
 
 `cargo test -p celld isolate_load_cost -- --ignored --nocapture` is the
 measurement, kept in-tree so the next addition to the prelude has a number to

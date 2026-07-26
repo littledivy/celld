@@ -3910,3 +3910,38 @@
   drive-letter file URLs; parser-level, still recorded). Perf: eager
   surface is two ops! registrations — isolate load A/B parent 4380us
   vs changed 4357us median, band ~4200-4600 holds.
+- 2026-07-26 (internal streams; streams-test 52/52) ry: cleared the
+  last 11 streams-test failures — both remaining clusters.
+  IdentityTransformStream/FixedLengthStream rebuilt from a
+  TransformStream subclass into Workerd-style internal streams
+  (prelude/identity_transform_stream.js, still the lazy global): an
+  InternalController pipe holding at most one unconsumed write and one
+  pending read, the write's promise resolving only when its bytes are
+  read. That native shape is what the suite pins: concurrent reads
+  REJECT instead of queueing, per-reader closed promises reject on
+  releaseLock, reader.cancel(reason) converts the reason to an Error
+  (strings wrap, undefined becomes "Stream was cancelled.") and rejects
+  the writer's pending write and close with it, and BYOB readers work —
+  the readable exposes _ictl, the same _pullInto protocol the byte
+  controller speaks, so the global ReadableStreamBYOBReader now accepts
+  either (_byteCtl ?? _ictl). ReadableStreamBYOBReader grew Workerd's
+  readAtLeast(min, view) (sugar over read(view, {min})), and the byte
+  controller's close() now settles parked BYOB descriptors —
+  partially-filled commits done:false, empty ones done:true with the
+  buffer handed back (_closeCommit; Workerd behavior, spec would park
+  them for respond(0)). Second cluster: materialized bodies are
+  internal streams too — CelldBodyStream keeps its cursor in a shared
+  {bytes, off}, getReader({mode:'byob'}) builds a
+  BufferedInternalController over it (lives in the lazy byte_streams.js
+  so the eager harness stays thin), and cancelling a body stream sets
+  _cancelled, which Response._consume turns into the body-already-used
+  TypeError. IdentityTransformStream remains instanceof TransformStream
+  via a direct prototype wire (the public engine test pins that) without
+  ever running the base constructor. Perf: default-path pump is still
+  zero-copy/zero-buffering; the only per-chunk copy is the BYOB fill,
+  which is the point of BYOB. Eager harness delta is the CelldBodyStream
+  cursor object plus one _cancelled check in Response._consume —
+  isolate load A/B same tree: parent 4337us vs changed 4358us median
+  (band ~4200-4600 holds). STREAMS_KNOWN_FAILURES is empty; streams-js
+  59/59, transform-streams 15/15, compression, http, fetch all still
+  green (242 passed in the crate).

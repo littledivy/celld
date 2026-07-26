@@ -824,27 +824,11 @@ fn workerd_streams_suite_runs_through_raw_v8() {
     check_suite(&results, STREAMS_KNOWN_FAILURES);
 }
 
-/// 52 groups, 41 passing. Diagnoses in `streams-cases.md` (the
-/// streams-test.js section). Two clusters remain:
-/// `IdentityTransformStream` is built on the standard `TransformStream`
-/// rather than a native one-pending-read byte stream (no BYOB reader, no
-/// readAtLeast, spec-queued concurrent reads, no reader-release closed
-/// rejection, no cancel-reason conversion to the writer); and `Response`
-/// consumers ignore a cancelled body stream because the bytes were
-/// captured at construction.
-const STREAMS_KNOWN_FAILURES: &[&str] = &[
-    "byobReaderConstraints",
-    "byobReaderDetachesBuffer",
-    "cancelErrorTypePropagation",
-    "cancelReaderResolvesClosedPromise",
-    "cancelStreamRejectsBodyConsume",
-    "captureSyncThrows",
-    "closedPromiseUnderLockRelease",
-    "concurrentReadsRejected",
-    "finalReadOnInternalStreamReturnsBuffer",
-    "readAtLeastByobReader",
-    "readableStreamByobReaderConstructor",
-];
+/// All 52 groups pass. The last two clusters fell to the internal-stream
+/// rebuild of `IdentityTransformStream`/`FixedLengthStream` and to body
+/// streams learning BYOB mode and cancel poisoning — see
+/// `streams-cases.md` (the streams-test.js section).
+const STREAMS_KNOWN_FAILURES: &[&str] = &[];
 
 #[test]
 fn workerd_http_suite_runs_through_raw_v8() {

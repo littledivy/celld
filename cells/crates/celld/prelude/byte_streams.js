@@ -8,10 +8,11 @@
 // `_byteCtl` backref plus instance overrides for `getReader` and
 // `_cancel`, so default-stream paths are untouched.
 //
-// Two deliberate Workerd deviations from current spec text: a read on a
-// default reader drains the whole byte queue as one coalesced chunk,
-// and a source with no start() is started synchronously (mirroring the
-// writable's sink handling).
+// Three deliberate Workerd deviations from current spec text: a read on
+// a default reader drains the whole byte queue as one coalesced chunk,
+// a source with no start() is started synchronously (mirroring the
+// writable's sink handling), and close() settles parked BYOB reads (see
+// _closeCommit) instead of leaving them for respond(0).
 (() => {
 
 const _brand = Symbol('ReadableByteStreamController');
@@ -210,8 +211,24 @@ class ReadableByteStreamController {
       this.error(e);
       throw e;
     }
-    // Pending BYOB reads stay pending until respond(0), per spec.
-    s._finishClose();
+    this._closeCommit();
+  }
+
+  // Workerd settles parked BYOB reads when the stream closes: a
+  // partially filled (min/readAtLeast) descriptor commits what it got
+  // with done still false, an empty one hands its buffer back as a
+  // zero-length done view. (Spec would leave them for respond(0);
+  // a respond after this sees no request and is a no-op.)
+  _closeCommit() {
+    const pending = this._pendingPullIntos;
+    this._pendingPullIntos = [];
+    this._invalidate();
+    this._stream._finishClose();
+    for (const d of pending)
+      if (d.req) d.req.resolve(_readResult(
+        new d.ctor(d.buffer, d.byteOffset,
+                   d.bytesFilled / d.elementSize),
+        d.bytesFilled === 0));
   }
 
   error(e) {
@@ -264,7 +281,7 @@ class ReadableByteStreamController {
 
   _handleDrain() {
     if (this._queueTotalSize === 0 && this._closeRequested)
-      this._stream._finishClose();
+      this._closeCommit();
   }
 
   // FillPullIntoDescriptorFromQueue: copies up to the descriptor's
@@ -517,14 +534,19 @@ class ByteDefaultReader extends ReadableStreamDefaultReader {
 class ReadableStreamBYOBReader {
   _released = false;
 
+  // Accepts byte streams (`_byteCtl`) and internal streams (`_ictl`:
+  // IdentityTransformStream readables and materialized body streams),
+  // both of which implement the `_pullInto` protocol.
   constructor(stream) {
-    if (!(stream instanceof ReadableStream) ||
-        stream._byteCtl === undefined)
+    const c = stream instanceof ReadableStream
+      ? (stream._byteCtl ?? stream._ictl) : undefined;
+    if (c === undefined)
       throw new TypeError(
         'ReadableStreamBYOBReader requires a byte ReadableStream');
     if (stream._locked)
       throw new TypeError('ReadableStream is locked');
     this._s = stream;
+    this._c = c;
     stream._locked = true;
     stream._reader = this;
   }
@@ -547,7 +569,20 @@ class ReadableStreamBYOBReader {
     const s = this._s;
     s._disturbed = true;
     if (s._errored) return Promise.reject(s._error);
-    return s._byteCtl._pullInto(view, min);
+    return this._c._pullInto(view, min);
+  }
+
+  // Workerd extension: resolve only once at least `min` bytes are in
+  // `view` (or the stream ends first — then with what arrived).
+  readAtLeast(min, view) {
+    return this.read(view, { min });
+  }
+
+  // Internal `_ictl` for the harness's materialized body streams,
+  // created on the first byob getReader() so the eager harness carries
+  // none of this machinery.
+  static _buffered(st) {
+    return new BufferedInternalController(st);
   }
 
   cancel(reason) {
@@ -565,7 +600,7 @@ class ReadableStreamBYOBReader {
   releaseLock() {
     if (this._released) return;
     const s = this._s;
-    const c = s._byteCtl;
+    const c = this._c;
     const err = new TypeError(RELEASED);
     for (const d of c._pendingPullIntos)
       if (d.req) d.req.reject(err);
@@ -574,6 +609,37 @@ class ReadableStreamBYOBReader {
     s._locked = false;
     s._reader = null;
     this._released = true;
+  }
+}
+
+// Internal controller over an already-materialized body: BYOB reads
+// fill from the remaining bytes of the shared {bytes, off} cursor and
+// never park. Fewer bytes than asked (or than `min`) means the body is
+// ending; done flips only on the empty read after it, like Workerd's
+// internal sources.
+class BufferedInternalController {
+  _pendingPullIntos = [];  // for releaseLock; never populated
+
+  constructor(st) { this._st = st; }
+
+  _invalidate() {}
+
+  _pullInto(view, _min) {
+    let buffer;
+    try { buffer = view.buffer.transfer(); }
+    catch (e) { return Promise.reject(e); }
+    const st = this._st;
+    const elementSize = view.BYTES_PER_ELEMENT ?? 1;
+    let n = Math.min(st.bytes.byteLength - st.off, view.byteLength);
+    n -= n % elementSize;
+    if (n > 0) {
+      new Uint8Array(buffer, view.byteOffset, n)
+        .set(st.bytes.subarray(st.off, st.off + n));
+      st.off += n;
+    }
+    return Promise.resolve(_readResult(
+      new view.constructor(buffer, view.byteOffset, n / elementSize),
+      n === 0));
   }
 }
 

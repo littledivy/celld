@@ -621,7 +621,16 @@ Landed since this list was written:
 - [x] **`IdentityTransformStream` / `FixedLengthStream`** — 12 groups wanted
   only the constructor to exist; both are implemented for real rather than
   stubbed. First entry in `LAZY_GLOBALS`, so a bundle that never names them
-  pays nothing ([[streams-cases]]).
+  pays nothing. Later rebuilt as Workerd-style internal streams — a
+  one-pending-read byte pipe where a write resolves when its bytes are
+  read: BYOB readers with `readAtLeast()`, buffer detach on BYOB reads,
+  concurrent reads rejecting instead of queueing, per-reader closed
+  promises rejecting on `releaseLock()`, and reader-cancel reasons
+  converted to Errors and propagated to the writer's pending write and
+  close. Body streams are internal too: BYOB mode on materialized
+  Request/Response bodies, and cancelling a body stream makes `text()`
+  and friends reject. Finishes `streams-test` at 52/52
+  ([[streams-cases]]).
 - [x] **Transformer `start()` errors and queuing strategies** — a throwing
   `start()` escaped the constructor instead of erroring both sides, and
   `TransformStream` ignored the writable and readable strategies entirely.
@@ -682,14 +691,15 @@ than skipped, and the harness fails if one starts passing.
   self-binding: `Request`/`Response` had no `blob()`, and a `Blob` body was
   stringified instead of contributing its bytes and its `Content-Type`. See
   [`../tests/workerd/js/blob-cases.md`](../tests/workerd/js/blob-cases.md).
-- [x] `streams-test.js` — 52 groups, 41 passing, via the `subrequest`
+- [x] `streams-test.js` — 52 groups, all passing, via the `subrequest`
   self-binding. Fixed Workerd's exact reader/writer release messages,
   queued-write rejection on `writer.releaseLock()`, `FixedLengthStream`
-  length coercion, and (later) real `ReadableStream` request bodies with
-  their Content-Length groups. The 11 known failures are two clusters:
-  `IdentityTransformStream` built on the standard `TransformStream`
-  instead of a native one-pending-read byte stream (no BYOB/`readAtLeast`),
-  and `Response` consumers ignoring a cancelled body stream. See
+  length coercion, real `ReadableStream` request bodies with their
+  Content-Length groups, and finally the two internal-stream clusters:
+  `IdentityTransformStream`/`FixedLengthStream` rebuilt as native
+  one-pending-read byte pipes (BYOB readers, `readAtLeast`, cancel-reason
+  conversion to the writer, per-reader closed promises) and body streams
+  gaining BYOB mode plus cancel poisoning of `text()` and friends. See
   [`../tests/workerd/js/streams-cases.md`](../tests/workerd/js/streams-cases.md).
 - [x] `http-test.js` — 3 groups, all passing, via the `SERVICE` self-binding
   plus a `CACHE_ENABLED` json binding. Found and fixed `Request` silently

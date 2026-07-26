@@ -5028,24 +5028,46 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       class CelldBodyStream extends ReadableStream {
         constructor(body) {
           const bytes = __bodyBytes(body);
-          let offset = 0;
+          const st = { bytes, off: 0 };
           super({
             pull(controller) {
-              if (offset >= bytes.byteLength) {
+              if (st.off >= st.bytes.byteLength) {
                 controller.close();
                 return;
               }
-              const end = Math.min(offset + 64 * 1024, bytes.byteLength);
-              controller.enqueue(bytes.subarray(offset, end));
-              offset = end;
+              const end = Math.min(st.off + 64 * 1024, st.bytes.byteLength);
+              controller.enqueue(st.bytes.subarray(st.off, end));
+              st.off = end;
             },
           }, { highWaterMark: 0 });
+          this._st = st;
           this.__celldBodyBytes = bytes;
           // Known length, so re-using this stream as a subrequest body
           // still advertises Content-Length.
           this._expectedLength = bytes.byteLength;
         }
         get __celldBodyText() { return new TextDecoder().decode(this.__celldBodyBytes); }
+        // Workerd body streams are internal streams, so BYOB readers
+        // work on them. Naming ReadableStreamBYOBReader compiles the
+        // lazy byte-stream prelude; a worker that never asks for byob
+        // mode never pays for it.
+        getReader(options) {
+          if (options !== undefined && options !== null &&
+              options.mode !== undefined) {
+            if (String(options.mode) !== "byob")
+              throw new TypeError(`Invalid reader mode '${options.mode}'`);
+            if (this._ictl === undefined)
+              this._ictl = ReadableStreamBYOBReader._buffered(this._st);
+            return new ReadableStreamBYOBReader(this);
+          }
+          return super.getReader(options);
+        }
+        // Cancelling a body stream poisons later consumption: text()
+        // and friends reject, as they would over a real socket.
+        _cancel(reason) {
+          this._cancelled = true;
+          return super._cancel(reason);
+        }
       }
       class CelldHttpBodyStream extends ReadableStream {
         constructor(streamId) {
@@ -5123,7 +5145,13 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           return new Response(JSON.stringify(data), { ...init, headers });
         }
         async _consume() {
-          if (this._bodyBytes !== null) return this._bodyBytes;
+          if (this._bodyBytes !== null) {
+            if (this.body !== null && this.body._cancelled)
+              throw new TypeError(
+                "Body has already been used. It can only be used once. " +
+                "Use tee() first if you need to read it multiple times.");
+            return this._bodyBytes;
+          }
           return __drainBody(this);
         }
         async text() {
