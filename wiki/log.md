@@ -4406,3 +4406,29 @@
   owned in-isolate DO fast path (`__cell.owned[scope]` in doFetch)
   passes requestId null and never watches the caller's signal, so an
   entry abort does not reach a nested owned actor's request.signal.
+- 2026-07-26 (Index as a cell) ry, reading the convergence analysis:
+  "Dumb idea: What if the wake index was literally a sqlite database?
+  What if the waker was a special kind of system cell?" Not dumb — the
+  stronger form of the proposal, and now the recommended one. A system
+  cell holding (cell, next_alarm_ms) INHERITS owner, fencing,
+  replication, restore and single-writer rather than restating them,
+  which is precisely what decision 1's objection to a fleet-central
+  alarm DB was about: the objection lands against building that
+  machinery again, not against reusing the primitive the system is made
+  of. It also retires the risk I had flagged as measure-this-first — the
+  per-node variant needs a second litestream stream per node against
+  replication-density's ceiling; one index cell does not. Second
+  property worth the whole idea: the waker stops polling. An index cell
+  can setAlarm for the fleet's next due time and sleep, so the alarm
+  system's scheduler becomes an alarm and idle fleets stop paying the
+  flat ~$0.44/fleet-mo LIST cost. Bootstrap circularity resolved by
+  pinning the index cell resident, so its own alarm is tier-1. Deletes
+  the waker lease, wake entries entirely (keys, adoption, verified flag,
+  deletion rules), the boot scan and the tier-3 poll loop; keeps tier-1
+  and tier-2, fail-closed hibernation (gate becomes an RPC ack instead
+  of a PUT plus replica check), and the death sweep as backstop.
+  Roughly 11 mechanisms down to 5. To check before believing it: write
+  contention on one cell (batch per sweep tick, shard by cell-hash if
+  needed), shared fate (the rebuild-from-truth path must be real and
+  tested — an index is reconstructible, alarm truth is not), and that
+  degradation is toward residency rather than lost alarms.
