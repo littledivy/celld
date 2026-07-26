@@ -172,7 +172,11 @@ choice, legal because early wake is not early fire.
    corruption) — the failure shape [[reliability-vs-cf]] argues
    against. The centralized thing is the *index*: ownerless, advisory
    bucket objects, O(due) via time-bucketed keys. **No future design
-   may move alarm truth out of the cell's database.**
+   may move alarm truth out of the cell's database.** (The index's
+   *medium* is open, and under active question — see
+   [[alarm-index-convergence]], which proposes replacing the bucket
+   objects with a per-node replicated database while leaving this
+   invariant untouched.)
 2. **Alarm durability inherits the fleet RPO — declared conformance
    divergence.** DO makes `setAlarm` durable behind the output gate; we
    make it durable within replication lag (~1-1.5 s). Closing that gap
@@ -190,6 +194,14 @@ choice, legal because early wake is not early fire.
    full TTL on the observer's monotonic clock means the owner is dead —
    bounding alarm lateness to O(TTL) instead of O(skew). Applies to
    `acquire_cell` and the waker.
+
+   **Still unimplemented, and must not be implemented as written.** The
+   simulator models a per-CELL record that its owner renews; the runtime
+   writes `own.json` once and never touches it again, so its etag is
+   unmoved for the whole life of ownership. Ported literally, this rule
+   would make every long-held cell stealable. Whatever lands must judge
+   the per-NODE lease instead ([[test-vacuity-2026-07-25]], model/runtime
+   divergences).
 5. **The waker lease is advisory.** It exists to avoid N nodes polling
    — cost, not correctness. Concurrent wakers race activation CAS
    harmlessly; the waker sits outside the trusted base, so its handoff
@@ -224,6 +236,26 @@ Basis: S3 list prices as in [[idle-economics]]:92.
   per newly dead node — ~**$0.04 at 100k cells, per death**. Paid on the
   rare event rather than on every arm: a synchronous entry PUT per
   `setAlarm` would cost ~$2,160/mo at 10k cells arming once a minute.
+
+  **OPEN WORRY (2026-07-26, untested).** The dollar cost is right; the
+  *burst* is unmeasured. The scan is O(all cells) GETs on whichever node
+  holds the waker lease, and a rolling deploy kills every node in
+  sequence — twenty nodes over 100k cells is twenty full-cell scans, ~2M
+  GETs. Deploys are the common case in this system, and this mechanism
+  was verified against a single cell in `wake-e2e.sh`. The `swept` set is
+  also per-process, so a waker restart re-sweeps every dead node it has
+  seen. **Measure this before trusting the sweep at scale**; it is step 2
+  in [alarm-index-convergence](alarm-index-convergence.md), and the
+  index-as-database design would retire it entirely by making discovery
+  O(nodes).
+
+  **OPEN WORRY (2026-07-26).** `Ctx::owed_activations` retries a failed
+  activation every sweep tick with **no backoff and no give-up**. A cell
+  that can never activate — corrupt state, a deployment that no longer
+  exists — produces a warning and a bucket round trip every 5 s for the
+  life of the process, and is never dropped from the set. Not a
+  correctness problem; a noise and cost one. Wants exponential backoff
+  and a give-up that logs loudly.
 - **Wake cycle** (hibernated → fire → re-hibernate): cool activation
   1 CAS PUT + ~12 GETs, plus entry PUT and delete ≈
   **~$0.00002/cycle, ~$20 per million firings**. Restore latency

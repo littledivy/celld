@@ -105,6 +105,15 @@ credible small-op numbers. [7]
    design rule from the alarm-wake simulation ([[alarms]] decision 9),
    applying to `acquire_cell` and the waker. Otherwise a fast-clocked
    owner's death defers takeover by its skew.
+
+   **Do not port this literally — it would be catastrophic.** The rule is
+   sim-proven against a model where the owner renews a per-CELL record.
+   The runtime writes `cells/<cell>/own.json` **once and never renews
+   it**, so that etag is unmoved for the entire lifetime of ownership:
+   applying "unmoved for a TTL means dead" would make every cell owned
+   longer than a TTL instantly stealable. The pending hardening is a
+   different mechanism against the per-NODE lease, not a port
+   ([[test-vacuity-2026-07-25]]).
 4. All coordination writes go through one CAS-KV trait ⇒ the DST fake
    ([[deterministic-sim-testing]]) simulates exactly this interface incl.
    412/409 races, stale reads off, ABA ETags, torn leases.

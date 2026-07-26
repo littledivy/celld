@@ -23,7 +23,10 @@ nothing ran on a pull request at all. CI is now tiered by cost:
   tier gets ignored, and an ignored gate is the same as no gate.
 - **Full — `release-edge.yml`, before anything is published.** Everything
   above plus the private conformance corpus, the deep simulation
-  (100,000 seeds), and the alarm wake end-to-end against real minio and
+  (40,000 seeds — the faithful entry model needs ~2,050 steps per seed
+  against the old ~850, so this explores about as many total schedules as
+  100,000 did before, at 3.6 min instead of 8.7), and the alarm wake
+  end-to-end against real minio and
   litestream. The e2e cannot run on macOS — litestream does not live-sync
   there, so hibernation correctly fails closed — which is precisely why
   it has to run in CI; before today it ran nowhere.

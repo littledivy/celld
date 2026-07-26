@@ -30,6 +30,25 @@ corpus in `tests/`, not the engine code.
 6. [cmcp](cmcp.md) + [cmcp-roadmap](cmcp-roadmap.md) — the managed product
    and its milestone/exit-gate state.
 
+**If you are the next agent, start here (2026-07-26).** Two audits and a
+week of alarm work just landed; the state of play and what to do next is
+in three pages, in this order:
+
+1. [alarm-index-convergence](alarm-index-convergence.md) — is the
+   distributed-systems problem converging? Two subsystems yes, one no,
+   with the evidence and a concrete proposal. **Has the ranked next
+   steps.** Read before adding anything to the alarm path.
+2. [test-vacuity-2026-07-25](test-vacuity-2026-07-25.md) — which tests
+   can actually fail. Several could not, including the simulator's own
+   gate. Most findings are still open.
+3. [audit-2026-07-25](audit-2026-07-25.md) — the code review that
+   started it; ranked open findings, several untouched.
+
+The one-line summary of the method that produced all of it: **a test
+earns its place by failing.** Every fix this week was verified in both
+directions — with the fix and without it — and three separate times a
+confident hypothesis was wrong and a state dump was right.
+
 House rules that surprise newcomers: tests for `cells/` live in `tests/`
 and never move (thin public coverage is intentional); predictions carry
 MEASURED/PREDICTED tags and falsified ones are recorded, not erased; no
@@ -111,6 +130,9 @@ historical records, never edited — with their executable harnesses in
 
 ## Verification
 
+- [alarm-index-convergence](alarm-index-convergence.md) — scores each
+  distributed subsystem as converged or diverging; why the alarm path
+  keeps growing mechanisms and what would collapse it.
 - [test-vacuity-2026-07-25](test-vacuity-2026-07-25.md) — mutation audit of
   the corpus: which tests can actually fail, and which invariants cannot.
   Read with the audit below.

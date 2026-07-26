@@ -4343,3 +4343,33 @@
   node halts by design; its supervisor restarts it. The model now does
   the same. Nothing had noticed because I6's 12s bound exceeded its own
   ~11s cooldown — the auditor called it arithmetically dead, and it was.
+- 2026-07-26 (Session close: wiki sweep + convergence analysis) ry:
+  "I broadly consider this work the hard distributed systems problems —
+  which we largely hope to lean on Litestream to avoid. I'm a little
+  suspicious this is growing deeper rather than converging." The
+  suspicion is right and it is localized: alarm-index-convergence.md
+  scores each subsystem. Ownership/fencing has 3 mechanisms and has
+  needed nothing added since 2026-07-23; durability is litestream's and
+  is done; alarm DISCOVERY now needs ~11 mechanisms and gained two this
+  week, both found by inspection rather than by failing. Named the
+  problem properly: it is not distributed systems in general, it is
+  maintaining a derived index consistent with a primary across failures
+  with no transaction spanning both, and every bug this week was a
+  textbook index-maintenance shape. Litestream cannot help because it
+  replicates ONE database and the problem is cross-database by
+  construction — but the index could BE a database: a per-node
+  alarms.sqlite replicated like cell state, which collapses discovery to
+  O(nodes), retires the death sweep's O(all cells) scan, and deletes the
+  orphan class by construction. Checked against alarms.md decision 1: it
+  does not move truth out of the cell, and a per-node index is not the
+  fleet-central DB that decision argues against. Risk to measure FIRST:
+  a second litestream stream per node against replication-density's
+  ceiling. Wiki sweep also fixed the most dangerous stale claim in the
+  repo — object-storage-cas decision 3 and alarms decision 4 both told a
+  future implementer to apply the etag-staleness rule to acquire_cell,
+  with no warning that own.json is never renewed, so a literal port
+  would make every long-held cell stealable. Both now carry the warning.
+  Recorded two open worries from today's own work in alarms.md: the
+  death sweep's burst cost at deploy scale is unmeasured (verified
+  against a single cell), and owed_activations retries forever with no
+  backoff or give-up.
