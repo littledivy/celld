@@ -175,6 +175,24 @@ metering and containment self-comparisons, the CSRF call-site gaps, the
 `wake-e2e` runtime-directory wipe, and `install_test.sh`'s missing
 positive control.
 
+## One more, found by the gate itself
+
+The per-seed I5 bound added earlier the same day was **wrong, and it
+broke the release gate**. Earliness spans two clocks — the arming node's,
+which set the due time, and the firing node's, which decided the time had
+come — so the bound is the sum of their skews, not one node's maximum.
+It reported four false violations at 100,000 seeds and failed the deep
+simulation step the moment that step was wired in.
+
+Two things are worth recording about how it was found. The deep run had
+been executed locally and reported "exit 0" — but the exit code read was
+`rg`'s at the end of a pipeline, not the simulator's, and the log had
+four violations in it the whole time. The gate caught what the author's
+own verification had missed, which is the argument for the gate. And the
+tighter formulation the audit recommends — `|skew[arming]| +
+|skew[firing]|` captured at the moment of the fire, rather than a
+whole-seed maximum — remains the right check and is still open.
+
 ## The rule this produces
 
 [design-principles](design-principles.md) already says no retry makes a

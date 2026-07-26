@@ -970,10 +970,19 @@ fn main() {
         // I5 companion, per seed: this schedule's earliest firing is bounded by
         // this schedule's own skew. Comparing maxima across seeds would let a
         // high-skew seed excuse a genuinely early fire in a skew-free one.
-        if sim.max_true_early > sim.max_abs_skew {
+        //
+        // Two clocks contribute: the arming node's, which set the due time,
+        // and the firing node's, which decided the time had come. Each can be
+        // off by max_abs_skew in the opposite direction, so the true-time
+        // bound is their sum. A single max_abs_skew here is not conservative,
+        // it is wrong, and it reported four false violations at 100k seeds.
+        // The tighter form — |skew[arming]| + |skew[firing]| recorded at the
+        // moment of the fire — is the real check; see
+        // wiki/test-vacuity-2026-07-25.md.
+        if sim.max_true_early > 2 * sim.max_abs_skew {
             failures += 1;
             println!(
-                "{{\"seed\":{},\"VIOLATION\":\"early fire {}ms exceeds seed skew {}ms\"}}",
+                "{{\"seed\":{},\"VIOLATION\":\"early fire {}ms exceeds twice seed skew {}ms\"}}",
                 seed, sim.max_true_early, sim.max_abs_skew,
             );
         }
