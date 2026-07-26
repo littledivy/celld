@@ -37,16 +37,17 @@ const REPL_LAG: Ms = 150;
 const SWEEP_LAG: Ms = 400;
 /// How long a durable armed alarm may go uncovered before it counts as lost.
 ///
-/// Inert in the default model, where the entry is written atomically with the
-/// arm and `max_uncovered_ms` is 0 — this bound only binds under
-/// `sweep_lag`. It is deliberately generous because recovery there is not
-/// instant: the owner self-fences on its monotonic clock, its bucket record
-/// stays valid until the wall-clock expiry, and only then does a peer probe,
-/// take over and restore. Observed recoveries run to ~15 s, so a tighter
-/// bound would report slow recoveries as losses and bury the real finding,
-/// which is alarms that are never recovered at all. Revisit alongside the
-/// fix, not before.
+/// Deliberately generous, because recovery is not instant: the owner
+/// self-fences on its monotonic clock, its bucket record stays valid until
+/// the wall-clock expiry, and only then does a peer sweep it, take over and
+/// restore. Measured worst case is ~15 s uncovered, so a tighter bound would
+/// report slow recoveries as losses and bury the real property — alarms that
+/// are never recovered at all.
 const UNCOVERED_BOUND: Ms = 20 * TTL;
+/// How late a durable armed alarm may still be at quiescence. Above the
+/// measured recovery worst case (11.7 s) and below the cooldown, so a genuine
+/// failure to recover is caught while a slow one is not miscounted as loss.
+const I6_LATE_BOUND: Ms = 25_000;
 /// how residency over an armed alarm most recently ended (I7 origin check)
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[allow(dead_code)] // Fence kept for trace clarity in End debug output
@@ -159,6 +160,9 @@ struct Sim {
     pending_entries: Vec<(Ms, Gen, Ms)>,
     /// I7 duration bound: when the armed alarm first went uncovered
     uncovered_since: Option<Ms>,
+    /// generations already counted as declared crash-window orphans, so the
+    /// reported figure is distinct alarms and not per-step observations
+    orphans_counted: std::collections::BTreeSet<Gen>,
     /// waker-side lease observation memory per node: (etag, first seen)
     waker_seen: Vec<Option<(Etag, Ms)>>,
     next_gen: Gen,
@@ -214,6 +218,7 @@ impl Sim {
             pending_truth: vec![],
             pending_entries: vec![],
             uncovered_since: None,
+            orphans_counted: std::collections::BTreeSet::new(),
             waker_seen: vec![None; nodes],
             next_gen: 1,
             gens: BTreeMap::new(),
@@ -620,15 +625,14 @@ impl Sim {
                     TruthWrite::Arm { gen, due } => {
                         self.bucket.truth = Some((gen, due));
                         if !cfg!(feature = "no_entry_with_truth") {
-                            if cfg!(feature = "sweep_lag") {
-                                // faithful: the owner's next reconcile sweep
-                                // writes it, over resident cells only
-                                self.pending_entries.push((now + SWEEP_LAG, gen, due));
-                            } else {
-                                // legacy zero-width model — see the header
-                                self.bucket.wake_entries.insert(gen, due);
-                                self.gens.entry(gen).or_default().entry_ever = true;
-                            }
+                            // The owner's next reconcile sweep writes it, over
+                            // resident cells only — the entry does NOT appear
+                            // atomically with the arm. This model wrote it
+                            // atomically until 2026-07-26, which made the
+                            // fail-closed hibernation gate decorative: the
+                            // entry it guarantees already existed before any
+                            // cell could hibernate.
+                            self.pending_entries.push((now + SWEEP_LAG, gen, due));
                         }
                         self.gens.entry(gen).or_default().durable = true;
                     }
@@ -797,7 +801,9 @@ impl Sim {
                         && g.last_end.is_some()
                         && g.end_at.saturating_sub(g.armed_at) <= SWEEP_LAG + REPL_LAG;
                     if died_before_first_sweep {
-                        self.crash_orphans += 1;
+                        if self.orphans_counted.insert(gen) {
+                            self.crash_orphans += 1;
+                        }
                         self.uncovered_since = None;
                     } else if held > UNCOVERED_BOUND {
                         let g = self.gens.entry(gen).or_default();
@@ -834,6 +840,22 @@ impl Sim {
             if self.rng.gen_bool(0.01) {
                 let n = self.rng.gen_range(0..self.cells.len());
                 self.skew[n] += self.rng.gen_range(-8000..8000);
+            }
+            // A self-fenced node has HALTED (design-principles: on renewal
+            // failure, halt and refuse requests without waiting to be told).
+            // Its supervisor restarts it and it rejoins as a fresh process.
+            // Without this the model treats Fenced as terminal, so a schedule
+            // that fences every node leaves a fleet that is dead forever and
+            // no alarm can ever fire — a liveness "failure" that says nothing
+            // about the design. This was invisible until I6 was given a bound
+            // it could actually reach (2026-07-26).
+            for n in 0..self.cells.len() {
+                if self.up(n)
+                    && matches!(self.cells[n].state, State::Fenced)
+                    && self.rng.gen_bool(0.08)
+                {
+                    self.crash_node(n, false);
+                }
             }
             // adversary: hard kill / clean shutdown (deploys are the common
             // case — wiki/alarms.md)
@@ -925,7 +947,7 @@ impl Sim {
         // whether an alarm is armed. Cost is paid per death (one LIST plus a
         // GET per cell) rather than per arm, which is the right basis: arms
         // are frequent and deaths are rare.
-        if cfg!(feature = "death_sweep") {
+        if !cfg!(feature = "no_death_sweep") {
             for n in 0..self.cells.len() {
                 if !self.up(n) || !self.rng.gen_bool(0.15) { continue; }
                 let wall = self.wall(n);
@@ -1005,7 +1027,13 @@ impl Sim {
         for n in 0..self.cells.len() {
             if !self.up(n) { self.restart_node(n); }
         }
-        let cooldown = steps / 2 + 400;
+        // Long enough that recovery COMPLETES, so I6 measures liveness and
+        // not speed. Under the faithful entry timing an alarm whose owner
+        // died is recovered by the death sweep after its lease lapses:
+        // measured worst case 11.7 s to fire, 15.4 s uncovered. A ~11 s
+        // cooldown (the old steps/2 + 400) was shorter than that, so the
+        // check reported slow recoveries as lost alarms.
+        let cooldown = steps / 2 + 1600;
         for _ in 0..cooldown {
             self.step()?;
         }
@@ -1025,7 +1053,7 @@ impl Sim {
                 && !self.alarm_held(gen) && died_young;
             if orphan {
                 self.crash_orphans += 1;
-            } else if (due as i64) < self.now as i64 - 12_000 {
+            } else if (due as i64) < self.now as i64 - I6_LATE_BOUND as i64 {
                 return Err(format!(
                     "I6 VIOLATED: durable alarm {} still armed {}ms past due at quiescence",
                     gen, self.now - due));

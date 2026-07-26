@@ -110,7 +110,12 @@ async function conformance() {
 }
 
 async function simulator(deep: boolean) {
-  const parameters = deep ? ["100000", "5", "300"] : ["1000", "5", "300"];
+  // 40k, not 100k: the faithful entry model needs a cooldown long enough for
+  // recovery to complete (~2,050 steps per seed against the old ~850), so 40k
+  // seeds explore about the same number of total schedules as 100k did before
+  // — at 3.6 min instead of 8.7, which keeps the release gate under its cron
+  // interval. Depth per seed went up; the count came down to pay for it.
+  const parameters = deep ? ["40000", "5", "300"] : ["1000", "5", "300"];
   const manifest = `${runtimeRoot}/p0/p0f/Cargo.toml`;
   await run("cargo", [
     "test",
@@ -145,17 +150,26 @@ async function simulator(deep: boolean) {
 // invisible — the suite stays green either way. Each feature below breaks a
 // specific rule, so a green run here means the checks still bite.
 //
-// no_fail_closed is deliberately absent: it produces no violation at 20k
-// seeds, and the reason is NOT the I6 exemption (that hypothesis was tested
-// and disproved). The model writes the wake entry atomically with the arm
-// commit, so the entry the fail-closed gate guarantees already exists by the
-// time any cell hibernates — the gate is decorative in the model and the
-// sabotage costs nothing. Until the model has a realistic sweep lag, this
-// mechanism is asserted by nothing. See wiki/test-vacuity-2026-07-25.md.
+// no_fail_closed earns its place here as of 2026-07-26: the model now writes
+// the wake entry on the reconcile sweep rather than atomically with the arm,
+// so the gate is load-bearing and removing it loses wakes.
+//
+// no_entry_with_truth is deliberately ABSENT, and the reason is a result
+// rather than a gap: with the owner-death sweep in place, a fleet that never
+// writes an entry still fires every alarm. Cells fail closed and stay
+// resident, and an owner that dies is swept. Entries buy hibernation, not
+// correctness — so that sabotage no longer violates anything, and asserting
+// it would be asserting a property the system does not claim.
 const SABOTAGE_SEEDS = 2000;
 
 async function teeth(manifest: string) {
-  for (const feature of ["v1_alarm", "no_entry_with_truth", "eager_entry_delete"]) {
+  const SABOTAGE = [
+    "v1_alarm",
+    "no_fail_closed",
+    "no_death_sweep",
+    "eager_entry_delete",
+  ];
+  for (const feature of SABOTAGE) {
     const child = new Deno.Command("cargo", {
       args: [
         "run",

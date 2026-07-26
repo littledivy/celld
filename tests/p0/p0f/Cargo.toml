@@ -12,18 +12,15 @@ serde_json = "1"
 [features]
 v1_alarm = []
 no_fail_closed = []
-# Models the real timing: the wake entry is written by the reconcile sweep,
-# over RESIDENT cells only, a tick after the arm commits — not atomically
-# with it. KNOWN TO FAIL on the correct build: it exposes a genuine hole in
-# the shipped runtime (an owner that stops covering before its first sweep
-# leaves the alarm with no entry, and nothing ever writes one), documented in
-# wiki/test-vacuity-2026-07-25.md. Not a gate; a demonstration.
-sweep_lag = []
-# Option 4: activate a dead owner's cells when its node lease expires, so an
-# armed alarm with no wake entry is still discovered. Paid per death, not per
-# arm. Validates the fix for the hole sweep_lag exposes.
-death_sweep = []
+# NOT in the teeth list, and that is a result rather than a gap: with the
+# owner-death sweep, a fleet that never writes a wake entry still fires every
+# alarm — cells fail closed and stay resident, and a dead owner is swept.
+# Entries buy hibernation, not correctness (wiki/test-vacuity-2026-07-25.md).
 no_entry_with_truth = []
+# Teeth for the owner-death sweep: without it, an owner that dies between
+# arming an alarm and its next reconcile sweep leaves a durable armed alarm
+# with no wake entry, and no path can discover it (wiki/alarms.md option 4).
+no_death_sweep = []
 eager_entry_delete = []
 
 [profile.release]

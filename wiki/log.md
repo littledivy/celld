@@ -4315,3 +4315,31 @@
   `exports`/`props`. Storage fast paths: one extra op argument and one
   is-array check per read, nothing else — plain rows never walk. See
   tests/workerd/js/stub-storage-cases.md.
+- 2026-07-26 (Faithful model is now default) ry: "let's make it
+  default?" The zero-width entry write is deleted; p0f now always models
+  the wake entry as written by the owner's reconcile sweep, over resident
+  cells only, and always runs the owner-death sweep. Consequences worth
+  recording. First, no_fail_closed finally violates, so the fail-closed
+  hibernation gate is asserted for the first time since it was written —
+  that was the whole point. Second, no_entry_with_truth STOPPED
+  violating, and that is a result rather than a regression: with the
+  death sweep present, a fleet that never writes a wake entry still fires
+  every alarm, because cells fail closed and stay resident and a dead
+  owner is swept. Entries buy hibernation, not correctness. It is
+  replaced in the teeth list by no_death_sweep, so the new mechanism has
+  its own check. Third, I6's threshold and the model cooldown were reset
+  from measurement (recovery worst case 11.7s to fire, 15.4s uncovered)
+  rather than left at values that made the check unfalsifiable — the old
+  cooldown was ~11s against a 12s threshold, so it could barely fire.
+  crash_window_orphans now counts distinct alarms instead of per-step
+  observations, which had inflated it from 151 to 26,377. The faithful
+  model costs ~5x more per seed (1k seeds: 1.0s -> 5.2s) because the
+  cooldown is longer; that is the price of a liveness check that can
+  actually fail. Making I6 reachable immediately exposed a model gap that
+  predated all of this week's work: State::Fenced was TERMINAL and
+  restart_node never revived a fenced node, so a schedule that fenced
+  every node left a fleet dead forever and "no alarm ever fired" scored
+  as a liveness failure that said nothing about the design. A self-fenced
+  node halts by design; its supervisor restarts it. The model now does
+  the same. Nothing had noticed because I6's 12s bound exceeded its own
+  ~11s cooldown — the auditor called it arithmetically dead, and it was.

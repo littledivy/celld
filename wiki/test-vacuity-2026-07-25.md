@@ -41,10 +41,34 @@ Three redundancies hide it, in order of importance:
    lapses and tier-3 never has to find the absent entry.
 
 Until a realistic sweep lag exists in the model, one of the four named
-mechanisms in the simulator's own header is asserted by nothing. This is
-the most important open item in the repo. **Update, same day:** the sweep
-lag now exists behind `--features sweep_lag`, and modelling it exposed a
-real hole in alarm discovery — see the section below.
+mechanisms in the simulator's own header is asserted by nothing. This was
+the most important open item in the repo.
+
+**Closed 2026-07-26.** The faithful entry timing is now the default
+model, the legacy zero-width path is deleted, and `no_fail_closed`
+violates — the fail-closed hibernation gate is asserted for the first
+time since it was written. Getting there required fixing the hole the
+faithful model exposed (see below); the two were the same piece of work,
+which is why neither could land alone.
+
+Two things surfaced on the way, both worth keeping.
+
+**Fenced was terminal.** A self-fenced node halts by design, but the
+model never restarted it, so a schedule that fenced every node left a
+fleet dead forever — and "no alarm ever fired" was scored as a liveness
+failure that said nothing about the design. It had been reachable all
+along; nothing noticed because I6's bound (12 s) exceeded its own
+cooldown (~11 s) and so could barely fire. Giving I6 a bound it can
+reach immediately surfaced a gap that predated every change made this
+week. A halted node now restarts and rejoins, which is what its
+supervisor does.
+
+**One sabotage lost its teeth**, and the reason is a result rather than
+a regression: **`no_entry_with_truth` no longer violates anything.** With the owner-death sweep in place, a fleet that never
+writes a wake entry still fires every alarm — cells fail closed and stay
+resident, and an owner that dies is swept. Entries buy hibernation, not
+correctness. It has been replaced in the teeth list by `no_death_sweep`,
+which gives the new mechanism its own check.
 
 ## Model and runtime disagree about ownership
 

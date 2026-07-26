@@ -110,8 +110,17 @@ has not replicated: wake hints inherit the fleet's RPO.
   window, and requires the line `death sweep activated orphaned cell`
   specifically — accepting the boot scan there would let the feature be
   deleted and still pass. With the sweep removed the phase fails; with it
-  the alarm fires. The simulator also gained teeth it never had: under
-  the faithful model, `no_fail_closed` now violates.
+  the alarm fires.
+
+  The simulator's faithful entry timing became the default on 2026-07-26
+  and the zero-width model is gone. Consequences worth knowing: the
+  fail-closed gate is finally asserted (`no_fail_closed` violates), and
+  wake entries are now demonstrably a *cost* mechanism rather than a
+  safety one — with the death sweep present, a fleet that never writes an
+  entry still fires every alarm, it just never hibernates. The I6
+  liveness bound and the model cooldown were reset from measurement
+  (recovery worst case 11.7 s to fire, 15.4 s uncovered) rather than left
+  at values that made the check unfalsifiable.
 - **Replica-verified fail-closed eviction.** The sweep hibernates an
   alarm-bearing cell past the stay-resident threshold only after the
   wake-entry PUT succeeds and the replica txid is verified, and
