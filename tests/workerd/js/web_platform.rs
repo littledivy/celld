@@ -107,11 +107,16 @@ export class SuiteDO extends __DurableObject {
   }
 }
 // A suite's own default export (hoisted to __defaultSuite) may be a fetch
-// or scheduled handler its service bindings target; delegate so those
+// or scheduled handler its service bindings target — or a class extending
+// WorkerEntrypoint (js-rpc-test's DefaultService); delegate so those
 // bindings work.
+import { WorkerEntrypoint as __WorkerEntrypoint } from "cloudflare:workers";
 export default {
   fetch(request, env, ctx) {
     const suite = __selfExports.__defaultSuite;
+    if (typeof suite === "function" &&
+        suite.prototype instanceof __WorkerEntrypoint)
+      return new suite(ctx, env).fetch(request);
     if (suite && typeof suite.fetch === "function")
       return suite.fetch(request, env, ctx);
     return new Response("ok");
@@ -175,21 +180,31 @@ fn reject_stubbed_imports(source: &str, stubbed_ok: &[&str]) {
 }
 
 /// Some suites are shaped `export default { test() {…} }` rather than named
-/// groups. `exports` deliberately omits `default`, and the appended runner
-/// declares its own, so rename it to a named export. The vendored file on
-/// disk is untouched; this is an in-memory transform.
+/// groups, or `export default class X …` (js-rpc-test). `exports`
+/// deliberately omits `default`, and the appended runner declares its own,
+/// so rename it to a named export. The vendored file on disk is untouched;
+/// this is an in-memory transform.
 fn hoist_default_export(source: &str) -> String {
     const PREFIX: &str = "export default {";
-    let mut out = String::with_capacity(source.len() + 32);
+    const CLASS_PREFIX: &str = "export default class ";
+    let mut class_name = None;
+    let mut out = String::with_capacity(source.len() + 64);
     for line in source.lines() {
-        match line.strip_prefix(PREFIX) {
-            Some(rest) => {
-                out.push_str("export const __defaultSuite = {");
-                out.push_str(rest);
-            }
-            None => out.push_str(line),
+        if let Some(rest) = line.strip_prefix(PREFIX) {
+            out.push_str("export const __defaultSuite = {");
+            out.push_str(rest);
+        } else if let Some(rest) = line.strip_prefix(CLASS_PREFIX) {
+            out.push_str("export class ");
+            out.push_str(rest);
+            class_name =
+                Some(rest.split([' ', '{']).next().unwrap().to_string());
+        } else {
+            out.push_str(line);
         }
         out.push('\n');
+    }
+    if let Some(name) = class_name {
+        out.push_str(&format!("export const __defaultSuite = {name};\n"));
     }
     out
 }
@@ -810,7 +825,7 @@ fn structured_clone_rpc_round_trips_across_service_bindings() {
         echo(v) { return v; }
         nothing() {}
       }
-      async function exercise(svc) {
+      async function exercise(svc, local) {
         const date = await svc.echo(new Date(1234567890123));
         ok(date instanceof Date);
         strictEqual(date.getTime(), 1234567890123);
@@ -831,19 +846,26 @@ fn structured_clone_rpc_round_trips_across_service_bindings() {
         cyclic.self = cyclic;
         const cycle = await svc.echo(cyclic);
         strictEqual(cycle.self, cycle);
-        let cloneError = '';
-        try {
-          await svc.echo(() => {});
-        } catch (error) {
-          cloneError = String(error && error.name);
+        // A function crosses same-isolate transports as a callable stub;
+        // cross-isolate it still fails the clone, as before stubs existed.
+        if (local) {
+          const fn = await svc.echo((n) => n * 7);
+          strictEqual(await fn(6), 42);
+        } else {
+          let cloneError = '';
+          try {
+            await svc.echo(() => {});
+          } catch (error) {
+            cloneError = String(error && error.name);
+          }
+          strictEqual(cloneError, 'DataCloneError');
         }
-        strictEqual(cloneError, 'DataCloneError');
       }
       export const sameScript = {
-        async test(ctrl, env) { await exercise(env.SELF); },
+        async test(ctrl, env) { await exercise(env.SELF, true); },
       };
       export const crossScript = {
-        async test(ctrl, env) { await exercise(env.HELPER); },
+        async test(ctrl, env) { await exercise(env.HELPER, false); },
       };
     "#;
     let helper = r#"
@@ -1120,6 +1142,70 @@ fn workerd_js_rpc_flag_suite_runs_through_raw_v8() {
     );
     check_suite(&results, &[]);
 }
+
+#[test]
+fn workerd_js_rpc_suite_runs_through_raw_v8() {
+    // Mirrors js-rpc-test.wd-test: every service targets the suite itself
+    // (self = the nonClass object entrypoint, MyService/MyServiceProxy/
+    // GreeterFactory = class entrypoints, defaultExport = the module's
+    // default), MyActor and ActorNoExtends are DO namespaces, twelve is a
+    // json binding. Named DO instances get pre-opened databases; groups
+    // using newUniqueId() are ledgered. See `js-rpc-cases.md`.
+    let actor = |name: &str| ("MyActor".to_string(), name.to_string());
+    let results = run_suite_with(
+        include_str!("js-rpc-test.js"),
+        SuiteBindings {
+            do_classes: vec![
+                "MyActor".to_string(),
+                "ActorNoExtends".to_string(),
+            ],
+            do_bindings: vec![
+                ("MyActor".to_string(), "MyActor".to_string()),
+                ("ActorNoExtends".to_string(), "ActorNoExtends".to_string()),
+            ],
+            services: vec![
+                ("self".to_string(), SUITE_SCRIPT.to_string(),
+                    Some("nonClass".to_string())),
+                ("MyService".to_string(), SUITE_SCRIPT.to_string(),
+                    Some("MyService".to_string())),
+                ("MyServiceProxy".to_string(), SUITE_SCRIPT.to_string(),
+                    Some("MyServiceProxy".to_string())),
+                ("GreeterFactory".to_string(), SUITE_SCRIPT.to_string(),
+                    Some("GreeterFactory".to_string())),
+                ("defaultExport".to_string(), SUITE_SCRIPT.to_string(), None),
+            ],
+            do_instances: vec![
+                actor("foo"),
+                actor("send-durable-object-stub"),
+                actor("receive-durable-object-stub"),
+                actor("promise-pipeline-durable-object-stub"),
+                actor("promise-pipeline-durable-object-stub-wrapped"),
+                actor("promise-pipeline-proxy-durable-object-stub"),
+                actor("promise-pipeline-proxy-durable-object-stub-wrapped"),
+                ("ActorNoExtends".to_string(), "foo".to_string()),
+            ],
+            env_json: vec![("twelve".to_string(), "12".to_string())],
+            ..Default::default()
+        },
+    );
+    check_suite(&results, JS_RPC_KNOWN_FAILURES);
+}
+
+/// 18/29 groups pass. Capability-grouped ledger with one line per failure
+/// in `js-rpc-cases.md`.
+const JS_RPC_KNOWN_FAILURES: &[&str] = &[
+    "connectBinding",
+    "crossContextSharingDoesntWork",
+    "disposal",
+    "eOrderTest",
+    "namedServiceBinding",
+    "portAbortCall",
+    "sendServiceStubOverRpc",
+    "serializeBlob",
+    "serializeHttpTypes",
+    "serializeRpcPromiseOrProprety",
+    "streams",
+];
 
 /// The other half of js-rpc-flag, which the upstream suite leaves to
 /// js-rpc-test: without the js_rpc flag, RPC on a class that does not extend

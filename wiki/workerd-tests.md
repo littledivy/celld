@@ -326,10 +326,17 @@ small companion/tail modules used exclusively by that suite.
 - [ ] `src/workerd/api/tests/persistent-stubs-test.{wd-test,js}` — persistence,
   restoration, redirection, disposal, and failure behavior for RPC stubs and
   DO facets stored in Durable Object storage.
-- [ ] `src/workerd/api/tests/js-rpc-test.{wd-test,js}` — broad JS RPC behavior,
-  including calls to Durable Object classes that do and do not extend the DO
-  base class, structured cloning, stubs/targets, streaming, errors, disposal,
-  properties, and `ctx.props`.
+- [~] `src/workerd/api/tests/js-rpc-test.{wd-test,js}` — broad JS RPC
+  behavior. Vendored verbatim; 18/29 groups pass through the raw-V8 harness:
+  entrypoint and DO RPC (class and non-class), error-object fidelity
+  (`.remote`, custom props, local stacks), RpcTarget/function stubs over
+  same-isolate transports with transfer/dup/dispose semantics, promise
+  pipelining with Workerd's depth cap, and `waitUntil`. The 11 known
+  failures group into streams/host types over RPC, cross-isolate stubs,
+  I/O-context semantics (`ctx.abort`, cross-request confinement), and the
+  entrypoint property surface (`ctx.exports`/`ctx.props`, awaitable
+  properties). See
+  [`../tests/workerd/js/js-rpc-cases.md`](../tests/workerd/js/js-rpc-cases.md).
 - [ ] `src/workerd/api/tests/js-rpc-socket-test.wd-test` with
   `js-rpc-test.js` — run the same JS RPC surface across real socket
   connections, including Durable Object namespace calls.
@@ -544,17 +551,38 @@ Runtime gaps these ports found, in rough value order:
   the op registrations (A/B within band).
 - [ ] **`urlConstructorTests`** — gates on the Rust `url` crate dropping the
   host from a file URL with a Windows drive letter. Cases behind it unknown.
-- [ ] **RPC extensions beyond plain data** — structured-clone marshalling
-  landed (below), but Workerd's js-rpc extensions remain: stubs/callbacks as
-  arguments (`RpcTarget`), streams over RPC, `Request`/`Response` values,
-  error-object fidelity across the host channel (an Err crosses as a message
-  string, so the caller re-raises a plain `Error`), and custom class
-  instances (cloned to plain objects per spec, where Workerd's js-rpc rejects
-  them). The js-rpc suites stay unported until then ("Stubs and RPC" above).
+- [ ] **RPC extensions beyond plain data** — error-object fidelity and
+  same-isolate `RpcTarget`/function stubs landed (below); js-rpc-test is
+  vendored at 18/29. What remains, per the js-rpc ledger: stubs across
+  isolate/node boundaries (a stub table only resolves in its origin
+  isolate; the wire needs stub ids plus a reverse-call channel), streams
+  over RPC, `Headers`/`Request`/`Response`/`Blob` values, `ctx.exports`/
+  `ctx.props` service stubs, awaitable properties on entrypoint stubs (a
+  property-get wire op), per-call I/O-context semantics (`ctx.abort`,
+  cross-request confinement, hung-call cancellation), and Workerd's
+  rejection of non-RpcTarget class instances (V8 clones them to plain
+  objects). js-rpc-socket-test stays unported until stubs cross the wire.
 
 
 Landed since this list was written:
 
+- [x] **RPC error fidelity + same-isolate stubs** (js-rpc-test 18/29) —
+  the RPC envelope grew a one-byte tag: plain clones stay untouched (the
+  common case pays a single byte-compare), a `0x00` frame carries
+  `[error, ownProps]` so callee exceptions arrive as real Error objects
+  (subclass, custom props, `.remote = true`, caller-side stack) on every
+  path including the host channel and cross-node bytes, and a `0x01`
+  frame carries a lifted tree in which `RpcTarget` instances, functions,
+  and DO stubs crossed as stub markers. The lift runs only after a plain
+  clone already threw, so plain-data RPC never walks its value. Stubs are
+  same-isolate (owned DO fast path, same-script entrypoint RPC) with
+  Workerd's transfer/dup/param-disposal semantics, `RpcStub`/`RpcPromise`
+  /`RpcProperty` surface, promise pipelining with the 5120 depth cap, and
+  loopback stubs over plain objects, functions, and proxies. Non-class
+  object entrypoints dispatch with Workerd's verbatim arity errors, and
+  the imported `waitUntil` binds the dispatch's own event (popped before
+  the first await — the event stack is strictly LIFO). See
+  [`../tests/workerd/js/js-rpc-cases.md`](../tests/workerd/js/js-rpc-cases.md).
 - [x] **Structured-clone RPC marshalling** — DO RPC and `WorkerEntrypoint`
   RPC arguments/returns now cross as V8 structured clone instead of JSON, so
   `undefined`, `Date`, `Map`, `Set`, `BigInt`, typed arrays, and cycles

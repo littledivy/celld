@@ -239,11 +239,14 @@ export class RuntimeStorageDO {
     const cyclic = { name: "loop" };
     cyclic.self = cyclic;
     const cycle = await stub.rpcEcho(cyclic);
-    let cloneError = "";
+    // On the owned fast path (same isolate) a function crosses as a
+    // callable stub; over the host channel it still fails the clone.
+    let fnCrossing = "";
     try {
-      await stub.rpcEcho(() => {});
+      const echoed = await stub.rpcEcho((n) => n * 7);
+      fnCrossing = "stub:" + (await echoed(6));
     } catch (error) {
-      cloneError = String(error && error.name);
+      fnCrossing = String(error && error.name);
     }
     return {
       date: date instanceof Date && date.getTime() === 1234567890123,
@@ -256,7 +259,7 @@ export class RuntimeStorageDO {
         bytes[2] === 9,
       nestedUndefined: "u" in nested && nested.u === undefined,
       cycle: cycle.self === cycle && cycle.name === "loop",
-      cloneError,
+      fnCrossing,
     };
   }
 

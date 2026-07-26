@@ -1798,8 +1798,10 @@ fn workerd_durable_object_stub_dispatch_matches_remote_contract() {
 }
 
 /// The shape `exerciseRpcClone` reports when every js-rpc structured-clone
-/// slice survives the round trip.
-fn rpc_clone_ok() -> serde_json::Value {
+/// slice survives the round trip. `fn_crossing` differs by transport: the
+/// owned same-isolate fast path carries functions as callable stubs, the
+/// host channel still refuses the clone.
+fn rpc_clone_ok(fn_crossing: &str) -> serde_json::Value {
     json!({
         "date": true,
         "undefinedSurvives": true,
@@ -1809,7 +1811,7 @@ fn rpc_clone_ok() -> serde_json::Value {
         "bytes": true,
         "nestedUndefined": true,
         "cycle": true,
-        "cloneError": "DataCloneError",
+        "fnCrossing": fn_crossing,
     })
 }
 
@@ -1843,7 +1845,7 @@ fn structured_clone_do_rpc_survives_the_host_channel() {
             r#"["rpc-clone-routed"]"#,
             &receiver,
         ),
-        rpc_clone_ok(),
+        rpc_clone_ok("DataCloneError"),
     );
 
     drop(receiver);
@@ -1881,7 +1883,7 @@ fn structured_clone_do_rpc_survives_the_owned_fast_path() {
             r#"["rpc-clone-owned"]"#,
             &receiver,
         ),
-        rpc_clone_ok(),
+        rpc_clone_ok("stub:42"),
     );
 }
 

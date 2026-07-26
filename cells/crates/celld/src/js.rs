@@ -6226,32 +6226,415 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         if (entrypoint === null) return target;
         // With `entrypoint = "Name"`, any property other than fetch is an RPC
         // method on that class. A Proxy avoids materialising method wrappers
-        // for a surface we cannot enumerate ahead of time.
-        return new Proxy(target, { get: (base, prop) => {
+        // for a surface we cannot enumerate ahead of time. Same-script
+        // dispatch stays in this isolate, so stub-able values may cross.
+        const local = script === __cell.script;
+        return new Proxy(target, {
+          getPrototypeOf: () => __cf.ServiceStub.prototype,
+          get: (base, prop) => {
           if (prop === "then") return undefined; // a stub is not a thenable
           if (Reflect.has(base, prop)) return Reflect.get(base, prop);
           if (typeof prop !== "string") return undefined;
-          return async (...args) => {
-            const argsSc = __rpcSer(args);
-            // Same-script target: dispatch in this isolate.
-            if (script === __cell.script)
-              return __sc_decode(
-                await __dispatchEntrypointRpc(entrypoint, prop, argsSc));
-            return __sc_decode(
-              await __svc_rpc(script, entrypoint, prop, argsSc));
+          // Calls return pipeline nodes, so pipelined property access and
+          // chained calls work before the promise settles.
+          return (...args) => {
+            const call = (async () => {
+              const argsSc = __rpcOut(args, local);
+              if (local)
+                return __rpcDes(await __dispatchEntrypointRpc(
+                  entrypoint, prop, argsSc, true));
+              return __rpcDes(
+                await __svc_rpc(script, entrypoint, prop, argsSc));
+            })();
+            return __pipeNode(() => call, null, __cf.RpcPromise, 1);
           };
         }});
       };
       // RPC marshalling: V8 structured clone (Workerd js-rpc semantics), so
       // undefined, Date, Map, Set, BigInt, typed arrays, and cycles survive.
       // A value V8 cannot clone throws DataCloneError, as in Workerd.
-      const __rpcSer = (value) => {
+      //
+      // The envelope's first byte tags the payload. 0xff (the clone version
+      // header) = plain clone, decoded as-is — the common case pays one
+      // byte-compare and nothing else. 0x01 = clone of a lifted tree in
+      // which RpcTarget instances, functions, and Durable Object stubs were
+      // replaced by stub markers; the lift runs only after a plain clone
+      // already threw, so plain-data calls never walk. 0x00 = clone of
+      // [error, ownProps] — a callee exception crossing as a real Error.
+      const __dataCloneError = (error) => new DOMException(
+        String(error && error.message || error), "DataCloneError");
+      const __tagged = (tag, sc) => {
+        const out = new Uint8Array(sc.length + 1);
+        out[0] = tag;
+        out.set(sc, 1);
+        return out;
+      };
+      // ---- same-process RPC stubs ------------------------------------
+      // A stub entry owns a local target; `refs` counts live handles
+      // across dup()s. When the last handle is disposed the target's own
+      // Symbol.dispose runs (async, matching Workerd's disposal callback).
+      // Stubs cross same-isolate transports only (the DO owned fast path
+      // and same-script entrypoint RPC); a marker revived elsewhere fails
+      // loudly on use instead of aliasing an unrelated local entry.
+      const __stubEntries = new Map();
+      const __stubMeta = new WeakMap();
+      let __nextStubId = 1;
+      const __stubIsolate = Math.random().toString(36).slice(2);
+      const __newEntry = (target) => {
+        const entry = { id: __nextStubId++, target, refs: 1 };
+        __stubEntries.set(entry.id, entry);
+        return entry;
+      };
+      const __disposeStub = (meta) => {
+        if (meta.disposed) return;
+        meta.disposed = true;
+        const entry = meta.entry;
+        if (--entry.refs > 0) return;
+        __stubEntries.delete(entry.id);
+        const disposer = entry.target?.[Symbol.dispose];
+        if (typeof disposer === "function")
+          Promise.resolve().then(() => disposer.call(entry.target));
+      };
+      const __stubDisposedError = () =>
+        new Error("RPC stub used after being disposed.");
+      // Shared brand value for RpcTarget instances; see the RpcTarget
+      // constructor.
+      const __rpcNoClone = () => {};
+      // Workerd method-visibility rules by target kind: an RpcTarget
+      // exposes inherited methods/accessors (never own instance state,
+      // never Object.prototype); a plain object or function exposes own
+      // properties only. Property reads go through normal [[Get]] so
+      // Proxy handlers participate, as in Workerd.
+      const __rpcNoSuchMethod = (prop) => new TypeError(
+        'The RPC receiver does not implement the method "' + prop + '".');
+      const __stubResolve = (target, prop) => {
+        if (target instanceof __cf.RpcTarget) {
+          if (Object.hasOwn(target, prop) || !(prop in target) ||
+              prop in Object.prototype) throw __rpcNoSuchMethod(prop);
+        } else if (!Object.hasOwn(target, prop)) {
+          throw __rpcNoSuchMethod(prop);
+        }
+        const value = target[prop];
+        // Bind plain methods to their receiver, but never touch `.bind` on
+        // a stub or pipeline node — property access on those is remote.
+        return typeof value === "function" && !__stubMeta.has(value) &&
+            !(value instanceof __cf.RpcPromise) &&
+            !(value instanceof __cf.RpcProperty)
+          ? value.bind(target) : value;
+      };
+      // Replace stub-able values with wire markers. Runs only after a
+      // plain clone failed, so plain-data serialization never pays for
+      // it. Passing an existing stub transfers its reference: the
+      // sender's handle is disposed (dup() first to keep one) and the
+      // receiver adopts it. Returns null when nothing was liftable.
+      const __stubLift = (value) => {
+        let lifted = false;
+        const seen = new Map();
+        const lift = (v) => {
+          if (v === null ||
+              (typeof v !== "object" && typeof v !== "function")) return v;
+          const cached = seen.get(v);
+          if (cached !== undefined) return cached;
+          const meta = __stubMeta.get(v);
+          if (meta) {
+            lifted = true;
+            if (meta.disposed) throw __stubDisposedError();
+            meta.disposed = true; // the ref moves to the receiver
+            const marker = { "__celld$stub": meta.entry.id,
+                             t: __stubIsolate, c: meta.callable };
+            seen.set(v, marker);
+            return marker;
+          }
+          // Workerd refuses to serialize its promise/property handles.
+          if (v instanceof __cf.RpcPromise || v instanceof __cf.RpcProperty)
+            throw new DOMException(
+              'Could not serialize object of type "' +
+              (v instanceof __cf.RpcPromise ? "RpcPromise" : "RpcProperty") +
+              '". This type does not support serialization.',
+              "DataCloneError");
+          if (typeof v === "function" || v instanceof __cf.RpcTarget) {
+            lifted = true;
+            const marker = { "__celld$stub": __newEntry(v).id,
+                             t: __stubIsolate,
+                             c: typeof v === "function" };
+            seen.set(v, marker);
+            return marker;
+          }
+          const doId = v.__celldDo;
+          if (doId !== undefined) {
+            lifted = true;
+            const marker = { "__celld$do": doId._className,
+                             v: doId._value, n: v.name ?? null };
+            seen.set(v, marker);
+            return marker;
+          }
+          const proto = Object.getPrototypeOf(v);
+          if (!Array.isArray(v) &&
+              proto !== Object.prototype && proto !== null) {
+            // A Proxy emulating neither a plain object nor an RpcTarget
+            // is Workerd's canonical proxy serialization error.
+            if (__util_proxy_details(v) !== undefined)
+              throw new DOMException(
+                "Proxy could not be serialized because it is not a " +
+                "valid RPC receiver type. The Proxy must emulate either " +
+                "a plain object or an RpcTarget, as indicated by the " +
+                "Proxy's prototype chain.", "DataCloneError");
+            return v; // host/other: leave to the clone
+          }
+          const out = Array.isArray(v) ? [] : {};
+          seen.set(v, out);
+          for (const key of Object.keys(v)) out[key] = lift(v[key]);
+          const disposer = v[Symbol.dispose];
+          if (!Array.isArray(v) && typeof disposer === "function") {
+            lifted = true;
+            out["__celld$disp"] = __newEntry(disposer.bind(v)).id;
+          }
+          return out;
+        };
+        const out = lift(value);
+        return lifted ? out : null;
+      };
+      // The inverse: markers become live handles. `handles` collects the
+      // revived stubs (for call-end param disposal or result-tree
+      // disposal); `disposers` collects remote Symbol.dispose entries.
+      const __stubRevive = (value) => {
+        const handles = [];
+        const disposers = [];
+        const seen = new Set();
+        const revive = (v) => {
+          if (v === null || typeof v !== "object") return v;
+          const stubId = v["__celld$stub"];
+          if (stubId !== undefined) {
+            const entry = v.t === __stubIsolate
+              ? __stubEntries.get(stubId) : undefined;
+            const stub = entry === undefined
+              ? __foreignStub()
+              : __makeStub(entry, v.c);
+            const meta = __stubMeta.get(stub);
+            if (meta) handles.push(meta);
+            return stub;
+          }
+          const doClass = v["__celld$do"];
+          if (doClass !== undefined) {
+            const namespace = __cell.makeNamespace(doClass);
+            return namespace.get(
+              new DurableObjectId(doClass, v.v, v.n ?? undefined));
+          }
+          if (seen.has(v)) return v;
+          seen.add(v);
+          if (Array.isArray(v)) {
+            for (let i = 0; i < v.length; i++) v[i] = revive(v[i]);
+            return v;
+          }
+          const proto = Object.getPrototypeOf(v);
+          if (proto !== Object.prototype && proto !== null) return v;
+          for (const key of Object.keys(v)) {
+            if (key === "__celld$disp") {
+              const entry = __stubEntries.get(v[key]);
+              if (entry) disposers.push(entry);
+              delete v[key];
+              continue;
+            }
+            v[key] = revive(v[key]);
+          }
+          return v;
+        };
+        return { value: revive(value), handles, disposers };
+      };
+      // A marker that crossed an isolate boundary: fail on use, loudly.
+      const __foreignStub = () => new Proxy(function () {}, {
+        get: (_b, prop) => {
+          if (prop === "then" || typeof prop !== "string") return undefined;
+          return () => Promise.reject(new Error(
+            "RPC stubs cannot cross isolate boundaries yet."));
+        },
+        apply: () => Promise.reject(new Error(
+          "RPC stubs cannot cross isolate boundaries yet.")),
+      });
+      // One stub-mediated call: clone through the RPC envelope both ways,
+      // so nested stubs, errors, and uncloneables behave exactly as a
+      // dispatched call; params received by the target are disposed when
+      // the call ends (Workerd's param-disposal rule).
+      const __stubCall = (meta, resolve, args) => (async () => {
+        if (meta.disposed) throw __stubDisposedError();
+        const decoded = __rpcDesArgs(__rpcOut(args, true));
+        try {
+          return __rpcDes(await __rpcRun(async () => {
+            const fn = resolve();
+            if (typeof fn !== "function")
+              throw new TypeError("The RPC stub is not callable.");
+            return fn(...decoded.args);
+          }, true));
+        } finally {
+          for (const handle of decoded.received) __disposeStub(handle);
+        }
+      })();
+      // Workerd's JsRpcPromise/JsRpcProperty: a call result or property
+      // handle is awaitable AND supports further pipelined property
+      // access and calls before settling. Awaiting a stub member clones
+      // its value through the RPC envelope; awaiting a plain member just
+      // reads it (promise-valued members settle by assimilation). Depth
+      // is capped like Workerd's MAX_PROPERTY_DEPTH.
+      const __memberValue = async (parent, prop) => {
+        const meta = __stubMeta.get(parent);
+        if (meta) {
+          if (meta.disposed) throw __stubDisposedError();
+          return __rpcDes(await __rpcRun(
+            async () => __stubResolve(meta.entry.target, prop), true));
+        }
+        return parent?.[prop];
+      };
+      const __memberCall = (parent, prop, args) => {
+        const meta = __stubMeta.get(parent);
+        if (prop === null) {
+          if (meta) return __stubCall(meta, () => meta.entry.target, args);
+          if (typeof parent !== "function")
+            throw new TypeError("The RPC value is not callable.");
+          return parent(...args);
+        }
+        if (meta) return __stubCall(
+          meta, () => __stubResolve(meta.entry.target, prop), args);
+        const member = parent == null ? undefined : parent[prop];
+        if (typeof member !== "function") {
+          if (member === undefined) throw __rpcNoSuchMethod(prop);
+          throw new TypeError('"' + prop + '" is not a function.');
+        }
+        // [[Call]] directly: `.apply` on a stub proxy would be a remote
+        // property access, not an invocation.
+        return Reflect.apply(member, parent, args);
+      };
+      const __pipeNode = (parentValue, prop, brand, depth) => {
+        let promise;
+        const value = () => promise ??= (async () => {
+          const parent = await parentValue();
+          return prop === null ? parent : __memberValue(parent, prop);
+        })();
+        return new Proxy(function () {}, {
+          getPrototypeOf: () => brand.prototype,
+          get: (_b, p) => {
+            if (p === "then") return (onOk, onErr) => value().then(onOk, onErr);
+            if (p === "catch") return (onErr) => value().catch(onErr);
+            if (p === "finally") return (onDone) => value().finally(onDone);
+            if (typeof p !== "string") return undefined;
+            if (depth >= 5120)
+              throw new TypeError(
+                "RPC pipelined property chain is too deep.");
+            return __pipeNode(value, p, __cf.RpcProperty, depth + 1);
+          },
+          apply: (_b, _this, args) => {
+            // Eager, so concurrent calls keep e-order.
+            const call = (async () => {
+              const parent = await parentValue();
+              return __memberCall(parent, prop, args);
+            })();
+            return __pipeNode(() => call, null, __cf.RpcPromise, depth + 1);
+          },
+        });
+      };
+      const __makeStub = (entry, callable) => {
+        const meta = { entry, callable, disposed: false };
+        const stub = new Proxy(function () {}, {
+          getPrototypeOf: () => __cf.RpcStub.prototype,
+          get: (_b, prop) => {
+            if (prop === "then") return undefined;
+            if (prop === Symbol.dispose) return () => __disposeStub(meta);
+            if (prop === "dup") return () => {
+              if (meta.disposed) throw __stubDisposedError();
+              entry.refs++;
+              return __makeStub(entry, callable);
+            };
+            if (typeof prop !== "string") return undefined;
+            return __pipeNode(
+              () => Promise.resolve(stub), prop, __cf.RpcProperty, 1);
+          },
+          apply: (_b, _this, args) => {
+            const call = __stubCall(meta, () => entry.target, args);
+            return __pipeNode(() => call, null, __cf.RpcPromise, 1);
+          },
+        });
+        __stubMeta.set(stub, meta);
+        return stub;
+      };
+      // ---- RPC envelope ----------------------------------------------
+      // Serialize one payload. `lift` marks a same-isolate transport,
+      // where stub-able values may cross as markers; elsewhere they stay
+      // a DataCloneError, exactly as before stubs existed.
+      const __rpcOut = (value, lift) => {
         try {
           return __sc_encode(value);
         } catch (error) {
-          throw new DOMException(
-            String(error && error.message || error), "DataCloneError");
+          const lifted = lift ? __stubLift(value) : null;
+          if (lifted === null) throw __dataCloneError(error);
+          try {
+            return __tagged(1, __sc_encode(lifted));
+          } catch (error_) {
+            throw __dataCloneError(error_);
+          }
         }
+      };
+      // A callee exception as tagged bytes: the Error crosses by value
+      // (V8 serializes Error natively), custom own properties beside it.
+      const __rpcErrOut = (error) => {
+        // `name` rides in the props: V8 only round-trips the standard
+        // Error subclass names, and e.g. DataCloneError must survive.
+        const props = error instanceof Error
+          ? { ...error, name: error.name } : {};
+        let sc;
+        try {
+          sc = __sc_encode([error, props]);
+        } catch {
+          const error_ = new Error(String(error?.message ?? error));
+          sc = __sc_encode([error_, { name: String(error?.name ?? "Error") }]);
+        }
+        return __tagged(0, sc);
+      };
+      // The callee half of one RPC: run `body`, answer tagged bytes.
+      const __rpcRun = async (body, lift) => {
+        try {
+          return __rpcOut(await body(), lift);
+        } catch (error) {
+          return __rpcErrOut(error);
+        }
+      };
+      const __rpcDesArgs = (bytes) => {
+        if (bytes[0] === 0xff)
+          return { args: __sc_decode(bytes), received: [] };
+        const revived = __stubRevive(__sc_decode(bytes.subarray(1)));
+        return { args: revived.value, received: revived.handles };
+      };
+      // The caller half: decode a reply, rebuilding stubs and rethrowing
+      // callee exceptions as real Errors with the callee's own
+      // properties, `.remote`, and a local (caller-side) stack.
+      const __rpcDes = (bytes) => {
+        if (bytes[0] === 0xff) return __sc_decode(bytes);
+        if (bytes[0] === 1) {
+          const { value, handles, disposers } =
+            __stubRevive(__sc_decode(bytes.subarray(1)));
+          if (value !== null && typeof value === "object" &&
+              !__stubMeta.has(value) &&
+              (handles.length > 0 || disposers.length > 0)) {
+            Object.defineProperty(value, Symbol.dispose, {
+              configurable: true,
+              value: () => {
+                for (const handle of handles) __disposeStub(handle);
+                for (const entry of disposers) {
+                  __stubEntries.delete(entry.id);
+                  Promise.resolve().then(() => entry.target());
+                }
+              },
+            });
+          }
+          return value;
+        }
+        const [error, props] = __sc_decode(bytes.subarray(1));
+        if (error instanceof Error) {
+          Object.assign(error, props);
+          error.remote = true;
+          const local = new Error().stack;
+          error.stack = error.name + ": " + error.message +
+            local.slice(local.indexOf("\n"));
+        }
+        throw error;
       };
       // Deprecated Fetcher `get()`/`put()`/`delete()` HTTP helpers, kept by
       // the fetcher_has_get_put_delete compat flag (Workerd http.c++):
@@ -6335,7 +6718,11 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             if (dispatchName !== undefined) __cell.idNames[scope] = dispatchName;
             // Fetch and native RPC use the same host routing/activation seam.
             // Never expose `.then`: a DO stub is not itself a promise.
+            // `__celldDo` brands the stub so the RPC lift can send it as a
+            // revivable marker rather than failing the clone; non-enumerable
+            // so Object.keys(stub) stays Workerd's [id, name].
             const target = { id, name: dispatchName };
+            Object.defineProperty(target, "__celldDo", { value: id });
             const abortMarker = "__CELLS_ACTOR_ABORT__:";
             const processExitMarker = "__CELLS_PROCESS_EXIT__:";
             let brokenReason = null;
@@ -6406,16 +6793,19 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               // Fast path: this isolate owns the target cell — run the DO RPC
               // in-isolate, avoiding the __rpc_call host round trip. Still a
               // structured clone each way: Workerd extracts a copy even for a
-              // same-isolate call, and JSON round-tripped here before.
+              // same-isolate call, and JSON round-tripped here before. The
+              // reply decodes inside invoke() so abort/exit markers rethrown
+              // from the envelope still trip the broken-stub sniffing.
               if (__cell.owned[scope])
-                return async (...args) => __sc_decode(await invoke(
-                  () => __dispatchRpc(scope, prop, __rpcSer(args)),
-                ));
-              return async (...args) => __sc_decode(await invoke(
-                () => __rpc_call(
-                  scope, dispatchName ?? null, prop, __rpcSer(args),
-                ),
-              ));
+                return async (...args) => invoke(
+                  async () => __rpcDes(await __dispatchRpc(
+                    scope, prop, __rpcOut(args, true), true)),
+                );
+              return async (...args) => invoke(
+                async () => __rpcDes(await __rpc_call(
+                  scope, dispatchName ?? null, prop, __rpcOut(args, false),
+                )),
+              );
             }});
             return stub;
           }
@@ -6522,26 +6912,42 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             __actorEventStack.pop();
         }
       };
-      globalThis.__dispatchRpc = async (scope, method, args) => {
+      const __rpcTargetMethod = async (scope, method) => {
+        const inst = await _readyInstance(scope);
+        if (!inst.__celldState._rpcOk)
+          throw new TypeError(
+            "The receiving Durable Object does not support RPC, because " +
+            "its class was not declared with `extends DurableObject`. In " +
+            "order to enable RPC, make sure your class extends the " +
+            "special class `DurableObject`, which can be imported from " +
+            "the module \"cloudflare:workers\".");
+        const fn = inst[method];
+        if (typeof fn !== "function")
+          throw new TypeError(method + " is not a function");
+        return [inst, fn];
+      };
+      // `local` marks a same-isolate caller (the owned fast path): the
+      // reply may lift stub-able values, and a callee exception crosses in
+      // the error envelope rather than as a host-channel message string.
+      globalThis.__dispatchRpc = async (scope, method, args, local = false) => {
         __actorEventStack.push(scope);
         try {
-          const inst = await _readyInstance(scope);
-          if (!inst.__celldState._rpcOk)
-            throw new TypeError(
-              "The receiving Durable Object does not support RPC, because " +
-              "its class was not declared with `extends DurableObject`. In " +
-              "order to enable RPC, make sure your class extends the " +
-              "special class `DurableObject`, which can be imported from " +
-              "the module \"cloudflare:workers\".");
-          const fn = inst[method];
-          if (typeof fn !== "function") throw new TypeError(method + " is not a function");
           // A string is the legacy JSON flavor (test harness, old cross-node
           // envelope); bytes are V8 structured clone. Answer in kind.
           if (typeof args === "string") {
+            const [inst, fn] = await __rpcTargetMethod(scope, method);
             const result = await fn.apply(inst, JSON.parse(args));
             return JSON.stringify(result) ?? "null";
           }
-          return __rpcSer(await fn.apply(inst, __sc_decode(args)));
+          const decoded = __rpcDesArgs(args);
+          try {
+            return await __rpcRun(async () => {
+              const [inst, fn] = await __rpcTargetMethod(scope, method);
+              return fn.apply(inst, decoded.args);
+            }, local);
+          } finally {
+            for (const handle of decoded.received) __disposeStub(handle);
+          }
         } finally {
           if (__actorEventStack[__actorEventStack.length - 1] === scope)
             __actorEventStack.pop();
@@ -6583,20 +6989,99 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         return inst;
       };
       // `env.NAME.fetch()` where NAME is bound with `entrypoint = "..."` goes
-      // to that class's fetch, not the module's default export.
+      // to that class's fetch, not the module's default export. A plain
+      // object export (Workerd's non-class entrypoint) dispatches its
+      // handler functions as fn(arg, env, ctx).
       globalThis.__dispatchEntrypointFetch = async (name, request) => {
+        const handler = __cell.objectEntrypoints[name];
+        if (handler !== undefined) {
+          if (typeof handler.fetch !== "function")
+            throw new TypeError(
+              `Entrypoint ${JSON.stringify(name)} has no fetch handler`);
+          const ctx = __beginEvent();
+          try {
+            return await handler.fetch(request, __cell.env, ctx);
+          } finally {
+            __endEvent();
+          }
+        }
         const inst = __entrypointInstance(name);
         if (typeof inst.fetch !== "function")
           throw new TypeError(
             `Entrypoint ${JSON.stringify(name)} has no fetch handler`);
         return await inst.fetch(request);
       };
-      globalThis.__dispatchEntrypointRpc = async (name, method, argsSc) => {
-        const inst = __entrypointInstance(name);
-        const fn = inst[method];
+      // Workerd's simple-handler RPC rules (worker-rpc.c++): a non-class
+      // handler method is called as fn(arg, env, ctx), the client must send
+      // exactly one argument, and the handler must not declare more than
+      // (arg, env, ctx). The messages are Workerd's, verbatim.
+      const __callObjectEntrypoint = (handler, method, args) => {
+        const fn = handler[method];
         if (typeof fn !== "function")
-          throw new TypeError(method + " is not a function");
-        return __rpcSer(await fn.apply(inst, __sc_decode(argsSc)));
+          throw new TypeError(
+            'The RPC receiver does not implement the method "' + method +
+            '".');
+        if (fn.length > 3)
+          throw new TypeError(
+            'Cannot call handler function "' + method + '" over RPC ' +
+            "because it has the wrong number of arguments. A simple " +
+            "function handler can only be called over RPC if it has " +
+            "exactly the arguments (arg, env, ctx), where only the first " +
+            "argument comes from the client. To support multi-argument " +
+            "RPC functions, use class-based syntax (extending " +
+            "WorkerEntrypoint) instead.");
+        if (args.length !== 1)
+          throw new TypeError(
+            'Attempted to call RPC function "' + method + '" with the ' +
+            "wrong number of arguments. When calling a top-level handler " +
+            "function that is not declared as part of a class, you must " +
+            "always send exactly one argument. In order to support " +
+            "variable numbers of arguments, the server must use " +
+            "class-based syntax (extending WorkerEntrypoint) instead.");
+        const ctx = {
+          waitUntil: globalThis.__registerWaitUntil,
+          passThroughOnException() {},
+        };
+        return fn.call(handler, args[0], __cell.env, ctx);
+      };
+      globalThis.__dispatchEntrypointRpc =
+          async (name, method, argsSc, local = false) => {
+        const decoded = __rpcDesArgs(argsSc);
+        try {
+          return await __rpcRun(async () => {
+            // The handler's synchronous part runs inside its own event so
+            // ctx.waitUntil and the imported waitUntil have a target. The
+            // event pops before the first await — the event stack is
+            // strictly LIFO and an event held across an await would be
+            // popped by whichever event settles next — and its registered
+            // work drains before the reply.
+            __beginEvent();
+            let result;
+            let drain;
+            try {
+              const handler = __cell.objectEntrypoints[name];
+              if (handler !== undefined) {
+                result =
+                  __callObjectEntrypoint(handler, method, decoded.args);
+              } else {
+                const inst = __entrypointInstance(name);
+                const fn = inst[method];
+                if (typeof fn !== "function")
+                  throw new TypeError(
+                    'The RPC receiver does not implement the method "' +
+                    method + '".');
+                result = fn.apply(inst, decoded.args);
+              }
+            } finally {
+              drain = __endEvent();
+            }
+            const value = await result;
+            if (drain) await drain;
+            return value;
+          }, local);
+        } finally {
+          for (const handle of decoded.received) __disposeStub(handle);
+        }
       };
       // WebSocket: the host holds the socket; these deliver events into the DO.
       // `ws` is a lightweight stub whose send/close route back to the host task
@@ -6648,6 +7133,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       };
       globalThis.__cell = {
         entrypoints: {},
+        objectEntrypoints: {},
         doExports: {},
         classes: {},
         instances: {},
@@ -6666,10 +7152,45 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         DurableObject: class DurableObject {
           constructor(ctx, env) { this.ctx = ctx; this.env = env; }
         },
-        RpcTarget: class RpcTarget {},
+        // The enumerable function-valued brand makes V8's structured clone
+        // fail on every RpcTarget instance, forcing it off the silent
+        // plain-clone path and into the stub lift (Workerd rejects these
+        // from plain serialization outright).
+        RpcTarget: class RpcTarget {
+          constructor() {
+            Object.defineProperty(this, "__celldRpcTarget", {
+              value: __rpcNoClone, enumerable: true,
+            });
+          }
+        },
         // Named entrypoint for `[[services]]` with `entrypoint = "Name"`.
         WorkerEntrypoint: class WorkerEntrypoint {
           constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+        },
+        // `new RpcStub(target)` wraps any local object or function in a
+        // loopback stub; the constructor returns the proxy, so instanceof
+        // works through __makeStub's getPrototypeOf trap.
+        RpcStub: class RpcStub {
+          constructor(target) {
+            if (target === null ||
+                (typeof target !== "object" && typeof target !== "function"))
+              throw new TypeError(
+                "RpcStub requires an object or function.");
+            return __makeStub(
+              __newEntry(target), typeof target === "function");
+          }
+        },
+        RpcPromise: class RpcPromise extends Promise {},
+        RpcProperty: class RpcProperty {},
+        ServiceStub: class ServiceStub {},
+        // `import { waitUntil } from "cloudflare:workers"`: register into
+        // the current event; outside any event this is Workerd's
+        // global-scope error.
+        waitUntil(promise) {
+          if (__eventStack.length === 0)
+            throw new Error(
+              "Disallowed operation called within global scope.");
+          globalThis.__registerWaitUntil(promise);
         },
         exports: {},
         get env() { return globalThis.__cell.env; },
@@ -7897,7 +8418,11 @@ mod smoke_tests {
         assert_eq!(got["slow"], 42);
         assert_eq!(got["hasFetch"], true);
         assert_eq!(got["notThenable"], true);
-        assert_eq!(got["missing"], "missing is not a function");
+        // Workerd's canonical message for an unknown entrypoint RPC method.
+        assert_eq!(
+            got["missing"],
+            "The RPC receiver does not implement the method \"missing\"."
+        );
 
         drop(worker);
         storage::close(&scope);
@@ -8549,6 +9074,11 @@ fn register_entrypoints(
         .get(scope, key.into())
         .and_then(|value| value.to_object(scope))
         .ok_or_else(|| anyhow!("missing entrypoint registry"))?;
+    let key = v8::String::new(scope, "objectEntrypoints").unwrap();
+    let object_entrypoints = cell
+        .get(scope, key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing object-entrypoint registry"))?;
     let key = v8::String::new(scope, "doExports").unwrap();
     let do_exports = cell
         .get(scope, key.into())
@@ -8576,6 +9106,11 @@ fn register_entrypoints(
         let Some(name) = names.get_index(scope, index) else { continue };
         let Some(value) = ns.get(scope, name) else { continue };
         if !value.is_function() {
+            // A plain-object export is Workerd's non-class entrypoint; its
+            // handler functions dispatch as fn(arg, env, ctx).
+            if value.is_object() {
+                object_entrypoints.set(scope, name, value);
+            }
             continue;
         }
         // Walk the prototype chain rather than calling anything.

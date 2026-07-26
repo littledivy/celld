@@ -4041,3 +4041,34 @@
   reproducible in three follow-up runs: managed-online `exerciseIds`
   500 "reentrant worker-fetch unsupported" — pre-existing reentrancy
   seam, not the gate (exerciseIds performs no fetch); left open.
+- 2026-07-26 (js-rpc-test vendored; error fidelity + same-isolate stubs)
+  ry: vendored `js-rpc-test.{wd-test,js}` (pinned 191a27f..., 29 groups,
+  the big one) and landed the first two RPC-extension slices; 18/29 pass,
+  the 11 known failures are capability-ledgered in
+  tests/workerd/js/js-rpc-cases.md. The RPC envelope grew a one-byte tag
+  — plain clones are untagged (0xff clone header, so the common case
+  pays one byte-compare and no walk), 0x00 frames carry [error,
+  ownProps]: callee exceptions now cross every path (owned fast path,
+  __rpc_call host channel, __svc_rpc, cross-node bytes) as real Error
+  objects with subclass name, custom own properties, `.remote = true`,
+  and a caller-side stack, replacing message-string rethrows. 0x01
+  frames carry a lifted tree: RpcTarget instances, plain functions, and
+  DO stubs cross same-isolate transports as stub markers (the lift runs
+  only after a plain clone already threw — no pre-walk on plain-data
+  RPC), with Workerd's transfer/dup/param-disposal semantics, result
+  trees that grow Symbol.dispose, RpcStub/RpcPromise/RpcProperty
+  (pipelining, 5120 depth cap, loopback over objects/functions/
+  proxies). RpcTarget's constructor plants an enumerable function brand
+  so V8's clone can never silently flatten an instance to a plain
+  object. Non-class object entrypoints (the `nonClass` binding) dispatch
+  as fn(arg, env, ctx) with Workerd's verbatim arity errors; imported
+  waitUntil binds the entrypoint dispatch's own event, whose bracket
+  pops before the first await — holding it across an await made the
+  enclosing fetch event pop the wrong stack entry and silently drop the
+  group's pending ops (one long bisect). Cross-isolate stubs are marked
+  by an isolate token and fail loudly on use; that wire work is the next
+  slice, ledgered honestly. Updated the two structured-clone tests for
+  the new same-isolate function crossing (routed paths still
+  DataCloneError), Object.keys(stub) stays [id, name] via a
+  non-enumerable brand, and the entrypoint unknown-method error is now
+  Workerd's canonical receiver message. 250 crate tests green.
