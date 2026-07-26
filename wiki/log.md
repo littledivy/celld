@@ -3598,3 +3598,32 @@
   IdentityTransformStream and cancelled-Response-body clusters, 11
   groups, honestly ledgered. Ledgers: streams-cases.md, http-cases.md,
   workerd-tests.md.
+- 2026-07-25 (structured-clone RPC marshalling) ry: close the RPC
+  marshalling TODO. Stub arguments and returns crossed as JSON, so
+  undefined became null and Date/Map/Set/BigInt/typed arrays/cycles
+  died in transit — for DO RPC and WorkerEntrypoint RPC alike. Now
+  every path marshals by V8 structured clone through the storage
+  serializer's seam (two ops, __sc_encode/__sc_decode; same delegate,
+  same pinned wire version 15), and an uncloneable value throws
+  DataCloneError like Workerd. Paths: same-isolate fast paths
+  (owned-scope DO RPC, same-script entrypoint RPC) clone in-isolate —
+  Workerd extracts a copy even same-isolate, and these paths JSON
+  round-tripped before, so native serialize/deserialize is not slower;
+  cross-isolate channels got byte payloads end to end (RpcCallReq /
+  SvcRpcReq / CellJob::Rpc / WorkerJob::Rpc now Vec<u8> or RpcData,
+  asyncrt OpOut lets an op resolve with bytes, resolved as a zero-copy
+  Uint8Array via new_backing_store_from_vec); the cross-node /__rpc
+  envelope carries clone bytes base64'd out and raw bytes back.
+  __dispatchRpc keeps its JSON flavor keyed on typeof for the private
+  harness and the legacy envelope; a mixed-version cluster would
+  misread the new sc field — accepted pre-release, ledgered in
+  workerd-tests.md. Dispatch-path cost audit: one native serialize +
+  one deserialize per direction, replacing JSON.stringify/parse; no JS
+  deep walks, no double serialization; boundary copies are the same
+  count as the old UTF-8 string copies. Tests (private corpus, not
+  cells/): entrypoint RPC same-script + co-hosted cross-isolate
+  exercise in web_platform.rs, DO RPC routed-channel + owned fast path
+  exerciseRpcClone in actor-sqlite-runtime.js. Not done, ledgered:
+  stubs/RpcTarget/callbacks, streams over RPC, Request/Response
+  values, error-object fidelity across the host channel, js-rpc suite
+  ports.

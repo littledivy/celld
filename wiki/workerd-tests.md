@@ -497,16 +497,40 @@ Runtime gaps these ports found, in rough value order:
   `TextDecoder('utf-8')` dominates.
 - [ ] **`URLPattern`** — 3 `url-test` groups; a standalone interface, not a
   gap in `URL`.
-- [ ] **Structured-clone RPC marshalling** — arguments and returns cross as
-  JSON, so `undefined` becomes `null` and `Date`/`Map`/`Set`/`BigInt`/typed
-  arrays do not survive. Affects Durable Object RPC and now
-  `WorkerEntrypoint` RPC ([[service-bindings]]).
 - [ ] **`urlConstructorTests`** — gates on the Rust `url` crate dropping the
   host from a file URL with a Windows drive letter. Cases behind it unknown.
+- [ ] **RPC extensions beyond plain data** — structured-clone marshalling
+  landed (below), but Workerd's js-rpc extensions remain: stubs/callbacks as
+  arguments (`RpcTarget`), streams over RPC, `Request`/`Response` values,
+  error-object fidelity across the host channel (an Err crosses as a message
+  string, so the caller re-raises a plain `Error`), and custom class
+  instances (cloned to plain objects per spec, where Workerd's js-rpc rejects
+  them). The js-rpc suites stay unported until then ("Stubs and RPC" above).
 
 
 Landed since this list was written:
 
+- [x] **Structured-clone RPC marshalling** — DO RPC and `WorkerEntrypoint`
+  RPC arguments/returns now cross as V8 structured clone instead of JSON, so
+  `undefined`, `Date`, `Map`, `Set`, `BigInt`, typed arrays, and cycles
+  survive, and an uncloneable value throws `DataCloneError` (Workerd js-rpc
+  semantics). One seam, all paths: the caller stub serializes once via the
+  storage serializer's `__sc_encode`/`__sc_decode` ops (same delegate, same
+  pinned wire version); same-isolate fast paths clone in-isolate (Workerd
+  extracts a copy even same-isolate — and this path JSON round-tripped
+  before, so it is not slower); cross-isolate channels (`__rpc_call`,
+  `__svc_rpc`, `CellJob::Rpc`, `WorkerJob::Rpc`) carry the clone bytes with
+  zero-copy `Uint8Array` hand-off at each isolate boundary; the cross-node
+  `/__rpc` envelope carries them base64'd in the request and raw in the
+  response. `__dispatchRpc` keeps a JSON flavor (string in, string out) for
+  the test harness and the legacy cross-node envelope — a mixed-version
+  cluster where the caller runs this engine and the callee predates the `sc`
+  envelope field would misread the args, a rolling-upgrade caveat accepted
+  pre-release. Proven by Cells-side round-trip tests over all three
+  exercised paths: entrypoint RPC same-script and co-hosted cross-isolate
+  (`web_platform.rs`), DO RPC through the routed host channel and the
+  owned in-isolate fast path (`actor_sqlite_runtime.rs`). Remaining gaps
+  ledgered in the TODO above.
 - [x] **Stream and iterable request/response bodies** — `new Request(url,
   { body: rs })` holds the stream (was stringified to
   `[object ReadableStream]`): `.body` exposes it, consumers drain it,

@@ -61,13 +61,14 @@ pub struct SvcCallReq {
 static SVC_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<SvcCallReq>> =
     OnceLock::new();
 
-/// An RPC call on a named `WorkerEntrypoint` of another script.
+/// An RPC call on a named `WorkerEntrypoint` of another script. Arguments and
+/// the result cross as V8 structured-clone bytes.
 pub struct SvcRpcReq {
     pub script: String,
     pub entrypoint: String,
     pub method: String,
-    pub args: String,
-    pub reply: tokio::sync::oneshot::Sender<Result<String>>,
+    pub args: Vec<u8>,
+    pub reply: tokio::sync::oneshot::Sender<Result<Vec<u8>>>,
 }
 static SVC_RPC_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<SvcRpcReq>> =
     OnceLock::new();
@@ -121,15 +122,22 @@ impl Drop for DoCallCancelGuard {
     }
 }
 
-/// A native Durable Object RPC call (`stub.someMethod(...args)`). Arguments and
-/// the result cross the host boundary as JSON; routing/activation is identical
-/// to fetch calls.
+/// An RPC payload crossing the host boundary. JS stubs marshal by V8
+/// structured clone (`V8`); the legacy cross-node JSON envelope and the test
+/// harness use `Json`. `__dispatchRpc` answers in the flavor it was asked in.
+pub enum RpcData {
+    Json(String),
+    V8(Vec<u8>),
+}
+
+/// A native Durable Object RPC call (`stub.someMethod(...args)`).
+/// Routing/activation is identical to fetch calls.
 pub struct RpcCallReq {
     pub scope: String,
     pub name: Option<String>,
     pub method: String,
-    pub args: String,
-    pub reply: tokio::sync::oneshot::Sender<Result<String>>,
+    pub args: RpcData,
+    pub reply: tokio::sync::oneshot::Sender<Result<RpcData>>,
 }
 static RPC_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<RpcCallReq>> = OnceLock::new();
 pub fn set_rpc_call_tx(tx: tokio::sync::mpsc::UnboundedSender<RpcCallReq>) { let _ = RPC_CALL_TX.set(tx); }
@@ -252,8 +260,8 @@ pub enum CellJob {
         scope: String,
         name: Option<String>,
         method: String,
-        args: String,
-        reply: tokio::sync::oneshot::Sender<Result<String>>,
+        args: RpcData,
+        reply: tokio::sync::oneshot::Sender<Result<RpcData>>,
     },
     WsMessage {
         scope: String,
@@ -377,13 +385,25 @@ fn promise_store(id: u64, r: v8::Global<v8::PromiseResolver>) {
 }
 
 /// Resolve or reject op `id`'s promise with its outcome.
-fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<String, String>) {
+fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, String>) {
     let g = match PROMISES.with(|p| p.borrow_mut().remove(&id)) { Some(g) => g, None => return };
     let r = v8::Local::new(tc, g);
     match res {
-        Ok(v) => { let s = v8::String::new(tc, &v).unwrap(); r.resolve(tc, s.into()); }
+        Ok(asyncrt::OpOut::Str(v)) => { let s = v8::String::new(tc, &v).unwrap(); r.resolve(tc, s.into()); }
+        Ok(asyncrt::OpOut::Bytes(b)) => { let v = bytes_value(tc, b); r.resolve(tc, v); }
         Err(e) => { let s = v8::String::new(tc, &e).unwrap(); let ex = v8::Exception::error(tc, s); r.reject(tc, ex); }
     }
+}
+
+/// Move `bytes` into a `Uint8Array` without copying.
+fn bytes_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: Vec<u8>,
+) -> v8::Local<'s, v8::Value> {
+    let len = bytes.len();
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+    v8::Uint8Array::new(scope, buffer, 0, len).unwrap().into()
 }
 
 fn handler_budget() -> Duration {
@@ -469,7 +489,8 @@ where
         v8::Local<'s, v8::Value>,
     ) -> Result<(T, Option<v8::Local<'s, v8::Promise>>)>,
 {
-    let mut region: JoinSet<(u64, Result<String, String>)> = JoinSet::new();
+    let mut region: JoinSet<(u64, Result<asyncrt::OpOut, String>)> =
+        JoinSet::new();
     let mut idmap: HashMap<tokio::task::Id, u64> = HashMap::new();
     let started = Instant::now();
     let budget = handler_budget();
@@ -858,7 +879,7 @@ fn handle_reentrant_job(
         }
         CellJob::Rpc { scope, name, method, args, reply } => {
             let result = register_actor_name(tc, &scope, name.as_deref())
-                .and_then(|()| call_dispatch_rpc(tc, &scope, &method, &args, rx));
+                .and_then(|()| call_dispatch_rpc(tc, &scope, &method, args, rx));
             let _ = reply.send(result);
         }
         CellJob::WsMessage { scope, ws_id, msg, reply } => {
@@ -1040,8 +1061,32 @@ fn call_dispatch_to(tc: &mut v8::PinScope, scope: &str, url: &str, method: &str,
     read_response(tc, ret, Some(rx))
 }
 
-fn call_dispatch_rpc(tc: &mut v8::PinScope, scope: &str, method: &str, args: &str,
-                     rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<String> {
+/// An `RpcData` payload as the JS argument `__dispatchRpc` expects: a string
+/// for the JSON flavor, a `Uint8Array` for structured clone.
+fn rpc_data_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    data: RpcData,
+) -> v8::Local<'s, v8::Value> {
+    match data {
+        RpcData::Json(json) => v8::String::new(scope, &json).unwrap().into(),
+        RpcData::V8(bytes) => bytes_value(scope, bytes),
+    }
+}
+
+/// The inverse: `__dispatchRpc` answers in the flavor it was asked in.
+fn rpc_data_ret(
+    scope: &mut v8::PinScope,
+    ret: v8::Local<v8::Value>,
+) -> RpcData {
+    match view_bytes(ret) {
+        Some(bytes) => RpcData::V8(bytes),
+        None => RpcData::Json(ret.to_rust_string_lossy(scope)),
+    }
+}
+
+fn call_dispatch_rpc(tc: &mut v8::PinScope, scope: &str, method: &str,
+                     args: RpcData,
+                     rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<RpcData> {
     let context = tc.get_current_context();
     let global = context.global(tc);
     let key = v8::String::new(tc, "__dispatchRpc").unwrap();
@@ -1049,10 +1094,10 @@ fn call_dispatch_rpc(tc: &mut v8::PinScope, scope: &str, method: &str, args: &st
         .ok_or_else(|| anyhow!("no __dispatchRpc"))?.try_into().map_err(|_| anyhow!("not fn"))?;
     let sc = v8::String::new(tc, scope).unwrap();
     let method = v8::String::new(tc, method).unwrap();
-    let args = v8::String::new(tc, args).unwrap();
+    let args = rpc_data_value(tc, args);
     let recv = v8::undefined(tc).into();
     begin_event_context(tc)?;
-    let Some(ret) = f.call(tc, recv, &[sc.into(), method.into(), args.into()]) else {
+    let Some(ret) = f.call(tc, recv, &[sc.into(), method.into(), args]) else {
         let _ = end_event_context(tc);
         return Err(anyhow!("dispatchRpc threw"));
     };
@@ -1061,7 +1106,7 @@ fn call_dispatch_rpc(tc: &mut v8::PinScope, scope: &str, method: &str, args: &st
         return Err(anyhow!(error));
     }
     let ret = ret?;
-    Ok(ret.to_rust_string_lossy(tc))
+    Ok(rpc_data_ret(tc, ret))
 }
 
 fn call_dispatch_ws(tc: &mut v8::PinScope, scope: &str, ws_id: u64, msg: &str,
@@ -1648,10 +1693,12 @@ impl Worker {
         complete_fetch_event(tc, ret, Some(rx), Some(scope), request_id, reply);
     }
 
-    /// Invoke one public method on a DO instance (Cloudflare native RPC).
-    /// The harness awaits the method and JSON-serializes its result.
-    pub fn dispatch_rpc(&mut self, scope: &str, method: &str, args: &str,
-                        rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<String> {
+    /// Invoke one public method on a DO instance (Cloudflare native RPC),
+    /// with arguments and result in either `RpcData` flavor.
+    pub fn dispatch_rpc_data(&mut self, scope: &str, method: &str,
+                             args: RpcData,
+                             rx: &std::sync::mpsc::Receiver<CellJob>)
+                             -> Result<RpcData> {
         touch(scope);
         let context_g = self.context.clone();
         v8::scope!(let hs, &mut self.isolate);
@@ -1665,10 +1712,10 @@ impl Worker {
             .ok_or_else(|| anyhow!("no __dispatchRpc"))?.try_into().map_err(|_| anyhow!("not fn"))?;
         let sc = v8::String::new(tc, scope).unwrap();
         let method = v8::String::new(tc, method).unwrap();
-        let args = v8::String::new(tc, args).unwrap();
+        let args = rpc_data_value(tc, args);
         let recv = v8::undefined(tc).into();
         begin_event_context(tc)?;
-        let Some(ret) = f.call(tc, recv, &[sc.into(), method.into(), args.into()]) else {
+        let Some(ret) = f.call(tc, recv, &[sc.into(), method.into(), args]) else {
             let _ = end_event_context(tc);
             return Err(anyhow!("dispatchRpc threw: {}", exc!(tc)));
         };
@@ -1677,18 +1724,29 @@ impl Worker {
             return Err(anyhow!(error));
         }
         let ret = ret?;
-        Ok(ret.to_rust_string_lossy(tc))
+        Ok(rpc_data_ret(tc, ret))
+    }
+
+    /// JSON-flavored `dispatch_rpc_data`, the test harness's entry point.
+    pub fn dispatch_rpc(&mut self, scope: &str, method: &str, args: &str,
+                        rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<String> {
+        let args = RpcData::Json(args.into());
+        match self.dispatch_rpc_data(scope, method, args, rx)? {
+            RpcData::Json(json) => Ok(json),
+            RpcData::V8(_) => Err(anyhow!("JSON RPC answered bytes")),
+        }
     }
 
     /// Invoke `method` on the named `WorkerEntrypoint`. The service-binding
-    /// counterpart of `dispatch_rpc`: no actor scope, so no cell receiver and
-    /// no SQL critical-error check.
+    /// counterpart of `dispatch_rpc_data`: no actor scope, so no cell
+    /// receiver and no SQL critical-error check. Arguments and result are V8
+    /// structured-clone bytes.
     pub fn dispatch_entrypoint_rpc(
         &mut self,
         entrypoint: &str,
         method: &str,
-        args: &str,
-    ) -> Result<String> {
+        args: Vec<u8>,
+    ) -> Result<Vec<u8>> {
         let context_g = self.context.clone();
         v8::scope!(let hs, &mut self.isolate);
         let context = v8::Local::new(hs, context_g);
@@ -1704,19 +1762,20 @@ impl Worker {
             .map_err(|_| anyhow!("not fn"))?;
         let entrypoint = v8::String::new(tc, entrypoint).unwrap();
         let method = v8::String::new(tc, method).unwrap();
-        let args = v8::String::new(tc, args).unwrap();
+        let args = bytes_value(tc, args);
         let recv = v8::undefined(tc).into();
         begin_event_context(tc)?;
         let Some(ret) = f.call(
             tc,
             recv,
-            &[entrypoint.into(), method.into(), args.into()],
+            &[entrypoint.into(), method.into(), args],
         ) else {
             let _ = end_event_context(tc);
             return Err(anyhow!("entrypoint RPC threw: {}", exc!(tc)));
         };
         let ret = run_event_value(tc, ret, None, None, None)?;
-        Ok(ret.to_rust_string_lossy(tc))
+        view_bytes(ret)
+            .ok_or_else(|| anyhow!("entrypoint RPC answered non-bytes"))
     }
 
     /// Deliver a WebSocket message to the cell's DO (`webSocketMessage`). The
@@ -1950,7 +2009,7 @@ impl Worker {
     /// Resolve one completed op into the isolate and re-check the handler promise.
     pub fn fetch_pump(
         &mut self, promise_g: &v8::Global<v8::Promise>, id: u64,
-        res: Result<String, String>,
+        res: Result<asyncrt::OpOut, String>,
     ) -> Result<Dispatch> {
         let result = self.fetch_pump_inner(promise_g, id, res);
         if !matches!(&result, Ok(Dispatch::Pending(_))) {
@@ -1961,7 +2020,7 @@ impl Worker {
 
     fn fetch_pump_inner(
         &mut self, promise_g: &v8::Global<v8::Promise>, id: u64,
-        res: Result<String, String>,
+        res: Result<asyncrt::OpOut, String>,
     ) -> Result<Dispatch> {
         let context_g = self.context.clone();
         v8::scope!(let hs, &mut self.isolate);
@@ -2134,6 +2193,8 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__do_call_cancel" => op_do_call_cancel,
         "__do_id" => op_do_id,
         "__rpc_call" => op_rpc_call,
+        "__sc_encode" => op_sc_encode,
+        "__sc_decode" => op_sc_decode,
         "__op_fetch" => op_fetch,
         "__http_stream_read" => op_http_stream_read,
         "__http_stream_cancel" => op_http_stream_cancel,
@@ -2181,7 +2242,8 @@ fn promise_for<'s>(scope: &mut v8::PinScope<'s, '_>, id: u64) -> v8::Local<'s, v
 /// Async cross-node dispatch: hand the fetch to the tokio proxy task and await
 /// its reply off-thread — the JS thread is never blocked. Resolves to a JSON
 /// `{status, body, headers}` string the harness turns back into a Response.
-/// `__svc_rpc(script, entrypoint, method, argsJson)` -> Promise<json>.
+/// `__svc_rpc(script, entrypoint, method, argsSc)` -> Promise<Uint8Array>;
+/// arguments and result are V8 structured-clone bytes.
 fn op_svc_rpc(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -2190,7 +2252,7 @@ fn op_svc_rpc(
     let script = args.get(0).to_rust_string_lossy(scope);
     let entrypoint = args.get(1).to_rust_string_lossy(scope);
     let method = args.get(2).to_rust_string_lossy(scope);
-    let call_args = args.get(3).to_rust_string_lossy(scope);
+    let call_args = view_bytes(args.get(3)).unwrap_or_default();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let sent = SVC_RPC_TX
         .get()
@@ -2397,13 +2459,15 @@ fn op_do_call_cancel(
     }
 }
 
+/// `__rpc_call(scope, name, method, argsSc)` -> Promise<Uint8Array>;
+/// arguments and result are V8 structured-clone bytes.
 fn op_rpc_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let name_value = args.get(1);
     let name = (!name_value.is_null_or_undefined())
         .then(|| name_value.to_rust_string_lossy(scope));
     let method = args.get(2).to_rust_string_lossy(scope);
-    let args = args.get(3).to_rust_string_lossy(scope);
+    let args = RpcData::V8(view_bytes(args.get(3)).unwrap_or_default());
     let (tx, rx) = tokio::sync::oneshot::channel();
     let sent = RPC_CALL_TX.get().map(|t| t.send(RpcCallReq {
         scope: cell, name, method, args, reply: tx,
@@ -2411,7 +2475,10 @@ fn op_rpc_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mu
     let id = asyncrt::enqueue(async move {
         if !sent { return Err("no RPC channel".into()); }
         match rx.await {
-            Ok(Ok(value)) => Ok(value),
+            Ok(Ok(RpcData::V8(bytes))) => Ok(bytes),
+            Ok(Ok(RpcData::Json(_))) => {
+                Err("RPC answered JSON to a structured-clone call".into())
+            }
             Ok(Err(e)) => Err(format!("{e}")),
             Err(e) => Err(format!("RPC proxy dropped: {e}")),
         }
@@ -2698,7 +2765,7 @@ fn op_response_stream_closed(
             },
             _ => false,
         };
-        Ok(if cancelled { "cancelled" } else { "finished" }.into())
+        Ok(String::from(if cancelled { "cancelled" } else { "finished" }))
     });
     rv.set(promise_for(scope, id));
 }
@@ -3102,7 +3169,7 @@ fn op_crypto_operation(scope: &mut v8::PinScope, args: v8::FunctionCallbackArgum
     }
 }
 
-fn webcrypto_view_bytes(value: v8::Local<v8::Value>) -> Option<Vec<u8>> {
+fn view_bytes(value: v8::Local<v8::Value>) -> Option<Vec<u8>> {
     let view = v8::Local::<v8::ArrayBufferView>::try_from(value).ok()?;
     let mut bytes = vec![0_u8; view.byte_length()];
     view.copy_contents(&mut bytes);
@@ -3164,7 +3231,7 @@ fn op_webcrypto_digest(
 ) {
     use sha2::Digest;
     let algorithm = args.get(0).to_rust_string_lossy(scope).to_ascii_uppercase();
-    let Some(bytes) = webcrypto_view_bytes(args.get(1)) else { return };
+    let Some(bytes) = view_bytes(args.get(1)) else { return };
     let digest = match algorithm.as_str() {
         "SHA-1" => sha1::Sha1::digest(&bytes).to_vec(),
         "SHA-256" => sha2::Sha256::digest(&bytes).to_vec(),
@@ -3182,8 +3249,8 @@ fn op_webcrypto_hmac_sign(
 ) {
     use hmac::Mac;
     let algorithm = args.get(0).to_rust_string_lossy(scope).to_ascii_uppercase();
-    let Some(key) = webcrypto_view_bytes(args.get(1)) else { return };
-    let Some(data) = webcrypto_view_bytes(args.get(2)) else { return };
+    let Some(key) = view_bytes(args.get(1)) else { return };
+    let Some(data) = view_bytes(args.get(2)) else { return };
     macro_rules! sign {
         ($digest:ty) => {{
             let Ok(mut mac) =
@@ -3212,9 +3279,9 @@ fn op_webcrypto_hmac_verify(
 ) {
     use hmac::Mac;
     let algorithm = args.get(0).to_rust_string_lossy(scope).to_ascii_uppercase();
-    let Some(key) = webcrypto_view_bytes(args.get(1)) else { return };
-    let Some(signature) = webcrypto_view_bytes(args.get(2)) else { return };
-    let Some(data) = webcrypto_view_bytes(args.get(3)) else { return };
+    let Some(key) = view_bytes(args.get(1)) else { return };
+    let Some(signature) = view_bytes(args.get(2)) else { return };
+    let Some(data) = view_bytes(args.get(3)) else { return };
     macro_rules! verify {
         ($digest:ty) => {{
             let Ok(mut mac) =
@@ -3242,9 +3309,9 @@ fn op_webcrypto_aes_encrypt(
     rv: v8::ReturnValue<v8::Value>,
 ) {
     use aes_gcm::aead::{Aead, KeyInit};
-    let Some(key) = webcrypto_view_bytes(args.get(0)) else { return };
-    let Some(iv) = webcrypto_view_bytes(args.get(1)) else { return };
-    let Some(data) = webcrypto_view_bytes(args.get(2)) else { return };
+    let Some(key) = view_bytes(args.get(0)) else { return };
+    let Some(iv) = view_bytes(args.get(1)) else { return };
+    let Some(data) = view_bytes(args.get(2)) else { return };
     if iv.len() != 12 { return }
     let nonce = aes_gcm::Nonce::from_slice(&iv);
     let encrypted = match key.len() {
@@ -3268,9 +3335,9 @@ fn op_webcrypto_aes_decrypt(
     rv: v8::ReturnValue<v8::Value>,
 ) {
     use aes_gcm::aead::{Aead, KeyInit};
-    let Some(key) = webcrypto_view_bytes(args.get(0)) else { return };
-    let Some(iv) = webcrypto_view_bytes(args.get(1)) else { return };
-    let Some(data) = webcrypto_view_bytes(args.get(2)) else { return };
+    let Some(key) = view_bytes(args.get(0)) else { return };
+    let Some(iv) = view_bytes(args.get(1)) else { return };
+    let Some(data) = view_bytes(args.get(2)) else { return };
     if iv.len() != 12 { return }
     let nonce = aes_gcm::Nonce::from_slice(&iv);
     let decrypted = match key.len() {
@@ -3483,7 +3550,7 @@ fn op_zlib_stream_push(scope: &mut v8::PinScope,
                        args: v8::FunctionCallbackArguments,
                        rv: v8::ReturnValue<v8::Value>) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
-    let bytes = webcrypto_view_bytes(args.get(1)).unwrap_or_default();
+    let bytes = view_bytes(args.get(1)).unwrap_or_default();
     let result = ZLIB_STREAMS.with(|streams| {
         let mut streams = streams.borrow_mut();
         let stream = streams.get_mut(&id)
@@ -4254,6 +4321,32 @@ fn deserialize_storage_value<'s>(
             }
             deserializer.read_value(context)
         }
+    }
+}
+
+/// `__sc_encode(value)` -> Uint8Array: V8 structured clone, sharing the
+/// storage serializer (same delegate, same pinned wire version). The RPC
+/// marshalling seam — a failed clone leaves the delegate's throw pending.
+fn op_sc_encode(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+                mut rv: v8::ReturnValue<v8::Value>) {
+    if let Some(bytes) = serialize_storage_value(scope, args.get(0)) {
+        rv.set(bytes_value(scope, bytes));
+    }
+}
+
+/// `__sc_decode(bytes)` -> value: inverse of `__sc_encode`.
+fn op_sc_decode(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+                mut rv: v8::ReturnValue<v8::Value>) {
+    let Some(bytes) = view_bytes(args.get(0)) else {
+        let message =
+            v8::String::new(scope, "__sc_decode expects bytes").unwrap();
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
+        return;
+    };
+    match deserialize_storage_value(scope, storage::StoredValue::V8(bytes)) {
+        Some(value) => rv.set(value),
+        None => throw_storage_error(scope, "rpc", "corrupt clone payload"),
     }
 }
 
@@ -5537,15 +5630,26 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           if (Reflect.has(base, prop)) return Reflect.get(base, prop);
           if (typeof prop !== "string") return undefined;
           return async (...args) => {
-            const argsJson = JSON.stringify(args);
+            const argsSc = __rpcSer(args);
             // Same-script target: dispatch in this isolate.
             if (script === __cell.script)
-              return JSON.parse(
-                await __dispatchEntrypointRpc(entrypoint, prop, argsJson));
-            return JSON.parse(
-              await __svc_rpc(script, entrypoint, prop, argsJson));
+              return __sc_decode(
+                await __dispatchEntrypointRpc(entrypoint, prop, argsSc));
+            return __sc_decode(
+              await __svc_rpc(script, entrypoint, prop, argsSc));
           };
         }});
+      };
+      // RPC marshalling: V8 structured clone (Workerd js-rpc semantics), so
+      // undefined, Date, Map, Set, BigInt, typed arrays, and cycles survive.
+      // A value V8 cannot clone throws DataCloneError, as in Workerd.
+      const __rpcSer = (value) => {
+        try {
+          return __sc_encode(value);
+        } catch (error) {
+          throw new DOMException(
+            String(error && error.message || error), "DataCloneError");
+        }
       };
       function makeNamespace(className) {
         const namespaceKey = __cell.namespaceKeys[className];
@@ -5659,14 +5763,18 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               };
               if (typeof prop !== "string") return undefined;
               // Fast path: this isolate owns the target cell — run the DO RPC
-              // in-isolate, avoiding the __rpc_call host round trip.
+              // in-isolate, avoiding the __rpc_call host round trip. Still a
+              // structured clone each way: Workerd extracts a copy even for a
+              // same-isolate call, and JSON round-tripped here before.
               if (__cell.owned[scope])
-                return async (...args) => JSON.parse(await invoke(
-                  () => __dispatchRpc(scope, prop, JSON.stringify(args)),
+                return async (...args) => __sc_decode(await invoke(
+                  () => __dispatchRpc(scope, prop, __rpcSer(args)),
                 ));
-              return async (...args) => JSON.parse(await invoke(() => __rpc_call(
-                scope, dispatchName ?? null, prop, JSON.stringify(args),
-              )));
+              return async (...args) => __sc_decode(await invoke(
+                () => __rpc_call(
+                  scope, dispatchName ?? null, prop, __rpcSer(args),
+                ),
+              ));
             }});
             return stub;
           }
@@ -5773,14 +5881,19 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             __actorEventStack.pop();
         }
       };
-      globalThis.__dispatchRpc = async (scope, method, argsJson) => {
+      globalThis.__dispatchRpc = async (scope, method, args) => {
         __actorEventStack.push(scope);
         try {
           const inst = await _readyInstance(scope);
           const fn = inst[method];
           if (typeof fn !== "function") throw new TypeError(method + " is not a function");
-          const result = await fn.apply(inst, JSON.parse(argsJson));
-          return JSON.stringify(result) ?? "null";
+          // A string is the legacy JSON flavor (test harness, old cross-node
+          // envelope); bytes are V8 structured clone. Answer in kind.
+          if (typeof args === "string") {
+            const result = await fn.apply(inst, JSON.parse(args));
+            return JSON.stringify(result) ?? "null";
+          }
+          return __rpcSer(await fn.apply(inst, __sc_decode(args)));
         } finally {
           if (__actorEventStack[__actorEventStack.length - 1] === scope)
             __actorEventStack.pop();
@@ -5811,13 +5924,12 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             `Entrypoint ${JSON.stringify(name)} has no fetch handler`);
         return await inst.fetch(request);
       };
-      globalThis.__dispatchEntrypointRpc = async (name, method, argsJson) => {
+      globalThis.__dispatchEntrypointRpc = async (name, method, argsSc) => {
         const inst = __entrypointInstance(name);
         const fn = inst[method];
         if (typeof fn !== "function")
           throw new TypeError(method + " is not a function");
-        const result = await fn.apply(inst, JSON.parse(argsJson));
-        return JSON.stringify(result) ?? "null";
+        return __rpcSer(await fn.apply(inst, __sc_decode(argsSc)));
       };
       // WebSocket: the host holds the socket; these deliver events into the DO.
       // `ws` is a lightweight stub whose send/close route back to the host task

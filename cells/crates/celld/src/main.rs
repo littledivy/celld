@@ -43,9 +43,10 @@ enum WorkerJob {
     Fetch { url: String, method: String, body: String, headers: Vec<(String, String)>,
             request_id: Option<js::RequestId>,
             reply: tokio::sync::oneshot::Sender<anyhow::Result<js::HttpResponse>> },
-    /// A service binding with `entrypoint = "Name"` calling one of its methods.
-    Rpc { entrypoint: String, method: String, args: String,
-          reply: tokio::sync::oneshot::Sender<anyhow::Result<String>> },
+    /// A service binding with `entrypoint = "Name"` calling one of its
+    /// methods. Arguments and result are V8 structured-clone bytes.
+    Rpc { entrypoint: String, method: String, args: Vec<u8>,
+          reply: tokio::sync::oneshot::Sender<anyhow::Result<Vec<u8>>> },
 }
 
 struct Cell {
@@ -405,7 +406,7 @@ async fn coop_drive(
         js::Dispatch::Done(r) => return Ok(r),          // sync hot path
         js::Dispatch::Pending(p) => p,
     };
-    let mut region: tokio::task::JoinSet<(u64, Result<String, String>)> =
+    let mut region: tokio::task::JoinSet<(u64, Result<asyncrt::OpOut, String>)> =
         tokio::task::JoinSet::new();
     for (id, fut) in asyncrt::drain_spawns() {
         region.spawn_on(async move { (id, fut.await) }, &asyncrt::handle());
@@ -740,7 +741,7 @@ fn spawn_worker_with(config: Arc<js::WorkerConfig>) -> mpsc::Sender<WorkerJob> {
                 }
                 WorkerJob::Rpc { entrypoint, method, args, reply } => {
                     let _ = reply.send(
-                        w.dispatch_entrypoint_rpc(&entrypoint, &method, &args));
+                        w.dispatch_entrypoint_rpc(&entrypoint, &method, args));
                 }
             }
         }
@@ -883,7 +884,7 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                             let result = name
                                 .as_deref()
                                 .map_or(Ok(()), |name| w.set_id_name(&scope, name))
-                                .and_then(|()| w.dispatch_rpc(&scope, &method, &args, &rx));
+                                .and_then(|()| w.dispatch_rpc_data(&scope, &method, args, &rx));
                             let _ = reply.send(result);
                         }
                         CellJob::WsMessage {
@@ -1189,26 +1190,41 @@ async fn proxy(http: &reqwest::Client, addr: &str, scope: &str, name: Option<&st
     Ok(response)
 }
 
-async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str, args: &str)
-    -> anyhow::Result<String>
+async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
+                 args: js::RpcData)
+    -> anyhow::Result<js::RpcData>
 {
+    use base64::Engine;
     match ensure_cell(cx, scope).await? {
         CellRoute::Local { tx, _activity } => {
             let (reply, rx) = tokio::sync::oneshot::channel();
             tx.send(CellJob::Rpc {
                 scope: scope.into(), name: name.map(str::to_owned), method: method.into(),
-                args: args.into(), reply,
+                args, reply,
             })
                 .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
             rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
         }
         CellRoute::Remote(addr) => {
-            let body = serde_json::json!({
-                "name": name,
-                "method": method,
-                "args": serde_json::from_str::<serde_json::Value>(args)
-                    .unwrap_or_else(|_| serde_json::json!([])),
-            });
+            // Structured-clone payloads ride the JSON envelope base64'd;
+            // the response comes back as raw clone bytes. Both nodes must
+            // run an engine with this envelope (rolling-upgrade caveat in
+            // wiki/workerd-tests.md).
+            let sc = matches!(args, js::RpcData::V8(_));
+            let body = match &args {
+                js::RpcData::Json(json) => serde_json::json!({
+                    "name": name,
+                    "method": method,
+                    "args": serde_json::from_str::<serde_json::Value>(json)
+                        .unwrap_or_else(|_| serde_json::json!([])),
+                }),
+                js::RpcData::V8(bytes) => serde_json::json!({
+                    "name": name,
+                    "method": method,
+                    "sc": base64::engine::general_purpose::STANDARD
+                        .encode(bytes),
+                }),
+            };
             let r = cx.http.post(format!("http://{addr}/__rpc/{scope}"))
                 .header("content-type", "application/json")
                 .body(body.to_string()).send().await
@@ -1217,7 +1233,11 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str, a
                 cx.owner_cache.lock().unwrap().remove(scope);
                 anyhow::bail!("{}", r.text().await.unwrap_or_else(|_| "remote RPC failed".into()));
             }
-            Ok(r.text().await?)
+            Ok(if sc {
+                js::RpcData::V8(r.bytes().await?.to_vec())
+            } else {
+                js::RpcData::Json(r.text().await?)
+            })
         }
     }
 }
@@ -1630,12 +1650,27 @@ async fn rpc_handle(
     axum::extract::Path(scope): axum::extract::Path<String>,
     body: String,
 ) -> Response {
+    use base64::Engine;
     let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
     let name = v.get("name").and_then(|x| x.as_str());
     let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("");
-    let args = v.get("args").cloned().unwrap_or_else(|| serde_json::json!([])).to_string();
-    match run_rpc(&st.cx, &scope, name, method, &args).await {
-        Ok(value) => Response::builder().status(StatusCode::OK).body(Body::from(value)).unwrap(),
+    // `sc` carries base64 structured-clone bytes; `args` is the legacy JSON
+    // flavor. The response mirrors the request: raw clone bytes or JSON text.
+    let args = match v.get("sc").and_then(|x| x.as_str()) {
+        Some(sc) => js::RpcData::V8(
+            base64::engine::general_purpose::STANDARD.decode(sc)
+                .unwrap_or_default(),
+        ),
+        None => js::RpcData::Json(
+            v.get("args").cloned().unwrap_or_else(|| serde_json::json!([]))
+                .to_string(),
+        ),
+    };
+    match run_rpc(&st.cx, &scope, name, method, args).await {
+        Ok(js::RpcData::Json(value)) => Response::builder()
+            .status(StatusCode::OK).body(Body::from(value)).unwrap(),
+        Ok(js::RpcData::V8(bytes)) => Response::builder()
+            .status(StatusCode::OK).body(Body::from(bytes)).unwrap(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("rpc error: {e}")).into_response(),
     }
 }
@@ -2296,7 +2331,7 @@ async fn async_main() -> anyhow::Result<()> {
             let cx_ = rpcx.clone();
             tokio::spawn(async move {
                 let res = run_rpc(
-                    &cx_, &req.scope, req.name.as_deref(), &req.method, &req.args,
+                    &cx_, &req.scope, req.name.as_deref(), &req.method, req.args,
                 ).await;
                 let _ = req.reply.send(res);
             });

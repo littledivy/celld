@@ -14,7 +14,24 @@ use std::sync::OnceLock;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static HOST_RT: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 
-pub type OpFuture = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
+/// What an async op resolves its JS promise with: a string, or raw bytes
+/// (delivered as a `Uint8Array` — the structured-clone RPC payloads).
+pub enum OpOut {
+    Str(String),
+    Bytes(Vec<u8>),
+}
+impl From<String> for OpOut {
+    fn from(value: String) -> Self {
+        Self::Str(value)
+    }
+}
+impl From<Vec<u8>> for OpOut {
+    fn from(value: Vec<u8>) -> Self {
+        Self::Bytes(value)
+    }
+}
+
+pub type OpFuture = Pin<Box<dyn Future<Output = Result<OpOut, String>> + Send>>;
 
 thread_local! {
     // Per-JS-thread current-thread runtime: the Worker and each cell run on
@@ -66,9 +83,12 @@ pub fn block_on<F: Future>(f: F) -> F::Output {
 
 /// Register an async op's future; returns its promise id. NOT spawned here — the
 /// region in `run_loop` owns spawning, so a task is never detached.
-pub fn enqueue(fut: impl Future<Output = Result<String, String>> + Send + 'static) -> u64 {
+pub fn enqueue<T: Into<OpOut>>(
+    fut: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> u64 {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    SPAWNS.with(|s| s.borrow_mut().push((id, Box::pin(fut))));
+    let fut: OpFuture = Box::pin(async move { fut.await.map(Into::into) });
+    SPAWNS.with(|s| s.borrow_mut().push((id, fut)));
     id
 }
 

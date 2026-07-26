@@ -182,8 +182,8 @@ enum SvcJob {
     Rpc {
         entrypoint: String,
         method: String,
-        args: String,
-        reply: tokio::sync::oneshot::Sender<anyhow::Result<String>>,
+        args: Vec<u8>,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<Vec<u8>>>,
     },
 }
 
@@ -275,7 +275,7 @@ fn spawn_extra_worker(
                 }
                 SvcJob::Rpc { entrypoint, method, args, reply } => {
                     let _ = reply.send(worker.dispatch_entrypoint_rpc(
-                        &entrypoint, &method, &args,
+                        &entrypoint, &method, args,
                     ));
                 }
             }
@@ -675,6 +675,84 @@ fn cross_script_service_binding_reaches_cohosted_worker() {
             ],
             workers: vec![ExtraWorker {
                 script: "suite-helper-script".to_string(),
+                source: helper.to_string(),
+                services: Vec::new(),
+            }],
+            ..Default::default()
+        },
+    );
+    check_suite(&results, &[]);
+}
+
+/// js-rpc-test slice: `WorkerEntrypoint` RPC arguments and returns cross by
+/// V8 structured clone — undefined, Date, Map, Set, BigInt, typed arrays,
+/// and cycles survive; a function argument throws DataCloneError. Runs the
+/// same exercise over both paths: the same-script in-isolate dispatch and
+/// the co-hosted cross-isolate `__svc_rpc` channel.
+#[test]
+fn structured_clone_rpc_round_trips_across_service_bindings() {
+    let suite = r#"
+      import { strictEqual, deepStrictEqual, ok } from 'node:assert';
+      import { WorkerEntrypoint } from 'cloudflare:workers';
+      export class Local extends WorkerEntrypoint {
+        echo(v) { return v; }
+        nothing() {}
+      }
+      async function exercise(svc) {
+        const date = await svc.echo(new Date(1234567890123));
+        ok(date instanceof Date);
+        strictEqual(date.getTime(), 1234567890123);
+        strictEqual(await svc.echo(undefined), undefined);
+        strictEqual(await svc.nothing(), undefined);
+        strictEqual(await svc.echo(123n), 123n);
+        const map = await svc.echo(new Map([['k', new Set([1n, 2n])]]));
+        ok(map instanceof Map);
+        ok(map.get('k') instanceof Set);
+        deepStrictEqual([...map.get('k')], [1n, 2n]);
+        const bytes = await svc.echo(new Uint8Array([7, 8, 9]));
+        ok(bytes instanceof Uint8Array);
+        deepStrictEqual([...bytes], [7, 8, 9]);
+        const nested = await svc.echo({ list: [1, 'two', null], u: undefined });
+        ok('u' in nested);
+        strictEqual(nested.u, undefined);
+        const cyclic = { name: 'loop' };
+        cyclic.self = cyclic;
+        const cycle = await svc.echo(cyclic);
+        strictEqual(cycle.self, cycle);
+        let cloneError = '';
+        try {
+          await svc.echo(() => {});
+        } catch (error) {
+          cloneError = String(error && error.name);
+        }
+        strictEqual(cloneError, 'DataCloneError');
+      }
+      export const sameScript = {
+        async test(ctrl, env) { await exercise(env.SELF); },
+      };
+      export const crossScript = {
+        async test(ctrl, env) { await exercise(env.HELPER); },
+      };
+    "#;
+    let helper = r#"
+      import { WorkerEntrypoint } from 'cloudflare:workers';
+      export class Echo extends WorkerEntrypoint {
+        echo(v) { return v; }
+        nothing() {}
+      }
+      export default { fetch() { return new Response('ok'); } };
+    "#;
+    let results = run_suite_with(
+        suite,
+        SuiteBindings {
+            services: vec![
+                ("SELF".to_string(), SUITE_SCRIPT.to_string(),
+                    Some("Local".to_string())),
+                ("HELPER".to_string(), "sc-rpc-helper-script".to_string(),
+                    Some("Echo".to_string())),
+            ],
+            workers: vec![ExtraWorker {
+                script: "sc-rpc-helper-script".to_string(),
                 source: helper.to_string(),
                 services: Vec::new(),
             }],

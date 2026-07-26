@@ -208,8 +208,18 @@ fn rpc_with_receiver(
     method: &str,
     receiver: &std::sync::mpsc::Receiver<CellJob>,
 ) -> serde_json::Value {
+    rpc_with_args(worker, scope, method, "[]", receiver)
+}
+
+fn rpc_with_args(
+    worker: &mut Worker,
+    scope: &str,
+    method: &str,
+    args: &str,
+    receiver: &std::sync::mpsc::Receiver<CellJob>,
+) -> serde_json::Value {
     let result = worker
-        .dispatch_rpc(scope, method, "[]", receiver)
+        .dispatch_rpc(scope, method, args, receiver)
         .unwrap_or_else(|error| panic!("{method} failed: {error:#}"));
     serde_json::from_str(&result).expect("RPC result is JSON")
 }
@@ -1668,6 +1678,94 @@ fn workerd_durable_object_stub_dispatch_matches_remote_contract() {
     routes.remove("*");
 }
 
+/// The shape `exerciseRpcClone` reports when every js-rpc structured-clone
+/// slice survives the round trip.
+fn rpc_clone_ok() -> serde_json::Value {
+    json!({
+        "date": true,
+        "undefinedSurvives": true,
+        "voidReturn": true,
+        "bigint": true,
+        "mapSet": true,
+        "bytes": true,
+        "nestedUndefined": true,
+        "cycle": true,
+        "cloneError": "DataCloneError",
+    })
+}
+
+/// js-rpc-test slice: DO stub arguments and returns cross by V8 structured
+/// clone. Routed flavor — the target scope is not owned, so every payload
+/// rides `__rpc_call` and the host channel's clone bytes.
+#[test]
+fn structured_clone_do_rpc_survives_the_host_channel() {
+    install_test_routes();
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+    let (_sender, resolve_receiver) = std::sync::mpsc::channel();
+    let target_id = rpc_with_args(
+        &mut worker,
+        &database.scope,
+        "rpcCloneTargetId",
+        r#"["rpc-clone-routed"]"#,
+        &resolve_receiver,
+    );
+    let target_scope =
+        format!("RuntimeStorageDO:{}", target_id.as_str().expect("target id"));
+    let _target_database = TestDatabase::for_scope(target_scope.clone());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    test_routes().lock().unwrap().insert(target_scope.clone(), sender);
+
+    assert_eq!(
+        rpc_with_args(
+            &mut worker,
+            &database.scope,
+            "exerciseRpcClone",
+            r#"["rpc-clone-routed"]"#,
+            &receiver,
+        ),
+        rpc_clone_ok(),
+    );
+
+    drop(receiver);
+    test_routes().lock().unwrap().remove(&target_scope);
+}
+
+/// Owned flavor — the target scope is owned by the calling isolate, so the
+/// same payloads take the in-isolate `__dispatchRpc` fast path (still one
+/// structured clone each way, like Workerd's same-isolate extract).
+#[test]
+fn structured_clone_do_rpc_survives_the_owned_fast_path() {
+    let database = TestDatabase::new();
+    let mut bootstrap = test_worker(&database.scope, false);
+    let (_sender, receiver) = std::sync::mpsc::channel();
+    let target_id = rpc_with_args(
+        &mut bootstrap,
+        &database.scope,
+        "rpcCloneTargetId",
+        r#"["rpc-clone-owned"]"#,
+        &receiver,
+    );
+    drop(bootstrap);
+    let target_scope =
+        format!("RuntimeStorageDO:{}", target_id.as_str().expect("target id"));
+    let _target_database = TestDatabase::for_scope(target_scope.clone());
+    let owned = vec![database.scope.clone(), target_scope];
+    let mut worker =
+        test_worker_for_script_with_owned("workerd-test-script", false, &owned);
+
+    assert_eq!(
+        rpc_with_args(
+            &mut worker,
+            &database.scope,
+            "exerciseRpcClone",
+            r#"["rpc-clone-owned"]"#,
+            &receiver,
+        ),
+        rpc_clone_ok(),
+    );
+}
+
 #[test]
 fn workerd_broken_stub_stays_broken_until_replaced() {
     install_test_routes();
@@ -1703,7 +1801,7 @@ fn workerd_broken_stub_stays_broken_until_replaced() {
                     if let Some(name) = name {
                         worker.set_id_name(&scope, &name).unwrap();
                     }
-                    let result = worker.dispatch_rpc(&scope, &method, &args, &event_receiver);
+                    let result = worker.dispatch_rpc_data(&scope, &method, args, &event_receiver);
                     let _ = reply.send(result);
                 }
                 CellJob::Shutdown => break,
@@ -1772,7 +1870,7 @@ fn workerd_process_exit_breaks_only_the_observing_stub_until_replaced() {
                     if let Some(name) = name {
                         worker.set_id_name(&scope, &name).unwrap();
                     }
-                    let result = worker.dispatch_rpc(&scope, &method, &args, &event_receiver);
+                    let result = worker.dispatch_rpc_data(&scope, &method, args, &event_receiver);
                     let _ = reply.send(result);
                 }
                 CellJob::Shutdown => break,

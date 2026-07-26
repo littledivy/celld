@@ -191,6 +191,51 @@ export class RuntimeStorageDO {
     return this.env.NS.idFromName("stub-target").toString();
   }
 
+  rpcEcho(value) {
+    return value;
+  }
+
+  rpcNothing() {}
+
+  rpcCloneTargetId(name) {
+    return this.env.NS.idFromName(name).toString();
+  }
+
+  // js-rpc-test slice: stub arguments and returns cross by V8 structured
+  // clone, so undefined, Date, Map, Set, BigInt, typed arrays, and cycles
+  // survive; a function argument throws DataCloneError. The Rust caller
+  // decides whether `name` routes through the host RPC channel or the
+  // owned-scope in-isolate fast path.
+  async exerciseRpcClone(name) {
+    const stub = this.env.NS.get(this.env.NS.idFromName(name));
+    const date = await stub.rpcEcho(new Date(1234567890123));
+    const map = await stub.rpcEcho(new Map([["k", new Set([1n, 2n])]]));
+    const bytes = await stub.rpcEcho(new Uint8Array([7, 8, 9]));
+    const nested = await stub.rpcEcho({ list: [1, "two", null], u: undefined });
+    const cyclic = { name: "loop" };
+    cyclic.self = cyclic;
+    const cycle = await stub.rpcEcho(cyclic);
+    let cloneError = "";
+    try {
+      await stub.rpcEcho(() => {});
+    } catch (error) {
+      cloneError = String(error && error.name);
+    }
+    return {
+      date: date instanceof Date && date.getTime() === 1234567890123,
+      undefinedSurvives: await stub.rpcEcho(undefined) === undefined,
+      voidReturn: await stub.rpcNothing() === undefined,
+      bigint: await stub.rpcEcho(123n) === 123n,
+      mapSet: map instanceof Map && map.get("k") instanceof Set &&
+        [...map.get("k")][1] === 2n,
+      bytes: bytes instanceof Uint8Array && bytes.length === 3 &&
+        bytes[2] === 9,
+      nestedUndefined: "u" in nested && nested.u === undefined,
+      cycle: cycle.self === cycle && cycle.name === "loop",
+      cloneError,
+    };
+  }
+
   brokenStubTargetId() {
     return this.env.NS.idFromName("broken-stub-target").toString();
   }
