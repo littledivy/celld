@@ -225,19 +225,27 @@ costs a full replication slot per node, the arithmetic may not survive.
    necessary — see the open worry in [alarms](alarms.md)). It either
    validates the current approach at scale or kills it, and the answer
    changes the urgency of everything below.
-3. **Prototype the index-as-cell in p0f first** (preferred over the
-   per-node variant — it retires the density risk in step 4 rather than
-   incurring it). The method now
+3. **Prototype in p0f first — the per-node publication, ahead of the
+   index cell** ([designs/wake-index-per-node](designs/wake-index-per-node.md)).
+   It avoids all five v1 failure modes where the index cell avoids
+   three, and it has no re-entrancy surface, which is the mode that
+   actually cost v1 four months. The method now
    works: the model is faithful, the gate exits non-zero, and the
    sabotage features bite. Model the index-as-database design and compare
    *mechanism count and invariant count* against the current design. If
    it collapses eleven toward three while keeping I5–I7, that is the
    answer, and it will have been established before a line of runtime
    code is written.
-4. **Measure the second litestream stream per node** against
-   [replication-density](replication-density.md) — required only for the
-   per-node variant. The index-as-cell design avoids it, which is the
-   main reason to prefer that shape.
+4. ~~**Measure the second litestream stream per node**~~ **— this
+   objection was overstated and is withdrawn.** litestream runs one
+   binary per node with *directory* replication
+   ([litestream-05](litestream-05.md)), so a per-node index database is
+   one more database in a directory already watched, not a new stream.
+   The real risk is per-DB idle cost (upstream #1210/#1171); one small
+   database per node is a rounding error against 10k cells, though still
+   a measurement rather than an assumption. Removing this objection is
+   what moves the per-node designs ahead of the index cell — see
+   [designs/wake-index-per-node](designs/wake-index-per-node.md).
 5. **Independently of all of the above**, build the model-vs-code diff
    process. All three model divergences found this week
    ([test-vacuity-2026-07-25](test-vacuity-2026-07-25.md)) came from the

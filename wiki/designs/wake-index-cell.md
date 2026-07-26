@@ -1,7 +1,9 @@
 # Wake index as a system cell — and what v1 already taught us
 
-Status: proposed, not prototyped. Supersedes the per-node index sketch in
-[alarm-index-convergence](../alarm-index-convergence.md).
+Status: proposed, not prototyped. Sibling of
+[wake-index-per-node](wake-index-per-node.md), which avoids all five of
+the v1 modes scored below where this design avoids three — read both
+before choosing.
 
 ry, 2026-07-26: *"in old-v1/ we did this - it was not a panacea."*
 

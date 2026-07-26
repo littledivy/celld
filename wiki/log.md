@@ -4483,3 +4483,37 @@
   timeout reason, the nested signal carries the disconnect message.
   Verified the test fails without the fix. Ledger updated in
   request-signal-cases.md.
+- 2026-07-26 (Per-node wake index; a correction) ry: "I wonder if we
+  could leverage litestream's 0.5 multi-reader replicas functionality...
+  the alarm index is a special sqlite database, managed by litestream,
+  that multiple nodes look at" — plus "I also like your third candidate
+  and we should write it up." Both written up together in
+  designs/wake-index-per-node.md, because they are the same TOPOLOGY
+  (every node publishes what it owns and what is armed; nobody
+  coordinates; a dead node's publication is read by whoever notices)
+  differing only in medium: a bucket object (variant A) or a SQLite DB
+  on the litestream path (variant B). Verified against the pinned
+  v0.5.15 binary rather than assumed: `ltx` and `restore -txid` both
+  accept a REPLICA_URL, so any node can list and materialise any node's
+  index straight from the bucket without talking to its writer — that is
+  the multi-reader primitive the idea needs. There is NO follow or
+  subscribe command, so multi-reader means pull, not push; that is
+  sufficient because reads are death-triggered and the steady state is
+  zero reads. CORRECTION recorded in alarm-index-convergence.md: my
+  "second litestream stream per node" objection was overstated and is
+  withdrawn — litestream runs one binary per node with DIRECTORY
+  replication, so an index DB is one more database in a directory
+  already watched, not a new stream. Removing that objection is what
+  moves the per-node designs ahead of the index cell. Scored against
+  v1's five modes, the per-node publication avoids ALL FIVE where the
+  index cell avoids three: no system cell, no leader or cross-node write
+  path at all (each node writes only its own), no polling, no
+  re-entrancy surface (nothing calls into a cell to maintain it), and a
+  blast radius of one node rather than the fleet. Key property doing the
+  work: a wholesale-rewritten publication is not incremental, so there
+  is no deletion protocol and nothing to orphan — which is what deletes
+  adoption, the verified flag and the entry-deletion rules as CONCEPTS
+  rather than fixing them. What it does not fix: the publish window; the
+  owner-death sweep survives as the rebuild path, demoted from primary
+  recovery. Next: prototype in p0f alongside the current design and
+  count mechanisms; above eight means the problem has a floor.
