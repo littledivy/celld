@@ -22,10 +22,18 @@ function _checkValue(value) {
   return value;
 }
 
+// Enumerable function-valued brand, shared by
+// every instance: V8's structured clone throws
+// on functions, so a Headers can never silently
+// flatten into a plain object — RPC
+// serialization lifts it natively instead.
+const _noClone = () => {};
+
 class Headers {
   #map = {};
 
   constructor(init) {
+    this.__celldHost = _noClone;
     if (init === undefined) return;
     if (init === null || typeof init !== "object")
       throw new TypeError("Invalid Headers init");

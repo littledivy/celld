@@ -42,12 +42,14 @@ routed isolates and through the inline owner fast path.
 
 ## Remaining upstream behavior
 
-- [ ] Serializing an incoming `Request` over RPC omits its signal when
+- [x] Serializing an incoming `Request` over RPC omits its signal when
   `request_signal_passthrough` is disabled, and the receiver sees a fresh
-  non-aborted one. Cells' native RPC structured-clones arguments and has no
-  `Request` serialization; the aborted signal's listener makes the clone
-  throw, so the receiver never observes a request at all. This is the
-  suite's one known failure, `requestPassedOverRpcDoesNotIncludeSignal`.
+  non-aborted one. Cleared by the RPC host-type envelope markers
+  (`js-rpc-cases.md`): a `Request` crosses as url/method/headers/
+  redirect/cf plus its buffered body bytes, never the signal, and the
+  receiver revives a real `Request` whose signal is a fresh non-aborted
+  one — `requestPassedOverRpcDoesNotIncludeSignal` now passes, so the
+  suite is fully green.
 - [ ] The corresponding passthrough-enabled suite, which serializes the
   signal and reason, remains separate work.
 
@@ -80,8 +82,7 @@ pinning its receiver. None of these allocations occur for buffered responses.
 ## Suite port status
 
 `request-signal-enabled.js` is vendored and wired in `web_platform.rs` as
-`workerd_request_signal_suite_runs_through_raw_v8`. Five of six groups pass;
-`requestPassedOverRpcDoesNotIncludeSignal` is the known failure above.
+`workerd_request_signal_suite_runs_through_raw_v8`. All six groups pass.
 
 It binds `AbortTracker` as a Durable Object plus `Server`/`OtherServer` as
 service bindings with entrypoints and `defaultExport` as a plain service

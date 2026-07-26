@@ -5181,6 +5181,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           this.type = "default";
           this.url = "";
           this.bodyUsed = false;
+          if (init.cf !== undefined) this.cf = init.cf;
         }
         static json(data, init = {}) {
           const headers = new Headers(init.headers || {});
@@ -5221,7 +5222,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             throw new TypeError("Cannot clone a streaming response before consumption");
           return new Response(this._bodyBytes, {
             status: this.status, statusText: this.statusText, headers: this.headers,
-            webSocket: this.webSocket, __wsTarget: this._wsTarget,
+            webSocket: this.webSocket, __wsTarget: this._wsTarget, cf: this.cf,
           });
         }
       };
@@ -5287,6 +5288,9 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             : ["GET", "HEAD"].includes(this.method)
               ? null : new CelldBodyStream(this._bodyBytes);
           this.redirect = init.redirect || (prior ? prior.redirect : "follow");
+          const cf = init.cf === undefined
+            ? (prior ? prior.cf : undefined) : init.cf;
+          if (cf !== undefined) this.cf = cf;
           this.signal = suppliedSignal
             ? init.signal
             : (prior ? prior.signal : new AbortController().signal);
@@ -6274,7 +6278,10 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       // byte-compare and nothing else. 0x01 = clone of a lifted tree in
       // which RpcTarget instances, functions, and Durable Object stubs were
       // replaced by stub markers; the lift runs only after a plain clone
-      // already threw, so plain-data calls never walk. 0x00 = clone of
+      // already threw, so plain-data calls never walk. 0x02 = a lifted
+      // tree carrying only by-value host types (Blob/File, Headers,
+      // Request/Response) and no capabilities — decoded like 0x01, but a
+      // reply so tagged does not root its callee context. 0x00 = clone of
       // [error, ownProps] — a callee exception crossing as a real Error.
       const __dataCloneError = (error) => new DOMException(
         String(error && error.message || error), "DataCloneError");
@@ -6477,8 +6484,22 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       // it. Passing an existing stub transfers its reference: the
       // sender's handle is disposed (dup() first to keep one) and the
       // receiver adopts it. Returns null when nothing was liftable.
+      // A Request/Response body that is still a live stream cannot
+      // cross until streams-over-RPC exist; fail loudly, like Workerd's
+      // unserializable types, instead of silently dropping the body.
+      const __liftBody = (v, kind) => {
+        if (v._bodyBytes === null)
+          throw new DOMException(
+            'Could not serialize object of type "' + kind + '": its ' +
+            "body is a ReadableStream, which does not support " +
+            "serialization yet.", "DataCloneError");
+        return v._bodyBytes;
+      };
       const __stubLift = (value) => {
         let lifted = false;
+        // Capabilities (stubs, disposers) root the callee context;
+        // by-value host types do not — they pick the 0x02 envelope.
+        let caps = false;
         const seen = new Map();
         const ctx = __ctxNow();
         const lift = (v) => {
@@ -6489,6 +6510,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           const meta = __stubMeta.get(v);
           if (meta) {
             lifted = true;
+            caps = true;
             if (meta.disposed) throw __stubDisposedError();
             // A stub belongs to the request that received it; another
             // request cannot serialize it (Workerd's IoContext rule).
@@ -6505,6 +6527,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             // A loopback service stub (ctx.exports): name + props cross
             // as plain data and revive as a fresh loopback stub.
             lifted = true;
+            caps = true;
             const marker = { "__celld$svc": svc.name,
                              t: __stubIsolate, p: svc.props };
             seen.set(v, marker);
@@ -6519,6 +6542,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               "DataCloneError");
           if (typeof v === "function" || v instanceof __cf.RpcTarget) {
             lifted = true;
+            caps = true;
             const marker = { "__celld$stub": __newEntry(v).id,
                              t: __stubIsolate,
                              c: typeof v === "function" };
@@ -6528,8 +6552,40 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           const doId = v.__celldDo;
           if (doId !== undefined) {
             lifted = true;
+            caps = true;
             const marker = { "__celld$do": doId._className,
                              v: doId._value, n: v.name ?? null };
+            seen.set(v, marker);
+            return marker;
+          }
+          // HTTP host types cross by value, as in Workerd's RPC
+          // serialization: entry lists for Headers, the buffered bytes
+          // for bodies (the marker aliases the live buffer; the clone
+          // is the one wire copy), and no signal — the receiver mints
+          // a fresh one. A live stream body cannot cross yet.
+          let marker;
+          if (v instanceof Headers) {
+            marker = { "__celld$hdr": [...v] };
+          } else if (v instanceof Blob) {
+            marker = { "__celld$blob": v._bytes, y: v.type };
+            if (v instanceof File) {
+              marker.n = v.name;
+              marker.m = v.lastModified;
+            }
+          } else if (v instanceof Request) {
+            marker = { "__celld$req": v.url, m: v.method,
+                       h: [...v.headers], r: v.redirect, c: v.cf,
+                       b: __liftBody(v, "Request") };
+          } else if (v instanceof Response) {
+            marker = { "__celld$res": v.status,
+                       t: v.statusText ||
+                          __STATUS_TEXT[v.status] || "",
+                       h: [...v.headers], c: v.cf,
+                       b: v.body === null
+                         ? null : __liftBody(v, "Response") };
+          }
+          if (marker !== undefined) {
+            lifted = true;
             seen.set(v, marker);
             return marker;
           }
@@ -6552,12 +6608,47 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           const disposer = v[Symbol.dispose];
           if (!Array.isArray(v) && typeof disposer === "function") {
             lifted = true;
+            caps = true;
             out["__celld$disp"] = __newEntry(disposer.bind(v)).id;
           }
           return out;
         };
-        const out = lift(value);
-        return lifted ? out : null;
+        const tree = lift(value);
+        return lifted ? { tree, caps } : null;
+      };
+      // Revive host-type markers into real instances, adopting the wire
+      // bytes directly — no copy beyond the clone's own.
+      const __reviveBlob = (marker, bytes) => {
+        const blob = marker.n !== undefined
+          ? new File([], marker.n,
+              { type: marker.y, lastModified: marker.m })
+          : new Blob([], { type: marker.y });
+        blob._bytes = bytes;
+        blob.size = bytes.byteLength;
+        return blob;
+      };
+      const __adoptBody = (target, bytes) => {
+        target._bodyBytes = bytes;
+        target._body = new TextDecoder().decode(bytes);
+        const body = target.body;
+        if (body !== null) {
+          body._st.bytes = bytes;
+          body.__celldBodyBytes = bytes;
+          body._expectedLength = bytes.byteLength;
+        }
+      };
+      const __reviveRequest = (marker, url) => {
+        const req = new Request(url, { method: marker.m,
+          headers: marker.h, redirect: marker.r, cf: marker.c });
+        __adoptBody(req, marker.b);
+        return req;
+      };
+      const __reviveResponse = (marker) => {
+        const res = new Response(marker.b === null ? null : "", {
+          status: marker["__celld$res"], statusText: marker.t,
+          headers: marker.h, cf: marker.c });
+        if (marker.b !== null) __adoptBody(res, marker.b);
+        return res;
       };
       // The inverse: markers become live handles. `handles` collects the
       // revived stubs (for call-end param disposal or result-tree
@@ -6590,6 +6681,13 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             return namespace.get(
               new DurableObjectId(doClass, v.v, v.n ?? undefined));
           }
+          const hdr = v["__celld$hdr"];
+          if (hdr !== undefined) return new Headers(hdr);
+          const blobBytes = v["__celld$blob"];
+          if (blobBytes !== undefined) return __reviveBlob(v, blobBytes);
+          const reqUrl = v["__celld$req"];
+          if (reqUrl !== undefined) return __reviveRequest(v, reqUrl);
+          if (v["__celld$res"] !== undefined) return __reviveResponse(v);
           if (seen.has(v)) return v;
           seen.add(v);
           if (Array.isArray(v)) {
@@ -6947,7 +7045,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           const lifted = lift ? __stubLift(value) : null;
           if (lifted === null) throw __dataCloneError(error);
           try {
-            return __tagged(1, __sc_encode(lifted));
+            return __tagged(
+              lifted.caps ? 1 : 2, __sc_encode(lifted.tree));
           } catch (error_) {
             throw __dataCloneError(error_);
           }
@@ -6988,7 +7087,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       // properties, `.remote`, and a local (caller-side) stack.
       const __rpcDes = (bytes) => {
         if (bytes[0] === 0xff) return __sc_decode(bytes);
-        if (bytes[0] === 1) {
+        if (bytes[0] === 1 || bytes[0] === 2) {
           const { value, handles, disposers } =
             __stubRevive(__sc_decode(bytes.subarray(1)));
           if (value !== null && typeof value === "object" &&
@@ -7892,6 +7991,10 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         };
       }
       if (!globalThis.Blob) {
+        // Same clone-poisoning brand as Headers: an enumerable
+        // function-valued property makes V8's structured clone throw, so
+        // a Blob reaches the RPC lift instead of silently flattening.
+        const __blobNoClone = () => {};
         globalThis.Blob = class Blob {
           constructor(parts = [], options = {}) {
             // size is assigned before type so both land in the order the
@@ -7905,6 +8008,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             const rawType = String(options.type || "");
             this.type = /^[\u0020-\u007e]*$/.test(rawType)
               ? rawType.toLowerCase() : "";
+            this.__celldHost = __blobNoClone;
             // Two passes. First convert every part in order — string
             // conversion runs user code (Symbol.toPrimitive), which may
             // resize a backing buffer. Buffers and views are carried through

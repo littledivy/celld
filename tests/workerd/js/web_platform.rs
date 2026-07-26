@@ -1191,14 +1191,12 @@ fn workerd_js_rpc_suite_runs_through_raw_v8() {
     check_suite(&results, JS_RPC_KNOWN_FAILURES);
 }
 
-/// 23/29 groups pass. Capability-grouped ledger with one line per failure
+/// 25/29 groups pass. Capability-grouped ledger with one line per failure
 /// in `js-rpc-cases.md`.
 const JS_RPC_KNOWN_FAILURES: &[&str] = &[
     "connectBinding",
     "eOrderTest",
     "namedServiceBinding",
-    "serializeBlob",
-    "serializeHttpTypes",
     "streams",
 ];
 
@@ -1264,13 +1262,10 @@ fn js_rpc_off_requires_the_durable_object_base_class() {
     check_suite(&results, &[]);
 }
 
-/// Serializing an incoming `Request` over RPC should omit its signal, giving
-/// the receiver a fresh non-aborted one. Cells' native RPC structured-clones
-/// arguments and has no `Request` serialization at all — the aborted signal's
-/// listener makes the clone throw — so the receiver never observes a request.
-/// See `request-signal-cases.md`.
-const REQUEST_SIGNAL_KNOWN_FAILURES: &[&str] =
-    &["requestPassedOverRpcDoesNotIncludeSignal"];
+/// All groups pass: Request serialization over RPC omits the signal (the
+/// receiver revives a fresh non-aborted one) via the host-type envelope
+/// markers. See `request-signal-cases.md`.
+const REQUEST_SIGNAL_KNOWN_FAILURES: &[&str] = &[];
 
 /// `urlConstructorTests` runs the whole WPT URL corpus and stops at the first
 /// mismatch: input `C|/` against base `file://host/dir/file` should keep the

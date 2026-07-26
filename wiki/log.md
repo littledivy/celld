@@ -4177,3 +4177,39 @@
   cross the host channel as callable stubs ("stub:42") instead of
   DataCloneError. Promoted `portAbortCall` (23/29). 250 crate tests
   green.
+- 2026-07-26 (host types over the RPC envelope; serializeBlob,
+  serializeHttpTypes, request-signal fully green) ry: Blob/File,
+  Headers, and Request/Response now cross DO and entrypoint RPC by
+  value, as Workerd serializes them. They are plain-JS classes here,
+  so V8's clone silently flattened them into bare objects; like
+  RpcTarget they now carry an enumerable function-valued brand
+  (`__celldHost` — one property store per Headers/Blob construction;
+  Request/Response are covered by their own `.headers`) that makes
+  the plain clone throw and land in the existing `__stubLift`, so
+  the plain-data fast path is untouched by construction. The lift
+  emits typed markers: Headers as its flattened entry list
+  (set-cookie kept split), Blob/File as bytes + type (+ name and
+  lastModified), Request as url/method/headers/redirect/cf plus its
+  buffered body bytes — never the signal; the receiver revives a
+  fresh non-aborted one — and Response as status/statusText (reason
+  phrase filled from `__STATUS_TEXT` like the service-binding
+  wrapper)/headers/cf/body. Markers alias the sender's live buffers
+  (the clone is the one wire copy); revival adopts the decoded bytes
+  directly into `_bodyBytes`/`_bytes` and swaps them into the empty
+  body stream, so no copy beyond the wire's. A body that is still a
+  live stream throws DataCloneError ("does not support serialization
+  yet") instead of silently dropping. New envelope tag `0x02`: a
+  lifted tree carrying only by-value host types and no capabilities —
+  decoded like `0x01`, but an entrypoint reply so tagged still tears
+  its context down promptly (the stub-rooting rule keys on tag 1;
+  `__stubLift` now returns `{tree, caps}`). Request/Response also
+  gained the `cf` init field (stored by reference, carried through
+  clone()), which serializeHttpTypes asserts. Promoted
+  `serializeBlob` and `serializeHttpTypes` (25/29; streams,
+  eOrderTest, connectBinding stay ledgered — all three need *live*
+  streams/signals/sockets over RPC, honestly a future slice) and
+  `requestPassedOverRpcDoesNotIncludeSignal`, making
+  request-signal-enabled fully green (6/6). Dispatch-path cost:
+  plain-data RPC unchanged (host work runs only inside the lift that
+  had already run); HTTP paths pay one brand store per
+  Headers/Blob construction. 250 crate tests green.

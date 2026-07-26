@@ -14,31 +14,28 @@ the runner constructs it), `MyActor`/`ActorNoExtends` are DO namespaces
 routed reentrantly, `twelve` is a json binding. Named `idFromName` actors
 get pre-opened databases; `newUniqueId()` actors cannot be pre-opened.
 
-## Passing (23/29)
+## Passing (25/29)
 
 `actorWithoutExtendsRejectsRpc`, `basicServiceBinding`, `canUseGetPutDelete`,
 `crossContextSharingDoesntWork`, `defaultExportClass`, `disposal`,
 `extendingEntrypointClasses`, `logging`, `loopbackJsRpcTarget`,
 `namedActorBinding`, `portAbortCall`, `promisePipelining`,
 `promisePipeliningProxy`, `proxiedRpcTarget`, `receiveStubOverRpc`,
-`sendServiceStubOverRpc`, `sendStubOverRpc`,
-`serializeRpcPromiseOrProprety`, `stubDepthLimitTest`,
-`testAsyncStackTrace`, `testConstructEntrypoint`,
+`sendServiceStubOverRpc`, `sendStubOverRpc`, `serializeBlob`,
+`serializeHttpTypes`, `serializeRpcPromiseOrProprety`,
+`stubDepthLimitTest`, `testAsyncStackTrace`, `testConstructEntrypoint`,
 `testExceptionProperties`, `waitUntilWorks`.
 
-## Known failures (6/29), by missing capability
+## Known failures (4/29), by missing capability
 
-Streams / host types over RPC:
+Live streams / sockets over RPC:
 
-- [ ] `streams` — streams do not cross RPC; the client-side clone failure
-  leaves the paired reader pending, so the group stalls instead of
-  rejecting.
-- [ ] `serializeHttpTypes` — `Headers`/`Request`/`Response` values need
-  native serialization (V8 clones them as bare plain objects).
-- [ ] `serializeBlob` — `Blob` values over RPC, same gap.
+- [ ] `streams` — live `ReadableStream`/`WritableStream` values crossing
+  RPC with incremental pumping; the client-side clone failure leaves the
+  paired reader pending, so the group stalls instead of rejecting.
 - [ ] `connectBinding` — `connect()` sockets on service bindings.
-- [ ] `eOrderTest` — `AbortSignal`/`ReadableStream` as extra stub-call
-  arguments fail the clone.
+- [ ] `eOrderTest` — live `AbortSignal`/`ReadableStream` as extra
+  stub-call arguments fail the clone.
 
 Entrypoint property surface:
 
@@ -56,9 +53,29 @@ Entrypoint property surface:
 
 - Wire envelope: the first byte tags the payload. `0xff` (the clone
   version header) = plain clone decoded as-is — the common case pays one
-  byte-compare; `0x01` = clone of a lifted tree with stub markers; `0x00`
-  = clone of `[error, ownProps]`. The stub lift runs only after a plain
-  clone already threw, so plain-data RPC never walks the value.
+  byte-compare; `0x01` = clone of a lifted tree with capability (stub)
+  markers; `0x02` = a lifted tree carrying only by-value host types, so
+  the reply does not root its callee context; `0x00` = clone of
+  `[error, ownProps]`. The stub lift runs only after a plain clone
+  already threw, so plain-data RPC never walks the value.
+- Host HTTP types cross by value, as Workerd serializes them: `Headers`
+  as its flattened entry list (`set-cookie` kept split), `Blob`/`File`
+  as bytes + type (+ name/lastModified), `Request` as url/method/
+  headers/redirect/cf plus its buffered body bytes — never the signal;
+  the receiver revives a fresh non-aborted one — and `Response` as
+  status/statusText (reason phrase filled from the status like the
+  service-binding wrapper)/headers/cf/body. Markers alias the sender's
+  live buffers; the clone is the one wire copy, and revival adopts the
+  decoded bytes without another (`__adoptBody`, `__reviveBlob`). A
+  Request/Response whose body is a live stream throws DataCloneError
+  ("does not support serialization yet") instead of silently dropping
+  the body. These classes are plain-JS here, so V8's clone would
+  silently flatten them; like RpcTarget they carry an enumerable
+  function-valued brand (`__celldHost`, hidden from the stamped
+  inspect output) that forces the clone to throw and reach the lift.
+  Host markers carry no isolate token — they are pure data and revive
+  on any transport that lifts (cross-script `__svc_rpc` still refuses,
+  as before).
 - Errors cross every path (owned fast path, `__rpc_call`, `__svc_rpc`,
   cross-node bytes) as real Error objects: V8 serializes the Error, own
   properties and a non-standard `name` ride beside it, the receiver gets
@@ -150,5 +167,6 @@ Entrypoint property surface:
   Workerd's verbatim arity errors; plain-object exports register in
   `__cell.objectEntrypoints`.
 - Reserved marker keys inside RPC payloads: `__celld$stub`,
-  `__celld$svc`, `__celld$do`, `__celld$disp` (and `__celldRpcTarget`
-  on RpcTarget instances).
+  `__celld$svc`, `__celld$do`, `__celld$disp`, `__celld$hdr`,
+  `__celld$blob`, `__celld$req`, `__celld$res` (and `__celldRpcTarget`
+  on RpcTarget instances, `__celldHost` on Headers/Blob instances).

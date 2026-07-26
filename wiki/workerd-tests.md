@@ -327,7 +327,7 @@ small companion/tail modules used exclusively by that suite.
   restoration, redirection, disposal, and failure behavior for RPC stubs and
   DO facets stored in Durable Object storage.
 - [~] `src/workerd/api/tests/js-rpc-test.{wd-test,js}` — broad JS RPC
-  behavior. Vendored verbatim; 23/29 groups pass through the raw-V8 harness:
+  behavior. Vendored verbatim; 25/29 groups pass through the raw-V8 harness:
   entrypoint and DO RPC (class and non-class), error-object fidelity
   (`.remote`, custom props, local stacks), RpcTarget/function stubs over
   same-isolate transports (including the routed DO host channel, whose
@@ -340,10 +340,12 @@ small companion/tail modules used exclusively by that suite.
   entrypoints, abort-driven stub teardown, hung-call rejection via
   pending-op racing, prompt context teardown on stub-free replies), DO
   `ctx.abort`/failed-`blockConcurrencyWhile` breakage visible to
-  same-isolate stub callers, and `waitUntil`. The 6 known failures
-  group into streams/host types over RPC and Workerd's serialization
-  rejections for class instances/null-prototype objects (needs a value
-  walk the plain-data fast path avoids). See
+  same-isolate stub callers, host HTTP types by value
+  (Blob/File, Headers, Request/Response with buffered bodies; signals
+  dropped, live-stream bodies refused loudly), and `waitUntil`. The 4
+  known failures group into live streams/sockets over RPC and Workerd's
+  serialization rejections for class instances/null-prototype objects
+  (needs a value walk the plain-data fast path avoids). See
   [`../tests/workerd/js/js-rpc-cases.md`](../tests/workerd/js/js-rpc-cases.md).
 - [ ] `src/workerd/api/tests/js-rpc-socket-test.wd-test` with
   `js-rpc-test.js` — run the same JS RPC surface across real socket
@@ -387,8 +389,8 @@ small companion/tail modules used exclusively by that suite.
   it. Cells does not expose Queue consumer dispatch or `QueueController`, so
   translating this today would test a private mock rather than runtime
   behavior. Reopen it with the Queue API instead of adding a test-only surface.
-- [~] `src/workerd/api/tests/request-signal-enabled.{wd-test,js}` — the
-  vendored suite runs (5/6 groups) on top of the earlier translation through
+- [x] `src/workerd/api/tests/request-signal-enabled.{wd-test,js}` — the
+  vendored suite runs fully green on top of the earlier translation through
   the production DO stub-fetch route. Successful and
   throwing requests do not spuriously abort; caller abandonment preserves the
   caller's timeout reason, aborts the target with `The client has disconnected`,
@@ -399,9 +401,9 @@ small companion/tail modules used exclusively by that suite.
   delivery and backpressure. Forwarded streams propagate cancellation through
   every producing request across separate isolates and the inline owner fast
   path, while forwarded EOF leaves all signals live. The `WorkerEntrypoint`
-  service-binding surface now carries the same cancellation semantics;
-  Request-over-RPC signal serialization remains open (the suite's one known
-  failure). See
+  service-binding surface now carries the same cancellation semantics, and
+  a Request over RPC crosses via the host-type envelope markers with its
+  signal omitted — the receiver revives a fresh non-aborted one. See
   [`../tests/workerd/js/request-signal-cases.md`](../tests/workerd/js/request-signal-cases.md).
 - [ ] `src/workerd/api/tests/tail-worker-test.wd-test` and its DO-related
   sources — trace trees and event metadata for DO fetches, alarms,
@@ -510,8 +512,8 @@ Surface Cells implements today (globals in `crates/celld/src/js.rs` plus the
 
 ### Status
 
-18 suites vendored, 18 running green (246 tests in the crate overall);
-`request-signal-enabled` runs with one ledgered known failure. The harness is
+18 suites vendored, 18 running green (250 tests in the crate overall);
+`request-signal-enabled` is fully green. The harness is
 `tests/workerd/js/web_platform.rs`.
 
 Harness capabilities, built as suites demanded them:
@@ -563,18 +565,19 @@ Runtime gaps these ports found, in rough value order:
   same-isolate `RpcTarget`/function stubs, awaitable entrypoint
   properties (a property-GET wire op with receiver-side path
   resolution), `ctx.exports`/`ctx.props` loopback service stubs,
-  cross-request I/O-context confinement, and abortable request contexts
-  (`ctx.abort`) all landed (below); js-rpc-test is vendored at 23/29.
-  What remains, per the js-rpc ledger: stubs across isolate/node
-  boundaries (a stub table only resolves in its origin isolate; the
-  wire needs stub ids plus a reverse-call channel — the routed DO host
-  channel now carries markers, valid only when dispatch re-enters the
-  origin isolate), streams over RPC,
-  `Headers`/`Request`/`Response`/`Blob` values, and Workerd's rejection
-  of non-RpcTarget class instances and null-prototype objects (V8
-  clones both to plain objects; catching them needs a value walk the
-  plain-data fast path avoids). js-rpc-socket-test stays unported until
-  stubs cross the wire.
+  cross-request I/O-context confinement, abortable request contexts
+  (`ctx.abort`), and host HTTP types by value (Blob/File, Headers,
+  Request/Response — signals dropped, live-stream bodies refused) all
+  landed (below); js-rpc-test is vendored at 25/29. What remains, per
+  the js-rpc ledger: stubs across isolate/node boundaries (a stub
+  table only resolves in its origin isolate; the wire needs stub ids
+  plus a reverse-call channel — the routed DO host channel now carries
+  markers, valid only when dispatch re-enters the origin isolate),
+  live streams and sockets over RPC, and Workerd's rejection of
+  non-RpcTarget class instances and null-prototype objects (V8 clones
+  both to plain objects; catching them needs a value walk the
+  plain-data fast path avoids). js-rpc-socket-test stays unported
+  until stubs cross the wire.
 
 
 Landed since this list was written:
