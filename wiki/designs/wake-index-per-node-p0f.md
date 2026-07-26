@@ -189,23 +189,27 @@ therefore says nothing about:
 The cost case is unmeasured. What is measured is that the correctness
 mechanisms do not reduce.
 
-## Recommendation
+## Decision (2026-07-26)
 
-Do not adopt variant B as a rewrite on the strength of mechanism count,
-because that claim is false. There are two defensible positions:
+**Keep the current design. Park the subsystem.** Alarm discovery is
+treated as close enough to correct until other areas of the system are
+further along. The floor is around ten mechanisms either way, so the
+stopping rule set in the handoff has been met and there is no rewrite
+pending — see [alarm-index-convergence](../alarm-index-convergence.md).
 
-1. **Stop shrinking it.** The stopping rule set in the handoff has been
-   met — the floor is around ten mechanisms either way — so go work the
-   open findings in [audit-2026-07-25](../audit-2026-07-25.md) and leave
-   discovery alone.
-2. **Adopt the one change that carried the result.** Publishing at the arm
-   instead of on the sweep is what closed the orphan window (259 → 43), and
-   it needs only a local durable record, not the whole redesign. That is a
-   much smaller change to the current design than replacing its index.
+On the shelf, if this is ever reopened, in order:
 
-Position 2 is the recommendation. It captures most of the measured benefit
-at a fraction of the new bug surface, and it does not require betting the
-subsystem on a rewrite whose central claims did not survive modelling.
+1. **Publish at the arm, not on the sweep.** The one change that carried
+   the entire quality result (orphans 259 → 43, uncovered 17.4 s →
+   3.4 s). It needs a local durable record, not this redesign, and it is
+   the cheapest available improvement to the subsystem.
+2. **The two open worries in [alarms](../alarms.md)** — deploy-scale cost
+   of the death sweep, and backoff for `owed_activations`. Both were
+   previously deferred as arguments for the rewrite; both would have
+   survived it (the prototype needs the same scan), so they are now
+   simply open.
+3. **The model-vs-code diff process**, which this exercise made the
+   highest-value item on the list — see the tier-2 finding above.
 
 ## Litestream capabilities, verified 2026-07-26
 

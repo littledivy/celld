@@ -34,17 +34,24 @@ held as principles to test candidate designs against. These are OURS
 4. **Delegate to a strong primitive; never re-implement one.** The whole
    project premise is that the hard distributed problems belong to
    somebody else: durability and replication are litestream's, ownership
-   arbitration is the bucket's compare-and-swap. **Where we lean on a
-   primitive, the design converges; where we maintain our own state
-   across failure boundaries, it does not.** That is measured, not
-   asserted — [[alarm-index-convergence]] scores ownership at 3
-   mechanisms unchanged for a week, durability at 1 (adopted, not
-   designed), and alarm discovery at ~11 and still growing, because it
-   is the only one hand-maintaining a derived index. ⇒ when a
-   subsystem's mechanism count grows under scrutiny instead of
-   shrinking, the bug is usually that it owns state some other component
-   could hold. Reach for [[litestream]] or the bucket before reaching for
-   a new protocol.
+   arbitration is the bucket's compare-and-swap. **Delegation works when
+   the primitive owns the hard part** — ownership sits at 3 mechanisms
+   unchanged for a week, durability at 1 (adopted, not designed).
+   ⇒ Reach for [[litestream]] or the bucket before reaching for a new
+   protocol.
+
+   **But do not read a large subsystem as a badly factored one.** Alarm
+   discovery is ~11 mechanisms and was long treated here as evidence of
+   the opposite failure. It was tested by building the strongest rival —
+   a per-node replicated index, leaning on litestream exactly as this
+   principle recommends — and the rival landed at *ten*
+   ([[designs/wake-index-per-node-p0f]]). Discovery is a **coordination**
+   problem wearing a storage problem's clothes: who is responsible for
+   waking this cell, and how does that responsibility move when a node
+   dies. No storage primitive answers that. ⇒ before concluding a
+   subsystem is large because it is wrong, build the smallest honest
+   rival and count; if it lands in the same place, that count is the
+   problem's floor and the right move is to stop.
 5. **The stateless tier is not our problem.** No static hosting, no Host-header
    tenancy, no Workers clone. Client SDK from any existing app is the ingress
    story. Alarms stay in the runtime; workflows are a userland library on

@@ -1,18 +1,22 @@
 # Wake index published per node
 
-> **Status: MODELLED, and the central claims did not survive.** Results in
-> [wake-index-per-node-p0f](wake-index-per-node-p0f.md). Mechanism count
-> lands at **ten, not five** — the stopping rule this page set ("above
-> eight, stop shrinking it") has been met. Two specific claims below are
-> now known to be false: that a wholesale-rewritten publication needs no
-> deletion protocol, and that a dead node costs one object read instead of
-> a scan. Quality does improve — 5x tighter uncovered window, 3x fewer
-> orphans — and **the change that carried that result is publishing at the
-> arm rather than on the sweep**, which does not require this redesign.
-> Read the results page before acting on anything here.
+> **Status: MODELLED AND DECLINED. Not pending work.** Kept as the
+> evaluated alternative and for its reasoning; do not pick it up as a
+> task. Results: [wake-index-per-node-p0f](wake-index-per-node-p0f.md).
+>
+> Mechanism count lands at **ten, not five** — the stopping rule this
+> page itself set ("above eight, stop shrinking it") has been met. Two
+> claims below are now known to be false: that a wholesale-rewritten
+> publication needs no deletion protocol, and that a dead node costs one
+> object read instead of a scan. Quality genuinely improves (5x tighter
+> uncovered window, 3x fewer orphans), and **the change that carried that
+> result is publishing at the arm rather than on the sweep** — which
+> needs a local durable record, not this redesign. That one idea is on
+> the shelf in [alarm-index-convergence](../alarm-index-convergence.md);
+> everything else here is history.
 
-Status: proposed, not prototyped. Sibling of
-[wake-index-cell](wake-index-cell.md); both are candidates to replace the
+Status: evaluated 2026-07-26 and declined. Sibling of
+[wake-index-cell](wake-index-cell.md); both were candidates to replace the
 per-cell bucket entries described in [alarms](../alarms.md).
 
 The topology in one line: **every node publishes what it owns and what is
@@ -189,7 +193,16 @@ interval, which is the strongest argument for it over variant A.
    but it means variant B cannot be developed against on a Mac without
    the same caveat that already governs hibernation.
 
-## Picking this up (handoff, 2026-07-26)
+## Picking this up (handoff, 2026-07-26) — COMPLETED, DO NOT REDO
+
+> This handoff was executed on the day it was written. Everything below
+> was the instruction; [wake-index-per-node-p0f](wake-index-per-node-p0f.md)
+> is the answer. Two of its directions are now explicitly reversed: the
+> two open worries in [alarms](../alarms.md) are **no longer parked**
+> (they would have survived the rewrite, so they are just open items),
+> and "do not patch the current design" no longer applies now that the
+> current design is the one being kept. Left intact below as the record
+> of what was asked.
 
 For the agent taking this further. Read in this order:
 [litestream](../litestream.md) for the contract and the *verified*

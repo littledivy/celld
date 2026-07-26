@@ -4656,3 +4656,39 @@
   diff process test-vacuity-2026-07-25.md asks for. Anyone touching tier-2
   in p0f should read that section of designs/wake-index-per-node-p0f.md
   first.
+- 2026-07-26 (DECISION: alarm discovery is parked; divergence framing
+  retired) ry, after reading the p0f results: "We're going to essentially
+  drop this problem and assume it's close to correct until we get further
+  along in other areas." Done, and the framing changed at its source
+  rather than in one banner. alarm-index-convergence.md kept its filename
+  (many inbound links) but its verdict is reversed: alarm discovery is
+  scored AT ITS FLOOR, not diverging. The reasoning: the claim "this keeps
+  growing mechanisms, so it must be badly factored" was testable, was
+  tested by building the strongest rival, and failed — the rival needs ten
+  where today needs nine. So the two mechanisms added on 07-25 and 07-26
+  were not a bad smell, they were the last two holes. Its "generalizable
+  claim" section was WRONG as written ("when a mechanism count grows under
+  scrutiny, it is probably maintaining state some other component could
+  own") — that rule sent a week at a rewrite that does not pay, and is
+  replaced by: mechanism count is evidence about the PROBLEM, not only the
+  solution; build the smallest honest rival and count before concluding a
+  subsystem is large because it is wrong. design-principles #4 rewritten
+  the same way — delegation works where the primitive owns the hard part
+  (ownership 3, durability 1, both genuinely gone), but discovery is a
+  COORDINATION problem wearing a storage problem's clothes (who is
+  responsible for waking this cell, and how does that move when a node
+  dies), and no storage primitive answers that, so none was ever going to
+  collapse it. Same correction applied to litestream.md (both the premise
+  paragraph and the "what we keep" row) and index.md. Both design docs
+  KEPT per ry, but re-labelled as evaluated alternatives and explicitly
+  NOT pending work: wake-index-per-node.md status "modelled and declined",
+  its handoff section marked COMPLETED-DO-NOT-REDO with its two now-
+  reversed instructions called out; wake-index-cell.md marked shelved,
+  kept for the v1 archaeology which is still worth reading before anyone
+  proposes a fleet-central index again. alarms.md banner now says settled
+  and parked. UNBLOCKED as a side effect: the two open worries (death
+  sweep burst cost at deploy scale, owed_activations backoff) were parked
+  as "arguments FOR the rewrite, do not fix first" — with no rewrite
+  coming they are just open items, and the sweep would have survived the
+  rewrite anyway since the prototype needed the same scan as its
+  correctness backstop.

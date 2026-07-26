@@ -1,21 +1,20 @@
 # Alarms: wake-on-alarm for hibernated cells
 
-> **Redesign evaluated 2026-07-26; the rewrite is not recommended.** The
-> preferred candidate ([[designs/wake-index-per-node]] variant B) was
-> modelled in p0f against this design under an identical adversary. It
-> does not reduce the mechanism count — ten versus nine on the discovery
-> axis — and two of its central claims are false. Full results and the
-> six design rules the model forced:
-> [[designs/wake-index-per-node-p0f]].
+> **Settled 2026-07-26: this design stays, and the subsystem is parked.**
+> The redesign candidate ([[designs/wake-index-per-node]]) was modelled
+> against this design under an identical adversary and needs *more*
+> mechanisms, not fewer — ten versus nine on the discovery axis — with
+> two of its central claims false
+> ([[designs/wake-index-per-node-p0f]]). Discovery is at its floor rather
+> than diverging ([[alarm-index-convergence]]), so alarms are treated as
+> close enough to correct until other areas are further along. **No
+> redesign work is pending; do not start one.**
 >
-> What it *did* establish is worth acting on: **publishing the alarm's
-> discoverability record at the arm rather than on the reconcile sweep**
-> cut crash-window orphans 259 → 43 and the worst uncovered window
-> 17.4 s → 3.4 s. That is affordable only if the record is a local durable
-> write rather than a bucket PUT, and it is a far smaller change than
-> replacing the index. **Still do not add a mechanism to the per-cell
-> entry design casually** — it has grown one every time anyone looked —
-> but the case for wholesale replacement is now measured, and weak.
+> One idea from the prototype is on the shelf if this is reopened:
+> publishing the discoverability record **at the arm** rather than on the
+> reconcile sweep cut crash-window orphans 259 → 43 and the worst
+> uncovered window 17.4 s → 3.4 s. It needs a local durable write rather
+> than a bucket PUT, and it does not require replacing the index.
 
 **Summary.** Alarm wake is shipped and **on by default**
 (`CELLS_ALARM_WAKE=off` opts out entirely; `=shadow` observes without
@@ -261,10 +260,12 @@ Basis: S3 list prices as in [[idle-economics]]:92.
   GETs. Deploys are the common case in this system, and this mechanism
   was verified against a single cell in `wake-e2e.sh`. The `swept` set is
   also per-process, so a waker restart re-sweeps every dead node it has
-  seen. **Measure this before trusting the sweep at scale**; it is step 2
-  in [alarm-index-convergence](alarm-index-convergence.md), and the
-  index-as-database design would retire it entirely by making discovery
-  O(nodes).
+  seen. **Measure this before trusting the sweep at scale.** This was
+  previously parked as an argument for the index redesign; that redesign
+  was declined ([alarm-index-convergence](alarm-index-convergence.md)),
+  and the sweep would have survived it anyway — the prototype needed the
+  same scan as its correctness backstop. So this is simply an open item
+  now, and no longer blocked on anything.
 
   **OPEN WORRY (2026-07-26).** `Ctx::owed_activations` retries a failed
   activation every sweep tick with **no backoff and no give-up**. A cell

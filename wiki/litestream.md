@@ -11,11 +11,18 @@ belong to somebody else — durability and replication to litestream,
 ownership arbitration to the bucket's compare-and-swap — and our job is
 to not re-implement either ([[design-principles]] #4).
 
-That premise is measurable, and it holds. [[alarm-index-convergence]]
-scores the subsystems: ownership 3 mechanisms and unchanged for a week,
-durability 1 (adopted, not designed), alarm discovery ~11 and still
-growing — and discovery is the only one hand-maintaining state litestream
-could hold.
+That premise is measurable and it holds where the primitive owns the hard
+part: ownership 3 mechanisms and unchanged for a week, durability 1
+(adopted, not designed).
+
+**It has a tested limit, and alarm discovery is it.** Discovery was long
+read as the subsystem litestream ought to absorb. A per-node replicated
+index was built and modelled to find out, and it needs *more* mechanisms
+than the design it would replace ([[designs/wake-index-per-node-p0f]]).
+litestream will replicate an index perfectly well; what it has no opinion
+about is which node is responsible for waking a cell and how that
+responsibility is handed over when a node dies. That is coordination, and
+it stays ours. See [[alarm-index-convergence]] for the full scoring.
 
 ## What we delegate
 
@@ -36,8 +43,9 @@ could hold.
   1). litestream replicates it; it does not own it.
 - **Discovery.** Which cells have alarms due is not a durability question
   and litestream has no opinion on it. This is the one place we maintain
-  our own derived state, and — not coincidentally — the only subsystem
-  that has not converged.
+  our own derived state, and it is large because the problem is large —
+  moving it onto litestream was tried and cost a mechanism rather than
+  saving four ([[designs/wake-index-per-node-p0f]]).
 
 ## Verified capabilities (v0.5.15, pinned)
 

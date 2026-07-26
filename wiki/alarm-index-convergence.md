@@ -1,12 +1,21 @@
 # Is the distributed-systems problem converging?
 
+> **RESOLVED 2026-07-26, and the answer changed.** This page originally
+> concluded that alarm discovery was *diverging* and needed replacing.
+> That conclusion was tested by building the replacement and it did not
+> hold: the rival design lands at the same mechanism count. Discovery is
+> **at its floor, not diverging**. The subsystem is now considered close
+> enough to correct to leave alone — see "Where this landed" below.
+> Evidence: [designs/wake-index-per-node-p0f](designs/wake-index-per-node-p0f.md).
+
 ry, 2026-07-26: *"I broadly consider this work the hard distributed
 systems problems — which we largely hope to lean on Litestream to avoid.
 I'm a little suspicious this is growing deeper rather than converging."*
 
-Short answer: **the suspicion is right, and it is localized.** Two of the
-three distributed subsystems have converged. One is diverging, and it is
-precisely the one that does not lean on litestream.
+The suspicion was reasonable and worth the week it cost to answer. The
+answer is that two subsystems converged because their problems have small
+solutions, and the third is large because **its problem is large** — not
+because it is being solved badly.
 
 ## Score the subsystems separately
 
@@ -14,24 +23,33 @@ precisely the one that does not lean on litestream.
 | --------- | ---------- | ---------------------- | ------- |
 | Ownership & fencing | 3 — CAS acquire, node lease, monotonic self-fence | 2026-07-23 | **converged** |
 | State durability | 1 — litestream/LTX | adopted, not designed | **converged** |
-| Alarm discovery | ~11 (below) | 2026-07-26, twice | **diverging** |
+| Alarm discovery | ~11 (below) | 2026-07-26 | **at its floor** |
 
 The ownership core has taken adversarial simulation for a week and needed
 nothing added. Three of v1's six failure classes are structurally deleted
 by it and have not recurred ([v1-failure-modes](v1-failure-modes.md)).
 Durability is litestream's problem and litestream solves it.
 
-Alarm discovery, by contrast, currently needs: entries-follow-truth, the
-reconcile sweep, replica-verified fail-closed eviction, tier-1 resident
-scheduling, tier-2 heap wake, boot scan, SIGTERM drain, tier-3 advisory
-waker, deletion-only-on-completion, entry adoption with a verified flag
+Alarm discovery needs: entries-follow-truth, the reconcile sweep,
+replica-verified fail-closed eviction, tier-1 resident scheduling, tier-2
+heap wake, boot scan, SIGTERM drain, tier-3 advisory waker,
+deletion-only-on-completion, entry adoption with a verified flag
 (2026-07-25), the owner-death sweep (2026-07-26), and owed-activation
-retry (2026-07-26). Every one of those was added to close a hole the
-previous set left open, and the rate has not slowed: two were added this
-week, both found by looking rather than by failing.
+retry (2026-07-26).
 
-**That is the definition of diverging.** Three mechanisms that survive
-scrutiny versus eleven that grow under it.
+For a while the natural reading of that list was that it kept growing
+because it was wrong. **The test of that reading was to build the rival
+and count.** A per-node replicated index — the strongest available shape,
+leaning on litestream exactly as this page argued for — was modelled
+against the current design under an identical adversary. It needs **ten**
+discovery mechanisms against today's nine, and every rule it claimed to
+delete had to be added back, one at a time, each discovered by an alarm
+going missing.
+
+So the growth was not a symptom. The two mechanisms added on 2026-07-25
+and 2026-07-26 were not a bad smell; they were the last two holes. **A
+mechanism count that stops growing once you stop finding holes is a
+converged subsystem that happens to be big.**
 
 ## Name the problem correctly
 
@@ -52,6 +70,16 @@ about identity (minute-bucket keys), the index was believed without being
 verified (the adopted/verified distinction), and the writer died between
 updating the primary and the index (option 4's whole reason to exist).
 
+**And this is the part that explains why litestream cannot absorb it.**
+litestream owns durability, and durability was never the hard part here —
+it will happily replicate any database you hand it, including an index.
+What it has no opinion about is *which node is responsible for waking
+cell X right now, and how that responsibility is handed over when a node
+dies.* That is coordination, and coordination is the part you build
+yourself. Changing where the index is stored moves the problem; it does
+not dissolve it. That is the lesson the per-node prototype actually
+taught, and it is more useful than the one this page originally drew.
+
 Litestream does not solve this *as posed*, and it is worth being precise
 about why: **litestream replicates one database**, while the index
 problem is cross-database — cell A's alarm must be visible without
@@ -67,6 +95,14 @@ see [designs/wake-index-per-node](designs/wake-index-per-node.md)
 variant B. The original framing here was too pessimistic.
 
 ## But there is a way to lean on it anyway
+
+> The two sections that follow are **superseded and kept for the
+> reasoning, not the conclusion**. The estimates in them ("eleven
+> collapses toward three") were made before either design was built; the
+> per-node one was then built and landed at ten. Read them as the case
+> that was argued, and
+> [designs/wake-index-per-node-p0f](designs/wake-index-per-node-p0f.md)
+> for what happened when it was tested.
 
 Change *what the index is* rather than how carefully it is maintained.
 
@@ -204,70 +240,72 @@ durability is litestream's problem, instead of a bucket object whose
 consistency is ours to maintain by hand across eleven mechanisms. That
 is the entire argument.
 
-## The honest counter-argument
+## Where this landed
 
-The current design works. It is simulated, verified end to end in both
-directions against real minio and litestream, and its gate has teeth. A
-rewrite has its own new bug surface, and this subsystem has already
-consumed a great deal of attention.
+The case for changing it was never "the current one is broken" — it is
+simulated, verified end to end in both directions against real minio and
+litestream, and its gate has teeth. The case was that it had required a
+new mechanism every time anyone looked hard at it.
 
-So the case for changing it is **not** "the current one is broken." It is
-that the current one has required a new mechanism every single time
-anyone looked hard at it, and that this week's two additions were found
-by inspection rather than by any failure — which means the ones not yet
-found are also not going to announce themselves.
+That case was tested and it failed. The rival needs ten mechanisms where
+today's needs nine, and two of its headline claims are false: a
+wholesale-rewritten publication still needs a deletion protocol, because
+a restarted node has forgotten what it owned and republishing that
+ignorance erases its own record of live alarms; and a dead node still
+costs a scan, because it can commit alarm truth and die before its index
+row replicates, which no publication can reveal. Full evidence, with the
+seed for each lost alarm:
+[designs/wake-index-per-node-p0f](designs/wake-index-per-node-p0f.md).
 
-There is also a real risk in the new shape that must be checked before
-committing: two databases per node (cell state + index) doubles the
-litestream stream count per node, and [replication-density](replication-density.md)
-records the density ceiling as a measured constraint. If the index DB
-costs a full replication slot per node, the arithmetic may not survive.
-**That is the first thing to measure, not the last.**
+**Decision, 2026-07-26: keep the current design and stop working on
+this.** Alarm discovery is treated as close enough to correct until other
+areas of the system are further along. The two candidate designs stay in
+the wiki as evaluated alternatives, not as pending work —
+[designs/wake-index-per-node](designs/wake-index-per-node.md) and
+[designs/wake-index-cell](designs/wake-index-cell.md).
 
-## Suggested next steps, in order
+Kept on the shelf, in priority order if this is ever reopened:
 
-1. **Do not add a twelfth mechanism.** If a hole appears in the current
-   design before this question is settled, that is evidence for the
-   rewrite, not a reason to patch again.
-2. **Deploy-scale test of the death sweep** (cheap, and independently
-   necessary — see the open worry in [alarms](alarms.md)). It either
-   validates the current approach at scale or kills it, and the answer
-   changes the urgency of everything below.
-3. **Prototype in p0f first — the per-node publication, ahead of the
-   index cell** ([designs/wake-index-per-node](designs/wake-index-per-node.md)).
-   It avoids all five v1 failure modes where the index cell avoids
-   three, and it has no re-entrancy surface, which is the mode that
-   actually cost v1 four months. The method now
-   works: the model is faithful, the gate exits non-zero, and the
-   sabotage features bite. Model the index-as-database design and compare
-   *mechanism count and invariant count* against the current design. If
-   it collapses eleven toward three while keeping I5–I7, that is the
-   answer, and it will have been established before a line of runtime
-   code is written.
-4. ~~**Measure the second litestream stream per node**~~ **— this
-   objection was overstated and is withdrawn.** litestream runs one
-   binary per node with *directory* replication
-   ([litestream-05](litestream-05.md)), so a per-node index database is
-   one more database in a directory already watched, not a new stream.
-   The real risk is per-DB idle cost (upstream #1210/#1171); one small
-   database per node is a rounding error against 10k cells, though still
-   a measurement rather than an assumption. Removing this objection is
-   what moves the per-node designs ahead of the index cell — see
-   [designs/wake-index-per-node](designs/wake-index-per-node.md).
-5. **Independently of all of the above**, build the model-vs-code diff
-   process. All three model divergences found this week
-   ([test-vacuity-2026-07-25](test-vacuity-2026-07-25.md)) came from the
-   model being written from the design document rather than the code, and
-   nothing structurally checks it. That is failure class 7 and it applies
-   to whichever design wins.
+1. **Publish at the arm, not on the sweep.** The one change that carried
+   the prototype's entire quality gain — crash-window orphans 259 → 43,
+   worst uncovered window 17.4 s → 3.4 s. It works because a local
+   durable write costs nothing where a bucket PUT per `setAlarm` costs
+   ~$2,160/mo at 10k cells arming once a minute. It needs a local durable
+   record, **not** the index redesign, and it is the cheapest available
+   improvement to this subsystem.
+2. **Deploy-scale test of the death sweep**, and backoff for
+   `owed_activations` — the two open worries in [alarms](alarms.md).
+   These were previously deferred as "arguments for the rewrite"; with no
+   rewrite coming they are simply open items, and both are cheap.
+3. **The model-vs-code diff process.** This is now the highest-value item
+   on the page and the one that generalizes beyond alarms. Every model
+   divergence found here came from the model being written against the
+   design document rather than the code
+   ([test-vacuity-2026-07-25](test-vacuity-2026-07-25.md)), and the
+   prototype produced one more: modelling the tier-2 heap from the cell's
+   in-memory alarm rather than from `WakeFlusher::flushed` silently
+   disarmed the shipped fail-closed gate, which then survived 20,000
+   seeds of sabotage without complaint. **A model that quietly agrees
+   with you is a worse threat to this subsystem than any index design.**
 
-## The generalizable claim
+## The generalizable claim, corrected
 
-The parts of this system that lean on a single strong primitive — CAS for
-ownership, litestream for durability — converged quickly and have stayed
-converged. The part that maintains its own derived state across failure
-boundaries has needed a new mechanism every time it was examined.
+The original claim on this page was: *when a subsystem's mechanism count
+grows under scrutiny rather than shrinking, it is probably maintaining
+state some other component could own.* That rule sounded good and it sent
+a week of effort at a rewrite that does not pay. The corrected version:
 
-That is a reasonable rule to design by: **when a subsystem's mechanism
-count is growing under scrutiny rather than shrinking, the problem is
-usually that it is maintaining state some other component could own.**
+**Mechanism count is evidence about the problem, not only about the
+solution.** Before concluding that a subsystem is badly factored because
+it is large, build the smallest honest rival and count. If the rival
+lands in the same place, the count is the problem's floor and the right
+move is to stop.
+
+And the sharper lesson about delegation, which survives intact:
+**delegating to a strong primitive works when the primitive owns the hard
+part.** litestream owns durability, and ownership arbitration is the
+bucket's compare-and-swap — both genuinely gone. Discovery is a
+*coordination* problem wearing a storage problem's clothes: who is
+responsible for waking this cell, and how does that responsibility move
+when a node dies. No storage primitive answers that, so no storage
+primitive was ever going to collapse it.

@@ -146,8 +146,10 @@ historical records, never edited — with their executable harnesses in
 ## Verification
 
 - [alarm-index-convergence](alarm-index-convergence.md) — scores each
-  distributed subsystem as converged or diverging; why the alarm path
-  keeps growing mechanisms and what would collapse it.
+  distributed subsystem; why alarm discovery is large, why that turned out
+  to be its floor rather than a defect, and why the subsystem is now
+  parked. Evidence in
+  [designs/wake-index-per-node-p0f](designs/wake-index-per-node-p0f.md).
 - [test-vacuity-2026-07-25](test-vacuity-2026-07-25.md) — mutation audit of
   the corpus: which tests can actually fail, and which invariants cannot.
   Read with the audit below.
