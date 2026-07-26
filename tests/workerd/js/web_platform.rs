@@ -25,14 +25,19 @@ const SUITE_SCRIPT: &str = "web-platform-suite";
 /// Appended to each vendored suite. `exports` omits `default`, and the
 /// harness namespace itself has no `test`, so only upstream groups run.
 const RUNNER: &str = r#"
-import { exports as __selfExports } from "cloudflare:workers";
+import {
+  exports as __selfExports,
+  DurableObject as __DurableObject,
+} from "cloudflare:workers";
 const __groups = () => Object.keys(__selfExports).filter((name) => {
   const group = __selfExports[name];
   return group && typeof group.test === "function";
 });
 const __running = new Map();
-export class SuiteDO {
-  constructor(ctx) { this.ctx = ctx; }
+// Extends the base class so the harness's own RPC transport works without
+// the js_rpc compat flag; aliased import so suites importing DurableObject
+// themselves do not collide.
+export class SuiteDO extends __DurableObject {
   groups() { return __groups(); }
   // The actor scope a binding+name resolves to, so the harness can open that
   // Durable Object's database on the isolate's own thread (the registry is
@@ -213,6 +218,9 @@ struct SuiteBindings {
     /// on its own thread; the process-wide service router dispatches to it
     /// by script name.
     workers: Vec<ExtraWorker>,
+    /// The suite worker's compatibility switches, mirroring the upstream
+    /// `.wd-test` `compatibilityFlags`.
+    compat: crate::js::Compat,
 }
 
 /// One co-hosted worker script, mirroring an additional `services` entry in
@@ -381,7 +389,7 @@ fn run_suite_with(
                     Vec::new(),
                     "test-node".to_string(),
                     Vec::new(),
-                    false,
+                    crate::js::Compat::default(),
                 )
                 .with_services(worker.services.clone()),
             );
@@ -412,7 +420,7 @@ fn run_suite_with(
                 Vec::new(),
                 "test-node".to_string(),
                 Vec::new(),
-                false,
+                extra.compat,
             )
             .with_services(services.clone()),
         );
@@ -1085,6 +1093,94 @@ fn workerd_request_signal_suite_runs_through_raw_v8() {
         },
     );
     check_suite(&results, REQUEST_SIGNAL_KNOWN_FAILURES);
+}
+
+#[test]
+fn workerd_js_rpc_flag_suite_runs_through_raw_v8() {
+    // Mirrors js-rpc-flag.wd-test: the js_rpc and fetcher_has_get_put_delete
+    // compat flags, with `ns` bound to DurableObjectExample — a class that
+    // deliberately does not extend DurableObject. RPC still dispatches, and
+    // the stub keeps the deprecated `get()` HTTP helper, which shadows RPC.
+    // See `js-rpc-flag-cases.md`.
+    let results = run_suite_with(
+        include_str!("js-rpc-flag-test.js"),
+        SuiteBindings {
+            do_classes: vec!["DurableObjectExample".to_string()],
+            do_bindings: vec![
+                ("ns".to_string(), "DurableObjectExample".to_string()),
+            ],
+            do_instances: vec![("ns".to_string(), "foo".to_string())],
+            compat: crate::js::Compat {
+                delete_all_deletes_alarm: false,
+                js_rpc: true,
+                fetcher_get_put_delete: true,
+            },
+            ..Default::default()
+        },
+    );
+    check_suite(&results, &[]);
+}
+
+/// The other half of js-rpc-flag, which the upstream suite leaves to
+/// js-rpc-test: without the js_rpc flag, RPC on a class that does not extend
+/// `DurableObject` is refused with Workerd's canonical TypeError
+/// (worker-rpc.c++ getTargetInfo()), while fetch() on that class still works.
+/// A class that does extend accepts RPC — including a user-defined `get()`
+/// method, which under fetcher_no_get_put_delete (the default here) is
+/// RPC-dispatched rather than shadowed by the deprecated HTTP helper.
+#[test]
+fn js_rpc_off_requires_the_durable_object_base_class() {
+    let suite = r#"
+      import { match, rejects, strictEqual } from 'node:assert';
+      import { DurableObject } from 'cloudflare:workers';
+      export class PlainDO {
+        foo() { return 123; }
+        fetch(req) { return new Response('http ' + req.method); }
+      }
+      export class ExtendingDO extends DurableObject {
+        foo() { return 456; }
+        get(url) { return 'rpc get ' + url; }
+      }
+      export const flagOff = {
+        async test(ctrl, env) {
+          const plain = env.plain.get(env.plain.idFromName('a'));
+          await rejects(plain.foo(), (error) => {
+            match(
+              String(error),
+              /does not support RPC.*`extends DurableObject`/s,
+            );
+            return true;
+          });
+          // The gate is RPC-only: HTTP dispatch to the same class works.
+          strictEqual(
+            await (await plain.fetch('http://plain/')).text(),
+            'http GET',
+          );
+          const ext = env.ext.get(env.ext.idFromName('b'));
+          strictEqual(await ext.foo(), 456);
+          strictEqual(await ext.get('http://x'), 'rpc get http://x');
+        },
+      };
+    "#;
+    let results = run_suite_with(
+        suite,
+        SuiteBindings {
+            do_classes: vec![
+                "PlainDO".to_string(),
+                "ExtendingDO".to_string(),
+            ],
+            do_bindings: vec![
+                ("plain".to_string(), "PlainDO".to_string()),
+                ("ext".to_string(), "ExtendingDO".to_string()),
+            ],
+            do_instances: vec![
+                ("plain".to_string(), "a".to_string()),
+                ("ext".to_string(), "b".to_string()),
+            ],
+            ..Default::default()
+        },
+    );
+    check_suite(&results, &[]);
 }
 
 /// Serializing an incoming `Request` over RPC should omit its signal, giving

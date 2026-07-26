@@ -6,7 +6,7 @@
 
 use super::{
     init_engine_for_tests, next_do_request_id, parse_request_id, request_id_string, CellJob,
-    DoCallReq, RpcCallReq, Worker, WorkerConfig,
+    Compat, DoCallReq, RpcCallReq, Worker, WorkerConfig,
 };
 use crate::{asyncrt, storage};
 use serde_json::json;
@@ -176,7 +176,15 @@ fn test_worker_for_script_with_owned(
         owned,
         "test-node",
         &[],
-        delete_all_deletes_alarm,
+        Compat {
+            delete_all_deletes_alarm,
+            // The upstream suites this fixture merges run with the js_rpc
+            // compat flag (actor-stub-test.wd-test), and the fixture classes
+            // deliberately do not extend DurableObject, exactly like
+            // upstream's DurableObjectExample.
+            js_rpc: true,
+            fetcher_get_put_delete: false,
+        },
     )
     .expect("load storage integration worker")
 }
@@ -438,8 +446,7 @@ fn workerd_get_exported_handler_rejects_do_class_and_missing_entrypoints() {
       import { DurableObject } from "cloudflare:workers";
       export class SomeActor extends DurableObject {}
       export class UnboundActor extends DurableObject {}
-      export class ProbeDO {
-        constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+      export class ProbeDO extends DurableObject {
         async probe() {
           const message = async (f) => {
             try { await f(); return "no error"; }
@@ -482,7 +489,7 @@ fn workerd_get_exported_handler_rejects_do_class_and_missing_entrypoints() {
             Vec::new(),
             "test-node".to_string(),
             Vec::new(),
-            false,
+            Compat::default(),
         )
         .with_services(vec![
             entrypoint_service("TO_ACTOR", "SomeActor"),
@@ -940,7 +947,7 @@ fn workerd_process_exit_during_module_evaluation_stops_evaluation() {
         &[],
         "test-node",
         &[],
-        false,
+        Compat::default(),
     );
     let error = match result {
         Ok(_) => panic!("process.exit must stop module evaluation"),
@@ -988,7 +995,7 @@ fn workerd_process_exit_replaces_the_default_worker_isolate() {
         &[],
         "test-node",
         &[],
-        false,
+        Compat::default(),
     )
     .expect("load process-exit worker");
 

@@ -1200,6 +1200,21 @@ impl Engine {
     }
 }
 
+/// Per-worker compatibility switches, derived from the manifest's
+/// compatibility date and flags (Workerd compatibility-date.capnp). `Default`
+/// is every switch off; production derives real values in `main`.
+#[derive(Clone, Copy, Default)]
+pub struct Compat {
+    pub delete_all_deletes_alarm: bool,
+    /// `js_rpc`: RPC on a Durable Object class that does not extend
+    /// `DurableObject` (Workerd worker-rpc.c++ getTargetInfo()).
+    pub js_rpc: bool,
+    /// `fetcher_has_get_put_delete` (off = `fetcher_no_get_put_delete`,
+    /// default on for dates >= 2024-03-26): the deprecated `get()`/`put()`/
+    /// `delete()` HTTP helpers on stubs (Workerd http.c++ Fetcher).
+    pub fetcher_get_put_delete: bool,
+}
+
 pub struct WorkerConfig {
     src: String,
     script_name: String,
@@ -1210,7 +1225,7 @@ pub struct WorkerConfig {
     vars: Vec<(String, String)>,
     node: String,
     text: Vec<(String, String)>,
-    delete_all_deletes_alarm: bool,
+    compat: Compat,
     /// `[[services]]`: (binding name, target script, optional entrypoint).
     /// The target runs in this process; see [[service-bindings]].
     services: Vec<(String, String, Option<String>)>,
@@ -1227,7 +1242,7 @@ impl WorkerConfig {
         vars: Vec<(String, String)>,
         node: String,
         text: Vec<(String, String)>,
-        delete_all_deletes_alarm: bool,
+        compat: Compat,
     ) -> Self {
         Self {
             src,
@@ -1239,7 +1254,7 @@ impl WorkerConfig {
             vars,
             node,
             text,
-            delete_all_deletes_alarm,
+            compat,
             services: Vec::new(),
         }
     }
@@ -1418,7 +1433,7 @@ impl Worker {
                 bindings: &[(String, String)],
                 r2_bindings: &[String], ai_binding: Option<&str>,
                 vars: &[(String, String)], owned: &[String], node: &str,
-                text: &[(String, String)], delete_all_deletes_alarm: bool) -> Result<Worker> {
+                text: &[(String, String)], compat: Compat) -> Result<Worker> {
         let config = Arc::new(WorkerConfig::new(
             src.to_string(),
             script_name.to_string(),
@@ -1429,7 +1444,7 @@ impl Worker {
             vars.to_vec(),
             node.to_string(),
             text.to_vec(),
-            delete_all_deletes_alarm,
+            compat,
         ));
         Self::load_config(config, owned)
     }
@@ -1451,7 +1466,7 @@ impl Worker {
         let vars = config.vars.as_slice();
         let node = config.node.as_str();
         let text = config.text.as_slice();
-        let delete_all_deletes_alarm = config.delete_all_deletes_alarm;
+        let compat = config.compat;
         let params = v8::CreateParams::default().heap_limits(0, v8_heap_limit_bytes());
         let mut isolate = v8::Isolate::new(params);
         // Dynamic `import()` of builtin specifiers; per-import()-call only.
@@ -1478,8 +1493,8 @@ impl Worker {
             install_lazy_globals(scope)?;
             // A global, so it must exist before the module evaluates: bundles
             // read Cloudflare.compatibilityFlags at module scope.
-            inject_compatibility_flags(scope, config.delete_all_deletes_alarm)?;
-            inject_storage_compatibility(scope, delete_all_deletes_alarm)?;
+            inject_compatibility_flags(scope, compat)?;
+            inject_storage_compatibility(scope, compat)?;
 
             let module = match compile_module(scope, "worker.js", src) {
                 Some(m) => m,
@@ -5952,6 +5967,11 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           const state = new DurableObjectState(scope);
           inst = new cls(state, __cell.env);
           Object.defineProperty(inst, "__celldState", { value: state });
+          // Workerd worker-rpc.c++ getTargetInfo(): RPC needs `extends
+          // DurableObject` unless the js_rpc compat flag is on. Decided
+          // once here; dispatch reads a boolean.
+          state._rpcOk = __cell.compat.jsRpc ||
+            __cell.doExports[className] === true;
           __cell.instances[scope] = inst;
         }
         return inst;
@@ -6233,6 +6253,41 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             String(error && error.message || error), "DataCloneError");
         }
       };
+      // Deprecated Fetcher `get()`/`put()`/`delete()` HTTP helpers, kept by
+      // the fetcher_has_get_put_delete compat flag (Workerd http.c++):
+      // shortcuts for fetch() with the corresponding method.
+      const __fetcherStatus = (res, method) => {
+        if (res.status >= 200 && res.status < 300) return;
+        throw new Error("HTTP " + method + " request failed: " + res.status +
+          " " + (res.statusText || __STATUS_TEXT[res.status] || ""));
+      };
+      const __fetcherHelper = (fetch, prop) => {
+        if (prop === "get") return async (url, type) => {
+          const res = await fetch(url, { method: "GET" });
+          if (res.status === 404 || res.status === 410) return null;
+          __fetcherStatus(res, "GET");
+          if (type === "stream")
+            return res.body ?? new ReadableStream({ start(c) { c.close(); } });
+          if (type === "arrayBuffer") return res.arrayBuffer();
+          if (type === "json") return res.json();
+          return res.text();
+        };
+        if (prop === "put") return async (url, body, options) => {
+          const { expiration, expirationTtl } = options ?? {};
+          if (expiration !== undefined || expirationTtl !== undefined) {
+            const url_ = new URL(url);
+            if (expiration !== undefined)
+              url_.searchParams.append("expiration", expiration);
+            if (expirationTtl !== undefined)
+              url_.searchParams.append("expiration_ttl", expirationTtl);
+            url = url_.toString();
+          }
+          __fetcherStatus(await fetch(url, { method: "PUT", body }), "PUT");
+        };
+        return async (url) => {
+          __fetcherStatus(await fetch(url, { method: "DELETE" }), "DELETE");
+        };
+      };
       function makeNamespace(className) {
         const namespaceKey = __cell.namespaceKeys[className];
         if (typeof namespaceKey !== "string")
@@ -6299,10 +6354,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
                 throw new Error(brokenReason);
               }
             };
-            const stub = new Proxy(target, { get: (_target, prop) => {
-              if (prop === "then") return undefined;
-              if (Reflect.has(_target, prop)) return Reflect.get(_target, prop);
-              if (prop === "fetch") return async (input, init) => {
+            const doFetch = async (input, init) => {
                 const req = new Request(input, init);
                 const signal = req._signalForSubrequests;
                 if (signal?.aborted) throw signal.reason;
@@ -6342,8 +6394,15 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
                 return new Response(body, {
                   status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
                 });
-              };
+            };
+            const stub = new Proxy(target, { get: (_target, prop) => {
+              if (prop === "then") return undefined;
+              if (Reflect.has(_target, prop)) return Reflect.get(_target, prop);
+              if (prop === "fetch") return doFetch;
               if (typeof prop !== "string") return undefined;
+              if (__cell.compat.fetcherGetPutDelete &&
+                  (prop === "get" || prop === "put" || prop === "delete"))
+                return __fetcherHelper(doFetch, prop);
               // Fast path: this isolate owns the target cell — run the DO RPC
               // in-isolate, avoiding the __rpc_call host round trip. Still a
               // structured clone each way: Workerd extracts a copy even for a
@@ -6467,6 +6526,13 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         __actorEventStack.push(scope);
         try {
           const inst = await _readyInstance(scope);
+          if (!inst.__celldState._rpcOk)
+            throw new TypeError(
+              "The receiving Durable Object does not support RPC, because " +
+              "its class was not declared with `extends DurableObject`. In " +
+              "order to enable RPC, make sure your class extends the " +
+              "special class `DurableObject`, which can be imported from " +
+              "the module \"cloudflare:workers\".");
           const fn = inst[method];
           if (typeof fn !== "function") throw new TypeError(method + " is not a function");
           // A string is the legacy JSON flavor (test harness, old cross-node
@@ -6591,6 +6657,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         namespaceKeys: {},
         node: "",
         deleteAllDeletesAlarm: false,
+        compat: { jsRpc: false, fetcherGetPutDelete: false },
         makeNamespace,
       };
       // `cloudflare:workers` module surface. The DO base class sets ctx/env the
@@ -7530,7 +7597,8 @@ mod smoke_tests {
             let start = std::time::Instant::now();
             for _ in 0..60 {
                 Worker::load(script, "bench", &[], &[], &[], None, &[], &[],
-                             "test-node", &[], false).expect("load");
+                             "test-node", &[], Compat::default())
+                    .expect("load");
             }
             rounds.push(start.elapsed().as_micros() / 60);
         }
@@ -7551,8 +7619,8 @@ mod smoke_tests {
         storage::open(&scope, path.to_str().expect("temporary path is UTF-8"))
             .expect("open smoke database");
         let script = r#"
-          export class PublicSmokeDO {
-            constructor(ctx) { this.ctx = ctx; }
+          import { DurableObject } from "cloudflare:workers";
+          export class PublicSmokeDO extends DurableObject {
             async ping(value) {
               await this.ctx.storage.put({});
               if (await this.ctx.storage.delete([]) !== 0)
@@ -7579,7 +7647,7 @@ mod smoke_tests {
             std::slice::from_ref(&scope),
             "test-node",
             &[],
-            false,
+            Compat::default(),
         )
         .expect("load smoke worker");
         let (_sender, receiver) = std::sync::mpsc::channel();
@@ -7611,7 +7679,8 @@ mod smoke_tests {
         storage::open(&scope, path.to_str().expect("temporary path is UTF-8"))
             .expect("open routing-error database");
         let script = r#"
-          export class RoutingErrorDO {
+          import { DurableObject } from "cloudflare:workers";
+          export class RoutingErrorDO extends DurableObject {
             probe() {
               const marker = "__CELLS_DO_ROUTING_ERROR__:";
               const error = __durableObjectRoutingError(new Error(
@@ -7644,7 +7713,7 @@ mod smoke_tests {
             std::slice::from_ref(&scope),
             "test-node",
             &[],
-            false,
+            Compat::default(),
         )
         .expect("load routing-error worker");
         let (_sender, receiver) = std::sync::mpsc::channel();
@@ -7698,7 +7767,7 @@ mod smoke_tests {
         "#;
         let mut worker = Worker::load(
             script, "abort-script", &[], &[], &[], None, &[], &[], "test-node",
-            &[], false,
+            &[], Compat::default(),
         )
         .expect("load abort worker");
 
@@ -7760,7 +7829,7 @@ mod smoke_tests {
         storage::open(&scope, path.to_str().expect("temporary path is UTF-8"))
             .expect("open entrypoint database");
         let script = r#"
-          import { WorkerEntrypoint } from "cloudflare:workers";
+          import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
           export class Greeter extends WorkerEntrypoint {
             fetch() { return new Response("from Greeter"); }
             greet(name, punctuation) {
@@ -7769,8 +7838,7 @@ mod smoke_tests {
             async slow(value) { return value * 2; }
             notAFunction = 5;
           }
-          export class EntryDO {
-            constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+          export class EntryDO extends DurableObject {
             async probe() {
               const out = {};
               // fetch() on an entrypoint-bound binding must reach the
@@ -7805,7 +7873,7 @@ mod smoke_tests {
                 Vec::new(),
                 "test-node".to_string(),
                 Vec::new(),
-                false,
+                Compat::default(),
             )
             .with_services(vec![(
                 "AUTH".to_string(),
@@ -7854,8 +7922,8 @@ mod smoke_tests {
         storage::open(&scope, path.to_str().expect("temporary path is UTF-8"))
             .expect("open lazy-global database");
         let script = r#"
-          export class LazyDO {
-            constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+          import { DurableObject } from "cloudflare:workers";
+          export class LazyDO extends DurableObject {
             async probe() {
               const out = {};
               // A subclass of TransformStream, so the base is not an
@@ -7899,7 +7967,8 @@ mod smoke_tests {
         let mut worker = Worker::load(
             script, "lazy-script", &["LazyDO".to_string()],
             &[("NS".to_string(), "LazyDO".to_string())], &[], None, &[],
-            std::slice::from_ref(&scope), "test-node", &[], false,
+            std::slice::from_ref(&scope), "test-node", &[],
+            Compat::default(),
         )
         .expect("load lazy-global worker");
         let (_sender, receiver) = std::sync::mpsc::channel();
@@ -7944,9 +8013,9 @@ mod smoke_tests {
         storage::open(&scope, path.to_str().expect("temporary path is UTF-8"))
             .expect("open self service binding database");
         let script = r#"
+          import { DurableObject } from "cloudflare:workers";
           let touched = 0;
-          export class SelfSvcDO {
-            constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+          export class SelfSvcDO extends DurableObject {
             async probe() {
               const before = touched;
               const res = await this.env.SELF.fetch("https://internal/ping");
@@ -7987,7 +8056,7 @@ mod smoke_tests {
                 Vec::new(),
                 "test-node".to_string(),
                 Vec::new(),
-                false,
+                Compat::default(),
             )
             .with_services(vec![(
                 "SELF".to_string(),
@@ -8047,8 +8116,8 @@ mod smoke_tests {
         storage::open(&scope, path.to_str().expect("temporary path is UTF-8"))
             .expect("open service binding database");
         let script = r#"
-          export class SvcDO {
-            constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+          import { DurableObject } from "cloudflare:workers";
+          export class SvcDO extends DurableObject {
             async probe() {
               const binding = this.env.AUTH;
               const shape = {
@@ -8089,7 +8158,7 @@ mod smoke_tests {
                 Vec::new(),
                 "test-node".to_string(),
                 Vec::new(),
-                false,
+                Compat::default(),
             )
             .with_services(vec![(
                 "AUTH".to_string(),
@@ -8144,14 +8213,14 @@ mod smoke_tests {
             strictEqual, notStrictEqual, deepStrictEqual, ok, throws,
             rejects, match, fail, AssertionError,
           } from "node:assert";
+          import { DurableObject } from "cloudflare:workers";
           const check = async (f) => {
             try { await f(); return "pass"; } catch (e) {
               return e instanceof AssertionError || e.name === "AssertionError"
                 ? "assert" : "error";
             }
           };
-          export class AssertDO {
-            constructor(ctx) { this.ctx = ctx; }
+          export class AssertDO extends DurableObject {
             async run() {
               const r = {};
               // Must PASS.
@@ -8224,7 +8293,7 @@ mod smoke_tests {
             std::slice::from_ref(&scope),
             "test-node",
             &[],
-            false,
+            Compat::default(),
         )
         .expect("load assert worker");
         let (_sender, receiver) = std::sync::mpsc::channel();
@@ -8384,7 +8453,7 @@ fn inject_namespace_keys(
 /// ~100us per worker.
 fn inject_compatibility_flags(
     scope: &mut v8::PinScope,
-    delete_all_deletes_alarm: bool,
+    compat: Compat,
 ) -> Result<()> {
     let context = scope.get_current_context();
     let global = context.global(scope);
@@ -8399,7 +8468,17 @@ fn inject_compatibility_flags(
     // rather than throwing synchronously, which is exactly the
     // behavior this flag names.
     set_flag(scope, "capture_async_api_throws", true);
-    set_flag(scope, "delete_all_deletes_alarm", delete_all_deletes_alarm);
+    set_flag(
+        scope,
+        "delete_all_deletes_alarm",
+        compat.delete_all_deletes_alarm,
+    );
+    set_flag(scope, "js_rpc", compat.js_rpc);
+    set_flag(
+        scope,
+        "fetcher_no_get_put_delete",
+        !compat.fetcher_get_put_delete,
+    );
     let cloudflare = v8::Object::new(scope);
     let key = v8::String::new(scope, "compatibilityFlags").unwrap();
     cloudflare.set(scope, key.into(), flags.into());
@@ -8532,10 +8611,15 @@ fn inject_routing(scope: &mut v8::PinScope, owned: &[String], node: &str) -> Res
 
 fn inject_storage_compatibility(
     scope: &mut v8::PinScope,
-    delete_all_deletes_alarm: bool,
+    compat: Compat,
 ) -> Result<()> {
     let source = format!(
-        "__cell.deleteAllDeletesAlarm = {delete_all_deletes_alarm};",
+        "__cell.deleteAllDeletesAlarm = {};\n\
+         __cell.compat.jsRpc = {};\n\
+         __cell.compat.fetcherGetPutDelete = {};",
+        compat.delete_all_deletes_alarm,
+        compat.js_rpc,
+        compat.fetcher_get_put_delete,
     );
     let code = v8::String::new(scope, &source).unwrap();
     let script =

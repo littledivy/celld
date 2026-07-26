@@ -333,9 +333,16 @@ small companion/tail modules used exclusively by that suite.
 - [ ] `src/workerd/api/tests/js-rpc-socket-test.wd-test` with
   `js-rpc-test.js` — run the same JS RPC surface across real socket
   connections, including Durable Object namespace calls.
-- [ ] `src/workerd/api/tests/js-rpc-flag.{wd-test,js}` — compatibility mode
+- [x] `src/workerd/api/tests/js-rpc-flag.{wd-test,js}` — compatibility mode
   allowing RPC on a class that does not extend `DurableObject`, while retaining
-  deprecated stub HTTP helper methods.
+  deprecated stub HTTP helper methods. Cells now models compat switches as a
+  `js::Compat` struct (`js_rpc`, `fetcher_get_put_delete`, and the existing
+  `delete_all_deletes_alarm`), derived from manifest flags and date in
+  production. RPC on a non-extending class throws Workerd's canonical
+  TypeError unless `js_rpc` is set — decided once at instance construction —
+  and with the helpers enabled `stub.get()/put()/delete()` wrap `fetch()`
+  and shadow RPC. Both flag values are exercised from Rust. See
+  [`../tests/workerd/js/js-rpc-flag-cases.md`](../tests/workerd/js/js-rpc-flag-cases.md).
 
 ### Concurrency, WebSockets, lifecycle, and observability
 

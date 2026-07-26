@@ -4008,3 +4008,36 @@
   needs `Request` values over native RPC (ledgered under "RPC
   extensions beyond plain data"). All 18 web-platform suites green
   (246 crate tests); workspace tests green.
+- 2026-07-26 (js-rpc-flag suite; compat switches become a struct) ry:
+  vendored `js-rpc-flag.{wd-test,js}` (pinned 191a27f...) and made the
+  compat surface real. `js::Compat` replaces the lone
+  `delete_all_deletes_alarm: bool` through `WorkerConfig`/`Worker::load`
+  and adds `js_rpc` and `fetcher_get_put_delete`; `worker_compat` in
+  main derives all three from manifest flags/date (the fetcher helpers
+  die at 2024-03-26, `js_rpc` is a dateless opt-in), unit-tested both
+  ways. Runtime: `__dispatchRpc` now enforces Workerd's rule that RPC
+  needs `extends DurableObject` — the canonical worker-rpc.c++
+  TypeError — unless `js_rpc` is on; the verdict is computed once at
+  instance construction (`state._rpcOk`), so dispatch adds one boolean
+  read. DO stubs grow the deprecated `get()/put()/delete()` HTTP
+  helpers behind `fetcher_get_put_delete`, matching http.c++ (404/410
+  → null, non-2xx throws, text/json/arrayBuffer/stream parse modes,
+  put expiration query params); the stub's `fetch` closure was hoisted
+  so the helpers and `fetch` share one implementation. No
+  `fetch_legacy_url` switch needed: Cells' Request never normalizes its
+  URL string, which is the legacy behavior the suite asserts. Fallout
+  handled honestly: the private fixture and the runtime_modes manifest
+  now declare `js_rpc` (their classes deliberately don't extend, same
+  as upstream actor-stub-test's), the web-platform RUNNER's SuiteDO and
+  the engine's own embedded test DOs now extend DurableObject (net
+  line removal — the base class ctor replaced hand-rolled ones), and
+  `Cloudflare.compatibilityFlags` reports `js_rpc` and
+  `fetcher_no_get_put_delete`. Both flag values run from Rust: the
+  vendored suite (flags on) plus a flag-off counterpart asserting the
+  gate's TypeError, fetch-still-works, extends-enables-RPC, and
+  `stub.get()` RPC-dispatching to a user method. Ledger:
+  tests/workerd/js/js-rpc-flag-cases.md. 249 crate tests green; CMCP
+  matrix green. One `all`-order flake observed once and not
+  reproducible in three follow-up runs: managed-online `exerciseIds`
+  500 "reentrant worker-fetch unsupported" — pre-existing reentrancy
+  seam, not the gate (exerciseIds performs no fetch); left open.

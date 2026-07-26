@@ -689,7 +689,10 @@ fn worker_vars(manifest: &Manifest) -> Vec<(String, String)> {
     vars
 }
 
-fn delete_all_deletes_alarm(metadata: &serde_json::Value) -> bool {
+/// Compatibility switches from the manifest's flags and date. Each switch
+/// follows Workerd's compatibility-date.capnp: an explicit enable/disable
+/// flag wins, otherwise the compatibility date decides.
+fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
     let flags = metadata
         .get("compatibility_flags")
         .and_then(|value| value.as_array());
@@ -700,16 +703,33 @@ fn delete_all_deletes_alarm(metadata: &serde_json::Value) -> bool {
                 .any(|flag| flag.as_str().is_some_and(|flag| flag == name))
         })
     };
-    if has_flag("delete_all_deletes_alarm") {
-        return true;
-    }
-    if has_flag("delete_all_preserves_alarm") {
-        return false;
-    }
-    metadata
+    let date = metadata
         .get("compatibility_date")
-        .and_then(|value| value.as_str())
-        .is_some_and(|date| date >= "2026-02-24")
+        .and_then(|value| value.as_str());
+    let switch = |enable: &str, disable: &str, since: &str| {
+        if has_flag(enable) {
+            return true;
+        }
+        if has_flag(disable) {
+            return false;
+        }
+        date.is_some_and(|date| date >= since)
+    };
+    js::Compat {
+        delete_all_deletes_alarm: switch(
+            "delete_all_deletes_alarm",
+            "delete_all_preserves_alarm",
+            "2026-02-24",
+        ),
+        // Obsolete opt-in with no date; `extends DurableObject` is the way.
+        js_rpc: has_flag("js_rpc"),
+        // The *removal* is dated, so the helpers exist before 2024-03-26.
+        fetcher_get_put_delete: !switch(
+            "fetcher_no_get_put_delete",
+            "fetcher_has_get_put_delete",
+            "2024-03-26",
+        ),
+    }
 }
 
 /// Spawn a stateless Worker isolate on its own thread (holds no cells).
@@ -2064,7 +2084,7 @@ async fn async_main() -> anyhow::Result<()> {
         .or_else(|| std::env::var("CELLS_AI_BINDING").ok())
         .or_else(|| std::env::var_os("CELLS_AI_URL").map(|_| "AI".to_string()));
     let vars = worker_vars(&manifest);
-    let delete_all_deletes_alarm = delete_all_deletes_alarm(&manifest.raw_metadata);
+    let compat = worker_compat(&manifest.raw_metadata);
     let owned_cells = Arc::new(AtomicUsize::new(0));
     debug!(vars = vars.len(), "loaded worker variable bindings");
 
@@ -2084,7 +2104,7 @@ async fn async_main() -> anyhow::Result<()> {
         vars,
         node.clone(),
         text,
-        delete_all_deletes_alarm,
+        compat,
     ).with_services(services.clone()));
     let cx = Arc::new(Ctx {
         c: c.clone(),
@@ -2210,7 +2230,7 @@ async fn async_main() -> anyhow::Result<()> {
             worker_vars(&target_manifest),
             node.clone(),
             target_text,
-            crate::delete_all_deletes_alarm(&target_manifest.raw_metadata),
+            crate::worker_compat(&target_manifest.raw_metadata),
         ).with_services(target_services));
         let pool = Arc::new(WorkerPool {
             txs: (0..2).map(|_| spawn_worker_with(target_config.clone())).collect(),
@@ -2670,7 +2690,7 @@ fn resolve_litestream_binary(
 #[cfg(test)]
 mod compatibility_tests {
     use super::{
-        delete_all_deletes_alarm, resolve_litestream_binary, websocket_close_details,
+        resolve_litestream_binary, websocket_close_details, worker_compat,
         AdvisoryActivity, CellActivity,
     };
     use serde_json::json;
@@ -2701,20 +2721,49 @@ mod compatibility_tests {
 
     #[test]
     fn delete_all_alarm_behavior_follows_date_and_explicit_flags() {
-        assert!(!delete_all_deletes_alarm(&json!({})));
-        assert!(!delete_all_deletes_alarm(
-            &json!({ "compatibility_date": "2026-02-23" }),
-        ));
-        assert!(delete_all_deletes_alarm(
-            &json!({ "compatibility_date": "2026-02-24" }),
-        ));
-        assert!(delete_all_deletes_alarm(&json!({
+        let deletes = |m: &serde_json::Value| {
+            worker_compat(m).delete_all_deletes_alarm
+        };
+        assert!(!deletes(&json!({})));
+        assert!(!deletes(&json!({ "compatibility_date": "2026-02-23" })));
+        assert!(deletes(&json!({ "compatibility_date": "2026-02-24" })));
+        assert!(deletes(&json!({
             "compatibility_date": "2025-01-01",
             "compatibility_flags": ["delete_all_deletes_alarm"],
         })));
-        assert!(!delete_all_deletes_alarm(&json!({
+        assert!(!deletes(&json!({
             "compatibility_date": "2027-01-01",
             "compatibility_flags": ["delete_all_preserves_alarm"],
+        })));
+    }
+
+    #[test]
+    fn js_rpc_and_fetcher_helper_flags_follow_date_and_explicit_flags() {
+        // js_rpc is an obsolete opt-in with no enabling date.
+        assert!(!worker_compat(&json!({})).js_rpc);
+        assert!(
+            !worker_compat(&json!({ "compatibility_date": "2030-01-01" }))
+                .js_rpc,
+        );
+        assert!(
+            worker_compat(&json!({ "compatibility_flags": ["js_rpc"] }))
+                .js_rpc,
+        );
+        // The deprecated stub HTTP helpers exist before 2024-03-26 and can
+        // be forced either way by flag.
+        let helpers = |m: &serde_json::Value| {
+            worker_compat(m).fetcher_get_put_delete
+        };
+        assert!(helpers(&json!({})));
+        assert!(helpers(&json!({ "compatibility_date": "2024-03-25" })));
+        assert!(!helpers(&json!({ "compatibility_date": "2024-03-26" })));
+        assert!(helpers(&json!({
+            "compatibility_date": "2025-01-01",
+            "compatibility_flags": ["fetcher_has_get_put_delete"],
+        })));
+        assert!(!helpers(&json!({
+            "compatibility_date": "2020-01-01",
+            "compatibility_flags": ["fetcher_no_get_put_delete"],
         })));
     }
 

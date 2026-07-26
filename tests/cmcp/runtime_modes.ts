@@ -2223,6 +2223,10 @@ async function workerdCompatibilityRunsAcrossRuntimeModes(
       "WebSocketHibernationDO",
     ],
     rawMetadata: {
+      // The fixture's classes do not extend DurableObject, exactly like
+      // upstream actor-stub-test's DurableObjectExample, whose .wd-test
+      // enables the js_rpc compat flag.
+      compatibility_flags: ["js_rpc"],
       bindings: [{
         type: "durable_object_namespace",
         name: "NS",
