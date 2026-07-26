@@ -271,9 +271,21 @@ the resource it is supposed to represent. Second, an in-flight latch
 with no timeout is a wedge; real clients time out, and a model that
 never does will hide the state a real system reaches.
 
-I attempted both fixes in the model, could not make them fire, and
-reverted rather than land changes I could not explain. The finding is
-reproducible; the fix is not written yet.
+**Resolved 2026-07-26.** The retry would not fire because a *sticky*
+owner renews its lease every tick, and the renewal sets the same
+`inflight` latch the retry was gated on — the guard starved it forever.
+Ungating the retry (backed off by one TTL, because an immediate retry can
+restore inside the window where a completed alarm's consume has not
+replicated and resurrect it) closed the liveness gap. A third defect
+surfaced on the way: two activations can be in flight at once, and the
+late `RestoreOk` re-armed an alarm the completed run had already cleared,
+which then reran after durable success. A restore we are no longer
+waiting for is now ignored.
+
+The lesson worth keeping is about method, not alarms. All three were
+found by dumping the full state at the violating seed instead of
+reasoning about what *should* happen — the first two hypotheses were
+wrong, and cost more than the trace would have.
 
 ## The rule this produces
 

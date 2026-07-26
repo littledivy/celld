@@ -498,6 +498,12 @@ struct Ctx {
     // serialize on it (one activates, the rest wait then find it resident);
     // different cells activate concurrently.
     activating: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    // Cells whose ownership CAS won but whose activation then failed. Holding
+    // ownership without running the cell strands its alarm: the waker cannot
+    // see it (no wake entry yet) and the owner-death sweep cannot see it
+    // (this node's lease is alive). Ownership you do not honour is v1 failure
+    // class 5 — the sweep retries these until they activate.
+    owed_activations: Mutex<std::collections::HashSet<String>>,
     bucket: String,
     endpoint: Option<String>,
     region: String,
@@ -1015,6 +1021,9 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
         }
     };
     cx.epochs.lock().unwrap().insert(scope.to_string(), epoch);
+    // From here the bucket records us as owner. Any failure below leaves the
+    // cell owned but not running, so record the debt before we can fail.
+    cx.owed_activations.lock().unwrap().insert(scope.to_string());
     let db = cx
         .repl
         .activate(
@@ -1043,6 +1052,7 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
         .route()
         .context("new cell began closing before registry insertion")?;
     reg.insert(scope.to_string(), cell);
+    cx.owed_activations.lock().unwrap().remove(scope);
     lease_permit.commit();
     cx.owned_cells.fetch_add(1, Ordering::Relaxed);
     info!(%scope, epoch, "activated cell isolate");
@@ -2116,6 +2126,7 @@ async fn async_main() -> anyhow::Result<()> {
         registry: Mutex::new(HashMap::new()), epochs: Mutex::new(HashMap::new()),
         owner_cache: Mutex::new(HashMap::new()), remote_aborts: Mutex::new(HashMap::new()),
         activating: Mutex::new(HashMap::new()),
+        owed_activations: Mutex::new(std::collections::HashSet::new()),
         bucket: bucket.clone(), endpoint: endpoint.clone(), region: region.clone(),
         storage_credentials: storage_credentials.clone(), litestream: litestream.clone(),
         node: node.clone(), advertise: advertise.clone(),
@@ -2400,6 +2411,31 @@ async fn async_main() -> anyhow::Result<()> {
                     sweep_flusher.reconcile(&scx.c, &scx.bucket, &scope, ms).await;
                 }
             }
+            // Retry activations we owe. A cell whose ownership CAS won and
+            // whose activation then failed is invisible to every recovery
+            // path — no wake entry for the waker, and a live lease hides it
+            // from the owner-death sweep — so nothing but this retries it
+            // (validated in p0f: without it the death sweep leaves alarms
+            // stranded under a live owner).
+            let owed: Vec<String> = {
+                let owed = scx.owed_activations.lock().unwrap();
+                owed.iter()
+                    .filter(|s| !scx.registry.lock().unwrap().contains_key(*s))
+                    .cloned()
+                    .collect()
+            };
+            for scope in owed {
+                match ensure_cell(&scx, &scope).await {
+                    Ok(CellRoute::Local { .. }) => {
+                        info!(%scope, "activation retry succeeded");
+                    }
+                    Ok(CellRoute::Remote(_)) => {
+                        // someone else owns it now; the debt is not ours
+                        scx.owed_activations.lock().unwrap().remove(&scope);
+                    }
+                    Err(e) => warn!(%scope, error = %e, "activation retry failed"),
+                }
+            }
             // Tier-2 wake: re-activate hibernated cells whose flushed alarm
             // is due. Activation is the normal CAS + restore + spawn path (a
             // fresh epoch, like any wake); the spawned cell's own scheduler
@@ -2541,6 +2577,10 @@ async fn async_main() -> anyhow::Result<()> {
                 .and_then(|v| v.parse().ok()).unwrap_or(60_000);
             let mut tick = tokio::time::interval(Duration::from_millis(tick_ms));
             let mut guards: Vec<CellRoute> = Vec::new();
+            // Nodes already swept. A dead node's record lingers until some
+            // process overwrites it, so without this the sweep would re-LIST
+            // every cell on every tick forever.
+            let mut swept: std::collections::HashSet<String> = std::collections::HashSet::new();
             loop {
                 tick.tick().await;
                 guards.clear();
@@ -2549,6 +2589,55 @@ async fn async_main() -> anyhow::Result<()> {
                 ).await {
                     continue;
                 }
+                // Owner-death sweep (wiki/alarms.md option 4). A wake entry
+                // is written by the owner's own reconcile pass, so an owner
+                // that died between arming an alarm and its next sweep left
+                // no entry — and every path below discovers work by LISTing
+                // entries, so that alarm is invisible to all of them.
+                // Activating the dead node's cells restores their truth,
+                // which is the only way to learn an alarm is armed.
+                //
+                // Paid per death (one LIST of nodes/, then one LIST of cells/
+                // plus a GET per cell for each newly dead node) rather than
+                // per arm. Arms are frequent and deaths are rare, so
+                // insuring the rare event at per-arm cost is backwards —
+                // a synchronous entry PUT on every setAlarm costs ~$2,160/mo
+                // at 10k cells arming once a minute, against ~$0.04 per death
+                // at 100k cells here.
+                //
+                // Advisory, like every other wake tier: a skewed clock that
+                // declares a healthy node dead cannot steal its cells, because
+                // acquire_cell re-reads the owner's lease and refuses the
+                // takeover. Being wrong costs one wasted activation attempt.
+                for node in ownership::dead_nodes(&wcx.c, &wcx.bucket, now_ms() as u64).await {
+                    if swept.contains(&node) { continue; }
+                    let cells = ownership::cells_owned_by(&wcx.c, &wcx.bucket, &node).await;
+                    if !cells.is_empty() {
+                        info!(%node, cells = cells.len(), "sweeping cells of a dead node");
+                    }
+                    let mut complete = true;
+                    for scope in cells {
+                        if wcx.registry.lock().unwrap().contains_key(&scope) { continue; }
+                        match ensure_cell(&wcx, &scope).await {
+                            Ok(route @ CellRoute::Local { .. }) => {
+                                js::touch(&scope);
+                                guards.push(route);
+                                info!(%scope, %node, "death sweep activated orphaned cell");
+                            }
+                            Ok(CellRoute::Remote(_)) => {}
+                            Err(e) => {
+                                complete = false;
+                                warn!(%scope, error = %e, "death sweep failed");
+                            }
+                        }
+                    }
+                    // Mark swept only once every cell was reached. Marking on
+                    // entry would retire a node after a partial sweep and
+                    // strand whatever it did not get to — the failure this
+                    // whole mechanism exists to prevent.
+                    if complete { swept.insert(node); }
+                }
+
                 for (scope, entry_due) in
                     wake::due_scan(&wcx.c, &wcx.bucket, now_ms()).await
                 {

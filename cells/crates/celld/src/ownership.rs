@@ -706,6 +706,89 @@ pub async fn diagnostic_node(c: &Client, bucket: &str, node: &str) -> anyhow::Re
     Ok(record)
 }
 
+/// Node ids whose lease has lapsed or vanished, from one LIST of `nodes/`.
+///
+/// The signal that some of that node's cells may hold an armed alarm with no
+/// wake entry: entries are written by the owner's own reconcile pass, so an
+/// owner that died between arming and its next sweep left nothing for any
+/// entry-driven path (waker, boot scan) to find (wiki/alarms.md).
+pub async fn dead_nodes(c: &Client, bucket: &str, now_ms: u64) -> Vec<String> {
+    let mut dead = Vec::new();
+    let mut token: Option<String> = None;
+    loop {
+        let mut req = c.list_objects_v2().bucket(bucket).prefix("nodes/");
+        if let Some(t) = &token {
+            req = req.continuation_token(t);
+        }
+        let page = match req.send().await {
+            Ok(page) => page,
+            Err(e) => {
+                warn!(error = %e, "dead-node scan list failed");
+                break;
+            }
+        };
+        for object in page.contents() {
+            let Some(key) = object.key() else { continue };
+            let Some(node) = key
+                .strip_prefix("nodes/")
+                .and_then(|rest| rest.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            match read::<NodeRec>(c, bucket, key).await {
+                Ok(Some((rec, _))) if rec.expires_ms > now_ms => {}
+                Ok(_) => dead.push(node.to_string()),
+                Err(e) => warn!(%node, error = %e, "dead-node scan read failed"),
+            }
+        }
+        match page.next_continuation_token() {
+            Some(t) => token = Some(t.to_string()),
+            None => break,
+        }
+    }
+    dead
+}
+
+/// Cells recorded as owned by `node`. One LIST of `cells/` plus a GET per
+/// own.json — paid per node death, not per alarm arm, which is the right
+/// basis: arms are frequent and deaths are rare.
+pub async fn cells_owned_by(c: &Client, bucket: &str, node: &str) -> Vec<String> {
+    let mut owned = Vec::new();
+    let mut token: Option<String> = None;
+    loop {
+        let mut req = c.list_objects_v2().bucket(bucket).prefix("cells/");
+        if let Some(t) = &token {
+            req = req.continuation_token(t);
+        }
+        let page = match req.send().await {
+            Ok(page) => page,
+            Err(e) => {
+                warn!(error = %e, "owned-cell scan list failed");
+                break;
+            }
+        };
+        for object in page.contents() {
+            let Some(key) = object.key() else { continue };
+            let Some(cell) = key
+                .strip_prefix("cells/")
+                .and_then(|rest| rest.strip_suffix("/own.json"))
+            else {
+                continue;
+            };
+            match read::<Own>(c, bucket, key).await {
+                Ok(Some((own, _))) if own.node == node => owned.push(cell.to_string()),
+                Ok(_) => {}
+                Err(e) => warn!(%cell, error = %e, "owned-cell scan read failed"),
+            }
+        }
+        match page.next_continuation_token() {
+            Some(t) => token = Some(t.to_string()),
+            None => break,
+        }
+    }
+    owned
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

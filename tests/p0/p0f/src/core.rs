@@ -122,6 +122,10 @@ pub struct Cell {
     /// wake-entry PUT in flight (fail-closed hibernate)
     pub hibernating: bool,
     pub restore_inflight: bool,
+    /// took ownership at a fresh epoch and still owes a completed activation
+    pub owes_activation: bool,
+    /// monotonic time that debt was incurred, for retry backoff
+    pub owes_since: Ms,
     pub claim_inflight: Option<(Gen, u32)>,
     /// handler in flight: no re-claim, no hibernate until the outcome lands
     pub running: Option<Gen>,
@@ -139,7 +143,9 @@ impl Cell {
     pub fn new(node: u8, ttl: Ms, now_mono: Ms, sticky: bool) -> Self {
         Cell { node, state: State::Idle, serving: false, last_ok_mono: now_mono,
                ttl, inflight: false, resident: false, sticky, alarm: None,
-               hibernating: false, restore_inflight: false, claim_inflight: None,
+               hibernating: false, restore_inflight: false, owes_activation: false,
+               owes_since: 0,
+               claim_inflight: None,
                running: None, seen_lease: None,
                backoff_until_mono: 0, wake_pending: false }
     }
@@ -210,6 +216,8 @@ impl Cell {
                 self.serving = true;
                 self.wake_pending = false;
                 // activation includes restore; resident only after RestoreOk
+                self.owes_activation = true;
+                self.owes_since = now_mono;
                 self.restore_inflight = true;
                 out.push(Action::StartServing { epoch });
                 out.push(Action::RestoreTruth);
@@ -247,6 +255,26 @@ impl Cell {
                         }
                     }
                 }
+                // Owned but never activated: the CAS won and the restore
+                // failed. A sticky owner then renews this lease forever for a
+                // cell it is not running, so the alarm is invisible to the
+                // waker (no entry yet) AND to the owner-death sweep (this
+                // lease is alive). Ownership you do not honour is v1 failure
+                // class 5.
+                //
+                // Not gated on `inflight`: the renewal above sets it every
+                // tick and would starve the retry forever. Gated on a backoff
+                // for correctness rather than politeness — an immediate retry
+                // can restore truth inside the window where a completed
+                // alarm's consume has not replicated, and resurrect it (I4').
+                if !self.resident && !self.restore_inflight && !self.hibernating
+                    && self.alarm.is_none() && self.owes_activation
+                    && now_mono.saturating_sub(self.owes_since) > self.ttl
+                {
+                    self.owes_since = now_mono;
+                    self.restore_inflight = true;
+                    out.push(Action::RestoreTruth);
+                }
                 // tier-2: hibernated-owned with a due heap entry — self-wake.
                 // Re-acquisition at epoch+1, exactly like any activation:
                 // a same-epoch restore would let a superseded lineage's late
@@ -268,6 +296,8 @@ impl Cell {
                 self.last_ok_mono = now_mono; // monotonic
                 if epoch != old {
                     // re-acquired at a fresh epoch: activation restores truth
+                    self.owes_activation = true;
+                    self.owes_since = now_mono;
                     self.restore_inflight = true;
                     out.push(Action::StartServing { epoch });
                     out.push(Action::RestoreTruth);
@@ -319,8 +349,16 @@ impl Cell {
                 }
                 // else: stay resident; the pin is the fallback
             }
+            // A restore we are no longer waiting for is stale: two activations
+            // can be in flight at once (a retry plus a fresh-epoch CasOk), and
+            // the late response used to re-arm an alarm the completed run had
+            // already cleared, which then reran after durable success (I4',
+            // seed 1795). Applying only the response we are expecting makes a
+            // duplicate activation harmless.
+            (State::Owned { .. }, Event::RestoreOk { .. }) if !self.restore_inflight => {}
             (State::Owned { .. }, Event::RestoreOk { alarm }) => {
                 self.restore_inflight = false;
+                self.owes_activation = false;
                 self.resident = true;
                 self.alarm = alarm; // durable truth wins over any heap value
                 let upto = alarm.map(|a| a.gen).unwrap_or(Gen::MAX);

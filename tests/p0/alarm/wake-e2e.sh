@@ -192,4 +192,32 @@ for _ in $(seq 1 40); do
 done
 no_wake_entries "wake entry orphaned after cross-restart revival"
 
+# The hole option 4 closes: an owner that dies between arming an alarm and
+# its next reconcile sweep leaves durable truth with NO wake entry. Every
+# entry-driven path (waker, boot scan) is blind to it. Only the owner-death
+# sweep — triggered by the node lease lapsing — can find it, by activating
+# the dead node's cells and restoring their truth.
+echo "[5/5] kill between arm and sweep; owner-death sweep recovers the alarm"
+FIRES_BEFORE=$(read_fires)
+# arm far enough out that the cell stays resident (no hibernation, so the
+# only entry would come from the sweep), then kill inside the sweep window
+curl -sf "http://127.0.0.1:$CELLD_PORT/arm/12000" >/dev/null || fail "arm for sweep race"
+ARM2_AT=$(date +%s)
+kill -9 "$CELLD_PID"
+wait "$CELLD_PID" 2>/dev/null || true
+# the entry may or may not have landed; if it did, this phase proves nothing,
+# so assert the state we meant to create
+if wake_entries | grep -q Agent; then
+  echo "note: entry landed before the kill; phase 5 degenerates to phase 3"
+fi
+while [ "$(date +%s)" -lt "$((ARM2_AT + 14))" ]; do sleep 0.5; done
+LOG_MARK=0
+start_celld
+# Specifically the death sweep. Accepting the boot scan here would let the
+# feature be deleted entirely and still pass, which is the mistake phase 3
+# used to make.
+wait_log_after "death sweep activated orphaned cell" 40 \
+  || fail "owner-death sweep did not recover the alarm armed before the death"
+expect_fires "$((FIRES_BEFORE + 1))" "alarm armed before owner death did not fire"
+
 echo "alarm wake e2e passed"

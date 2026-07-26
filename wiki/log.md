@@ -4256,3 +4256,25 @@
   Promoted `streams` and `eOrderTest` (27/29; connectBinding and
   namedServiceBinding stay ledgered — sockets over RPC and the
   serialization-rejection value walk). 250 crate tests green.
+- 2026-07-26 (Option 4 landed) ry: "let's do it". Both bugs fixed and
+  shipped. The stranded-ownership blocker was diagnosed by dumping full
+  state at the violating seed rather than reasoning: a sticky owner
+  renews every tick, and the renewal sets the same `inflight` latch my
+  retry was gated on, so the retry never fired. Ungating it (with a
+  one-TTL backoff, because an immediate retry can restore inside the
+  window where a completed alarm's consume has not replicated and
+  resurrect it) fixed it. A third defect surfaced: two activations can
+  be in flight at once and the late RestoreOk re-armed an alarm the
+  completed run had cleared, which then reran after durable success
+  (I4', seed 1795) — a restore we are no longer waiting for is now
+  ignored. Runtime: ownership::dead_nodes + cells_owned_by give the
+  waker a per-death sweep; Ctx::owed_activations records a cell whose
+  CAS won before activation failed and the 5s sweep retries it.
+  Verified in both directions on Linux against real minio+litestream:
+  wake-e2e phase 5 requires the "death sweep activated orphaned cell"
+  line specifically (accepting the boot scan would let the feature be
+  deleted and still pass) — it fails with the sweep removed and passes
+  with it. Under the faithful model no_fail_closed finally violates, so
+  the fail-closed hibernation gate has teeth for the first time. Model
+  results: sweep_lag alone 6 violations, sweep_lag+death_sweep clean at
+  3k with one slow-recovery seed at 20k, default clean at 100k.

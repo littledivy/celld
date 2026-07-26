@@ -91,18 +91,27 @@ has not replicated: wake hints inherit the fleet's RPO.
   Deaths are rare; arms are frequent; insuring the rare event at
   per-arm cost is backwards.
 
-  Result (`--features sweep_lag,death_sweep`, 3,000 seeds): **every I7
-  coverage violation disappears** — the hole is closed. Four I6 liveness
-  violations remain, and they are a *different* bug the death sweep
-  cannot reach: a node wins the ownership CAS, its activation fails, and
-  it holds the cell without running it. Its lease is alive, so the death
-  sweep does not fire; there is no entry, so the waker does not fire. The
-  alarm is stranded under a live owner. The in-flight request latch on
-  that node never clears either, so it cannot retry.
+  Simulated first. `--features sweep_lag` alone violates I7 six times;
+  adding `death_sweep` removes every one of them. That surfaced a second,
+  independent bug the sweep cannot reach: a node wins the ownership CAS,
+  its activation fails, and it holds the cell without running it — lease
+  alive so the sweep skips it, no entry so the waker skips it. **Both are
+  fixed and shipped 2026-07-26.**
 
-  Not landed in the runtime. The property does not hold end to end until
-  the second bug is fixed, and shipping half of it would leave a system
-  that looks fixed and is not.
+  - `ownership::dead_nodes` LISTs `nodes/` and reports lapsed leases;
+    `ownership::cells_owned_by` LISTs `cells/` and reads each `own.json`.
+    The waker sweeps each newly dead node once, activating its cells.
+  - `Ctx::owed_activations` records a cell whose ownership CAS won before
+    its activation could fail, and the 5 s sweep retries it until it is
+    resident. Ownership you do not honour is v1 failure class 5.
+
+  Both directions verified against real minio and litestream on Linux:
+  `wake-e2e.sh` phase 5 arms an alarm, kills the owner inside the sweep
+  window, and requires the line `death sweep activated orphaned cell`
+  specifically — accepting the boot scan there would let the feature be
+  deleted and still pass. With the sweep removed the phase fails; with it
+  the alarm fires. The simulator also gained teeth it never had: under
+  the faithful model, `no_fail_closed` now violates.
 - **Replica-verified fail-closed eviction.** The sweep hibernates an
   alarm-bearing cell past the stay-resident threshold only after the
   wake-entry PUT succeeds and the replica txid is verified, and
@@ -198,9 +207,14 @@ failing degrades to lateness or a wasted wake, never a wrong fire.
 
 Basis: S3 list prices as in [[idle-economics]]:92.
 
-- **Fleet waker**: one LIST per tick of the due time-bucket. 60 s tick
-  = 43,200 LIST/mo ≈ **$0.22/fleet-mo, flat** (~$0.19 on R2), plus one
-  lease GET per node per tick. Independent of cell count.
+- **Fleet waker**: one LIST per tick of the due time-bucket, plus one
+  LIST of `nodes/` and a GET per node for the owner-death sweep. 60 s
+  tick = 43,200 LIST/mo ≈ **$0.44/fleet-mo, flat** (~$0.38 on R2), plus
+  one lease GET per node per tick. Independent of cell count.
+- **Owner-death sweep**: one LIST of `cells/` plus a GET per cell, once
+  per newly dead node — ~**$0.04 at 100k cells, per death**. Paid on the
+  rare event rather than on every arm: a synchronous entry PUT per
+  `setAlarm` would cost ~$2,160/mo at 10k cells arming once a minute.
 - **Wake cycle** (hibernated → fire → re-hibernate): cool activation
   1 CAS PUT + ~12 GETs, plus entry PUT and delete ≈
   **~$0.00002/cycle, ~$20 per million firings**. Restore latency

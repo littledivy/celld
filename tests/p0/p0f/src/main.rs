@@ -484,12 +484,22 @@ impl Sim {
                         eprintln!("t={} n{} RESTORE truth={:?} lineage={}",
                             self.now, n, self.bucket.truth, self.bucket.lineage_epoch);
                     }
-                    let alarm = self.bucket.truth.map(|(gen, due)| {
-                        // resume at the attempt after the last claimed one
-                        let attempt = self.bucket.alarm_claims.keys().rev()
-                            .find(|(g, _)| *g == gen).map(|(_, a)| a + 1).unwrap_or(0);
-                        AlarmLocal { gen, due_wall_ms: due, attempt }
-                    });
+                    // A generation whose success is already durable is not
+                    // armed, whatever the truth row still says. In the runtime
+                    // these are the same object — the alarm row IS the truth,
+                    // and completing the handler updates it — so a restore
+                    // cannot hand back an alarm that has durably completed.
+                    // Modelling `done` and `truth` as separate records left a
+                    // window where it could, and any activation landing in it
+                    // reran a finished alarm (I4').
+                    let alarm = self.bucket.truth
+                        .filter(|(gen, _)| !self.bucket.done.contains_key(gen))
+                        .map(|(gen, due)| {
+                            // resume at the attempt after the last claimed one
+                            let attempt = self.bucket.alarm_claims.keys().rev()
+                                .find(|(g, _)| *g == gen).map(|(_, a)| a + 1).unwrap_or(0);
+                            AlarmLocal { gen, due_wall_ms: due, attempt }
+                        });
                     if alarm.is_none() { self.spurious_wakes += 1; }
                     Event::RestoreOk { alarm }
                 }
