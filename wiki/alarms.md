@@ -1,5 +1,15 @@
 # Alarms: wake-on-alarm for hibernated cells
 
+> **Under active redesign.** Discovery — how a hibernated cell's due
+> alarm is found — is the one subsystem that has not converged
+> ([[alarm-index-convergence]]). Two candidates are written up and
+> scored against v1's failure modes:
+> [[designs/wake-index-per-node]] (preferred; variant B leans on
+> litestream's replicated multi-reader databases) and
+> [[designs/wake-index-cell]]. **Do not add a mechanism to the current
+> per-cell entry design without reading those first** — it has grown one
+> every time anyone has looked at it.
+
 **Summary.** Alarm wake is shipped and **on by default**
 (`CELLS_ALARM_WAKE=off` opts out entirely; `=shadow` observes without
 lifting the pin). A hibernated cell with a pending alarm is woken and

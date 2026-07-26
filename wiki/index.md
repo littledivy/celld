@@ -1,5 +1,13 @@
 # Wiki index
 
+**The premise.** The hard distributed problems belong to somebody else:
+durability and replication to litestream, ownership arbitration to the
+bucket's compare-and-swap. Our job is to not re-implement either
+([design-principles](design-principles.md) #4, [litestream](litestream.md)).
+Where that holds, the design has converged; where it does not, it has
+not — and that is measured, not asserted
+([alarm-index-convergence](alarm-index-convergence.md)).
+
 **What this system is.** Cells is a self-hosted Durable Objects runtime: a
 single Rust binary (`celld`, MIT, at `cells/` in this monorepo) that embeds
 raw `rusty_v8`, runs unmodified Wrangler bundles, and gives every durable
@@ -99,8 +107,12 @@ historical records, never edited — with their executable harnesses in
   the shipped three-tier design, economics, verification.
 - [object-storage-cas](object-storage-cas.md) — CAS support matrix;
   bucket-as-coordinator prior art; fencing; lease economics.
-- [litestream-05](litestream-05.md) — LTX, directory watch, the pinned
-  build; adopt/avoid/risk positions.
+- [litestream](litestream.md) — **the contract**: what we delegate to
+  litestream, what we keep and why, verified v0.5.15 capabilities, and
+  the known defects. Read before designing anything touching durability,
+  replication, or discovery.
+- [litestream-05](litestream-05.md) — version research behind that
+  contract: LTX, directory watch, the pinned build; adopt/avoid/risk.
 - [websocket-hibernation](websocket-hibernation.md) — the DO hibernation
   contract; socket ownership lives in the gateway, not the isolate.
 - [service-bindings](service-bindings.md) — `[[services]]`: same-node

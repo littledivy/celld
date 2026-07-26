@@ -52,11 +52,19 @@ about identity (minute-bucket keys), the index was believed without being
 verified (the adopted/verified distinction), and the writer died between
 updating the primary and the index (option 4's whole reason to exist).
 
-Litestream cannot help with this, and it is worth being precise about
-why: **litestream replicates one database.** The index problem is
-inherently cross-database — cell A's alarm must be visible without
-opening cell A. No amount of leaning on litestream makes a single-DB
-replicator solve a cross-DB visibility problem.
+Litestream does not solve this *as posed*, and it is worth being precise
+about why: **litestream replicates one database**, while the index
+problem is cross-database — cell A's alarm must be visible without
+opening cell A.
+
+But that is an argument about the posing, not about litestream. Verified
+in v0.5.15 ([[litestream]]): `ltx` and `restore` both accept a
+`REPLICA_URL`, so **any node can read any node's replicated database
+straight from the bucket without talking to its writer.** Give each node
+a small index database on the path it already replicates and the
+cross-database visibility problem is exactly what litestream solves —
+see [designs/wake-index-per-node](designs/wake-index-per-node.md)
+variant B. The original framing here was too pessimistic.
 
 ## But there is a way to lean on it anyway
 

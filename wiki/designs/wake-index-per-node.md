@@ -8,9 +8,18 @@ The topology in one line: **every node publishes what it owns and what is
 armed; nobody coordinates; a dead node's publication is read by whoever
 notices it died.**
 
-Two variants differ only in the medium — a bucket object (A) or a SQLite
-database on the litestream path (B). The topology is the interesting
-part and is shared.
+Two variants differ only in the medium. Names, so we stop saying "the
+litestream one":
+
+- **Variant A — published object.** `nodes/<node>/alarms.json`, a bucket
+  object rewritten by the sweep.
+- **Variant B — replicated index.** `alarms.sqlite` per node, carried by
+  the litestream directory the node already replicates, read by other
+  nodes straight from the bucket. **This is the preferred variant** and
+  the one to explore first; it is what "leaning on litestream 0.5
+  multi-reader" refers to.
+
+The topology is the interesting part and is shared by both.
 
 ## Why this shape at all
 
@@ -168,3 +177,46 @@ interval, which is the strongest argument for it over variant A.
    discovery fails closed on macOS. Consistent with existing behaviour,
    but it means variant B cannot be developed against on a Mac without
    the same caveat that already governs hibernation.
+
+## Picking this up (handoff, 2026-07-26)
+
+For the agent taking this further. Read in this order:
+[litestream](../litestream.md) for the contract and the *verified*
+capabilities, [alarm-index-convergence](../alarm-index-convergence.md)
+for why this problem is the one that has not converged, and
+[wake-index-cell](wake-index-cell.md) for the v1 archaeology — that
+design was tried in 2025 and the failure modes are specific.
+
+**Do this first, before writing runtime code.** The house method now
+works and is worth using: p0f is faithful (the entry write happens on the
+sweep, not atomically with the arm), its gate exits non-zero on
+violations, and four sabotage features must each still produce a
+violation. Model variant B alongside the current design and compare
+*mechanism count and invariant count*. The claim to test is ~11 → ~5. If
+the prototype lands above eight, this problem has an irreducible floor
+and the right move is to stop shrinking it and go work the open findings
+in [audit-2026-07-25](../audit-2026-07-25.md) instead.
+
+**State of the ground you are building on.** The owner-death sweep and
+the activation-debt retry shipped 2026-07-26 (`ownership::dead_nodes`,
+`ownership::cells_owned_by`, `Ctx::owed_activations`) and are verified in
+both directions by `wake-e2e.sh` phase 5 on Linux. This design does not
+delete them — it demotes the sweep from the primary recovery path to the
+rebuild path. Two open worries against the current implementation are
+recorded in [alarms](../alarms.md): the sweep's burst cost at deploy
+scale is unmeasured, and `owed_activations` retries forever with no
+backoff. **Both are arguments for this design**, and both would be
+retired by it, so do not spend effort fixing them until this question is
+settled.
+
+**Things to confirm early, because they are load-bearing and cheap to
+check:** that a database can join and leave the watched directory at
+runtime (`register`/`start`/`stop`); the marginal idle cost of one more
+database per node (upstream #1210/#1171); and restore latency for a
+kilobyte-scale index. If any of those goes badly, variant A is the
+fallback and loses little.
+
+**What not to do:** do not patch the current per-cell entry design again.
+It has taken a new mechanism every time anyone has looked at it,
+including twice in one week. If a hole appears before this question is
+settled, that is evidence for the rewrite, not a reason to patch.

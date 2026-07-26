@@ -31,15 +31,29 @@ held as principles to test candidate designs against. These are OURS
    thing that decides ownership must not also own the process**
    ([[v1-failure-modes]] class 5) — the sans-IO core is what enforces this,
    and it is the discipline most easily lost.
-4. **The stateless tier is not our problem.** No static hosting, no Host-header
+4. **Delegate to a strong primitive; never re-implement one.** The whole
+   project premise is that the hard distributed problems belong to
+   somebody else: durability and replication are litestream's, ownership
+   arbitration is the bucket's compare-and-swap. **Where we lean on a
+   primitive, the design converges; where we maintain our own state
+   across failure boundaries, it does not.** That is measured, not
+   asserted — [[alarm-index-convergence]] scores ownership at 3
+   mechanisms unchanged for a week, durability at 1 (adopted, not
+   designed), and alarm discovery at ~11 and still growing, because it
+   is the only one hand-maintaining a derived index. ⇒ when a
+   subsystem's mechanism count grows under scrutiny instead of
+   shrinking, the bug is usually that it owns state some other component
+   could hold. Reach for [[litestream]] or the bucket before reaching for
+   a new protocol.
+5. **The stateless tier is not our problem.** No static hosting, no Host-header
    tenancy, no Workers clone. Client SDK from any existing app is the ingress
    story. Alarms stay in the runtime; workflows are a userland library on
    alarms.
-5. **Tiny runtime surface in-cell; rich SDK out-of-cell.** In-cell API: V8 +
+6. **Tiny runtime surface in-cell; rich SDK out-of-cell.** In-cell API: V8 +
    SQLite + fetch + timers/alarms (+ WS). No npm-compat promises in-cell. Agent
    "computers" (fs/bash/tools) are userland JS over SQLite
    ([[agent-tooling-signals]]).
-6. **Idle must cost ~zero — but idle is not where the money is.** The idle
+7. **Idle must cost ~zero — but idle is not where the money is.** The idle
    invariant: zero bucket operations per cell (MEASURED, p0/RESULTS.md,
    re-confirmed p0/REMEASURE-2026-07-24), plus O(1) per fleet per wake tick
    while hibernated alarms are pending ([[alarms]]); no cost term scales with
@@ -56,7 +70,7 @@ held as principles to test candidate designs against. These are OURS
    including time merely blocked on an LLM response, ~9× at conservative
    assumptions ([[do-cost-crossover]]). Idle-cheapness is table stakes;
    resident-cheapness is the wedge.
-7. **Single tenant: isolates for density, not security** (ry, 2026-07-22:
+8. **Single tenant: isolates for density, not security** (ry, 2026-07-22:
    "this is clearly a single tenant thing"). The operator and the tenant are
    the same party — cells run the operator's own code against the operator's
    own bucket. This deletes tenant-process/cgroup/seccomp, per-tenant quotas,
@@ -68,7 +82,7 @@ held as principles to test candidate designs against. These are OURS
    a layout.
    History: reversed 2026-07-22 from "Tenant = OS process + cgroup first"
    ([[isolate-multitenancy]]).
-8. **BYO-bucket portability is the product spine.** Any operator — a
+9. **BYO-bucket portability is the product spine.** Any operator — a
    self-hoster, a hosting partner, anyone — runs the same binary against the
    customer's bucket; leaving an operator = `docker run` elsewhere. The
    structural answer to DO's lock-in. If any deployment mode ever needs state
@@ -76,10 +90,10 @@ held as principles to test candidate designs against. These are OURS
    a different backend, but it cannot become a lease authority or change the
    durable cell format ([[hosted-coordination]]). There is no "our hosted vs
    self-hosted" split — we do not sell compute (#11, 2026-07-16).
-9. **Legible failure over promised perfection.** Inspectable LTX in your
+10. **Legible failure over promised perfection.** Inspectable LTX in your
    bucket + reproducible evidence from the private deterministic simulation
    corpus beats a status page.
-10. **Scope is a permanent commitment.** Litestream stayed lovable by saying no
+11. **Scope is a permanent commitment.** Litestream stayed lovable by saying no
     for years. Out of scope permanently: stateless compute, static hosting,
     autoscaling, service mesh. Deploy tooling is in scope (removed from the
     permanent-no list 2026-07-22): shipping code to cells is unavoidably ours,
@@ -90,7 +104,7 @@ held as principles to test candidate designs against. These are OURS
     scope (a DO class is an export of one — unavoidable), but the Workers
     _platform_ is not, and workerd already solves self-hosted Workers anyway
     ([[runtime-choice]]).
-11. **We do not sell compute — but holding STATE is fine** (ry + cofounder,
+12. **We do not sell compute — but holding STATE is fine** (ry + cofounder,
     2026-07-16, from Deploy experience: stolen cards, card testing,
     chargebacks, permanent fraud team). No self-serve compute tier, ever;
     managed state plane (CMCP: bucket + console) is acceptable — private
@@ -113,7 +127,7 @@ held as principles to test candidate designs against. These are OURS
     ([[alarms]]) — a bucket LIST any node can run; not a hosted component,
     not always-on for us, not a meter.
 
-12. **Concurrency is owned, never detached** (2026-07-23, from the async-op
+13. **Concurrency is owned, never detached** (2026-07-23, from the async-op
     layer + the asupersync read). Every spawned future belongs to a scope that
     outlives it and aborts it on close — no fire-and-forget, no obligation
     tracked by a side-channel counter that can desync from the tasks it counts.
@@ -126,7 +140,7 @@ held as principles to test candidate designs against. These are OURS
     effect — is idempotency made explicit, never a silently-dropped retry
     ([[async-op-hazards]], [[async-op-layer]]).
 
-13. **Exceptional semantics pay exceptional costs.** Cancellation and
+14. **Exceptional semantics pay exceptional costs.** Cancellation and
     streaming may require IDs, controllers, registries, bounded channels,
     wrappers, and owned tasks; buffered and unsignaled operations do not.
     Changes must keep those costs on the path that asks for them, preserve the
@@ -136,7 +150,7 @@ held as principles to test candidate designs against. These are OURS
     is how compatibility work remains additive instead of quietly taxing every
     request ([[async-op-layer]], [[workerd-tests]]).
 
-14. **Public engine, private falsification corpus.** The engine lives at
+15. **Public engine, private falsification corpus.** The engine lives at
     `cells/` inside this monorepo and is the independently buildable
     open-source (MIT) runtime; `denoland/cells` is frozen, its name reserved
     for the eventual snapshot-export public repo (export design in

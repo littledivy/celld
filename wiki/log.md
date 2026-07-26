@@ -4517,3 +4517,33 @@
   owner-death sweep survives as the rebuild path, demoted from primary
   recovery. Next: prototype in p0f alongside the current design and
   count mechanisms; above eight means the problem has a floor.
+- 2026-07-26 (Litestream contract + handoff) ry: "The idea of this whole
+  project is to lean on litestream as much as possible and avoid the
+  'hard problems'... it seems we should have a wiki page for litestream
+  itself and codify this design principle throughout our wiki." Done.
+  New design-principles #4, "Delegate to a strong primitive; never
+  re-implement one", stated with its evidence rather than as taste:
+  ownership 3 mechanisms unchanged for a week, durability 1 (adopted,
+  not designed), alarm discovery ~11 and growing — and discovery is the
+  only one hand-maintaining state litestream could hold. New
+  wiki/litestream.md is the durable CONTRACT (what we delegate, what we
+  keep and why, verified v0.5.15 capabilities, known defects);
+  litestream-05.md stays as the version research behind it. index.md now
+  opens with the premise. Naming settled for the candidate the next
+  agent will explore: designs/wake-index-per-node.md, variant A =
+  "published object" (nodes/<node>/alarms.json), variant B = "replicated
+  index" (alarms.sqlite on the litestream directory, read by other nodes
+  straight from the bucket) — variant B preferred, and it is what
+  "leaning on litestream 0.5 multi-reader" means. Also corrected an
+  over-pessimistic line in alarm-index-convergence.md: it claimed
+  litestream cannot help because it replicates one database, which is an
+  argument about the posing, not about litestream — per-node index DBs
+  make cross-database visibility exactly what litestream solves.
+  alarms.md now carries an "under active redesign" banner pointing at
+  both candidates, and wake-index-per-node.md has a handoff section:
+  read order, do-this-first (model in p0f, count mechanisms, ~11 -> ~5
+  is the claim, above 8 means stop), state of the shipped ground
+  (death sweep + owed_activations, verified both directions by
+  wake-e2e phase 5), the two open worries that are arguments FOR the
+  design and should not be fixed first, and what not to do (do not patch
+  the per-cell entry design again).
