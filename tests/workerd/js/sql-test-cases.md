@@ -87,8 +87,18 @@ Upstream:
 - [x] explicit async/sync `txn.rollback()` resolves with the callback value,
   unwinds nested writes, and preserves a critical error when SQLite has already
   destroyed the transaction.
-- [ ] remaining critical-error variants: commit-time failures, `SQLITE_IOERR`,
-  `SQLITE_NOMEM`, and `SQLITE_INTERRUPT` injection.
+- [x] injected critical-error variants on the live SQLite substrate:
+  `SQLITE_INTERRUPT` (a progress handler driving SQLite's real interrupt
+  machinery), `SQLITE_NOMEM` (a test-only scalar reporting failure through
+  SQLite's own OOM path, the same path a real allocator failure takes), and
+  `SQLITE_IOERR` (a wrapper VFS whose writes fail while armed, surfaced
+  mid-statement by a one-page cache spill exactly like Workerd's IOERR test).
+  Each poisons the actor once SQLite destroys the transaction, fails the
+  enclosing event with the original error, blocks later SQL, and resets on
+  reopen. A write fault armed before COMMIT exercises the commit-time
+  failure: the commit itself fails with `SQLITE_IOERR`, poisons through the
+  transaction-control path, and reopening shows only pre-transaction rows.
+  Every fault seam is compiled only into the private-tests build.
 - [x] request bodies are real `ReadableStream` instances and can pipe through
   `TextDecoderStream` into `ingest()` in bounded 64 KiB JS chunks; the runtime
   test forces a four-byte UTF-8 character across a chunk boundary.

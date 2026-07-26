@@ -340,7 +340,19 @@ fn without_sql_authorizer_mut<T>(
 
 /// Open (or replace) the connection for `scope`'s db file.
 pub fn open(scope: &str, path: &str) -> anyhow::Result<()> {
-    let c = Connection::open(path)?;
+    finish_open(scope, Connection::open(path)?)
+}
+
+/// Open `scope` through the fault-injection VFS so tests can fail its writes.
+#[cfg(all(test, feature = "private-tests"))]
+pub fn open_with_fault_vfs_for_test(
+    scope: &str,
+    path: &str,
+) -> anyhow::Result<()> {
+    finish_open(scope, crate::fault::open_database(path)?)
+}
+
+fn finish_open(scope: &str, c: Connection) -> anyhow::Result<()> {
     schema(&c)?;
     // Match Workerd's SQLite security budgets. Applying native connection
     // limits once here avoids request-path parsing and keeps rejected queries
@@ -1193,9 +1205,26 @@ pub fn transaction_control(
                 }
                 _ => return Err("invalid storage transaction action".to_string()),
             };
-            connection
-                .execute_batch(&query)
-                .map_err(|error| error.to_string())
+            connection.execute_batch(&query).map_err(|error| {
+                // A critical failure while committing or rolling back can make
+                // SQLite destroy the whole transaction; classify it so the
+                // actor poisons exactly like a mid-statement critical error.
+                if action != "start" {
+                    if let rusqlite::Error::SqliteFailure(failure, _) = &error {
+                        // SAFETY: the handle belongs to this live connection.
+                        let database = unsafe { connection.handle() };
+                        return sqlite_operation_failure(
+                            scope,
+                            database,
+                            true,
+                            failure.extended_code,
+                            "control storage transaction",
+                        )
+                        .to_string();
+                    }
+                }
+                error.to_string()
+            })
         })
     })
     .unwrap_or_else(|| Err(format!("no db for {scope}")));
@@ -1228,6 +1257,102 @@ pub fn set_max_page_count_for_test(scope: &str, pages: u32) -> anyhow::Result<()
                 .pragma_update(None, "max_page_count", pages)
                 .map_err(Into::into)
         })
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+}
+
+/// Arm or clear the thread-local write fault of the test VFS. Only databases
+/// opened by `open_with_fault_vfs_for_test` are affected.
+#[cfg(all(test, feature = "private-tests"))]
+pub fn set_write_fault_for_test(enabled: bool) {
+    crate::fault::set_write_fault(enabled);
+}
+
+/// Shrink the page cache so a large write spills to disk mid-statement, the
+/// same trick Workerd's SQLITE_IOERR test uses.
+#[cfg(all(test, feature = "private-tests"))]
+pub fn set_cache_size_for_test(scope: &str, pages: i32) -> anyhow::Result<()> {
+    with(scope, |connection| {
+        without_sql_authorizer(connection, || {
+            connection
+                .pragma_update(None, "cache_size", pages)
+                .map_err(Into::into)
+        })
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+}
+
+/// Interrupt the next statement on `scope` through SQLite's real interrupt
+/// machinery: a progress handler that aborts on its first callback.
+#[cfg(all(test, feature = "private-tests"))]
+pub fn set_interrupt_fault_for_test(
+    scope: &str,
+    enabled: bool,
+) -> anyhow::Result<()> {
+    unsafe extern "C" fn interrupt(
+        _: *mut std::ffi::c_void,
+    ) -> std::ffi::c_int {
+        1
+    }
+    with(scope, |connection| {
+        // SAFETY: the handle belongs to this live connection.
+        unsafe {
+            let database = connection.handle();
+            if enabled {
+                rusqlite::ffi::sqlite3_progress_handler(
+                    database,
+                    1,
+                    Some(interrupt),
+                    std::ptr::null_mut(),
+                );
+            } else {
+                rusqlite::ffi::sqlite3_progress_handler(
+                    database,
+                    0,
+                    None,
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+}
+
+/// Register `cells_nomem_for_test()`, a scalar that reports allocation
+/// failure through SQLite's own OOM path (`sqlite3_result_error_nomem`), so a
+/// statement fails with SQLITE_NOMEM exactly as a real allocator failure
+/// would.
+#[cfg(all(test, feature = "private-tests"))]
+pub fn register_nomem_function_for_test(scope: &str) -> anyhow::Result<()> {
+    unsafe extern "C" fn nomem(
+        context: *mut rusqlite::ffi::sqlite3_context,
+        _argc: std::ffi::c_int,
+        _argv: *mut *mut rusqlite::ffi::sqlite3_value,
+    ) {
+        rusqlite::ffi::sqlite3_result_error_nomem(context);
+    }
+    with(scope, |connection| {
+        // SAFETY: the handle belongs to this live connection; the function is
+        // stateless.
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_create_function_v2(
+                connection.handle(),
+                c"cells_nomem_for_test".as_ptr(),
+                0,
+                rusqlite::ffi::SQLITE_UTF8,
+                std::ptr::null_mut(),
+                Some(nomem),
+                None,
+                None,
+                None,
+            )
+        };
+        anyhow::ensure!(
+            rc == rusqlite::ffi::SQLITE_OK,
+            "create nomem function: {rc}",
+        );
+        Ok(())
     })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }

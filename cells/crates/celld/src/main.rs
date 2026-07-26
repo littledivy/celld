@@ -15,6 +15,8 @@ mod replication;
 mod control_plane;
 mod startup;
 mod wake;
+#[cfg(all(test, feature = "private-tests"))]
+mod fault;
 
 use anyhow::Context;
 use aws_sdk_s3::error::SdkError;

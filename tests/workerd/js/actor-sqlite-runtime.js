@@ -1997,6 +1997,154 @@ export class RuntimeStorageDO {
     ).toArray().map((row) => row.id);
   }
 
+  // Shared body for the injected statement-time critical errors: run a
+  // transaction whose second write fails via `failingExec`, assert the error
+  // matches, is cached, and blocks the commit. Mirrors Workerd's SQLITE_FULL
+  // shape for the other auto-rollback codes.
+  _exerciseInjectedCriticalError(table, expected, failingExec) {
+    const storage = this.ctx.storage;
+    const sql = storage.sql;
+    sql.exec(`CREATE TABLE ${table}(id INTEGER, value TEXT)`);
+    sql.exec(`INSERT INTO ${table} VALUES (1, 'committed')`);
+
+    let injectedError = "";
+    let subsequentError = "";
+    let transactionError = "";
+    try {
+      storage.transactionSync(() => {
+        sql.exec(`INSERT INTO ${table} VALUES (2, 'rolled back')`);
+        try {
+          failingExec();
+        } catch (error) {
+          injectedError = error.message;
+        }
+        try {
+          sql.exec(`INSERT INTO ${table} VALUES (4, 'must fail')`);
+        } catch (error) {
+          subsequentError = error.message;
+        }
+      });
+    } catch (error) {
+      transactionError = error.message;
+    }
+    if (!injectedError.includes(expected))
+      throw new Error(`"${expected}" was not observed: ${injectedError}`);
+    if (subsequentError !== injectedError)
+      throw new Error("critical SQL error was not cached");
+    if (!transactionError.includes("earlier SQL critical error"))
+      throw new Error("critical SQL transaction unexpectedly committed");
+    return "caught";
+  }
+
+  exerciseSqlCriticalInterrupt() {
+    const sql = this.ctx.storage.sql;
+    return this._exerciseInjectedCriticalError(
+      "sql_critical_interrupt",
+      "interrupted",
+      () => {
+        sql.setInterruptFaultForTest(true);
+        try {
+          sql.exec("INSERT INTO sql_critical_interrupt VALUES (3, 'lost')");
+        } finally {
+          sql.setInterruptFaultForTest(false);
+        }
+      },
+    );
+  }
+
+  sqlCriticalInterruptIds() {
+    return this.ctx.storage.sql.exec(
+      "SELECT id FROM sql_critical_interrupt ORDER BY id",
+    ).toArray().map((row) => row.id);
+  }
+
+  exerciseSqlCriticalNomem() {
+    const sql = this.ctx.storage.sql;
+    sql.registerNomemFunctionForTest();
+    return this._exerciseInjectedCriticalError(
+      "sql_critical_nomem",
+      "out of memory",
+      () => {
+        sql.exec(
+          "INSERT INTO sql_critical_nomem VALUES (3, cells_nomem_for_test())",
+        );
+      },
+    );
+  }
+
+  sqlCriticalNomemIds() {
+    return this.ctx.storage.sql.exec(
+      "SELECT id FROM sql_critical_nomem ORDER BY id",
+    ).toArray().map((row) => row.id);
+  }
+
+  exerciseSqlCriticalIoerr() {
+    const sql = this.ctx.storage.sql;
+    // A one-page cache forces the large write to spill to disk mid-statement,
+    // the same trick Workerd's SQLITE_IOERR test uses.
+    sql.setCacheSizeForTest(1);
+    return this._exerciseInjectedCriticalError(
+      "sql_critical_ioerr",
+      "disk I/O error",
+      () => {
+        sql.setWriteFaultForTest(true);
+        try {
+          sql.exec(
+            "INSERT INTO sql_critical_ioerr VALUES (3, ?)",
+            "x".repeat(1000000),
+          );
+        } finally {
+          sql.setWriteFaultForTest(false);
+        }
+      },
+    );
+  }
+
+  sqlCriticalIoerrIds() {
+    return this.ctx.storage.sql.exec(
+      "SELECT id FROM sql_critical_ioerr ORDER BY id",
+    ).toArray().map((row) => row.id);
+  }
+
+  exerciseSqlCommitIoerr() {
+    const storage = this.ctx.storage;
+    const sql = storage.sql;
+    sql.exec("CREATE TABLE sql_commit_ioerr(id INTEGER, value TEXT)");
+    sql.exec("INSERT INTO sql_commit_ioerr VALUES (1, 'committed')");
+
+    let transactionError = "";
+    try {
+      storage.transactionSync(() => {
+        sql.exec("INSERT INTO sql_commit_ioerr VALUES (2, 'lost at commit')");
+        // The write stays in the default page cache until COMMIT flushes it,
+        // so the armed fault fires at commit time, not during the statement.
+        sql.setWriteFaultForTest(true);
+      });
+    } catch (error) {
+      transactionError = error.message;
+    } finally {
+      sql.setWriteFaultForTest(false);
+    }
+    let subsequentError = "";
+    try {
+      sql.exec("INSERT INTO sql_commit_ioerr VALUES (3, 'after break')");
+    } catch (error) {
+      subsequentError = error.message;
+    }
+    if (!transactionError.includes("disk I/O error"))
+      throw new Error("commit-time SQLITE_IOERR was not observed: " +
+        transactionError);
+    if (!subsequentError.includes("disk I/O error"))
+      throw new Error("commit failure did not poison the actor");
+    return "caught";
+  }
+
+  sqlCommitIoerrIds() {
+    return this.ctx.storage.sql.exec(
+      "SELECT id FROM sql_commit_ioerr ORDER BY id",
+    ).toArray().map((row) => row.id);
+  }
+
   exerciseSqlStatementCache() {
     const sql = this.ctx.storage.sql;
     const cacheState = (query) => {

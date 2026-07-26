@@ -4547,3 +4547,30 @@
   wake-e2e phase 5), the two open worries that are arguments FOR the
   design and should not be fixed first, and what not to do (do not patch
   the per-cell entry design again).
+- 2026-07-26 (injected SQLite critical errors land) agent: closes the
+  last open piece of the sql-test entry — injected IOERR/NOMEM/INTERRUPT
+  and commit-time failures. Three test-only seams, every one behind
+  `#[cfg(all(test, feature = "private-tests"))]` so production builds
+  compile none of it and the SQL hot path gains no branch: (1) a wrapper
+  VFS (`fault.rs`) that delegates to the default VFS but fails xWrite
+  with SQLITE_IOERR while a thread-local flag is armed — databases opt
+  in via `open_with_fault_vfs_for_test`, other tests and other threads
+  are untouched; (2) `cells_nomem_for_test()`, a scalar registered on
+  demand that reports failure through `sqlite3_result_error_nomem`,
+  SQLite's genuine OOM flag path; (3) a progress handler that aborts on
+  its first callback, driving SQLite's real interrupt machinery. All
+  three reach the same VDBE special-error auto-rollback that SQLITE_FULL
+  does, so the existing poisoning contract (fail the enclosing event
+  with the original error, block later SQL, reset only on reopen) is
+  asserted for each. One production change, error-path only:
+  `transaction_control` now classifies a critical failure of
+  COMMIT/ROLLBACK itself (a write fault at commit time destroys the
+  transaction and must poison like a mid-statement critical error) —
+  previously commit failures were stringified without classification.
+  Statement-time IOERR mirrors upstream's trick: `cache_size=1` forces
+  the 1 MB insert to spill mid-statement. Four new driver tests in
+  actor_sqlite_runtime.rs share one assertion body: event rejects with
+  the canonical message ("interrupted", "out of memory", "disk I/O
+  error"), reopen shows only the committed row. Ledgered in
+  sql-test-cases.md; wiki entry rescoped to bookmarks/sessions +
+  instrumentation, residual complex-query coverage, ingress streaming.

@@ -2279,6 +2279,12 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
             op_test_set_heap_limit_excessively_exceeded,
         "__sql_set_max_page_count_for_test" =>
             op_sql_set_max_page_count_for_test,
+        "__sql_set_write_fault_for_test" => op_sql_set_write_fault_for_test,
+        "__sql_set_cache_size_for_test" => op_sql_set_cache_size_for_test,
+        "__sql_set_interrupt_fault_for_test" =>
+            op_sql_set_interrupt_fault_for_test,
+        "__sql_register_nomem_function_for_test" =>
+            op_sql_register_nomem_function_for_test,
     }
 }
 
@@ -4303,6 +4309,52 @@ fn op_sql_set_max_page_count_for_test(
         throw_storage_error(scope, "sql.setMaxPageCountForTest", error);
     }
 }
+#[cfg(all(test, feature = "private-tests"))]
+fn op_sql_set_write_fault_for_test(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    storage::set_write_fault_for_test(args.get(0).boolean_value(scope));
+}
+#[cfg(all(test, feature = "private-tests"))]
+fn op_sql_set_cache_size_for_test(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let pages = args.get(1).int32_value(scope).unwrap_or(0);
+    touch(&cell);
+    if let Err(error) = storage::set_cache_size_for_test(&cell, pages) {
+        throw_storage_error(scope, "sql.setCacheSizeForTest", error);
+    }
+}
+#[cfg(all(test, feature = "private-tests"))]
+fn op_sql_set_interrupt_fault_for_test(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let enabled = args.get(1).boolean_value(scope);
+    touch(&cell);
+    if let Err(error) = storage::set_interrupt_fault_for_test(&cell, enabled) {
+        throw_storage_error(scope, "sql.setInterruptFaultForTest", error);
+    }
+}
+#[cfg(all(test, feature = "private-tests"))]
+fn op_sql_register_nomem_function_for_test(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    touch(&cell);
+    if let Err(error) = storage::register_nomem_function_for_test(&cell) {
+        throw_storage_error(scope, "sql.registerNomemFunctionForTest", error);
+    }
+}
 fn op_storage_transaction_control(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -5689,6 +5741,28 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           if (typeof __sql_set_max_page_count_for_test !== "function")
             throw new Error("setMaxPageCountForTest is only available in tests");
           __sql_set_max_page_count_for_test(this._scope, Number(pages));
+        }
+        setWriteFaultForTest(enabled) {
+          if (typeof __sql_set_write_fault_for_test !== "function")
+            throw new Error("setWriteFaultForTest is only available in tests");
+          __sql_set_write_fault_for_test(!!enabled);
+        }
+        setCacheSizeForTest(pages) {
+          if (typeof __sql_set_cache_size_for_test !== "function")
+            throw new Error("setCacheSizeForTest is only available in tests");
+          __sql_set_cache_size_for_test(this._scope, Number(pages));
+        }
+        setInterruptFaultForTest(enabled) {
+          if (typeof __sql_set_interrupt_fault_for_test !== "function")
+            throw new Error(
+              "setInterruptFaultForTest is only available in tests");
+          __sql_set_interrupt_fault_for_test(this._scope, !!enabled);
+        }
+        registerNomemFunctionForTest() {
+          if (typeof __sql_register_nomem_function_for_test !== "function")
+            throw new Error(
+              "registerNomemFunctionForTest is only available in tests");
+          __sql_register_nomem_function_for_test(this._scope);
         }
       }
       function __readStoredValue(scope, key, read) {

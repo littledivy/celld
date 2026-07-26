@@ -314,8 +314,16 @@ small companion/tail modules used exclusively by that suite.
   and reopening the database clears the poison after the rollback is verified.
   Explicit async/sync `txn.rollback()` also unwinds nested writes while
   preserving callback return values, and a manual rollback after an automatic
-  critical rollback preserves the original failure. Injected
-  `IOERR`/`NOMEM`/`INTERRUPT` and commit-time failure cases remain. Every
+  critical rollback preserves the original failure. Injected `SQLITE_IOERR`
+  (a test-only wrapper VFS failing writes, mid-statement via cache spill and
+  at COMMIT time), `SQLITE_NOMEM` (SQLite's own OOM-report path), and
+  `SQLITE_INTERRUPT` (a progress handler driving the real interrupt
+  machinery) now follow the same contract: poison once SQLite destroys the
+  transaction, fail the enclosing event with the original error, reset on
+  reopen; commit-time failures poison through the transaction-control path.
+  All fault seams compile only into the private-tests build. Remaining:
+  bookmarks/sessions and I/O instrumentation, residual complex-query
+  coverage, and end-to-end ingress streaming (above). Every
   Workerd SQLite security budget is now installed through `sqlite3_limit()`
   once per connection, including caps on SQL/value length, columns,
   expressions, VDBE ops, function arguments, LIKE patterns, variables, trigger

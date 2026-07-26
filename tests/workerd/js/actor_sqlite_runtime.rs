@@ -133,12 +133,29 @@ impl TestDatabase {
     }
 
     fn for_scope(scope: String) -> Self {
+        Self::open_with(scope, storage::open)
+    }
+
+    /// Like `new()`, but the connection routes through the fault-injection
+    /// VFS so `sql.setWriteFaultForTest()` can fail its writes.
+    fn with_fault_vfs() -> Self {
+        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+        Self::open_with(
+            format!("RuntimeStorageDO:{sequence}"),
+            storage::open_with_fault_vfs_for_test,
+        )
+    }
+
+    fn open_with(
+        scope: String,
+        open: fn(&str, &str) -> anyhow::Result<()>,
+    ) -> Self {
         let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
             "cells-workerd-js-storage-{}-{sequence}.sqlite",
             std::process::id(),
         ));
-        storage::open(&scope, path.to_str().expect("temporary path is UTF-8"))
+        open(&scope, path.to_str().expect("temporary path is UTF-8"))
             .expect("open test database");
         Self { scope, path }
     }
@@ -1522,6 +1539,75 @@ fn workerd_async_manual_rollback_preserves_critical_sql_error() {
     assert_eq!(
         rpc(&mut recovered, &database.scope, "sqlCriticalAsyncIds"),
         json!([1]),
+    );
+}
+
+/// Shared driver for the injected critical-error cases: the exercise RPC must
+/// fail the enclosing event with the canonical SQLite message even though the
+/// fixture catches every JS error, and reopening the database must clear the
+/// poison after the rollback left only the committed row.
+fn assert_injected_critical_error(
+    database: TestDatabase,
+    exercise: &str,
+    ids: &str,
+    expected: &str,
+) {
+    let mut worker = test_worker(&database.scope, false);
+    let (_sender, receiver) = std::sync::mpsc::channel();
+    let error = worker
+        .dispatch_rpc(&database.scope, exercise, "[]", &receiver)
+        .expect_err("critical SQL error breaks the event");
+    storage::set_write_fault_for_test(false);
+    assert!(error.to_string().contains(expected), "{error:#}");
+
+    drop(worker);
+    storage::close(&database.scope);
+    storage::open(
+        &database.scope,
+        database.path.to_str().expect("temporary path is UTF-8"),
+    )
+    .expect("reopen database after injected critical error");
+    let mut recovered = test_worker(&database.scope, false);
+    assert_eq!(rpc(&mut recovered, &database.scope, ids), json!([1]));
+}
+
+#[test]
+fn workerd_sqlite_interrupt_poisons_and_resets_on_reopen() {
+    assert_injected_critical_error(
+        TestDatabase::new(),
+        "exerciseSqlCriticalInterrupt",
+        "sqlCriticalInterruptIds",
+        "interrupted",
+    );
+}
+
+#[test]
+fn workerd_sqlite_nomem_poisons_and_resets_on_reopen() {
+    assert_injected_critical_error(
+        TestDatabase::new(),
+        "exerciseSqlCriticalNomem",
+        "sqlCriticalNomemIds",
+        "out of memory",
+    );
+}
+
+#[test]
+fn workerd_sqlite_ioerr_poisons_and_resets_on_reopen() {
+    assert_injected_critical_error(
+        TestDatabase::with_fault_vfs(),
+        "exerciseSqlCriticalIoerr",
+        "sqlCriticalIoerrIds",
+        "disk I/O error",
+    );
+}
+
+#[test]
+fn workerd_sqlite_commit_time_ioerr_poisons_and_resets_on_reopen() {
+    assert_injected_critical_error(
+        TestDatabase::with_fault_vfs(),
+        "exerciseSqlCommitIoerr",
+        "sqlCommitIoerrIds",
+        "disk I/O error",
     );
 }
 
