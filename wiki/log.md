@@ -3565,3 +3565,36 @@
   cache_option_enabled, which Cells does not implement — explicit
   skip. Ledgers: http-cases.md, streams-cases.md (streams-test
   section), blob-cases.md.
+- 2026-07-25 (stream + iterable Request/Response bodies) ry: close the
+  fetchGen TODO and the "ReadableStream request bodies stringified"
+  cluster. new Request(url, {body: rs}) held the stream as
+  "[object ReadableStream]" bytes; now it holds the stream itself:
+  .body exposes it, text()/json()/arrayBuffer()/blob()/formData()
+  drain it once and cache, clone() tees, and building a Request from a
+  stream-bodied Request adopts the stream and disturbs the prior per
+  spec. Workerd's gen bodies with its exact precedence: async
+  iterables always stream (even with a custom toString), arrays and
+  sync iterables of buffers/views concatenate eagerly, and a custom
+  toString/@@toPrimitive otherwise still stringifies (boxed String,
+  URLSearchParams). Forwarding: the same-isolate service-binding path
+  passes the stream through and stamps what the HTTP layer would —
+  Content-Length when the stream declares a length (FixedLengthStream,
+  Workerd's expectedLength extension on ReadableStream sources and
+  TransformStream transformers, now captured as _expectedLength),
+  Transfer-Encoding: chunked otherwise; cross-isolate seams (svc call,
+  DO stub, outbound fetch) drain first since their wire is
+  materialized. Plus env.SERVICE.scheduled() for same-script bindings
+  (ctrl.scheduledTime/cron/noRetry, {outcome, noRetry}) via a
+  selfScheduled stash next to selfFetch. Suites: fetch-test green
+  (fetchGen), streams-test 41/52 (rs, ts, rsRequest, tsRequest,
+  readAllTextRequest{Small,Big}), http-test 2/3 (__defaultSuite);
+  request-clone-test now passes for the right reason (real tee'd
+  bytes, not matching stringifications). Hot paths audited: body
+  classification starts with one typeof test, so string bodies now
+  skip the ReadableStream/Blob instanceof they used to pay;
+  buffer/view bodies add two cheap checks; forwarding seams add one
+  _bodyBytes === null compare. Isolate load 4298us median, inside the
+  4200-4600us band. Remaining streams-test failures are the native
+  IdentityTransformStream and cancelled-Response-body clusters, 11
+  groups, honestly ledgered. Ledgers: streams-cases.md, http-cases.md,
+  workerd-tests.md.

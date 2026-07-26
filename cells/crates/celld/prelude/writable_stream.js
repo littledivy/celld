@@ -616,6 +616,12 @@ class TransformStream {
       highWaterMark: readableStrategy?.highWaterMark ?? 0,
       size: readableStrategy?.size,
     });
+    // Workerd extension: expectedLength on the
+    // transformer feeds Content-Length when the
+    // readable becomes a fetch body.
+    if (transformer.expectedLength !== undefined)
+      this.readable._expectedLength =
+        Number(transformer.expectedLength);
     // Track the first controller.error() so that
     // transformer.flush()'s side effect can be replayed
     // on writer.close() (rsc's error state is private).

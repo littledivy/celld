@@ -497,8 +497,6 @@ Runtime gaps these ports found, in rough value order:
   `TextDecoder('utf-8')` dominates.
 - [ ] **`URLPattern`** — 3 `url-test` groups; a standalone interface, not a
   gap in `URL`.
-- [ ] **Iterable request/response bodies** — `Response`/`Request` from async
-  iterables, sync iterables, arrays of views, boxed strings (`fetchGen`).
 - [ ] **Structured-clone RPC marshalling** — arguments and returns cross as
   JSON, so `undefined` becomes `null` and `Date`/`Map`/`Set`/`BigInt`/typed
   arrays do not survive. Affects Durable Object RPC and now
@@ -509,6 +507,23 @@ Runtime gaps these ports found, in rough value order:
 
 Landed since this list was written:
 
+- [x] **Stream and iterable request/response bodies** — `new Request(url,
+  { body: rs })` holds the stream (was stringified to
+  `[object ReadableStream]`): `.body` exposes it, consumers drain it,
+  `clone()` tees it, and a same-isolate service-binding subrequest passes
+  it through with the length headers the HTTP layer would stamp
+  (`Content-Length` from `FixedLengthStream` or Workerd's
+  `expectedLength` source/transformer extension, otherwise
+  `Transfer-Encoding: chunked`). Workerd's "gen" bodies too: async
+  iterables stream, arrays/sync iterables of views concatenate, custom
+  `toString`/`@@toPrimitive` still stringifies. Plus
+  `env.SERVICE.scheduled()` for same-script bindings. Fixes `fetchGen`
+  (fetch-test is green), 6 `streams-test` groups (`rs`, `ts`,
+  `rsRequest`, `tsRequest`, `readAllTextRequest{Small,Big}`; 41/52 now)
+  and http-test's `__defaultSuite` (2/3). String/bytes construction got
+  cheaper, not slower — classification starts with one `typeof` test —
+  and isolate load measured 4298 us median, inside the historical
+  4200-4600 us band ([[streams-cases]], [[http-cases]]).
 - [x] **Default-stream details** — the final 6 `streams-js-test` groups;
   streams-js is 59/59. `values(options)` (same function object as
   `@@asyncIterator`, `preventCancel` honored), TypeError on an invalid
@@ -609,26 +624,27 @@ than skipped, and the harness fails if one starts passing.
   self-binding: `Request`/`Response` had no `blob()`, and a `Blob` body was
   stringified instead of contributing its bytes and its `Content-Type`. See
   [`../tests/workerd/js/blob-cases.md`](../tests/workerd/js/blob-cases.md).
-- [x] `streams-test.js` — 52 groups, 35 passing, via the `subrequest`
+- [x] `streams-test.js` — 52 groups, 41 passing, via the `subrequest`
   self-binding. Fixed Workerd's exact reader/writer release messages,
-  queued-write rejection on `writer.releaseLock()`, and `FixedLengthStream`
-  length coercion. The 17 known failures are three clusters: stringified
-  `ReadableStream` request bodies (which also blocks the Content-Length
-  groups), `IdentityTransformStream` built on the standard `TransformStream`
+  queued-write rejection on `writer.releaseLock()`, `FixedLengthStream`
+  length coercion, and (later) real `ReadableStream` request bodies with
+  their Content-Length groups. The 11 known failures are two clusters:
+  `IdentityTransformStream` built on the standard `TransformStream`
   instead of a native one-pending-read byte stream (no BYOB/`readAtLeast`),
   and `Response` consumers ignoring a cancelled body stream. See
   [`../tests/workerd/js/streams-cases.md`](../tests/workerd/js/streams-cases.md).
-- [x] `http-test.js` — 3 groups, 1 passing, via the `SERVICE` self-binding
+- [x] `http-test.js` — 3 groups, 2 passing, via the `SERVICE` self-binding
   plus a `CACHE_ENABLED` json binding. Found and fixed `Request` silently
-  accepting the `cache` init field (Workerd's cache-disabled path throws).
-  The other two groups need stream request bodies with a computed
-  `Content-Length`, `scheduled()` on service bindings, and Workerd's exact
+  accepting the `cache` init field (Workerd's cache-disabled path throws);
+  `__defaultSuite` came later with stream request bodies and
+  `env.SERVICE.scheduled()`. The `test` group needs Workerd's exact
   `util.inspect` rendering of platform objects. The upstream's second,
   `cache_option_enabled` service configuration is an explicit skip. See
   [`../tests/workerd/js/http-cases.md`](../tests/workerd/js/http-cases.md).
-- [x] `fetch-test` — missing `globalThis.Cloudflare.compatibilityFlags` and
-  unvalidated HTTP methods. `transform-streams-test` and `streams-js-test` are
-  ported with their gaps recorded. See
+- [x] `fetch-test` — all groups pass. Found missing
+  `globalThis.Cloudflare.compatibilityFlags`, unvalidated HTTP methods,
+  and stringified iterable bodies (`fetchGen`). `transform-streams-test`
+  and `streams-js-test` are ported and green. See
   [`../tests/workerd/js/streams-cases.md`](../tests/workerd/js/streams-cases.md).
 - [x] `compression-streams-test.js` — 24 groups, 23 passing, including the
   four that fetch compressed fixtures through a same-script `SERVICE`

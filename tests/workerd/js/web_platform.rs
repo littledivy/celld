@@ -55,13 +55,19 @@ export class SuiteDO {
   }
 }
 // A suite's own default export (hoisted to __defaultSuite) may be a fetch
-// handler its service bindings target; delegate so those bindings work.
+// or scheduled handler its service bindings target; delegate so those
+// bindings work.
 export default {
   fetch(request, env, ctx) {
     const suite = __selfExports.__defaultSuite;
     if (suite && typeof suite.fetch === "function")
       return suite.fetch(request, env, ctx);
     return new Response("ok");
+  },
+  scheduled(ctrl, env, ctx) {
+    const suite = __selfExports.__defaultSuite;
+    if (suite && typeof suite.scheduled === "function")
+      return suite.scheduled(ctrl, env, ctx);
   },
 };
 "#;
@@ -602,9 +608,7 @@ const BLOB_KNOWN_FAILURES: &[&str] = &[];
 #[test]
 fn workerd_fetch_suite_runs_through_raw_v8() {
     let results = run_suite(include_str!("fetch-test.js"));
-    // `fetchGen` needs Request/Response bodies built from (async) iterables,
-    // arrays of views and boxed strings; Cells stringifies them today.
-    check_suite(&results, &["fetchGen"]);
+    check_suite(&results, &[]);
 }
 
 #[test]
@@ -697,10 +701,8 @@ fn workerd_streams_suite_runs_through_raw_v8() {
     check_suite(&results, STREAMS_KNOWN_FAILURES);
 }
 
-/// 52 groups, 35 passing. Diagnoses in `streams-cases.md` (the
-/// streams-test.js section). Clusters: Request bodies built from a
-/// ReadableStream are stringified (also blocks the Content-Length groups,
-/// whose handler-side assertion never sees real bytes);
+/// 52 groups, 41 passing. Diagnoses in `streams-cases.md` (the
+/// streams-test.js section). Two clusters remain:
 /// `IdentityTransformStream` is built on the standard `TransformStream`
 /// rather than a native one-pending-read byte stream (no BYOB reader, no
 /// readAtLeast, spec-queued concurrent reads, no reader-release closed
@@ -717,14 +719,8 @@ const STREAMS_KNOWN_FAILURES: &[&str] = &[
     "closedPromiseUnderLockRelease",
     "concurrentReadsRejected",
     "finalReadOnInternalStreamReturnsBuffer",
-    "readAllTextRequestBig",
-    "readAllTextRequestSmall",
     "readAtLeastByobReader",
     "readableStreamByobReaderConstructor",
-    "rs",
-    "rsRequest",
-    "ts",
-    "tsRequest",
 ];
 
 #[test]
@@ -748,12 +744,9 @@ fn workerd_http_suite_runs_through_raw_v8() {
     check_suite(&results, HTTP_KNOWN_FAILURES);
 }
 
-/// 3 groups, 1 passing (`cacheMode`, after implementing Workerd's
-/// cache-disabled Request validation). `__defaultSuite` needs stream
-/// Request bodies with a computed Content-Length plus `scheduled()` on a
-/// service binding; `test` needs Workerd's exact `util.inspect` output for
-/// platform objects. See `http-cases.md`.
-const HTTP_KNOWN_FAILURES: &[&str] = &["__defaultSuite", "test"];
+/// 3 groups, 2 passing. `test` needs Workerd's exact `util.inspect`
+/// output for platform objects. See `http-cases.md`.
+const HTTP_KNOWN_FAILURES: &[&str] = &["test"];
 
 #[test]
 fn workerd_streams_js_suite_runs_through_raw_v8() {

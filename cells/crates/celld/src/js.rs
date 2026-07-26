@@ -1496,6 +1496,17 @@ impl Worker {
                 {
                     let key = v8::String::new(scope, "selfFetch").unwrap();
                     cell.set(scope, key.into(), f.into());
+                    // Optional scheduled handler, reached by a self-targeted
+                    // service binding's scheduled().
+                    let sk = v8::String::new(scope, "scheduled").unwrap();
+                    if let Some(handler) = default.get(scope, sk.into()) {
+                        if handler.is_function() {
+                            let key_ =
+                                v8::String::new(scope, "selfScheduled")
+                                    .unwrap();
+                            cell.set(scope, key_.into(), handler);
+                        }
+                    }
                 }
             }
             (v8::Global::new(scope, context), v8::Global::new(scope, f))
@@ -4417,6 +4428,83 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           return new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
         return new TextEncoder().encode(String(body));
       }
+      function __chunkBytes(chunk) {
+        if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+        if (ArrayBuffer.isView(chunk))
+          return new Uint8Array(
+            chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        throw new TypeError(
+          "Iterable bodies must produce ArrayBuffer or " +
+          "ArrayBufferView chunks");
+      }
+      // Workerd's "gen" bodies: async iterables become a body stream;
+      // sync iterables of buffers/views concatenate eagerly. Called only
+      // for object bodies that are not streams or Blobs — an object with
+      // a custom toString/@@toPrimitive stringifies instead, unless it is
+      // an array or async-iterable (Workerd's precedence). Returns null
+      // for the string-coercion path.
+      function __iterableBody(body) {
+        if (body instanceof ArrayBuffer || ArrayBuffer.isView(body))
+          return null;
+        const asyncIter = body[Symbol.asyncIterator];
+        if (typeof asyncIter === "function") {
+          const iterator = asyncIter.call(body);
+          return new ReadableStream({
+            async pull(controller) {
+              const result = await iterator.next();
+              if (result.done) { controller.close(); return; }
+              controller.enqueue(__chunkBytes(result.value));
+            },
+            cancel(reason) {
+              if (typeof iterator.return === "function")
+                iterator.return(reason);
+            },
+          }, { highWaterMark: 0 });
+        }
+        if (!Array.isArray(body) &&
+            (body.toString !== Object.prototype.toString ||
+             body[Symbol.toPrimitive] !== undefined))
+          return null;
+        if (typeof body[Symbol.iterator] !== "function") return null;
+        const chunks = [];
+        let length = 0;
+        for (const chunk of body) {
+          if (!(chunk instanceof ArrayBuffer) && !ArrayBuffer.isView(chunk))
+            return null;
+          const view = __chunkBytes(chunk);
+          chunks.push(view);
+          length += view.byteLength;
+        }
+        const bytes = new Uint8Array(length);
+        let offset = 0;
+        for (const view of chunks) {
+          bytes.set(view, offset);
+          offset += view.byteLength;
+        }
+        return bytes;
+      }
+      // Drain a Request/Response body stream, caching the result on the
+      // instance so later consumers see the materialized bytes.
+      async function __drainBody(target) {
+        const chunks = [];
+        let length = 0;
+        const reader = target.body.getReader();
+        for (;;) {
+          const result = await reader.read();
+          if (result.done) break;
+          chunks.push(result.value);
+          length += result.value.byteLength;
+        }
+        const bytes = new Uint8Array(length);
+        let offset = 0;
+        for (const chunk of chunks) {
+          bytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        target._bodyBytes = bytes;
+        target._body = new TextDecoder().decode(bytes);
+        return bytes;
+      }
       class CelldBodyStream extends ReadableStream {
         constructor(body) {
           const bytes = __bodyBytes(body);
@@ -4433,6 +4521,9 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             },
           }, { highWaterMark: 0 });
           this.__celldBodyBytes = bytes;
+          // Known length, so re-using this stream as a subrequest body
+          // still advertises Content-Length.
+          this._expectedLength = bytes.byteLength;
         }
         get __celldBodyText() { return new TextDecoder().decode(this.__celldBodyBytes); }
       }
@@ -4464,21 +4555,33 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       }
       globalThis.Response = class Response {
         constructor(body, init = {}) {
-          const streaming = body instanceof ReadableStream;
-          const blob = globalThis.Blob && body instanceof Blob ? body : null;
-          this._bodyBytes = streaming
+          // Streaming/iterable detection runs only for object bodies, so
+          // the common string path skips every instanceof below.
+          let stream = null;
+          let blob = null;
+          if (body !== null && typeof body === "object") {
+            if (body instanceof ReadableStream) stream = body;
+            else if (globalThis.Blob && body instanceof Blob) blob = body;
+            else {
+              const iterable = __iterableBody(body);
+              if (iterable instanceof ReadableStream) stream = iterable;
+              else if (iterable !== null) body = iterable;
+            }
+          }
+          this._bodyBytes = stream !== null
             ? null
             : blob ? blob._bytes.slice() : __bodyBytes(body);
-          this._body = streaming
+          this._body = stream !== null
             ? null
             : new TextDecoder().decode(this._bodyBytes);
           // Hono rebuilds a response after middleware with
-          // `new Response(response.body, response)`. A full ReadableStream body
-          // comes later; preserve the payload across that standard clone shape.
+          // `new Response(response.body, response)`; the held stream (or a
+          // fresh CelldBodyStream) preserves the payload across that
+          // standard clone shape.
           this.body = body == null
             ? null
-            : streaming
-              ? body
+            : stream !== null
+              ? stream
               : new CelldBodyStream(this._bodyBytes);
           this.status = init.status === undefined ? 200 : Number(init.status);
           this.statusText = init.statusText === undefined ? "" : String(init.statusText);
@@ -4501,24 +4604,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         }
         async _consume() {
           if (this._bodyBytes !== null) return this._bodyBytes;
-          const chunks = [];
-          let length = 0;
-          const reader = this.body.getReader();
-          for (;;) {
-            const chunk = await reader.read();
-            if (chunk.done) break;
-            chunks.push(chunk.value);
-            length += chunk.value.byteLength;
-          }
-          const bytes = new Uint8Array(length);
-          let offset = 0;
-          for (const chunk of chunks) {
-            bytes.set(chunk, offset);
-            offset += chunk.byteLength;
-          }
-          this._bodyBytes = bytes;
-          this._body = new TextDecoder().decode(bytes);
-          return bytes;
+          return __drainBody(this);
         }
         async text() {
           this.bodyUsed = true;
@@ -4572,18 +4658,42 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               throw new TypeError(`Invalid HTTP method string: ${raw}`);
             this.method = upper;
           }
-          const blob = globalThis.Blob && init.body instanceof Blob
-            ? init.body : null;
-          this._bodyBytes = Object.prototype.hasOwnProperty.call(init, "body")
-            ? (blob ? blob._bytes.slice() : __bodyBytes(init.body))
-            : (prior ? prior._bodyBytes.slice() : new Uint8Array());
-          this._body = new TextDecoder().decode(this._bodyBytes);
+          const hasBody =
+            Object.prototype.hasOwnProperty.call(init, "body");
+          let body = hasBody ? init.body : null;
+          let stream = null;
+          let blob = null;
+          if (hasBody && body !== null && typeof body === "object") {
+            if (body instanceof ReadableStream) stream = body;
+            else if (globalThis.Blob && body instanceof Blob) blob = body;
+            else {
+              const iterable = __iterableBody(body);
+              if (iterable instanceof ReadableStream) stream = iterable;
+              else if (iterable !== null) body = iterable;
+            }
+          }
+          if (!hasBody && prior && prior._bodyBytes === null) {
+            // Adopt the prior request's stream; per spec the prior body
+            // is disturbed by the new request.
+            stream = prior.body;
+            prior.bodyUsed = true;
+          }
+          this._bodyBytes = stream !== null
+            ? null
+            : hasBody
+              ? (blob ? blob._bytes.slice() : __bodyBytes(body))
+              : (prior ? prior._bodyBytes.slice() : new Uint8Array());
+          this._body = this._bodyBytes === null
+            ? null
+            : new TextDecoder().decode(this._bodyBytes);
           this.headers = new Headers(init.headers === undefined && prior ? prior.headers : init.headers);
           if (blob && blob.type && !this.headers.has("content-type"))
             this.headers.set("content-type", blob.type);
           this.bodyUsed = false;
-          this.body = ["GET", "HEAD"].includes(this.method)
-            ? null : new CelldBodyStream(this._bodyBytes);
+          this.body = stream !== null
+            ? stream
+            : ["GET", "HEAD"].includes(this.method)
+              ? null : new CelldBodyStream(this._bodyBytes);
           this.redirect = init.redirect || (prior ? prior.redirect : "follow");
           this.signal = suppliedSignal
             ? init.signal
@@ -4594,7 +4704,16 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               ? this.signal
               : (prior ? prior._signalForSubrequests : null);
         }
-        async text() { this.bodyUsed = true; return this._body; }
+        async _consume() {
+          if (this._bodyBytes !== null) return this._bodyBytes;
+          return __drainBody(this);
+        }
+        async text() {
+          this.bodyUsed = true;
+          if (this._body !== null) return this._body;
+          await this._consume();
+          return this._body;
+        }
         async json() { return JSON.parse(await this.text()); }
         async formData() {
           return __parseFormData(
@@ -4602,7 +4721,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         }
         async arrayBuffer() {
           this.bodyUsed = true;
-          return this._bodyBytes.slice().buffer;
+          return (await this._consume()).slice().buffer;
         }
         async blob() {
           return new Blob([await this.arrayBuffer()],
@@ -4610,6 +4729,12 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
         }
         clone() {
           if (this.bodyUsed) throw new TypeError("Body has already been consumed");
+          if (this._bodyBytes === null) {
+            // Streaming body: tee, keep one branch, clone the other.
+            const [left, right] = this.body.tee();
+            this.body = left;
+            return new Request(this, { body: right });
+          }
           return new Request(this);
         }
       };
@@ -4633,9 +4758,11 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
 
       // async-op shims: outbound fetch + timers, driven by the host event loop.
       globalThis.fetch = async (input, init) => {
-        const req = input instanceof Request ? new Request(input, init) : new Request(input, init);
-        const body = ["GET", "HEAD"].includes(req.method)
-          ? undefined : JSON.stringify(Array.from(req._bodyBytes));
+        const req = new Request(input, init);
+        const bytes = ["GET", "HEAD"].includes(req.method)
+          ? null : await req._consume();
+        const body = bytes === null
+          ? undefined : JSON.stringify(Array.from(bytes));
         const r = JSON.parse(await __op_fetch(
           req.method, req.url, body, JSON.stringify(Array.from(req.headers)), req.redirect,
         ));
@@ -5325,6 +5452,16 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           const req = new Request(input, init);
           const signal = req._signalForSubrequests;
           if (signal?.aborted) throw signal.reason;
+          // A stream body advertises its length the way the HTTP layer
+          // would: known length → Content-Length, unknown → chunked.
+          if (req._bodyBytes === null &&
+              !req.headers.has("content-length") &&
+              !req.headers.has("transfer-encoding")) {
+            const length = req.body._expectedLength;
+            if (length === undefined)
+              req.headers.set("transfer-encoding", "chunked");
+            else req.headers.set("content-length", String(length));
+          }
           // Fast path: the target is this same script, so its handler lives in
           // this isolate. Skip the op + pool-thread hop and call it directly,
           // inside its own event so the target's waitUntil does not attach to
@@ -5349,19 +5486,46 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
             }
           }
           const headers = JSON.stringify(Array.from(req.headers));
+          // Cross-isolate calls carry the body as a string; a stream
+          // body is drained (and per spec disturbed) first.
+          const body_ = req._bodyBytes === null
+            ? await req.text() : req._body;
           const r = JSON.parse(await (signal
             ? __awaitCancellableDoCall(
               __svc_call_cancellable(
-                script, req.url, req.method, req._body, headers),
+                script, req.url, req.method, body_, headers),
               signal)
             : __svc_call(
-              script, req.url, req.method, req._body, headers)));
+              script, req.url, req.method, body_, headers)));
           const body = r.streamId !== undefined
             ? new CelldHttpBodyStream(r.streamId)
             : r.body !== undefined
               ? r.body
               : Uint8Array.from(r.bodyBytes || []);
           return new Response(body, { status: r.status, headers: r.headers });
+        },
+        // Workerd's test-visible Fetcher.scheduled(): invoke the target's
+        // scheduled handler and report the outcome.
+        async scheduled(options = {}) {
+          if (script !== __cell.script || entrypoint !== null ||
+              typeof __cell.selfScheduled !== "function")
+            throw new Error(
+              "scheduled() is only implemented for same-script service " +
+              "bindings whose target has a scheduled handler");
+          let noRetry = false;
+          const ctrl = {
+            scheduledTime: options.scheduledTime === undefined
+              ? Date.now() : Number(options.scheduledTime),
+            cron: options.cron === undefined ? "" : String(options.cron),
+            noRetry() { noRetry = true; },
+          };
+          const ctx = __beginEvent();
+          try {
+            await __cell.selfScheduled(ctrl, __cell.env, ctx);
+            return { outcome: "ok", noRetry };
+          } finally {
+            __endEvent();
+          }
         },
         };
         if (entrypoint === null) return target;
@@ -5453,14 +5617,18 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
               if (prop === "then") return undefined;
               if (Reflect.has(_target, prop)) return Reflect.get(_target, prop);
               if (prop === "fetch") return async (input, init) => {
-                const req = input instanceof Request ? new Request(input, init) : new Request(input, init);
+                const req = new Request(input, init);
                 const signal = req._signalForSubrequests;
                 if (signal?.aborted) throw signal.reason;
+                // The DO seam carries the body as a string; a stream
+                // body is drained (and per spec disturbed) first.
+                const body_ = req._bodyBytes === null
+                  ? await req.text() : req._body;
                 // Fast path: this isolate owns the target cell — run the DO
                 // in-isolate, avoiding the __do_call host round trip.
                 if (__cell.owned[scope]) {
                   return await invoke(() => __dispatchTo(
-                    scope, req.url, req.method, req._body,
+                    scope, req.url, req.method, body_,
                     JSON.stringify(Array.from(req.headers)),
                     null,
                     true,
@@ -5468,12 +5636,12 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
                 }
                 const r = JSON.parse(await invoke(() => {
                   if (!signal) return __do_call(
-                    scope, dispatchName ?? null, req.url, req.method, req._body,
+                    scope, dispatchName ?? null, req.url, req.method, body_,
                     JSON.stringify(Array.from(req.headers)),
                   );
                   return __awaitCancellableDoCall(
                     __do_call_cancellable(
-                      scope, dispatchName ?? null, req.url, req.method, req._body,
+                      scope, dispatchName ?? null, req.url, req.method, body_,
                       JSON.stringify(Array.from(req.headers)),
                     ),
                     signal,

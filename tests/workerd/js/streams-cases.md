@@ -157,32 +157,43 @@ fixture and echoes request bodies).
   JS side declared. A bundle enumerating the globals sees the Web platform
   and nothing else.
 
+- [x] **Stream and iterable `Request`/`Response` bodies** (`fetchGen`, and
+  in streams-test `rs`, `ts`, `rsRequest`, `tsRequest`,
+  `readAllTextRequestSmall`, `readAllTextRequestBig`; also http-test's
+  `__defaultSuite`, see [[http-cases]]). `new Request(url, { body: rs })`
+  now holds the stream instead of stringifying it: `.body` is that stream,
+  `text()`/`json()`/`arrayBuffer()`/`blob()`/`formData()` drain it (cached
+  on the instance), `clone()` tees it, and constructing a Request from a
+  stream-bodied Request adopts the stream and disturbs the prior per spec.
+  Workerd's "gen" bodies too, with its precedence: an async iterable is
+  always a body stream (even with a custom `toString`); an array or a sync
+  iterable of buffers/views concatenates eagerly; anything else with a
+  custom `toString`/`@@toPrimitive` — boxed strings, `URLSearchParams` —
+  still stringifies. Forwarding: a same-isolate service-binding subrequest
+  passes the stream through and stamps the length headers the HTTP layer
+  would (`Content-Length` from a declared length — `FixedLengthStream`, a
+  source or transformer `expectedLength`, Workerd's extension —
+  `Transfer-Encoding: chunked` otherwise); cross-isolate seams (svc call,
+  DO stub, outbound fetch) drain the stream first, since their wire is
+  already materialized. See Performance below for the hot-path accounting.
+
 ## Not implemented
 
-`fetch-test`:
-
-- [~] `fetchGen` — `Request`/`Response` bodies built from async iterables, sync
-  iterables, arrays of views, or boxed strings. Cells stringifies them.
+`fetch-test`: all groups pass.
 
 `transform-streams-test` (15 groups): all 15 pass.
 
 `streams-js-test` (59 groups): all 59 pass.
 
-`streams-test` (52 groups, 35 passing). Fixed by this port: reader/writer
+`streams-test` (52 groups, 41 passing). Fixed by this port: reader/writer
 release messages now match Workerd's exact text (`This ReadableStream
 reader has been released.` / `This WritableStream writer has been
 released.`), `writer.releaseLock()` rejects queued (not in-flight) writes
 instead of leaving them pending forever, and `FixedLengthStream` coerces
 its expected length like jsg (a fraction truncates, `-0` is 0) rather than
-rejecting non-integers. The 17 remaining failures are three clusters:
+rejecting non-integers. Stream request bodies landed later (the `[x]`
+entry above). The 11 remaining failures are two clusters:
 
-- [~] **Request bodies built from a `ReadableStream` are stringified**
-  (`readAllTextRequestSmall`, `readAllTextRequestBig`) — the same gap as
-  `fetchGen` above; `new Request(url, { body: rs })` produces
-  `[object ReadableStream]` bytes. This also blocks `rs`, `ts`,
-  `rsRequest`, `tsRequest` and the suite's Content-Length assertions: even
-  before the missing `Content-Length` a `FixedLengthStream` or
-  `expectedLength` body should imply, the handler never sees real bytes.
 - [~] **`IdentityTransformStream` is built on the standard
   `TransformStream`** rather than a native one-pending-read byte stream:
   no BYOB reader on its readable (`finalReadOnInternalStreamReturnsBuffer`,
@@ -243,6 +254,23 @@ stream with no strategy size never reaches it), `values()` and the tee
 rebuild only run when called, hwm validation changed an error type
 only, and the start-less-source path replaced a queued microtask with
 a synchronous call.
+
+Stream/iterable bodies were added without slowing the common
+constructions. Body classification now starts with one
+`typeof body === "object"` test, so a string body skips *every*
+instanceof (it previously paid a `ReadableStream` and a `Blob` check per
+Request/Response); buffer/view bodies pay the same two checks as before
+plus one `__iterableBody` call that returns after an
+`instanceof ArrayBuffer` + `isView` pair. The iterable machinery itself
+(async-iterator lookup, custom-`toString` test, eager concat) runs only
+for plain-object bodies, which were already the slow stringify path.
+Per-instance additions are one field: `_expectedLength` on
+`CelldBodyStream` (its byte length, so re-forwarding keeps
+Content-Length) and a `src.expectedLength` read in the `ReadableStream`
+constructor. Forwarding seams gained a single `_bodyBytes === null`
+comparison on the non-stream path (svc binding, DO stub, outbound
+fetch); the drain-and-forward work happens only when the body really is
+a stream.
 
 `cargo test -p celld isolate_load_cost -- --ignored --nocapture` is the
 measurement, kept in-tree so the next addition to the prelude has a number to

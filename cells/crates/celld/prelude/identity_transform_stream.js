@@ -49,6 +49,9 @@ class IdentityTransformStream extends TransformStream {
             'close().');
       },
     });
+    // FixedLengthStream implies Content-Length when its readable is a
+    // fetch body.
+    if (limit !== undefined) this.readable._expectedLength = limit;
   }
 }
 

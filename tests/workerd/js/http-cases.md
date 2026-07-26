@@ -17,7 +17,7 @@ else.
 
 ## Status
 
-3 groups, 1 passing.
+3 groups, 2 passing.
 
 ## Fixed by this port
 
@@ -27,18 +27,20 @@ else.
   the `Request` constructor (and therefore rejects from `fetch()`); Cells
   ignored the field. This is what `cacheMode` asserts, including that
   `'cache' in Request.prototype` is false and `req.cache` is undefined.
+- [x] **`__defaultSuite`** (the module's own `test()` export). Three gaps,
+  all closed: `ReadableStream` request bodies are real now (see
+  [`streams-cases.md`](streams-cases.md)); a service-binding subrequest
+  with a stream body advertises its length the way the HTTP layer would —
+  `Content-Length` when the stream declares one (`FixedLengthStream`, a
+  source/transformer `expectedLength`), `Transfer-Encoding: chunked`
+  otherwise (`IdentityTransformStream`); and `env.SERVICE.scheduled()`
+  exists — Workerd's `service_binding_extra_handlers` surface — for
+  same-script bindings whose target exports a `scheduled` handler, with
+  `ctrl.scheduledTime`/`cron`/`noRetry()` and an `{outcome, noRetry}`
+  result.
 
 ## Not implemented
 
-- [~] `__defaultSuite` (the module's own `test()` export) — first assertion
-  needs a `FixedLengthStream` request body to arrive with
-  `Content-Length: 3`. Cells stringifies `ReadableStream` request bodies
-  (the `fetchGen` gap in [`streams-cases.md`](streams-cases.md)) and does
-  not compute `Content-Length` from a known-length body. Behind that, the
-  group also calls `env.SERVICE.scheduled()` — Workerd's
-  `service_binding_extra_handlers` flag exposes non-fetch handlers on
-  service bindings, which Cells' binding surface (fetch + entrypoint RPC)
-  does not.
 - [~] `test` — asserts Workerd's exact `util.inspect` rendering for `URL`,
   `FormData`, `Request`, `Response`, `WebSocket` and `MessageEvent`.
   Cells' `node:util` inspect has no custom inspect hooks for these

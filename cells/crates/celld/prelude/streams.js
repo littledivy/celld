@@ -253,6 +253,11 @@ class ReadableStream {
          typeof underlyingSource !== 'object'))
       throw new TypeError("Invalid source");
     const src = underlyingSource || {};
+    // Workerd extension: a source may declare its total
+    // byte length; fetch-style consumers read it for
+    // Content-Length (see also FixedLengthStream).
+    if (src.expectedLength !== undefined)
+      this._expectedLength = Number(src.expectedLength);
     if (src.type !== undefined) {
       const t = String(src.type);
       if (t !== 'bytes')
