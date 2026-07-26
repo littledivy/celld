@@ -3855,3 +3855,33 @@
   only eager touch is two SetLazyDataProperty names — isolate load
   A/B same tree, parent js.rs vs changed: 4338us -> 4307us median
   (band ~4200-4600 holds). Conformance green: 241 passed.
+- 2026-07-26 (WHATWG legacy decoders via encoding_rs; encoding suite
+  all green) ry: TextDecoder now accepts the full WHATWG label
+  registry. The utf-8/utf-16 paths stay pure JS in
+  prelude/text_encoding.js — the utf-8 dispatch actually got cheaper
+  (its own check now comes first) and gains no op calls. Every other
+  label (windows-1252, big5, gbk/gb18030, iso-2022-jp, euc-jp/kr,
+  shift_jis, x-user-defined, ibm866, …) is the slow path through four
+  new host ops backed by encoding_rs 0.8 (already in the graph via
+  reqwest/multer; the canonical Rust implementation, same as Firefox
+  and Deno): $$textDecoderLabel resolves label→canonical lowercase
+  name (undefined for unknown and replacement labels → RangeError),
+  $$textDecoderNew/$$textDecoderDecode hold streaming decoders in a
+  thread-local id table (multibyte carry-over and ISO-2022-JP mode
+  live natively; freed on the final decode or on a fatal error, which
+  matches Workerd's post-throw reset), and $$textDecoderFree backs a
+  lazily created FinalizationRegistry for decoders abandoned
+  mid-stream (ids are never reused, so a late free is a no-op).
+  TextDecoderStream needed nothing: it already layers on TextDecoder's
+  stream flag. Two real bugs found on the way: #bomSeen was never
+  reset when a non-stream decode completed, so a reused utf decoder
+  refused to strip a second stream's BOM (spec resets state at each
+  non-flush decode); and encoding_rs flushes a pending multibyte lead
+  when fed an empty non-last slice (Shift_JIS 0x82,"",0xA0 → U+FFFD
+  instead of あ) — the decode op returns early on empty streaming
+  chunks per spec. encoding-test.js: 19/19 groups green,
+  ENCODING_KNOWN_FAILURES emptied; textdecoder-utf16-odd-offset-test
+  vendored and green (18 suites, 244 tests in the crate). Perf: the
+  eager touches are four ops! entries and a slightly longer prelude —
+  isolate load A/B: parent 4378us vs changed 4321us median (band
+  ~4200-4600 holds).

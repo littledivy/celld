@@ -484,7 +484,7 @@ Surface Cells implements today (globals in `crates/celld/src/js.rs` plus the
 
 ### Status
 
-17 suites vendored, 16 running green (225 tests in the crate overall);
+18 suites vendored, 17 running green (244 tests in the crate overall);
 `request-signal-enabled` is landed but `#[ignore]`d. The harness is
 `tests/workerd/js/web_platform.rs`.
 
@@ -515,10 +515,11 @@ Harness capabilities, built as suites demanded them:
 
 Runtime gaps these ports found, in rough value order:
 
-- [ ] **WHATWG legacy decoders** — windows-1252, Big5, GBK/GB18030,
-  ISO-2022-JP, x-user-defined, IBM866. 15 `encoding-test` groups. Each carries
-  an index table; worth scoping against real bundles first, since
-  `TextDecoder('utf-8')` dominates.
+- [x] **WHATWG legacy decoders** — landed via `encoding_rs` host ops
+  (`$$textDecoder*`): all 15 ledgered `encoding-test` groups now pass, so
+  the whole suite (19 groups) is green and `ENCODING_KNOWN_FAILURES` is
+  empty. The utf-8/utf-16 decode paths stay pure JS with no op calls;
+  legacy labels are the slow path with native streaming state per decoder.
 - [ ] **`URLPattern`** — 3 `url-test` groups; a standalone interface, not a
   gap in `URL`.
 - [ ] **`urlConstructorTests`** — gates on the Rust `url` crate dropping the
@@ -655,8 +656,12 @@ an appended runner enumerates their exports through `cloudflare:workers`
 `exports` and runs each `{ test() }` group. Known failures are listed rather
 than skipped, and the harness fails if one starts passing.
 
-- [x] `encoding-test.js` — 19 groups, 4 passing. Found an incomplete UTF-8 /
-  UTF-16 label alias set (fixed). The other 15 need WHATWG legacy decoders.
+- [x] `encoding-test.js` — 19 groups, all passing. Found an incomplete
+  UTF-8 / UTF-16 label alias set (fixed), then the WHATWG legacy decoders
+  landed via `encoding_rs` host ops, clearing the remaining 15 groups —
+  plus a stale-`#bomSeen` reuse bug and an encoding_rs empty-chunk quirk
+  found on the way. `textdecoder-utf16-odd-offset-test.js` is vendored and
+  green alongside.
   See [`../tests/workerd/js/encoding-cases.md`](../tests/workerd/js/encoding-cases.md).
 - [x] `form-data-test`, `navigator-test`, `no-to-string-tag-test`,
   `response-json`, `request-clone-test` — found a missing

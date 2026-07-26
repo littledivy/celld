@@ -1,17 +1,31 @@
-// TextEncoder + TextDecoder (WHATWG Encoding subset).
+// TextEncoder + TextDecoder (WHATWG Encoding).
 // Extracted module from the bootstrap.js IIFE.
-// Two pure-JS classes — no host op captures, just
-// built-ins (Uint8Array, String.fromCharCode/CodePoint,
-// TypeError/RangeError).
 //
-// TextEncoder always emits UTF-8. TextDecoder accepts
-// utf-8 / utf-16 / utf-16le / utf-16be (plus the
-// alias set in the constructor); other encoding labels
-// throw RangeError per spec — this build doesn't ship
-// the full WHATWG legacy encoder set
-// (windows-1252 etc.), see doc/runtime_invariants.md
-// rule 8.
+// TextEncoder always emits UTF-8 (per spec). TextDecoder
+// decodes utf-8 / utf-16le / utf-16be in pure JS — the
+// hot path, no host ops. Every other WHATWG label
+// (windows-1252, big5, gbk/gb18030, iso-2022-jp,
+// x-user-defined, …) is the slow path: encoding_rs on
+// the host via the $$textDecoder* ops, one call per
+// decode() with native streaming state per decoder.
 (function () {
+    const _tdLabel = $$textDecoderLabel;
+    const _tdNew = $$textDecoderNew;
+    const _tdDecode = $$textDecoderDecode;
+    const _tdFree = $$textDecoderFree;
+    // Frees native decoders abandoned mid-stream. Ids
+    // are never reused, so a late free is a no-op.
+    // Created on first legacy stream, not at boot.
+    let _tdRegistry;
+    const _tdTrack = (target, id) => {
+        if (_tdRegistry === undefined) {
+            _tdRegistry =
+                typeof FinalizationRegistry === 'function'
+                    ? new FinalizationRegistry(_tdFree)
+                    : null;
+        }
+        _tdRegistry?.register(target, id);
+    };
     globalThis.TextEncoder = class TextEncoder {
         get encoding() { return 'utf-8'; }
         encode(s = '') {
@@ -116,18 +130,19 @@
         #ignoreBOM;
         #pending = [];
         #bomSeen = false;
+        // Live native decoder id while a legacy-encoding
+        // stream is in flight; undefined otherwise.
+        #legacyId;
         constructor(label = 'utf-8', options = {}) {
             // Per WHATWG encoding: strip ASCII whitespace
             // only (not Unicode — \v, NBSP, etc. stay).
             label = String(label)
                 .replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '')
                 .toLowerCase();
-            // The full WHATWG label set for the encodings implemented here.
-            // Legacy encodings (windows-1252, big5, gbk, gb18030,
-            // iso-2022-jp, x-user-defined) are not implemented, so their
-            // labels — including ASCII aliases like 'ansi_x3.4-1968', which
-            // the standard maps to windows-1252 rather than utf-8 — stay
-            // invalid.
+            // The full WHATWG label set for the pure-JS encodings. A miss
+            // here (e.g. 'ansi_x3.4-1968', which the standard maps to
+            // windows-1252 rather than utf-8) resolves through the host's
+            // encoding_rs label table instead.
             const aliases = {
                 'utf-8': 'utf-8', 'utf8': 'utf-8',
                 'unicode-1-1-utf-8': 'utf-8',
@@ -144,11 +159,19 @@
                 'utf-16be': 'utf-16be',
                 'unicodefffe': 'utf-16be',
             };
-            const enc = aliases[label];
-            if (!enc) throw new RangeError(
-                `The encoding label` +
-                ` '${label}' is invalid.`
-            );
+            let enc = aliases[label];
+            if (!enc) {
+                // undefined covers unknown labels and the replacement
+                // encoding — both RangeError per spec. A resolved name
+                // is canonical lowercase; route utf names (all already
+                // aliases keys) back to the pure-JS path.
+                const name = _tdLabel(label);
+                if (name === undefined) throw new RangeError(
+                    `The encoding label` +
+                    ` '${label}' is invalid.`
+                );
+                enc = aliases[name] ?? name;
+            }
             this.#encoding = enc;
             this.#fatal = !!options.fatal;
             this.#ignoreBOM = !!options.ignoreBOM;
@@ -198,11 +221,36 @@
                 b = merged;
                 this.#pending = [];
             }
+            if (this.#encoding === 'utf-8') {
+                return this._decode8(b, stream);
+            }
             if (this.#encoding === 'utf-16le' ||
                 this.#encoding === 'utf-16be') {
                 return this._decode16(b, stream);
             }
-            return this._decode8(b, stream);
+            return this._decodeLegacy(b, stream);
+        }
+        // Legacy WHATWG encodings: one host op per decode(). Streaming
+        // state (multibyte carry-over, ISO-2022-JP mode) lives in the
+        // native decoder; a fatal error frees it, matching Workerd —
+        // the next decode starts clean.
+        _decodeLegacy(b, stream) {
+            let id = this.#legacyId;
+            if (id === undefined) {
+                id = _tdNew(this.#encoding, this.#ignoreBOM);
+                if (stream) {
+                    this.#legacyId = id;
+                    _tdTrack(this, id);
+                }
+            } else if (!stream) {
+                this.#legacyId = undefined;
+            }
+            try {
+                return _tdDecode(id, b, this.#fatal, !stream);
+            } catch (e) {
+                this.#legacyId = undefined;
+                throw e;
+            }
         }
         _decode8(b, stream) {
             const fatal = this.#fatal;
@@ -308,7 +356,13 @@
                     i += 4;
                 }
             }
-            if (!stream) this.#pending = [];
+            // A non-stream decode ends the sequence: the
+            // next call starts a fresh decoder, so BOM
+            // stripping applies again (spec step 1).
+            if (!stream) {
+                this.#pending = [];
+                this.#bomSeen = false;
+            }
             return s;
         }
         _decode16(b, stream) {
@@ -376,6 +430,7 @@
                     );
                 }
             }
+            if (!stream) this.#bomSeen = false;
             return s;
         }
     };

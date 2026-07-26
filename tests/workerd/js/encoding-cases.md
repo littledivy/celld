@@ -17,10 +17,7 @@ without testing anything. See `feat(runtime): implement node:assert`.
 
 ## Passing
 
-- [x] `textEncoderTest` — `TextEncoder` encode/encodeInto.
-- [x] `encodeWptTest` — the WPT-derived encode corpus.
-- [x] `utf16leFastTrack` — the utf-16le decode fast path.
-- [x] `textDecoderStream` — `TextDecoderStream` over utf-8.
+All 19 groups pass. `ENCODING_KNOWN_FAILURES` is empty.
 
 ## Fixed by this port
 
@@ -31,29 +28,20 @@ without testing anything. See `feat(runtime): implement node:assert`.
   `unicode`, `unicodefeff`, `iso-10646-ucs-2`, `csunicode`, `unicodefffe`. The
   full label set for the implemented encodings is now accepted.
 
-  Note `ansi_x3.4-1968`, `ascii`, and `us-ascii` are **not** utf-8 labels: the
-  Encoding Standard maps them to windows-1252, so they correctly remain
-  invalid until that decoder exists.
+- [x] **WHATWG legacy decoders** (the 15 groups that were ledgered): every
+  non-utf label now resolves through `encoding_rs` on the host, via four
+  `$$textDecoder*` ops (label→canonical-name, new, decode, free). The
+  utf-8/utf-16 decode paths stay pure JS and gained no op calls; legacy
+  decoders keep native streaming state per instance (multibyte carry-over,
+  ISO-2022-JP mode), freed on the final decode, on a fatal error, or by a
+  FinalizationRegistry when a mid-stream decoder is abandoned.
 
-## Not implemented — legacy decoders
+- [x] `#bomSeen` was never reset when a non-stream decode completed, so a
+  *reused* utf-8/utf-16 decoder refused to strip the BOM of a second stream
+  (spec resets decoder state at each non-flush decode). Exposed by
+  `decodeStreamingTest` once its windows-1252 label assertions passed.
 
-Cells implements utf-8, utf-16le, and utf-16be only. The groups below each
-require a WHATWG *legacy* decoder, which is a decoder-table feature rather than
-a bug. They are listed in `ENCODING_KNOWN_FAILURES`; the harness fails if one
-starts passing, so landing a decoder forces the ledger to be updated.
-
-- [~] `decodeStreamingTest` — needs windows-1252 (via `ansi_x3.4-1968`).
-- [~] `windows1252Decode` — windows-1252.
-- [~] `big5`, `big5OrphanedLeadOnFlush`, `legacyStreamEmptyInput`,
-  `replacementPushbackAsciiCharactersLoose` — Big5.
-- [~] `gbkDecoderIsGb18030Decoder`, `gbkVersionAndRanges`,
-  `gb18030VersionAndRanges`, `gb18030OverridesEmbedded`,
-  `fatalStreamGb18030Gbk` — GBK/GB18030.
-- [~] `stickyMultibyteStateIso2022JpLoose` — ISO-2022-JP.
-- [~] `xUserDefinedDecode`, `xUserDefinedFatal` — x-user-defined.
-- [~] `allTheDecoders` — exercises the whole registry (first missing label
-  observed: `866`/IBM866), so it passes only once the legacy set is complete.
-
-Implementing the legacy set is a sizeable data-table addition. Worth scoping
-against real Wrangler bundles before committing to it: `TextDecoder('utf-8')`
-dominates in practice, and each legacy decoder carries an index table.
+- [x] encoding_rs 0.8 flushes a pending multibyte lead when fed an empty
+  non-last chunk (Shift_JIS `0x82`, `""`, `0xA0` decoded to U+FFFD instead of
+  あ). Per spec an empty streaming chunk is a no-op, so the decode op returns
+  early without touching the native decoder.

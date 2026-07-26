@@ -784,6 +784,7 @@ dependencies = [
  "cells-protocol",
  "deno_core_icudata",
  "ed25519-dalek",
+ "encoding_rs",
  "fastwebsockets",
  "flate2",
  "fs2",

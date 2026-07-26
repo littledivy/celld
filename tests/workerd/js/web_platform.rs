@@ -544,6 +544,13 @@ fn workerd_encoding_suite_runs_through_raw_v8() {
 }
 
 #[test]
+fn workerd_textdecoder_utf16_odd_offset_suite_runs_through_raw_v8() {
+    let results =
+        run_suite(include_str!("textdecoder-utf16-odd-offset-test.js"));
+    check_suite(&results, &[]);
+}
+
+#[test]
 fn workerd_url_suite_runs_through_raw_v8() {
     let results = run_suite(include_str!("url-test.js"));
     check_suite(&results, URL_KNOWN_FAILURES);
@@ -1054,24 +1061,7 @@ const URL_KNOWN_FAILURES: &[&str] = &[
     "urlPatternFun",
 ];
 
-/// Cells implements only utf-8/utf-16le/utf-16be. Every group below needs a
-/// WHATWG *legacy* decoder (windows-1252, big5, gbk/gb18030, iso-2022-jp,
-/// x-user-defined, ibm866, …), which is a decoder-table feature rather than a
-/// bug. See `encoding-cases.md`; delete an entry when its decoder lands.
-const ENCODING_KNOWN_FAILURES: &[&str] = &[
-    "allTheDecoders",
-    "big5",
-    "big5OrphanedLeadOnFlush",
-    "decodeStreamingTest",
-    "fatalStreamGb18030Gbk",
-    "gb18030OverridesEmbedded",
-    "gb18030VersionAndRanges",
-    "gbkDecoderIsGb18030Decoder",
-    "gbkVersionAndRanges",
-    "legacyStreamEmptyInput",
-    "replacementPushbackAsciiCharactersLoose",
-    "stickyMultibyteStateIso2022JpLoose",
-    "windows1252Decode",
-    "xUserDefinedDecode",
-    "xUserDefinedFatal",
-];
+/// All 19 groups pass since the WHATWG legacy decoders landed
+/// (encoding_rs host ops behind the pure-JS utf-8/utf-16 fast path).
+/// See `encoding-cases.md`.
+const ENCODING_KNOWN_FAILURES: &[&str] = &[];

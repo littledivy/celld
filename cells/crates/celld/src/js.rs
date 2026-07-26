@@ -2185,6 +2185,10 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "$$urlParse" => op_url_parse,
         "$$atob" => op_atob,
         "$$btoa" => op_btoa,
+        "$$textDecoderLabel" => op_text_decoder_label,
+        "$$textDecoderNew" => op_text_decoder_new,
+        "$$textDecoderDecode" => op_text_decoder_decode,
+        "$$textDecoderFree" => op_text_decoder_free,
         "__alarm_set" => op_alarm_set,
         "__alarm_get" => op_alarm_get,
         "__alarm_delete" => op_alarm_delete,
@@ -4695,6 +4699,120 @@ fn op_btoa(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
     let bytes: Vec<u8> = input.chars().map(|c| c as u8).collect();
     let s = base64::engine::general_purpose::STANDARD.encode(bytes);
     rv.set(v8::String::new(scope, &s).unwrap().into());
+}
+
+// ---- WHATWG legacy text decoders (encoding_rs) ----
+//
+// TextDecoder's utf-8/utf-16 hot path stays pure JS in
+// prelude/text_encoding.js; these ops back every other WHATWG label
+// (windows-1252, Big5, GBK/GB18030, ISO-2022-JP, x-user-defined, …).
+// Streaming decoders live in a thread-local table keyed by id; JS frees
+// one on the final decode (last=true), on a fatal error (encoding_rs
+// poisons an errored decoder), or via FinalizationRegistry when a
+// mid-stream decoder is abandoned. Ids are never reused, so a late
+// finalizer free of an already-closed id is a no-op.
+
+thread_local! {
+    static TEXT_DECODERS: std::cell::RefCell<
+        std::collections::HashMap<u64, encoding_rs::Decoder>> =
+            Default::default();
+    static TEXT_DECODER_NEXT: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(1) };
+}
+
+/// `$$textDecoderLabel(label)` -> canonical lowercase name, or undefined
+/// for unknown labels and the replacement encoding (RangeError in JS).
+fn op_text_decoder_label(scope: &mut v8::PinScope,
+                         args: v8::FunctionCallbackArguments,
+                         mut rv: v8::ReturnValue<v8::Value>) {
+    let label = args.get(0).to_rust_string_lossy(scope);
+    if let Some(enc) =
+        encoding_rs::Encoding::for_label_no_replacement(label.as_bytes())
+    {
+        let name = enc.name().to_ascii_lowercase();
+        rv.set(v8::String::new(scope, &name).unwrap().into());
+    }
+}
+
+/// `$$textDecoderNew(name, ignoreBOM)` -> id.
+fn op_text_decoder_new(scope: &mut v8::PinScope,
+                       args: v8::FunctionCallbackArguments,
+                       mut rv: v8::ReturnValue<v8::Value>) {
+    let name = args.get(0).to_rust_string_lossy(scope);
+    let ignore_bom = args.get(1).boolean_value(scope);
+    let enc = encoding_rs::Encoding::for_label(name.as_bytes())
+        .expect("JS resolved the label");
+    let dec = if ignore_bom {
+        enc.new_decoder_without_bom_handling()
+    } else {
+        enc.new_decoder_with_bom_removal()
+    };
+    let id = TEXT_DECODER_NEXT.with(|next| {
+        let id = next.get();
+        next.set(id + 1);
+        id
+    });
+    TEXT_DECODERS.with(|table| table.borrow_mut().insert(id, dec));
+    rv.set(v8::Number::new(scope, id as f64).into());
+}
+
+/// `$$textDecoderDecode(id, view, fatal, last)` -> string. Frees the
+/// decoder when `last` is true or on a fatal malformed sequence
+/// (TypeError).
+fn op_text_decoder_decode(scope: &mut v8::PinScope,
+                          args: v8::FunctionCallbackArguments,
+                          mut rv: v8::ReturnValue<v8::Value>) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    let bytes = view_bytes(args.get(1)).unwrap_or_default();
+    let fatal = args.get(2).boolean_value(scope);
+    let last = args.get(3).boolean_value(scope);
+    // Per spec an empty streaming chunk is a no-op, but encoding_rs
+    // 0.8 flushes a pending multibyte lead when fed an empty non-last
+    // slice (e.g. Shift_JIS 0x82, "", 0xA0 would yield U+FFFD instead
+    // of あ). Skip the decoder entirely.
+    if bytes.is_empty() && !last {
+        rv.set(v8::String::empty(scope).into());
+        return;
+    }
+    let mut dec = TEXT_DECODERS
+        .with(|table| table.borrow_mut().remove(&id))
+        .expect("JS holds the only live id");
+    let mut out = String::new();
+    let ok = if fatal {
+        let cap = dec
+            .max_utf8_buffer_length_without_replacement(bytes.len())
+            .unwrap();
+        out.reserve(cap);
+        matches!(
+            dec.decode_to_string_without_replacement(&bytes, &mut out, last),
+            (encoding_rs::DecoderResult::InputEmpty, _),
+        )
+    } else {
+        let cap = dec.max_utf8_buffer_length(bytes.len()).unwrap();
+        out.reserve(cap);
+        let _ = dec.decode_to_string(&bytes, &mut out, last);
+        true
+    };
+    if !ok {
+        let msg =
+            v8::String::new(scope, "The encoded data was not valid.").unwrap();
+        let exc = v8::Exception::type_error(scope, msg);
+        scope.throw_exception(exc);
+        return;
+    }
+    if !last {
+        TEXT_DECODERS.with(|table| table.borrow_mut().insert(id, dec));
+    }
+    rv.set(v8::String::new(scope, &out).unwrap().into());
+}
+
+/// `$$textDecoderFree(id)` — FinalizationRegistry cleanup for a decoder
+/// abandoned mid-stream.
+fn op_text_decoder_free(scope: &mut v8::PinScope,
+                        args: v8::FunctionCallbackArguments,
+                        _rv: v8::ReturnValue<v8::Value>) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    TEXT_DECODERS.with(|table| table.borrow_mut().remove(&id));
 }
 
 // ---- the JS harness: Web API + the DO object model ----
