@@ -159,16 +159,40 @@ support). Provenance and layout rules above apply to all of them.
   drops the name at the dispatch seam (`get()` in `js.rs`) while the full name
   still seeds the routing hash, so the caller-side id keeps it and dispatch
   stays deterministic.
-- [ ] `src/workerd/io/worker-getexportedhandler-test.c++` — rejecting Durable
-  Object classes and missing entrypoints when resolving ordinary exported
-  handlers through static and dynamic dispatch.
-- [ ] Actor-class and actor-channel cases in
-  `src/workerd/server/channel-token-test.c++` — encoding, decoding, type
-  separation, persistence flags, nested capabilities, and asynchronous token
-  production for DO RPC/storage channels.
-- [ ] Durable Object assertion in `src/workerd/api/api-rtti-test.c++` — the
-  generated API type graph exposes `DurableObjectId`. This may become a small
-  JS/API-surface assertion rather than a Rust translation.
+- [x] `src/workerd/io/worker-getexportedhandler-test.c++` — both
+  dynamic-dispatch cases pass at Cells' single entrypoint-resolution seam,
+  through the fetch and RPC paths of an `entrypoint = "Name"` service binding:
+  a Durable Object class named as a stateless entrypoint throws Workerd's
+  exact TypeError (asserted for configured and exported-but-unconfigured
+  `extends DurableObject` classes), and a missing name throws the
+  not-found TypeError. This uncovered a real gap — Cells reported both
+  mistakes as one generic missing-entrypoint error; the fix records
+  DurableObject-derived exports at load time and adds only O(1) lookups on
+  the error path. Workerd's two static-dispatch cases (log +
+  `KJ_FAIL_ASSERT` internal error) are explicit skips: Cells has no
+  static/dynamic dispatch flag, so the JSG-versus-internal error taxonomy has
+  no analog. See
+  [`../tests/workerd/cpp-ports/worker-getexportedhandler-cases.md`](../tests/workerd/cpp-ports/worker-getexportedhandler-cases.md).
+- [~] Actor-class and actor-channel cases in
+  `src/workerd/server/channel-token-test.c++` — all 6 cases test
+  `ChannelTokenHandler`'s encrypted, MAC-authenticated capnp tokens for
+  persisting live capability channels, a mechanism Cells does not have: DO
+  references revive from the HMAC'd actor ID plus namespace key, and storing
+  stubs in DO storage is unimplemented (tracked by `stub-storage-test` /
+  `persistent-stubs-test` above). The durable behaviors underneath are
+  asserted through Cells' surfaces — ID authentication/corruption rejection
+  and identity round-trip (actor-id-impl), `ctx.id.name` recovery with the
+  1024-byte cap (server lifecycle), and DO-class-versus-entrypoint type
+  separation (worker-getexportedhandler). Per-case reasons in
+  [`../tests/workerd/cpp-ports/channel-token-cases.md`](../tests/workerd/cpp-ports/channel-token-cases.md).
+- [x] Durable Object assertion in `src/workerd/api/api-rtti-test.c++` — the
+  `DurableObjectId` type-graph assertion is translated as the anticipated
+  JS/API-surface assertion: every id the runtime hands out (`newUniqueId()`,
+  `idFromName()`, `idFromString()`, `ctx.id`) exposes the DurableObjectId
+  contract (`toString`/`equals`/`name`/`jurisdiction`), shares one prototype,
+  and `equals()` links ids across construction paths. The non-DO
+  `WorkerGlobalScope` RTTI-builder case is an explicit skip. See
+  [`../tests/workerd/cpp-ports/api-rtti-cases.md`](../tests/workerd/cpp-ports/api-rtti-cases.md).
 
 ### Deliberate non-targets
 

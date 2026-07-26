@@ -11,6 +11,7 @@
 //   src/workerd/api/tests/sql-test.js
 //   src/workerd/api/sql-toarray-oom-test.c++
 //   src/workerd/server/actor-id-impl-test.c++
+//   src/workerd/api/api-rtti-test.c++
 //   src/workerd/api/tests/actor-stub-test.js
 //   src/workerd/api/tests/actor-alarms-name-test.js
 //   src/workerd/api/tests/actor-block-concurrency-depth-test.js
@@ -75,6 +76,29 @@ export class RuntimeStorageDO {
         namespace.getByName("foo").id.toString() === namedStub.id.toString(),
       stubName: namedStub.name,
       stubIdIdentity: namedStub.id === named,
+    };
+  }
+
+  // api-rtti-test.c++ "ServiceWorkerGlobalScope": the generated API type
+  // graph exposes DurableObjectId. Cells has no C++ RTTI graph; the
+  // observable analog is the JS API surface — every id the runtime hands
+  // out (newUniqueId, idFromName, idFromString, ctx.id) exposes the
+  // DurableObjectId contract and shares one prototype, i.e. the type
+  // exists and is what the DO surface returns.
+  exerciseDurableObjectIdSurface() {
+    const ns = this.env.NS;
+    const unique = ns.newUniqueId();
+    const named = ns.idFromName("rtti-probe");
+    const parsed = ns.idFromString(named.toString());
+    const ids = [unique, named, parsed, this.ctx.id];
+    const proto = Object.getPrototypeOf(unique);
+    return {
+      surface: ids.every((id) =>
+        typeof id.toString === "function" &&
+        typeof id.equals === "function" &&
+        "name" in id && "jurisdiction" in id),
+      oneType: ids.every((id) => Object.getPrototypeOf(id) === proto),
+      equalsAcrossOrigins: parsed.equals(named) && !parsed.equals(unique),
     };
   }
 

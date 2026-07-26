@@ -6,7 +6,7 @@
 
 use super::{
     init_engine_for_tests, next_do_request_id, parse_request_id, request_id_string, CellJob,
-    DoCallReq, RpcCallReq, Worker,
+    DoCallReq, RpcCallReq, Worker, WorkerConfig,
 };
 use crate::{asyncrt, storage};
 use serde_json::json;
@@ -402,6 +402,118 @@ fn workerd_ctx_id_name_recovery_runs_through_raw_v8() {
     for scope in &scopes {
         routes.remove(scope);
     }
+}
+
+#[test]
+fn workerd_api_rtti_durable_object_id_surface_is_exposed() {
+    // api-rtti-test.c++ "ServiceWorkerGlobalScope": the generated API type
+    // graph exposes DurableObjectId. Cells has no RTTI graph, so the JS
+    // analog asserts the DurableObjectId surface on every id the runtime
+    // hands out, that they share one type, and that equals() ties them
+    // together. See cpp-ports/api-rtti-cases.md.
+    let database = TestDatabase::new();
+    let mut worker = test_worker(&database.scope, false);
+
+    assert_eq!(
+        rpc(&mut worker, &database.scope, "exerciseDurableObjectIdSurface"),
+        json!({
+            "surface": true,
+            "oneType": true,
+            "equalsAcrossOrigins": true,
+        }),
+    );
+}
+
+#[test]
+fn workerd_get_exported_handler_rejects_do_class_and_missing_entrypoints() {
+    // worker-getexportedhandler-test.c++, dynamic-dispatch cases: resolving
+    // an exported Durable Object class as a stateless entrypoint and
+    // resolving a name with no export both throw Workerd's TypeErrors. Both
+    // the fetch and RPC dispatch paths go through the same seam, and an
+    // exported-but-unconfigured `extends DurableObject` class is recognized
+    // too. See cpp-ports/worker-getexportedhandler-cases.md.
+    init_engine_for_tests();
+    asyncrt::init();
+    let script = r#"
+      import { DurableObject } from "cloudflare:workers";
+      export class SomeActor extends DurableObject {}
+      export class UnboundActor extends DurableObject {}
+      export class ProbeDO {
+        constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+        async probe() {
+          const message = async (f) => {
+            try { await f(); return "no error"; }
+            catch (e) {
+              return e instanceof TypeError
+                ? e.message : "not a TypeError: " + e;
+            }
+          };
+          return {
+            actorFetch:
+              await message(() => this.env.TO_ACTOR.fetch("https://i/")),
+            actorRpc: await message(() => this.env.TO_ACTOR.someMethod()),
+            unboundFetch:
+              await message(() => this.env.TO_UNBOUND.fetch("https://i/")),
+            missingFetch:
+              await message(() => this.env.TO_MISSING.fetch("https://i/")),
+            missingRpc: await message(() => this.env.TO_MISSING.someMethod()),
+          };
+        }
+      }
+      export default { async fetch(req) { return new Response("ok"); } };
+    "#;
+    let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+    let database = TestDatabase::for_scope(format!("ProbeDO:{sequence}"));
+    let entrypoint_service = |binding: &str, entrypoint: &str| {
+        (
+            binding.to_string(),
+            "getexportedhandler-script".to_string(),
+            Some(entrypoint.to_string()),
+        )
+    };
+    let config = std::sync::Arc::new(
+        WorkerConfig::new(
+            script.to_string(),
+            "getexportedhandler-script".to_string(),
+            vec!["ProbeDO".to_string(), "SomeActor".to_string()],
+            Vec::new(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            "test-node".to_string(),
+            Vec::new(),
+            false,
+        )
+        .with_services(vec![
+            entrypoint_service("TO_ACTOR", "SomeActor"),
+            entrypoint_service("TO_UNBOUND", "UnboundActor"),
+            entrypoint_service("TO_MISSING", "nonExistent"),
+        ]),
+    );
+    let mut worker =
+        Worker::load_config(config, std::slice::from_ref(&database.scope))
+            .expect("load getexportedhandler worker");
+
+    let do_class_message = |name: &str| {
+        format!(
+            "The entrypoint name {name} refers to a Durable Object class, \
+             but the incoming request is trying to invoke it as a stateless \
+             worker.",
+        )
+    };
+    let missing_message = "The entrypoint name nonExistent was not found in \
+                           this worker. Ensure the worker exports an \
+                           entrypoint with that name.";
+    assert_eq!(
+        rpc(&mut worker, &database.scope, "probe"),
+        json!({
+            "actorFetch": do_class_message("SomeActor"),
+            "actorRpc": do_class_message("SomeActor"),
+            "unboundFetch": do_class_message("UnboundActor"),
+            "missingFetch": missing_message,
+            "missingRpc": missing_message,
+        }),
+    );
 }
 
 #[test]

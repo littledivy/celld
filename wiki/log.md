@@ -3627,3 +3627,33 @@
   stubs/RpcTarget/callbacks, streams over RPC, Request/Response
   values, error-object fidelity across the host channel, js-rpc suite
   ports.
+- 2026-07-25 (getexportedhandler, channel-token, api-rtti DO cases) ry:
+  close the three small C++ suites left in workerd-tests.md's
+  "IDs, dispatch, routing, and capabilities" section, all 12 upstream
+  cases classified. worker-getexportedhandler-test: both
+  dynamic-dispatch cases ported at the one entrypoint-resolution seam
+  (__entrypointInstance), via fetch and RPC on entrypoint service
+  bindings — and they found a real gap: a DO class named as a
+  stateless entrypoint got the same generic "no entrypoint" error as
+  a missing name. Fix: register_entrypoints' existing load-time
+  prototype walk now also records DurableObject-derived exports
+  (__cell.doExports), and the throw site picks Workerd's exact
+  TypeError by two O(1) lookups on the error path only; both
+  static-dispatch cases skipped (no static/dynamic flag, so Workerd's
+  JSG-vs-internal error taxonomy has no analog). channel-token-test:
+  all 6 cases are ChannelTokenHandler's encrypted capnp stub-token
+  encoding, which Cells doesn't have — DO references revive from the
+  HMAC'd id + namespace key and stub storage is unimplemented
+  (stub-storage/persistent-stubs stay the reopen point); the durable
+  behaviors underneath are cross-referenced to actor-id-impl,
+  ctx.id.name, and the new dispatch-seam test. api-rtti-test: the
+  DurableObjectId assertion became the anticipated JS surface test —
+  ids from newUniqueId/idFromName/idFromString/ctx.id share one
+  prototype and the full toString/equals/name/jurisdiction contract;
+  the non-DO WorkerGlobalScope case skipped. New ledgers:
+  worker-getexportedhandler-cases.md, channel-token-cases.md,
+  api-rtti-cases.md. Tests (private corpus):
+  workerd_get_exported_handler_rejects_do_class_and_missing_entrypoints
+  and workerd_api_rtti_durable_object_id_surface_is_exposed in
+  actor_sqlite_runtime.rs. Conformance green: 230 passed, clippy
+  clean, runtime mode matrix passed.

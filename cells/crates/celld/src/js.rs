@@ -5905,9 +5905,19 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       const __entrypointInstances = new Map();
       const __entrypointInstance = (name) => {
         const cls = __cell.entrypoints[name];
-        if (typeof cls !== "function")
+        if (typeof cls !== "function") {
+          // Workerd getExportedHandler(): distinguish a Durable Object class
+          // misused as a stateless entrypoint from a name that resolves to
+          // nothing. Error path only; both lookups are O(1).
+          if (__cell.classes[name] !== undefined || __cell.doExports[name])
+            throw new TypeError(
+              `The entrypoint name ${name} refers to a Durable Object ` +
+              "class, but the incoming request is trying to invoke it as " +
+              "a stateless worker.");
           throw new TypeError(
-            `Worker has no entrypoint named ${JSON.stringify(name)}`);
+            `The entrypoint name ${name} was not found in this worker. ` +
+            "Ensure the worker exports an entrypoint with that name.");
+        }
         let inst = __entrypointInstances.get(name);
         if (inst === undefined) {
           inst = new cls(__beginEvent(), __cell.env);
@@ -5981,6 +5991,7 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
       };
       globalThis.__cell = {
         entrypoints: {},
+        doExports: {},
         classes: {},
         instances: {},
         env: {},
@@ -7940,8 +7951,10 @@ fn build_env(scope: &mut v8::PinScope, bindings: &[(String, String)],
 
 /// Record every exported class deriving from `WorkerEntrypoint` in
 /// `__cell.entrypoints`, so a service binding with `entrypoint = "Name"` can
-/// resolve it. Runs once per load; the check is a prototype walk, not a
-/// call into user code.
+/// resolve it, and every export deriving from `DurableObject` in
+/// `__cell.doExports`, so misrouting a DO class as a stateless entrypoint is
+/// reported as such (Workerd getExportedHandler()). Runs once per load; the
+/// check is a prototype walk, not a call into user code.
 fn register_entrypoints(
     scope: &mut v8::PinScope,
     ns: v8::Local<v8::Object>,
@@ -7958,19 +7971,29 @@ fn register_entrypoints(
         .get(scope, key.into())
         .and_then(|value| value.to_object(scope))
         .ok_or_else(|| anyhow!("missing entrypoint registry"))?;
+    let key = v8::String::new(scope, "doExports").unwrap();
+    let do_exports = cell
+        .get(scope, key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing doExports registry"))?;
     let cf_key = v8::String::new(scope, "__cf").unwrap();
-    let base = global
+    let cf = global
         .get(scope, cf_key.into())
         .and_then(|value| value.to_object(scope))
-        .and_then(|cf| {
-            let key = v8::String::new(scope, "WorkerEntrypoint")?;
-            cf.get(scope, key.into())
-        })
+        .ok_or_else(|| anyhow!("missing __cf"))?;
+    let key = v8::String::new(scope, "WorkerEntrypoint").unwrap();
+    let entrypoint_base = cf
+        .get(scope, key.into())
         .ok_or_else(|| anyhow!("missing WorkerEntrypoint base"))?;
+    let key = v8::String::new(scope, "DurableObject").unwrap();
+    let durable_base = cf
+        .get(scope, key.into())
+        .ok_or_else(|| anyhow!("missing DurableObject base"))?;
     let Some(names) = ns.get_own_property_names(scope, Default::default())
     else {
         return Ok(());
     };
+    let yes = v8::Boolean::new(scope, true);
     for index in 0..names.length() {
         let Some(name) = names.get_index(scope, index) else { continue };
         let Some(value) = ns.get(scope, name) else { continue };
@@ -7980,8 +8003,12 @@ fn register_entrypoints(
         // Walk the prototype chain rather than calling anything.
         let mut proto = value.to_object(scope).and_then(|o| o.get_prototype(scope));
         while let Some(current) = proto {
-            if current == base {
+            if current == entrypoint_base {
                 entrypoints.set(scope, name, value);
+                break;
+            }
+            if current == durable_base {
+                do_exports.set(scope, name, yes.into());
                 break;
             }
             proto = current.to_object(scope).and_then(|o| o.get_prototype(scope));
