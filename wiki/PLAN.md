@@ -12,6 +12,12 @@ tolerances in `wiki/spec-sheet.md`; methodology in `wiki/measurement-plan.md`.
 > gates, migration, packaging, and release work remain open. Development
 > intentionally jumped ahead to retire runtime-compatibility risk early.
 
+> **The overarching gate is [north-star](north-star.md):** an agent given
+> *"create me a vite chat room app, deploy with celld.dev and exe.dev"*
+> reaches a working deployment unaided, bar one human click. Stage gates
+> below measure the engine; that sentence measures whether any of it is
+> usable.
+
 **Rule for every stage: the gate is a number, not a judgement.** A stage is done
 when its measurements land inside the tolerances below. Anything outside is
 falsification — correct the wiki page named, then decide whether to proceed.

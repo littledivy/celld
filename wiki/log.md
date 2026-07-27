@@ -4907,3 +4907,30 @@
   Revised priority order: (1) a way to mint a deploy token, (2) fix the
   404s, (3) headless enrolment, (4) advertise hostname [DONE 756c872],
   (5) celld deploy or a documented manual path.
+- 2026-07-27 (The launch tweet is a long-term GOAL, so it is now a wiki
+  page) ry: "have you updated the wiki with my launch tweet idea - i feel
+  like it's a long term goal". It had only been a quote inside the
+  friction report; now wiki/north-star.md, linked from index.md,
+  product-shape.md, PLAN.md and the friction log. The sentence: an agent
+  told "create me a vite chat room app, deploy with celld.dev and
+  exe.dev" gets there unaided. Recorded as an ACCEPTANCE TEST rather than
+  a slogan, because it is falsifiable end to end — either the agent
+  reaches a working URL or it does not, and wherever it stops is the next
+  thing to fix. Same discipline PLAN.md applies to performance ("the gate
+  is a number, not a judgement"), pointed at product experience. It is
+  also the honest test because it is how people will actually use this:
+  nobody reads docs, they paste a sentence into an agent — and an agent
+  is a merciless reviewer, since it cannot infer intent from a
+  half-written error, cannot click a link, cannot guess an undocumented
+  format, and will not persevere out of goodwill. Every place an agent
+  stops is a place a human was about to be annoyed. Three demands
+  recorded: no human gate that cannot be delegated (one click to
+  establish trust is fine; a click PER NODE or a second unrelated wall on
+  deploy is not); output that names the next step in English; nothing
+  load-bearing that is undocumented or unreachable. Carries a dated
+  scorecard from the two real runs. The rule it produces: before adding
+  anything, ask where it lands in that sentence — work that moves no row
+  moves no launch. And when something breaks, fix the CLASS: the second
+  run died on the deploy token, but the real defect was a capability that
+  existed and was reachable only through a browser. "Built, but only for
+  humans" is the shape to hunt.

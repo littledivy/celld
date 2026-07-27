@@ -1,8 +1,8 @@
 # Setting up celld as a coding agent: what broke
 
 An agent (Claude, in Claude Code) was told: provision two VMs on exe.dev,
-run celld on each, connect them to CMCP. This is the log, written for the
-target UX ry stated:
+run celld on each, connect them to CMCP. This is the log, written against
+[north-star](north-star.md) — the goal it exists to measure:
 
 > *"set me up a vite project with real time chat rooms and deploy it to
 > celld.dev and exe.dev"* — agents should be able to do the rest, modulo

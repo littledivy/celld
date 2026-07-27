@@ -142,6 +142,9 @@ historical records, never edited — with their executable harnesses in
   universes; promotion is a pointer flip.
 - [deployments](deployments.md) — wrangler as deploy client; canary by cell
   population; schema is the hard part.
+- [north-star](north-star.md) — the goal in one sentence: an agent, given
+  "create me a vite chat room app, deploy with celld.dev and exe.dev",
+  gets there unaided. Falsifiable, with a scorecard.
 - [agent-setup-friction-2026-07-27](agent-setup-friction-2026-07-27.md) — an
   agent provisioning two VMs and running celld: what blocked it (headless
   enrolment, hostname advertise) and what worked.

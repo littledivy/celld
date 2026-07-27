@@ -13,6 +13,14 @@ waker ([[alarms]]). The honest caveat: ry called control-plane-only "too
 thin" (2026-07-16) and that objection was never answered, only sidestepped.
 It stays open.
 
+## The goal this all serves
+
+[north-star](north-star.md): an agent handed *"create me a vite chat room
+app, deploy with celld.dev and exe.dev"* should get there with at most one
+human click. That sentence is the acceptance test for everything below —
+if a decision here does not move a row of its scorecard, it is not moving
+the launch.
+
 ## What single-tenancy deletes
 
 The operator and the tenant are the same party. Cells run the operator's own
