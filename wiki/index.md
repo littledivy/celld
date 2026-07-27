@@ -154,6 +154,10 @@ historical records, never edited — with their executable harnesses in
 - [designs/deploy-without-cmcp](designs/deploy-without-cmcp.md) — research:
   how self-hosters deploy with no control plane, what the bucket contract
   already gives them, and why the tooling is punted.
+- [designs/static-assets](designs/static-assets.md) — proposed shared design
+  for Wrangler `assets.directory`: versioned content-addressed blobs, lazy
+  per-node caching, CMCP upload sessions, and the same standalone bucket
+  format.
 
 ## Verification
 

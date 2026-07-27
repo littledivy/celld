@@ -4,6 +4,11 @@
 > Written up so the next person does not re-derive it. The decision taken
 > 2026-07-26 was to **punt the tooling and ship documentation instead** —
 > see "Why this is punted". Nothing here is committed to.
+>
+> 2026-07-27 follow-up: the proposed
+> [static-assets design](static-assets.md) applies the same bucket-only
+> constraint to a versioned asset set. It does not change this document's
+> status or silently approve a standalone deploy command.
 
 ## The question
 
@@ -186,9 +191,11 @@ rolling restarts.
 
 ## Open questions
 
-- Does `wrangler deploy --dry-run --outdir` emit the resolved metadata? If
-  it does, option B can take wrangler's own derivation instead of
-  re-reading `wrangler.jsonc`, and constraint 3 mostly evaporates.
+- `wrangler deploy --dry-run --outdir` was tested on 2026-07-27 with the
+  repository's current Wrangler. It read the configured asset directory but
+  emitted only the Worker bundle, source map, and README—not the asset bodies,
+  manifest, or normalized final deployment metadata. Option B cannot use
+  dry-run output as a complete stable interface today.
 - Should standalone mode poll the pointer and `exit(75)` on change,
   reusing the supervisor contract that already exists for managed mode?
   It removes an asymmetry rather than adding a feature, and costs one

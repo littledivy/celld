@@ -5107,3 +5107,18 @@
   a compatibility URL, and native asset upload remains unsupported. Added the
   credential-scrubbed evidence as
   `wiki/north-star-round-6-friction-log.md`.
+- 2026-07-27 (Static assets: one durable format, two ingress paths) Researched
+  Wrangler's documented upload-session protocol and current implementation,
+  including bulk and streaming single-asset upload, content hashing,
+  asset-only deployments, bindings, routing, headers, redirects, and current
+  limits. Also traced managed apply, BYO storage, the public deployment
+  protocol, runtime local-file serving, and standalone bucket deployment.
+  Proposed `wiki/designs/static-assets.md`: full-SHA content-addressed bodies
+  live once in the fleet bucket; a versioned asset index activates atomically
+  with Worker modules; each celld lazily fetches only requested bodies through
+  a bounded disposable cache. CMCP implements Wrangler compatibility and
+  temporary staging, while a standalone deployer writes the identical public
+  format directly. The design explicitly does not make CMCP a data path or
+  copy whole directories to every VM. Implementation remains gated on a human
+  decision to narrowly revise the recorded permanent "no static hosting"
+  scope.
