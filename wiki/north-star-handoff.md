@@ -6,8 +6,9 @@ to start with a new agent."*
 
 Read [north-star](north-star.md) first — it is the objective function.
 Then [agent-setup-friction-2026-07-27](agent-setup-friction-2026-07-27.md)
-for what the real runs found. This page is the state of the ground and
-the method.
+for the first five runs and
+[north-star-round-6-friction-log](north-star-round-6-friction-log.md) for
+the default-stable proof. This page is the state of the ground and the method.
 
 ## The loop you are running
 
@@ -28,17 +29,18 @@ is rough are worse than one honest run.
 
 ## State of the ground
 
-The hill-climb release candidate is
-`106c590c297ebc23e2cb58e38f836734f78c88f7` on `origin/main`. Public CI
-is green. The production control plane is Worker version
-`607d309e-9186-421f-a172-c5841218e484`; `/docs` and `/quickstart` return
-200 to GET and HEAD, and the public starter is live.
+The hill-climb runtime
+`106c590c297ebc23e2cb58e38f836734f78c88f7` is now both edge and stable.
+Its private release gate and public CI are green. The production control plane
+is Worker version `607d309e-9186-421f-a172-c5841218e484`; `/docs` and
+`/quickstart` return 200 to GET and HEAD, and the public starter is live.
 
-Round 5 is the first literal context-free sentence-to-public-URL success:
-<https://northstar-chat-r5.exe.xyz/> returns HTTP 200 from an enabled
-celld service, and two independent public WSS clients received the same
-message ID after a service restart. The exact evidence and remaining
-friction are in the round-5 addendum to the friction log.
+Round 6 proved the literal default path after promotion:
+<https://northstar-r6-chat.exe.xyz/> returns HTTP 200, and two independent
+public WSS clients received the same message ID. The fresh agent used the
+default installer with no source or wiki context and needed only the expected
+browser enrollment approval. The exact evidence and remaining friction are in
+the [round-6 log](north-star-round-6-friction-log.md).
 
 Implemented and pushed, all in service of the north star:
 
@@ -88,14 +90,14 @@ Implemented and pushed, all in service of the north star:
 
 ## Do this first
 
-**Get ry's stable-promotion decision, then run the default-path proof.**
+**Treat the default path as proven; work the remaining friction in product
+order.**
 
-At this handoff the default installer is still stable
-`1297ff076472da331673b10db45f50e37163e3ac`, which predates `celld token`,
-the credential-propagation retry, the Rustls provider fix, and the
-self-reexec deploy path. Edge is
-`106c590c297ebc23e2cb58e38f836734f78c88f7`, and its signed Linux bytes
-have passed the real launch path above.
+Stable and edge are both
+`106c590c297ebc23e2cb58e38f836734f78c88f7`. Promotion workflow
+[30272470670](https://github.com/denoland/celld.dev/actions/runs/30272470670)
+moved the already signed bytes without rebuilding them. Round 6 then installed
+those default bytes on a new VM and completed public HTTP and two-client WSS.
 
 The first `106c590` gate
 [run 30249474362](https://github.com/denoland/celld.dev/actions/runs/30249474362)
@@ -107,14 +109,13 @@ noise unless it recurs; do not invent a token-path code change for it.
 
 Next:
 
-1. Ask ry before running the explicit stable-promotion workflow. Stable
-   promotion is a release decision, not implied by a push to `main`.
-2. After stable moves, start another truly fresh agent on the default
-   installer with only the launch sentence. That is the run that can
-   call the default path smooth.
-3. If the fresh agent reaches a public URL and two-client WSS again,
-   update the scorecard and call the default path proven. Otherwise,
-   fix the first newly observed stop and repeat the loop.
+1. Decide whether celld.dev should own the opinionated Vite chat scaffold or
+   instead document the compatibility boundary and host examples elsewhere.
+2. Remove the Node/npm surprise from the fresh exe.dev instructions.
+3. Make dashboard installation names identify their VM or expose an explicit
+   naming flow.
+4. Keep the one-browser-approval enrollment boundary explicit until its
+   product shape is decided.
 
 ## Then, in order
 

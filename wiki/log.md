@@ -5090,3 +5090,20 @@
   `04ce65d9-4b49-4179-8740-dac2e9d30523`. Stable remains on `1297ff0`;
   promotion requires ry's explicit release decision, followed by one more
   context-free run against the default installer.
+- 2026-07-27 (North-star round 6: default stable path proven) Explicit
+  promotion workflow
+  [30272470670](https://github.com/denoland/celld.dev/actions/runs/30272470670)
+  moved the already signed `106c590` artifacts from edge to stable without a
+  rebuild. A fresh agent with no repo, wiki, prior app, VM, or deployment
+  context installed the default channel on the new
+  `northstar-r6-chat.exe.xyz` VM. After the expected one browser approval, it
+  built and deployed a Vite + Durable Object chat app through `celld token`
+  and Wrangler. The public page returned HTTP 200, and two independent WSS
+  clients received the same payload and server-assigned message ID
+  `ca6ca133-6c2c-4368-8641-300626898174`. The process remained live after the
+  proof. The remaining observed friction is product-level: fresh exe.dev VMs
+  have no Node/npm, dashboard installations are all difficult to distinguish
+  when named `celld`, shared environments require `--script`, Wrangler prints
+  a compatibility URL, and native asset upload remains unsupported. Added the
+  credential-scrubbed evidence as
+  `wiki/north-star-round-6-friction-log.md`.

@@ -45,10 +45,10 @@ Three properties, each of which we have violated somewhere:
 
 ## Scorecard, 2026-07-27
 
-Measured by five real runs on real VMs
-([agent-setup-friction-2026-07-27](agent-setup-friction-2026-07-27.md)).
-Rounds 2, 4, and 5 used fresh agents with no repo or wiki access and only
-public product surfaces.
+Measured by six real runs on real VMs
+([agent-setup-friction-2026-07-27](agent-setup-friction-2026-07-27.md),
+[round 6](north-star-round-6-friction-log.md)). Rounds 2, 4, 5, and 6 used
+fresh agents with no repo or wiki access and only public product surfaces.
 
 | step | state |
 | ---- | ----- |
@@ -57,8 +57,8 @@ public product surfaces.
 | bring a node up standalone | works, ~1s, clear structured output |
 | serve a real DO app, survive restart | **proven** on a real VM |
 | enrol a node with CMCP | **one browser click, per node** |
-| recover a failed enrolment | **proven against production** via credential rotation; release pending |
-| obtain a deploy token | **proven against production**; current stable needs the control-panel fallback |
+| recover a failed enrolment | **proven against production** via credential rotation; released stable |
+| obtain a deploy token | **proven on the default stable channel** via `celld token` |
 | `wrangler deploy` to celld.dev | **Vite + DO chat proven end to end** via text module; native assets remain |
 | scaffold a Vite chat app | **public one-command starter works from an empty directory** |
 | find the docs | **public `/docs` and `/quickstart` work** |
@@ -182,6 +182,26 @@ still needs an explicit release decision, and the next fresh run must succeed
 on that default channel without recovery intervention. Native Wrangler assets
 and reusable headless enrollment remain deliberate open product decisions
 rather than hidden claims of completion.
+
+### Round 6: the default stable path succeeded
+
+After explicit promotion, a new context-free agent installed celld from the
+default channel on a new exe.dev VM. It enrolled with one browser approval,
+created and built a new Vite + Durable Object chat project, minted the complete
+Wrangler environment with `celld token`, deployed, and reached
+<https://northstar-r6-chat.exe.xyz/>.
+
+The page returned HTTP 200. Two independent public WSS clients joined the same
+room and received the same payload and server-assigned message ID. The runtime
+remained listening after the proof. This closes the release-channel gap: the
+literal default sentence-to-public-real-time-app path is proven.
+
+The run also made the next layer of friction concrete. Fresh exe.dev Ubuntu
+VMs have no Node/npm, dashboard installations named only `celld` are difficult
+to map to VMs, shared environments require an explicit `--script`, and the
+Wrangler URL remains a compatibility placeholder. The complete
+credential-scrubbed evidence is in
+[north-star-round-6-friction-log](north-star-round-6-friction-log.md).
 
 ## Continuing this work
 
