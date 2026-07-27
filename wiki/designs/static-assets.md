@@ -1,10 +1,11 @@
 # Versioned static assets in managed and standalone deployments
 
-> **Status: PROPOSED, 2026-07-27.** This is a design, not an implementation.
-> Accepting it requires an explicit narrow revision to the permanent
-> "no static hosting" decisions in
-> [design-principles](../design-principles.md) and
-> [scope-beyond-do](../scope-beyond-do.md).
+> **Status: ACCEPTED; CMCP IMPLEMENTED AND PROVEN LOCALLY, 2026-07-27.**
+> ry explicitly chose to implement real Wrangler `assets.directory` through
+> CMCP first and defer standalone authoring until the observed protocol is
+> proven end to end. This narrowly revises the former permanent "no static
+> hosting" decision as recorded in [design-principles](../design-principles.md)
+> and [scope-beyond-do](../scope-beyond-do.md).
 
 ## Decision in one paragraph
 
@@ -18,6 +19,34 @@ stages new bodies before an enrolled node verifies and writes them to the fleet
 bucket. A standalone bucket deployer writes the same objects directly. CMCP
 does not serve assets, and neither path copies the entire asset set to every
 celld.
+
+## Implementation status
+
+The shared public format, runtime serving path, and CMCP receiver now exist.
+A pinned real Wrangler 4.113 deployment has passed this entire local path:
+
+```text
+Vite dist directory
+  -> Wrangler upload session (raw and bulk transports)
+  -> CMCP staging and completion token
+  -> enrolled celld claim and SHA-256 verification
+  -> fleet S3 bucket
+  -> actual celld restart
+  -> HTTP assets, Worker routes, and configured asset binding
+```
+
+The executable proof covers Worker-plus-assets and asset-only deployments,
+zero-body reuse on a second identical deploy, lazy bucket reads, bounded disk
+cache, SPA navigation, Worker fallback, arbitrary binding names,
+`run_worker_first`, `_headers`, `_redirects`, GET, HEAD, ETag/304, byte ranges,
+and capability rejection when any active node is too old. CMCP accepts at most
+20,000 files, 25 MiB per file, and 1 GiB in aggregate for this first release.
+
+The standalone **runtime** consumes exactly the same bucket objects; there is
+no managed-only artifact format. The standalone **authoring path** remains
+deliberately unimplemented. Wrangler's real protocol has now fixed the shared
+shape, but release and production proof of the CMCP path come before deciding
+whether direct bucket authoring belongs in `celld` or a companion tool.
 
 This is narrower than "static hosting." It makes an ordinary Worker deployment
 complete—code, Durable Object classes, and its co-deployed public files—without
@@ -36,7 +65,8 @@ modules in Wrangler's final multipart upload but rejects Wrangler's preceding
 asset upload:
 
 ```text
-Wrangler's assets.directory upload protocol is not implemented yet.
+Historically, Wrangler stopped here because its assets upload protocol was not
+implemented.
 ```
 
 The round-6 proof therefore needed a celld-specific public scaffold and a
@@ -57,7 +87,7 @@ Assets cannot become a CMCP-only durable format without breaking the
 BYO-bucket product spine. They also should not create two deployment
 identities or serving behaviors.
 
-## Current behavior
+## Prior behavior and compatibility constraints
 
 The public protocol currently has:
 
@@ -166,10 +196,11 @@ Primary references:
 
 ## Scope boundary
 
-This design conflicts with two recorded permanent decisions: "no static
-hosting" in [design-principles](../design-principles.md), and static assets as
-a Workers-platform feature in [scope-beyond-do](../scope-beyond-do.md). That
-conflict must be decided explicitly before implementation.
+This design originally conflicted with two recorded permanent decisions: "no
+static hosting" in [design-principles](../design-principles.md), and static
+assets as a Workers-platform feature in
+[scope-beyond-do](../scope-beyond-do.md). ry resolved it on 2026-07-27 by
+choosing the narrow deployment-artifact interpretation below.
 
 The proposed revision is:
 
@@ -691,20 +722,24 @@ celld-specific starter or manual asset copy is allowed.
 
 ## Delivery sequence
 
-1. **Decide scope.** Accept or reject co-deployed immutable assets as part of
-   deployment; update the permanent-scope docs if accepted.
-2. **Public protocol and runtime.** Add version identity, asset index, lazy
+1. **Decide scope.** **Done 2026-07-27:** co-deployed immutable assets are part
+   of deployment; general static hosting remains out.
+2. **Public protocol and runtime.** **Done locally:** add version identity, asset index, lazy
    bucket resolver, routing, binding, cache, and private conformance tests.
-   Keep CMCP rejection in place.
-3. **Standalone authoring.** Prove the bucket format and, if justified, add
-   the narrow `celld deploy --assets` command.
-4. **CMCP protocol.** Add sessions, raw and bulk upload, completion JWT,
+3. **CMCP protocol.** **Done locally:** add sessions, raw and bulk upload, completion JWT,
    staging, alias reuse, feature gates, and enrolled-node apply.
-5. **Release in dependency order.** Runtime, then CMCP receiver, then agent
+4. **Release in dependency order.** Runtime, then CMCP receiver, then agent
    docs; prove on edge before stable.
-6. **Remove workarounds.** Only after a stock Vite north-star proof, remove or
+5. **Remove workarounds.** Replace the single-file starter with ordinary Vite
+   output only after the executable Wrangler-to-celld proof passes.
+6. **Standalone authoring.** After the managed proof is released, test direct
+   bucket authoring against the frozen public format and decide whether it
+   belongs in `celld` or a companion tool.
+7. **North-star proof.** With no repository context, deploy stock Vite plus a
+   Worker API to a fresh exe.dev VM through the default channel.
+8. **Retire historical workarounds.** After that proof, remove or
    demote the special scaffold and unsupported-protocol warning.
-7. **Raise limits and add GC from evidence.**
+9. **Raise limits and add GC from evidence.**
 
 `_headers`, `_redirects`, route-list Worker-first behavior, and the chosen HTML
 fallback must be correct before advertising full `assets.directory` support.
@@ -729,9 +764,8 @@ An experimental release may reject them loudly, but must not ignore them.
 
 ## Remaining decisions
 
-- Measured initial aggregate deployment and local-cache byte limits.
-- Whether byte ranges land in the first beta or are rejected until the next.
-- The compatibility-date matrix for Cloudflare navigation behavior.
+- Whether production evidence supports raising the initial 1 GiB deployment
+  and 512 MiB per-node cache bounds.
 - Whether standalone authoring belongs in `celld` or a companion binary.
 - Retention before durable mark-and-sweep becomes necessary.
 

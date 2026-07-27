@@ -5122,3 +5122,30 @@
   copy whole directories to every VM. Implementation remains gated on a human
   decision to narrowly revise the recorded permanent "no static hosting"
   scope.
+- 2026-07-27 (Native assets implementation authorized, CMCP first) ry chose to
+  implement real Wrangler `assets.directory` end to end through CMCP before
+  building any standalone authoring path. This resolves the prior scope gate:
+  immutable files versioned with a script are deployment artifacts; an
+  independent static-hosting/CDN/R2/domain product remains out. Implementation
+  order is the public bucket protocol and runtime, Wrangler upload sessions
+  and temporary CMCP staging, enrolled-node apply, then a pinned real-Wrangler
+  proof. Standalone is deliberately deferred because observed Wrangler
+  behavior may still change the shared durable design.
+- 2026-07-27 (Native assets pass the real managed path locally) The public
+  manifest now represents Worker-plus-assets and asset-only versions with a
+  canonical asset index and full-SHA immutable bodies. CMCP implements
+  Wrangler's real upload-session protocol, both raw streaming and bulk
+  multipart uploads, completion tokens, durable alias reuse, bounded staging,
+  and an all-active-nodes `assets-v1` gate. Enrolled celld verifies and writes
+  bodies once to the fleet bucket before atomically advancing the pointer.
+  Runtime serving is lazy through a bounded content-addressed disk cache and
+  implements arbitrary asset bindings, Worker-first routes, Cloudflare HTML
+  modes and navigation semantics, `_headers`, `_redirects`, ETag/304, HEAD,
+  and byte ranges. A pinned Wrangler 4.113 executable test drove a Vite build
+  through a real Miniflare CMCP and the actual compiled celld, verified both
+  Worker-plus-assets and asset-only deployments, then proved an identical
+  redeploy uploaded zero bodies. The public Vite chat starter now uses normal
+  `dist` output rather than the single-file text-module workaround.
+  Standalone authoring remains intentionally deferred until this managed path
+  is released and proven on a real VM; both modes already share the same
+  durable bucket format.

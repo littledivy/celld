@@ -54,10 +54,10 @@ npx wrangler@4 deploy</code>
       </section>
       <section>
         <p class="eyebrow">VITE CHAT STARTER</p>
-        <h2>Start from the path this runtime supports</h2>
+        <h2>Start with a normal Vite asset deployment</h2>
         <p class="lede">This starter is a real Vite client plus a Durable Object WebSocket room.
-          Its single-file Vite build is imported into the Worker as a text module, so deployment
-          does not depend on Wrangler's unsupported static-assets protocol.</p>
+          Vite writes its ordinary multi-file build to <code>dist</code>; Wrangler deploys that
+          directory with the Worker, and <code>/api/*</code> runs the Durable Object API first.</p>
         <div class="terminal command-lines">
           <div><span></span><span></span><span></span></div>
           <code>curl -fsSL https://celld.dev/starters/vite-chat/init.sh | sh -s -- team-chat
@@ -71,14 +71,14 @@ npm run worker:dev</code>
       </section>
       <section>
         <p class="eyebrow">VITE STATUS</p>
-        <h2>Worker code works; static asset uploads are the open gap</h2>
-        <p class="lede">Durable Objects, bindings, modules, and WebSockets deploy through Wrangler.
-          Wrangler's <code>assets.directory</code> upload protocol is not implemented yet. A
-          project with an <code>assets</code> block now stops before upload with a direct error
-          instead of failing inside Wrangler.</p>
-        <p>The starter above packages the built client in the Worker bundle and omits
-          <code>assets</code> from <code>wrangler.jsonc</code>. Native Vite asset deployment
-          remains an open compatibility gap.</p>
+        <h2>Native Vite assets deploy with the Worker</h2>
+        <p class="lede">Durable Objects, bindings, modules, WebSockets, and Wrangler's
+          <code>assets.directory</code> upload protocol use one versioned deployment. Asset bodies
+          are content-addressed in the fleet bucket and fetched lazily by each celld, so CMCP stays
+          off the serving path and a deploy does not copy the whole directory to every machine.</p>
+        <p>The starter uses SPA fallback, an <code>ASSETS</code> fetch binding, and
+          <code>run_worker_first</code> for its API. Every active node in a fleet must run an
+          assets-capable celld; deployment stops with an upgrade error if one does not.</p>
       </section>
       <section>
         <p class="eyebrow">EXE.DEV</p>

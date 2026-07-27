@@ -73,9 +73,13 @@ no-op or a per-node LRU), but a real edge cache is not our product. Treat a
 
 ### Platform features — out (unchanged)
 
-Static asset hosting, service bindings, custom domains/TLS, cron beyond our own
-alarms — Workers-_platform_ surface, permanently out ([[design-principles]] #10,
-[[runtime-choice]]). workerd owns self-hosted Workers; we own durable state.
+Independent static hosting/CDN, custom domains/TLS, and cron beyond our own
+alarms remain Workers-_platform_ surface and permanently out
+([[design-principles]] #11, [[runtime-choice]]). A script may include immutable
+Wrangler `assets.directory` files in its versioned deployment; this has no
+independent bucket, domain, or lifecycle ([[designs/static-assets]],
+2026-07-27). workerd owns general self-hosted Workers; we own durable state and
+the complete bundles that run against it.
 
 ## The refined scope, stated once
 
@@ -87,22 +91,23 @@ alarms — Workers-_platform_ surface, permanently out ([[design-principles]] #1
 | **Queues**                                    | DO-able           | plausible, on demand                     |
 | **KV**                                        | no (edge cache)   | out (or degenerate single-region)        |
 | **R2**                                        | no (blob storage) | **out, definitively**                    |
-| static assets / service bindings / TLS / cron | no (platform)     | out                                      |
+| co-deployed immutable script assets           | deployment       | **in** — same version and fleet bucket   |
+| independent static hosting / TLS / cron       | no (platform)     | out                                      |
 
-⇒ The coherent scope is **"DOs and what's built on DOs"** — wider than "DOs
-exactly," narrower than "all of Cloudflare," and each addition reuses the
-single-writer + SQLite + replication core we already built rather than adding a
-new primitive to maintain. This is the [[design-principles]] #3 discipline
-("every deleted mechanism is one you don't simulate") applied to features: only
-add what falls out of the core for free.
+⇒ The coherent runtime scope remains **"DOs and what's built on DOs"**, plus
+the immutable code-and-assets bundle required to deploy them — wider than "DOs
+exactly," narrower than "all of Cloudflare." Assets reuse the existing fleet
+bucket and deployment pointer rather than adding an application storage
+primitive. This is the [[design-principles]] #3 discipline ("every deleted
+mechanism is one you don't simulate") applied to features.
 
 ## Consequence for [[design-principles]] #10
 
-#10's permanent-no list should be split: **"no KV/R2/static-assets/service-
-bindings/platform"** stays permanent (different primitives / Cloudflare's
-roadmap), but **D1 (and Workflows, Queues) move from "no" to "DO-shaped, addable
-when demand justifies"** — they are not scope creep, they are the same product
-with another binding. Updated there.
+#11's permanent-no list is split: **"no KV/R2/independent hosting/platform"**
+stays permanent (different primitives / Cloudflare's roadmap), while
+co-deployed immutable assets are part of the deployment bundle. **D1 (and
+Workflows, Queues) remain "DO-shaped, addable when demand justifies"** — they
+are not scope creep, they are the same product with another binding.
 
 ## Consequence for positioning ([[market-size]])
 
@@ -119,5 +124,4 @@ documented architecture (D1 is DO+SQLite). Cross-referenced to
 [[design-principles]] #10/#11, [[design-a-runtime]],
 [[durable-execution-fibers]], [[runtime-choice]], [[market-size]]. Bindings are
 inference; only DO itself is built.
-
 

@@ -14,7 +14,7 @@ fi
 
 mkdir -p "$name/src"
 for file in package.json tsconfig.json vite.config.ts wrangler.jsonc worker.ts index.html \
-  src/main.ts src/style.css src/html.d.ts; do
+  src/main.ts src/style.css; do
   curl -fsSL "$base/$file" -o "$name/$file"
 done
 

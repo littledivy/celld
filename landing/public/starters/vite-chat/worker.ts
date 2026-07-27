@@ -1,7 +1,6 @@
-import page from "./dist/index.html";
-
 interface Env {
   CHAT_ROOMS: DurableObjectNamespace;
+  ASSETS: Fetcher;
 }
 
 interface StoredMessage {
@@ -50,11 +49,6 @@ export default {
   fetch(request: Request, env: Env): Promise<Response> | Response {
     const match = new URL(request.url).pathname.match(/^\/api\/rooms\/([a-z0-9-]{1,40})$/i);
     if (match) return env.CHAT_ROOMS.getByName(match[1]).fetch(request);
-    return new Response(page, {
-      headers: {
-        "content-type": "text/html; charset=utf-8",
-        "cache-control": "public, max-age=60",
-      },
-    });
+    return env.ASSETS.fetch(request);
   },
 } satisfies ExportedHandler<Env>;

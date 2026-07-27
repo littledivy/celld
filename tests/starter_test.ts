@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 
 const root = new URL("../landing/public/starters/vite-chat/", import.meta.url);
 
-Deno.test("Vite chat starter is complete and avoids the unsupported assets protocol", async () => {
+Deno.test("Vite chat starter deploys an ordinary Vite asset directory", async () => {
   const expected = [
     "init.sh",
     "package.json",
@@ -13,7 +13,6 @@ Deno.test("Vite chat starter is complete and avoids the unsupported assets proto
     "index.html",
     "src/main.ts",
     "src/style.css",
-    "src/html.d.ts",
   ];
   const files = await Promise.all(
     expected.map(async (path) => [path, await Deno.readTextFile(new URL(path, root))] as const),
@@ -28,18 +27,21 @@ Deno.test("Vite chat starter is complete and avoids the unsupported assets proto
   const packageJson = JSON.parse(source.get("package.json")!);
   assert.equal(packageJson.scripts.build, "tsc && vite build");
   assert.match(packageJson.scripts.deploy, /wrangler deploy/);
+  assert.equal(packageJson.devDependencies["vite-plugin-singlefile"], undefined);
 
   const wrangler = JSON.parse(source.get("wrangler.jsonc")!);
-  assert.equal(wrangler.assets, undefined);
-  assert.deepEqual(wrangler.rules, [{
-    type: "Text",
-    globs: ["**/*.html"],
-    fallthrough: true,
-  }]);
+  assert.deepEqual(wrangler.assets, {
+    directory: "./dist",
+    binding: "ASSETS",
+    not_found_handling: "single-page-application",
+    run_worker_first: ["/api/*"],
+  });
+  assert.equal(wrangler.rules, undefined);
   assert.equal(wrangler.durable_objects.bindings[0].class_name, "ChatRoom");
 
   const worker = source.get("worker.ts")!;
-  assert.match(worker, /import page from "\.\/dist\/index\.html"/);
+  assert.doesNotMatch(worker, /import page from/);
+  assert.match(worker, /env\.ASSETS\.fetch\(request\)/);
   assert.match(worker, /acceptWebSocket/);
   assert.match(worker, /storage\.put/);
 });

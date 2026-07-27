@@ -52,10 +52,13 @@ held as principles to test candidate designs against. These are OURS
    subsystem is large because it is wrong, build the smallest honest
    rival and count; if it lands in the same place, that count is the
    problem's floor and the right move is to stop.
-5. **The stateless tier is not our problem.** No static hosting, no Host-header
-   tenancy, no Workers clone. Client SDK from any existing app is the ingress
-   story. Alarms stay in the runtime; workflows are a userland library on
-   alarms.
+5. **The stateless tier is not our problem.** No independent static-hosting
+   product, no Host-header tenancy, no Workers clone. A script deployment may
+   include immutable files from Wrangler's `assets.directory`; those files
+   share the script's version, fleet bucket, and URL and have no independent
+   hosting lifecycle ([[designs/static-assets]], 2026-07-27). Client SDK from
+   any existing app remains the general ingress story. Alarms stay in the
+   runtime; workflows are a userland library on alarms.
 6. **Tiny runtime surface in-cell; rich SDK out-of-cell.** In-cell API: V8 +
    SQLite + fetch + timers/alarms (+ WS). No npm-compat promises in-cell. Agent
    "computers" (fs/bash/tools) are userland JS over SQLite
@@ -101,16 +104,18 @@ held as principles to test candidate designs against. These are OURS
    bucket + reproducible evidence from the private deterministic simulation
    corpus beats a status page.
 11. **Scope is a permanent commitment.** Litestream stayed lovable by saying no
-    for years. Out of scope permanently: stateless compute, static hosting,
-    autoscaling, service mesh. Deploy tooling is in scope (removed from the
-    permanent-no list 2026-07-22): shipping code to cells is unavoidably ours,
-    because a cell is code + state and nobody else can roll it. But it stays
-    thin: wrangler compatibility via `CF_API_BASE_URL`, bundles written to the
-    customer's bucket, canary-by-population ([[deployments]]). We do not build
-    a build system, an image pipeline, or CI. Running a Worker _script_ is in
-    scope (a DO class is an export of one — unavoidable), but the Workers
-    _platform_ is not, and workerd already solves self-hosted Workers anyway
-    ([[runtime-choice]]).
+    for years. Out of scope permanently: stateless compute, an independent
+    static-hosting/CDN product, autoscaling, service mesh. Deploy tooling is in
+    scope (removed from the permanent-no list 2026-07-22): shipping code to
+    cells is unavoidably ours, because a cell is code + state and nobody else
+    can roll it. Co-deployed immutable assets are part of that bundle, not a
+    new storage product ([[designs/static-assets]], 2026-07-27). The surface
+    stays thin: Wrangler compatibility via `CF_API_BASE_URL`, bundles written
+    to the customer's bucket, canary-by-population ([[deployments]]). We do
+    not build a build system, an image pipeline, or CI. Running a Worker
+    _script_ is in scope (a DO class is an export of one — unavoidable), but
+    the Workers _platform_ is not, and workerd already solves self-hosted
+    Workers anyway ([[runtime-choice]]).
 12. **We do not sell compute — but holding STATE is fine** (ry + cofounder,
     2026-07-16, from Deploy experience: stolen cards, card testing,
     chargebacks, permanent fraud team). No self-serve compute tier, ever;

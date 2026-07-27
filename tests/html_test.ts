@@ -26,6 +26,8 @@ Deno.test("public quickstart names every current deployment boundary", () => {
   assert.match(page, /starters\/vite-chat\/init\.sh/);
   assert.match(page, /Node\.js 20\.18 or newer/);
   assert.match(page, /assets\.directory/);
+  assert.match(page, /content-addressed in the fleet bucket/);
+  assert.doesNotMatch(page, /unsupported static-assets protocol/);
   assert.match(page, /Each\s+machine has its own installation and needs its own approval/);
   assert.match(page, /0\.0\.0\.0:8000/);
   assert.match(page, /share port YOUR-VM 8000/);
