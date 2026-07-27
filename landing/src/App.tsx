@@ -80,10 +80,10 @@ function Sticker() {
 // portrait, swapped by CSS at 640px so phones get a readable drawing instead
 // of a scaled-down or sideways-scrolling one.
 const SCH_ALT =
-  "Schematic. A boundary labelled 'your infrastructure' contains two celld " +
-  "nodes, each dense with hundreds of live cells, and your S3 bucket, which " +
-  "records who owns each cell and holds cell state as SQLite plus tens of " +
-  "thousands of hibernated cells. Requests and responses enter and leave " +
+  "Schematic. A boundary labelled 'your infrastructure' contains a stack of " +
+  "celld nodes, each dense with hundreds of live cells, and your S3 bucket, " +
+  "which records who owns each cell and holds cell state as SQLite plus tens " +
+  "of thousands of hibernated cells. Requests and responses enter and leave " +
   "only through this boundary. Outside it, an optional managed control " +
   "plane talks only to the nodes — deploys, enrollment, dashboards — can " +
   "host the bucket, and is never on the data path.";
@@ -92,24 +92,26 @@ const SCH_ALT =
 // tiles align with each grid's edge.
 const CELL = 8;
 
-// The hibernated grid tiles at a finer pitch than the live one — the bucket
-// should read as holding far more cells than a node keeps resident.
+// One pitch for both grids — a hibernated cell is the same cell, just hollow.
+// The bucket holds more of them because it is wider and taller, not because
+// they are drawn smaller.
 function Grid({ v, x, y, cols, rows, idle }: {
   v: string; x: number; y: number; cols: number; rows: number; idle?: boolean;
 }) {
-  const pitch = idle ? 5 : CELL, sq = idle ? 3.4 : 5.5;
+  const pad = idle ? 1 : 0; // room for the hollow cell's stroke
   return (
     <rect fill={`url(#${idle ? "hib" : "live"}-${v})`} x={x} y={y}
-      width={cols * pitch - (pitch - sq)}
-      height={rows * pitch - (pitch - sq)} />
+      width={cols * CELL - 2.5 + pad} height={rows * CELL - 2.5 + pad} />
   );
 }
 
 function SchDefs({ v }: { v: string }) {
   return (
     <defs>
+      {/* auto-start-reverse so a two-way wire gets a head at each end
+          rather than a head and a forward-pointing barb */}
       <marker id={`ah-${v}`} markerWidth="9" markerHeight="9" refX="6.5"
-        refY="3" orient="auto">
+        refY="3" orient="auto-start-reverse">
         <path className="ah-f" d="M0,0 L6.5,3 L0,6 Z" />
       </marker>
       <marker id={`ahg-${v}`} markerWidth="9" markerHeight="9" refX="6.5"
@@ -120,24 +122,32 @@ function SchDefs({ v }: { v: string }) {
         patternUnits="userSpaceOnUse">
         <rect className="sch-dot" width="5.5" height="5.5" rx="1.2" />
       </pattern>
-      <pattern id={`hib-${v}`} width={5} height={5}
+      <pattern id={`hib-${v}`} width={CELL} height={CELL}
         patternUnits="userSpaceOnUse">
-        <rect className="sch-dot idle" width="3.4" height="3.4" rx=".8" />
+        <rect className="sch-dot idle" x=".4" y=".4" width="5.5" height="5.5"
+          rx="1.2" />
       </pattern>
     </defs>
   );
 }
 
-function SchNode({ v, x, y, w, cols, rows, name }: {
+// The nodes are one card with more cards stacked behind it: the fleet is
+// however many you run, so every wire in the drawing lands on the stack
+// rather than singling one node out.
+function SchNodes({ v, x, y, w, cols, rows, dx, dy }: {
   v: string; x: number; y: number; w: number; cols: number; rows: number;
-  name: string;
+  dx: number; dy: number;
 }) {
   const gx = x + 20, gy = y + 40; // gx, gy multiples of 8
+  const h = rows * CELL + 64;
   return (
     <g>
-      <rect className="sch-box" x={x} y={y} width={w}
-        height={rows * CELL + 64} rx="6" />
-      <text className="sch-lbl" x={gx} y={y + 24}>{name}</text>
+      {[2, 1].map((i) => (
+        <rect key={i} className={`sch-box b${i}`} x={x + dx * i} y={y + dy * i}
+          width={w} height={h} rx="6" />
+      ))}
+      <rect className="sch-box" x={x} y={y} width={w} height={h} rx="6" />
+      <text className="sch-lbl" x={gx} y={y + 24}>celld — node</text>
       <Grid v={v} x={gx} y={gy} cols={cols} rows={rows} />
       <text className="sch-sub" x={gx} y={gy + rows * CELL + 14}>
         100s of live cells</text>
@@ -149,12 +159,12 @@ function SchBucket({ v, x, y, w, cols, rows }: {
   v: string; x: number; y: number; w: number; cols: number; rows: number;
 }) {
   const cx = x + w / 2;
-  const gx = Math.ceil((cx - cols * 5 / 2) / 5) * 5; // multiples of 5, the
-  const gy = Math.ceil((y + 84) / 5) * 5; //            hibernated-grid pitch
+  const gx = x + 20, gy = y + 88; // both must land on multiples of 8, or the
+  //                                 pattern slices the outer row of cells
   return (
     <g>
       <rect className="sch-bucket" x={x} y={y} width={w}
-        height={gy - y + rows * 5 + 30} rx="8" />
+        height={rows * CELL + 118} rx="8" />
       <text className="sch-lbl" x={cx} y={y + 28} textAnchor="middle">
         YOUR S3 BUCKET</text>
       <text className="sch-sub" x={cx} y={y + 52} textAnchor="middle">
@@ -162,7 +172,7 @@ function SchBucket({ v, x, y, w, cols, rows }: {
       <text className="sch-sub" x={cx} y={y + 70} textAnchor="middle">
         cell state · SQLite</text>
       <Grid v={v} x={gx} y={gy} cols={cols} rows={rows} idle />
-      <text className="sch-sub" x={cx} y={gy + rows * 5 + 16}
+      <text className="sch-sub" x={cx} y={gy + rows * CELL + 16}
         textAnchor="middle">10,000s of hibernated cells</text>
     </g>
   );
@@ -170,49 +180,47 @@ function SchBucket({ v, x, y, w, cols, rows }: {
 
 function SchLandscape() {
   return (
-    <svg className="sch-l" viewBox="0 0 880 396" role="img"
+    <svg className="sch-l" viewBox="0 0 880 358" role="img"
       aria-label={SCH_ALT}>
       <SchDefs v="l" />
-      <rect className="sch-yours" x="14" y="46" width="584" height="336"
+      <rect className="sch-yours" x="14" y="46" width="600" height="296"
         rx="10" />
       <text className="sch-lbl" x="30" y="72">YOUR INFRASTRUCTURE</text>
-      <line className="sch-wire hot" x1="368" y1="6" x2="368" y2="86"
+      <line className="sch-wire hot" x1="396" y1="6" x2="396" y2="158"
         markerEnd="url(#ahg-l)" />
-      <line className="sch-wire hot" x1="480" y1="88" x2="480" y2="8"
+      <line className="sch-wire hot" x1="508" y1="160" x2="508" y2="8"
         markerEnd="url(#ahg-l)" />
-      <text className="sch-wlbl" x="380" y="26">requests</text>
-      <text className="sch-wlbl" x="492" y="26">responses</text>
-      <SchBucket v="l" x={36} y={140} w={200} cols={32} rows={8} />
-      <SchNode v="l" x={308} y={88} w={252} cols={27} rows={5}
-        name="celld — node A" />
-      <SchNode v="l" x={308} y={232} w={252} cols={27} rows={5}
-        name="celld — node B" />
-      <line className="sch-wire" x1="236" y1="150" x2="308" y2="150"
+      <text className="sch-wlbl" x="408" y="26">requests</text>
+      <text className="sch-wlbl" x="520" y="26">responses</text>
+      <SchBucket v="l" x={36} y={112} w={232} cols={24} rows={10} />
+      {/* the stack recedes down-left, leaving the top edge clear for traffic
+          and the right edge clear for the management link */}
+      <SchNodes v="l" x={340} y={160} w={252} cols={27} rows={5}
+        dx={-11} dy={11} />
+      <line className="sch-wire" x1="268" y1="212" x2="318" y2="212"
         markerStart="url(#ah-l)" markerEnd="url(#ah-l)" />
-      <line className="sch-wire" x1="236" y1="284" x2="308" y2="284"
-        markerStart="url(#ah-l)" markerEnd="url(#ah-l)" />
-      <text className="sch-note" x="36" y="366">
+      <text className="sch-note" x="36" y="330">
         the full data path — request to response — runs here</text>
 
-      <rect className="sch-cp" x="636" y="88" width="230" height="214"
+      <rect className="sch-cp" x="652" y="105" width="214" height="214"
         rx="10" />
-      <text className="sch-lbl" x="751" y="116" textAnchor="middle">
+      <text className="sch-lbl" x="759" y="133" textAnchor="middle">
         CONTROL PLANE</text>
-      <text className="sch-side" x="751" y="136" textAnchor="middle">
+      <text className="sch-side" x="759" y="153" textAnchor="middle">
         OPTIONAL · MANAGED</text>
-      <text className="sch-sub" x="654" y="164">deploys &amp; enrollment</text>
-      <text className="sch-sub" x="654" y="184">dashboard &amp; alerts</text>
-      <text className="sch-sub" x="654" y="204">automated security updates</text>
-      <text className="sch-sub" x="654" y="224">can host your bucket</text>
-      <text className="sch-sub" x="751" y="250" textAnchor="middle">
+      <text className="sch-sub" x="670" y="181">deploys &amp; enrollment</text>
+      <text className="sch-sub" x="670" y="201">dashboard &amp; alerts</text>
+      <text className="sch-sub" x="670" y="221">automated security updates</text>
+      <text className="sch-sub" x="670" y="241">can host your bucket</text>
+      <text className="sch-sub" x="759" y="267" textAnchor="middle">
         makes everything easier</text>
-      <text className="sch-sub" x="751" y="268" textAnchor="middle">
+      <text className="sch-sub" x="759" y="285" textAnchor="middle">
         at a reasonable cost</text>
-      <text className="sch-sub" x="751" y="286" textAnchor="middle">
+      <text className="sch-sub" x="759" y="303" textAnchor="middle">
         never on the data path</text>
-      {/* management link goes straight to the nodes — the control plane
-          never touches your storage */}
-      <line className="sch-mgmt" x1="636" y1="140" x2="566" y2="140"
+      {/* the node dials out to the control plane — nothing dials in, and
+          the control plane never touches your storage */}
+      <line className="sch-mgmt" x1="592" y1="212" x2="652" y2="212"
         markerEnd="url(#ah-l)" />
     </svg>
   );
@@ -220,47 +228,44 @@ function SchLandscape() {
 
 function SchPortrait() {
   return (
-    <svg className="sch-p" viewBox="0 0 420 634" role="img"
+    <svg className="sch-p" viewBox="0 0 420 670" role="img"
       aria-label={SCH_ALT}>
       <SchDefs v="p" />
-      <rect className="sch-yours" x="10" y="44" width="400" height="360"
+      <rect className="sch-yours" x="10" y="44" width="400" height="404"
         rx="10" />
       <text className="sch-lbl" x="396" y="61" textAnchor="end">
         YOUR INFRASTRUCTURE</text>
       {/* traffic drops down the clear channel left of the bucket */}
-      <line className="sch-wire hot" x1="36" y1="6" x2="36" y2="258"
+      <line className="sch-wire hot" x1="36" y1="6" x2="36" y2="288"
         markerEnd="url(#ahg-p)" />
-      <line className="sch-wire hot" x1="66" y1="264" x2="66" y2="8"
+      <line className="sch-wire hot" x1="66" y1="290" x2="66" y2="8"
         markerEnd="url(#ahg-p)" />
       <text className="sch-wlbl" x="80" y="24">requests / responses</text>
-      <SchBucket v="p" x={100} y={68} w={290} cols={40} rows={8} />
-      <line className="sch-wire" x1="150" y1="229" x2="150" y2="260"
+      <SchBucket v="p" x={100} y={72} w={290} cols={31} rows={8} />
+      <line className="sch-wire" x1="245" y1="258" x2="245" y2="292"
         markerStart="url(#ah-p)" markerEnd="url(#ah-p)" />
-      <line className="sch-wire" x1="310" y1="229" x2="310" y2="260"
-        markerStart="url(#ah-p)" markerEnd="url(#ah-p)" />
-      <SchNode v="p" x={20} y={264} w={180} cols={17} rows={4}
-        name="celld — node A" />
-      <SchNode v="p" x={220} y={264} w={180} cols={17} rows={4}
-        name="celld — node B" />
-      <text className="sch-note" x="24" y="388">
+      {/* stack recedes down-right, clear of the traffic channel */}
+      <SchNodes v="p" x={20} y={296} w={360} cols={40} rows={4}
+        dx={10} dy={10} />
+      <text className="sch-note" x="24" y="432">
         the whole data path runs here</text>
 
-      <rect className="sch-cp" x="40" y="432" width="340" height="190"
+      <rect className="sch-cp" x="40" y="468" width="340" height="190"
         rx="10" />
-      <text className="sch-lbl" x="210" y="458" textAnchor="middle">
+      <text className="sch-lbl" x="210" y="494" textAnchor="middle">
         CONTROL PLANE</text>
-      <text className="sch-side" x="210" y="476" textAnchor="middle">
+      <text className="sch-side" x="210" y="512" textAnchor="middle">
         OPTIONAL · MANAGED</text>
-      <text className="sch-sub" x="58" y="502">deploys &amp; enrollment</text>
-      <text className="sch-sub" x="58" y="522">dashboard &amp; alerts</text>
-      <text className="sch-sub" x="58" y="542">automated security updates</text>
-      <text className="sch-sub" x="58" y="562">can host your bucket</text>
-      <text className="sch-sub" x="210" y="588" textAnchor="middle">
+      <text className="sch-sub" x="58" y="538">deploys &amp; enrollment</text>
+      <text className="sch-sub" x="58" y="558">dashboard &amp; alerts</text>
+      <text className="sch-sub" x="58" y="578">automated security updates</text>
+      <text className="sch-sub" x="58" y="598">can host your bucket</text>
+      <text className="sch-sub" x="210" y="624" textAnchor="middle">
         everything easier, at a reasonable cost</text>
-      <text className="sch-sub" x="210" y="606" textAnchor="middle">
+      <text className="sch-sub" x="210" y="642" textAnchor="middle">
         never on the data path</text>
-      {/* management link goes straight up to the nodes */}
-      <line className="sch-mgmt" x1="368" y1="432" x2="368" y2="366"
+      {/* the node dials out — the link is outbound, never inbound */}
+      <line className="sch-mgmt" x1="368" y1="418" x2="368" y2="464"
         markerEnd="url(#ah-p)" />
     </svg>
   );

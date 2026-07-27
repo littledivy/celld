@@ -324,6 +324,9 @@ section{padding:76px 0; border-bottom:1px solid var(--line)}
 .sch .sch-l{min-width:680px}
 .sch .sch-p{display:none}
 .sch-box{fill:var(--sunk); stroke:var(--line); stroke-width:1.4}
+/* the nodes behind the front one — depth, not detail */
+.sch-box.b1{opacity:.8}
+.sch-box.b2{opacity:.58}
 .sch-bucket{fill:var(--acc-bg); stroke:var(--acc); stroke-width:1.6}
 /* the boundary around everything that's yours */
 .sch-yours{fill:color-mix(in srgb,var(--acc-bg) 20%,transparent);
