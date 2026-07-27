@@ -4964,3 +4964,49 @@
   background, never pkill -f your own command line.
   What not to do: alarms are parked per ry, and celld deploy stays punted
   per designs/deploy-without-cmcp.md.
+- 2026-07-27 (North-star round 3: Wrangler proven; Vite assets are now the
+  boundary) Followed the fresh-agent handoff against the real production
+  control plane and existing exe.dev fleet. A locally built `celld token`
+  successfully minted a production deploy token. Wrangler 4.114 first exposed
+  a missing `/accounts` array response in the compatibility shim; fixed it and
+  added a contract test. A normal Vite deployment then reached Wrangler's
+  `assets-upload-session`, which Cells does not implement, and crashed inside
+  Wrangler because the generic fallback had the wrong response shape. That
+  route now fails directly with the limitation and workaround. Removing the
+  assets block proved Worker code + Durable Object bindings all the way through
+  production CMCP into the managed fleet bucket. The node then exposed a false
+  acknowledgement: it applied `chat-app` but restarted seeded `hello`, because
+  the managed installation's script selector was never advanced. Deployment
+  application now persists the selector before acknowledgement. Proved the fix
+  with a second real deployment: config changed to `chat-app-v2`, celld exited
+  75, restarted on `chat-app-v2@b5f0b72031e83d00`, and `/ws` completed a 101
+  WebSocket upgrade. Also prepared honest `/docs` and `/quickstart` routes,
+  removed the dead public GitHub link and cross-machine one-approval claim from
+  the landing page, and added enrollment-button busy feedback. No source was
+  pushed and no runtime release was cut.
+- 2026-07-27 (North-star round 4: success must mean applied) A third fresh
+  no-context agent reached a new false-success boundary. It built and locally
+  proved a Vite + DO WebSocket chat, rediscovered the static-assets crash,
+  bundled the Vite output as a Worker text module, and got Wrangler's
+  "Deployed" output. Starting the named script then failed `NoSuchKey`.
+  Production evidence showed a live node had claimed the command but failed
+  its R2 write: Wrangler named the generated text module `./<hash>-index.html`,
+  and the literal dot segment caused `SignatureDoesNotMatch` in the S3 request.
+  Module names are now canonicalized before they become manifest/bucket paths.
+  The larger fix is semantic: the Wrangler upload request now waits for the
+  celld command's durable `deployed` or `failed` acknowledgement. Runtime
+  failures are returned to Wrangler, while no live node yields an actionable
+  queued message telling the operator to keep celld running and retry. Failed
+  identical commands can be requeued. The fresh run again independently found
+  first-SSH host-key friction and the Vite assets gap.
+  Turned the workaround the agent discovered into a public one-command starter
+  at `/starters/vite-chat/init.sh`: Vite single-file build, DO WebSockets,
+  persisted message history, and the Wrangler text-module rule. Proved the
+  initializer and clean npm build from an empty directory.
+  DEPLOYED THE FIXES TO PRODUCTION and retried the fresh agent's exact failed
+  project unchanged. Wrangler waited for node acknowledgement and succeeded in
+  about three seconds; after restart celld loaded
+  chat-coldstart-r3@a3254d3c14cb5fc6 with its generated text module. The Vite
+  page returned 200/10,764 bytes, `/api/rooms/lobby` returned 101, and two
+  independent WebSocket clients proved broadcast. This is the first literal
+  Vite + real-time chat app proven through the managed deployment path.

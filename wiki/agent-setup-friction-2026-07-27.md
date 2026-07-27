@@ -399,3 +399,105 @@ agent can set this up if a human is sitting next to it clicking links".
   meaningless; test with a real HTTP request.
 - Background a long-lived process over ssh with
   `setsid nohup … > log 2>&1 < /dev/null &`, or it dies with the session.
+
+## Third run: the token worked, and exposed the real deploy boundary
+
+The handoff's first instruction was completed against production rather than
+in a mock. A current locally built `celld token` on the already-enrolled
+`awl-queenside` node successfully minted a fleet deploy token. Wrangler 4.114
+used it against `https://celld.dev/client/v4`.
+
+The first attempt found a compatibility-shim defect before upload: current
+Wrangler queries both `/memberships` and `/accounts`, and the generic unknown
+response returned an object where Wrangler spreads an array. An explicit
+Cloudflare-shaped accounts response fixed the class and has a contract test.
+
+The second attempt reached
+`/workers/scripts/chat-app/assets-upload-session`. Static asset upload is not
+implemented. The generic response again had the wrong shape and Wrangler
+crashed with `Cannot read properties of undefined (reading 'flat')`. That path
+now returns a named, actionable error:
+
+> Static asset uploads are not supported by celld.dev yet. Remove the `assets`
+> block from wrangler.jsonc and serve files from your Worker.
+
+Removing only the assets block proved the rest of the real path:
+
+- Wrangler uploaded the Worker and Durable Object binding to production CMCP.
+- The enrolled edge node claimed the command and wrote the deployment into the
+  fleet bucket.
+- The node reported the command complete and exited 75 to reload.
+
+That last step uncovered a more serious false-success bug. New managed fleets
+start with `script_name: "hello"` in their installation record. Applying a
+different script updated the bucket pointer but not that selector, so every
+restart loaded `hello` again. The command was being acknowledged before the
+next process could select the deployment it supposedly applied.
+
+`poll_and_apply` now persists the deployment's script name before reporting
+success. A second production deployment (`chat-app-v2`) proved the transaction:
+the config changed from `hello` to `chat-app-v2`, the process exited 75, the
+next process loaded `chat-app-v2@b5f0b72031e83d00`, and `/ws` returned a valid
+HTTP 101 WebSocket upgrade.
+
+Two public-friction fixes accompany the finding: `/docs` and `/quickstart` now
+have an honest preview page instead of a 404, and the landing page no longer
+links to the intentionally unavailable GitHub repository or claims that one
+enrollment covers separate machines. The enrollment submit button also exposes
+a disabled, busy spinner state.
+
+## Fourth run: Wrangler said deployed before the bucket write
+
+A third fresh agent with no source or wiki access repeated the launch sentence.
+It provisioned `chat-coldstart-r3.exe.xyz`, enrolled the public stable binary,
+built a Vite + Durable Object WebSocket chat, and verified both HTTP and
+two-client broadcast locally. It independently hit the same Wrangler static
+assets crash and worked around it by importing a single-file Vite build as a
+Worker text module.
+
+Wrangler then reported:
+
+```text
+Uploaded chat-coldstart-r3
+Deployed chat-coldstart-r3 triggers
+Current Version ID: 74d855ac-c5e9-4bbf-a5db-ffb2b97a8b4f
+```
+
+but starting that exact script returned `NoSuchKey`. Production D1 and the live
+node log showed the actual cause. The command was claimed, but the generated
+text module was named `./d013…-index.html`. celld used that name directly in
+the bucket key; R2 rejected the signed request with
+`SignatureDoesNotMatch`. The command became `failed`, after Wrangler had
+already returned success.
+
+The fix normalizes leading `./` and rejects dot/empty path segments before
+module names enter the manifest. This also corrects the runtime's previous
+`././name` text-module registration. More importantly, the upload response now
+waits up to twenty seconds for the node's durable completion. Runtime failures
+come back through Wrangler, and an offline fleet gets:
+
+> Deployment is queued, but no celld node applied it within 20 seconds. Keep an
+> enrolled `celld` process running, then rerun `wrangler deploy`.
+
+Failed identical uploads are safely re-queued, so that remedy can actually
+work. This fixes the class: an accepted control-plane command is no longer
+presented as a completed deployment.
+
+The agent's successful workaround was generalized into the first public
+scaffold instead of being left in its temporary directory:
+
+```sh
+curl -fsSL https://celld.dev/starters/vite-chat/init.sh | sh -s -- team-chat
+```
+
+It generates a Vite client, a Durable Object WebSocket room with persisted
+history, and a Wrangler text-module configuration that avoids the unsupported
+assets protocol. The initializer and a clean `npm install && npm run build`
+were tested from an empty directory.
+
+The production retry used the fresh agent's exact previously failed project,
+not a reduced fixture. Wrangler waited for the managed node and completed in
+about three seconds. After restart, celld loaded
+`chat-coldstart-r3@a3254d3c14cb5fc6` with one text module. The Vite document
+returned HTTP 200 with 10,764 bytes, the room endpoint returned HTTP 101, and
+two independent WebSocket clients completed a broadcast round trip.
