@@ -5044,3 +5044,16 @@
   smooth path: private edge release/promotion and a fresh default-channel run
   remain. Headless reusable enrollment and native Wrangler assets remain open
   product decisions.
+- 2026-07-27 (The private release gate caught a real rapid-request race)
+  Exact-main gate run 30244758994 stopped before signed builds when
+  `managed-online-ids.exerciseIds` returned
+  `reentrant worker-fetch unsupported`. A top-level Worker response was
+  published before its resident-cell event had completely left the event loop;
+  a fast next HTTP request could round-robin onto that same cell during the
+  drain window. The runtime now reserves only an idle resident cell for inline
+  Worker execution and carries the reservation inside the queued job until the
+  complete event exits. If every resident cell is busy, ingress uses the
+  stateless Worker pool. This fixes the class without delaying response
+  publication behind `waitUntil`. The gate's exact pinned-Litestream
+  environment passed locally, and the Workerd process-mode matrix passed three
+  consecutive times with the fix.

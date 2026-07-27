@@ -6,7 +6,7 @@ to start with a new agent."*
 
 Read [north-star](north-star.md) first — it is the objective function.
 Then [agent-setup-friction-2026-07-27](agent-setup-friction-2026-07-27.md)
-for what two real runs found. This page is the state of the ground and
+for what the real runs found. This page is the state of the ground and
 the method.
 
 ## The loop you are running
@@ -22,66 +22,94 @@ the method.
 Update the scorecard in [north-star](north-star.md) each round. That table
 is the hill; everything else is commentary.
 
-**Do not skip step 1 and fix what you think is broken.** Both runs so far
-found things nobody predicted, and the second — with no context at all —
-found the blocker that mattered most. Your intuitions about what is rough
-are worse than one honest run.
+**Do not skip step 1 and fix what you think is broken.** Every fresh run
+so far found something the inside view missed. Your intuitions about what
+is rough are worse than one honest run.
 
 ## State of the ground
 
-Ten commits on `worktree-alarms-redesign`, **not pushed**. Engine builds
-clean, 57 tests pass, clippy clean at the repo's strict settings. Check
-with ry before pushing; `main` requires linear history, so rebase.
+The hill-climb control-plane and documentation work is on `origin/main`;
+the runtime reservation fix described below is the next push. Public CI
+is green. The production control plane is deployed, `/docs` and
+`/quickstart` return 200 to GET and HEAD, and the public starter is live.
 
-Shipped this session, all in service of the north star:
+Round 5 is the first literal context-free sentence-to-public-URL success:
+<https://northstar-chat-r5.exe.xyz/> returns HTTP 200 from an enabled
+celld service, and two independent public WSS clients received the same
+message ID after a service restart. The exact evidence and remaining
+friction are in the round-5 addendum to the friction log.
 
-- `celld token` (`8397d60`) — the big one. Vends a deploy token to an
-  already-enrolled node via `POST /api/agent/deploy-token`, and prints
-  the two exports plus the `wrangler deploy` line. Before this the token
-  existed **only** on the `/control` page behind a Google sign-in, so an
-  agent could bring up a whole fleet and still not ship to it.
-- `--advertise` accepts `HOST:PORT` (`756c872`) — required IPs before,
-  which made multi-node impossible on any host with a stable name and no
-  stable IP. That is most container and PaaS environments.
-- Managed-path errors name their remedy (`731a2cd`), and a freshly issued
-  storage credential is retried before being believed (`48df212`).
+Implemented and pushed, all in service of the north star:
+
+- `celld token` vends a deploy token to an enrolled node and prints all
+  Wrangler exports plus `npx wrangler@4 deploy`. The control panel
+  prints the same complete command for older binaries, including the
+  environment's `CLOUDFLARE_ACCOUNT_ID`.
+- `/starters/vite-chat/init.sh` creates the literal Vite + Durable Object
+  chat path: single-file Vite build imported as a text module, SQLite
+  history, WebSocket broadcast, and local/deploy scripts.
+- Wrangler uploads wait for a real node acknowledgement. Module names are
+  canonicalized before R2 writes, and the selected deployment persists
+  before restart.
+- Existing-installation reconnect uses two-phase credential rotation
+  instead of replaying a disclose-once provisioner operation
+  (`227690c`). A wrong-environment retry names the environment and exact
+  reconnect command (`3d237a6`).
+- Managed deploys re-exec celld with the same arguments on Unix rather
+  than exiting 75 and relying on an unstated supervisor (`d5df87c`).
+- The docs include the old-binary token fallback and exact exe.dev
+  `share port` / `share set-public` steps. Multi-deployment startup lists
+  valid script names and a complete `--script` example (`43c47d6`).
+- The first exact-main private gate correctly blocked release on a
+  rapid-request race: the next top-level request could select a resident
+  cell while its prior Worker event was still draining and hit
+  `reentrant worker-fetch unsupported`. Inline Worker requests now
+  reserve only idle cells and carry that reservation through the queued
+  event; busy cells use the stateless pool. The exact Workerd process
+  matrix passed three consecutive times after the fix.
 
 ## Do this first
 
-**Prove `wrangler deploy` actually works against celld.dev with a token
-from `celld token`.** It is unblocked but unverified — the one row of the
-scorecard I moved without proving. Everything downstream of it is guesswork
-until someone runs it.
+**Finish the release loop, not another example app.**
 
-Two nodes are already enrolled in fleet `a4652edd-3757-4a00-982a-e6b6e02836ac`
-and serving, so this needs no new setup:
+At this handoff the default installer is still stable
+`1297ff076472da331673b10db45f50e37163e3ac`, which predates `celld token`,
+the credential-propagation retry, the Rustls provider fix, and the
+self-reexec deploy path. Edge is still
+`4ade6c760a81612fbefe21019664a498390ba59e`. Rerun the exact-main private
+gate after pushing the runtime reservation fix; the first gate
+[run 30244758994](https://github.com/denoland/celld.dev/actions/runs/30244758994)
+failed before building or publishing signed bytes, as intended.
 
-- `awl-queenside.exe.xyz` — enrolled, stable channel
-- `quokka-purple.exe.xyz` — enrolled, **edge** channel (clean, no panic)
-- `manatee-slalom.exe.xyz` — has a working Vite + Durable Object chat app
-  at `/home/exedev/chat-app` from the second run, never deployed
+When the gate is green:
 
-Note `celld token` is **not in either released binary** — it is in this
-branch only. To test it you must build and copy a binary up, or get a
-release cut.
+1. Install the new edge release on a clean VM through the public
+   installer and prove `celld token`, enrollment propagation retry, and
+   in-process deploy re-exec with the signed bytes.
+2. Verify the public HTTP and two-client WSS path again.
+3. Ask ry before running the explicit stable-promotion workflow. Stable
+   promotion is a release decision, not implied by a push to `main`.
+4. After stable moves, start another truly fresh agent on the default
+   installer with only the launch sentence. That is the run that can
+   call the default path smooth.
 
 ## Then, in order
 
-1. **Headless enrolment.** The last human click. There is no `--token` on
+1. **Headless enrolment.** The remaining human click. There is no `--token` on
    `celld connect`, so N nodes still need N browser approvals. This is
    the one item needing a **product decision** from ry rather than code:
    an enrolment token minted once and reusable, the Tailscale auth-key
    shape.
-2. **The 404s.** `celld.dev/docs`, `celld.dev/quickstart` and
-   `github.com/denoland/cells` all 404 while the pricing page promises
-   "manual deploy & operate via maintained docs". Cheapest item here and
-   the most publicly visible. The repo is archived-until-public by
-   design, so this is a decision about what to link, not a bug.
-3. **Scaffolding.** Nothing produces "a Vite chat room app" —
-   `create-cloudflare` gives a static-`public/` + Worker skeleton with no
-   Vite. The literal user request has zero tooling support from anyone.
-4. **The console enrol button has no spinner**, so under a ten-minute
-   deadline a user cannot tell a registered click from a dead one.
+2. **Native Wrangler assets.** The public starter's text-module path is
+   proven, but an arbitrary Vite project's normal `assets.directory`
+   upload remains unsupported. Keep the direct error honest until the
+   protocol is deliberately implemented.
+3. **Process durability.** The exe.dev docs correctly say to keep celld
+   running, and round 5 installed systemd itself. Decide whether the
+   product should generate/install a service or keep that host-specific.
+
+The old 404, missing scaffold, enrollment-spinner, opaque upload
+acknowledgement, missing token, and exe.dev-publication gaps are fixed.
 
 ## Traps, paid for already
 

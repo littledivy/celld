@@ -254,6 +254,9 @@ pub enum CellJob {
         method: String,
         body: String,
         headers: Vec<(String, String)>,
+        /// Keeps the landing cell unavailable to another top-level Worker
+        /// request until this event, including post-response work, is done.
+        inline_activity: crate::CellActivityGuard,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     },
     Rpc {

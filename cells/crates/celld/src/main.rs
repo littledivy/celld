@@ -69,7 +69,7 @@ struct CellActivity {
     state: AtomicUsize,
 }
 
-struct CellActivityGuard {
+pub(crate) struct CellActivityGuard {
     activity: Arc<CellActivity>,
 }
 
@@ -177,6 +177,27 @@ impl CellActivity {
                 Err(current) => state = current,
             }
         }
+    }
+
+    /// Reserve an otherwise idle cell for a top-level Worker request.
+    ///
+    /// The permit travels with the queued job and remains held until that job
+    /// has completely left the cell event loop. Without it, a fast client can
+    /// receive one response and enqueue the next Worker request while the
+    /// prior event is still draining; the second request then appears as an
+    /// unsupported reentrant Worker fetch.
+    fn try_acquire_idle(self: &Arc<Self>) -> Option<CellActivityGuard> {
+        self.state
+            .compare_exchange(
+                0,
+                CELL_ACTIVITY_UNIT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| CellActivityGuard {
+                activity: self.clone(),
+            })
     }
 
     fn begin_close(&self) -> bool {
@@ -886,6 +907,7 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                             method,
                             body,
                             headers,
+                            inline_activity: _inline_activity,
                             reply,
                         } => {
                             if let Err(error) = w.worker_fetch_and_reply(
@@ -1532,7 +1554,7 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
     // Fast path (CELLS_INLINE_WORKER): run the worker `fetch` inside a resident
     // cell isolate, so `env.NS.get(ownScope)` resolves in-isolate with no
     // `__do_call` hop. Falls back to the stateless worker pool otherwise.
-    let cell_tx = if inline_worker() && upgrade.is_none() {
+    let cell_route = if inline_worker() && upgrade.is_none() {
         let reg = st.cx.registry.lock().unwrap();
         let n = reg.len();
         if n == 0 {
@@ -1542,17 +1564,25 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
             // rather than concentrating on one.
             static RR: AtomicUsize = AtomicUsize::new(0);
             let idx = RR.fetch_add(1, Ordering::Relaxed) % n;
-            reg.values().nth(idx).map(|c| c.tx.clone())
+            reg.values()
+                .skip(idx)
+                .chain(reg.values().take(idx))
+                .find_map(|cell| {
+                    cell.activity
+                        .try_acquire_idle()
+                        .map(|activity| (cell.tx.clone(), activity))
+                })
         }
     } else { None };
-    let sent = match cell_tx {
-        Some(tx) => tx
+    let sent = match cell_route {
+        Some((tx, inline_activity)) => tx
             .send(CellJob::WorkerFetch {
                 request_id,
                 url,
                 method,
                 body,
                 headers,
+                inline_activity,
                 reply,
             })
             .map_err(|_| ()),
@@ -2916,13 +2946,19 @@ mod compatibility_tests {
     fn cell_close_excludes_queued_and_running_events() {
         let activity = CellActivity::new();
         let queued = activity.try_acquire().expect("queue pin");
+        assert!(activity.try_acquire_idle().is_none());
         assert!(!activity.begin_close());
         let running = activity.try_acquire().expect("handler pin");
         drop(queued);
         assert!(!activity.begin_close());
         drop(running);
+        let inline = activity.try_acquire_idle().expect("idle inline pin");
+        assert!(activity.try_acquire_idle().is_none());
+        assert!(!activity.begin_close());
+        drop(inline);
         assert!(activity.begin_close());
         assert!(activity.try_acquire().is_none());
+        assert!(activity.try_acquire_idle().is_none());
         assert!(!activity.begin_close());
     }
 }
