@@ -64,10 +64,14 @@ pub fn report_managed_runtime_state(state: ManagedRuntimeState) {
             managed_state,
             "fleet bucket unavailable; serving cannot start"
         ),
+        // Name the remedy. "Operator action required" without saying which
+        // action left both a user and an agent stranded on a condition that
+        // a restart clears (wiki/agent-setup-friction-2026-07-27.md).
         ManagedRuntimeState::CredentialRevoked => warn!(
             event = "managed_runtime_state",
             managed_state,
-            "managed credential rejected or revoked; operator action required"
+            "managed storage credential was rejected; restart celld to fetch a \
+             fresh one, or run `celld credentials refresh` if a rotation is pending"
         ),
     }
 }
@@ -77,7 +81,12 @@ struct ManagedControlCredentialRevoked;
 
 impl std::fmt::Display for ManagedControlCredentialRevoked {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Managed Control Plane credential was rejected or revoked")
+        formatter.write_str(
+            "Managed Control Plane credential was rejected or revoked.\n\
+             Restart celld to fetch a fresh credential. If that does not help, \
+             run `celld credentials refresh`, and `celld diagnose` to check \
+             bucket access.",
+        )
     }
 }
 
@@ -1339,7 +1348,18 @@ async fn wait_for_approval(
         );
         return Ok(());
     }
-    Err(anyhow!("activation link expired"))
+    // Expiry has to be VISIBLE. This previously returned an error that the
+    // spawned path only logged, so a process that had been waiting for an
+    // approval simply sat there past the deadline still printing a dead URL,
+    // with nothing to distinguish "waiting for you" from "this link is now
+    // useless" (wiki/agent-setup-friction-2026-07-27.md).
+    println!(
+        "\nThe activation link expired before it was approved.\n\
+         Restart celld to get a new one.\n"
+    );
+    Err(anyhow!(
+        "activation link expired before approval; restart celld for a new link"
+    ))
 }
 
 fn options_from_env() -> anyhow::Result<ConnectOptions> {
