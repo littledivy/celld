@@ -69,6 +69,18 @@ environment. Every comparable product has this (Tailscale auth keys, Fly
 deploy tokens, Kubernetes join tokens). Secondary fix: print a clear
 message on claim expiry and re-mint automatically.
 
+### Console: the enrol button needs a spinner
+
+ry, clicking the approval links: **the "enroll installation" button gives
+no feedback while it works.** Nothing distinguishes "your click
+registered and the request is in flight" from "nothing happened, click it
+again". On a flow whose entire purpose is a one-time human approval under
+a ten-minute deadline, the failure mode is the user double-clicking or
+giving up on a request that was already succeeding.
+
+Wants a disabled state plus a spinner on click, and a clear terminal
+state — enrolled, already enrolled, or expired.
+
 ## Blocker 2 — `--advertise` demands a literal IP, so multi-node is impossible here
 
 ```
@@ -162,6 +174,9 @@ agent can set this up if a human is sitting next to it clicking links".
 
 ## Notes for whoever automates this next
 
+- **Claim tokens contain `_`** (e.g. `KVzrFRLo4_eK8EMqL_APCcKr`), so the
+  obvious `grep -o 'https://celld.dev/control/auth/[A-Za-z0-9]*'` silently
+  truncates the URL and hands the user a dead link. Match `[A-Za-z0-9_-]`.
 - `pkill -f "<pattern>"` over ssh will match and kill the shell running
   your own command if the pattern appears in it. Cost me one silent
   no-op round trip. Use `pkill -x` or a pidfile.
