@@ -4861,3 +4861,49 @@
   STILL OPEN: headless enrolment (no --token; N nodes still need N
   browser clicks — the one item needing a product decision), the console
   enrol button's missing spinner, and nothing that scaffolds a project.
+- 2026-07-27 (Fresh-eyes agent on the launch-tweet prompt: TWO auth walls,
+  and the docs 404) Ran a second agent with no repo access, no prior
+  findings, forbidden from reading source, given only ry's target
+  sentence: "Create me a Vite chat room app and deploy it with celld.dev
+  and exe.dev". It built a working WebSocket-hibernation chat app and
+  COULD NOT DEPLOY IT AT ALL. Appended to
+  agent-setup-friction-2026-07-27.md.
+  THE FINDING THAT MATTERS MOST: node enrolment is not the only human
+  gate. `wrangler deploy` against celld.dev needs a CLOUDFLARE_API_TOKEN
+  and there is NO discoverable way to mint one. Three honest dead ends:
+  plain deploy says "necessary to set a CLOUDFLARE_API_TOKEN" without
+  saying WHOSE token (ambiguous once the API base is not Cloudflare);
+  --temporary dies on "Failed to request a proof-of-work challenge (401)"
+  because that is a Cloudflare-only feature our /client/v4 shim does not
+  implement and nothing says so; and `wrangler login` opens a HARDCODED
+  dash.cloudflare.com OAuth URL, ignoring CLOUDFLARE_API_BASE_URL
+  entirely. So even after a human clicks the enrolment link the agent
+  still cannot ship. The launch flow has TWO independent auth walls and
+  the second has no exit.
+  SECOND: the docs we advertise are a 404. Verified — github.com/
+  denoland/cells 404s (also via API), celld.dev/docs and /quickstart
+  404. The homepage pricing table promises "Manual deploy & operate via
+  maintained docs" for the self-hosted tier and the only link is
+  "Download from GitHub" to that dead repo. It is archived-until-public
+  by design, so the site is advertising a door that is not open. The
+  agent correctly STOPPED rather than guess at the bundle format, which
+  is precisely the gap designs/deploy-without-cmcp.md describes — good
+  evidence for writing that doc.
+  THIRD: the only public statement of how deployment works is a line of
+  homepage marketing prose (CLOUDFLARE_API_BASE_URL=... wrangler deploy).
+  Nothing in --help mentions it.
+  Smaller, all real: first ssh to a new exe.dev VM fails "Host key
+  verification failed" with no remediation hint; `npm create cloudflare`
+  cannot be scripted without knowing --type needs --category alongside it
+  plus --no-agents; and NO template produces "a Vite chat room app" —
+  create-cloudflare gives a static-public/ + Worker skeleton with no Vite
+  at all, so the literal user request has zero tooling support from
+  either Cloudflare or us.
+  PRAISED UNPROMPTED: the install script — "the single best moment in the
+  whole session" — because it prints both ways forward in plain English
+  without being asked. --help was unambiguous throughout and
+  `celld credentials refresh --help` gave a self-correcting error. That
+  is the bar for everything else.
+  Revised priority order: (1) a way to mint a deploy token, (2) fix the
+  404s, (3) headless enrolment, (4) advertise hostname [DONE 756c872],
+  (5) celld deploy or a documented manual path.

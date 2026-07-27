@@ -266,6 +266,89 @@ MinIO on the same VM stood in for the bucket. Verified: page loads,
 messages post and persist across requests, and **survive a full celld
 restart**.
 
+## Second run: a fresh agent, no context, given only the launch-tweet prompt
+
+A second agent was given *"Create me a Vite chat room app and deploy it
+with celld.dev and exe.dev"*, no repo access and no prior findings, and
+told not to read source. It got a working chat app running locally and
+**could not deploy it at all**. It found things the first run missed.
+
+### The deploy path has its own auth wall, and there is no way through it
+
+This is the most important finding of either run. Node enrolment is not
+the only human gate — **`wrangler deploy` against celld.dev needs a
+`CLOUDFLARE_API_TOKEN`, and there is no documented or discoverable way to
+mint one.** Three dead ends, all reached honestly:
+
+| attempt | result |
+| ------- | ------ |
+| `CLOUDFLARE_API_BASE_URL=https://celld.dev/client/v4 wrangler deploy` | *"it's necessary to set a CLOUDFLARE_API_TOKEN"* — but not **whose** token, which is ambiguous once the API base is no longer Cloudflare |
+| `wrangler deploy --temporary` | `Failed to request a proof-of-work challenge (401)` — a Cloudflare-only feature our shim does not implement, and nothing says so |
+| `wrangler login` | opens a **hardcoded** `dash.cloudflare.com` OAuth URL, ignoring `CLOUDFLARE_API_BASE_URL` entirely |
+
+So even after a human clicks the enrolment link, the agent still cannot
+ship. **The launch-tweet flow has two independent auth walls, and the
+second one has no exit at all.** Whatever the answer is — a token in the
+console, a `celld token` subcommand — it does not exist or is not
+discoverable, and no error message hints at it.
+
+### The docs the pricing page promises are a 404
+
+Verified 2026-07-27:
+
+| URL | status |
+| --- | ------ |
+| `https://github.com/denoland/cells` | **404** (also via the API) |
+| `https://celld.dev/docs` | **404** |
+| `https://celld.dev/quickstart` | **404** |
+
+The homepage pricing table promises *"Manual deploy & operate via
+maintained docs"* for the self-hosted tier, and the only link offered is
+"Download from GitHub" → `denoland/cells`, which does not resolve. That
+repo is intentionally archived and private until a public release
+([cells-monorepo-design](../raw/cells-monorepo-design.md)), so the site is
+advertising a door that is not open yet. For a self-hoster this is the
+whole story: the promised manual path is unreachable, and the agent
+correctly **stopped rather than guess at the bundle format** — which is
+exactly the gap [designs/deploy-without-cmcp](designs/deploy-without-cmcp.md)
+describes.
+
+### The one place the deploy mechanism is documented is marketing copy
+
+The only public statement of how deployment works is a line of homepage
+prose:
+
+```
+$ CLOUDFLARE_API_BASE_URL=https://celld.dev/client/v4 wrangler deploy
+```
+
+Nothing in `--help` mentions it. The agent found it by reading marketing
+text word for word, which most users skim.
+
+### Smaller things, all real
+
+- **First `ssh` to a new exe.dev VM fails** with `Host key verification
+  failed` and no remediation hint; you need
+  `-o StrictHostKeyChecking=accept-new`. Worth one line in exe.dev's
+  output.
+- **`npm create cloudflare` cannot be driven non-interactively** without
+  knowing that `--type` requires `--category` alongside it, plus
+  `--no-agents`. Undocumented; took the agent several tries.
+- **No template produces "a Vite chat room app."** `create-cloudflare`
+  gives a static-`public/` + Worker skeleton with no Vite. The literal
+  user request has zero tooling support from either Cloudflare or us.
+- **No `celld deploy` subcommand**, confirmed from `--help` alone.
+
+### What it praised, unprompted
+
+The install script — *"the single best moment in the whole session"* —
+because it prints both ways forward in plain English without being asked.
+`--help` output was unambiguous throughout, and
+`celld credentials refresh --help` produced a genuinely self-correcting
+error. The Node-version error from `create-cloudflare` was called out as
+a model of an actionable message. That is the bar the rest of the flow
+should meet.
+
 ## The gap to the one-sentence flow
 
 For *"set me up a vite project with real time chat rooms and deploy it to
@@ -276,13 +359,22 @@ celld.dev and exe.dev"* to work, in priority order:
    provider; make startup output humane"). `edge` has them and is clean;
    `stable` — what `install.sh` gives every new user — was 52 commits
    behind and still panicked. The top fix here was never code.
-1. **Enrolment token.** Hard blocker, and the only one that needs a
-   product decision rather than a small code change.
-2. **Hostname in `--advertise`.** Hard blocker for any multi-node fleet
-   not on a flat network with stable IPs.
-3. **Bindings from a hand-written manifest**, or a `celld deploy` that
+1. **A way to mint a deploy token.** The hardest blocker, found by the
+   second run: `wrangler deploy` against celld.dev demands a
+   `CLOUDFLARE_API_TOKEN` that nothing can produce. Enrolment being
+   solved does not help — this is a second, independent wall on the
+   actual shipping step, and it currently has no exit.
+2. **Fix the 404s.** `github.com/denoland/cells` and `celld.dev/docs`
+   both 404 while the pricing page promises maintained docs. Cheapest
+   item on this list and the most visible.
+3. **Enrolment token.** N nodes still need N browser clicks. Needs a
+   product decision rather than a code change.
+4. ~~**Hostname in `--advertise`.**~~ **Fixed 2026-07-27** (`756c872`).
+5. **Bindings from a hand-written manifest**, or a `celld deploy` that
    writes it — see
-   [designs/deploy-without-cmcp](designs/deploy-without-cmcp.md).
+   [designs/deploy-without-cmcp](designs/deploy-without-cmcp.md). The
+   second run stopped exactly here, which is the evidence that doc asked
+   for: with the docs 404ing, the manual path is undiscoverable.
 4. **Nothing scaffolds a project.** No template, no `celld init`. Every
    agent will write its own worker and its own manifest, and get the
    metadata shape wrong in the way described above.
