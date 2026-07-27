@@ -1006,6 +1006,48 @@ section {
   color: var(--ink);
 }
 
+/* A quiet handoff from the complete open-source path to the optional service. */
+.managed-teaser {
+  padding: 30px 0;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb,var(--panel) 55%,transparent);
+}
+.managed-teaser .wrap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 32px;
+}
+.managed-copy {
+  max-width: 700px;
+}
+.managed-copy > .mono {
+  color: var(--acc);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: .09em;
+}
+.managed-copy h2 {
+  margin: 4px 0 3px;
+  font-size: 19px;
+  letter-spacing: -.01em;
+}
+.managed-copy p {
+  margin: 0;
+  color: var(--ink-soft);
+  font-size: 14px;
+}
+.managed-teaser .btn {
+  flex: 0 0 auto;
+}
+@media (max-width:640px) {
+  .managed-teaser .wrap {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 18px;
+  }
+}
+
 /* footer */
 footer {
   padding: 44px 0 64px;

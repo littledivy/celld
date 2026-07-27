@@ -7,6 +7,7 @@
 import type { ReactNode } from "react";
 
 const DOCS = "/docs";
+const CONTROL = "/control";
 
 function Section(
   { id, title, children }: { id?: string; title: string; children: ReactNode },
@@ -1165,6 +1166,21 @@ export default function App() {
           ))}
         </div>
       </Section>
+
+      <aside className="managed-teaser" aria-labelledby="managed-title">
+        <div className="wrap">
+          <div className="managed-copy">
+            <span className="mono">OPTIONAL MANAGED SETUP</span>
+            <h2 id="managed-title">Keep the runtime. Skip the plumbing.</h2>
+            <p>
+              celld.dev adds browser enrollment, Wrangler deploys, fleet
+              visibility, and credential rotation. Your machines still run the
+              MIT engine.
+            </p>
+          </div>
+          <a className="btn" href={CONTROL}>Use managed setup →</a>
+        </div>
+      </aside>
 
       <footer>
         <div className="wrap">
