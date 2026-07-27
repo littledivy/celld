@@ -448,9 +448,7 @@ const SPEC = {
   cellStateMB: 5, //      assumed avg SQLite+LTX per resident cell in the bucket
   leaseSecs: 30, //       per-node lease renewal cadence (1 conditional PUT each)
   wakerTickSecs: 60, //   alarm waker cadence: 1 O(due) LIST/fleet + 1 GET/node
-  managedPerCellMo: 0.01, // $10 per 1,000 resident cell-months, prorated
-  managedSavingsShare: 0.1, // never capture more than 10% of DO savings
-  managedFleetShare: 0.25, // never exceed 25% of self-hosted fleet cost
+  controlPlanePerCellMo: 0.005, // $5 per 1,000 resident cell-months, prorated
 };
 const cellsPerBox = Math.floor(
   SPEC.boxRamGB * 1024 * SPEC.usableFrac / SPEC.rssMB,
@@ -481,11 +479,7 @@ const boxCost = (n: number) =>
   n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo;
 const CEc = (n: number) => boxCost(n); //         Cells, self-hosted
 const managedFee = (n: number) =>
-  Math.min(
-    n * SPEC.managedPerCellMo,
-    Math.max(0, DOc(n) - CEc(n)) * SPEC.managedSavingsShare,
-    CEc(n) * SPEC.managedFleetShare,
-  );
+  DOc(n) > CEc(n) ? n * SPEC.controlPlanePerCellMo : 0;
 const CEm = (n: number) => boxCost(n) + managedFee(n); // Cells + optional control plane
 const poly = (pts: [number, number][]) =>
   pts.map(([n, c]) => `${clx(n).toFixed(1)},${cly(c).toFixed(1)}`).join(" ");
@@ -801,12 +795,12 @@ function CostChart() {
         $4.15 per resident cell-month (128 MB × wall-clock); its free plan
         covers toy scale at $0 (left data point). Cells: 8 GB boxes plus bucket
         coordination — conservative, since bigger machines are cheaper per GB.
-        The dashed line adds the optional control plane at $0.01 per resident
-        cell-month, beginning only when Cells is cheaper than DO. It is capped
-        at the lower of 10% of the savings or 25% of self-hosted fleet cost.
-        Per-write request costs vary by workload and aren't shown. Idle cells
-        hibernate to ~bytes; the comparison is resident cells, where DO meters
-        and self-hosting doesn't. Click any dot for its itemized bill.
+        The dashed line adds the optional control plane at $5 per 1,000 resident
+        cell-months, prorated. Billing begins only past the modeled Cells/DO
+        cost crossover. Per-write request costs vary by workload and aren't
+        shown. Idle cells hibernate to ~bytes; the comparison is resident cells,
+        where DO meters and self-hosting doesn't. Click any dot for its itemized
+        bill.
       </p>
     </div>
   );
