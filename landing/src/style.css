@@ -1,362 +1,779 @@
 /* ---- token system ------------------------------------------------
    CRT phosphor-green on pale terminal paper. Light only. */
 :root {
-  --paper:#e8efe6; --panel:#f3f8f1; --sunk:#dbe5d8;
-  --ink:#0e150f; --ink-soft:#47564a; --ink-faint:#6d7c70;
-  --line:#c1cfc0; --line-soft:#d5e0d3;
-  --acc:#256d43; --acc-bg:#d2e8d7;
-  --pass:#1f6f4e; --pass-bg:#d7e9df;
-  --pend:#6f5c17; --pend-bg:#e8e2c4;
-  --focus:#1f7a52;
-  --glow:none; --glow-mark:none;
-  --scan:rgba(0,0,0,.028);
-  --shadow:0 1px 0 #ffffff inset, 0 1px 2px rgba(15,30,20,.10);
+  --paper: #e8efe6;
+  --panel: #f3f8f1;
+  --sunk: #dbe5d8;
+  --ink: #0e150f;
+  --ink-soft: #47564a;
+  --ink-faint: #6d7c70;
+  --line: #c1cfc0;
+  --line-soft: #d5e0d3;
+  --acc: #256d43;
+  --acc-bg: #d2e8d7;
+  --pass: #1f6f4e;
+  --pass-bg: #d7e9df;
+  --pend: #6f5c17;
+  --pend-bg: #e8e2c4;
+  --focus: #1f7a52;
+  --glow: none;
+  --glow-mark: none;
+  --scan: rgba(0,0,0,.028);
+  --shadow: 0 1px 0 #ffffff inset, 0 1px 2px rgba(15,30,20,.10);
   /* cost/incumbent accent — muted Cloudflare-orange, marks the DO line */
-  --cost:#c2611f;
+  --cost: #c2611f;
 }
 
-*{box-sizing:border-box}
-html{-webkit-text-size-adjust:100%}
-body{
-  margin:0; background:var(--paper); color:var(--ink);
-  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
-  font-size:16px; line-height:1.6;
-  -webkit-font-smoothing:antialiased;
+* {
+  box-sizing: border-box;
 }
-.mono{font-family:ui-monospace,"SF Mono","JetBrains Mono","Cascadia Code","Roboto Mono",Menlo,Consolas,monospace}
+html {
+  -webkit-text-size-adjust: 100%;
+}
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  font-size: 16px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+.mono {
+  font-family: ui-monospace,"SF Mono","JetBrains Mono","Cascadia Code","Roboto Mono",Menlo,Consolas,monospace;
+}
 
-.wrap{max-width:1000px; margin:0 auto; padding:0 24px}
-a{color:inherit}
-::selection{background:var(--acc-bg); color:var(--ink)}
-:focus-visible{outline:2px solid var(--focus); outline-offset:2px; border-radius:2px}
+.wrap {
+  max-width: 1000px;
+  margin: 0 auto;
+  padding: 0 24px;
+}
+a {
+  color: inherit;
+}
+::selection {
+  background: var(--acc-bg);
+  color: var(--ink);
+}
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
 
 /* themed logo mark — single-colour SVG painted via CSS mask, so it glows in
    dark and darkens in light with the accent. */
-.mark{
-  display:inline-block; background:var(--acc); filter:var(--glow-mark);
-  -webkit-mask:url(/cells-mark.svg) center/contain no-repeat;
-  mask:url(/cells-mark.svg) center/contain no-repeat;
+.mark {
+  display: inline-block;
+  background: var(--acc);
+  filter: var(--glow-mark);
+  -webkit-mask: url(/cells-mark.svg) center/contain no-repeat;
+  mask: url(/cells-mark.svg) center/contain no-repeat;
 }
 
 /* ---- top status bar --------------------------------------------- */
-.bar{
-  border-bottom:1px solid var(--line);
-  font-family:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
-  font-size:12px; letter-spacing:.04em; color:var(--ink-faint);
-  background:var(--panel);
+.bar {
+  border-bottom: 1px solid var(--line);
+  font-family: ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+  font-size: 12px;
+  letter-spacing: .04em;
+  color: var(--ink-faint);
+  background: var(--panel);
 }
-.bar .wrap{display:flex; justify-content:space-between; align-items:center; height:38px; gap:16px}
-.bar b{color:var(--ink); font-weight:600}
-.bar-right{display:flex; gap:16px; align-items:center}
-.bar-right a{text-decoration:none}
-.bar-rev{color:var(--ink-faint)}
-/* datasheet "PRELIMINARY" status stamp — amber like the PRED tag, so it reads as
-   a caution marker without clashing with the green. */
-.prelim{color:var(--pend); font-weight:700; letter-spacing:.06em}
-@media(max-width:660px){ .bar-rev{display:none} }
+.bar .wrap {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  height: 38px;
+  gap: 16px;
+}
+.bar b {
+  color: var(--ink);
+  font-weight: 600;
+}
+.bar-right {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+}
+.bar-right a {
+  text-decoration: none;
+}
 /* ---- nameplate hero --------------------------------------------- */
 /* no rule under the hero — "Cheaper" should read as the note on the figure
    above it, not as the start of an unrelated section. */
-.plate{padding:56px 0 8px; position:relative; overflow:hidden}
-.plate::after{
-  content:""; position:absolute; inset:0; pointer-events:none; z-index:0;
-  background:repeating-linear-gradient(180deg, var(--scan) 0 1px, transparent 1px 3px);
+.plate {
+  padding: 56px 0 8px;
+  position: relative;
+  overflow: hidden;
 }
-.plate .wrap{position:relative; z-index:1}
+.plate::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background: repeating-linear-gradient(180deg, var(--scan) 0 1px, transparent
+    1px 3px);
+}
+.plate .wrap {
+  position: relative;
+  z-index: 1;
+}
 /* datasheet-cover hero: headline + actions fill the top row (no dead corner),
    then a full-width claims grid, then two datasheets side by side. */
-.hero-head{margin:0}
+.hero-head {
+  margin: 0;
+}
 /* claims row: the checklist on the left, the install command across from it */
-.hero-claims{display:flex; flex-wrap:wrap; justify-content:space-between;
-             align-items:flex-start; gap:28px 48px; margin-top:52px}
-.hero-claims .points{flex:1 1 320px; margin:0}
-.hero-actions{flex:0 0 auto; width:min(450px,100%)}
-.hero-actions .install{margin-top:12px; width:100%}
-.hero-actions .install code{padding:16px 18px; flex:1; font-size:14px}
-.quickstart{
-  padding:16px; border:1px solid var(--line); border-radius:5px;
-  background:color-mix(in srgb,var(--panel) 78%,transparent); box-shadow:var(--shadow);
+.hero-claims {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 28px 48px;
+  margin-top: 52px;
 }
-.quickstart-kicker{
-  color:var(--acc); font-size:11px; font-weight:700; letter-spacing:.09em;
+.hero-claims .points {
+  flex: 1 1 320px;
+  margin: 0;
 }
-.quickstart .install{box-shadow:none}
-.quickstart-nodes{display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:10px}
-.terminal{
-  padding:10px 12px; border:1px solid var(--line); border-radius:4px;
-  background:var(--ink); color:var(--panel);
+.hero-actions {
+  flex: 0 0 auto;
+  width: min(450px,100%);
 }
-.terminal>span{display:block; color:#9db5a3; font-size:9.5px; letter-spacing:.1em}
-.terminal code{
-  display:block; margin-top:4px; color:#f3f8f1;
-  font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace; font-size:14px;
+.hero-actions .install {
+  margin-top: 12px;
+  width: 100%;
 }
-.terminal code span{color:#7e9b85}
-.quickstart p{margin:12px 1px 0; color:var(--ink-soft); font-size:13px; line-height:1.45}
-.quickstart-link{
-  display:inline-block; margin:8px 1px 0; color:var(--ink); font-size:13px;
-  font-weight:650; text-decoration:none; border-bottom:1px solid var(--line);
+.hero-actions .install code {
+  padding: 16px 18px;
+  flex: 1;
+  font-size: 14px;
 }
-.quickstart-link:hover{border-color:var(--ink)}
-@media(max-width:480px){.quickstart-nodes{grid-template-columns:1fr}}
+.quickstart {
+  padding: 0;
+}
+.quickstart-kicker {
+  color: var(--acc);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .09em;
+}
+.quickstart .install {
+  box-shadow: none;
+}
 
-.hero-grid{display:grid; grid-template-columns:1fr 1fr; gap:40px;
-           align-items:start; margin-top:68px}
-.hero-left{min-width:0}
-.hero-right{min-width:0}
-.hero-right .dchart{margin-top:0}
-.hero-left .keychar{margin-top:0; max-width:none}
-@media(max-width:980px){
-  .hero-grid{grid-template-columns:1fr; gap:36px}
+.hero-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 40px;
+  align-items: start;
+  margin-top: 68px;
+}
+.hero-left {
+  min-width: 0;
+}
+.hero-right {
+  min-width: 0;
+}
+.hero-right .dchart {
+  margin-top: 0;
+}
+.hero-left .keychar {
+  margin-top: 0;
+  max-width: none;
+}
+@media (max-width:980px) {
+  .hero-grid {
+    grid-template-columns: 1fr;
+    gap: 36px;
+  }
   /* stacked: the chart is full-width but a phone is narrow — let it scroll to a
      legible min-width instead of shrinking. Desktop (two-col) keeps no min. */
-  .dchart svg{min-width:420px}
+  .dchart svg {
+    min-width: 420px;
+  }
 }
 /* nameplate lockup: the big speed-lines mark, then the wordmark in the same
    muted mono as the nav-bar brand, scaled up. */
-.brand-row{display:flex; align-items:center; gap:clamp(18px,3vw,34px); margin:18px 0}
-.mark.hero{height:clamp(52px,9vw,96px); aspect-ratio:600/450; flex:0 0 auto}
-.partno{
-  font-family:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
-  font-weight:500; letter-spacing:.02em; line-height:.9;
-  font-size:clamp(52px,9.5vw,104px); margin:0; color:var(--acc);
+.brand-row {
+  display: flex;
+  align-items: center;
+  gap: clamp(18px,3vw,34px);
+  margin: 18px 0;
+}
+.mark.hero {
+  height: clamp(52px,9vw,96px);
+  aspect-ratio: 600/450;
+  flex: 0 0 auto;
+}
+.partno {
+  font-family: ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+  font-weight: 500;
+  letter-spacing: .02em;
+  line-height: .9;
+  font-size: clamp(52px,9.5vw,104px);
+  margin: 0;
+  color: var(--acc);
 }
 /* plain say-what-it-is line under the wordmark — neutral so the green wordmark
    above it stays the only green in the lockup */
-.tagline{
-  font-family:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
-  font-size:clamp(19px,2.9vw,29px); line-height:1.1; margin:16px 0 0;
-  color:var(--ink-soft); font-weight:500; letter-spacing:-.01em; white-space:nowrap;
+.tagline {
+  font-family: ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+  font-size: clamp(19px,2.9vw,29px);
+  line-height: 1.1;
+  margin: 16px 0 0;
+  color: var(--ink-soft);
+  font-weight: 500;
+  letter-spacing: -.01em;
+  white-space: nowrap;
 }
-@media(max-width:520px){ .tagline{white-space:normal} }
-.tagline b{font-weight:700; color:var(--ink)}
+@media (max-width:520px) {
+  .tagline {
+    white-space: normal;
+  }
+}
+.tagline b {
+  font-weight: 700;
+  color: var(--ink);
+}
 /* hero claim list — datasheet checklist, accent tick in the gutter */
-.points{margin:44px 0 0; padding:0; list-style:none}
-.points li{
-  position:relative; padding-left:24px; margin-top:20px;
-  color:var(--ink-soft); font-size:16px; line-height:1.45;
+.points {
+  margin: 44px 0 0;
+  padding: 0;
+  list-style: none;
 }
-.points li:first-child{margin-top:0}
-.points li::before{
-  content:""; position:absolute; left:2px; top:.62em; width:9px; height:1.5px;
-  background:var(--acc);
+.points li {
+  position: relative;
+  padding-left: 24px;
+  margin-top: 20px;
+  color: var(--ink-soft);
+  font-size: 16px;
+  line-height: 1.45;
 }
-.points b{color:var(--ink); font-weight:650}
+.points li:first-child {
+  margin-top: 0;
+}
+.points li::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: .62em;
+  width: 9px;
+  height: 1.5px;
+  background: var(--acc);
+}
+.points b {
+  color: var(--ink);
+  font-weight: 650;
+}
 
 /* install + cta row */
-.install{
-  margin-top:30px; display:inline-flex; align-items:stretch; max-width:100%;
-  border:1px solid var(--line); border-radius:4px; background:var(--panel);
-  box-shadow:var(--shadow); overflow:hidden; vertical-align:middle;
+.install {
+  margin-top: 30px;
+  display: inline-flex;
+  align-items: stretch;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+  vertical-align: middle;
 }
-.install code{
-  font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace; font-size:14.5px;
-  padding:13px 16px; white-space:pre; overflow-x:auto; color:var(--ink);
+.install code {
+  font-family: ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+  font-size: 14.5px;
+  padding: 13px 16px;
+  white-space: pre;
+  overflow-x: auto;
+  color: var(--ink);
 }
-.install code .p{color:var(--ink-faint)}
-.install code .a{color:var(--acc)}
-.copy{
-  border:0; border-left:1px solid var(--line); background:var(--sunk);
-  color:var(--ink-soft); font-family:ui-monospace,Menlo,monospace; font-size:12px;
-  letter-spacing:.04em; padding:0 15px; cursor:pointer;
+.install code .p {
+  color: var(--ink-faint);
 }
-.copy:hover{color:var(--ink)}
-.copy[data-done="1"]{color:var(--pass)}
+.install code .a {
+  color: var(--acc);
+}
+.copy {
+  border: 0;
+  border-left: 1px solid var(--line);
+  background: var(--sunk);
+  color: var(--ink-soft);
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 12px;
+  letter-spacing: .04em;
+  padding: 0 15px;
+  cursor: pointer;
+}
+.copy:hover {
+  color: var(--ink);
+}
+.copy[data-done="1"] {
+  color: var(--pass);
+}
 
-.btn{
-  display:inline-flex; align-items:center; gap:8px; font-size:15px; font-weight:600;
-  padding:11px 20px; border-radius:5px; border:1px solid var(--line);
-  text-decoration:none; cursor:pointer; letter-spacing:.01em; line-height:1;
-  background:var(--panel); color:var(--ink); box-shadow:var(--shadow);
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 600;
+  padding: 11px 20px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  text-decoration: none;
+  cursor: pointer;
+  letter-spacing: .01em;
+  line-height: 1;
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: var(--shadow);
 }
-.btn:hover{border-color:var(--ink-faint)}
-.btn.primary{background:var(--acc); border-color:var(--acc); color:#04140b}
-.btn.primary:hover{filter:brightness(1.08)}
-.btn .mono{font-size:13px; letter-spacing:.02em}
+.btn:hover {
+  border-color: var(--ink-faint);
+}
+.btn.primary {
+  background: var(--acc);
+  border-color: var(--acc);
+  color: #04140b;
+}
+.btn.primary:hover {
+  filter: brightness(1.08);
+}
+.btn .mono {
+  font-size: 13px;
+  letter-spacing: .02em;
+}
 
 /* ---- sections ---------------------------------------------------- */
-section{padding:76px 0; border-bottom:1px solid var(--line)}
+section {
+  padding: 76px 0;
+  border-bottom: 1px solid var(--line);
+}
 /* "How it works" sits tight under the hero — the schematic continues the
    datasheet above, so this transition drops most of the top padding. No rule
    before the case file below; it floats. */
-#how{padding-top:56px; border-bottom:0}
+#how {
+  padding-top: 56px;
+  border-bottom: 0;
+}
 /* no divider rule touching the case file — it reads as a floating block. */
-#reliable{border-bottom:0}
-.shead{display:flex; align-items:baseline; gap:14px; margin:0 0 36px}
-.stitle{font-size:clamp(22px,3vw,30px); font-weight:700; margin:0; color:var(--ink); letter-spacing:-.015em}
-.lead{max-width:64ch; color:var(--ink-soft); font-size:17.5px}
-.lead b{color:var(--ink); font-weight:600}
+#reliable {
+  border-bottom: 0;
+}
+.shead {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+  margin: 0 0 36px;
+}
+.stitle {
+  font-size: clamp(22px,3vw,30px);
+  font-weight: 700;
+  margin: 0;
+  color: var(--ink);
+  letter-spacing: -.015em;
+}
+.lead {
+  max-width: 64ch;
+  color: var(--ink-soft);
+  font-size: 17.5px;
+}
+.lead b {
+  color: var(--ink);
+  font-weight: 600;
+}
 
 /* ---- feature / benefit cards ------------------------------------ */
-.cards{display:grid; grid-template-columns:repeat(3,1fr); gap:20px; margin-top:6px}
-.cards.two{grid-template-columns:1fr 1fr}
-.card{border:1px solid var(--line); border-radius:6px; padding:22px; background:var(--panel);
-      box-shadow:var(--shadow)}
-.card .n{font-family:ui-monospace,Menlo,monospace; color:var(--acc); font-size:12px;
-         font-weight:700; letter-spacing:.05em}
-.card h4{margin:9px 0 8px; font-size:16.5px; color:var(--ink); letter-spacing:-.01em}
-.card p{margin:0; font-size:14.5px; color:var(--ink-soft)}
-@media(max-width:760px){ .cards,.cards.two{grid-template-columns:1fr} }
+.cards {
+  display: grid;
+  grid-template-columns: repeat(3,1fr);
+  gap: 20px;
+  margin-top: 6px;
+}
+.cards.two {
+  grid-template-columns: 1fr 1fr;
+}
+.card {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 22px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+.card .n {
+  font-family: ui-monospace,Menlo,monospace;
+  color: var(--acc);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: .05em;
+}
+.card h4 {
+  margin: 9px 0 8px;
+  font-size: 16.5px;
+  color: var(--ink);
+  letter-spacing: -.01em;
+}
+.card p {
+  margin: 0;
+  font-size: 14.5px;
+  color: var(--ink-soft);
+}
+@media (max-width:760px) {
+  .cards,
+  .cards.two {
+    grid-template-columns: 1fr;
+  }
+}
 
 /* ---- dossier / evidence exhibits -------------------------------- */
 /* a manila folder — tan in both themes so it reads as a physical file against
    the CRT background. */
-.dossier{
-  position:relative; margin:34px 0 30px; padding:30px 24px 26px;
-  border:1px solid #b3a06e; border-radius:6px; background:#cebd91;
+.dossier {
+  position: relative;
+  margin: 34px 0 30px;
+  padding: 30px 24px 26px;
+  border: 1px solid #b3a06e;
+  border-radius: 6px;
+  background: #cebd91;
 }
-.folder-tab{
-  position:absolute; top:0; left:24px; transform:translateY(-100%);
-  font-family:ui-monospace,Menlo,monospace; font-size:11px; font-weight:700;
-  letter-spacing:.08em; text-transform:uppercase; color:#4a3f22;
-  background:#cebd91; border:1px solid #b3a06e; border-bottom:0;
-  border-radius:5px 5px 0 0; padding:6px 13px;
+.folder-tab {
+  position: absolute;
+  top: 0;
+  left: 24px;
+  transform: translateY(-100%);
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: #4a3f22;
+  background: #cebd91;
+  border: 1px solid #b3a06e;
+  border-bottom: 0;
+  border-radius: 5px 5px 0 0;
+  padding: 6px 13px;
 }
 /* the whole "More reliable" section IS one manila case file — fixed tan with
    dark-on-tan content, so it reads identically in both themes and pops on dark.
    The tab is the section title. */
-.casefile{margin:24px 0 6px; padding:36px 30px 30px}
-.casefile .folder-tab{
-  font-family:inherit; text-transform:none; letter-spacing:-.015em;
-  font-size:clamp(21px,3vw,29px); font-weight:700; color:#2e2716;
-  padding:9px 20px;
+.casefile {
+  margin: 24px 0 6px;
+  padding: 36px 30px 30px;
 }
-.casefile .lead{color:#4c4230; max-width:64ch}
-.casefile .lead b{color:#2a2310}
-.casefile .exhibits{margin-top:28px}
+.casefile .folder-tab {
+  font-family: inherit;
+  text-transform: none;
+  letter-spacing: -.015em;
+  font-size: clamp(21px,3vw,29px);
+  font-weight: 700;
+  color: #2e2716;
+  padding: 9px 20px;
+}
+.casefile .lead {
+  color: #4c4230;
+  max-width: 64ch;
+}
+.casefile .lead b {
+  color: #2a2310;
+}
+.casefile .exhibits {
+  margin-top: 28px;
+}
 /* cards let the tan show through faintly */
-.casefile .card{background:rgba(252,249,240,0.5); border:1px solid rgba(120,100,50,.22);
-                box-shadow:0 1px 2px rgba(60,48,18,.12)}
-.casefile .card .n{color:#1e7a4a}
-.casefile .card h4{color:#2a2310}
-.casefile .card p{color:#4c4230}
-.casefile .note{color:#4c4230; border:0; padding:0}
-.casefile .note b{color:#2a2310}
+.casefile .card {
+  background: rgba(252,249,240,0.5);
+  border: 1px solid rgba(120,100,50,.22);
+  box-shadow: 0 1px 2px rgba(60,48,18,.12);
+}
+.casefile .card .n {
+  color: #1e7a4a;
+}
+.casefile .card h4 {
+  color: #2a2310;
+}
+.casefile .card p {
+  color: #4c4230;
+}
+.casefile .note {
+  color: #4c4230;
+  border: 0;
+  padding: 0;
+}
+.casefile .note b {
+  color: #2a2310;
+}
 /* two exhibits side by side, each tilted slightly — no overlap, both badges
    stay visible. */
-.exhibits{display:grid; grid-template-columns:1fr 1fr; gap:30px; max-width:860px;
-          margin:0 auto}
-.exhibit{
-  width:100%; display:block; text-decoration:none; position:relative;
-  box-shadow:0 10px 26px rgba(0,0,0,.30);
-  transition:transform .18s ease, box-shadow .18s ease;
+.exhibits {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 30px;
+  max-width: 860px;
+  margin: 0 auto;
 }
-.exhibit.a{transform:rotate(-2deg)}
-.exhibit.b{transform:rotate(2deg)}
-.exhibit:hover,.exhibit:focus-visible{
-  transform:rotate(0) translateY(-6px); box-shadow:0 18px 44px rgba(0,0,0,.38);
+.exhibit {
+  width: 100%;
+  display: block;
+  text-decoration: none;
+  position: relative;
+  box-shadow: 0 10px 26px rgba(0,0,0,.30);
+  transition: transform .18s ease, box-shadow .18s ease;
 }
-@media(max-width:720px){
-  .exhibits{grid-template-columns:1fr; gap:34px}
-  .exhibit.a,.exhibit.b{transform:rotate(0)}
-  .exhibit img{height:230px}
+.exhibit.a {
+  transform: rotate(-2deg);
 }
-.exhibit img{
-  display:block; width:100%; height:300px; object-fit:cover; object-position:top center;
+.exhibit.b {
+  transform: rotate(2deg);
+}
+.exhibit:hover,
+.exhibit:focus-visible {
+  transform: rotate(0) translateY(-6px);
+  box-shadow: 0 18px 44px rgba(0,0,0,.38);
+}
+@media (max-width:720px) {
+  .exhibits {
+    grid-template-columns: 1fr;
+    gap: 34px;
+  }
+  .exhibit.a,
+  .exhibit.b {
+    transform: rotate(0);
+  }
+  .exhibit img {
+    height: 230px;
+  }
+}
+.exhibit img {
+  display: block;
+  width: 100%;
+  height: 300px;
+  object-fit: cover;
+  object-position: top center;
 }
 /* badge flush to the screenshot's top-right corner, no shadow */
-.pin{
-  position:absolute; top:0; right:0;
-  font-family:ui-monospace,Menlo,monospace; font-size:10.5px; font-weight:800;
-  letter-spacing:.08em; color:#04140b; background:#57e089; padding:4px 9px;
-  border-radius:0 0 0 2px;
+.pin {
+  position: absolute;
+  top: 0;
+  right: 0;
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: .08em;
+  color: #04140b;
+  background: #57e089;
+  padding: 4px 9px;
+  border-radius: 0 0 0 2px;
 }
-
-/* ---- pricing ----------------------------------------------------- */
-.tiers{display:grid; grid-template-columns:1fr 1fr; gap:20px; margin-top:18px}
-.tier{border:1px solid var(--line); border-radius:8px; padding:26px; background:var(--panel);
-      box-shadow:var(--shadow); display:flex; flex-direction:column; position:relative}
-.tier.hi{border-color:var(--acc)}
-/* toy-packaging starburst on the $0 tier */
-.sticker{position:absolute; top:-22px; right:8px; width:110px; height:110px;
-         transform:rotate(9deg); filter:drop-shadow(0 2px 4px rgba(15,30,20,.25))}
-.sticker polygon{fill:var(--acc)}
-.sticker text{fill:var(--panel); font-family:ui-monospace,Menlo,monospace; font-size:11.5px;
-              font-weight:700; letter-spacing:.02em; text-anchor:middle}
-.tier .badge{font-family:ui-monospace,Menlo,monospace; font-size:11px; font-weight:700;
-             letter-spacing:.08em; text-transform:uppercase; color:var(--acc)}
-.tier h3{margin:6px 0 2px; font-size:22px; color:var(--ink); letter-spacing:-.01em}
-.tier .price{font-family:ui-monospace,Menlo,Consolas,monospace; font-size:30px; font-weight:700;
-             color:var(--ink); margin:14px 0 2px; letter-spacing:-.02em}
-.tier .price small{font-size:14px; color:var(--ink-faint); font-weight:500; letter-spacing:0}
-.tier .plabel{font-size:13.5px; color:var(--ink-soft); margin:0 0 16px}
-.tier ul{list-style:none; margin:0 0 22px; padding:0; display:grid; gap:9px}
-.tier li{font-size:14.5px; color:var(--ink-soft); padding-left:22px; position:relative}
-.tier li::before{content:"→"; position:absolute; left:0; color:var(--acc); font-weight:700}
-.tier .btn{margin-top:auto; justify-content:center}
-@media(max-width:720px){ .tiers{grid-template-columns:1fr} }
 
 /* ---- datasheet cost plot (log–log line chart) ------------------- */
 /* The plot is a WHITE datasheet in both themes (like a printed component sheet);
    it pops against the dark page and stays crisp on the light one. Colours below
    are fixed, not theme vars. */
-.dchart{position:relative; margin-top:24px; border:1px solid #e2e1d8; border-radius:8px;
-        background:#fff; padding:0; overflow:hidden; box-shadow:0 1px 4px rgba(20,30,20,.14)}
-.dot-do, .dot-cells{cursor:pointer}
-.dot-do:hover, .dot-cells:hover{r:6}
+.dchart {
+  position: relative;
+  margin-top: 24px;
+  border: 1px solid #e2e1d8;
+  border-radius: 8px;
+  background: #fff;
+  padding: 0;
+  overflow: hidden;
+  box-shadow: 0 1px 4px rgba(20,30,20,.14);
+}
+.dot-do,
+.dot-cells {
+  cursor: pointer;
+}
+.dot-do:hover,
+.dot-cells:hover {
+  r: 6;
+}
 /* Rendered on <body> with position:fixed so no ancestor overflow can clip
    it — the chart card is overflow:hidden and tooltips were getting cut. */
-.dtip{
-  position:fixed; z-index:50; transform:translate(-50%, calc(-100% - 12px));
-  pointer-events:none; background:#242420; border:1px solid #3f8a5c;
-  border-radius:6px; padding:9px 12px; max-width:min(92vw, 400px);
-  box-shadow:0 8px 24px rgba(0,0,0,.35);
-  font-family:ui-monospace,Menlo,monospace; font-size:12px; line-height:1.5;
+.dtip {
+  position: fixed;
+  z-index: 50;
+  transform: translate(-50%, calc(-100% - 12px));
+  pointer-events: none;
+  background: #242420;
+  border: 1px solid #3f8a5c;
+  border-radius: 6px;
+  padding: 9px 12px;
+  max-width: min(92vw, 400px);
+  box-shadow: 0 8px 24px rgba(0,0,0,.35);
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 12px;
+  line-height: 1.5;
 }
-.dtip .i span{white-space:nowrap}
-.dtip .h{color:#fff; font-weight:700; margin-bottom:4px}
-.dtip .r{color:#cfcfc6}
-.dtip .r b{color:#fff; font-weight:600}
-.dtip .save{color:#5fd08a; font-weight:700; margin-top:4px}
-.dtip .inv{margin:6px 0 2px; padding-top:6px; border-top:1px dashed #4a4a42;
-  color:#8f8f85; text-transform:uppercase; font-size:10px; letter-spacing:.06em}
-.dtip .i{display:flex; justify-content:space-between; gap:18px;
-  text-transform:none; font-size:12px; letter-spacing:0; color:#9a9a90}
-.dtip .i b{color:#cfcfc6; font-weight:600}
+.dtip .i span {
+  white-space: nowrap;
+}
+.dtip .h {
+  color: #fff;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+.dtip .r {
+  color: #cfcfc6;
+}
+.dtip .r b {
+  color: #fff;
+  font-weight: 600;
+}
+.dtip .save {
+  color: #5fd08a;
+  font-weight: 700;
+  margin-top: 4px;
+}
+.dtip .inv {
+  margin: 6px 0 2px;
+  padding-top: 6px;
+  border-top: 1px dashed #4a4a42;
+  color: #8f8f85;
+  text-transform: uppercase;
+  font-size: 10px;
+  letter-spacing: .06em;
+}
+.dtip .i {
+  display: flex;
+  justify-content: space-between;
+  gap: 18px;
+  text-transform: none;
+  font-size: 12px;
+  letter-spacing: 0;
+  color: #9a9a90;
+}
+.dtip .i b {
+  color: #cfcfc6;
+  font-weight: 600;
+}
 
 /* ---- functional block diagram (datasheet schematic) ------------- */
 /* no card — the schematic sits on the page; its boxes carry their own fills */
-.sch{margin-top:6px}
-.sch .dscroll{padding:0}
+.sch {
+  margin-top: 6px;
+}
+.sch .dscroll {
+  padding: 0;
+}
 /* two hand-laid variants of one drawing: landscape ≥641px (scrolls a little
    on mid-size screens), portrait below — no pinch-zoom, no illegible scale */
-.sch svg{display:block; width:100%; height:auto; overflow:visible}
-.sch .sch-l{min-width:680px}
-.sch .sch-p{display:none}
-.sch-box{fill:var(--sunk); stroke:var(--line); stroke-width:1.4}
+.sch svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+.sch .sch-l {
+  min-width: 680px;
+}
+.sch .sch-p {
+  display: none;
+}
+.sch-box {
+  fill: var(--sunk);
+  stroke: var(--line);
+  stroke-width: 1.4;
+}
 /* the nodes behind the front one — depth, not detail */
-.sch-box.b1{opacity:.8}
-.sch-box.b2{opacity:.58}
-.sch-bucket{fill:var(--acc-bg); stroke:var(--acc); stroke-width:1.6}
+.sch-box.b1 {
+  opacity: .8;
+}
+.sch-box.b2 {
+  opacity: .58;
+}
+.sch-bucket {
+  fill: var(--acc-bg);
+  stroke: var(--acc);
+  stroke-width: 1.6;
+}
 /* the boundary around everything that's yours */
-.sch-yours{fill:color-mix(in srgb,var(--acc-bg) 20%,transparent);
-           stroke:var(--ink-soft); stroke-width:1.5}
-.sch-side{fill:var(--ink-faint); font-family:ui-monospace,Menlo,monospace;
-          font-size:10.5px; font-weight:700; letter-spacing:.1em}
-.sch-cp{fill:var(--panel); stroke:var(--ink-faint); stroke-width:1.4;
-        stroke-dasharray:7 5}
-.sch-mgmt{stroke:var(--ink-faint); stroke-width:1.2; stroke-dasharray:4 4; fill:none}
-.sch-note{fill:var(--ink-soft); font-family:ui-monospace,Menlo,monospace;
-          font-size:11px}
+.sch-yours {
+  fill: color-mix(in srgb,var(--acc-bg) 20%,transparent);
+  stroke: var(--ink-soft);
+  stroke-width: 1.5;
+}
+.sch-note {
+  fill: var(--ink-soft);
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 11px;
+}
 /* tiny cells, tiled as a pattern — density is the message */
-.sch-dot{fill:var(--acc)}
-.sch-dot.idle{fill:none; stroke:var(--acc); stroke-width:.7}
-.sch-lbl{fill:var(--ink); font-family:ui-monospace,Menlo,monospace; font-size:13px; font-weight:700}
-.sch-sub{fill:var(--ink-faint); font-family:ui-monospace,Menlo,monospace; font-size:11px}
-.sch-wire{stroke:var(--ink-faint); stroke-width:1.5; fill:none}
-.sch-wire.hot{stroke:var(--acc); stroke-width:1.8}
-.sch-wlbl{fill:var(--ink-soft); font-family:ui-monospace,Menlo,monospace; font-size:10.5px;
-          letter-spacing:.04em}
-.ah-f{fill:var(--ink-faint)}
-.ah-g{fill:var(--acc)}
+.sch-dot {
+  fill: var(--acc);
+}
+.sch-dot.idle {
+  fill: none;
+  stroke: var(--acc);
+  stroke-width: .7;
+}
+.sch-lbl {
+  fill: var(--ink);
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 13px;
+  font-weight: 700;
+}
+.sch-sub {
+  fill: var(--ink-faint);
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 11px;
+}
+.sch-wire {
+  stroke: var(--ink-faint);
+  stroke-width: 1.5;
+  fill: none;
+}
+.sch-wire.hot {
+  stroke: var(--acc);
+  stroke-width: 1.8;
+}
+.sch-wlbl {
+  fill: var(--ink-soft);
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 10.5px;
+  letter-spacing: .04em;
+}
+.ah-f {
+  fill: var(--ink-faint);
+}
+.ah-g {
+  fill: var(--acc);
+}
 
 /* ---- the stack we're built on ----------------------------------- */
-.stack{display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin-top:28px}
-.stack-item{border:1px solid var(--line); border-radius:6px; background:var(--panel);
-            padding:14px 16px; box-shadow:var(--shadow)}
-.stack-n{display:block; font-size:17px; font-weight:700; color:var(--acc); letter-spacing:-.01em}
-.stack-p{display:block; font-size:13px; color:var(--ink-faint); margin-top:3px}
-@media(max-width:700px){ .stack{grid-template-columns:repeat(2,1fr)} }
+.stack {
+  display: grid;
+  grid-template-columns: repeat(4,1fr);
+  gap: 12px;
+  margin-top: 28px;
+}
+.stack-item {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  padding: 14px 16px;
+  box-shadow: var(--shadow);
+}
+.stack-n {
+  display: block;
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--acc);
+  letter-spacing: -.01em;
+}
+.stack-p {
+  display: block;
+  font-size: 13px;
+  color: var(--ink-faint);
+  margin-top: 3px;
+}
+@media (max-width:700px) {
+  .stack {
+    grid-template-columns: repeat(2,1fr);
+  }
+}
 
 /* spec-sheet caveats sit below the table in the hero's left column — plain text,
    no boxed border, same type as the cost note under the chart */
@@ -364,138 +781,370 @@ section{padding:76px 0; border-bottom:1px solid var(--line)}
 /* ---- key-characteristics table (2N3904-style) ------------------- */
 /* same white datasheet card as the cost chart beside it — always light, so the
    tints and text are hardcoded neutral grays (not theme vars), like the chart. */
-.keychar{max-width:560px; border:1px solid #e2e1d8; border-radius:8px;
-         overflow:hidden; background:#fff; box-shadow:0 1px 4px rgba(20,30,20,.14)}
-.keychar-h{background:#eeeee7; padding:9px 16px; text-align:center;
-           font-family:ui-monospace,Menlo,monospace; font-size:12px; font-weight:700;
-           letter-spacing:.11em; text-transform:uppercase; color:#33332c}
-.kc-group{background:#f4f3ee; padding:5px 16px; text-align:center;
-          font-family:ui-monospace,Menlo,monospace; font-size:10.5px; font-weight:700;
-          letter-spacing:.08em; text-transform:uppercase; color:#8a8a7e;
-          border-top:1px solid #e6e5de}
+.keychar {
+  max-width: 560px;
+  border: 1px solid #e2e1d8;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #fff;
+  box-shadow: 0 1px 4px rgba(20,30,20,.14);
+}
+.keychar-h {
+  background: #eeeee7;
+  padding: 9px 16px;
+  text-align: center;
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: .11em;
+  text-transform: uppercase;
+  color: #33332c;
+}
+.kc-group {
+  background: #f4f3ee;
+  padding: 5px 16px;
+  text-align: center;
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: #8a8a7e;
+  border-top: 1px solid #e6e5de;
+}
 /* the parameter column sits on a light-gray ground so the value column reads as
    the figure you came for — same trick as a real key-characteristics table. */
-.kc-row{display:grid; grid-template-columns:1fr 72px 52px; gap:0 14px; align-items:stretch;
-        border-top:1px solid #edece5}
+.kc-row {
+  display: grid;
+  grid-template-columns: 1fr 72px 52px;
+  gap: 0 14px;
+  align-items: stretch;
+  border-top: 1px solid #edece5;
+}
 /* every cell stretches to the row height; a flex box vertically centres the text
    so the gray parameter column reads as one continuous rail, no floating gaps. */
-.kc-name{display:flex; align-items:center; font-size:12px; line-height:1.25; color:#4a4a42;
-         background:#f7f6f2; padding:6px 14px; margin-right:-14px;
-         border-right:1px solid #e6e5de}
-.kc-val{display:flex; align-items:center; justify-content:flex-end;
-        font-family:ui-monospace,Menlo,Consolas,monospace; font-weight:700; font-size:13px;
-        color:#1a1a14; font-variant-numeric:tabular-nums; padding:6px 0}
-.kc-unit{display:flex; align-items:center; font-family:ui-monospace,Menlo,monospace;
-         font-size:10.5px; color:#9a9a8e; padding:6px 16px 6px 0}
+.kc-name {
+  display: flex;
+  align-items: center;
+  font-size: 12px;
+  line-height: 1.25;
+  color: #4a4a42;
+  background: #f7f6f2;
+  padding: 6px 14px;
+  margin-right: -14px;
+  border-right: 1px solid #e6e5de;
+}
+.kc-val {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  font-family: ui-monospace,Menlo,Consolas,monospace;
+  font-weight: 700;
+  font-size: 13px;
+  color: #1a1a14;
+  font-variant-numeric: tabular-nums;
+  padding: 6px 0;
+}
+.kc-unit {
+  display: flex;
+  align-items: center;
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 10.5px;
+  color: #9a9a8e;
+  padding: 6px 16px 6px 0;
+}
 /* same titled-band header as the spec sheet's .keychar-h, so the two datasheet
    cards read as one system. */
-.dchart-cap{background:#eeeee7; padding:9px 16px; text-align:center; margin:0;
-            font-family:ui-monospace,Menlo,monospace; font-size:12px; font-weight:700;
-            letter-spacing:.11em; text-transform:uppercase; color:#33332c}
-.dscroll{overflow-x:auto; padding:18px 18px 0}
-.dchart svg{display:block; width:100%; height:auto; overflow:visible}
-.g-min{stroke:#edece4; stroke-width:1; shape-rendering:crispEdges}
-.g-maj{stroke:#d6d5ca; stroke-width:1; shape-rendering:crispEdges}
-.g-frame{fill:none; stroke:#b7b6aa; stroke-width:1.5; shape-rendering:crispEdges}
-.g-txt{fill:#77776d; font-family:ui-monospace,Menlo,monospace; font-size:11px}
-.g-title{fill:#6a6a5f; font-family:ui-monospace,Menlo,monospace; font-size:10.5px;
-         letter-spacing:.12em}
-.c-do{fill:none; stroke:#c85d16; stroke-width:2.6; stroke-linejoin:round}
-.c-cells{fill:none; stroke:#1e7a4a; stroke-width:2.6; stroke-linejoin:round}
-/* Cells + control plane — same green, dashed, so it reads as "Cells plus a fee" */
-.c-cellscp{fill:none; stroke:#1e7a4a; stroke-width:2.2; stroke-linejoin:round;
-           stroke-dasharray:6 4; opacity:.9}
-.c-lbl-do{fill:#c85d16; font-family:ui-monospace,Menlo,monospace; font-size:11.5px;
-          font-weight:700; letter-spacing:.04em}
-.c-lbl-cells{fill:#1e7a4a; font-family:ui-monospace,Menlo,monospace; font-size:11.5px;
-             font-weight:700; letter-spacing:.04em}
-.x-line{stroke:#9a9a8f; stroke-dasharray:3 3; stroke-width:1}
-.reg{fill:#c85d16; opacity:.08}
-.reg-lbl{fill:#8a8a7e; font-family:ui-monospace,Menlo,monospace; font-size:10px;
-         letter-spacing:.06em}
-.dot-do{fill:#c85d16}
-.dot-cells{fill:#1e7a4a}
-.dlegend{display:flex; flex-wrap:wrap; gap:18px; margin-top:12px; padding:13px 18px 16px;
-         border-top:1px solid #e6e5dc; font-size:12.5px; color:#5a5a50}
-.dlegend i{display:inline-block; width:11px; height:11px; border-radius:2px; margin-right:6px;
-           vertical-align:-1px}
-.dlegend i.do{background:#c85d16}
-.dlegend i.cells{background:#1e7a4a}
-.dlegend i.cellscp{background:repeating-linear-gradient(90deg,#1e7a4a 0 3px,transparent 3px 5px)}
-.dfoot{margin:0; padding:0 18px 16px; font-size:11.5px; line-height:1.5; color:#7a7a70}
+.dchart-cap {
+  background: #eeeee7;
+  padding: 9px 16px;
+  text-align: center;
+  margin: 0;
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: .11em;
+  text-transform: uppercase;
+  color: #33332c;
+}
+.dscroll {
+  overflow-x: auto;
+  padding: 18px 18px 0;
+}
+.dchart svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+.g-min {
+  stroke: #edece4;
+  stroke-width: 1;
+  shape-rendering: crispEdges;
+}
+.g-maj {
+  stroke: #d6d5ca;
+  stroke-width: 1;
+  shape-rendering: crispEdges;
+}
+.g-frame {
+  fill: none;
+  stroke: #b7b6aa;
+  stroke-width: 1.5;
+  shape-rendering: crispEdges;
+}
+.g-txt {
+  fill: #77776d;
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 11px;
+}
+.g-title {
+  fill: #6a6a5f;
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 10.5px;
+  letter-spacing: .12em;
+}
+.c-do {
+  fill: none;
+  stroke: #c85d16;
+  stroke-width: 2.6;
+  stroke-linejoin: round;
+}
+.c-cells {
+  fill: none;
+  stroke: #1e7a4a;
+  stroke-width: 2.6;
+  stroke-linejoin: round;
+}
+.c-lbl-do {
+  fill: #c85d16;
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: .04em;
+}
+.c-lbl-cells {
+  fill: #1e7a4a;
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: .04em;
+}
+.x-line {
+  stroke: #9a9a8f;
+  stroke-dasharray: 3 3;
+  stroke-width: 1;
+}
+.reg {
+  fill: #c85d16;
+  opacity: .08;
+}
+.reg-lbl {
+  fill: #8a8a7e;
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 10px;
+  letter-spacing: .06em;
+}
+.dot-do {
+  fill: #c85d16;
+}
+.dot-cells {
+  fill: #1e7a4a;
+}
+.dlegend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 18px;
+  margin-top: 12px;
+  padding: 13px 18px 16px;
+  border-top: 1px solid #e6e5dc;
+  font-size: 12.5px;
+  color: #5a5a50;
+}
+.dlegend i {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  border-radius: 2px;
+  margin-right: 6px;
+  vertical-align: -1px;
+}
+.dlegend i.do {
+  background: #c85d16;
+}
+.dlegend i.cells {
+  background: #1e7a4a;
+}
+.dfoot {
+  margin: 0;
+  padding: 0 18px 16px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #7a7a70;
+}
 
 /* three-pillar hero strip */
-.readout.pillars{grid-template-columns:repeat(3,1fr)}
-@media(max-width:640px){ .readout.pillars{grid-template-columns:1fr} }
-
-.note{
-  margin-top:32px; padding:16px 18px; border:1px dashed var(--line);
-  border-radius:4px; background:transparent; color:var(--ink-soft); font-size:14.5px;
+.readout.pillars {
+  grid-template-columns: repeat(3,1fr);
 }
-.note b{color:var(--ink)}
+@media (max-width:640px) {
+  .readout.pillars {
+    grid-template-columns: 1fr;
+  }
+}
+
+.note {
+  margin-top: 32px;
+  padding: 16px 18px;
+  border: 1px dashed var(--line);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: 14.5px;
+}
+.note b {
+  color: var(--ink);
+}
 
 /* footer */
-footer{padding:44px 0 64px; color:var(--ink-faint); font-size:13px}
-footer .wrap{display:flex; flex-wrap:wrap; justify-content:space-between; gap:16px}
-footer .mono{letter-spacing:.03em}
-footer a{text-decoration:none; border-bottom:1px solid var(--line)}
-footer a:hover{border-color:var(--ink-faint); color:var(--ink)}
+footer {
+  padding: 44px 0 64px;
+  color: var(--ink-faint);
+  font-size: 13px;
+}
+footer .wrap {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 16px;
+}
+footer .mono {
+  letter-spacing: .03em;
+}
+footer a {
+  text-decoration: none;
+  border-bottom: 1px solid var(--line);
+}
+footer a:hover {
+  border-color: var(--ink-faint);
+  color: var(--ink);
+}
 
 /* ---- utilities --------------------------------------------------- */
-.mb8{margin-bottom:12px} .mb24{margin-bottom:28px}
-/* secondary price line — the storage meter under the headline price */
-.price-alt{margin:2px 0 0; font-size:12px; color:var(--ink-soft); letter-spacing:.01em}
-
+.mb8 {
+  margin-bottom: 12px;
+}
+.mb24 {
+  margin-bottom: 28px;
+}
 /* ---- mobile: the cost chart fits the viewport, no side scroll -------- */
 /* The SVG scales to ~0.7x at 390px; font sizes below are viewBox units,
    so raising them compensates the scale-down. Dots grow into tap targets. */
-@media(max-width:640px){
-  .dchart svg{min-width:0}
-  .dscroll{padding:12px 10px 0}
-  .dchart .g-txt{font-size:15px}
-  .dchart .g-title{font-size:14px}
-  .c-lbl-do, .c-lbl-cells{font-size:15px}
-  .reg-lbl{font-size:14px}
-  .dot-do, .dot-cells{r:7}
-  .dot-do:hover, .dot-cells:hover{r:8.5}
-  .c-do, .c-cells{stroke-width:3.4}
-  .c-cellscp{stroke-width:3}
+@media (max-width:640px) {
+  .dchart svg {
+    min-width: 0;
+  }
+  .dscroll {
+    padding: 12px 10px 0;
+  }
+  .dchart .g-txt {
+    font-size: 15px;
+  }
+  .dchart .g-title {
+    font-size: 14px;
+  }
+  .c-lbl-do,
+  .c-lbl-cells {
+    font-size: 15px;
+  }
+  .reg-lbl {
+    font-size: 14px;
+  }
+  .dot-do,
+  .dot-cells {
+    r: 7;
+  }
+  .dot-do:hover,
+  .dot-cells:hover {
+    r: 8.5;
+  }
+  .c-do,
+  .c-cells {
+    stroke-width: 3.4;
+  }
 }
 
 /* mobile: commands wrap rather than hide; the schematic swaps to its portrait
    variant, fonts bumped in viewBox units to offset the ~0.77 scale-down */
-@media(max-width:640px){
-  .install code{white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px}
-  .sch .sch-l{display:none}
-  .sch .sch-p{display:block}
-  .sch .sch-lbl{font-size:15px}
-  .sch .sch-sub{font-size:13px}
-  .sch .sch-wlbl{font-size:12.5px}
-  .sch .sch-note{font-size:13px}
-  .sch .sch-side{font-size:12px}
+@media (max-width:640px) {
+  .install code {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-size: 13px;
+  }
+  .sch .sch-l {
+    display: none;
+  }
+  .sch .sch-p {
+    display: block;
+  }
+  .sch .sch-lbl {
+    font-size: 15px;
+  }
+  .sch .sch-sub {
+    font-size: 13px;
+  }
+  .sch .sch-wlbl {
+    font-size: 12.5px;
+  }
+  .sch .sch-note {
+    font-size: 13px;
+  }
 }
 
 /* mobile: the width-hungry datasheet cards go full-bleed — reclaim the
    wrap gutters, drop side borders and radius at the screen edge */
-@media(max-width:640px){
-  .dchart, .sch, .keychar, .dossier{
-    margin-left:-24px; margin-right:-24px;
-    border-left:0; border-right:0; border-radius:0;
+@media (max-width:640px) {
+  .dchart,
+  .sch,
+  .keychar,
+  .dossier {
+    margin-left: -24px;
+    margin-right: -24px;
+    border-left: 0;
+    border-right: 0;
+    border-radius: 0;
   }
-  .keychar{max-width:none}
-  .casefile{padding-left:16px; padding-right:16px}
-  .tier .price{font-size:25px}
-  .tier .price small{font-size:12.5px}
+  .keychar {
+    max-width: none;
+  }
+  .casefile {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
   /* the tooltip becomes a bottom sheet: a floating tip would appear under
      the finger that tapped the dot */
-  .dtip.sheet{
-    left:0; right:0; top:auto; bottom:0; transform:none;
-    max-width:none; border-radius:10px 10px 0 0; border-bottom:0;
-    padding:12px 16px calc(12px + env(safe-area-inset-bottom));
-    font-size:13px; animation:dtip-up .18s ease-out;
+  .dtip.sheet {
+    left: 0;
+    right: 0;
+    top: auto;
+    bottom: 0;
+    transform: none;
+    max-width: none;
+    border-radius: 10px 10px 0 0;
+    border-bottom: 0;
+    padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
+    font-size: 13px;
+    animation: dtip-up .18s ease-out;
   }
 }
-@keyframes dtip-up{
-  from{transform:translateY(14px); opacity:0}
-  to{transform:none; opacity:1}
+@keyframes dtip-up {
+  from {
+    transform: translateY(14px);
+    opacity: 0;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
 }

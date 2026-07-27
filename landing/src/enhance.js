@@ -7,7 +7,10 @@ for (const btn of document.querySelectorAll(".copy")) {
     navigator.clipboard?.writeText(text);
     btn.textContent = "COPIED";
     btn.dataset.done = "1";
-    setTimeout(() => { btn.textContent = "COPY"; btn.dataset.done = "0"; }, 1600);
+    setTimeout(() => {
+      btn.textContent = "COPY";
+      btn.dataset.done = "0";
+    }, 1600);
   });
 }
 
@@ -20,7 +23,9 @@ if (chart) {
   tip.className = "dtip";
   tip.hidden = true;
   document.body.appendChild(tip);
-  const hide = () => { tip.hidden = true; };
+  const hide = () => {
+    tip.hidden = true;
+  };
   // phones: the tooltip becomes a bottom sheet — a floating tip lands under
   // the finger that tapped it
   const sheet = matchMedia("(max-width: 640px)");
@@ -33,7 +38,10 @@ if (chart) {
         const r = c.getBoundingClientRect();
         const dx = e.clientX - (r.left + r.width / 2);
         const dy = e.clientY - (r.top + r.height / 2);
-        if (dx * dx + dy * dy < best) { best = dx * dx + dy * dy; dot = c; }
+        if (dx * dx + dy * dy < best) {
+          best = dx * dx + dy * dy;
+          dot = c;
+        }
       }
     }
     if (!dot) return hide();
@@ -43,15 +51,13 @@ if (chart) {
       const [label, value] = row.split("|");
       return `<div class="i"><span>${label}</span><b>${value}</b></div>`;
     }).join("");
-    tip.innerHTML =
-      `<div class="h">${d.fleet} resident cells</div>` +
+    tip.innerHTML = `<div class="h">${d.fleet} resident cells</div>` +
       `<div class="r">Durable Objects <b>${d.do}/mo</b></div>` +
-      `<div class="r">${d.side ? "Cells + control plane" : "Cells"} <b>${d.cells}/mo</b></div>` +
-      (d.cellscp && d.cellscp !== d.cells
-        ? `<div class="r">+ control plane <b>${d.cellscp}/mo</b></div>`
-        : "") +
+      `<div class="r">Cells <b>${d.cells}/mo</b></div>` +
       (inv
-        ? `<div class="inv">${d.side || (isCells ? "cells" : "durable objects")} breakdown${inv}</div>`
+        ? `<div class="inv">${
+          isCells ? "cells" : "durable objects"
+        } breakdown${inv}</div>`
         : "") +
       `<div class="save">${d.save || `${d.ratio} cheaper`}</div>`;
     if (sheet.matches) {
