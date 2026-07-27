@@ -75,7 +75,12 @@ Deno.test("an enrolled agent can mint a working fleet deploy token", async () =>
       env,
     );
     assert.equal(response?.status, 200);
-    const issued = await response!.json<{ token: string; api_base_url: string }>();
+    const issued = await response!.json<{
+      token: string;
+      account_id: string;
+      api_base_url: string;
+    }>();
+    assert.equal(issued.account_id, environmentId);
     assert.equal(issued.api_base_url, "https://celld.dev/client/v4");
     assert.ok(issued.token.length > 32);
 

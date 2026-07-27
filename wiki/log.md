@@ -5057,3 +5057,13 @@
   publication behind `waitUntil`. The gate's exact pinned-Litestream
   environment passed locally, and the Workerd process-mode matrix passed three
   consecutive times with the fix.
+- 2026-07-27 (Signed edge proof found the last incomplete token export) The
+  first signed `1e3f021` edge install proved installer selection and exposed
+  that `celld token` still printed only `CLOUDFLARE_API_TOKEN` and
+  `CLOUDFLARE_API_BASE_URL`. Wrangler account discovery is ambiguous when a
+  fleet has multiple environments—the exact round-5 shape—so the CLI path
+  would still stop even though the control panel's copied command had already
+  been fixed. The agent token response now returns the authenticated
+  installation's environment ID as `account_id`, and `celld token` exports it
+  as `CLOUDFLARE_ACCOUNT_ID`. The command is now complete in both human and
+  agent-only paths.

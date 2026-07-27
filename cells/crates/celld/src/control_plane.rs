@@ -398,18 +398,35 @@ pub async fn handle_token_command(
     #[derive(serde::Deserialize)]
     struct DeployTokenResponse {
         token: String,
+        account_id: String,
         api_base_url: String,
     }
     let issued: DeployTokenResponse =
         response.json().await.context("decode deploy token")?;
-    print!("{}", render_deploy_token(&issued.token, &issued.api_base_url, shell_only));
+    print!(
+        "{}",
+        render_deploy_token(
+            &issued.token,
+            &issued.account_id,
+            &issued.api_base_url,
+            shell_only,
+        )
+    );
     Ok(())
 }
 
-fn render_deploy_token(token: &str, api_base_url: &str, shell_only: bool) -> String {
+fn render_deploy_token(
+    token: &str,
+    account_id: &str,
+    api_base_url: &str,
+    shell_only: bool,
+) -> String {
     let exports = format!(
-        "export CLOUDFLARE_API_TOKEN={}\nexport CLOUDFLARE_API_BASE_URL={}\n",
+        "export CLOUDFLARE_API_TOKEN={}\n\
+         export CLOUDFLARE_ACCOUNT_ID={}\n\
+         export CLOUDFLARE_API_BASE_URL={}\n",
         shell_quote(token),
+        shell_quote(account_id),
         shell_quote(api_base_url),
     );
     if shell_only {
@@ -1871,12 +1888,14 @@ mod tests {
     fn deploy_token_shell_output_is_safe_to_eval() {
         let output = super::render_deploy_token(
             "header.payload'quoted",
+            "environment-123",
             "https://celld.dev/client/v4",
             true,
         );
         assert_eq!(
             output,
             "export CLOUDFLARE_API_TOKEN='header.payload'\"'\"'quoted'\n\
+             export CLOUDFLARE_ACCOUNT_ID='environment-123'\n\
              export CLOUDFLARE_API_BASE_URL='https://celld.dev/client/v4'\n"
         );
         assert!(!output.contains("Deploy token for"));

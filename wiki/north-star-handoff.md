@@ -28,10 +28,9 @@ is rough are worse than one honest run.
 
 ## State of the ground
 
-The hill-climb control-plane and documentation work is on `origin/main`;
-the runtime reservation fix described below is the next push. Public CI
-is green. The production control plane is deployed, `/docs` and
-`/quickstart` return 200 to GET and HEAD, and the public starter is live.
+The hill-climb work is on `origin/main`. Public CI is green. The
+production control plane is deployed, `/docs` and `/quickstart` return
+200 to GET and HEAD, and the public starter is live.
 
 Round 5 is the first literal context-free sentence-to-public-URL success:
 <https://northstar-chat-r5.exe.xyz/> returns HTTP 200 from an enabled
@@ -67,6 +66,11 @@ Implemented and pushed, all in service of the north star:
   reserve only idle cells and carry that reservation through the queued
   event; busy cells use the stateless pool. The exact Workerd process
   matrix passed three consecutive times after the fix.
+- The repaired `1e3f021` passed the entire private gate—corpus, real
+  Litestream, 40k-seed simulation, real MinIO alarm wake, and all four
+  signed platforms—and became edge. Installing those exact bytes found
+  one more agent-only gap: `celld token` omitted
+  `CLOUDFLARE_ACCOUNT_ID`. The API/CLI fix is the next push and release.
 
 ## Do this first
 
@@ -75,9 +79,13 @@ Implemented and pushed, all in service of the north star:
 At this handoff the default installer is still stable
 `1297ff076472da331673b10db45f50e37163e3ac`, which predates `celld token`,
 the credential-propagation retry, the Rustls provider fix, and the
-self-reexec deploy path. Edge is still
-`4ade6c760a81612fbefe21019664a498390ba59e`. Rerun the exact-main private
-gate after pushing the runtime reservation fix; the first gate
+self-reexec deploy path. Edge is
+`1e3f02128a0b305db9289d6f58a357eabbec337f`; it contains the runtime
+fixes, but its `celld token` prints only two of the three required
+exports. The source fix adds the authenticated environment ID as
+`CLOUDFLARE_ACCOUNT_ID`.
+
+Push that fix and rerun the exact-main private gate. The first gate
 [run 30244758994](https://github.com/denoland/celld.dev/actions/runs/30244758994)
 failed before building or publishing signed bytes, as intended.
 

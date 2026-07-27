@@ -254,7 +254,11 @@ async function deployToken(
     instance_id: principal.instanceId,
     fleet_id: principal.fleetId,
   });
-  return json({ token, api_base_url: new URL(request.url).origin + "/client/v4" });
+  return json({
+    token,
+    account_id: principal.environmentId,
+    api_base_url: new URL(request.url).origin + "/client/v4",
+  });
 }
 
 async function heartbeat(env: Env, principal: AgentPrincipal): Promise<Response> {
