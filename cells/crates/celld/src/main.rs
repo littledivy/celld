@@ -6,6 +6,7 @@
 //! — requests are the ONLY wake source: a cell with a pending alarm is kept
 //! resident, because hibernation would discard its one wakeup path.
 //! The bucket is the deploy channel; the per-node lease is the only heartbeat.
+mod assets;
 mod js;
 mod asyncrt;
 mod storage;
@@ -545,6 +546,7 @@ struct Ctx {
 struct AppState {
     workers: Arc<WorkerPool>,
     cx: Arc<Ctx>,
+    assets: Option<assets::AssetResolver>,
 }
 
 enum CellRoute {
@@ -1454,23 +1456,59 @@ async fn get_string(c: &Client, bucket: &str, key: &str) -> anyhow::Result<Strin
 }
 
 /// Resolve the current deploy for `script` and return (manifest, main module src).
-async fn load_deploy(c: &Client, bucket: &str, script: &str)
-    -> anyhow::Result<(Manifest, String, Vec<(String, String)>)>
-{
-    let ptr: DeployPointer =
-        serde_json::from_str(&get_string(c, bucket, &format!("deploy/{script}/current.json")).await?)?;
-    let manifest: Manifest =
-        serde_json::from_str(&get_string(c, bucket, &format!("{}/manifest.json", ptr.prefix)).await?)?;
-    let src = get_string(c, bucket, &format!("{}/{}", ptr.prefix, manifest.main_module)).await?;
+async fn load_deploy(
+    c: &Client,
+    bucket: &str,
+    script: &str,
+) -> anyhow::Result<(
+    Manifest,
+    String,
+    Vec<(String, String)>,
+    Option<assets::AssetResolver>,
+)> {
+    let ptr: DeployPointer = serde_json::from_str(
+        &get_string(c, bucket, &format!("deploy/{script}/current.json")).await?,
+    )?;
+    let manifest: Manifest = serde_json::from_str(
+        &get_string(c, bucket, &format!("{}/manifest.json", ptr.prefix)).await?,
+    )?;
+    let src = match manifest.main_module.as_deref() {
+        Some(main_module) => {
+            get_string(c, bucket, &format!("{}/{}", ptr.prefix, main_module)).await?
+        }
+        None if manifest.assets.is_some() => {
+            // Keep the isolate construction path uniform. Ingress returns an
+            // asset response (or an asset-only 404) before this fallback is
+            // reached; the synthetic handler is only a fail-closed guard.
+            "export default { fetch() { return new Response('Not found', { status: 404 }); } };"
+                .to_string()
+        }
+        None => anyhow::bail!("deployment has neither a main module nor assets"),
+    };
     // Non-main modules are wrangler Text/Data siblings (e.g. `import md from
     // './x.md'`). Fetch each; the worker imports it as `./<name>`.
     let mut text = Vec::new();
     for m in &manifest.modules {
-        if m.name == manifest.main_module { continue; }
+        if manifest.main_module.as_deref() == Some(m.name.as_str()) {
+            continue;
+        }
         let content = get_string(c, bucket, &format!("{}/{}", ptr.prefix, m.name)).await?;
         text.push((format!("./{}", m.name), content));
     }
-    Ok((manifest, src, text))
+    let asset_resolver = match &manifest.assets {
+        Some(reference) => Some(
+            assets::AssetResolver::load(
+                c,
+                bucket,
+                &ptr.prefix,
+                reference,
+                manifest.main_module.is_none(),
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    Ok((manifest, src, text, asset_resolver))
 }
 
 fn http_response(response: js::HttpResponse) -> Response {
@@ -1522,9 +1560,35 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
         req.method() == axum::http::Method::HEAD)
         && !fastwebsockets::upgrade::is_upgrade_request(&req)
     {
-        if let Some(response) =
-            static_asset_response(req.uri().path(), req.method() == axum::http::Method::HEAD)
-        {
+        let path = req.uri().path();
+        let head = req.method() == axum::http::Method::HEAD;
+        if let Some(resolver) = &st.assets {
+            if !resolver.should_run_worker_first(path) {
+                match resolver
+                    .ingress_response(path, req.uri().query(), head, req.headers())
+                    .await
+                {
+                    Ok(Some(response)) => return response,
+                    Ok(None) if resolver.asset_only() => {
+                        return (StatusCode::NOT_FOUND, "Not found").into_response();
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!(
+                            event = "asset_response_failed",
+                            path,
+                            %error,
+                            "active deployment asset could not be served"
+                        );
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            "Active deployment asset is unavailable",
+                        )
+                            .into_response();
+                    }
+                }
+            }
+        } else if let Some(response) = static_asset_response(path, head) {
             return response;
         }
     }
@@ -2062,13 +2126,13 @@ async fn async_main() -> anyhow::Result<()> {
         }
         None => return Err(anyhow::anyhow!("no deployment selector is configured")),
     };
-    let (manifest, src, text) = load_deploy(&c, &bucket, &script)
+    let (manifest, src, text, asset_resolver) = load_deploy(&c, &bucket, &script)
         .await
         .with_context(|| format!("load deployment {script:?} from s3://{bucket}"))?;
 
     let runtime_ready = Arc::new(AtomicBool::new(false));
     let deploy_version = manifest.version.clone();
-    debug!(script = %script, version = %manifest.version, main = %manifest.main_module,
+    debug!(script = %script, version = %manifest.version, main = ?manifest.main_module,
            do_classes = ?manifest.do_classes, text_modules = text.len(), "loaded deploy from bucket");
 
     // --- per-node lease (the only heartbeat) ---
@@ -2153,18 +2217,27 @@ async fn async_main() -> anyhow::Result<()> {
     if !services.is_empty() {
         info!(services = services.len(), "loaded service bindings");
     }
-    let worker_config = Arc::new(js::WorkerConfig::new(
-        src,
-        manifest.script_name.clone(),
-        manifest.do_classes.clone(),
-        bindings,
-        r2_bindings,
-        ai_binding,
-        vars,
-        node.clone(),
-        text,
-        compat,
-    ).with_services(services.clone()));
+    let worker_config = Arc::new(
+        js::WorkerConfig::new(
+            src,
+            manifest.script_name.clone(),
+            manifest.do_classes.clone(),
+            bindings,
+            r2_bindings,
+            ai_binding,
+            vars,
+            node.clone(),
+            text,
+            compat,
+        )
+        .with_services(services.clone())
+        .with_asset_binding(
+            asset_resolver
+                .as_ref()
+                .and_then(|resolver| resolver.binding_name())
+                .map(str::to_string),
+        ),
+    );
     let cx = Arc::new(Ctx {
         c: c.clone(),
         repl: repl.clone(),
@@ -2244,6 +2317,10 @@ async fn async_main() -> anyhow::Result<()> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(8);
     let mut service_pools: HashMap<String, Arc<WorkerPool>> = HashMap::new();
+    let mut asset_resolvers: HashMap<String, assets::AssetResolver> = HashMap::new();
+    if let Some(resolver) = asset_resolver.clone() {
+        asset_resolvers.insert(manifest.script_name.clone(), resolver);
+    }
     let mut visited: std::collections::BTreeSet<String> =
         [manifest.script_name.clone()].into_iter().collect();
     let mut queue: std::collections::VecDeque<String> = services
@@ -2264,7 +2341,7 @@ async fn async_main() -> anyhow::Result<()> {
                 "service binding co-hosting limit reached; calls will fail");
             continue;
         }
-        let (target_manifest, target_src, target_text) =
+        let (target_manifest, target_src, target_text, target_assets) =
             match load_deploy(&c, &bucket, &target).await {
                 Ok(loaded) => loaded,
                 Err(error) => {
@@ -2280,25 +2357,57 @@ async fn async_main() -> anyhow::Result<()> {
         for (_, next, _) in &target_services {
             queue.push_back(next.clone());
         }
-        let target_config = Arc::new(js::WorkerConfig::new(
-            target_src,
-            target_manifest.script_name.clone(),
-            target_manifest.do_classes.clone(),
-            worker_do_bindings(&target_manifest),
-            worker_r2_bindings(&target_manifest),
-            worker_ai_binding(&target_manifest),
-            worker_vars(&target_manifest),
-            node.clone(),
-            target_text,
-            crate::worker_compat(&target_manifest.raw_metadata),
-        ).with_services(target_services));
+        let target_config = Arc::new(
+            js::WorkerConfig::new(
+                target_src,
+                target_manifest.script_name.clone(),
+                target_manifest.do_classes.clone(),
+                worker_do_bindings(&target_manifest),
+                worker_r2_bindings(&target_manifest),
+                worker_ai_binding(&target_manifest),
+                worker_vars(&target_manifest),
+                node.clone(),
+                target_text,
+                crate::worker_compat(&target_manifest.raw_metadata),
+            )
+            .with_services(target_services)
+            .with_asset_binding(
+                target_assets
+                    .as_ref()
+                    .and_then(|resolver| resolver.binding_name())
+                    .map(str::to_string),
+            ),
+        );
         let pool = Arc::new(WorkerPool {
             txs: (0..2).map(|_| spawn_worker_with(target_config.clone())).collect(),
             next: AtomicUsize::new(0),
         });
         info!(script = %target, "co-hosted service binding target");
+        if let Some(resolver) = target_assets {
+            asset_resolvers.insert(target.clone(), resolver);
+        }
         service_pools.insert(target, pool);
     }
+
+    let (atx, mut arx) = tokio::sync::mpsc::unbounded_channel::<js::AssetCallReq>();
+    js::set_asset_call_tx(atx);
+    tokio::spawn(async move {
+        while let Some(req) = arx.recv().await {
+            let Some(resolver) = asset_resolvers.get(&req.script).cloned() else {
+                let _ = req.reply.send(Err(anyhow::anyhow!(
+                    "no asset resolver for script {}",
+                    req.script
+                )));
+                continue;
+            };
+            tokio::spawn(async move {
+                let response = resolver
+                    .binding_response(&req.url, &req.method, &req.headers)
+                    .await;
+                let _ = req.reply.send(response);
+            });
+        }
+    });
 
     // Entrypoint RPC over a service binding, routed to the same pools.
     let (rtx, mut rrx) = tokio::sync::mpsc::unbounded_channel::<js::SvcRpcReq>();
@@ -2754,7 +2863,7 @@ async fn async_main() -> anyhow::Result<()> {
     // In-thread serve prototype (hello/worker path): each isolate serves its own
     // HTTP on the shared port via SO_REUSEPORT — no channels, no cross-thread
     // handoff. Skips the axum DO/ws/rpc routes; a throughput probe only.
-    if inproc() {
+    if inproc() && asset_resolver.is_none() {
         // The prototype creates its own SO_REUSEPORT listeners. Release the
         // startup reservation only after every other initialization step has
         // succeeded and immediately before creating those listeners.
@@ -2779,7 +2888,11 @@ async fn async_main() -> anyhow::Result<()> {
         .route("/__abort/:scope/:request_id", any(abort_do_handle))
         .route("/__rpc/:scope", any(rpc_handle))
         .fallback(any(handle))
-        .with_state(AppState { workers, cx });
+        .with_state(AppState {
+            workers,
+            cx,
+            assets: asset_resolver,
+        });
     runtime_ready.store(true, Ordering::SeqCst);
     if settings.control_plane {
         control_plane::start_deploy_agent(c.clone(), bucket.clone(), runtime_ready.clone());

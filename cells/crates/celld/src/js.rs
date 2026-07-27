@@ -61,6 +61,18 @@ pub struct SvcCallReq {
 static SVC_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<SvcCallReq>> =
     OnceLock::new();
 
+/// A Worker assets-binding call. The script name selects the immutable asset
+/// index loaded for that Worker; unlike ingress this never falls back into the
+/// Worker and therefore cannot recurse.
+pub struct AssetCallReq {
+    pub script: String,
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
+}
+static ASSET_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<AssetCallReq>> = OnceLock::new();
+
 /// An RPC call on a named `WorkerEntrypoint` of another script. Arguments and
 /// the result cross as V8 structured-clone bytes.
 pub struct SvcRpcReq {
@@ -77,6 +89,9 @@ pub fn set_svc_rpc_tx(tx: tokio::sync::mpsc::UnboundedSender<SvcRpcReq>) {
 }
 pub fn set_svc_call_tx(tx: tokio::sync::mpsc::UnboundedSender<SvcCallReq>) {
     let _ = SVC_CALL_TX.set(tx);
+}
+pub fn set_asset_call_tx(tx: tokio::sync::mpsc::UnboundedSender<AssetCallReq>) {
+    let _ = ASSET_CALL_TX.set(tx);
 }
 pub fn set_do_call_tx(tx: tokio::sync::mpsc::UnboundedSender<DoCallReq>) { let _ = DO_CALL_TX.set(tx); }
 
@@ -1244,6 +1259,7 @@ pub struct WorkerConfig {
     /// `[[services]]`: (binding name, target script, optional entrypoint).
     /// The target runs in this process; see [[service-bindings]].
     services: Vec<(String, String, Option<String>)>,
+    asset_binding: Option<String>,
 }
 
 impl WorkerConfig {
@@ -1271,6 +1287,7 @@ impl WorkerConfig {
             text,
             compat,
             services: Vec::new(),
+            asset_binding: None,
         }
     }
 
@@ -1280,6 +1297,11 @@ impl WorkerConfig {
         services: Vec<(String, String, Option<String>)>,
     ) -> Self {
         self.services = services;
+        self
+    }
+
+    pub fn with_asset_binding(mut self, binding: Option<String>) -> Self {
+        self.asset_binding = binding;
         self
     }
 
@@ -1554,8 +1576,16 @@ impl Worker {
             populate_cf_exports(scope, ns, do_classes)?;
             register_entrypoints(scope, ns)?;
             // build env from bindings and stash it in the harness
-            build_env(scope, bindings, r2_bindings, ai_binding, vars,
-                      &config.services)?;
+            build_env(
+                scope,
+                script_name,
+                bindings,
+                r2_bindings,
+                ai_binding,
+                vars,
+                &config.services,
+                config.asset_binding.as_deref(),
+            )?;
             // tell the harness which cells are local (route the rest cross-node)
             inject_routing(scope, owned.as_ref(), node)?;
 
@@ -2241,6 +2271,7 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__sc_encode" => op_sc_encode,
         "__sc_decode" => op_sc_decode,
         "__op_fetch" => op_fetch,
+        "__asset_fetch" => op_asset_fetch,
         "__http_stream_read" => op_http_stream_read,
         "__http_stream_cancel" => op_http_stream_cancel,
         "__http_stream_tee" => op_http_stream_tee,
@@ -2601,9 +2632,56 @@ fn op_fetch(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut r
     rv.set(p);
 }
 
-async fn next_http_stream_chunk(
-    source: &mut HttpStreamSource,
-) -> Result<Option<Vec<u8>>, String> {
+fn op_asset_fetch(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let script = args.get(0).to_rust_string_lossy(scope);
+    let method = args.get(1).to_rust_string_lossy(scope);
+    let url = args.get(2).to_rust_string_lossy(scope);
+    let headers: Vec<(String, String)> =
+        serde_json::from_str(&args.get(3).to_rust_string_lossy(scope)).unwrap_or_default();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sent = ASSET_CALL_TX.get().is_some_and(|sender| {
+        sender
+            .send(AssetCallReq {
+                script,
+                url,
+                method,
+                headers,
+                reply: tx,
+            })
+            .is_ok()
+    });
+    let id = asyncrt::enqueue(async move {
+        if !sent {
+            return Err("no asset resolver channel".to_string());
+        }
+        match rx.await {
+            Ok(Ok(response)) => {
+                let stream_id = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+                let (body_tx, body_rx) = tokio::sync::mpsc::channel(1);
+                if !response.body.is_empty() {
+                    let _ = body_tx.send(Ok(response.body)).await;
+                }
+                drop(body_tx);
+                register_http_stream(stream_id, HttpStreamSource::Receiver(body_rx));
+                Ok(serde_json::json!({
+                    "status": response.status,
+                    "streamId": stream_id,
+                    "headers": response.headers,
+                })
+                .to_string())
+            }
+            Ok(Err(error)) => Err(format!("asset fetch: {error}")),
+            Err(error) => Err(format!("asset resolver dropped: {error}")),
+        }
+    });
+    rv.set(promise_for(scope, id));
+}
+
+async fn next_http_stream_chunk(source: &mut HttpStreamSource) -> Result<Option<Vec<u8>>, String> {
     match source {
         HttpStreamSource::Response(response) => response
             .chunk()
@@ -5548,6 +5626,23 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           });
         },
       };
+      globalThis.__makeAssetsBinding = (script) => ({
+        async fetch(input, init) {
+          const req = input instanceof Request ? new Request(input, init) : new Request(input, init);
+          const r = JSON.parse(await __asset_fetch(
+            script,
+            req.method,
+            req.url,
+            JSON.stringify(Array.from(req.headers)),
+          ));
+          const response = new Response(
+            new CelldHttpBodyStream(r.streamId),
+            { status: r.status, headers: r.headers },
+          );
+          response.url = req.url;
+          return response;
+        },
+      });
       // R2 is deliberately not implemented. The binding exists so a worker
       // that declares r2_buckets still loads, but every method fails loudly
       // instead of pretending to be a bucket.
@@ -10086,10 +10181,16 @@ fn inject_compatibility_flags(
     Ok(())
 }
 
-fn build_env(scope: &mut v8::PinScope, bindings: &[(String, String)],
-             r2_bindings: &[String], ai_binding: Option<&str>,
-             vars: &[(String, String)],
-             services: &[(String, String, Option<String>)]) -> Result<()> {
+fn build_env(
+    scope: &mut v8::PinScope,
+    script_name: &str,
+    bindings: &[(String, String)],
+    r2_bindings: &[String],
+    ai_binding: Option<&str>,
+    vars: &[(String, String)],
+    services: &[(String, String, Option<String>)],
+    asset_binding: Option<&str>,
+) -> Result<()> {
     // call the harness: for each binding, env[bindingName] = makeNamespace(className)
     let src = {
         let mut lines = String::from("(() => { const e = __cell.env;\n");
@@ -10114,7 +10215,12 @@ fn build_env(scope: &mut v8::PinScope, bindings: &[(String, String)],
         for (name, value) in vars {
             lines.push_str(&format!("e[{:?}] = {:?};\n", name, value));
         }
-        if std::env::var_os("CELLS_ASSETS_DIR").is_some() {
+        if let Some(name) = asset_binding {
+            lines.push_str(&format!(
+                "e[{:?}] = __makeAssetsBinding({:?});\n",
+                name, script_name
+            ));
+        } else if std::env::var_os("CELLS_ASSETS_DIR").is_some() {
             lines.push_str("e.ASSETS = globalThis.__assetsBinding;\n");
         }
         lines.push_str("})();");

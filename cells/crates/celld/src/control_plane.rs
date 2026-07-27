@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client as S3Client;
-use cells_protocol::{DeployPointer, Manifest};
+use cells_protocol::{asset_blob_key, AssetIndex, DeployPointer, Manifest};
 use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -286,6 +286,8 @@ struct AgentDeployment {
     manifest: Manifest,
     pointer: DeployPointer,
     modules: Vec<AgentModule>,
+    #[serde(default)]
+    assets: Option<AgentAssets>,
 }
 
 #[derive(Deserialize)]
@@ -293,6 +295,15 @@ struct AgentModule {
     name: String,
     sha256: String,
     download_url: String,
+}
+
+#[derive(Deserialize)]
+struct AgentAssets {
+    index_download_url: String,
+    blob_download_base_url: String,
+    sha256: String,
+    file_count: u32,
+    total_bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -907,6 +918,10 @@ fn presence_request(
         HeaderName::from_static("x-cells-version"),
         HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
     );
+    request.headers_mut().insert(
+        HeaderName::from_static("x-cells-capabilities"),
+        HeaderValue::from_static("assets-v1"),
+    );
     Ok(request)
 }
 
@@ -1159,6 +1174,124 @@ async fn apply_deployment(
     {
         return Err(anyhow!("control-plane deployment metadata is inconsistent"));
     }
+    for feature in &deployment.manifest.required_features {
+        if feature != "assets-v1" {
+            return Err(anyhow!("unsupported deployment feature: {feature}"));
+        }
+    }
+
+    let mut asset_files = 0_u32;
+    let mut asset_bytes = 0_u64;
+    let mut asset_blobs = 0_usize;
+    if let Some(reference) = &deployment.manifest.assets {
+        let assets = deployment
+            .assets
+            .as_ref()
+            .context("asset manifest has no control-plane transport")?;
+        if reference.index != "assets.json"
+            || reference.sha256 != assets.sha256
+            || reference.file_count != assets.file_count
+            || reference.total_bytes != assets.total_bytes
+        {
+            return Err(anyhow!("control-plane asset metadata is inconsistent"));
+        }
+        let response = client
+            .get(&assets.index_download_url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .context("download asset index")?;
+        if !response.status().is_success() {
+            return Err(anyhow!(
+                "asset index download returned {}",
+                response.status()
+            ));
+        }
+        let index_bytes = response.bytes().await?;
+        let index_hash = format!("{:x}", Sha256::digest(&index_bytes));
+        if index_hash != assets.sha256 {
+            return Err(anyhow!("asset index checksum mismatch"));
+        }
+        let index: AssetIndex =
+            serde_json::from_slice(&index_bytes).context("decode asset index")?;
+        if index.schema_version != 1
+            || index.entries.len() != assets.file_count as usize
+            || index.entries.values().map(|entry| entry.bytes).sum::<u64>() != assets.total_bytes
+        {
+            return Err(anyhow!("asset index counts do not match deployment"));
+        }
+
+        let mut unique = std::collections::BTreeMap::<String, u64>::new();
+        for (path, entry) in &index.entries {
+            validate_asset_index_entry(path, &entry.sha256, entry.bytes)?;
+            if let Some(previous) = unique.insert(entry.sha256.clone(), entry.bytes) {
+                if previous != entry.bytes {
+                    return Err(anyhow!(
+                        "asset digest has conflicting sizes: {}",
+                        entry.sha256
+                    ));
+                }
+            }
+        }
+        for (sha256, bytes) in &unique {
+            let key =
+                asset_blob_key(sha256).ok_or_else(|| anyhow!("invalid asset digest: {sha256}"))?;
+            let existing = s3.head_object().bucket(bucket).key(&key).send().await;
+            if let Ok(existing) = existing {
+                if existing.content_length().unwrap_or(-1) == *bytes as i64
+                    && existing.metadata().and_then(|metadata| metadata.get("sha256"))
+                        == Some(sha256)
+                {
+                    continue;
+                }
+                tracing::warn!(
+                    event = "asset_blob_repair_required",
+                    %sha256,
+                    "asset blob exists with invalid size or checksum metadata"
+                );
+            }
+
+            let response = client
+                .get(format!(
+                    "{}/{}",
+                    assets.blob_download_base_url.trim_end_matches('/'),
+                    sha256
+                ))
+                .bearer_auth(token)
+                .send()
+                .await
+                .with_context(|| format!("download asset blob {sha256}"))?;
+            if !response.status().is_success() {
+                return Err(anyhow!(
+                    "asset blob {sha256} download returned {}",
+                    response.status()
+                ));
+            }
+            let body = response.bytes().await?;
+            if body.len() as u64 != *bytes {
+                return Err(anyhow!("asset blob {sha256} size mismatch"));
+            }
+            let hash = format!("{:x}", Sha256::digest(&body));
+            if hash != *sha256 {
+                return Err(anyhow!("asset blob {sha256} checksum mismatch"));
+            }
+            put_asset_object(s3, bucket, &key, sha256, body.to_vec()).await?;
+        }
+        put_bucket_object(
+            s3,
+            bucket,
+            &format!("{}/assets.json", deployment.pointer.prefix),
+            index_bytes.to_vec(),
+        )
+        .await?;
+        asset_files = assets.file_count;
+        asset_bytes = assets.total_bytes;
+        asset_blobs = unique.len();
+    } else if deployment.assets.is_some() {
+        return Err(anyhow!(
+            "control-plane sent asset transport for a manifest without assets"
+        ));
+    }
 
     for module in &deployment.modules {
         let response = client
@@ -1206,9 +1339,51 @@ async fn apply_deployment(
         script_name = %deployment.script_name,
         version = %deployment.version,
         modules = deployment.modules.len(),
+        asset_files,
+        asset_bytes,
+        asset_blobs,
         bucket,
         "deployment artifacts written to fleet bucket"
     );
+    Ok(())
+}
+
+fn validate_asset_index_entry(path: &str, sha256: &str, bytes: u64) -> anyhow::Result<()> {
+    if !path.starts_with('/')
+        || path.len() > 1024
+        || path.contains('\\')
+        || path.contains('\0')
+        || path
+            .split('/')
+            .skip(1)
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(anyhow!("invalid asset path in index: {path:?}"));
+    }
+    if asset_blob_key(sha256).is_none() {
+        return Err(anyhow!("invalid asset digest in index: {sha256:?}"));
+    }
+    if bytes > 25 * 1024 * 1024 {
+        return Err(anyhow!("asset exceeds runtime size limit: {path:?}"));
+    }
+    Ok(())
+}
+
+async fn put_asset_object(
+    s3: &S3Client,
+    bucket: &str,
+    key: &str,
+    sha256: &str,
+    body: Vec<u8>,
+) -> anyhow::Result<()> {
+    s3.put_object()
+        .bucket(bucket)
+        .key(key)
+        .metadata("sha256", sha256)
+        .body(ByteStream::from(body))
+        .send()
+        .await
+        .with_context(|| format!("write s3://{bucket}/{key}"))?;
     Ok(())
 }
 
@@ -2019,6 +2194,7 @@ mod tests {
             "Bearer presence-control-token"
         );
         assert!(request.headers().contains_key("x-cells-version"));
+        assert_eq!(request.headers()["x-cells-capabilities"], "assets-v1");
     }
 
     #[test]
