@@ -302,9 +302,6 @@ function SchLandscape() {
         markerStart="url(#ah-l)"
         markerEnd="url(#ah-l)"
       />
-      <text className="sch-note" x="70" y="330">
-        the full data path — request to response — runs here
-      </text>
     </svg>
   );
 }
@@ -368,9 +365,6 @@ function SchPortrait() {
         dx={10}
         dy={10}
       />
-      <text className="sch-note" x="24" y="432">
-        the whole data path runs here
-      </text>
     </svg>
   );
 }
