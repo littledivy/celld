@@ -45,21 +45,24 @@ Three properties, each of which we have violated somewhere:
 
 ## Scorecard, 2026-07-27
 
-Measured by two real runs on real VMs
-([agent-setup-friction-2026-07-27](agent-setup-friction-2026-07-27.md)),
-the second by an agent with no repo access given only the sentence above.
+Measured by five real runs on real VMs
+([agent-setup-friction-2026-07-27](agent-setup-friction-2026-07-27.md)).
+Rounds 2, 4, and 5 used fresh agents with no repo or wiki access and only
+public product surfaces.
 
 | step | state |
 | ---- | ----- |
-| provision a VM (`ssh exe.dev new`) | works, no friction |
+| provision a VM (`ssh exe.dev new`) | works; quote the whole remote command when passing flags |
 | install celld | works; the best-reviewed moment in both runs |
 | bring a node up standalone | works, ~1s, clear structured output |
 | serve a real DO app, survive restart | **proven** on a real VM |
 | enrol a node with CMCP | **one browser click, per node** |
-| obtain a deploy token | **proven against production** with `celld token`; release pending |
+| recover a failed enrolment | **proven against production** via credential rotation; release pending |
+| obtain a deploy token | **proven against production**; current stable needs the control-panel fallback |
 | `wrangler deploy` to celld.dev | **Vite + DO chat proven end to end** via text module; native assets remain |
-| scaffold a Vite chat app | one-command Vite + DO chat starter implemented locally |
-| find the docs | `/docs` and `/quickstart` implemented locally; deployment pending |
+| scaffold a Vite chat app | **public one-command starter works from an empty directory** |
+| find the docs | **public `/docs` and `/quickstart` work** |
+| publish on exe.dev | **public HTTP and two-client WSS proven** |
 | multi-node fleet | `--advertise` now takes a hostname; needs a network that permits peer traffic |
 
 ### Round 3: the first real Wrangler deployment
@@ -129,6 +132,50 @@ HTTP 200, completed the WebSocket upgrade, and broadcast a message between two
 independent clients. That is the first literal Vite + real-time chat
 deployment through the managed path. The URL still needs exe.dev/public
 listener setup rather than Wrangler's compatibility placeholder.
+
+### Round 5: a context-free agent reached the public URL
+
+A fourth fresh-eyes run began with only the launch sentence and public
+`celld.dev` and `exe.dev` surfaces. It used the public starter, built the app
+from an empty directory, and proved two-client real-time chat locally. Its
+first hard stop was not the app: the newly issued R2 credential lost a provider
+propagation race, and the shipped stable binary rejected it immediately.
+
+Forced reconnect then exposed a more serious recovery defect. The installation
+had already acknowledged its disclose-once credential handoff, so replaying
+initial provisioning returned a provisioner conflict hidden behind a generic
+500. Re-enrolling an existing installation now enters credential rotation
+instead: the old token remains valid until the staged credential is delivered
+and acknowledged, then the swap and old-token revocation happen atomically.
+The same black-box agent resumed against the production fix and recovered its
+previously stranded installation. A cross-environment retry also now names the
+enrolled environment and the exact reconnect command instead of saying only
+"another environment".
+
+The run found four release and guidance gaps after recovery:
+
+- the stable installer still selected an older binary without `celld token`
+  or the R2 propagation retry;
+- plain `celld` could not choose among multiple deployments and required
+  `--script northstar-chat-r5`;
+- the copied Wrangler command needed an `account_id` when the account had
+  multiple environments;
+- exe.dev's HTTPS proxy is private by default and must be assigned port 8000
+  and made public.
+
+The public docs and control panel supplied fallbacks for the old binary and
+the exe.dev proxy steps. The agent deployed `northstar-chat-r5`, installed an
+enabled systemd service, and reached
+<https://northstar-chat-r5.exe.xyz/>. HTTP returned 200 after restart, and two
+independent public WSS clients received message
+`northstar-final-1785135467944` with the same durable message ID. An
+independent repeat from the supervising agent passed too.
+
+This is the first full literal sentence-to-public-URL success. It is not yet
+the default smooth path: the current fixes must pass the private release gate
+and be promoted, and the next fresh run must succeed without recovery
+intervention. Native Wrangler assets and reusable headless enrollment remain
+deliberate open product decisions rather than hidden claims of completion.
 
 ## Continuing this work
 

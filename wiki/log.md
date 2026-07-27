@@ -5010,3 +5010,34 @@
   page returned 200/10,764 bytes, `/api/rooms/lobby` returned 101, and two
   independent WebSocket clients proved broadcast. This is the first literal
   Vite + real-time chat app proven through the managed deployment path.
+- 2026-07-27 (North-star round 5: first context-free public URL) A fresh agent
+  with no repo/wiki/source context used only the launch sentence and public
+  surfaces. The public starter built cleanly and passed local two-client chat,
+  but the stable celld rejected its newly issued R2 credential before provider
+  propagation completed. Forced reconnect then replayed an already
+  acknowledged disclose-once provisioner operation and surfaced its 409 as a
+  generic CMCP 500, stranding the installation. Fixed the class in `227690c`:
+  existing-installation enrollment now uses staged credential rotation, keeps
+  the active token valid through delivery, and atomically swaps/revokes on
+  acknowledgement. The same black-box agent resumed against production and
+  recovered the exact installation. `3d237a6` makes a wrong-environment retry
+  name the enrolled environment and exact reconnect command.
+  Fixed deployment continuity in `d5df87c`: on Unix a managed deploy re-execs
+  celld with its current arguments instead of exiting 75 and relying on an
+  unstated supervisor; output names `celld token`, the Wrangler exports, and
+  `npx wrangler@4 deploy`. Public docs now include the control-panel token
+  fallback for older stable binaries and the exact exe.dev port/public-share
+  commands; `/docs` and `/quickstart` support HEAD.
+  PRODUCTION PROOF: the agent deployed `northstar-chat-r5`, made the port-8000
+  exe.dev proxy public, and installed an enabled systemd service.
+  `https://northstar-chat-r5.exe.xyz/` returned 200 after service restart and
+  two public WSS clients received `northstar-final-1785135467944` with the same
+  message ID `3ccedc0d-e85d-475b-bc55-97a96f1b3fb0`; the supervising agent
+  independently repeated the two-client test successfully. CMCP production
+  version for the final source was
+  `b835d2c8-a445-4c41-b15b-99d2c184b65e`; GitHub CI for
+  `3d237a619406daea96df5468992be4e7115036ee` was green. This is the first
+  literal context-free sentence-to-public-URL success, but not yet the default
+  smooth path: private edge release/promotion and a fresh default-channel run
+  remain. Headless reusable enrollment and native Wrangler assets remain open
+  product decisions.

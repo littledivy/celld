@@ -24,6 +24,62 @@ messages state a condition and stop — "operator action required" without
 naming the action, "waiting for the first deployment" without saying how
 to deploy. An agent (and a user) is left to guess or read source.
 
+## Round 5 addendum: the first public chat URL
+
+A later fresh agent was given the launch sentence with no repo, wiki, source,
+or earlier-run context. It used only public `celld.dev` and `exe.dev` surfaces.
+The complete raw transcript is preserved at
+`/tmp/north-star-round-5-friction-log.md` in the hill-climb workspace; this is
+the durable product summary.
+
+**Outcome: <https://northstar-chat-r5.exe.xyz/> returned HTTP 200 and two
+independent public WebSocket clients received the same persisted message ID.**
+The app is an enabled systemd service and passed again after a service restart.
+This was the first context-free run to complete the literal
+Vite-chat/celld.dev/exe.dev sentence.
+
+It did not get there cleanly. The first enrollment received an R2 credential
+that had not propagated yet. The old stable binary rejected it immediately,
+then `connect --force` tried to replay an already-acknowledged disclose-once
+credential handoff. The provisioner correctly returned 409, but CMCP collapsed
+that into `{"error":"internal_error"}`. The installation was stranded:
+restarting retained the bad credential and reconnecting could not issue a new
+one.
+
+The recovery fix is credential rotation, not replay. Re-enrolling the same
+installation now stages a new R2 credential and agent token; the existing
+token remains accepted until the node saves and acknowledges the new
+credential, then finalization swaps them and revokes the old token atomically.
+The resumed black-box run exercised that path against production and recovered
+the exact stranded installation. A reconnect to the wrong environment now
+names the enrolled environment and the command to retry.
+
+The rest of the friction was smaller but still launch-path material:
+
+| boundary | outside symptom | class-level response |
+| --- | --- | --- |
+| stable release lag | docs said `celld token`; installed binary had no such command and still showed the Rustls panic | control panel provides complete exports for old binaries; release gate must move the fixed runtime to stable |
+| multiple environments | plain `celld` said it could not choose a deployment | name `--script NAME`; future guidance should make the selected deployment explicit |
+| Wrangler account selection | copied deploy command asked for `account_id` | put the environment's account ID in the generated config/command |
+| exe.dev proxy defaults | healthy private listener was not a public URL | docs now name `share port` and `share set-public` before the public check |
+| `ssh exe.dev new` flags | unquoted remote arguments were parsed incorrectly | quote the complete remote command when it has flags |
+| process durability | an SSH-started process was not a service | use an enabled service for the final public runtime |
+
+The public starter itself did what it should: it created a Vite single-file
+client plus a Durable Object room, installed and built cleanly, and passed a
+two-client local WebSocket test before deployment. The text-module path is now
+a proven product path, while native Wrangler asset uploads remain unsupported.
+
+Final public proof after service restart:
+
+```text
+URL: https://northstar-chat-r5.exe.xyz/
+HTTP: 200
+message: northstar-final-1785135467944
+client A id: 3ccedc0d-e85d-475b-bc55-97a96f1b3fb0
+client B id: 3ccedc0d-e85d-475b-bc55-97a96f1b3fb0
+```
+
 ## What worked, with no help
 
 - **`ssh exe.dev new`** — two VMs in about thirty seconds, no interactive
