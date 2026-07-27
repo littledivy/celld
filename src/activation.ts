@@ -1,6 +1,7 @@
 /// <reference path="../worker-configuration.d.ts" />
 
 import type { SessionUser } from "./auth.ts";
+import { ManagedInstallationReconnectError, reconnectManagedInstallation } from "./credentials.ts";
 import type { ActivityEvent, NodeSession } from "./presence.ts";
 import { randomToken, sha256, signPayload } from "./crypto.ts";
 import { type BackgroundTasks, deferProductFunnelStage } from "./funnel.ts";
@@ -269,11 +270,19 @@ export async function pollInstanceClaim(
     return json({ status: "abandoned" }, { status: 410 });
   }
 
-  const token = await instanceToken(claim, env.SESSION_SECRET);
+  let recovery = null;
   let storage = null;
   if (claim.storage_origin === "managed_r2") {
     try {
-      storage = await provisionManagedStorage(env, claim.fleet_id, claim.instance_id);
+      recovery = await reconnectManagedInstallation(
+        env,
+        claim.user_id,
+        claim.instance_id,
+        claim.fleet_id,
+        claim.environment_id,
+      );
+      storage = recovery?.storage ??
+        await provisionManagedStorage(env, claim.fleet_id, claim.instance_id);
     } catch (error) {
       if (error instanceof ManagedStorageSoftSuspendedError) {
         return json({
@@ -281,28 +290,53 @@ export async function pollInstanceClaim(
           error: "managed_storage_soft_suspended",
         }, { status: 423 });
       }
+      if (error instanceof ManagedInstallationReconnectError) {
+        return json({
+          status: "reconnect_required",
+          error: error.code,
+          message: error.message,
+        }, { status: 409 });
+      }
       throw error;
     }
   }
+  const token = recovery?.installationToken ??
+    await instanceToken(claim, env.SESSION_SECRET);
+  const credentialVersion = recovery?.credentialVersion ?? 1;
   const now = Date.now();
-  await env.DB.batch([
-    env.DB.prepare(
+  const installationWrite = recovery
+    ? env.DB.prepare(
+      `UPDATE instances
+          SET name = ?, version = ?, platform = ?, connected_at = ?, last_seen_at = ?
+        WHERE id = ? AND fleet_id = ? AND environment_id = ?
+          AND credential_status = 'rotating'`,
+    ).bind(
+      claim.instance_name,
+      claim.version,
+      claim.platform,
+      now,
+      now,
+      claim.instance_id,
+      claim.fleet_id,
+      claim.environment_id,
+    )
+    : env.DB.prepare(
       `INSERT INTO instances (
-         id, fleet_id, environment_id, name, version, platform, token_hash,
-         credential_id, created_at, connected_at, last_seen_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         fleet_id = excluded.fleet_id,
-         environment_id = excluded.environment_id,
-         name = excluded.name,
-         version = excluded.version,
-         platform = excluded.platform,
-         token_hash = excluded.token_hash,
-         credential_id = excluded.credential_id,
-         credential_status = 'active',
-         connected_at = excluded.connected_at,
-         last_seen_at = excluded.last_seen_at
-       WHERE instances.fleet_id = excluded.fleet_id`,
+           id, fleet_id, environment_id, name, version, platform, token_hash,
+           credential_id, created_at, connected_at, last_seen_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           fleet_id = excluded.fleet_id,
+           environment_id = excluded.environment_id,
+           name = excluded.name,
+           version = excluded.version,
+           platform = excluded.platform,
+           token_hash = excluded.token_hash,
+           credential_id = excluded.credential_id,
+           credential_status = 'active',
+           connected_at = excluded.connected_at,
+           last_seen_at = excluded.last_seen_at
+         WHERE instances.fleet_id = excluded.fleet_id`,
     ).bind(
       claim.instance_id,
       claim.fleet_id,
@@ -315,13 +349,15 @@ export async function pollInstanceClaim(
       claim.approved_at,
       now,
       now,
-    ),
+    );
+  await env.DB.batch([
+    installationWrite,
     env.DB.prepare(
       `UPDATE instance_claims
           SET status = 'consumed', consumed_at = COALESCE(consumed_at, ?)
         WHERE id = ?`,
     ).bind(now, claim.id),
-    ...(storage
+    ...(storage && !recovery
       ? [
         env.DB.prepare(
           `UPDATE provisioning_attempts
@@ -361,7 +397,7 @@ export async function pollInstanceClaim(
     status: "connected",
     storage_origin: claim.storage_origin,
     credential_handoff_id: storage?.handoffId,
-    credential_version: 1,
+    credential_version: credentialVersion,
     instance_token: token,
     instance_id: claim.instance_id,
     fleet_id: claim.fleet_id,
@@ -603,7 +639,7 @@ export async function approveInstanceClaim(
   // agent poll repeats this deterministic operation, so a Worker failure or
   // browser retry cannot create a second live credential. The secret remains
   // staged in the isolated provisioner until celld asks for it.
-  if (claim.storage_origin === "managed_r2") {
+  if (claim.storage_origin === "managed_r2" && !owner) {
     try {
       await provisionManagedStorage(env, fleet.id, claim.instance_id);
     } catch {

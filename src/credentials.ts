@@ -8,6 +8,7 @@ import {
   cancelManagedStorageRotation,
   finalizeManagedStorageRotation,
   type ManagedStorageCredential,
+  ManagedStorageSoftSuspendedError,
   provisioningOperationId,
   revokeManagedStorageCredential,
   rotateManagedStorage,
@@ -52,6 +53,26 @@ interface PreparedRotation {
   installationToken: string;
   credentialVersion: number;
   storage: ManagedStorageCredential;
+}
+
+export interface ReconnectedManagedInstallation {
+  handoffId: string;
+  installationToken: string;
+  credentialVersion: number;
+  storage: ManagedStorageCredential;
+}
+
+export class ManagedInstallationReconnectError extends Error {
+  constructor(
+    public readonly code:
+      | "installation_environment_mismatch"
+      | "installation_revoked"
+      | "installation_has_no_managed_credential",
+    message: string,
+  ) {
+    super(message);
+    this.name = "ManagedInstallationReconnectError";
+  }
 }
 
 export async function beginCredentialRotation(
@@ -199,6 +220,133 @@ export async function nextCredentialRotation(
       access_key_id: prepared.storage.accessKeyId,
       secret_access_key: prepared.storage.secretAccessKey,
     });
+  } catch (error) {
+    await recordCredentialError(env, row.id, error);
+    throw error;
+  }
+}
+
+/**
+ * Recover an already-enrolled managed installation through a newly approved
+ * browser claim.
+ *
+ * Older celld releases implemented `connect --force` by clearing their local
+ * token and asking for the same installation ID again. The initial R2
+ * credential is deliberately disclose-once, so replaying initial provisioning
+ * after its acknowledgement can only return a conflict. Treat the fresh
+ * browser approval as authorization to rotate that installation instead. This
+ * preserves the old credential until celld has durably saved and acknowledged
+ * the replacement, exactly like an operator-initiated rotation.
+ */
+export async function reconnectManagedInstallation(
+  env: Env,
+  userId: string,
+  installationId: string,
+  fleetId: string,
+  environmentId: string,
+): Promise<ReconnectedManagedInstallation | null> {
+  let row = await credentialForUser(env, userId, installationId);
+  if (!row || row.fleet_id !== fleetId || row.storage_origin !== "managed_r2") {
+    return null;
+  }
+  if (row.environment_id !== environmentId) {
+    throw new ManagedInstallationReconnectError(
+      "installation_environment_mismatch",
+      "This installation is already enrolled in another environment. " +
+        "Retry with that environment, or revoke the installation in the control panel " +
+        "before enrolling it elsewhere.",
+    );
+  }
+  if (row.credential_status === "revoked") {
+    throw new ManagedInstallationReconnectError(
+      "installation_revoked",
+      "This installation was revoked. Remove its local celld configuration and start " +
+        "celld again to create a new installation.",
+    );
+  }
+  if (!row.credential_id) {
+    throw new ManagedInstallationReconnectError(
+      "installation_has_no_managed_credential",
+      "This installation has no managed credential to recover. Revoke it in the control " +
+        "panel, remove its local celld configuration, and start celld again.",
+    );
+  }
+
+  let started = false;
+  if (row.credential_status === "active") {
+    const now = Date.now();
+    const operationId = rotationOperationId(
+      row.fleet_id,
+      row.id,
+      row.credential_version + 1,
+    );
+    const result = await env.DB.prepare(
+      `UPDATE instances
+          SET credential_status = 'rotating', rotation_operation_id = ?,
+              rotation_started_at = ?, rotation_delivered_at = NULL,
+              rotation_cleanup_started_at = NULL, pending_credential_id = NULL,
+              pending_token_hash = NULL, credential_error = NULL
+        WHERE id = ? AND fleet_id = ? AND environment_id = ?
+          AND credential_status = 'active' AND credential_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM fleets
+             WHERE fleets.id = instances.fleet_id
+               AND fleets.storage_status != 'suspended'
+          )`,
+    ).bind(
+      operationId,
+      now,
+      row.id,
+      row.fleet_id,
+      row.environment_id,
+    ).run();
+    started = Boolean(result.meta.changes);
+    row = await credentialForUser(env, userId, installationId);
+    if (!row) throw new Error("Installation disappeared during re-enrollment");
+    if (!started && row.credential_status === "active") {
+      const fleet = await env.DB.prepare(
+        "SELECT storage_status FROM fleets WHERE id = ?",
+      ).bind(row.fleet_id).first<{ storage_status: string }>();
+      if (fleet?.storage_status === "suspended") {
+        throw new ManagedStorageSoftSuspendedError();
+      }
+      throw new Error("Installation credential recovery changed concurrently; retry.");
+    }
+  }
+
+  try {
+    const prepared = await prepareRotation(env, row);
+    const deliveredAt = Date.now();
+    const delivered = await env.DB.prepare(
+      `UPDATE instances
+          SET rotation_delivered_at = COALESCE(rotation_delivered_at, ?)
+        WHERE id = ? AND fleet_id = ? AND credential_status = 'rotating'
+          AND rotation_operation_id = ?
+          AND rotation_cleanup_started_at IS NULL`,
+    ).bind(
+      deliveredAt,
+      row.id,
+      row.fleet_id,
+      prepared.handoffId,
+    ).run();
+    if (!delivered.meta.changes) {
+      throw new Error("Installation credential recovery cleanup is already in progress.");
+    }
+    if (started) {
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO audit_events (
+           id, fleet_id, installation_id, actor_user_id, event, details_json, created_at
+         ) VALUES (?, ?, ?, ?, 'installation_credential_reenrollment_started', ?, ?)`,
+      ).bind(
+        credentialAuditId("reenrollment", prepared.handoffId),
+        row.fleet_id,
+        row.id,
+        userId,
+        JSON.stringify({ credential_version: prepared.credentialVersion }),
+        deliveredAt,
+      ).run();
+    }
+    return prepared;
   } catch (error) {
     await recordCredentialError(env, row.id, error);
     throw error;

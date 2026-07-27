@@ -374,6 +374,190 @@ Deno.test("credential rotation is two-phase, retry-safe, and revocable", async (
   }
 });
 
+Deno.test("approved re-enrollment rotates a disclose-once managed credential", async () => {
+  const miniflare = new Miniflare({
+    compatibilityDate: "2026-07-24",
+    modules: true,
+    script: "export default { fetch() { return new Response('ok'); } }",
+    d1Databases: { DB: `credential-reenrollment-${crypto.randomUUID()}` },
+  });
+  try {
+    const db = await miniflare.getD1Database("DB");
+    await applyMigrations(db);
+    const now = Date.now();
+    const fleetId = "fleet_reenrollment_test";
+    const environmentId = "environment_reenrollment_test";
+    const installationId = "inst_reenrollment_test";
+    const oldToken = "reenrollment-old-control-token";
+    await db.batch([
+      db.prepare(
+        `INSERT INTO users (
+           id, google_sub, email, email_verified, name, created_at, updated_at
+         ) VALUES (?, ?, ?, 1, ?, ?, ?)`,
+      ).bind(user.id, "google-reenrollment", user.email, user.name, now, now),
+      db.prepare(
+        `INSERT INTO fleets (
+           id, owner_user_id, name, created_at, storage_status,
+           bucket_name, bucket_endpoint, bucket_region, provisioned_at
+         ) VALUES (?, ?, ?, ?, 'ready', ?, ?, 'auto', ?)`,
+      ).bind(
+        fleetId,
+        user.id,
+        "Re-enrollment fleet",
+        now,
+        "cells-reenrollment-test",
+        "https://account.r2.cloudflarestorage.com",
+        now,
+      ),
+      db.prepare(
+        "INSERT INTO environments (id, fleet_id, slug, created_at) VALUES (?, ?, 'prod', ?)",
+      ).bind(environmentId, fleetId, now),
+    ]);
+    await insertInstallation(
+      db,
+      installationId,
+      fleetId,
+      environmentId,
+      oldToken,
+      "reenrollment-old-provider-credential",
+      now,
+    );
+    const claim = await insertPendingClaim(
+      db,
+      "claim_reenrollment_test",
+      installationId,
+      "reenrollment-device-code",
+      "reenrollment-browser-code",
+      now,
+    );
+
+    const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const env = {
+      DB: db,
+      SESSION_SECRET: "reenrollment-session-secret-at-least-32-bytes",
+      MANAGED_STORAGE_ALLOWLIST: "*",
+      MANAGED_STORAGE_BETA_MAX_FLEETS: "25",
+      PROVISIONER: {
+        fetch: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+          const request = new Request(input, init);
+          const path = new URL(request.url).pathname;
+          const body = await request.json<Record<string, unknown>>();
+          calls.push({ path, body });
+          if (path === "/rotate") {
+            return Response.json({
+              handoff_id: body.operation_id,
+              bucket: "cells-reenrollment-test",
+              endpoint: "https://account.r2.cloudflarestorage.com",
+              region: "auto",
+              credential_id: "reenrollment-new-provider-credential",
+              access_key_id: "reenrollment-new-provider-credential",
+              secret_access_key: "reenrollment-new-provider-secret",
+            });
+          }
+          if (path === "/finalize") return Response.json({ ok: true });
+          return Response.json({ error: "unexpected_operation" }, { status: 404 });
+        },
+      },
+    } as unknown as Env;
+
+    const approval = await approveInstanceClaim(
+      approvalRequest("reenrollment-browser-code"),
+      env,
+      user,
+    );
+    assert.equal(approval.status, 303);
+    assert.equal(
+      calls.some((call) => call.path === "/provision"),
+      false,
+      "a disclose-once initial handoff must not be replayed",
+    );
+
+    const poll = await pollInstanceClaim(claimPollRequest(claim.deviceCode), env);
+    assert.equal(poll.status, 200);
+    const replacement = await poll.json<{
+      status: string;
+      credential_handoff_id: string;
+      credential_version: number;
+      instance_token: string;
+      access_key_id: string;
+      secret_access_key: string;
+    }>();
+    assert.equal(replacement.status, "connected");
+    assert.equal(replacement.credential_version, 2);
+    assert.equal(replacement.access_key_id, "reenrollment-new-provider-credential");
+    assert.equal(replacement.secret_access_key, "reenrollment-new-provider-secret");
+    assert.deepEqual(calls.map((call) => call.path), ["/rotate"]);
+
+    const pendingPrincipal = await authenticate(env, replacement.instance_token);
+    assert.equal(pendingPrincipal?.instanceId, installationId);
+    assert.equal((await authenticate(env, oldToken))?.instanceId, installationId);
+    await acknowledgeCredentialHandoff(
+      env,
+      pendingPrincipal!,
+      replacement.credential_handoff_id,
+    );
+
+    assert.deepEqual(
+      await db.prepare(
+        `SELECT credential_status, credential_id, credential_version,
+                pending_credential_id, pending_token_hash
+           FROM instances WHERE id = ?`,
+      ).bind(installationId).first(),
+      {
+        credential_status: "active",
+        credential_id: "reenrollment-new-provider-credential",
+        credential_version: 2,
+        pending_credential_id: null,
+        pending_token_hash: null,
+      },
+    );
+    assert.equal(await authenticate(env, oldToken), null);
+    assert.equal(
+      (await authenticate(env, replacement.instance_token))?.instanceId,
+      installationId,
+    );
+    assert.deepEqual(calls.map((call) => call.path), ["/rotate", "/finalize"]);
+    assert.deepEqual(
+      await db.prepare(
+        "SELECT status FROM instance_claims WHERE id = ?",
+      ).bind(claim.claimId).first(),
+      { status: "consumed" },
+    );
+
+    const moved = await insertPendingClaim(
+      db,
+      "claim_reenrollment_moved",
+      installationId,
+      "reenrollment-moved-device-code",
+      "reenrollment-moved-browser-code",
+      now,
+    );
+    assert.equal(
+      (await approveInstanceClaim(
+        approvalRequest("reenrollment-moved-browser-code", "staging"),
+        env,
+        user,
+      )).status,
+      303,
+    );
+    const movedPoll = await pollInstanceClaim(
+      claimPollRequest(moved.deviceCode),
+      env,
+    );
+    assert.equal(movedPoll.status, 409);
+    assert.deepEqual(await movedPoll.json(), {
+      status: "reconnect_required",
+      error: "installation_environment_mismatch",
+      message: "This installation is already enrolled in another environment. " +
+        "Retry with that environment, or revoke the installation in the control panel " +
+        "before enrolling it elsewhere.",
+    });
+    assert.deepEqual(calls.map((call) => call.path), ["/rotate", "/finalize"]);
+  } finally {
+    await miniflare.dispose();
+  }
+});
+
 Deno.test("managed revocation cancels provisioning before a credential ID exists", async () => {
   const miniflare = new Miniflare({
     compatibilityDate: "2026-07-24",
@@ -762,14 +946,14 @@ async function insertInstallation(
   ).run();
 }
 
-function approvalRequest(browserCode: string): Request {
+function approvalRequest(browserCode: string, environment = "prod"): Request {
   return new Request("https://celld.dev/control/connect", {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
       Origin: "https://celld.dev",
     },
-    body: new URLSearchParams({ code: browserCode, environment: "prod" }),
+    body: new URLSearchParams({ code: browserCode, environment }),
   });
 }
 
