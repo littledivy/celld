@@ -1949,6 +1949,10 @@ async fn async_main() -> anyhow::Result<()> {
             control_plane::handle_connect_command(arguments).await?;
             return Ok(());
         }
+        startup::Action::Token(arguments) => {
+            control_plane::handle_token_command(arguments).await?;
+            return Ok(());
+        }
         startup::Action::Credentials(arguments) => {
             control_plane::handle_credentials_command(arguments).await?;
             return Ok(());

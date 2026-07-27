@@ -72,6 +72,7 @@ pub enum Action {
     Help,
     Connect(Vec<String>),
     Credentials(Vec<String>),
+    Token(Vec<String>),
     Disconnect(Vec<String>),
 }
 
@@ -146,6 +147,9 @@ fn parse_action(
     }
     if matches!(arguments.first().map(String::as_str), Some("credentials")) {
         return Ok(Action::Credentials(arguments[1..].to_vec()));
+    }
+    if matches!(arguments.first().map(String::as_str), Some("token")) {
+        return Ok(Action::Token(arguments[1..].to_vec()));
     }
     if matches!(arguments.first().map(String::as_str), Some("disconnect")) {
         return Ok(Action::Disconnect(arguments[1..].to_vec()));
@@ -468,7 +472,7 @@ fn validate_peer_id(value: &str) -> anyhow::Result<()> {
 pub fn print_help() {
     println!(
         "celld — self-hosted Durable Objects\n\n\
-USAGE:\n  celld [OPTIONS]\n  celld connect [OPTIONS]\n  celld diagnose [OPTIONS] [--peer NODE_ID]...\n  celld credentials refresh\n  celld disconnect --yes\n\n\
+USAGE:\n  celld [OPTIONS]\n  celld connect [OPTIONS]\n  celld diagnose [OPTIONS] [--peer NODE_ID]...\n  celld credentials refresh\n  celld token\n  celld disconnect --yes\n\n\
 OPTIONS:\n  --no-control-plane     Run standalone (requires --bucket and --script)\n  --bucket s3://NAME     Use a BYO bucket with the standard AWS credential chain\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region (default: AWS_REGION or us-east-1)\n  --script NAME          Deployment to load from the bucket\n  --listen IP:PORT       Listener; explicit conflicts fail\n  --advertise ADDR:PORT  Address peers can reach: IP:PORT or HOST:PORT\n                         (required when --listen is 0.0.0.0 or ::)\n  -h, --help             Show this help\n\n\
 With no arguments, celld uses the Managed Control Plane and binds the first\n\
 free loopback port beginning at 8080. Run `celld connect --help` for\n\

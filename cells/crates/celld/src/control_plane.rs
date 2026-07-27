@@ -299,6 +299,71 @@ pub async fn handle_connect_command(
     connect(options, true).await
 }
 
+/// `celld token` — print the fleet's deploy token and the exact commands to
+/// use it.
+///
+/// This is the step that made agent-driven deployment possible at all. The
+/// token previously existed only on the /control page behind a Google
+/// sign-in, so an agent could bring a fleet up and still not ship to it:
+/// `wrangler deploy` demands a CLOUDFLARE_API_TOKEN and nothing could
+/// produce one (wiki/agent-setup-friction-2026-07-27.md).
+pub async fn handle_token_command(
+    arguments: impl IntoIterator<Item = String>,
+) -> anyhow::Result<()> {
+    let arguments = arguments.into_iter().collect::<Vec<_>>();
+    if matches!(arguments.as_slice(), [a] if a == "--help" || a == "-h") {
+        println!(
+            "Print this fleet's deploy token, and how to deploy with it.\n\nUSAGE:\n  celld token\n"
+        );
+        return Ok(());
+    }
+    if !arguments.is_empty() {
+        return Err(anyhow!("celld token takes no arguments"));
+    }
+    let path = config_path()?;
+    let contents = std::fs::read_to_string(&path).with_context(|| {
+        format!(
+            "read {}. This celld installation is not enrolled yet — run `celld` \
+             and approve the link it prints.",
+            path.display()
+        )
+    })?;
+    let config: CloudConfig =
+        serde_json::from_str(&contents).with_context(|| format!("decode {}", path.display()))?;
+    let token = config.installation_token.as_deref().context(
+        "this celld installation is not enrolled in the Managed Control Plane — \
+         run `celld` and approve the link it prints",
+    )?;
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{}/api/agent/deploy-token", config.control_url))
+        .bearer_auth(token)
+        .send()
+        .await
+        .context("request a deploy token")?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        return Err(anyhow!(
+            "could not get a deploy token ({status}): {body}\n\
+             If this installation was disconnected, run `celld` to re-enrol."
+        ));
+    }
+    #[derive(serde::Deserialize)]
+    struct DeployTokenResponse {
+        token: String,
+        api_base_url: String,
+    }
+    let issued: DeployTokenResponse =
+        response.json().await.context("decode deploy token")?;
+    // Say what to do next, not merely what happened.
+    println!(
+        "Deploy token for this fleet:\n\n  {}\n\n         Deploy your app with:\n\n           export CLOUDFLARE_API_TOKEN={}\n           export CLOUDFLARE_API_BASE_URL={}\n           wrangler deploy\n",
+        issued.token, issued.token, issued.api_base_url
+    );
+    Ok(())
+}
+
 pub async fn handle_credentials_command(
     arguments: impl IntoIterator<Item = String>,
 ) -> anyhow::Result<()> {

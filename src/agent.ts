@@ -6,6 +6,7 @@ import {
   nextCredentialRotation,
   revokeAgentInstallation,
 } from "./credentials.ts";
+import { mintDeployToken } from "./deploy_auth.ts";
 import { json, logEvent } from "./http.ts";
 
 const COMMAND_LEASE_MS = 5 * 60 * 1000;
@@ -71,6 +72,9 @@ export async function handleAgentRequest(
   }
   if (request.method === "POST" && url.pathname === "/api/agent/commands/next") {
     return nextCommand(request, env, principal);
+  }
+  if (request.method === "POST" && url.pathname === "/api/agent/deploy-token") {
+    return deployToken(request, env, principal);
   }
 
   const moduleMatch = url.pathname.match(
@@ -214,6 +218,43 @@ export async function agentPrincipal(
       WHERE (? = 1 OR credential_status != 'revoked')
         AND (token_hash = ? OR pending_token_hash = ?)`,
   ).bind(includeRevoked ? 1 : 0, tokenHash, tokenHash).first<AgentPrincipal>();
+}
+
+/// Vend a deploy token to an already-enrolled node.
+///
+/// Until this existed the token could only be read off the /control page
+/// after a Google sign-in, so an agent that had got a fleet running still
+/// could not ship to it: `wrangler deploy` demands a CLOUDFLARE_API_TOKEN
+/// and nothing could produce one. That was the second, unexitable auth wall
+/// in wiki/agent-setup-friction-2026-07-27.md.
+///
+/// This grants no new capability. An enrolled node already holds the fleet's
+/// bucket credential and already writes deployment objects into the bucket
+/// itself (see apply_deployment in celld's control_plane.rs), so it can
+/// deploy with or without this token. What the token buys is doing it
+/// through wrangler, the way the docs describe.
+async function deployToken(
+  request: Request,
+  env: Env,
+  principal: AgentPrincipal,
+): Promise<Response> {
+  const fleet = await env.DB.prepare(
+    "SELECT owner_user_id, api_token_version FROM fleets WHERE id = ?",
+  ).bind(principal.fleetId).first<
+    { owner_user_id: string; api_token_version: number }
+  >();
+  if (!fleet) return json({ error: "fleet not found" }, { status: 404 });
+  const token = await mintDeployToken(
+    fleet.owner_user_id,
+    principal.fleetId,
+    fleet.api_token_version,
+    env.SESSION_SECRET,
+  );
+  logEvent("agent_deploy_token_issued", {
+    instance_id: principal.instanceId,
+    fleet_id: principal.fleetId,
+  });
+  return json({ token, api_base_url: new URL(request.url).origin + "/client/v4" });
 }
 
 async function heartbeat(env: Env, principal: AgentPrincipal): Promise<Response> {
