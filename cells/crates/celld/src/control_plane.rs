@@ -313,13 +313,22 @@ pub async fn handle_token_command(
     let arguments = arguments.into_iter().collect::<Vec<_>>();
     if matches!(arguments.as_slice(), [a] if a == "--help" || a == "-h") {
         println!(
-            "Print this fleet's deploy token, and how to deploy with it.\n\nUSAGE:\n  celld token\n"
+            "Print this fleet's deploy token, and how to deploy with it.\n\n\
+             USAGE:\n  celld token [--format shell]\n\n\
+             OPTIONS:\n  --format shell  Print only shell exports, suitable for `eval`.\n"
         );
         return Ok(());
     }
-    if !arguments.is_empty() {
-        return Err(anyhow!("celld token takes no arguments"));
-    }
+    let shell_only = match arguments.as_slice() {
+        [] => false,
+        [format, value] if format == "--format" && value == "shell" => true,
+        _ => {
+            return Err(anyhow!(
+                "expected `celld token` or `celld token --format shell`; \
+                 run `celld token --help` for usage"
+            ))
+        }
+    };
     let path = config_path()?;
     let contents = std::fs::read_to_string(&path).with_context(|| {
         format!(
@@ -356,12 +365,28 @@ pub async fn handle_token_command(
     }
     let issued: DeployTokenResponse =
         response.json().await.context("decode deploy token")?;
-    // Say what to do next, not merely what happened.
-    println!(
-        "Deploy token for this fleet:\n\n  {}\n\n         Deploy your app with:\n\n           export CLOUDFLARE_API_TOKEN={}\n           export CLOUDFLARE_API_BASE_URL={}\n           wrangler deploy\n",
-        issued.token, issued.token, issued.api_base_url
-    );
+    print!("{}", render_deploy_token(&issued.token, &issued.api_base_url, shell_only));
     Ok(())
+}
+
+fn render_deploy_token(token: &str, api_base_url: &str, shell_only: bool) -> String {
+    let exports = format!(
+        "export CLOUDFLARE_API_TOKEN={}\nexport CLOUDFLARE_API_BASE_URL={}\n",
+        shell_quote(token),
+        shell_quote(api_base_url),
+    );
+    if shell_only {
+        return exports;
+    }
+    // Say what to do next, not merely what happened.
+    format!(
+        "Deploy token for this fleet:\n\n  {token}\n\n\
+         Deploy your app with:\n\n{exports}wrangler deploy\n"
+    )
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
 pub async fn handle_credentials_command(
@@ -1027,7 +1052,17 @@ async fn poll_and_apply(
         ));
     }
 
-    let result = apply_deployment(client, token, s3, bucket, &command.deployment).await;
+    // Applying a differently named script must also advance the managed
+    // installation's selector. Fresh fleets start on the seeded `hello`
+    // deployment; without this write, `wrangler deploy` copied the new app
+    // into the bucket and exited 75, then every restart loaded `hello` again.
+    // Keep the selector in the acknowledged transaction: a command is not
+    // complete until the next process can actually select what was deployed.
+    let result = async {
+        apply_deployment(client, token, s3, bucket, &command.deployment).await?;
+        persist_script_name(command.deployment.script_name.clone()).await
+    }
+    .await;
     let failure = result.as_ref().err().map(|error| format!("{error:#}"));
     let completion = client
         .post(format!(
@@ -1788,6 +1823,22 @@ mod tests {
         assert!(validate_environment("preview-12").is_ok());
         assert!(validate_environment("Production").is_err());
         assert!(validate_environment("../prod").is_err());
+    }
+
+    #[test]
+    fn deploy_token_shell_output_is_safe_to_eval() {
+        let output = super::render_deploy_token(
+            "header.payload'quoted",
+            "https://celld.dev/client/v4",
+            true,
+        );
+        assert_eq!(
+            output,
+            "export CLOUDFLARE_API_TOKEN='header.payload'\"'\"'quoted'\n\
+             export CLOUDFLARE_API_BASE_URL='https://celld.dev/client/v4'\n"
+        );
+        assert!(!output.contains("Deploy token for"));
+        assert!(!output.contains("wrangler deploy"));
     }
 
     #[test]

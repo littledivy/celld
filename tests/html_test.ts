@@ -5,6 +5,7 @@ import {
   connectPage,
   consolePage,
   consoleView,
+  docsPage,
   managedStorageExportPage,
   operatorPage,
 } from "../src/html.ts";
@@ -17,6 +18,18 @@ const user: SessionUser = {
   pictureUrl: null,
   expiresAt: Date.now() + 60_000,
 };
+
+Deno.test("public quickstart names every current deployment boundary", () => {
+  const page = docsPage();
+  assert.match(page, /celld token/);
+  assert.match(page, /npx wrangler@4 deploy/);
+  assert.match(page, /starters\/vite-chat\/init\.sh/);
+  assert.match(page, /Node\.js 20\.18 or newer/);
+  assert.match(page, /assets\.directory/);
+  assert.match(page, /Each\s+machine has its own installation and needs its own approval/);
+  assert.match(page, /0\.0\.0\.0:8000/);
+  assert.doesNotMatch(page, /github\.com\/denoland\/cells/);
+});
 
 function claim(status: BrowserClaim["status"]): BrowserClaim {
   return {
@@ -53,6 +66,13 @@ Deno.test("approved and consumed claims have distinct provisioning states", () =
   const byo = connectPage(user, byoClaim);
   assert.match(byo, /BYO bucket · <code>s3:\/\/customer-bucket<\/code>/);
   assert.doesNotMatch(byo, /access key|secret/i);
+});
+
+Deno.test("pending enrollment form exposes the submitting-state hook", () => {
+  const page = connectPage(user, claim("pending"));
+  assert.match(page, /data-enrollment-form/);
+  assert.match(page, /Enroll installation/);
+  assert.match(page, /button\.is-submitting/);
 });
 
 Deno.test("new fleets show storage and node progress before an installation exists", () => {

@@ -6,7 +6,7 @@
 // more reliable, no lock-in, pricing.
 import type { ReactNode } from "react";
 
-const GITHUB = "https://github.com/denoland/cells";
+const DOCS = "/docs";
 const LOGIN = "/auth/google?return_to=%2Fcontrol";
 
 function Section(
@@ -29,7 +29,7 @@ function Copy() {
 function QuickStart() {
   return (
     <div className="quickstart">
-      <div className="quickstart-kicker mono">TWO-NODE QUICK START</div>
+      <div className="quickstart-kicker mono">TWO-PROCESS LOCAL DEMO</div>
       <div className="install">
         <code>
           <span className="p">$</span> curl <span className="a">-fsSL</span>{" "}
@@ -47,9 +47,9 @@ function QuickStart() {
           <code><span>$</span> celld</code>
         </div>
       </div>
-      <p>Approve one browser link. Both processes join the same bucket-backed
-        fleet; if one exits, the other takes over after its lease expires.</p>
-      <a className="quickstart-link" href={LOGIN}>Get invited access →</a>
+      <p>On one machine, approve one browser link and both processes share the
+        installation. A second machine requires its own approval.</p>
+      <a className="quickstart-link" href={DOCS}>Read the quickstart →</a>
     </div>
   );
 }
@@ -651,9 +651,9 @@ const tiers = [
       <>State in your bucket, open format, yours to read</>,
       <>Never touches our systems:{" "}
         <span className="mono">celld --no-control-plane --bucket s3://…</span></>,
-      <>Manual deploy & operate via maintained docs</>,
+      <>Public source release forthcoming; preview binaries are signed</>,
     ],
-    cta: <a className="btn" href={GITHUB}>Download from GitHub</a>,
+    cta: <a className="btn" href={DOCS}>Preview docs and status</a>,
   },
   {
     hi: true, badge: "Managed", name: "Control Plane",
@@ -666,8 +666,8 @@ const tiers = [
       <>Browser enrollment and Wrangler deployment history</>,
       <>A managed bucket — the first <span className="mono">celld</span> needs
         no storage setup</>,
-      <>Any number of <span className="mono">celld</span> processes join the fleet
-        from one enrollment</>,
+      <>Any number of <span className="mono">celld</span> processes share one
+        machine's enrollment; each machine is approved separately</>,
       <>Live fleet visibility, credential rotation, restores, and team access</>,
       <>Your machines and traffic; bucket leases remain authoritative</>,
       <>Or bring your own bucket — storage at your provider's list price, the
@@ -746,7 +746,7 @@ export default function App() {
         <div className="wrap">
           <span className="mono bar-rev">REV 0.1 · <b className="prelim">PRELIMINARY</b></span>
           <span className="mono bar-right">
-            <a href={GITHUB}>GITHUB</a>
+            <a href={DOCS}>DOCS</a>
             <a href="/control">LOG IN</a>
           </span>
         </div>
@@ -898,7 +898,7 @@ export default function App() {
           <span className="mono">CELLS · open source · MIT · Rev 0.1</span>
           <span className="mono"><b className="prelim">PRELIMINARY</b> — figures measured
             2026-07 on 2 vCPU / 8 GB, single tenant</span>
-          <span className="mono"><a href={GITHUB}>github.com/denoland/cells</a></span>
+          <span className="mono"><a href={DOCS}>celld.dev/docs</a></span>
         </div>
       </footer>
     </>

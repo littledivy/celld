@@ -6,6 +6,7 @@ import { json, logEvent } from "./http.ts";
 
 const MAX_MODULES = 64;
 const MAX_MODULE_BYTES = 25 * 1024 * 1024;
+const DEPLOYMENT_APPLY_TIMEOUT_MS = 20_000;
 
 interface UploadModule {
   name: string;
@@ -41,6 +42,9 @@ export async function handleWranglerRequest(
   if (request.method === "GET" && url.pathname === "/client/v4/memberships") {
     return memberships(env, principal);
   }
+  if (request.method === "GET" && url.pathname === "/client/v4/accounts") {
+    return accounts(env, principal);
+  }
 
   const accountMatch = url.pathname.match(/^\/client\/v4\/accounts\/([^/]+)(\/.*)?$/);
   if (!accountMatch) return wranglerUnknown(request);
@@ -51,6 +55,18 @@ export async function handleWranglerRequest(
   );
   if (!environment) return cloudflareError(1001, "Environment not found", 404);
   const suffix = accountMatch[2] ?? "/";
+
+  if (
+    request.method === "POST" &&
+    /^\/workers\/scripts\/[^/]+\/assets-upload-session$/.test(suffix)
+  ) {
+    return cloudflareError(
+      1012,
+      "Static asset uploads are not supported by celld.dev yet. Remove the `assets` block " +
+        "from wrangler.jsonc and serve files from your Worker.",
+      400,
+    );
+  }
 
   const uploadMatch = suffix.match(/^\/workers\/scripts\/([^/]+)(?:\/versions)?$/);
   if (
@@ -129,6 +145,28 @@ export async function handleWranglerRequest(
 }
 
 async function memberships(env: Env, principal: DeployPrincipal): Promise<Response> {
+  const rows = await fleetEnvironments(env, principal);
+  return envelope(rows.map((row) => ({
+    id: `membership-${row.id}`,
+    account: {
+      id: row.id,
+      name: `${row.fleet_name} / ${row.slug}`,
+    },
+  })));
+}
+
+async function accounts(env: Env, principal: DeployPrincipal): Promise<Response> {
+  const rows = await fleetEnvironments(env, principal);
+  return envelope(rows.map((row) => ({
+    id: row.id,
+    name: `${row.fleet_name} / ${row.slug}`,
+  })));
+}
+
+async function fleetEnvironments(
+  env: Env,
+  principal: DeployPrincipal,
+): Promise<Array<{ id: string; slug: string; fleet_name: string }>> {
   const rows = await env.DB.prepare(
     `SELECT environments.id, environments.slug, fleets.name AS fleet_name
        FROM environments
@@ -140,13 +178,7 @@ async function memberships(env: Env, principal: DeployPrincipal): Promise<Respon
     slug: string;
     fleet_name: string;
   }>();
-  return envelope(rows.results.map((row) => ({
-    id: `membership-${row.id}`,
-    account: {
-      id: row.id,
-      name: `${row.fleet_name} / ${row.slug}`,
-    },
-  })));
+  return rows.results;
 }
 
 async function uploadScript(
@@ -164,7 +196,9 @@ async function uploadScript(
   if (parsed instanceof Response) return parsed;
   const { metadata, modules } = parsed;
   if (!modules.length) return cloudflareError(1003, "No modules uploaded", 400);
-  const mainModule = typeof metadata.main_module === "string" ? metadata.main_module : "";
+  const mainModule = typeof metadata.main_module === "string"
+    ? canonicalModuleName(metadata.main_module)
+    : null;
   if (!mainModule || !modules.some((module) => module.name === mainModule)) {
     return cloudflareError(1010, "Main module is missing from the upload", 400);
   }
@@ -175,7 +209,27 @@ async function uploadScript(
        FROM deployments
       WHERE environment_id = ? AND script_name = ? AND version = ?`,
   ).bind(environment.id, scriptName, version).first<DeploymentRow>();
-  if (existing) return uploadEnvelope(existing, metadata);
+  if (existing) {
+    if (existing.status === "failed") {
+      await env.DB.prepare(
+        `UPDATE deployments
+            SET status = 'queued', claimed_by_instance_id = NULL, started_at = NULL,
+                completed_at = NULL, lease_expires_at = NULL, error = NULL
+          WHERE id = ? AND status = 'failed'`,
+      ).bind(existing.id).run();
+      existing.status = "queued";
+      await notifyDeployment(
+        env,
+        principal.fleetId,
+        existing.id,
+        environment.id,
+        scriptName,
+        version,
+      );
+    }
+    const completed = await waitForDeployment(env, existing);
+    return completed instanceof Response ? completed : uploadEnvelope(completed, metadata);
+  }
 
   const deploymentId = crypto.randomUUID();
   const prefix = `deploy/${scriptName}/${version}`;
@@ -277,16 +331,40 @@ async function uploadScript(
     sourceEventId: deploymentId,
     occurredAt: now,
   });
+  await notifyDeployment(
+    env,
+    principal.fleetId,
+    deploymentId,
+    environment.id,
+    scriptName,
+    version,
+  );
+
+  const completed = await waitForDeployment(env, {
+    id: deploymentId,
+    version,
+    status: "queued",
+    created_at: now,
+  });
+  return completed instanceof Response ? completed : uploadEnvelope(completed, metadata);
+}
+
+async function notifyDeployment(
+  env: Env,
+  fleetId: string,
+  deploymentId: string,
+  environmentId: string,
+  scriptName: string,
+  version: string,
+): Promise<void> {
   try {
-    const presence = env.FLEET_PRESENCE.get(
-      env.FLEET_PRESENCE.idFromName(principal.fleetId),
-    );
+    const presence = env.FLEET_PRESENCE.get(env.FLEET_PRESENCE.idFromName(fleetId));
     await presence.fetch("https://presence.internal/deployment", {
       method: "POST",
       body: JSON.stringify({
         type: "deployment",
         deployment_id: deploymentId,
-        environment_id: environment.id,
+        environment_id: environmentId,
         script_name: scriptName,
         version,
       }),
@@ -299,13 +377,36 @@ async function uploadScript(
       error: error instanceof Error ? error.message.slice(0, 200) : "unknown",
     });
   }
+}
 
-  return uploadEnvelope({
-    id: deploymentId,
-    version,
-    status: "queued",
-    created_at: now,
-  }, metadata);
+async function waitForDeployment(
+  env: Env,
+  deployment: DeploymentRow,
+): Promise<DeploymentRow | Response> {
+  const deadline = Date.now() + DEPLOYMENT_APPLY_TIMEOUT_MS;
+  while (true) {
+    const row = await env.DB.prepare(
+      "SELECT status, error FROM deployments WHERE id = ?",
+    ).bind(deployment.id).first<{ status: string; error: string | null }>();
+    if (!row) return cloudflareError(1013, "Deployment disappeared before it was applied.", 500);
+    if (row.status === "deployed") return { ...deployment, status: row.status };
+    if (row.status === "failed") {
+      return cloudflareError(
+        1014,
+        `celld could not apply the deployment: ${row.error ?? "unknown runtime error"}`,
+        502,
+      );
+    }
+    if (Date.now() >= deadline) {
+      return cloudflareError(
+        1015,
+        "Deployment is queued, but no celld node applied it within 20 seconds. " +
+          "Keep an enrolled `celld` process running, then rerun `wrangler deploy`.",
+        503,
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
 }
 
 async function parseUpload(
@@ -343,8 +444,8 @@ async function parseUpload(
   let totalBytes = 0;
   for (const [field, value] of form.entries()) {
     if (field === "metadata" || typeof value === "string") continue;
-    const name = value.name || field;
-    if (!validModuleName(name)) return cloudflareError(1008, "Invalid module name", 400);
+    const name = canonicalModuleName(value.name || field);
+    if (!name) return cloudflareError(1008, "Invalid module name", 400);
     if (moduleNames.has(name)) return cloudflareError(1011, "Duplicate module name", 400);
     moduleNames.add(name);
     const bytes = new Uint8Array(await value.arrayBuffer());
@@ -525,7 +626,13 @@ function validScriptName(value: string): boolean {
 
 function validModuleName(value: string): boolean {
   return value.length > 0 && value.length <= 240 && !value.includes("\\") &&
-    !value.startsWith("/") && !value.split("/").includes("..");
+    !value.startsWith("/") &&
+    value.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
+}
+
+function canonicalModuleName(value: string): string | null {
+  while (value.startsWith("./")) value = value.slice(2);
+  return validModuleName(value) ? value : null;
 }
 
 function wranglerUnknown(request: Request): Response {

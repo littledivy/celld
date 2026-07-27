@@ -19,6 +19,90 @@ export function consoleView(value: string | null): ConsoleView {
     : "overview";
 }
 
+export function docsPage(): string {
+  return shell(
+    "Quickstart · Cells",
+    null,
+    `<div class="stack">
+      <section>
+        <p class="eyebrow">PRIVATE PREVIEW · QUICKSTART</p>
+        <h1>Deploy a Worker to your own celld node</h1>
+        <p class="lede">The managed control plane handles enrollment and accepts ordinary
+          Wrangler Worker deployments. Compute and requests stay on your machine; the bucket is
+          the deployment and state authority.</p>
+        <ol class="steps">
+          <li><strong>Install</strong><span>Install the signed stable celld and Litestream binaries.</span></li>
+          <li><strong>Enroll</strong><span>Start celld and approve the one-time link it prints. Each
+            machine has its own installation and needs its own approval today.</span></li>
+          <li><strong>Authorize</strong><span>Run <code>celld token</code>. It prints the two Wrangler
+            environment exports and the exact deploy command.</span></li>
+          <li><strong>Deploy</strong><span>From a Worker project, export those values and run
+            <code>npx wrangler@4 deploy</code>.</span></li>
+        </ol>
+        <div class="terminal command-lines">
+          <div><span></span><span></span><span></span></div>
+          <code>curl -fsSL https://celld.dev/install.sh | sh
+celld
+celld token
+npx wrangler@4 deploy</code>
+        </div>
+        <p class="hint">Wrangler 4 requires Node.js 20.18 or newer. The URL Wrangler prints is a
+          compatibility placeholder; celld prints the actual listener URL when the node reloads
+          the deployment.</p>
+      </section>
+      <section>
+        <p class="eyebrow">VITE CHAT STARTER</p>
+        <h2>Start from the path this runtime supports</h2>
+        <p class="lede">This starter is a real Vite client plus a Durable Object WebSocket room.
+          Its single-file Vite build is imported into the Worker as a text module, so deployment
+          does not depend on Wrangler's unsupported static-assets protocol.</p>
+        <div class="terminal command-lines">
+          <div><span></span><span></span><span></span></div>
+          <code>curl -fsSL https://celld.dev/starters/vite-chat/init.sh | sh -s -- team-chat
+cd team-chat
+npm install
+npm run worker:dev</code>
+        </div>
+        <p class="hint">Change <code>name</code> in <code>wrangler.jsonc</code> before deploying
+          more than one copy. Run <code>npm run deploy</code> after applying the exports printed by
+          <code>celld token</code>.</p>
+      </section>
+      <section>
+        <p class="eyebrow">VITE STATUS</p>
+        <h2>Worker code works; static asset uploads are the open gap</h2>
+        <p class="lede">Durable Objects, bindings, modules, and WebSockets deploy through Wrangler.
+          Wrangler's <code>assets.directory</code> upload protocol is not implemented yet. A
+          project with an <code>assets</code> block now stops before upload with a direct error
+          instead of failing inside Wrangler.</p>
+        <p>The starter above packages the built client in the Worker bundle and omits
+          <code>assets</code> from <code>wrangler.jsonc</code>. Native Vite asset deployment
+          remains an open compatibility gap.</p>
+      </section>
+      <section>
+        <p class="eyebrow">EXE.DEV</p>
+        <h2>Run a single preview node on the public app port</h2>
+        <div class="terminal command-lines">
+          <div><span></span><span></span><span></span></div>
+          <code>ssh exe.dev new
+ssh -o StrictHostKeyChecking=accept-new YOUR-VM.exe.xyz
+celld --listen 0.0.0.0:8000 --advertise 127.0.0.1:8000</code>
+        </div>
+        <p class="hint">That loopback advertisement is for a single-node preview. A multi-node
+          fleet must advertise an address every peer can reach; exe.dev's public application
+          proxy is not a private peer network.</p>
+      </section>
+      <section>
+        <p class="eyebrow">SOURCE STATUS</p>
+        <h2>The public engine repository is not open yet</h2>
+        <p class="lede">Cells is intended to ship under MIT. During the private preview, use the
+          signed installer above. The repository link will appear here when the source release is
+          public; this page deliberately does not send you to a dead GitHub URL.</p>
+        <a class="button" href="/control">Open the control panel</a>
+      </section>
+    </div>`,
+  );
+}
+
 export function consolePage(
   user: SessionUser | null,
   fleet: FleetSummary | null = null,
@@ -490,7 +574,8 @@ export function connectPage(
   }</dd></div>
     </dl>`;
   const action = user
-    ? `<form method="post" action="${browserClaimPath(claim.browserCode)}">
+    ? `<form method="post" action="${browserClaimPath(claim.browserCode)}"
+          data-enrollment-form>
         <input type="hidden" name="code" value="${escapeAttribute(claim.browserCode)}">
         <label for="environment">Environment</label>
         <div class="field-row">
@@ -1118,6 +1203,11 @@ function shell(title: string, user: SessionUser | null, content: string): string
     .button, button { display: inline-block; margin-top: 22px; border: 1px solid #174b2c;
       padding: 11px 16px; color: #fff; background: var(--accent); font: inherit;
       font-weight: 800; text-decoration: none; cursor: pointer; box-shadow: 3px 3px 0 #153d25; }
+    button:disabled { cursor: wait; opacity: .78; }
+    button.is-submitting:after { content: ""; display: inline-block; width: .8em; height: .8em;
+      margin-left: .65em; border: 2px solid currentColor; border-right-color: transparent;
+      border-radius: 50%; vertical-align: -.1em; animation: spin .7s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
     .quiet { margin: 0 0 0 16px; border-color: var(--line); color: var(--muted);
       background: transparent; box-shadow: none; }
     .account { display: flex; align-items: center; gap: 10px; }

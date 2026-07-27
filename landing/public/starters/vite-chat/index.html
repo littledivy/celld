@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Cells chat</title>
+  </head>
+  <body>
+    <main>
+      <p class="eyebrow">CELLS · VITE · WEBSOCKETS</p>
+      <h1>Room <span id="room-name">lobby</span></h1>
+      <p id="status">Connecting…</p>
+      <ol id="messages" aria-live="polite"></ol>
+      <form id="chat-form">
+        <input id="name" maxlength="28" placeholder="Your name" required>
+        <input id="message" maxlength="500" placeholder="Write a message" required autofocus>
+        <button>Send</button>
+      </form>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

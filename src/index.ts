@@ -19,7 +19,7 @@ import {
   revokeInstallation,
 } from "./credentials.ts";
 import { changeManagedStorageContainment } from "./containment.ts";
-import { connectPage, consolePage, consoleView, operatorPage } from "./html.ts";
+import { connectPage, consolePage, consoleView, docsPage, operatorPage } from "./html.ts";
 import { html, json } from "./http.ts";
 import { configuredUsageAlertPolicy, ingestRecentR2Usage } from "./metering.ts";
 import {
@@ -77,6 +77,13 @@ async function route(
 
   if (request.method === "GET" && url.pathname === "/healthz") {
     return json({ ok: true });
+  }
+
+  if (
+    request.method === "GET" &&
+    (url.pathname === "/docs" || url.pathname === "/quickstart")
+  ) {
+    return html(docsPage());
   }
 
   if (request.method === "GET" && url.pathname === "/auth/google") {

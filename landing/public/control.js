@@ -49,3 +49,14 @@ document.addEventListener("click", (event) => {
     () => showCopyResult(button, "Copy failed"),
   );
 });
+
+document.addEventListener("submit", (event) => {
+  const form = event.target;
+  if (!(form instanceof HTMLFormElement) || !form.matches("[data-enrollment-form]")) return;
+  const button = form.querySelector('button[type="submit"]');
+  if (!(button instanceof HTMLButtonElement)) return;
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  button.classList.add("is-submitting");
+  button.textContent = "Enrolling";
+});
