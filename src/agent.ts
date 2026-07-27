@@ -24,6 +24,10 @@ interface DeploymentCommandRow {
   manifest_json: string;
   pointer_json: string;
   lease_expires_at: number;
+  asset_index_artifact_key: string | null;
+  asset_index_sha256: string | null;
+  asset_file_count: number | null;
+  asset_total_bytes: number | null;
 }
 
 export async function handleAgentRequest(
@@ -86,6 +90,29 @@ export async function handleAgentRequest(
       principal,
       decodeURIComponent(moduleMatch[1]),
       decodeURIComponent(moduleMatch[2]),
+    );
+  }
+
+  const assetIndexMatch = url.pathname.match(
+    /^\/api\/agent\/deployments\/([^/]+)\/assets\/index$/,
+  );
+  if (request.method === "GET" && assetIndexMatch) {
+    return deploymentAssetIndex(
+      env,
+      principal,
+      decodeURIComponent(assetIndexMatch[1]),
+    );
+  }
+
+  const assetBlobMatch = url.pathname.match(
+    /^\/api\/agent\/deployments\/([^/]+)\/assets\/blobs\/([0-9a-f]{64})$/,
+  );
+  if (request.method === "GET" && assetBlobMatch) {
+    return deploymentAssetBlob(
+      env,
+      principal,
+      decodeURIComponent(assetBlobMatch[1]),
+      assetBlobMatch[2],
     );
   }
 
@@ -174,6 +201,19 @@ async function connectPresence(
   ) {
     return json({ error: "invalid_node_session" }, { status: 400 });
   }
+  const capabilities = parseCapabilities(
+    request.headers.get("X-Cells-Capabilities"),
+  );
+  await env.DB.prepare(
+    `UPDATE instances
+        SET version = ?, capabilities_json = ?, last_seen_at = ?
+      WHERE id = ?`,
+  ).bind(
+    request.headers.get("X-Cells-Version")?.slice(0, 80) ?? "unknown",
+    JSON.stringify(capabilities),
+    Date.now(),
+    principal.instanceId,
+  ).run();
   const stub = env.FLEET_PRESENCE.get(env.FLEET_PRESENCE.idFromName(principal.fleetId));
   const headers = presenceHeaders(
     request.headers,
@@ -201,7 +241,22 @@ export function presenceHeaders(
   headers.set("X-Cells-Advertise", advertise);
   headers.set("X-Cells-Listen", listen);
   headers.set("X-Cells-Version", source.get("X-Cells-Version") ?? "unknown");
+  headers.set(
+    "X-Cells-Capabilities",
+    parseCapabilities(source.get("X-Cells-Capabilities")).join(","),
+  );
   return headers;
+}
+
+function parseCapabilities(value: string | null): string[] {
+  if (!value || value.length > 1_000) return [];
+  return [
+    ...new Set(
+      value.split(",")
+        .map((capability) => capability.trim())
+        .filter((capability) => /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(capability)),
+    ),
+  ].sort();
 }
 
 export async function agentPrincipal(
@@ -307,7 +362,7 @@ async function nextCommand(
          FROM deployments
         WHERE environment_id = ? AND (
           status = 'queued' OR (status = 'applying' AND lease_expires_at < ?)
-        )
+        ) AND artifact_state = 'ready'
         ORDER BY created_at
         LIMIT 1`,
     ).bind(principal.environmentId, now).first<{ id: string }>();
@@ -320,7 +375,7 @@ async function nextCommand(
               lease_expires_at = ?, error = NULL
         WHERE id = ? AND environment_id = ? AND (
           status = 'queued' OR (status = 'applying' AND lease_expires_at < ?)
-        )`,
+        ) AND artifact_state = 'ready'`,
     ).bind(
       principal.instanceId,
       now,
@@ -332,7 +387,9 @@ async function nextCommand(
     if (!claimed.meta.changes) continue;
 
     const deployment = await env.DB.prepare(
-      `SELECT id, script_name, version, manifest_json, pointer_json, lease_expires_at
+      `SELECT id, script_name, version, manifest_json, pointer_json, lease_expires_at,
+              asset_index_artifact_key, asset_index_sha256, asset_file_count,
+              asset_total_bytes
          FROM deployments
         WHERE id = ?`,
     ).bind(candidate.id).first<DeploymentCommandRow>();
@@ -375,6 +432,21 @@ async function nextCommand(
               encodeURIComponent(deployment.id)
             }/modules/${encodeURIComponent(module.id)}`,
           })),
+          ...(deployment.asset_index_artifact_key
+            ? {
+              assets: {
+                index_download_url: `${base}/api/agent/deployments/${
+                  encodeURIComponent(deployment.id)
+                }/assets/index`,
+                blob_download_base_url: `${base}/api/agent/deployments/${
+                  encodeURIComponent(deployment.id)
+                }/assets/blobs`,
+                sha256: deployment.asset_index_sha256,
+                file_count: deployment.asset_file_count,
+                total_bytes: deployment.asset_total_bytes,
+              },
+            }
+            : {}),
         },
       },
     });
@@ -413,6 +485,66 @@ async function deploymentModule(
   return new Response(object.body, { headers });
 }
 
+async function deploymentAssetIndex(
+  env: Env,
+  principal: AgentPrincipal,
+  deploymentId: string,
+): Promise<Response> {
+  const deployment = await env.DB.prepare(
+    `SELECT asset_index_artifact_key, asset_index_sha256
+       FROM deployments
+      WHERE id = ? AND environment_id = ?`,
+  ).bind(deploymentId, principal.environmentId).first<{
+    asset_index_artifact_key: string | null;
+    asset_index_sha256: string | null;
+  }>();
+  if (!deployment?.asset_index_artifact_key || !deployment.asset_index_sha256) {
+    return json({ error: "not_found" }, { status: 404 });
+  }
+  const object = await env.ARTIFACTS.get(deployment.asset_index_artifact_key);
+  if (!object) return json({ error: "asset_index_missing" }, { status: 502 });
+  return new Response(object.body, {
+    headers: {
+      "Cache-Control": "private, max-age=60",
+      "Content-Type": "application/json",
+      "ETag": `"${deployment.asset_index_sha256}"`,
+    },
+  });
+}
+
+async function deploymentAssetBlob(
+  env: Env,
+  principal: AgentPrincipal,
+  deploymentId: string,
+  sha256: string,
+): Promise<Response> {
+  const blob = await env.DB.prepare(
+    `SELECT deployment_asset_blobs.artifact_key, deployment_asset_blobs.bytes
+       FROM deployment_asset_blobs
+       JOIN deployments ON deployments.id = deployment_asset_blobs.deployment_id
+      WHERE deployment_asset_blobs.deployment_id = ?
+        AND deployment_asset_blobs.sha256 = ?
+        AND deployments.environment_id = ?`,
+  ).bind(deploymentId, sha256, principal.environmentId).first<{
+    artifact_key: string | null;
+    bytes: number;
+  }>();
+  if (!blob) return json({ error: "not_found" }, { status: 404 });
+  if (!blob.artifact_key) {
+    return json({ error: "asset_blob_expected_in_fleet_bucket" }, { status: 409 });
+  }
+  const object = await env.ARTIFACTS.get(blob.artifact_key);
+  if (!object) return json({ error: "asset_blob_missing" }, { status: 502 });
+  return new Response(object.body, {
+    headers: {
+      "Cache-Control": "private, max-age=60",
+      "Content-Length": String(blob.bytes),
+      "Content-Type": "application/octet-stream",
+      "ETag": `"${sha256}"`,
+    },
+  });
+}
+
 async function completeCommand(
   request: Request,
   env: Env,
@@ -430,7 +562,18 @@ async function completeCommand(
   }
   const error = typeof body.error === "string" ? body.error.slice(0, 2_000) : null;
   const now = Date.now();
-  const result = await env.DB.prepare(
+  const deployment = await env.DB.prepare(
+    `SELECT deployments.asset_session_id, deployments.asset_index_artifact_key,
+            environments.fleet_id
+       FROM deployments
+       JOIN environments ON environments.id = deployments.environment_id
+      WHERE deployments.id = ? AND deployments.environment_id = ?`,
+  ).bind(deploymentId, principal.environmentId).first<{
+    asset_session_id: string | null;
+    asset_index_artifact_key: string | null;
+    fleet_id: string;
+  }>();
+  const completion = env.DB.prepare(
     `UPDATE deployments
         SET status = ?, completed_at = ?, lease_expires_at = NULL, error = ?
       WHERE id = ? AND environment_id = ? AND claimed_by_instance_id = ?
@@ -442,9 +585,73 @@ async function completeCommand(
     deploymentId,
     principal.environmentId,
     principal.instanceId,
-  ).run();
+  );
+  let result: D1Result;
+  if (body.success && deployment?.asset_session_id) {
+    // D1 batch is transactional. Never make "deployed" visible before its
+    // Wrangler aliases are durable-reuse eligible, or an alias write failure
+    // would turn the agent's retry into an unrepairable 409.
+    const completed = await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO asset_blobs (
+           fleet_id, wrangler_hash, bytes, content_type, sha256,
+           durable_at, last_used_at
+         )
+         SELECT ?, wrangler_hash, bytes, content_type, sha256, ?, ?
+           FROM asset_upload_blobs
+          WHERE session_id = ? AND sha256 IS NOT NULL
+          ON CONFLICT (fleet_id, wrangler_hash) DO UPDATE SET
+            bytes = excluded.bytes,
+            content_type = excluded.content_type,
+            sha256 = excluded.sha256,
+            durable_at = excluded.durable_at,
+            last_used_at = excluded.last_used_at`,
+      ).bind(
+        deployment.fleet_id,
+        now,
+        now,
+        deployment.asset_session_id,
+      ),
+      completion,
+    ]);
+    result = completed[1];
+  } else {
+    result = await completion.run();
+  }
   if (!result.meta.changes) {
     return json({ error: "command_not_claimed" }, { status: 409 });
+  }
+  if (deployment?.asset_session_id) {
+    if (body.success) {
+      const staged = await env.DB.prepare(
+        `SELECT artifact_key
+           FROM asset_upload_blobs
+          WHERE session_id = ? AND artifact_key IS NOT NULL`,
+      ).bind(deployment.asset_session_id).all<{ artifact_key: string }>();
+      const keys = [
+        ...staged.results.map((row) => row.artifact_key),
+        ...(deployment.asset_index_artifact_key ? [deployment.asset_index_artifact_key] : []),
+      ];
+      const deleted = await Promise.allSettled(keys.map((key) => env.ARTIFACTS.delete(key)));
+      const failures = deleted.filter((item) => item.status === "rejected").length;
+      if (failures > 0) {
+        logEvent("deployment_asset_staging_cleanup_failed", {
+          deployment_id: deploymentId,
+          failures,
+          attempted: keys.length,
+        });
+      }
+    } else {
+      // A failed apply may mean a supposedly durable BYO object was removed.
+      // Re-requesting every hash in the failed session is conservative and
+      // keeps the next Wrangler retry self-healing.
+      await env.DB.prepare(
+        `DELETE FROM asset_blobs
+          WHERE fleet_id = ? AND wrangler_hash IN (
+            SELECT wrangler_hash FROM asset_upload_blobs WHERE session_id = ?
+          )`,
+      ).bind(deployment.fleet_id, deployment.asset_session_id).run();
+    }
   }
   logEvent("deployment_completed", {
     deployment_id: deploymentId,

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { Miniflare } from "npm:miniflare@4.20260721.0";
+import { handleAgentRequest } from "../src/agent.ts";
+import { sha256 } from "../src/crypto.ts";
 import { mintDeployToken } from "../src/deploy_auth.ts";
 import { handleWranglerRequest } from "../src/wrangler.ts";
 
@@ -20,7 +22,7 @@ Deno.test("first accepted deployment records one advisory fleet milestone", asyn
       ARTIFACTS: {
         put(key: string, bytes: Uint8Array) {
           artifacts.set(key, bytes);
-          return Promise.resolve();
+          return Promise.resolve({ size: bytes.byteLength } as R2Object);
         },
         delete(key: string) {
           artifacts.delete(key);
@@ -74,21 +76,6 @@ Deno.test("first accepted deployment records one advisory fleet milestone", asyn
         },
       }],
     );
-
-    const assets = await handleWranglerRequest(
-      new Request(
-        "https://celld.dev/client/v4/accounts/environment-wrangler/" +
-          "workers/scripts/hello/assets-upload-session",
-        {
-          method: "POST",
-          headers: { Authorization: `Bearer ${token}` },
-          body: JSON.stringify({ manifest: {} }),
-        },
-      ),
-      env,
-    );
-    assert.equal(assets?.status, 400);
-    assert.match(await assets!.text(), /Static asset uploads are not supported/);
 
     const response = await handleWranglerRequest(
       deploymentRequest(token),
@@ -200,6 +187,651 @@ Deno.test("first accepted deployment records one advisory fleet milestone", asyn
   }
 });
 
+Deno.test("Wrangler asset session streams a body and attaches a canonical asset index", async () => {
+  const miniflare = await testDatabase();
+  try {
+    const db = await miniflare.getD1Database("DB");
+    const token = await mintDeployToken(
+      "user-wrangler",
+      "fleet-wrangler",
+      1,
+      "wrangler-test-secret",
+    );
+    const artifacts = new Map<string, Uint8Array>();
+    const env = {
+      DB: db,
+      SESSION_SECRET: "wrangler-test-secret",
+      ARTIFACTS: {
+        async put(key: string, value: unknown) {
+          const bytes = await r2PutBytes(value);
+          artifacts.set(key, bytes);
+          return { size: bytes.byteLength } as R2Object;
+        },
+        delete(key: string) {
+          artifacts.delete(key);
+          return Promise.resolve();
+        },
+      },
+      FLEET_PRESENCE: {
+        idFromName: () => ({}) as DurableObjectId,
+        get: () => ({
+          async fetch(_input: RequestInfo | URL, init?: RequestInit) {
+            const body = JSON.parse(String(init?.body)) as { deployment_id: string };
+            await db.prepare(
+              `UPDATE deployments
+                  SET status = 'deployed', completed_at = ?
+                WHERE id = ?`,
+            ).bind(Date.now(), body.deployment_id).run();
+            return Response.json({ ok: true });
+          },
+        }),
+      },
+    } as unknown as Env;
+    const assetBody = new TextEncoder().encode("<h1>chat</h1>");
+    const wranglerHash = "a".repeat(32);
+
+    const sessionResponse = await handleWranglerRequest(
+      new Request(
+        "https://celld.dev/client/v4/accounts/environment-wrangler/" +
+          "workers/scripts/vite-chat/assets-upload-session",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            manifest: {
+              "/index.html": {
+                hash: wranglerHash,
+                size: assetBody.byteLength,
+              },
+            },
+          }),
+        },
+      ),
+      env,
+    );
+    assert.equal(sessionResponse?.status, 200);
+    const session = await sessionResponse!.json<{
+      result: { jwt: string; buckets: string[][] };
+    }>();
+    assert.deepEqual(session.result.buckets, [[wranglerHash]]);
+    assert.equal(session.result.jwt.split(".").length, 3);
+    const uploadClaims = JSON.parse(
+      atob(session.result.jwt.split(".")[1].replaceAll("-", "+").replaceAll("_", "/")),
+    );
+    assert.equal(uploadClaims.wrangler_single_asset_uploads, true);
+    assert.equal(uploadClaims.edge_kv_upload_concurrency, 8);
+
+    const uploadResponse = await handleWranglerRequest(
+      new Request(
+        "https://celld.dev/client/v4/accounts/environment-wrangler/" +
+          `workers/assets/upload/${wranglerHash}`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${session.result.jwt}`,
+            "Content-Type": "text/html; charset=utf-8",
+            "Content-Length": String(assetBody.byteLength),
+          },
+          body: assetBody,
+        },
+      ),
+      env,
+    );
+    assert.equal(uploadResponse?.status, 201);
+    const uploaded = await uploadResponse!.json<{ result: { jwt: string } }>();
+    assert.equal(uploaded.result.jwt.split(".").length, 3);
+
+    const form = new FormData();
+    form.set(
+      "metadata",
+      JSON.stringify({
+        main_module: "index.js",
+        compatibility_date: "2026-07-27",
+        bindings: [{ name: "ASSETS", type: "assets" }],
+        assets: {
+          jwt: uploaded.result.jwt,
+          config: {
+            not_found_handling: "single-page-application",
+            run_worker_first: ["/api/*"],
+          },
+        },
+      }),
+    );
+    form.set(
+      "index.js",
+      new File(
+        ["export default { fetch() { return new Response('api'); } }"],
+        "index.js",
+        { type: "application/javascript" },
+      ),
+    );
+    const deployResponse = await handleWranglerRequest(
+      new Request(
+        "https://celld.dev/client/v4/accounts/environment-wrangler/" +
+          "workers/scripts/vite-chat",
+        {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${token}` },
+          body: form,
+        },
+      ),
+      env,
+    );
+    assert.equal(deployResponse?.status, 200);
+
+    const deployment = await db.prepare(
+      `SELECT manifest_json, asset_index_artifact_key, asset_index_sha256,
+              asset_file_count, asset_total_bytes, artifact_state
+         FROM deployments
+        WHERE script_name = 'vite-chat'`,
+    ).first<{
+      manifest_json: string;
+      asset_index_artifact_key: string;
+      asset_index_sha256: string;
+      asset_file_count: number;
+      asset_total_bytes: number;
+      artifact_state: string;
+    }>();
+    assert.ok(deployment);
+    assert.equal(deployment.asset_file_count, 1);
+    assert.equal(deployment.asset_total_bytes, assetBody.byteLength);
+    assert.equal(deployment.artifact_state, "ready");
+    const manifest = JSON.parse(deployment.manifest_json);
+    assert.equal(manifest.schema_version, 2);
+    assert.equal(manifest.assets.index, "assets.json");
+    assert.equal(manifest.assets.sha256, deployment.asset_index_sha256);
+    assert.deepEqual(manifest.required_features, ["assets-v1"]);
+    assert.equal(manifest.raw_metadata.assets.jwt, undefined);
+
+    const indexBytes = artifacts.get(deployment.asset_index_artifact_key);
+    assert.ok(indexBytes);
+    const index = JSON.parse(new TextDecoder().decode(indexBytes));
+    assert.deepEqual(index.config, {
+      binding: "ASSETS",
+      html_handling: "auto-trailing-slash",
+      not_found_handling: "single-page-application",
+      run_worker_first: ["/api/*"],
+      compatibility_date: "2026-07-27",
+      compatibility_flags: [],
+    });
+    assert.equal(index.entries["/index.html"].bytes, assetBody.byteLength);
+    assert.equal(index.entries["/index.html"].content_type, "text/html; charset=utf-8");
+    assert.match(index.entries["/index.html"].sha256, /^[0-9a-f]{64}$/);
+    assert.equal(
+      await db.prepare(
+        "SELECT COUNT(*) AS count FROM deployment_asset_blobs",
+      ).first<{ count: number }>().then((row: { count: number } | null) => row?.count),
+      1,
+    );
+    assert.equal(
+      await db.prepare(
+        "SELECT status FROM asset_upload_sessions",
+      ).first<{ status: string }>().then((row: { status: string } | null) => row?.status),
+      "consumed",
+    );
+  } finally {
+    await miniflare.dispose();
+  }
+});
+
+Deno.test("asset sessions gate old runtimes and retain bulk and asset-only compatibility", async () => {
+  const miniflare = await testDatabase();
+  try {
+    const db = await miniflare.getD1Database("DB");
+    const token = await mintDeployToken(
+      "user-wrangler",
+      "fleet-wrangler",
+      1,
+      "wrangler-test-secret",
+    );
+    await db.prepare(
+      `INSERT INTO instances (
+         id, fleet_id, environment_id, name, token_hash, credential_status,
+         credential_version, capabilities_json, created_at, connected_at,
+         last_seen_at
+       ) VALUES (
+         'instance-old-assets', 'fleet-wrangler', 'environment-wrangler',
+         'old runtime', 'old-runtime-token-hash', 'active', 1, '[]', 1, 1, 1
+       )`,
+    ).run();
+    const artifacts = new Map<string, Uint8Array>();
+    const env = {
+      DB: db,
+      SESSION_SECRET: "wrangler-test-secret",
+      ARTIFACTS: {
+        async put(key: string, value: unknown) {
+          const bytes = await r2PutBytes(value);
+          artifacts.set(key, bytes);
+          return { size: bytes.byteLength } as R2Object;
+        },
+        delete(key: string) {
+          artifacts.delete(key);
+          return Promise.resolve();
+        },
+      },
+      FLEET_PRESENCE: {
+        idFromName: () => ({}) as DurableObjectId,
+        get: () => ({
+          async fetch(_input: RequestInfo | URL, init?: RequestInit) {
+            const body = JSON.parse(String(init?.body)) as { deployment_id: string };
+            await db.prepare(
+              "UPDATE deployments SET status = 'deployed', completed_at = ? WHERE id = ?",
+            ).bind(Date.now(), body.deployment_id).run();
+            return Response.json({ ok: true });
+          },
+        }),
+      },
+    } as unknown as Env;
+    const body = new TextEncoder().encode("<h1>asset only</h1>");
+    const wranglerHash = "b".repeat(32);
+    const sessionRequest = () =>
+      new Request(
+        "https://celld.dev/client/v4/accounts/environment-wrangler/" +
+          "workers/scripts/asset-only/assets-upload-session",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            manifest: {
+              "/index.html": { hash: wranglerHash, size: body.byteLength },
+            },
+          }),
+        },
+      );
+
+    const blocked = await handleWranglerRequest(sessionRequest(), env);
+    assert.equal(blocked?.status, 409);
+    assert.match(await blocked!.text(), /Upgrade or revoke: old runtime/);
+    await db.prepare(
+      `UPDATE instances
+          SET capabilities_json = '["assets-v1"]'
+        WHERE id = 'instance-old-assets'`,
+    ).run();
+
+    const created = await handleWranglerRequest(sessionRequest(), env);
+    assert.equal(created?.status, 200);
+    const session = await created!.json<{
+      result: { jwt: string; buckets: string[][] };
+    }>();
+    const upload = new FormData();
+    upload.set(
+      wranglerHash,
+      new File(
+        [btoa(String.fromCharCode(...body))],
+        wranglerHash,
+        { type: "text/html; charset=utf-8" },
+      ),
+    );
+    const uploaded = await handleWranglerRequest(
+      new Request(
+        "https://celld.dev/client/v4/accounts/environment-wrangler/" +
+          "workers/assets/upload?base64=true",
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${session.result.jwt}` },
+          body: upload,
+        },
+      ),
+      env,
+    );
+    assert.equal(uploaded?.status, 201);
+    const completion = await uploaded!.json<{ result: { jwt: string } }>();
+    assert.ok(completion.result.jwt);
+
+    const form = new FormData();
+    form.set(
+      "metadata",
+      JSON.stringify({
+        compatibility_date: "2026-07-27",
+        assets: {
+          jwt: completion.result.jwt,
+          config: {
+            not_found_handling: "single-page-application",
+            _headers: "/*\n  X-Test: yes\n",
+            _redirects: "/old / 302\n",
+          },
+        },
+      }),
+    );
+    const deployed = await handleWranglerRequest(
+      new Request(
+        "https://celld.dev/client/v4/accounts/environment-wrangler/" +
+          "workers/scripts/asset-only",
+        {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${token}` },
+          body: form,
+        },
+      ),
+      env,
+    );
+    assert.equal(deployed?.status, 200);
+    const manifest = await db.prepare(
+      "SELECT manifest_json FROM deployments WHERE script_name = 'asset-only'",
+    ).first<{ manifest_json: string }>();
+    assert.ok(manifest);
+    const decoded = JSON.parse(manifest.manifest_json);
+    assert.equal(decoded.main_module, null);
+    assert.equal(decoded.modules.length, 0);
+    assert.deepEqual(decoded.required_features, ["assets-v1"]);
+    const indexKey = await db.prepare(
+      "SELECT asset_index_artifact_key FROM deployments WHERE script_name = 'asset-only'",
+    ).first<{ asset_index_artifact_key: string }>();
+    const index = JSON.parse(
+      new TextDecoder().decode(artifacts.get(indexKey!.asset_index_artifact_key)),
+    );
+    assert.equal(index.config.headers, "/*\n  X-Test: yes\n");
+    assert.equal(index.config.redirects, "/old / 302\n");
+  } finally {
+    await miniflare.dispose();
+  }
+});
+
+Deno.test({
+  name: "real Wrangler deploy uploads assets through the CMCP protocol",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  async fn() {
+    const miniflare = await testDatabase();
+    const abort = new AbortController();
+    let server: Deno.HttpServer | undefined;
+    let temp = "";
+    try {
+      const db = await miniflare.getD1Database("DB");
+      const token = await mintDeployToken(
+        "user-wrangler",
+        "fleet-wrangler",
+        1,
+        "wrangler-test-secret",
+      );
+      const installationToken = "real-wrangler-assets-agent-token";
+      await db.prepare(
+        `INSERT INTO instances (
+           id, fleet_id, environment_id, name, token_hash, credential_status,
+           credential_version, capabilities_json, created_at, connected_at,
+           last_seen_at
+         ) VALUES (
+           'instance-real-assets', 'fleet-wrangler', 'environment-wrangler',
+           'real assets node', ?, 'active', 1, '["assets-v1"]', ?, ?, ?
+         )`,
+      ).bind(
+        await sha256(installationToken),
+        Date.now(),
+        Date.now(),
+        Date.now(),
+      ).run();
+      const artifacts = new Map<string, Uint8Array>();
+      const env: Env = {
+        DB: db,
+        SESSION_SECRET: "wrangler-test-secret",
+        ARTIFACTS: {
+          async put(key: string, value: unknown) {
+            const bytes = await r2PutBytes(value);
+            artifacts.set(key, bytes);
+            return { size: bytes.byteLength } as R2Object;
+          },
+          get(key: string) {
+            const bytes = artifacts.get(key);
+            return Promise.resolve(
+              bytes
+                ? {
+                  body: new Response(new Uint8Array(bytes)).body,
+                  size: bytes.byteLength,
+                } as R2ObjectBody
+                : null,
+            );
+          },
+          delete(key: string) {
+            artifacts.delete(key);
+            return Promise.resolve();
+          },
+        },
+        FLEET_PRESENCE: {
+          idFromName: () => ({}) as DurableObjectId,
+          get: () => ({
+            async fetch() {
+              const authorization = {
+                Authorization: `Bearer ${installationToken}`,
+              };
+              const next = await handleAgentRequest(
+                new Request("https://celld.dev/api/agent/commands/next", {
+                  method: "POST",
+                  headers: authorization,
+                }),
+                env,
+              );
+              assert.equal(next?.status, 200);
+              const command = await next!.json<{
+                command: {
+                  id: string;
+                  deployment: {
+                    assets: {
+                      index_download_url: string;
+                      blob_download_base_url: string;
+                    };
+                  };
+                };
+              }>();
+              const indexResponse = await handleAgentRequest(
+                new Request(command.command.deployment.assets.index_download_url, {
+                  headers: authorization,
+                }),
+                env,
+              );
+              assert.equal(indexResponse?.status, 200);
+              const index = await indexResponse!.json<{
+                entries: Record<string, { sha256: string }>;
+              }>();
+              for (
+                const digest of new Set(
+                  Object.values(index.entries).map((entry) => entry.sha256),
+                )
+              ) {
+                const blob = await handleAgentRequest(
+                  new Request(
+                    `${command.command.deployment.assets.blob_download_base_url}/${digest}`,
+                    { headers: authorization },
+                  ),
+                  env,
+                );
+                assert.equal(blob?.status, 200);
+                assert.ok((await blob!.arrayBuffer()).byteLength > 0);
+              }
+              const completed = await handleAgentRequest(
+                new Request(
+                  `https://celld.dev/api/agent/commands/${command.command.id}/complete`,
+                  {
+                    method: "POST",
+                    headers: authorization,
+                    body: JSON.stringify({ success: true }),
+                  },
+                ),
+                env,
+              );
+              assert.equal(completed?.status, 200);
+              return Response.json({ ok: true });
+            },
+          }),
+        },
+      } as unknown as Env;
+
+      let listening!: (port: number) => void;
+      const port = new Promise<number>((resolve) => listening = resolve);
+      server = Deno.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        signal: abort.signal,
+        onListen: ({ port }) => listening(port),
+      }, async (request) => {
+        return await handleWranglerRequest(request, env) ??
+          new Response("not found", { status: 404 });
+      });
+      const apiPort = await port;
+
+      temp = await Deno.makeTempDir({ prefix: "celld-real-wrangler-assets-" });
+      await Deno.mkdir(`${temp}/src`, { recursive: true });
+      await Deno.mkdir(`${temp}/dist/assets`, { recursive: true });
+      await Deno.writeTextFile(
+        `${temp}/src/index.js`,
+        `export default {
+          fetch(request, env) {
+            const path = new URL(request.url).pathname;
+            if (path === "/api/health") return Response.json({ ok: true });
+            return env.ASSETS.fetch(request);
+          }
+        };`,
+      );
+      await Deno.writeTextFile(
+        `${temp}/dist/index.html`,
+        "<!doctype html><main>real wrangler assets</main>",
+      );
+      await Deno.writeTextFile(
+        `${temp}/dist/assets/app.js`,
+        "document.querySelector('main').dataset.ready = 'yes';",
+      );
+      await Deno.writeTextFile(
+        `${temp}/wrangler.jsonc`,
+        JSON.stringify({
+          name: "real-assets",
+          main: "./src/index.js",
+          compatibility_date: "2026-07-27",
+          workers_dev: false,
+          preview_urls: false,
+          assets: {
+            directory: "./dist",
+            binding: "ASSETS",
+            not_found_handling: "single-page-application",
+            run_worker_first: ["/api/*"],
+          },
+        }),
+      );
+
+      const command = await new Deno.Command(Deno.execPath(), {
+        cwd: new URL("..", import.meta.url),
+        args: [
+          "run",
+          "-A",
+          "npm:wrangler@4.113.0",
+          "deploy",
+          "--config",
+          `${temp}/wrangler.jsonc`,
+        ],
+        env: {
+          CLOUDFLARE_API_TOKEN: token,
+          CLOUDFLARE_ACCOUNT_ID: "environment-wrangler",
+          CLOUDFLARE_API_BASE_URL: `http://127.0.0.1:${apiPort}/client/v4`,
+          WRANGLER_SEND_METRICS: "false",
+          NO_COLOR: "1",
+        },
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      const stdout = new TextDecoder().decode(command.stdout);
+      const stderr = new TextDecoder().decode(command.stderr);
+      assert.equal(
+        command.success,
+        true,
+        `real Wrangler failed\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+      );
+      assert.match(stdout + stderr, /Uploaded 2 of 2 assets/);
+
+      const replay = await new Deno.Command(Deno.execPath(), {
+        cwd: new URL("..", import.meta.url),
+        args: [
+          "run",
+          "-A",
+          "npm:wrangler@4.113.0",
+          "deploy",
+          "--config",
+          `${temp}/wrangler.jsonc`,
+        ],
+        env: {
+          CLOUDFLARE_API_TOKEN: token,
+          CLOUDFLARE_ACCOUNT_ID: "environment-wrangler",
+          CLOUDFLARE_API_BASE_URL: `http://127.0.0.1:${apiPort}/client/v4`,
+          WRANGLER_SEND_METRICS: "false",
+          NO_COLOR: "1",
+        },
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      const replayOutput = new TextDecoder().decode(replay.stdout) +
+        new TextDecoder().decode(replay.stderr);
+      assert.equal(replay.success, true, replayOutput);
+      assert.match(replayOutput, /No updated asset files to upload/);
+
+      await db.batch([
+        db.prepare("DELETE FROM asset_blobs WHERE fleet_id = 'fleet-wrangler'"),
+        db.prepare(
+          `UPDATE deployments
+              SET status = 'failed', error = 'simulated missing durable blob'
+            WHERE script_name = 'real-assets'`,
+        ),
+      ]);
+      const repaired = await new Deno.Command(Deno.execPath(), {
+        cwd: new URL("..", import.meta.url),
+        args: [
+          "run",
+          "-A",
+          "npm:wrangler@4.113.0",
+          "deploy",
+          "--config",
+          `${temp}/wrangler.jsonc`,
+        ],
+        env: {
+          CLOUDFLARE_API_TOKEN: token,
+          CLOUDFLARE_ACCOUNT_ID: "environment-wrangler",
+          CLOUDFLARE_API_BASE_URL: `http://127.0.0.1:${apiPort}/client/v4`,
+          WRANGLER_SEND_METRICS: "false",
+          NO_COLOR: "1",
+        },
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      const repairedOutput = new TextDecoder().decode(repaired.stdout) +
+        new TextDecoder().decode(repaired.stderr);
+      assert.equal(repaired.success, true, repairedOutput);
+      assert.match(repairedOutput, /Uploaded 2 of 2 assets/);
+
+      const deployment = await db.prepare(
+        `SELECT manifest_json, asset_file_count, asset_total_bytes, status
+           FROM deployments
+          WHERE script_name = 'real-assets'`,
+      ).first<{
+        manifest_json: string;
+        asset_file_count: number;
+        asset_total_bytes: number;
+        status: string;
+      }>();
+      assert.ok(deployment);
+      assert.equal(deployment.status, "deployed");
+      assert.equal(deployment.asset_file_count, 2);
+      assert.ok(deployment.asset_total_bytes > 50);
+      const manifest = JSON.parse(deployment.manifest_json);
+      assert.equal(manifest.main_module, "index.js");
+      assert.equal(manifest.raw_metadata.assets.jwt, undefined);
+      assert.deepEqual(manifest.required_features, ["assets-v1"]);
+      assert.equal(
+        await db.prepare("SELECT COUNT(*) AS count FROM asset_blobs")
+          .first<{ count: number }>()
+          .then((row: { count: number } | null) => row?.count),
+        2,
+      );
+    } finally {
+      abort.abort();
+      await server?.finished.catch(() => {});
+      if (temp) await Deno.remove(temp, { recursive: true });
+      await miniflare.dispose();
+    }
+  },
+});
+
 function deploymentRequest(token: string, script = "hello"): Request {
   const form = new FormData();
   form.set("metadata", JSON.stringify({ main_module: "index.js" }));
@@ -263,8 +895,11 @@ async function testDatabase(): Promise<Miniflare> {
       "0001_auth.sql",
       "0002_fleets.sql",
       "0003_deployments.sql",
+      "0004_managed_storage.sql",
+      "0006_credential_lifecycle.sql",
       "0010_r2_usage_alerts.sql",
       "0015_product_funnel.sql",
+      "0017_static_assets.sql",
     ]
   ) {
     const sql = await Deno.readTextFile(
@@ -292,4 +927,14 @@ async function testDatabase(): Promise<Miniflare> {
     ),
   ]);
   return miniflare;
+}
+
+async function r2PutBytes(value: unknown): Promise<Uint8Array> {
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (value instanceof ReadableStream) {
+    return new Uint8Array(await new Response(value).arrayBuffer());
+  }
+  if (typeof value === "string") return new TextEncoder().encode(value);
+  throw new TypeError(`Unsupported test R2 body: ${typeof value}`);
 }

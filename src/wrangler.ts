@@ -1,6 +1,12 @@
 /// <reference path="../worker-configuration.d.ts" />
 
 import { type DeployPrincipal, deployPrincipal, unauthorized } from "./deploy_auth.ts";
+import {
+  createAssetUploadSession,
+  handleAssetBodyUpload,
+  prepareAssetDeployment,
+  type PreparedAssetDeployment,
+} from "./assets.ts";
 import { type BackgroundTasks, deferProductFunnelStage } from "./funnel.ts";
 import { json, logEvent } from "./http.ts";
 
@@ -36,6 +42,9 @@ export async function handleWranglerRequest(
   const url = new URL(request.url);
   if (!url.pathname.startsWith("/client/v4/")) return null;
 
+  const assetUpload = await handleAssetBodyUpload(request, env);
+  if (assetUpload) return assetUpload;
+
   const principal = await deployPrincipal(request, env);
   if (!principal) return unauthorized();
 
@@ -60,11 +69,13 @@ export async function handleWranglerRequest(
     request.method === "POST" &&
     /^\/workers\/scripts\/[^/]+\/assets-upload-session$/.test(suffix)
   ) {
-    return cloudflareError(
-      1012,
-      "Static asset uploads are not supported by celld.dev yet. Remove the `assets` block " +
-        "from wrangler.jsonc and serve files from your Worker.",
-      400,
+    const scriptName = suffix.match(/^\/workers\/scripts\/([^/]+)/)?.[1];
+    return createAssetUploadSession(
+      request,
+      env,
+      principal,
+      environment,
+      decodeURIComponent(scriptName!),
     );
   }
 
@@ -195,15 +206,33 @@ async function uploadScript(
   const parsed = await parseUpload(request);
   if (parsed instanceof Response) return parsed;
   const { metadata, modules } = parsed;
-  if (!modules.length) return cloudflareError(1003, "No modules uploaded", 400);
+  const preparedAssets = await prepareAssetDeployment(
+    metadata,
+    env,
+    principal,
+    environment,
+    scriptName,
+  );
+  if (preparedAssets instanceof Response) return preparedAssets;
+  if (!modules.length && !preparedAssets) {
+    return cloudflareError(1003, "No modules or assets uploaded", 400);
+  }
   const mainModule = typeof metadata.main_module === "string"
     ? canonicalModuleName(metadata.main_module)
     : null;
-  if (!mainModule || !modules.some((module) => module.name === mainModule)) {
+  if (
+    modules.length > 0 &&
+    (!mainModule || !modules.some((module) => module.name === mainModule))
+  ) {
     return cloudflareError(1010, "Main module is missing from the upload", 400);
   }
 
-  const version = await deploymentVersion(metadata, modules);
+  const normalizedMetadata = preparedAssets?.normalizedMetadata ?? metadata;
+  const version = await deploymentVersion(
+    normalizedMetadata,
+    modules,
+    preparedAssets?.indexBytes,
+  );
   const existing = await env.DB.prepare(
     `SELECT id, version, status, created_at
        FROM deployments
@@ -211,12 +240,22 @@ async function uploadScript(
   ).bind(environment.id, scriptName, version).first<DeploymentRow>();
   if (existing) {
     if (existing.status === "failed") {
-      await env.DB.prepare(
-        `UPDATE deployments
-            SET status = 'queued', claimed_by_instance_id = NULL, started_at = NULL,
-                completed_at = NULL, lease_expires_at = NULL, error = NULL
-          WHERE id = ? AND status = 'failed'`,
-      ).bind(existing.id).run();
+      if (preparedAssets) {
+        await restageFailedAssetDeployment(
+          env,
+          principal,
+          environment,
+          existing.id,
+          preparedAssets,
+        );
+      } else {
+        await env.DB.prepare(
+          `UPDATE deployments
+              SET status = 'queued', claimed_by_instance_id = NULL, started_at = NULL,
+                  completed_at = NULL, lease_expires_at = NULL, error = NULL
+            WHERE id = ? AND status = 'failed'`,
+        ).bind(existing.id).run();
+      }
       existing.status = "queued";
       await notifyDeployment(
         env,
@@ -226,6 +265,8 @@ async function uploadScript(
         scriptName,
         version,
       );
+    } else if (preparedAssets) {
+      await discardUnusedAssetSession(env, preparedAssets);
     }
     const completed = await waitForDeployment(env, existing);
     return completed instanceof Response ? completed : uploadEnvelope(completed, metadata);
@@ -236,6 +277,7 @@ async function uploadScript(
   const doClasses = durableObjectClasses(metadata);
   const sqliteClasses = sqliteObjectClasses(metadata);
   const manifest = {
+    schema_version: preparedAssets ? 2 : 1,
     version,
     script_name: scriptName,
     main_module: mainModule,
@@ -246,7 +288,18 @@ async function uploadScript(
       bytes: module.bytes.byteLength,
       sha256: module.sha256.slice(0, 16),
     })),
-    raw_metadata: metadata,
+    ...(preparedAssets
+      ? {
+        assets: {
+          index: "assets.json",
+          sha256: preparedAssets.indexSha256,
+          file_count: preparedAssets.fileCount,
+          total_bytes: preparedAssets.totalBytes,
+        },
+        required_features: ["assets-v1"],
+      }
+      : {}),
+    raw_metadata: normalizedMetadata,
   };
   const pointer = {
     version,
@@ -259,6 +312,19 @@ async function uploadScript(
     artifactKey: string;
     module: UploadModule;
   }> = [];
+  const assetIndexArtifactKey = preparedAssets
+    ? `fleets/${principal.fleetId}/environments/${environment.id}/deployments/${deploymentId}/assets-index`
+    : null;
+
+  if (preparedAssets && assetIndexArtifactKey) {
+    await env.ARTIFACTS.put(assetIndexArtifactKey, preparedAssets.indexBytes, {
+      httpMetadata: { contentType: "application/json" },
+      customMetadata: {
+        deploymentId,
+        sha256: preparedAssets.indexSha256,
+      },
+    });
+  }
 
   for (const module of modules) {
     const id = crypto.randomUUID();
@@ -280,8 +346,10 @@ async function uploadScript(
       env.DB.prepare(
         `INSERT INTO deployments (
            id, environment_id, created_by_user_id, script_name, version, status,
-           manifest_json, pointer_json, wrangler_metadata_json, created_at
-         ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`,
+           manifest_json, pointer_json, wrangler_metadata_json, created_at,
+           asset_session_id, asset_index_artifact_key, asset_index_sha256,
+           asset_file_count, asset_total_bytes, artifact_state
+         ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         deploymentId,
         environment.id,
@@ -290,8 +358,14 @@ async function uploadScript(
         version,
         JSON.stringify(manifest),
         JSON.stringify(pointer),
-        JSON.stringify(metadata),
+        JSON.stringify(normalizedMetadata),
         now,
+        preparedAssets?.sessionId ?? null,
+        assetIndexArtifactKey,
+        preparedAssets?.indexSha256 ?? null,
+        preparedAssets?.fileCount ?? null,
+        preparedAssets?.totalBytes ?? null,
+        preparedAssets ? "preparing" : "ready",
       ),
       ...moduleRows.map(({ id, artifactKey, module }) =>
         env.DB.prepare(
@@ -309,8 +383,37 @@ async function uploadScript(
         )
       ),
     ]);
+    if (preparedAssets) {
+      for (const chunk of chunkValues(preparedAssets.blobs, 80)) {
+        await env.DB.batch(chunk.map((blob) =>
+          env.DB.prepare(
+            `INSERT INTO deployment_asset_blobs (
+               deployment_id, sha256, bytes, artifact_key
+             ) VALUES (?, ?, ?, ?)`,
+          ).bind(
+            deploymentId,
+            blob.sha256,
+            blob.bytes,
+            blob.artifactKey,
+          )
+        ));
+      }
+      await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE asset_upload_sessions
+              SET status = 'consumed'
+            WHERE id = ? AND status IN ('complete', 'consumed')`,
+        ).bind(preparedAssets.sessionId),
+        env.DB.prepare(
+          `UPDATE deployments SET artifact_state = 'ready'
+            WHERE id = ? AND artifact_state = 'preparing'`,
+        ).bind(deploymentId),
+      ]);
+    }
   } catch (error) {
+    await env.DB.prepare("DELETE FROM deployments WHERE id = ?").bind(deploymentId).run();
     await Promise.all(moduleRows.map(({ artifactKey }) => env.ARTIFACTS.delete(artifactKey)));
+    if (assetIndexArtifactKey) await env.ARTIFACTS.delete(assetIndexArtifactKey);
     throw error;
   }
 
@@ -323,6 +426,9 @@ async function uploadScript(
     version,
     modules: modules.length,
     bytes: modules.reduce((sum, module) => sum + module.bytes.byteLength, 0),
+    asset_files: preparedAssets?.fileCount ?? 0,
+    asset_bytes: preparedAssets?.totalBytes ?? 0,
+    asset_blobs: preparedAssets?.blobs.length ?? 0,
   });
   void deferProductFunnelStage(background, env.DB, {
     stage: "first_deploy",
@@ -347,6 +453,92 @@ async function uploadScript(
     created_at: now,
   });
   return completed instanceof Response ? completed : uploadEnvelope(completed, metadata);
+}
+
+async function restageFailedAssetDeployment(
+  env: Env,
+  principal: DeployPrincipal,
+  environment: EnvironmentRow,
+  deploymentId: string,
+  assets: PreparedAssetDeployment,
+): Promise<void> {
+  const old = await env.DB.prepare(
+    `SELECT artifact_key
+       FROM deployment_asset_blobs
+      WHERE deployment_id = ? AND artifact_key IS NOT NULL`,
+  ).bind(deploymentId).all<{ artifact_key: string }>();
+  const indexArtifactKey =
+    `fleets/${principal.fleetId}/environments/${environment.id}/deployments/${deploymentId}/assets-index`;
+  await env.ARTIFACTS.put(indexArtifactKey, assets.indexBytes, {
+    httpMetadata: { contentType: "application/json" },
+    customMetadata: {
+      deploymentId,
+      sha256: assets.indexSha256,
+    },
+  });
+  const claimed = await env.DB.prepare(
+    `UPDATE deployments
+        SET artifact_state = 'preparing', asset_session_id = ?,
+            asset_index_artifact_key = ?, asset_index_sha256 = ?,
+            asset_file_count = ?, asset_total_bytes = ?
+      WHERE id = ? AND status = 'failed'`,
+  ).bind(
+    assets.sessionId,
+    indexArtifactKey,
+    assets.indexSha256,
+    assets.fileCount,
+    assets.totalBytes,
+    deploymentId,
+  ).run();
+  if (!claimed.meta.changes) {
+    await discardUnusedAssetSession(env, assets);
+    return;
+  }
+  await env.DB.prepare(
+    "DELETE FROM deployment_asset_blobs WHERE deployment_id = ?",
+  ).bind(deploymentId).run();
+  for (const chunk of chunkValues(assets.blobs, 80)) {
+    await env.DB.batch(chunk.map((blob) =>
+      env.DB.prepare(
+        `INSERT INTO deployment_asset_blobs (
+           deployment_id, sha256, bytes, artifact_key
+         ) VALUES (?, ?, ?, ?)`,
+      ).bind(deploymentId, blob.sha256, blob.bytes, blob.artifactKey)
+    ));
+  }
+  await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE asset_upload_sessions
+          SET status = 'consumed'
+        WHERE id = ? AND status IN ('complete', 'consumed')`,
+    ).bind(assets.sessionId),
+    env.DB.prepare(
+      `UPDATE deployments
+          SET status = 'queued', artifact_state = 'ready',
+              claimed_by_instance_id = NULL, started_at = NULL,
+              completed_at = NULL, lease_expires_at = NULL, error = NULL
+        WHERE id = ? AND status = 'failed' AND artifact_state = 'preparing'`,
+    ).bind(deploymentId),
+  ]);
+  await Promise.allSettled(
+    old.results.map((row) => env.ARTIFACTS.delete(row.artifact_key)),
+  );
+}
+
+async function discardUnusedAssetSession(
+  env: Env,
+  assets: PreparedAssetDeployment,
+): Promise<void> {
+  await env.DB.prepare(
+    `UPDATE asset_upload_sessions
+        SET status = 'consumed'
+      WHERE id = ? AND status IN ('complete', 'consumed')`,
+  ).bind(assets.sessionId).run();
+  await Promise.allSettled(
+    assets.blobs.flatMap((blob) =>
+      blob.artifactKey ? [env.ARTIFACTS.delete(blob.artifactKey)] : []
+    ),
+  );
 }
 
 async function notifyDeployment(
@@ -581,6 +773,7 @@ function sqliteObjectClasses(metadata: Record<string, unknown>): string[] {
 async function deploymentVersion(
   metadata: Record<string, unknown>,
   modules: UploadModule[],
+  assetIndex?: Uint8Array,
 ): Promise<string> {
   const encoder = new TextEncoder();
   const chunks: Uint8Array[] = [];
@@ -588,6 +781,14 @@ async function deploymentVersion(
     chunks.push(encoder.encode(module.name), new Uint8Array([0]), module.bytes);
   }
   chunks.push(encoder.encode(JSON.stringify(metadata)));
+  if (assetIndex) {
+    chunks.push(
+      new Uint8Array([0]),
+      encoder.encode("assets.json"),
+      new Uint8Array([0]),
+      assetIndex,
+    );
+  }
   const length = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
   const combined = new Uint8Array(length);
   let offset = 0;
@@ -633,6 +834,14 @@ function validModuleName(value: string): boolean {
 function canonicalModuleName(value: string): string | null {
   while (value.startsWith("./")) value = value.slice(2);
   return validModuleName(value) ? value : null;
+}
+
+function chunkValues<T>(values: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let index = 0; index < values.length; index += size) {
+    chunks.push(values.slice(index, index + size));
+  }
+  return chunks;
 }
 
 function wranglerUnknown(request: Request): Response {

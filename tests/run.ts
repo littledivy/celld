@@ -79,6 +79,23 @@ async function conformance() {
     [
       "run",
       "-A",
+      `${runtimeRoot}/cmcp/assets_runtime.ts`,
+      `${cellsRepo}/target/debug/celld`,
+    ],
+    {
+      cwd: cellsRepo,
+      env: {
+        ...privateTestEnv,
+        CELLS_TEST_LITESTREAM_BIN:
+          `${runtimeRoot}/cmcp/fake_litestream/target/debug/cells-fake-litestream`,
+      },
+    },
+  );
+  await run(
+    "deno",
+    [
+      "run",
+      "-A",
       `${runtimeRoot}/cmcp/runtime_modes.ts`,
       `${cellsRepo}/target/debug/celld`,
     ],

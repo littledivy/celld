@@ -6,6 +6,12 @@ export interface SignedPayload {
   exp: number;
 }
 
+export interface JwtPayload {
+  kind: string;
+  /** Unix time in seconds, as required by JWT consumers such as Wrangler. */
+  exp: number;
+}
+
 export function randomToken(bytes = 32): string {
   const value = new Uint8Array(bytes);
   crypto.getRandomValues(value);
@@ -17,6 +23,12 @@ export async function sha256(value: string): Promise<string> {
   return base64UrlEncode(new Uint8Array(digest));
 }
 
+export async function sha256Hex(value: string | BufferSource): Promise<string> {
+  const bytes = typeof value === "string" ? encoder.encode(value) : value;
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 export async function signPayload<T extends SignedPayload>(
   payload: T,
   secret: string,
@@ -24,6 +36,50 @@ export async function signPayload<T extends SignedPayload>(
   const body = base64UrlEncode(encoder.encode(JSON.stringify(payload)));
   const signature = await hmac(body, secret);
   return `${body}.${signature}`;
+}
+
+export async function signJwt<T extends JwtPayload>(
+  payload: T,
+  secret: string,
+): Promise<string> {
+  const header = base64UrlEncode(encoder.encode(JSON.stringify({
+    alg: "HS256",
+    typ: "JWT",
+  })));
+  const body = base64UrlEncode(encoder.encode(JSON.stringify(payload)));
+  const signature = await hmac(`${header}.${body}`, secret);
+  return `${header}.${body}.${signature}`;
+}
+
+export async function verifyJwt<T extends JwtPayload>(
+  value: string | undefined,
+  secret: string,
+  kind: T["kind"],
+  now = Date.now(),
+): Promise<T | null> {
+  if (!value) return null;
+  const [header, body, signature, extra] = value.split(".");
+  if (!header || !body || !signature || extra) return null;
+  const expected = await hmac(`${header}.${body}`, secret);
+  if (!constantTimeEqual(signature, expected)) return null;
+
+  try {
+    const decodedHeader = JSON.parse(decoder.decode(base64UrlDecode(header))) as {
+      alg?: unknown;
+      typ?: unknown;
+    };
+    if (decodedHeader.alg !== "HS256" || decodedHeader.typ !== "JWT") return null;
+    const payload = JSON.parse(decoder.decode(base64UrlDecode(body))) as T;
+    if (
+      payload.kind !== kind || !Number.isFinite(payload.exp) ||
+      payload.exp <= Math.floor(now / 1000)
+    ) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
 }
 
 export async function verifyPayload<T extends SignedPayload>(
