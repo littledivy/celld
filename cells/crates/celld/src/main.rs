@@ -1336,7 +1336,7 @@ async fn run_diagnostics(
     println!(
         "ok advertise {} ({}; direct reachability is not inferred)",
         bound.advertise,
-        advertise_scope(bound.advertise.ip())
+        bound.advertise.scope()
     );
     let _listener = bound.listener;
 
@@ -1388,18 +1388,6 @@ async fn run_diagnostics(
         println!("ok peer {} at {} (signed direct probe)", node.node, node.addr);
     }
     Ok(())
-}
-
-fn advertise_scope(address: std::net::IpAddr) -> &'static str {
-    match address {
-        std::net::IpAddr::V4(address) if address.is_loopback() => "same host only",
-        std::net::IpAddr::V4(address) if address.is_private() => "private network",
-        std::net::IpAddr::V4(address) if address.is_link_local() => "local link only",
-        std::net::IpAddr::V6(address) if address.is_loopback() => "same host only",
-        std::net::IpAddr::V6(address) if address.is_unique_local() => "private network",
-        std::net::IpAddr::V6(address) if address.is_unicast_link_local() => "local link only",
-        _ => "operator-routed network",
-    }
 }
 
 fn random_node_session_id() -> String {

@@ -75,11 +75,60 @@ pub enum Action {
     Disconnect(Vec<String>),
 }
 
+/// How peers should reach this node.
+///
+/// Usually an IP socket address, but a **hostname is allowed**, because most
+/// container and PaaS environments hand out a stable NAME and an unstable or
+/// ambiguous IP. Requiring a literal IP made celld unusable on such hosts:
+/// on one PaaS every VM reported the same private address, so there was no
+/// correct value to give (wiki/agent-setup-friction-2026-07-27.md).
+///
+/// The value is passed through verbatim to peers, who dial it over HTTP, so
+/// a name resolves wherever the peer is rather than wherever we are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Advertise {
+    Addr(SocketAddr),
+    Name { host: String, port: u16 },
+}
+
+impl Advertise {
+    /// Human-readable reachability of this address, for `celld diagnose`.
+    /// A name is deliberately reported as unknown rather than resolved here:
+    /// what matters is whether a PEER can reach it, which we cannot infer.
+    pub fn scope(&self) -> &'static str {
+        match self {
+            Self::Addr(address) => advertise_scope(address.ip()),
+            Self::Name { .. } => "resolved by each peer",
+        }
+    }
+}
+
+impl fmt::Display for Advertise {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Addr(address) => write!(formatter, "{address}"),
+            Self::Name { host, port } => write!(formatter, "{host}:{port}"),
+        }
+    }
+}
+
+fn advertise_scope(address: IpAddr) -> &'static str {
+    match address {
+        IpAddr::V4(address) if address.is_loopback() => "same host only",
+        IpAddr::V4(address) if address.is_private() => "private network",
+        IpAddr::V4(address) if address.is_link_local() => "local link only",
+        IpAddr::V6(address) if address.is_loopback() => "same host only",
+        IpAddr::V6(address) if address.is_unique_local() => "private network",
+        IpAddr::V6(address) if address.is_unicast_link_local() => "local link only",
+        _ => "operator-routed network",
+    }
+}
+
 #[derive(Debug)]
 pub struct BoundListener {
     pub listener: TcpListener,
     pub listen: SocketAddr,
-    pub advertise: SocketAddr,
+    pub advertise: Advertise,
 }
 
 pub fn action_from_process() -> anyhow::Result<Action> {
@@ -219,7 +268,7 @@ fn parse_action(
         None => Listen::Explicit("127.0.0.1:8080".to_string()),
     };
     if let Some(address) = advertise.as_deref() {
-        validate_advertise(address)?;
+        parse_advertise(address)?;
     }
 
     let credential_source = if !control_plane || bucket.is_some() {
@@ -285,15 +334,19 @@ pub async fn bind_listener(settings: &RuntimeSettings) -> anyhow::Result<BoundLi
     };
 
     let advertise = if let Some(address) = settings.advertise.as_deref() {
-        parse_socket_address(address, "--advertise")?
+        parse_advertise(address)?
     } else if listen.ip().is_unspecified() {
         return Err(anyhow!(
-            "--advertise is required when --listen uses an unspecified address ({listen})"
+            "--advertise is required when --listen uses an unspecified address ({listen}).\n\
+             Give the address peers should dial, for example --advertise \
+             {}:{} or --advertise node1.example.com:{}",
+            "10.0.0.1",
+            listen.port(),
+            listen.port()
         ));
     } else {
-        listen
+        Advertise::Addr(listen)
     };
-    validate_advertise(&advertise.to_string())?;
 
     Ok(BoundListener {
         listener,
@@ -345,20 +398,56 @@ fn parse_socket_address(value: &str, option: &str) -> anyhow::Result<SocketAddr>
         .with_context(|| format!("{option} must be an IP socket address such as 127.0.0.1:8080"))
 }
 
-fn validate_advertise(value: &str) -> anyhow::Result<()> {
-    let address = parse_socket_address(value, "--advertise")?;
-    if address.port() == 0 {
+/// Parse `--advertise`, accepting `IP:PORT` or `HOST:PORT`.
+fn parse_advertise(value: &str) -> anyhow::Result<Advertise> {
+    let value = value.trim();
+    if let Ok(address) = value.parse::<SocketAddr>() {
+        if address.port() == 0 {
+            return Err(anyhow!("--advertise must use a nonzero port"));
+        }
+        if address.ip().is_unspecified() || address.ip().is_multicast() {
+            return Err(anyhow!(
+                "--advertise must be a concrete unicast address, not {address}"
+            ));
+        }
+        if matches!(address.ip(), IpAddr::V4(ip) if ip.is_broadcast()) {
+            return Err(anyhow!("--advertise cannot use the IPv4 broadcast address"));
+        }
+        return Ok(Advertise::Addr(address));
+    }
+    // Not an IP socket address, so treat it as HOST:PORT. Rejecting names
+    // outright is what made celld unusable wherever nodes have a stable name
+    // and no stable IP.
+    let (host, port) = value.rsplit_once(':').ok_or_else(|| {
+        anyhow!("--advertise must be HOST:PORT or IP:PORT, such as node1.example.com:8080")
+    })?;
+    let port: u16 = port.parse().with_context(|| {
+        format!("--advertise port {port:?} is not a number between 1 and 65535")
+    })?;
+    if port == 0 {
         return Err(anyhow!("--advertise must use a nonzero port"));
     }
-    if address.ip().is_unspecified() || address.ip().is_multicast() {
+    if !is_dns_name(host) {
         return Err(anyhow!(
-            "--advertise must be a concrete unicast address, not {address}"
+            "--advertise host {host:?} is not a valid hostname or IP address"
         ));
     }
-    if matches!(address.ip(), IpAddr::V4(ip) if ip.is_broadcast()) {
-        return Err(anyhow!("--advertise cannot use the IPv4 broadcast address"));
-    }
-    Ok(())
+    Ok(Advertise::Name { host: host.to_string(), port })
+}
+
+/// A conservative hostname check: labels of letters, digits and hyphens,
+/// separated by dots. Bracketed IPv6 (`[::1]:8080`) is handled by the
+/// SocketAddr branch above, so anything reaching here is a name.
+fn is_dns_name(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
 }
 
 fn validate_peer_id(value: &str) -> anyhow::Result<()> {
@@ -380,7 +469,7 @@ pub fn print_help() {
     println!(
         "celld — self-hosted Durable Objects\n\n\
 USAGE:\n  celld [OPTIONS]\n  celld connect [OPTIONS]\n  celld diagnose [OPTIONS] [--peer NODE_ID]...\n  celld credentials refresh\n  celld disconnect --yes\n\n\
-OPTIONS:\n  --no-control-plane     Run standalone (requires --bucket and --script)\n  --bucket s3://NAME     Use a BYO bucket with the standard AWS credential chain\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region (default: AWS_REGION or us-east-1)\n  --script NAME          Deployment to load from the bucket\n  --listen IP:PORT       Listener; explicit conflicts fail\n  --advertise IP:PORT    Address peers can reach (required for 0.0.0.0/::)\n  -h, --help             Show this help\n\n\
+OPTIONS:\n  --no-control-plane     Run standalone (requires --bucket and --script)\n  --bucket s3://NAME     Use a BYO bucket with the standard AWS credential chain\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region (default: AWS_REGION or us-east-1)\n  --script NAME          Deployment to load from the bucket\n  --listen IP:PORT       Listener; explicit conflicts fail\n  --advertise ADDR:PORT  Address peers can reach: IP:PORT or HOST:PORT\n                         (required when --listen is 0.0.0.0 or ::)\n  -h, --help             Show this help\n\n\
 With no arguments, celld uses the Managed Control Plane and binds the first\n\
 free loopback port beginning at 8080. Run `celld connect --help` for\n\
 enrollment options."
@@ -645,6 +734,35 @@ mod tests {
         assert!(!output.contains("secret"));
     }
 
+    #[test]
+    fn advertise_accepts_hostnames_and_ips() {
+        use super::{parse_advertise, Advertise};
+        assert_eq!(
+            parse_advertise("10.0.0.4:8080").unwrap(),
+            Advertise::Addr("10.0.0.4:8080".parse().unwrap())
+        );
+        // The case that mattered: a stable name, no stable IP.
+        assert_eq!(
+            parse_advertise("node1.example.com:8000").unwrap(),
+            Advertise::Name { host: "node1.example.com".into(), port: 8000 }
+        );
+        assert_eq!(
+            parse_advertise("[::1]:8080").unwrap(),
+            Advertise::Addr("[::1]:8080".parse().unwrap())
+        );
+        for bad in [
+            "node1.example.com",   // no port
+            "node1.example.com:0", // zero port
+            "node1.example.com:99999",
+            "0.0.0.0:8080",        // unspecified
+            "-bad.example.com:80", // leading hyphen
+            "bad_host.example:80", // underscore is not a DNS label char
+            ":8080",
+        ] {
+            assert!(parse_advertise(bad).is_err(), "expected {bad:?} to be rejected");
+        }
+    }
+
     #[tokio::test]
     async fn auto_loopback_reserves_distinct_ports_for_two_processes() {
         let settings = run(parse_action(Vec::new(), &HashMap::new()).unwrap());
@@ -654,8 +772,8 @@ mod tests {
         assert!(second.listen.ip().is_loopback());
         assert_ne!(first.listen, second.listen);
         assert_eq!(second.listen.port(), first.listen.port() + 1);
-        assert_eq!(first.advertise, first.listen);
-        assert_eq!(second.advertise, second.listen);
+        assert_eq!(first.advertise, super::Advertise::Addr(first.listen));
+        assert_eq!(second.advertise, super::Advertise::Addr(second.listen));
     }
 
     #[tokio::test]
