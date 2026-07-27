@@ -246,7 +246,7 @@ function SchLandscape() {
   return (
     <svg
       className="sch-l"
-      viewBox="0 0 880 358"
+      viewBox="0 0 880 278"
       role="img"
       aria-label={SCH_ALT}
     >
@@ -254,31 +254,31 @@ function SchLandscape() {
       <rect
         className="sch-yours"
         x="14"
-        y="46"
+        y="42"
         width="852"
-        height="296"
+        height="226"
         rx="10"
       />
-      <text className="sch-lbl" x="30" y="72">YOUR INFRASTRUCTURE</text>
+      <text className="sch-lbl" x="30" y="66">YOUR INFRASTRUCTURE</text>
       <line
         className="sch-wire hot"
         x1="594"
         y1="6"
         x2="594"
-        y2="158"
+        y2="94"
         markerEnd="url(#ahg-l)"
       />
       <line
         className="sch-wire hot"
         x1="706"
-        y1="160"
+        y1="96"
         x2="706"
         y2="8"
         markerEnd="url(#ahg-l)"
       />
       <text className="sch-wlbl" x="606" y="26">requests</text>
       <text className="sch-wlbl" x="718" y="26">responses</text>
-      <SchBucket v="l" x={70} y={112} w={280} cols={30} rows={10} />
+      <SchBucket v="l" x={60} y={78} w={300} cols={32} rows={6} />
       {
         /* the stack recedes down-left, leaving the top edge clear for traffic
           and request/response lines */
@@ -286,19 +286,19 @@ function SchLandscape() {
       <SchNodes
         v="l"
         x={538}
-        y={160}
+        y={96}
         w={252}
         cols={27}
-        rows={5}
+        rows={4}
         dx={-11}
         dy={11}
       />
       <line
         className="sch-wire"
-        x1="350"
-        y1="212"
+        x1="360"
+        y1="161"
         x2="516"
-        y2="212"
+        y2="161"
         markerStart="url(#ah-l)"
         markerEnd="url(#ah-l)"
       />
@@ -310,7 +310,7 @@ function SchPortrait() {
   return (
     <svg
       className="sch-p"
-      viewBox="0 0 420 462"
+      viewBox="0 0 420 330"
       role="img"
       aria-label={SCH_ALT}
     >
@@ -318,53 +318,71 @@ function SchPortrait() {
       <rect
         className="sch-yours"
         x="10"
-        y="44"
+        y="34"
         width="400"
-        height="404"
+        height="288"
         rx="10"
       />
-      <text className="sch-lbl" x="396" y="61" textAnchor="end">
+      <text className="sch-lbl" x="24" y="58">
         YOUR INFRASTRUCTURE
       </text>
-      {/* traffic drops down the clear channel left of the bucket */}
+      {/* Traffic lands directly on the fleet; state flows to the bucket below. */}
       <line
         className="sch-wire hot"
-        x1="36"
-        y1="6"
-        x2="36"
-        y2="288"
+        x1="102"
+        y1="4"
+        x2="102"
+        y2="84"
         markerEnd="url(#ahg-p)"
       />
       <line
         className="sch-wire hot"
-        x1="66"
-        y1="290"
-        x2="66"
-        y2="8"
+        x1="318"
+        y1="86"
+        x2="318"
+        y2="6"
         markerEnd="url(#ahg-p)"
       />
-      <text className="sch-wlbl" x="80" y="24">requests / responses</text>
-      <SchBucket v="p" x={100} y={72} w={290} cols={31} rows={8} />
+      <text className="sch-wlbl" x="116" y="20">requests</text>
+      <text className="sch-wlbl" x="250" y="20">responses</text>
+      {/* A short stack reads as a fleet without introducing another flow. */}
+      <SchNodes
+        v="p"
+        x={30}
+        y={86}
+        w={360}
+        cols={40}
+        rows={3}
+        dx={8}
+        dy={8}
+      />
       <line
         className="sch-wire"
-        x1="245"
-        y1="258"
-        x2="245"
-        y2="292"
+        x1="210"
+        y1="180"
+        x2="210"
+        y2="204"
         markerStart="url(#ah-p)"
         markerEnd="url(#ah-p)"
       />
-      {/* stack recedes down-right, clear of the traffic channel */}
-      <SchNodes
-        v="p"
-        x={20}
-        y={296}
-        w={360}
-        cols={40}
-        rows={4}
-        dx={10}
-        dy={10}
+      <rect
+        className="sch-bucket"
+        x="30"
+        y="208"
+        width="360"
+        height="102"
+        rx="8"
       />
+      <text className="sch-lbl" x="210" y="232" textAnchor="middle">
+        YOUR S3 BUCKET
+      </text>
+      <text className="sch-sub" x="210" y="252" textAnchor="middle">
+        ownership lease · SQLite + LTX
+      </text>
+      <Grid v="p" x={50} y={264} cols={40} rows={3} idle />
+      <text className="sch-sub" x="210" y="304" textAnchor="middle">
+        10,000s of hibernated cells
+      </text>
     </svg>
   );
 }
