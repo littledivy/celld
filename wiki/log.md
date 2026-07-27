@@ -4781,3 +4781,41 @@
   Also worth keeping: nc -z reports ports OPEN on exe.dev when nothing is
   listening (the edge accepts TCP regardless), so port probes there are
   meaningless.
+- 2026-07-27 (CMCP enrolment approved: it works, and it surfaced three
+  bugs) Continuation of the agent-setup run above; ry clicked both
+  approval links. Both nodes enrolled into the SAME fleet
+  (a4652edd-3757-4a00-982a-e6b6e02836ac), managed R2 was provisioned, and
+  both loaded and served a default `hello` deployment from the fleet
+  bucket — the default deployment is a nice touch, a freshly enrolled
+  node has something to serve rather than sitting idle. Three bugs:
+  (1) EVERY managed start PANICS on rustls — "Could not automatically
+  determine the process-level CryptoProvider from Rustls crate features"
+  at rustls-0.23.42/src/crypto/mod.rs:249, on both nodes, every start.
+  A build defect in the SHIPPED RELEASE BINARY, managed path only (the
+  standalone MinIO run never hit it — no outbound TLS). HTTP serving
+  survives so it is not fatal, but a background task dies each start and
+  the user sees a raw Rust panic with a RUST_BACKTRACE hint. One line of
+  CryptoProvider::install_default(), or fix the duplicated rustls backend
+  features.
+  (2) First run died on a credential it had JUST been issued: "managed
+  credential rejected or revoked; operator action required" →
+  Error: ... for s3://cells-a4652edd..., process exited. The documented
+  recovery does not apply — `celld credentials refresh` answers "No
+  managed credential rotation is pending". A plain RESTART fixed it and
+  the node joined normally. Transient but fatal on first run, the message
+  names no action, and the command that sounds like the remedy declines.
+  (3) `celld diagnose` reported `ok bucket s3://cells-a4652edd...` on the
+  node that had just exited with a rejected credential FOR THAT EXACT
+  BUCKET. The one command whose job is to say what is wrong contradicted
+  the failure — it is checking config/reachability, not doing an
+  authenticated round trip. (Its advertise line is honest about not
+  inferring reachability, which is the right instinct.)
+  ry's framing, and the most actionable feedback of the session: THE
+  OUTPUT SHOULD LEAD YOU TO THE NEXT STEP IN ENGLISH. "operator action
+  required" without the action; "Waiting for the first Managed Control
+  Plane deployment..." without saying how to deploy; "Connected to the
+  Managed Control Plane" without saying what now or where the console is;
+  claim pending then silence past expires_in_seconds. Each is one
+  sentence from being self-serving, and for an agent-driven flow that
+  sentence is the difference between continuing and stopping to ask a
+  human.

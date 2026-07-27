@@ -8,11 +8,18 @@ target UX ry stated:
 > celld.dev and exe.dev"* — agents should be able to do the rest, modulo
 > an auth.
 
-**Outcome: a single node works beautifully; two nodes are impossible on
-exe.dev, and CMCP enrolment cannot be automated at all.** One real chat
-app with Durable Objects and SQLite was deployed by hand and survived a
-restart. Neither blocker is exotic — both would stop any agent, and one
-would stop a human too.
+**Outcome: both nodes did enrol and serve — after a human clicked two
+links — but every start panics, one node died on a bad credential, and
+`celld diagnose` said everything was fine while it was broken.** A real
+chat app with Durable Objects and SQLite was also deployed by hand
+standalone and survived a restart. None of the blockers is exotic; all
+would stop any agent, and several would stop a human too.
+
+The single most actionable piece of feedback, from ry watching this run:
+**the output should lead you to the next step in English.** Several
+messages state a condition and stop — "operator action required" without
+naming the action, "waiting for the first deployment" without saying how
+to deploy. An agent (and a user) is left to guess or read source.
 
 ## What worked, with no help
 
@@ -80,6 +87,93 @@ giving up on a request that was already succeeding.
 
 Wants a disabled state plus a spinner on click, and a clear terminal
 state — enrolled, already enrolled, or expired.
+
+## What the approved CMCP run exposed
+
+After the two links were clicked, both nodes enrolled into the **same
+fleet** (`a4652edd-…`), managed R2 was provisioned, and both loaded and
+served a default `hello` deployment from the fleet bucket. That part is
+genuinely good — a default deployment means a freshly enrolled node has
+something to serve instead of sitting idle. Three bugs came out of it.
+
+### Every managed start panics on rustls
+
+Both nodes, every start:
+
+```
+thread 'tokio-rt-worker' panicked at rustls-0.23.42/src/crypto/mod.rs:249:14:
+Could not automatically determine the process-level CryptoProvider from
+Rustls crate features. Call CryptoProvider::install_default() before this
+point, or make sure exactly one of the 'aws-lc-rs' and 'ring' features is
+enabled.
+```
+
+This is a **build defect in the shipped release binary**, on the managed
+path only — the standalone run against MinIO never hit it, because it
+never makes an outbound TLS connection. HTTP serving survives (the node
+still answers 200), so it is not fatal, but a background task dies every
+single start and the user is shown a raw Rust panic with a `RUST_BACKTRACE`
+hint. Fix is one line of `CryptoProvider::install_default()`, or resolving
+the duplicated rustls backend features.
+
+### First run died on a credential it had just been issued
+
+Node 1, immediately after a successful enrolment:
+
+```
+WARN managed credential rejected or revoked; operator action required
+     managed_state="credential_revoked"
+Error: managed storage credential was rejected or revoked for
+       s3://cells-a4652edd37574a00982ae6b6e02836ac
+```
+
+The process exited. The documented recovery does not apply —
+`celld credentials refresh` answers *"No managed credential rotation is
+pending."* Simply **restarting celld fixed it**, and the node then joined
+and served normally.
+
+So the condition is transient but fatal on first run, the message names
+no action, and the one command that sounds like the remedy declines to
+help. Any of three things would fix the experience: retry internally
+before giving up, name the actual remedy in the error, or make
+`credentials refresh` handle the revoked state rather than only a pending
+rotation.
+
+### `celld diagnose` said everything was fine
+
+Run on the node that had just exited with the credential error above:
+
+```
+ok listen 127.0.0.1:8080
+ok advertise 127.0.0.1:8080 (same host only; direct reachability is not inferred)
+ok bucket s3://cells-a4652edd37574a00982ae6b6e02836ac
+skip peer (pass --peer NODE_ID to run a signed direct probe)
+```
+
+**`ok bucket` on the exact bucket whose credential had just been
+rejected.** The one command whose job is to tell you what is wrong
+contradicted the failure. It is evidently checking reachability or
+configuration rather than performing an authenticated operation. Diagnose
+should do a real signed round trip, and it is the natural place to print
+the next step.
+
+Credit where due: the `advertise` line is honest about not inferring
+reachability, which is exactly the caveat Blocker 2 is about.
+
+### Messages that stop short of the next step
+
+Concretely, from this run:
+
+| message | what is missing |
+| ------- | --------------- |
+| `operator action required` | which action |
+| `Waiting for the first Managed Control Plane deployment...` | how to deploy — no command, no URL |
+| `Connected to the Managed Control Plane (prod)` | what now; nothing says the fleet is ready or where the console is |
+| claim pending, then silence past `expires_in_seconds` | whether the link is still valid |
+
+Each of these is one sentence away from being self-serving. For the
+agent-driven flow it is the difference between continuing and stopping to
+ask a human.
 
 ## Blocker 2 — `--advertise` demands a literal IP, so multi-node is impossible here
 
@@ -157,6 +251,8 @@ restart**.
 For *"set me up a vite project with real time chat rooms and deploy it to
 celld.dev and exe.dev"* to work, in priority order:
 
+0. **Fix the rustls panic.** Every managed start shows the user a raw Rust
+   panic. One line, and it is the first thing anyone will see.
 1. **Enrolment token.** Hard blocker, and the only one that needs a
    product decision rather than a small code change.
 2. **Hostname in `--advertise`.** Hard blocker for any multi-node fleet
@@ -167,6 +263,9 @@ celld.dev and exe.dev"* to work, in priority order:
 4. **Nothing scaffolds a project.** No template, no `celld init`. Every
    agent will write its own worker and its own manifest, and get the
    metadata shape wrong in the way described above.
+5. **Make the output self-serving.** Name the remedy in errors, print the
+   deploy command when waiting for a deployment, and have `diagnose`
+   perform a real authenticated round trip and say what to do next.
 
 Items 2 and 3 are small. Item 1 is the one worth deciding on soon,
 because it is the difference between "an agent can set this up" and "an
