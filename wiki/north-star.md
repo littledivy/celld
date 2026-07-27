@@ -62,6 +62,11 @@ the second by an agent with no repo access given only the sentence above.
 | find the docs | `celld.dev/docs` and `denoland/cells` **404** |
 | multi-node fleet | `--advertise` now takes a hostname; needs a network that permits peer traffic |
 
+## Continuing this work
+
+[north-star-handoff](north-star-handoff.md) has the method, the state of
+the ground, and the traps already paid for. Start there.
+
 ## The rule this produces
 
 **Before adding anything, ask where it lands in that sentence.** Work

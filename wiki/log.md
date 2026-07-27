@@ -4934,3 +4934,33 @@
   run died on the deploy token, but the real defect was a capability that
   existed and was reachable only through a browser. "Built, but only for
   humans" is the shape to hunt.
+- 2026-07-27 (Handoff: hill-climbing the north star) ry: "this is
+  essentially something we can hill climb on. I want to do that hill
+  climb, but i want to start with a new agent." Wrote
+  wiki/north-star-handoff.md and linked it first in index.md. The method:
+  give a FRESH agent with no repo access the sentence, forbid it from
+  reading source or wiki, watch where it stops, fix the CLASS of defect,
+  repeat; update the north-star.md scorecard each round since that table
+  is the hill. Explicit warning not to skip the fresh run and fix what
+  you think is broken — both runs so far found things nobody predicted,
+  and the no-context one found the blocker that mattered most.
+  Recorded state: 10 unpushed commits on worktree-alarms-redesign, engine
+  green (57 tests, clippy clean), three exe.dev VMs already provisioned
+  and two enrolled in fleet a4652edd, plus manatee-slalom carrying an
+  undeployed Vite+DO chat app from the second run. DO-THIS-FIRST is
+  proving `wrangler deploy` actually works with a `celld token` token —
+  the one scorecard row moved without proof, and note celld token is in
+  this branch only, not in either released binary. Then headless
+  enrolment (needs ry's product decision, not code), the 404s,
+  scaffolding, the console spinner.
+  Traps carried forward so they are not re-paid: check `stable` against
+  `main` before believing a bug (the panic was fixed and merely
+  unreleased); read the source before filing (two of my three headline
+  bugs were misdiagnosed from outside — an outside-in run finds WHERE
+  users stop, not WHY); and hunt the shape "built, but only for humans",
+  which is what the deploy token was and is where the next blocker most
+  likely hides. Plus the exe.dev mechanics: reuse the existing VMs, nc -z
+  lies there, StrictHostKeyChecking on first ssh, setsid nohup for
+  background, never pkill -f your own command line.
+  What not to do: alarms are parked per ry, and celld deploy stays punted
+  per designs/deploy-without-cmcp.md.

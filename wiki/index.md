@@ -142,6 +142,9 @@ historical records, never edited — with their executable harnesses in
   universes; promotion is a pointer flip.
 - [deployments](deployments.md) — wrangler as deploy client; canary by cell
   population; schema is the hard part.
+- [north-star-handoff](north-star-handoff.md) — **start here to continue
+  this work**: the hill-climb method, state of the ground, and traps
+  already paid for.
 - [north-star](north-star.md) — the goal in one sentence: an agent, given
   "create me a vite chat room app, deploy with celld.dev and exe.dev",
   gets there unaided. Falsifiable, with a scorecard.
