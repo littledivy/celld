@@ -53,10 +53,15 @@ if (chart) {
     }).join("");
     tip.innerHTML = `<div class="h">${d.fleet} resident cells</div>` +
       `<div class="r">Durable Objects <b>${d.do}/mo</b></div>` +
-      `<div class="r">Cells <b>${d.cells}/mo</b></div>` +
+      `<div class="r">${
+        d.side ? "Cells + managed setup" : "Cells"
+      } <b>${d.cells}/mo</b></div>` +
+      (d.managed && d.managed !== d.cells
+        ? `<div class="r">Cells + managed setup <b>${d.managed}/mo</b></div>`
+        : "") +
       (inv
         ? `<div class="inv">${
-          isCells ? "cells" : "durable objects"
+          d.side || (isCells ? "cells" : "durable objects")
         } breakdown${inv}</div>`
         : "") +
       `<div class="save">${d.save || `${d.ratio} cheaper`}</div>`;

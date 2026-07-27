@@ -903,6 +903,14 @@ section {
   stroke-width: 2.6;
   stroke-linejoin: round;
 }
+.c-managed {
+  fill: none;
+  stroke: #1e7a4a;
+  stroke-width: 2.2;
+  stroke-linejoin: round;
+  stroke-dasharray: 6 4;
+  opacity: .9;
+}
 .c-lbl-do {
   fill: #c85d16;
   font-family: ui-monospace,Menlo,monospace;
@@ -961,6 +969,13 @@ section {
 }
 .dlegend i.cells {
   background: #1e7a4a;
+}
+.dlegend i.managed {
+  background: repeating-linear-gradient(
+    90deg,
+    #1e7a4a 0 3px,
+    transparent 3px 5px
+  );
 }
 .dfoot {
   margin: 0;
@@ -1100,6 +1115,9 @@ footer a:hover {
   .c-do,
   .c-cells {
     stroke-width: 3.4;
+  }
+  .c-managed {
+    stroke-width: 3;
   }
 }
 

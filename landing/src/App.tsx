@@ -448,6 +448,8 @@ const SPEC = {
   cellStateMB: 5, //      assumed avg SQLite+LTX per resident cell in the bucket
   leaseSecs: 30, //       per-node lease renewal cadence (1 conditional PUT each)
   wakerTickSecs: 60, //   alarm waker cadence: 1 O(due) LIST/fleet + 1 GET/node
+  managedPer1k: 10, //    managed setup: $ per 1,000 resident cells / mo
+  managedFreeCells: 1000, // first 1,000 resident cells included
 };
 const cellsPerBox = Math.floor(
   SPEC.boxRamGB * 1024 * SPEC.usableFrac / SPEC.rssMB,
@@ -477,6 +479,9 @@ const boxCost = (n: number) =>
   wakerFleetUSD +
   n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo;
 const CEc = (n: number) => boxCost(n); //         Cells, self-hosted
+const managedFee = (n: number) =>
+  Math.max(0, n - SPEC.managedFreeCells) / 1000 * SPEC.managedPer1k;
+const CEm = (n: number) => boxCost(n) + managedFee(n); // Cells + managed setup
 const poly = (pts: [number, number][]) =>
   pts.map(([n, c]) => `${clx(n).toFixed(1)},${cly(c).toFixed(1)}`).join(" ");
 const commas = (x: number) =>
@@ -534,7 +539,7 @@ function CostChart() {
         <svg
           viewBox={`0 0 ${CH.VBW} ${CH.VBH}`}
           role="img"
-          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects and Cells. Durable Objects is cheaper for a handful of resident cells on its free tier; past that Cells is far cheaper and the gap widens with scale."
+          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects, self-hosted Cells, and Cells with managed setup. Durable Objects is cheaper for a handful of resident cells on its free tier; past that both Cells paths are far cheaper and the gap widens with scale."
         >
           <defs>
             <clipPath id="plot">
@@ -633,12 +638,17 @@ function CostChart() {
             clipPath="url(#plot)"
             points={poly(sampleLine(CEc))}
           />
+          <polyline
+            className="c-managed"
+            clipPath="url(#plot)"
+            points={poly(sampleLine(CEm))}
+          />
           {DOTS.map((n) => {
-            const doC = DOc(n), ceC = CEc(n);
+            const doC = DOc(n), ceC = CEc(n), managedC = CEm(n);
             const ratio = Math.round(doC / ceC) + "×";
             const t = `${commas(n)} resident cells — DO ${
               money(doC)
-            }/mo · Cells ${money(ceC)}/mo`;
+            }/mo · Cells ${money(ceC)}/mo · managed ${money(managedC)}/mo`;
             const inv = cellsInvFor(n);
             const doInv = ([
               [
@@ -659,6 +669,7 @@ function CostChart() {
                 data-fleet={commas(n)}
                 data-do={money(doC)}
                 data-cells={money(ceC)}
+                data-managed={money(managedC)}
                 data-ratio={ratio}
                 data-inv={doInv}
               >
@@ -673,6 +684,7 @@ function CostChart() {
                 data-fleet={commas(n)}
                 data-do={money(doC)}
                 data-cells={money(ceC)}
+                data-managed={money(managedC)}
                 data-ratio={ratio}
                 data-inv={inv}
               >
@@ -680,6 +692,32 @@ function CostChart() {
               </circle>,
             ];
           })}
+          {[10000, 100000].map((n) => (
+            <circle
+              key={`managed${n}`}
+              cx={clx(n)}
+              cy={cly(CEm(n))}
+              r={4}
+              className="dot-cells"
+              data-fleet={commas(n)}
+              data-do={money(DOc(n))}
+              data-cells={money(CEm(n))}
+              data-ratio={Math.round(DOc(n) / CEm(n)) + "×"}
+              data-side="cells + managed setup"
+              data-inv={([
+                ["managed setup", managedFee(n)],
+                ["self-hosted fleet", CEc(n)],
+              ] as [string, number][])
+                .sort((a, b) => b[1] - a[1])
+                .map(([label, usd]) => `${label}|${moneyFine(usd)}`).join(";")}
+            >
+              <title>
+                {`${commas(n)} resident cells with managed setup — ${
+                  money(CEm(n))
+                }/mo`}
+              </title>
+            </circle>
+          ))}
           {
             /* break-even: the lines overlap here, so one dot — cells side,
               so the click shows the full cost inventory at the crossover */
@@ -800,15 +838,20 @@ function CostChart() {
         <span>
           <i className="cells" />Cells (self-hosted)
         </span>
+        <span>
+          <i className="managed" />Cells + managed setup
+        </span>
       </div>
       <p className="dfoot">
-        Two list-price models. DO: the Workers Paid plan — $5/mo plus $4.15 per
-        resident cell-month (128 MB × wall-clock); its free plan covers toy
-        scale at $0 (left data point). Cells: 8 GB boxes plus bucket
+        Two runtimes, three cost paths. DO: the Workers Paid plan — $5/mo plus
+        $4.15 per resident cell-month (128 MB × wall-clock); its free plan
+        covers toy scale at $0 (left data point). Cells: 8 GB boxes plus bucket
         coordination — conservative, since bigger machines are cheaper per GB.
-        Per-write request costs vary by workload and aren't shown. Idle cells
-        hibernate to ~bytes; the comparison is resident cells, where DO meters
-        and self-hosting doesn't. Click any dot for its itemized bill.
+        The dashed line adds managed setup: the first 1,000 resident cells are
+        included, then $10 per 1,000 / month. Per-write request costs vary by
+        workload and aren't shown. Idle cells hibernate to ~bytes; the
+        comparison is resident cells, where DO meters and self-hosting doesn't.
+        Click any dot for its itemized bill.
       </p>
     </div>
   );
