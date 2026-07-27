@@ -1019,7 +1019,10 @@ async fn discover_single_deployment(s3: &S3Client, bucket: &str) -> anyhow::Resu
         [] => Ok(None),
         [script_name] => Ok(Some(script_name.clone())),
         _ => Err(anyhow!(
-            "managed environment contains multiple deployments; start with --script NAME"
+            "managed environment contains multiple deployments: {}; start with --script NAME, \
+             for example --script {}",
+            scripts.join(", "),
+            scripts[0]
         )),
     }
 }

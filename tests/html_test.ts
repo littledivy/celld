@@ -137,7 +137,9 @@ Deno.test("console contains long deployment commands without widening the page",
   assert.match(page, /\.terminal\.block code \{[^}]*width: max-content/);
   assert.equal(page.match(/class="copy-button"/g)?.length, 2);
   assert.match(page, /<script src="\/control\.js" defer><\/script>/);
+  assert.match(page, /CLOUDFLARE_ACCOUNT_ID=&#039;environment-1&#039;/);
   assert.match(page, /CLOUDFLARE_API_BASE_URL=https:\/\/celld\.dev\/client\/v4/);
+  assert.match(page, /npx wrangler@4 deploy/);
   assert.doesNotMatch(page, /\bCF_API_BASE_URL=/);
   assert.ok(
     page.includes(

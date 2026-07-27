@@ -164,8 +164,10 @@ The run found four release and guidance gaps after recovery:
   and made public.
 
 The public docs and control panel supplied fallbacks for the old binary and
-the exe.dev proxy steps. The agent deployed `northstar-chat-r5`, installed an
-enabled systemd service, and reached
+the exe.dev proxy steps. The copied command now includes the environment's
+account ID, and multi-deployment startup lists valid scripts and a complete
+example. The agent deployed `northstar-chat-r5`, installed an enabled systemd
+service, and reached
 <https://northstar-chat-r5.exe.xyz/>. HTTP returned 200 after restart, and two
 independent public WSS clients received message
 `northstar-final-1785135467944` with the same durable message ID. An

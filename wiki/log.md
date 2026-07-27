@@ -5027,7 +5027,10 @@
   unstated supervisor; output names `celld token`, the Wrangler exports, and
   `npx wrangler@4 deploy`. Public docs now include the control-panel token
   fallback for older stable binaries and the exact exe.dev port/public-share
-  commands; `/docs` and `/quickstart` support HEAD.
+  commands; `/docs` and `/quickstart` support HEAD. The round's final fixes
+  put `CLOUDFLARE_ACCOUNT_ID` directly in each environment's copied deploy
+  command and make multi-deployment startup list valid script names plus a
+  complete `--script` example.
   PRODUCTION PROOF: the agent deployed `northstar-chat-r5`, made the port-8000
   exe.dev proxy public, and installed an enabled systemd service.
   `https://northstar-chat-r5.exe.xyz/` returned 200 after service restart and

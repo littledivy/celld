@@ -642,8 +642,9 @@ function fleetView(
     const deployCommandId = `wrangler-deploy-${environmentIndex}`;
     const deployCommand = [
       `CLOUDFLARE_API_TOKEN='${deployToken}' \\`,
+      `CLOUDFLARE_ACCOUNT_ID='${environment.id}' \\`,
       "CLOUDFLARE_API_BASE_URL=https://celld.dev/client/v4 \\",
-      "wrangler deploy",
+      "npx wrangler@4 deploy",
     ].join("\n");
     const nodes = fleet.nodes.filter((node) => node.environmentId === environment.id);
     const nodeList = nodes.length

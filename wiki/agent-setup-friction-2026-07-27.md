@@ -59,8 +59,8 @@ The rest of the friction was smaller but still launch-path material:
 | boundary | outside symptom | class-level response |
 | --- | --- | --- |
 | stable release lag | docs said `celld token`; installed binary had no such command and still showed the Rustls panic | control panel provides complete exports for old binaries; release gate must move the fixed runtime to stable |
-| multiple environments | plain `celld` said it could not choose a deployment | name `--script NAME`; future guidance should make the selected deployment explicit |
-| Wrangler account selection | copied deploy command asked for `account_id` | put the environment's account ID in the generated config/command |
+| multiple environments | plain `celld` said it could not choose a deployment | the error now lists valid scripts and a complete example |
+| Wrangler account selection | copied deploy command asked for `account_id` | the copied command now includes that environment's account ID |
 | exe.dev proxy defaults | healthy private listener was not a public URL | docs now name `share port` and `share set-public` before the public check |
 | `ssh exe.dev new` flags | unquoted remote arguments were parsed incorrectly | quote the complete remote command when it has flags |
 | process durability | an SSH-started process was not a service | use an enabled service for the final public runtime |
