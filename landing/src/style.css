@@ -71,34 +71,6 @@ a {
   mask: url(/cells-mark.svg) center/contain no-repeat;
 }
 
-/* ---- top status bar --------------------------------------------- */
-.bar {
-  border-bottom: 1px solid var(--line);
-  font-family: ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
-  font-size: 12px;
-  letter-spacing: .04em;
-  color: var(--ink-faint);
-  background: var(--panel);
-}
-.bar .wrap {
-  display: flex;
-  justify-content: flex-end;
-  align-items: center;
-  height: 38px;
-  gap: 16px;
-}
-.bar b {
-  color: var(--ink);
-  font-weight: 600;
-}
-.bar-right {
-  display: flex;
-  gap: 16px;
-  align-items: center;
-}
-.bar-right a {
-  text-decoration: none;
-}
 /* ---- nameplate hero --------------------------------------------- */
 /* no rule under the hero — "Cheaper" should read as the note on the figure
    above it, not as the start of an unrelated section. */
@@ -134,9 +106,24 @@ a {
   gap: 28px 48px;
   margin-top: 52px;
 }
-.hero-claims .points {
+.hero-copy {
   flex: 1 1 320px;
+}
+.hero-claims .points {
   margin: 0;
+}
+.hero-docs {
+  display: inline-block;
+  margin-top: 18px;
+  color: var(--ink-soft);
+  font-size: 14px;
+  font-weight: 650;
+  text-decoration: none;
+  border-bottom: 1px solid var(--line);
+}
+.hero-docs:hover {
+  color: var(--ink);
+  border-color: var(--ink);
 }
 .hero-actions {
   flex: 0 0 auto;

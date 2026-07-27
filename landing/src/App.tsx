@@ -1015,14 +1015,6 @@ function SpecSheet() {
 export default function App() {
   return (
     <>
-      <div className="bar">
-        <div className="wrap">
-          <span className="mono bar-right">
-            <a href={DOCS}>DOCS</a>
-          </span>
-        </div>
-      </div>
-
       <header className="plate">
         <div className="wrap">
           <div className="hero-head">
@@ -1035,9 +1027,12 @@ export default function App() {
             </h2>
           </div>
           <div className="hero-claims">
-            <ul className="points">
-              {points.map((p, i) => <li key={i}>{p}</li>)}
-            </ul>
+            <div className="hero-copy">
+              <ul className="points">
+                {points.map((p, i) => <li key={i}>{p}</li>)}
+              </ul>
+              <a className="hero-docs" href={DOCS}>Read the docs →</a>
+            </div>
             <div className="hero-actions">
               <QuickStart />
             </div>
