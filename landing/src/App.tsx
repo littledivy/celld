@@ -450,6 +450,7 @@ const SPEC = {
   wakerTickSecs: 60, //   alarm waker cadence: 1 O(due) LIST/fleet + 1 GET/node
   managedPerCellMo: 0.01, // $10 per 1,000 resident cell-months, prorated
   managedSavingsShare: 0.1, // never capture more than 10% of DO savings
+  managedFleetShare: 0.25, // never exceed 25% of self-hosted fleet cost
 };
 const cellsPerBox = Math.floor(
   SPEC.boxRamGB * 1024 * SPEC.usableFrac / SPEC.rssMB,
@@ -483,8 +484,9 @@ const managedFee = (n: number) =>
   Math.min(
     n * SPEC.managedPerCellMo,
     Math.max(0, DOc(n) - CEc(n)) * SPEC.managedSavingsShare,
+    CEc(n) * SPEC.managedFleetShare,
   );
-const CEm = (n: number) => boxCost(n) + managedFee(n); // Cells + managed setup
+const CEm = (n: number) => boxCost(n) + managedFee(n); // Cells + optional control plane
 const poly = (pts: [number, number][]) =>
   pts.map(([n, c]) => `${clx(n).toFixed(1)},${cly(c).toFixed(1)}`).join(" ");
 const commas = (x: number) =>
@@ -542,7 +544,7 @@ function CostChart() {
         <svg
           viewBox={`0 0 ${CH.VBW} ${CH.VBH}`}
           role="img"
-          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects, self-hosted Cells, and Cells with managed setup. Durable Objects is cheaper for a handful of resident cells on its free tier; past that both Cells paths are far cheaper and the gap widens with scale."
+          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects, self-hosted Cells, and Cells with the optional control plane. Durable Objects is cheaper for a handful of resident cells on its free tier; past that both Cells paths are far cheaper and the gap widens with scale."
         >
           <defs>
             <clipPath id="plot">
@@ -651,8 +653,9 @@ function CostChart() {
             const ratio = Math.round(doC / ceC) + "×";
             const t = `${commas(n)} resident cells — DO ${
               money(doC)
-            }/mo · Cells ${money(ceC)}/mo · managed ${money(managedC)}/mo`;
-            const inv = cellsInvFor(n);
+            }/mo · Cells ${money(ceC)}/mo · optional control plane ${
+              money(managedC)
+            }/mo`;
             const doInv = ([
               [
                 `128 MB × wall-clock × ${commas(n)} − included`,
@@ -662,7 +665,7 @@ function CostChart() {
             ] as [string, number][])
               .sort((a, b) => b[1] - a[1])
               .map(([label, usd]) => `${label}|${moneyFine(usd)}`).join(";");
-            return [
+            return (
               <circle
                 key={`do${n}`}
                 cx={clx(n)}
@@ -677,23 +680,8 @@ function CostChart() {
                 data-inv={doInv}
               >
                 <title>{t}</title>
-              </circle>,
-              <circle
-                key={`ce${n}`}
-                cx={clx(n)}
-                cy={cly(ceC)}
-                r={4}
-                className="dot-cells"
-                data-fleet={commas(n)}
-                data-do={money(doC)}
-                data-cells={moneyFine(ceC)}
-                data-managed={moneyFine(managedC)}
-                data-ratio={ratio}
-                data-inv={inv}
-              >
-                <title>{t}</title>
-              </circle>,
-            ];
+              </circle>
+            );
           })}
           {DOTS.filter((n) => managedFee(n) > 0).map((n) => (
             <circle
@@ -706,42 +694,21 @@ function CostChart() {
               data-do={money(DOc(n))}
               data-cells={moneyFine(CEm(n))}
               data-ratio={Math.round(DOc(n) / CEm(n)) + "×"}
-              data-side="cells + managed setup"
+              data-side="cells + optional control plane"
               data-inv={([
-                ["managed setup", managedFee(n)],
+                ["optional control plane", managedFee(n)],
                 ["self-hosted fleet", CEc(n)],
               ] as [string, number][])
                 .sort((a, b) => b[1] - a[1])
                 .map(([label, usd]) => `${label}|${moneyFine(usd)}`).join(";")}
             >
               <title>
-                {`${commas(n)} resident cells with managed setup — ${
+                {`${commas(n)} resident cells with the optional control plane — ${
                   money(CEm(n))
                 }/mo`}
               </title>
             </circle>
           ))}
-          {
-            /* break-even: the lines overlap here, so one dot — cells side,
-              so the click shows the full cost inventory at the crossover */
-          }
-          <circle
-            cx={clx(crossN)}
-            cy={cly(CEc(crossN))}
-            r={4}
-            className="dot-cells"
-            data-fleet={`≈${Math.round(crossN)}`}
-            data-do={moneyFine(DOc(crossN))}
-            data-cells={moneyFine(CEc(crossN))}
-            data-save="break-even"
-            data-inv={cellsInvFor(crossN)}
-          >
-            <title>
-              {`break-even ≈${Math.round(crossN)} resident cells — both ${
-                moneyFine(CEc(crossN))
-              }/mo`}
-            </title>
-          </circle>
           {/* where the paid plan's included duration runs out */}
           <circle
             cx={clx(SPEC.doFreeCellMo)}
@@ -758,22 +725,6 @@ function CostChart() {
           >
             <title>
               {`${SPEC.doFreeCellMo} resident cells — DO's included duration runs out`}
-            </title>
-          </circle>
-          {/* the self-hosted floor: one box, no matter how small the fleet */}
-          <circle
-            cx={clx(0.1)}
-            cy={cly(CEc(0.1))}
-            r={4}
-            className="dot-cells"
-            data-fleet="0.1"
-            data-do={moneyFine(DOc(0.1))}
-            data-cells={moneyFine(CEc(0.1))}
-            data-save="self-hosted floor: one box minimum"
-            data-inv={cellsInvFor(0.1)}
-          >
-            <title>
-              0.1 resident cells — the self-hosted floor: one box minimum
             </title>
           </circle>
           {/* the modelling assumption, stated where it matters */}
@@ -842,7 +793,7 @@ function CostChart() {
           <i className="cells" />Cells (self-hosted)
         </span>
         <span>
-          <i className="managed" />Cells + managed setup
+          <i className="managed" />Cells + optional control plane
         </span>
       </div>
       <p className="dfoot">
@@ -850,11 +801,12 @@ function CostChart() {
         $4.15 per resident cell-month (128 MB × wall-clock); its free plan
         covers toy scale at $0 (left data point). Cells: 8 GB boxes plus bucket
         coordination — conservative, since bigger machines are cheaper per GB.
-        The dashed line adds managed setup at $0.01 per resident cell-month,
-        beginning only when Cells is cheaper than DO and capped at 10% of the
-        savings. Per-write request costs vary by workload and aren't shown.
-        Idle cells hibernate to ~bytes; the comparison is resident cells, where
-        DO meters and self-hosting doesn't. Click any dot for its itemized bill.
+        The dashed line adds the optional control plane at $0.01 per resident
+        cell-month, beginning only when Cells is cheaper than DO. It is capped
+        at the lower of 10% of the savings or 25% of self-hosted fleet cost.
+        Per-write request costs vary by workload and aren't shown. Idle cells
+        hibernate to ~bytes; the comparison is resident cells, where DO meters
+        and self-hosting doesn't. Click any dot for its itemized bill.
       </p>
     </div>
   );
@@ -1211,7 +1163,7 @@ export default function App() {
       <aside className="managed-teaser" aria-labelledby="managed-title">
         <div className="wrap">
           <div className="managed-copy">
-            <span className="mono">OPTIONAL MANAGED SETUP</span>
+            <span className="mono">OPTIONAL CONTROL PLANE</span>
             <h2 id="managed-title">Keep the runtime. Skip the plumbing.</h2>
             <p>
               celld.dev adds browser enrollment, Wrangler deploys, fleet
@@ -1219,7 +1171,7 @@ export default function App() {
               MIT engine.
             </p>
           </div>
-          <a className="btn" href={CONTROL}>Use managed setup →</a>
+          <a className="btn" href={CONTROL}>Use the control plane →</a>
         </div>
       </aside>
 

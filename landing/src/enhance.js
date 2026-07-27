@@ -54,10 +54,10 @@ if (chart) {
     tip.innerHTML = `<div class="h">${d.fleet} resident cells</div>` +
       `<div class="r">Durable Objects <b>${d.do}/mo</b></div>` +
       `<div class="r">${
-        d.side ? "Cells + managed setup" : "Cells"
+        d.side ? "Cells + optional control plane" : "Cells"
       } <b>${d.cells}/mo</b></div>` +
       (d.managed && d.managed !== d.cells
-        ? `<div class="r">Cells + managed setup <b>${d.managed}/mo</b></div>`
+        ? `<div class="r">Cells + optional control plane <b>${d.managed}/mo</b></div>`
         : "") +
       (inv
         ? `<div class="inv">${
