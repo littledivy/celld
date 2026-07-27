@@ -28,6 +28,9 @@ Deno.test("public quickstart names every current deployment boundary", () => {
   assert.match(page, /assets\.directory/);
   assert.match(page, /Each\s+machine has its own installation and needs its own approval/);
   assert.match(page, /0\.0\.0\.0:8000/);
+  assert.match(page, /share port YOUR-VM 8000/);
+  assert.match(page, /share set-public YOUR-VM/);
+  assert.match(page, /older preview binary/);
   assert.doesNotMatch(page, /github\.com\/denoland\/cells/);
 });
 

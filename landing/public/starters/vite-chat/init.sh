@@ -29,4 +29,7 @@ printf '%s\n' \
   "Deploy after enrolling celld:" \
   "  celld token" \
   "  # run the two export commands it prints" \
-  "  npm run deploy"
+  "  npm run deploy" \
+  "" \
+  "Older preview binary without 'celld token'?" \
+  "  Copy the same exports from https://celld.dev/control?view=deployments"

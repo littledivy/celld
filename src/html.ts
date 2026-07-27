@@ -35,7 +35,9 @@ export function docsPage(): string {
           <li><strong>Enroll</strong><span>Start celld and approve the one-time link it prints. Each
             machine has its own installation and needs its own approval today.</span></li>
           <li><strong>Authorize</strong><span>Run <code>celld token</code>. It prints the two Wrangler
-            environment exports and the exact deploy command.</span></li>
+            environment exports and the exact deploy command. If an older preview binary does not
+            have that command, copy the same exports from the Deployments section of
+            <a href="/control">the control panel</a>.</span></li>
           <li><strong>Deploy</strong><span>From a Worker project, export those values and run
             <code>npx wrangler@4 deploy</code>.</span></li>
         </ol>
@@ -47,8 +49,8 @@ celld token
 npx wrangler@4 deploy</code>
         </div>
         <p class="hint">Wrangler 4 requires Node.js 20.18 or newer. The URL Wrangler prints is a
-          compatibility placeholder; celld prints the actual listener URL when the node reloads
-          the deployment.</p>
+          compatibility placeholder. celld reloads itself after applying the deployment; the
+          public URL is the exe.dev VM URL configured below.</p>
       </section>
       <section>
         <p class="eyebrow">VITE CHAT STARTER</p>
@@ -84,12 +86,17 @@ npm run worker:dev</code>
         <div class="terminal command-lines">
           <div><span></span><span></span><span></span></div>
           <code>ssh exe.dev new
-ssh -o StrictHostKeyChecking=accept-new YOUR-VM.exe.xyz
-celld --listen 0.0.0.0:8000 --advertise 127.0.0.1:8000</code>
+ssh -o StrictHostKeyChecking=accept-new YOUR-VM.exe.xyz \
+  '$HOME/.local/bin/celld --listen 0.0.0.0:8000 --advertise 127.0.0.1:8000'
+ssh exe.dev share port YOUR-VM 8000
+ssh exe.dev share set-public YOUR-VM
+curl -fsS https://YOUR-VM.exe.xyz</code>
         </div>
-        <p class="hint">That loopback advertisement is for a single-node preview. A multi-node
-          fleet must advertise an address every peer can reach; exe.dev's public application
-          proxy is not a private peer network.</p>
+        <p class="hint">Run celld in a terminal and leave it running while you approve enrollment
+          and deploy. The two <code>share</code> commands select port 8000 and remove exe.dev's
+          default login wall. That loopback advertisement is for a single-node preview. A
+          multi-node fleet must advertise an address every peer can reach; exe.dev's public
+          application proxy is not a private peer network.</p>
       </section>
       <section>
         <p class="eyebrow">SOURCE STATUS</p>

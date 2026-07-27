@@ -23,6 +23,7 @@ Deno.test("Vite chat starter is complete and avoids the unsupported assets proto
   for (const path of expected.slice(1)) {
     assert.match(initializer, new RegExp(path.replace(".", "\\.")));
   }
+  assert.match(initializer, /control\?view=deployments/);
 
   const packageJson = JSON.parse(source.get("package.json")!);
   assert.equal(packageJson.scripts.build, "tsc && vite build");

@@ -16,6 +16,43 @@ use tracing::{info, warn};
 const DEFAULT_CONTROL_URL: &str = "https://celld.dev";
 const DEFAULT_ENVIRONMENT: &str = "prod";
 
+fn restart_on_deployment_enabled() -> bool {
+    !std::env::var("CELLD_CLOUD_RESTART_ON_DEPLOY")
+        .is_ok_and(|value| value.eq_ignore_ascii_case("off"))
+}
+
+#[cfg(unix)]
+fn restart_for_deployment() -> ! {
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    let executable = match std::env::current_exe() {
+        Ok(executable) => executable,
+        Err(error) => {
+            warn!(
+                event = "control_plane_restart_exec_failed",
+                %error,
+                "could not locate celld for deployment reload; exiting for an external supervisor"
+            );
+            std::process::exit(75);
+        }
+    };
+    let error = Command::new(executable)
+        .args(std::env::args_os().skip(1))
+        .exec();
+    warn!(
+        event = "control_plane_restart_exec_failed",
+        %error,
+        "could not re-exec celld for deployment reload; exiting for an external supervisor"
+    );
+    std::process::exit(75);
+}
+
+#[cfg(not(unix))]
+fn restart_for_deployment() -> ! {
+    std::process::exit(75);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ManagedRuntimeState {
     Connected,
@@ -381,7 +418,7 @@ fn render_deploy_token(token: &str, api_base_url: &str, shell_only: bool) -> Str
     // Say what to do next, not merely what happened.
     format!(
         "Deploy token for this fleet:\n\n  {token}\n\n\
-         Deploy your app with:\n\n{exports}wrangler deploy\n"
+         Deploy your app with:\n\n{exports}npx wrangler@4 deploy\n"
     )
 }
 
@@ -806,8 +843,9 @@ async fn presence_session(
                                 .build()?;
                             if poll_and_apply(&client, config, s3, bucket).await?.is_some()
                                 && runtime_ready.load(Ordering::SeqCst)
+                                && restart_on_deployment_enabled()
                             {
-                                std::process::exit(75);
+                                restart_for_deployment();
                             }
                         }
                     }
@@ -889,8 +927,7 @@ pub fn start_deploy_agent(s3: S3Client, bucket: String, runtime_ready: Arc<Atomi
                     }
                     consecutive_failures = 0;
                     if runtime_ready.load(Ordering::SeqCst)
-                        && !std::env::var("CELLD_CLOUD_RESTART_ON_DEPLOY")
-                            .is_ok_and(|value| value.eq_ignore_ascii_case("off"))
+                        && restart_on_deployment_enabled()
                     {
                         info!(
                             event = "control_plane_restart_for_deploy",
@@ -898,7 +935,7 @@ pub fn start_deploy_agent(s3: S3Client, bucket: String, runtime_ready: Arc<Atomi
                             script_name = %applied.script_name,
                             "deployment applied; restarting celld to load it"
                         );
-                        std::process::exit(75);
+                        restart_for_deployment();
                     }
                 }
                 Ok(None) => {
@@ -1443,7 +1480,9 @@ async fn wait_for_approval(
             "celld connected to the Managed Control Plane"
         );
         println!(
-            "Connected to the Managed Control Plane ({})",
+            "Connected to the Managed Control Plane ({}).\n\
+             Keep celld running. In your app directory, run `celld token`, apply the \
+             exports it prints, then run `npx wrangler@4 deploy`.",
             config.environment
         );
         return Ok(());

@@ -80,10 +80,17 @@ async function route(
   }
 
   if (
-    request.method === "GET" &&
+    (request.method === "GET" || request.method === "HEAD") &&
     (url.pathname === "/docs" || url.pathname === "/quickstart")
   ) {
-    return html(docsPage());
+    const response = html(docsPage());
+    return request.method === "HEAD"
+      ? new Response(null, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      })
+      : response;
   }
 
   if (request.method === "GET" && url.pathname === "/auth/google") {
