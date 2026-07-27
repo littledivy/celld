@@ -548,9 +548,9 @@ Deno.test("approved re-enrollment rotates a disclose-once managed credential", a
     assert.deepEqual(await movedPoll.json(), {
       status: "reconnect_required",
       error: "installation_environment_mismatch",
-      message: "This installation is already enrolled in another environment. " +
-        "Retry with that environment, or revoke the installation in the control panel " +
-        "before enrolling it elsewhere.",
+      message: 'This installation is already enrolled in environment "prod". ' +
+        "Retry with `celld connect --env prod --force`, or revoke the installation " +
+        "in the control panel before enrolling it elsewhere.",
     });
     assert.deepEqual(calls.map((call) => call.path), ["/rotate", "/finalize"]);
   } finally {

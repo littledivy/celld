@@ -37,6 +37,7 @@ interface CredentialRow {
 
 interface InstallationCredentialRow extends CredentialRow {
   storage_origin: "managed_r2" | "byo";
+  environment_slug: string;
 }
 
 interface RotatedTokenPayload {
@@ -252,9 +253,9 @@ export async function reconnectManagedInstallation(
   if (row.environment_id !== environmentId) {
     throw new ManagedInstallationReconnectError(
       "installation_environment_mismatch",
-      "This installation is already enrolled in another environment. " +
-        "Retry with that environment, or revoke the installation in the control panel " +
-        "before enrolling it elsewhere.",
+      `This installation is already enrolled in environment "${row.environment_slug}". ` +
+        `Retry with \`celld connect --env ${row.environment_slug} --force\`, or revoke the ` +
+        "installation in the control panel before enrolling it elsewhere.",
     );
   }
   if (row.credential_status === "revoked") {
@@ -716,9 +717,11 @@ function credentialForUser(
             instances.pending_token_hash, instances.rotation_operation_id,
             instances.rotation_started_at, instances.rotation_delivered_at,
             instances.rotation_cleanup_started_at,
-            instances.last_credential_handoff_id, fleets.storage_origin
+            instances.last_credential_handoff_id, fleets.storage_origin,
+            environments.slug AS environment_slug
        FROM instances
        JOIN fleets ON fleets.id = instances.fleet_id
+       JOIN environments ON environments.id = instances.environment_id
       WHERE instances.id = ? AND fleets.owner_user_id = ?`,
   ).bind(installationId, userId).first<InstallationCredentialRow>();
 }
@@ -734,9 +737,11 @@ function credentialById(
             instances.pending_token_hash, instances.rotation_operation_id,
             instances.rotation_started_at, instances.rotation_delivered_at,
             instances.rotation_cleanup_started_at,
-            instances.last_credential_handoff_id, fleets.storage_origin
+            instances.last_credential_handoff_id, fleets.storage_origin,
+            environments.slug AS environment_slug
        FROM instances
        JOIN fleets ON fleets.id = instances.fleet_id
+       JOIN environments ON environments.id = instances.environment_id
       WHERE instances.id = ?`,
   ).bind(installationId).first<InstallationCredentialRow>();
 }
