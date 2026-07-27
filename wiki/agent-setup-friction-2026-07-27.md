@@ -9,8 +9,11 @@ target UX ry stated:
 > an auth.
 
 **Outcome: both nodes did enrol and serve — after a human clicked two
-links — but every start panics, one node died on a bad credential, and
-`celld diagnose` said everything was fine while it was broken.** A real
+links — but every start panicked, and one node died on a credential it
+had just been issued.** Two of the three bugs turned out to be
+misdiagnosed from the outside: the panic was already fixed in source and
+merely unreleased, and `diagnose` was telling the truth. Corrections are
+inline below, and they are the most useful part of this document. A real
 chat app with Durable Objects and SQLite was also deployed by hand
 standalone and survived a restart. None of the blockers is exotic; all
 would stop any agent, and several would stop a human too.
@@ -139,26 +142,43 @@ before giving up, name the actual remedy in the error, or make
 `credentials refresh` handle the revoked state rather than only a pending
 rotation.
 
-### `celld diagnose` said everything was fine
+### `celld diagnose` was RIGHT — I was wrong about this one
 
-Run on the node that had just exited with the credential error above:
+**Corrected 2026-07-27, after reading the source.** I originally filed
+this as diagnose contradicting reality, because it printed
 
 ```
-ok listen 127.0.0.1:8080
-ok advertise 127.0.0.1:8080 (same host only; direct reachability is not inferred)
 ok bucket s3://cells-a4652edd37574a00982ae6b6e02836ac
-skip peer (pass --peer NODE_ID to run a signed direct probe)
 ```
 
-**`ok bucket` on the exact bucket whose credential had just been
-rejected.** The one command whose job is to tell you what is wrong
-contradicted the failure. It is evidently checking reachability or
-configuration rather than performing an authenticated operation. Diagnose
-should do a real signed round trip, and it is the natural place to print
-the next step.
+on the node that had just exited with a rejected credential for that
+exact bucket. That conclusion was wrong, and the correction matters more
+than the original claim.
+
+`validate_bucket` (`main.rs:1303`) performs a real authenticated
+`HeadBucket` and specifically detects 401/403. It does not check
+configuration or reachability — it checks the credential. So `ok bucket`
+was truthful: **by the time diagnose ran, the credential had become valid
+on its own**, with no action from me.
+
+Which identifies the actual defect, and it is a better one: **a credential
+the control plane has just issued is not usable immediately**, and celld
+gave up on the first rejection. The provider needs a moment to propagate a
+newly created token. That is why a plain restart "fixed" it — the restart
+was just a second attempt after enough delay.
+
+Fixed by retrying a rejection briefly (five attempts with increasing
+backoff) before believing it, and by not reporting `credential_revoked`
+to the control plane on the intermediate attempts.
 
 Credit where due: the `advertise` line is honest about not inferring
 reachability, which is exactly the caveat Blocker 2 is about.
+
+**Lesson for this log:** two of my three "bugs" here were misdiagnosed
+from the outside — this one, and the rustls panic, which was already
+fixed in source and merely unreleased. An outside-in friction report is
+excellent at finding *where users get stuck* and unreliable at saying
+*why*. Both halves are needed.
 
 ### Messages that stop short of the next step
 
@@ -251,8 +271,11 @@ restart**.
 For *"set me up a vite project with real time chat rooms and deploy it to
 celld.dev and exe.dev"* to work, in priority order:
 
-0. **Fix the rustls panic.** Every managed start shows the user a raw Rust
-   panic. One line, and it is the first thing anyone will see.
+0. **Promote a release.** The rustls panic and the unhelpful startup
+   output were both fixed on 2026-07-25 by `9d7e6cf` ("install a TLS
+   provider; make startup output humane"). `edge` has them and is clean;
+   `stable` — what `install.sh` gives every new user — was 52 commits
+   behind and still panicked. The top fix here was never code.
 1. **Enrolment token.** Hard blocker, and the only one that needs a
    product decision rather than a small code change.
 2. **Hostname in `--advertise`.** Hard blocker for any multi-node fleet

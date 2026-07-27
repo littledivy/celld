@@ -1301,6 +1301,31 @@ async fn s3(
 }
 
 async fn validate_bucket(c: &Client, bucket: &str, managed: bool) -> anyhow::Result<()> {
+    // A credential the control plane has just issued is not always usable on
+    // the first call — the provider needs a moment to propagate it. Failing
+    // immediately turned a normal first enrolment into a fatal
+    // "credential rejected" exit that a plain restart then cleared, which is
+    // a miserable first five minutes (wiki/agent-setup-friction-2026-07-27.md).
+    // Retry a rejection briefly before believing it.
+    const RETRIES: u32 = 5;
+    for attempt in 1..=RETRIES {
+        match validate_bucket_once(c, bucket, managed && attempt == RETRIES).await {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt == RETRIES => return Err(error),
+            Err(_) => {
+                info!(bucket, attempt, "storage credential not accepted yet; retrying");
+                tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+            }
+        }
+    }
+    unreachable!("loop returns on the final attempt")
+}
+
+/// One `HeadBucket`. `report` gates the control-plane state report so the
+/// intermediate retries do not announce a revoked credential that is merely
+/// slow to propagate.
+async fn validate_bucket_once(c: &Client, bucket: &str, report: bool) -> anyhow::Result<()> {
+    let managed = report;
     match c.head_bucket().bucket(bucket).send().await {
         Ok(_) => Ok(()),
         Err(SdkError::ServiceError(error))

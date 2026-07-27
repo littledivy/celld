@@ -4819,3 +4819,45 @@
   sentence from being self-serving, and for an agent-driven flow that
   sentence is the difference between continuing and stopping to ask a
   human.
+- 2026-07-27 (Fixing the setup friction; two of my three "bugs" were
+  misdiagnosed) Worked the list from agent-setup-friction-2026-07-27.md.
+  THE HEADLINE IS A PROCESS ONE: the rustls panic and the poor startup
+  output were BOTH already fixed on 2026-07-25 by 9d7e6cf ("install a TLS
+  provider; make startup output humane"). main() has called
+  rustls::crypto::aws_lc_rs::default_provider().install_default() since
+  then, with a comment naming the exact panic. The `edge` channel
+  (4ade6c76) has it and runs clean with zero panics and much better
+  output ("serving hello@ce000b26db4151cf — http://127.0.0.1:8080/").
+  `stable` — what install.sh gives every new user by default — pointed at
+  1297ff07, 52 commits behind, and still panicked. So the top item on my
+  own priority list was never code: PROMOTE A RELEASE. Worth a standing
+  rule that stable should not lag main by weeks when the delta contains
+  startup-crash fixes.
+  SECOND CORRECTION, and the more embarrassing one: I filed "celld
+  diagnose says ok on a broken credential" as a bug. It is not.
+  validate_bucket (main.rs:1303) does a real authenticated HeadBucket and
+  detects 401/403 — it checks the credential, not config. `ok bucket` was
+  TRUTHFUL: by the time diagnose ran the credential had become valid on
+  its own. The actual defect is better: a credential the control plane
+  has JUST issued is not usable immediately (provider propagation), and
+  celld gave up on the first rejection — which is why a plain restart
+  "fixed" it, the restart being merely a second attempt. Fixed by
+  retrying a rejection five times with increasing backoff before
+  believing it, and not reporting credential_revoked to the CP on the
+  intermediate attempts.
+  Lesson recorded in the friction doc: an outside-in report is excellent
+  at finding WHERE users get stuck and unreliable at saying WHY. Both
+  halves are needed, and I should have read the source before filing.
+  SHIPPED THIS SESSION: --advertise now accepts HOST:PORT as well as
+  IP:PORT (756c872) — requiring a literal IP made celld unusable wherever
+  nodes have a stable name and no stable IP, which is most container and
+  PaaS environments, and on exe.dev meant there was NO correct value;
+  diagnose reports a name as "resolved by each peer" rather than guessing
+  a scope it cannot know. Managed-path errors now name their remedy
+  (731a2cd): a rejected credential says to restart rather than "operator
+  action required", and an expired activation link now says so on stdout
+  and tells you to restart, instead of being an error only the spawned
+  path logged while the process sat there printing a dead URL.
+  STILL OPEN: headless enrolment (no --token; N nodes still need N
+  browser clicks — the one item needing a product decision), the console
+  enrol button's missing spinner, and nothing that scaffolds a project.
