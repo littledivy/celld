@@ -5067,3 +5067,26 @@
   installation's environment ID as `account_id`, and `celld token` exports it
   as `CLOUDFLARE_ACCOUNT_ID`. The command is now complete in both human and
   agent-only paths.
+- 2026-07-27 (The signed agent launch path is release-ready on edge)
+  `106c590` passed public CI and exact private release gate
+  [30250538227](https://github.com/denoland/celld.dev/actions/runs/30250538227):
+  the hidden corpus, pinned real Litestream, 40k-seed simulation, real MinIO
+  alarm wake/restart, and signed x86/ARM Linux/macOS artifacts all passed
+  before immutable publication advanced edge. An earlier attempt
+  [30249474362](https://github.com/denoland/celld.dev/actions/runs/30249474362)
+  lost its managed-online process before a counter read. The unchanged commit
+  passed that process matrix three consecutive times locally, passed the full
+  release environment locally, and passed the complete rerun; no speculative
+  runtime change was made.
+  The public edge installer selected exact `106c590` bytes on the enrolled
+  `chat-coldstart-r3.exe.xyz` VM. Its signed `celld token --format shell`
+  printed exactly `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, and
+  `CLOUDFLARE_API_BASE_URL`. A real Wrangler 4.114 deploy was claimed by that
+  installation, wrote version `cc51d89c414c45bf`, and caused celld to re-exec
+  in place: PID 776 before and after, HTTP 200 after reload, and the new
+  `x-celld-edge-proof: 106c590` response header. Finally, two independent
+  public WSS clients at the Round-5 URL received
+  `signed-edge-1785144042887` with the same message ID
+  `04ce65d9-4b49-4179-8740-dac2e9d30523`. Stable remains on `1297ff0`;
+  promotion requires ry's explicit release decision, followed by one more
+  context-free run against the default installer.

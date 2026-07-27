@@ -173,11 +173,15 @@ independent public WSS clients received message
 `northstar-final-1785135467944` with the same durable message ID. An
 independent repeat from the supervising agent passed too.
 
-This is the first full literal sentence-to-public-URL success. It is not yet
-the default smooth path: the current fixes must pass the private release gate
-and be promoted, and the next fresh run must succeed without recovery
-intervention. Native Wrangler assets and reusable headless enrollment remain
-deliberate open product decisions rather than hidden claims of completion.
+This is the first full literal sentence-to-public-URL success. The fixes now
+pass the private release gate and are on edge as signed `106c590` bytes. The
+public edge installer, three-variable `celld token` output, real Wrangler
+deploy, same-PID re-exec, HTTP reload, and another two-client public WSS
+broadcast all passed. It is not yet the default smooth path: stable promotion
+still needs an explicit release decision, and the next fresh run must succeed
+on that default channel without recovery intervention. Native Wrangler assets
+and reusable headless enrollment remain deliberate open product decisions
+rather than hidden claims of completion.
 
 ## Continuing this work
 

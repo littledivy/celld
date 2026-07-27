@@ -28,8 +28,10 @@ is rough are worse than one honest run.
 
 ## State of the ground
 
-The hill-climb work is on `origin/main`. Public CI is green. The
-production control plane is deployed, `/docs` and `/quickstart` return
+The hill-climb release candidate is
+`106c590c297ebc23e2cb58e38f836734f78c88f7` on `origin/main`. Public CI
+is green. The production control plane is Worker version
+`607d309e-9186-421f-a172-c5841218e484`; `/docs` and `/quickstart` return
 200 to GET and HEAD, and the public starter is live.
 
 Round 5 is the first literal context-free sentence-to-public-URL success:
@@ -66,40 +68,53 @@ Implemented and pushed, all in service of the north star:
   reserve only idle cells and carry that reservation through the queued
   event; busy cells use the stateless pool. The exact Workerd process
   matrix passed three consecutive times after the fix.
-- The repaired `1e3f021` passed the entire private gate—corpus, real
-  Litestream, 40k-seed simulation, real MinIO alarm wake, and all four
-  signed platforms—and became edge. Installing those exact bytes found
-  one more agent-only gap: `celld token` omitted
-  `CLOUDFLARE_ACCOUNT_ID`. The API/CLI fix is the next push and release.
+- The repaired `1e3f021` passed the entire private gate and became edge.
+  Installing those exact bytes found one more agent-only gap:
+  `celld token` omitted `CLOUDFLARE_ACCOUNT_ID`.
+- `106c590` carries the authenticated environment ID through the agent
+  token API and prints all three Wrangler exports. Its exact private
+  [release gate](https://github.com/denoland/celld.dev/actions/runs/30250538227)
+  passed the corpus, real Litestream, 40k-seed simulation, real MinIO
+  alarm wake, and all four signed platforms, then advanced edge.
+- The public edge installer selected those exact bytes on
+  `chat-coldstart-r3.exe.xyz`. The signed binary minted all three
+  exports, served the existing managed app, claimed deployment
+  `4b606d99-2810-47bd-86a2-2639ba79d794`, and re-execed in place (PID
+  776 before and after). It loaded `cc51d89c414c45bf` and returned
+  `x-celld-edge-proof: 106c590` with HTTP 200.
+- The public Round-5 URL remained healthy, and two new WSS clients
+  received `signed-edge-1785144042887` with the same message ID
+  `04ce65d9-4b49-4179-8740-dac2e9d30523`.
 
 ## Do this first
 
-**Finish the release loop, not another example app.**
+**Get ry's stable-promotion decision, then run the default-path proof.**
 
 At this handoff the default installer is still stable
 `1297ff076472da331673b10db45f50e37163e3ac`, which predates `celld token`,
 the credential-propagation retry, the Rustls provider fix, and the
 self-reexec deploy path. Edge is
-`1e3f02128a0b305db9289d6f58a357eabbec337f`; it contains the runtime
-fixes, but its `celld token` prints only two of the three required
-exports. The source fix adds the authenticated environment ID as
-`CLOUDFLARE_ACCOUNT_ID`.
+`106c590c297ebc23e2cb58e38f836734f78c88f7`, and its signed Linux bytes
+have passed the real launch path above.
 
-Push that fix and rerun the exact-main private gate. The first gate
-[run 30244758994](https://github.com/denoland/celld.dev/actions/runs/30244758994)
-failed before building or publishing signed bytes, as intended.
+The first `106c590` gate
+[run 30249474362](https://github.com/denoland/celld.dev/actions/runs/30249474362)
+had one process die before a managed-online counter read. The exact
+process matrix passed three consecutive local runs, the complete
+pinned-real-Litestream private suite passed locally, and the unchanged
+SHA then passed the full gate. Treat that as recorded runner/process
+noise unless it recurs; do not invent a token-path code change for it.
 
-When the gate is green:
+Next:
 
-1. Install the new edge release on a clean VM through the public
-   installer and prove `celld token`, enrollment propagation retry, and
-   in-process deploy re-exec with the signed bytes.
-2. Verify the public HTTP and two-client WSS path again.
-3. Ask ry before running the explicit stable-promotion workflow. Stable
+1. Ask ry before running the explicit stable-promotion workflow. Stable
    promotion is a release decision, not implied by a push to `main`.
-4. After stable moves, start another truly fresh agent on the default
+2. After stable moves, start another truly fresh agent on the default
    installer with only the launch sentence. That is the run that can
    call the default path smooth.
+3. If the fresh agent reaches a public URL and two-client WSS again,
+   update the scorecard and call the default path proven. Otherwise,
+   fix the first newly observed stop and repeat the loop.
 
 ## Then, in order
 
