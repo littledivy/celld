@@ -1008,45 +1008,112 @@ section {
   color: var(--ink);
 }
 
-/* A quiet handoff from the complete open-source path to the optional service. */
-.managed-teaser {
-  padding: 30px 0;
-  border-bottom: 1px solid var(--line);
-  background: color-mix(in srgb,var(--panel) 55%,transparent);
+/* ---- pricing ----------------------------------------------------- */
+.tiers {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 20px;
+  margin-top: 18px;
 }
-.managed-teaser .wrap {
+.tier {
+  position: relative;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 32px;
+  flex-direction: column;
+  padding: 26px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
 }
-.managed-copy {
-  max-width: 700px;
+.tier.hi {
+  border-color: var(--acc);
 }
-.managed-copy > .mono {
-  color: var(--acc);
-  font-size: 10.5px;
+.sticker {
+  position: absolute;
+  top: -22px;
+  right: 8px;
+  width: 110px;
+  height: 110px;
+  transform: rotate(9deg);
+  filter: drop-shadow(0 2px 4px rgba(15,30,20,.25));
+}
+.sticker polygon {
+  fill: var(--acc);
+}
+.sticker text {
+  fill: var(--panel);
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 11.5px;
   font-weight: 700;
-  letter-spacing: .09em;
+  letter-spacing: .02em;
+  text-anchor: middle;
 }
-.managed-copy h2 {
-  margin: 4px 0 3px;
-  font-size: 19px;
+.tier .badge {
+  color: var(--acc);
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.tier h3 {
+  margin: 6px 0 2px;
+  color: var(--ink);
+  font-size: 22px;
   letter-spacing: -.01em;
 }
-.managed-copy p {
-  margin: 0;
-  color: var(--ink-soft);
+.tier .price {
+  margin: 14px 0 2px;
+  color: var(--ink);
+  font-family: ui-monospace,Menlo,Consolas,monospace;
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: -.02em;
+}
+.tier .price small {
+  color: var(--ink-faint);
   font-size: 14px;
+  font-weight: 500;
+  letter-spacing: 0;
 }
-.managed-teaser .btn {
-  flex: 0 0 auto;
+.price-alt {
+  margin: 2px 0 0;
+  color: var(--ink-soft);
+  font-size: 12px;
+  letter-spacing: .01em;
 }
-@media (max-width:640px) {
-  .managed-teaser .wrap {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: 18px;
+.tier .plabel {
+  margin: 0 0 16px;
+  color: var(--ink-soft);
+  font-size: 13.5px;
+}
+.tier ul {
+  display: grid;
+  gap: 9px;
+  margin: 0 0 22px;
+  padding: 0;
+  list-style: none;
+}
+.tier li {
+  position: relative;
+  padding-left: 22px;
+  color: var(--ink-soft);
+  font-size: 14.5px;
+}
+.tier li::before {
+  position: absolute;
+  left: 0;
+  color: var(--acc);
+  content: "→";
+  font-weight: 700;
+}
+.tier .btn {
+  justify-content: center;
+  margin-top: auto;
+}
+@media (max-width:720px) {
+  .tiers {
+    grid-template-columns: 1fr;
   }
 }
 

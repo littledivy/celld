@@ -48,6 +48,26 @@ function QuickStart() {
   );
 }
 
+// A deliberately cheerful reminder that the complete engine costs nothing.
+const burst = (n: number, outer: number, inner: number) =>
+  Array.from({ length: n * 2 }, (_, i) => {
+    const angle = i / (n * 2) * Math.PI * 2 - Math.PI / 2;
+    const radius = i % 2 ? inner : outer;
+    return `${
+      (50 + radius * Math.cos(angle)).toFixed(1)
+    },${(50 + radius * Math.sin(angle)).toFixed(1)}`;
+  }).join(" ");
+
+function Sticker() {
+  return (
+    <svg className="sticker" viewBox="0 0 100 100" aria-label="You're welcome">
+      <polygon points={burst(22, 50, 42)} />
+      <text x="50" y="46">YOU'RE</text>
+      <text x="50" y="60">WELCOME</text>
+    </svg>
+  );
+}
+
 // Boundary schematic. Everything on the data path — nodes dense with cells,
 // the bucket, request and response — sits inside one solid boundary marked
 // YOURS. Hand-laid twice, landscape and portrait, swapped by CSS at 640px so
@@ -480,7 +500,7 @@ const boxCost = (n: number) =>
 const CEc = (n: number) => boxCost(n); //         Cells, self-hosted
 const managedFee = (n: number) =>
   DOc(n) > CEc(n) ? n * SPEC.controlPlanePerCellMo : 0;
-const CEm = (n: number) => boxCost(n) + managedFee(n); // Cells + optional control plane
+const CEm = (n: number) => boxCost(n) + managedFee(n); // Cells + optional managed control plane
 const poly = (pts: [number, number][]) =>
   pts.map(([n, c]) => `${clx(n).toFixed(1)},${cly(c).toFixed(1)}`).join(" ");
 const commas = (x: number) =>
@@ -538,7 +558,7 @@ function CostChart() {
         <svg
           viewBox={`0 0 ${CH.VBW} ${CH.VBH}`}
           role="img"
-          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects, self-hosted Cells, and Cells with the optional control plane. Durable Objects is cheaper for a handful of resident cells on its free tier; past that both Cells paths are far cheaper and the gap widens with scale."
+          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects, self-hosted Cells, and Cells with the optional managed control plane. Durable Objects is cheaper for a handful of resident cells on its free tier; past that both Cells paths are far cheaper and the gap widens with scale."
         >
           <defs>
             <clipPath id="plot">
@@ -647,7 +667,7 @@ function CostChart() {
             const ratio = Math.round(doC / ceC) + "×";
             const t = `${commas(n)} resident cells — DO ${
               money(doC)
-            }/mo · Cells ${money(ceC)}/mo · optional control plane ${
+            }/mo · Cells ${money(ceC)}/mo · optional managed control plane ${
               money(managedC)
             }/mo`;
             const doInv = ([
@@ -688,16 +708,16 @@ function CostChart() {
               data-do={money(DOc(n))}
               data-cells={moneyFine(CEm(n))}
               data-ratio={Math.round(DOc(n) / CEm(n)) + "×"}
-              data-side="cells + optional control plane"
+              data-side="cells + optional managed control plane"
               data-inv={([
-                ["optional control plane", managedFee(n)],
+                ["optional managed control plane", managedFee(n)],
                 ["self-hosted fleet", CEc(n)],
               ] as [string, number][])
                 .sort((a, b) => b[1] - a[1])
                 .map(([label, usd]) => `${label}|${moneyFine(usd)}`).join(";")}
             >
               <title>
-                {`${commas(n)} resident cells with the optional control plane — ${
+                {`${commas(n)} resident cells with the optional managed control plane — ${
                   money(CEm(n))
                 }/mo`}
               </title>
@@ -787,7 +807,7 @@ function CostChart() {
           <i className="cells" />Cells (self-hosted)
         </span>
         <span>
-          <i className="managed" />Cells + optional control plane
+          <i className="managed" />Cells + optional managed control plane
         </span>
       </div>
       <p className="dfoot">
@@ -795,12 +815,12 @@ function CostChart() {
         $4.15 per resident cell-month (128 MB × wall-clock); its free plan
         covers toy scale at $0 (left data point). Cells: 8 GB boxes plus bucket
         coordination — conservative, since bigger machines are cheaper per GB.
-        The dashed line adds the optional control plane at $5 per 1,000 resident
-        cell-months, prorated. Billing begins only past the modeled Cells/DO
-        cost crossover. Per-write request costs vary by workload and aren't
-        shown. Idle cells hibernate to ~bytes; the comparison is resident cells,
-        where DO meters and self-hosting doesn't. Click any dot for its itemized
-        bill.
+        The dashed line adds the optional managed control plane at $5 per 1,000
+        resident cell-months, prorated. Billing begins only past the modeled
+        Cells/DO cost crossover. Per-write request costs vary by workload and
+        aren't shown. Idle cells hibernate to ~bytes; the comparison is resident
+        cells, where DO meters and self-hosting doesn't. Click any dot for its
+        itemized bill.
       </p>
     </div>
   );
@@ -931,6 +951,53 @@ const lockin = [
         participates in serving or ownership.
       </>
     ),
+  },
+];
+
+const tiers: {
+  badge: string;
+  name: string;
+  price: ReactNode;
+  priceAlt?: ReactNode;
+  label: string;
+  items: ReactNode[];
+  cta: ReactNode;
+  managed?: boolean;
+}[] = [
+  {
+    badge: "Open source",
+    name: "Engine",
+    price: <>$0<small> / forever</small></>,
+    label: "The complete runtime, self-hosted on your machines.",
+    items: [
+      <>The <span className="mono">celld</span> engine, MIT licensed</>,
+      <>Unlimited nodes and cells</>,
+      <>Serving, ownership, hibernation, alarms, and WebSockets</>,
+      <>SQLite + LTX state in your own S3-compatible bucket</>,
+      <>No celld.dev account or hosted dependency</>,
+    ],
+    cta: <a className="btn" href={DOCS}>Read the docs →</a>,
+  },
+  {
+    badge: "Optional managed",
+    name: "Control Plane",
+    price: <>$5<small> / 1,000 resident cells / mo</small></>,
+    priceAlt: <>prorated · starts past the modeled cost crossover</>,
+    label:
+      "Keep celld on your machines. Add the operational conveniences without putting celld.dev on the serving or ownership path.",
+    items: [
+      <>Browser enrollment and Wrangler deployment history</>,
+      <>Fleet visibility and credential rotation</>,
+      <>Managed bucket or bring your own storage</>,
+      <>Your machines and traffic; bucket leases stay authoritative</>,
+      <>Remove it at any time; the engine keeps running</>,
+    ],
+    cta: (
+      <a className="btn primary" href={CONTROL}>
+        Use the managed control plane
+      </a>
+    ),
+    managed: true,
   },
 ];
 
@@ -1154,20 +1221,44 @@ export default function App() {
         </div>
       </Section>
 
-      <aside className="managed-teaser" aria-labelledby="managed-title">
+      <section id="pricing">
         <div className="wrap">
-          <div className="managed-copy">
-            <span className="mono">OPTIONAL CONTROL PLANE</span>
-            <h2 id="managed-title">Keep the runtime. Skip the plumbing.</h2>
-            <p>
-              celld.dev adds browser enrollment, Wrangler deploys, fleet
-              visibility, and credential rotation. Your machines still run the
-              MIT engine.
-            </p>
+          <div className="shead">
+            <h2 className="stitle">Pricing</h2>
           </div>
-          <a className="btn" href={CONTROL}>Use the control plane →</a>
+          <p className="lead mb8">
+            The engine is free and complete. Add the managed control plane only
+            if you want celld.dev to handle the operational plumbing.
+          </p>
+          <div className="tiers">
+            {tiers.map((tier) => (
+              <div
+                className={tier.managed ? "tier hi" : "tier"}
+                key={tier.name}
+              >
+                {tier.managed ? null : <Sticker />}
+                <div className="badge">{tier.badge}</div>
+                <h3>{tier.name}</h3>
+                <div className="price">{tier.price}</div>
+                {tier.priceAlt
+                  ? <div className="price-alt mono">{tier.priceAlt}</div>
+                  : null}
+                <p className="plabel">{tier.label}</p>
+                <ul>
+                  {tier.items.map((item, i) => <li key={i}>{item}</li>)}
+                </ul>
+                {tier.cta}
+              </div>
+            ))}
+          </div>
+          <div className="note">
+            Managed control plane billing is $0 until the modeled Cells /
+            Durable Objects cost crossover, then $0.005 per resident cell-month.
+            Standalone <span className="mono">celld</span> remains the complete
+            $0 path.
+          </div>
         </div>
-      </aside>
+      </section>
 
       <footer>
         <div className="wrap">
