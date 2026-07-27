@@ -4740,3 +4740,44 @@
   rollout.percent. Consequence: the CMCP moat is thinner than "deploy
   orchestration" implies; what is genuinely hard to replicate is storage
   provisioning and credential lifecycle (provisioner/), not restarts.
+- 2026-07-27 (Agent runs celld on real VMs: two hard blockers found)
+  ry asked an agent to provision 2 exe.dev VMs, run celld on each and
+  connect them to CMCP, and to log the friction because users will drive
+  this with coding agents too. Full log:
+  agent-setup-friction-2026-07-27.md. RESULT: a single node works
+  beautifully and a real DO chat app (room per cell, messages in the
+  cell's SQLite) was deployed by hand and SURVIVED A CELLD RESTART with
+  history intact — the durability claim demonstrated on a real VM against
+  real litestream, not in simulation. Two nodes proved impossible, and
+  CMCP enrolment could not be automated at all.
+  BLOCKER 1, needs a product decision: CMCP enrolment has NO headless
+  path. `celld connect` offers only --env/--control-url/--force, so an
+  agent provisioning N nodes needs N human browser clicks. Two machines
+  also needed TWO approvals — installation-and-updates.md:20-34 presents
+  the two-node flow as one approval, but that only holds for two
+  processes on ONE machine sharing a config dir; across machines each
+  mints its own claim, so an agent following the quickstart waits forever
+  for an approval it does not know it needs. Claim expiry is also silent:
+  logged expires_in_seconds=600, then sat past it with no notice, no
+  retry, no re-mint, still printing the dead URL. Fix: an enrolment token
+  minted once and reusable for N nodes (Tailscale auth key / k8s join
+  token shape).
+  BLOCKER 2, small code change: --advertise rejects hostnames ("must be
+  an IP socket address"). On exe.dev there is NO valid value — both VMs
+  report the same private IP 10.42.0.42, public DNS points at a shared
+  edge that returns 400 on unproxied ports, the one proxied port (:8000)
+  307s to a login, and the VMs are NAT'd (egress 69.67.149.179 vs DNS
+  161.210.92.16) so hand-rolled WireGuard has no inbound path either.
+  Not exe.dev being weird: containers, k8s, Fly and most PaaS give a
+  stable NAME and an unstable IP. Fix: accept and resolve a hostname.
+  BLOCKER 3, documentation: a hand-written manifest silently loses its
+  bindings. do_classes/sqlite_classes do NOT wire env.ROOM — that comes
+  from raw_metadata.bindings[] (main.rs:596-606), which the protocol
+  crate describes merely as "retained verbatim for anything we don't yet
+  model". Fill in the documented fields and leave raw_metadata empty and
+  env.ROOM is undefined, failing at REQUEST time rather than deploy time.
+  Fix: document the required subset, or synthesise bindings from
+  do_classes when raw_metadata has none.
+  Also worth keeping: nc -z reports ports OPEN on exe.dev when nothing is
+  listening (the edge accepts TCP regardless), so port probes there are
+  meaningless.

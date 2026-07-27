@@ -142,6 +142,9 @@ historical records, never edited — with their executable harnesses in
   universes; promotion is a pointer flip.
 - [deployments](deployments.md) — wrangler as deploy client; canary by cell
   population; schema is the hard part.
+- [agent-setup-friction-2026-07-27](agent-setup-friction-2026-07-27.md) — an
+  agent provisioning two VMs and running celld: what blocked it (headless
+  enrolment, hostname advertise) and what worked.
 - [designs/deploy-without-cmcp](designs/deploy-without-cmcp.md) — research:
   how self-hosters deploy with no control plane, what the bucket contract
   already gives them, and why the tooling is punted.
