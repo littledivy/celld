@@ -9,7 +9,8 @@ name: CI
 # that belongs in the release gate, not here — a slow quick tier gets
 # ignored, and an ignored gate is the same as no gate.
 #
-# A green main push also deploys the celld-dev worker: see the deploy job.
+# A green main push can deploy the celld-dev worker once the repository's
+# explicit production-deploy gate and credentials are configured.
 
 on:
   push:
@@ -50,7 +51,14 @@ jobs:
   deploy:
     name: Deploy celld.dev
     needs: control-plane
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Production writes are opt-in. The first rollout exposed that this repo
+    # has no Cloudflare deploy token configured; running Wrangler with an empty
+    # secret made an otherwise-green main red. Enable only after adding
+    # CLOUDFLARE_API_TOKEN and setting CELLD_DEV_DEPLOY_ENABLED=true.
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      vars.CELLD_DEV_DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
