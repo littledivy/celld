@@ -246,7 +246,7 @@ function SchLandscape() {
   return (
     <svg
       className="sch-l"
-      viewBox="0 0 880 278"
+      viewBox="0 0 880 358"
       role="img"
       aria-label={SCH_ALT}
     >
@@ -254,31 +254,31 @@ function SchLandscape() {
       <rect
         className="sch-yours"
         x="14"
-        y="42"
+        y="46"
         width="852"
-        height="226"
+        height="296"
         rx="10"
       />
-      <text className="sch-lbl" x="30" y="66">YOUR INFRASTRUCTURE</text>
+      <text className="sch-lbl" x="30" y="72">YOUR INFRASTRUCTURE</text>
       <line
         className="sch-wire hot"
         x1="594"
         y1="6"
         x2="594"
-        y2="94"
+        y2="158"
         markerEnd="url(#ahg-l)"
       />
       <line
         className="sch-wire hot"
         x1="706"
-        y1="96"
+        y1="160"
         x2="706"
         y2="8"
         markerEnd="url(#ahg-l)"
       />
       <text className="sch-wlbl" x="606" y="26">requests</text>
       <text className="sch-wlbl" x="718" y="26">responses</text>
-      <SchBucket v="l" x={60} y={78} w={300} cols={32} rows={6} />
+      <SchBucket v="l" x={70} y={112} w={280} cols={30} rows={10} />
       {
         /* the stack recedes down-left, leaving the top edge clear for traffic
           and request/response lines */
@@ -286,19 +286,19 @@ function SchLandscape() {
       <SchNodes
         v="l"
         x={538}
-        y={96}
+        y={160}
         w={252}
         cols={27}
-        rows={4}
+        rows={5}
         dx={-11}
         dy={11}
       />
       <line
         className="sch-wire"
-        x1="360"
-        y1="161"
+        x1="350"
+        y1="212"
         x2="516"
-        y2="161"
+        y2="212"
         markerStart="url(#ah-l)"
         markerEnd="url(#ah-l)"
       />

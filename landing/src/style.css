@@ -655,6 +655,8 @@ section {
 }
 .sch .sch-l {
   min-width: 680px;
+  max-width: 800px;
+  margin-inline: auto;
 }
 .sch .sch-p {
   display: none;
