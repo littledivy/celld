@@ -447,10 +447,11 @@ for (const e of [0, 1, 2, 3, 4, 5]) {
 const SPEC = {
   rssMB: 4, //          MEASURED ~4 MB RSS per active cell (ry, 2026-07, still optimising)
   boxRamGB: 8, //       reference node (spec-sheet density basis)
-  usableFrac: 0.75, //  usable RAM after OS + celld base
-  boxUSD: 8, //         $/mo, 8 GB Hetzner-class box. Modelled linearly: a
-  //                    real fleet would buy bigger machines (cheaper per GB),
-  //                    so the straight line is mildly conservative for us
+  residentCellsPerNode: 500, // conservative operating cap: the measured trivial-cell
+  //                         RSS would fit far more, but churn, activation,
+  //                         application heaps, file cache, and CPU need headroom
+  boxUSD: 8, //         $/mo, one whole 8 GB Hetzner-class node. The chart adds
+  //                    nodes in steps; it does not pretend capacity is divisible.
   // DO's published tariff, entered as-is (raw/do-docs platform__pricing.md):
   // Workers Free: $0, duration capped at 13k GB-s/day ≈ 1.2 always-resident
   // cells; Workers Paid: $5/mo including 400k GB-s/mo ≈ 1.2 cells, then
@@ -482,10 +483,8 @@ const SPEC = {
   wakerTickSecs: 60, //   alarm waker cadence: 1 O(due) LIST/fleet + 1 GET/node
   controlPlanePerCellMo: 0.005, // $5 per 1,000 resident cell-months, prorated
 };
-const cellsPerBox = Math.floor(
-  SPEC.boxRamGB * 1024 * SPEC.usableFrac / SPEC.rssMB,
-);
-const ramPerCellUSD = SPEC.boxUSD / cellsPerBox;
+const cellsPerBox = SPEC.residentCellsPerNode;
+const nodeCount = (n: number) => Math.max(1, Math.ceil(n / cellsPerBox));
 
 // Per-node lease: one conditional PUT every leaseSecs (wiki: ≈ $0.43/node-mo).
 const SEC_MO = 2_592_000; // 30-day month, seconds
@@ -500,13 +499,14 @@ const wakerPerNodeUSD = SEC_MO / SPEC.wakerTickSecs / 1000 * SPEC.s3GetPer1k;
 // cell at $0 — stated in the caption; a log axis cannot draw zero.)
 const DOc = (n: number) =>
   SPEC.doPlanUSD + Math.max(0, n - SPEC.doFreeCellMo) * SPEC.doPerCellMo;
-// Cells self-hosted: boxes (≥1, linear in RAM) + the S3 costs that scale
-// with the fleet — bucket storage, the per-node lease, and the alarm-waker
-// coordination (fleet-flat LIST + per-node GET). Per-write request cost is
-// workload-driven (wiki/idle-economics.md) and deliberately excluded.
+// Cells self-hosted: whole 8 GB nodes (≥1, 500 residents each) + the S3 costs
+// that scale with the fleet — bucket storage, the per-node lease, and the
+// alarm-waker coordination (fleet-flat LIST + per-node GET). This is the base
+// cost before application traffic; workload can require more compute and bucket
+// operations.
 const boxCost = (n: number) =>
-  Math.max(SPEC.boxUSD, n * ramPerCellUSD) +
-  Math.max(1, n / cellsPerBox) * (leasePerNodeUSD + wakerPerNodeUSD) +
+  nodeCount(n) *
+    (SPEC.boxUSD + leasePerNodeUSD + wakerPerNodeUSD) +
   wakerFleetUSD +
   n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo;
 const CEc = (n: number) => boxCost(n); //         Cells, self-hosted
@@ -531,6 +531,17 @@ const sampleLine = (f: (n: number) => number): [number, number][] => {
   }
   return pts;
 };
+// Preserve every whole-node jump. Logarithmic samples alone would round the
+// 500-cell boundaries into a misleading smooth diagonal.
+const sampleNodeSteps = (f: (n: number) => number): [number, number][] => {
+  const pts = sampleLine(f);
+  for (let boundary = cellsPerBox; boundary < 100_000; boundary += cellsPerBox) {
+    pts.push([boundary, f(boundary)]);
+    const after = boundary * (1 + 1e-6);
+    pts.push([after, f(after)]);
+  }
+  return pts.sort((a, b) => a[0] - b[0]);
+};
 // On-screen angle (deg) of a cost line at n, from two nearby points — so a curve
 // label can be rotated to sit along the line it names.
 const slopeDeg = (f: (n: number) => number, n: number) => {
@@ -548,12 +559,12 @@ for (let n = 0.1; n <= 1e5; n *= 1.02) {
 }
 // the same terms boxCost() sums, itemized — rows add up to the plotted total
 const cellsInvFor = (n: number, controlPlane = 0) => {
-  const nodes = Math.max(1, n / cellsPerBox);
+  const nodes = nodeCount(n);
   const boxLabel = `${
-    commas(Math.max(1, Math.ceil(n / cellsPerBox)))
-  } × ${SPEC.boxRamGB} GB box`;
+    commas(nodes)
+  } × ${SPEC.boxRamGB} GB node`;
   return ([
-    [boxLabel, Math.max(SPEC.boxUSD, n * ramPerCellUSD)],
+    [boxLabel, nodes * SPEC.boxUSD],
     ["S3 state storage", n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo],
     ["S3 lease writes", nodes * leasePerNodeUSD],
     ["S3 alarm coordination", wakerFleetUSD + nodes * wakerPerNodeUSD],
@@ -573,7 +584,7 @@ function CostChart() {
         <svg
           viewBox={`0 0 ${CH.VBW} ${CH.VBH}`}
           role="img"
-          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects, self-hosted Cells, and Cells with the optional managed control plane. Durable Objects is cheaper for a handful of resident cells on its free tier; past that both Cells paths are far cheaper and the gap widens with scale."
+          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects, self-hosted Cells, and Cells with the optional managed control plane. Self-hosted Cells adds whole 8 GB nodes in 500-resident-cell steps. Durable Objects is cheaper for a handful of resident cells on its free tier; past that both Cells paths are far cheaper and the gap widens with scale."
         >
           <defs>
             <clipPath id="plot">
@@ -668,14 +679,14 @@ function CostChart() {
             points={poly(sampleLine(DOc))}
           />
           <polyline
-            className="c-cells"
-            clipPath="url(#plot)"
-            points={poly(sampleLine(CEc))}
-          />
-          <polyline
             className="c-managed"
             clipPath="url(#plot)"
-            points={poly(sampleLine(CEm))}
+            points={poly(sampleNodeSteps(CEm))}
+          />
+          <polyline
+            className="c-cells"
+            clipPath="url(#plot)"
+            points={poly(sampleNodeSteps(CEc))}
           />
           {DOTS.map((n) => {
             const doC = DOc(n), ceC = CEc(n), managedC = CEm(n);
@@ -826,8 +837,8 @@ function CostChart() {
           cell-month; its free plan covers toy scale.
         </li>
         <li>
-          Cells: 8 GB boxes plus bucket coordination; larger machines are
-          cheaper per GB.
+          Cells: whole $8 / 8 GB nodes, capped at 500 resident cells each;
+          capacity is added in steps.
         </li>
         <li>
           Managed control plane: $5 per 1,000 resident cell-months, prorated,
@@ -1022,25 +1033,29 @@ const tiers: {
 // only last the hello-world perf numbers — table stakes, not the pitch.
 // Each group still names its evidence class so "MEASURED" means it: density
 // slope + durability rows are from p0/RESULTS.md + P0C-FENCING.md; the fleet
-// extrapolation and hibernation target are predicted. DENSITY: RSS per active
-// cell MEASURED ~4 MB (ry, 2026-07) → ~1,500 resident cells / 8 GB box, the
-// number the cost chart also uses.
+// extrapolation and hibernation target are predicted. DENSITY: RSS per trivial
+// active cell is MEASURED ~4 MB (ry, 2026-07); the public cost model caps an
+// 8 GB node at 500 residents so the remainder is explicit operational headroom,
+// not silently sellable capacity.
 const KEYCHAR: { g: string; rows: [string, string, string][] }[] = [
   {
-    g: "Density — measured slope, extrapolated fleet",
+    g: "",
     rows: [
-      ["RAM per resident cell", String(SPEC.rssMB), "MB"],
+      ["RAM per trivial resident cell, measured", String(SPEC.rssMB), "MB"],
       [
-        `Resident cells / ${SPEC.boxRamGB} GB box`,
-        `~${cellsPerBoxLabel}`,
+        `Modeled resident cells / ${SPEC.boxRamGB} GB node`,
+        cellsPerBoxLabel,
         "cells",
       ],
+      ["Binary size of celld", String(SPEC.binaryMB), "MB"],
+      ["Dispatch floor, Rust→V8→Rust", String(SPEC.dispatchUs), "µs"],
+      ["Wake a hibernated cell", String(SPEC.wakeMs), "ms"],
     ],
   },
   {
     // §4 fencing harness: one-writer holds at 500-way (5,500 attempts, 0
     // violations); RPO 0 to 1,387 rows/s; restore 62 MB / 11 LTX objs in 1.35s.
-    g: "Measured — durability under fault injection",
+    g: "Durability under fault injection",
     rows: [
       ["Writers per cell, guaranteed", "1", ""],
       ["Committed writes lost, hard kill", "0", "rows"],
@@ -1048,21 +1063,18 @@ const KEYCHAR: { g: string; rows: [string, string, string][] }[] = [
     ],
   },
   {
-    g: "Predicted — tolerance stated",
+    g: "Predicted tolerance",
     rows: [
       ["Hibernated cells / node, disk-bound", "~10k", "cells"],
       ["Failover, lease TTL + restore", `~${SPEC.failoverS}`, "s"],
     ],
   },
   {
-    g: "Measured — hello-world cell, 2 vCPU / 8 GB",
+    g: "HTTP hello-world benchmark, 2 vCPU / 8 GB",
     rows: [
-      ["Single static binary, no deps", String(SPEC.binaryMB), "MB"],
       ["Throughput, one cell / one JS thread", commas(SPEC.rps), "req/s"],
       ["Request latency, p50", SPEC.p50ms.toFixed(2), "ms"],
       ["Request latency, p99", SPEC.p99ms.toFixed(2), "ms"],
-      ["Wake a hibernated cell", String(SPEC.wakeMs), "ms"],
-      ["Dispatch floor, Rust→V8→Rust", String(SPEC.dispatchUs), "µs"],
     ],
   },
 ];
@@ -1072,8 +1084,8 @@ function SpecSheet() {
     <div className="keychar">
       <div className="keychar-h">Key characteristics</div>
       {KEYCHAR.map((grp) => (
-        <div key={grp.g}>
-          <div className="kc-group">{grp.g}</div>
+        <div key={grp.g || "general"}>
+          {grp.g && <div className="kc-group">{grp.g}</div>}
           {grp.rows.map(([name, val, unit]) => (
             <div className="kc-row" key={name}>
               <span className="kc-name">{name}</span>

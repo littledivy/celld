@@ -5168,3 +5168,17 @@
   Orb remains an economic choice pending a quote and two shadow billing
   periods. Managed-storage pricing remains unresolved rather than inheriting
   the obsolete markup numbers.
+- 2026-07-27 (Landing density model changed from divisible RAM to whole nodes)
+  Kept the measured ~4 MB marginal RSS for a trivial resident cell, but stopped
+  turning every remaining byte into sellable fleet capacity. The public model
+  now caps an 8 GB node at 500 resident cells, leaving roughly 6 GB outside the
+  measured trivial-cell slope for base processes, churn and activation,
+  application heaps, file cache, and CPU headroom. Self-hosted cost now buys
+  `ceil(resident cells / 500)` whole $8 nodes; both Cells chart paths preserve
+  those vertical steps instead of drawing a fictional prorated-RAM diagonal.
+  Tooltips use the same integer node count. The wiki records this as a legible
+  base-cost model, not a recommendation that large fleets use only 8 GB VMs;
+  application traffic and writes may require additional compute and bucket
+  operations. The optional managed-control-plane total is now a solid muted
+  blue path beneath the green self-hosted path; the former dashed green path
+  aliased visually against the node steps.

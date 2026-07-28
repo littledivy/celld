@@ -115,6 +115,25 @@ Deno.test("landing page holds its mobile layout at phone widths", async () => {
       document.querySelector(".dchart svg").getBoundingClientRect().width
     `) as number;
       assert.ok(chartWidth <= WIDTH, `chart svg is ${chartWidth}px wide`);
+      const hasNodeStep = await page.evaluate(`
+      (() => {
+        const points = document.querySelector(".c-cells")
+          .getAttribute("points")
+          .trim()
+          .split(/\\s+/)
+          .map((pair) => pair.split(",").map(Number));
+        return points.some((point, index) => {
+          if (index === 0) return false;
+          const previous = points[index - 1];
+          return Math.abs(point[0] - previous[0]) < 0.05 &&
+            Math.abs(point[1] - previous[1]) > 1;
+        });
+      })()
+    `) as boolean;
+      assert.ok(
+        hasNodeStep,
+        "self-hosted cost line smooths over whole-node capacity jumps",
+      );
 
       // 4. …and its card is full-bleed (the gutters are reclaimed on phones).
       for (const selector of [".dchart", ".sch", ".dossier"]) {
@@ -168,6 +187,7 @@ Deno.test("landing page holds its mobile layout at phone widths", async () => {
           "S3 lease writes",
           "S3 alarm coordination",
           "optional managed control plane",
+          "200 × 8 GB node",
         ]
       ) {
         assert.ok(

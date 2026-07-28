@@ -224,9 +224,9 @@ Rollout:
 The finding that outlived every superseded unit on this page: **the product's
 pitch is that infrastructure becomes very cheap, so any
 percentage-of-infrastructure price is a fraction of a deliberately tiny
-number.** At the fleet scales below, total infra spend is $10-370/month; 3%
-of that is pocket change, and an infra-percentage business needs ~11,000
-paying production fleets for $100k MRR. This is the quantitative form of ry's
+number.** At the fleet scales below, modeled base infrastructure spend is
+$9–170/month; 3% of even the top row is pocket change and would require
+~19,600 such fleets for $100k MRR. This is the quantitative form of ry's
 "control-plane only is too thin" (2026-07-16). The published shape partially
 escapes it by metering resident time: a value unit priced against the avoided
 DO bill, not a percentage of the crushed infrastructure number. It does not
@@ -238,11 +238,19 @@ price and paid managed-storage billing remains unresolved.
 
 Assumptions: DO duration $12.50/M GB-s after 400,000 GB-s included; one
 always-resident 128 MB object burns 331,776 GB-s/month ⇒ **DO ≈ $4.15 × N −
-$5**. Self-hosted uses the cheapest sensible box mix at the conservative
-30 MB/cell basis (8 GB ≈ $8 → ~200 cells; 32 GB ≈ $27 → ~800 cells) plus a
-small bucket line. MEASURED marginal residency is ~3.32 MB/cell
-(REMEASURE-2026-07-24; landing math ~1,536 cells/8 GB box), so the infra
-column is overstated up to ~9x — the customer's saving is even larger. Fee =
+$5**. The landing chart uses one deliberately simple self-hosted shape:
+whole **$8 / 8 GB nodes**, each capped at **500 resident cells**, plus bucket
+coordination. It buys `ceil(N / 500)` nodes, so its line is a step function,
+not prorated RAM. This is not a claim that a large production fleet should
+keep buying identical small VMs. Bigger machines, workload-aware placement,
+redundancy, and volume pricing belong in a real capacity plan.
+
+The 500-cell cap is also not derived by selling every measured byte. Trivial
+resident cells measured ~3.32–4 MB marginal RSS, but 500 × 4 MB consumes only
+~2 GB of an 8 GB node. The remaining ~6 GB is explicit room for OS and base
+processes, activation and ownership churn, application heaps, file cache, and
+CPU headroom. Application traffic and writes can require still more compute
+and bucket operations; the chart is the resident fleet's base cost. Fee =
 `$0.005` per resident cell-month after the proposed two-cell-month account
 allowance.
 
@@ -251,10 +259,10 @@ allowance.
 | 1                     | $0            | ~$9               | **−$9**        | $0.00   | —                 |
 | 10                    | $36           | ~$9               | $27            | $0.04   | ~0.1%             |
 | 100                   | $410          | ~$9               | $401           | $0.49   | ~0.1%             |
-| 500                   | $2,069        | ~$26              | $2,043         | $2.49   | ~0.1%             |
-| 1,000                 | $4,142        | ~$43              | $4,099         | $4.99   | ~0.1%             |
-| 5,000                 | $20,731       | ~$210             | $20,521        | $24.99  | ~0.1%             |
-| 10,000                | $41,467       | ~$370             | $41,097         | $49.99  | ~0.1%             |
+| 500                   | $2,069        | ~$9               | $2,060         | $2.49   | ~0.1%             |
+| 1,000                 | $4,142        | ~$17              | $4,125         | $4.99   | ~0.1%             |
+| 5,000                 | $20,731       | ~$85              | $20,646        | $24.99  | ~0.1%             |
+| 10,000                | $41,467       | ~$170             | $41,297        | $49.99  | ~0.1%             |
 
 Caveats that keep this honest: DO figures are **duration only** (requests,
 rows and storage add to their side, so DO is understated), and they assume

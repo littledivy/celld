@@ -42,13 +42,16 @@ Exceeding these is a design violation, not a performance question.
 | celld base process RSS          | ~40 MB celld + ~37 MB litestream | MEASURED (REMEASURE §2, base 77 MB total)                             |
 | Usable fraction of box RAM      | 60–85 %                     | PREDICTED (remainder: OS, page cache, base processes)                      |
 | **Resident cells / 8 GB box**   | **~1,800** (trivial cells)  | derived from MEASURED marginal at 6 GB usable; app state subtracts directly (a 30 MB cell ⇒ ~190/box) |
+| **Landing cost-model cap / 8 GB node** | **500 resident cells** | CONSERVATIVE MODEL (2026-07-27): leaves ~6 GB outside the measured trivial-cell slope for churn, activation, application heaps, file cache, base processes, and CPU headroom |
 | Hibernated cells / node         | **~6,000** on 8 GB, memory-bound | MEASURED (RESULTS G0.2): litestream ~1 MB/registered db                |
 
 Density is bounded by **application state**, which the customer controls and
 which is proportional to the value they get — not by runtime overhead, which
 is pure waste (RESULTS G0.4 discussion). The measured 3.32 MB trivial-cell
-marginal makes every cost ratio in [[do-cost-crossover]] land at or above its
-published claims.
+marginal is a ceiling experiment, not a fleet-planning promise. The public
+cost chart therefore uses 500 residents per 8 GB node and buys whole nodes in
+steps. It deliberately does not monetize all RAM implied by the trivial-cell
+slope.
 
 **History.** v0 predicted resident typ 30 MB (⇒ 200/box) — measured 9× denser;
 the 30 MB figure survives only as "a cell holding ~27 MB of app data".
