@@ -786,10 +786,10 @@ function CostChart() {
           <text
             className="c-lbl-cells"
             x={clx(10000)}
-            y={cly(CEm(10000)) - 20}
+            y={cly(CEm(10000)) - 11}
             textAnchor="middle"
             transform={`rotate(${slopeDeg(CEm, 10000)} ${clx(10000)} ${
-              cly(CEm(10000)) - 20
+              cly(CEm(10000)) - 11
             })`}
           >
             CELLS
