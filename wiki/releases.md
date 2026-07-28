@@ -8,9 +8,9 @@ celld.dev `main` commits (opaque — nothing leaks through the channel
 file). The gate tests an exact commit with the hidden Workerd-derived
 corpus and deterministic simulator, builds four native runtime pairs
 (eight artifacts), and publishes them to R2. GitHub Releases are not
-required. The public-repo export — one squashed commit per release to an
-archived-name `denoland/cells`, with leak gates and human-approved pushes
-— is designed but not built: see `raw/cells-monorepo-design.md`.
+required. The public-repo export creates one synthetic root commit per release
+in `denoland/cells`, with leak gates and human-approved force pushes; see
+`raw/cells-monorepo-design.md`.
 
 ## Contract
 
@@ -23,15 +23,15 @@ archived-name `denoland/cells`, with leak gates and human-approved pushes
   commit SHA plus a newline and are updated last.
 - Stable promotion reuses the already-tested bytes. It never rebuilds.
 - The release commit pins the exact Litestream version and source SHA in
-  `cells/crates/celld/litestream-release.env`; the release identifier
+  `cells/litestream-release.env`; the release identifier
   therefore determines both executables.
 - The `cells/` tree remains independently buildable and testable; releases
   add a private compatibility gate rather than a private runtime
   dependency.
 
 History: until 2026-07-25 the gate tested a separate public
-`denoland/cells` checkout beside this repo; the monorepo import moved that
-tree to `cells/` and froze `denoland/cells`.
+`denoland/cells` checkout beside this repo. The monorepo import moved that
+tree to `cells/`; public history is now generated from the committed subtree.
 
 ## R2 layout
 

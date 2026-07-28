@@ -23,7 +23,7 @@ trip**, nothing else.
 
 ### Why the round trip costs ~65 µs/request
 
-For a local DO call the current path is (`crates/celld/src/{main,js}.rs`):
+For a local DO call the current path is (`src/{main,js}.rs`):
 
 1. axum `handle` → `WorkerJob::Fetch` over std::mpsc → **worker isolate** thread.
 2. worker runs `export default fetch(req, env)`; `env.NS.get(id).fetch()` builds
@@ -141,8 +141,8 @@ approaches the measured 64k direct-cell ceiling.
 
 ### Stage 2 — remove the remaining per-request cross-thread hop  ⟶ target ≥90k  ✅ PROTOTYPED
 
-**Implemented** behind `CELLS_INPROC` (hello/worker path only, `crates/celld/
-src/main.rs`): each worker isolate runs **its own hyper server on the shared port
+**Implemented** behind `CELLS_INPROC` (hello/worker path only, `src/main.rs`):
+each worker isolate runs **its own hyper server on the shared port
 via `SO_REUSEPORT`** (`inproc_worker` + `inproc_serve_one` on a `LocalSet`, so a
 `!Send` V8 isolate serves its own connections). A request is parsed and
 dispatched into V8 **on the same thread** — no `WorkerPool`, no `mpsc`, no

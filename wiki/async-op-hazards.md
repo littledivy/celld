@@ -1,7 +1,7 @@
 # Async-op hazards: lessons from asupersync for celld's event loop
 
 **Summary.** ry, 2026-07-23, after we built the async-op layer
-(`crates/celld/src/asyncrt.rs`, `js.rs` `run_loop`): "I'm slightly
+(`src/asyncrt.rs`, `js.rs` `run_loop`): "I'm slightly
 afraid of spawning futures randomly — maybe `tokio::spawn` is a mistake?"
 Read against
 [asupersync](https://github.com/Dicklesworthstone/asupersync) — a small
@@ -186,7 +186,7 @@ business.
 asupersync README (github.com/Dicklesworthstone/asupersync, read
 2026-07-23) — problem statement, cancellation state machine, two-phase
 send, outcome lattice, six model invariants. Mapped against
-`crates/celld/src/asyncrt.rs` and `js.rs` `run_loop` as built this
+`src/asyncrt.rs` and `js.rs` `run_loop` as built this
 session. Cross-ref [[v1-failure-modes]] class 6, [[ci]],
 [[deterministic-sim-testing]], [[worker-do-dispatch]], [[do-traps]].
 

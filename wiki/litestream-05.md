@@ -4,7 +4,7 @@
 v2. Shipped and relevant: LTX format with compaction (fast PITR + forking),
 wildcard/directory multi-DB replication from one process, read VFS. celld
 pins **v0.5.15** (git 4e3f0c0), bundled and launched under celld's own
-supervisor (`cells/crates/celld/src/replication.rs`,
+supervisor (`cells/src/replication.rs`,
 `litestream-release.env`). Caveats that matter: the native S3 lease is dead
 code — **not wired into the `replicate` daemon** as of v0.5.15
 (`NewLeaser()` is called only from its own test file, no config key exists;

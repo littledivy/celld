@@ -1,5 +1,5 @@
-//! Shared types on the bucket contract between the control plane and celld.
-//! These objects ARE the interface — nothing else is exchanged.
+//! Durable types on the bucket contract between deployment tools and celld.
+//! These objects are the interface; nothing else is exchanged.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

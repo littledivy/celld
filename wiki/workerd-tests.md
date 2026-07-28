@@ -525,8 +525,8 @@ Object — so they need a non-DO variant of the raw-V8 JS harness (the DO harnes
 activates `RuntimeStorageDO`; here we just want a module Worker and its
 `test()`).
 
-Surface Cells implements today (globals in `crates/celld/src/js.rs` plus the
-`crates/celld/prelude/*.js` modules):
+Surface Cells implements today (globals in `src/js.rs` plus the
+`prelude/*.js` modules):
 
 | Area | Cells surface | Workerd tests to port |
 | --- | --- | --- |
@@ -964,7 +964,7 @@ Workerd implements a subset of Node built-ins under `nodejs_compat`, and
 Wrangler-produced bundles import them — so these are **in scope**, not a
 non-target. Cells stubs most of the surface today.
 
-Cells state (`crates/celld/src/js.rs`):
+Cells state (`src/js.rs`):
 
 - Real: `Buffer` (the `nodejs_compat` contract), `process` shim
   (`versions.node = 20`, `argv`, `cwd`).

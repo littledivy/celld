@@ -1,6 +1,6 @@
 # The async-op layer: an event loop for the cell isolate
 
-**Summary.** Built 2026-07-23 (`crates/celld/src/asyncrt.rs`, `js.rs`).
+**Summary.** Built 2026-07-23 (`src/asyncrt.rs`, `js.rs`).
 celld's first cut drove a handler with a busy-loop —
 `while promise.state()==Pending { perform_microtask_checkpoint() }` —
 which only ever settles a *synchronous* promise chain. Any DO that

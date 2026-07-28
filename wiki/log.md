@@ -5217,3 +5217,14 @@
   the repository from organization-internal to public, set its description to
   “Self-hosted, decentralized, MIT licensed Durable Objects.”, retained
   <https://celld.dev> as its homepage, and verified unauthenticated API access.
+- 2026-07-27 (Flattened the public Cells package before freezing v0.0.1)
+  Folded the single-consumer `cells-protocol` crate into
+  `cells/src/protocol.rs` and made `cells/` one root `celld` package instead of
+  a two-member workspace. Moved the runtime source, JavaScript prelude, and
+  pinned Litestream metadata to conventional root locations; updated private
+  CI, release automation, conformance notes, and current wiki paths. Removed
+  regenerated Wrangler state from the public working tree. The flattened
+  package passed 58 public unit tests, strict Clippy, 260 injected
+  Workerd-derived tests, real Wrangler asset deployment, the managed and
+  standalone runtime matrix, 1,000 simulator seeds with sabotage checks, all
+  Deno checks and 104 control-plane tests, and installer/publisher tests.

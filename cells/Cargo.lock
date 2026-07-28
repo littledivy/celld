@@ -781,7 +781,6 @@ dependencies = [
  "aws-sdk-s3",
  "axum",
  "base64 0.22.1",
- "cells-protocol",
  "deno_core_icudata",
  "ed25519-dalek",
  "encoding_rs",
@@ -818,14 +817,6 @@ dependencies = [
  "url",
  "urlpattern",
  "v8",
-]
-
-[[package]]
-name = "cells-protocol"
-version = "0.0.1"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]

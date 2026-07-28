@@ -12,7 +12,7 @@ mechanism, not an optimisation**. The mechanism is built: **litestream
 v0.5.15 provides runtime dynamic db membership** (directory-watch + an IPC
 socket), proven on road-crib below and now run as one process per node
 under celld's bundled supervisor
-(`cells/crates/celld/src/replication.rs`) — so the in-process
+(`cells/src/replication.rs`) — so the in-process
 **LTX-in-Rust** rewrite is an optional optimisation, not a prerequisite.
 Under this model **hibernation frees the isolate and its OS thread, not
 all RAM**: hibernated density is measured at **~6k cells per 8 GB,
@@ -110,12 +110,12 @@ db instance and the old one is dropped.
 
 The feature is upstream-tested (`TestDirectoryMonitor_*`) and the pin is a
 release: v0.5.15 = the proven commit (4e3f0c0), recorded in
-`cells/crates/celld/litestream-release.env` and shipped in our container.
+`cells/litestream-release.env` and shipped in our container.
 History: this began as a depend-on-unreleased-HEAD decision (ry: we bundle
 the binary, so "unreleased" just means pinning a known-good commit); the
 commit was later tagged v0.5.15, retiring the caveat.
 
-## Built + validated, 2026-07-23 (`cells/crates/celld/src/replication.rs`)
+## Built + validated, 2026-07-23 (`cells/src/replication.rs`)
 
 The per-cell sidecar is replaced by **one litestream process per node in
 directory-watch mode** (`NodeRepl`):
@@ -261,6 +261,6 @@ Measured road-crib 2026-07-23, `~/densprobe.sh`, litestream v0.5.15,
 MinIO; hibernated-density remeasure 2026-07-24. Cross-ref
 [[idle-economics]], [[do-cost-crossover]], [[design-principles]] #6,
 [[object-storage-cas]], [[litestream-05]], [[alarms]];
-`cells/crates/celld/src/replication.rs`.
+`cells/src/replication.rs`.
 
 

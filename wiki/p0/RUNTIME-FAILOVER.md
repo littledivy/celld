@@ -23,7 +23,7 @@ a customer wanting faster failover sets a shorter TTL.
 ## Result 2 — state integrity across failover: **PASS** (after wiring LTX)
 
 **Update 2026-07-23, same session**: wired LTX replication + restore-on-acquire
-(`crates/celld/src/replication.rs`) and re-ran. A counted to **n=5**, its writes
+(`src/replication.rs`) and re-ran. A counted to **n=5**, its writes
 replicated to `cells/counter/ltx/e1/`, then A was SIGKILLed. **B took over at
 epoch 2, restored from e1 (`from_epoch=1 to_epoch=2`), and resumed at n=6** —
 picking up exactly from A's committed n=5. **Zero committed-write loss on

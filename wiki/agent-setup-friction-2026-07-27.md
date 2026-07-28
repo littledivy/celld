@@ -288,7 +288,7 @@ authority, not reachability — something a user can actually act on.
 ## Blocker 3 — a hand-written manifest needs wrangler's undocumented shape
 
 Deploying by hand means writing `manifest.json`. The obvious reading of
-`cells/crates/protocol/src/lib.rs` is that `do_classes` and
+`cells/src/protocol.rs` is that `do_classes` and
 `sqlite_classes` describe your Durable Objects. **They do not wire the
 bindings.** `env.ROOM` comes from `raw_metadata.bindings[]` entries with
 `type: "durable_object_namespace"` (`main.rs:596-606`), and the protocol

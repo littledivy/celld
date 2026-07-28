@@ -45,7 +45,7 @@ celld --no-control-plane \
 Use `--endpoint` for another S3-compatible service and `--region` when it
 cannot be inferred. Run `celld --help` for the complete command line.
 
-Deployment objects use the documented types in `crates/protocol`. For a
+Deployment objects use the documented types in `src/protocol.rs`. For a
 smoother Wrangler workflow, the optional managed control plane can create the
 bucket contract and issue deployment credentials:
 
@@ -64,15 +64,15 @@ bucket credentials, and ownership stay on your infrastructure.
 Use the pinned Rust toolchain:
 
 ```sh
-cargo build --workspace --locked
-cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked -- \
+cargo build --locked
+cargo test --locked
+cargo clippy --all-targets --locked -- \
   -D warnings -A dead-code -A clippy::too_many_arguments
 ```
 
-The workspace contains the `celld` runtime and the shared object-storage
-protocol. Small Wrangler projects under `examples/` exercise the supported
-Worker and Durable Object surface.
+The root package builds the `celld` runtime. Its versioned object-storage
+protocol lives in `src/protocol.rs`. Small Wrangler projects under `examples/`
+exercise the supported Worker and Durable Object surface.
 
 The runtime and compatibility surface are still evolving. Public tests cover
 the standalone engine smoke path. Broader conformance and distributed-systems

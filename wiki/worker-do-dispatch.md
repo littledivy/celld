@@ -19,7 +19,7 @@ etc.). So **`env` is the sole seam to a DO.**
 
 A deployed bundle is `export default { fetch(request, env) { … } }` plus DO
 classes. That default-export `fetch` **is** the stateless Worker: it holds `env`
-and dispatches into DOs. celld already runs it (`crates/celld/src/js.rs`) — the
+and dispatches into DOs. celld already runs it (`src/js.rs`) — the
 harness calls the default `fetch` with an `env` whose bindings are DO
 namespaces. We had been calling it "the cell's fetch"; it is more precisely the
 **Worker entrypoint**, distinct from any DO's `fetch`.
@@ -49,7 +49,7 @@ machine.
 
 ### Built and validated, 2026-07-23
 
-The seam is now real code, not inference (`crates/celld/src/js.rs`,
+The seam is now real code, not inference (`src/js.rs`,
 `main.rs`, `ownership.rs`). `makeNamespace().get(id)` branches on a
 node-local `owned` set injected at load: owned → the resident instance;
 otherwise a blocking `__remote_fetch` op hands off to a tokio proxy task
@@ -162,7 +162,7 @@ ry's runtime observation 2026-07-23; the DO API contract
 (`raw/do-docs-2026-07-23/api__base.md`, `api__namespace.md`, `api__stub.md`);
 cross-referenced to [[design-principles]] #4, [[adding-nodes]],
 [[global-topology]]. Multi-node routing at the `env.DO.get` seam is now
-built and validated (`crates/celld/src/{js,main,ownership}.rs`, two-node
+built and validated (`src/{js,main,ownership}.rs`, two-node
 proxy test, 2026-07-23) — see "Built and validated" above.
 
 

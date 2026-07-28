@@ -213,8 +213,8 @@ the released bytes, not the private falsification machinery.
   serves — as a wiring check, never as the proof of exactly-once.
 - **No retry logic anywhere.**
 - **No testing archived v1 or the throwaway p0 harness as part of the ordinary
-  workspace gate.** The root workspace now explicitly excludes `old-v1/` and
-  `p0/`, so `cargo test --workspace --locked` covers v2 only.
+  engine gate.** The public root is the single `celld` package; archived code
+  lives outside `cells/`, so `cargo test --locked` covers the daemon only.
 
 ---
 

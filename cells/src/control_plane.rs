@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client as S3Client;
-use cells_protocol::{asset_blob_key, AssetIndex, DeployPointer, Manifest};
+use crate::protocol::{asset_blob_key, AssetIndex, DeployPointer, Manifest};
 use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};

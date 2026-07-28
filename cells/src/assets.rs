@@ -4,7 +4,9 @@ use aws_sdk_s3::Client;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
-use cells_protocol::{asset_blob_key, AssetEntry, AssetIndex, AssetManifestRef, RunWorkerFirst};
+use crate::protocol::{
+    asset_blob_key, AssetEntry, AssetIndex, AssetManifestRef, RunWorkerFirst,
+};
 use futures_util::StreamExt;
 use percent_encoding::percent_decode_str;
 use rand::RngCore;

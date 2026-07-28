@@ -19,7 +19,7 @@ the moat, and every test moved into `cells/` ships it.
 
 Commands: `deno task check`, `deno task test`, and `deno task test:private` after runtime changes
 (builds and tests `cells/` via `tests/run.ts`; set `CELLS_REPO` only to test an out-of-tree engine
-checkout). Engine-only: `cargo test --workspace --locked` inside `cells/`.
+checkout). Engine-only: `cargo test --locked` inside `cells/`.
 
 Use conventional commit titles. Read `wiki/dev-environment.md` and the latest `wiki/log.md` entries
 before broad changes.

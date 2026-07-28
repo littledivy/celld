@@ -19,15 +19,15 @@ managed control plane, how do you deploy code?
 ## What exists today (verified in the code)
 
 **The engine only ever loads code from the bucket.** `load_deploy()`
-(`cells/crates/celld/src/main.rs:1421-1439`) does three reads:
+(`cells/src/main.rs:1421-1439`) does three reads:
 
 1. `deploy/<script>/current.json` → `DeployPointer`
 2. `<prefix>/manifest.json` → `Manifest`
 3. `<prefix>/<main_module>`, plus every other module listed
 
-No control plane on that path. The contract is 41 lines of MIT Rust in
-`cells/crates/protocol/src/lib.rs`, whose header says it outright:
-*"These objects ARE the interface — nothing else is exchanged."*
+No control plane is on that path. The contract is defined in MIT Rust in
+`cells/src/protocol.rs`, whose header says it outright:
+*"These objects are the interface; nothing else is exchanged."*
 
 So **a deploy is four object writes**: the modules under
 `deploy/<script>/<version>/`, a `manifest.json` beside them, and a

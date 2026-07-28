@@ -61,11 +61,11 @@ bitrot and avoids publishing the private testing and research layout.
 
 ## Edit → build → test loop
 
-1. Edit locally in `cells/crates/celld/src/`.
+1. Edit locally in `cells/src/`.
 2. Sync the changed paths to `road-crib.exe.xyz:~/cells-v2/` (include the
-   workspace `Cargo.toml` and `Cargo.lock` when dependencies change).
+   root `Cargo.toml` and `Cargo.lock` when dependencies change).
 3. Build on box: `ssh road-crib.exe.xyz 'cd ~/cells-v2 && ~/.cargo/bin/cargo
-   build -p celld --release'`. Binary: `~/cells-v2/target/release/celld`
+   build --release'`. Binary: `~/cells-v2/target/release/celld`
    (~20s incremental).
 4. Run a test script (below). Commit/push from local when green.
 
@@ -198,4 +198,3 @@ Cross-ref [[running-real-workers]]
 (the compat work), [[replication-density]], [[worker-do-dispatch]],
 [[websocket-hibernation]]. Box artifacts: `~/cells-v2` (synced source),
 `~/bin/{litestream,mc,minio}`, `~/*.sh` (tests), `deploy/*` in MinIO.
-

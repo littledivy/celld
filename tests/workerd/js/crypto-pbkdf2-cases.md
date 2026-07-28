@@ -5,7 +5,7 @@ Upstream `crypto_pbkdf2-test.js` at commit
 [`web_platform.rs`](web_platform.rs) with no extra bindings.
 
 The module under test is `node:crypto` in
-`cells/crates/celld/prelude/node_crypto.js`: Workerd's `crypto_pbkdf2.ts`
+`cells/prelude/node_crypto.js`: Workerd's `crypto_pbkdf2.ts`
 validation (Node's exact ERR_* codes/messages) over a new `$$pbkdf2` host op
 — a manual RFC 2898 PBKDF2-HMAC in `js.rs` built from the `hmac` crate (no
 new KDF dependency). The digest allowlist and the 255×hashLen derived-key

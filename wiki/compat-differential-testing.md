@@ -1,7 +1,7 @@
 # Differential conformance: celld vs workerd
 
 **Summary.** ry, 2026-07-23, asked the sharp question: are the test
-fixtures in `crates/celld/tests/fixtures/` code that would _actually_
+fixtures in `tests/fixtures/` code that would _actually_
 deploy to Cloudflare, or a fiction we invented to pass our own runtime?
 The answer is now evidence, not assertion: every fixture is run on
 **workerd — Cloudflare's real runtime** — via `wrangler dev --local`,
@@ -63,7 +63,7 @@ before the capability counts as done.
 ## Sources
 
 `wrangler` 4.114.0 `dev --local` (workerd/miniflare) on road-crib,
-2026-07-23, against `crates/celld/tests/fixtures/{hello,counter,webapi,
+2026-07-23, against `tests/fixtures/{hello,counter,webapi,
 alarm}`. Cross-ref [[ci]], [[do-migration]], [[deployments]] (the deploy
 contract these fixtures exercise).
 

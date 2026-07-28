@@ -25,7 +25,7 @@ from Workerd's `node-compat-v2-test.js`. Each group cites its source file.
 ## What it drove
 
 The suite replaced the first hand-rolled `EventEmitter`
-(`cells/crates/celld/prelude/node_events.js`) with a port of Workerd's
+(`cells/prelude/node_events.js`) with a port of Workerd's
 `src/node/internal/events.ts`. Gaps the port closed:
 
 - **Node-compatible internals.** `_events` (null-prototype object, bare

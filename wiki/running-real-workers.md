@@ -8,7 +8,7 @@ resolution for `cloudflare:workers`/`node:*`/text modules, a real `ctx.storage
 .sql` API, and enough of the DO/Web surface that the full 22.7 MB **Dactyl**
 upload serves its UI and APIs, runs AgentDO model/tool turns, persists state,
 and hibernates active WebSockets. All code in
-`crates/celld/src/{js,storage,main}.rs`. This is the "run your Cloudflare
+`src/{js,storage,main}.rs`. This is the "run your Cloudflare
 Workers and DOs on your own machines" claim ([[scope-beyond-do]]) made real.
 
 celld uses **raw `rusty_v8`, not `deno_core`**. That is a settled architecture
@@ -171,7 +171,7 @@ projects use raw `rusty_v8`; this is reuse, not adoption of `deno_core`.
 
 ## Sources
 
-Sprint on road-crib 2026-07-23/24; `crates/celld/src/{js,storage,main}.rs`
+Sprint on road-crib 2026-07-23/24; `src/{js,storage,main}.rs`
 commits `1ec5a60`→`35dcc3a`; `~/src/dactyl/platform` (real worker),
 `~/src/deno3` + `~/src/rusty_v8/tests/test_api.rs` (V8 idioms),
 `deno_core_icudata` (aligned ICU). Cross-ref [[worker-do-dispatch]],

@@ -6,7 +6,7 @@ Upstream `crypto_hash-test.js` at commit
 `.wd-test` declares none).
 
 The module under test is `node:crypto` in
-`cells/crates/celld/prelude/node_crypto.js`: Workerd's `crypto_hash.ts`
+`cells/prelude/node_crypto.js`: Workerd's `crypto_hash.ts`
 (itself adapted from Node) with the C++ `HashHandle` replaced by a JS handle
 that buffers chunks and digests once through the `$$digest` host op. `copy()`
 clones the buffered chunks; digest-after-digest matches Workerd's finalized

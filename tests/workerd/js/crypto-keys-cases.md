@@ -8,7 +8,7 @@ that reads them is a known failure for the deeper reason below, so the
 fixtures land together with asymmetric key support.
 
 The module under test is `node:crypto` in
-`cells/crates/celld/prelude/node_crypto.js`: Workerd's `crypto_keys.ts` with
+`cells/prelude/node_crypto.js`: Workerd's `crypto_keys.ts` with
 the KeyObject hierarchy layered on Cells' plain-JS `CryptoKey`
 (`kHandle`-keyed, `Reflect.construct` past the abstract constructor).
 Implemented for real: `createSecretKey` (string/Buffer/DataView/ArrayBuffer,

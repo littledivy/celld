@@ -35,7 +35,7 @@ deviation**, and it is the next build.
 
 ### RESOLVED — per-node lease built (2026-07-23, next loop iteration)
 
-`crates/celld/src/ownership.rs` rewritten to the per-node model, and the fix is
+`src/ownership.rs` rewritten to the per-node model, and the fix is
 verifiable from the code:
 
 - **`own.json` is written exactly ONCE** — `acquire_cell` does a
