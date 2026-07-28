@@ -344,7 +344,7 @@ pub fn open(scope: &str, path: &str) -> anyhow::Result<()> {
 }
 
 /// Open `scope` through the fault-injection VFS so tests can fail its writes.
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 pub fn open_with_fault_vfs_for_test(
     scope: &str,
     path: &str,
@@ -1237,7 +1237,7 @@ pub fn transaction_control(
     result
 }
 
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 pub fn set_query_only_for_test(scope: &str, enabled: bool) -> anyhow::Result<()> {
     with(scope, |connection| {
         without_sql_authorizer(connection, || {
@@ -1249,7 +1249,7 @@ pub fn set_query_only_for_test(scope: &str, enabled: bool) -> anyhow::Result<()>
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 pub fn set_max_page_count_for_test(scope: &str, pages: u32) -> anyhow::Result<()> {
     with(scope, |connection| {
         without_sql_authorizer(connection, || {
@@ -1263,14 +1263,14 @@ pub fn set_max_page_count_for_test(scope: &str, pages: u32) -> anyhow::Result<()
 
 /// Arm or clear the thread-local write fault of the test VFS. Only databases
 /// opened by `open_with_fault_vfs_for_test` are affected.
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 pub fn set_write_fault_for_test(enabled: bool) {
     crate::fault::set_write_fault(enabled);
 }
 
 /// Shrink the page cache so a large write spills to disk mid-statement, the
 /// same trick Workerd's SQLITE_IOERR test uses.
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 pub fn set_cache_size_for_test(scope: &str, pages: i32) -> anyhow::Result<()> {
     with(scope, |connection| {
         without_sql_authorizer(connection, || {
@@ -1284,7 +1284,7 @@ pub fn set_cache_size_for_test(scope: &str, pages: i32) -> anyhow::Result<()> {
 
 /// Interrupt the next statement on `scope` through SQLite's real interrupt
 /// machinery: a progress handler that aborts on its first callback.
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 pub fn set_interrupt_fault_for_test(
     scope: &str,
     enabled: bool,
@@ -1323,7 +1323,7 @@ pub fn set_interrupt_fault_for_test(
 /// failure through SQLite's own OOM path (`sqlite3_result_error_nomem`), so a
 /// statement fails with SQLITE_NOMEM exactly as a real allocator failure
 /// would.
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 pub fn register_nomem_function_for_test(scope: &str) -> anyhow::Result<()> {
     unsafe extern "C" fn nomem(
         context: *mut rusqlite::ffi::sqlite3_context,
@@ -1357,7 +1357,7 @@ pub fn register_nomem_function_for_test(scope: &str) -> anyhow::Result<()> {
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 pub fn sql_limit_for_test(scope: &str, category: i32) -> anyhow::Result<i32> {
     with(scope, |connection| {
         // SAFETY: a negative new value queries the live connection's current
@@ -1367,7 +1367,7 @@ pub fn sql_limit_for_test(scope: &str, category: i32) -> anyhow::Result<i32> {
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 pub fn sql_statement_cache_stats(scope: &str) -> (usize, usize, usize) {
     SQL_STATEMENT_CACHES.with(|caches| {
         caches.borrow().get(scope).map_or((0, 0, 0), |cache| {
@@ -1410,7 +1410,7 @@ pub fn get_stored(scope: &str, key: &str) -> anyhow::Result<Option<StoredValue>>
 
 /// Fetch multiple keys in storage order, omitting absent keys. Duplicate input
 /// keys are coalesced, matching Durable Object storage's map-like result.
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 pub fn get_many(scope: &str, keys: &[String]) -> anyhow::Result<Vec<(String, String)>> {
     get_many_stored(scope, keys)?
         .into_iter()
@@ -1472,7 +1472,7 @@ pub fn put_serialized(scope: &str, key: &str, value: &[u8]) -> anyhow::Result<()
 }
 
 /// Atomically apply a multi-key put.
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 pub fn put_many(scope: &str, entries: &[(String, String)]) -> anyhow::Result<()> {
     if entries.is_empty() {
         return with(scope, |_| ())
@@ -1578,7 +1578,7 @@ pub fn delete_many(scope: &str, keys: &[String]) -> anyhow::Result<usize> {
 }
 
 /// List a half-open key range in bytewise SQLite text order.
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 pub fn list(
     scope: &str,
     begin: Option<&str>,
@@ -1591,7 +1591,7 @@ pub fn list(
 
 /// List storage using the full Durable Object key-filter surface. Predicates
 /// stay in SQLite so large objects are not materialized and filtered in V8.
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 pub fn list_with_options(
     scope: &str,
     begin: Option<&str>,
@@ -1926,13 +1926,13 @@ fn prefix_upper_bound(prefix: &str) -> Option<String> {
 
 /// A local SQLite transaction implementing the portable portion of Workerd's
 /// ActorCache transaction contract.
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 pub struct KvTransaction<'connection> {
     scope: String,
     transaction: rusqlite::Transaction<'connection>,
 }
 
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 impl KvTransaction<'_> {
     pub fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
         match self.transaction.query_row(
@@ -2054,7 +2054,7 @@ impl KvTransaction<'_> {
 }
 
 /// Run a KV transaction and commit only if the callback succeeds.
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 pub fn transaction<T>(
     scope: &str,
     callback: impl FnOnce(&KvTransaction<'_>) -> anyhow::Result<T>,
@@ -2266,7 +2266,7 @@ fn publish_alarm_if_transaction_dirty(scope: &str) {
 
 /// Retry count of `scope`'s alarm if it is due at/before `now_ms` (each cell
 /// thread self-polls its own db between requests — no central scheduler).
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 pub fn due_alarm(scope: &str, now_ms: i64) -> Option<i64> {
     due_alarm_entry(scope, now_ms).map(|(_, retry)| retry)
 }
@@ -2355,7 +2355,7 @@ pub fn finish_alarm_handler_with_retry_policy(
 }
 
 /// Delete the fired alarm unless the handler re-armed it to the future.
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 pub fn clear_alarm_if_due(scope: &str, fired_at_ms: i64) {
     with(scope, |c| {
         c.execute(
@@ -2521,17 +2521,17 @@ mod smoke_tests {
     }
 }
 
-#[cfg(all(test, feature = "private-tests"))]
-mod private_actor_cache_tests {
-    include!(env!("CELLS_PRIVATE_ACTOR_CACHE_TESTS"));
+#[cfg(all(test, feature = "conformance-tests"))]
+mod conformance_actor_cache_tests {
+    include!(env!("CELLS_CONFORMANCE_ACTOR_CACHE_TESTS"));
 }
 
-#[cfg(all(test, feature = "private-tests"))]
-mod private_actor_sqlite_tests {
-    include!(env!("CELLS_PRIVATE_ACTOR_SQLITE_TESTS"));
+#[cfg(all(test, feature = "conformance-tests"))]
+mod conformance_actor_sqlite_tests {
+    include!(env!("CELLS_CONFORMANCE_ACTOR_SQLITE_TESTS"));
 }
 
-#[cfg(all(test, feature = "private-tests"))]
-mod private_sqlite_kv_tests {
-    include!(env!("CELLS_PRIVATE_SQLITE_KV_TESTS"));
+#[cfg(all(test, feature = "conformance-tests"))]
+mod conformance_sqlite_kv_tests {
+    include!(env!("CELLS_CONFORMANCE_SQLITE_KV_TESTS"));
 }

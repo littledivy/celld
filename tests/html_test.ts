@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import type { BrowserClaim, FleetSummary } from "../src/activation.ts";
-import type { SessionUser } from "../src/auth.ts";
+import type { BrowserClaim, FleetSummary } from "../control-plane/activation.ts";
+import type { SessionUser } from "../control-plane/auth.ts";
 import {
   connectPage,
   consolePage,
@@ -8,8 +8,8 @@ import {
   docsPage,
   managedStorageExportPage,
   operatorPage,
-} from "../src/html.ts";
-import type { OperatorSummary } from "../src/operator.ts";
+} from "../control-plane/html.ts";
+import type { OperatorSummary } from "../control-plane/operator.ts";
 
 const user: SessionUser = {
   id: "user-1",

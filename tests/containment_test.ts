@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { Miniflare } from "npm:miniflare@4.20260721.0";
-import { agentPrincipal } from "../src/agent.ts";
-import type { SessionUser } from "../src/auth.ts";
+import { agentPrincipal } from "../control-plane/agent.ts";
+import type { SessionUser } from "../control-plane/auth.ts";
 import {
   advanceManagedStorageContainment,
   changeManagedStorageContainment,
-} from "../src/containment.ts";
-import { sha256 } from "../src/crypto.ts";
-import cmcpWorker from "../src/index.ts";
-import { changeManagedStorageSuspension, readOperatorSummary } from "../src/operator.ts";
+} from "../control-plane/containment.ts";
+import { sha256 } from "../control-plane/crypto.ts";
+import cmcpWorker from "../control-plane/index.ts";
+import { changeManagedStorageSuspension, readOperatorSummary } from "../control-plane/operator.ts";
 
 const operator: SessionUser = {
   id: "containment-operator",

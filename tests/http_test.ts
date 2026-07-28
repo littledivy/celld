@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { html } from "../src/http.ts";
+import { html } from "../control-plane/http.ts";
 
 Deno.test("dynamic pages allow only same-origin scripts", () => {
   const response = html("<p>ok</p>");

@@ -16,7 +16,7 @@ node-to-node coordination: an S3-compatible bucket is the only coordinator —
 ownership is a compare-and-swap lease, state replicates as LTX via
 litestream, alarms wake hibernated cells through a durable bucket index.
 Around the engine sits the closed-source Managed Control Plane (CMCP, this
-repo's `src/`) on Cloudflare Workers: enrollment, managed buckets, deploys,
+repo's `control-plane/`) on Cloudflare Workers: enrollment, managed buckets, deploys,
 fleet console — advisory by construction, never an ownership or serving
 authority. The business thesis: DO's programming model is excellent and its
 operational story is not; self-hosting the same model is structurally more

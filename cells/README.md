@@ -1,25 +1,65 @@
-<img src="assets/cells.svg" alt="Cells" width="200">
-
-[![CI](https://github.com/denoland/cells/actions/workflows/ci.yml/badge.svg)](https://github.com/denoland/cells/actions/workflows/ci.yml)
-
 # Cells
 
-Cells is an experimental, self-hosted Durable Objects runtime built around a
-Rust process and S3-compatible object storage.
+Self-hosted, distributed, MIT-licensed Durable Objects.
 
-The runtime embeds `rusty_v8` directly. It executes Wrangler bundles, gives
-each Durable Object its own SQLite database, supports alarms and hibernation
-(currently exclusive per cell: a pending alarm keeps its cell resident), and
-uses object-storage compare-and-swap for ownership fencing.
+Cells is an open-source daemon that runs Cloudflare Workers and Durable Objects
+on your own machines. Each cell is one SQLite database, and idle cells hibernate
+to nearly nothing. Learn more at [celld.dev](https://celld.dev) or read the
+[documentation](https://celld.dev/docs).
 
-> Cells is an active prototype, not a production release.
+## How it works
 
-## Repository
+Every `celld` node embeds V8 and executes Wrangler bundles. The fleet shares an
+S3-compatible bucket containing deployments, cell state, and small ownership
+records. Object-storage compare-and-swap ensures that exactly one node owns a
+cell at a time, without a membership protocol, failure detector, or consensus
+service.
 
-- `crates/celld/` — the runtime.
-- `crates/protocol/` — shared object-storage formats.
+Litestream continuously replicates each cell's SQLite database to the bucket.
+When a cell moves or wakes up, its new owner restores that database and resumes
+execution. The bucket is the durable source of truth; nodes are replaceable.
 
-## Build and test
+## Install
+
+The installer downloads checksum-verified `celld` and Litestream binaries:
+
+```sh
+curl -fsSL https://celld.dev/install.sh | sh
+```
+
+Put `~/.local/bin` on your `PATH` if the installer asks you to.
+
+## Run it
+
+Standalone mode uses the standard AWS credential chain. Point it at a bucket
+that contains a Cells deployment, then give peers an address they can reach:
+
+```sh
+celld --no-control-plane \
+  --bucket s3://my-cells-bucket \
+  --script my-worker \
+  --listen 0.0.0.0:8080 \
+  --advertise 10.0.0.12:8080
+```
+
+Use `--endpoint` for another S3-compatible service and `--region` when it
+cannot be inferred. Run `celld --help` for the complete command line.
+
+Deployment objects use the documented types in `crates/protocol`. For a
+smoother Wrangler workflow, the optional managed control plane can create the
+bucket contract and issue deployment credentials:
+
+```sh
+celld
+# Approve the one-time browser link, then in another shell:
+eval "$(celld token --format shell)"
+npx wrangler deploy
+```
+
+The control plane is deployment plumbing only. Runtime traffic, cell state,
+bucket credentials, and ownership stay on your infrastructure.
+
+## Build from source
 
 Use the pinned Rust toolchain:
 
@@ -30,40 +70,31 @@ cargo clippy --workspace --all-targets --locked -- \
   -D warnings -A dead-code -A clippy::too_many_arguments
 ```
 
-Running `celld` requires an S3-compatible endpoint, a bucket, and Litestream.
-The storage and script settings are explicit; celld exits if any are absent:
-
-```sh
-S3_ENDPOINT=http://127.0.0.1:9000 \
-CELLS_BUCKET=cells \
-CELLS_SCRIPT=hello \
-cargo run -p celld
-```
-
-On first startup, celld prints a one-time `celld.dev/control/auth/...` link and
-waits for you to authenticate before starting the runtime. The resulting
-instance credential is stored under the user's config directory. To enroll
-without starting the runtime:
-
-```sh
-celld connect --env prod
-```
-
-Cells Cloud is optional. Start without it using `celld --no-control-plane`, or
-set `CELLD_CLOUD=off` for the same behavior.
-
-When connected, celld polls the optional control plane for environment-scoped
-deployments. One node leases each command, verifies its module hashes, writes
-the immutable bundle into the fleet bucket, and advances the bucket's deploy
-pointer last. A supervised process exits with status 75 after a live update so
-its restart loads the new version. Nodes still discover ownership and deploys
-through the shared bucket; the hosted control plane never receives bucket
-credentials.
+The workspace contains the `celld` runtime and the shared object-storage
+protocol. Small Wrangler projects under `examples/` exercise the supported
+Worker and Durable Object surface.
 
 The runtime and compatibility surface are still evolving. Public tests cover
-the independent engine smoke path; broader conformance and distributed-system
-verification run outside this repository.
+the standalone engine smoke path. Broader conformance and distributed-systems
+verification is performed before each release.
+
+## Contributions
+
+Pull requests are disabled. Coding agents make it too easy to send a large,
+low-context change that costs maintainers more time than it saves. Thoughtful
+contributions are welcome; please understand the code, keep the patch focused,
+and respect the review time you are asking for.
+
+Send a `git format-patch` attachment to [ry@deno.com](mailto:ry@deno.com).
+
+By emailing a patch, you certify that you have the right to submit it and assign
+to Deno Land Inc. all rights in the patch that you can assign. Where a right
+cannot be assigned, you grant Deno Land Inc.  a perpetual, irrevocable,
+worldwide, royalty-free, transferable, sublicensable license to use, modify,
+combine, relicense, redistribute, or publish the patch, in whole or in part,
+with or without attribution. We may without notice accept it, reject it, rewrite
+it, use only parts of it, or attribute it differently.
 
 ## License
 
-MIT
+[MIT](LICENSE)

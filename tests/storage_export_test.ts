@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { Miniflare } from "npm:miniflare@4.20260721.0";
-import cmcpWorker from "../src/index.ts";
-import type { SessionUser } from "../src/auth.ts";
+import cmcpWorker from "../control-plane/index.ts";
+import type { SessionUser } from "../control-plane/auth.ts";
 import {
   acknowledgeManagedStorageExport,
   startManagedStorageExport,
-} from "../src/storage_export.ts";
+} from "../control-plane/storage_export.ts";
 
 const user: SessionUser = {
   id: "user-export-test",

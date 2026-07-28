@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-private-tests = []
+conformance-tests = []
 
 [dependencies]
 cells-protocol = { path = "../protocol" }

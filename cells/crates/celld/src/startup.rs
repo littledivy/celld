@@ -80,9 +80,8 @@ pub enum Action {
 ///
 /// Usually an IP socket address, but a **hostname is allowed**, because most
 /// container and PaaS environments hand out a stable NAME and an unstable or
-/// ambiguous IP. Requiring a literal IP made celld unusable on such hosts:
-/// on one PaaS every VM reported the same private address, so there was no
-/// correct value to give (wiki/agent-setup-friction-2026-07-27.md).
+/// ambiguous IP. Requiring a literal IP makes celld unusable when every VM
+/// reports the same private address and peers instead rely on DNS.
 ///
 /// The value is passed through verbatim to peers, who dial it over HTTP, so
 /// a name resolves wherever the peer is rather than wherever we are.

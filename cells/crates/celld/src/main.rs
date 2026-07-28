@@ -16,7 +16,7 @@ mod replication;
 mod control_plane;
 mod startup;
 mod wake;
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 mod fault;
 
 use anyhow::Context;
@@ -259,7 +259,8 @@ fn inline_worker() -> bool {
 
 /// Prototype flag (hello/worker path only): serve HTTP on each worker isolate's
 /// OWN thread via SO_REUSEPORT — no mpsc, no oneshot, no cross-thread handoff.
-/// The deno3/Deno model. Skips axum (DO/ws/rpc routes) — a throughput probe.
+/// This follows the one-reactor-per-thread model and skips Axum
+/// (DO/WebSocket/RPC routes) as a throughput probe.
 fn inproc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CELLS_INPROC").is_ok())
@@ -1262,10 +1263,9 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
             rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
         }
         CellRoute::Remote(addr) => {
-            // Structured-clone payloads ride the JSON envelope base64'd;
-            // the response comes back as raw clone bytes. Both nodes must
-            // run an engine with this envelope (rolling-upgrade caveat in
-            // wiki/workerd-tests.md).
+            // Structured-clone payloads ride the JSON envelope base64'd; the
+            // response comes back as raw clone bytes. Both nodes must support
+            // this envelope during rolling upgrades.
             let sc = matches!(args, js::RpcData::V8(_));
             let body = match &args {
                 js::RpcData::Json(json) => serde_json::json!({
@@ -1326,10 +1326,7 @@ async fn s3(
 
 async fn validate_bucket(c: &Client, bucket: &str, managed: bool) -> anyhow::Result<()> {
     // A credential the control plane has just issued is not always usable on
-    // the first call — the provider needs a moment to propagate it. Failing
-    // immediately turned a normal first enrolment into a fatal
-    // "credential rejected" exit that a plain restart then cleared, which is
-    // a miserable first five minutes (wiki/agent-setup-friction-2026-07-27.md).
+    // the first call because the provider needs a moment to propagate it.
     // Retry a rejection briefly before believing it.
     const RETRIES: u32 = 5;
     for attempt in 1..=RETRIES {
@@ -2460,8 +2457,7 @@ async fn async_main() -> anyhow::Result<()> {
             let caller = req.reply;
             tokio::spawn(async move {
                 // Stop waiting as soon as the caller's signal aborts. The
-                // target isolate is not yet told to abort its own request —
-                // see wiki/service-bindings.md.
+                // target isolate is not yet told to abort its own request.
                 let response = match cancel {
                     Some(cancel) => tokio::select! {
                         settled = result => match settled {
@@ -2545,10 +2541,9 @@ async fn async_main() -> anyhow::Result<()> {
         loop {
             tick.tick().await;
             wake_guards.clear();
-            // Wake-entry mirror (wiki/alarms.md Phase 1, shadow): every
-            // committed alarm change reaches the bucket within one tick, so a
-            // wake hint survives fence, crash, and deploy. Reads only the
-            // lock-free next_alarm_ms mirror; never the request path.
+            // Every committed alarm change reaches the bucket within one tick,
+            // so a wake hint survives fence, crash, and deploy. This reads only
+            // the lock-free next_alarm_ms mirror, never the request path.
             if wake::enabled() {
                 let alarms: Vec<(String, i64, i64)> = scx.registry.lock().unwrap()
                     .iter()
@@ -2573,8 +2568,8 @@ async fn async_main() -> anyhow::Result<()> {
             // whose activation then failed is invisible to every recovery
             // path — no wake entry for the waker, and a live lease hides it
             // from the owner-death sweep — so nothing but this retries it
-            // (validated in p0f: without it the death sweep leaves alarms
-            // stranded under a live owner).
+            // Without this retry, the death sweep leaves alarms stranded under
+            // a live owner.
             let owed: Vec<String> = {
                 let owed = scx.owed_activations.lock().unwrap();
                 owed.iter()
@@ -2675,8 +2670,7 @@ async fn async_main() -> anyhow::Result<()> {
                     }
                     // Re-check AFTER winning the close: the alarm may have
                     // fired or re-armed since the coverage check, and evicting
-                    // on stale coverage invites a stale-truth refire
-                    // (p0f seed 14641).
+                    // on stale coverage invites a stale-truth refire.
                     if cell.next_alarm_ms.load(Ordering::Acquire) != next_alarm_ms {
                         cell.activity.abort_close();
                         continue;
@@ -2695,10 +2689,9 @@ async fn async_main() -> anyhow::Result<()> {
         }
     });
 
-    // Drain on SIGTERM (wiki/alarms.md Phase 1 exit gate): every armed
-    // resident cell's wake entry reaches the bucket before the process dies,
-    // so a deploy/stop cannot orphan an alarm. Installed only when wake mode
-    // is active; default SIGTERM behavior is unchanged otherwise.
+    // Drain on SIGTERM so every armed resident cell's wake entry reaches the
+    // bucket before the process dies and a deploy or stop cannot orphan an
+    // alarm. Installed only when wake mode is active.
     if wake::enabled() {
         let dcx = cx.clone();
         let dflusher = flusher.clone();
@@ -2722,11 +2715,9 @@ async fn async_main() -> anyhow::Result<()> {
         });
     }
 
-    // Fleet waker (wiki/alarms.md Phase 3): one leased role per fleet LISTs
-    // the due wake buckets each tick and revives cells with no live owner.
-    // The lease is ADVISORY — it exists to avoid N nodes polling, never for
-    // correctness: concurrent wakers race activation CAS harmlessly
-    // (p0f runs every node as a waker with no lease at all).
+    // One leased waker per fleet lists due wake buckets each tick and revives
+    // cells with no live owner. The lease is advisory: it avoids every node
+    // polling, while concurrent wakers still race activation CAS harmlessly.
     if wake::mode() == wake::Mode::On {
         let wcx = cx.clone();
         let wake_flusher = flusher.clone();
@@ -2747,11 +2738,10 @@ async fn async_main() -> anyhow::Result<()> {
                 ).await {
                     continue;
                 }
-                // Owner-death sweep (wiki/alarms.md option 4). A wake entry
-                // is written by the owner's own reconcile pass, so an owner
-                // that died between arming an alarm and its next sweep left
-                // no entry — and every path below discovers work by LISTing
-                // entries, so that alarm is invisible to all of them.
+                // A wake entry is written by the owner's own reconcile pass,
+                // so an owner that died between arming an alarm and its next
+                // sweep left no entry. Entry-driven discovery cannot see that
+                // alarm until the dead owner's cells are activated.
                 // Activating the dead node's cells restores their truth,
                 // which is the only way to learn an alarm is armed.
                 //
@@ -2826,11 +2816,9 @@ async fn async_main() -> anyhow::Result<()> {
         });
     }
 
-    // Boot-time orphan scan (wiki/alarms.md Phase 2): one paginated LIST of
-    // the wake prefix revives cells whose alarms came due while no process
-    // was watching — the deploy/restart gap, closed without a continuous
-    // waker. Entries are hints: a cell whose restored truth has nothing due
-    // simply re-hibernates on the next sweep.
+    // At boot, one paginated LIST of the wake prefix revives cells whose
+    // alarms came due while no process was watching. Entries are hints: a cell
+    // whose restored truth has nothing due simply re-hibernates.
     if wake::mode() == wake::Mode::On {
         let bcx = cx.clone();
         let boot_flusher = flusher.clone();

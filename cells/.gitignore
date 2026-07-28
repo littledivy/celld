@@ -1,10 +1,3 @@
 .DS_Store
-/target
-/old-v1/target
-old-v1/data/*/sqlite/
-old-v1/data/_system/
-old-v1/data/llm-chat.localhost/prod.env
-
-**/.claude/settings.local.json
-
-**/target/
+/target/
+/.wrangler/

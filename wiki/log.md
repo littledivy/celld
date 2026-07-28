@@ -4702,9 +4702,9 @@
   flipping the pointer does nothing until a restart and the exit(75)
   restart path only fires in managed mode; DeployPointer.rollout.percent
   is DEAD on both sides (unread by celld, hardcoded to 100 at
-  src/wrangler.ts:200), so canary-by-cell-population is unbuilt
+  control-plane/wrangler.ts:200), so canary-by-cell-population is unbuilt
   everywhere; and nothing in cells/ can receive a wrangler deploy — the
-  only two receivers are closed src/wrangler.ts and the unwired prototype
+  only two receivers are closed control-plane/wrangler.ts and the unwired prototype
   tests/p0/p0h. Also recorded: the shipped managed flow is
   control-plane-first (CMCP queues, celld's agent writes the bucket
   objects), which INVERTS the bucket-first design in deployments.md:57-80,
@@ -5190,3 +5190,20 @@
   readers to combine two green-adjacent paths. Self-hosting remains a complete
   product option and a separate pricing-card choice, but it is no longer the
   headline cost line for the managed product.
+- 2026-07-27 (Cells v0.0.1 public boundary prepared) Cleaned the verbatim
+  `cells/` export into a standalone open-source daemon repository: removed
+  private agent instructions, repository CI, generated Wrangler state, the old
+  logo, obsolete ignores, and redundant crate metadata; rewrote the README
+  around installation, standalone operation, the optional control plane, and
+  emailed patch contributions with explicit contribution terms. Public
+  examples are now real top-level deployable projects rather than a symlink
+  into test fixtures. Source comments no longer name private wiki paths or
+  internal projects, and the private injected test seam is neutrally named
+  `conformance-tests`. Set the Rust workspace to `0.0.1`. Separately renamed
+  the closed Worker implementation from the ambiguous root `src/` to
+  `control-plane/` and updated config, tests, and current documentation.
+  Validation passed from an isolated copy of exactly the public tree:
+  standalone Rust tests, strict Clippy, 260 injected Workerd-derived tests, the
+  CMCP/standalone runtime matrix, real Wrangler asset deployment, 1,000
+  deterministic simulator seeds plus sabotage checks, all Deno checks and 104
+  control-plane tests, and installer/publisher tests.

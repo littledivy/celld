@@ -11,7 +11,7 @@ import {
   replaceUsageWindow,
   summarizeUsage,
   usageAlerts,
-} from "../src/metering.ts";
+} from "../control-plane/metering.ts";
 
 class FakeStatement {
   values: unknown[] = [];

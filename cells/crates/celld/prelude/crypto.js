@@ -1,8 +1,8 @@
-// Web Crypto, adapted from ~/src/deno3/src/js/crypto.js.
+// Web Crypto implementation for the embedded runtime.
 //
-// The common WebCrypto paths use typed-array host ops lifted from deno3.
-// Cells keeps a second, JSON-shaped op for Cloudflare/Dactyl algorithms that
-// deno3 does not implement yet (RSA-OAEP, ECDSA, and Ed25519).
+// The common WebCrypto paths use typed-array host ops.
+// Cells keeps a second, JSON-shaped op for Workers-compatible algorithms that
+// require structured arguments (RSA-OAEP, ECDSA, and Ed25519).
 (function () {
   const _randomValues = $$randomValues;
   const _digest = $$digest;

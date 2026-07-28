@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { releaseRoute } from "../src/release_route.ts";
+import { releaseRoute } from "../control-plane/release_route.ts";
 
 Deno.test("release routes distinguish immutable artifacts from mutable channels", () => {
   const sha = "a".repeat(40);

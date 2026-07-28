@@ -4,10 +4,10 @@ import {
   browserClaimPath,
   managedStorageAllowed,
   managedStorageBetaLimit,
-} from "../src/activation.ts";
-import { signPayload, verifyPayload } from "../src/crypto.ts";
-import { normalizeReturnTo, parseCookies, sameOriginForm } from "../src/http.ts";
-import { normalizeEnvironment } from "../src/validation.ts";
+} from "../control-plane/activation.ts";
+import { signPayload, verifyPayload } from "../control-plane/crypto.ts";
+import { normalizeReturnTo, parseCookies, sameOriginForm } from "../control-plane/http.ts";
+import { normalizeEnvironment } from "../control-plane/validation.ts";
 
 Deno.test("signed OAuth payload round trips", async () => {
   const payload = {

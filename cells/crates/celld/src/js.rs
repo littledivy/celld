@@ -1525,7 +1525,7 @@ impl Worker {
             let scope = &mut tc.init();
 
             install_ops(scope, context);
-            install_prelude(scope)?;   // lifted deno3 Web APIs
+            install_prelude(scope)?;   // Web Platform APIs
             install_harness(scope)?;   // DO object model + minimal Response
             install_lazy_globals(scope)?;
             // A global, so it must exist before the module evaluates: bundles
@@ -2306,7 +2306,7 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__zlib_stream_drop" => op_zlib_stream_drop,
         "__asset_get" => op_asset_get,
     }
-    #[cfg(all(test, feature = "private-tests"))]
+    #[cfg(all(test, feature = "conformance-tests"))]
     ops! { scope, global,
         "__test_gc" => op_test_gc,
         "__test_set_heap_limit_excessively_exceeded" =>
@@ -2727,7 +2727,7 @@ fn http_stream_receiver(source: HttpStreamSource) -> HttpChunkReceiver {
 
 /// Host-native tee for an outbound response. Both branches are represented by
 /// stream IDs, so one can be returned through Axum while JS independently
-/// scans the other (Dactyl's /api/llm usage accounting path).
+/// scans the other for observability or usage accounting.
 fn tee_http_stream(mut source: HttpStreamSource) -> (u64, u64) {
     let (tx1, rx1) = tokio::sync::mpsc::channel(16);
     let (tx2, rx2) = tokio::sync::mpsc::channel(16);
@@ -3313,7 +3313,7 @@ fn webcrypto_return_bytes(
 }
 
 /// Fill an existing integer typed array in-place. JS performs the WebCrypto
-/// type and 65,536-byte quota checks before entering this deno3-shaped op.
+/// type and 65,536-byte quota checks before entering this host op.
 fn op_webcrypto_random(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -4265,7 +4265,7 @@ fn op_heap_limit_excessively_exceeded(
         .is_some_and(|state| state.excessively_exceeded.load(Ordering::Relaxed));
     rv.set(v8::Boolean::new(scope, exceeded).into());
 }
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 fn op_test_set_heap_limit_excessively_exceeded(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -4277,7 +4277,7 @@ fn op_test_set_heap_limit_excessively_exceeded(
             .store(args.get(0).boolean_value(scope), Ordering::Relaxed);
     }
 }
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 fn op_test_gc(
     scope: &mut v8::PinScope,
     _args: v8::FunctionCallbackArguments,
@@ -4377,7 +4377,7 @@ fn op_sql_database_size(
         Err(error) => throw_storage_error(scope, "sql.databaseSize", error),
     }
 }
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 fn op_sql_set_max_page_count_for_test(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -4390,7 +4390,7 @@ fn op_sql_set_max_page_count_for_test(
         throw_storage_error(scope, "sql.setMaxPageCountForTest", error);
     }
 }
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 fn op_sql_set_write_fault_for_test(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -4398,7 +4398,7 @@ fn op_sql_set_write_fault_for_test(
 ) {
     storage::set_write_fault_for_test(args.get(0).boolean_value(scope));
 }
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 fn op_sql_set_cache_size_for_test(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -4411,7 +4411,7 @@ fn op_sql_set_cache_size_for_test(
         throw_storage_error(scope, "sql.setCacheSizeForTest", error);
     }
 }
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 fn op_sql_set_interrupt_fault_for_test(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -4424,7 +4424,7 @@ fn op_sql_set_interrupt_fault_for_test(
         throw_storage_error(scope, "sql.setInterruptFaultForTest", error);
     }
 }
-#[cfg(all(test, feature = "private-tests"))]
+#[cfg(all(test, feature = "conformance-tests"))]
 fn op_sql_register_nomem_function_for_test(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -5202,9 +5202,8 @@ fn op_text_decoder_free(scope: &mut v8::PinScope,
 
 // ---- the JS harness: Web API + the DO object model ----
 
-/// The WPT-conformant Web APIs lifted from deno3 (ry's own runtime): TextEncoder,
-/// URL/URLSearchParams, atob/btoa, Headers. Run once per isolate before the
-/// Cells/Cloudflare-specific harness.
+/// WPT-conformant Web APIs: TextEncoder, URL/URLSearchParams, atob/btoa, and
+/// Headers. Run once per isolate before the Cells/Cloudflare-specific harness.
 fn install_prelude(scope: &mut v8::PinScope) -> Result<()> {
     const PRELUDE: &[(&str, &str)] = &[
         ("text_encoding.js", include_str!("../prelude/text_encoding.js")),
@@ -9069,8 +9068,8 @@ fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
           return result;
         };
       }
-      // Web Crypto is installed after the rest of the harness so the lifted
-      // deno3 module can use DOMException, structuredClone, and Buffer.
+      // Web Crypto is installed after the rest of the harness so it can use
+      // DOMException, structuredClone, and Buffer.
       // `Buffer` is read at call time, which materializes the lazy global.
       const __zlibSync = (mode, data) => Buffer.from(JSON.parse(__zlib(
         mode,
@@ -10027,14 +10026,14 @@ mod smoke_tests {
     }
 }
 
-#[cfg(all(test, feature = "private-tests"))]
-mod private_runtime_tests {
-    include!(env!("CELLS_PRIVATE_JS_RUNTIME_TESTS"));
+#[cfg(all(test, feature = "conformance-tests"))]
+mod conformance_runtime_tests {
+    include!(env!("CELLS_CONFORMANCE_JS_RUNTIME_TESTS"));
 }
 
-#[cfg(all(test, feature = "private-tests"))]
-mod private_web_platform_tests {
-    include!(env!("CELLS_PRIVATE_WEB_PLATFORM_TESTS"));
+#[cfg(all(test, feature = "conformance-tests"))]
+mod conformance_web_platform_tests {
+    include!(env!("CELLS_CONFORMANCE_WEB_PLATFORM_TESTS"));
 }
 
 fn register_class(scope: &mut v8::PinScope, name: &str, cls: v8::Local<v8::Value>) -> Result<()> {

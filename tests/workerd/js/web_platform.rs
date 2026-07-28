@@ -473,8 +473,8 @@ fn run_suite_with(
     let mut worker = Some(load());
     let (route_sender, route_receiver) = std::sync::mpsc::channel();
     if !extra.do_classes.is_empty() {
-        super::private_runtime_tests::install_test_routes();
-        let mut routes = super::private_runtime_tests::test_routes()
+        super::conformance_runtime_tests::install_test_routes();
+        let mut routes = super::conformance_runtime_tests::test_routes()
             .lock()
             .unwrap();
         for class in &extra.do_classes {
@@ -562,7 +562,7 @@ fn run_suite_with(
         }
     }
     if !extra.do_classes.is_empty() {
-        let mut routes = super::private_runtime_tests::test_routes()
+        let mut routes = super::conformance_runtime_tests::test_routes()
             .lock()
             .unwrap();
         for class in &extra.do_classes {

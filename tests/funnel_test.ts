@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { Miniflare } from "npm:miniflare@4.20260721.0";
-import { createInstanceClaim, pollInstanceClaim } from "../src/activation.ts";
-import { sha256 } from "../src/crypto.ts";
-import { readProductFunnelSummary, recordProductFunnelStage } from "../src/funnel.ts";
-import { provisioningOperationId } from "../src/provisioning.ts";
+import { createInstanceClaim, pollInstanceClaim } from "../control-plane/activation.ts";
+import { sha256 } from "../control-plane/crypto.ts";
+import { readProductFunnelSummary, recordProductFunnelStage } from "../control-plane/funnel.ts";
+import { provisioningOperationId } from "../control-plane/provisioning.ts";
 
 Deno.test("funnel migration backfills only durable historical facts", async () => {
   const miniflare = await emptyDatabase();

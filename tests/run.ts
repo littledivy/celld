@@ -4,11 +4,11 @@ const cellsRepo = Deno.env.get("CELLS_REPO") ??
 
 const privateTestEnv = {
   ...Deno.env.toObject(),
-  CELLS_PRIVATE_ACTOR_CACHE_TESTS: `${runtimeRoot}/workerd/cpp-ports/actor_cache.rs`,
-  CELLS_PRIVATE_ACTOR_SQLITE_TESTS: `${runtimeRoot}/workerd/cpp-ports/actor_sqlite.rs`,
-  CELLS_PRIVATE_SQLITE_KV_TESTS: `${runtimeRoot}/workerd/cpp-ports/sqlite_kv.rs`,
-  CELLS_PRIVATE_JS_RUNTIME_TESTS: `${runtimeRoot}/workerd/js/actor_sqlite_runtime.rs`,
-  CELLS_PRIVATE_WEB_PLATFORM_TESTS: `${runtimeRoot}/workerd/js/web_platform.rs`,
+  CELLS_CONFORMANCE_ACTOR_CACHE_TESTS: `${runtimeRoot}/workerd/cpp-ports/actor_cache.rs`,
+  CELLS_CONFORMANCE_ACTOR_SQLITE_TESTS: `${runtimeRoot}/workerd/cpp-ports/actor_sqlite.rs`,
+  CELLS_CONFORMANCE_SQLITE_KV_TESTS: `${runtimeRoot}/workerd/cpp-ports/sqlite_kv.rs`,
+  CELLS_CONFORMANCE_JS_RUNTIME_TESTS: `${runtimeRoot}/workerd/js/actor_sqlite_runtime.rs`,
+  CELLS_CONFORMANCE_WEB_PLATFORM_TESTS: `${runtimeRoot}/workerd/js/web_platform.rs`,
 };
 
 async function run(
@@ -31,7 +31,7 @@ async function run(
 async function conformance() {
   await run(
     "cargo",
-    ["test", "-p", "celld", "--features", "private-tests", "--locked"],
+    ["test", "-p", "celld", "--features", "conformance-tests", "--locked"],
     { cwd: cellsRepo, env: privateTestEnv },
   );
   await run(
@@ -42,7 +42,7 @@ async function conformance() {
       "celld",
       "--all-targets",
       "--features",
-      "private-tests",
+      "conformance-tests",
       "--locked",
       "--",
       "-D",

@@ -98,7 +98,7 @@ Upstream:
   reopen. A write fault armed before COMMIT exercises the commit-time
   failure: the commit itself fails with `SQLITE_IOERR`, poisons through the
   transaction-control path, and reopening shows only pre-transaction rows.
-  Every fault seam is compiled only into the private-tests build.
+  Every fault seam is compiled only into the conformance-tests build.
 - [x] request bodies are real `ReadableStream` instances and can pipe through
   `TextDecoderStream` into `ingest()` in bounded 64 KiB JS chunks; the runtime
   test forces a four-byte UTF-8 character across a chunk boundary.

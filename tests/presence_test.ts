@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { presenceHeaders } from "../src/agent.ts";
+import { presenceHeaders } from "../control-plane/agent.ts";
 import {
   FleetPresence,
   hasSecondLocalNode,
   leaseSampleWindowStart,
   type NodeSession,
   persistLeaseSamples,
-} from "../src/presence.ts";
+} from "../control-plane/presence.ts";
 
 class FakeStatement {
   values: unknown[] = [];

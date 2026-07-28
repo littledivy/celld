@@ -1,4 +1,4 @@
-//! Alarm wake for hibernated cells (wiki/alarms.md, on by default).
+//! Alarm wake for hibernated cells (on by default).
 //!
 //! Committed alarm state is mirrored into the bucket as
 //! `wake/<YYYY-MM-DDTHH:MM>/<cell>` so a wake hint survives fence, crash,
@@ -6,7 +6,7 @@
 //! entry, a per-node heap plus boot scan re-activates them, and a per-fleet
 //! advisory waker revives orphans whose owner died.
 //!
-//! Invariants (simulation-backed, p0f 2026-07-24):
+//! Invariants, verified by deterministic simulation:
 //! - arm durable ⟹ entry exists, within one sweep tick of the commit;
 //! - only completed activation or a durable consume deletes an entry — a
 //!   stale entry costs one spurious wake, a missing entry costs a lost wake;
@@ -37,8 +37,8 @@ pub fn mode() -> Mode {
 pub fn enabled() -> bool { mode() != Mode::Off }
 
 /// Stay-resident threshold: alarms due sooner than this keep their cell
-/// resident (residency is cheaper than a wake cycle below the break-even —
-/// wiki/alarms.md economics). Alarms further out hibernate behind an entry.
+/// resident when residency is cheaper than a wake cycle. Alarms further out
+/// hibernate behind an entry.
 pub fn resident_ms() -> i64 {
     static MS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {

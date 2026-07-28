@@ -4,7 +4,7 @@ Upstream: `src/workerd/api/tests/encoding-test.js` at commit
 `191a27f941300dd8956f2afeb66c10a651108c0b`, vendored verbatim (no edits, so it
 stays diffable against upstream). Run by `workerd_encoding_suite_runs_through_raw_v8`
 in [`web_platform.rs`](web_platform.rs) via `cargo test -p celld --features
-private-tests`.
+conformance-tests`.
 
 This is the first suite through the Web-platform harness. The harness appends a
 runner that enumerates the module's own exports through `cloudflare:workers`

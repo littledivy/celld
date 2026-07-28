@@ -405,7 +405,7 @@ impl NodeLeaseManager {
         }
     }
 
-    /// Return the bounded, replayed decision history for advisory CMCP
+    /// Return the bounded, replayed decision history for advisory control-plane
     /// ingestion. Repetition is intentional: the receiver deduplicates by
     /// node session and sequence, while any local overflow remains an explicit
     /// rollout blocker rather than silently losing canary evidence.
@@ -711,7 +711,7 @@ pub async fn diagnostic_node(c: &Client, bucket: &str, node: &str) -> anyhow::Re
 /// The signal that some of that node's cells may hold an armed alarm with no
 /// wake entry: entries are written by the owner's own reconcile pass, so an
 /// owner that died between arming and its next sweep left nothing for any
-/// entry-driven path (waker, boot scan) to find (wiki/alarms.md).
+/// entry-driven path (waker, boot scan) to find.
 pub async fn dead_nodes(c: &Client, bucket: &str, now_ms: u64) -> Vec<String> {
     let mut dead = Vec::new();
     let mut token: Option<String> = None;

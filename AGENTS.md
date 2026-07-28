@@ -5,7 +5,8 @@ This repo is the single working repo (raw/cells-monorepo-design.md):
 - `cells/` — the MIT engine. Exported verbatim to the public repo root when a public release
   happens; until then `denoland/cells` is archived and receives no commits. Do not reference private
   paths from inside `cells/`.
-- `src/`, `provisioner/` — the closed-source Managed Control Plane (CMCP), on Cloudflare Workers.
+- `control-plane/`, `provisioner/` — the closed-source Managed Control Plane (CMCP), on Cloudflare
+  Workers.
 - `tests/` — the private Workerd-derived conformance corpus, deterministic ownership simulator, and
   black-box harnesses. They drive `cells/`.
 - `wiki/` — design, research, P0 reports, and project memory (`wiki/log.md`). `raw/` holds immutable

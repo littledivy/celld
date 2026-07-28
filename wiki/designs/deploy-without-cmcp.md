@@ -41,10 +41,10 @@ Three facts that shape everything below:
   restart-on-deploy path exists but only fires in managed mode
   (`control_plane.rs:802`).
 - **`DeployPointer.rollout.percent` is dead.** Nothing in celld reads it,
-  and `src/wrangler.ts:200` hardcodes it to 100. Canary by cell
+  and `control-plane/wrangler.ts:200` hardcodes it to 100. Canary by cell
   population is unbuilt on both sides.
 - **Nothing in `cells/` can receive a `wrangler deploy`.** The only two
-  implementations are the closed `src/wrangler.ts` and the unwired
+  implementations are the closed `control-plane/wrangler.ts` and the unwired
   research prototype at `tests/p0/p0h`, which still has the P0H bug of
   hashing the raw upload rather than module contents.
 

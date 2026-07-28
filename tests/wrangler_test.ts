@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { Miniflare } from "npm:miniflare@4.20260721.0";
-import { handleAgentRequest } from "../src/agent.ts";
-import { sha256 } from "../src/crypto.ts";
-import { mintDeployToken } from "../src/deploy_auth.ts";
-import { handleWranglerRequest } from "../src/wrangler.ts";
+import { handleAgentRequest } from "../control-plane/agent.ts";
+import { sha256 } from "../control-plane/crypto.ts";
+import { mintDeployToken } from "../control-plane/deploy_auth.ts";
+import { handleWranglerRequest } from "../control-plane/wrangler.ts";
 
 Deno.test("first accepted deployment records one advisory fleet milestone", async () => {
   const miniflare = await testDatabase();

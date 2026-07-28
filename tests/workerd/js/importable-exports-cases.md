@@ -13,7 +13,7 @@ Backed by the Cells runtime feature `feat(runtime): cloudflare:workers exports`
 (`populate_cf_exports` in `crates/celld/src/js.rs`, plus `globalThis.scheduler`).
 Asserted by `RuntimeStorageDO.exerciseExports` /
 `workerd_importable_exports_surface_runs_through_raw_v8`. Run by `cargo test -p
-celld --features private-tests`.
+celld --features conformance-tests`.
 
 ## Functional contract
 

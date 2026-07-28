@@ -101,9 +101,8 @@ pub fn report_managed_runtime_state(state: ManagedRuntimeState) {
             managed_state,
             "fleet bucket unavailable; serving cannot start"
         ),
-        // Name the remedy. "Operator action required" without saying which
-        // action left both a user and an agent stranded on a condition that
-        // a restart clears (wiki/agent-setup-friction-2026-07-27.md).
+        // Name the remedy: this condition can be cleared by a restart or an
+        // explicit credential refresh.
         ManagedRuntimeState::CredentialRevoked => warn!(
             event = "managed_runtime_state",
             managed_state,
@@ -350,11 +349,9 @@ pub async fn handle_connect_command(
 /// `celld token` — print the fleet's deploy token and the exact commands to
 /// use it.
 ///
-/// This is the step that made agent-driven deployment possible at all. The
-/// token previously existed only on the /control page behind a Google
-/// sign-in, so an agent could bring a fleet up and still not ship to it:
-/// `wrangler deploy` demands a CLOUDFLARE_API_TOKEN and nothing could
-/// produce one (wiki/agent-setup-friction-2026-07-27.md).
+/// Wrangler expects deployment credentials in environment variables, so this
+/// command exposes the connected fleet's short-lived token in a shell-friendly
+/// form.
 pub async fn handle_token_command(
     arguments: impl IntoIterator<Item = String>,
 ) -> anyhow::Result<()> {
@@ -626,7 +623,8 @@ async fn refresh_credentials_at_path(
 
     // The replacement is persisted before acknowledgement. If this process is
     // killed after the rename, the marker makes the acknowledgement retryable.
-    // CMCP keeps both token hashes valid until this acknowledgement succeeds.
+    // The managed control plane keeps both token hashes valid until this
+    // acknowledgement succeeds.
     save_config(&path, &config)?;
     acknowledge_credential_handoff(client, &config, &replacement.credential_handoff_id)
         .await
@@ -1682,11 +1680,8 @@ async fn wait_for_approval(
         );
         return Ok(());
     }
-    // Expiry has to be VISIBLE. This previously returned an error that the
-    // spawned path only logged, so a process that had been waiting for an
-    // approval simply sat there past the deadline still printing a dead URL,
-    // with nothing to distinguish "waiting for you" from "this link is now
-    // useless" (wiki/agent-setup-friction-2026-07-27.md).
+    // Make expiry visible so an unattended process cannot keep displaying a
+    // dead approval URL.
     println!(
         "\nThe activation link expired before it was approved.\n\
          Restart celld to get a new one.\n"

@@ -5,12 +5,12 @@ import {
   browserClaim,
   createInstanceClaim,
   pollInstanceClaim,
-} from "../src/activation.ts";
-import type { SessionUser } from "../src/auth.ts";
-import { beginCredentialRotation, revokeInstallation } from "../src/credentials.ts";
-import { changeManagedStorageSuspension } from "../src/operator.ts";
-import { startManagedStorageExport } from "../src/storage_export.ts";
-import { ingestRecentR2Usage } from "../src/metering.ts";
+} from "../control-plane/activation.ts";
+import type { SessionUser } from "../control-plane/auth.ts";
+import { beginCredentialRotation, revokeInstallation } from "../control-plane/credentials.ts";
+import { changeManagedStorageSuspension } from "../control-plane/operator.ts";
+import { startManagedStorageExport } from "../control-plane/storage_export.ts";
+import { ingestRecentR2Usage } from "../control-plane/metering.ts";
 
 const user: SessionUser = {
   id: "user-byo",

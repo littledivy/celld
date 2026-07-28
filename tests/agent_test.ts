@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { Miniflare } from "npm:miniflare@4.20260721.0";
-import { handleAgentRequest } from "../src/agent.ts";
-import { sha256 } from "../src/crypto.ts";
-import { deployPrincipal } from "../src/deploy_auth.ts";
+import { handleAgentRequest } from "../control-plane/agent.ts";
+import { sha256 } from "../control-plane/crypto.ts";
+import { deployPrincipal } from "../control-plane/deploy_auth.ts";
 
 Deno.test("an enrolled agent can mint a working fleet deploy token", async () => {
   const miniflare = new Miniflare({

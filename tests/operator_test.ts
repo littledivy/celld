@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { Miniflare } from "npm:miniflare@4.20260721.0";
-import cmcpWorker from "../src/index.ts";
-import { pollInstanceClaim } from "../src/activation.ts";
-import type { SessionUser } from "../src/auth.ts";
-import { sha256 } from "../src/crypto.ts";
-import { beginCredentialRotation } from "../src/credentials.ts";
+import cmcpWorker from "../control-plane/index.ts";
+import { pollInstanceClaim } from "../control-plane/activation.ts";
+import type { SessionUser } from "../control-plane/auth.ts";
+import { sha256 } from "../control-plane/crypto.ts";
+import { beginCredentialRotation } from "../control-plane/credentials.ts";
 import {
   acknowledgeUsageAlert,
   changeManagedStorageSuspension,
@@ -12,9 +12,12 @@ import {
   markLazyShadowCorpusAdded,
   operatorAllowed,
   readOperatorSummary,
-} from "../src/operator.ts";
-import { type NodeSession, persistLazyLeaseShadow } from "../src/presence.ts";
-import { ManagedStorageSoftSuspendedError, provisionManagedStorage } from "../src/provisioning.ts";
+} from "../control-plane/operator.ts";
+import { type NodeSession, persistLazyLeaseShadow } from "../control-plane/presence.ts";
+import {
+  ManagedStorageSoftSuspendedError,
+  provisionManagedStorage,
+} from "../control-plane/provisioning.ts";
 
 const operator: SessionUser = {
   id: "user-operator",

@@ -1,5 +1,5 @@
-// TextEncoderStream / TextDecoderStream, lifted from deno3's web platform
-// prelude. TextDecoderStream keeps decoder state across chunks so split
+// TextEncoderStream / TextDecoderStream. TextDecoderStream keeps decoder
+// state across chunks so split
 // multi-byte sequences are decoded correctly, then flushes at end-of-stream.
 globalThis.TextEncoderStream = class TextEncoderStream
     extends TransformStream {

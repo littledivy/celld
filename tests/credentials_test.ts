@@ -5,17 +5,17 @@ import {
   approveInstanceClaim,
   cleanupAbandonedProvisioning,
   pollInstanceClaim,
-} from "../src/activation.ts";
-import { agentPrincipal, handleAgentRequest } from "../src/agent.ts";
-import type { SessionUser } from "../src/auth.ts";
+} from "../control-plane/activation.ts";
+import { agentPrincipal, handleAgentRequest } from "../control-plane/agent.ts";
+import type { SessionUser } from "../control-plane/auth.ts";
 import {
   acknowledgeCredentialHandoff,
   beginCredentialRotation,
   cleanupAbandonedCredentialRotations,
   nextCredentialRotation,
   revokeInstallation,
-} from "../src/credentials.ts";
-import { sha256 } from "../src/crypto.ts";
+} from "../control-plane/credentials.ts";
+import { sha256 } from "../control-plane/crypto.ts";
 
 const user: SessionUser = {
   id: "user-credential-test",
