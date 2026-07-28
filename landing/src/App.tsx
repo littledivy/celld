@@ -193,7 +193,7 @@ function SchNodes({ v, x, y, w, cols, rows, dx, dy }: {
       <text className="sch-lbl" x={gx} y={y + 24}>celld — node</text>
       <Grid v={v} x={gx} y={gy} cols={cols} rows={rows} />
       <text className="sch-sub" x={gx} y={gy + rows * CELL + 14}>
-        100s of live cells
+        each cell is one sqlite database
       </text>
     </g>
   );
@@ -302,6 +302,9 @@ function SchLandscape() {
         markerStart="url(#ah-l)"
         markerEnd="url(#ah-l)"
       />
+      <text className="sch-wlbl" x="433" y="202" textAnchor="middle">
+        Litestream
+      </text>
     </svg>
   );
 }
@@ -365,6 +368,9 @@ function SchPortrait() {
         markerStart="url(#ah-p)"
         markerEnd="url(#ah-p)"
       />
+      <text className="sch-wlbl" x="222" y="196">
+        Litestream
+      </text>
       <rect
         className="sch-bucket"
         x="30"
