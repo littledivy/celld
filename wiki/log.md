@@ -5215,5 +5215,5 @@
   and deleted every obsolete remote branch so the public refs expose exactly
   one commit and one release tag; the private history remains here. Changed
   the repository from organization-internal to public, set its description to
-  “Self-hosted, distributed, MIT-licensed Durable Objects.”, retained
+  “Self-hosted, decentralized, MIT licensed Durable Objects.”, retained
   <https://celld.dev> as its homepage, and verified unauthenticated API access.

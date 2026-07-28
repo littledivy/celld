@@ -1,6 +1,6 @@
 # Cells
 
-Self-hosted, distributed, MIT-licensed Durable Objects.
+Self-hosted, decentralized, MIT licensed Durable Objects.
 
 Cells is an open-source daemon that runs Cloudflare Workers and Durable Objects
 on your own machines. Each cell is one SQLite database, and idle cells hibernate
