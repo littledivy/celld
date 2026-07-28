@@ -263,7 +263,10 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
   assert.match(nodes, /127\.0\.0\.1:8080/);
   assert.match(nodes, /host-one/);
   assert.match(nodes, /linux\/x86_64/);
-  assert.match(nodes, /carrying <a href="\/control\?view=cells&node=node-session-1">1 cell<\/a>/);
+  assert.match(
+    nodes,
+    /<a class="node-cells-link" href="\/control\?view=cells&node=node-session-1">carrying 1 cell →<\/a>/,
+  );
   assert.match(nodes, /lease held 1s/);
   assert.match(nodes, /heartbeat-dot healthy/);
   assert.match(nodes, /live · heartbeat 0s ago/);
@@ -278,8 +281,10 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
     [],
     62_002,
   );
-  assert.match(nodesWithoutInventory, /carrying 1 cell/);
-  assert.doesNotMatch(nodesWithoutInventory, /view=cells&node=/);
+  assert.match(
+    nodesWithoutInventory,
+    /<a class="node-cells-link" href="\/control\?view=cells&node=node-session-1">carrying 1 cell →<\/a>/,
+  );
   assert.match(nodesWithoutInventory, /heartbeat-dot delayed/);
   assert.match(nodesWithoutInventory, /delayed · heartbeat 1m ago/);
   assert.match(nodesWithoutInventory, /last reported serving/);

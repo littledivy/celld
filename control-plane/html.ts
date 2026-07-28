@@ -347,12 +347,11 @@ function nodesView(fleet: FleetSummary, cells: CellSummary[], now: number): stri
       installationPlatform.get(node.installationId) ||
       "unknown platform";
     const owned = cells.filter((cell) => cell.nodeSessionId === node.nodeSessionId);
-    const carrying = owned.length
-      ? `carrying <a href="/control?view=cells&node=${
+    const ownedCount = owned.length || node.ownedCells;
+    const carrying = ownedCount
+      ? `<a class="node-cells-link" href="/control?view=cells&node=${
         encodeURIComponent(node.nodeSessionId)
-      }">${owned.length} cell${owned.length === 1 ? "" : "s"}</a>`
-      : node.ownedCells
-      ? `carrying ${formatCount(node.ownedCells)} cell${node.ownedCells === 1 ? "" : "s"}`
+      }">carrying ${formatCount(ownedCount)} cell${ownedCount === 1 ? "" : "s"} →</a>`
       : "carrying nothing";
     return `
     <div class="node-row">
@@ -790,6 +789,7 @@ function shell(title: string, user: SessionUser | null, content: string): string
     .heartbeat-label.delayed { color: var(--warn); }
     .heartbeat-label.stale { color: var(--bad); }
     .node-row p, .cell-row p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+    .node-cells-link { color: var(--ink); font-weight: 600; text-decoration-thickness: 1px; }
     .good { color: var(--good); } .dim { color: var(--muted); }
     .installation-card { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
     .installation-card > div:first-child { display: grid; }

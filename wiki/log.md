@@ -5269,3 +5269,7 @@
   replica-verified hibernation still fails closed around Litestream's live
   WAL-sync limitation, but the five-second sweep now warns only once per cell
   epoch while continuing every safety retry.
+- 2026-07-28 (Node ownership is navigable) The Nodes view makes the complete
+  "carrying N cells" phrase an explicit link to the Cells inventory filtered
+  to that node. The link remains available when the live presence count arrives
+  before the bucket-backed inventory.
