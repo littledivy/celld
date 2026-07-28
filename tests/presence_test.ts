@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { presenceHeaders } from "../control-plane/agent.ts";
 import {
+  decodeActiveCells,
   FleetPresence,
   hasSecondLocalNode,
   leaseSampleWindowStart,
@@ -103,6 +104,26 @@ function node(overrides: Partial<NodeSession> = {}): NodeSession {
     ...overrides,
   };
 }
+
+Deno.test("active cell inventory is bounded, validated, deduplicated, and sorted", () => {
+  const cells = decodeActiveCells([
+    { id: "Room:z", epoch: 2 },
+    { id: "Room:a", epoch: 1 },
+    { id: "Room:a", epoch: 9 },
+    { id: "bad\nid", epoch: 1 },
+    { id: "missing-epoch" },
+    ...Array.from({ length: 60 }, (_, index) => ({
+      id: `Room:${String(index).padStart(2, "0")}`,
+      epoch: index + 1,
+    })),
+  ]);
+  assert.equal(cells.length, 50);
+  assert.deepEqual(cells.slice(0, 2), [
+    { id: "Room:00", epoch: 1 },
+    { id: "Room:01", epoch: 2 },
+  ]);
+  assert.equal(cells.some((cell) => cell.id.includes("\n")), false);
+});
 
 Deno.test("lease samples are replay-safe cumulative fleet windows", async () => {
   const db = new FakeDb();
@@ -221,6 +242,8 @@ Deno.test("presence persists once per window plus a final disconnect sample", as
     JSON.stringify({
       serving: true,
       owned_cells: 2,
+      cells: [{ id: "Room:one", epoch: 3 }],
+      cells_truncated: false,
       lease: {
         active: true,
         active_cells: 2,
@@ -231,6 +254,9 @@ Deno.test("presence persists once per window plus a final disconnect sample", as
     }),
   );
   assert.equal(db.batches.length, 1);
+  assert.deepEqual(socket.attachment.cells, [{ id: "Room:one", epoch: 3 }]);
+  assert.equal(socket.attachment.cellsAvailable, true);
+  assert.equal(socket.attachment.cellsTruncated, false);
 
   await presence.webSocketMessage(
     socket as unknown as WebSocket,

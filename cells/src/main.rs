@@ -539,6 +539,7 @@ struct Ctx {
     advertise: String,
     worker_config: Arc<js::WorkerConfig>,
     owned_cells: Arc<AtomicUsize>,
+    owned_cell_inventory: Arc<Mutex<HashMap<String, u64>>>,
     lease_manager: Arc<ownership::NodeLeaseManager>,
     lazy_leases: bool,
     websocket_counts: Mutex<HashMap<String, usize>>,
@@ -1081,6 +1082,10 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
         .context("new cell began closing before registry insertion")?;
     reg.insert(scope.to_string(), cell);
     cx.owed_activations.lock().unwrap().remove(scope);
+    cx.owned_cell_inventory
+        .lock()
+        .unwrap()
+        .insert(scope.to_string(), epoch);
     lease_permit.commit();
     cx.owned_cells.fetch_add(1, Ordering::Relaxed);
     info!(%scope, epoch, "activated cell isolate");
@@ -2271,6 +2276,7 @@ async fn async_main() -> anyhow::Result<()> {
     let vars = worker_vars(&manifest);
     let compat = worker_compat(&manifest.raw_metadata);
     let owned_cells = Arc::new(AtomicUsize::new(0));
+    let owned_cell_inventory = Arc::new(Mutex::new(HashMap::new()));
     debug!(vars = vars.len(), "loaded worker variable bindings");
 
     js::Engine::init(); // V8 global init — ONCE per process, before any isolate
@@ -2316,6 +2322,7 @@ async fn async_main() -> anyhow::Result<()> {
         node: node.clone(), advertise: advertise.clone(),
         worker_config,
         owned_cells: owned_cells.clone(),
+        owned_cell_inventory: owned_cell_inventory.clone(),
         lease_manager: lease_manager.clone(),
         lazy_leases: lease_mode == ownership::LeaseLifecycleMode::Lazy,
         websocket_counts: Mutex::new(HashMap::new()),
@@ -2361,6 +2368,7 @@ async fn async_main() -> anyhow::Result<()> {
             .into_owned();
         cx.epochs.lock().unwrap().insert(sc.clone(), epoch);
         cx.registry.lock().unwrap().insert(sc.clone(), spawn_cell(sc, &db, &cx));
+        cx.owned_cell_inventory.lock().unwrap().insert(sc.clone(), epoch);
         lease_permit.commit();
         cx.owned_cells.fetch_add(1, Ordering::Relaxed);
         info!(%node, cell = %sc, epoch, "acquired + activated");
@@ -2757,6 +2765,7 @@ async fn async_main() -> anyhow::Result<()> {
                 let _ = cell.tx.send(CellJob::Shutdown);
                 scx.repl.hibernate(&scope, epoch).await;
                 scx.lease_manager.release_cell();
+                scx.owned_cell_inventory.lock().unwrap().remove(&scope);
                 scx.owned_cells.fetch_sub(1, Ordering::Relaxed);
                 info!(%scope, idle_s = idle, "hibernated (idle)");
             }
@@ -2966,6 +2975,7 @@ async fn async_main() -> anyhow::Result<()> {
             listen.clone(),
             runtime_ready,
             owned_cells,
+            owned_cell_inventory,
             lease_manager,
         );
     }

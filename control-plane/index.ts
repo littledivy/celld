@@ -17,7 +17,7 @@ import {
   cleanupAbandonedCredentialRotations,
   revokeInstallation,
 } from "./credentials.ts";
-import { connectPage, consolePage, consoleView, docsPage } from "./html.ts";
+import { activeCellSummaries, connectPage, consolePage, consoleView, docsPage } from "./html.ts";
 import { html, json } from "./http.ts";
 import { ingestRecentR2Usage } from "./metering.ts";
 import { handleReleaseRequest } from "./releases.ts";
@@ -129,6 +129,8 @@ async function route(request: Request, env: Env): Promise<Response> {
     const deployToken = user && fleet
       ? await mintDeployToken(user.id, fleet.id, fleet.apiTokenVersion, env.SESSION_SECRET)
       : null;
+    const nodeFilter = url.searchParams.get("node");
+    const cells = activeCellSummaries(fleet?.nodes ?? [], nodeFilter);
     return html(
       consolePage(
         user,
@@ -136,8 +138,7 @@ async function route(request: Request, env: Env): Promise<Response> {
         deployToken,
         url.searchParams.get("connected") === "1",
         consoleView(url.searchParams.get("view")),
-        // Cell inventory arrives with the node-side query path in celld.
-        [],
+        cells,
       ),
     );
   }

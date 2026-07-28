@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import type { BrowserClaim, FleetSummary } from "../control-plane/activation.ts";
 import type { SessionUser } from "../control-plane/auth.ts";
 import {
+  activeCellSummaries,
   connectPage,
   consolePage,
   consoleView,
@@ -186,6 +187,9 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
       updatedAt: 2,
       serving: true,
       ownedCells: 1,
+      cells: [{ id: "room:general", epoch: 4 }],
+      cellsAvailable: true,
+      cellsTruncated: false,
       leaseActive: true,
       leaseActiveCells: 1,
       leaseActiveMs: 1_000,
@@ -255,6 +259,16 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
       lastWriteAt: 1,
     },
   ];
+  assert.deepEqual(activeCellSummaries(fleet.nodes, "node-session-1"), [{
+    id: "room:general",
+    state: "active",
+    nodeSessionId: "node-session-1",
+    epoch: 4,
+    bytes: null,
+    tables: null,
+    lastWriteAt: null,
+  }]);
+  assert.deepEqual(activeCellSummaries(fleet.nodes, "another-node"), []);
 
   const nodes = consolePage(user, fleet, "deploy-token", false, "nodes", cells, 2);
   assert.doesNotMatch(nodes, /Node status is live telemetry/);
@@ -271,7 +285,7 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
   assert.match(nodes, /heartbeat-dot healthy/);
   assert.match(nodes, /live · heartbeat 0s ago/);
 
-  // Without an inventory the node still reports its own count, never a cell link.
+  // A count without identities must not offer a dead inventory link.
   const nodesWithoutInventory = consolePage(
     user,
     fleet,
@@ -281,10 +295,8 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
     [],
     62_002,
   );
-  assert.match(
-    nodesWithoutInventory,
-    /<a class="node-cells-link" href="\/control\?view=cells&node=node-session-1">carrying 1 cell →<\/a>/,
-  );
+  assert.match(nodesWithoutInventory, /carrying 1 cell/);
+  assert.doesNotMatch(nodesWithoutInventory, /<a class="node-cells-link"/);
   assert.match(nodesWithoutInventory, /heartbeat-dot delayed/);
   assert.match(nodesWithoutInventory, /delayed · heartbeat 1m ago/);
   assert.match(nodesWithoutInventory, /last reported serving/);
@@ -301,10 +313,14 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
   assert.match(cellsView, /no owner; wakes on next request/);
   assert.match(cellsView, /epoch 9/);
 
-  // The honest empty state names the missing engine path instead of implying zero cells.
+  // A current node distinguishes a genuinely empty live selection from an
+  // older build that cannot provide identities.
   const emptyCells = consolePage(user, fleet, "deploy-token", false, "cells");
-  assert.match(emptyCells, /No cell inventory yet/);
-  assert.match(emptyCells, /hibernated cells live only in the fleet bucket/);
+  assert.match(emptyCells, /No active cells reported by the selected node/);
+  assert.match(emptyCells, /Hibernated\s+cells and database details remain available/);
+  fleet.nodes[0].cellsAvailable = false;
+  const unavailableCells = consolePage(user, fleet, "deploy-token", false, "cells");
+  assert.match(unavailableCells, /Active cell inventory is unavailable/);
 
   const system = consolePage(user, fleet, "deploy-token", false, "system");
   assert.match(system, /s3:\/\/fleet-bucket/);

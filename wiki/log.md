@@ -5271,5 +5271,15 @@
   epoch while continuing every safety retry.
 - 2026-07-28 (Node ownership is navigable) The Nodes view makes the complete
   "carrying N cells" phrase an explicit link to the Cells inventory filtered
-  to that node. The link remains available when the live presence count arrives
-  before the bucket-backed inventory.
+  to that node. End-to-end verification then exposed that the live count could
+  arrive without any cell identities; the follow-up below closes that gap.
+- 2026-07-28 (The ownership link now has an inventory behind it) End-to-end
+  browser verification caught that presence reported only an owned-cell count,
+  so the new link led to an honest but empty placeholder. Celld now includes up
+  to 50 sorted `{id, epoch}` records in its existing 30-second heartbeat,
+  bounded to 200 bytes per ID and the existing 16 KiB message limit. CMCP
+  validates and keeps that inventory only in the fleet presence Durable Object;
+  it adds no D1 writes or bucket listing. The Cells view is populated and
+  filtered from those live records, distinguishes old clients from a genuinely
+  empty node, and remains explicit that hibernated inventory and database
+  details still require the bucket export.

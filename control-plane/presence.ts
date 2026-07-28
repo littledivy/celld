@@ -15,6 +15,9 @@ export interface NodeSession {
   updatedAt: number;
   serving: boolean;
   ownedCells: number;
+  cells?: ActiveCell[];
+  cellsAvailable?: boolean;
+  cellsTruncated?: boolean;
   leaseActive: boolean;
   leaseActiveCells: number;
   leaseActiveMs: number;
@@ -22,6 +25,11 @@ export interface NodeSession {
   leaseClassBReads: number;
   leaseShadow: LeaseShadowComparison | null;
   activity: ActivityCounters;
+}
+
+export interface ActiveCell {
+  id: string;
+  epoch: number;
 }
 
 export interface ActivityCounters {
@@ -74,6 +82,8 @@ export interface LeaseShadowComparison {
 interface PresenceMessage {
   serving?: unknown;
   owned_cells?: unknown;
+  cells?: unknown;
+  cells_truncated?: unknown;
   lease?: {
     active?: unknown;
     active_cells?: unknown;
@@ -100,6 +110,8 @@ interface PresenceMessage {
 const LEASE_SAMPLE_WINDOW_MS = 5 * 60 * 1000;
 const MAX_ACTIVITY_EVENTS = 100;
 const MAX_PRESENCE_MESSAGE_BYTES = 16 * 1024;
+const MAX_ACTIVE_CELLS = 50;
+const MAX_ACTIVE_CELL_ID_LENGTH = 200;
 const EMPTY_ACTIVITY: ActivityCounters = {
   acquired: 0,
   proxied: 0,
@@ -160,6 +172,15 @@ export class FleetPresence {
     }
     const serving = typeof update.serving === "boolean" ? update.serving : current.serving;
     const ownedCells = boundedCounter(update.owned_cells, current.ownedCells, 1_000_000);
+    const cells = update.cells === undefined
+      ? current.cells ?? []
+      : decodeActiveCells(update.cells);
+    const cellsAvailable = update.cells === undefined
+      ? current.cellsAvailable ?? false
+      : Array.isArray(update.cells);
+    const cellsTruncated = typeof update.cells_truncated === "boolean"
+      ? update.cells_truncated
+      : current.cellsTruncated ?? false;
     const lease = update.lease ?? {};
     const previousActivity = current.activity ?? EMPTY_ACTIVITY;
     const nextActivity = decodeActivity(update.activity, previousActivity);
@@ -191,6 +212,9 @@ export class FleetPresence {
         ...current,
         serving,
         ownedCells,
+        cells,
+        cellsAvailable,
+        cellsTruncated,
         leaseActive,
         leaseActiveCells: boundedCounter(
           lease.active_cells,
@@ -248,6 +272,9 @@ export class FleetPresence {
         leaseActiveMs: node.leaseActiveMs ?? 0,
         leaseClassAWrites: node.leaseClassAWrites ?? 0,
         leaseClassBReads: node.leaseClassBReads ?? 0,
+        cells: node.cells ?? [],
+        cellsAvailable: node.cellsAvailable ?? false,
+        cellsTruncated: node.cellsTruncated ?? false,
         leaseShadow: node.leaseShadow ?? null,
         activity: node.activity ?? { ...EMPTY_ACTIVITY },
       }))
@@ -377,6 +404,9 @@ function decodeNode(headers: Headers): NodeSession {
     updatedAt: now,
     serving: false,
     ownedCells: 0,
+    cells: [],
+    cellsAvailable: false,
+    cellsTruncated: false,
     leaseActive: false,
     leaseActiveCells: 0,
     leaseActiveMs: 0,
@@ -385,6 +415,29 @@ function decodeNode(headers: Headers): NodeSession {
     leaseShadow: null,
     activity: { ...EMPTY_ACTIVITY },
   };
+}
+
+export function decodeActiveCells(value: unknown): ActiveCell[] {
+  if (!Array.isArray(value)) return [];
+  const cells = new Map<string, ActiveCell>();
+  for (const item of value.slice(0, MAX_ACTIVE_CELLS * 4)) {
+    if (cells.size >= MAX_ACTIVE_CELLS) break;
+    if (!item || typeof item !== "object") continue;
+    const candidate = item as { id?: unknown; epoch?: unknown };
+    const id = typeof candidate.id === "string" &&
+        candidate.id.length > 0 &&
+        candidate.id.length <= MAX_ACTIVE_CELL_ID_LENGTH &&
+        ![...candidate.id].some((character) => {
+          const code = character.codePointAt(0)!;
+          return code < 32 || code === 127;
+        })
+      ? candidate.id
+      : null;
+    const epoch = boundedCounter(candidate.epoch, 0, Number.MAX_SAFE_INTEGER);
+    if (!id || epoch < 1 || cells.has(id)) continue;
+    cells.set(id, { id, epoch });
+  }
+  return [...cells.values()].sort((left, right) => left.id.localeCompare(right.id));
 }
 
 function decodeLeaseShadow(

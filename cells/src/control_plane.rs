@@ -6,6 +6,7 @@ use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -15,6 +16,8 @@ use tracing::{info, warn};
 
 const DEFAULT_CONTROL_URL: &str = "https://celld.dev";
 const DEFAULT_ENVIRONMENT: &str = "prod";
+const MAX_PRESENCE_CELLS: usize = 50;
+const MAX_PRESENCE_CELL_ID_BYTES: usize = 200;
 
 fn restart_on_deployment_enabled() -> bool {
     !std::env::var("CELLD_CLOUD_RESTART_ON_DEPLOY")
@@ -707,6 +710,7 @@ pub fn start_presence_agent(
     listen: String,
     runtime_ready: Arc<AtomicBool>,
     owned_cells: Arc<AtomicUsize>,
+    owned_cell_inventory: Arc<Mutex<HashMap<String, u64>>>,
     lease_manager: Arc<crate::ownership::NodeLeaseManager>,
 ) -> bool {
     let config = match connected_config() {
@@ -732,6 +736,7 @@ pub fn start_presence_agent(
                 &hostname,
                 &runtime_ready,
                 &owned_cells,
+                &owned_cell_inventory,
                 &lease_manager,
             )
             .await;
@@ -776,6 +781,7 @@ async fn presence_session(
     hostname: &str,
     runtime_ready: &AtomicBool,
     owned_cells: &AtomicUsize,
+    owned_cell_inventory: &Mutex<HashMap<String, u64>>,
     lease_manager: &crate::ownership::NodeLeaseManager,
 ) -> anyhow::Result<()> {
     let request = presence_request(
@@ -823,9 +829,29 @@ async fn presence_session(
                 let lease = lease_manager.metrics().await;
                 let lifecycle_shadow = lease_manager.shadow_decisions();
                 let activity = crate::advisory_activity().snapshot();
+                let (cells, cells_truncated) = {
+                    let inventory = owned_cell_inventory.lock().unwrap();
+                    let mut cells = inventory
+                        .iter()
+                        .filter(|(id, _)| id.len() <= MAX_PRESENCE_CELL_ID_BYTES)
+                        .map(|(id, epoch)| serde_json::json!({
+                            "id": id,
+                            "epoch": epoch,
+                        }))
+                        .collect::<Vec<_>>();
+                    cells.sort_by(|left, right| {
+                        left["id"].as_str().cmp(&right["id"].as_str())
+                    });
+                    let truncated = cells.len() < inventory.len() ||
+                        cells.len() > MAX_PRESENCE_CELLS;
+                    cells.truncate(MAX_PRESENCE_CELLS);
+                    (cells, truncated)
+                };
                 let mut message = serde_json::json!({
                     "serving": runtime_ready.load(Ordering::Relaxed),
                     "owned_cells": owned_cells.load(Ordering::Relaxed),
+                    "cells": cells,
+                    "cells_truncated": cells_truncated,
                     "lease": {
                         "active": lease.active,
                         "active_cells": lease.active_cells,

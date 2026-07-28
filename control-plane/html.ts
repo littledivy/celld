@@ -19,6 +19,23 @@ export interface CellSummary {
   lastWriteAt: number | null;
 }
 
+export function activeCellSummaries(
+  nodes: FleetSummary["nodes"],
+  nodeFilter: string | null = null,
+): CellSummary[] {
+  return nodes.flatMap((node) =>
+    (node.cells ?? []).map((cell) => ({
+      id: cell.id,
+      state: "active" as const,
+      nodeSessionId: node.nodeSessionId,
+      epoch: cell.epoch,
+      bytes: null,
+      tables: null,
+      lastWriteAt: null,
+    }))
+  ).filter((cell) => !nodeFilter || cell.nodeSessionId === nodeFilter);
+}
+
 export function docsPage(): string {
   return shell(
     "Quickstart · Cells",
@@ -348,10 +365,12 @@ function nodesView(fleet: FleetSummary, cells: CellSummary[], now: number): stri
       "unknown platform";
     const owned = cells.filter((cell) => cell.nodeSessionId === node.nodeSessionId);
     const ownedCount = owned.length || node.ownedCells;
-    const carrying = ownedCount
+    const carrying = owned.length
       ? `<a class="node-cells-link" href="/control?view=cells&node=${
         encodeURIComponent(node.nodeSessionId)
       }">carrying ${formatCount(ownedCount)} cell${ownedCount === 1 ? "" : "s"} →</a>`
+      : ownedCount
+      ? `carrying ${formatCount(ownedCount)} cell${ownedCount === 1 ? "" : "s"}`
       : "carrying nothing";
     return `
     <div class="node-row">
@@ -415,16 +434,21 @@ function cellsView(fleet: FleetSummary, cells: CellSummary[]): string {
     cell.tables === null ? "" : ` · ${cell.tables} table${cell.tables === 1 ? "" : "s"}`
   }${cell.lastWriteAt === null ? "" : ` · wrote ${escapeHtml(formatDate(cell.lastWriteAt))}`}</p>
     </div>`).join("");
+  const inventoryAvailable = fleet.nodes.some((node) => node.cellsAvailable);
+  const inventoryTruncated = fleet.nodes.some((node) => node.cellsTruncated);
   return `<section>
     <h2>Cells</h2>
     ${
-    rows ||
-    `<p class="empty">No cell inventory yet. Nodes report a cell count over the control socket but
-      not the cells themselves, and hibernated cells live only in the fleet bucket.</p>
-    <p class="hint">Populating this page needs the node-side inventory and query path in
-      <code>celld</code>; until it lands, a cell's tables can only be read from the bucket export
-      under System.</p>`
+    rows || (
+      inventoryAvailable
+        ? `<p class="empty">No active cells reported by the selected node.</p>`
+        : `<p class="empty">Active cell inventory is unavailable from the connected celld build.</p>`
+    )
   }
+    <p class="hint">This live view covers resident cells reported by connected nodes. Hibernated
+      cells and database details remain available through the bucket export under System.${
+    inventoryTruncated ? " The live inventory is truncated on at least one node." : ""
+  }</p>
   </section>`;
 }
 
