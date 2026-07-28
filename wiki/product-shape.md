@@ -102,15 +102,18 @@ service documented as a ~$0.22/mo bucket LIST is neither a moat nor a meter);
 a residual "serverless waker" framing lingered until 2026-07-25, when the
 waker shipped in-engine.
 
-**Metering.** The billing answer is the closed convenience layer, priced flat
-and self-serve ([[pricing]]): **Managed Control Plane $10 per 1,000 resident
-cells/month, first 1,000 free; managed storage $0.15/GB-month and $45/M
-writes; BYO bucket** escapes managed storage and keeps the rest of the
-control plane. Not metered on our infrastructure — nothing of ours sits on
-the data path to meter — so it is not gameable, carries no density or idle
-penalty, grows with the fleet, and checkout is a button, not a call.
+**Metering.** The billing answer is the closed convenience layer, published
+and self-serve ([[pricing]]): **Managed Control Plane $5 per 1,000 30-day
+resident cell-months, prorated**; the recommended contract applies a
+two-cell-month allowance once per billing account. The engine and BYO/manual
+path remain $0. BYO bucket escapes managed-storage custody while keeping the
+rest of the control plane; managed-storage pricing remains a separate release
+decision. Residency is integrated from authenticated, cumulative runtime
+telemetry and persisted in a replay-safe CMCP ledger. Metering stays out of the
+serving and ownership paths: telemetry or billing failure may suspend managed
+conveniences, never the MIT engine or customer-owned bucket.
 
-## The control plane should read the bucket, not receive telemetry
+## The control plane should read authority from the bucket, not telemetry
 
 Added 2026-07-22 (ry: "make sure it's not being pinged endlessly"). The
 chattiness question has an architectural answer that largely dissolves it:
@@ -126,8 +129,10 @@ Cloudflare incident into correlated node self-fencing. The WebSocket may
 carry deployment commands and advisory presence only; the bucket remains
 authoritative ([[hosted-coordination]]).
 
-⇒ **Nodes should push almost nothing.** The control plane is just another
-reader of the bucket, using vended credentials. Four properties follow:
+⇒ **Nodes should push almost nothing.** The control plane is another reader of
+the bucket for authority, using vended credentials. The existing bounded
+presence heartbeat may carry cumulative advisory and billing counters, but no
+per-cell or per-request stream. Four properties follow:
 
 1. **Off the reliability path entirely.** If the control plane is down, you
    cannot _deploy_ — that is the whole blast radius. Every running cell keeps
@@ -137,8 +142,9 @@ reader of the bucket, using vended credentials. Four properties follow:
    cannot be (CP-3, [[ci]]). This is a headline reliability claim, not a
    footnote.
 2. **Chattiness is bounded by design, not by discipline.** Node→control-plane
-   traffic is a keepalive plus occasional deploy nudges, not a telemetry
-   stream that grows with cell count.
+   traffic is one fixed-size keepalive carrying cumulative counters plus
+   occasional deploy nudges, not a telemetry stream that grows with cell
+   count.
 3. **Console cost scales with page views, not fleet size.** A customer with a
    million cells generates no more traffic to us than one with ten.
 4. **Scoped credentials make a privacy claim verifiable**: vend read access
@@ -147,9 +153,10 @@ reader of the bucket, using vended credentials. Four properties follow:
    testable property rather than a promise ([[test-cluster]] CP-4).
 
 The corollary is uncomfortable and worth stating: if the console needs no
-telemetry, and alarm delivery ships in the engine, then **the control plane
-is architecturally thin by construction** — the same conclusion the metering
-analysis reached from the other direction, and part of why [[pricing]] meters
+authoritative telemetry, and alarm delivery ships in the engine, then **the
+control plane is architecturally thin by construction** — the same conclusion
+the metering analysis reached from the other direction, and part of why
+[[pricing]] meters
 resident cells rather than any capability of ours.
 
 ## The control plane is CLOSED; manual operation is the escape hatch
@@ -195,7 +202,7 @@ allows.
 
 ⇒ The moat is not a capability the engine lacks. It is that assembling and
 running the operations layer by hand is enough work that most teams pay a
-flat, published price and move on — the Tailscale _pricing_ shape
+small, published linear price and move on — the Tailscale _sales_ shape
 (self-serve, no call).
 
 History: first framed the same day as Tailscale/headscale — a self-hostable
@@ -231,10 +238,10 @@ population defined by having chosen self-hosting, on a runtime whose central
 promise is that self-hosting is trivial ([[adding-nodes]]: `curl | sh`, no
 join). Grafana and Sentry monetise OSS users partly because operating those
 systems at scale is genuinely hard; we are deliberately making it not hard.
-**We compete against our own core pitch.** The counterweights are the free
-tier (the long tail pays $0 and provides distribution) and the fact that the
-fee lands only on resident-heavy fleets — the ones avoiding real DO money
-([[pricing]]).
+**We compete against our own core pitch.** The counterweights are the complete
+$0 engine, a small crossover allowance on the optional service, and the fact
+that the fee follows resident time — the workload axis on which customers
+avoid real DO money ([[pricing]]).
 
 ### Pricing candidates tried here and killed (resolved in [[pricing]])
 
@@ -252,7 +259,7 @@ fee lands only on resident-heavy fleets — the ones avoiding real DO money
 History: this section once concluded "metering is not solved" and bet on
 deployment orchestration as the meter; the shipped answer made cells — the
 resident ones — the unit after all, with the constraint that survived every
-iteration intact: flat, published, self-serve.
+iteration intact: linear, published, self-serve.
 
 ## The runtime is single-tenant; the control plane is not
 
@@ -265,10 +272,12 @@ surface than running untrusted JS — a normal SaaS, not a sandbox-escape
 problem — but it should be budgeted rather than assumed away.
 
 Corollary: hosting the bucket is permitted by #11 and is the one option that
-creates both real custody and a real meter — now shipped as managed storage
-($0.15/GB-month, $45/M writes, [[pricing]]). It also creates the one thing
-this shape otherwise lacks: switching cost. BYO bucket remains the documented
-escape, which is what keeps it honest.
+creates both real custody and provider-correlated consumption. The capability
+is shipped, but paid managed-storage pricing and a recoverable billing source
+are not. The old `$0.15/GB-month, $45/M writes` proposal is historical
+([[pricing]]). Managed storage also creates the one thing this shape otherwise
+lacks: switching cost. BYO bucket remains the documented escape, which is what
+keeps it honest.
 
 ## Consequences for v2 (inference)
 

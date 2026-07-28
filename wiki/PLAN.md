@@ -191,10 +191,16 @@ arithmetic, which is the strongest form the argument takes.
 **Docs**: quickstart, the two-node guide, the Tailscale recipe, migration guide,
 the trust-boundary warning (plaintext HTTP), `check-bucket` matrix.
 
-**Billing**: **Stripe Billing** — free for individuals, per-seat team tier
-priced by anchoring on the avoided DO bill (`wiki/pricing.md`). **Orb is not
-needed at launch**: it earns its keep on usage metering, and the pricing
-analysis landed on seats. Add Orb only if a usage dimension ships.
+**Billing**: build the resident-cell-time meter and replay-safe CMCP usage
+ledger first (`wiki/pricing.md`). The published optional-control-plane rate is
+`$0.005` per 30-day resident cell-month; the proposed executable crossover is
+a two-cell-month monthly account allowance. Stripe can collect a first linear
+usage invoice. The previous condition for evaluating Orb is now satisfied:
+resident cell-time is a real usage dimension. Shadow Orb and Stripe for at
+least two billing periods, reconcile from the internal ledger, and choose Orb
+only if its quote and correction/versioning value justify it—especially once
+managed storage adds more metrics. Billing remains off the serving and
+ownership paths.
 
 **Launch**: OSS repo public with the sim harness and seeds, one flagship demo
 agent, HN/Discourse post led by the spec sheet and the migration tool.
@@ -238,5 +244,4 @@ kind. Each was considered and rejected on the record in `wiki/`.
   library (`designs/design-b-library.md`) rather than a DO-compatible runtime.
 - Stage 7 + 3 months with no external adoption ⇒ archive with the wiki intact
   (the standing criterion in `designs/comparison.md`).
-
 

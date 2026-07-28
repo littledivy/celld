@@ -5149,3 +5149,22 @@
   Standalone authoring remains intentionally deferred until this managed path
   is released and proven on a real VM; both modes already share the same
   durable bucket format.
+- 2026-07-27 (Resident-cell billing made executable in the wiki) Reconciled
+  the pricing memory with the landing page's new optional Managed Control
+  Plane rate: `$0.005` per 30-day resident cell-month (`$5 / 1,000`),
+  integrated over authoritative in-memory cell time rather than peak or
+  distinct cells. The recommended interpretation of “past the modeled
+  crossover” is a two-cell-month allowance once per billing account; this is
+  explicitly still a proposal because the current chart instead jumps from
+  zero to charging every resident cell when its cost model crosses. Defined
+  the billable lifecycle, logical-owner deduplication, account aggregation,
+  small-balance carry-forward, and the failure boundary: billing can suspend
+  managed mutations, never engine serving, ownership, or customer bucket
+  access. Proposed a monotonic per-node `resident_cell_ms_total`, transported
+  on existing advisory presence and reduced into replay-safe five-minute CMCP
+  windows. CMCP's durable usage ledger remains the source of record; Orb or
+  Stripe is a reproducible downstream projection. The old “Orb only if usage
+  ships” gate is now open because resident time is the usage dimension, but
+  Orb remains an economic choice pending a quote and two shadow billing
+  periods. Managed-storage pricing remains unresolved rather than inheriting
+  the obsolete markup numbers.

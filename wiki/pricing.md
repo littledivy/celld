@@ -1,26 +1,32 @@
 # Pricing: resident cells, under the cheapness ceiling
 
-**Summary.** The shipped shape (landing page, current): **Managed Control
-Plane $10 per 1,000 resident cells/month, first 1,000 free. Managed storage
-$0.15/GB-month and $45/M writes** — R2 at ~10x list, a framing we state
-internally only. **BYO bucket** escapes managed storage and keeps the rest of
-the control plane. The unit is resident cells because it is the noun of value
-customers count, it cannot be gamed by resizing boxes, it rewards density
-instead of capturing it, and — metering resident rather than total cells — it
-never inflates an idle-heavy bill, the defect that killed the first flat
-per-cell proposal on this page. The free tier and the BYO/manual path
-([[product-shape]]) keep the `curl | sh` story a genuine $0 floor.
+**Summary.** The landing page currently publishes the optional Managed Control
+Plane at **$5 per 1,000 resident cell-months, prorated** (`$0.005` per
+resident cell-month). The MIT engine remains **$0 forever**, with no account
+or hosted dependency. A resident cell-month is a time integral, not a peak or
+a count of distinct cells: 30 days of one authoritative in-memory cell. The
+recommended executable interpretation of “billing begins past the modeled
+Cells/DO crossover” is a two-resident-cell-month allowance per billing account,
+then the linear rate. That allowance is a proposal until the chart, contract,
+meter, and invoice tests adopt the same formula; production billing has not
+shipped.
+
+The prior **$10 per 1,000, first 1,000 free** control-plane price is historical,
+not current. The old managed-storage rates on this page likewise predate a
+recoverable billing source and are not a current public commitment. BYO bucket
+remains the escape from managed-storage custody while retaining the rest of
+the control plane.
 
 History: this page walked per-cell → per-node ($1, 5 free; ry 2026-07-22) →
 per-seat ("price the workflow, not the infrastructure") → flat self-serve
 Tailscale shape → per cell under management (ry, 2026-07-23: "pricing is
 probably number of cells — our previous version") → shipped as resident-cell
-metering (ry, 2026-07-25, set on the landing page: "$10 / 1000 cells" on the
-chart's resident-cell axis — the narrowing from all cells to resident cells
-rode in with the chart, whose whole argument is that resident count is the
-only axis that costs anything). The workflow/seats thesis was overtaken by events; what survived
-every iteration is the constraint, not the unit: **flat, published,
-self-serve — checkout is a button, not a call** ([[maintenance-free]]).
+metering (ry, 2026-07-25, initially "$10 / 1000 cells" with the first 1,000
+free) → **$5 / 1,000 resident cell-months, beginning near the modeled cost
+crossover** (ry, 2026-07-27). The workflow/seats thesis was overtaken by
+events; what survived every iteration is the constraint, not the unit:
+**linear, published, self-serve — checkout is a button, not a call**
+([[maintenance-free]]).
 
 ## Why resident cells is the right unit
 
@@ -37,11 +43,181 @@ self-serve — checkout is a button, not a call** ([[maintenance-free]]).
   customer ~nothing ([[idle-economics]]) and cost us nothing to manage, so
   they are free. The fee lands only on resident-heavy fleets, which are the
   fleets avoiding real DO money (table below).
-- **Not gameable, not shareable.** Box resizing moved the per-node fee 4x on
-  an unrelated decision; seats leak through shared logins. A resident-cell
-  count is read from the bucket, and fragmenting fleets to under-report only
-  fragments the customer's own fleet view.
+- **Not coupled to box shape or seats.** Box resizing moved the per-node fee
+  4x on an unrelated decision; seats leak through shared logins. Residency is
+  aggregated once per billing account across every fleet and environment, so
+  fleet fragmentation does not multiply an allowance. Because the engine is
+  MIT and customer-controlled, no self-reported meter is cryptographically
+  tamper-proof; low-dollar self-serve billing is authenticated best-effort
+  telemetry plus contract, while enterprise plans can use commitments and
+  audit terms.
 - **Matches v1**, which priced per cell — real operating evidence.
+
+## Exact billing unit
+
+Do not bill peak resident cells or distinct cells seen during a month. Both
+punish bursty workloads and contradict the hibernation argument. Integrate
+authoritative residency over time:
+
+```
+resident_cell_seconds
+  = integral(authoritative resident logical cells, dt)
+
+resident_cell_months
+  = resident_cell_seconds / 2,592,000
+```
+
+`2,592,000` is 30 days in seconds, matching the landing-page cost model. This
+is a fixed usage unit rather than “one calendar month,” so a cell resident
+through all 31 days contributes `1.0333` cell-months and one resident through
+28 days contributes `0.9333`. The invoice should call the unit a **30-day
+resident cell-month** and may also show resident cell-hours.
+
+A cell starts accruing when its isolate enters the resident state and it holds
+current authoritative ownership. It stops accruing when it hibernates,
+releases ownership, terminates, or is fenced. Busy cells and idle cells that
+remain in memory both count. These do not:
+
+- hibernated cells, including host-held hibernatable WebSockets;
+- failed activations that never enter the resident state;
+- internal/system cells;
+- stale or fenced copies after ownership moves;
+- duplicate process copies during failover or migration.
+
+The logical ownership rule matters: bill one cell, not one process containing a
+copy. Short activations retain their fractional time. Never round per cell or
+per window; round only the final invoice currency amount.
+
+### Crossover allowance
+
+The recommended billing formula is:
+
+```
+account_resident_cell_months = sum(all fleets and environments)
+billable_resident_cell_months = max(0, account_resident_cell_months - 2)
+managed_control_plane_charge = billable_resident_cell_months * $0.005
+```
+
+The fixed two-cell-month allowance encodes the modeled Cells/DO crossover
+without making a customer contract depend on future Cloudflare or VM prices.
+It applies once per billing account per monthly billing period, not once per
+fleet. A short first period may receive the full allowance; that customer-
+favouring rule is simpler than prorating pennies and must not be reset by
+cancel/recreate churn.
+
+The landing chart currently implements a different discontinuous rule: zero
+while modeled DO cost is at or below modeled Cells cost, then `$0.005` times
+**all** resident cells. At ten continuously resident cells it therefore shows
+`$0.05`, while the allowance formula invoices `$0.04`. Before charging anyone,
+choose one rule and make the chart, pricing card, contract, meter, preview, and
+invoice fixtures identical. The allowance formula is preferred because a
+customer can calculate it without replaying our infrastructure-cost model.
+
+| account resident cell-months | billable | control-plane charge |
+| ---------------------------: | -------: | -------------------: |
+|                            1 |        0 |                $0.00 |
+|                            2 |        0 |                $0.00 |
+|                           10 |        8 |                $0.04 |
+|                          100 |       98 |                $0.49 |
+|                        1,000 |      998 |                $4.99 |
+|                       10,000 |    9,998 |               $49.99 |
+
+Small invoices should carry forward rather than causing a card charge every
+month. Carry-forward is a collection policy, not a usage discount: the invoice
+must still expose the accrued quantity and amount.
+
+## Meter and ledger
+
+The current authenticated advisory presence heartbeat reports a per-process
+`owned_cells` gauge every 30 seconds. Gauges are useful for the console but are
+not a sufficient billing record: a dropped connection creates an ambiguous
+gap, and summing samples introduces sampling error.
+
+Add a monotonic `resident_cell_ms_total` counter per node session. Update it on
+every resident-count transition and before each heartbeat by integrating the
+previous count over elapsed monotonic time. Report the cumulative counter on
+the existing presence socket. CMCP converts accepted cumulative samples into
+replay-safe deltas and persists closed five-minute windows:
+
+```
+resident_usage_window(
+  billing_account_id,
+  fleet_id,
+  environment_id,
+  node_session_id,
+  window_start,
+  window_end,
+  resident_cell_ms,
+  meter_version,
+  source_sequence,
+  received_at
+)
+```
+
+Requirements:
+
+1. The runtime keeps accumulating locally while CMCP is unavailable and
+   reports the cumulative value after reconnect.
+2. Duplicate and reordered heartbeats cannot add usage twice. Closed-window
+   upserts use monotonic `MAX`, like the existing lease operational series.
+3. A graceful disconnect flushes the final counter. A process hard-kill may
+   lose at most one heartbeat tail; resolve ambiguity in the customer's favour.
+4. Five-minute windows never straddle a billing boundary. Corrections create
+   an auditable replacement/backfill rather than mutating issued truth in
+   place.
+5. CMCP aggregates usage by billing account. Fleet/environment/node dimensions
+   remain available for explanation, but do not receive separate allowances.
+6. Billing failure, delinquency, or missing telemetry can warn and eventually
+   suspend managed-control-plane mutations. It must never stop the MIT engine,
+   revoke customer-owned bucket access, fence a cell, or enter the serving and
+   ownership paths.
+
+CMCP's durable usage ledger is the billing source of record. Orb, Stripe, and
+invoice previews are downstream projections that must be reproducible from
+it. Do not emit one vendor event per cell or heartbeat. Emit one event per
+closed fleet window with a deterministic idempotency key such as
+`resident:v1:<fleet>:<window-start>` and a numeric
+`resident_cell_seconds` property.
+
+## Billing system: Orb versus Stripe
+
+The old launch plan said Orb would earn its keep only when a usage dimension
+shipped. Resident cell-time is now exactly that dimension.
+
+Orb is a strong functional fit for the downstream billing layer: raw
+idempotent events, numeric `SUM` and custom SQL metrics, reversible backfills,
+plan/version migrations, usage and spend alerts, and Stripe-backed collection.
+The billable metric can be:
+
+```sql
+SELECT SUM(resident_cell_seconds) / 2592000.0
+FROM events
+WHERE event_name = 'resident_cell_seconds'
+```
+
+Apply a usage allowance of `2` to that metric and a unit price of `$0.005`,
+billed monthly in arrears. Keep the raw event dimensions for customer-visible
+fleet breakdowns, but apply the allowance after account-wide aggregation.
+
+Orb is not automatically the economic choice. Its public pricing is custom and
+based partly on billings and event volume; this product's ARPU begins in
+pennies. Obtain a quote and send closed-window aggregates rather than
+heartbeats. Stripe Meters is adequate for one linear `SUM` metric and can
+remain the initial invoicing/collection path if Orb's cost or integration
+weight is disproportionate. Orb becomes materially more valuable when managed
+storage adds stored-byte, Class A/B operation, credits, corrections, plan
+versions, and enterprise terms.
+
+Rollout:
+
+1. Ship and soak the internal meter and durable ledger without charging.
+2. Generate customer-visible shadow statements from the ledger.
+3. Dual-run at least two billing periods through Orb test mode and/or Stripe
+   test meters; reconcile every quantity and invoice.
+4. Exercise disconnect, replay, duplicate, late-window, month-boundary,
+   correction, cancellation, and small-balance fixtures.
+5. Enable collection only after the published formula and shadow invoices
+   agree exactly.
 
 ## The cheapness ceiling
 
@@ -51,11 +227,12 @@ percentage-of-infrastructure price is a fraction of a deliberately tiny
 number.** At the fleet scales below, total infra spend is $10-370/month; 3%
 of that is pocket change, and an infra-percentage business needs ~11,000
 paying production fleets for $100k MRR. This is the quantitative form of ry's
-"control-plane only is too thin" (2026-07-16). The shipped shape escapes it
-two ways: the control-plane fee meters resident cells (a value unit priced
-against the avoided DO bill, not against the crushed infra number), and
-managed storage — the one component with real custody and switching cost —
-carries a ~10x usage markup.
+"control-plane only is too thin" (2026-07-16). The published shape partially
+escapes it by metering resident time: a value unit priced against the avoided
+DO bill, not a percentage of the crushed infrastructure number. It does not
+make the control plane a large revenue line. Managed storage may eventually
+add real custody and margin, but its old ~10x markup proposal is not a current
+price and paid managed-storage billing remains unresolved.
 
 ## Scaling by resident cells, with the DO bill alongside
 
@@ -66,17 +243,18 @@ $5**. Self-hosted uses the cheapest sensible box mix at the conservative
 small bucket line. MEASURED marginal residency is ~3.32 MB/cell
 (REMEASURE-2026-07-24; landing math ~1,536 cells/8 GB box), so the infra
 column is overstated up to ~9x — the customer's saving is even larger. Fee =
-$10 per 1,000 resident cells past the first 1,000.
+`$0.005` per resident cell-month after the proposed two-cell-month account
+allowance.
 
 | resident cells (24/7) | Cloudflare DO | self-hosted infra | customer saves | our fee | fee vs DO avoided |
 | --------------------- | ------------- | ----------------- | -------------- | ------- | ----------------- |
-| 1                     | $0            | ~$9               | **−$9**        | $0      | —                 |
-| 10                    | $36           | ~$9               | $27            | $0      | 0%                |
-| 100                   | $410          | ~$9               | $401           | $0      | 0%                |
-| 500                   | $2,069        | ~$26              | $2,043         | $0      | 0%                |
-| 1,000                 | $4,142        | ~$43              | $4,099         | $0      | 0%                |
-| 5,000                 | $20,731       | ~$210             | $20,521        | $40     | ~0.2%             |
-| 10,000                | $41,467       | ~$370             | $41,097        | $90     | ~0.2%             |
+| 1                     | $0            | ~$9               | **−$9**        | $0.00   | —                 |
+| 10                    | $36           | ~$9               | $27            | $0.04   | ~0.1%             |
+| 100                   | $410          | ~$9               | $401           | $0.49   | ~0.1%             |
+| 500                   | $2,069        | ~$26              | $2,043         | $2.49   | ~0.1%             |
+| 1,000                 | $4,142        | ~$43              | $4,099         | $4.99   | ~0.1%             |
+| 5,000                 | $20,731       | ~$210             | $20,521        | $24.99  | ~0.1%             |
+| 10,000                | $41,467       | ~$370             | $41,097         | $49.99  | ~0.1%             |
 
 Caveats that keep this honest: DO figures are **duration only** (requests,
 rows and storage add to their side, so DO is understated), and they assume
@@ -84,11 +262,10 @@ work that genuinely cannot hibernate — see the duty-cycle correction below.
 The crossover is visible in row one: **at 1-2 resident cells self-hosting
 loses**, because a box costs more than DO's free allowance.
 
-What the table says: the fee is noise against the avoided bill (~0.2%); the
-entire long tail pays $0; revenue begins exactly where fleets are
-resident-heavy, which is where the avoided DO bill is thousands per month.
-The customer keeps ~99% of the saving and can check that in a spreadsheet —
-the strongest form a pricing argument can take.
+What the table says: the fee is noise against the avoided bill (~0.1%), but it
+starts before a customer reaches 1,000 residents. The customer keeps virtually
+all of the saving and can check that in a spreadsheet — the strongest form a
+pricing argument can take.
 
 ## Duty cycle: the honest ratio is ~5-10x, not 38-58x
 
@@ -176,14 +353,15 @@ What the model says, unchanged:
 3. **The hobbyist is a wash**: below the crossover, do not pitch price
    ([[do-cost-crossover]]).
 
-### The shipped fee against these personas
+### The published fee against these personas
 
-Every persona above has ≤1,000 resident cells, so all four pay **$0** for the
-control plane. On managed storage the 10x markup makes their LTX line the
-revenue: B ~$20/mo, C ~$50/mo. Persona D's $350 of writes would become
-~$3,500/mo managed — more than its DO bill — so **write-heavy fleets must BYO
-bucket**, and should be told so plainly rather than sold to; they are also
-the segment where the underlying economics are thinnest.
+At steady residency, the proposed account allowance makes A pay **$0**, B
+about **$0.49/mo**, C about **$2.49/mo**, and D about **$0.99/mo** for the
+control plane. Actual bills use integrated residency rather than the table's
+steady snapshot. Managed-storage billing is a separate, unresolved decision:
+the previous markup examples are useful economic warnings, not a current
+public price. Write-heavy fleets should retain the BYO-bucket escape because
+they are also the segment where the underlying economics are thinnest.
 
 ## Current state and open questions
 
@@ -192,11 +370,11 @@ the segment where the underlying economics are thinnest.
    risk on a published number, not as a reason to withhold one.
 2. **Invoiced migration/support stays the near-term revenue line**
    ([[do-migration]] — "get us off Cloudflare" is a project people pay for).
-3. The free tier (first 1,000 resident cells) plus BYO bucket is the honesty
-   floor: evaluation, hobbyists, and the manual/OSS path always cost $0
-   ([[product-shape]]).
-4. The ~10x storage markup is internal framing only; the landing page states
-   the prices, not the multiple.
+3. The complete MIT engine and BYO/manual path are the honesty floor and remain
+   $0. The two-cell-month allowance belongs only to the optional managed
+   control-plane subscription.
+4. Managed-storage price, recoverable source, and collection policy remain
+   release gates; no old storage markup on this page is a current commitment.
 
 ## Sources
 
@@ -207,4 +385,14 @@ economics), `raw/2026-06-19-cloudflare-do-pricing.md`. VPS prices are
 approximate list rates, 2026-07, unverified. Density: resident marginal
 ~3.32 MB and hibernated ~6k cells/8 GB node are MEASURED
 (REMEASURE-2026-07-24); the 30 MB/cell worst case retained in tables is
-PREDICTED (ry's estimate). Landing prices as of 2026-07-25.
+PREDICTED (ry's estimate). Landing price and billing design updated
+2026-07-27.
+
+Billing-system capability references, checked 2026-07-27:
+
+- [Orb events and metrics](https://docs.withorb.com/how-orb-works)
+- [Orb event ingestion and idempotency](https://docs.withorb.com/api-reference/event/ingest-events)
+- [Orb reporting grace, amendments, and backfills](https://docs.withorb.com/events-and-metrics/reporting-errors)
+- [Orb advanced SQL metrics](https://docs.withorb.com/extensibility/advanced-metrics)
+- [Orb public pricing](https://www.withorb.com/pricing)
+- [Stripe usage meters](https://docs.stripe.com/billing/subscriptions/usage-based/meters/configure)
