@@ -1133,7 +1133,7 @@ export default function App() {
       <section id="reliable">
         <div className="wrap">
           <div className="dossier casefile">
-            <span className="folder-tab">A different failure domain</span>
+            <span className="folder-tab">Reliability</span>
             <p className="lead mb8">
               Durable Objects is a strong programming model. Cells keeps that
               model while moving placement, state, and operational evidence into
