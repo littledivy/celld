@@ -5209,7 +5209,7 @@
   control-plane tests, and installer/publisher tests.
 - 2026-07-27 (Cells v0.0.1 published as synthetic public history) Exported the
   committed `cells/` subtree verbatim to `denoland/cells` as root commit
-  `be4a688`, titled `v0.0.1`, with Ryan Dahl as author and William Perron and
+  `4316601`, titled `v0.0.1`, with Ryan Dahl as author and William Perron and
   Yusuke Tanaka recorded as coauthors from the private project history. The
   annotated `v0.0.1` tag dereferences to the same commit. Force-updated `main`
   and deleted every obsolete remote branch so the public refs expose exactly
@@ -5228,3 +5228,5 @@
   Workerd-derived tests, real Wrangler asset deployment, the managed and
   standalone runtime matrix, 1,000 simulator seeds with sabotage checks, all
   Deno checks and 104 control-plane tests, and installer/publisher tests.
+  Private CI run `30330281420` passed before the synthetic public commit and
+  annotated tag were regenerated.
