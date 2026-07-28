@@ -1123,7 +1123,9 @@ export default function App() {
         <p className="lead mb24">
           The bucket is the coordinator — no membership protocol, no failure
           detector, no consensus. Ownership is a record in your bucket, claimed
-          with one atomic write.
+          with one atomic write. Litestream does the durable replication heavy
+          lifting, continuously shipping each cell's SQLite state to that
+          bucket.
         </p>
         <BlockDiagram />
       </Section>

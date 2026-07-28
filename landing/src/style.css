@@ -1,7 +1,7 @@
 /* ---- token system ------------------------------------------------
-   CRT phosphor-green on warm technical paper. Light only. */
+   CRT phosphor-green on pale terminal paper. Light only. */
 :root {
-  --paper: #f4f5f1;
+  --paper: #e8efe6;
   --panel: #fff;
   --sunk: #dbe5d8;
   --ink: #0e150f;
