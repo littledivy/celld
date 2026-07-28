@@ -790,9 +790,9 @@ section {
   color: #33332c;
 }
 .kc-group {
-  background: rgba(200,93,22,.08);
+  background: #fff;
   padding: 5px 16px;
-  text-align: center;
+  text-align: left;
   font-family: ui-monospace,Menlo,monospace;
   font-size: 10.5px;
   font-weight: 700;
@@ -811,14 +811,14 @@ section {
   border-top: 1px solid #edece5;
 }
 /* Every cell stretches to the row height; a flex box vertically centres the text
-   so the tinted parameter column reads as one continuous rail, no floating gaps. */
+   so the parameter column reads as one continuous rail, no floating gaps. */
 .kc-name {
   display: flex;
   align-items: center;
   font-size: 12px;
   line-height: 1.25;
   color: #4a4a42;
-  background: rgba(200,93,22,.08);
+  background: #fff;
   padding: 6px 14px;
   margin-right: -14px;
   border-right: 1px solid #e6e5de;
@@ -907,7 +907,7 @@ section {
 }
 .c-managed {
   fill: none;
-  stroke: #3f7896;
+  stroke: #6d5d9c;
   stroke-width: 2.5;
   stroke-linejoin: round;
 }
@@ -926,7 +926,7 @@ section {
   letter-spacing: .04em;
 }
 .c-lbl-managed {
-  fill: #326b88;
+  fill: #5f508c;
   font-family: ui-monospace,Menlo,monospace;
   font-size: 11.5px;
   font-weight: 700;
@@ -951,7 +951,7 @@ section {
   fill: #c85d16;
 }
 .dot-cells {
-  fill: #3f7896;
+  fill: #6d5d9c;
 }
 .dfoot {
   margin: 8px 0 0;

@@ -679,14 +679,14 @@ function CostChart() {
             points={poly(sampleLine(DOc))}
           />
           <polyline
-            className="c-managed"
-            clipPath="url(#plot)"
-            points={poly(sampleNodeSteps(CEm))}
-          />
-          <polyline
             className="c-cells"
             clipPath="url(#plot)"
             points={poly(sampleNodeSteps(CEc))}
+          />
+          <polyline
+            className="c-managed"
+            clipPath="url(#plot)"
+            points={poly(sampleNodeSteps(CEm))}
           />
           {DOTS.map((n) => {
             const doC = DOc(n), ceC = CEc(n), managedC = CEm(n);
@@ -812,7 +812,7 @@ function CostChart() {
               cly(CEm(10000)) - 20
             })`}
           >
-            + MANAGED CONTROL PLANE
+            CELLS + CONTROL PLANE
           </text>
           <text
             className="g-title"
@@ -1041,7 +1041,7 @@ const KEYCHAR: { g: string; rows: [string, string, string][] }[] = [
   {
     g: "",
     rows: [
-      ["RAM per trivial resident cell, measured", String(SPEC.rssMB), "MB"],
+      ["RAM per trivial resident cell", String(SPEC.rssMB), "MB"],
       [
         `Modeled resident cells / ${SPEC.boxRamGB} GB node`,
         cellsPerBoxLabel,
