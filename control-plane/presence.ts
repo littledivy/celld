@@ -8,6 +8,9 @@ export interface NodeSession {
   advertise: string;
   listen: string;
   version: string;
+  hostname?: string | null;
+  os?: string | null;
+  arch?: string | null;
   connectedAt: number;
   updatedAt: number;
   serving: boolean;
@@ -367,6 +370,9 @@ function decodeNode(headers: Headers): NodeSession {
     advertise,
     listen,
     version,
+    hostname: optionalBoundedString(headers.get("X-Cells-Hostname"), 100),
+    os: optionalBoundedString(headers.get("X-Cells-OS"), 40),
+    arch: optionalBoundedString(headers.get("X-Cells-Arch"), 40),
     connectedAt: now,
     updatedAt: now,
     serving: false,

@@ -245,7 +245,24 @@ export function presenceHeaders(
     "X-Cells-Capabilities",
     parseCapabilities(source.get("X-Cells-Capabilities")).join(","),
   );
+  copyBoundedPresenceHeader(headers, source, "X-Cells-Hostname", 100);
+  copyBoundedPresenceHeader(headers, source, "X-Cells-OS", 40);
+  copyBoundedPresenceHeader(headers, source, "X-Cells-Arch", 40);
   return headers;
+}
+
+function copyBoundedPresenceHeader(
+  target: Headers,
+  source: Headers,
+  name: string,
+  maximum: number,
+): void {
+  const value = source.get(name)?.trim();
+  if (value && value.length <= maximum) {
+    target.set(name, value);
+  } else {
+    target.delete(name);
+  }
 }
 
 function parseCapabilities(value: string | null): string[] {

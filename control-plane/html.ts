@@ -110,6 +110,7 @@ export function consolePage(
   connected = false,
   view: ConsoleView = "nodes",
   cells: CellSummary[] = [],
+  now = Date.now(),
 ): string {
   if (!user) {
     return shell(
@@ -125,7 +126,7 @@ export function consolePage(
   }
 
   const content = fleet
-    ? fleetView(fleet, cells, deployToken!, connected, view)
+    ? fleetView(fleet, cells, deployToken!, connected, view, now)
     : onboarding(connected);
   return shell("Managed Control Plane", user, content);
 }
@@ -279,6 +280,7 @@ function fleetView(
   deployToken: string,
   connected: boolean,
   view: ConsoleView,
+  now: number,
 ): string {
   const body = view === "cells"
     ? cellsView(fleet, cells)
@@ -286,7 +288,7 @@ function fleetView(
     ? deployView(fleet, deployToken)
     : view === "system"
     ? systemView(fleet)
-    : nodesView(fleet, cells);
+    : nodesView(fleet, cells, now);
 
   return `<div class="stack">
     ${
@@ -323,7 +325,7 @@ function fleetNavigation(view: ConsoleView): string {
 }
 
 /** Nodes: what is running, and what each machine is carrying. */
-function nodesView(fleet: FleetSummary, cells: CellSummary[]): string {
+function nodesView(fleet: FleetSummary, cells: CellSummary[], now: number): string {
   const installationName = new Map(
     fleet.environments.flatMap((environment) =>
       environment.instances.map((installation) =>
@@ -334,7 +336,16 @@ function nodesView(fleet: FleetSummary, cells: CellSummary[]): string {
   const environmentSlug = new Map(
     fleet.environments.map((environment) => [environment.id, environment.slug] as const),
   );
+  const installationPlatform = new Map(
+    fleet.environments.flatMap((environment) =>
+      environment.instances.map((installation) => [installation.id, installation.platform] as const)
+    ),
+  );
   const rows = fleet.nodes.map((node) => {
+    const heartbeat = heartbeatStatus(node.updatedAt, now);
+    const platform = [node.os, node.arch].filter(Boolean).join("/") ||
+      installationPlatform.get(node.installationId) ||
+      "unknown platform";
     const owned = cells.filter((cell) => cell.nodeSessionId === node.nodeSessionId);
     const carrying = owned.length
       ? `carrying <a href="/control?view=cells&node=${
@@ -346,22 +357,35 @@ function nodesView(fleet: FleetSummary, cells: CellSummary[]): string {
     return `
     <div class="node-row">
       <div class="row-head">
-        <strong>${
-      escapeHtml(installationName.get(node.installationId) ?? node.installationId)
+        <div class="node-heading">
+          <span class="heartbeat-dot ${heartbeat.level}" aria-hidden="true"></span>
+          <strong>${
+      escapeHtml(
+        node.hostname ??
+          installationName.get(node.installationId) ??
+          node.installationId,
+      )
     }</strong>
+          <small class="heartbeat-label ${heartbeat.level}">${
+      escapeHtml(`${heartbeat.label} · heartbeat ${formatDuration(heartbeat.age)} ago`)
+    }</small>
+        </div>
         <time>${escapeHtml(formatDate(node.updatedAt))}</time>
       </div>
       <p><code>${escapeHtml(node.advertise)}</code> · ${
       escapeHtml(environmentSlug.get(node.environmentId) ?? node.environmentId)
-    } · celld ${escapeHtml(node.version)}</p>
-      <p>${node.serving ? "serving" : "not serving"} · ${carrying} · ${
+    } · ${escapeHtml(platform)} · celld ${escapeHtml(node.version)}</p>
+      <p>${
+      heartbeat.level === "healthy"
+        ? node.serving ? "serving" : "not serving"
+        : `last reported ${node.serving ? "serving" : "not serving"}`
+    } · ${carrying} · ${
       node.leaseActive ? `lease held ${formatDuration(node.leaseActiveMs)}` : "no lease"
     }</p>
       <p class="dim">session <code>${escapeHtml(node.nodeSessionId)}</code></p>
     </div>`;
   }).join("");
-  return `<section>
-    <h2>Nodes</h2>
+  return `<section aria-label="Nodes">
     ${
     rows ||
     `<p class="empty">${
@@ -370,8 +394,6 @@ function nodesView(fleet: FleetSummary, cells: CellSummary[]): string {
         : "Control connection unavailable; node status unknown."
     }</p>`
   }
-    <p class="hint">Presence comes from each node's outbound control socket. The fleet bucket, not
-      this page, is authoritative for leases and ownership.</p>
   </section>`;
 }
 
@@ -612,6 +634,16 @@ function formatDuration(milliseconds: number): string {
   return `${(milliseconds / 3_600_000).toFixed(1)}h`;
 }
 
+function heartbeatStatus(
+  updatedAt: number,
+  now: number,
+): { age: number; label: "live" | "delayed" | "stale"; level: "healthy" | "delayed" | "stale" } {
+  const age = Math.max(0, now - updatedAt);
+  if (age <= 60_000) return { age, label: "live", level: "healthy" };
+  if (age <= 120_000) return { age, label: "delayed", level: "delayed" };
+  return { age, label: "stale", level: "stale" };
+}
+
 function formatCount(value: number): string {
   return new Intl.NumberFormat("en-US").format(value);
 }
@@ -744,9 +776,19 @@ function shell(title: string, user: SessionUser | null, content: string): string
     .fleet-nav a { color: var(--muted); text-decoration: none; }
     .fleet-nav a:hover { color: var(--ink); text-decoration: underline; }
     .node-row, .cell-row { padding: 12px 0; border-bottom: 1px solid var(--line); }
-    .node-row:first-of-type, .cell-row:first-of-type { border-top: 1px solid var(--line); }
+    .cell-row:first-of-type { border-top: 1px solid var(--line); }
     .row-head { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
     .row-head strong { font-weight: 600; }
+    .node-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 7px; }
+    .heartbeat-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--good);
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--good) 16%, transparent); }
+    .heartbeat-dot.delayed { background: var(--warn);
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 16%, transparent); }
+    .heartbeat-dot.stale { background: var(--bad);
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--bad) 16%, transparent); }
+    .heartbeat-label { color: var(--good); font-size: 12px; }
+    .heartbeat-label.delayed { color: var(--warn); }
+    .heartbeat-label.stale { color: var(--bad); }
     .node-row p, .cell-row p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
     .good { color: var(--good); } .dim { color: var(--muted); }
     .installation-card { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }

@@ -156,6 +156,9 @@ Deno.test("presence attribution comes from the authenticated agent", () => {
     "X-Cells-Fleet": "spoofed-fleet",
     "X-Cells-Version": "1.2.3",
     "X-Cells-Capabilities": "assets-v1,bad value,assets-v1",
+    "X-Cells-Hostname": "host-one",
+    "X-Cells-OS": "linux",
+    "X-Cells-Arch": "x86_64",
   });
   const headers = presenceHeaders(
     source,
@@ -175,6 +178,9 @@ Deno.test("presence attribution comes from the authenticated agent", () => {
   assert.equal(headers.get("X-Cells-Node-Session"), "node-session-test");
   assert.equal(headers.get("X-Cells-Version"), "1.2.3");
   assert.equal(headers.get("X-Cells-Capabilities"), "assets-v1");
+  assert.equal(headers.get("X-Cells-Hostname"), "host-one");
+  assert.equal(headers.get("X-Cells-OS"), "linux");
+  assert.equal(headers.get("X-Cells-Arch"), "x86_64");
 });
 
 Deno.test("second local node requires two sessions from one installation", () => {

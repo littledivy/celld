@@ -179,6 +179,9 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
       advertise: "127.0.0.1:8080",
       listen: "127.0.0.1:8080",
       version: "0.0.0",
+      hostname: "host-one",
+      os: "linux",
+      arch: "x86_64",
       connectedAt: 1,
       updatedAt: 2,
       serving: true,
@@ -253,16 +256,38 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
     },
   ];
 
-  const nodes = consolePage(user, fleet, "deploy-token", false, "nodes", cells);
-  assert.match(nodes, /The fleet bucket, not\s+this page, is authoritative/);
+  const nodes = consolePage(user, fleet, "deploy-token", false, "nodes", cells, 2);
+  assert.doesNotMatch(nodes, /Node status is live telemetry/);
+  assert.doesNotMatch(nodes, /authoritative for leases and ownership/);
+  assert.doesNotMatch(nodes, /<h2>Nodes<\/h2>/);
   assert.match(nodes, /127\.0\.0\.1:8080/);
+  assert.match(nodes, /host-one/);
+  assert.match(nodes, /linux\/x86_64/);
   assert.match(nodes, /carrying <a href="\/control\?view=cells&node=node-session-1">1 cell<\/a>/);
   assert.match(nodes, /lease held 1s/);
+  assert.match(nodes, /heartbeat-dot healthy/);
+  assert.match(nodes, /live · heartbeat 0s ago/);
 
   // Without an inventory the node still reports its own count, never a cell link.
-  const nodesWithoutInventory = consolePage(user, fleet, "deploy-token", false, "nodes");
+  const nodesWithoutInventory = consolePage(
+    user,
+    fleet,
+    "deploy-token",
+    false,
+    "nodes",
+    [],
+    62_002,
+  );
   assert.match(nodesWithoutInventory, /carrying 1 cell/);
   assert.doesNotMatch(nodesWithoutInventory, /view=cells&node=/);
+  assert.match(nodesWithoutInventory, /heartbeat-dot delayed/);
+  assert.match(nodesWithoutInventory, /delayed · heartbeat 1m ago/);
+  assert.match(nodesWithoutInventory, /last reported serving/);
+
+  const staleNode = consolePage(user, fleet, "deploy-token", false, "nodes", [], 122_003);
+  assert.match(staleNode, /heartbeat-dot stale/);
+  assert.match(staleNode, /stale · heartbeat 2m ago/);
+  assert.match(staleNode, /last reported serving/);
 
   const cellsView = consolePage(user, fleet, "deploy-token", false, "cells", cells);
   assert.match(cellsView, /room:general/);

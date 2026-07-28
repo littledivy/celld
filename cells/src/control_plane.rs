@@ -717,6 +717,7 @@ pub fn start_presence_agent(
             return false;
         }
     };
+    let hostname = machine_hostname();
     tokio::spawn(async move {
         let mut consecutive_failures = 0_u32;
         loop {
@@ -728,6 +729,7 @@ pub fn start_presence_agent(
                 &node_session_id,
                 &advertise,
                 &listen,
+                &hostname,
                 &runtime_ready,
                 &owned_cells,
                 &lease_manager,
@@ -771,11 +773,18 @@ async fn presence_session(
     node_session_id: &str,
     advertise: &str,
     listen: &str,
+    hostname: &str,
     runtime_ready: &AtomicBool,
     owned_cells: &AtomicUsize,
     lease_manager: &crate::ownership::NodeLeaseManager,
 ) -> anyhow::Result<()> {
-    let request = presence_request(config, node_session_id, advertise, listen)?;
+    let request = presence_request(
+        config,
+        node_session_id,
+        advertise,
+        listen,
+        hostname,
+    )?;
     let (mut socket, _) = match tokio_tungstenite::connect_async(request).await {
         Ok(connected) => connected,
         Err(tokio_tungstenite::tungstenite::Error::Http(response))
@@ -897,6 +906,7 @@ fn presence_request(
     node_session_id: &str,
     advertise: &str,
     listen: &str,
+    hostname: &str,
 ) -> anyhow::Result<tokio_tungstenite::tungstenite::http::Request<()>> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue, AUTHORIZATION};
@@ -925,6 +935,18 @@ fn presence_request(
     request.headers_mut().insert(
         HeaderName::from_static("x-cells-capabilities"),
         HeaderValue::from_static("assets-v1"),
+    );
+    request.headers_mut().insert(
+        HeaderName::from_static("x-cells-hostname"),
+        HeaderValue::from_str(hostname)?,
+    );
+    request.headers_mut().insert(
+        HeaderName::from_static("x-cells-os"),
+        HeaderValue::from_static(std::env::consts::OS),
+    );
+    request.headers_mut().insert(
+        HeaderName::from_static("x-cells-arch"),
+        HeaderValue::from_static(std::env::consts::ARCH),
     );
     Ok(request)
 }
@@ -1979,9 +2001,28 @@ fn validate_environment(value: &str) -> anyhow::Result<()> {
 
 fn instance_name() -> String {
     std::env::var("CELLD_INSTANCE_NAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| machine_hostname())
+}
+
+fn machine_hostname() -> String {
+    std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "celld".to_string())
+        .ok()
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .and_then(|output| String::from_utf8(output.stdout).ok())
+        })
+        .map(|value| value.trim().to_string())
+        .filter(|value| {
+            !value.is_empty() &&
+                value.len() <= 100 &&
+                value.is_ascii() &&
+                !value.chars().any(char::is_control)
+        })
+        .unwrap_or_else(|| "celld".to_string())
 }
 
 fn print_connect_help() {
@@ -2155,6 +2196,7 @@ mod tests {
             "node-session-123",
             "127.0.0.1:8080",
             "127.0.0.1:8080",
+            "host-one",
         )
         .unwrap();
         assert_eq!(request.uri().scheme_str(), Some("wss"));
@@ -2175,6 +2217,9 @@ mod tests {
         );
         assert!(request.headers().contains_key("x-cells-version"));
         assert_eq!(request.headers()["x-cells-capabilities"], "assets-v1");
+        assert_eq!(request.headers()["x-cells-hostname"], "host-one");
+        assert_eq!(request.headers()["x-cells-os"], std::env::consts::OS);
+        assert_eq!(request.headers()["x-cells-arch"], std::env::consts::ARCH);
     }
 
     #[test]

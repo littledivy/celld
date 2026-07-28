@@ -5259,3 +5259,13 @@
   New celld builds migrate older multi-pointer buckets by selecting their most
   recently modified named pointer until a new deploy writes the global one.
   Independent applications require independent fleets.
+- 2026-07-28 (Honest node presence without dashboard overhead) The Nodes
+  view now classifies the existing 30-second presence heartbeat as live,
+  delayed, or stale and stops presenting stale serving state as current.
+  Connection metadata adds hostname, OS, and architecture once per WebSocket
+  session; no new polling task, bucket operation, database write, or system
+  inspection dependency was added. CPU and memory telemetry remain deferred
+  until they serve a runtime decision beyond dashboard decoration. On macOS,
+  replica-verified hibernation still fails closed around Litestream's live
+  WAL-sync limitation, but the five-second sweep now warns only once per cell
+  epoch while continuing every safety retry.

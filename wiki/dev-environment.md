@@ -164,8 +164,9 @@ per-fleet waker ([[alarms]]). Knobs: `CELLS_ALARM_RESIDENT_MS` (stay-resident
 threshold, default 1 h), `CELLS_WAKER_TICK_MS` (default 60 s). **macOS
 caveat**: litestream-HEAD's live sync loop does not track WAL frames on
 macOS (fstat 1802; only the shutdown flush uploads), so replica-verified
-hibernation fails closed there — cells stay resident with a "hibernate
-blocked: no bucket replica" warning. Full wake cycles need Linux
+hibernation fails closed there — cells stay resident with one "hibernate
+blocked: no bucket replica" warning per cell epoch while silent retries
+continue. Full wake cycles need Linux
 (tests/p0/alarm/wake-e2e.sh, green on exe.dev).
 
 Other honest gaps: aborting a signal does not cancel a host fetch; cross-node

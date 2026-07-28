@@ -2597,6 +2597,7 @@ async fn async_main() -> anyhow::Result<()> {
     let sweep_flusher = flusher.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
+        let mut unreplicated_epochs = std::collections::HashMap::<String, u64>::new();
         // Routes of cells this task woke last tick. Holding them one tick
         // keeps the activity pin alive until the woken cell's thread has
         // seeded next_alarm_ms and touched its idle clock — otherwise the
@@ -2703,9 +2704,17 @@ async fn async_main() -> anyhow::Result<()> {
                 // broken (wedged litestream, credentials, mac sync defect)
                 // the cell stays resident instead of becoming unrestorable.
                 if !replication::epoch_replicated(&scx.c, &scx.bucket, &scope, epoch).await {
-                    warn!(%scope, epoch, "hibernate blocked: no bucket replica for epoch");
+                    if unreplicated_epochs.get(&scope) != Some(&epoch) {
+                        warn!(
+                            %scope,
+                            epoch,
+                            "hibernate blocked: no bucket replica for epoch; repeated retries suppressed"
+                        );
+                        unreplicated_epochs.insert(scope.clone(), epoch);
+                    }
                     continue;
                 }
+                unreplicated_epochs.remove(&scope);
                 let cell = {
                     let mut registry = scx.registry.lock().unwrap();
                     let Some(cell) = registry.get(&scope) else {
