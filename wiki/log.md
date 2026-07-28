@@ -5209,7 +5209,7 @@
   control-plane tests, and installer/publisher tests.
 - 2026-07-27 (Cells v0.0.1 published as synthetic public history) Exported the
   committed `cells/` subtree verbatim to `denoland/cells` as root commit
-  `7088069`, titled `v0.0.1`, with Ryan Dahl as author and William Perron and
+  `be4a688`, titled `v0.0.1`, with Ryan Dahl as author and William Perron and
   Yusuke Tanaka recorded as coauthors from the private project history. The
   annotated `v0.0.1` tag dereferences to the same commit. Force-updated `main`
   and deleted every obsolete remote branch so the public refs expose exactly
