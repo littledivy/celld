@@ -137,19 +137,44 @@ Deno.test("landing page holds its mobile layout at phone widths", async () => {
       const tip = await page.evaluate(`
       (() => {
         document.querySelector(".dchart").scrollIntoView();
-        const dots = [...document.querySelectorAll(".dot-cells, .dot-do")];
+        const dots = [...document.querySelectorAll(".dot-cells")];
         const top = dots[dots.length - 1];
         top.dispatchEvent(new MouseEvent("click", { bubbles: true }));
         const el = document.querySelector(".dtip");
         const r = el.getBoundingClientRect();
-        return { hidden: el.hidden, left: r.left, right: r.right, top: r.top };
+        return {
+          hidden: el.hidden,
+          left: r.left,
+          right: r.right,
+          top: r.top,
+          text: el.textContent,
+        };
       })()
-    `) as { hidden: boolean; left: number; right: number; top: number };
+    `) as {
+        hidden: boolean;
+        left: number;
+        right: number;
+        top: number;
+        text: string;
+      };
       assert.equal(tip.hidden, false, "tooltip did not open");
       assert.ok(
         tip.left >= 0 && tip.right <= WIDTH && tip.top >= 0,
         `tooltip escapes the viewport: [${tip.left}, ${tip.right}, ${tip.top}]`,
       );
+      for (
+        const line of [
+          "S3 state storage",
+          "S3 lease writes",
+          "S3 alarm coordination",
+          "optional managed control plane",
+        ]
+      ) {
+        assert.ok(
+          tip.text.includes(line),
+          `managed tooltip is missing ${line}`,
+        );
+      }
     }
   } finally {
     await browser.close();

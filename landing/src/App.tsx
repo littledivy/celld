@@ -547,16 +547,19 @@ for (let n = 0.1; n <= 1e5; n *= 1.02) {
   }
 }
 // the same terms boxCost() sums, itemized — rows add up to the plotted total
-const cellsInvFor = (n: number) => {
+const cellsInvFor = (n: number, controlPlane = 0) => {
   const nodes = Math.max(1, n / cellsPerBox);
   const boxLabel = `${
     commas(Math.max(1, Math.ceil(n / cellsPerBox)))
   } × ${SPEC.boxRamGB} GB box`;
   return ([
     [boxLabel, Math.max(SPEC.boxUSD, n * ramPerCellUSD)],
-    ["bucket storage", n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo],
-    ["node leases", nodes * leasePerNodeUSD],
-    ["alarm waker", wakerFleetUSD + nodes * wakerPerNodeUSD],
+    ["S3 state storage", n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo],
+    ["S3 lease writes", nodes * leasePerNodeUSD],
+    ["S3 alarm coordination", wakerFleetUSD + nodes * wakerPerNodeUSD],
+    ...(controlPlane > 0
+      ? [["optional managed control plane", controlPlane] as [string, number]]
+      : []),
   ] as [string, number][])
     .sort((a, b) => b[1] - a[1])
     .map(([label, usd]) => `${label}|${moneyFine(usd)}`).join(";");
@@ -721,12 +724,7 @@ function CostChart() {
               data-cells={moneyFine(CEm(n))}
               data-ratio={Math.round(DOc(n) / CEm(n)) + "×"}
               data-side="cells + optional managed control plane"
-              data-inv={([
-                ["optional managed control plane", managedFee(n)],
-                ["self-hosted fleet", CEc(n)],
-              ] as [string, number][])
-                .sort((a, b) => b[1] - a[1])
-                .map(([label, usd]) => `${label}|${moneyFine(usd)}`).join(";")}
+              data-inv={cellsInvFor(n, managedFee(n))}
             >
               <title>
                 {`${commas(n)} resident cells with the optional managed control plane — ${
@@ -836,8 +834,8 @@ function CostChart() {
           beginning past the modeled crossover.
         </li>
         <li>
-          Write costs are excluded; hibernated cells are omitted. Click a dot
-          for its itemized bill.
+          Base cost before workload: application traffic and writes add compute
+          and bucket usage. Click a dot for the modeled bill.
         </li>
       </ol>
     </div>
