@@ -397,10 +397,8 @@ async function testDatabase(): Promise<Miniflare> {
       "0007_r2_metering_cursor.sql",
       "0008_node_lease_samples.sql",
       "0009_managed_storage_beta.sql",
-      "0010_r2_usage_alerts.sql",
       "0011_managed_storage_suspension.sql",
       "0012_managed_storage_exports.sql",
-      "0013_managed_storage_containment.sql",
       "0016_byo_storage.sql",
     ]
   ) {

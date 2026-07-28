@@ -861,8 +861,6 @@ async function testDatabase(): Promise<Miniflare> {
       "0003_deployments.sql",
       "0004_managed_storage.sql",
       "0006_credential_lifecycle.sql",
-      "0010_r2_usage_alerts.sql",
-      "0015_product_funnel.sql",
       "0017_static_assets.sql",
     ]
   ) {
