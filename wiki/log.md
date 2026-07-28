@@ -5240,3 +5240,13 @@
   retweet/reply candidate for the public launch in the new
   `wiki/launch-amplification.md`, linked from the index and the signals page;
   check that file at release checkpoint E.
+- 2026-07-28 (Production schema drift broke current celld connectivity) The
+  static-assets Worker was deployed before `0017_static_assets.sql`: presence
+  failed while updating the absent `instances.capabilities_json`, and command
+  polling returned 500 while querying the absent
+  `deployments.artifact_state`. Applied the additive migration and verified
+  the enrolled production installation with an authenticated heartbeat,
+  empty command poll, and presence WebSocket. Production deploys now apply
+  remote D1 migrations before publishing Worker code. Separately changed
+  celld's no-`RUST_LOG` fallback from `info,celld=debug` to `info`; debug
+  diagnostics remain explicitly available through `RUST_LOG=celld=debug`.

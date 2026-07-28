@@ -48,6 +48,6 @@
     "test:private": "deno run -A tests/run.ts all",
     "db:migrate:local": "deno task wrangler d1 migrations apply cells-cloud --local --persist-to landing/.wrangler/state",
     "db:migrate:remote": "deno task wrangler d1 migrations apply cells-cloud --remote",
-    "deploy": "deno task build:landing && deno task wrangler deploy --config landing/dist/celld_dev/wrangler.json"
+    "deploy": "deno task db:migrate:remote && deno task build:landing && deno task wrangler deploy --config landing/dist/celld_dev/wrangler.json"
   }
 }
