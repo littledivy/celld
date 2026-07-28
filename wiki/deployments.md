@@ -34,6 +34,28 @@ class — _"CF_API_BASE_URL not implemented in file upload"_ [2], i.e. code
 paths silently hitting real Cloudflare — remains the reason to verify the
 untested paths before this appears in any README.
 
+## One fleet, one application
+
+Decision, 2026-07-28: a fleet is an application's operational and billing
+boundary, not a container for unrelated Wrangler script names. Each
+environment has exactly one current, successfully applied deployment.
+`wrangler deploy` replaces that current application even when its configured
+`name` changed. Script names remain immutable deployment metadata and Durable
+Object namespace identity; they are never a node startup selector.
+
+The bucket's only application commit point is `deploy/current.json`. Nodes
+always load it at startup. Immutable artifacts remain under
+`deploy/<script>/<version>/` so manifests remain self-describing and service
+bindings can resolve named components. Pre-decision buckets may also contain
+named current pointers; a new node migrates them by selecting the most recently
+modified successful pointer until the next deployment writes the fleet-wide
+pointer.
+
+CMCP records `environments.current_deployment_id` separately from deployment
+history. It advances only when an enrolled node reports a successful apply, so
+the newest failed or merely queued upload can never become “latest.” A
+different independent application belongs in a different fleet.
+
 ### `CF_API_BASE_URL` silently chooses the custody model
 
 ry, 2026-07-22: `CF_API_BASE_URL=https://celld.dev/ wrangler deploy`. Note what
@@ -271,5 +293,4 @@ and advisory ([[alarms]]), so no wake flows through the control plane.
   wrangler unverified)
 - Rollout model, bucket-artifact design and schema discussion are inference over
   [[design-a-runtime]], [[idle-economics]], [[durable-execution-fibers]].
-
 

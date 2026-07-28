@@ -135,8 +135,6 @@ async function litestreamDiesAfterSigkill(): Promise<void> {
       "s3://managed-test",
       "--endpoint",
       origin(bucket.server),
-      "--script",
-      "hello",
       "--listen",
       `127.0.0.1:${port}`,
     ],
@@ -241,8 +239,6 @@ async function invalidLitestreamBinaryFailsBeforeServing(): Promise<void> {
       "s3://managed-test",
       "--endpoint",
       origin(bucket.server),
-      "--script",
-      "hello",
       "--listen",
       `127.0.0.1:${port}`,
     ],
@@ -306,8 +302,6 @@ async function replicationProcessExitSelfFences(): Promise<void> {
       "s3://managed-test",
       "--endpoint",
       origin(bucket.server),
-      "--script",
-      "hello",
       "--listen",
       `127.0.0.1:${port}`,
     ],
@@ -638,7 +632,7 @@ async function freshEnrollmentAndExpiredClaims(): Promise<void> {
     assert.equal(saved.credential_version, 1);
     assert.equal(saved.fleet_id, "fleet-fresh");
     assert.equal(saved.environment_id, "environment-fresh");
-    assert.equal(saved.script_name, "hello");
+    assert.equal("script_name" in saved, false);
     assert.equal(saved.storage.bucket, "managed-test");
     assert.equal(saved.storage.access_key_id, "fresh-access-key");
     assert.equal(saved.storage.secret_access_key, "fresh-storage-secret");
@@ -770,8 +764,6 @@ async function byoEnrollmentColdStartsWithoutControlPlane(): Promise<void> {
         bucketEndpoint,
         "--region",
         "auto",
-        "--script",
-        "hello",
         "--listen",
         `127.0.0.1:${port}`,
       ],
@@ -808,8 +800,6 @@ async function byoEnrollmentColdStartsWithoutControlPlane(): Promise<void> {
     ).length;
     child = new Deno.Command(binary, {
       args: [
-        "--script",
-        "hello",
         "--listen",
         `127.0.0.1:${port}`,
       ],
@@ -1137,8 +1127,6 @@ async function standaloneNeverContactsControlPlane(): Promise<void> {
       "s3://standalone-test",
       "--endpoint",
       origin(bucket),
-      "--script",
-      "hello",
       "--listen",
       "127.0.0.1:0",
     ],
@@ -1201,8 +1189,9 @@ function managedBucket(
     });
   };
   put(
-    "deploy/hello/current.json",
+    "deploy/current.json",
     JSON.stringify({
+      script_name: "hello",
       version: "v1",
       prefix: "deploy/hello/v1",
       rollout: { percent: 100 },
@@ -2399,8 +2388,6 @@ async function workerdCompatibilityRunsAcrossRuntimeModes(
             "s3://managed-test",
             "--endpoint",
             origin(bucket.server),
-            "--script",
-            "hello",
             "--listen",
             `127.0.0.1:${standalonePort}`,
           ]
@@ -2639,8 +2626,6 @@ async function sameWorkerServesAcrossRuntimeModes(
         "s3://managed-test",
         "--endpoint",
         origin(bucket.server),
-        "--script",
-        "hello",
         "--listen",
         `127.0.0.1:${standalonePort}`,
       ],
@@ -2677,8 +2662,6 @@ async function sameWorkerServesAcrossRuntimeModes(
         "s3://managed-test",
         "--endpoint",
         origin(bucket.server),
-        "--script",
-        "hello",
         "--listen",
         `127.0.0.1:${standalonePort}`,
       ],
@@ -2719,8 +2702,6 @@ async function sameWorkerServesAcrossRuntimeModes(
         "s3://managed-test",
         "--endpoint",
         origin(bucket.server),
-        "--script",
-        "hello",
         "--listen",
         `127.0.0.1:${standalonePort}`,
       ],
@@ -3426,7 +3407,7 @@ async function twoCachedManagedNodesStartWhileControlIsUnavailable(): Promise<vo
     assert.ok(
       bucket.requests.some((request) =>
         request.method === "GET" &&
-        request.pathname.endsWith("/deploy/hello/current.json")
+        request.pathname.endsWith("/deploy/current.json")
       ),
       "managed nodes must load deployment state directly from the bucket",
     );
@@ -3562,7 +3543,7 @@ async function warmManagedRestartUsesSavedEnrollment(): Promise<void> {
     assert.ok(
       bucket.requests.filter((request) =>
         request.method === "GET" &&
-        request.pathname.endsWith("/deploy/hello/current.json")
+        request.pathname.endsWith("/deploy/current.json")
       ).length >= 2,
       "each start must load the authoritative deployment from the bucket",
     );
@@ -3848,8 +3829,6 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
         "s3://managed-test",
         "--endpoint",
         origin(bucket.server),
-        "--script",
-        "hello",
         "--listen",
         `127.0.0.1:${port}`,
         "--advertise",
@@ -4536,8 +4515,6 @@ async function lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes(
         "s3://managed-test",
         "--endpoint",
         origin(bucket.server),
-        "--script",
-        "hello",
         "--listen",
         `127.0.0.1:${standalonePort}`,
       ],
@@ -4652,8 +4629,6 @@ async function shadowWakeEntriesMirrorCommittedAlarms(): Promise<void> {
       "s3://managed-test",
       "--endpoint",
       origin(bucket.server),
-      "--script",
-      "hello",
       "--listen",
       `127.0.0.1:${port}`,
     ],

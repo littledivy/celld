@@ -1201,7 +1201,7 @@ export default function App() {
           <code id="cmd2">
             <span className="p">$</span> celld{" "}
             <span className="a">--no-control-plane</span>{" "}
-            --bucket s3://YOUR-BUCKET --script my-app
+            --bucket s3://YOUR-BUCKET
           </code>
           <Copy />
         </div>

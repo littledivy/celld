@@ -28,9 +28,11 @@ interface EnvironmentRow {
 
 interface DeploymentRow {
   id: string;
+  script_name?: string;
   version: string;
   status: string;
   created_at: number;
+  is_current?: number;
 }
 
 export async function handleWranglerRequest(
@@ -103,13 +105,13 @@ export async function handleWranglerRequest(
 
   const deploymentsMatch = suffix.match(/^\/workers\/scripts\/([^/]+)\/deployments$/);
   if (deploymentsMatch && request.method === "GET") {
-    return listDeployments(env, environment.id, decodeURIComponent(deploymentsMatch[1]));
+    return listDeployments(env, environment.id);
   }
   if (deploymentsMatch && request.method === "POST") {
     const scriptName = decodeURIComponent(deploymentsMatch[1]);
-    const deployment = await latestDeployment(env, environment.id, scriptName);
+    const deployment = await currentDeployment(env, environment.id);
     return envelope(
-      deployment
+      deployment?.script_name === scriptName
         ? {
           id: deployment.id,
           source: "api",
@@ -230,29 +232,40 @@ async function uploadScript(
     preparedAssets?.indexBytes,
   );
   const existing = await env.DB.prepare(
-    `SELECT id, version, status, created_at
+    `SELECT deployments.id, deployments.script_name, deployments.version,
+            deployments.status, deployments.created_at,
+            environments.current_deployment_id = deployments.id
+              AND deployments.status = 'deployed' AS is_current
        FROM deployments
-      WHERE environment_id = ? AND script_name = ? AND version = ?`,
+       JOIN environments ON environments.id = deployments.environment_id
+      WHERE deployments.environment_id = ?
+        AND deployments.script_name = ?
+        AND deployments.version = ?`,
   ).bind(environment.id, scriptName, version).first<DeploymentRow>();
   if (existing) {
-    if (existing.status === "failed") {
+    if (existing.is_current) {
       if (preparedAssets) {
-        await restageFailedAssetDeployment(
-          env,
-          principal,
-          environment,
-          existing.id,
-          preparedAssets,
-        );
-      } else {
-        await env.DB.prepare(
-          `UPDATE deployments
-              SET status = 'queued', claimed_by_instance_id = NULL, started_at = NULL,
-                  completed_at = NULL, lease_expires_at = NULL, error = NULL
-            WHERE id = ? AND status = 'failed'`,
-        ).bind(existing.id).run();
+        await discardUnusedAssetSession(env, preparedAssets);
       }
+    } else if (preparedAssets) {
+      await restageAssetDeployment(
+        env,
+        principal,
+        environment,
+        existing.id,
+        preparedAssets,
+      );
       existing.status = "queued";
+    } else {
+      const requeued = await env.DB.prepare(
+        `UPDATE deployments
+            SET status = 'queued', claimed_by_instance_id = NULL, started_at = NULL,
+                completed_at = NULL, lease_expires_at = NULL, error = NULL
+          WHERE id = ? AND status IN ('failed', 'deployed')`,
+      ).bind(existing.id).run();
+      if (requeued.meta.changes) existing.status = "queued";
+    }
+    if (existing.status === "queued") {
       await notifyDeployment(
         env,
         principal.fleetId,
@@ -261,8 +274,6 @@ async function uploadScript(
         scriptName,
         version,
       );
-    } else if (preparedAssets) {
-      await discardUnusedAssetSession(env, preparedAssets);
     }
     const completed = await waitForDeployment(env, existing);
     return completed instanceof Response ? completed : uploadEnvelope(completed, metadata);
@@ -298,6 +309,7 @@ async function uploadScript(
     raw_metadata: normalizedMetadata,
   };
   const pointer = {
+    script_name: scriptName,
     version,
     prefix,
     rollout: { percent: 100 },
@@ -444,7 +456,7 @@ async function uploadScript(
   return completed instanceof Response ? completed : uploadEnvelope(completed, metadata);
 }
 
-async function restageFailedAssetDeployment(
+async function restageAssetDeployment(
   env: Env,
   principal: DeployPrincipal,
   environment: EnvironmentRow,
@@ -470,7 +482,7 @@ async function restageFailedAssetDeployment(
         SET artifact_state = 'preparing', asset_session_id = ?,
             asset_index_artifact_key = ?, asset_index_sha256 = ?,
             asset_file_count = ?, asset_total_bytes = ?
-      WHERE id = ? AND status = 'failed'`,
+      WHERE id = ? AND status IN ('failed', 'deployed')`,
   ).bind(
     assets.sessionId,
     indexArtifactKey,
@@ -506,7 +518,8 @@ async function restageFailedAssetDeployment(
           SET status = 'queued', artifact_state = 'ready',
               claimed_by_instance_id = NULL, started_at = NULL,
               completed_at = NULL, lease_expires_at = NULL, error = NULL
-        WHERE id = ? AND status = 'failed' AND artifact_state = 'preparing'`,
+          WHERE id = ? AND status IN ('failed', 'deployed')
+            AND artifact_state = 'preparing'`,
     ).bind(deploymentId),
   ]);
   await Promise.allSettled(
@@ -649,8 +662,10 @@ async function getScript(
   environmentId: string,
   scriptName: string,
 ): Promise<Response> {
-  const deployment = await latestDeployment(env, environmentId, scriptName);
-  if (!deployment) return cloudflareError(10090, "Worker not found", 404);
+  const deployment = await currentDeployment(env, environmentId);
+  if (!deployment || deployment.script_name !== scriptName) {
+    return cloudflareError(10090, "Worker not found", 404);
+  }
   return envelope({
     id: scriptName,
     etag: deployment.version,
@@ -664,15 +679,16 @@ async function getService(
   environmentId: string,
   scriptName: string,
 ): Promise<Response> {
-  const deployment = await latestDeployment(env, environmentId, scriptName);
+  const deployment = await currentDeployment(env, environmentId);
+  const current = deployment?.script_name === scriptName ? deployment : null;
   return envelope({
     id: scriptName,
     default_environment: {
       environment: "production",
       script: {
         id: scriptName,
-        tag: deployment?.version ?? "",
-        etag: deployment?.version ?? "",
+        tag: current?.version ?? "",
+        etag: current?.version ?? "",
         handlers: ["fetch"],
         migration_tag: "",
         last_deployed_from: "wrangler",
@@ -684,15 +700,14 @@ async function getService(
 async function listDeployments(
   env: Env,
   environmentId: string,
-  scriptName: string,
 ): Promise<Response> {
   const rows = await env.DB.prepare(
-    `SELECT id, version, status, created_at
+    `SELECT id, script_name, version, status, created_at
        FROM deployments
-      WHERE environment_id = ? AND script_name = ?
+      WHERE environment_id = ?
       ORDER BY created_at DESC
       LIMIT 20`,
-  ).bind(environmentId, scriptName).all<DeploymentRow>();
+  ).bind(environmentId).all<DeploymentRow>();
   return envelope({
     deployments: rows.results.map((row) => ({
       id: row.id,
@@ -705,18 +720,27 @@ async function listDeployments(
   });
 }
 
-async function latestDeployment(
+async function currentDeployment(
   env: Env,
   environmentId: string,
-  scriptName: string,
 ): Promise<DeploymentRow | null> {
   return await env.DB.prepare(
-    `SELECT id, version, status, created_at
-       FROM deployments
-      WHERE environment_id = ? AND script_name = ?
-      ORDER BY created_at DESC
-      LIMIT 1`,
-  ).bind(environmentId, scriptName).first<DeploymentRow>();
+    `SELECT deployments.id, deployments.script_name, deployments.version,
+            deployments.status, deployments.created_at
+       FROM environments
+       JOIN deployments ON deployments.id = COALESCE(
+         environments.current_deployment_id,
+         (
+           SELECT fallback.id
+             FROM deployments AS fallback
+            WHERE fallback.environment_id = environments.id
+              AND fallback.status = 'deployed'
+            ORDER BY fallback.completed_at DESC, fallback.created_at DESC
+            LIMIT 1
+         )
+       )
+      WHERE environments.id = ? AND deployments.status = 'deployed'`,
+  ).bind(environmentId).first<DeploymentRow>();
 }
 
 async function environmentForAccount(

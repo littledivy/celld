@@ -112,7 +112,7 @@ echo '{"version":"v1","prefix":"deploy/hello/v1","rollout":{"percent":100}}' \
   > "$RUN/current.json"
 mc cp --quiet "$RUN/index.js" alarm/$BUCKET/deploy/hello/v1/index.js >/dev/null
 mc cp --quiet "$RUN/manifest.json" alarm/$BUCKET/deploy/hello/v1/manifest.json >/dev/null
-mc cp --quiet "$RUN/current.json" alarm/$BUCKET/deploy/hello/current.json >/dev/null
+mc cp --quiet "$RUN/current.json" alarm/$BUCKET/deploy/current.json >/dev/null
 
 start_celld() {
   AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \
@@ -122,7 +122,7 @@ start_celld() {
   CELLS_WAKER_TICK_MS=5000 \
   TMPDIR="$RUN/runtime" RUST_LOG=info LITESTREAM_BIN="${LITESTREAM_BIN:-litestream}" \
   "$BIN" --no-control-plane --bucket "s3://$BUCKET" --endpoint "$S3" \
-    --script hello --listen "127.0.0.1:$CELLD_PORT" \
+    --listen "127.0.0.1:$CELLD_PORT" \
     >>"$RUN/celld.log" 2>&1 &
   CELLD_PID=$!
 }

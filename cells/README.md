@@ -37,13 +37,14 @@ that contains a Cells deployment, then give peers an address they can reach:
 ```sh
 celld --no-control-plane \
   --bucket s3://my-cells-bucket \
-  --script my-worker \
   --listen 0.0.0.0:8080 \
   --advertise 10.0.0.12:8080
 ```
 
 Use `--endpoint` for another S3-compatible service and `--region` when it
-cannot be inferred. Run `celld --help` for the complete command line.
+cannot be inferred. A fleet runs one application, and every node loads its
+latest successfully committed deployment from `deploy/current.json`. Run
+`celld --help` for the complete command line.
 
 Deployment objects use the documented types in `src/protocol.rs`. For a
 smoother Wrangler workflow, the optional managed control plane can create the

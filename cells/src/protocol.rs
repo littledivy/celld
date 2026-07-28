@@ -3,8 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// `deploy/<script>/<version>/manifest.json` — the normalised thing celld reads
-/// to know what to run. Derived from wrangler's upload metadata.
+/// `deploy/<script>/<version>/manifest.json` — the normalized thing celld reads
+/// to know what to run. The script name is deployment identity, not a fleet
+/// selector: one fleet has one current application.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     #[serde(default = "legacy_manifest_schema_version")]
@@ -115,10 +116,13 @@ pub fn asset_blob_key(sha256: &str) -> Option<String> {
     ))
 }
 
-/// `deploy/<script>/current.json` — the CAS'd pointer a node reads on
-/// activation. Changing this is a deploy; nodes converge to it.
+/// `deploy/current.json` — the fleet-wide pointer a node reads on startup.
+/// Changing this is a deploy; nodes converge to it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeployPointer {
+    /// Present on fleet-wide pointers. Older named pointers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_name: Option<String>,
     pub version: String,
     pub prefix: String,
     pub rollout: Rollout,

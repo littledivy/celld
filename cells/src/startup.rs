@@ -36,7 +36,6 @@ pub struct RuntimeSettings {
     pub endpoint: Option<String>,
     pub region: String,
     pub credential_source: CredentialSource,
-    pub script: Option<String>,
     pub listen: Listen,
     pub advertise: Option<String>,
     pub managed_identity: Option<String>,
@@ -53,7 +52,6 @@ impl fmt::Debug for RuntimeSettings {
             .field("endpoint", &self.endpoint)
             .field("region", &self.region)
             .field("credential_source", &self.credential_source)
-            .field("script", &self.script)
             .field("listen", &self.listen)
             .field("advertise", &self.advertise)
             .field("managed_identity", &self.managed_identity)
@@ -193,7 +191,6 @@ fn parse_action(
         .or_else(|| env("AWS_DEFAULT_REGION"))
         .unwrap_or(DEFAULT_REGION)
         .to_string();
-    let mut script = env("CELLS_SCRIPT").map(str::to_string);
     let mut listen = env("CELLD_ADDR").map(str::to_string);
     let mut advertise = env("CELLS_ADVERTISE").map(str::to_string);
     let mut peers = Vec::new();
@@ -214,9 +211,6 @@ fn parse_action(
             }
             "--region" => {
                 region = args.next().context("--region requires a value")?;
-            }
-            "--script" => {
-                script = Some(args.next().context("--script requires a value")?);
             }
             "--listen" => {
                 listen = Some(args.next().context("--listen requires a value")?);
@@ -246,23 +240,10 @@ fn parse_action(
             "region must contain only ASCII letters, numbers, and hyphens"
         ));
     }
-    if script
-        .as_deref()
-        .is_some_and(|value| value.trim().is_empty())
-    {
-        return Err(anyhow!("script cannot be empty"));
-    }
-    if !control_plane {
-        if bucket.is_none() {
-            return Err(anyhow!(
-                "--no-control-plane requires --bucket (or CELLS_BUCKET)"
-            ));
-        }
-        if !diagnose && script.is_none() {
-            return Err(anyhow!(
-                "--no-control-plane requires --script (or CELLS_SCRIPT)"
-            ));
-        }
+    if !control_plane && bucket.is_none() {
+        return Err(anyhow!(
+            "--no-control-plane requires --bucket (or CELLS_BUCKET)"
+        ));
     }
 
     let listen = match listen {
@@ -285,7 +266,6 @@ fn parse_action(
         endpoint,
         region,
         credential_source,
-        script,
         listen,
         advertise,
         managed_identity: None,
@@ -472,7 +452,7 @@ pub fn print_help() {
     println!(
         "celld — self-hosted Durable Objects\n\n\
 USAGE:\n  celld [OPTIONS]\n  celld connect [OPTIONS]\n  celld diagnose [OPTIONS] [--peer NODE_ID]...\n  celld credentials refresh\n  celld token\n  celld disconnect --yes\n\n\
-OPTIONS:\n  --no-control-plane     Run standalone (requires --bucket and --script)\n  --bucket s3://NAME     Use a BYO bucket with the standard AWS credential chain\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region (default: AWS_REGION or us-east-1)\n  --script NAME          Deployment to load from the bucket\n  --listen IP:PORT       Listener; explicit conflicts fail\n  --advertise ADDR:PORT  Address peers can reach: IP:PORT or HOST:PORT\n                         (required when --listen is 0.0.0.0 or ::)\n  -h, --help             Show this help\n\n\
+OPTIONS:\n  --no-control-plane     Run standalone (requires --bucket)\n  --bucket s3://NAME     Use a BYO bucket with the standard AWS credential chain\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region (default: AWS_REGION or us-east-1)\n  --listen IP:PORT       Listener; explicit conflicts fail\n  --advertise ADDR:PORT  Address peers can reach: IP:PORT or HOST:PORT\n                         (required when --listen is 0.0.0.0 or ::)\n  -h, --help             Show this help\n\n\
 With no arguments, celld uses the Managed Control Plane and binds the first\n\
 free loopback port beginning at 8080. Run `celld connect --help` for\n\
 enrollment options."
@@ -540,19 +520,18 @@ mod tests {
             settings.credential_source,
             CredentialSource::StandardAwsChain
         );
-        assert_eq!(settings.script, None);
         assert_eq!(settings.listen, Listen::AutoLoopback);
     }
 
     #[test]
-    fn standalone_requires_bucket_and_script() {
+    fn standalone_requires_only_a_bucket() {
         assert!(
             parse_action(vec!["--no-control-plane".to_string()], &HashMap::new())
                 .unwrap_err()
                 .to_string()
                 .contains("--bucket")
         );
-        assert!(parse_action(
+        let settings = run(parse_action(
             vec![
                 "--no-control-plane".to_string(),
                 "--bucket".to_string(),
@@ -560,13 +539,12 @@ mod tests {
             ],
             &HashMap::new(),
         )
-        .unwrap_err()
-        .to_string()
-        .contains("--script"));
+        .unwrap());
+        assert_eq!(settings.bucket.as_deref(), Some("fleet"));
     }
 
     #[test]
-    fn standalone_diagnostics_require_a_bucket_but_not_a_script() {
+    fn standalone_diagnostics_require_a_bucket() {
         let action = parse_action(
             vec![
                 "diagnose".to_string(),
@@ -586,7 +564,6 @@ mod tests {
         };
         assert!(!settings.control_plane);
         assert_eq!(settings.bucket.as_deref(), Some("fleet"));
-        assert_eq!(settings.script, None);
         assert_eq!(peers, ["node_one", "node_two"]);
     }
 
@@ -599,15 +576,12 @@ mod tests {
                 "s3://cli-bucket".to_string(),
                 "--endpoint".to_string(),
                 "https://cli.example.com/".to_string(),
-                "--script".to_string(),
-                "cli-script".to_string(),
                 "--listen".to_string(),
                 "127.0.0.1:9000".to_string(),
             ],
             &env(&[
                 ("CELLS_BUCKET", "env-bucket"),
                 ("S3_ENDPOINT", "https://env.example.com"),
-                ("CELLS_SCRIPT", "env-script"),
                 ("CELLD_ADDR", "127.0.0.1:8000"),
             ]),
         )
@@ -617,7 +591,6 @@ mod tests {
             settings.endpoint.as_deref(),
             Some("https://cli.example.com")
         );
-        assert_eq!(settings.script.as_deref(), Some("cli-script"));
         assert_eq!(
             settings.listen,
             Listen::Explicit("127.0.0.1:9000".to_string())
@@ -635,7 +608,6 @@ mod tests {
             &env(&[
                 ("CELLD_CLOUD", "off"),
                 ("CELLS_BUCKET", "fleet"),
-                ("CELLS_SCRIPT", "hello"),
                 ("CELLD_ADDR", "127.0.0.1:8123"),
             ]),
         )
@@ -647,6 +619,11 @@ mod tests {
     #[test]
     fn unknown_arguments_and_malformed_values_fail() {
         assert!(parse_action(vec!["--wat".to_string()], &HashMap::new()).is_err());
+        assert!(parse_action(
+            vec!["--script".to_string(), "old-selector".to_string()],
+            &HashMap::new(),
+        )
+        .is_err());
         assert!(parse_action(
             vec!["--bucket".to_string(), "s3://bucket/path".to_string()],
             &HashMap::new(),
@@ -725,8 +702,6 @@ mod tests {
                 "--no-control-plane".to_string(),
                 "--bucket".to_string(),
                 "fleet".to_string(),
-                "--script".to_string(),
-                "hello".to_string(),
             ],
             &HashMap::new(),
         )

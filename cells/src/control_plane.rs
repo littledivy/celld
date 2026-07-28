@@ -151,8 +151,6 @@ struct CloudConfig {
     control_url: String,
     environment: String,
     #[serde(default)]
-    script_name: Option<String>,
-    #[serde(default)]
     storage: Option<ManagedStorageConfig>,
     #[serde(default)]
     byo_storage: Option<ByoStorageConfig>,
@@ -247,7 +245,6 @@ struct PollClaimResponse {
     access_key_id: Option<String>,
     secret_access_key: Option<String>,
     session_token: Option<String>,
-    script_name: Option<String>,
     interval: Option<u64>,
 }
 
@@ -702,10 +699,6 @@ pub fn installation_storage() -> anyhow::Result<InstallationStorageConfig> {
     }
 }
 
-pub fn managed_script_name() -> anyhow::Result<Option<String>> {
-    Ok(connected_config()?.and_then(|config| config.script_name))
-}
-
 pub fn start_presence_agent(
     s3: S3Client,
     bucket: String,
@@ -859,20 +852,33 @@ async fn presence_session(
                         ).await?;
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
-                        if serde_json::from_str::<serde_json::Value>(&text)
+                        let message_type = serde_json::from_str::<serde_json::Value>(&text)
                             .ok()
-                            .and_then(|value| value.get("type").and_then(|kind| kind.as_str()).map(str::to_string))
-                            .as_deref() == Some("deployment")
-                        {
-                            let client = reqwest::Client::builder()
-                                .timeout(Duration::from_secs(30))
-                                .build()?;
-                            if poll_and_apply(&client, config, s3, bucket).await?.is_some()
-                                && runtime_ready.load(Ordering::SeqCst)
-                                && restart_on_deployment_enabled()
+                            .and_then(|value| {
+                                value
+                                    .get("type")
+                                    .and_then(|kind| kind.as_str())
+                                    .map(str::to_string)
+                            });
+                        match message_type.as_deref() {
+                            Some("deployment") => {
+                                let client = reqwest::Client::builder()
+                                    .timeout(Duration::from_secs(30))
+                                    .build()?;
+                                if poll_and_apply(&client, config, s3, bucket).await?.is_some()
+                                    && runtime_ready.load(Ordering::SeqCst)
+                                    && restart_on_deployment_enabled()
+                                {
+                                    restart_for_deployment();
+                                }
+                            }
+                            Some("deployment_current")
+                                if runtime_ready.load(Ordering::SeqCst)
+                                    && restart_on_deployment_enabled() =>
                             {
                                 restart_for_deployment();
                             }
+                            _ => {}
                         }
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => {
@@ -1002,7 +1008,7 @@ pub fn start_deploy_agent(s3: S3Client, bucket: String, runtime_ready: Arc<Atomi
     true
 }
 
-pub async fn wait_for_initial_deployment(s3: &S3Client, bucket: &str) -> anyhow::Result<String> {
+pub async fn wait_for_initial_deployment(s3: &S3Client, bucket: &str) -> anyhow::Result<()> {
     let config = connected_config()?.context("managed installation is not connected")?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -1013,19 +1019,17 @@ pub async fn wait_for_initial_deployment(s3: &S3Client, bucket: &str) -> anyhow:
         config.control_url.trim_end_matches('/')
     );
     loop {
-        if let Some(script_name) = discover_single_deployment(s3, bucket).await? {
-            persist_script_name(script_name.clone()).await?;
-            return Ok(script_name);
+        if deployment_exists(s3, bucket).await? {
+            return Ok(());
         }
-        if let Some(applied) = poll_and_apply(&client, &config, s3, bucket).await? {
-            persist_script_name(applied.script_name.clone()).await?;
-            return Ok(applied.script_name);
+        if poll_and_apply(&client, &config, s3, bucket).await?.is_some() {
+            return Ok(());
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
-async fn discover_single_deployment(s3: &S3Client, bucket: &str) -> anyhow::Result<Option<String>> {
+async fn deployment_exists(s3: &S3Client, bucket: &str) -> anyhow::Result<bool> {
     let response = s3
         .list_objects_v2()
         .bucket(bucket)
@@ -1033,39 +1037,24 @@ async fn discover_single_deployment(s3: &S3Client, bucket: &str) -> anyhow::Resu
         .send()
         .await
         .context("discover managed deployment")?;
-    let mut scripts = response
+    Ok(response
         .contents()
         .iter()
         .filter_map(|object| object.key())
-        .filter_map(|key| {
-            key.strip_prefix("deploy/")
-                .and_then(|key| key.strip_suffix("/current.json"))
-        })
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    scripts.sort();
-    scripts.dedup();
-    match scripts.as_slice() {
-        [] => Ok(None),
-        [script_name] => Ok(Some(script_name.clone())),
-        _ => Err(anyhow!(
-            "managed environment contains multiple deployments: {}; start with --script NAME, \
-             for example --script {}",
-            scripts.join(", "),
-            scripts[0]
-        )),
-    }
+        .any(|key| {
+            key == "deploy/current.json"
+                || key
+                    .strip_prefix("deploy/")
+                    .is_some_and(is_named_current_pointer)
+        }))
 }
 
-async fn persist_script_name(script_name: String) -> anyhow::Result<()> {
-    let path = config_path()?;
-    let _lock = acquire_enrollment_lock(&path).await?;
-    let contents =
-        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let mut config: CloudConfig =
-        serde_json::from_str(&contents).with_context(|| format!("decode {}", path.display()))?;
-    config.script_name = Some(script_name);
-    save_config(&path, &config)
+fn is_named_current_pointer(key: &str) -> bool {
+    let mut parts = key.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(_), Some("current.json"), None)
+    )
 }
 
 fn connected_config() -> anyhow::Result<Option<CloudConfig>> {
@@ -1122,17 +1111,7 @@ async fn poll_and_apply(
         ));
     }
 
-    // Applying a differently named script must also advance the managed
-    // installation's selector. Fresh fleets start on the seeded `hello`
-    // deployment; without this write, `wrangler deploy` copied the new app
-    // into the bucket and exited 75, then every restart loaded `hello` again.
-    // Keep the selector in the acknowledged transaction: a command is not
-    // complete until the next process can actually select what was deployed.
-    let result = async {
-        apply_deployment(client, token, s3, bucket, &command.deployment).await?;
-        persist_script_name(command.deployment.script_name.clone()).await
-    }
-    .await;
+    let result = apply_deployment(client, token, s3, bucket, &command.deployment).await;
     let failure = result.as_ref().err().map(|error| format!("{error:#}"));
     let completion = client
         .post(format!(
@@ -1329,6 +1308,16 @@ async fn apply_deployment(
         s3,
         bucket,
         &format!("deploy/{}/current.json", deployment.script_name),
+        serde_json::to_vec_pretty(&deployment.pointer)?,
+    )
+    .await?;
+    // This fleet-wide pointer is the sole application selector. The named
+    // pointer above remains only for resolving service-binding components and
+    // for migrating buckets written by older celld releases.
+    put_bucket_object(
+        s3,
+        bucket,
+        "deploy/current.json",
         serde_json::to_vec_pretty(&deployment.pointer)?,
     )
     .await?;
@@ -1586,7 +1575,6 @@ async fn wait_for_approval(
                 .environment_id
                 .context("activation response omitted environment")?,
         );
-        config.script_name = result.script_name;
         let bucket = result
             .bucket
             .context("activation response omitted bucket")?;
@@ -1730,7 +1718,6 @@ fn load_or_create_config(path: &Path, options: &ConnectOptions) -> anyhow::Resul
         environment_id: None,
         control_url: normalized_control_url(&options.control_url)?,
         environment: options.environment.clone(),
-        script_name: None,
         storage: None,
         byo_storage: None,
         credential_handoff_id: None,
@@ -2116,7 +2103,6 @@ mod tests {
             environment_id: Some("environment-byo".to_string()),
             control_url: "https://celld.dev".to_string(),
             environment: "prod".to_string(),
-            script_name: Some("hello".to_string()),
             storage: None,
             byo_storage: Some(byo.clone()),
             credential_handoff_id: None,
@@ -2158,7 +2144,6 @@ mod tests {
             environment_id: Some("environment-presence".to_string()),
             control_url: "https://celld.dev".to_string(),
             environment: "prod".to_string(),
-            script_name: Some("hello".to_string()),
             storage: None,
             byo_storage: None,
             credential_handoff_id: None,
@@ -2254,7 +2239,6 @@ mod tests {
             environment_id: Some("environment-offline".to_string()),
             control_url: "http://127.0.0.1:1".to_string(),
             environment: "prod".to_string(),
-            script_name: Some("hello".to_string()),
             storage: Some(super::ManagedStorageConfig {
                 bucket: "fleet-bucket".to_string(),
                 endpoint: "https://example.r2.cloudflarestorage.com".to_string(),
@@ -2368,7 +2352,6 @@ mod tests {
             environment_id: Some("environment-test".to_string()),
             control_url: format!("http://{address}"),
             environment: "prod".to_string(),
-            script_name: Some("hello".to_string()),
             storage: Some(ManagedStorageConfig {
                 bucket: "fleet-bucket".to_string(),
                 endpoint: "http://127.0.0.1:9000".to_string(),
@@ -2476,7 +2459,6 @@ mod tests {
             environment_id: Some("environment-test".to_string()),
             control_url: format!("http://{address}"),
             environment: "prod".to_string(),
-            script_name: Some("hello".to_string()),
             storage: Some(ManagedStorageConfig {
                 bucket: "fleet-bucket".to_string(),
                 endpoint: "http://127.0.0.1:9000".to_string(),

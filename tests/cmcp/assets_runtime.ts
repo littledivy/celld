@@ -247,8 +247,9 @@ function seedBootstrap(s3: S3Fixture): void {
     fetch() { return new Response("bootstrap"); }
   };`;
   s3.putText(
-    "deploy/bootstrap/current.json",
+    "deploy/current.json",
     JSON.stringify({
+      script_name: "bootstrap",
       version: "v1",
       prefix: "deploy/bootstrap/v1",
       rollout: { percent: 100 },
@@ -718,7 +719,7 @@ try {
     return response.status === 200 && await response.text() === assetOnlyPage;
   }, "asset-only deployment did not serve its SPA fallback");
   const assetOnlyPointer = JSON.parse(
-    new TextDecoder().decode(s3.objects.get("deploy/asset-only-e2e/current.json")!.body),
+    new TextDecoder().decode(s3.objects.get("deploy/current.json")!.body),
   );
   const assetOnlyManifest = JSON.parse(
     new TextDecoder().decode(

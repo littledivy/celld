@@ -92,7 +92,7 @@ identities or serving behaviors.
 The public protocol currently has:
 
 ```text
-deploy/<script>/current.json
+deploy/current.json
 deploy/<script>/<version>/manifest.json
 deploy/<script>/<version>/<module>
 ```
@@ -255,7 +255,7 @@ accept a normal configuration while silently changing its meaning.
 Reserve a blob prefix outside every script version:
 
 ```text
-deploy/<script>/current.json
+deploy/current.json
 deploy/<script>/<version>/manifest.json
 deploy/<script>/<version>/assets.json
 deploy/<script>/<version>/<module>

@@ -330,8 +330,6 @@ function startCelld(
       "s3://managed-test",
       "--endpoint",
       origin(s3.server),
-      "--script",
-      "hello",
       "--listen",
       `127.0.0.1:${port}`,
     ],
@@ -385,8 +383,9 @@ function replicationFixture(): S3Fixture {
   const s3 = new S3Fixture();
   const encoder = new TextEncoder();
   s3.putText(
-    "deploy/hello/current.json",
+    "deploy/current.json",
     JSON.stringify({
+      script_name: "hello",
       version: "v1",
       prefix: "deploy/hello/v1",
       rollout: { percent: 100 },

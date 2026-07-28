@@ -65,7 +65,7 @@ To connect this celld instance to a managed fleet, open:
 
 Or run without the Managed Control Plane:
 
-  celld --no-control-plane --bucket s3://your-bucket --script your-worker
+  celld --no-control-plane --bucket s3://your-bucket
 ```
 
 The process waits for approval. The browser authenticates the operator, selects
@@ -89,7 +89,7 @@ local runtime directory, and prints the selected address.
 CMCP remains optional and off the serving/data path. Run standalone with:
 
 ```sh
-celld --no-control-plane --bucket s3://your-bucket --script your-worker
+celld --no-control-plane --bucket s3://your-bucket
 ```
 
 An alternate S3-compatible service also needs its endpoint:
@@ -97,8 +97,7 @@ An alternate S3-compatible service also needs its endpoint:
 ```sh
 celld --no-control-plane \
   --bucket s3://your-bucket \
-  --endpoint https://objects.example.com \
-  --script your-worker
+  --endpoint https://objects.example.com
 ```
 
 `CELLD_CLOUD=off` is the current legacy environment equivalent for service
@@ -181,20 +180,20 @@ before treating the copied object namespace as consistent. This is a recovery
 export, not yet an in-place migration to a BYO bucket. See
 [[managed-storage-export]]. Copying `cloud.json` is never a data exit path.
 
-In standalone mode, the operator supplies the bucket, deployment selector, and
-applicable standard AWS/S3 credential chain:
+In standalone mode, the operator supplies the bucket and applicable standard
+AWS/S3 credential chain. The bucket's fleet-wide pointer selects the
+application:
 
 ```sh
 celld --no-control-plane \
   --bucket s3://your-bucket \
-  --endpoint https://objects.example.com \
-  --script your-worker
+  --endpoint https://objects.example.com
 ```
 
-The older `S3_ENDPOINT`, `CELLS_BUCKET`, `CELLS_SCRIPT`, `CELLD_ADDR`, and
-`CELLS_ADVERTISE` environment variables remain compatibility inputs. CLI flags
-win over environment values. Missing configuration is a single startup error;
-there is no implicit MinIO credential or node-lease retry loop.
+The older `S3_ENDPOINT`, `CELLS_BUCKET`, `CELLD_ADDR`, and `CELLS_ADVERTISE`
+environment variables remain compatibility inputs. CLI flags win over
+environment values. Missing configuration is a single startup error; there is
+no implicit MinIO credential or node-lease retry loop.
 
 The target ordering is deliberate:
 
@@ -225,15 +224,14 @@ As of 2026-07-25:
   D1 proves agent delivery never began. Once delivery starts, no timeout may
   revoke a credential that might already be saved locally;
 - the owner-only, versioned installation record contains fleet, environment,
-  bucket, endpoint, deployment selector, installation token, and storage
-  credential;
+  bucket, endpoint, installation token, and storage credential;
 - dashboard controls and `celld credentials refresh` implement two-phase,
   retry-safe credential rotation. `celld disconnect --yes` revokes the
   installation and archives its local record;
 - simultaneous first starts share the browser URL and enrollment lock, then
   continue with distinct ports, random node-session IDs, presence sockets, and
   local runtime directories;
-- `--bucket`, `--endpoint`, `--region`, `--script`, `--listen`, and
+- `--bucket`, `--endpoint`, `--region`, `--listen`, and
   `--advertise` feed the standalone path, using the standard AWS credential
   chain;
 - `celld diagnose [--peer NODE_ID]` reuses the same managed or standalone

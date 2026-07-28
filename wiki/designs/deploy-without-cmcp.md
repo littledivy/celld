@@ -21,7 +21,7 @@ managed control plane, how do you deploy code?
 **The engine only ever loads code from the bucket.** `load_deploy()`
 (`cells/src/main.rs:1421-1439`) does three reads:
 
-1. `deploy/<script>/current.json` → `DeployPointer`
+1. `deploy/current.json` → `DeployPointer`
 2. `<prefix>/manifest.json` → `Manifest`
 3. `<prefix>/<main_module>`, plus every other module listed
 
@@ -31,7 +31,7 @@ No control plane is on that path. The contract is defined in MIT Rust in
 
 So **a deploy is four object writes**: the modules under
 `deploy/<script>/<version>/`, a `manifest.json` beside them, and a
-conditional PUT on `deploy/<script>/current.json`.
+conditional PUT on the fleet-wide `deploy/current.json`.
 
 Three facts that shape everything below:
 
@@ -76,8 +76,8 @@ access**, and the fleet bucket credential is read/write over all cell
 state and LTX. A scoped deploy credential wants only:
 
 - `PutObject` on `deploy/<script>/<version>/*`
-- `GetObject` + conditional `PutObject` on `deploy/<script>/current.json`
-- `ListObjectsV2` on `deploy/<script>/`
+- `GetObject` + conditional `PutObject` on `deploy/current.json`
+- `ListObjectsV2` on `deploy/`
 
 Nothing on `cells/`, `nodes/`, or the LTX prefixes. Note this is
 backend-dependent — S3 IAM does prefix conditions cleanly, R2 token
@@ -202,7 +202,8 @@ rolling restarts.
   small GET per node per interval — flat in cell count, so it does not
   touch the idle-economics invariant. Deliberate new idle bucket op
   though.
-- Is per-node single-`--script` a constraint worth lifting? A fleet
+- ~~Is per-node single-`--script` a constraint worth lifting?~~ A fleet
+  now has one current application and startup has no selector. A fleet
   currently serves one primary script plus co-hosted service-binding
   targets (`main.rs:2187-2216`); the stateless tier scales within a node
   via `CELLS_WORKERS` and across nodes by adding nodes behind a load

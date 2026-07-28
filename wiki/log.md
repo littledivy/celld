@@ -5250,3 +5250,12 @@
   remote D1 migrations before publishing Worker code. Separately changed
   celld's no-`RUST_LOG` fallback from `info,celld=debug` to `info`; debug
   diagnostics remain explicitly available through `RUST_LOG=celld=debug`.
+- 2026-07-28 (One fleet now means one current application) Removed the
+  per-node script selector from managed and standalone startup. The one
+  authoritative application commit point is now `deploy/current.json`;
+  script names remain deployment and Durable Object namespace metadata, not
+  independently current apps. CMCP records one successfully applied current
+  deployment per environment, and a different Wrangler `name` replaces it.
+  New celld builds migrate older multi-pointer buckets by selecting their most
+  recently modified named pointer until a new deploy writes the global one.
+  Independent applications require independent fleets.

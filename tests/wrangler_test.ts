@@ -34,11 +34,18 @@ Deno.test("accepted deployments are recorded once per request", async () => {
         get: () => ({
           async fetch(_input: RequestInfo | URL, init?: RequestInit) {
             const body = JSON.parse(String(init?.body)) as { deployment_id: string };
-            await db.prepare(
-              `UPDATE deployments
-                  SET status = 'deployed', completed_at = ?
-                WHERE id = ?`,
-            ).bind(Date.now(), body.deployment_id).run();
+            await db.batch([
+              db.prepare(
+                `UPDATE deployments
+                    SET status = 'deployed', completed_at = ?
+                  WHERE id = ?`,
+              ).bind(Date.now(), body.deployment_id),
+              db.prepare(
+                `UPDATE environments
+                    SET current_deployment_id = ?
+                  WHERE id = 'environment-wrangler'`,
+              ).bind(body.deployment_id),
+            ]);
             return Response.json({ ok: true });
           },
         }),
@@ -95,11 +102,21 @@ Deno.test("accepted deployments are recorded once per request", async () => {
       ),
       ["index.js", "generated-index.html"],
     );
+    assert.equal(
+      await db.prepare(
+        `SELECT deployments.script_name
+           FROM environments
+           JOIN deployments ON deployments.id = environments.current_deployment_id
+          WHERE environments.id = 'environment-wrangler'`,
+      ).first<{ script_name: string }>()
+        .then((row: { script_name: string } | null) => row?.script_name),
+      "with-text-module",
+    );
 
     for (
       const path of [
-        "workers/scripts/hello",
-        "workers/services/hello",
+        "workers/scripts/with-text-module",
+        "workers/services/with-text-module",
       ]
     ) {
       const metadataResponse = await handleWranglerRequest(
@@ -559,7 +576,11 @@ Deno.test({
         FLEET_PRESENCE: {
           idFromName: () => ({}) as DurableObjectId,
           get: () => ({
-            async fetch() {
+            async fetch(_input: RequestInfo | URL, init?: RequestInit) {
+              const pushed = JSON.parse(String(init?.body)) as { type?: string };
+              if (pushed.type === "deployment_current") {
+                return Response.json({ ok: true });
+              }
               const authorization = {
                 Authorization: `Bearer ${installationToken}`,
               };
@@ -787,6 +808,20 @@ Deno.test({
           .then((row: { count: number } | null) => row?.count),
         2,
       );
+      assert.equal(
+        await db.prepare(
+          `SELECT current_deployment_id
+             FROM environments
+            WHERE id = 'environment-wrangler'`,
+        ).first<{ current_deployment_id: string }>()
+          .then((row: { current_deployment_id: string } | null) => row?.current_deployment_id),
+        await db.prepare(
+          `SELECT id
+             FROM deployments
+            WHERE script_name = 'real-assets'`,
+        ).first<{ id: string }>()
+          .then((row: { id: string } | null) => row?.id),
+      );
     } finally {
       abort.abort();
       await server?.finished.catch(() => {});
@@ -862,6 +897,7 @@ async function testDatabase(): Promise<Miniflare> {
       "0004_managed_storage.sql",
       "0006_credential_lifecycle.sql",
       "0017_static_assets.sql",
+      "0019_single_current_deployment.sql",
     ]
   ) {
     const sql = await Deno.readTextFile(

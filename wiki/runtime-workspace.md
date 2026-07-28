@@ -49,5 +49,5 @@ worker, nothing Cloudflare in the loop.
 ```sh
 cargo build --release
 S3_ENDPOINT=http://127.0.0.1:9000 cells-cp          # control plane
-CELLS_SCRIPT=hello celld                             # a cell serving `hello`
+celld                                                 # latest fleet deployment
 ```

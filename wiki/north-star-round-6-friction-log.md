@@ -59,6 +59,8 @@ human intervention.
    several deployments, bare `celld` exits with the available names and asks
    for `--script NAME`. The error is actionable, but the copy-paste exe.dev
    recipe assumes an empty environment.
+   **Resolved 2026-07-28:** a fleet now has one current application and every
+   node loads its latest successfully committed deployment.
 4. **The Wrangler URL is a compatibility placeholder.** The actual public URL
    is the exe.dev VM URL. The docs explain this, but it is easy to treat
    Wrangler's final line as authoritative.

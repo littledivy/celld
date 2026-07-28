@@ -42,7 +42,7 @@ To connect this celld instance to a managed fleet, open:
 
 Or run without the Managed Control Plane:
 
-  celld --no-control-plane --bucket s3://your-bucket --script your-worker
+  celld --no-control-plane --bucket s3://your-bucket
 ```
 
 Opening the link authenticates the operator, creates or selects a managed
@@ -171,8 +171,7 @@ The minimum intended surface is:
 
 ```sh
 celld --no-control-plane \
-  --bucket s3://your-bucket \
-  --script your-worker
+  --bucket s3://your-bucket
 ```
 
 For AWS S3, region and credentials should come from the standard AWS credential
@@ -182,14 +181,14 @@ the explicit `--endpoint` option:
 ```sh
 celld --no-control-plane \
   --bucket s3://your-bucket \
-  --endpoint https://objects.example.com \
-  --script your-worker
+  --endpoint https://objects.example.com
 ```
 
 Standalone flags are not automatically saved into a general celld
-configuration file. `--script NAME` selects the bucket deployment. Environment
-variables remain compatibility inputs, not the intended first-run interface.
-Missing bucket, credentials, or deploy
+configuration file. Every node loads the fleet-wide `deploy/current.json`;
+there is no per-node application selector. Environment variables remain
+compatibility inputs, not the intended first-run interface. Missing bucket,
+credentials, or deploy
 configuration must produce one specific startup error rather than a retry
 loop.
 

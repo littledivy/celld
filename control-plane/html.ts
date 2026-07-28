@@ -590,12 +590,12 @@ function deploymentHistory(
     return `<div class="deployments"><p class="empty">No deployments yet.</p></div>`;
   }
   return `<div class="deployments">
-    <h3>Deployments</h3>
+    <h3>Application history</h3>
     ${
     deployments.map((deployment) => `
       <div class="deployment">
         <span class="deploy-status ${escapeAttribute(deployment.status)}">${
-      escapeHtml(deployment.status)
+      escapeHtml(deployment.current ? "current" : deployment.status)
     }</span>
         <div><strong>${escapeHtml(deployment.scriptName)}</strong>
           <small>${escapeHtml(deployment.version)}</small></div>

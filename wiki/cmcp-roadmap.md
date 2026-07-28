@@ -312,9 +312,9 @@ credential chain and does not persist a general celld configuration file.
 - [x] Implement:
 
   ```sh
-  celld --no-control-plane --bucket s3://your-bucket --script your-worker
+  celld --no-control-plane --bucket s3://your-bucket
   celld --no-control-plane --bucket s3://your-bucket \
-    --endpoint https://objects.example.com --script your-worker
+    --endpoint https://objects.example.com
   ```
 
 - [x] Use the standard AWS credential chain for standalone credentials.
@@ -329,7 +329,7 @@ credential chain and does not persist a general celld configuration file.
   address as advisory data with peer status `Not probed`; runtime routing reads
   owner addresses only from authoritative bucket leases. Diagnostics label
   loopback/private scope explicitly and require a direct signed challenge.
-- [x] Use `--script NAME` as the explicit standalone deployment selector.
+- [x] Use one fleet-wide current deployment; startup has no script selector.
 - [x] Retain existing environment variables as compatibility overrides with a
   documented precedence order.
 - [x] Reject unknown arguments and incomplete standalone invocations.

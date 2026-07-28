@@ -69,10 +69,12 @@ bitrot and avoids publishing the private testing and research layout.
    (~20s incremental).
 4. Run a test script (below). Commit/push from local when green.
 
-## Deploys in MinIO (`deploy/<script>/…`)
+## Deploys in MinIO
 
-Layout: `deploy/<script>/current.json` (→ `prefix`), `<prefix>/manifest.json`,
-`<prefix>/index.js`, `<prefix>/<text-modules>`. Present:
+Layout: fleet-wide `deploy/current.json` (→ `prefix`), plus immutable
+`deploy/<script>/<version>/manifest.json`, modules, and assets. Named current
+pointers may remain in older test buckets for migration and service-binding
+resolution, but are not application selectors. Present:
 - **`dactyl`** — the current example: the full 22.7 MB Wrangler upload from
   `~/src/dactyl/platform`, including its three text modules.
 - **`agents`** — the smaller Cloudflare Agents compatibility milestone.
@@ -93,7 +95,7 @@ curls, greps the log. Key ones:
 - `dacload.sh` — load the `dactyl` bundle (compat probe).
 - `agtest.sh` — load + hit the smaller `agents` worker.
 
-celld env vars: `S3_ENDPOINT`, `CELLS_BUCKET=cells`, `CELLS_SCRIPT=<deploy>`,
+celld env vars: `S3_ENDPOINT`, `CELLS_BUCKET=cells`,
 `CELLS_CELLS=""` (pure on-demand) or a comma list, `CELLS_WATCH=<dir>`,
 `CELLS_NODE`, `CELLS_TTL_MS`, `CELLS_IDLE_EVICT_S`, `CELLS_WORKERS`,
 `CELLD_ADDR`, `CELLS_ADVERTISE`, `LITESTREAM_BIN=$HOME/bin/litestream`.

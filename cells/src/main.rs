@@ -1453,20 +1453,18 @@ async fn get_string(c: &Client, bucket: &str, key: &str) -> anyhow::Result<Strin
     Ok(String::from_utf8_lossy(&b).to_string())
 }
 
-/// Resolve the current deploy for `script` and return (manifest, main module src).
-async fn load_deploy(
+async fn load_deploy_from_pointer(
     c: &Client,
     bucket: &str,
-    script: &str,
+    pointer_key: &str,
 ) -> anyhow::Result<(
     Manifest,
     String,
     Vec<(String, String)>,
     Option<assets::AssetResolver>,
 )> {
-    let ptr: DeployPointer = serde_json::from_str(
-        &get_string(c, bucket, &format!("deploy/{script}/current.json")).await?,
-    )?;
+    let ptr: DeployPointer =
+        serde_json::from_str(&get_string(c, bucket, pointer_key).await?)?;
     let manifest: Manifest = serde_json::from_str(
         &get_string(c, bucket, &format!("{}/manifest.json", ptr.prefix)).await?,
     )?;
@@ -1507,6 +1505,83 @@ async fn load_deploy(
         None => None,
     };
     Ok((manifest, src, text, asset_resolver))
+}
+
+/// Load a named component for a Worker service binding.
+async fn load_deploy(
+    c: &Client,
+    bucket: &str,
+    script: &str,
+) -> anyhow::Result<(
+    Manifest,
+    String,
+    Vec<(String, String)>,
+    Option<assets::AssetResolver>,
+)> {
+    load_deploy_from_pointer(c, bucket, &format!("deploy/{script}/current.json")).await
+}
+
+/// Resolve the fleet's one current application.
+///
+/// Buckets written before the fleet-wide pointer was introduced may contain
+/// several named pointers. For that one-way migration, select the most
+/// recently modified pointer. New deployments always commit
+/// `deploy/current.json`, so no script selector is exposed to the operator.
+async fn load_current_deploy(
+    c: &Client,
+    bucket: &str,
+) -> anyhow::Result<(
+    Manifest,
+    String,
+    Vec<(String, String)>,
+    Option<assets::AssetResolver>,
+)> {
+    let objects = c
+        .list_objects_v2()
+        .bucket(bucket)
+        .prefix("deploy/")
+        .send()
+        .await
+        .context("discover current deployment")?;
+    let mut candidates = Vec::new();
+    for object in objects.contents() {
+        let Some(key) = object.key() else {
+            continue;
+        };
+        let global = key == "deploy/current.json";
+        let named = key
+            .strip_prefix("deploy/")
+            .is_some_and(is_named_current_pointer);
+        if global || named {
+            let modified = object
+                .last_modified()
+                .map(|time| (time.secs(), time.subsec_nanos()))
+                .unwrap_or_default();
+            // Prefer the global pointer if an S3-compatible backend reports
+            // identical modification times at its available precision.
+            candidates.push((modified, global, key.to_string()));
+        }
+    }
+    let (_, global, key) = candidates
+        .into_iter()
+        .max()
+        .context("fleet bucket contains no deployment at deploy/current.json")?;
+    if !global {
+        info!(
+            event = "legacy_deployment_pointer_selected",
+            pointer = %key,
+            "using the latest deployment from a pre-single-application bucket"
+        );
+    }
+    load_deploy_from_pointer(c, bucket, &key).await
+}
+
+fn is_named_current_pointer(key: &str) -> bool {
+    let mut parts = key.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(_), Some("current.json"), None)
+    )
 }
 
 fn http_response(response: js::HttpResponse) -> Response {
@@ -2092,14 +2167,6 @@ async fn async_main() -> anyhow::Result<()> {
         .or_else(|| enrolled_byo.map(|storage| storage.bucket.clone()))
         .or_else(|| settings.bucket.clone())
         .context("no storage bucket is configured")?;
-    let script = if settings.control_plane {
-        settings
-            .script
-            .clone()
-            .or(control_plane::managed_script_name()?)
-    } else {
-        settings.script.clone()
-    };
     let endpoint = managed_storage
         .map(|storage| storage.endpoint.clone())
         .or_else(|| enrolled_byo.and_then(|storage| storage.endpoint.clone()))
@@ -2117,20 +2184,17 @@ async fn async_main() -> anyhow::Result<()> {
     });
     let c = s3(endpoint.as_deref(), &region, managed_storage).await;
     validate_bucket(&c, &bucket, managed_storage.is_some()).await?;
-    let script = match script {
-        Some(script) => script,
-        None if settings.control_plane => {
-            control_plane::wait_for_initial_deployment(&c, &bucket).await?
-        }
-        None => return Err(anyhow::anyhow!("no deployment selector is configured")),
-    };
-    let (manifest, src, text, asset_resolver) = load_deploy(&c, &bucket, &script)
+    if settings.control_plane {
+        control_plane::wait_for_initial_deployment(&c, &bucket).await?;
+    }
+    let (manifest, src, text, asset_resolver) = load_current_deploy(&c, &bucket)
         .await
-        .with_context(|| format!("load deployment {script:?} from s3://{bucket}"))?;
+        .with_context(|| format!("load current deployment from s3://{bucket}"))?;
 
     let runtime_ready = Arc::new(AtomicBool::new(false));
+    let script = manifest.script_name.clone();
     let deploy_version = manifest.version.clone();
-    debug!(script = %script, version = %manifest.version, main = ?manifest.main_module,
+    debug!(script = %manifest.script_name, version = %manifest.version, main = ?manifest.main_module,
            do_classes = ?manifest.do_classes, text_modules = text.len(), "loaded deploy from bucket");
 
     // --- per-node lease (the only heartbeat) ---

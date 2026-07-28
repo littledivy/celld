@@ -119,7 +119,7 @@ async fn upload_script(
         return (StatusCode::INTERNAL_SERVER_ERROR, format!("put manifest: {e}")).into_response();
     }
     // CAS the pointer (create-or-overwrite; a real impl fences on the current etag)
-    let pkey = format!("deploy/{}/current.json", name);
+    let pkey = "deploy/current.json";
     let pointer = json!({"version": version, "prefix": prefix, "rollout": {"percent": 100}});
     if let Err(e) = put_obj(&app, &pkey, serde_json::to_vec_pretty(&pointer).unwrap()).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, format!("put pointer: {e}")).into_response();
@@ -233,5 +233,4 @@ async fn main() {
     eprintln!("p0h deploy receiver on :8787 -> {}", endpoint);
     axum::serve(l, r).await.unwrap();
 }
-
 

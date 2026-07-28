@@ -586,6 +586,22 @@ async function completeCommand(
     principal.environmentId,
     principal.instanceId,
   );
+  const activate = env.DB.prepare(
+    `UPDATE environments
+        SET current_deployment_id = ?
+      WHERE id = ? AND EXISTS (
+        SELECT 1
+          FROM deployments
+         WHERE id = ? AND environment_id = ?
+           AND claimed_by_instance_id = ? AND status = 'deployed'
+      )`,
+  ).bind(
+    deploymentId,
+    principal.environmentId,
+    deploymentId,
+    principal.environmentId,
+    principal.instanceId,
+  );
   let result: D1Result;
   if (body.success && deployment?.asset_session_id) {
     // D1 batch is transactional. Never make "deployed" visible before its
@@ -613,13 +629,39 @@ async function completeCommand(
         deployment.asset_session_id,
       ),
       completion,
+      activate,
     ]);
     result = completed[1];
+  } else if (body.success) {
+    const completed = await env.DB.batch([completion, activate]);
+    result = completed[0];
   } else {
     result = await completion.run();
   }
   if (!result.meta.changes) {
     return json({ error: "command_not_claimed" }, { status: 409 });
+  }
+  if (body.success && deployment) {
+    try {
+      const presence = env.FLEET_PRESENCE.get(
+        env.FLEET_PRESENCE.idFromName(deployment.fleet_id),
+      );
+      await presence.fetch("https://presence.internal/deployment", {
+        method: "POST",
+        body: JSON.stringify({
+          type: "deployment_current",
+          deployment_id: deploymentId,
+          environment_id: principal.environmentId,
+        }),
+      });
+    } catch (pushError) {
+      // The pointer is already durable in the fleet bucket. A missed push
+      // only delays convergence until restart; it cannot roll back current.
+      logEvent("deployment_current_push_unavailable", {
+        deployment_id: deploymentId,
+        error: pushError instanceof Error ? pushError.message.slice(0, 200) : "unknown",
+      });
+    }
   }
   if (deployment?.asset_session_id) {
     if (body.success) {

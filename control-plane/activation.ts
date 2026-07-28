@@ -129,6 +129,7 @@ export interface FleetSummary {
       scriptName: string;
       version: string;
       status: string;
+      current: boolean;
       createdAt: number;
       completedAt: number | null;
       error: string | null;
@@ -818,10 +819,16 @@ export async function fleetForUser(env: Env, userId: string): Promise<FleetSumma
     rotation_started_at: number | null;
   }>();
   const deployments = await env.DB.prepare(
-    `SELECT id, environment_id, script_name, version, status, created_at, completed_at, error
+    `SELECT deployments.id, deployments.environment_id, deployments.script_name,
+            deployments.version, deployments.status, deployments.created_at,
+            deployments.completed_at, deployments.error,
+            environments.current_deployment_id = deployments.id AS is_current
        FROM deployments
-      WHERE environment_id IN (SELECT id FROM environments WHERE fleet_id = ?)
-      ORDER BY created_at DESC
+       JOIN environments ON environments.id = deployments.environment_id
+      WHERE deployments.environment_id IN (
+        SELECT id FROM environments WHERE fleet_id = ?
+      )
+      ORDER BY deployments.created_at DESC
       LIMIT 100`,
   ).bind(fleet.id).all<{
     id: string;
@@ -829,6 +836,7 @@ export async function fleetForUser(env: Env, userId: string): Promise<FleetSumma
     script_name: string;
     version: string;
     status: string;
+    is_current: number;
     created_at: number;
     completed_at: number | null;
     error: string | null;
@@ -872,6 +880,7 @@ export async function fleetForUser(env: Env, userId: string): Promise<FleetSumma
           scriptName: deployment.script_name,
           version: deployment.version,
           status: deployment.status,
+          current: Boolean(deployment.is_current),
           createdAt: deployment.created_at,
           completedAt: deployment.completed_at,
           error: deployment.error,
