@@ -1,7 +1,5 @@
 /// <reference path="../worker-configuration.d.ts" />
 
-import { deferProductFunnelStage, type ProductFunnelEvent } from "./funnel.ts";
-
 export interface NodeSession {
   fleetId: string;
   nodeSessionId: string;
@@ -114,8 +112,6 @@ export class FleetPresence {
   private readonly activity: ActivityEvent[] = [];
   private readonly persistedShadowSequence = new Map<string, number>();
   private readonly persistedShadowDropped = new Map<string, number>();
-  private secondLocalNodeFunnelPending = false;
-  private firstDurableCellFunnelPending = false;
 
   constructor(
     private readonly state: DurableObjectState,
@@ -150,15 +146,6 @@ export class FleetPresence {
     server.serializeAttachment(node);
     this.state.acceptWebSocket(server);
     this.broadcastSnapshot();
-    if (hasSecondLocalNode(this.snapshot(), node.installationId)) {
-      this.deferFunnelStage({
-        stage: "second_local_node",
-        fleetId: node.fleetId,
-        source: "presence_same_installation_concurrency",
-        sourceEventId: node.nodeSessionId,
-        occurredAt: this.clock(),
-      });
-    }
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -178,15 +165,6 @@ export class FleetPresence {
     const previousActivity = current.activity ?? EMPTY_ACTIVITY;
     const nextActivity = decodeActivity(update.activity, previousActivity);
     this.recordActivityDeltas(current, previousActivity, nextActivity);
-    if (nextActivity.acquired > previousActivity.acquired) {
-      this.deferFunnelStage({
-        stage: "first_durable_cell",
-        fleetId: current.fleetId,
-        source: "presence_ownership_acquired",
-        sourceEventId: current.nodeSessionId,
-        occurredAt: this.clock(),
-      });
-    }
     const leaseActive = typeof lease.active === "boolean"
       ? lease.active
       : current.leaseActive ?? false;
@@ -396,31 +374,6 @@ export class FleetPresence {
         error: error instanceof Error ? error.message : String(error),
       });
     }
-  }
-
-  private deferFunnelStage(
-    event: ProductFunnelEvent & {
-      stage: "second_local_node" | "first_durable_cell";
-    },
-  ): void {
-    const pending = event.stage === "second_local_node"
-      ? this.secondLocalNodeFunnelPending
-      : this.firstDurableCellFunnelPending;
-    if (pending) return;
-    if (event.stage === "second_local_node") {
-      this.secondLocalNodeFunnelPending = true;
-    } else {
-      this.firstDurableCellFunnelPending = true;
-    }
-    const task = deferProductFunnelStage(this.state, this.env.DB, event);
-    void task.then((result) => {
-      if (result !== "failed") return;
-      if (event.stage === "second_local_node") {
-        this.secondLocalNodeFunnelPending = false;
-      } else {
-        this.firstDurableCellFunnelPending = false;
-      }
-    });
   }
 }
 

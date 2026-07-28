@@ -4,7 +4,6 @@ import type { SessionUser } from "./auth.ts";
 import { ManagedInstallationReconnectError, reconnectManagedInstallation } from "./credentials.ts";
 import type { ActivityEvent, NodeSession } from "./presence.ts";
 import { randomToken, sha256, signPayload } from "./crypto.ts";
-import { type BackgroundTasks, deferProductFunnelStage } from "./funnel.ts";
 import { json, logEvent, sameOriginForm } from "./http.ts";
 import {
   cancelManagedStorageRotation,
@@ -148,7 +147,6 @@ interface InstanceTokenPayload {
 export async function createInstanceClaim(
   request: Request,
   env: Env,
-  background?: BackgroundTasks,
 ): Promise<Response> {
   const body = await readJson<CreateClaimBody>(request);
   if (!body) return json({ error: "invalid_json" }, { status: 400 });
@@ -204,13 +202,6 @@ export async function createInstanceClaim(
     storage_origin: storage.origin,
     expires_at: expiresAt,
   });
-  void deferProductFunnelStage(background, env.DB, {
-    stage: "managed_start",
-    installationId: instanceId,
-    source: "instance_claim_created",
-    sourceEventId: id,
-    occurredAt: now,
-  });
 
   return json({
     device_code: deviceCode,
@@ -224,7 +215,6 @@ export async function createInstanceClaim(
 export async function pollInstanceClaim(
   request: Request,
   env: Env,
-  background?: BackgroundTasks,
 ): Promise<Response> {
   const body = await readJson<PollClaimBody>(request);
   const deviceCode = body && stringValue(body.device_code, 100);
@@ -383,14 +373,6 @@ export async function pollInstanceClaim(
     instance_id: claim.instance_id,
     fleet_id: claim.fleet_id,
     environment_id: claim.environment_id,
-  });
-  void deferProductFunnelStage(background, env.DB, {
-    stage: "enrollment",
-    installationId: claim.instance_id,
-    fleetId: claim.fleet_id,
-    source: "instance_claim_consumed",
-    sourceEventId: claim.id,
-    occurredAt: now,
   });
 
   return json({

@@ -22,7 +22,7 @@ Deno.test("Vite chat starter deploys an ordinary Vite asset directory", async ()
   for (const path of expected.slice(1)) {
     assert.match(initializer, new RegExp(path.replace(".", "\\.")));
   }
-  assert.match(initializer, /control\?view=deployments/);
+  assert.match(initializer, /control\?view=deploy/);
 
   const packageJson = JSON.parse(source.get("package.json")!);
   assert.equal(packageJson.scripts.build, "tsc && vite build");

@@ -7,9 +7,8 @@ import {
   consoleView,
   docsPage,
   managedStorageExportPage,
-  operatorPage,
 } from "../control-plane/html.ts";
-import type { OperatorSummary } from "../control-plane/operator.ts";
+import type { CellSummary } from "../control-plane/html.ts";
 
 const user: SessionUser = {
   id: "user-1",
@@ -55,12 +54,10 @@ function claim(status: BrowserClaim["status"]): BrowserClaim {
 
 Deno.test("approved and consumed claims have distinct provisioning states", () => {
   const approved = connectPage(user, claim("approved"));
-  assert.match(approved, /PROVISIONING/);
   assert.match(approved, /Keep celld running/);
   assert.doesNotMatch(approved, /This celld installation is enrolled/);
 
   const consumed = connectPage(user, claim("consumed"));
-  assert.match(consumed, /CONNECTED/);
   assert.match(consumed, /This celld installation is enrolled/);
 
   const byoClaim = claim("pending");
@@ -103,10 +100,9 @@ Deno.test("new fleets show storage and node progress before an installation exis
     }],
   };
   const page = consolePage(user, fleet, "deploy-token", true);
-  assert.match(page, /R2 bucket/);
   assert.match(page, /provisioning/);
-  assert.match(page, /Waiting for celld/);
-  assert.match(page, /This does not mean the fleet is down/);
+  assert.match(page, /Run <code>celld<\/code> on an enrolled machine/);
+  assert.match(page, /Managed storage is provisioning/);
 });
 
 Deno.test("console contains long deployment commands without widening the page", () => {
@@ -131,13 +127,13 @@ Deno.test("console contains long deployment commands without widening the page",
       deployments: [],
     }],
   };
-  const page = consolePage(user, fleet, "x".repeat(256));
+  const page = consolePage(user, fleet, "x".repeat(256), false, "deploy");
 
   assert.match(page, /grid-template-columns: minmax\(0, 1fr\)/);
   assert.match(page, /\.stack \{[^}]*min-width: 0/);
   assert.match(page, /\.terminal\.block \{[^}]*width: 100%;[^}]*max-width: 100%/);
   assert.match(page, /\.terminal\.block code \{[^}]*width: max-content/);
-  assert.equal(page.match(/class="copy-button"/g)?.length, 2);
+  assert.equal(page.match(/class="copy-button"/g)?.length, 1);
   assert.match(page, /<script src="\/control\.js" defer><\/script>/);
   assert.match(page, /CLOUDFLARE_ACCOUNT_ID=&#039;environment-1&#039;/);
   assert.match(page, /CLOUDFLARE_API_BASE_URL=https:\/\/celld\.dev\/client\/v4/);
@@ -236,54 +232,76 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
     }],
   };
 
-  const nodes = consolePage(user, fleet, "deploy-token", false, "nodes");
-  assert.match(nodes, /Peer reachability needs a direct signed probe/);
-  assert.match(nodes, /Reported active \(1 cells\); bucket authoritative/);
-  assert.match(nodes, /Shadow agrees with bucket \(live\)/);
-  assert.match(nodes, /never changes routing, ownership, renewal, or fencing/);
-  assert.match(nodes, /lease A 2 \/ B 1/);
-  assert.doesNotMatch(nodes, /Nodes \(planned\)/);
+  const cells: CellSummary[] = [
+    {
+      id: "room:general",
+      state: "active",
+      nodeSessionId: "node-session-1",
+      epoch: 4,
+      bytes: 2_048,
+      tables: 3,
+      lastWriteAt: 2,
+    },
+    {
+      id: "room:archived",
+      state: "hibernated",
+      nodeSessionId: null,
+      epoch: 9,
+      bytes: 512,
+      tables: 1,
+      lastWriteAt: 1,
+    },
+  ];
 
-  const overview = consolePage(user, fleet, "deploy-token");
-  assert.match(overview, /ACTIVITY · ADVISORY/);
-  assert.match(overview, /Reported 2 proxied requests/);
-  assert.match(overview, /They never grant ownership, advance an epoch, or trigger failover/);
+  const nodes = consolePage(user, fleet, "deploy-token", false, "nodes", cells);
+  assert.match(nodes, /The fleet bucket, not\s+this page, is authoritative/);
+  assert.match(nodes, /127\.0\.0\.1:8080/);
+  assert.match(nodes, /carrying <a href="\/control\?view=cells&node=node-session-1">1 cell<\/a>/);
+  assert.match(nodes, /lease held 1s/);
 
-  const storage = consolePage(user, fleet, "deploy-token", false, "storage");
-  assert.match(storage, /s3:\/\/fleet-bucket/);
-  assert.match(storage, /CMCP provisioning and this page can be unavailable/);
-  assert.match(storage, /1\.00 MiB/);
-  assert.match(storage, /12,345/);
-  assert.match(storage, /67,890/);
-  assert.match(storage, /Private beta · no public allowance/);
-  assert.match(storage, /Create read-only export/);
-  assert.match(storage, /seven-day read-only export/);
-  assert.match(storage, /Live bring-your-own-bucket migration is\s+still planned/);
-  assert.doesNotMatch(storage, /secret|access key/i);
+  // Without an inventory the node still reports its own count, never a cell link.
+  const nodesWithoutInventory = consolePage(user, fleet, "deploy-token", false, "nodes");
+  assert.match(nodesWithoutInventory, /carrying 1 cell/);
+  assert.doesNotMatch(nodesWithoutInventory, /view=cells&node=/);
+
+  const cellsView = consolePage(user, fleet, "deploy-token", false, "cells", cells);
+  assert.match(cellsView, /room:general/);
+  assert.match(cellsView, /on 127\.0\.0\.1:8080/);
+  assert.match(cellsView, /room:archived/);
+  assert.match(cellsView, /no owner; wakes on next request/);
+  assert.match(cellsView, /epoch 9/);
+
+  // The honest empty state names the missing engine path instead of implying zero cells.
+  const emptyCells = consolePage(user, fleet, "deploy-token", false, "cells");
+  assert.match(emptyCells, /No cell inventory yet/);
+  assert.match(emptyCells, /hibernated cells live only in the fleet bucket/);
+
+  const system = consolePage(user, fleet, "deploy-token", false, "system");
+  assert.match(system, /s3:\/\/fleet-bucket/);
+  assert.match(system, /This page can be unavailable without affecting serving/);
+  assert.match(system, /1\.00 MiB/);
+  assert.match(system, /12,345/);
+  assert.match(system, /67,890/);
+  assert.match(system, /Create read-only export/);
+  assert.match(system, /seven-day read-only export/);
+  assert.doesNotMatch(system, /secret|access key/i);
 
   fleet.storage.origin = "byo";
   fleet.storage.bucket = "customer-bucket";
   fleet.storage.endpoint = "https://objects.example.com";
-  const byoStorage = consolePage(user, fleet, "deploy-token", false, "storage");
-  assert.match(byoStorage, /Customer-owned \(BYO\)/);
-  assert.match(byoStorage, /Credentials stay in the standard AWS credential chain/);
-  assert.match(byoStorage, /Usage is measured and billed by your bucket provider/);
-  assert.match(byoStorage, /You own the bucket and its provider credentials/);
-  assert.doesNotMatch(byoStorage, /Private beta · no public allowance/);
-  assert.doesNotMatch(byoStorage, /Create read-only export/);
+  const byoSystem = consolePage(user, fleet, "deploy-token", false, "system");
+  assert.match(byoSystem, /Customer-owned bucket \(BYO\)/);
+  assert.match(byoSystem, /Credentials stay in the standard AWS credential chain/);
+  assert.match(byoSystem, /Usage is measured and billed by your bucket provider/);
+  assert.match(byoSystem, /CMCP cannot revoke, rotate, or\s+export them/);
+  assert.doesNotMatch(byoSystem, /Create read-only export/);
+  assert.match(byoSystem, /Bucket credentials are customer-owned/);
+  assert.doesNotMatch(byoSystem, />Rotate credential</);
 
-  const byoInstallations = consolePage(
-    user,
-    fleet,
-    "deploy-token",
-    false,
-    "installations",
-  );
-  assert.match(byoInstallations, /Bucket credentials are customer-owned/);
-  assert.doesNotMatch(byoInstallations, />Rotate credential</);
-
-  assert.equal(consoleView("installations"), "installations");
-  assert.equal(consoleView("unknown"), "overview");
+  assert.equal(consoleView("cells"), "cells");
+  assert.equal(consoleView("system"), "system");
+  assert.equal(consoleView("unknown"), "nodes");
+  assert.equal(consoleView("overview"), "nodes");
 });
 
 Deno.test("read-only export page makes expiry and one-time acknowledgement explicit", () => {
@@ -298,7 +316,7 @@ Deno.test("read-only export page makes expiry and one-time acknowledgement expli
     sessionToken: "temporary-session",
     expiresAt: Date.UTC(2026, 6, 31, 12),
   });
-  assert.match(page, /STORAGE · READ-ONLY EXPORT/);
+  assert.match(page, /<h1>Read-only storage export<\/h1>/);
   assert.match(page, /cannot write, delete, or change the fleet/);
   assert.match(page, /AWS_ACCESS_KEY_ID=&#039;temporary-access&#039;/);
   assert.match(page, /AWS_SECRET_ACCESS_KEY=&#039;temporary-secret&#039;/);
@@ -368,210 +386,22 @@ Deno.test("installation controls state the shared-credential blast radius", () =
     }],
   };
 
-  const active = consolePage(user, fleet, "deploy-token", false, "installations");
+  const active = consolePage(user, fleet, "deploy-token", false, "system");
   assert.match(active, /Type <code>installation-1<\/code> to rotate/);
   assert.match(active, /Revocation affects every local process sharing this installation/);
   assert.match(active, /1 node session currently report connected/);
   assert.match(active, /Other installations in the fleet keep their own credentials/);
-  assert.match(active, /Version<\/dt><dd>3/);
+  assert.match(active, /credential active v3/);
 
   fleet.environments[0].instances[0].credentialStatus = "rotating";
   fleet.environments[0].instances[0].rotationStartedAt = 1;
-  const rotating = consolePage(user, fleet, "deploy-token", false, "installations");
+  const rotating = consolePage(user, fleet, "deploy-token", false, "system");
   assert.match(rotating, /celld credentials refresh/);
   assert.match(rotating, /old credential remains valid until/);
   assert.doesNotMatch(rotating, />Rotate credential</);
 
   fleet.environments[0].instances[0].credentialStatus = "revoked";
-  const revoked = consolePage(user, fleet, "deploy-token", false, "installations");
+  const revoked = consolePage(user, fleet, "deploy-token", false, "system");
   assert.match(revoked, /This installation is revoked/);
   assert.doesNotMatch(revoked, /Revoke installation<\/summary>/);
-});
-
-Deno.test("operator page labels delayed observations and acknowledgement boundaries", () => {
-  const summary: OperatorSummary = {
-    betaLimit: 25,
-    admissions: 2,
-    fleets: 2,
-    buckets: 1,
-    readyBuckets: 1,
-    suspendedBuckets: 0,
-    failedProvisioning: 1,
-    activeCredentials: 2,
-    openAlerts: 1,
-    pendingLazyShadowEvents: 1,
-    lazyShadowGaps: 1,
-    latestWindowStart: Date.UTC(2026, 6, 24),
-    classAOperations: 12_345,
-    classBOperations: 67_890,
-    unclassifiedOperations: 3,
-    storedBytes: 1_048_576,
-    marginalCostEstimateUsd: 0.03,
-    alertPolicy: {
-      classAPerHour: 10_000,
-      classBPerHour: 100_000,
-      storedBytes: 1_000_000_000,
-    },
-    alerts: [{
-      id: `alert_" onfocus="bad`,
-      fleetId: "fleet-1",
-      fleetName: "<script>First fleet</script>",
-      kind: "class_a_hourly",
-      observedValue: 12_345,
-      threshold: 10_000,
-      firstObservedAt: Date.UTC(2026, 6, 24),
-      lastObservedAt: Date.UTC(2026, 6, 24),
-    }],
-    fleetControls: [{
-      id: `fleet_" onfocus="bad`,
-      name: "<script>First fleet</script>",
-      storageOrigin: "managed_r2",
-      storageStatus: "ready",
-      suspensionReason: null,
-      storagePolicyVersion: 0,
-      activeCredentials: 1,
-      provisioningInProgress: false,
-      rotationInProgress: false,
-      containmentStatus: "none",
-      containmentId: null,
-      containmentCredentialCount: 0,
-      containmentRevokedCount: 0,
-      containmentFailedCount: 0,
-      exportAcknowledged: false,
-    }],
-    containmentTargets: [],
-    lazyShadowEvents: [{
-      fleetId: "fleet-1",
-      fleetName: "<script>First fleet</script>",
-      nodeSessionId: `node_" onfocus="bad`,
-      sequence: 7,
-      observedAt: Date.UTC(2026, 6, 24),
-      snapshotJson: `{"mode":"shadow","unsafe":"<script>"}`,
-      expectedJson: `{"shadow_release":true,"authority_action":"hold"}`,
-    }],
-    lazyShadowGapDetails: [{
-      fleetId: "fleet-1",
-      fleetName: "<script>First fleet</script>",
-      nodeSessionId: `node_" onfocus="bad`,
-      droppedCount: 2,
-      firstObservedAt: Date.UTC(2026, 6, 24),
-      lastObservedAt: Date.UTC(2026, 6, 24),
-    }],
-    productFunnel: [
-      {
-        stage: "managed_start",
-        subjectKind: "installation",
-        subjects: 4,
-        firstOccurredAt: Date.UTC(2026, 6, 23),
-        latestOccurredAt: Date.UTC(2026, 6, 24),
-      },
-      {
-        stage: "enrollment",
-        subjectKind: "installation",
-        subjects: 3,
-        firstOccurredAt: Date.UTC(2026, 6, 23),
-        latestOccurredAt: Date.UTC(2026, 6, 24),
-      },
-      {
-        stage: "second_local_node",
-        subjectKind: "fleet",
-        subjects: 2,
-        firstOccurredAt: Date.UTC(2026, 6, 24),
-        latestOccurredAt: Date.UTC(2026, 6, 24),
-      },
-      {
-        stage: "first_deploy",
-        subjectKind: "fleet",
-        subjects: 1,
-        firstOccurredAt: Date.UTC(2026, 6, 24),
-        latestOccurredAt: Date.UTC(2026, 6, 24),
-      },
-      {
-        stage: "first_durable_cell",
-        subjectKind: "fleet",
-        subjects: 1,
-        firstOccurredAt: Date.UTC(2026, 6, 24),
-        latestOccurredAt: Date.UTC(2026, 6, 24),
-      },
-      {
-        stage: "allowance_pressure",
-        subjectKind: "fleet",
-        subjects: 0,
-        firstOccurredAt: null,
-        latestOccurredAt: null,
-      },
-      {
-        stage: "paid",
-        subjectKind: "fleet",
-        subjects: 0,
-        firstOccurredAt: null,
-        latestOccurredAt: null,
-      },
-    ],
-  };
-
-  const page = operatorPage(user, summary);
-  assert.match(page, /2 \/ 25/);
-  assert.match(page, /12,345/);
-  assert.match(page, /67,890/);
-  assert.match(page, /1\.00 MiB/);
-  assert.match(page, /not an invoice/);
-  assert.match(page, /Class A 10,000\/hour/);
-  assert.match(page, /reviewed manually during the private beta/);
-  assert.match(page, /acknowledgement is the only operator action/);
-  assert.match(page, /does not change credentials, bucket access, or serving/);
-  assert.match(page, /PRODUCT FUNNEL · ADVISORY/);
-  assert.match(page, /Managed start \(install proxy\)/);
-  assert.match(page, /installation subjects/);
-  assert.match(page, /Paid/);
-  assert.match(page, /not observed/);
-  assert.match(page, /LAZY LEASES · SHADOW TRIAGE/);
-  assert.match(page, /Link committed corpus case/);
-  assert.match(page, /cannot count toward the bounded soak/);
-  assert.match(page, /&lt;script&gt;/);
-  assert.match(page, /Existing credentials, bucket reads and writes/);
-  assert.match(page, /Soft-suspend provisioning/);
-  assert.match(page, /&lt;script&gt;First fleet&lt;\/script&gt;/);
-  assert.match(page, /value="alert_&quot; onfocus=&quot;bad"/);
-  assert.match(page, /value="fleet_&quot; onfocus=&quot;bad"/);
-  assert.doesNotMatch(page, /value="alert_" onfocus=/);
-  assert.doesNotMatch(page, /value="fleet_" onfocus=/);
-  assert.doesNotMatch(page, /access-key-value|secret-value/);
-
-  summary.fleetControls[0] = {
-    ...summary.fleetControls[0],
-    id: "fleet-containment",
-    storageStatus: "suspended",
-    suspensionReason: "provider_incident",
-    activeCredentials: 2,
-  };
-  const containmentPage = operatorPage(user, summary);
-  assert.match(containmentPage, /Hard containment permanently revokes all 2/);
-  assert.match(containmentPage, /Nodes may lose bucket access and self-fence/);
-  assert.match(containmentPage, /This does not alter ownership or fencing records/);
-  assert.match(containmentPage, /No acknowledged export exists/);
-  assert.match(containmentPage, /Revoke every provider credential/);
-  assert.doesNotMatch(containmentPage, /value="acknowledged_export"/);
-
-  summary.fleetControls[0] = {
-    ...summary.fleetControls[0],
-    containmentStatus: "in_progress",
-    containmentId: "contain-operation",
-    containmentCredentialCount: 2,
-    containmentRevokedCount: 1,
-    containmentFailedCount: 1,
-  };
-  summary.containmentTargets = [{
-    fleetId: "fleet-containment",
-    installationId: "installation-one",
-    credentialKind: "active",
-    status: "failed",
-    attempts: 1,
-    error: "<script>provider failure</script>",
-  }];
-  const retryPage = operatorPage(user, summary);
-  assert.match(retryPage, /Hard containment 1\/2 revoked; 1 failed/);
-  assert.match(retryPage, /Retry unfinished revocations/);
-  assert.match(retryPage, /&lt;script&gt;provider failure&lt;\/script&gt;/);
-  assert.doesNotMatch(retryPage, /<script>provider failure<\/script>/);
 });

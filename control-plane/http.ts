@@ -1,3 +1,8 @@
+/** The `waitUntil` half of an ExecutionContext, for deferred background work. */
+export interface BackgroundTasks {
+  waitUntil(promise: Promise<unknown>): void;
+}
+
 export function parseCookies(header: string | null): Map<string, string> {
   const cookies = new Map<string, string>();
   if (!header) return cookies;

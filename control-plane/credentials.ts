@@ -163,7 +163,7 @@ export async function beginCredentialRotation(
   }
 
   return Response.redirect(
-    new URL("/control?view=installations&rotation=started", request.url).toString(),
+    new URL("/control?view=system&rotation=started", request.url).toString(),
     303,
   );
 }
@@ -458,14 +458,14 @@ export async function revokeInstallation(
   if (!row) return new Response("Installation not found.", { status: 404 });
   if (row.credential_status === "revoked") {
     return Response.redirect(
-      new URL("/control?view=installations&revoked=1", request.url).toString(),
+      new URL("/control?view=system&revoked=1", request.url).toString(),
       303,
     );
   }
 
   await revokeCredentialRow(env, row, user.id);
   return Response.redirect(
-    new URL("/control?view=installations&revoked=1", request.url).toString(),
+    new URL("/control?view=system&revoked=1", request.url).toString(),
     303,
   );
 }

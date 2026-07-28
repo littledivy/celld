@@ -5,7 +5,7 @@ import { sha256 } from "../control-plane/crypto.ts";
 import { mintDeployToken } from "../control-plane/deploy_auth.ts";
 import { handleWranglerRequest } from "../control-plane/wrangler.ts";
 
-Deno.test("first accepted deployment records one advisory fleet milestone", async () => {
+Deno.test("accepted deployments are recorded once per request", async () => {
   const miniflare = await testDatabase();
   try {
     const db = await miniflare.getD1Database("DB");
@@ -44,9 +44,6 @@ Deno.test("first accepted deployment records one advisory fleet milestone", asyn
         }),
       },
     } as unknown as Env;
-    const tasks: Promise<unknown>[] = [];
-    const background = { waitUntil: (task: Promise<unknown>) => tasks.push(task) };
-
     const accounts = await handleWranglerRequest(
       new Request("https://celld.dev/client/v4/accounts", {
         headers: { Authorization: `Bearer ${token}` },
@@ -80,16 +77,13 @@ Deno.test("first accepted deployment records one advisory fleet milestone", asyn
     const response = await handleWranglerRequest(
       deploymentRequest(token),
       env,
-      background,
     );
     assert.equal(response?.status, 200);
-    await Promise.all(tasks);
     assert.equal(artifacts.size, 1);
 
     const textModuleResponse = await handleWranglerRequest(
       deploymentWithTextModuleRequest(token),
       env,
-      background,
     );
     assert.equal(textModuleResponse?.status, 200);
     const textManifest = await db.prepare(
@@ -131,57 +125,27 @@ Deno.test("first accepted deployment records one advisory fleet milestone", asyn
       );
     }
 
-    const event = await db.prepare(
-      `SELECT stage, subject_kind, subject_id, fleet_id, source
-         FROM product_funnel_events`,
-    ).first<Record<string, unknown>>();
-    assert.deepEqual(event, {
-      stage: "first_deploy",
-      subject_kind: "fleet",
-      subject_id: "fleet-wrangler",
-      fleet_id: "fleet-wrangler",
-      source: "deployment_queued",
-    });
-
-    tasks.length = 0;
     const replay = await handleWranglerRequest(
       deploymentRequest(token),
       env,
-      background,
     );
     assert.equal(replay?.status, 200);
-    await Promise.all(tasks);
     const counts = await db.prepare(
-      `SELECT
-         (SELECT COUNT(*) FROM deployments) AS deployments,
-         (SELECT COUNT(*) FROM product_funnel_events) AS funnel_events`,
-    ).first<{ deployments: number; funnel_events: number }>();
-    assert.deepEqual(counts, { deployments: 2, funnel_events: 1 });
+      `SELECT COUNT(*) AS deployments FROM deployments`,
+    ).first<{ deployments: number }>();
+    assert.deepEqual(counts, { deployments: 2 });
 
-    await db.prepare("DROP TABLE product_funnel_events").run();
-    tasks.length = 0;
-    const errors: string[] = [];
-    const original = console.error;
-    console.error = (value: unknown) => errors.push(String(value));
-    try {
-      const withoutAnalytics = await handleWranglerRequest(
-        deploymentRequest(token, "without-analytics"),
-        env,
-        background,
-      );
-      assert.equal(withoutAnalytics?.status, 200);
-      await Promise.all(tasks);
-    } finally {
-      console.error = original;
-    }
+    const third = await handleWranglerRequest(
+      deploymentRequest(token, "third-script"),
+      env,
+    );
+    assert.equal(third?.status, 200);
     assert.equal(
       await db.prepare("SELECT COUNT(*) AS count FROM deployments")
         .first<{ count: number }>()
         .then((row: { count: number } | null) => row?.count),
       3,
     );
-    assert.equal(errors.length, 1);
-    assert.match(errors[0], /product_funnel_stage_record_failed/);
   } finally {
     await miniflare.dispose();
   }

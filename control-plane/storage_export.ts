@@ -427,7 +427,7 @@ async function provisionerErrorCode(response: Response): Promise<string | null> 
 
 function storageRedirect(request: Request): Response {
   return Response.redirect(
-    new URL("/control?view=storage&export=acknowledged", request.url).toString(),
+    new URL("/control?view=system&export=acknowledged", request.url).toString(),
     303,
   );
 }

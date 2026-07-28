@@ -8,7 +8,6 @@ import {
   cleanupAbandonedProvisioning,
   createInstanceClaim,
   fleetForUser,
-  managedStorageBetaLimit,
   pollInstanceClaim,
 } from "./activation.ts";
 import { handleAgentRequest } from "./agent.ts";
@@ -18,31 +17,18 @@ import {
   cleanupAbandonedCredentialRotations,
   revokeInstallation,
 } from "./credentials.ts";
-import { changeManagedStorageContainment } from "./containment.ts";
-import { connectPage, consolePage, consoleView, docsPage, operatorPage } from "./html.ts";
+import { connectPage, consolePage, consoleView, docsPage } from "./html.ts";
 import { html, json } from "./http.ts";
-import { configuredUsageAlertPolicy, ingestRecentR2Usage } from "./metering.ts";
-import {
-  acknowledgeUsageAlert,
-  changeManagedStorageSuspension,
-  invalidateLazyShadowGapSession,
-  markLazyShadowCorpusAdded,
-  operatorAllowed,
-  readOperatorSummary,
-} from "./operator.ts";
+import { ingestRecentR2Usage } from "./metering.ts";
 import { handleReleaseRequest } from "./releases.ts";
 import { acknowledgeManagedStorageExport, startManagedStorageExport } from "./storage_export.ts";
 import { handleWranglerRequest } from "./wrangler.ts";
 export { FleetPresence } from "./presence.ts";
 
 export default {
-  async fetch(
-    request: Request,
-    env: Env,
-    ctx?: ExecutionContext,
-  ): Promise<Response> {
+  async fetch(request: Request, env: Env): Promise<Response> {
     try {
-      return await route(request, env, ctx);
+      return await route(request, env);
     } catch (error) {
       console.error(error);
       return json({ error: "internal_error" }, { status: 500 });
@@ -59,16 +45,12 @@ export default {
   },
 };
 
-async function route(
-  request: Request,
-  env: Env,
-  ctx?: ExecutionContext,
-): Promise<Response> {
+async function route(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const pathClaimCode = browserClaimCode(url.pathname);
   const legacyClaimCode = url.pathname === "/control/connect" ? url.searchParams.get("code") : null;
   const claimCode = pathClaimCode ?? legacyClaimCode;
-  const wranglerResponse = await handleWranglerRequest(request, env, ctx);
+  const wranglerResponse = await handleWranglerRequest(request, env);
   if (wranglerResponse) return wranglerResponse;
   const agentResponse = await handleAgentRequest(request, env);
   if (agentResponse) return agentResponse;
@@ -111,11 +93,11 @@ async function route(
   }
 
   if (request.method === "POST" && url.pathname === "/api/instances/claims") {
-    return await createInstanceClaim(request, env, ctx);
+    return await createInstanceClaim(request, env);
   }
 
   if (request.method === "POST" && url.pathname === "/api/instances/claims/token") {
-    return await pollInstanceClaim(request, env, ctx);
+    return await pollInstanceClaim(request, env);
   }
 
   if (request.method === "GET" && claimCode) {
@@ -154,6 +136,8 @@ async function route(
         deployToken,
         url.searchParams.get("connected") === "1",
         consoleView(url.searchParams.get("view")),
+        // Cell inventory arrives with the node-side query path in celld.
+        [],
       ),
     );
   }
@@ -167,7 +151,7 @@ async function route(
     if (!user) {
       return Response.redirect(
         new URL(
-          `/auth/google?return_to=${encodeURIComponent("/control?view=storage")}`,
+          `/auth/google?return_to=${encodeURIComponent("/control?view=system")}`,
           request.url,
         ).toString(),
         303,
@@ -178,64 +162,6 @@ async function route(
       : await acknowledgeManagedStorageExport(request, env, user);
   }
 
-  if (
-    (request.method === "GET" && url.pathname === "/control/operator") ||
-    (request.method === "POST" && url.pathname === "/control/operator/alerts/ack") ||
-    (request.method === "POST" && url.pathname === "/control/operator/fleets/suspend") ||
-    (request.method === "POST" && url.pathname === "/control/operator/fleets/resume") ||
-    (request.method === "POST" && url.pathname === "/control/operator/fleets/contain") ||
-    (request.method === "POST" && url.pathname === "/control/operator/fleets/contain/retry") ||
-    (request.method === "POST" && url.pathname === "/control/operator/lazy-shadow/corpus") ||
-    (request.method === "POST" && url.pathname === "/control/operator/lazy-shadow/gap")
-  ) {
-    const user = await currentUser(request, env);
-    if (!user) {
-      return Response.redirect(
-        new URL(
-          `/auth/google?return_to=${encodeURIComponent("/control/operator")}`,
-          request.url,
-        ).toString(),
-        303,
-      );
-    }
-    if (!operatorAllowed(user, env.CMCP_OPERATOR_ALLOWLIST)) {
-      return json({ error: "not_found" }, { status: 404 });
-    }
-    if (request.method === "POST") {
-      if (url.pathname === "/control/operator/fleets/suspend") {
-        return await changeManagedStorageSuspension(request, env, user, "suspend");
-      }
-      if (url.pathname === "/control/operator/fleets/resume") {
-        return await changeManagedStorageSuspension(request, env, user, "resume");
-      }
-      if (url.pathname === "/control/operator/fleets/contain") {
-        return await changeManagedStorageContainment(request, env, user, "start");
-      }
-      if (url.pathname === "/control/operator/fleets/contain/retry") {
-        return await changeManagedStorageContainment(request, env, user, "retry");
-      }
-      if (url.pathname === "/control/operator/lazy-shadow/corpus") {
-        return await markLazyShadowCorpusAdded(request, env, user);
-      }
-      if (url.pathname === "/control/operator/lazy-shadow/gap") {
-        return await invalidateLazyShadowGapSession(request, env, user);
-      }
-      return await acknowledgeUsageAlert(request, env, user);
-    }
-    const alertPolicy = configuredUsageAlertPolicy(env);
-    if (!alertPolicy) throw new Error("managed storage alert policy is not configured");
-    return html(
-      operatorPage(
-        user,
-        await readOperatorSummary(
-          env.DB,
-          managedStorageBetaLimit(env.MANAGED_STORAGE_BETA_MAX_FLEETS),
-          alertPolicy,
-        ),
-      ),
-    );
-  }
-
   const installationAction = url.pathname.match(
     /^\/control\/installations\/([A-Za-z0-9_-]{8,100})\/(rotate|revoke)$/,
   );
@@ -244,7 +170,7 @@ async function route(
     if (!user) {
       return Response.redirect(
         new URL(
-          `/auth/google?return_to=${encodeURIComponent("/control?view=installations")}`,
+          `/auth/google?return_to=${encodeURIComponent("/control?view=system")}`,
           request.url,
         ).toString(),
         303,

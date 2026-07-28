@@ -32,4 +32,4 @@ printf '%s\n' \
   "  npm run deploy" \
   "" \
   "Older preview binary without 'celld token'?" \
-  "  Copy the same exports from https://celld.dev/control?view=deployments"
+  "  Copy the same exports from https://celld.dev/control?view=deploy"

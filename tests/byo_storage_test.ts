@@ -8,7 +8,6 @@ import {
 } from "../control-plane/activation.ts";
 import type { SessionUser } from "../control-plane/auth.ts";
 import { beginCredentialRotation, revokeInstallation } from "../control-plane/credentials.ts";
-import { changeManagedStorageSuspension } from "../control-plane/operator.ts";
 import { startManagedStorageExport } from "../control-plane/storage_export.ts";
 import { ingestRecentR2Usage } from "../control-plane/metering.ts";
 
@@ -136,20 +135,6 @@ Deno.test("BYO enrollment never provisions or hands storage secrets to CMCP", as
     );
     assert.equal(exportResponse.status, 409);
     assert.match(await exportResponse.text(), /customer-owned credentials/i);
-
-    const suspension = await changeManagedStorageSuspension(
-      fleetConfirmationRequest(
-        "https://celld.dev/control/operator/fleets/suspend",
-        fleetId,
-        "provider_incident",
-      ),
-      env,
-      user,
-      "suspend",
-    );
-    assert.equal(suspension.status, 409);
-    assert.match(await suspension.text(), /bucket owner/i);
-    assert.equal(provisionerCalls, 0);
 
     const revoked = await revokeInstallation(
       confirmationRequest(

@@ -25,7 +25,7 @@ Deno.test("storage export route requires authentication", async () => {
     {} as Env,
   );
   assert.equal(response.status, 303);
-  assert.match(response.headers.get("location") ?? "", /return_to=%2Fcontrol%3Fview%3Dstorage/);
+  assert.match(response.headers.get("location") ?? "", /return_to=%2Fcontrol%3Fview%3Dsystem/);
 });
 
 Deno.test("read-only export is owner-scoped, retry-safe, and stores no credential in D1", async () => {
@@ -112,7 +112,7 @@ Deno.test("read-only export is owner-scoped, retry-safe, and stores no credentia
     assert.equal(acknowledged.status, 303);
     assert.equal(
       acknowledged.headers.get("location"),
-      "https://celld.dev/control?view=storage&export=acknowledged",
+      "https://celld.dev/control?view=system&export=acknowledged",
     );
     assert.equal(calls[2].path, "/ack");
     assert.deepEqual(calls[2].body, {

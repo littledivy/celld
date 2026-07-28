@@ -379,15 +379,8 @@ Deno.test("activity is cumulative, replay-safe, and advisory", async () => {
     restored: 1,
     advancedEpochs: 1,
   });
-  assert.equal(db.runs.length, 1);
-  assert.match(db.runs[0].sql, /INSERT OR IGNORE INTO product_funnel_events/);
-  assert.deepEqual(db.runs[0].values.slice(1, 6), [
-    "first_durable_cell",
-    "fleet",
-    "fleet-presence-test",
-    "fleet-presence-test",
-    null,
-  ]);
+  // Presence records no funnel telemetry; activity stays an in-memory advisory feed.
+  assert.equal(db.runs.length, 0);
   const firstActivityBroadcasts = socket.sent
     .map((message) => JSON.parse(message))
     .filter((message) => message.type === "activity");
@@ -418,7 +411,7 @@ Deno.test("activity is cumulative, replay-safe, and advisory", async () => {
     1,
     "duplicate and reordered cumulative reports must not create events",
   );
-  assert.equal(db.runs.length, 1, "cumulative acquisition replay must not rewrite the funnel");
+  assert.equal(db.runs.length, 0, "advisory presence must never write to D1");
 
   await presence.webSocketMessage(
     socket as unknown as WebSocket,
