@@ -509,10 +509,10 @@ const boxCost = (n: number) =>
     (SPEC.boxUSD + leasePerNodeUSD + wakerPerNodeUSD) +
   wakerFleetUSD +
   n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo;
-const CEc = (n: number) => boxCost(n); //         Cells, self-hosted
+const CEc = (n: number) => boxCost(n); // Cells base infrastructure
 const managedFee = (n: number) =>
   DOc(n) > CEc(n) ? n * SPEC.controlPlanePerCellMo : 0;
-const CEm = (n: number) => boxCost(n) + managedFee(n); // Cells + optional managed control plane
+const CEm = (n: number) => boxCost(n) + managedFee(n); // published Cells total
 const poly = (pts: [number, number][]) =>
   pts.map(([n, c]) => `${clx(n).toFixed(1)},${cly(c).toFixed(1)}`).join(" ");
 const commas = (x: number) =>
@@ -552,7 +552,7 @@ const DOTS = [10, 100, 1000, 10000, 100000];
 // smallest resident count where Cells beats DO; left of it DO's free tier wins.
 let crossN = 0.1;
 for (let n = 0.1; n <= 1e5; n *= 1.02) {
-  if (DOc(n) >= CEc(n)) {
+  if (DOc(n) >= CEm(n)) {
     crossN = n;
     break;
   }
@@ -569,7 +569,7 @@ const cellsInvFor = (n: number, controlPlane = 0) => {
     ["S3 lease writes", nodes * leasePerNodeUSD],
     ["S3 alarm coordination", wakerFleetUSD + nodes * wakerPerNodeUSD],
     ...(controlPlane > 0
-      ? [["optional managed control plane", controlPlane] as [string, number]]
+      ? [["optional control plane", controlPlane] as [string, number]]
       : []),
   ] as [string, number][])
     .sort((a, b) => b[1] - a[1])
@@ -584,7 +584,7 @@ function CostChart() {
         <svg
           viewBox={`0 0 ${CH.VBW} ${CH.VBH}`}
           role="img"
-          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects, self-hosted Cells, and Cells with the optional managed control plane. Self-hosted Cells adds whole 8 GB nodes in 500-resident-cell steps. Durable Objects is cheaper for a handful of resident cells on its free tier; past that both Cells paths are far cheaper and the gap widens with scale."
+          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects and Cells with the managed control plane included. Cells adds whole 8 GB nodes in 500-resident-cell steps. Durable Objects is cheaper for a handful of resident cells on its free tier; past that Cells is far cheaper and the gap widens with scale."
         >
           <defs>
             <clipPath id="plot">
@@ -681,21 +681,14 @@ function CostChart() {
           <polyline
             className="c-cells"
             clipPath="url(#plot)"
-            points={poly(sampleNodeSteps(CEc))}
-          />
-          <polyline
-            className="c-managed"
-            clipPath="url(#plot)"
             points={poly(sampleNodeSteps(CEm))}
           />
           {DOTS.map((n) => {
-            const doC = DOc(n), ceC = CEc(n), managedC = CEm(n);
-            const ratio = Math.round(doC / ceC) + "×";
+            const doC = DOc(n), cellsC = CEm(n);
+            const ratio = Math.round(doC / cellsC) + "×";
             const t = `${commas(n)} resident cells — DO ${
               money(doC)
-            }/mo · Cells ${money(ceC)}/mo · optional managed control plane ${
-              money(managedC)
-            }/mo`;
+            }/mo · Cells ${money(cellsC)}/mo`;
             const doInv = ([
               [
                 `128 MB × wall-clock × ${commas(n)} − included`,
@@ -714,8 +707,7 @@ function CostChart() {
                 className="dot-do"
                 data-fleet={commas(n)}
                 data-do={money(doC)}
-                data-cells={moneyFine(ceC)}
-                data-managed={moneyFine(managedC)}
+                data-cells={moneyFine(cellsC)}
                 data-ratio={ratio}
                 data-inv={doInv}
               >
@@ -723,9 +715,9 @@ function CostChart() {
               </circle>
             );
           })}
-          {DOTS.filter((n) => managedFee(n) > 0).map((n) => (
+          {DOTS.map((n) => (
             <circle
-              key={`managed${n}`}
+              key={`cells${n}`}
               cx={clx(n)}
               cy={cly(CEm(n))}
               r={4}
@@ -734,11 +726,10 @@ function CostChart() {
               data-do={money(DOc(n))}
               data-cells={moneyFine(CEm(n))}
               data-ratio={Math.round(DOc(n) / CEm(n)) + "×"}
-              data-side="cells + optional managed control plane"
               data-inv={cellsInvFor(n, managedFee(n))}
             >
               <title>
-                {`${commas(n)} resident cells with the optional managed control plane — ${
+                {`${commas(n)} resident Cells — ${
                   money(CEm(n))
                 }/mo`}
               </title>
@@ -752,7 +743,7 @@ function CostChart() {
             className="dot-do"
             data-fleet={String(SPEC.doFreeCellMo)}
             data-do={moneyFine(SPEC.doPlanUSD)}
-            data-cells={moneyFine(CEc(SPEC.doFreeCellMo))}
+            data-cells={moneyFine(CEm(SPEC.doFreeCellMo))}
             data-save="included duration ends — metering starts"
             data-inv={`Workers Paid plan|${
               moneyFine(SPEC.doPlanUSD)
@@ -770,7 +761,7 @@ function CostChart() {
             className="dot-do"
             data-fleet="0.1"
             data-do={moneyFine(DOc(0.1))}
-            data-cells={moneyFine(CEc(0.1))}
+            data-cells={moneyFine(CEm(0.1))}
             data-save="paid plan assumed — the free plan covers this at $0"
             data-inv={`Workers Paid plan|${
               moneyFine(SPEC.doPlanUSD)
@@ -794,17 +785,6 @@ function CostChart() {
           </text>
           <text
             className="c-lbl-cells"
-            x={clx(9000)}
-            y={cly(CEc(9000)) + 18}
-            textAnchor="middle"
-            transform={`rotate(${slopeDeg(CEc, 9000)} ${clx(9000)} ${
-              cly(CEc(9000)) + 18
-            })`}
-          >
-            CELLS
-          </text>
-          <text
-            className="c-lbl-managed"
             x={clx(10000)}
             y={cly(CEm(10000)) - 20}
             textAnchor="middle"
@@ -812,7 +792,7 @@ function CostChart() {
               cly(CEm(10000)) - 20
             })`}
           >
-            CELLS + CONTROL PLANE
+            CELLS
           </text>
           <text
             className="g-title"
@@ -838,11 +818,9 @@ function CostChart() {
         </li>
         <li>
           Cells: whole $8 / 8 GB nodes, capped at 500 resident cells each;
-          capacity is added in steps.
-        </li>
-        <li>
-          Managed control plane: $5 per 1,000 resident cell-months, prorated,
-          beginning past the modeled crossover.
+          capacity is added in steps. The plotted total includes the managed
+          control plane at $5 per 1,000 resident cell-months, prorated, once
+          base Cells becomes cheaper than DO.
         </li>
         <li>
           Base cost before workload: application traffic and writes add compute

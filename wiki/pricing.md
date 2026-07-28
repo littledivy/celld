@@ -238,12 +238,13 @@ price and paid managed-storage billing remains unresolved.
 
 Assumptions: DO duration $12.50/M GB-s after 400,000 GB-s included; one
 always-resident 128 MB object burns 331,776 GB-s/month ⇒ **DO ≈ $4.15 × N −
-$5**. The landing chart uses one deliberately simple self-hosted shape:
-whole **$8 / 8 GB nodes**, each capped at **500 resident cells**, plus bucket
-coordination. It buys `ceil(N / 500)` nodes, so its line is a step function,
-not prorated RAM. This is not a claim that a large production fleet should
-keep buying identical small VMs. Bigger machines, workload-aware placement,
-redundancy, and volume pricing belong in a real capacity plan.
+$5**. The landing chart shows one Cells total, with the managed control plane
+included: whole **$8 / 8 GB nodes**, each capped at **500 resident cells**,
+plus bucket coordination and the control-plane fee. It buys
+`ceil(N / 500)` nodes, so its line is a step function, not prorated RAM. This
+is not a claim that a large production fleet should keep buying identical
+small VMs. Bigger machines, workload-aware placement, redundancy, and volume
+pricing belong in a real capacity plan.
 
 The 500-cell cap is also not derived by selling every measured byte. Trivial
 resident cells measured ~3.32–4 MB marginal RSS, but 500 × 4 MB consumes only
@@ -254,15 +255,15 @@ and bucket operations; the chart is the resident fleet's base cost. Fee =
 `$0.005` per resident cell-month after the proposed two-cell-month account
 allowance.
 
-| resident cells (24/7) | Cloudflare DO | self-hosted infra | customer saves | our fee | fee vs DO avoided |
-| --------------------- | ------------- | ----------------- | -------------- | ------- | ----------------- |
-| 1                     | $0            | ~$9               | **−$9**        | $0.00   | —                 |
-| 10                    | $36           | ~$9               | $27            | $0.04   | ~0.1%             |
-| 100                   | $410          | ~$9               | $401           | $0.49   | ~0.1%             |
-| 500                   | $2,069        | ~$9               | $2,060         | $2.49   | ~0.1%             |
-| 1,000                 | $4,142        | ~$17              | $4,125         | $4.99   | ~0.1%             |
-| 5,000                 | $20,731       | ~$85              | $20,646        | $24.99  | ~0.1%             |
-| 10,000                | $41,467       | ~$170             | $41,297        | $49.99  | ~0.1%             |
+| resident cells (24/7) | Cloudflare DO | Cells base infra | control plane | Cells total | customer saves |
+| --------------------- | ------------- | ---------------- | ------------- | ----------- | -------------- |
+| 1                     | $0            | ~$9              | $0.00         | ~$9         | **−$9**        |
+| 10                    | $36           | ~$9              | $0.04         | ~$9         | ~$27           |
+| 100                   | $410          | ~$9              | $0.49         | ~$9.50      | ~$400          |
+| 500                   | $2,069        | ~$9              | $2.49         | ~$11.50     | ~$2,058        |
+| 1,000                 | $4,142        | ~$17             | $4.99         | ~$22        | ~$4,120        |
+| 5,000                 | $20,731       | ~$85             | $24.99        | ~$110       | ~$20,621       |
+| 10,000                | $41,467       | ~$170            | $49.99        | ~$220       | ~$41,247       |
 
 Caveats that keep this honest: DO figures are **duration only** (requests,
 rows and storage add to their side, so DO is understated), and they assume
@@ -270,10 +271,11 @@ work that genuinely cannot hibernate — see the duty-cycle correction below.
 The crossover is visible in row one: **at 1-2 resident cells self-hosting
 loses**, because a box costs more than DO's free allowance.
 
-What the table says: the fee is noise against the avoided bill (~0.1%), but it
-starts before a customer reaches 1,000 residents. The customer keeps virtually
-all of the saving and can check that in a spreadsheet — the strongest form a
-pricing argument can take.
+What the table says: the public comparison should price the control plane in,
+not draw a cheaper self-hosted line and ask the reader to mentally add the
+product. The fee is still noise against the avoided bill (~0.1%), starts before
+a customer reaches 1,000 residents, and leaves the customer virtually all of
+the saving.
 
 ## Duty cycle: the honest ratio is ~5-10x, not 38-58x
 

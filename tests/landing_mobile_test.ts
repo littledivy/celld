@@ -132,7 +132,7 @@ Deno.test("landing page holds its mobile layout at phone widths", async () => {
     `) as boolean;
       assert.ok(
         hasNodeStep,
-        "self-hosted cost line smooths over whole-node capacity jumps",
+        "Cells cost line smooths over whole-node capacity jumps",
       );
 
       // 4. …and its card is full-bleed (the gutters are reclaimed on phones).
@@ -186,7 +186,7 @@ Deno.test("landing page holds its mobile layout at phone widths", async () => {
           "S3 state storage",
           "S3 lease writes",
           "S3 alarm coordination",
-          "optional managed control plane",
+          "optional control plane",
           "200 × 8 GB node",
         ]
       ) {

@@ -5182,3 +5182,11 @@
   operations. The optional managed-control-plane total is now a solid muted
   blue path beneath the green self-hosted path; the former dashed green path
   aliased visually against the node steps.
+- 2026-07-27 (Landing cost comparison prices in the control plane) Removed the
+  separate self-hosted series from the public chart. The comparison now has two
+  paths: Durable Objects and Cells, where Cells includes whole-node fleet and
+  bucket costs plus the managed-control-plane fee. The direct line label is
+  simply `CELLS`; tooltips itemize the control-plane charge instead of asking
+  readers to combine two green-adjacent paths. Self-hosting remains a complete
+  product option and a separate pricing-card choice, but it is no longer the
+  headline cost line for the managed product.
