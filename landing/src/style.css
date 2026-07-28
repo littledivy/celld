@@ -216,7 +216,7 @@ a {
   letter-spacing: -.01em;
   white-space: nowrap;
 }
-@media (max-width:520px) {
+@media (max-width:640px) {
   .tagline {
     white-space: normal;
   }

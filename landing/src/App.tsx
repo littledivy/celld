@@ -1094,7 +1094,7 @@ export default function App() {
               <h1 className="partno mono">CELLS</h1>
             </div>
             <h2 className="tagline">
-              Open-source <b>Durable Objects</b>
+              Self-hosted distributed MIT licensed <b>Durable Objects</b>
             </h2>
           </div>
           <div className="hero-claims">
