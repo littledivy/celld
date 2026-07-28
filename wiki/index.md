@@ -227,8 +227,10 @@ historical records, never edited — with their executable harnesses in
   why cheap and reliable are the same requirement.
 - [maintenance-free](maintenance-free.md) — free by construction vs the two
   permanent obligations (V8 treadmill, someone else's roadmap).
-- [agent-tooling-signals](agent-tooling-signals.md) — pi, just-bash; the
-  userland-computer thesis.
+- [agent-tooling-signals](agent-tooling-signals.md) — pi, just-bash, camelAI;
+  the userland-computer thesis.
+- [launch-amplification](launch-amplification.md) — third-party posts to
+  quote or reply to when Cells goes public.
 
 ## Historical
 

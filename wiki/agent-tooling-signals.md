@@ -1,5 +1,12 @@
 # Agent tooling signals: pi, just-bash, userland computers
 
+**Update 2026-07-28.** camelAI shipped this thesis in production: pi's lower
+layers as the harness, agent state and filesystem inside a Durable Object
+(SQLite rows, R2 past ~1.5 MB), bash deleted in favor of a JavaScript sandbox,
+Linux rented from short-lived containers only for builds and notebooks. See
+[3] and [[launch-amplification]]. It confirms the division of labor below and
+sharpens the gap: their computer is 10 GB, unforkable, and only Cloudflare's.
+
 **Summary.** Two 2025-2026 tools indicate where agent infrastructure is heading
 and what gap Cells v2 fills. pi (earendil-works) shows the standard agent
 harness shape — a tool-calling loop in Node with the caller's permissions,
@@ -44,5 +51,8 @@ runtime can host safely.
 
 - [1] https://github.com/earendil-works/pi (fetched 2026-07-16)
 - [2] https://github.com/vercel-labs/just-bash (fetched 2026-07-16)
+- [3] https://x.com/Vercantez/status/2082138839888589200 (2026-07-28);
+  https://github.com/qaml-ai/camelAI; archived at
+  `raw/2026-07-28-camelai-agent-in-durable-object.md`
 
 

@@ -5230,3 +5230,13 @@
   Deno checks and 104 control-plane tests, and installer/publisher tests.
   Private CI run `30330281420` passed before the synthetic public commit and
   annotated tag were regenerated.
+- 2026-07-28 (Archived the camelAI agent-in-a-Durable-Object post) Saved the
+  full text verbatim to `raw/2026-07-28-camelai-agent-in-durable-object.md`
+  (X post by camelAI's CTO, 2026-07-28; code at `qaml-ai/camelAI`). It is a
+  production instance of the thesis in `wiki/agent-tooling-signals.md`: pi's
+  lower layers as the harness, agent state and filesystem in DO SQLite with R2
+  spillover, bash replaced by a Code Mode JavaScript sandbox, Linux rented from
+  short-lived containers only for builds and notebooks. Recorded it as a
+  retweet/reply candidate for the public launch in the new
+  `wiki/launch-amplification.md`, linked from the index and the signals page;
+  check that file at release checkpoint E.
