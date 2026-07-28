@@ -154,7 +154,7 @@ a {
 .hero-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 40px;
+  gap: 32px;
   align-items: start;
   margin-top: 68px;
 }
@@ -563,11 +563,11 @@ section {
   position: relative;
   margin-top: 24px;
   border: 1px solid #e2e1d8;
-  border-radius: 8px;
+  border-radius: 4px;
   background: #fff;
   padding: 0;
   overflow: hidden;
-  box-shadow: 0 1px 4px rgba(20,30,20,.14);
+  box-shadow: 0 1px 2px rgba(20,30,20,.08);
 }
 .dot-do,
 .dot-cells {
@@ -773,10 +773,10 @@ section {
 .keychar {
   max-width: 560px;
   border: 1px solid #e2e1d8;
-  border-radius: 8px;
+  border-radius: 4px;
   overflow: hidden;
   background: #fff;
-  box-shadow: 0 1px 4px rgba(20,30,20,.14);
+  box-shadow: 0 1px 2px rgba(20,30,20,.08);
 }
 .keychar-h {
   background: #eeeee7;
@@ -858,7 +858,7 @@ section {
 }
 .dscroll {
   overflow-x: auto;
-  padding: 18px 18px 0;
+  padding: 14px 12px 0;
 }
 .dchart svg {
   display: block;
@@ -867,7 +867,7 @@ section {
   overflow: visible;
 }
 .g-min {
-  stroke: #edece4;
+  stroke: #f4f3ef;
   stroke-width: 1;
   shape-rendering: crispEdges;
 }
@@ -927,6 +927,13 @@ section {
   font-weight: 700;
   letter-spacing: .04em;
 }
+.c-lbl-managed {
+  fill: #1e7a4a;
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: .025em;
+}
 .x-line {
   stroke: #9a9a8f;
   stroke-dasharray: 3 3;
@@ -948,43 +955,20 @@ section {
 .dot-cells {
   fill: #1e7a4a;
 }
-.dlegend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 18px;
-  margin-top: 12px;
-  padding: 13px 18px 16px;
-  border-top: 1px solid #e6e5dc;
-  font-size: 12.5px;
-  color: #5a5a50;
-}
-.dlegend i {
-  display: inline-block;
-  width: 11px;
-  height: 11px;
-  border-radius: 2px;
-  margin-right: 6px;
-  vertical-align: -1px;
-}
-.dlegend i.do {
-  background: #c85d16;
-}
-.dlegend i.cells {
-  background: #1e7a4a;
-}
-.dlegend i.managed {
-  background: repeating-linear-gradient(
-    90deg,
-    #1e7a4a 0 3px,
-    transparent 3px 5px
-  );
-}
 .dfoot {
-  margin: 0;
-  padding: 0 18px 16px;
+  margin: 8px 0 0;
+  padding: 12px 18px 14px 36px;
+  border-top: 1px solid #e6e5dc;
   font-size: 11.5px;
-  line-height: 1.5;
+  line-height: 1.4;
   color: #7a7a70;
+}
+.dfoot li {
+  padding-left: 3px;
+  margin-top: 4px;
+}
+.dfoot li:first-child {
+  margin-top: 0;
 }
 
 /* three-pillar hero strip */
@@ -1167,7 +1151,8 @@ footer a:hover {
     font-size: 14px;
   }
   .c-lbl-do,
-  .c-lbl-cells {
+  .c-lbl-cells,
+  .c-lbl-managed {
     font-size: 15px;
   }
   .reg-lbl {

@@ -409,7 +409,7 @@ function BlockDiagram() {
 // crossover DO's free tier is cheaper (we say so); past it Cells pulls away.
 // X spans 5 decades, Y spans 6; the plot is drawn slightly wide of square so the
 // hero's two columns end up near the same height.
-const CH = { L: 74, T: 16, W: 390, H: 384, VBW: 506, VBH: 450 };
+const CH = { L: 66, T: 14, W: 420, H: 398, VBW: 500, VBH: 450 };
 // 0.1 .. 100k resident cells (6 decades); the left decade holds the
 // paid-plan floor and its "free plan fits here" data point
 const clx = (n: number) => CH.L + (Math.log10(n) + 1) / 6 * CH.W;
@@ -795,6 +795,17 @@ function CostChart() {
             CELLS
           </text>
           <text
+            className="c-lbl-managed"
+            x={clx(10000)}
+            y={cly(CEm(10000)) - 20}
+            textAnchor="middle"
+            transform={`rotate(${slopeDeg(CEm, 10000)} ${clx(10000)} ${
+              cly(CEm(10000)) - 20
+            })`}
+          >
+            + MANAGED CONTROL PLANE
+          </text>
+          <text
             className="g-title"
             x={CH.L + CH.W / 2}
             y={CH.VBH - 6}
@@ -811,29 +822,24 @@ function CostChart() {
           </text>
         </svg>
       </div>
-      <div className="dlegend">
-        <span>
-          <i className="do" />Durable Objects
-        </span>
-        <span>
-          <i className="cells" />Cells (self-hosted)
-        </span>
-        <span>
-          <i className="managed" />Cells + optional managed control plane
-        </span>
-      </div>
-      <p className="dfoot">
-        Two runtimes, three cost paths. DO: the Workers Paid plan — $5/mo plus
-        $4.15 per resident cell-month (128 MB × wall-clock); its free plan
-        covers toy scale at $0 (left data point). Cells: 8 GB boxes plus bucket
-        coordination — conservative, since bigger machines are cheaper per GB.
-        The dashed line adds the optional managed control plane at $5 per 1,000
-        resident cell-months, prorated. Billing begins only past the modeled
-        Cells/DO cost crossover. Per-write request costs vary by workload and
-        aren't shown. Idle cells hibernate to ~bytes; the comparison is resident
-        cells, where DO meters and self-hosting doesn't. Click any dot for its
-        itemized bill.
-      </p>
+      <ol className="dfoot">
+        <li>
+          Durable Objects: Workers Paid, $5/mo plus $4.15 per resident
+          cell-month; its free plan covers toy scale.
+        </li>
+        <li>
+          Cells: 8 GB boxes plus bucket coordination; larger machines are
+          cheaper per GB.
+        </li>
+        <li>
+          Managed control plane: $5 per 1,000 resident cell-months, prorated,
+          beginning past the modeled crossover.
+        </li>
+        <li>
+          Write costs are excluded; hibernated cells are omitted. Click a dot
+          for its itemized bill.
+        </li>
+      </ol>
     </div>
   );
 }
