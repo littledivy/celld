@@ -15,6 +15,7 @@ mod peer_probe;
 mod protocol;
 mod replication;
 mod control_plane;
+mod deploy;
 mod startup;
 mod wake;
 #[cfg(all(test, feature = "conformance-tests"))]
@@ -1379,6 +1380,59 @@ async fn validate_bucket_once(c: &Client, bucket: &str, report: bool) -> anyhow:
     }
 }
 
+async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
+    let Some(options) = deploy::options_from_arguments(arguments)? else {
+        deploy::print_help();
+        return Ok(());
+    };
+    let built = deploy::build(&options)?;
+    let bytes = built.modules.iter().map(|(_, body)| body.len()).sum::<usize>();
+    println!(
+        "Bundled {} version {} ({bytes} bytes)",
+        built.script_name, built.version
+    );
+    if options.dry_run {
+        return Ok(());
+    }
+
+    // An explicit --bucket is a BYO deploy and must not require enrollment.
+    let installation_storage = match options.bucket {
+        Some(_) => None,
+        None => Some(control_plane::installation_storage().context(
+            "no --bucket given and no local enrollment; run `celld connect` or pass --bucket",
+        )?),
+    };
+    let managed_storage = installation_storage.as_ref().and_then(|storage| match storage {
+        control_plane::InstallationStorageConfig::Managed(storage) => Some(storage),
+        control_plane::InstallationStorageConfig::Byo(_) => None,
+    });
+    let enrolled_byo = installation_storage.as_ref().and_then(|storage| match storage {
+        control_plane::InstallationStorageConfig::Managed(_) => None,
+        control_plane::InstallationStorageConfig::Byo(storage) => Some(storage),
+    });
+    let bucket = managed_storage
+        .map(|storage| storage.bucket.clone())
+        .or_else(|| enrolled_byo.map(|storage| storage.bucket.clone()))
+        .or(options.bucket)
+        .context("no storage bucket is configured")?;
+    let endpoint = managed_storage
+        .map(|storage| storage.endpoint.clone())
+        .or_else(|| enrolled_byo.and_then(|storage| storage.endpoint.clone()))
+        .or(options.endpoint);
+    let region = managed_storage
+        .map(|storage| storage.region.clone())
+        .or_else(|| enrolled_byo.map(|storage| storage.region.clone()))
+        .or(options.region)
+        .or_else(|| std::env::var("AWS_REGION").ok())
+        .unwrap_or_else(|| "us-east-1".to_string());
+    let client = s3(endpoint.as_deref(), &region, managed_storage).await;
+    validate_bucket(&client, &bucket, managed_storage.is_some()).await?;
+    deploy::write(&client, &bucket, &built).await?;
+    println!("Deployed {} to s3://{bucket}/{}", built.script_name, built.prefix);
+    println!("Nodes load a deployment at startup; restart them to serve this version.");
+    Ok(())
+}
+
 async fn run_diagnostics(
     settings: startup::RuntimeSettings,
     peers: Vec<String>,
@@ -2131,6 +2185,10 @@ async fn async_main() -> anyhow::Result<()> {
         }
         startup::Action::Disconnect(arguments) => {
             control_plane::handle_disconnect_command(arguments).await?;
+            return Ok(());
+        }
+        startup::Action::Deploy(arguments) => {
+            run_deploy(arguments).await?;
             return Ok(());
         }
         startup::Action::Run(settings) => settings,

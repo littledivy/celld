@@ -9,6 +9,14 @@
 > [static-assets design](static-assets.md) applies the same bucket-only
 > constraint to a versioned asset set. It does not change this document's
 > status or silently approve a standalone deploy command.
+>
+> 2026-07-28: the punt is **reopened and option D is built**. `celld deploy`
+> (`cells/src/deploy.rs`) bundles with an esbuild subprocess and writes the
+> four objects; `tests/cmcp/native_deploy.ts` proves a real project through
+> real esbuild to a real celld serving the result. Both reasons option C was
+> rejected (Node dependency, coupling to wrangler's private API) are gone.
+> The bucket sink shipped; a CMCP sink has not. The raw wrangler endpoint
+> remains the compatibility contract and is unchanged.
 
 ## The question
 
@@ -114,6 +122,93 @@ is exactly the wrangler-legacy bug class cited in
 claim. Supporting it means a permanent leak-trap gate per wrangler
 version — and CI today has no wrangler, no npm and no node at all, so the
 "wrangler leak check" listed in [ci](../ci.md):93 is aspirational.
+
+**D. `celld deploy`, native sender with an esbuild subprocess.**
+Accepted direction 2026-07-28. Not C: nothing shells out to wrangler and
+no Cloudflare-shaped API is involved. celld runs esbuild directly, reads
+the allowlisted config keys itself, and writes the four objects (option B's
+sink) or posts to CMCP. Both of C's rejection reasons are gone — esbuild
+is a standalone Go binary, so there is no Node dependency, and there is no
+private API to couple to.
+
+The sizing that made this cheap, measured against wrangler 4.113.0:
+**on the deploy path wrangler adds nothing to esbuild's output.** Every
+middleware injection (`ensure-req-body-drained`, `scheduled`,
+`miniflare3-json-error`, `patch-console-prefix`) is gated on
+`targetConsumer === "dev"`; the loader facades apply only to legacy
+service-worker format. So `wrangler deploy` is esbuild plus config→metadata
+plus the multipart upload — and we already own the receiving end of the
+last two. What is left for a native sender is a subprocess, an allowlist,
+and four object writes.
+
+`nodejs_compat` needs no polyfill work. Wrangler injects unenv, a JS
+package we could not call anyway; celld implements the workerd subset
+itself ([workerd-tests](../workerd-tests.md)), so the correct setting is
+`--external node:*` and let the runtime provide them.
+
+### Alternatives considered on the way to D (2026-07-28)
+
+All were explored against wrangler 4.113.0 before D was chosen. None is
+wrong; each loses on a specific point.
+
+- **D1. Thin wrapper: merge config, shell to `wrangler deploy`.** Write a
+  config beside the user's with `workers_dev: false` injected, run wrangler
+  against it, and print our own summary. Output need not be scraped:
+  `WRANGLER_OUTPUT_FILE_PATH` makes wrangler emit structured JSONL
+  (`{type: "deploy", version_id, targets, worker_name, …}`). Cheapest
+  possible, and zero new server surface. **Loses:** this is option C with
+  better plumbing — still Node on PATH, still coupled to wrangler's private
+  API, still a wrapper around a tool that thinks it is talking to
+  Cloudflare.
+- **D2. Wrangler as bundler only.** `wrangler deploy --dry-run --outdir`
+  (confirmed present: "Compile a project and run checks without actually
+  uploading the Worker") bundles and stops; celld does the upload over its
+  own wire. Keeps wrangler's real value, drops the private-API coupling.
+  **Loses:** still Node, and it is unverified whether `--outdir` emits the
+  binding/migration metadata or only the bundle — if not, we are parsing
+  `wrangler.jsonc` ourselves anyway, which is D with extra steps.
+- **D3. Pure Rust, no bundler at all.** Walk relative imports into a module
+  list (celld already loads multi-module manifests) and strip TS types with
+  `oxc_transformer` or `swc`; refuse bare specifiers with "bundle first".
+  Viable because the starter's `worker.ts` imports nothing — for it,
+  "bundling" is type stripping. **Loses:** puts a JS/TS parser in the MIT
+  engine, which today has none, and refuses npm outright.
+- **D4. Rolldown built in.** `rolldown` 1.2.0 is on crates.io under MIT
+  with the full crate family, and Vite 8.1.1 depends on `rolldown ~1.1.3`
+  and not esbuild — so the vite-chat starter's client bundle already goes
+  through it. Keeps celld a single static binary, which is the product's
+  own pitch, and collapses bundler identity into `Cargo.lock`. **Loses:**
+  ~16k total downloads and no docs.rs, so the Rust API is published but
+  effectively undocumented and we would absorb churn; and rolldown is not
+  esbuild, so equivalence with wrangler must be *proven* rather than
+  obtained by matching flags. The strongest revisit candidate if the
+  subprocess dependency becomes painful.
+- **D5. `deno bundle`.** esbuild underneath, with the flags we need
+  (`--platform browser`, `--format esm`, `--external`, `--conditions`,
+  `--packages`). **Loses:** ~150 MB binary vs ~10 MB, plus Deno-flavored
+  resolution defaults. Wins only if a sender ever wants jsr or `deno.json`
+  semantics.
+
+Two consequences to accept with D:
+
+1. **esbuild is resolved from PATH and missing esbuild is a hard error.**
+   Decided 2026-07-28: no download, no cache, no vendoring — print
+   "esbuild not found" and stop. The cost is that deploy identity then
+   varies with whichever esbuild the user has, so the same source can hash
+   to two versions on two machines and cells will see a redeploy. Record
+   the esbuild version in the manifest so that is diagnosable rather than
+   mysterious.
+2. **The esbuild flags are a compat contract, not an implementation
+   detail.** `format`, `platform`, `conditions`, `external`, `define`,
+   `alias`, `target`, and `defineNavigatorUserAgent` decide whether the
+   same source behaves identically through `wrangler deploy` and
+   `celld deploy`. That belongs in a differential gate in `tests/`.
+
+Constraints 2–6 below apply to D unchanged. Constraint 1 (bucket-only)
+does not: D is explicitly allowed to target CMCP, and the wrangler
+endpoint stays exactly as it is for everyone migrating an existing Worker
+([deployments](../deployments.md), "The deploy URL wrangler prints is not
+ours to fix").
 
 ## If B is ever built, these are the constraints
 

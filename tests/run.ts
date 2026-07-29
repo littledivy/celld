@@ -108,6 +108,23 @@ async function conformance() {
       },
     },
   );
+  await run(
+    "deno",
+    [
+      "run",
+      "-A",
+      `${runtimeRoot}/cmcp/native_deploy.ts`,
+      `${cellsRepo}/target/debug/celld`,
+    ],
+    {
+      cwd: cellsRepo,
+      env: {
+        ...privateTestEnv,
+        CELLS_TEST_LITESTREAM_BIN:
+          `${runtimeRoot}/cmcp/fake_litestream/target/debug/cells-fake-litestream`,
+      },
+    },
+  );
   const realLitestream = Deno.env.get("CELLS_REAL_LITESTREAM_BIN");
   if (realLitestream) {
     await run(

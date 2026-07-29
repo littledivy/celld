@@ -5336,3 +5336,70 @@
   socket. Automatic expiry, immutable PR binding, strict quotas, and no custom
   domains make the product unsuitable for production, while customer-owned
   ingress remains available for workloads that cannot transit CMCP.
+- 2026-07-28 (The wrangler deploy URL is a client-side string we cannot fix)
+  `wrangler deploy` prints `https://counter.celld.workers.dev`, a hostname that
+  does not exist and is not ours. Wrangler composes it as
+  `${scriptName}.${subdomain}.workers.dev`; only `subdomain` comes from CMCP
+  and `.workers.dev` is a literal in the binary, so no response can name a real
+  host. Returning Cloudflare's truthful "no subdomain registered" (10007) was
+  implemented and proven against real wrangler driving the real control plane,
+  then reverted: wrangler asks for the subdomain after the upload, so the
+  deployment goes live and current in D1 and the command still exits 1, with a
+  dash.cloudflare.com onboarding link carrying our environment UUID and our
+  error message discarded. That breaks exactly the hand-written configs that
+  are the migration funnel — an existing Worker or `npm create cloudflare`
+  sets no `workers_dev` — and those must deploy green. Also ruled out: env
+  overrides (none of the 60 `WRANGLER_*` vars), config layering (no
+  `extends`; `wrangler.config.ts` is experimental), annotating a successful
+  response (`messages` surface only in D1 polling), and any pre-upload hook.
+  Fabricating routes stays rejected because we do not route;
+  [[designs/github-pr-previews]] routes only in our own zone for CMCP-minted
+  hostnames delivered through a GitHub check. The only real lever is the
+  config we ship or document — `workers_dev: false` and
+  `preview_urls: false` yield `No targets deployed`,
+  verified. Cheap unrelated hedge: register `celld` on our own Cloudflare
+  account so the label cannot become a stranger's live Worker. Recorded in
+  [[deployments]].
+- 2026-07-28 (A native `celld deploy` is cheap because wrangler is mostly
+  esbuild) Sizing a Rust deploy sender against wrangler 4.113.0 found that on
+  the deploy path wrangler adds nothing to esbuild's output: every middleware
+  injection is gated on `targetConsumer === "dev"` and the loader facades are
+  legacy service-worker only. A `wrangler deploy` is esbuild, plus
+  config→metadata, plus the multipart upload — and CMCP already owns the
+  receiving end of the last two, so a native sender is a subprocess, an
+  allowlist, and four object writes. Accepted direction, recorded as option D
+  in [[designs/deploy-without-cmcp]]: shell out to esbuild, resolved from PATH,
+  with a hard "esbuild not found" error rather than downloading or vendoring
+  it. That reopens the 2026-07-26 punt for the CMCP-native case, because both
+  reasons option C was rejected — Node on PATH, coupling to wrangler's private
+  API — do not apply to a standalone Go binary. `nodejs_compat` needs no
+  polyfill work either; celld implements the workerd subset, so `node:*` is
+  simply external. Also recorded and not chosen: a thin wrapper reading
+  `WRANGLER_OUTPUT_FILE_PATH`, wrangler as bundler-only via
+  `--dry-run --outdir`, a pure-Rust module walk with `oxc`/`swc` type
+  stripping, rolldown built in (on crates.io at 1.2.0 under MIT, and already
+  what Vite 8 bundles with, but undocumented as a Rust API and divergent from
+  esbuild), and `deno bundle`. Two consequences accepted: deploy identity now
+  varies with the user's esbuild version, so the manifest should record it;
+  and the esbuild flag set is a compat contract needing a differential gate in
+  `tests/`, not an implementation detail.
+- 2026-07-28 (`celld deploy` ships as a native sender) Implemented option D of
+  [[designs/deploy-without-cmcp]]: `cells/src/deploy.rs` reads an allowlisted
+  `wrangler.jsonc`, bundles through an esbuild subprocess resolved from PATH,
+  and writes the modules, manifest, and both pointers to the fleet bucket. No
+  wrangler, no Node, and no Cloudflare-shaped API is in the path. Deployment
+  identity moved into the MIT `protocol` crate as `deployment_version()` —
+  sorted module contents plus the exact metadata bytes the manifest retains —
+  which is constraint 4, half discharged: CMCP still computes its own hash in
+  TypeScript over wrangler's raw upload metadata, so the same source deployed
+  through each path still produces different versions. Closing that means
+  making CMCP conform, which re-versions every existing deployment. Pointers
+  move by compare-and-swap (constraint 5) so a concurrent deploy loses rather
+  than silently overwriting. Unsupported config keys — assets, routes, vars,
+  and non-DO bindings — are refused by name rather than dropped, because a
+  silently missing binding becomes a runtime crash far from its cause
+  (constraint 3). `tests/cmcp/native_deploy.ts` runs the whole path: missing
+  esbuild writes nothing, the four objects land, an unchanged project
+  redeploys as the same version, `--dry-run` writes nothing, pointer writes
+  carry preconditions, and celld boots against the bucket and serves the
+  deployed Durable Object.

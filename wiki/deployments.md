@@ -249,6 +249,101 @@ What we _do_ have that DO does not:
   deploys are _safer_ here than on DO**, and it is worth building the ergonomics
   for (`cells fork --from <cell> --run <version>`).
 
+## The deploy URL wrangler prints is not ours to fix
+
+**Explored and closed 2026-07-28.** `wrangler deploy` against CMCP ends with
+
+```text
+Deployed counter triggers (0.21 sec)
+  https://counter.celld.workers.dev
+```
+
+That hostname does not exist and is not ours. It is worth knowing exactly how
+little control we have over it, because the obvious fixes are all worse.
+
+Wrangler builds the line itself, from one field we supply:
+
+```js
+// getWorkersDevSubdomain — wrangler 4.113.0
+return `${subdomain}${complianceRegionSubdomain}.workers.dev`;
+const workersDevURL = `${scriptName}.${userSubdomain}`;
+```
+
+Only `subdomain` comes from us, via `GET /accounts/:id/workers/subdomain`, which
+returns a hardcoded `"celld"`. The `.workers.dev` suffix is a string literal in
+the binary; the sole variation is `.fed` under the `fedramp_high` compliance
+region. **No value we can return produces anything but a `*.workers.dev` URL.**
+
+Whether the line is printed at all is decided entirely client-side:
+
+```js
+wantWorkersDev = config.workers_dev ?? (routes.length === 0)
+```
+
+Both inputs come from the user's `wrangler.jsonc`. With `workers_dev: false`
+(or any `routes` entry) wrangler never calls our endpoint and prints
+`No targets deployed for counter` instead — verified against real wrangler.
+
+### Why we do not return an error
+
+The truthful response is Cloudflare's "no workers.dev subdomain registered"
+(code 10007). It was implemented and tested end to end against real wrangler
+driving the real `handleWranglerRequest`, and then reverted, because wrangler
+asks for the subdomain **after** the upload:
+
+```text
+Uploaded counter (0.28 sec)
+? Would you like to register a workers.dev subdomain now?
+🤖 Using fallback value in non-interactive context: no
+✘ [ERROR] You can either deploy your worker to one or more routes ...
+  https://dash.cloudflare.com/environment-wrangler/workers/onboarding
+```
+
+Exit 1 — with the deployment live and current in D1. A red CI run on a green
+deploy, plus a dash.cloudflare.com link containing our environment UUID as an
+account ID. Wrangler discards our error message and prints its own, so we
+cannot even explain ourselves. This hits every hand-written config, which is
+the migration funnel: an existing Worker or anything from
+`npm create cloudflare` sets no `workers_dev`, because on real Cloudflare the
+default is what you want. **Supporting those configs is the constraint that
+decides this** — they must deploy green, so we keep returning a subdomain.
+
+### Everything else that was checked and does not work
+
+- **No env override.** All 60 `WRANGLER_*` variables; none touches
+  `workers_dev` or `preview_urls`. Wrangler does ship overrides of this exact
+  shape (`WRANGLER_CI_OVERRIDE_NAME` overrides the worker name), so the absence
+  is a decision, not a gap.
+- **No config layering.** No `extends` in the schema. `wrangler.config.ts`
+  exists only behind `--experimental-new-config` and is a different format.
+- **No message channel.** Wrangler surfaces API `messages` on success in two
+  D1 polling helpers and nowhere else, so we cannot annotate a green deploy.
+- **No earlier hook.** Nothing we serve runs before the upload, so the failure
+  cannot be moved in front of it.
+- **Returning routes is not an option.** We do not route; ingress is the
+  user's. Fabricating route records to decorate wrangler's output would claim
+  DNS and TLS we never set up. Note that [[designs/github-pr-previews]] does
+  route, but in our own zone, for hostnames CMCP mints per generation and
+  delivers through a GitHub check — never through a `routes` entry in a user's
+  config.
+
+### What is actually available
+
+Only the config, which means only the configs we ship or document:
+
+- Starters (`landing/public/starters/*/wrangler.jsonc`) can set
+  `workers_dev: false` and `preview_urls: false` and get the clean output.
+- Migration docs and `celld token` output can tell everyone else to do the
+  same. Auto-injection would require a `celld deploy` wrapper that merges a
+  config beside the user's and shells out to `wrangler deploy --config`;
+  possible, but a new CLI surface for one printed line.
+
+Residual risk worth one cheap action: `celld.workers.dev` does not resolve
+today (NXDOMAIN, checked), but the label is unclaimed in Cloudflare's
+namespace. If anyone registers it, every URL we have ever printed starts
+pointing at a stranger's live Worker. Registering `celld` on our own account
+costs nothing and permanently forecloses that.
+
 ## Control-plane implications
 
 This materially strengthens the [[product-shape]] case, because deployment gives

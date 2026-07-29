@@ -1,6 +1,8 @@
 //! Durable types on the bucket contract between deployment tools and celld.
 //! These objects are the interface; nothing else is exchanged.
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
+use sha2::Sha256;
 use std::collections::BTreeMap;
 
 /// `deploy/<script>/<version>/manifest.json` — the normalized thing celld reads
@@ -131,4 +133,34 @@ pub struct DeployPointer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rollout {
     pub percent: u8,
+}
+
+/// Deployment identity: sorted module contents plus the serialized metadata,
+/// never the raw upload framing (which is not deterministic). Every sender
+/// must agree on this or identical code deploys as two versions depending on
+/// the path used.
+///
+/// `metadata_json` is the exact byte serialization the sender stores as
+/// `Manifest::raw_metadata`; callers pass the same bytes to both.
+pub fn deployment_version(
+    modules: &[(String, Vec<u8>)],
+    metadata_json: &[u8],
+    asset_index: Option<&[u8]>,
+) -> String {
+    let mut sorted = modules.iter().collect::<Vec<_>>();
+    sorted.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut hasher = Sha256::new();
+    for (name, bytes) in sorted {
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+        hasher.update(bytes);
+    }
+    hasher.update(metadata_json);
+    if let Some(index) = asset_index {
+        hasher.update([0]);
+        hasher.update(b"assets.json");
+        hasher.update([0]);
+        hasher.update(index);
+    }
+    format!("{:x}", hasher.finalize())[..16].to_string()
 }
