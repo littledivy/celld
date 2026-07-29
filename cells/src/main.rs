@@ -2970,6 +2970,10 @@ async fn async_main() -> anyhow::Result<()> {
         control_plane::start_presence_agent(
             c,
             bucket,
+            litestream,
+            endpoint,
+            region,
+            storage_credentials,
             node,
             advertise.clone(),
             listen.clone(),

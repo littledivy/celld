@@ -17,7 +17,16 @@ import {
   cleanupAbandonedCredentialRotations,
   revokeInstallation,
 } from "./credentials.ts";
-import { activeCellSummaries, connectPage, consolePage, consoleView, docsPage } from "./html.ts";
+import { durableCellPage, inspectCell } from "./explorer.ts";
+import {
+  activeCellSummaries,
+  type CellExplorerView,
+  connectPage,
+  consolePage,
+  consoleView,
+  docsPage,
+  durableCellSummaries,
+} from "./html.ts";
 import { html, json } from "./http.ts";
 import { ingestRecentR2Usage } from "./metering.ts";
 import { handleReleaseRequest } from "./releases.ts";
@@ -129,16 +138,44 @@ async function route(request: Request, env: Env): Promise<Response> {
     const deployToken = user && fleet
       ? await mintDeployToken(user.id, fleet.id, fleet.apiTokenVersion, env.SESSION_SECRET)
       : null;
+    const view = consoleView(url.searchParams.get("view"));
     const nodeFilter = url.searchParams.get("node");
-    const cells = activeCellSummaries(fleet?.nodes ?? [], nodeFilter);
+    let cells = activeCellSummaries(fleet?.nodes ?? [], nodeFilter);
+    let explorer: CellExplorerView | null = null;
+    if (view === "cells" && fleet && !nodeFilter) {
+      const cursor = boundedQueryValue(url.searchParams.get("cursor"), 2_048);
+      const selectedCell = boundedQueryValue(url.searchParams.get("cell"), 200);
+      const selectedTable = selectedCell
+        ? boundedQueryValue(url.searchParams.get("table"), 200)
+        : null;
+      const [pageResult, inspectionResult] = await Promise.all([
+        durableCellPage(env, fleet.id, cursor),
+        selectedCell
+          ? inspectCell(env, fleet.id, selectedCell, selectedTable)
+          : Promise.resolve({ value: null, error: null }),
+      ]);
+      if (pageResult.value) {
+        cells = durableCellSummaries(fleet.nodes, pageResult.value.cells);
+      }
+      explorer = {
+        page: pageResult.value,
+        inspection: inspectionResult.value,
+        selectedCell,
+        selectedTable,
+        inventoryError: pageResult.error,
+        inspectionError: inspectionResult.error,
+      };
+    }
     return html(
       consolePage(
         user,
         fleet,
         deployToken,
         url.searchParams.get("connected") === "1",
-        consoleView(url.searchParams.get("view")),
+        view,
         cells,
+        Date.now(),
+        explorer,
       ),
     );
   }
@@ -184,4 +221,8 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
 
   return json({ error: "not_found" }, { status: 404 });
+}
+
+function boundedQueryValue(value: string | null, maxLength: number): string | null {
+  return value && value.length <= maxLength ? value : null;
 }

@@ -4,6 +4,7 @@ use aws_sdk_s3::Client as S3Client;
 use crate::protocol::{asset_blob_key, AssetIndex, DeployPointer, Manifest};
 use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
+use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -18,6 +19,12 @@ const DEFAULT_CONTROL_URL: &str = "https://celld.dev";
 const DEFAULT_ENVIRONMENT: &str = "prod";
 const MAX_PRESENCE_CELLS: usize = 50;
 const MAX_PRESENCE_CELL_ID_BYTES: usize = 200;
+const MAX_EXPLORER_CELL_PAGE: i32 = 100;
+const MAX_EXPLORER_TABLES: usize = 100;
+const MAX_EXPLORER_COLUMNS: usize = 32;
+const MAX_EXPLORER_ROWS: usize = 25;
+const MAX_EXPLORER_VALUE_BYTES: usize = 2 * 1024;
+const MAX_EXPLORER_RESPONSE_BYTES: usize = 96 * 1024;
 
 fn restart_on_deployment_enabled() -> bool {
     !std::env::var("CELLD_CLOUD_RESTART_ON_DEPLOY")
@@ -705,6 +712,10 @@ pub fn installation_storage() -> anyhow::Result<InstallationStorageConfig> {
 pub fn start_presence_agent(
     s3: S3Client,
     bucket: String,
+    litestream: String,
+    endpoint: Option<String>,
+    region: String,
+    storage_credentials: Option<crate::replication::StorageCredentials>,
     node_session_id: String,
     advertise: String,
     listen: String,
@@ -730,6 +741,10 @@ pub fn start_presence_agent(
                 &config,
                 &s3,
                 &bucket,
+                &litestream,
+                endpoint.as_deref(),
+                &region,
+                storage_credentials.as_ref(),
                 &node_session_id,
                 &advertise,
                 &listen,
@@ -775,6 +790,10 @@ async fn presence_session(
     config: &CloudConfig,
     s3: &S3Client,
     bucket: &str,
+    litestream: &str,
+    endpoint: Option<&str>,
+    region: &str,
+    storage_credentials: Option<&crate::replication::StorageCredentials>,
     node_session_id: &str,
     advertise: &str,
     listen: &str,
@@ -887,15 +906,28 @@ async fn presence_session(
                         ).await?;
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
-                        let message_type = serde_json::from_str::<serde_json::Value>(&text)
-                            .ok()
-                            .and_then(|value| {
-                                value
-                                    .get("type")
-                                    .and_then(|kind| kind.as_str())
-                                    .map(str::to_string)
-                            });
+                        let message = serde_json::from_str::<serde_json::Value>(&text).ok();
+                        let message_type = message.as_ref()
+                            .and_then(|value| value.get("type"))
+                            .and_then(|kind| kind.as_str())
+                            .map(str::to_string);
                         match message_type.as_deref() {
+                            Some("explorer_request") => {
+                                let response = handle_explorer_request(
+                                    message.as_ref().unwrap(),
+                                    s3,
+                                    bucket,
+                                    litestream,
+                                    endpoint,
+                                    region,
+                                    storage_credentials,
+                                ).await;
+                                socket
+                                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                                        response.to_string().into(),
+                                    ))
+                                    .await?;
+                            }
                             Some("deployment") => {
                                 let client = reqwest::Client::builder()
                                     .timeout(Duration::from_secs(30))
@@ -925,6 +957,328 @@ async fn presence_session(
             }
         }
     }
+}
+
+async fn handle_explorer_request(
+    message: &serde_json::Value,
+    s3: &S3Client,
+    bucket: &str,
+    litestream: &str,
+    endpoint: Option<&str>,
+    region: &str,
+    storage_credentials: Option<&crate::replication::StorageCredentials>,
+) -> serde_json::Value {
+    let request_id = message
+        .get("request_id")
+        .and_then(|value| value.as_str())
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 64
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+        .unwrap_or("");
+    let operation = message.get("operation").and_then(|value| value.as_str());
+    let result = match operation {
+        Some("list_cells") => {
+            let cursor = match message.get("cursor") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(cursor)) if cursor.len() <= 2_048 => {
+                    Some(cursor.as_str())
+                }
+                _ => return explorer_error(request_id, "invalid_request"),
+            };
+            list_durable_cells(s3, bucket, cursor).await
+        }
+        Some("inspect_cell") => {
+            let Some(cell) = message
+                .get("cell_id")
+                .and_then(|value| value.as_str())
+                .filter(|cell| valid_explorer_cell_id(cell))
+            else {
+                return explorer_error(request_id, "invalid_request");
+            };
+            let table = match message.get("table") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(table))
+                    if !table.is_empty() && table.len() <= 200 =>
+                {
+                    Some(table.clone())
+                }
+                _ => return explorer_error(request_id, "invalid_request"),
+            };
+            match crate::replication::restore_snapshot(
+                s3,
+                litestream,
+                bucket,
+                cell,
+                endpoint,
+                region,
+                storage_credentials,
+            )
+            .await
+            {
+                Ok(Some(snapshot)) => {
+                    let cell = cell.to_string();
+                    match tokio::task::spawn_blocking(move || {
+                        inspect_snapshot(snapshot, &cell, table.as_deref())
+                    })
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(error) => Err(anyhow!("inspection task failed: {error}")),
+                    }
+                }
+                Ok(None) => return explorer_error(request_id, "snapshot_not_found"),
+                Err(error) => Err(error.context("restore replicated snapshot")),
+            }
+        }
+        _ => return explorer_error(request_id, "invalid_request"),
+    };
+    match result {
+        Ok(result) => serde_json::json!({
+            "type": "explorer_response",
+            "request_id": request_id,
+            "ok": true,
+            "result": result,
+        }),
+        Err(error) => {
+            let stable_error = if error.chain().any(|cause| cause.to_string() == "table_not_found") {
+                "table_not_found"
+            } else if error
+                .chain()
+                .any(|cause| cause.to_string() == "table_not_previewable")
+            {
+                "table_not_previewable"
+            } else {
+                "inspection_failed"
+            };
+            warn!(
+                event = "control_plane_explorer_request_failed",
+                request_id,
+                %error,
+                "read-only cell inspection failed"
+            );
+            explorer_error(request_id, stable_error)
+        }
+    }
+}
+
+fn explorer_error(request_id: &str, error: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "explorer_response",
+        "request_id": request_id,
+        "ok": false,
+        "error": error,
+    })
+}
+
+fn valid_explorer_cell_id(cell: &str) -> bool {
+    !cell.is_empty()
+        && cell.len() <= MAX_PRESENCE_CELL_ID_BYTES
+        && !cell.contains('/')
+        && !cell.contains('\\')
+        && !cell.contains('?')
+        && !cell.contains('#')
+        && !cell.contains("..")
+        && cell.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+async fn list_durable_cells(
+    s3: &S3Client,
+    bucket: &str,
+    cursor: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    let mut request = s3
+        .list_objects_v2()
+        .bucket(bucket)
+        .prefix("cells/")
+        .delimiter("/")
+        .max_keys(MAX_EXPLORER_CELL_PAGE);
+    if let Some(cursor) = cursor {
+        request = request.continuation_token(cursor);
+    }
+    let page = request.send().await?;
+    let cells = page
+        .common_prefixes()
+        .iter()
+        .filter_map(|prefix| prefix.prefix())
+        .filter_map(|prefix| {
+            prefix
+                .strip_prefix("cells/")
+                .and_then(|cell| cell.strip_suffix('/'))
+        })
+        .filter(|cell| valid_explorer_cell_id(cell))
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    Ok(serde_json::json!({
+        "cells": cells,
+        "next_cursor": page.next_continuation_token(),
+    }))
+}
+
+fn inspect_snapshot(
+    snapshot: crate::replication::RestoredSnapshot,
+    cell: &str,
+    selected_table: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    let connection = Connection::open_with_flags(
+        snapshot.path(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let mut schema = connection.prepare(
+        "SELECT name, type, sql
+           FROM sqlite_schema
+          WHERE type IN ('table', 'view')
+            AND name NOT LIKE 'sqlite_%'
+          ORDER BY name
+          LIMIT ?1",
+    )?;
+    let mut rows = schema.query([i64::try_from(MAX_EXPLORER_TABLES + 1)?])?;
+    let mut tables = Vec::new();
+    let mut schema_bytes = 0_usize;
+    let mut tables_truncated = false;
+    while let Some(row) = rows.next()? {
+        if tables.len() >= MAX_EXPLORER_TABLES {
+            tables_truncated = true;
+            break;
+        }
+        let name: String = row.get(0)?;
+        let kind: String = row.get(1)?;
+        let sql: Option<String> = row.get(2)?;
+        let entry = serde_json::json!({
+            "name": name,
+            "kind": kind,
+            "sql": sql.map(|sql| truncate_utf8(&sql, 4 * 1024).0),
+        });
+        let entry_bytes = serde_json::to_vec(&entry)?.len();
+        if schema_bytes + entry_bytes > MAX_EXPLORER_RESPONSE_BYTES / 2 {
+            tables_truncated = true;
+            break;
+        }
+        schema_bytes += entry_bytes;
+        tables.push(entry);
+    }
+    drop(rows);
+    drop(schema);
+    let preview = match selected_table {
+        Some(table) => Some(preview_table(&connection, table)?),
+        None => None,
+    };
+    Ok(serde_json::json!({
+        "cell_id": cell,
+        "epoch": snapshot.epoch,
+        "tables": tables,
+        "tables_truncated": tables_truncated,
+        "preview": preview,
+    }))
+}
+
+fn preview_table(connection: &Connection, table: &str) -> anyhow::Result<serde_json::Value> {
+    let kind = connection
+        .query_row(
+            "SELECT type FROM sqlite_schema WHERE name = ?1 AND type IN ('table', 'view')",
+            [table],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .context("table_not_found")?;
+    if kind != "table" {
+        anyhow::bail!("table_not_previewable");
+    }
+    let quoted = table.replace('"', "\"\"");
+    let mut statement = connection.prepare(&format!(
+        "SELECT * FROM \"{quoted}\" LIMIT {}",
+        MAX_EXPLORER_ROWS + 1,
+    ))?;
+    let columns = statement
+        .column_names()
+        .iter()
+        .take(MAX_EXPLORER_COLUMNS)
+        .map(|name| truncate_utf8(name, 200).0)
+        .collect::<Vec<_>>();
+    let column_count = columns.len();
+    let all_column_count = statement.column_count();
+    let mut query = statement.query([])?;
+    let mut rows = Vec::new();
+    let mut response_bytes = 0_usize;
+    let mut truncated = all_column_count > MAX_EXPLORER_COLUMNS;
+    while let Some(row) = query.next()? {
+        if rows.len() >= MAX_EXPLORER_ROWS {
+            truncated = true;
+            break;
+        }
+        let mut values = Vec::with_capacity(column_count);
+        for index in 0..column_count {
+            values.push(explorer_value(row.get_ref(index)?));
+        }
+        let row_bytes = serde_json::to_vec(&values)?.len();
+        if response_bytes + row_bytes > MAX_EXPLORER_RESPONSE_BYTES / 2 {
+            truncated = true;
+            break;
+        }
+        response_bytes += row_bytes;
+        rows.push(values);
+    }
+    Ok(serde_json::json!({
+        "table": table,
+        "columns": columns,
+        "rows": rows,
+        "truncated": truncated,
+    }))
+}
+
+fn explorer_value(value: ValueRef<'_>) -> serde_json::Value {
+    match value {
+        ValueRef::Null => serde_json::json!({ "type": "null", "value": null }),
+        ValueRef::Integer(value) => {
+            serde_json::json!({ "type": "integer", "value": value.to_string() })
+        }
+        ValueRef::Real(value) => {
+            serde_json::json!({ "type": "real", "value": value.to_string() })
+        }
+        ValueRef::Text(value) => {
+            let text = String::from_utf8_lossy(value);
+            let (text, truncated) = truncate_utf8(&text, MAX_EXPLORER_VALUE_BYTES);
+            serde_json::json!({
+                "type": "text",
+                "value": text,
+                "bytes": value.len(),
+                "truncated": truncated,
+            })
+        }
+        ValueRef::Blob(value) => {
+            let shown = &value[..value.len().min(MAX_EXPLORER_VALUE_BYTES)];
+            serde_json::json!({
+                "type": "blob",
+                "value": hex(shown),
+                "bytes": value.len(),
+                "truncated": shown.len() < value.len(),
+            })
+        }
+    }
+}
+
+fn truncate_utf8(value: &str, max_bytes: usize) -> (String, bool) {
+    if value.len() <= max_bytes {
+        return (value.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    (value[..end].to_string(), true)
+}
+
+fn hex(value: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(value.len() * 2);
+    for byte in value {
+        encoded.push(DIGITS[(byte >> 4) as usize] as char);
+        encoded.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    encoded
 }
 
 fn presence_request(
@@ -960,7 +1314,7 @@ fn presence_request(
     );
     request.headers_mut().insert(
         HeaderName::from_static("x-cells-capabilities"),
-        HeaderValue::from_static("assets-v1"),
+        HeaderValue::from_static("assets-v1,sqlite-explorer-v1"),
     );
     request.headers_mut().insert(
         HeaderName::from_static("x-cells-hostname"),
@@ -2242,7 +2596,10 @@ mod tests {
             "Bearer presence-control-token"
         );
         assert!(request.headers().contains_key("x-cells-version"));
-        assert_eq!(request.headers()["x-cells-capabilities"], "assets-v1");
+        assert_eq!(
+            request.headers()["x-cells-capabilities"],
+            "assets-v1,sqlite-explorer-v1"
+        );
         assert_eq!(request.headers()["x-cells-hostname"], "host-one");
         assert_eq!(request.headers()["x-cells-os"], std::env::consts::OS);
         assert_eq!(request.headers()["x-cells-arch"], std::env::consts::ARCH);

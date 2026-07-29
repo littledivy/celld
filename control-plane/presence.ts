@@ -8,6 +8,7 @@ export interface NodeSession {
   advertise: string;
   listen: string;
   version: string;
+  capabilities?: string[];
   hostname?: string | null;
   os?: string | null;
   arch?: string | null;
@@ -80,6 +81,11 @@ export interface LeaseShadowComparison {
 }
 
 interface PresenceMessage {
+  type?: unknown;
+  request_id?: unknown;
+  ok?: unknown;
+  result?: unknown;
+  error?: unknown;
   serving?: unknown;
   owned_cells?: unknown;
   cells?: unknown;
@@ -107,9 +113,26 @@ interface PresenceMessage {
   };
 }
 
+type ExplorerOperation = "list_cells" | "inspect_cell";
+
+interface ExplorerRequest {
+  operation?: ExplorerOperation;
+  cursor?: string | null;
+  cell_id?: string;
+  table?: string | null;
+}
+
+interface ExplorerResponse {
+  ok: boolean;
+  result?: unknown;
+  error?: string;
+}
+
 const LEASE_SAMPLE_WINDOW_MS = 5 * 60 * 1000;
 const MAX_ACTIVITY_EVENTS = 100;
 const MAX_PRESENCE_MESSAGE_BYTES = 16 * 1024;
+const MAX_EXPLORER_MESSAGE_BYTES = 128 * 1024;
+const EXPLORER_TIMEOUT_MS = 12_000;
 const MAX_ACTIVE_CELLS = 50;
 const MAX_ACTIVE_CELL_ID_LENGTH = 200;
 const EMPTY_ACTIVITY: ActivityCounters = {
@@ -120,9 +143,50 @@ const EMPTY_ACTIVITY: ActivityCounters = {
   advancedEpochs: 0,
 };
 
+function validExplorerRequest(request: ExplorerRequest): boolean {
+  if (request.operation === "list_cells") {
+    return (request.cursor === undefined || request.cursor === null ||
+      (typeof request.cursor === "string" && request.cursor.length <= 2_048)) &&
+      request.cell_id === undefined &&
+      request.table === undefined;
+  }
+  if (request.operation === "inspect_cell") {
+    return typeof request.cell_id === "string" &&
+      request.cell_id.length > 0 &&
+      request.cell_id.length <= MAX_ACTIVE_CELL_ID_LENGTH &&
+      (request.table === undefined || request.table === null ||
+        (typeof request.table === "string" && request.table.length <= 200)) &&
+      request.cursor === undefined;
+  }
+  return false;
+}
+
+function explorerErrorStatus(error: string | undefined): number {
+  if (error === "cell_not_found" || error === "snapshot_not_found" || error === "table_not_found") {
+    return 404;
+  }
+  if (error === "invalid_request") return 400;
+  if (
+    error === "no_connected_node" ||
+    error === "no_compatible_node" ||
+    error === "node_transport_unavailable" ||
+    error === "inspection_timed_out" ||
+    error?.includes("disconnected") ||
+    error?.includes("transport")
+  ) {
+    return 503;
+  }
+  return 502;
+}
+
 export class FleetPresence {
   private lastPersistedWindowStart: number | null = null;
   private readonly activity: ActivityEvent[] = [];
+  private readonly explorerRequests = new Map<string, {
+    socket: WebSocket;
+    resolve: (response: ExplorerResponse) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
 
   constructor(
     private readonly state: DurableObjectState,
@@ -143,6 +207,9 @@ export class FleetPresence {
       this.broadcast(body || JSON.stringify({ type: "deployment" }));
       return Response.json({ ok: true });
     }
+    if (request.method === "POST" && url.pathname === "/explorer") {
+      return await this.explorer(request);
+    }
     if (
       request.method !== "GET" ||
       url.pathname !== "/connect" ||
@@ -161,7 +228,7 @@ export class FleetPresence {
   }
 
   async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    if (typeof message !== "string" || message.length > MAX_PRESENCE_MESSAGE_BYTES) return;
+    if (typeof message !== "string" || message.length > MAX_EXPLORER_MESSAGE_BYTES) return;
     const current = socket.deserializeAttachment() as NodeSession | null;
     if (!current) return;
     let update: PresenceMessage;
@@ -170,6 +237,11 @@ export class FleetPresence {
     } catch {
       return;
     }
+    if (update.type === "explorer_response") {
+      this.resolveExplorer(socket, update);
+      return;
+    }
+    if (message.length > MAX_PRESENCE_MESSAGE_BYTES) return;
     const serving = typeof update.serving === "boolean" ? update.serving : current.serving;
     const ownedCells = boundedCounter(update.owned_cells, current.ownedCells, 1_000_000);
     const cells = update.cells === undefined
@@ -246,6 +318,7 @@ export class FleetPresence {
   }
 
   async webSocketClose(socket: WebSocket): Promise<void> {
+    this.rejectExplorerRequests(socket, "celld disconnected during inspection");
     const node = socket.deserializeAttachment() as NodeSession | null;
     await this.persistLeaseSamples(node ? [node] : []);
     if (node) this.recordActivity(node, "disconnect", 1);
@@ -254,6 +327,7 @@ export class FleetPresence {
   }
 
   async webSocketError(socket: WebSocket): Promise<void> {
+    this.rejectExplorerRequests(socket, "celld transport failed during inspection");
     const node = socket.deserializeAttachment() as NodeSession | null;
     await this.persistLeaseSamples(node ? [node] : []);
     if (node) this.recordActivity(node, "disconnect", 1);
@@ -293,6 +367,87 @@ export class FleetPresence {
         // A close/error callback removes stale sockets. Presence is advisory;
         // one broken dashboard update must not affect another node.
       }
+    }
+  }
+
+  private async explorer(request: Request): Promise<Response> {
+    let body: ExplorerRequest;
+    try {
+      body = await request.json() as ExplorerRequest;
+    } catch {
+      return Response.json({ error: "invalid_request" }, { status: 400 });
+    }
+    if (!validExplorerRequest(body)) {
+      return Response.json({ error: "invalid_request" }, { status: 400 });
+    }
+    const selected = this.state.getWebSockets()
+      .map((socket) => ({
+        socket,
+        node: socket.deserializeAttachment() as NodeSession | null,
+      }))
+      .filter((candidate): candidate is { socket: WebSocket; node: NodeSession } =>
+        candidate.node !== null && candidate.node.serving &&
+        candidate.node.capabilities?.includes("sqlite-explorer-v1") === true
+      )
+      .sort((left, right) => right.node.updatedAt - left.node.updatedAt)[0];
+    if (!selected) {
+      return Response.json({ error: "no_compatible_node" }, { status: 503 });
+    }
+    const requestId = crypto.randomUUID();
+    const response = new Promise<ExplorerResponse>((resolve) => {
+      const timer = setTimeout(() => {
+        this.explorerRequests.delete(requestId);
+        resolve({ ok: false, error: "inspection_timed_out" });
+      }, EXPLORER_TIMEOUT_MS);
+      this.explorerRequests.set(requestId, {
+        socket: selected.socket,
+        resolve,
+        timer,
+      });
+    });
+    try {
+      selected.socket.send(JSON.stringify({
+        type: "explorer_request",
+        request_id: requestId,
+        ...body,
+      }));
+    } catch {
+      const pending = this.explorerRequests.get(requestId);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.explorerRequests.delete(requestId);
+      }
+      return Response.json({ error: "node_transport_unavailable" }, { status: 503 });
+    }
+    const result = await response;
+    return Response.json(
+      result,
+      result.ok ? { status: 200 } : { status: explorerErrorStatus(result.error) },
+    );
+  }
+
+  private resolveExplorer(socket: WebSocket, message: PresenceMessage): void {
+    if (typeof message.request_id !== "string") return;
+    const pending = this.explorerRequests.get(message.request_id);
+    if (!pending || pending.socket !== socket) return;
+    clearTimeout(pending.timer);
+    this.explorerRequests.delete(message.request_id);
+    if (message.ok === true) {
+      pending.resolve({ ok: true, result: message.result });
+      return;
+    }
+    pending.resolve({
+      ok: false,
+      error: typeof message.error === "string" ? message.error.slice(0, 200) : "inspection_failed",
+    });
+  }
+
+  private rejectExplorerRequests(socket: WebSocket, error: string): void {
+    for (const [requestId, pending] of this.explorerRequests) {
+      if (pending.socket !== socket) continue;
+      clearTimeout(pending.timer);
+      this.explorerRequests.delete(requestId);
+      pending.resolve({ ok: false, error });
     }
   }
 
@@ -397,6 +552,7 @@ function decodeNode(headers: Headers): NodeSession {
     advertise,
     listen,
     version,
+    capabilities: decodeCapabilities(headers.get("X-Cells-Capabilities")),
     hostname: optionalBoundedString(headers.get("X-Cells-Hostname"), 100),
     os: optionalBoundedString(headers.get("X-Cells-OS"), 40),
     arch: optionalBoundedString(headers.get("X-Cells-Arch"), 40),
@@ -415,6 +571,17 @@ function decodeNode(headers: Headers): NodeSession {
     leaseShadow: null,
     activity: { ...EMPTY_ACTIVITY },
   };
+}
+
+function decodeCapabilities(value: string | null): string[] {
+  if (!value) return [];
+  return [
+    ...new Set(
+      value.split(",")
+        .map((capability) => capability.trim())
+        .filter((capability) => /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(capability)),
+    ),
+  ].sort().slice(0, 20);
 }
 
 export function decodeActiveCells(value: unknown): ActiveCell[] {

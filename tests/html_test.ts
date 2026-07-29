@@ -7,6 +7,7 @@ import {
   consolePage,
   consoleView,
   docsPage,
+  durableCellSummaries,
   managedStorageExportPage,
 } from "../control-plane/html.ts";
 import type { CellSummary } from "../control-plane/html.ts";
@@ -310,14 +311,77 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
   assert.match(cellsView, /room:general/);
   assert.match(cellsView, /on 127\.0\.0\.1:8080/);
   assert.match(cellsView, /room:archived/);
-  assert.match(cellsView, /no owner; wakes on next request/);
+  assert.match(cellsView, /replicated in the fleet bucket; wakes on next request/);
   assert.match(cellsView, /epoch 9/);
+
+  const durableCells = durableCellSummaries(fleet.nodes, [
+    "room:archived",
+    "room:general",
+  ]);
+  assert.deepEqual(durableCells.map(({ id, state, epoch }) => ({ id, state, epoch })), [
+    { id: "room:archived", state: "hibernated", epoch: null },
+    { id: "room:general", state: "active", epoch: 4 },
+  ]);
+  const explorerPage = consolePage(
+    user,
+    fleet,
+    "deploy-token",
+    false,
+    "cells",
+    durableCells,
+    2,
+    {
+      page: {
+        cells: ["room:archived", "room:general"],
+        cursor: null,
+        nextCursor: "opaque+/cursor",
+      },
+      inspection: {
+        cellId: "room:archived",
+        epoch: 9,
+        tables: [{
+          name: "messages",
+          kind: "table",
+          sql: "CREATE TABLE messages (body TEXT)",
+        }],
+        tablesTruncated: false,
+        preview: {
+          table: "messages",
+          columns: ["body"],
+          rows: [[{
+            type: "text",
+            value: "<script>alert(1)</script>",
+            bytes: 25,
+          }]],
+          truncated: true,
+        },
+      },
+      selectedCell: "room:archived",
+      selectedTable: "messages",
+      inventoryError: null,
+      inspectionError: null,
+    },
+  );
+  assert.match(explorerPage, /room%3Aarchived/);
+  assert.match(explorerPage, /Read-only replicated snapshot · epoch 9/);
+  assert.match(explorerPage, /CREATE TABLE messages/);
+  assert.match(explorerPage, /messages<\/code> preview/);
+  assert.match(explorerPage, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.doesNotMatch(explorerPage, /<script>alert/);
+  assert.match(explorerPage, /cursor=opaque%2B%2Fcursor/);
+
+  fleet.nodes[0].cellsTruncated = true;
+  assert.equal(
+    durableCellSummaries(fleet.nodes, ["room:archived"])[0].state,
+    "unknown",
+  );
+  fleet.nodes[0].cellsTruncated = false;
 
   // A current node distinguishes a genuinely empty live selection from an
   // older build that cannot provide identities.
   const emptyCells = consolePage(user, fleet, "deploy-token", false, "cells");
   assert.match(emptyCells, /No active cells reported by the selected node/);
-  assert.match(emptyCells, /Hibernated\s+cells and database details remain available/);
+  assert.match(emptyCells, /node-filtered view covers resident cells/);
   fleet.nodes[0].cellsAvailable = false;
   const unavailableCells = consolePage(user, fleet, "deploy-token", false, "cells");
   assert.match(unavailableCells, /Active cell inventory is unavailable/);

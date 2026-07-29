@@ -5283,3 +5283,15 @@
   filtered from those live records, distinguishes old clients from a genuinely
   empty node, and remains explicit that hibernated inventory and database
   details still require the bucket export.
+- 2026-07-28 (SQLite exploration now includes hibernated cells) The global
+  Cells view inventories durable identities from the fleet bucket through an
+  authenticated, compatible celld connection, then overlays live presence
+  without claiming that a truncated node inventory proves hibernation. Opening
+  a cell restores its latest completed LTX epoch to a private temporary
+  directory and opens SQLite read-only; the control panel exposes bounded
+  schema and table previews and labels the result a replicated snapshot.
+  Exploration never activates application code, acquires ownership, writes to
+  the fleet bucket, or persists customer rows or bucket credentials in CMCP.
+  Capability negotiation keeps older runtimes honest, and a real-process test
+  proves list and inspection after the cell has hibernated while ownership
+  remains empty.

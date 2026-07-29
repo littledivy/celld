@@ -36,6 +36,24 @@ pub struct NodeRepl {
     _runtime_lock: File,
 }
 
+pub struct RestoredSnapshot {
+    pub epoch: u64,
+    path: PathBuf,
+    directory: PathBuf,
+}
+
+impl RestoredSnapshot {
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for RestoredSnapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
 struct LocalRecovery {
     epoch: u64,
     path: PathBuf,
@@ -140,6 +158,53 @@ async fn highest_nonempty_epoch(
         }
     }
     Ok(best)
+}
+
+/// Restore the latest completed bucket replica for read-only operator
+/// inspection. This does not claim ownership, create a new epoch, place the
+/// database under the watched replication tree, or activate Worker code.
+pub async fn restore_snapshot(
+    c: &Client,
+    litestream: &str,
+    bucket: &str,
+    cell: &str,
+    endpoint: Option<&str>,
+    region: &str,
+    credentials: Option<&StorageCredentials>,
+) -> anyhow::Result<Option<RestoredSnapshot>> {
+    let Some(epoch) = highest_nonempty_epoch(c, bucket, cell).await? else {
+        return Ok(None);
+    };
+    let directory = std::env::temp_dir().join(format!(
+        "celld-inspect-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>(),
+    ));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&directory)?;
+    let path = directory.join("snapshot.sqlite");
+    let url = restore_url(bucket, cell, epoch, endpoint, region);
+    let mut command = Command::new(litestream);
+    command
+        .args(["restore", "-o"])
+        .arg(&path)
+        .arg(&url)
+        .env("AWS_REGION", region);
+    apply_credentials(&mut command, credentials);
+    let snapshot = RestoredSnapshot { epoch, path, directory };
+    let output = command.output()?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "restore replicated snapshot failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim(),
+        );
+    }
+    Ok(Some(snapshot))
 }
 
 impl NodeRepl {

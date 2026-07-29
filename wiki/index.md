@@ -158,6 +158,9 @@ historical records, never edited — with their executable harnesses in
   for Wrangler `assets.directory`: versioned content-addressed blobs, lazy
   per-node caching, CMCP upload sessions, and the same standalone bucket
   format.
+- [designs/sqlite-explorer](designs/sqlite-explorer.md) — read-only durable
+  cell inventory, schema inspection, and bounded table previews from bucket
+  replicas without waking application code.
 
 ## Verification
 

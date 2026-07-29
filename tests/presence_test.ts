@@ -84,6 +84,7 @@ function node(overrides: Partial<NodeSession> = {}): NodeSession {
     advertise: "127.0.0.1:8080",
     listen: "127.0.0.1:8080",
     version: "test",
+    capabilities: ["sqlite-explorer-v1"],
     connectedAt: 1,
     updatedAt: 1,
     serving: true,
@@ -290,6 +291,86 @@ Deno.test("presence persists once per window plus a final disconnect sample", as
   await presence.webSocketClose(socket as unknown as WebSocket);
   assert.equal(db.batches.length, 3);
   assert.equal(socket.closed, true);
+});
+
+Deno.test("explorer requests are transient, node-scoped, and correlated", async () => {
+  const db = new FakeDb();
+  const socket = new FakeSocket(node({ updatedAt: 10 }));
+  const state = {
+    getWebSockets: () => [socket as unknown as WebSocket],
+  };
+  const presence = new FleetPresence(
+    state as unknown as DurableObjectState,
+    { DB: db as unknown as D1Database } as Env,
+  );
+
+  const responsePromise = presence.fetch(
+    new Request("https://presence.internal/explorer", {
+      method: "POST",
+      body: JSON.stringify({ operation: "list_cells", cursor: null }),
+    }),
+  );
+  let request: Record<string, unknown> | undefined;
+  for (let attempt = 0; attempt < 10 && !request; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    request = socket.sent
+      .map((message) => JSON.parse(message))
+      .find((message) => message.type === "explorer_request");
+  }
+  assert.ok(request);
+  assert.equal(request.operation, "list_cells");
+  assert.equal(typeof request.request_id, "string");
+
+  await presence.webSocketMessage(
+    socket as unknown as WebSocket,
+    JSON.stringify({
+      type: "explorer_response",
+      request_id: request.request_id,
+      ok: true,
+      result: {
+        cells: ["ChatRoom:one", "ChatRoom:two"],
+        next_cursor: "opaque-cursor",
+      },
+    }),
+  );
+  const response = await responsePromise;
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    ok: true,
+    result: {
+      cells: ["ChatRoom:one", "ChatRoom:two"],
+      next_cursor: "opaque-cursor",
+    },
+  });
+  assert.equal(db.runs.length, 0);
+  assert.equal(db.batches.length, 0);
+
+  const invalid = await presence.fetch(
+    new Request("https://presence.internal/explorer", {
+      method: "POST",
+      body: JSON.stringify({
+        operation: "inspect_cell",
+        cell_id: "ChatRoom:one",
+        table: "x".repeat(201),
+      }),
+    }),
+  );
+  assert.equal(invalid.status, 400);
+});
+
+Deno.test("explorer requires a connected serving node", async () => {
+  const presence = new FleetPresence(
+    { getWebSockets: () => [] } as unknown as DurableObjectState,
+    { DB: new FakeDb() as unknown as D1Database } as Env,
+  );
+  const response = await presence.fetch(
+    new Request("https://presence.internal/explorer", {
+      method: "POST",
+      body: JSON.stringify({ operation: "list_cells", cursor: null }),
+    }),
+  );
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { error: "no_compatible_node" });
 });
 
 Deno.test("legacy lazy-lease shadow payloads are ignored, not persisted", async () => {

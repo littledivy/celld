@@ -1,5 +1,6 @@
 import { type BrowserClaim, browserClaimPath, type FleetSummary } from "./activation.ts";
 import type { SessionUser } from "./auth.ts";
+import type { CellInspection, CellPreviewValue, DurableCellPage } from "./explorer.ts";
 import type { ManagedStorageExportCredential } from "./storage_export.ts";
 
 export type ConsoleView = "nodes" | "cells" | "deploy" | "system";
@@ -8,15 +9,24 @@ export function consoleView(value: string | null): ConsoleView {
   return value === "cells" || value === "deploy" || value === "system" ? value : "nodes";
 }
 
-/** One durable cell in the fleet. Sourced from the node inventory path. */
+/** One cell from durable bucket inventory, optionally overlaid with live presence. */
 export interface CellSummary {
   id: string;
-  state: "active" | "hibernated";
+  state: "active" | "hibernated" | "unknown";
   nodeSessionId: string | null;
-  epoch: number;
+  epoch: number | null;
   bytes: number | null;
   tables: number | null;
   lastWriteAt: number | null;
+}
+
+export interface CellExplorerView {
+  page: DurableCellPage | null;
+  inspection: CellInspection | null;
+  selectedCell: string | null;
+  selectedTable: string | null;
+  inventoryError: string | null;
+  inspectionError: string | null;
 }
 
 export function activeCellSummaries(
@@ -34,6 +44,36 @@ export function activeCellSummaries(
       lastWriteAt: null,
     }))
   ).filter((cell) => !nodeFilter || cell.nodeSessionId === nodeFilter);
+}
+
+export function durableCellSummaries(
+  nodes: FleetSummary["nodes"],
+  durableIds: string[],
+): CellSummary[] {
+  const active = new Map(
+    nodes.flatMap((node) =>
+      (node.cells ?? []).map((cell) =>
+        [cell.id, {
+          nodeSessionId: node.nodeSessionId,
+          epoch: cell.epoch,
+        }] as const
+      )
+    ),
+  );
+  const exactResidency = nodes.length > 0 &&
+    nodes.every((node) => node.cellsAvailable && !node.cellsTruncated);
+  return durableIds.map((id) => {
+    const resident = active.get(id);
+    return {
+      id,
+      state: resident ? "active" : exactResidency ? "hibernated" : "unknown",
+      nodeSessionId: resident?.nodeSessionId ?? null,
+      epoch: resident?.epoch ?? null,
+      bytes: null,
+      tables: null,
+      lastWriteAt: null,
+    };
+  });
 }
 
 export function docsPage(): string {
@@ -128,6 +168,7 @@ export function consolePage(
   view: ConsoleView = "nodes",
   cells: CellSummary[] = [],
   now = Date.now(),
+  explorer: CellExplorerView | null = null,
 ): string {
   if (!user) {
     return shell(
@@ -143,7 +184,7 @@ export function consolePage(
   }
 
   const content = fleet
-    ? fleetView(fleet, cells, deployToken!, connected, view, now)
+    ? fleetView(fleet, cells, deployToken!, connected, view, now, explorer)
     : onboarding(connected);
   return shell("Managed Control Plane", user, content);
 }
@@ -298,9 +339,10 @@ function fleetView(
   connected: boolean,
   view: ConsoleView,
   now: number,
+  explorer: CellExplorerView | null,
 ): string {
   const body = view === "cells"
-    ? cellsView(fleet, cells)
+    ? cellsView(fleet, cells, explorer)
     : view === "deploy"
     ? deployView(fleet, deployToken)
     : view === "system"
@@ -416,40 +458,158 @@ function nodesView(fleet: FleetSummary, cells: CellSummary[], now: number): stri
 }
 
 /** Cells: every durable object in the fleet, running or hibernated. */
-function cellsView(fleet: FleetSummary, cells: CellSummary[]): string {
+function cellsView(
+  fleet: FleetSummary,
+  cells: CellSummary[],
+  explorer: CellExplorerView | null,
+): string {
   const nodeName = new Map(
     fleet.nodes.map((node) => [node.nodeSessionId, node.advertise] as const),
   );
   const rows = cells.map((cell) => `
     <div class="cell-row">
       <div class="row-head">
-        <strong><code>${escapeHtml(cell.id)}</code></strong>
-        <span class="${cell.state === "active" ? "good" : "dim"}">${cell.state}</span>
+        <strong>${
+    explorer
+      ? `<a href="/control?view=cells&cell=${encodeURIComponent(cell.id)}"><code>${
+        escapeHtml(cell.id)
+      }</code></a>`
+      : `<code>${escapeHtml(cell.id)}</code>`
+  }</strong>
+        <span class="${cell.state === "active" ? "good" : "dim"}">${
+    cell.state === "unknown" ? "residency unknown" : cell.state
+  }</span>
       </div>
       <p>${
     cell.state === "active" && cell.nodeSessionId
       ? `on ${escapeHtml(nodeName.get(cell.nodeSessionId) ?? cell.nodeSessionId)}`
-      : "no owner; wakes on next request"
-  } · epoch ${cell.epoch}${cell.bytes === null ? "" : ` · ${escapeHtml(formatBytes(cell.bytes))}`}${
-    cell.tables === null ? "" : ` · ${cell.tables} table${cell.tables === 1 ? "" : "s"}`
-  }${cell.lastWriteAt === null ? "" : ` · wrote ${escapeHtml(formatDate(cell.lastWriteAt))}`}</p>
+      : cell.state === "hibernated"
+      ? "replicated in the fleet bucket; wakes on next request"
+      : "replicated in the fleet bucket; connected inventory is incomplete"
+  }${cell.epoch === null ? "" : ` · epoch ${cell.epoch}`}${
+    cell.bytes === null ? "" : ` · ${escapeHtml(formatBytes(cell.bytes))}`
+  }${cell.tables === null ? "" : ` · ${cell.tables} table${cell.tables === 1 ? "" : "s"}`}${
+    cell.lastWriteAt === null ? "" : ` · wrote ${escapeHtml(formatDate(cell.lastWriteAt))}`
+  }</p>
     </div>`).join("");
   const inventoryAvailable = fleet.nodes.some((node) => node.cellsAvailable);
   const inventoryTruncated = fleet.nodes.some((node) => node.cellsTruncated);
+  const inspection = explorer?.inspection;
+  const selected = explorer?.selectedCell;
+  const tableLinks = inspection?.tables.map((table) => `
+    <li>
+      ${
+    table.kind === "table"
+      ? `<a href="/control?view=cells&cell=${encodeURIComponent(inspection.cellId)}&table=${
+        encodeURIComponent(table.name)
+      }"><code>${escapeHtml(table.name)}</code></a>`
+      : `<code>${escapeHtml(table.name)}</code>`
+  }
+      <span class="dim">${escapeHtml(table.kind)}</span>
+      ${
+    table.sql
+      ? `<details><summary>schema</summary><pre><code>${
+        escapeHtml(table.sql)
+      }</code></pre></details>`
+      : ""
+  }
+    </li>`).join("") ?? "";
+  const preview = inspection?.preview;
+  const previewRows =
+    preview?.rows.map((row) =>
+      `<tr>${
+        preview.columns.map((_, index) => `<td>${formatPreviewValue(row[index])}</td>`).join("")
+      }</tr>`
+    ).join("") ?? "";
+  const inspector = selected
+    ? `<section class="cell-inspector">
+        <div class="row-head">
+          <h2><code>${escapeHtml(selected)}</code></h2>
+          <a href="/control?view=cells">Close</a>
+        </div>
+        ${
+      explorer?.inspectionError
+        ? `<div class="notice error">Inspection unavailable: ${
+          escapeHtml(explorer.inspectionError)
+        }</div>`
+        : inspection
+        ? `<p class="hint">Read-only replicated snapshot · epoch ${inspection.epoch}. It may trail
+            current writes by the fleet's replication window and does not wake application code.</p>
+           <h3>Schema</h3>
+           ${
+          tableLinks
+            ? `<ul class="schema-list">${tableLinks}</ul>`
+            : `<p class="empty">This database has no application tables or views.</p>`
+        }
+           ${
+          inspection.tablesTruncated
+            ? `<p class="hint">Only the first 100 schema objects are shown.</p>`
+            : ""
+        }
+           ${
+          preview
+            ? `<h3><code>${escapeHtml(preview.table)}</code> preview</h3>
+               <div class="sqlite-preview"><table>
+                 <thead><tr>${
+              preview.columns.map((column) => `<th>${escapeHtml(column)}</th>`).join("")
+            }</tr></thead>
+                 <tbody>${previewRows}</tbody>
+               </table></div>
+               <p class="hint">First ${preview.rows.length} row${
+              preview.rows.length === 1 ? "" : "s"
+            }${preview.truncated ? "; more rows exist" : ""}. Values are bounded for display.</p>`
+            : ""
+        }`
+        : `<p class="empty">Loading the replicated snapshot failed.</p>`
+    }
+      </section>`
+    : "";
+  const nextPage = explorer?.page?.nextCursor
+    ? `<a class="button secondary" href="/control?view=cells&cursor=${
+      encodeURIComponent(explorer.page.nextCursor)
+    }">Next 100 cells</a>`
+    : "";
   return `<section>
     <h2>Cells</h2>
     ${
+    explorer?.inventoryError
+      ? `<div class="notice error">Durable inventory unavailable: ${
+        escapeHtml(explorer.inventoryError)
+      }</div>`
+      : ""
+  }
+    ${
     rows || (
-      inventoryAvailable
+      explorer?.page
+        ? `<p class="empty">No durable cells exist in this fleet.</p>`
+        : inventoryAvailable
         ? `<p class="empty">No active cells reported by the selected node.</p>`
         : `<p class="empty">Active cell inventory is unavailable from the connected celld build.</p>`
     )
   }
-    <p class="hint">This live view covers resident cells reported by connected nodes. Hibernated
-      cells and database details remain available through the bucket export under System.${
-    inventoryTruncated ? " The live inventory is truncated on at least one node." : ""
+    ${nextPage}
+    <p class="hint">${
+    explorer?.page
+      ? "Cell identities come from the fleet bucket; residency is overlaid from connected nodes."
+      : "This node-filtered view covers resident cells reported by the selected node."
+  }${
+    inventoryTruncated
+      ? " At least one node's heartbeat inventory is truncated, so absent cells are not assumed to be hibernated."
+      : ""
   }</p>
+    ${inspector}
   </section>`;
+}
+
+function formatPreviewValue(entry: CellPreviewValue | undefined): string {
+  if (!entry || entry.type === "null") return `<span class="dim">NULL</span>`;
+  if (entry.type === "blob") {
+    return `<code>${escapeHtml(String(entry.value ?? ""))}</code> <span class="dim">(${
+      entry.bytes ?? 0
+    } bytes)</span>`;
+  }
+  const suffix = entry.truncated ? "…" : "";
+  return `<code>${escapeHtml(String(entry.value ?? ""))}${suffix}</code>`;
 }
 
 /** Deploy: the copy-pastable Wrangler command, then history. */
@@ -780,7 +940,7 @@ function shell(title: string, user: SessionUser | null, content: string): string
     .field-row button, .action-row button { margin-top: 5px; }
     .notice { margin: 14px 0; border: 1px solid var(--line); border-left: 2px solid var(--ink);
       border-radius: 0 5px 5px 0; padding: 10px 14px; background: var(--soft); font-size: 14px; }
-    .notice.warning { border-left-color: var(--bad); }
+    .notice.warning, .notice.error { border-left-color: var(--bad); }
     .environment-head { display: flex; justify-content: space-between; align-items: baseline;
       gap: 12px; }
     .badge, .environment-head h2 { margin: 0; }
@@ -800,6 +960,20 @@ function shell(title: string, user: SessionUser | null, content: string): string
     .fleet-nav a:hover { color: var(--ink); text-decoration: underline; }
     .node-row, .cell-row { padding: 12px 0; border-bottom: 1px solid var(--line); }
     .cell-row:first-of-type { border-top: 1px solid var(--line); }
+    .cell-inspector { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--line); }
+    .cell-inspector h2 { margin: 0; font-size: 18px; overflow-wrap: anywhere; }
+    .cell-inspector h3 { margin: 22px 0 8px; font-size: 14px; }
+    .schema-list { margin: 0; padding: 0; list-style: none; }
+    .schema-list li { padding: 9px 0; border-bottom: 1px solid var(--line); }
+    .schema-list details { margin-top: 6px; }
+    .schema-list pre { margin: 6px 0 0; padding: 10px; overflow-x: auto;
+      background: var(--soft); }
+    .sqlite-preview { overflow: auto; border: 1px solid var(--line); }
+    .sqlite-preview table { width: max-content; min-width: 100%; border-collapse: collapse; }
+    .sqlite-preview th, .sqlite-preview td { padding: 8px 10px;
+      border-right: 1px solid var(--line); border-bottom: 1px solid var(--line);
+      text-align: left; white-space: nowrap; }
+    .sqlite-preview th { background: var(--soft); font-size: 12px; }
     .row-head { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
     .row-head strong { font-weight: 600; }
     .node-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 7px; }
