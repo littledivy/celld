@@ -40,6 +40,79 @@ pub struct NodeRec {
     /// Cross-node request protocol spoken by this process.
     #[serde(default)]
     pub peer_protocol: u16,
+    /// Advisory capacity sample, refreshed with the authoritative node lease.
+    /// Routing and fencing never depend on it.
+    #[serde(default)]
+    pub load: NodeLoad,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct NodeLoad {
+    pub sampled_ms: u64,
+    pub resident_cells: usize,
+    pub host_websockets: usize,
+    pub rss_bytes: u64,
+    pub cpu_percent_x100: u64,
+    pub open_fds: u64,
+    pub fd_limit: u64,
+    pub pressured: bool,
+    pub shed_cells: u64,
+}
+
+#[derive(Default)]
+pub struct NodeLoadState {
+    sampled_ms: AtomicU64,
+    resident_cells: AtomicUsize,
+    host_websockets: AtomicUsize,
+    rss_bytes: AtomicU64,
+    cpu_percent_x100: AtomicU64,
+    open_fds: AtomicU64,
+    fd_limit: AtomicU64,
+    pressured: AtomicBool,
+    shed_cells: AtomicU64,
+}
+
+impl NodeLoadState {
+    pub fn update(
+        &self,
+        resident_cells: usize,
+        host_websockets: usize,
+        rss_bytes: u64,
+        cpu_percent_x100: u64,
+        open_fds: u64,
+        fd_limit: u64,
+        pressured: bool,
+    ) {
+        self.sampled_ms.store(now_ms(), Ordering::Relaxed);
+        self.resident_cells
+            .store(resident_cells, Ordering::Relaxed);
+        self.host_websockets
+            .store(host_websockets, Ordering::Relaxed);
+        self.rss_bytes.store(rss_bytes, Ordering::Relaxed);
+        self.cpu_percent_x100
+            .store(cpu_percent_x100, Ordering::Relaxed);
+        self.open_fds.store(open_fds, Ordering::Relaxed);
+        self.fd_limit.store(fd_limit, Ordering::Relaxed);
+        self.pressured.store(pressured, Ordering::Relaxed);
+    }
+
+    pub fn record_shed(&self) {
+        self.shed_cells.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> NodeLoad {
+        NodeLoad {
+            sampled_ms: self.sampled_ms.load(Ordering::Relaxed),
+            resident_cells: self.resident_cells.load(Ordering::Relaxed),
+            host_websockets: self.host_websockets.load(Ordering::Relaxed),
+            rss_bytes: self.rss_bytes.load(Ordering::Relaxed),
+            cpu_percent_x100: self.cpu_percent_x100.load(Ordering::Relaxed),
+            open_fds: self.open_fds.load(Ordering::Relaxed),
+            fd_limit: self.fd_limit.load(Ordering::Relaxed),
+            pressured: self.pressured.load(Ordering::Relaxed),
+            shed_cells: self.shed_cells.load(Ordering::Relaxed),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -65,6 +138,7 @@ pub struct NodeLease {
     addr: String,
     probe_public_key: String,
     ttl_ms: u64,
+    load: Arc<NodeLoadState>,
     etag: String,
     last_ok: Instant,
 }
@@ -97,6 +171,7 @@ pub struct NodeLeaseManager {
     // making the trust boundary visible, this preserves the established
     // offsets of fields touched by the ownership lifecycle.
     shadow_decisions: Mutex<ShadowDecisionBuffer>,
+    load: Arc<NodeLoadState>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +268,7 @@ impl NodeLease {
         addr: &str,
         probe_public_key: &str,
         ttl_ms: u64,
+        load: Arc<NodeLoadState>,
         class_a_writes: &AtomicU64,
         class_b_reads: &AtomicU64,
     ) -> anyhow::Result<NodeLease> {
@@ -203,6 +279,7 @@ impl NodeLease {
             addr: addr.into(),
             probe_public_key: probe_public_key.into(),
             peer_protocol: crate::peer_auth::PROTOCOL_VERSION,
+            load: load.snapshot(),
         };
         let body = || ByteStream::from(serde_json::to_vec(&rec).unwrap());
         // create-if-absent, else overwrite our own (nodes are singletons by id)
@@ -239,6 +316,7 @@ impl NodeLease {
             addr: addr.into(),
             probe_public_key: probe_public_key.into(),
             ttl_ms,
+            load,
             etag,
             last_ok: Instant::now(),
         })
@@ -252,6 +330,7 @@ impl NodeLease {
             addr: self.addr.clone(),
             probe_public_key: self.probe_public_key.clone(),
             peer_protocol: crate::peer_auth::PROTOCOL_VERSION,
+            load: self.load.snapshot(),
         };
         class_a_writes.fetch_add(1, Ordering::Relaxed);
         match self
@@ -318,6 +397,7 @@ impl NodeLeaseManager {
         linger_ms: u64,
         mode: LeaseLifecycleMode,
     ) -> anyhow::Result<Arc<Self>> {
+        let load = Arc::new(NodeLoadState::default());
         let manager = Arc::new(Self {
             c: c.clone(),
             bucket: bucket.to_string(),
@@ -336,6 +416,7 @@ impl NodeLeaseManager {
             class_a_writes: AtomicU64::new(0),
             class_b_reads: AtomicU64::new(0),
             shadow_decisions: Mutex::new(ShadowDecisionBuffer::default()),
+            load,
         });
         if mode != LeaseLifecycleMode::Lazy {
             manager.ensure_lease().await?;
@@ -364,6 +445,10 @@ impl NodeLeaseManager {
         self.release_reference();
     }
 
+    pub fn load_state(&self) -> Arc<NodeLoadState> {
+        self.load.clone()
+    }
+
     async fn ensure_lease(&self) -> anyhow::Result<()> {
         let mut lease = self.lease.lock().await;
         if lease.is_none() {
@@ -375,6 +460,7 @@ impl NodeLeaseManager {
                     &self.addr,
                     &self.probe_public_key,
                     self.ttl_ms,
+                    self.load.clone(),
                     &self.class_a_writes,
                     &self.class_b_reads,
                 )
@@ -685,6 +771,42 @@ pub async fn acquire_cell(
     }
 }
 
+/// Publish a fenced, unowned state for one locally owned cell. The record is
+/// retained so the next owner must advance the epoch; deleting it would reset
+/// the fencing sequence to one.
+pub async fn relinquish_cell(
+    c: &Client,
+    bucket: &str,
+    cell: &str,
+    node: &str,
+    epoch: u64,
+) -> anyhow::Result<bool> {
+    let key = format!("cells/{cell}/own.json");
+    let Some((current, etag)) = read::<Own>(c, bucket, &key).await? else {
+        return Ok(false);
+    };
+    if current.node != node || current.epoch != epoch {
+        return Ok(false);
+    }
+    let released = Own {
+        node: String::new(),
+        epoch,
+    };
+    match c
+        .put_object()
+        .bucket(bucket)
+        .key(&key)
+        .if_match(etag)
+        .body(ByteStream::from(serde_json::to_vec(&released)?))
+        .send()
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err(SdkError::ServiceError(error)) if error.raw().status().as_u16() == 412 => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Resolve the live node currently owning `cell` — the cross-node routing
 /// lookup. `None` if unowned or the owner's lease is stale. Two bucket GETs;
 /// the caller caches so the warm local path stays at zero ops.
@@ -697,6 +819,9 @@ pub async fn resolve_owner(
         Some((o, _)) => o,
         None => return Ok(None),
     };
+    if own.node.is_empty() {
+        return Ok(None);
+    }
     match read::<NodeRec>(c, bucket, &format!("nodes/{}.json", own.node)).await? {
         Some((rec, _)) if rec.expires_ms > now_ms() && !rec.addr.is_empty() => {
             Ok(Some(ResolvedOwner {
@@ -730,6 +855,40 @@ pub async fn diagnostic_node(c: &Client, bucket: &str, node: &str) -> anyhow::Re
         return Err(anyhow::anyhow!("node {node} lease has no advertised address"));
     }
     Ok(record)
+}
+
+/// Enumerate every node-session ID represented in the fleet bucket. Callers
+/// read each record separately so malformed and expired peers remain visible
+/// diagnostic results instead of aborting the whole fleet scan.
+pub async fn diagnostic_node_ids(c: &Client, bucket: &str) -> anyhow::Result<Vec<String>> {
+    let mut nodes = Vec::new();
+    let mut token: Option<String> = None;
+    loop {
+        let mut request = c.list_objects_v2().bucket(bucket).prefix("nodes/");
+        if let Some(token) = &token {
+            request = request.continuation_token(token);
+        }
+        let page = request.send().await?;
+        for object in page.contents() {
+            let Some(node) = object
+                .key()
+                .and_then(|key| key.strip_prefix("nodes/"))
+                .and_then(|key| key.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            if !node.is_empty() {
+                nodes.push(node.to_string());
+            }
+        }
+        match page.next_continuation_token() {
+            Some(next) => token = Some(next.to_string()),
+            None => break,
+        }
+    }
+    nodes.sort();
+    nodes.dedup();
+    Ok(nodes)
 }
 
 /// Node ids whose lease has lapsed or vanished, from one LIST of `nodes/`.

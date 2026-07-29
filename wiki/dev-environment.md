@@ -98,7 +98,9 @@ curls, greps the log. Key ones:
 celld env vars: `S3_ENDPOINT`, `CELLS_BUCKET=cells`,
 `CELLS_CELLS=""` (pure on-demand) or a comma list, `CELLS_WATCH=<dir>`,
 `CELLS_NODE`, `CELLS_TTL_MS`, `CELLS_IDLE_EVICT_S`, `CELLS_WORKERS`,
-`CELLD_ADDR`, `CELLS_ADVERTISE`, `LITESTREAM_BIN=$HOME/bin/litestream`.
+`CELLD_ADDR`, `CELLS_ADVERTISE`, `CELLS_MAX_RESIDENT_CELLS`,
+`CELLS_RESIDENT_LOW_WATER`, `CELLS_MAX_RSS_MB`, `CELLS_MAX_CPU_PERCENT`,
+`LITESTREAM_BIN=$HOME/bin/litestream`.
 
 ## THE CURRENT EXAMPLE — full Dactyl
 

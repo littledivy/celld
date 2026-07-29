@@ -6,12 +6,12 @@ const binary = Deno.args[0];
 const selectedSuite = Deno.args[1] ?? "all";
 if (
   !binary ||
-  !["all", "workerd", "byo", "origins", "explorer", "routing"].includes(
+  !["all", "workerd", "byo", "origins", "explorer", "routing", "capacity"].includes(
     selectedSuite,
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|capacity]",
   );
 }
 
@@ -1254,6 +1254,7 @@ function managedBucket(
   server: Deno.HttpServer;
   requests: RecordedRequest[];
   readText(key: string): string | undefined;
+  writeText(key: string, value: string): void;
   keys(): string[];
   accessKeys(): string[];
   setNodeLeaseWritesAvailable(available: boolean): void;
@@ -1416,6 +1417,9 @@ function managedBucket(
     readText(key: string): string | undefined {
       const object = objects.get(key);
       return object === undefined ? undefined : decoder.decode(object.body);
+    },
+    writeText(key: string, value: string): void {
+      put(key, value);
     },
     keys(): string[] {
       return [...objects.keys()].sort();
@@ -4293,6 +4297,339 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
   }
 }
 
+async function pressureSheddingMovesCellsToSpare(): Promise<void> {
+  const source = `
+    export class TestObject {
+      constructor(state) { this.state = state; }
+      async fetch(request) {
+        if (request.method === "POST") {
+          await this.state.storage.put("value", await request.text());
+        }
+        return new Response(await this.state.storage.get("value") ?? "missing");
+      }
+    }
+    export default {
+      fetch(request, env) {
+        const name = new URL(request.url).searchParams.get("name") ?? "default";
+        return env.OBJECT.getByName(name).fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const loadedRuntime = await Deno.makeTempDir({ prefix: "cells-pressure-loaded-" });
+  const spareRuntime = await Deno.makeTempDir({ prefix: "cells-pressure-spare-" });
+  const portLoaded = availableLoopbackPort();
+  let portSpare = availableLoopbackPort();
+  while (portSpare === portLoaded) portSpare = availableLoopbackPort();
+  const children: Deno.ChildProcess[] = [];
+  const commonEnvironment = {
+    LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
+    CELLS_WORKERS: "1",
+    CELLS_TTL_MS: "3000",
+    CELLS_IDLE_EVICT_S: "3600",
+    CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+    AWS_ACCESS_KEY_ID: "standalone-access",
+    AWS_SECRET_ACCESS_KEY: "standalone-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    RUST_LOG: "error",
+  };
+  const startNode = (
+    port: number,
+    runtime: string,
+    node: string,
+    pressure = false,
+  ) =>
+    new Deno.Command(binary, {
+      args: [
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        `127.0.0.1:${port}`,
+        "--advertise",
+        `127.0.0.1:${port}`,
+      ],
+      env: {
+        ...commonEnvironment,
+        TMPDIR: runtime,
+        CELLS_NODE: node,
+        ...(pressure
+          ? {
+            CELLS_MAX_RESIDENT_CELLS: "4",
+            CELLS_RESIDENT_LOW_WATER: "2",
+          }
+          : {}),
+      },
+      stdout: "null",
+      stderr: "inherit",
+    }).spawn();
+
+  try {
+    const loaded = startNode(
+      portLoaded,
+      loadedRuntime,
+      "pressure-loaded",
+      true,
+    );
+    const spare = startNode(portSpare, spareRuntime, "pressure-spare");
+    children.push(loaded, spare);
+
+    const writeRoom = async (index: number): Promise<void> => {
+      const value = `durable-value-${index}`;
+      const deadline = Date.now() + 20_000;
+      for (;;) {
+        try {
+          const response = await fetch(
+            `http://127.0.0.1:${portLoaded}/?name=room-${index}`,
+            {
+              method: "POST",
+              body: value,
+              signal: AbortSignal.timeout(2_000),
+            },
+          );
+          assert.equal(response.status, 200);
+          assert.equal(await response.text(), value);
+          return;
+        } catch (error) {
+          if (Date.now() >= deadline) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      }
+    };
+    for (let index = 0; index < 4; index++) {
+      await writeRoom(index);
+    }
+
+    const releasedDeadline = Date.now() + 30_000;
+    let released = 0;
+    while (Date.now() < releasedDeadline) {
+      released = bucket.keys()
+        .filter((key) => key.startsWith("cells/") && key.endsWith("/own.json"))
+        .map((key) => JSON.parse(bucket.readText(key) ?? "{}"))
+        .filter((record) => record.node === "").length;
+      if (released >= 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    assert.equal(
+      released,
+      2,
+      "the loaded node must release its LRU cells down to the low watermark",
+    );
+
+    for (let index = 0; index < 4; index++) {
+      const response = await fetch(
+        `http://127.0.0.1:${portSpare}/?name=room-${index}`,
+      );
+      assert.equal(response.status, 200);
+      assert.equal(
+        await response.text(),
+        `durable-value-${index}`,
+        "the spare must restore every released cell without losing state",
+      );
+    }
+    const ownership = bucket.keys()
+      .filter((key) => key.startsWith("cells/") && key.endsWith("/own.json"))
+      .map((key) => JSON.parse(bucket.readText(key) ?? "{}"));
+    assert.equal(
+      ownership.filter((record) => record.node === "pressure-loaded").length,
+      2,
+    );
+    assert.equal(
+      ownership.filter((record) => record.node === "pressure-spare").length,
+      2,
+      "the spare must acquire a meaningful share without ownership edits",
+    );
+    assert.equal(
+      ownership
+        .filter((record) => record.node === "pressure-loaded")
+        .every((record) => record.epoch === 1),
+      true,
+    );
+    assert.equal(
+      ownership
+        .filter((record) => record.node === "pressure-spare")
+        .every((record) => record.epoch === 2),
+      true,
+      "released cells must advance rather than reset their fencing epoch",
+    );
+
+    const diagnosticDeadline = Date.now() + 15_000;
+    let diagnosticOutput = "";
+    for (;;) {
+      const diagnosed = await new Deno.Command(binary, {
+        args: [
+          "diagnose",
+          "--bucket",
+          "s3://managed-test",
+          "--endpoint",
+          origin(bucket.server),
+          "--listen",
+          "127.0.0.1:0",
+        ],
+        env: commonEnvironment,
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      diagnosticOutput = [
+        new TextDecoder().decode(diagnosed.stdout),
+        new TextDecoder().decode(diagnosed.stderr),
+      ].join("\n");
+      if (
+        diagnosed.success &&
+        /ok fleet 2 node lease\(s\) enumerated/.test(diagnosticOutput) &&
+        /shed_cells=2/.test(diagnosticOutput) &&
+        diagnosticOutput.match(/resident_cells=2/g)?.length === 2
+      ) {
+        break;
+      }
+      if (Date.now() >= diagnosticDeadline) {
+        assert.fail(`fleet load did not become diagnosable:\n${diagnosticOutput}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    assert.match(diagnosticOutput, /ok peer pressure-loaded /);
+    assert.match(diagnosticOutput, /ok peer pressure-spare /);
+    assert.match(diagnosticOutput, /resident_cells=2/);
+
+    const publicAdvertise = await new Deno.Command(binary, {
+      args: [
+        "diagnose",
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        "127.0.0.1:0",
+        "--advertise",
+        "8.8.8.8:80",
+      ],
+      env: commonEnvironment,
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    const publicAdvertiseOutput = [
+      new TextDecoder().decode(publicAdvertise.stdout),
+      new TextDecoder().decode(publicAdvertise.stderr),
+    ].join("\n");
+    assert.equal(publicAdvertise.success, false);
+    assert.match(publicAdvertiseOutput, /public IP address/);
+
+    const explicitlyUnsafe = await new Deno.Command(binary, {
+      args: [
+        "diagnose",
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        "127.0.0.1:0",
+        "--advertise",
+        "8.8.8.8:80",
+        "--unsafe-public-advertise",
+      ],
+      env: commonEnvironment,
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(
+      explicitlyUnsafe.success,
+      true,
+      new TextDecoder().decode(explicitlyUnsafe.stderr),
+    );
+
+    bucket.writeText(
+      "nodes/expired-diagnostic.json",
+      JSON.stringify({
+        node: "expired-diagnostic",
+        expires_ms: 1,
+        addr: "127.0.0.1:9",
+        probe_public_key: "00".repeat(32),
+        peer_protocol: 1,
+      }),
+    );
+    bucket.writeText("nodes/malformed-diagnostic.json", "{not-json");
+    bucket.writeText(
+      "nodes/public-diagnostic.json",
+      JSON.stringify({
+        node: "public-diagnostic",
+        expires_ms: Date.now() + 60_000,
+        addr: "8.8.8.8:80",
+        probe_public_key: "00".repeat(32),
+        peer_protocol: 1,
+      }),
+    );
+    bucket.writeText(
+      "nodes/unreachable-diagnostic.json",
+      JSON.stringify({
+        node: "unreachable-diagnostic",
+        expires_ms: Date.now() + 60_000,
+        addr: "127.0.0.1:9",
+        probe_public_key: "00".repeat(32),
+        peer_protocol: 1,
+      }),
+    );
+    bucket.writeText(
+      "nodes/incompatible-diagnostic.json",
+      JSON.stringify({
+        node: "incompatible-diagnostic",
+        expires_ms: Date.now() + 60_000,
+        addr: "127.0.0.1:9",
+        probe_public_key: "00".repeat(32),
+        peer_protocol: 2,
+      }),
+    );
+    const unhealthyFleet = await new Deno.Command(binary, {
+      args: [
+        "diagnose",
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        "127.0.0.1:0",
+      ],
+      env: commonEnvironment,
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    const unhealthyOutput = [
+      new TextDecoder().decode(unhealthyFleet.stdout),
+      new TextDecoder().decode(unhealthyFleet.stderr),
+    ].join("\n");
+    assert.equal(unhealthyFleet.success, false);
+    assert.match(unhealthyOutput, /fail peer expired-diagnostic: .*lease is expired/);
+    assert.match(unhealthyOutput, /fail peer malformed-diagnostic:/);
+    assert.match(
+      unhealthyOutput,
+      /fail peer public-diagnostic: unsafe public advertise address/,
+    );
+    assert.match(
+      unhealthyOutput,
+      /fail peer unreachable-diagnostic at 127\.0\.0\.1:9: .*connect directly/,
+    );
+    assert.match(
+      unhealthyOutput,
+      /fail peer incompatible-diagnostic at 127\.0\.0\.1:9: .*incompatible peer protocol 2/,
+    );
+    assert.match(unhealthyOutput, /ok peer pressure-loaded /);
+    assert.match(unhealthyOutput, /ok peer pressure-spare /);
+    assert.match(unhealthyOutput, /fleet diagnostics failed for 5 peer\(s\)/);
+  } finally {
+    await stop(children, [bucket.server], [loadedRuntime, spareRuntime]);
+  }
+}
+
 async function lazyShadowOnlyObservesRelease(): Promise<void> {
   const responseBody = `lazy-shadow-${crypto.randomUUID()}`;
   const source = `
@@ -5330,7 +5667,9 @@ async function shadowWakeEntriesMirrorCommittedAlarms(): Promise<void> {
   }
 }
 
-if (selectedSuite === "routing") {
+if (selectedSuite === "capacity") {
+  await pressureSheddingMovesCellsToSpare();
+} else if (selectedSuite === "routing") {
   await liveOwnerRoutingDoesNotCauseTakeover();
 } else if (selectedSuite === "explorer") {
   await sqliteExplorerReadsHibernatedReplica();
@@ -5355,7 +5694,8 @@ if (selectedSuite === "routing") {
 if (
   selectedSuite !== "byo" &&
   selectedSuite !== "explorer" &&
-  selectedSuite !== "routing"
+  selectedSuite !== "routing" &&
+  selectedSuite !== "capacity"
 ) {
   await workerdCompatibilityRunsAcrossRuntimeModes("managed_r2");
   await workerdCompatibilityRunsAcrossRuntimeModes("byo");
@@ -5367,6 +5707,7 @@ if (selectedSuite === "all") {
   await warmManagedRestartUsesSavedEnrollment();
   await twoBareManagedNodesProxyAndFailOver();
   await liveOwnerRoutingDoesNotCauseTakeover();
+  await pressureSheddingMovesCellsToSpare();
   await sqliteExplorerReadsHibernatedReplica();
   await lazyShadowOnlyObservesRelease();
   await lazyIdleNodeStopsAuthoritativeLeaseWrites();

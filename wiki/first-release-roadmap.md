@@ -22,7 +22,7 @@ operability, and the cost model published on the website.
 - [x] Make the public CLI and artifact standalone-first.
 - [x] Authenticate and version all peer traffic.
 - [x] Bound stale routing and complete cross-node WebSockets.
-- [ ] Add fleet-wide diagnostics, load publication, and pressure shedding.
+- [x] Add fleet-wide diagnostics, load publication, and pressure shedding.
 - [ ] Fill four exe.dev nodes and a spare against a dedicated R2 bucket.
 - [ ] Build the durable chatroom and seeded WebSocket client swarm.
 - [ ] Run and publish the 10,000-room cost, capacity, and failure report.
@@ -139,6 +139,15 @@ the advertised address directly, and distinguish:
 - malformed or unsafe advertise address; and
 - protocol-incompatible.
 
+Completed 2026-07-29. With no `--peer` filter, `celld diagnose` enumerates all
+node leases and continues after individual failures. It validates lease
+identity, expiry, advertise syntax and public-IP safety, protocol version,
+authenticated direct reachability, and signed probe identity. The report also
+shows each node's lease-published resident cells, host WebSockets, RSS, CPU,
+file descriptors, pressure state, cumulative sheds, and sample age. Literal
+public peer IPs fail at startup and in diagnostics unless the operator passes
+`--unsafe-public-advertise`; hostnames remain valid for private overlay DNS.
+
 The release run uses hostnames on an encrypted private overlay, proving both DNS
 advertise and a topology that does not rely on public peer ports.
 
@@ -210,12 +219,22 @@ promoted.
 
 ### Capacity, not just failover
 
-Ownership follows first demand and is sticky today. That supports a two-node
-availability story but not “add a node to scale.” Before v0.0.1, each node
-publishes coarse load with its existing node lease and may release
-least-recently-used cells under resident-cell, memory, or CPU pressure. It does
-not choose a destination. The next request reacquires through the bucket, so
-authority stays decentralized.
+Completed locally 2026-07-29. Each node publishes coarse load with its existing
+node lease and may release least-recently-used inactive cells under configured
+resident-cell pressure or, on Linux, RSS/CPU pressure. It does not choose a
+destination. A release is an ownership CAS to an unowned record that retains
+the fencing epoch; only after the replica is durable and the cell is closed may
+the next request reacquire it through the bucket at epoch + 1. Active events,
+regular WebSockets, and host-held hibernatable WebSockets pin their cells. A
+pressured node refuses to reacquire unowned cells until its low watermark is
+reached, so authority and placement remain decentralized.
+
+The two-node black-box gate loads four durable cells onto a node configured
+with high/low watermarks of four/two, observes exactly two fenced releases,
+routes all four through a spare, and proves a two/two ownership split with
+preserved values and epoch advancement. The fleet-wide diagnostic verifies the
+same resident counts and cumulative shed count from node leases. The real 4+1
+burn-in below still determines and preregisters production watermarks.
 
 The release test starts a spare beside loaded nodes. Under pressure, the spare
 must acquire a meaningful share of active cells and reduce pressure on the

@@ -544,8 +544,229 @@ struct Ctx {
     owned_cells: Arc<AtomicUsize>,
     owned_cell_inventory: Arc<Mutex<HashMap<String, u64>>>,
     lease_manager: Arc<ownership::NodeLeaseManager>,
+    node_load: Arc<ownership::NodeLoadState>,
+    pressure: AtomicBool,
+    pressure_config: PressureConfig,
     lazy_leases: bool,
     websocket_counts: Mutex<HashMap<String, usize>>,
+}
+
+#[derive(Clone, Copy)]
+struct PressureConfig {
+    resident_high: Option<usize>,
+    resident_low: usize,
+    rss_high_bytes: Option<u64>,
+    cpu_high_x100: Option<u64>,
+}
+
+impl PressureConfig {
+    fn from_environment() -> anyhow::Result<Self> {
+        let resident_high = parse_positive_environment::<usize>(
+            "CELLS_MAX_RESIDENT_CELLS",
+        )?;
+        let resident_low = match (
+            resident_high,
+            parse_positive_environment::<usize>("CELLS_RESIDENT_LOW_WATER")?,
+        ) {
+            (Some(high), Some(low)) if low < high => low,
+            (Some(high), Some(low)) => anyhow::bail!(
+                "CELLS_RESIDENT_LOW_WATER ({low}) must be below \
+                 CELLS_MAX_RESIDENT_CELLS ({high})"
+            ),
+            (Some(high), None) => high.saturating_mul(4) / 5,
+            (None, Some(_)) => anyhow::bail!(
+                "CELLS_RESIDENT_LOW_WATER requires CELLS_MAX_RESIDENT_CELLS"
+            ),
+            (None, None) => 0,
+        };
+        let rss_high_bytes = parse_positive_environment::<u64>("CELLS_MAX_RSS_MB")?
+            .map(|megabytes| megabytes.saturating_mul(1024 * 1024));
+        let cpu_high_x100 = parse_positive_environment::<u64>("CELLS_MAX_CPU_PERCENT")?
+            .map(|percent| percent.saturating_mul(100));
+        Ok(Self {
+            resident_high,
+            resident_low,
+            rss_high_bytes,
+            cpu_high_x100,
+        })
+    }
+
+    fn trigger(
+        self,
+        resident_cells: usize,
+        rss_bytes: u64,
+        cpu_percent_x100: u64,
+    ) -> Option<&'static str> {
+        if self
+            .resident_high
+            .is_some_and(|high| resident_cells >= high)
+        {
+            return Some("resident_cells");
+        }
+        if self
+            .rss_high_bytes
+            .is_some_and(|high| rss_bytes >= high)
+        {
+            return Some("rss");
+        }
+        if self
+            .cpu_high_x100
+            .is_some_and(|high| cpu_percent_x100 >= high)
+        {
+            return Some("cpu");
+        }
+        None
+    }
+
+    fn relieved(
+        self,
+        resident_cells: usize,
+        rss_bytes: u64,
+        cpu_percent_x100: u64,
+    ) -> bool {
+        let resident_ok = self
+            .resident_high
+            .is_none_or(|_| resident_cells <= self.resident_low);
+        let rss_ok = self
+            .rss_high_bytes
+            .is_none_or(|high| rss_bytes <= high.saturating_mul(4) / 5);
+        let cpu_ok = self
+            .cpu_high_x100
+            .is_none_or(|high| cpu_percent_x100 <= high.saturating_mul(4) / 5);
+        resident_ok && rss_ok && cpu_ok
+    }
+
+    fn release_target(self, resident_cells: usize, reason: &str) -> usize {
+        if reason == "resident_cells" {
+            self.resident_low
+        } else {
+            resident_cells.saturating_sub((resident_cells / 10).max(1))
+        }
+    }
+}
+
+fn parse_positive_environment<T>(name: &str) -> anyhow::Result<Option<T>>
+where
+    T: std::str::FromStr + PartialOrd + Default + std::fmt::Display,
+    T::Err: std::fmt::Display,
+{
+    let Some(value) = std::env::var(name).ok() else {
+        return Ok(None);
+    };
+    let parsed = value
+        .parse::<T>()
+        .map_err(|error| anyhow::anyhow!("{name} must be a positive number: {error}"))?;
+    if parsed <= T::default() {
+        anyhow::bail!("{name} must be greater than zero, not {parsed}");
+    }
+    Ok(Some(parsed))
+}
+
+#[derive(Default)]
+struct ProcessLoadSampler {
+    previous_cpu_ticks: Option<u64>,
+    previous_sample: Option<std::time::Instant>,
+}
+
+impl ProcessLoadSampler {
+    fn sample_cpu_percent_x100(&mut self) -> u64 {
+        let Some(ticks) = process_cpu_ticks() else {
+            return 0;
+        };
+        let now = std::time::Instant::now();
+        let value = match (self.previous_cpu_ticks, self.previous_sample) {
+            (Some(previous_ticks), Some(previous_sample)) => {
+                let elapsed = previous_sample.elapsed().as_secs_f64();
+                let ticks_per_second = clock_ticks_per_second() as f64;
+                if elapsed > 0.0 && ticks_per_second > 0.0 {
+                    (((ticks.saturating_sub(previous_ticks)) as f64
+                        / ticks_per_second
+                        / elapsed)
+                        * 10_000.0) as u64
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        self.previous_cpu_ticks = Some(ticks);
+        self.previous_sample = Some(now);
+        value
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_cpu_ticks() -> Option<u64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let fields = stat.get(stat.rfind(')')? + 2..)?.split_whitespace().collect::<Vec<_>>();
+    Some(fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_cpu_ticks() -> Option<u64> {
+    None
+}
+
+#[cfg(unix)]
+fn clock_ticks_per_second() -> u64 {
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    u64::try_from(ticks).ok().filter(|ticks| *ticks > 0).unwrap_or(100)
+}
+
+#[cfg(not(unix))]
+fn clock_ticks_per_second() -> u64 {
+    100
+}
+
+#[cfg(target_os = "linux")]
+fn resident_memory_bytes() -> u64 {
+    std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|stat| stat.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .map(|pages| pages.saturating_mul(page_size()))
+        .unwrap_or(0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resident_memory_bytes() -> u64 {
+    0
+}
+
+#[cfg(target_os = "linux")]
+fn page_size() -> u64 {
+    let bytes = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    u64::try_from(bytes).ok().filter(|bytes| *bytes > 0).unwrap_or(4096)
+}
+
+#[cfg(target_os = "linux")]
+fn open_file_descriptors() -> u64 {
+    std::fs::read_dir("/proc/self/fd")
+        .ok()
+        .map(|entries| entries.count() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_file_descriptors() -> u64 {
+    0
+}
+
+#[cfg(unix)]
+fn file_descriptor_limit() -> u64 {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+        limit.rlim_cur
+    } else {
+        0
+    }
+}
+
+#[cfg(not(unix))]
+fn file_descriptor_limit() -> u64 {
+    0
 }
 
 #[derive(Clone)]
@@ -1110,6 +1331,16 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
             return remote_route(owner);
         }
     }
+    if cx.pressure.load(Ordering::Acquire)
+        || cx
+            .pressure_config
+            .resident_high
+            .is_some_and(|high| cx.owned_cells.load(Ordering::Relaxed) >= high)
+    {
+        anyhow::bail!(
+            "node is at capacity; retry this unowned cell through another fleet node"
+        );
+    }
     // Ours (or unowned): every activation, including a same-node process
     // restart, atomically claims a fresh epoch before creating its db file.
     let lease_permit = cx.lease_manager.begin_activation().await?;
@@ -1623,6 +1854,7 @@ async fn run_diagnostics(
     settings: startup::RuntimeSettings,
     peers: Vec<String>,
 ) -> anyhow::Result<()> {
+    let unsafe_public_advertise = settings.unsafe_public_advertise;
     let bound = startup::bind_listener(&settings).await?;
     println!("ok listen {}", bound.listen);
     println!(
@@ -1664,8 +1896,14 @@ async fn run_diagnostics(
     validate_bucket(&client, &bucket, managed_storage.is_some()).await?;
     println!("ok bucket s3://{bucket}");
 
+    let peers = if peers.is_empty() {
+        let peers = ownership::diagnostic_node_ids(&client, &bucket).await?;
+        println!("ok fleet {} node lease(s) enumerated", peers.len());
+        peers
+    } else {
+        peers
+    };
     if peers.is_empty() {
-        println!("skip peer (pass --peer NODE_ID to run a signed direct probe)");
         return Ok(());
     }
     let http = reqwest::Client::builder()
@@ -1678,10 +1916,68 @@ async fn run_diagnostics(
         peer_auth::load_existing(&client, &bucket).await?,
         "diagnostic",
     )?;
+    let mut failures = 0_usize;
     for peer in peers {
-        let node = ownership::diagnostic_node(&client, &bucket, &peer).await?;
-        peer_probe::probe(&http, &node, &auth).await?;
-        println!("ok peer {} at {} (signed direct probe)", node.node, node.addr);
+        let node = match ownership::diagnostic_node(&client, &bucket, &peer).await {
+            Ok(node) => node,
+            Err(error) => {
+                failures += 1;
+                eprintln!("fail peer {peer}: {error}");
+                continue;
+            }
+        };
+        let advertise = match startup::parse_advertise(&node.addr) {
+            Ok(advertise) => advertise,
+            Err(error) => {
+                failures += 1;
+                eprintln!(
+                    "fail peer {peer}: malformed advertise address {:?}: {error}",
+                    node.addr
+                );
+                continue;
+            }
+        };
+        if advertise.is_public_ip() && !unsafe_public_advertise {
+            failures += 1;
+            eprintln!(
+                "fail peer {peer}: unsafe public advertise address {}; \
+                 use a private overlay or --unsafe-public-advertise",
+                node.addr
+            );
+            continue;
+        }
+        if let Err(error) = peer_probe::probe(&http, &node, &auth).await {
+            failures += 1;
+            eprintln!("fail peer {peer} at {}: {error}", node.addr);
+            continue;
+        }
+        let load_age_ms = if node.load.sampled_ms == 0 {
+            "unknown".to_string()
+        } else {
+            (now_ms().max(0) as u64)
+                .saturating_sub(node.load.sampled_ms)
+                .to_string()
+        };
+        println!(
+            "ok peer {} at {} (signed direct probe) protocol={} \
+             resident_cells={} websockets={} rss_bytes={} cpu_percent={:.2} \
+             fds={}/{} pressured={} shed_cells={} load_age_ms={}",
+            node.node,
+            node.addr,
+            node.peer_protocol,
+            node.load.resident_cells,
+            node.load.host_websockets,
+            node.load.rss_bytes,
+            node.load.cpu_percent_x100 as f64 / 100.0,
+            node.load.open_fds,
+            node.load.fd_limit,
+            node.load.pressured,
+            node.load.shed_cells,
+            load_age_ms,
+        );
+    }
+    if failures > 0 {
+        anyhow::bail!("fleet diagnostics failed for {failures} peer(s)");
     }
     Ok(())
 }
@@ -2738,6 +3034,8 @@ async fn async_main() -> anyhow::Result<()> {
         lease_mode,
     )
     .await?;
+    let node_load = lease_manager.load_state();
+    let pressure_config = PressureConfig::from_environment()?;
 
     let litestream = litestream_binary()?;
     let watch = std::env::var("CELLS_WATCH").unwrap_or_else(|_| {
@@ -2837,6 +3135,9 @@ async fn async_main() -> anyhow::Result<()> {
         owned_cells: owned_cells.clone(),
         owned_cell_inventory: owned_cell_inventory.clone(),
         lease_manager: lease_manager.clone(),
+        node_load,
+        pressure: AtomicBool::new(false),
+        pressure_config,
         lazy_leases: lease_mode == ownership::LeaseLifecycleMode::Lazy,
         websocket_counts: Mutex::new(HashMap::new()),
     });
@@ -3119,6 +3420,7 @@ async fn async_main() -> anyhow::Result<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         let mut unreplicated_epochs = std::collections::HashMap::<String, u64>::new();
+        let mut process_load = ProcessLoadSampler::default();
         // Routes of cells this task woke last tick. Holding them one tick
         // keeps the activity pin alive until the woken cell's thread has
         // seeded next_alarm_ms and touched its idle clock — otherwise the
@@ -3128,6 +3430,67 @@ async fn async_main() -> anyhow::Result<()> {
         loop {
             tick.tick().await;
             wake_guards.clear();
+            let resident_cells = scx.owned_cells.load(Ordering::Relaxed);
+            let host_websockets = scx
+                .websocket_counts
+                .lock()
+                .unwrap()
+                .values()
+                .copied()
+                .sum();
+            let rss_bytes = resident_memory_bytes();
+            let cpu_percent_x100 = process_load.sample_cpu_percent_x100();
+            let open_fds = open_file_descriptors();
+            let fd_limit = file_descriptor_limit();
+            let trigger = scx.pressure_config.trigger(
+                resident_cells,
+                rss_bytes,
+                cpu_percent_x100,
+            );
+            let was_pressured = scx.pressure.load(Ordering::Acquire);
+            let pressured = if trigger.is_some() {
+                true
+            } else if was_pressured {
+                !scx.pressure_config.relieved(
+                    resident_cells,
+                    rss_bytes,
+                    cpu_percent_x100,
+                )
+            } else {
+                false
+            };
+            scx.pressure.store(pressured, Ordering::Release);
+            scx.node_load.update(
+                resident_cells,
+                host_websockets,
+                rss_bytes,
+                cpu_percent_x100,
+                open_fds,
+                fd_limit,
+                pressured,
+            );
+            if pressured && !was_pressured {
+                warn!(
+                    reason = trigger.unwrap_or("hysteresis"),
+                    resident_cells,
+                    rss_bytes,
+                    cpu_percent_x100,
+                    "node entered capacity pressure"
+                );
+            } else if !pressured && was_pressured {
+                info!(
+                    resident_cells,
+                    rss_bytes,
+                    cpu_percent_x100,
+                    "node capacity pressure relieved"
+                );
+            }
+            let pressure_target = pressured.then(|| {
+                scx.pressure_config.release_target(
+                    resident_cells,
+                    trigger.unwrap_or("hysteresis"),
+                )
+            });
             // Every committed alarm change reaches the bucket within one tick,
             // so a wake hint survives fence, crash, and deploy. This reads only
             // the lock-free next_alarm_ms mirror, never the request path.
@@ -3198,18 +3561,29 @@ async fn async_main() -> anyhow::Result<()> {
                     }
                 }
             }
-            let scopes: Vec<String> = scx.registry.lock().unwrap().keys().cloned().collect();
-            for scope in scopes {
-                let idle = js::idle_secs(&scope).unwrap_or(0);
-                if idle < idle_evict_s { continue; }
+            let mut scopes: Vec<(String, u64)> = scx
+                .registry
+                .lock()
+                .unwrap()
+                .keys()
+                .map(|scope| (scope.clone(), js::idle_secs(scope).unwrap_or(0)))
+                .collect();
+            scopes.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+            for (scope, idle) in scopes {
+                let pressure_evict = pressure_target.is_some_and(|target| {
+                    scx.owned_cells.load(Ordering::Relaxed) > target
+                });
+                if idle < idle_evict_s && !pressure_evict {
+                    continue;
+                }
                 // Regular WebSockets retain JS listener closures and pin the
                 // actor. Hibernatable sockets normally live in host metadata
                 // and allow isolate eviction.
                 if js::has_regular_websocket(&scope) { continue; }
-                // Until hibernatable sockets can forward across owners, a lazy
-                // node lease must stay attached to the host process holding
-                // the transport. Continuous mode retains existing hibernation.
-                if scx.lazy_leases
+                // A live host transport cannot move with ownership. Ordinary
+                // idle hibernation may retain it on a continuously leased node,
+                // but pressure shedding must choose another cell.
+                if (scx.lazy_leases || pressure_evict)
                     && scx
                         .websocket_counts
                         .lock()
@@ -3217,6 +3591,17 @@ async fn async_main() -> anyhow::Result<()> {
                         .get(&scope)
                         .is_some_and(|count| *count > 0)
                 {
+                    continue;
+                }
+                let latch = scx
+                    .activating
+                    .lock()
+                    .unwrap()
+                    .entry(scope.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                    .clone();
+                let _activation_guard = latch.lock().await;
+                if !scx.registry.lock().unwrap().contains_key(&scope) {
                     continue;
                 }
                 let epoch = scx.epochs.lock().unwrap().get(&scope).copied().unwrap_or(1);
@@ -3277,10 +3662,56 @@ async fn async_main() -> anyhow::Result<()> {
                 scx.owner_cache.lock().unwrap().remove(&scope);
                 let _ = cell.tx.send(CellJob::Shutdown);
                 scx.repl.hibernate(&scope, epoch).await;
+                let released = if pressure_evict {
+                    match ownership::relinquish_cell(
+                        &scx.c,
+                        &scx.bucket,
+                        &scope,
+                        &scx.node,
+                        epoch,
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            scx.node_load.record_shed();
+                            true
+                        }
+                        Ok(false) => {
+                            warn!(
+                                %scope,
+                                epoch,
+                                "pressure shed lost ownership CAS after hibernation"
+                            );
+                            false
+                        }
+                        Err(error) => {
+                            warn!(
+                                %error,
+                                %scope,
+                                epoch,
+                                "pressure shed could not release ownership after hibernation"
+                            );
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
                 scx.lease_manager.release_cell();
                 scx.owned_cell_inventory.lock().unwrap().remove(&scope);
                 scx.owned_cells.fetch_sub(1, Ordering::Relaxed);
-                info!(%scope, idle_s = idle, "hibernated (idle)");
+                if released {
+                    info!(%scope, epoch, idle_s = idle, "hibernated and released under pressure");
+                } else if pressure_evict {
+                    info!(
+                        %scope,
+                        epoch,
+                        idle_s = idle,
+                        "hibernated under pressure; ownership remains sticky"
+                    );
+                } else {
+                    info!(%scope, idle_s = idle, "hibernated (idle)");
+                }
             }
         }
     });

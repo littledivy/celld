@@ -5624,3 +5624,24 @@
   routing-only matrix, and `deno task test:private` passed (260 conformance
   tests, full runtime matrix, native deploy, 300,000 simulator schedules with
   zero violations, and all mutation teeth).
+- 2026-07-29 (Fleet diagnostics and decentralized pressure shedding work)
+  Completed the remaining local substrate work in Gate 1 of
+  [[first-release-roadmap]]. Node leases now carry an advisory coarse load
+  sample: resident cells, host WebSockets, Linux RSS/CPU/open descriptors,
+  descriptor limit, pressure state, cumulative sheds, and sample time.
+  `celld diagnose` enumerates the fleet by default, probes every live peer
+  directly with authentication, keeps going after failures, and distinguishes
+  expired, malformed, unsafe-public, unreachable, and incompatible nodes.
+  Literal public advertise IPs now fail closed unless
+  `--unsafe-public-advertise` is explicit. Configurable high/low resident
+  watermarks and Linux RSS/CPU limits trigger LRU shedding. A shed waits for a
+  durable replica, excludes active work and live host sockets, CASes ownership
+  to an unowned record without resetting its epoch, and prevents the pressured
+  node from reacquiring until relief; no destination is selected. The new
+  `capacity` process target loads four SQLite-backed cells on one node, sheds
+  exactly two, restores them through a spare at epoch 2, verifies all values,
+  and observes the two/two split plus `shed_cells=2` through fleet diagnostics.
+  Evidence: `deno task check`, `deno task test`, `cargo test --locked`, clippy,
+  the isolated routing/capacity matrices, and `deno task test:private` passed
+  (260 conformance tests, full runtime matrix, native deploy, 300,000 simulator
+  schedules with zero violations, and all mutation teeth).

@@ -55,11 +55,45 @@ peers from bucket leases; there is no account or join service.
 
 Peer HTTP does not terminate TLS. Put every advertised address on a trusted
 private network or an encrypted overlay such as WireGuard or Tailscale; do not
-publish the peer port directly. The first current node creates
+publish the peer port directly. A literal public IP is rejected unless
+`--unsafe-public-advertise` is supplied explicitly. The first current node creates
 `fleet/peer-auth.json` in the bucket. All peer requests are protocol-versioned,
 body-bound, HMAC-authenticated, clock-bounded, and replay-protected with that
 fleet secret. Treat access to the bucket and its credentials as fleet
 administrator access.
+
+## Operate a fleet
+
+`celld diagnose` enumerates every node lease by default, then performs a signed
+direct probe of each live peer:
+
+```sh
+celld diagnose --bucket s3://my-cells-bucket
+```
+
+The report keeps checking after an individual failure and distinguishes
+expired records, malformed or unsafe advertise addresses, unreachable peers,
+and incompatible protocols. It also prints each node's coarse resident-cell,
+WebSocket, RSS, CPU, file-descriptor, pressure, and shedding sample. Pass one
+or more `--peer NODE_ID` options to restrict the check.
+
+Pressure shedding is opt-in while the first release's safe defaults are being
+measured. Set a resident-cell high and low watermark on loaded nodes:
+
+```sh
+CELLS_MAX_RESIDENT_CELLS=1000 \
+CELLS_RESIDENT_LOW_WATER=800 \
+celld --bucket s3://my-cells-bucket --listen 0.0.0.0:8080 \
+  --advertise node-a.internal:8080
+```
+
+On Linux, `CELLS_MAX_RSS_MB` and `CELLS_MAX_CPU_PERCENT` add process-memory and
+CPU triggers; the resident-cell watermark is portable. Under pressure, celld
+durably replicates and fences least-recently used idle cells, publishes them as
+unowned without resetting their epoch, and refuses to reacquire new unowned
+cells until the low watermark is reached. A spare receives no assignment: it
+acquires released cells through the same bucket protocol when normal traffic
+reaches it. Cells with active work or live host WebSockets are not shed.
 
 ## Build from source
 

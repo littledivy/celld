@@ -39,6 +39,7 @@ pub struct RuntimeSettings {
     pub credential_source: CredentialSource,
     pub listen: Listen,
     pub advertise: Option<String>,
+    pub unsafe_public_advertise: bool,
     pub managed_identity: Option<String>,
 }
 
@@ -55,6 +56,7 @@ impl fmt::Debug for RuntimeSettings {
             .field("credential_source", &self.credential_source)
             .field("listen", &self.listen)
             .field("advertise", &self.advertise)
+            .field("unsafe_public_advertise", &self.unsafe_public_advertise)
             .field("managed_identity", &self.managed_identity)
             .finish()
     }
@@ -100,6 +102,10 @@ impl Advertise {
             Self::Addr(address) => advertise_scope(address.ip()),
             Self::Name { .. } => "resolved by each peer",
         }
+    }
+
+    pub fn is_public_ip(&self) -> bool {
+        matches!(self, Self::Addr(address) if advertise_scope(address.ip()) == "operator-routed network")
     }
 }
 
@@ -211,6 +217,14 @@ fn parse_action(
         .to_string();
     let mut listen = env("CELLD_ADDR").map(str::to_string);
     let mut advertise = env("CELLS_ADVERTISE").map(str::to_string);
+    let mut unsafe_public_advertise = match env("CELLS_UNSAFE_PUBLIC_ADVERTISE") {
+        Some(value) if value.eq_ignore_ascii_case("on") => true,
+        Some(value) if value.eq_ignore_ascii_case("off") => false,
+        Some(value) => anyhow::bail!(
+            "CELLS_UNSAFE_PUBLIC_ADVERTISE must be `on` or `off`, not {value:?}"
+        ),
+        None => false,
+    };
     let mut peers = Vec::new();
 
     let mut args = arguments.into_iter();
@@ -239,6 +253,7 @@ fn parse_action(
             "--advertise" => {
                 advertise = Some(args.next().context("--advertise requires a value")?);
             }
+            "--unsafe-public-advertise" => unsafe_public_advertise = true,
             "--peer" if diagnose => {
                 let peer = args.next().context("--peer requires a node-session ID")?;
                 validate_peer_id(&peer)?;
@@ -300,6 +315,7 @@ fn parse_action(
         credential_source,
         listen,
         advertise,
+        unsafe_public_advertise,
         managed_identity: None,
     };
     if diagnose {
@@ -413,6 +429,13 @@ pub async fn bind_listener(settings: &RuntimeSettings) -> anyhow::Result<BoundLi
     } else {
         Advertise::Addr(listen)
     };
+    if advertise.is_public_ip() && !settings.unsafe_public_advertise {
+        return Err(anyhow!(
+            "--advertise {advertise} is a public IP address; peer HTTP carries \
+             application data without built-in TLS. Use a private overlay, or \
+             pass --unsafe-public-advertise to accept this exposure explicitly"
+        ));
+    }
 
     Ok(BoundListener {
         listener,
@@ -465,7 +488,7 @@ fn parse_socket_address(value: &str, option: &str) -> anyhow::Result<SocketAddr>
 }
 
 /// Parse `--advertise`, accepting `IP:PORT` or `HOST:PORT`.
-fn parse_advertise(value: &str) -> anyhow::Result<Advertise> {
+pub fn parse_advertise(value: &str) -> anyhow::Result<Advertise> {
     let value = value.trim();
     if let Ok(address) = value.parse::<SocketAddr>() {
         if address.port() == 0 {
@@ -535,7 +558,7 @@ pub fn print_help() {
     println!(
         "celld — self-hosted Durable Objects\n\n\
 USAGE:\n  celld --bucket s3://NAME [OPTIONS]\n  celld deploy [PROJECT] --bucket s3://NAME [OPTIONS]\n  celld diagnose --bucket s3://NAME [OPTIONS] [--peer NODE_ID]...\n\n\
-OPTIONS:\n  --bucket s3://NAME     Fleet bucket; uses the standard AWS credential chain\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region (default: AWS_REGION or us-east-1)\n  --listen IP:PORT       Listener; explicit conflicts fail (default: 127.0.0.1:8080)\n  --advertise ADDR:PORT  Address peers can reach: IP:PORT or HOST:PORT\n                         (required when --listen is 0.0.0.0 or ::)\n  -h, --help             Show this help\n\n\
+OPTIONS:\n  --bucket s3://NAME     Fleet bucket; uses the standard AWS credential chain\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region (default: AWS_REGION or us-east-1)\n  --listen IP:PORT       Listener; explicit conflicts fail (default: 127.0.0.1:8080)\n  --advertise ADDR:PORT  Address peers can reach: IP:PORT or HOST:PORT\n                         (required when --listen is 0.0.0.0 or ::)\n  --unsafe-public-advertise\n                         Permit a public peer IP without built-in TLS\n  -h, --help             Show this help\n\n\
 Deploy an application to the bucket first, then start every node with the\n\
 same bucket settings. Nodes discover one another through bucket leases; there\n\
 is no join command."
@@ -546,7 +569,9 @@ pub fn print_diagnose_help() {
     println!(
         "celld diagnose — non-mutating fleet connectivity checks\n\n\
 USAGE:\n  celld diagnose [OPTIONS] [--peer NODE_ID]...\n\n\
-OPTIONS:\n  --bucket s3://NAME     Fleet bucket; uses the standard AWS credential chain\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region\n  --listen IP:PORT       Verify that this listener can be bound\n  --advertise ADDR:PORT  Validate the address peers should use\n  --peer NODE_ID         Verify one live node with a signed direct probe; repeatable\n  -h, --help             Show this help\n\n\
+OPTIONS:\n  --bucket s3://NAME     Fleet bucket; uses the standard AWS credential chain\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region\n  --listen IP:PORT       Verify that this listener can be bound\n  --advertise ADDR:PORT  Validate the address peers should use\n  --peer NODE_ID         Verify one node with a signed direct probe; repeatable\n  --unsafe-public-advertise\n                         Permit a public peer IP without built-in TLS\n  -h, --help             Show this help\n\n\
+Without --peer the command enumerates every node lease in the bucket. It reports\n\
+expired, malformed, unreachable, and protocol-incompatible peers independently.\n\
 The command reads bucket/node records and opens direct probes; it does not\n\
 acquire a node lease or change cell ownership."
     );
