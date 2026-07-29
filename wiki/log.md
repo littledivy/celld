@@ -5305,3 +5305,24 @@
   exposed heartbeat-dependent inspection: CMCP now fails a read-only restore
   over to another compatible node, bounded to three attempts, while missing
   snapshots and tables remain authoritative non-retryable results.
+- 2026-07-28 (Active SQLite inspection follows ownership) The explorer no
+  longer tells an operator that a resident cell lacks a bucket replica. CMCP
+  targets the exact owner advertised by presence, and a v2 celld uses SQLite's
+  online backup API to copy the resident database, including committed WAL
+  state, into a private read-only snapshot. Hibernated cells still restore from
+  the bucket. The response carries `active` or `replicated` provenance, older
+  owners receive an explicit upgrade message, and a real-process test proves
+  both paths across one activation/hibernation cycle.
+- 2026-07-28 (PR previews have an explicit managed data path) Proposed
+  [[designs/github-pr-previews]]: a GitHub PR maps to an isolated ephemeral
+  Cells environment and a wildcard preview hostname; a Cloudflare dispatch
+  Worker and per-preview Durable Object carry streaming HTTP/WebSockets over
+  an authenticated outbound tunnel to a preview runner. The runner supervises
+  one child celld per preview, so previews do not reintroduce multiple current
+  applications inside a fleet. CMCP is intentionally in the preview data path
+  but remains outside normal production serving.
+- 2026-07-28 (Deploy targets omit empty historical environments) Production
+  still contained an orphan `northstar-r5` environment with zero installations
+  and zero deployments. The Deploy tab now shows populated environments, or
+  the default `prod` target for a brand-new fleet, instead of presenting empty
+  historical rows as valid Wrangler destinations.

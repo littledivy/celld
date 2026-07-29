@@ -122,12 +122,20 @@ Deno.test("console contains long deployment commands without widening the page",
     presenceAvailable: true,
     nodes: [],
     activity: [],
-    environments: [{
-      id: "environment-1",
-      slug: "prod",
-      instances: [],
-      deployments: [],
-    }],
+    environments: [
+      {
+        id: "orphan-environment",
+        slug: "northstar-r5",
+        instances: [],
+        deployments: [],
+      },
+      {
+        id: "environment-1",
+        slug: "prod",
+        instances: [],
+        deployments: [],
+      },
+    ],
   };
   const page = consolePage(user, fleet, "x".repeat(256), false, "deploy");
 
@@ -138,6 +146,7 @@ Deno.test("console contains long deployment commands without widening the page",
   assert.equal(page.match(/class="copy-button"/g)?.length, 1);
   assert.match(page, /<script src="\/control\.js" defer><\/script>/);
   assert.match(page, /CLOUDFLARE_ACCOUNT_ID=&#039;environment-1&#039;/);
+  assert.doesNotMatch(page, /northstar-r5/);
   assert.match(page, /CLOUDFLARE_API_BASE_URL=https:\/\/celld\.dev\/client\/v4/);
   assert.match(page, /npx wrangler@4 deploy/);
   assert.doesNotMatch(page, /\bCF_API_BASE_URL=/);

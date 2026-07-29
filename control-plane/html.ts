@@ -698,7 +698,14 @@ function formatPreviewValue(entry: CellPreviewValue | undefined): string {
 
 /** Deploy: the copy-pastable Wrangler command, then history. */
 function deployView(fleet: FleetSummary, deployToken: string): string {
-  const environments = fleet.environments.map((environment, index) => {
+  const populated = fleet.environments.filter((environment) =>
+    environment.instances.length > 0 || environment.deployments.length > 0
+  );
+  const deployable = populated.length > 0 ? populated : [
+    fleet.environments.find((environment) => environment.slug === "prod") ??
+      fleet.environments[0],
+  ].filter((environment) => environment !== undefined);
+  const environments = deployable.map((environment, index) => {
     const commandId = `wrangler-deploy-${index}`;
     const command = [
       `CLOUDFLARE_API_TOKEN='${deployToken}' \\`,
