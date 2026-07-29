@@ -138,15 +138,30 @@ async function explorerRequest(
       return {
         ok: false,
         error: typeof payload.error === "string"
-          ? payload.error === "no_compatible_node"
-            ? "upgrade a connected celld to use SQLite inspection"
-            : payload.error
+          ? explorerErrorMessage(payload.error)
           : "inspection unavailable",
       };
     }
     return { ok: true, result: payload.result, error: null };
   } catch {
     return { ok: false, error: "inspection unavailable" };
+  }
+}
+
+function explorerErrorMessage(error: string): string {
+  switch (error) {
+    case "no_compatible_node":
+      return "upgrade a connected celld to use SQLite inspection";
+    case "snapshot_not_found":
+      return "no completed bucket replica exists for this cell";
+    case "inspection_failed":
+      return "connected celld nodes could not restore this replicated snapshot";
+    case "table_not_found":
+      return "this table is not present in the replicated snapshot";
+    case "table_not_previewable":
+      return "only SQLite tables can be previewed";
+    default:
+      return error;
   }
 }
 

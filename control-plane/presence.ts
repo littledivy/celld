@@ -132,7 +132,8 @@ const LEASE_SAMPLE_WINDOW_MS = 5 * 60 * 1000;
 const MAX_ACTIVITY_EVENTS = 100;
 const MAX_PRESENCE_MESSAGE_BYTES = 16 * 1024;
 const MAX_EXPLORER_MESSAGE_BYTES = 128 * 1024;
-const EXPLORER_TIMEOUT_MS = 12_000;
+const EXPLORER_TIMEOUT_MS = 8_000;
+const MAX_EXPLORER_ATTEMPTS = 3;
 const MAX_ACTIVE_CELLS = 50;
 const MAX_ACTIVE_CELL_ID_LENGTH = 200;
 const EMPTY_ACTIVITY: ActivityCounters = {
@@ -177,6 +178,14 @@ function explorerErrorStatus(error: string | undefined): number {
     return 503;
   }
   return 502;
+}
+
+function retryableExplorerError(error: string | undefined): boolean {
+  return error === "inspection_failed" ||
+    error === "node_transport_unavailable" ||
+    error === "inspection_timed_out" ||
+    error?.includes("disconnected") === true ||
+    error?.includes("transport") === true;
 }
 
 export class FleetPresence {
@@ -380,7 +389,7 @@ export class FleetPresence {
     if (!validExplorerRequest(body)) {
       return Response.json({ error: "invalid_request" }, { status: 400 });
     }
-    const selected = this.state.getWebSockets()
+    const candidates = this.state.getWebSockets()
       .map((socket) => ({
         socket,
         node: socket.deserializeAttachment() as NodeSession | null,
@@ -389,10 +398,26 @@ export class FleetPresence {
         candidate.node !== null && candidate.node.serving &&
         candidate.node.capabilities?.includes("sqlite-explorer-v1") === true
       )
-      .sort((left, right) => right.node.updatedAt - left.node.updatedAt)[0];
-    if (!selected) {
+      .sort((left, right) => right.node.updatedAt - left.node.updatedAt)
+      .slice(0, MAX_EXPLORER_ATTEMPTS);
+    if (!candidates.length) {
       return Response.json({ error: "no_compatible_node" }, { status: 503 });
     }
+    let result: ExplorerResponse = { ok: false, error: "inspection_failed" };
+    for (const candidate of candidates) {
+      result = await this.requestExplorer(candidate.socket, body);
+      if (result.ok || !retryableExplorerError(result.error)) break;
+    }
+    return Response.json(
+      result,
+      result.ok ? { status: 200 } : { status: explorerErrorStatus(result.error) },
+    );
+  }
+
+  private async requestExplorer(
+    socket: WebSocket,
+    body: ExplorerRequest,
+  ): Promise<ExplorerResponse> {
     const requestId = crypto.randomUUID();
     const response = new Promise<ExplorerResponse>((resolve) => {
       const timer = setTimeout(() => {
@@ -400,13 +425,13 @@ export class FleetPresence {
         resolve({ ok: false, error: "inspection_timed_out" });
       }, EXPLORER_TIMEOUT_MS);
       this.explorerRequests.set(requestId, {
-        socket: selected.socket,
+        socket,
         resolve,
         timer,
       });
     });
     try {
-      selected.socket.send(JSON.stringify({
+      socket.send(JSON.stringify({
         type: "explorer_request",
         request_id: requestId,
         ...body,
@@ -417,13 +442,9 @@ export class FleetPresence {
         clearTimeout(pending.timer);
         this.explorerRequests.delete(requestId);
       }
-      return Response.json({ error: "node_transport_unavailable" }, { status: 503 });
+      return { ok: false, error: "node_transport_unavailable" };
     }
-    const result = await response;
-    return Response.json(
-      result,
-      result.ok ? { status: 200 } : { status: explorerErrorStatus(result.error) },
-    );
+    return await response;
   }
 
   private resolveExplorer(socket: WebSocket, message: PresenceMessage): void {

@@ -25,6 +25,8 @@ export interface CellExplorerView {
   inspection: CellInspection | null;
   selectedCell: string | null;
   selectedTable: string | null;
+  nodeFilter: string | null;
+  cursorTrail: Array<string | null>;
   inventoryError: string | null;
   inspectionError: string | null;
 }
@@ -49,6 +51,8 @@ export function activeCellSummaries(
 export function durableCellSummaries(
   nodes: FleetSummary["nodes"],
   durableIds: string[],
+  includeAllActive = false,
+  excludeActive = false,
 ): CellSummary[] {
   const active = new Map(
     nodes.flatMap((node) =>
@@ -62,7 +66,18 @@ export function durableCellSummaries(
   );
   const exactResidency = nodes.length > 0 &&
     nodes.every((node) => node.cellsAvailable && !node.cellsTruncated);
-  return durableIds.map((id) => {
+  const ids = new Set(
+    excludeActive ? durableIds.filter((id) => !active.has(id)) : durableIds,
+  );
+  if (includeAllActive) {
+    for (const id of active.keys()) ids.add(id);
+  }
+  const rank: Record<CellSummary["state"], number> = {
+    active: 0,
+    hibernated: 1,
+    unknown: 2,
+  };
+  const summaries: CellSummary[] = [...ids].map((id) => {
     const resident = active.get(id);
     return {
       id,
@@ -74,6 +89,9 @@ export function durableCellSummaries(
       lastWriteAt: null,
     };
   });
+  return summaries.sort((left, right) =>
+    rank[left.state] - rank[right.state] || left.id.localeCompare(right.id)
+  );
 }
 
 export function docsPage(): string {
@@ -464,36 +482,8 @@ function cellsView(
   explorer: CellExplorerView | null,
 ): string {
   const nodeName = new Map(
-    fleet.nodes.map((node) => [node.nodeSessionId, node.advertise] as const),
+    fleet.nodes.map((node) => [node.nodeSessionId, node.hostname ?? node.advertise] as const),
   );
-  const rows = cells.map((cell) => `
-    <div class="cell-row">
-      <div class="row-head">
-        <strong>${
-    explorer
-      ? `<a href="/control?view=cells&cell=${encodeURIComponent(cell.id)}"><code>${
-        escapeHtml(cell.id)
-      }</code></a>`
-      : `<code>${escapeHtml(cell.id)}</code>`
-  }</strong>
-        <span class="${cell.state === "active" ? "good" : "dim"}">${
-    cell.state === "unknown" ? "residency unknown" : cell.state
-  }</span>
-      </div>
-      <p>${
-    cell.state === "active" && cell.nodeSessionId
-      ? `on ${escapeHtml(nodeName.get(cell.nodeSessionId) ?? cell.nodeSessionId)}`
-      : cell.state === "hibernated"
-      ? "replicated in the fleet bucket; wakes on next request"
-      : "replicated in the fleet bucket; connected inventory is incomplete"
-  }${cell.epoch === null ? "" : ` · epoch ${cell.epoch}`}${
-    cell.bytes === null ? "" : ` · ${escapeHtml(formatBytes(cell.bytes))}`
-  }${cell.tables === null ? "" : ` · ${cell.tables} table${cell.tables === 1 ? "" : "s"}`}${
-    cell.lastWriteAt === null ? "" : ` · wrote ${escapeHtml(formatDate(cell.lastWriteAt))}`
-  }</p>
-    </div>`).join("");
-  const inventoryAvailable = fleet.nodes.some((node) => node.cellsAvailable);
-  const inventoryTruncated = fleet.nodes.some((node) => node.cellsTruncated);
   const inspection = explorer?.inspection;
   const selected = explorer?.selectedCell;
   const tableLinks = inspection?.tables.map((table) => `
@@ -523,10 +513,8 @@ function cellsView(
     ).join("") ?? "";
   const inspector = selected
     ? `<section class="cell-inspector">
-        <div class="row-head">
-          <h2><code>${escapeHtml(selected)}</code></h2>
-          <a href="/control?view=cells">Close</a>
-        </div>
+        <a class="back-link" href="/control?view=cells">← All cells</a>
+        <h2><code>${escapeHtml(selected)}</code></h2>
         ${
       explorer?.inspectionError
         ? `<div class="notice error">Inspection unavailable: ${
@@ -564,13 +552,82 @@ function cellsView(
     }
       </section>`
     : "";
+  if (selected) return inspector;
+
+  const rows = cells.map((cell) => {
+    const location = cell.state === "active" && cell.nodeSessionId
+      ? nodeName.get(cell.nodeSessionId) ?? cell.nodeSessionId
+      : cell.state === "hibernated"
+      ? "fleet bucket"
+      : "bucket replica";
+    return `<tr>
+      <td><a href="/control?view=cells&cell=${encodeURIComponent(cell.id)}"
+        title="${escapeAttribute(cell.id)}"><code class="cell-id">${
+      escapeHtml(compactCellId(cell.id))
+    }</code></a></td>
+      <td><span class="cell-state ${escapeAttribute(cell.state)}">${
+      escapeHtml(cell.state === "unknown" ? "unknown" : cell.state)
+    }</span></td>
+      <td class="dim">${escapeHtml(location)}</td>
+      <td class="dim">${cell.epoch === null ? "—" : formatCount(cell.epoch)}</td>
+    </tr>`;
+  }).join("");
+  const inventoryAvailable = fleet.nodes.some((node) => node.cellsAvailable);
+  const inventoryTruncated = fleet.nodes.some((node) => node.cellsTruncated);
+  const filteredNode = explorer?.nodeFilter
+    ? fleet.nodes.find((node) => node.nodeSessionId === explorer.nodeFilter)
+    : null;
+  const activeCount = cells.filter((cell) => cell.state === "active").length;
+  const hibernatedCount = cells.filter((cell) => cell.state === "hibernated").length;
+  const unknownCount = cells.filter((cell) => cell.state === "unknown").length;
+  const isPaged = Boolean(
+    explorer?.cursorTrail.length || explorer?.page?.nextCursor,
+  );
+  const reportedCount = filteredNode?.ownedCells ?? cells.length;
+  const countParts = [
+    `${formatCount(reportedCount)} cell${reportedCount === 1 ? "" : "s"}${isPaged ? " shown" : ""}`,
+    activeCount ? `${formatCount(activeCount)} active` : "",
+    hibernatedCount ? `${formatCount(hibernatedCount)} hibernated` : "",
+    unknownCount ? `${formatCount(unknownCount)} residency unknown` : "",
+  ].filter(Boolean).join(" · ");
+  const filter = explorer?.nodeFilter
+    ? `<p class="cell-filter">Showing cells on <strong>${
+      escapeHtml(
+        filteredNode?.hostname ??
+          filteredNode?.advertise ??
+          explorer.nodeFilter,
+      )
+    }</strong> · <a href="/control?view=cells">All cells</a></p>`
+    : "";
+  const trail = explorer?.cursorTrail ?? [];
+  const previousPage = trail.length
+    ? `<a href="${
+      escapeAttribute(cellsPageHref(trail[trail.length - 1], trail.slice(0, -1)))
+    }">← Previous</a>`
+    : "";
   const nextPage = explorer?.page?.nextCursor
-    ? `<a class="button secondary" href="/control?view=cells&cursor=${
-      encodeURIComponent(explorer.page.nextCursor)
-    }">Next 100 cells</a>`
+    ? `<a href="${
+      escapeAttribute(
+        cellsPageHref(
+          explorer.page.nextCursor,
+          [...trail, explorer.page.cursor],
+        ),
+      )
+    }">Next →</a>`
+    : "";
+  const pagination = previousPage || nextPage
+    ? `<nav class="cell-pagination" aria-label="Cell pages">
+        ${previousPage || "<span></span>"}
+        <span>Page ${formatCount(trail.length + 1)}</span>
+        ${nextPage || "<span></span>"}
+      </nav>`
     : "";
   return `<section>
-    <h2>Cells</h2>
+    <div class="cells-heading">
+      <h2>Cells</h2>
+      ${countParts ? `<p>${escapeHtml(countParts)}</p>` : ""}
+    </div>
+    ${filter}
     ${
     explorer?.inventoryError
       ? `<div class="notice error">Durable inventory unavailable: ${
@@ -579,26 +636,48 @@ function cellsView(
       : ""
   }
     ${
-    rows || (
-      explorer?.page
-        ? `<p class="empty">No durable cells exist in this fleet.</p>`
-        : inventoryAvailable
-        ? `<p class="empty">No active cells reported by the selected node.</p>`
-        : `<p class="empty">Active cell inventory is unavailable from the connected celld build.</p>`
-    )
+    rows
+      ? `<div class="cell-table-wrap"><table class="cell-table">
+          <thead><tr><th>Cell</th><th>State</th><th>Location</th><th>Epoch</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div>`
+      : (
+        explorer?.page
+          ? `<p class="empty">No durable cells exist in this fleet.</p>`
+          : inventoryAvailable
+          ? `<p class="empty">No active cells reported by the selected node.</p>`
+          : `<p class="empty">Active cell inventory is unavailable from the connected celld build.</p>`
+      )
   }
-    ${nextPage}
+    ${pagination}
     <p class="hint">${
     explorer?.page
-      ? "Cell identities come from the fleet bucket; residency is overlaid from connected nodes."
-      : "This node-filtered view covers resident cells reported by the selected node."
+      ? "Active cells are shown first. Hibernated identities come from the fleet bucket."
+      : "This filtered view covers resident cells reported by the selected node."
   }${
     inventoryTruncated
       ? " At least one node's heartbeat inventory is truncated, so absent cells are not assumed to be hibernated."
       : ""
   }</p>
-    ${inspector}
   </section>`;
+}
+
+function compactCellId(id: string): string {
+  if (id.length <= 48) return id;
+  const separator = id.indexOf(":");
+  const prefix = separator >= 0 ? id.slice(0, separator + 1) : "";
+  const body = separator >= 0 ? id.slice(separator + 1) : id;
+  return `${prefix}${body.slice(0, 12)}…${body.slice(-8)}`;
+}
+
+function cellsPageHref(
+  cursor: string | null,
+  trail: Array<string | null>,
+): string {
+  const query = new URLSearchParams({ view: "cells" });
+  if (cursor) query.set("cursor", cursor);
+  for (const entry of trail) query.append("back", entry ?? "");
+  return `/control?${query.toString()}`;
 }
 
 function formatPreviewValue(entry: CellPreviewValue | undefined): string {
@@ -958,11 +1037,39 @@ function shell(title: string, user: SessionUser | null, content: string): string
     .fleet-nav strong { font-weight: 600; }
     .fleet-nav a { color: var(--muted); text-decoration: none; }
     .fleet-nav a:hover { color: var(--ink); text-decoration: underline; }
-    .node-row, .cell-row { padding: 12px 0; border-bottom: 1px solid var(--line); }
-    .cell-row:first-of-type { border-top: 1px solid var(--line); }
-    .cell-inspector { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--line); }
-    .cell-inspector h2 { margin: 0; font-size: 18px; overflow-wrap: anywhere; }
+    .node-row { padding: 12px 0; border-bottom: 1px solid var(--line); }
+    .cells-heading { display: flex; flex-wrap: wrap; align-items: baseline;
+      justify-content: space-between; gap: 6px 16px; margin-bottom: 12px; }
+    .cells-heading h2, .cells-heading p { margin: 0; }
+    .cells-heading p, .cell-filter { color: var(--muted); font-size: 13px; }
+    .cell-filter { margin: -4px 0 12px; }
+    .cell-filter strong { color: var(--ink); font-weight: 500; }
+    .cell-table-wrap { width: 100%; overflow-x: auto; border-block: 1px solid var(--line); }
+    .cell-table { width: 100%; min-width: 560px; border-collapse: collapse; table-layout: fixed; }
+    .cell-table th, .cell-table td { padding: 7px 8px; border-bottom: 1px solid var(--line);
+      text-align: left; vertical-align: middle; font-size: 13px; }
+    .cell-table tr:last-child td { border-bottom: 0; }
+    .cell-table th { color: var(--muted); font-size: 11px; font-weight: 500;
+      letter-spacing: .04em; text-transform: uppercase; }
+    .cell-table th:first-child { width: 48%; }
+    .cell-table th:nth-child(2) { width: 16%; }
+    .cell-table th:nth-child(3) { width: 26%; }
+    .cell-table th:last-child { width: 10%; text-align: right; }
+    .cell-table td:last-child { text-align: right; }
+    .cell-id { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .cell-state { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+    .cell-state:before { content: ""; width: 6px; height: 6px; border-radius: 50%;
+      background: var(--muted); }
+    .cell-state.active { color: var(--good); }
+    .cell-state.active:before { background: var(--good); }
+    .cell-state.unknown { color: var(--warn); }
+    .cell-state.unknown:before { background: var(--warn); }
+    .cell-pagination { display: grid; grid-template-columns: 1fr auto 1fr; gap: 16px;
+      align-items: center; margin-top: 14px; color: var(--muted); font-size: 13px; }
+    .cell-pagination > :last-child { justify-self: end; }
+    .cell-inspector h2 { margin: 10px 0; font-size: 18px; overflow-wrap: anywhere; }
     .cell-inspector h3 { margin: 22px 0 8px; font-size: 14px; }
+    .back-link { color: var(--muted); font-size: 13px; }
     .schema-list { margin: 0; padding: 0; list-style: none; }
     .schema-list li { padding: 9px 0; border-bottom: 1px solid var(--line); }
     .schema-list details { margin-top: 6px; }
@@ -986,7 +1093,7 @@ function shell(title: string, user: SessionUser | null, content: string): string
     .heartbeat-label { color: var(--good); font-size: 12px; }
     .heartbeat-label.delayed { color: var(--warn); }
     .heartbeat-label.stale { color: var(--bad); }
-    .node-row p, .cell-row p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+    .node-row p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
     .node-cells-link { color: var(--ink); font-weight: 600; text-decoration-thickness: 1px; }
     .good { color: var(--good); } .dim { color: var(--muted); }
     .installation-card { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }

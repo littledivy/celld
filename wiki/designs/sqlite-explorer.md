@@ -24,8 +24,10 @@ cells/<cell-id>/ltx/e<epoch>/db.sqlite/...
 
 CMCP already has an authenticated, outbound WebSocket from each enrolled
 celld. An authenticated browser request asks the fleet's presence Durable
-Object to select one connected node and send it a bounded explorer request.
-That celld uses its existing bucket credential to:
+Object to send a bounded explorer request to a compatible connected node.
+Restore and transport failures fail over across at most three compatible
+nodes; authoritative results such as a missing snapshot or table do not.
+The selected celld uses its existing bucket credential to:
 
 1. list `cells/` with `/` as the delimiter for a page of durable identities; or
 2. restore the highest non-empty replicated epoch for one identity to a
@@ -86,6 +88,9 @@ O(LTX objects) or one GET per cell.
 
 - No connected compatible node: show that exploration is temporarily
   unavailable; serving is unaffected.
+- One connected node cannot restore the replica: try another compatible node
+  before reporting a scoped error. This avoids tying inspection reliability to
+  whichever heterogeneous machine sent the most recent heartbeat.
 - Bucket LIST/restore failure: return a scoped error and log the request ID,
   never a credential or row value.
 - Missing replica: report that the cell has no inspectable snapshot.

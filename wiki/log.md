@@ -5295,3 +5295,13 @@
   Capability negotiation keeps older runtimes honest, and a real-process test
   proves list and inspection after the cell has hibernated while ownership
   remains empty.
+- 2026-07-28 (The Cells index became an operator surface) Replaced the tall
+  two-line cell cards with a compact table, shortened hash-heavy identities
+  without hiding their full value, sorted active cells ahead of hibernated
+  cells, and added state counts plus cursor-based previous/next navigation.
+  Node-filtered inventories now link back to All cells, and selecting a cell
+  opens a detail-first page instead of placing its SQLite inspector below the
+  entire inventory. Production with both macOS and Linux connected also
+  exposed heartbeat-dependent inspection: CMCP now fails a read-only restore
+  over to another compatible node, bounded to three attempts, while missing
+  snapshots and tables remain authoritative non-retryable results.

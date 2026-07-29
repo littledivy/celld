@@ -142,26 +142,36 @@ async function route(request: Request, env: Env): Promise<Response> {
     const nodeFilter = url.searchParams.get("node");
     let cells = activeCellSummaries(fleet?.nodes ?? [], nodeFilter);
     let explorer: CellExplorerView | null = null;
-    if (view === "cells" && fleet && !nodeFilter) {
+    if (view === "cells" && fleet) {
       const cursor = boundedQueryValue(url.searchParams.get("cursor"), 2_048);
+      const cursorTrail = boundedCursorTrail(url.searchParams.getAll("back"));
       const selectedCell = boundedQueryValue(url.searchParams.get("cell"), 200);
       const selectedTable = selectedCell
         ? boundedQueryValue(url.searchParams.get("table"), 200)
         : null;
       const [pageResult, inspectionResult] = await Promise.all([
-        durableCellPage(env, fleet.id, cursor),
+        !nodeFilter && !selectedCell
+          ? durableCellPage(env, fleet.id, cursor)
+          : Promise.resolve({ value: null, error: null }),
         selectedCell
           ? inspectCell(env, fleet.id, selectedCell, selectedTable)
           : Promise.resolve({ value: null, error: null }),
       ]);
       if (pageResult.value) {
-        cells = durableCellSummaries(fleet.nodes, pageResult.value.cells);
+        cells = durableCellSummaries(
+          fleet.nodes,
+          pageResult.value.cells,
+          cursor === null,
+          cursor !== null,
+        );
       }
       explorer = {
         page: pageResult.value,
         inspection: inspectionResult.value,
         selectedCell,
         selectedTable,
+        nodeFilter,
+        cursorTrail,
         inventoryError: pageResult.error,
         inspectionError: inspectionResult.error,
       };
@@ -225,4 +235,11 @@ async function route(request: Request, env: Env): Promise<Response> {
 
 function boundedQueryValue(value: string | null, maxLength: number): string | null {
   return value && value.length <= maxLength ? value : null;
+}
+
+function boundedCursorTrail(values: string[]): Array<string | null> {
+  if (values.length > 20 || values.some((value) => value.length > 2_048)) {
+    return [];
+  }
+  return values.map((value) => value || null);
 }

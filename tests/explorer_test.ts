@@ -102,3 +102,19 @@ Deno.test("cell inspection does not trust mismatched node identities", async () 
     error: "invalid node inspection response",
   });
 });
+
+Deno.test("cell inspection turns protocol failures into operator guidance", async () => {
+  const result = await inspectCell(
+    envWithResponse(Response.json(
+      { ok: false, error: "inspection_failed" },
+      { status: 502 },
+    )),
+    "fleet-one",
+    "ChatRoom:one",
+    null,
+  );
+  assert.deepEqual(result, {
+    value: null,
+    error: "connected celld nodes could not restore this replicated snapshot",
+  });
+});

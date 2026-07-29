@@ -309,19 +309,29 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
 
   const cellsView = consolePage(user, fleet, "deploy-token", false, "cells", cells);
   assert.match(cellsView, /room:general/);
-  assert.match(cellsView, /on 127\.0\.0\.1:8080/);
+  assert.match(cellsView, /host-one/);
   assert.match(cellsView, /room:archived/);
-  assert.match(cellsView, /replicated in the fleet bucket; wakes on next request/);
-  assert.match(cellsView, /epoch 9/);
+  assert.match(cellsView, /fleet bucket/);
+  assert.match(cellsView, />9<\/td>/);
+  assert.match(cellsView, /class="cell-table"/);
 
   const durableCells = durableCellSummaries(fleet.nodes, [
     "room:archived",
     "room:general",
   ]);
   assert.deepEqual(durableCells.map(({ id, state, epoch }) => ({ id, state, epoch })), [
-    { id: "room:archived", state: "hibernated", epoch: null },
     { id: "room:general", state: "active", epoch: 4 },
+    { id: "room:archived", state: "hibernated", epoch: null },
   ]);
+  assert.deepEqual(
+    durableCellSummaries(
+      fleet.nodes,
+      ["room:general", "room:archived"],
+      false,
+      true,
+    ).map((cell) => cell.id),
+    ["room:archived"],
+  );
   const explorerPage = consolePage(
     user,
     fleet,
@@ -358,6 +368,8 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
       },
       selectedCell: "room:archived",
       selectedTable: "messages",
+      nodeFilter: null,
+      cursorTrail: [],
       inventoryError: null,
       inspectionError: null,
     },
@@ -368,7 +380,103 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
   assert.match(explorerPage, /messages<\/code> preview/);
   assert.match(explorerPage, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.doesNotMatch(explorerPage, /<script>alert/);
-  assert.match(explorerPage, /cursor=opaque%2B%2Fcursor/);
+  assert.match(explorerPage, /← All cells/);
+  assert.doesNotMatch(explorerPage, /room:general/);
+
+  const inventoryPage = consolePage(
+    user,
+    fleet,
+    "deploy-token",
+    false,
+    "cells",
+    durableCells,
+    2,
+    {
+      page: {
+        cells: ["room:archived", "room:general"],
+        cursor: null,
+        nextCursor: "opaque+/cursor",
+      },
+      inspection: null,
+      selectedCell: null,
+      selectedTable: null,
+      nodeFilter: null,
+      cursorTrail: [],
+      inventoryError: null,
+      inspectionError: null,
+    },
+  );
+  assert.match(inventoryPage, /2 cells shown · 1 active · 1 hibernated/);
+  assert.ok(inventoryPage.indexOf("room:general") < inventoryPage.indexOf("room:archived"));
+  assert.match(inventoryPage, /cursor=opaque%2B%2Fcursor&amp;back=/);
+  assert.match(inventoryPage, /Next →/);
+
+  const longId = `ChatRoom:${"a".repeat(64)}`;
+  const compactIdPage = consolePage(
+    user,
+    fleet,
+    "deploy-token",
+    false,
+    "cells",
+    [{
+      ...durableCells[1],
+      id: longId,
+    }],
+  );
+  assert.match(
+    compactIdPage,
+    /<code class="cell-id">ChatRoom:aaaaaaaaaaaa…aaaaaaaa<\/code>/,
+  );
+  assert.match(compactIdPage, new RegExp(`title="${longId}"`));
+
+  const secondInventoryPage = consolePage(
+    user,
+    fleet,
+    "deploy-token",
+    false,
+    "cells",
+    [durableCells[1]],
+    2,
+    {
+      page: {
+        cells: ["room:archived"],
+        cursor: "opaque+/cursor",
+        nextCursor: null,
+      },
+      inspection: null,
+      selectedCell: null,
+      selectedTable: null,
+      nodeFilter: null,
+      cursorTrail: [null],
+      inventoryError: null,
+      inspectionError: null,
+    },
+  );
+  assert.match(secondInventoryPage, /href="\/control\?view=cells">← Previous<\/a>/);
+  assert.match(secondInventoryPage, /Page 2/);
+
+  const nodeFilteredPage = consolePage(
+    user,
+    fleet,
+    "deploy-token",
+    false,
+    "cells",
+    activeCellSummaries(fleet.nodes, "node-session-1"),
+    2,
+    {
+      page: null,
+      inspection: null,
+      selectedCell: null,
+      selectedTable: null,
+      nodeFilter: "node-session-1",
+      cursorTrail: [],
+      inventoryError: null,
+      inspectionError: null,
+    },
+  );
+  assert.match(nodeFilteredPage, /Showing cells on <strong>host-one<\/strong>/);
+  assert.match(nodeFilteredPage, /href="\/control\?view=cells">All cells<\/a>/);
+  assert.match(nodeFilteredPage, /1 cell · 1 active/);
 
   fleet.nodes[0].cellsTruncated = true;
   assert.equal(
@@ -381,7 +489,7 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
   // older build that cannot provide identities.
   const emptyCells = consolePage(user, fleet, "deploy-token", false, "cells");
   assert.match(emptyCells, /No active cells reported by the selected node/);
-  assert.match(emptyCells, /node-filtered view covers resident cells/);
+  assert.match(emptyCells, /filtered view covers resident cells/);
   fleet.nodes[0].cellsAvailable = false;
   const unavailableCells = consolePage(user, fleet, "deploy-token", false, "cells");
   assert.match(unavailableCells, /Active cell inventory is unavailable/);

@@ -358,6 +358,83 @@ Deno.test("explorer requests are transient, node-scoped, and correlated", async 
   assert.equal(invalid.status, 400);
 });
 
+Deno.test("explorer retries a different compatible node after restore failure", async () => {
+  const first = new FakeSocket(node({
+    nodeSessionId: "node-first",
+    updatedAt: 20,
+  }));
+  const second = new FakeSocket(node({
+    nodeSessionId: "node-second",
+    updatedAt: 10,
+  }));
+  const presence = new FleetPresence(
+    {
+      getWebSockets: () => [
+        first as unknown as WebSocket,
+        second as unknown as WebSocket,
+      ],
+    } as unknown as DurableObjectState,
+    { DB: new FakeDb() as unknown as D1Database } as Env,
+  );
+
+  const responsePromise = presence.fetch(
+    new Request("https://presence.internal/explorer", {
+      method: "POST",
+      body: JSON.stringify({
+        operation: "inspect_cell",
+        cell_id: "ChatRoom:one",
+      }),
+    }),
+  );
+  let firstRequest: Record<string, unknown> | undefined;
+  for (let attempt = 0; attempt < 10 && !firstRequest; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    firstRequest = first.sent
+      .map((message) => JSON.parse(message))
+      .find((message) => message.type === "explorer_request");
+  }
+  assert.ok(firstRequest);
+  await presence.webSocketMessage(
+    first as unknown as WebSocket,
+    JSON.stringify({
+      type: "explorer_response",
+      request_id: firstRequest.request_id,
+      ok: false,
+      error: "inspection_failed",
+    }),
+  );
+
+  let secondRequest: Record<string, unknown> | undefined;
+  for (let attempt = 0; attempt < 10 && !secondRequest; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    secondRequest = second.sent
+      .map((message) => JSON.parse(message))
+      .find((message) => message.type === "explorer_request");
+  }
+  assert.ok(secondRequest);
+  assert.notEqual(secondRequest.request_id, firstRequest.request_id);
+  await presence.webSocketMessage(
+    second as unknown as WebSocket,
+    JSON.stringify({
+      type: "explorer_response",
+      request_id: secondRequest.request_id,
+      ok: true,
+      result: {
+        cell_id: "ChatRoom:one",
+        epoch: 1,
+        tables: [],
+        tables_truncated: false,
+        preview: null,
+      },
+    }),
+  );
+
+  const response = await responsePromise;
+  assert.equal(response.status, 200);
+  const payload = await response.json() as { ok: boolean };
+  assert.equal(payload.ok, true);
+});
+
 Deno.test("explorer requires a connected serving node", async () => {
   const presence = new FleetPresence(
     { getWebSockets: () => [] } as unknown as DurableObjectState,
