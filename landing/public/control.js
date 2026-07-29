@@ -50,6 +50,33 @@ document.addEventListener("click", (event) => {
   );
 });
 
+// Destructive forms carry no `confirmation` field until the user answers the modal;
+// without JavaScript the post arrives unconfirmed and the server rejects it.
+document.addEventListener("submit", (event) => {
+  const form = event.target;
+  if (!(form instanceof HTMLFormElement)) return;
+  const body = form.dataset.confirm;
+  if (!body || form.dataset.confirmed) return;
+  const dialog = document.getElementById("confirm-dialog");
+  if (!(dialog instanceof HTMLDialogElement)) return;
+  event.preventDefault();
+  dialog.querySelector("#confirm-title").textContent = form.dataset.confirmTitle;
+  dialog.querySelector("#confirm-body").textContent = body;
+  dialog.querySelector("#confirm-ok").textContent = form.dataset.confirmAction;
+  dialog.returnValue = "cancel";
+  dialog.addEventListener("close", () => {
+    if (dialog.returnValue !== "confirm") return;
+    const confirmation = document.createElement("input");
+    confirmation.type = "hidden";
+    confirmation.name = "confirmation";
+    confirmation.value = form.dataset.confirmValue;
+    form.appendChild(confirmation);
+    form.dataset.confirmed = "1";
+    form.requestSubmit();
+  }, { once: true });
+  dialog.showModal();
+});
+
 document.addEventListener("submit", (event) => {
   const form = event.target;
   if (!(form instanceof HTMLFormElement) || !form.matches("[data-enrollment-form]")) return;

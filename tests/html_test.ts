@@ -524,7 +524,7 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
   assert.match(byoSystem, /CMCP cannot revoke, rotate, or\s+export them/);
   assert.doesNotMatch(byoSystem, /Create read-only export/);
   assert.match(byoSystem, /Bucket credentials are customer-owned/);
-  assert.doesNotMatch(byoSystem, />Rotate credential</);
+  assert.doesNotMatch(byoSystem, />Rotate</);
 
   assert.equal(consoleView("cells"), "cells");
   assert.equal(consoleView("system"), "system");
@@ -615,21 +615,23 @@ Deno.test("installation controls state the shared-credential blast radius", () =
   };
 
   const active = consolePage(user, fleet, "deploy-token", false, "system");
-  assert.match(active, /Type <code>installation-1<\/code> to rotate/);
+  assert.match(active, /data-confirm-value="installation-1"/);
   assert.match(active, /Revocation affects every local process sharing this installation/);
   assert.match(active, /1 node session currently report connected/);
   assert.match(active, /Other installations in the fleet keep their own credentials/);
-  assert.match(active, /credential active v3/);
+  assert.match(active, />active v3</);
 
   fleet.environments[0].instances[0].credentialStatus = "rotating";
   fleet.environments[0].instances[0].rotationStartedAt = 1;
   const rotating = consolePage(user, fleet, "deploy-token", false, "system");
   assert.match(rotating, /celld credentials refresh/);
-  assert.match(rotating, /old credential remains valid until/);
-  assert.doesNotMatch(rotating, />Rotate credential</);
+  assert.match(rotating, /old credential\s+remains valid until/);
+  assert.doesNotMatch(rotating, />Rotate</);
 
+  // Revoking drops the installation from the table entirely.
   fleet.environments[0].instances[0].credentialStatus = "revoked";
   const revoked = consolePage(user, fleet, "deploy-token", false, "system");
-  assert.match(revoked, /This installation is revoked/);
-  assert.doesNotMatch(revoked, /Revoke installation<\/summary>/);
+  assert.doesNotMatch(revoked, /installation-1/);
+  assert.doesNotMatch(revoked, />Revoke</);
+  assert.match(revoked, /No enrolled installations/);
 });

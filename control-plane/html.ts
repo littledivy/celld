@@ -756,17 +756,18 @@ function systemView(fleet: FleetSummary): string {
     : `<p class="empty">Awaiting the first complete R2 Analytics window.</p>`;
   const exportAction = !byo && fleet.storage.bucket &&
       (fleet.storage.status === "ready" || fleet.storage.status === "suspended")
-    ? `<form method="post" action="/control/storage/export/start" class="credential-action">
-        <input type="hidden" name="fleet_id" value="${escapeAttribute(fleet.id)}">
-        <label>Type <code>${escapeHtml(fleet.id)}</code> to create a seven-day read-only export
-          session</label>
-        <div class="action-row">
-          <input name="confirmation" required autocomplete="off"
-            aria-label="Fleet ID confirmation for read-only export">
-          <button type="submit">Create read-only export</button>
-        </div>
-      </form>
-      <p class="hint">Stop every writer or use a confirmed snapshot before copying data.</p>`
+    ? `${
+      confirmForm(
+        "/control/storage/export/start",
+        fleet.id,
+        "Create read-only export?",
+        "Opens a seven-day read-only export session against this fleet's bucket.",
+        "Create read-only export",
+        { hidden: { fleet_id: fleet.id } },
+      )
+    }
+      <p class="hint">Creates a seven-day read-only export session. Stop every writer or use a
+        confirmed snapshot before copying data.</p>`
     : byo
     ? `<p class="hint">You own the bucket and its credentials. CMCP cannot revoke, rotate, or
         export them.</p>`
@@ -803,25 +804,92 @@ function systemView(fleet: FleetSummary): string {
   </section>`;
 }
 
+/** Revoked installations drop out of the table. The row and its audit trail stay in D1;
+ * only the operator's working list is pruned. */
 function installationsList(fleet: FleetSummary): string {
   const rows = fleet.environments.flatMap((environment) =>
-    environment.instances.map((installation) => {
-      const activeNodes = fleet.nodes.filter((node) =>
-        node.installationId === installation.id
-      ).length;
-      return `<div class="installation-card">
-        <div><strong>${escapeHtml(installation.name ?? installation.id)}</strong>
-          <small>${escapeHtml(environment.slug)} · ${
-        escapeHtml(
-          [installation.platform, installation.version].filter(Boolean).join(" · ") || "celld",
-        )
-      } · credential ${escapeHtml(installation.credentialStatus)} v${installation.credentialVersion}
-          · ${activeNodes} node session${activeNodes === 1 ? "" : "s"}</small></div>
-        ${installationCredentialControls(installation, activeNodes, fleet.storage.origin)}
-      </div>`;
-    })
+    environment.instances
+      .filter((installation) => installation.credentialStatus !== "revoked")
+      .map((installation) => {
+        const activeNodes = fleet.nodes.filter((node) =>
+          node.installationId === installation.id
+        ).length;
+        return `<tr>
+        <td><span class="status${activeNodes ? "" : " enrolled"}"></span>
+          <strong title="${escapeAttribute(installation.id)}">${
+          escapeHtml(installation.name ?? installation.id)
+        }</strong> <span class="dim">${escapeHtml(environment.slug)}</span></td>
+        <td class="dim">${escapeHtml(installation.platform ?? "—")}</td>
+        <td class="dim">${escapeHtml(installation.version ?? "—")}</td>
+        <td class="dim">${
+          escapeHtml(installation.credentialStatus)
+        } v${installation.credentialVersion}</td>
+        <td class="dim">${activeNodes}</td>
+        <td class="cred-actions"><div>${
+          installationCredentialControls(installation, activeNodes, fleet.storage.origin)
+        }</div></td>
+      </tr>${installationNote(installation, fleet.storage.origin)}`;
+      })
   ).join("");
-  return rows || `<p class="empty">No enrolled installations.</p>`;
+  return rows
+    ? `<div class="cred-table"><table>
+        <thead><tr><th>Installation</th><th>Platform</th><th>Version</th><th>Credential</th>
+          <th>Sessions</th><th></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>`
+    : `<p class="empty">No enrolled installations.</p>`;
+}
+
+function installationNote(
+  installation: FleetSummary["environments"][number]["instances"][number],
+  storageOrigin: "managed_r2" | "byo",
+): string {
+  const note = installation.credentialError
+    ? `<span class="bad">Last credential operation failed: ${
+      escapeHtml(installation.credentialError)
+    }</span>`
+    : storageOrigin === "byo"
+    ? `Bucket credentials are customer-owned and rotate through your storage provider. CMCP
+       stores and revokes only this installation's control credential.`
+    : installation.credentialStatus === "rotating"
+    ? `A replacement credential is staged. Stop every celld process sharing this installation,
+       then run <code>celld credentials refresh</code>. The old credential remains valid until
+       the replacement is saved and acknowledged.`
+    : "";
+  return note ? `<tr class="cred-note"><td colspan="6">${note}</td></tr>` : "";
+}
+
+const TRASH_ICON = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none"
+    stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2.5 4h11M6
+    4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.5 6.5v5M9.5 6.5v5"/></svg>`;
+
+/** A destructive POST guarded by the shared confirm dialog. Without JavaScript the
+ * form posts no `confirmation` field and the server rejects it. */
+function confirmForm(
+  action: string,
+  value: string,
+  title: string,
+  body: string,
+  label: string,
+  { danger = false, hidden = {}, icon = "" }: {
+    danger?: boolean;
+    hidden?: Record<string, string>;
+    icon?: string;
+  } = {},
+): string {
+  const fields = Object.entries(hidden).map(([name, field]) =>
+    `<input type="hidden" name="${escapeAttribute(name)}" value="${escapeAttribute(field)}">`
+  ).join("");
+  const face = icon
+    ? `${icon}<span class="visually-hidden">${escapeHtml(label)}</span>`
+    : escapeHtml(label);
+  return `<form method="post" action="${escapeAttribute(action)}"
+    data-confirm="${escapeAttribute(body)}" data-confirm-title="${escapeAttribute(title)}"
+    data-confirm-action="${escapeAttribute(label)}"
+    data-confirm-value="${escapeAttribute(value)}">${fields}
+    <button type="submit" title="${escapeAttribute(label)}"
+      class="${danger ? "danger" : "quiet"}${icon ? " icon" : ""}">${face}</button>
+  </form>`;
 }
 
 function installationCredentialControls(
@@ -829,54 +897,29 @@ function installationCredentialControls(
   activeNodes: number,
   storageOrigin: "managed_r2" | "byo",
 ): string {
-  if (installation.credentialStatus === "revoked") {
-    return `<div class="notice warning">This installation is revoked. Its local processes can no longer authenticate to CMCP${
-      storageOrigin === "managed_r2" ? " or use its managed bucket credential" : ""
-    }.</div>`;
-  }
-  const error = installation.credentialError
-    ? `<div class="notice warning">Last credential operation failed: ${
-      escapeHtml(installation.credentialError)
-    }</div>`
-    : "";
-  const rotation = storageOrigin === "byo"
-    ? `<div class="notice">Bucket credentials are customer-owned and rotate through your storage
-        provider. CMCP stores and revokes only this installation's control credential.</div>`
-    : installation.credentialStatus === "rotating"
-    ? `<div class="notice">
-        A replacement credential is staged. Stop every celld process sharing this installation,
-        then run <code>celld credentials refresh</code>. The old credential remains valid until
-        the replacement is saved and acknowledged.
-      </div>`
-    : `<form method="post" action="/control/installations/${
-      encodeURIComponent(installation.id)
-    }/rotate" class="credential-action">
-        <label>Type <code>${escapeHtml(installation.id)}</code> to rotate</label>
-        <div class="field-row">
-          <input name="confirmation" required autocomplete="off"
-            aria-label="Installation ID confirmation for rotation">
-          <button type="submit">Rotate credential</button>
-        </div>
-      </form>`;
   const sessions = activeNodes
     ? `${activeNodes} node session${activeNodes === 1 ? "" : "s"} currently report connected. `
     : "";
-  return `${error}${rotation}
-    <details class="danger-zone">
-      <summary>Revoke installation</summary>
-      <p class="hint">${sessions}Revocation affects every local process sharing this installation.
-        Other installations in the fleet keep their own credentials.</p>
-      <form method="post" action="/control/installations/${
-    encodeURIComponent(installation.id)
-  }/revoke" class="credential-action">
-        <label>Type <code>${escapeHtml(installation.id)}</code> to revoke</label>
-        <div class="field-row">
-          <input name="confirmation" required autocomplete="off"
-            aria-label="Installation ID confirmation for revocation">
-          <button type="submit">Revoke installation</button>
-        </div>
-      </form>
-    </details>`;
+  const rotate = storageOrigin === "byo" || installation.credentialStatus === "rotating"
+    ? ""
+    : confirmForm(
+      `/control/installations/${encodeURIComponent(installation.id)}/rotate`,
+      installation.id,
+      "Rotate credential?",
+      "Stages a replacement credential. Every celld process sharing this installation must run " +
+        "celld credentials refresh before the old one is retired.",
+      "Rotate",
+    );
+  const revoke = confirmForm(
+    `/control/installations/${encodeURIComponent(installation.id)}/revoke`,
+    installation.id,
+    "Revoke installation?",
+    `${sessions}Revocation affects every local process sharing this installation, and removes ` +
+      "it from this table. Other installations in the fleet keep their own credentials.",
+    "Revoke",
+    { danger: true, icon: TRASH_ICON },
+  );
+  return `${rotate}${revoke}`;
 }
 
 function deploymentHistory(
@@ -1108,8 +1151,30 @@ function shell(title: string, user: SessionUser | null, content: string): string
     .node-row p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
     .node-cells-link { color: var(--ink); font-weight: 600; text-decoration-thickness: 1px; }
     .good { color: var(--good); } .dim { color: var(--muted); }
-    .installation-card { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
-    .installation-card > div:first-child { display: grid; }
+    .cred-table { margin: 10px 0 0; overflow-x: auto; }
+    .cred-table table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    .cred-table th { color: var(--muted); font-size: 12px; font-weight: 500; text-align: left; }
+    .cred-table th, .cred-table td { padding: 8px 10px 8px 0; white-space: nowrap;
+      border-bottom: 1px solid var(--line); }
+    .cred-table thead th { border-bottom: 1px solid var(--line); }
+    .cred-table .status { display: inline-block; margin-right: 7px; }
+    .cred-actions { padding-right: 0; }
+    .cred-actions > div { display: flex; gap: 6px; justify-content: flex-end; }
+    .cred-actions form { margin: 0; }
+    .cred-actions button { margin: 0; padding: 3px 9px; font-size: 13px; }
+    .cred-actions button.icon { display: grid; place-items: center; padding: 5px; }
+    .cred-note td { color: var(--muted); font-size: 13px; white-space: normal; }
+    .cred-note .bad { color: var(--bad); }
+    .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden;
+      clip-path: inset(50%); white-space: nowrap; }
+    button.danger { margin: 0; border-color: var(--line); color: var(--bad);
+      background: transparent; }
+    button.danger:hover { color: var(--bg); background: var(--bad); opacity: 1; }
+    dialog { max-width: 30rem; border: 1px solid var(--line); border-radius: 8px;
+      padding: 20px 22px; color: var(--ink); background: var(--bg); }
+    dialog::backdrop { background: rgb(0 0 0 / .45); }
+    dialog p { margin: 0; color: var(--muted); font-size: 14px; }
+    .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
     .deploy-box, .deployments { margin-top: 22px; }
     .deployment { display: grid; grid-template-columns: 74px minmax(0, 1fr) auto; gap: 10px;
       align-items: baseline; padding: 9px 0; border-bottom: 1px solid var(--line); }
@@ -1120,8 +1185,6 @@ function shell(title: string, user: SessionUser | null, content: string): string
     .deploy-status.deployed { color: var(--good); }
     .deploy-status.failed { color: var(--bad); }
     .deploy-status.applying { color: var(--warn); }
-    .danger-zone { margin-top: 14px; }
-    details.danger-zone summary { color: var(--muted); font-size: 13px; cursor: pointer; }
     .compact { display: grid; }
     @media (max-width: 640px) {
       .account > div { display: none; }
@@ -1140,6 +1203,16 @@ function shell(title: string, user: SessionUser | null, content: string): string
 <body>
   <header><div class="bar"><a class="brand" href="/">cells</a>${account}</div></header>
   <main>${content}</main>
+  <dialog id="confirm-dialog">
+    <form method="dialog">
+      <h2 id="confirm-title"></h2>
+      <p id="confirm-body"></p>
+      <div class="dialog-actions">
+        <button value="cancel" class="quiet">No</button>
+        <button value="confirm" class="danger" id="confirm-ok">Yes</button>
+      </div>
+    </form>
+  </dialog>
   <script src="/control.js" defer></script>
 </body>
 </html>`;
