@@ -1,0 +1,558 @@
+# Roadmap to the first release
+
+**Status: proposed, 2026-07-29.**
+
+The first release is **Cells v0.0.1: a standalone, open-source alpha**. It does
+not launch, advertise, or require CMCP. The managed product gets its own
+milestone after people can install and trust the engine.
+
+The release is gated by one proof that cuts across most of the product:
+
+> Deploy a realistic Durable Object application to ordinary Linux machines,
+> run it at 10,000 cells across multiple nodes, remove and add nodes under load,
+> and account for its cost — with no control plane present.
+
+This is not a demo added after the implementation. It is the acceptance harness
+for multi-node routing, durability, hibernation, deployment, diagnostics,
+operability, and the cost model published on the website.
+
+## Progress checklist
+
+- [x] Define the standalone-only v0.0.1 contract and release gates.
+- [ ] Make the public CLI and artifact standalone-first.
+- [ ] Authenticate and version all peer traffic.
+- [ ] Bound stale routing and complete cross-node WebSockets.
+- [ ] Add fleet-wide diagnostics, load publication, and pressure shedding.
+- [ ] Fill four exe.dev nodes and a spare against a dedicated R2 bucket.
+- [ ] Build the durable chatroom and seeded WebSocket client swarm.
+- [ ] Run and publish the 10,000-room cost, capacity, and failure report.
+- [ ] Reconcile the website and support claims with measured results.
+- [ ] Complete release hygiene, rehearsal, immutable publication, and rollback.
+
+## What v0.0.1 promises
+
+| surface | v0.0.1 contract |
+| --- | --- |
+| engine | Public MIT `celld`, explicitly alpha, with a support matrix and known compatibility gaps. |
+| topology | One node is complete; two or more mutually reachable nodes are supported for availability and capacity. |
+| authority | The shared bucket is the only authority for node leases, cell ownership, fencing, deployments, and durable state. |
+| deploy and run | `celld deploy --bucket ...` and `celld --bucket ...` form a complete standalone path. |
+| peer network | Operator-provided private network or encrypted overlay. celld's peer HTTP is not public ingress and does not terminate TLS. |
+| updates | Rerun the installer or install an exact immutable version. There is no unattended update agent. |
+| pricing claim | The website uses measured fleet data from the release workload, or is corrected before publication. |
+
+“Multi-node” means more than two processes can see the same bucket. A request
+may enter any node, reach the current owner, preserve its body and response
+semantics, and survive owner loss without two writers or acknowledged data
+loss. Adding a node must provide useful capacity; a permanently empty new node
+beside overloaded sticky owners does not satisfy the claim.
+
+This is still an alpha contract. It does not promise public HTTP ingress,
+global active/active placement, arbitrary untrusted tenant code, every
+Cloudflare binding, or a hosted compute service.
+
+## Release scope decisions
+
+### Required before v0.0.1
+
+1. Standalone multi-node routing is authenticated, loop-free, diagnosable, and
+   complete for the supported request types.
+2. A node added to a loaded fleet takes work through bounded,
+   pressure-triggered shedding. This is the minimum needed to call three or
+   more nodes capacity scale-out.
+3. The standalone fleet experiment below passes and produces a durable report.
+4. The published cost chart and support claims are reconciled with that report.
+5. Install, exact-version rollback, license, security, and release metadata are
+   complete enough that a stranger can install the thing we tested.
+6. The public binary, `--help`, README, installer output, and launch page have a
+   coherent standalone-first story and make no unsolicited network connection.
+
+### Deliberately not part of the first release
+
+- CMCP, including managed enrollment, presence, deployment history, and fleet
+  console. Public v0.0.1 materials do not tease or explain it.
+- Billing, managed-storage quotas, teams and fleet roles, account deletion, and
+  support operations. These precede a later public managed launch.
+- GitHub App and per-PR preview environments.
+- Automatic celld updates. Signed manifests, staging, pinning, health checks,
+  and rollback must exist before an unattended updater.
+- A Docker-first distribution. A container image may be useful for server
+  installs, but the native runtime pair remains primary because deployment,
+  diagnostics, and local operation are CLI workflows.
+- Renaming `prelude/` to `src/js/` or otherwise polishing the public tree
+  without a user-visible or security consequence.
+- Global placement, a traffic relay, managed ingress, and built-in peer TLS.
+
+CMCP development can continue privately, but it does not share the v0.0.1
+critical path or announcement. Its existing checklist remains in
+[[cmcp-roadmap]].
+
+## Gate 0: make the public CLI match the product
+
+Today argument-free celld prefers managed enrollment and standalone requires
+`--no-control-plane`. That is backwards for an open-source release which does
+not mention a managed product.
+
+For v0.0.1:
+
+- `celld --bucket s3://...` is the normal runtime command;
+- bare `celld` prints a short standalone setup path or starts only when enough
+  local configuration exists;
+- the public help and installer do not lead with enrollment, tokens, or a
+  celld.dev connection;
+- `celld deploy --bucket ...` talks only to the named bucket;
+- `--no-control-plane` may remain temporarily as a compatibility alias but is
+  not the conceptual model; and
+- a packet-level test proves that ordinary install, deploy, diagnose, and run
+  flows make no request to celld.dev.
+
+Whether the managed client is feature-gated out of the public artifact or kept
+behind an explicit private build is an implementation choice. Hidden network
+behavior in the public default is not.
+
+## Gate 1: make standalone multi-node a product
+
+### Discovery and reachability
+
+The bucket protocol is the authoritative discovery path:
+
+```text
+cells/<cell>/own.json  -> owner node ID and fencing epoch
+nodes/<node>.json      -> advertised address, lease expiry, peer identity
+```
+
+Nodes accept an IP address or hostname in `--advertise`. A diagnostic command
+must enumerate or accept every live peer, read its lease from the bucket, dial
+the advertised address directly, and distinguish:
+
+- live and reachable;
+- live but unreachable;
+- expired;
+- malformed or unsafe advertise address; and
+- protocol-incompatible.
+
+The release run uses hostnames on an encrypted private overlay, proving both DNS
+advertise and a topology that does not rely on public peer ports.
+
+### Peer security without built-in TLS
+
+Peer traffic can contain application data, so confidentiality matters. In
+v0.0.1 it is supplied by the operator's network — WireGuard or Tailscale in the
+release gate, or an equivalently trusted private network — rather than by a TLS
+server inside celld. Peer endpoints must not be exposed directly to the public
+internet.
+
+Network privacy does not replace application authentication. Every internal
+request (`/__do`, `/__rpc`, cancellation, WebSocket events, and future
+peer-only endpoints) needs fleet-scoped authentication derived from a secret
+bootstrapped through the bucket. Sign at least the method, path, body hash,
+source node, target node, timestamp, and nonce. Enforce a clock window and
+replay cache. The existing signed diagnostic proves a peer identity but does
+not authenticate ordinary forwarded traffic; closing that gap is a release
+blocker.
+
+HMAC prevents forgery and replay. It does **not** encrypt the request. The docs
+and startup diagnostics must make that boundary hard to miss, and public
+advertise addresses should fail unless an explicitly unsafe override is given.
+
+### Routing correctness
+
+The route cache must retain the owner node ID, advertised address, lease expiry,
+fencing epoch, and peer protocol version — not only an address. A receiver that
+is no longer the owner returns a typed stale-route result. The caller rereads
+the authoritative owner record and retries the route at most once; peers do
+not recursively proxy until a loop happens.
+
+The gate covers the complete supported surface:
+
+- buffered and streaming HTTP requests and responses;
+- request bodies and binary payloads;
+- service-binding RPC and cancellation;
+- hibernatable WebSocket message and close forwarding; and
+- alarms that wake a cell whose previous owner is gone.
+
+Cross-node WebSocket message and close are currently incomplete and therefore
+block this gate. An ambiguous connection failure never causes celld to replay a
+possibly committed mutation automatically. A live but unreachable owner
+produces a typed retryable availability error; takeover is permitted only after
+the authoritative lease expires.
+
+Peer requests carry a protocol version. The test performs a one-version rolling
+restart and defines which adjacent versions interoperate before stable is
+promoted.
+
+### Capacity, not just failover
+
+Ownership follows first demand and is sticky today. That supports a two-node
+availability story but not “add a node to scale.” Before v0.0.1, each node
+publishes coarse load with its existing node lease and may release
+least-recently-used cells under resident-cell, memory, or CPU pressure. It does
+not choose a destination. The next request reacquires through the bucket, so
+authority stays decentralized.
+
+The release test starts a spare beside loaded nodes. Under pressure, the spare
+must acquire a meaningful share of active cells and reduce pressure on the
+loaded nodes without corruption, split brain, or manual ownership edits. The
+exact high/low watermarks and time bound are preregistered after the small dry
+run and before the 10,000-cell run.
+
+### Four-node substrate burn-in before the workload
+
+Do not wait for the chatroom and swarm before operating a real fleet. Once peer
+authentication, bounded routing, remote WebSockets, diagnostics, and failure
+semantics pass the two-node process tests, create an engineering cluster on
+exe.dev:
+
+- four identical loaded nodes plus a fifth spare;
+- a private WireGuard/Tailscale network and hostname advertise addresses;
+- a dedicated R2 release-lab bucket, accessed through direct S3 credentials,
+  with every celld.dev endpoint denied;
+- the exact candidate binary and Litestream SHAs recorded in an inventory; and
+- a minimal existing counter/density fixture, not a new application project.
+
+`ssh exe.dev new` makes this cluster cheap to recreate, so provisioning and
+teardown should be scripted and the machines treated as disposable. Do not
+expose the currently unauthenticated peer endpoints while building toward this
+gate.
+
+Fill each of the four nodes progressively rather than declaring 1,000 cells to
+be capacity because the website says so. Keep every cell resident, give it
+controlled retained heap, rotate requests across the whole population, and
+perform a small SQLite write on a fixed cadence. Step upward until the first
+real boundary appears in memory, CPU, threads, file descriptors, lease
+renewals, replication lag, or request latency. On disposable machines it is
+acceptable for the final sacrificial step to reach process failure; the last
+healthy step and recovery are the useful result.
+
+Report both the observed failure boundary and an operational capacity with
+headroom. The release experiment uses no more than 80% of the first repeatable
+resource boundary. Then start the fifth node and prove that pressure shedding
+moves live cells onto it without manual ownership edits.
+
+This burn-in is evidence for the fleet substrate and the machine-capacity
+denominator. It is not the realistic workload or the final cost experiment.
+Its purpose is to find the engine limits before a chat application, browser UI,
+and sophisticated driver can obscure them.
+
+## Gate 2: the durable chatroom workload
+
+The workload is a straightforward chat application plus a repeatable client
+swarm. One Durable Object is one chatroom. It has only two independently
+deployable parts:
+
+1. **Chatroom Worker.** The application under test, deployed to celld.
+2. **Client swarm.** Load generators outside the celld nodes that attach many
+   WebSocket clients through independently selected ingress nodes.
+
+The room keeps its durable contract small:
+
+- SQLite stores `(sequence, message_id, client_id, body, checksum)` for every
+  accepted message.
+- A WebSocket client connects with its last observed sequence, receives any
+  missed messages, and then joins the live broadcast.
+- A client message carries a stable ID. The room commits it once, assigns the
+  next room sequence, and broadcasts the committed message.
+- Repeated message IDs are idempotent and never create a second sequence.
+- `GET /rooms/:id/messages?after=N` returns bounded history for reconnect and
+  independent verification.
+- `GET /rooms/:id/verify` returns the durable message count, final sequence,
+  and rolling checksum.
+- A small optional cohort uses an alarm to append a scheduled system message,
+  keeping alarm wake in the workload without complicating the normal path.
+
+The WebSockets are hibernatable. Clients may enter through any node while the
+room has exactly one owner, making peer WebSocket message/close forwarding the
+ordinary case. A reconnect may choose a different ingress node and must recover
+from its durable cursor without duplicate or missing messages.
+
+### Stimulus: a seeded WebSocket swarm
+
+Human chat is a canary, not the load source. Before a run, the swarm generates a
+seeded event trace for every client:
+
+1. select a room and ingress node;
+2. connect with a durable sequence cursor;
+3. send messages at scheduled times;
+4. verify every received room sequence and checksum;
+5. sometimes disconnect cleanly, disappear abruptly, or reconnect elsewhere;
+6. sometimes repeat a message ID after an ambiguous send result; and
+7. leave selected rooms empty long enough to hibernate, then return.
+
+The complete trace is stored in the run manifest. A failure can therefore be
+replayed against the same room, ingress node, client, payload, connection
+churn, and timing. Connection attempts and message sends use open-loop
+schedules during capacity measurements; a saturated celld must not hide load
+by slowing a closed-loop client.
+
+Room count and clients per room are separate axes:
+
+| shape | what it measures |
+| --- | --- |
+| many rooms, few clients | cell density, ownership distribution, routing, hibernation, and restore |
+| few hot rooms, many clients | per-room serialization, broadcast fanout, socket memory, slow consumers, and backpressure |
+| many rooms, many clients | fleet-wide socket capacity and cross-node forwarding |
+| reconnect storm | cursor replay, idempotency, owner failover, and ingress redistribution |
+
+The dry run fixes room/client counts, connection and message rates, payload
+sizes, churn, slow-client fraction, and reconnect timing. The larger run then
+steps toward 10,000 rooms and 100,000 attached clients rather than assuming
+either limit. It records the first resource or correctness boundary if the
+target is not reached.
+
+A thin browser UI makes the same room usable by humans for qualitative
+dogfood. Human traffic supplements the swarm and is never counted as scale
+evidence.
+
+This application becomes the common fixture for:
+
+- cross-node HTTP and WebSocket forwarding;
+- ordered execution, idempotency, and durable replay;
+- hibernation, alarm, reconnect, and close lifecycle;
+- deployment and rolling-restart rehearsal;
+- durability and failover through its sequence/checksum ledger;
+- resident-cell and attached-socket memory; and
+- operation-attributed infrastructure cost.
+
+The workload, swarm, integrity checker, and collector live under `tests/`, not
+`cells/`. Load generators run on separate machines so their CPU, memory, and
+socket tables do not contaminate celld measurements. The public engine keeps
+intentionally thin test coverage.
+
+## Gate 3: the standalone fleet experiment
+
+### No control plane
+
+The cluster starts only from explicit bucket credentials and network settings:
+
+```sh
+celld deploy ./chatroom \
+  --bucket s3://release-lab --endpoint "$S3_ENDPOINT"
+
+celld --bucket s3://release-lab --endpoint "$S3_ENDPOINT" \
+  --listen 0.0.0.0:8080 --advertise node-01.cells.test:8080
+```
+
+There is no enrollment, token, installation record, presence socket, or
+deployment receiver. Egress to celld.dev is denied for every node before it
+starts, and an egress trace must show zero attempted connections. The fleet
+continues to deploy, cold-start, route, fail over, and diagnose while that deny
+rule is active.
+
+A later managed-product test may observe a separate repeat of this experiment,
+but it is not evidence for v0.0.1.
+
+### Topology and duration
+
+- at least four loaded Linux nodes of the same published machine class, plus
+  one spare;
+- one dedicated R2 bucket reached through its S3-compatible endpoint, with
+  direct credentials and no managed provisioning;
+- 10,000 rooms, seeded with a controlled SQLite history;
+- 100 KB of controlled retained application heap per resident room;
+- 72 hours after steady state, so replication compaction has time to appear;
+- ingress distributed independently of ownership, making cross-node forwarding
+  ordinary rather than exceptional; and
+- reconciliation of celld's attributed counters with R2 provider usage and the
+  bill.
+
+The exact loaded-node count is an output of the four-node brim test: use enough
+nodes to keep 10,000 rooms at or below 80% of the measured per-node boundary.
+If that remains roughly 1,000 cells per node, the run uses ten loaded nodes and
+a spare; it is not assumed in advance.
+
+exe.dev is the default engineering environment because a fleet can be created
+quickly with `ssh exe.dev new`. The final compute-cost reconciliation uses a
+fixed-price Vultr, DigitalOcean, or equivalent SKU matching the published
+machine class. An exe.dev run still proves correctness and capacity, but it
+does not by itself validate a monthly compute-price claim unless its price and
+hardware allocation are stable and recorded.
+
+R2 remains the storage backend in both environments so changing compute
+providers does not change two variables at once. The run manifest records its
+endpoint, bucket location setting, credential scope (never the secret), and a
+dated price snapshot. Operation counts are also priced under any alternative
+S3 rates used by the website; the same measured GET/PUT/byte counts support
+both calculations. Use a dedicated bucket so retention and eventual cleanup
+cannot touch another fleet.
+
+Before the full run, a 100-room dry run fixes request distribution, object
+sizes, timeouts, watermarks, and the failure schedule. Those values and the
+cost prediction are committed to the run manifest; they are not adjusted after
+results arrive.
+
+### Workload phases
+
+**Natural lifecycle phase.** Rooms follow the prerecorded client trace with
+bursty messages, long idle periods, staggered reconnects, and a bounded alarm
+cohort. Normal idle eviction remains enabled. This measures activations,
+hibernated cost, socket lifecycle, wake behavior, and the product's intended
+operating shape.
+
+**Resident capacity phase.** All 10,000 rooms are intentionally kept resident
+on the ten loaded nodes while messages continue. This is a boundary condition,
+not a claim about the average agent application. It directly tests the
+website's “resident cells per node” curve, per-cell RSS, file descriptors,
+threads, replication overhead, and the cost of the exact state named in the
+comparison.
+
+**Connection/fanout staircase.** With the room population and payload fixed,
+the swarm raises attached clients and open-loop message arrivals in steps. Each
+level holds long enough to observe connection success, broadcast lag, slow
+consumers, queues, p99 latency, socket memory, CPU, replication lag, and
+errors. It stops at the first preregistered saturation condition instead of
+converting overload into unbounded queues. This determines the useful
+per-node socket and message envelope; 10,000 addressable rooms alone says
+nothing about how many clients the fleet can serve.
+
+A separate 1,000-room write-cadence sweep runs at no writes, hourly, minutely,
+every ten seconds, and ten writes per second. The expected shape matters more
+than one point: object PUTs per cell rise and then flatten at the replication
+sync cap. If they remain linear with application writes, the website's
+structural write-cost argument is wrong and must be removed.
+
+### Events injected during the run
+
+1. Send requests for every cohort through non-owner nodes.
+2. Kill one node holding a representative set of rooms.
+3. Continue requests before lease expiry; observe errors but no steal.
+4. After lease expiry, recover on the spare and verify every room ledger.
+5. Restart a node with its local cell directory removed, forcing bucket restore.
+6. Add the spare to a pressure-loaded fleet and observe ownership shedding.
+7. Hibernate and wake a large cohort with live hibernatable WebSockets.
+8. Fire a staggered alarm wave.
+9. Deploy a compatible application version and restart nodes one at a time,
+   then perform an exact-version rollback.
+10. Partition an owner from the bucket and verify self-fencing.
+11. Inject stale owner records, stale cached addresses, DNS change, replayed
+    peer signatures, and forged peer requests.
+
+### Instrumentation
+
+Every bucket operation emits or increments a bounded event carrying:
+
+```text
+operation, purpose, cell, bytes, duration, result
+```
+
+`purpose` distinguishes node lease, ownership, LTX write/read, compaction,
+restore, wake index, and deploy. Per-request events decompose queue, route
+lookup, acquire, restore, isolate start, handler, and peer time. Collect:
+
+- p50/p95/p99/max client and phase latency;
+- availability by event and cohort;
+- acknowledged sequence/checksum integrity;
+- owner/fencing transitions and stale-route retries;
+- resident and hibernated RSS slope, CPU, threads, and file descriptors;
+- bucket operations and bytes by purpose;
+- offered versus accepted messages, attached sockets, fanout deliveries,
+  broadcast lag, queue depth, disconnects, and reconnects;
+- restore and failover duration distributions; and
+- predicted versus measured dollars per resident cell-hour, hibernated
+  cell-hour, activation, 1,000 writes, and node-hour.
+
+The primary cost result is computed from attributed operation counts and the
+provider's published rates. Provider usage and an invoice reconcile the
+counter. A total bill alone is not actionable because it cannot identify
+whether ownership, LTX, compaction, restore, or alarms broke the model.
+
+### Pass/fail
+
+The experiment passes only if:
+
+- there are zero simultaneous valid writers and zero lost acknowledged
+  sequence numbers;
+- every post-takeover ledger has the expected row count and checksum;
+- no node attempts to contact celld.dev;
+- forged, expired, and replayed peer requests execute no application code;
+- every supported request type works when ingress and owner differ;
+- stale routes terminate in a bounded reread/result and never a proxy loop;
+- the dead owner is not stolen from before expiry and is recoverable after it;
+- a newly added node takes load through the documented shedding mechanism;
+- warm requests add zero bucket operations;
+- the 10,000-room resident phase stays within the published resource envelope;
+- the measured write-cadence curve has the published bounded shape; and
+- attributed cost reconciles with provider usage closely enough to explain any
+  difference.
+
+Numeric performance, recovery, and cost bounds are preregistered in the run
+manifest after the dry run. A missed bound does not necessarily prevent
+shipping an alpha binary, but it prevents shipping the corresponding website
+claim. Safety, integrity, peer authentication, standalone isolation, routing
+completeness, and bounded failure semantics are hard release blockers.
+
+The deliverable is a dated report under `wiki/p0/`, the immutable run manifest,
+raw result artifacts, and a generated predicted-versus-measured table linked
+from [[measurement-plan]] and [[spec-sheet]].
+
+## Gate 4: distribution and public boundary
+
+The native distribution remains the primary path:
+
+- immutable `celld` and pinned Litestream artifacts for supported Linux and
+  macOS targets;
+- channel pointers updated only after private tests and artifact verification;
+- checksums, byte lengths, build/source identifiers, and `celld --version`;
+- atomic install of the runtime pair and exact-SHA rollback;
+- a third-party license/notice audit covering the binary, pinned Litestream,
+  V8/ICU, and installer payloads;
+- `SECURITY.md`, vulnerability contact, supported versions/platforms, and a
+  concise limitations page; and
+- a public `denoland/cells` snapshot and tag whose version matches the tested
+  private release.
+
+GitHub Releases may mirror artifacts for discoverability later. R2 can remain
+the release authority for v0.0.1. esbuild stays an explicit deploy-time
+dependency resolved from `PATH`; it is not silently downloaded or bundled.
+
+Docker is optional after the native release is proven. If published, the image
+contains the exact already-tested `celld`/Litestream pair and does not become a
+second build authority.
+
+## Gate 5: release rehearsal
+
+On clean machines, repeat the public instructions exactly:
+
+1. install from the stable candidate;
+2. install esbuild and deploy the chatroom app to a fresh bucket;
+3. start two standalone nodes on the private overlay;
+4. diagnose both directions;
+5. send requests through the non-owner;
+6. kill the owner and observe the documented failure/recovery sequence;
+7. update one node, verify adjacent-version behavior, then complete the roll;
+8. roll back to the exact previous release; and
+9. uninstall using the documented procedure.
+
+Run the private conformance corpus, deterministic simulator, engine tests,
+installer tests, and standalone fleet smoke test against the exact artifacts
+that will be promoted. Stable promotion reuses those bytes and never rebuilds.
+
+## Order of work
+
+1. **Freeze the contract.** Accept this scope, remove the managed-default
+   mismatch, mark contradictory public claims, and preregister which numerical
+   claims the experiment must test.
+2. **Close correctness and security blockers locally.** Peer authentication,
+   typed stale routing, cross-node WebSockets, protocol versioning, peer
+   diagnostics, and failure semantics. Use thin fixtures and mutate every test
+   to prove it can fail.
+3. **Operate the substrate.** Provision four loaded exe.dev nodes plus a
+   spare, fill them progressively with the minimal density fixture, find the
+   real resource boundary, and validate pressure-triggered shedding.
+4. **Build the realistic workload and observability.** Chatroom app, seeded
+   WebSocket client swarm, integrity checker, bucket-purpose counters,
+   collector, and report.
+5. **Dry-run the workload.** Two nodes/100 rooms, then the existing engineering
+   fleet/1,000 rooms. Fix the trace and numerical gates.
+6. **Run the standalone 10,000-room experiment.** Publish the complete result
+   and correct cost/capacity claims rather than tuning the story around it.
+7. **Finish distribution hygiene and rehearse.** Promote the exact tested
+   artifact pair as v0.0.1.
+8. **Return to CMCP as a separate product milestone.** Billing, teams, storage
+   bounds, policies, and support precede any public managed launch.
+
+## The release criterion in one sentence
+
+Ship v0.0.1 when a stranger can install the tested artifacts, deploy a real
+stateful app, and operate an authenticated standalone multi-node fleet whose
+failure and cost claims are backed by the 10,000-room report — without a
+celld.dev account or connection.

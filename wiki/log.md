@@ -5493,3 +5493,81 @@
   1,000 threads per node as the targets that would matter more, and closes on
   the original framing that still holds: density is bounded by application
   state, not runtime overhead. Nothing in it is scheduled.
+- 2026-07-29 (First release split cleanly from CMCP) Defined v0.0.1 as a
+  standalone open-source alpha with no CMCP mention, enrollment, or dependency
+  in its public story. [[first-release-roadmap]] makes the release gate a
+  control-plane-free fleet experiment: deploy a useful durable agent-room app
+  through the bucket, run 10,000 rooms for 72 hours on ten Linux nodes plus a
+  spare, inject owner loss, restore, fencing, stale routes, WebSocket/alarm
+  wake, node addition, rollout, and rollback, and reconcile purpose-attributed
+  bucket operations against provider usage. The app is dogfooded by humans for
+  release work and cloned deterministically for load; simulated model/tool
+  latency keeps the gate independent of an LLM vendor. Hard blockers called
+  out explicitly: the public CLI must become standalone-first; ordinary peer
+  routes need authentication and replay defense; cross-node WebSocket
+  message/close must work; stale routing must be bounded and loop-free;
+  adjacent protocol versions need a contract; and a loaded fleet needs
+  pressure-triggered shedding before adding a node can honestly mean capacity.
+  Built-in TLS is not required: the supported peer topology supplies
+  confidentiality through WireGuard/Tailscale or an equivalently trusted
+  network, while per-request authentication supplies identity and integrity.
+  A failed numerical bound removes the website claim; a safety, integrity,
+  routing, authentication, or standalone-isolation failure blocks the release.
+  Billing, teams, managed-storage bounds, the GitHub App, and automatic updates
+  move to later managed-product milestones rather than blocking v0.0.1.
+- 2026-07-29 (The release workload gets an active stimulus system) Human
+  dogfood is only a qualitative canary; it cannot drive or reproduce a fleet
+  experiment. Expanded [[first-release-roadmap]] around three pieces: the
+  durable agent-room Worker, an external deterministic model/tool simulator
+  that returns real delayed streaming HTTP responses, and a distributed seeded
+  user swarm. Simulated users load rooms, open WebSockets, submit turn bursts,
+  consume streamed chunks, cancel/disconnect/reconnect, repeat request IDs, go
+  idle through hibernation, and return through request or alarm. The complete
+  event trace is generated and committed before the run, and capacity phases
+  use open-loop arrivals so server slowdown cannot reduce offered load and
+  disguise saturation. A throughput staircase now complements the lifecycle,
+  resident-capacity, and write-cadence phases. The simulator and drivers run
+  off-node so their resources do not contaminate celld density measurements;
+  a real LLM remains an optional compatibility canary, never a dependency of
+  pass/fail evidence.
+- 2026-07-29 (Release workload simplified to chatrooms with many clients)
+  Superseded the agent/model simulator in [[first-release-roadmap]] before any
+  implementation: one Durable Object is now one SQLite-backed chatroom, and an
+  external seeded swarm attaches WebSocket clients through independently
+  selected ingress nodes. Every committed message gets a room sequence and
+  checksum; stable message IDs make ambiguous retries idempotent; reconnects
+  supply a durable cursor and verify bounded history before resuming live
+  broadcast. The swarm scripts clean and abrupt disconnects, ingress changes,
+  duplicate sends, slow consumers, empty-room hibernation, owner loss, and
+  reconnect storms. Room count and clients per room are independent axes:
+  broad fleets test cell density and ownership, hot rooms test serialization
+  and fanout, and the combined run steps toward 10,000 rooms and 100,000
+  attached clients. This is enough to start implementation. A small alarm
+  cohort may append scheduled system messages; no model/tool simulator or real
+  LLM belongs on the release path.
+- 2026-07-29 (Operate four full nodes before building the workload) Reordered
+  [[first-release-roadmap]] so the chatroom is not the first implementation
+  task. First close peer authentication, bounded stale routing, remote
+  WebSockets, failure semantics, protocol compatibility, and diagnostics in
+  thin two-node tests. Then use `ssh exe.dev new` to create four identical
+  loaded nodes plus a fifth spare on a private overlay, with celld.dev denied,
+  and fill them progressively using the minimal density/counter fixture. The
+  ramp continues until memory, CPU, threads, file descriptors, lease renewal,
+  replication lag, latency, or the process establishes a repeatable boundary;
+  the final disposable step may fail. Publish that boundary and use at most
+  80% as operational capacity, then prove the spare absorbs cells through
+  pressure shedding. Only after this substrate burn-in do the chatroom and
+  seeded WebSocket swarm become useful. The 10,000-room node count is now
+  derived from measured safe capacity rather than hardcoded at ten. exe.dev is
+  the rapid correctness/capacity environment; a fixed-price Vultr/DO-equivalent
+  SKU remains necessary to validate the website's monthly compute cost.
+- 2026-07-29 (R2 is the release-lab bucket) The four-node exe.dev burn-in and
+  final 10,000-room storage run in [[first-release-roadmap]] now use one
+  dedicated R2 bucket through direct S3 credentials, with no CMCP provisioning
+  or dependency. Keeping R2 while changing from exe.dev to a fixed-price
+  compute SKU isolates the compute-price variable. Purpose-attributed
+  GET/PUT/byte counts reconcile against R2 usage and its bill, then the same
+  counts can be priced under any alternative S3 rate shown on the website.
+  The manifest records endpoint, location setting, credential scope, and a
+  dated rate snapshot but never secrets; a dedicated bucket makes later
+  retention and cleanup unambiguous.

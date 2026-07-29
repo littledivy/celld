@@ -37,6 +37,8 @@ corpus in `tests/`, not the engine code.
    ground truth for "what just happened". Never compacted.
 6. [cmcp](cmcp.md) + [cmcp-roadmap](cmcp-roadmap.md) — the managed product
    and its milestone/exit-gate state.
+7. [first-release-roadmap](first-release-roadmap.md) — the standalone v0.0.1
+   scope and gates, centered on a 10,000-cell multi-node proof.
 
 **If you are the next agent, start here (2026-07-26).** Two audits and a
 week of alarm work just landed; the state of play and what to do next is
@@ -129,6 +131,9 @@ historical records, never edited — with their executable harnesses in
 
 ## Distribution & topology
 
+- [first-release-roadmap](first-release-roadmap.md) — what must be true before
+  v0.0.1: standalone multi-node correctness, the durable chatroom workload,
+  the 10,000-cell cost/failure experiment, and release hygiene.
 - [adding-nodes](adding-nodes.md) — there is no join; bucket as routing
   table; shedding; the rebalance gap.
 - [regional-pinning](regional-pinning.md) — what a cell is bound to;
