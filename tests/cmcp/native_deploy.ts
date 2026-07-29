@@ -198,8 +198,16 @@ assert.equal(s3.objects.size, 0, "a failed build must not write objects");
 
 const first = await deploy(project, esbuild, s3.origin());
 assert.equal(first.code, 0, `deploy failed:\n${first.output}`);
-const version = first.output.match(/version ([0-9a-f]{16})/)?.[1];
+const version = first.output.match(/Current Version ID: ([0-9a-f]{16})/)?.[1];
 assert.ok(version, `no version in output:\n${first.output}`);
+
+// The report carries what Wrangler's does, minus what we cannot stand
+// behind: no URL, because celld routes nothing.
+assert.match(first.output, /Total Upload: \d+\.\d\d KiB \/ gzip: \d+\.\d\d KiB/);
+assert.match(first.output, /Your Worker has access to the following bindings:/);
+assert.match(first.output, /env\.COUNTER \(Counter\)\s+Durable Object \(SQLite\)/);
+assert.match(first.output, /Uploaded counter \(\d+\.\d\d sec\)/);
+assert.doesNotMatch(first.output, /workers\.dev|https:\/\//);
 
 const pointer = JSON.parse(s3.text("deploy/current.json"));
 assert.deepEqual(pointer, {
@@ -247,7 +255,7 @@ assert.doesNotMatch(bundle, /import .* from "\.\//, "relative imports must be bu
 // version, and a changed one does not.
 const again = await deploy(project, esbuild, s3.origin());
 assert.equal(again.code, 0, again.output);
-assert.match(again.output, new RegExp(`version ${version}`));
+assert.match(again.output, new RegExp(`Current Version ID: ${version}`));
 
 // ...and identity must not depend on how the project was named. esbuild
 // stamps the entry path into the bundle, so invoking from elsewhere with a
@@ -264,7 +272,7 @@ for (
   assert.equal(elsewhere.code, 0, `${label}:\n${elsewhere.output}`);
   assert.match(
     elsewhere.output,
-    new RegExp(`version ${version}`),
+    new RegExp(`Current Version ID: ${version}`),
     `${label} produced a different version for identical source`,
   );
 }
@@ -275,7 +283,7 @@ await Deno.writeTextFile(
 );
 const changed = await deploy(project, esbuild, s3.origin());
 assert.equal(changed.code, 0, changed.output);
-const changedVersion = changed.output.match(/version ([0-9a-f]{16})/)?.[1];
+const changedVersion = changed.output.match(/Current Version ID: ([0-9a-f]{16})/)?.[1];
 assert.notEqual(changedVersion, version, "changed source must produce a new version");
 
 // Unsupported config keys are refused rather than silently dropped.
@@ -309,7 +317,8 @@ await Deno.writeTextFile(
 const before = s3.objects.size;
 const dry = await deploy(project, esbuild, s3.origin(), ["--dry-run"]);
 assert.equal(dry.code, 0, dry.output);
-assert.match(dry.output, /Bundled counter version/);
+assert.match(dry.output, /Bundled counter \(/);
+assert.match(dry.output, /dry run; nothing written/);
 assert.equal(s3.objects.size, before, "--dry-run must not write");
 
 // The engine must actually run what was written. Restore the original source

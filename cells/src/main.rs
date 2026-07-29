@@ -1386,12 +1386,9 @@ async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
         return Ok(());
     };
     let built = deploy::build(&options)?;
-    let bytes = built.modules.iter().map(|(_, body)| body.len()).sum::<usize>();
-    println!(
-        "Bundled {} version {} ({bytes} bytes)",
-        built.script_name, built.version
-    );
+    built.report();
     if options.dry_run {
+        println!("Current Version ID: {} (dry run; nothing written)", built.version);
         return Ok(());
     }
 
@@ -1427,8 +1424,17 @@ async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
         .unwrap_or_else(|| "us-east-1".to_string());
     let client = s3(endpoint.as_deref(), &region, managed_storage).await;
     validate_bucket(&client, &bucket, managed_storage.is_some()).await?;
+    let started = std::time::Instant::now();
     deploy::write(&client, &bucket, &built).await?;
-    println!("Deployed {} to s3://{bucket}/{}", built.script_name, built.prefix);
+    println!(
+        "Uploaded {} ({:.2} sec)",
+        built.script_name,
+        started.elapsed().as_secs_f64()
+    );
+    println!("  s3://{bucket}/{}", built.prefix);
+    println!("Current Version ID: {}", built.version);
+    // No URL: celld routes nothing, and the pointer is read at startup, so
+    // saying "deployed" without this would overstate what just happened.
     println!("Nodes load a deployment at startup; restart them to serve this version.");
     Ok(())
 }

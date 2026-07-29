@@ -11,8 +11,12 @@ use aws_sdk_s3::Client;
 use serde_json::{json, Map, Value};
 use sha2::Digest;
 use sha2::Sha256;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 /// Config keys we understand. Anything else is an error: refusing is
 /// compat-safe, guessing produces confusing activation failures later.
@@ -105,6 +109,89 @@ pub struct Built {
     pub prefix: String,
     pub manifest: Manifest,
     pub modules: Vec<(String, Vec<u8>)>,
+    pub bundled_in: Duration,
+}
+
+impl Built {
+    pub fn bytes(&self) -> usize {
+        self.modules.iter().map(|(_, body)| body.len()).sum()
+    }
+
+    /// What the deployment weighs, the bindings it will have, and nothing we
+    /// cannot stand behind: no URL, because celld routes nothing, and no
+    /// startup time, because deploying does not start an isolate.
+    pub fn report(&self) {
+        println!(" celld {}", env!("CARGO_PKG_VERSION"));
+        println!("{}", "─".repeat(47));
+        println!(
+            "Total Upload: {} / gzip: {}",
+            kib(self.bytes()),
+            kib(gzipped(&self.modules)),
+        );
+        let bindings = self.bindings();
+        if bindings.is_empty() {
+            println!("Your Worker has no bindings.");
+        } else {
+            let width = bindings
+                .iter()
+                .map(|(binding, _)| binding.len())
+                .chain(std::iter::once("Binding".len()))
+                .max()
+                .unwrap_or_default()
+                + 6;
+            println!("Your Worker has access to the following bindings:");
+            println!("{:width$}Resource", "Binding");
+            for (binding, resource) in bindings {
+                println!("{binding:width$}{resource}");
+            }
+        }
+        println!(
+            "Bundled {} ({})",
+            self.script_name,
+            seconds(self.bundled_in)
+        );
+    }
+
+    /// `env.NAME (Class)` against the resource it resolves to, the way
+    /// Wrangler renders it.
+    fn bindings(&self) -> Vec<(String, String)> {
+        self.manifest
+            .raw_metadata
+            .get("bindings")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|binding| {
+                let name = binding.get("name").and_then(Value::as_str)?;
+                let class = binding.get("class_name").and_then(Value::as_str)?;
+                let sqlite = self.manifest.sqlite_classes.iter().any(|c| c == class);
+                Some((
+                    format!("env.{name} ({class})"),
+                    match sqlite {
+                        true => "Durable Object (SQLite)".to_string(),
+                        false => "Durable Object".to_string(),
+                    },
+                ))
+            })
+            .collect()
+    }
+}
+
+fn kib(bytes: usize) -> String {
+    format!("{:.2} KiB", bytes as f64 / 1024.0)
+}
+
+fn seconds(elapsed: Duration) -> String {
+    format!("{:.2} sec", elapsed.as_secs_f64())
+}
+
+fn gzipped(modules: &[(String, Vec<u8>)]) -> usize {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    for (_, body) in modules {
+        encoder.write_all(body).ok();
+    }
+    encoder.finish().map(|out| out.len()).unwrap_or_default()
 }
 
 pub fn build(options: &Options) -> anyhow::Result<Built> {
@@ -115,7 +202,9 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let project = read_project(&config_path, &root)?;
+    let started = Instant::now();
     let bundle = run_esbuild(&root, &project.entry)?;
+    let bundled_in = started.elapsed();
 
     // esbuild emits one module, so the graph is always a single entry.
     let module_name = "index.js".to_string();
@@ -150,6 +239,7 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
         prefix,
         manifest,
         modules,
+        bundled_in,
     })
 }
 
