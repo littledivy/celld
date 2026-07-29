@@ -936,3 +936,45 @@ async function r2PutBytes(value: unknown): Promise<Uint8Array> {
   if (typeof value === "string") return new TextEncoder().encode(value);
   throw new TypeError(`Unsupported test R2 body: ${typeof value}`);
 }
+
+Deno.test("an unclaimed deployment fails fast rather than inviting retries", async () => {
+  const miniflare = await testDatabase();
+  try {
+    const db = await miniflare.getD1Database("DB");
+    const token = await mintDeployToken(
+      "user-wrangler",
+      "fleet-wrangler",
+      1,
+      "wrangler-test-secret",
+    );
+    const env = {
+      DB: db,
+      SESSION_SECRET: "wrangler-test-secret",
+      DEPLOY_APPLY_TIMEOUT_MS: "50",
+      ARTIFACTS: {
+        put: (_key: string, bytes: Uint8Array) =>
+          Promise.resolve({ size: bytes.byteLength } as R2Object),
+        delete: () => Promise.resolve(),
+      },
+      // No enrolled node: presence accepts the notification and nothing
+      // ever marks the deployment applied.
+      FLEET_PRESENCE: {
+        idFromName: () => ({}) as DurableObjectId,
+        get: () => ({ fetch: () => Promise.resolve(Response.json({ ok: true })) }),
+      },
+    } as unknown as Env;
+
+    const response = await handleWranglerRequest(deploymentRequest(token), env);
+    // Wrangler retries every 5xx three times, so a 5xx here turns one 20
+    // second wait into a silent minute for a condition retrying cannot fix.
+    assert.equal(response?.status, 409);
+    const body = await response!.json<
+      { success: boolean; errors: Array<{ code: number; message: string }> }
+    >();
+    assert.equal(body.success, false);
+    assert.equal(body.errors[0].code, 1015);
+    assert.match(body.errors[0].message, /no celld node applied it/);
+  } finally {
+    await miniflare.dispose();
+  }
+});

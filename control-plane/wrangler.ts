@@ -13,6 +13,15 @@ const MAX_MODULES = 64;
 const MAX_MODULE_BYTES = 25 * 1024 * 1024;
 const DEPLOYMENT_APPLY_TIMEOUT_MS = 20_000;
 
+// How long an upload waits for a node to claim it. Overridable so tests can
+// exercise the timeout without spending twenty seconds on it.
+function applyTimeoutMs(env: Env): number {
+  const override = Number(
+    (env as { DEPLOY_APPLY_TIMEOUT_MS?: string }).DEPLOY_APPLY_TIMEOUT_MS,
+  );
+  return Number.isFinite(override) && override > 0 ? override : DEPLOYMENT_APPLY_TIMEOUT_MS;
+}
+
 interface UploadModule {
   name: string;
   contentType: string | null;
@@ -577,7 +586,7 @@ async function waitForDeployment(
   env: Env,
   deployment: DeploymentRow,
 ): Promise<DeploymentRow | Response> {
-  const deadline = Date.now() + DEPLOYMENT_APPLY_TIMEOUT_MS;
+  const deadline = Date.now() + applyTimeoutMs(env);
   while (true) {
     const row = await env.DB.prepare(
       "SELECT status, error FROM deployments WHERE id = ?",
@@ -592,11 +601,14 @@ async function waitForDeployment(
       );
     }
     if (Date.now() >= deadline) {
+      // 409, not 503: Wrangler retries any 5xx three times, so a service-
+      // unavailable status turns one 20-second wait into a silent minute.
+      // Retrying cannot help — a node does not appear because we asked again.
       return cloudflareError(
         1015,
         "Deployment is queued, but no celld node applied it within 20 seconds. " +
           "Keep an enrolled `celld` process running, then rerun `wrangler deploy`.",
-        503,
+        409,
       );
     }
     await new Promise((resolve) => setTimeout(resolve, 250));
