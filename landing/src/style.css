@@ -92,6 +92,16 @@ a {
   position: relative;
   z-index: 1;
 }
+/* control-plane sign-in, alone in the top-right corner: the page sells the
+   free engine, so the paid door stays quiet chrome, not a hero action. */
+.topnav {
+  display: flex;
+  justify-content: flex-end;
+}
+.topnav-login {
+  padding: 8px 16px;
+  font-size: 14px;
+}
 /* datasheet-cover hero: headline + actions fill the top row (no dead corner),
    then a full-width claims grid, then two datasheets side by side. */
 .hero-head {

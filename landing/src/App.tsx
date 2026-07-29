@@ -1096,6 +1096,11 @@ export default function App() {
     <>
       <header className="plate">
         <div className="wrap">
+          {/* the only chrome above the nameplate: sign-in for the optional
+              managed control plane. /control serves the signed-out page. */}
+          <nav className="topnav">
+            <a className="btn topnav-login" href={CONTROL}>Log in</a>
+          </nav>
           <div className="hero-head">
             <div className="brand-row">
               <span className="mark hero" aria-hidden="true" />
