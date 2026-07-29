@@ -157,7 +157,8 @@ celld diagnose --bucket s3://YOUR-BUCKET --endpoint "$S3_ENDPOINT" \
   --peer NODE_SESSION_ID</code>
         </div>
         <p class="hint">The bucket provides discovery and authority, not network reachability.
-          Peer HTTP does not terminate TLS in v0.0.1; the supported topology supplies privacy
+          Peer HTTP is versioned and authenticated with a replay-protected fleet secret in the
+          bucket, but it does not terminate TLS in v0.0.1. The supported topology supplies privacy
           through the trusted network or encrypted overlay.</p>
       </section>
       <section>

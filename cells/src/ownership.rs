@@ -37,12 +37,24 @@ pub struct NodeRec {
     /// Ed25519 public key for direct, challenge-bound reachability probes.
     #[serde(default)]
     pub probe_public_key: String,
+    /// Cross-node request protocol spoken by this process.
+    #[serde(default)]
+    pub peer_protocol: u16,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Own {
     pub node: String,
     pub epoch: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedOwner {
+    pub node: String,
+    pub addr: String,
+    pub expires_ms: u64,
+    pub epoch: u64,
+    pub peer_protocol: u16,
 }
 
 /// The per-node lease — the single heartbeat for a node, shared by all its cells.
@@ -190,6 +202,7 @@ impl NodeLease {
             expires_ms: now_ms() + ttl_ms,
             addr: addr.into(),
             probe_public_key: probe_public_key.into(),
+            peer_protocol: crate::peer_auth::PROTOCOL_VERSION,
         };
         let body = || ByteStream::from(serde_json::to_vec(&rec).unwrap());
         // create-if-absent, else overwrite our own (nodes are singletons by id)
@@ -238,6 +251,7 @@ impl NodeLease {
             expires_ms: now_ms() + self.ttl_ms,
             addr: self.addr.clone(),
             probe_public_key: self.probe_public_key.clone(),
+            peer_protocol: crate::peer_auth::PROTOCOL_VERSION,
         };
         class_a_writes.fetch_add(1, Ordering::Relaxed);
         match self
@@ -671,16 +685,28 @@ pub async fn acquire_cell(
     }
 }
 
-/// Resolve the reachable address of the node currently owning `cell` — the
-/// cross-node routing lookup. `None` if unowned or the owner's lease is stale.
-/// Two bucket GETs; the caller caches so the warm local path stays at zero ops.
-pub async fn resolve_owner(c: &Client, bucket: &str, cell: &str) -> anyhow::Result<Option<String>> {
+/// Resolve the live node currently owning `cell` — the cross-node routing
+/// lookup. `None` if unowned or the owner's lease is stale. Two bucket GETs;
+/// the caller caches so the warm local path stays at zero ops.
+pub async fn resolve_owner(
+    c: &Client,
+    bucket: &str,
+    cell: &str,
+) -> anyhow::Result<Option<ResolvedOwner>> {
     let own = match read::<Own>(c, bucket, &format!("cells/{cell}/own.json")).await? {
         Some((o, _)) => o,
         None => return Ok(None),
     };
     match read::<NodeRec>(c, bucket, &format!("nodes/{}.json", own.node)).await? {
-        Some((rec, _)) if rec.expires_ms > now_ms() && !rec.addr.is_empty() => Ok(Some(rec.addr)),
+        Some((rec, _)) if rec.expires_ms > now_ms() && !rec.addr.is_empty() => {
+            Ok(Some(ResolvedOwner {
+                node: rec.node,
+                addr: rec.addr,
+                expires_ms: rec.expires_ms,
+                epoch: own.epoch,
+                peer_protocol: rec.peer_protocol,
+            }))
+        }
         _ => Ok(None),
     }
 }

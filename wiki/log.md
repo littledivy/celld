@@ -5585,3 +5585,23 @@
   --locked`, and `deno task test:private` passed; after removing the legacy
   flag from the fixtures, the runtime mode matrix and native deploy test also
   passed directly.
+- 2026-07-29 (Peer traffic is authenticated and versioned) Completed the
+  security half of Gate 1 in [[first-release-roadmap]]. A fleet bootstraps one
+  256-bit HMAC key at `fleet/peer-auth.json` with create-if-absent semantics;
+  node leases advertise peer protocol v1; and the owner cache now carries node
+  ID, address, lease expiry, fencing epoch, and protocol instead of only an
+  address. One middleware protects DO forwarding, structured-clone RPC,
+  cancellation, signed diagnostics, and the reserved WebSocket route. Its
+  canonical request binds version, method, path/query, body SHA-256, source,
+  target, timestamp, and 128-bit nonce. Verification is target- and
+  clock-bounded, constant-time, replay-protected, and fail-closed at its memory
+  bound; responses advertise the negotiated version. The live two-node test
+  now proves accepted forwarding and diagnostics plus rejection of unsigned,
+  tampered-body, wrong-target, expired, exact-replay, and incompatible-version
+  requests. Public docs state the remaining boundary plainly: HMAC supplies
+  identity and integrity, while WireGuard/Tailscale or a trusted private
+  network supplies confidentiality. Evidence: `deno task check`, `deno task
+  test`, engine tests/clippy, and the full private suite passed (260
+  conformance/runtime tests, the CMCP/standalone process matrix, native deploy,
+  300,000 deterministic schedules with zero violations, and all mutation
+  teeth).

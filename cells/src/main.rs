@@ -11,6 +11,7 @@ mod js;
 mod asyncrt;
 mod storage;
 mod ownership;
+mod peer_auth;
 mod peer_probe;
 mod protocol;
 mod replication;
@@ -516,7 +517,7 @@ struct Ctx {
     http: reqwest::Client,
     registry: Mutex<HashMap<String, Cell>>,
     epochs: Mutex<HashMap<String, u64>>,
-    owner_cache: Mutex<HashMap<String, String>>,
+    owner_cache: Mutex<HashMap<String, ownership::ResolvedOwner>>,
     // A remote abort can race ahead of the original proxy request. Keep a
     // short-lived tombstone and serialize the target-cell enqueue with abort
     // delivery so the owner cannot lose that cancellation.
@@ -538,6 +539,7 @@ struct Ctx {
     litestream: String,
     node: String,
     advertise: String,
+    peer_auth: Arc<peer_auth::PeerAuth>,
     worker_config: Arc<js::WorkerConfig>,
     owned_cells: Arc<AtomicUsize>,
     owned_cell_inventory: Arc<Mutex<HashMap<String, u64>>>,
@@ -558,7 +560,7 @@ enum CellRoute {
         tx: mpsc::Sender<CellJob>,
         _activity: CellActivityGuard,
     },
-    Remote(String),
+    Remote(ownership::ResolvedOwner),
 }
 
 const DURABLE_OBJECT_ROUTING_ERROR_MARKER: &str = "__CELLS_DO_ROUTING_ERROR__:";
@@ -996,13 +998,48 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
     }
 }
 
-async fn resolve_owner_cached(cx: &Ctx, scope: &str) -> anyhow::Result<Option<String>> {
-    if let Some(a) = cx.owner_cache.lock().unwrap().get(scope).cloned() {
-        return Ok(Some(a));
+async fn resolve_owner_cached(
+    cx: &Ctx,
+    scope: &str,
+) -> anyhow::Result<Option<ownership::ResolvedOwner>> {
+    {
+        let mut cache = cx.owner_cache.lock().unwrap();
+        if let Some(owner) = cache.get(scope).cloned() {
+            if owner.expires_ms > now_ms().max(0) as u64 {
+                return Ok(Some(owner));
+            }
+            cache.remove(scope);
+        }
     }
-    let o = ownership::resolve_owner(&cx.c, &cx.bucket, scope).await?;
-    if let Some(a) = &o { cx.owner_cache.lock().unwrap().insert(scope.into(), a.clone()); }
-    Ok(o)
+    let owner = ownership::resolve_owner(&cx.c, &cx.bucket, scope).await?;
+    if let Some(owner) = &owner {
+        cx.owner_cache
+            .lock()
+            .unwrap()
+            .insert(scope.into(), owner.clone());
+    }
+    Ok(owner)
+}
+
+fn remote_route(owner: ownership::ResolvedOwner) -> anyhow::Result<CellRoute> {
+    if owner.expires_ms <= now_ms().max(0) as u64 {
+        anyhow::bail!("node {} has an expired peer lease", owner.node);
+    }
+    if owner.peer_protocol != peer_auth::PROTOCOL_VERSION {
+        anyhow::bail!(
+            "node {} speaks incompatible peer protocol {} (this node supports {})",
+            owner.node,
+            owner.peer_protocol,
+            peer_auth::PROTOCOL_VERSION,
+        );
+    }
+    debug!(
+        owner = %owner.node,
+        epoch = owner.epoch,
+        protocol = owner.peer_protocol,
+        "resolved remote cell owner"
+    );
+    Ok(CellRoute::Remote(owner))
 }
 
 /// Ensure `scope` runs somewhere: resident here → its cell tx; owned by a live
@@ -1033,8 +1070,10 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
     {
         return Ok(route);
     }
-    if let Some(addr) = resolve_owner_cached(cx, scope).await? {
-        if addr != cx.advertise { return Ok(CellRoute::Remote(addr)); }
+    if let Some(owner) = resolve_owner_cached(cx, scope).await? {
+        if owner.node != cx.node {
+            return remote_route(owner);
+        }
     }
     // Ours (or unowned): every activation, including a same-node process
     // restart, atomically claims a fresh epoch before creating its db file.
@@ -1045,9 +1084,13 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
         Some(e) => e,
         None => { // lost the create race; whoever won owns it (maybe us)
             cx.owner_cache.lock().unwrap().remove(scope);
-            let addr = resolve_owner_cached(cx, scope).await?
-                .unwrap_or_else(|| cx.advertise.clone());
-            return Ok(CellRoute::Remote(addr));
+            let owner = resolve_owner_cached(cx, scope)
+                .await?
+                .context("ownership race winner has no live route")?;
+            if owner.node == cx.node {
+                anyhow::bail!("ownership points to this node before the cell is resident");
+            }
+            return remote_route(owner);
         }
     };
     cx.epochs.lock().unwrap().insert(scope.to_string(), epoch);
@@ -1149,12 +1192,13 @@ async fn run_do_cancellable(
             }
             result?
         }
-        CellRoute::Remote(addr) => {
+        CellRoute::Remote(owner) => {
             let r = match (request_id, cancel) {
                 (Some(request_id), Some(mut cancel)) => {
                     let request = proxy(
                         &cx.http,
-                        &addr,
+                        &cx.peer_auth,
+                        &owner,
                         scope,
                         name,
                         url,
@@ -1169,12 +1213,16 @@ async fn run_do_cancellable(
                         cancelled = &mut cancel => {
                             if cancelled.is_ok() {
                                 let request_id = js::request_id_string(request_id);
-                                let _ = cx.http
-                                    .post(format!(
-                                        "http://{addr}/__abort/{scope}/{request_id}",
-                                    ))
-                                    .send()
-                                    .await;
+                                let path = format!("/__abort/{scope}/{request_id}");
+                                if let Ok(request) = cx.peer_auth.sign(
+                                    cx.http.post(format!("http://{}{}", owner.addr, path)),
+                                    "POST",
+                                    &path,
+                                    &[],
+                                    &owner.node,
+                                ) {
+                                    let _ = request.body(Vec::new()).send().await;
+                                }
                                 Err(anyhow::anyhow!("The client has disconnected"))
                             } else {
                                 request.await
@@ -1185,7 +1233,8 @@ async fn run_do_cancellable(
                 _ => {
                     proxy(
                         &cx.http,
-                        &addr,
+                        &cx.peer_auth,
+                        &owner,
                         scope,
                         name,
                         url,
@@ -1203,10 +1252,18 @@ async fn run_do_cancellable(
     }
 }
 
-async fn proxy(http: &reqwest::Client, addr: &str, scope: &str, name: Option<&str>,
-               url: &str, method: &str,
-               body: &str, headers: &[(String, String)],
-               request_id: Option<js::RequestId>) -> anyhow::Result<js::HttpResponse>
+async fn proxy(
+    http: &reqwest::Client,
+    auth: &peer_auth::PeerAuth,
+    owner: &ownership::ResolvedOwner,
+    scope: &str,
+    name: Option<&str>,
+    url: &str,
+    method: &str,
+    body: &str,
+    headers: &[(String, String)],
+    request_id: Option<js::RequestId>,
+) -> anyhow::Result<js::HttpResponse>
 {
     let request_id = request_id.map(js::request_id_string);
     let b = serde_json::json!({
@@ -1217,12 +1274,20 @@ async fn proxy(http: &reqwest::Client, addr: &str, scope: &str, name: Option<&st
         "headers": headers,
         "requestId": request_id,
     }).to_string();
-    let r = http
-        .post(format!("http://{addr}/__do/{scope}"))
+    let path = format!("/__do/{scope}");
+    let request = auth.sign(
+        http.post(format!("http://{}{}", owner.addr, path)),
+        "POST",
+        &path,
+        b.as_bytes(),
+        &owner.node,
+    )?;
+    let r = request
         .body(b)
         .send()
         .await
-        .map_err(|error| owner_unreachable(scope, addr, error))?;
+        .map_err(|error| owner_unreachable(scope, &owner.addr, error))?;
+    peer_auth::validate_response(r.headers())?;
     let status = r.status().as_u16();
     let streamed = r
         .headers()
@@ -1269,7 +1334,7 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
                 .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
             rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
         }
-        CellRoute::Remote(addr) => {
+        CellRoute::Remote(owner) => {
             // Structured-clone payloads ride the JSON envelope base64'd; the
             // response comes back as raw clone bytes. Both nodes must support
             // this envelope during rolling upgrades.
@@ -1288,10 +1353,20 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
                         .encode(bytes),
                 }),
             };
-            let r = cx.http.post(format!("http://{addr}/__rpc/{scope}"))
+            let body = body.to_string();
+            let path = format!("/__rpc/{scope}");
+            let request = cx.peer_auth.sign(
+                cx.http.post(format!("http://{}{}", owner.addr, path)),
+                "POST",
+                &path,
+                body.as_bytes(),
+                &owner.node,
+            )?;
+            let r = request
                 .header("content-type", "application/json")
-                .body(body.to_string()).send().await
-                .map_err(|error| owner_unreachable(scope, &addr, error))?;
+                .body(body).send().await
+                .map_err(|error| owner_unreachable(scope, &owner.addr, error))?;
+            peer_auth::validate_response(r.headers())?;
             if !r.status().is_success() {
                 cx.owner_cache.lock().unwrap().remove(scope);
                 anyhow::bail!("{}", r.text().await.unwrap_or_else(|_| "remote RPC failed".into()));
@@ -1475,9 +1550,13 @@ async fn run_diagnostics(
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("build peer diagnostic client")?;
+    let auth = peer_auth::PeerAuth::new(
+        peer_auth::load_existing(&client, &bucket).await?,
+        "diagnostic",
+    )?;
     for peer in peers {
         let node = ownership::diagnostic_node(&client, &bucket, &peer).await?;
-        peer_probe::probe(&http, &node).await?;
+        peer_probe::probe(&http, &node, &auth).await?;
         println!("ok peer {} at {} (signed direct probe)", node.node, node.addr);
     }
     Ok(())
@@ -1823,6 +1902,50 @@ async fn peer_probe_handle(
     }
 }
 
+async fn require_peer_auth(
+    State(st): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(body) => body,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "could not read authenticated peer request body",
+            )
+                .into_response()
+        }
+    };
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map(|value| value.as_str())
+        .unwrap_or_else(|| parts.uri.path());
+    if let Err(error) = st.cx.peer_auth.verify(
+        &parts.method,
+        path_and_query,
+        &parts.headers,
+        &body,
+        &st.cx.node,
+    ) {
+        let mut response = (error.status(), error.message()).into_response();
+        response.headers_mut().insert(
+            axum::http::HeaderName::from_static(peer_auth::RESPONSE_VERSION_HEADER),
+            axum::http::HeaderValue::from_static(peer_auth::PROTOCOL_VERSION_TEXT),
+        );
+        return response;
+    }
+    let request = axum::extract::Request::from_parts(parts, Body::from(body));
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        axum::http::HeaderName::from_static(peer_auth::RESPONSE_VERSION_HEADER),
+        axum::http::HeaderValue::from_static(peer_auth::PROTOCOL_VERSION_TEXT),
+    );
+    response
+}
+
 /// Internal cross-node endpoint: a peer proxies a DO call here. We own (or will
 /// activate) the scope; run it locally via the same `run_do` router.
 async fn do_handle(
@@ -1889,14 +2012,20 @@ async fn abort_do_handle(
         Ok(CellRoute::Local { tx, .. }) => {
             let _ = tx.send(CellJob::AbortFetch { request_id });
         }
-        Ok(CellRoute::Remote(addr)) => {
+        Ok(CellRoute::Remote(owner)) => {
             let request_id = js::request_id_string(request_id);
-            let _ = st
-                .cx
-                .http
-                .post(format!("http://{addr}/__abort/{scope}/{request_id}"))
-                .send()
-                .await;
+            let path = format!("/__abort/{scope}/{request_id}");
+            if let Ok(request) = st.cx.peer_auth.sign(
+                st.cx
+                    .http
+                    .post(format!("http://{}{}", owner.addr, path)),
+                "POST",
+                &path,
+                &[],
+                &owner.node,
+            ) {
+                let _ = request.body(Vec::new()).send().await;
+            }
         }
         Err(error) => warn!(%error, %scope, "resolve request abort target"),
     }
@@ -2250,6 +2379,10 @@ async fn async_main() -> anyhow::Result<()> {
 
     // --- per-node lease (the only heartbeat) ---
     let node = std::env::var("CELLS_NODE").unwrap_or_else(|_| random_node_session_id());
+    let peer_auth = Arc::new(peer_auth::PeerAuth::new(
+        peer_auth::load_or_create(&c, &bucket).await?,
+        node.clone(),
+    )?);
     let probe_public_key = peer_probe::install_signer()?;
     let ttl_ms: u64 = std::env::var("CELLS_TTL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
     let lease_mode = match std::env::var("CELLS_LAZY_NODE_LEASE").as_deref() {
@@ -2366,6 +2499,7 @@ async fn async_main() -> anyhow::Result<()> {
         bucket: bucket.clone(), endpoint: endpoint.clone(), region: region.clone(),
         storage_credentials: storage_credentials.clone(), litestream: litestream.clone(),
         node: node.clone(), advertise: advertise.clone(),
+        peer_auth,
         worker_config,
         owned_cells: owned_cells.clone(),
         owned_cell_inventory: owned_cell_inventory.clone(),
@@ -2998,18 +3132,25 @@ async fn async_main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let app = Router::new()
+    let state = AppState {
+        workers,
+        cx: cx.clone(),
+        assets: asset_resolver,
+    };
+    let peer_routes = Router::new()
         .route("/__celld/probe", any(peer_probe_handle))
         .route("/__ws/:scope", any(ws_handle))
         .route("/__do/:scope", any(do_handle))
         .route("/__abort/:scope/:request_id", any(abort_do_handle))
         .route("/__rpc/:scope", any(rpc_handle))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_peer_auth,
+        ));
+    let app = Router::new()
+        .merge(peer_routes)
         .fallback(any(handle))
-        .with_state(AppState {
-            workers,
-            cx: cx.clone(),
-            assets: asset_resolver,
-        });
+        .with_state(state);
     runtime_ready.store(true, Ordering::SeqCst);
     if settings.control_plane {
         control_plane::start_deploy_agent(c.clone(), bucket.clone(), runtime_ready.clone());

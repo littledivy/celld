@@ -20,7 +20,7 @@ operability, and the cost model published on the website.
 
 - [x] Define the standalone-only v0.0.1 contract and release gates.
 - [x] Make the public CLI and artifact standalone-first.
-- [ ] Authenticate and version all peer traffic.
+- [x] Authenticate and version all peer traffic.
 - [ ] Bound stale routing and complete cross-node WebSockets.
 - [ ] Add fleet-wide diagnostics, load publication, and pressure shedding.
 - [ ] Fill four exe.dev nodes and a spare against a dedicated R2 bucket.
@@ -144,20 +144,30 @@ advertise and a topology that does not rely on public peer ports.
 
 ### Peer security without built-in TLS
 
+Completed 2026-07-29. The first current node creates
+`fleet/peer-auth.json` with a conditional bucket write and every node reads the
+same 256-bit fleet key. Node leases advertise peer protocol v1 and routing
+caches now retain the owner node ID, address, expiry, fencing epoch, and
+protocol version.
+
+Every peer-only route, including direct probes and the reserved WebSocket
+route, passes through one verifier before its handler. The HMAC binds protocol
+version, method, path and query, body SHA-256, source node, target node,
+timestamp, and a 128-bit nonce. Receivers enforce the target, a 30-second clock
+window, constant-time signature verification, and a bounded fail-closed replay
+cache. Responses advertise their protocol version. Black-box tests prove that
+ordinary two-node forwarding and diagnostics succeed while unsigned,
+wrong-target, body-tampered, expired, replayed, and version-incompatible
+requests fail.
+
 Peer traffic can contain application data, so confidentiality matters. In
 v0.0.1 it is supplied by the operator's network — WireGuard or Tailscale in the
 release gate, or an equivalently trusted private network — rather than by a TLS
 server inside celld. Peer endpoints must not be exposed directly to the public
 internet.
 
-Network privacy does not replace application authentication. Every internal
-request (`/__do`, `/__rpc`, cancellation, WebSocket events, and future
-peer-only endpoints) needs fleet-scoped authentication derived from a secret
-bootstrapped through the bucket. Sign at least the method, path, body hash,
-source node, target node, timestamp, and nonce. Enforce a clock window and
-replay cache. The existing signed diagnostic proves a peer identity but does
-not authenticate ordinary forwarded traffic; closing that gap is a release
-blocker.
+Network privacy does not replace application authentication. The fleet HMAC
+supplies that second layer for ordinary forwarding as well as diagnostics.
 
 HMAC prevents forgery and replay. It does **not** encrypt the request. The docs
 and startup diagnostics must make that boundary hard to miss, and public

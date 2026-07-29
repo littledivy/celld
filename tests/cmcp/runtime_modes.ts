@@ -50,6 +50,68 @@ function origin(server: Deno.HttpServer): string {
   return `http://${address.hostname}:${address.port}`;
 }
 
+function bytesFromHex(value: string): Uint8Array {
+  assert.equal(value.length % 2, 0);
+  const bytes = new Uint8Array(value.length / 2);
+  for (let index = 0; index < bytes.length; index++) {
+    bytes[index] = Number.parseInt(value.slice(index * 2, index * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+function hexFromBytes(value: ArrayBuffer | Uint8Array): string {
+  const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+  return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function signedPeerHeaders(options: {
+  key: string;
+  source: string;
+  target: string;
+  method: string;
+  path: string;
+  body?: string;
+  nonce?: string;
+  timestamp?: number;
+}): Promise<Headers> {
+  const body = new TextEncoder().encode(options.body ?? "");
+  const bodyHash = hexFromBytes(await crypto.subtle.digest("SHA-256", body));
+  const nonce = options.nonce ?? hexFromBytes(crypto.getRandomValues(new Uint8Array(16)));
+  const timestamp = options.timestamp ?? Date.now();
+  const canonical = [
+    "cells-peer-request-v1",
+    "1",
+    options.method,
+    options.path,
+    bodyHash,
+    options.source,
+    options.target,
+    String(timestamp),
+    nonce,
+  ].join("\n");
+  const key = await crypto.subtle.importKey(
+    "raw",
+    bytesFromHex(options.key),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(canonical),
+  );
+  return new Headers({
+    "x-cells-peer-version": "1",
+    "x-cells-peer-source": options.source,
+    "x-cells-peer-target": options.target,
+    "x-cells-peer-timestamp": String(timestamp),
+    "x-cells-peer-nonce": nonce,
+    "x-cells-peer-body-sha256": bodyHash,
+    "x-cells-peer-signature": hexFromBytes(signature),
+  });
+}
+
 async function stop(
   children: Deno.ChildProcess[],
   servers: Deno.HttpServer[],
@@ -3871,10 +3933,104 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     const ownershipBefore = bucket.readText(ownershipKey);
     assert.ok(ownershipBefore, "owner activation must publish cell ownership");
     const ownerNode = JSON.parse(ownershipBefore).node as string;
+    const ownerLease = bucket.readText(`nodes/${ownerNode}.json`);
     assert.ok(
-      bucket.readText(`nodes/${ownerNode}.json`),
+      ownerLease,
       "the owning node lease must remain authoritative",
     );
+    assert.equal(
+      JSON.parse(ownerLease).peer_protocol,
+      1,
+      "node leases must advertise the authenticated peer protocol",
+    );
+    const storedPeerSecret = bucket.readText("fleet/peer-auth.json");
+    assert.ok(storedPeerSecret, "the fleet must bootstrap one peer authentication secret");
+    const peerSecret = JSON.parse(storedPeerSecret) as { version: number; key: string };
+    assert.equal(peerSecret.version, 1);
+    assert.match(peerSecret.key, /^[0-9a-f]{64}$/);
+
+    const abortPath = `/__abort/${scope}/00000000000000000000000000000001`;
+    const unsigned = await fetch(`http://127.0.0.1:${portA}${abortPath}`, {
+      method: "POST",
+    });
+    assert.equal(unsigned.status, 401);
+    assert.equal(unsigned.headers.get("x-cells-peer-version"), "1");
+
+    const replayHeaders = await signedPeerHeaders({
+      key: peerSecret.key,
+      source: "black-box-test",
+      target: ownerNode,
+      method: "POST",
+      path: abortPath,
+      nonce: "01".repeat(16),
+    });
+    const accepted = await fetch(`http://127.0.0.1:${portA}${abortPath}`, {
+      method: "POST",
+      headers: replayHeaders,
+    });
+    assert.equal(accepted.status, 204);
+    assert.equal(accepted.headers.get("x-cells-peer-version"), "1");
+    const replayed = await fetch(`http://127.0.0.1:${portA}${abortPath}`, {
+      method: "POST",
+      headers: replayHeaders,
+    });
+    assert.equal(replayed.status, 409);
+
+    const wrongTarget = await signedPeerHeaders({
+      key: peerSecret.key,
+      source: "black-box-test",
+      target: "different-node",
+      method: "POST",
+      path: abortPath,
+    });
+    assert.equal(
+      (await fetch(`http://127.0.0.1:${portA}${abortPath}`, {
+        method: "POST",
+        headers: wrongTarget,
+      })).status,
+      401,
+    );
+
+    const expired = await signedPeerHeaders({
+      key: peerSecret.key,
+      source: "black-box-test",
+      target: ownerNode,
+      method: "POST",
+      path: abortPath,
+      timestamp: Date.now() - 30_001,
+    });
+    assert.equal(
+      (await fetch(`http://127.0.0.1:${portA}${abortPath}`, {
+        method: "POST",
+        headers: expired,
+      })).status,
+      401,
+    );
+
+    const rpcPath = `/__rpc/${scope}`;
+    const bodyTamper = await signedPeerHeaders({
+      key: peerSecret.key,
+      source: "black-box-test",
+      target: ownerNode,
+      method: "POST",
+      path: rpcPath,
+      body: "",
+    });
+    assert.equal(
+      (await fetch(`http://127.0.0.1:${portA}${rpcPath}`, {
+        method: "POST",
+        headers: bodyTamper,
+        body: "{}",
+      })).status,
+      401,
+    );
+
+    const incompatible = await fetch(`http://127.0.0.1:${portA}${abortPath}`, {
+      method: "POST",
+      headers: { "x-cells-peer-version": "2" },
+    });
+    assert.equal(incompatible.status, 426);
+    assert.equal(incompatible.headers.get("x-cells-peer-version"), "1");
 
     const peer = startNode(portB, runtimeB);
     children.push(peer);

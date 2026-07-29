@@ -2,7 +2,6 @@ use anyhow::{anyhow, Context};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
 use std::sync::OnceLock;
 
 const PROBE_DOMAIN: &str = "cells-peer-probe-v1";
@@ -75,26 +74,38 @@ pub fn respond(node: &str, advertise: &str, challenge: &str) -> anyhow::Result<P
 pub async fn probe(
     client: &reqwest::Client,
     node: &crate::ownership::NodeRec,
+    auth: &crate::peer_auth::PeerAuth,
 ) -> anyhow::Result<()> {
-    let address = node
-        .addr
-        .parse::<SocketAddr>()
-        .with_context(|| format!("node {} advertises invalid address {:?}", node.node, node.addr))?;
     if node.probe_public_key.is_empty() {
         return Err(anyhow!(
             "node {} has no signed-probe key; restart it with a current celld",
             node.node
         ));
     }
+    if node.peer_protocol != crate::peer_auth::PROTOCOL_VERSION {
+        return Err(anyhow!(
+            "node {} speaks incompatible peer protocol {}",
+            node.node,
+            node.peer_protocol,
+        ));
+    }
     let challenge = random_challenge();
-    let mut response = client
-        .get(format!("http://{address}/__celld/probe"))
+    let path = "/__celld/probe";
+    let request = auth.sign(
+        client.get(format!("http://{}{path}", node.addr)),
+        "GET",
+        path,
+        &[],
+        &node.node,
+    )?;
+    let mut response = request
         .header("x-cells-probe-challenge", &challenge)
         .send()
         .await
-        .with_context(|| format!("connect directly to node {} at {address}", node.node))?
+        .with_context(|| format!("connect directly to node {} at {}", node.node, node.addr))?
         .error_for_status()
         .with_context(|| format!("node {} rejected the signed probe", node.node))?;
+    crate::peer_auth::validate_response(response.headers())?;
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.context("read signed peer probe")? {
         if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
@@ -191,6 +202,7 @@ mod tests {
             expires_ms: u64::MAX,
             addr: "127.0.0.1:8080".to_string(),
             probe_public_key: signer.public_key_hex(),
+            peer_protocol: crate::peer_auth::PROTOCOL_VERSION,
         };
         let mut response = signer
             .respond(&node.node, &node.addr, &challenge)

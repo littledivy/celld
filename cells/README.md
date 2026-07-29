@@ -53,6 +53,14 @@ deploy` invokes `esbuild` from `PATH`, accepts the supported Wrangler config
 subset, and writes those objects directly. Every node discovers owners and
 peers from bucket leases; there is no account or join service.
 
+Peer HTTP does not terminate TLS. Put every advertised address on a trusted
+private network or an encrypted overlay such as WireGuard or Tailscale; do not
+publish the peer port directly. The first current node creates
+`fleet/peer-auth.json` in the bucket. All peer requests are protocol-versioned,
+body-bound, HMAC-authenticated, clock-bounded, and replay-protected with that
+fleet secret. Treat access to the bucket and its credentials as fleet
+administrator access.
+
 ## Build from source
 
 Use the pinned Rust toolchain:

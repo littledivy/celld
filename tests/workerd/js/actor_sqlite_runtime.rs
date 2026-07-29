@@ -2671,6 +2671,7 @@ fn cross_node_proxy_preserves_streaming_response_backpressure() {
         socket
             .write_all(
                 b"HTTP/1.1 200 OK\r\n\
+                  x-cells-peer-version: 1\r\n\
                   x-celld-body-stream: 1\r\n\
                   transfer-encoding: chunked\r\n\
                   connection: close\r\n\r\n\
@@ -2683,12 +2684,21 @@ fn cross_node_proxy_preserves_streaming_response_backpressure() {
     });
 
     let client = reqwest::Client::new();
+    let auth = crate::peer_auth::PeerAuth::new([7; 32], "stream-test").unwrap();
+    let owner = crate::ownership::ResolvedOwner {
+        node: "stream-owner".to_string(),
+        addr: address.to_string(),
+        expires_ms: u64::MAX,
+        epoch: 1,
+        peer_protocol: crate::peer_auth::PROTOCOL_VERSION,
+    };
     let mut response = asyncrt::block_on(async {
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
             crate::proxy(
                 &client,
-                &address.to_string(),
+                &auth,
+                &owner,
                 "RuntimeStorageDO:test",
                 None,
                 "http://example.com/",
