@@ -451,12 +451,14 @@ for (const e of [0, 1, 2, 3, 4, 5]) {
 // State what we've measured (or will soon); derive the rest. Flip a number here
 // and the chart, spec table, pricing and copy all move together.
 const SPEC = {
-  rssMB: 4, //          MEASURED ~4 MB RSS per active cell (ry, 2026-07, still optimising)
+  rssMB: 4, //          MEASURED per active cell: 3.7 MB settled, 4.2 MB at a
+  //                    replication peak, linear to 1,000 cells
+  //                    (wiki/p0/REMEASURE-2026-07-29.md, ry 2026-07-29)
   boxRamGB: 8, //       reference node (spec-sheet density basis)
   residentCellsPerNode: 1000, // the largest fleet the density slope was actually
-  //                         MEASURED at (linear to 1,000; ~3.4 GB of 8 used).
+  //                         MEASURED at (linear to 1,000; ~4 GB of 8 used).
   //                         Same trivial-idle-cell condition the rest of the
-  //                         model assumes. ~1,800 is the extrapolated ceiling
+  //                         model assumes. ~1,620 is the extrapolated ceiling
   //                         and is deliberately not monetized: the remainder is
   //                         churn, activation, file cache, and CPU headroom.
   boxUSD: 48, //        $/mo, DigitalOcean basic 4 vCPU / 8 GB, us-east on-demand
@@ -1026,8 +1028,8 @@ const tiers: {
 // Each group still names its evidence class so "MEASURED" means it: density
 // slope + durability rows are from p0/RESULTS.md + P0C-FENCING.md; the fleet
 // extrapolation and hibernation target are predicted. DENSITY: RSS per trivial
-// active cell is MEASURED ~4 MB (ry, 2026-07); the public cost model caps an
-// 8 GB node at 1,000 residents — the top of the measured range — so the
+// active cell is MEASURED 3.7–4.2 MB (ry, 2026-07-29); the public cost model
+// caps an 8 GB node at 1,000 residents — the top of the measured range — so the
 // extrapolated remainder stays explicit headroom, not sellable capacity.
 const KEYCHAR: { g: string; rows: [string, string, string][] }[] = [
   {

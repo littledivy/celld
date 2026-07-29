@@ -5403,3 +5403,29 @@
   redeploys as the same version, `--dry-run` writes nothing, pointer writes
   carry preconditions, and celld boots against the bucket and serves the
   deployed Durable Object.
+- 2026-07-29 (Resident-cell RAM re-derived; the 4 MB nameplate survives) Asked
+  whether ~4 MB per trivial resident cell still holds when every cell gets its
+  own isolate — it does, and it always was an isolate-per-cell number:
+  `spawn_cell` gives each cell an OS thread and `Worker::load_config` builds it
+  a fresh `v8::Isolate`. On a freshly provisioned 2 vCPU / 8 GB exe.dev box,
+  activating 1,000 cells against a trivial DO: celld is flat at **2.71 MB/cell**
+  across every checkpoint range (its RSS was bit-identical across five samples
+  at N=1,000), while litestream settles at **1.06 MB/db** and peaks at 1.49
+  mid-replication-cycle. **3.7 MB settled, 4.2 MB at peak**, so the published 4
+  is honest and mildly conservative. Against 2026-07-24's 3.32 the composition
+  moved more than the total: celld +34% (2.02 → 2.71), litestream −18% (1.30 →
+  1.06). Decomposed with a new `tests/p0/p0i` harness on the engine's own V8
+  150: a bare isolate is **1.19 MB — only 44% of a cell**, and celld's eager
+  Web-API prelude adds **0.31 MB, recompiled identically in all 1,000
+  isolates**. Isolate-per-cell is the cheapest part of a cell; the lever, if
+  density ever needs one, is that ~1.5 MB of the 2.71 is JS that is the same in
+  every cell — a V8 snapshot or shared code cache, no architecture change. The
+  run also exposed an unrecorded ceiling: a resident cell holds ~7 descriptors,
+  so the stock 1024 soft limit stops a node near 128 cells and reports it only
+  as `unable to open database file` from whichever activation comes next; the
+  first 1,000-cell attempt stalled at 149. celld now raises `RLIMIT_NOFILE` to
+  its hard ceiling at startup and warns when even that caps residency, and
+  provisioning wants `LimitNOFILE` ≥ 8 × intended residents. The density
+  harness is checked in this time (`tests/p0/perf/density.sh`) — the 2026-07-24
+  scripts existed only in `~` on a box and were gone, which is why this was a
+  re-derivation rather than a re-run.

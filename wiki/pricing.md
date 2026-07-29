@@ -255,11 +255,12 @@ identical small VMs. Bigger machines, workload-aware placement, redundancy,
 and volume pricing belong in a real capacity plan.
 
 The 1,000-cell cap is the top of the **measured** range, not the ceiling:
-trivial resident cells measured ~3.32–4 MB marginal RSS, linear to 1,000, so
-1,000 × 4 MB is ~3.4 GB of an 8 GB node and the ~1,800 implied by extrapolating
-the slope is deliberately not monetized. It is the same trivial-idle-cell
+trivial resident cells measured **3.7 MB marginal RSS settled and 4.2 MB at a
+replication peak**, linear to 1,000 (REMEASURE-2026-07-29), so 1,000 × 4 MB is
+~4 GB of an 8 GB node and the ~1,620 implied by extrapolating the slope is
+deliberately not monetized. It is the same trivial-idle-cell
 condition every other input to the chart assumes (4 MB RSS, 5 MB of state per
-cell, DO's 128 MB always-resident object). The remaining ~4.6 GB is explicit
+cell, DO's 128 MB always-resident object). The remaining ~4 GB is explicit
 room for OS and base processes, activation and ownership churn, application
 heaps, file cache, and CPU headroom — 1,000 resident cells is also 1,000 OS
 threads, which binds before RAM does on a 4 vCPU box. Application traffic and writes can require still more compute

@@ -1,8 +1,9 @@
 # celld spec sheet (v1 — 2026-07-25)
 
 **How to read this.** Every value carries an explicit status: **MEASURED**,
-with its source pass — `p0/RESULTS.md` (2026-07-22/23, `lightrail-crane`) or
-`p0/REMEASURE-2026-07-24.md` (clean box `knight-spin`, real celld runtime) —
+with its source pass — `p0/RESULTS.md` (2026-07-22/23, `lightrail-crane`),
+`p0/REMEASURE-2026-07-24.md` (clean box `knight-spin`, real celld runtime), or
+`p0/REMEASURE-2026-07-29.md` (clean box `vaporetto-surfing`, memory only) —
 or **PREDICTED** (v0 predictions of 2026-07-22, written before any cluster
 existed so measurement could contradict them). Where a prediction was
 falsified, the row shows the measured truth and the section carries one
@@ -35,30 +36,39 @@ Exceeding these is a design violation, not a performance question.
 
 | parameter                       | value                       | status                                                                     |
 | ------------------------------- | --------------------------- | -------------------------------------------------------------------------- |
-| Resident cell RSS, marginal     | **3.32 MB**                 | MEASURED (REMEASURE §2): celld 2.02 + litestream 1.30, linear to 1,000 cells; one OS thread/cell; disk 116 KB/cell |
-| Bare V8 isolate, marginal       | 1.24 MB                     | MEASURED (RESULTS G0.4): linear to 2,000 isolates, 2 threads total — the floor the runtime does not hit (~2.7× gap) |
+| Resident cell RSS, marginal     | **3.7 MB** (4.2 MB peak)    | MEASURED (REMEASURE-2026-07-29 §1): celld 2.71 + litestream 1.06 settled, 1.49 at a replication peak; linear to 1,000 cells; one OS thread/cell; disk 149 KB/cell |
+| Bare V8 isolate, marginal       | 1.19 MB                     | MEASURED (REMEASURE-2026-07-29 §2, v8 150, empty heap; 1.24 MB at v8 130 with 100 KB retained, RESULTS G0.4): 2 threads for 1,000 isolates — 44% of a cell, the cheapest part of it |
+| Per-isolate prelude, marginal   | 0.30 MB                     | MEASURED (REMEASURE-2026-07-29 §2): the eight eager Web-API scripts, recompiled per cell. ~1.5 MB of the 2.71 is JS identical in every cell — the density lever, if one is ever needed |
+| Open file descriptors           | **~7 per resident cell**    | MEASURED (REMEASURE-2026-07-29 §3): SQLite db/wal/shm + replication. Provision `LimitNOFILE` ≥ 8 × intended residents (8,000 for 1,000 cells); celld raises the soft limit to the hard ceiling at startup and warns below that |
 | Hibernated cell RSS             | **~3.58 MB**                | MEASURED (REMEASURE §2): hibernation frees threads, not RAM, under litestream-per-node (retention + allocator hold-back) |
 | Hibernated cell disk            | ~151 KB trivial; = its SQLite | MEASURED (REMEASURE §2); grows with user data                             |
 | celld base process RSS          | ~40 MB celld + ~37 MB litestream | MEASURED (REMEASURE §2, base 77 MB total)                             |
 | Usable fraction of box RAM      | 60–85 %                     | PREDICTED (remainder: OS, page cache, base processes)                      |
-| **Resident cells / 8 GB box**   | **~1,800** (trivial cells)  | derived from MEASURED marginal at 6 GB usable; app state subtracts directly (a 30 MB cell ⇒ ~190/box) |
-| **Landing cost-model cap / 8 GB node** | **1,000 resident cells** | CONSERVATIVE MODEL (2026-07-28, was 500): the top of the MEASURED linear range; ~3.4 GB used, ~4.6 GB left for churn, activation, application heaps, file cache, base processes, and the CPU cost of 1,000 threads. The extrapolated ~1,800 is not monetized |
+| **Resident cells / 8 GB box**   | **~1,620** (trivial cells)  | derived from MEASURED marginal at 6 GB usable; app state subtracts directly (a 30 MB cell ⇒ ~190/box) |
+| **Landing cost-model cap / 8 GB node** | **1,000 resident cells** | CONSERVATIVE MODEL (2026-07-28, was 500): the top of the MEASURED linear range; ~3.7 GB used (4.2 GB at a replication peak), the rest left for churn, activation, application heaps, file cache, base processes, and the CPU cost of 1,000 threads. The extrapolated ~1,620 is not monetized |
 | Hibernated cells / node         | **~6,000** on 8 GB, memory-bound | MEASURED (RESULTS G0.2): litestream ~1 MB/registered db                |
 
 Density is bounded by **application state**, which the customer controls and
 which is proportional to the value they get — not by runtime overhead, which
-is pure waste (RESULTS G0.4 discussion). The measured 3.32 MB trivial-cell
+is pure waste (RESULTS G0.4 discussion). The measured 3.7 MB trivial-cell
 marginal is a ceiling experiment, not a fleet-planning promise. The public
 cost chart therefore uses 1,000 residents per 8 GB node — the largest fleet the
 slope was measured at — and buys whole nodes in steps. It deliberately does not
-monetize the ~1,800 the slope extrapolates to.
+monetize the ~1,620 the slope extrapolates to.
+
+Of that 3.7 MB, **only 1.19 MB is the isolate** — isolate-per-cell is the
+cheapest part of a cell, not the reason it costs what it does
+(REMEASURE-2026-07-29 §2).
 
 **History.** v0 predicted resident typ 30 MB (⇒ 200/box) — measured 9× denser;
 the 30 MB figure survives only as "a cell holding ~27 MB of app data".
 Predicted hibernated RSS 0.5–2 KB "bookkeeping only" and 10k hibernated/node
 "disk-bound" — both falsified 2026-07-24: litestream-per-node holds ~1 MB per
 registered db, so the ceiling is ~6k and memory-bound until the replication
-model changes.
+model changes. The 2026-07-24 resident marginal of 3.32 MB (celld 2.02 +
+litestream 1.30) was superseded 2026-07-29: celld's own per-cell cost had grown
+34% to 2.71 MB while litestream's fell to 1.06, and the earlier pass sampled
+litestream at one moment rather than across a replication cycle.
 
 ## 3. Latency characteristics
 
