@@ -46,7 +46,7 @@ use tracing::warn;
 
 /// A request for one Worker isolate (stateless; any isolate serves any request).
 enum WorkerJob {
-    Fetch { url: String, method: String, body: String, headers: Vec<(String, String)>,
+    Fetch { url: String, method: String, body: Vec<u8>, headers: Vec<(String, String)>,
             request_id: Option<js::RequestId>,
             reply: tokio::sync::oneshot::Sender<anyhow::Result<js::HttpResponse>> },
     /// A service binding with `entrypoint = "Name"` calling one of its
@@ -297,7 +297,7 @@ thread_local! {
 /// No await while the isolate is borrowed, so the thread-local can't be aliased
 /// and the future stays Send. hello settles synchronously via the oneshot.
 fn pool_fetch(
-    cx: &Arc<Ctx>, url: String, method: String, body: String,
+    cx: &Arc<Ctx>, url: String, method: String, body: Vec<u8>,
     headers: Vec<(String, String)>,
 ) -> Response {
     TL_WORKER.with(|slot| {
@@ -409,7 +409,7 @@ async fn inproc_serve_coop(
         .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or_default().to_string()))
         .collect();
     let body = req.into_body().collect().await
-        .map(|b| String::from_utf8_lossy(&b.to_bytes()).to_string())
+        .map(|b| b.to_bytes().to_vec())
         .unwrap_or_default();
 
     let _guard = gate.lock().await; // input gate: one handler per isolate
@@ -428,7 +428,7 @@ async fn inproc_serve_coop(
 /// begin/pump calls, never across an await.
 async fn coop_drive(
     w: &std::rc::Rc<std::cell::RefCell<js::Worker>>,
-    url: &str, method: &str, body: &str, headers: &[(String, String)],
+    url: &str, method: &str, body: &[u8], headers: &[(String, String)],
 ) -> anyhow::Result<js::HttpResponse> {
     let mut promise = match w.borrow_mut().fetch_begin(url, method, body, headers)? {
         js::Dispatch::Done(r) => return Ok(r),          // sync hot path
@@ -487,7 +487,7 @@ async fn inproc_serve_one(
         .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or_default().to_string()))
         .collect();
     let body = req.into_body().collect().await
-        .map(|b| String::from_utf8_lossy(&b.to_bytes()).to_string())
+        .map(|b| b.to_bytes().to_vec())
         .unwrap_or_default();
     // hello resolves synchronously: fetch_and_reply settles the oneshot before
     // returning, so try_recv gets it in-thread with no await.
@@ -564,7 +564,42 @@ enum CellRoute {
 }
 
 const DURABLE_OBJECT_ROUTING_ERROR_MARKER: &str = "__CELLS_DO_ROUTING_ERROR__:";
+const STALE_ROUTE_HEADER: &str = "x-cells-route-error";
+const STALE_ROUTE_VALUE: &str = "stale-owner";
 const REMOTE_ABORT_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Debug)]
+struct StaleRoute {
+    scope: String,
+}
+
+impl std::fmt::Display for StaleRoute {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "stale route for {}", self.scope)
+    }
+}
+
+impl std::error::Error for StaleRoute {}
+
+fn stale_route_response(scope: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::CONFLICT)
+        .header(STALE_ROUTE_HEADER, STALE_ROUTE_VALUE)
+        .body(Body::from(
+            serde_json::json!({
+                "error": "stale_owner",
+                "scope": scope,
+            })
+            .to_string(),
+        ))
+        .unwrap()
+}
+
+fn response_is_stale(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(STALE_ROUTE_HEADER)
+        .is_some_and(|value| value == STALE_ROUTE_VALUE)
+}
 
 fn prune_remote_aborts(aborts: &mut HashMap<js::RequestId, std::time::Instant>) {
     aborts.retain(|_, created| created.elapsed() < REMOTE_ABORT_TTL);
@@ -1143,113 +1178,170 @@ async fn run_do_cancellable(
     name: Option<&str>,
     url: &str,
     method: &str,
-    body: &str,
+    body: &[u8],
+    headers: &[(String, String)],
+    request_id: Option<js::RequestId>,
+    mut cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> anyhow::Result<js::HttpResponse> {
+    for attempt in 0..2 {
+        match ensure_cell(cx, scope).await? {
+            CellRoute::Local { tx, _activity } => {
+                return run_do_local(
+                    cx,
+                    tx,
+                    _activity,
+                    scope,
+                    name,
+                    url,
+                    method,
+                    body,
+                    headers,
+                    request_id,
+                    cancel,
+                )
+                .await;
+            }
+            CellRoute::Remote(owner) => {
+                let result = match (request_id, cancel.as_mut()) {
+                    (Some(request_id), Some(cancel)) => {
+                        let request = proxy(
+                            &cx.http,
+                            &cx.peer_auth,
+                            &owner,
+                            scope,
+                            name,
+                            url,
+                            method,
+                            body,
+                            headers,
+                            Some(request_id),
+                        );
+                        tokio::pin!(request);
+                        tokio::select! {
+                            result = &mut request => result,
+                            cancelled = cancel => {
+                                if cancelled.is_ok() {
+                                    send_remote_abort(cx, &owner, scope, request_id).await;
+                                    Err(anyhow::anyhow!("The client has disconnected"))
+                                } else {
+                                    request.await
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        proxy(
+                            &cx.http,
+                            &cx.peer_auth,
+                            &owner,
+                            scope,
+                            name,
+                            url,
+                            method,
+                            body,
+                            headers,
+                            request_id,
+                        )
+                        .await
+                    }
+                };
+                if result.is_err() {
+                    cx.owner_cache.lock().unwrap().remove(scope);
+                }
+                if attempt == 0
+                    && result
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| error.downcast_ref::<StaleRoute>().is_some())
+                {
+                    continue;
+                }
+                return result;
+            }
+        }
+    }
+    unreachable!("bounded route retry returns from each terminal branch")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_do_local(
+    cx: &Arc<Ctx>,
+    tx: mpsc::Sender<CellJob>,
+    _activity: CellActivityGuard,
+    scope: &str,
+    name: Option<&str>,
+    url: &str,
+    method: &str,
+    body: &[u8],
     headers: &[(String, String)],
     request_id: Option<js::RequestId>,
     cancel: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> anyhow::Result<js::HttpResponse> {
-    match ensure_cell(cx, scope).await? {
-        CellRoute::Local { tx, _activity } => {
-            let (reply, rx) = tokio::sync::oneshot::channel();
-            let send_fetch = || {
-                tx.send(CellJob::Fetch {
-                    request_id,
-                    scope: scope.into(), name: name.map(str::to_owned), url: url.into(),
-                    method: method.into(), body: body.into(),
-                    headers: headers.to_vec(), reply,
-                })
-                .map_err(|_| anyhow::anyhow!("cell channel closed"))
-            };
-            if let Some(request_id) = request_id {
-                let mut aborts = cx.remote_aborts.lock().unwrap();
-                prune_remote_aborts(&mut aborts);
-                if aborts.remove(&request_id).is_some() {
-                    return Err(anyhow::anyhow!("The client has disconnected"));
-                }
-                // Keep this lock through send: an abort either records its
-                // tombstone first, or observes this Fetch as already queued.
-                send_fetch()?;
-            } else {
-                send_fetch()?;
-            }
-            let cancel_task = match (request_id, cancel) {
-                (Some(request_id), Some(cancel)) => {
-                    let abort_tx = tx.clone();
-                    Some(tokio::spawn(async move {
-                        if cancel.await.is_ok() {
-                            let _ = abort_tx.send(CellJob::AbortFetch { request_id });
-                        }
-                    }))
-                }
-                _ => None,
-            };
-            let result = rx.await.map_err(|_| anyhow::anyhow!("cell dropped"));
-            if let Some(cancel_task) = cancel_task {
-                cancel_task.abort();
-            }
-            if let Some(request_id) = request_id {
-                cx.remote_aborts.lock().unwrap().remove(&request_id);
-            }
-            result?
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    let send_fetch = || {
+        tx.send(CellJob::Fetch {
+            request_id,
+            scope: scope.into(),
+            name: name.map(str::to_owned),
+            url: url.into(),
+            method: method.into(),
+            body: body.to_vec(),
+            headers: headers.to_vec(),
+            reply,
+        })
+        .map_err(|_| anyhow::anyhow!("cell channel closed"))
+    };
+    if let Some(request_id) = request_id {
+        let mut aborts = cx.remote_aborts.lock().unwrap();
+        prune_remote_aborts(&mut aborts);
+        if aborts.remove(&request_id).is_some() {
+            return Err(anyhow::anyhow!("The client has disconnected"));
         }
-        CellRoute::Remote(owner) => {
-            let r = match (request_id, cancel) {
-                (Some(request_id), Some(mut cancel)) => {
-                    let request = proxy(
-                        &cx.http,
-                        &cx.peer_auth,
-                        &owner,
-                        scope,
-                        name,
-                        url,
-                        method,
-                        body,
-                        headers,
-                        Some(request_id),
-                    );
-                    tokio::pin!(request);
-                    tokio::select! {
-                        result = &mut request => result,
-                        cancelled = &mut cancel => {
-                            if cancelled.is_ok() {
-                                let request_id = js::request_id_string(request_id);
-                                let path = format!("/__abort/{scope}/{request_id}");
-                                if let Ok(request) = cx.peer_auth.sign(
-                                    cx.http.post(format!("http://{}{}", owner.addr, path)),
-                                    "POST",
-                                    &path,
-                                    &[],
-                                    &owner.node,
-                                ) {
-                                    let _ = request.body(Vec::new()).send().await;
-                                }
-                                Err(anyhow::anyhow!("The client has disconnected"))
-                            } else {
-                                request.await
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    proxy(
-                        &cx.http,
-                        &cx.peer_auth,
-                        &owner,
-                        scope,
-                        name,
-                        url,
-                        method,
-                        body,
-                        headers,
-                        request_id,
-                    )
-                    .await
-                }
-            };
-            if r.is_err() { cx.owner_cache.lock().unwrap().remove(scope); }
-            r
-        }
+        // Keep this lock through send: an abort either records its tombstone
+        // first, or observes this Fetch as already queued.
+        send_fetch()?;
+    } else {
+        send_fetch()?;
     }
+    let cancel_task = match (request_id, cancel) {
+        (Some(request_id), Some(cancel)) => {
+            let abort_tx = tx.clone();
+            Some(tokio::spawn(async move {
+                if cancel.await.is_ok() {
+                    let _ = abort_tx.send(CellJob::AbortFetch { request_id });
+                }
+            }))
+        }
+        _ => None,
+    };
+    let result = rx.await.map_err(|_| anyhow::anyhow!("cell dropped"));
+    if let Some(cancel_task) = cancel_task {
+        cancel_task.abort();
+    }
+    if let Some(request_id) = request_id {
+        cx.remote_aborts.lock().unwrap().remove(&request_id);
+    }
+    result?
+}
+
+async fn send_remote_abort(
+    cx: &Ctx,
+    owner: &ownership::ResolvedOwner,
+    scope: &str,
+    request_id: js::RequestId,
+) {
+    let request_id = js::request_id_string(request_id);
+    let path = format!("/__abort/{scope}/{request_id}");
+    let Ok(request) = cx.peer_auth.sign(
+        cx.http.post(format!("http://{}{}", owner.addr, path)),
+        "POST",
+        &path,
+        &[],
+        &owner.node,
+    ) else {
+        return;
+    };
+    let _ = request.body(Vec::new()).send().await;
 }
 
 async fn proxy(
@@ -1260,17 +1352,18 @@ async fn proxy(
     name: Option<&str>,
     url: &str,
     method: &str,
-    body: &str,
+    body: &[u8],
     headers: &[(String, String)],
     request_id: Option<js::RequestId>,
 ) -> anyhow::Result<js::HttpResponse>
 {
+    use base64::Engine;
     let request_id = request_id.map(js::request_id_string);
     let b = serde_json::json!({
         "name": name,
         "url": url,
         "method": method,
-        "body": body,
+        "bodyBase64": base64::engine::general_purpose::STANDARD.encode(body),
         "headers": headers,
         "requestId": request_id,
     }).to_string();
@@ -1288,6 +1381,11 @@ async fn proxy(
         .await
         .map_err(|error| owner_unreachable(scope, &owner.addr, error))?;
     peer_auth::validate_response(r.headers())?;
+    if response_is_stale(r.headers()) {
+        return Err(anyhow::Error::new(StaleRoute {
+            scope: scope.to_string(),
+        }));
+    }
     let status = r.status().as_u16();
     let streamed = r
         .headers()
@@ -1297,9 +1395,14 @@ async fn proxy(
         name.as_str().to_string(),
         value.to_str().unwrap_or_default().to_string(),
     )).filter(|(name, _)| name != "x-celld-body-stream").collect();
-    let ws = r.headers().get("x-celld-ws-target")
+    let mut ws: Option<js::WsTarget> = r.headers().get("x-celld-ws-target")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| serde_json::from_str(value).ok());
+    if let Some(target) = ws.as_mut() {
+        target.peer_node = Some(owner.node.clone());
+        target.peer_addr = Some(owner.addr.clone());
+        target.peer_epoch = Some(owner.epoch);
+    }
     let (body, stream) = if streamed {
         (Vec::new(), Some(js::reqwest_response_stream(r)))
     } else {
@@ -1324,60 +1427,81 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
     -> anyhow::Result<js::RpcData>
 {
     use base64::Engine;
-    match ensure_cell(cx, scope).await? {
-        CellRoute::Local { tx, _activity } => {
-            let (reply, rx) = tokio::sync::oneshot::channel();
-            tx.send(CellJob::Rpc {
-                scope: scope.into(), name: name.map(str::to_owned), method: method.into(),
-                args, reply,
-            })
+    for attempt in 0..2 {
+        match ensure_cell(cx, scope).await? {
+            CellRoute::Local { tx, _activity } => {
+                let (reply, rx) = tokio::sync::oneshot::channel();
+                tx.send(CellJob::Rpc {
+                    scope: scope.into(),
+                    name: name.map(str::to_owned),
+                    method: method.into(),
+                    args,
+                    reply,
+                })
                 .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
-            rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
-        }
-        CellRoute::Remote(owner) => {
-            // Structured-clone payloads ride the JSON envelope base64'd; the
-            // response comes back as raw clone bytes. Both nodes must support
-            // this envelope during rolling upgrades.
-            let sc = matches!(args, js::RpcData::V8(_));
-            let body = match &args {
-                js::RpcData::Json(json) => serde_json::json!({
-                    "name": name,
-                    "method": method,
-                    "args": serde_json::from_str::<serde_json::Value>(json)
-                        .unwrap_or_else(|_| serde_json::json!([])),
-                }),
-                js::RpcData::V8(bytes) => serde_json::json!({
-                    "name": name,
-                    "method": method,
-                    "sc": base64::engine::general_purpose::STANDARD
-                        .encode(bytes),
-                }),
-            };
-            let body = body.to_string();
-            let path = format!("/__rpc/{scope}");
-            let request = cx.peer_auth.sign(
-                cx.http.post(format!("http://{}{}", owner.addr, path)),
-                "POST",
-                &path,
-                body.as_bytes(),
-                &owner.node,
-            )?;
-            let r = request
-                .header("content-type", "application/json")
-                .body(body).send().await
-                .map_err(|error| owner_unreachable(scope, &owner.addr, error))?;
-            peer_auth::validate_response(r.headers())?;
-            if !r.status().is_success() {
-                cx.owner_cache.lock().unwrap().remove(scope);
-                anyhow::bail!("{}", r.text().await.unwrap_or_else(|_| "remote RPC failed".into()));
+                return rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?;
             }
-            Ok(if sc {
-                js::RpcData::V8(r.bytes().await?.to_vec())
-            } else {
-                js::RpcData::Json(r.text().await?)
-            })
+            CellRoute::Remote(owner) => {
+                // Structured-clone payloads ride the JSON envelope base64'd;
+                // the response comes back as raw clone bytes.
+                let sc = matches!(args, js::RpcData::V8(_));
+                let body = match &args {
+                    js::RpcData::Json(json) => serde_json::json!({
+                        "name": name,
+                        "method": method,
+                        "args": serde_json::from_str::<serde_json::Value>(json)
+                            .unwrap_or_else(|_| serde_json::json!([])),
+                    }),
+                    js::RpcData::V8(bytes) => serde_json::json!({
+                        "name": name,
+                        "method": method,
+                        "sc": base64::engine::general_purpose::STANDARD
+                            .encode(bytes),
+                    }),
+                };
+                let body = body.to_string();
+                let path = format!("/__rpc/{scope}");
+                let request = cx.peer_auth.sign(
+                    cx.http.post(format!("http://{}{}", owner.addr, path)),
+                    "POST",
+                    &path,
+                    body.as_bytes(),
+                    &owner.node,
+                )?;
+                let r = request
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .send()
+                    .await
+                    .map_err(|error| owner_unreachable(scope, &owner.addr, error))?;
+                peer_auth::validate_response(r.headers())?;
+                if response_is_stale(r.headers()) {
+                    cx.owner_cache.lock().unwrap().remove(scope);
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(anyhow::Error::new(StaleRoute {
+                        scope: scope.to_string(),
+                    }));
+                }
+                if !r.status().is_success() {
+                    cx.owner_cache.lock().unwrap().remove(scope);
+                    anyhow::bail!(
+                        "{}",
+                        r.text()
+                            .await
+                            .unwrap_or_else(|_| "remote RPC failed".into())
+                    );
+                }
+                return Ok(if sc {
+                    js::RpcData::V8(r.bytes().await?.to_vec())
+                } else {
+                    js::RpcData::Json(r.text().await?)
+                });
+            }
         }
     }
+    unreachable!("bounded RPC route retry returns from each terminal branch")
 }
 
 async fn s3(
@@ -1805,7 +1929,7 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
         None
     };
     let body = axum::body::to_bytes(req.into_body(), usize::MAX).await
-        .map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+        .map(|b| b.to_vec()).unwrap_or_default();
     // Thread-local isolate pool: run the worker inline on this tokio worker
     // thread. No channel, no cross-thread handoff. Sync handlers only.
     if pool_mode() && upgrade.is_none() {
@@ -1870,7 +1994,13 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
                         Ok(ws) => ws,
                         Err(e) => { warn!(%e, "ws upgrade fut"); return; }
                     };
-                    ws_task(cx, target.scope, target.id, ws).await;
+                    if target.peer_node.is_some() {
+                        if let Err(error) = remote_ws_task(cx, target, ws).await {
+                            warn!(%error, "remote WebSocket tunnel failed");
+                        }
+                    } else {
+                        ws_task(cx, target.scope, target.id, ws).await;
+                    }
                 });
                 response.map(axum::body::Body::new)
             } else {
@@ -1953,11 +2083,21 @@ async fn do_handle(
     axum::extract::Path(scope): axum::extract::Path<String>,
     body: String,
 ) -> Response {
+    use base64::Engine;
     let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
     let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("http://cell/");
     let name = v.get("name").and_then(|x| x.as_str());
     let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("GET");
-    let body = v.get("body").and_then(|x| x.as_str()).unwrap_or("");
+    let body = v
+        .get("bodyBase64")
+        .and_then(|value| value.as_str())
+        .and_then(|value| base64::engine::general_purpose::STANDARD.decode(value).ok())
+        .or_else(|| {
+            v.get("body")
+                .and_then(|value| value.as_str())
+                .map(|value| value.as_bytes().to_vec())
+        })
+        .unwrap_or_default();
     let request_id = v
         .get("requestId")
         .and_then(|value| value.as_str())
@@ -1965,19 +2105,27 @@ async fn do_handle(
     let headers: Vec<(String, String)> = serde_json::from_value(
         v.get("headers").cloned().unwrap_or_else(|| serde_json::json!([])),
     ).unwrap_or_default();
-    match run_do_cancellable(
-        &st.cx,
-        &scope,
-        name,
-        url,
-        method,
-        body,
-        &headers,
-        request_id,
-        None,
-    )
-    .await
-    {
+    let result = match ensure_cell(&st.cx, &scope).await {
+        Ok(CellRoute::Local { tx, _activity }) => {
+            run_do_local(
+                &st.cx,
+                tx,
+                _activity,
+                &scope,
+                name,
+                url,
+                method,
+                &body,
+                &headers,
+                request_id,
+                None,
+            )
+            .await
+        }
+        Ok(CellRoute::Remote(_)) => return stale_route_response(&scope),
+        Err(error) => Err(error),
+    };
+    match result {
         Ok(result) => {
             let streamed = result.stream.is_some();
             let mut response = http_response(result);
@@ -2000,36 +2148,24 @@ async fn abort_do_handle(
     let Some(request_id) = js::parse_request_id(&request_id) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    {
-        let mut aborts = st.cx.remote_aborts.lock().unwrap();
-        prune_remote_aborts(&mut aborts);
-        aborts.insert(request_id, std::time::Instant::now());
-    }
-    // The source may have routed through a stale owner. Resolve afresh and
-    // relay the abort to the same current owner that receives the proxy.
-    st.cx.owner_cache.lock().unwrap().remove(&scope);
     match ensure_cell(&st.cx, &scope).await {
         Ok(CellRoute::Local { tx, .. }) => {
+            let mut aborts = st.cx.remote_aborts.lock().unwrap();
+            prune_remote_aborts(&mut aborts);
+            aborts.insert(request_id, std::time::Instant::now());
             let _ = tx.send(CellJob::AbortFetch { request_id });
+            StatusCode::NO_CONTENT.into_response()
         }
-        Ok(CellRoute::Remote(owner)) => {
-            let request_id = js::request_id_string(request_id);
-            let path = format!("/__abort/{scope}/{request_id}");
-            if let Ok(request) = st.cx.peer_auth.sign(
-                st.cx
-                    .http
-                    .post(format!("http://{}{}", owner.addr, path)),
-                "POST",
-                &path,
-                &[],
-                &owner.node,
-            ) {
-                let _ = request.body(Vec::new()).send().await;
-            }
+        Ok(CellRoute::Remote(_)) => stale_route_response(&scope),
+        Err(error) => {
+            warn!(%error, %scope, "resolve request abort target");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "could not resolve request abort target",
+            )
+                .into_response()
         }
-        Err(error) => warn!(%error, %scope, "resolve request abort target"),
     }
-    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn rpc_handle(
@@ -2053,7 +2189,30 @@ async fn rpc_handle(
                 .to_string(),
         ),
     };
-    match run_rpc(&st.cx, &scope, name, method, args).await {
+    let result = match ensure_cell(&st.cx, &scope).await {
+        Ok(CellRoute::Local { tx, _activity }) => {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            let sent = tx
+                .send(CellJob::Rpc {
+                    scope: scope.clone(),
+                    name: name.map(str::to_owned),
+                    method: method.to_string(),
+                    args,
+                    reply,
+                })
+                .map_err(|_| anyhow::anyhow!("cell channel closed"));
+            match sent {
+                Ok(()) => match rx.await {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow::anyhow!("cell dropped")),
+                },
+                Err(error) => Err(error),
+            }
+        }
+        Ok(CellRoute::Remote(_)) => return stale_route_response(&scope),
+        Err(error) => Err(error),
+    };
+    match result {
         Ok(js::RpcData::Json(value)) => Response::builder()
             .status(StatusCode::OK).body(Body::from(value)).unwrap(),
         Ok(js::RpcData::V8(bytes)) => Response::builder()
@@ -2068,22 +2227,196 @@ async fn rpc_handle(
 /// the scope directly; the CF `acceptWebSocket`/101 handshake is a later
 /// refinement. Outbound is drained after each inbound message — server-push
 /// without an inbound message is a follow-up needing a split reader/writer.)
+#[derive(serde::Deserialize)]
+struct PeerWsQuery {
+    id: u64,
+    epoch: u64,
+}
+
 async fn ws_handle(
     State(st): State<AppState>,
     axum::extract::Path(scope): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<PeerWsQuery>,
     incoming: fastwebsockets::upgrade::IncomingUpgrade,
 ) -> Response {
+    if st.cx.epochs.lock().unwrap().get(&scope) != Some(&query.epoch) {
+        return stale_route_response(&scope);
+    }
     let (response, fut) = match incoming.upgrade() {
         Ok(x) => x,
         Err(e) => return (StatusCode::BAD_REQUEST, format!("ws upgrade: {e}")).into_response(),
     };
     let cx = st.cx.clone();
-    let ws_id = js::ws_next_id();
+    let ws_id = query.id;
     tokio::spawn(async move {
         let ws = match fut.await { Ok(ws) => ws, Err(e) => { warn!(%e, "ws upgrade fut"); return; } };
         ws_task(cx, scope, ws_id, ws).await;
     });
     response.map(axum::body::Body::new)
+}
+
+async fn remote_ws_task<S>(
+    cx: Arc<Ctx>,
+    target: js::WsTarget,
+    mut client: fastwebsockets::WebSocket<S>,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use fastwebsockets::{Frame, FragmentCollector, OpCode};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let node = target
+        .peer_node
+        .as_deref()
+        .context("remote WebSocket target has no node")?;
+    let addr = target
+        .peer_addr
+        .as_deref()
+        .context("remote WebSocket target has no address")?;
+    let epoch = target
+        .peer_epoch
+        .context("remote WebSocket target has no owner epoch")?;
+    let path = format!("/__ws/{}?id={}&epoch={epoch}", target.scope, target.id);
+    let mut request = format!("ws://{addr}{path}")
+        .into_client_request()
+        .context("build peer WebSocket request")?;
+    request.headers_mut().extend(
+        cx.peer_auth
+            .signed_headers("GET", &path, &[], node)
+            .context("authenticate peer WebSocket request")?,
+    );
+    let (peer, response) = tokio_tungstenite::connect_async(request)
+        .await
+        .with_context(|| format!("connect WebSocket tunnel to peer {node} at {addr}"))?;
+    peer_auth::validate_response(response.headers())?;
+
+    client.set_auto_close(false);
+    let mut client = FragmentCollector::new(client);
+    let (mut peer_write, mut peer_read) = peer.split();
+    let mut client_open = true;
+    info!(scope = %target.scope, ws_id = target.id, %node, "remote WebSocket tunnel open");
+    loop {
+        tokio::select! {
+            frame = client.read_frame(), if client_open => {
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(_) => break,
+                };
+                let message = match frame.opcode {
+                    OpCode::Text => Message::Text(
+                        String::from_utf8_lossy(&frame.payload).into_owned().into(),
+                    ),
+                    OpCode::Binary => Message::Binary(frame.payload.to_vec().into()),
+                    OpCode::Ping => Message::Ping(frame.payload.to_vec().into()),
+                    OpCode::Pong => Message::Pong(frame.payload.to_vec().into()),
+                    OpCode::Close => {
+                        let (code, reason, _) = websocket_close_details(&frame.payload);
+                        client_open = false;
+                        Message::Close(Some(CloseFrame {
+                            code: CloseCode::from(if code == 1005 { 1000 } else { code }),
+                            reason: reason.into(),
+                        }))
+                    }
+                    _ => continue,
+                };
+                if peer_write.send(message).await.is_err() {
+                    if client_open {
+                        let _ = client
+                            .write_frame(Frame::close(1012, b"owner unavailable"))
+                            .await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            client.read_frame(),
+                        )
+                        .await;
+                    }
+                    break;
+                }
+            }
+            message = peer_read.next() => {
+                let message = match message {
+                    Some(Ok(message)) => message,
+                    Some(Err(error)) => {
+                        warn!(
+                            %error,
+                            scope = %target.scope,
+                            ws_id = target.id,
+                            %node,
+                            "remote WebSocket owner connection failed"
+                        );
+                        if client_open {
+                            let close_result = client
+                                .write_frame(Frame::close(1012, b"owner unavailable"))
+                                .await;
+                            warn!(
+                                ?close_result,
+                                scope = %target.scope,
+                                ws_id = target.id,
+                                %node,
+                                "sent owner-loss close to WebSocket client"
+                            );
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(1),
+                                client.read_frame(),
+                            )
+                            .await;
+                        }
+                        break;
+                    }
+                    None => {
+                        if client_open {
+                            let close_result = client
+                                .write_frame(Frame::close(1012, b"owner unavailable"))
+                                .await;
+                            warn!(
+                                ?close_result,
+                                scope = %target.scope,
+                                ws_id = target.id,
+                                %node,
+                                "sent owner-loss close to WebSocket client"
+                            );
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(1),
+                                client.read_frame(),
+                            )
+                            .await;
+                        }
+                        break;
+                    }
+                };
+                let (frame, keep_open) = match message {
+                    Message::Text(text) => (Frame::text(text.as_bytes().to_vec().into()), true),
+                    Message::Binary(bytes) => (Frame::binary(bytes.to_vec().into()), true),
+                    Message::Ping(bytes) => (
+                        Frame::new(true, OpCode::Ping, None, bytes.to_vec().into()),
+                        true,
+                    ),
+                    Message::Pong(bytes) => (
+                        Frame::new(true, OpCode::Pong, None, bytes.to_vec().into()),
+                        true,
+                    ),
+                    Message::Close(frame) => {
+                        let (code, reason) = frame
+                            .map(|frame| (u16::from(frame.code), frame.reason.to_string()))
+                            .unwrap_or((1000, String::new()));
+                        (Frame::close(code, reason.as_bytes()), false)
+                    }
+                    Message::Frame(_) => continue,
+                };
+                client.write_frame(frame).await.context("write client WebSocket frame")?;
+                if !keep_open {
+                    break;
+                }
+            }
+        }
+    }
+    info!(scope = %target.scope, ws_id = target.id, %node, "remote WebSocket tunnel closed");
+    Ok(())
 }
 
 async fn ws_task<S>(cx: Arc<Ctx>, scope: String, ws_id: u64, ws: fastwebsockets::WebSocket<S>)

@@ -38,7 +38,7 @@ pub struct DoCallReq {
     pub name: Option<String>,
     pub url: String,
     pub method: String,
-    pub body: String,
+    pub body: Vec<u8>,
     pub headers: Vec<(String, String)>,
     pub reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
 }
@@ -54,7 +54,7 @@ pub struct SvcCallReq {
     pub script: String,
     pub url: String,
     pub method: String,
-    pub body: String,
+    pub body: Vec<u8>,
     pub headers: Vec<(String, String)>,
     pub reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
 }
@@ -209,6 +209,12 @@ pub type HttpChunkReceiver = tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>
 pub struct WsTarget {
     pub id: u64,
     pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_epoch: Option<u64>,
 }
 
 /// Encode a cell/service response for the JS side. A text body crosses as a
@@ -256,7 +262,7 @@ pub enum CellJob {
         name: Option<String>,
         url: String,
         method: String,
-        body: String,
+        body: Vec<u8>,
         headers: Vec<(String, String)>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     },
@@ -267,7 +273,7 @@ pub enum CellJob {
         request_id: RequestId,
         url: String,
         method: String,
-        body: String,
+        body: Vec<u8>,
         headers: Vec<(String, String)>,
         /// Keeps the landing cell unavailable to another top-level Worker
         /// request until this event, including post-response work, is done.
@@ -1059,7 +1065,7 @@ fn service_due_alarm(
     Ok(())
 }
 
-fn call_dispatch_to(tc: &mut v8::PinScope, scope: &str, url: &str, method: &str, body: &str,
+fn call_dispatch_to(tc: &mut v8::PinScope, scope: &str, url: &str, method: &str, body: &[u8],
                     headers: &[(String, String)],
                     rx: &std::sync::mpsc::Receiver<CellJob>,
                     request_id: Option<RequestId>) -> Result<HttpResponse> {
@@ -1071,7 +1077,7 @@ fn call_dispatch_to(tc: &mut v8::PinScope, scope: &str, url: &str, method: &str,
     let sc = v8::String::new(tc, scope).unwrap();
     let u = v8::String::new(tc, url).unwrap();
     let m = v8::String::new(tc, method).unwrap();
-    let b = v8::String::new(tc, body).unwrap();
+    let b = bytes_value(tc, body.to_vec());
     let h = v8::String::new(tc, &serde_json::to_string(headers)?).unwrap();
     let request_id_value: v8::Local<v8::Value> = match request_id {
         Some(request_id) => v8::String::new(tc, &request_id_string(request_id)).unwrap().into(),
@@ -1082,7 +1088,7 @@ fn call_dispatch_to(tc: &mut v8::PinScope, scope: &str, url: &str, method: &str,
     let Some(ret) = f.call(
         tc,
         recv,
-        &[sc.into(), u.into(), m.into(), b.into(), h.into(), request_id_value],
+        &[sc.into(), u.into(), m.into(), b, h.into(), request_id_value],
     ) else {
         let _ = end_event_context(tc);
         return Err(anyhow!("dispatchTo threw"));
@@ -1694,7 +1700,7 @@ impl Worker {
         scope: &str,
         url: &str,
         method: &str,
-        body: &str,
+        body: &[u8],
         headers: &[(String, String)],
         rx: &std::sync::mpsc::Receiver<CellJob>,
         request_id: Option<RequestId>,
@@ -1722,7 +1728,7 @@ impl Worker {
         let sc = v8::String::new(tc, scope).unwrap();
         let u = v8::String::new(tc, url).unwrap();
         let m = v8::String::new(tc, method).unwrap();
-        let b = v8::String::new(tc, body).unwrap();
+        let b = bytes_value(tc, body.to_vec());
         let headers = match serde_json::to_string(headers) {
             Ok(headers) => v8::String::new(tc, &headers).unwrap(),
             Err(error) => {
@@ -1746,7 +1752,7 @@ impl Worker {
                 sc.into(),
                 u.into(),
                 m.into(),
-                b.into(),
+                b,
                 headers.into(),
                 request_id_value,
             ],
@@ -1925,7 +1931,7 @@ impl Worker {
         &mut self,
         url: &str,
         method: &str,
-        body: &str,
+        body: &[u8],
         headers: &[(String, String)],
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     ) -> Result<()> {
@@ -1939,7 +1945,7 @@ impl Worker {
         &mut self,
         url: &str,
         method: &str,
-        body: &str,
+        body: &[u8],
         headers: &[(String, String)],
         request_id: Option<RequestId>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
@@ -1952,7 +1958,7 @@ impl Worker {
         &mut self,
         url: &str,
         method: &str,
-        body: &str,
+        body: &[u8],
         headers: &[(String, String)],
         request_id: Option<RequestId>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
@@ -2035,7 +2041,7 @@ impl Worker {
     /// on the event loop. Callers MUST serialize per isolate (the input gate) so
     /// the per-thread op queue isn't shared between concurrent requests.
     pub fn fetch_begin(
-        &mut self, url: &str, method: &str, body: &str, headers: &[(String, String)],
+        &mut self, url: &str, method: &str, body: &[u8], headers: &[(String, String)],
     ) -> Result<Dispatch> {
         let result = self.fetch_begin_inner(url, method, body, headers);
         if !matches!(&result, Ok(Dispatch::Pending(_))) {
@@ -2045,7 +2051,7 @@ impl Worker {
     }
 
     fn fetch_begin_inner(
-        &mut self, url: &str, method: &str, body: &str, headers: &[(String, String)],
+        &mut self, url: &str, method: &str, body: &[u8], headers: &[(String, String)],
     ) -> Result<Dispatch> {
         let context_g = self.context.clone();
         let fetch = self.fetch.clone();
@@ -2107,7 +2113,7 @@ impl Worker {
         &mut self,
         url: &str,
         method: &str,
-        body: &str,
+        body: &[u8],
         headers: &[(String, String)],
         rx: &std::sync::mpsc::Receiver<CellJob>,
         request_id: Option<RequestId>,
@@ -2121,7 +2127,7 @@ impl Worker {
         &mut self,
         url: &str,
         method: &str,
-        body: &str,
+        body: &[u8],
         headers: &[(String, String)],
         rx: &std::sync::mpsc::Receiver<CellJob>,
         request_id: Option<RequestId>,
@@ -2398,7 +2404,7 @@ fn op_svc_call_impl(
     let script = args.get(0).to_rust_string_lossy(scope);
     let url = args.get(1).to_rust_string_lossy(scope);
     let method = args.get(2).to_rust_string_lossy(scope);
-    let body = args.get(3).to_rust_string_lossy(scope);
+    let body = view_bytes(args.get(3)).unwrap_or_default();
     let headers = serde_json::from_str(&args.get(4).to_rust_string_lossy(scope))
         .unwrap_or_default();
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -2480,7 +2486,7 @@ fn op_do_call_impl(
         .then(|| name_value.to_rust_string_lossy(scope));
     let url = args.get(2).to_rust_string_lossy(scope);
     let method = args.get(3).to_rust_string_lossy(scope);
-    let body = args.get(4).to_rust_string_lossy(scope);
+    let body = view_bytes(args.get(4)).unwrap_or_default();
     let headers = serde_json::from_str(&args.get(5).to_rust_string_lossy(scope))
         .unwrap_or_default();
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -5457,7 +5463,7 @@ mod smoke_tests {
         let started = std::time::Instant::now();
         worker
             .fetch_and_reply_id(
-                "https://internal/hang", "GET", "", &[], Some(request_id), reply,
+                "https://internal/hang", "GET", b"", &[], Some(request_id), reply,
             )
             .expect("dispatch hanging fetch");
         let outcome = result.blocking_recv().expect("reply channel");
@@ -6868,7 +6874,7 @@ fn make_incoming_request<'s>(
     tc: &mut v8::PinScope<'s, '_>,
     url: &str,
     method: &str,
-    body: &str,
+    body: &[u8],
     headers: &[(String, String)],
 ) -> Result<v8::Local<'s, v8::Value>> {
     let global = tc.get_current_context().global(tc);
@@ -6880,11 +6886,11 @@ fn make_incoming_request<'s>(
         .map_err(|_| anyhow!("not fn"))?;
     let url = v8::String::new(tc, url).unwrap();
     let method = v8::String::new(tc, method).unwrap();
-    let body = v8::String::new(tc, body).unwrap();
+    let body = bytes_value(tc, body.to_vec());
     let headers = v8::String::new(
         tc, &serde_json::to_string(headers).unwrap_or_else(|_| "[]".into())).unwrap();
     let recv = v8::undefined(tc).into();
-    f.call(tc, recv, &[url.into(), method.into(), body.into(), headers.into()])
+    f.call(tc, recv, &[url.into(), method.into(), body, headers.into()])
         .ok_or_else(|| anyhow!("__makeIncomingRequest threw"))
 }
 
@@ -6922,7 +6928,7 @@ fn finish_incoming_request(tc: &mut v8::PinScope, request_id: RequestId) {
     let _ = function.call(tc, recv, &[id.into()]);
 }
 
-fn make_request<'s>(tc: &mut v8::PinScope<'s, '_>, url: &str, method: &str, body: &str,
+fn make_request<'s>(tc: &mut v8::PinScope<'s, '_>, url: &str, method: &str, body: &[u8],
                     headers: &[(String, String)])
     -> Result<v8::Local<'s, v8::Value>>
 {
@@ -6931,10 +6937,10 @@ fn make_request<'s>(tc: &mut v8::PinScope<'s, '_>, url: &str, method: &str, body
     let f: v8::Local<v8::Function> = g.get(tc, k.into()).unwrap().try_into().unwrap();
     let u = v8::String::new(tc, url).unwrap();
     let m = v8::String::new(tc, method).unwrap();
-    let b = v8::String::new(tc, body).unwrap();
+    let b = bytes_value(tc, body.to_vec());
     let h = v8::String::new(tc, &serde_json::to_string(headers)?).unwrap();
     let recv = v8::undefined(tc).into();
-    f.call(tc, recv, &[u.into(), m.into(), b.into(), h.into()])
+    f.call(tc, recv, &[u.into(), m.into(), b, h.into()])
         .ok_or_else(|| anyhow!("makeRequest threw"))
 }
 

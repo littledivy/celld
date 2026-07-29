@@ -279,7 +279,7 @@ enum SvcJob {
     Fetch {
         url: String,
         method: String,
-        body: String,
+        body: Vec<u8>,
         headers: Vec<(String, String)>,
         reply: HttpReply,
     },
@@ -526,7 +526,7 @@ fn run_suite_with(
                 &scope,
                 &format!("http://suite/{phase}/{name}"),
                 "GET",
-                "",
+                b"",
                 &[],
                 &receiver,
                 None,

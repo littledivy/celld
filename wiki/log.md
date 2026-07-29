@@ -5605,3 +5605,22 @@
   conformance/runtime tests, the CMCP/standalone process matrix, native deploy,
   300,000 deterministic schedules with zero violations, and all mutation
   teeth).
+- 2026-07-29 (Cross-node routing is bounded and WebSockets are complete)
+  Completed the routing half of Gate 1 in [[first-release-roadmap]]. Owner-cache
+  entries now expire with the advertised node lease and retain the fencing
+  epoch. A peer that is not the authoritative owner returns a typed stale-route
+  response instead of recursively forwarding; the caller evicts its cache,
+  rereads bucket authority, and retries at most once. Ambiguous connection
+  failures are never replayed. Request bodies now remain bytes through ingress,
+  worker, Durable Object, service-binding, and authenticated peer seams, with
+  base64 used only inside the peer JSON envelope. Remote hibernatable
+  WebSockets use an authenticated owner tunnel and preserve message,
+  unsolicited server broadcast, application close code/reason, and client
+  close. Owner loss produces WebSocket service-restart code 1012 while HTTP
+  receives the existing typed retryable `owner_unreachable` error and does not
+  take over before lease expiry. Added a fast `routing` process-matrix target
+  plus adversarial stale-owner and arbitrary-binary black-box cases. Evidence:
+  `deno task check`, `deno task test`, `cargo test --locked`, clippy, the
+  routing-only matrix, and `deno task test:private` passed (260 conformance
+  tests, full runtime matrix, native deploy, 300,000 simulator schedules with
+  zero violations, and all mutation teeth).

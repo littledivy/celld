@@ -4,9 +4,14 @@ Deno.env.set("NO_COLOR", "1");
 
 const binary = Deno.args[0];
 const selectedSuite = Deno.args[1] ?? "all";
-if (!binary || !["all", "workerd", "byo", "origins", "explorer"].includes(selectedSuite)) {
+if (
+  !binary ||
+  !["all", "workerd", "byo", "origins", "explorer", "routing"].includes(
+    selectedSuite,
+  )
+) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing]",
   );
 }
 
@@ -1557,7 +1562,11 @@ async function assertAlarmFires(port: number, name: string): Promise<void> {
   throw new Error(`${name} alarm did not commit its storage update`);
 }
 
-async function assertWebSocketEcho(port: number, name: string): Promise<void> {
+async function assertWebSocketEcho(
+  port: number,
+  name: string,
+  verifyClose = false,
+): Promise<void> {
   const socket = new WebSocket(
     `ws://127.0.0.1:${port}/ws?name=${encodeURIComponent(name)}`,
   );
@@ -1581,7 +1590,67 @@ async function assertWebSocketEcho(port: number, name: string): Promise<void> {
   });
   socket.send(name);
   assert.equal(await echoed, `echo:${name}`);
-  socket.close(1000, "mode parity complete");
+  if (!verifyClose) {
+    socket.close(1000, "mode parity complete");
+    return;
+  }
+  const closed = new Promise<CloseEvent>((resolve, reject) => {
+    const timeout = setTimeout(
+      () => reject(new Error(`${name} WebSocket did not close`)),
+      5_000,
+    );
+    socket.addEventListener("close", (event) => {
+      clearTimeout(timeout);
+      resolve(event);
+    }, { once: true });
+  });
+  socket.close(4321, "cross-node close");
+  const close = await closed;
+  assert.equal(close.code, 4321);
+  assert.equal(close.reason, "cross-node close");
+  assert.equal(close.wasClean, true);
+}
+
+async function assertCrossNodeWebSocketBroadcast(
+  ownerPort: number,
+  ingressPort: number,
+): Promise<void> {
+  const open = async (port: number, name: string): Promise<WebSocket> => {
+    const socket = new WebSocket(
+      `ws://127.0.0.1:${port}/ws?name=${encodeURIComponent(name)}`,
+    );
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error(`${name} did not open`)), 5_000);
+      socket.addEventListener("open", () => {
+        clearTimeout(timeout);
+        resolve();
+      }, { once: true });
+      socket.addEventListener("error", () => {
+        clearTimeout(timeout);
+        reject(new Error(`${name} failed to open`));
+      }, { once: true });
+    });
+    return socket;
+  };
+  const receiver = await open(ingressPort, "cross-node-broadcast-receiver");
+  const sender = await open(ownerPort, "cross-node-broadcast-sender");
+  try {
+    const received = new Promise<string>((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error("cross-node server push did not arrive")),
+        5_000,
+      );
+      receiver.addEventListener("message", (event) => {
+        clearTimeout(timeout);
+        resolve(String(event.data));
+      }, { once: true });
+    });
+    sender.send("broadcast");
+    assert.equal(await received, "echo:broadcast");
+  } finally {
+    receiver.close(1000, "broadcast complete");
+    sender.close(1000, "broadcast complete");
+  }
 }
 
 async function waitForJson(
@@ -3845,7 +3914,26 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
   const objectBody = `routable-owner-${crypto.randomUUID()}`;
   const source = `
     export class TestObject {
-      fetch() { return new Response(${JSON.stringify(objectBody)}); }
+      constructor(state) { this.state = state; }
+      fetch(request) {
+        if (request.headers.get("Upgrade") === "websocket") {
+          const pair = new WebSocketPair();
+          this.state.acceptWebSocket(pair[0], ["routing-contract"]);
+          return new Response(null, { status: 101, webSocket: pair[1] });
+        }
+        if (new URL(request.url).pathname === "/binary") {
+          return new Response(request.body);
+        }
+        return new Response(${JSON.stringify(objectBody)});
+      }
+      webSocketMessage(socket, message) {
+        for (const peer of this.state.getWebSockets()) {
+          peer.send("echo:" + message);
+        }
+      }
+      webSocketClose(socket, code, reason) {
+        socket.close(code, reason);
+      }
     }
     export default {
       async fetch(request, env) {
@@ -3853,6 +3941,15 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
         const scope = "TestObject:" + id.toString();
         if (new URL(request.url).pathname === "/scope") {
           return new Response(scope);
+        }
+        if (new URL(request.url).pathname === "/ws") {
+          return env.OBJECT.get(id).fetch(request);
+        }
+        if (new URL(request.url).pathname === "/binary") {
+          return env.OBJECT.get(id).fetch("http://object/binary", {
+            method: "POST",
+            body: await request.arrayBuffer(),
+          });
         }
         try {
           const response = await env.OBJECT.get(id).fetch("http://object/");
@@ -4040,6 +4137,61 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       { ok: true, body: objectBody },
       "a routable peer must proxy to the live owner",
     );
+    const peerNodeKey = bucket.keys().find((key) =>
+      key.startsWith("nodes/") && key !== `nodes/${ownerNode}.json`
+    );
+    assert.ok(peerNodeKey, "the ingress peer must publish its own node lease");
+    const peerNode = peerNodeKey.slice("nodes/".length, -".json".length);
+    const stalePath = `/__do/${scope}`;
+    const staleBody = JSON.stringify({
+      name: null,
+      url: "http://object/",
+      method: "GET",
+      bodyBase64: "",
+      headers: [],
+      requestId: null,
+    });
+    const staleHeaders = await signedPeerHeaders({
+      key: peerSecret.key,
+      source: "black-box-test",
+      target: peerNode,
+      method: "POST",
+      path: stalePath,
+      body: staleBody,
+    });
+    const stale = await fetch(`http://127.0.0.1:${portB}${stalePath}`, {
+      method: "POST",
+      headers: staleHeaders,
+      body: staleBody,
+    });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.headers.get("x-cells-route-error"), "stale-owner");
+    const binaryBody = Uint8Array.from([
+      0,
+      255,
+      128,
+      1,
+      2,
+      3,
+      13,
+      10,
+      240,
+      159,
+      146,
+      169,
+    ]);
+    const binaryResponse = await fetch(`http://127.0.0.1:${portB}/binary`, {
+      method: "POST",
+      body: binaryBody,
+    });
+    assert.equal(binaryResponse.status, 200);
+    assert.deepEqual(
+      new Uint8Array(await binaryResponse.arrayBuffer()),
+      binaryBody,
+      "cross-node requests must preserve arbitrary body bytes",
+    );
+    await assertWebSocketEcho(portB, "cross-node-routing", true);
+    await assertCrossNodeWebSocketBroadcast(portA, portB);
 
     const diagnosed = await new Deno.Command(binary, {
       args: [
@@ -4073,8 +4225,50 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       "connectivity diagnostics must not change cell ownership",
     );
 
+    const interruptedSocket = new WebSocket(
+      `ws://127.0.0.1:${portB}/ws?name=owner-loss`,
+    );
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error("owner-loss WebSocket did not open")),
+        5_000,
+      );
+      interruptedSocket.addEventListener("open", () => {
+        clearTimeout(timeout);
+        resolve();
+      }, { once: true });
+      interruptedSocket.addEventListener("error", () => {
+        clearTimeout(timeout);
+        reject(new Error("owner-loss WebSocket failed to open"));
+      }, { once: true });
+    });
+    const preFailureEcho = new Promise<string>((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error("owner-loss WebSocket did not echo before failure")),
+        5_000,
+      );
+      interruptedSocket.addEventListener("message", (event) => {
+        clearTimeout(timeout);
+        resolve(String(event.data));
+      }, { once: true });
+    });
+    interruptedSocket.send("before-owner-loss");
+    assert.equal(await preFailureEcho, "echo:before-owner-loss");
+    const interruptedClose = new Promise<CloseEvent>((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error("owner-loss WebSocket did not close")),
+        5_000,
+      );
+      interruptedSocket.addEventListener("close", (event) => {
+        clearTimeout(timeout);
+        resolve(event);
+      }, { once: true });
+    });
     owner.kill("SIGKILL");
     await owner.status;
+    const ownerLossClose = await interruptedClose;
+    assert.equal(ownerLossClose.code, 1012);
+    assert.equal(ownerLossClose.reason, "owner unavailable");
 
     for (let attempt = 0; attempt < 2; attempt++) {
       const response = await fetch(`http://127.0.0.1:${portB}/`, {
@@ -5136,7 +5330,9 @@ async function shadowWakeEntriesMirrorCommittedAlarms(): Promise<void> {
   }
 }
 
-if (selectedSuite === "explorer") {
+if (selectedSuite === "routing") {
+  await liveOwnerRoutingDoesNotCauseTakeover();
+} else if (selectedSuite === "explorer") {
   await sqliteExplorerReadsHibernatedReplica();
 } else if (selectedSuite === "byo") {
   await byoEnrollmentColdStartsWithoutControlPlane();
@@ -5156,7 +5352,11 @@ if (selectedSuite === "explorer") {
   await sameWorkerServesAcrossRuntimeModes("managed_r2");
   await sameWorkerServesAcrossRuntimeModes("byo");
 }
-if (selectedSuite !== "byo" && selectedSuite !== "explorer") {
+if (
+  selectedSuite !== "byo" &&
+  selectedSuite !== "explorer" &&
+  selectedSuite !== "routing"
+) {
   await workerdCompatibilityRunsAcrossRuntimeModes("managed_r2");
   await workerdCompatibilityRunsAcrossRuntimeModes("byo");
 }

@@ -96,6 +96,16 @@ impl PeerAuth {
         body: &[u8],
         target: &str,
     ) -> anyhow::Result<reqwest::RequestBuilder> {
+        Ok(request.headers(self.signed_headers(method, path_and_query, body, target)?))
+    }
+
+    pub fn signed_headers(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: &[u8],
+        target: &str,
+    ) -> anyhow::Result<axum::http::HeaderMap> {
         validate_identity(target).context("invalid peer authentication target")?;
         let timestamp = now_ms()?;
         let mut nonce = [0_u8; 16];
@@ -111,14 +121,23 @@ impl PeerAuth {
             timestamp,
             &nonce,
         );
-        Ok(request
-            .header(RESPONSE_VERSION_HEADER, PROTOCOL_VERSION_TEXT)
-            .header(HEADER_SOURCE, &self.source)
-            .header(HEADER_TARGET, target)
-            .header(HEADER_TIMESTAMP, timestamp.to_string())
-            .header(HEADER_NONCE, nonce)
-            .header(HEADER_BODY_SHA256, body_hash)
-            .header(HEADER_SIGNATURE, signature))
+        let mut headers = axum::http::HeaderMap::new();
+        for (name, value) in [
+            (RESPONSE_VERSION_HEADER, PROTOCOL_VERSION_TEXT.to_string()),
+            (HEADER_SOURCE, self.source.clone()),
+            (HEADER_TARGET, target.to_string()),
+            (HEADER_TIMESTAMP, timestamp.to_string()),
+            (HEADER_NONCE, nonce),
+            (HEADER_BODY_SHA256, body_hash),
+            (HEADER_SIGNATURE, signature),
+        ] {
+            headers.insert(
+                axum::http::HeaderName::from_static(name),
+                axum::http::HeaderValue::from_str(&value)
+                    .with_context(|| format!("encode peer header {name}"))?,
+            );
+        }
+        Ok(headers)
     }
 
     pub fn verify(
@@ -296,7 +315,7 @@ async fn load(c: &Client, bucket: &str) -> anyhow::Result<Option<[u8; 32]>> {
         .map(Some)
 }
 
-pub fn validate_response(headers: &reqwest::header::HeaderMap) -> anyhow::Result<()> {
+pub fn validate_response(headers: &axum::http::HeaderMap) -> anyhow::Result<()> {
     match headers
         .get(RESPONSE_VERSION_HEADER)
         .and_then(|value| value.to_str().ok())

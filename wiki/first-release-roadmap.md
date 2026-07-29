@@ -21,7 +21,7 @@ operability, and the cost model published on the website.
 - [x] Define the standalone-only v0.0.1 contract and release gates.
 - [x] Make the public CLI and artifact standalone-first.
 - [x] Authenticate and version all peer traffic.
-- [ ] Bound stale routing and complete cross-node WebSockets.
+- [x] Bound stale routing and complete cross-node WebSockets.
 - [ ] Add fleet-wide diagnostics, load publication, and pressure shedding.
 - [ ] Fill four exe.dev nodes and a spare against a dedicated R2 bucket.
 - [ ] Build the durable chatroom and seeded WebSocket client swarm.
@@ -189,11 +189,20 @@ The gate covers the complete supported surface:
 - hibernatable WebSocket message and close forwarding; and
 - alarms that wake a cell whose previous owner is gone.
 
-Cross-node WebSocket message and close are currently incomplete and therefore
-block this gate. An ambiguous connection failure never causes celld to replay a
-possibly committed mutation automatically. A live but unreachable owner
-produces a typed retryable availability error; takeover is permitted only after
-the authoritative lease expires.
+Cross-node WebSocket message, server push, close, and owner-loss forwarding are
+implemented. The owner allocates the WebSocket identity and the ingress node
+holds an authenticated tunnel to it; owner loss closes the client with retryable
+service-restart code 1012. An ambiguous connection failure never causes celld
+to replay a possibly committed mutation automatically. A live but unreachable
+owner produces a typed retryable availability error; takeover is permitted only
+after the authoritative lease expires.
+
+The black-box routing fixture now proves exact binary request bodies, streamed
+responses, request cancellation, structured-clone RPC, direct stale-route
+rejection without recursive proxying, cross-node echo/broadcast/clean close,
+and the owner-loss contract. Cached routes expire with their node lease. A typed
+stale response causes one authoritative reread and at most one retry; connection
+failure is never replayed.
 
 Peer requests carry a protocol version. The test performs a one-version rolling
 restart and defines which adjacent versions interoperate before stable is

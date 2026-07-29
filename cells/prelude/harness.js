@@ -1295,10 +1295,10 @@ globalThis.__makeServiceBinding = (script, entrypoint = null) => {
       }
     }
     const headers = JSON.stringify(Array.from(req.headers));
-    // Cross-isolate calls carry the body as a string; a stream
-    // body is drained (and per spec disturbed) first.
+    // Cross-isolate calls carry exact bytes; a stream body is drained
+    // (and per spec disturbed) first.
     const body_ = req._bodyBytes === null
-      ? await req.text() : req._body;
+      ? await req._consume() : req._bodyBytes;
     const r = JSON.parse(await (signal
       ? __awaitCancellableDoCall(
         __svc_call_cancellable(
@@ -2604,10 +2604,10 @@ function makeNamespace(className) {
           const req = new Request(input, init);
           const signal = req._signalForSubrequests;
           if (signal?.aborted) throw signal.reason;
-          // The DO seam carries the body as a string; a stream
-          // body is drained (and per spec disturbed) first.
+          // The DO seam carries exact bytes; a stream body is drained
+          // (and per spec disturbed) first.
           const body_ = req._bodyBytes === null
-            ? await req.text() : req._body;
+            ? await req._consume() : req._bodyBytes;
           // Fast path: this isolate owns the target cell — run the DO
           // in-isolate, avoiding the __do_call host round trip.
           if (__cell.owned[scope]) {
@@ -2632,7 +2632,6 @@ function makeNamespace(className) {
               signal,
             );
           }));
-          // Text body arrives as a string; binary as a byte array.
           const body = r.streamId !== undefined
             ? new CelldHttpBodyStream(r.streamId)
             : r.body !== undefined

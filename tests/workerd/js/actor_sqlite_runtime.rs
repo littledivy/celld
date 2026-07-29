@@ -273,7 +273,7 @@ fn fetch_do_with_headers(
         scope,
         url,
         method,
-        body,
+        body.as_bytes(),
         headers,
         &receiver,
         None,
@@ -1019,7 +1019,7 @@ fn workerd_process_exit_replaces_the_default_worker_isolate() {
 
     let (reply, result) = tokio::sync::oneshot::channel();
     worker
-        .fetch_and_reply("http://cell/exit", "GET", "", &[], reply)
+        .fetch_and_reply("http://cell/exit", "GET", b"", &[], reply)
         .expect("replace the exited Worker isolate");
     let exit_result = result
         .blocking_recv()
@@ -1037,7 +1037,7 @@ fn workerd_process_exit_replaces_the_default_worker_isolate() {
 
     let (reply, result) = tokio::sync::oneshot::channel();
     worker
-        .fetch_and_reply("http://cell/state", "GET", "", &[], reply)
+        .fetch_and_reply("http://cell/state", "GET", b"", &[], reply)
         .expect("keep the replacement Worker isolate healthy");
     let response = result
         .blocking_recv()
@@ -2703,7 +2703,7 @@ fn cross_node_proxy_preserves_streaming_response_backpressure() {
                 None,
                 "http://example.com/",
                 "GET",
-                "",
+                b"",
                 &[],
                 None,
             ),
