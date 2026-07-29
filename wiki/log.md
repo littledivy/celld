@@ -5429,3 +5429,25 @@
   harness is checked in this time (`tests/p0/perf/density.sh`) — the 2026-07-24
   scripts existed only in `~` on a box and were gone, which is why this was a
   re-derivation rather than a re-run.
+- 2026-07-29 (Snapshotting the prelude does not recover the duplicate JS)
+  Tested the obvious fix for "~1.5 MB of every cell is JS identical in every
+  other cell": build a V8 startup snapshot with the eager Web-API prelude
+  already run into it, then deserialize each cell's isolate from that blob
+  (leaked once and borrowed, so no isolate carries a copy). It **recovers 70 KB
+  of the 311 — 23%**, and `FunctionCodeHandling::Keep` and `Clear` measure
+  identically at 1,429 KB/isolate, which says the residue is not compiled code
+  at all but the **deserialized object graph**: classes, prototypes, methods,
+  property maps, one private copy per isolate because that is what an isolate
+  is. A snapshot changes how those objects are produced, not whether they
+  exist. Across a 1,000-cell node it is 68 MB of 2.6 GB. V8 flags do not move
+  the floor either — `--max-semi-space-size=1`/`2`, `--single-threaded`,
+  `--jitless`, and `--lite-mode` all leave a bare isolate at 1,196 KB, so the
+  1.19 MB is V8's fixed per-isolate structure and not a tunable arena. **The
+  lever is laziness, not sharing**: an isolate that never runs the prelude
+  costs the bare 1,188 KB, so deferring it saves the full 311 for any cell that
+  never touches URL, Headers, or TextEncoder — four times what the snapshot
+  recovers — and celld already has the mechanism in `install_lazy_globals`; the
+  eager eight are simply not on it. What a real worker touches at module scope
+  decides the actual saving, and that is unmeasured. The snapshot is still
+  worth having for activation latency (it skips compiling ~200 KB of JS on
+  every cold cell), which is a different budget and was not measured here.

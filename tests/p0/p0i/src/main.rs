@@ -46,6 +46,10 @@ fn threads() -> u64 {
 struct Mode {
     heap_kb: usize,
     prelude: Vec<(String, String)>,
+    /// Deserialize each isolate from this blob instead of running the prelude
+    /// into it. Leaked, so every isolate borrows one buffer rather than
+    /// carrying its own copy — V8 requires the blob to outlive the isolate.
+    snapshot: Option<&'static [u8]>,
 }
 
 /// The prelude calls into Rust ops at load time. We are measuring memory, not
@@ -58,23 +62,78 @@ const OP_STUBS: &str = "for (const name of ['$$aesDecrypt','$$aesEncrypt',\
 '$$urlPatternMatchInput','$$urlPatternParse'])\n\
   globalThis[name] = () => ({});\n1";
 
-fn make_isolate(mode: &Mode, ran: &mut usize) -> v8::OwnedIsolate {
-    let mut isolate = v8::Isolate::new(Default::default());
+/// Run the op stubs and the prelude into a fresh context, then serialize it.
+/// `Keep` retains compiled function code; `Clear` drops it and lets each
+/// isolate recompile lazily — the two answer different questions about where
+/// the per-isolate cost lives.
+fn build_snapshot(prelude: &[(String, String)], keep_code: bool) -> &'static [u8] {
+    let mut creator = v8::Isolate::snapshot_creator(None, None);
     {
-        v8::scope!(let hs, &mut isolate);
+        v8::scope!(let hs, &mut creator);
         let context = v8::Context::new(hs, Default::default());
-        let scope = &mut v8::ContextScope::new(hs, context);
-        if !mode.prelude.is_empty() {
+        {
+            let scope = &mut v8::ContextScope::new(hs, context);
             let code = v8::String::new(scope, OP_STUBS).unwrap();
             v8::Script::compile(scope, code, None).unwrap().run(scope);
+            for (name, src) in prelude {
+                let code = v8::String::new(scope, src).unwrap();
+                let script = v8::Script::compile(scope, code, None)
+                    .unwrap_or_else(|| panic!("snapshot compile {name}"));
+                script
+                    .run(scope)
+                    .unwrap_or_else(|| panic!("snapshot run {name}"));
+            }
         }
-        for (_name, src) in &mode.prelude {
-            let code = v8::String::new(scope, src).unwrap();
-            if let Some(s) = v8::Script::compile(scope, code, None) {
-                if s.run(scope).is_some() {
-                    *ran += 1;
+        hs.set_default_context(context);
+    }
+    let handling = if keep_code {
+        v8::FunctionCodeHandling::Keep
+    } else {
+        v8::FunctionCodeHandling::Clear
+    };
+    let blob = creator.create_blob(handling).unwrap();
+    println!("{{\"phase\":\"snapshot\",\"bytes\":{}}}", blob.len());
+    Box::leak(blob.to_vec().into_boxed_slice())
+}
+
+fn make_isolate(mode: &Mode, ran: &mut usize) -> v8::OwnedIsolate {
+    let params = match mode.snapshot {
+        Some(blob) => v8::CreateParams::default().snapshot_blob(blob.into()),
+        None => v8::CreateParams::default(),
+    };
+    let mut isolate = v8::Isolate::new(params);
+    {
+        v8::scope!(let hs, &mut isolate);
+        // A context created on a snapshot-backed isolate is restored from the
+        // snapshot's default context, so the prelude is already installed.
+        let context = v8::Context::new(hs, Default::default());
+        let scope = &mut v8::ContextScope::new(hs, context);
+        if mode.snapshot.is_none() && !mode.prelude.is_empty() {
+            let code = v8::String::new(scope, OP_STUBS).unwrap();
+            v8::Script::compile(scope, code, None).unwrap().run(scope);
+            for (_name, src) in &mode.prelude {
+                let code = v8::String::new(scope, src).unwrap();
+                if let Some(s) = v8::Script::compile(scope, code, None) {
+                    if s.run(scope).is_some() {
+                        *ran += 1;
+                    }
                 }
             }
+        }
+        // Prove the isolate really carries the prelude, however it got there:
+        // an empty isolate would otherwise measure beautifully.
+        if *ran == 0 && mode.snapshot.is_some() {
+            let probe = "typeof URL === 'function' && typeof Headers === \
+                'function' && typeof TextEncoder === 'function'";
+            let code = v8::String::new(scope, probe).unwrap();
+            let ok = v8::Script::compile(scope, code, None)
+                .unwrap()
+                .run(scope)
+                .unwrap()
+                .is_true();
+            println!("{{\"phase\":\"snapshot_probe\",\"prelude_present\":{ok}}}");
+            assert!(ok, "snapshot did not carry the prelude");
+            *ran += 1;
         }
         if mode.heap_kb > 0 {
             // Touch every page so the allocation is resident, not reserved.
@@ -143,6 +202,12 @@ fn read_prelude(dir: &str) -> Vec<(String, String)> {
 }
 
 fn main() {
+    // V8 sizes some per-isolate arenas (notably the young generation) from
+    // flags, so sweeping them is part of pricing an isolate.
+    if let Ok(flags) = env::var("P0I_V8_FLAGS") {
+        println!("{{\"phase\":\"flags\",\"v8_flags\":\"{flags}\"}}");
+        v8::V8::set_flags_from_string(&flags);
+    }
     let platform = v8::new_default_platform(0, false).make_shared();
     v8::V8::initialize_platform(platform);
     v8::V8::initialize();
@@ -152,19 +217,23 @@ fn main() {
     let p = |i: usize, d: usize| a.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
     let n = p(2, 500);
     let step = p(3, 100);
+    let empty = Mode { heap_kb: 0, prelude: vec![], snapshot: None };
     match cmd {
-        "bare" => density("bare", n, step, Mode { heap_kb: 0, prelude: vec![] }),
-        "heap" => density(
-            "heap",
-            n,
-            step,
-            Mode { heap_kb: p(4, 100), prelude: vec![] },
-        ),
+        "bare" => density("bare", n, step, empty),
+        "heap" => density("heap", n, step, Mode { heap_kb: p(4, 100), ..empty }),
         "prelude" => {
             let dir = a.get(4).cloned().unwrap_or_else(|| "prelude".into());
             let prelude = read_prelude(&dir);
-            density("prelude", n, step, Mode { heap_kb: 0, prelude })
+            density("prelude", n, step, Mode { prelude, ..empty })
         }
-        _ => eprintln!("usage: p0i bare|heap|prelude N STEP [KB|DIR]"),
+        "snapshot" | "snapshot-clear" => {
+            let dir = a.get(4).cloned().unwrap_or_else(|| "prelude".into());
+            let prelude = read_prelude(&dir);
+            let blob = build_snapshot(&prelude, cmd == "snapshot");
+            density(cmd, n, step, Mode { snapshot: Some(blob), ..empty })
+        }
+        _ => eprintln!(
+            "usage: p0i bare|heap|prelude|snapshot|snapshot-clear N STEP [KB|DIR]"
+        ),
     }
 }

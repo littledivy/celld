@@ -84,11 +84,46 @@ created. Marginal over the last quarter, N=1,000:
   pass did not split it further; `p0i` can be extended once `install_ops` is
   stubbable outside the engine.
 
-**The lever, if density ever needs to improve:** roughly **1.5 MB of the 2.71
-is JS that is identical in every cell** — prelude plus harness. A V8 startup
-snapshot or a shared code cache attacks that directly and changes no
-architecture. Nothing here argues against isolate-per-cell; the isolate itself
-is the cheapest part of the cell.
+Nothing here argues against isolate-per-cell; the isolate itself is the
+cheapest part of the cell.
+
+## §2b A V8 snapshot does not eliminate the duplicate JS — tested
+
+The obvious lever — snapshot the prelude once, deserialize it into every cell
+— **does not work.** `p0i snapshot` builds a `SnapshotCreator` context with the
+op stubs and all eight prelude scripts run into it, serializes it, and creates
+1,000 isolates from that blob (leaked once and borrowed, so no isolate carries
+its own copy). Every isolate is probed for `URL`/`Headers`/`TextEncoder`
+before the measurement is believed.
+
+| per isolate                        | KB/isolate | vs bare |
+| ---------------------------------- | ---------- | ------- |
+| bare isolate + context             | 1,188      | —       |
+| prelude compiled and run per cell  | 1,499      | +311    |
+| **prelude from a snapshot**        | **1,429**  | **+241** |
+
+**The snapshot recovers 70 KB of the 311 — 23%.** `FunctionCodeHandling::Keep`
+and `Clear` measure identically (1,429 both ways), which says the rest is not
+compilation artifacts at all: it is the **deserialized object graph** —
+classes, prototypes, methods, property maps. Every isolate needs its own copy
+of those objects, and a snapshot only changes how they are produced, not that
+they exist. Across a 1,000-cell node that is 68 MB of 2.6 GB.
+
+V8 flags do not touch the floor either: `--max-semi-space-size=1`, `=2`,
+`--single-threaded`, `--jitless`, and `--lite-mode` all leave a bare isolate at
+1,196 KB. The 1.19 MB is V8's fixed per-isolate structure.
+
+**What would actually work is laziness, not sharing.** An isolate that never
+runs the prelude costs the bare 1,188 KB, so deferring it saves the whole 311
+— four times what the snapshot recovers — for any cell that never touches
+`URL`, `Headers`, or `TextEncoder`. celld already has the mechanism
+(`install_lazy_globals`); the eager eight are simply not on it. The savings
+then depend on what a real worker touches at module scope, which this pass did
+not measure.
+
+The snapshot remains worth having for **activation latency** — it skips
+compiling ~200 KB of JS on every cold cell — but that is a different budget,
+and this pass did not measure it.
 
 ## §3 The descriptor limit — a real ceiling nobody had written down
 
