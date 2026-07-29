@@ -26,10 +26,5 @@ printf '%s\n' \
   "  npm install" \
   "  npm run dev" \
   "" \
-  "Deploy after enrolling celld:" \
-  "  celld token" \
-  "  # run the two export commands it prints" \
-  "  npm run deploy" \
-  "" \
-  "Older preview binary without 'celld token'?" \
-  "  Copy the same exports from https://celld.dev/control?view=deploy"
+  "This starter uses a static-assets binding." \
+  "The standalone celld deploy path does not support asset-bearing projects yet."

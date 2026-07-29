@@ -1385,6 +1385,9 @@ async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
         deploy::print_help();
         return Ok(());
     };
+    if !options.dry_run && options.bucket.is_none() {
+        anyhow::bail!("celld deploy requires --bucket s3://NAME");
+    }
     let built = deploy::build(&options)?;
     built.report();
     if options.dry_run {
@@ -1392,38 +1395,16 @@ async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // An explicit --bucket is a BYO deploy and must not require enrollment.
-    let installation_storage = match options.bucket {
-        Some(_) => None,
-        None => Some(control_plane::installation_storage().context(
-            "no --bucket given and no local enrollment; run `celld connect` or pass --bucket",
-        )?),
-    };
-    let managed_storage = installation_storage.as_ref().and_then(|storage| match storage {
-        control_plane::InstallationStorageConfig::Managed(storage) => Some(storage),
-        control_plane::InstallationStorageConfig::Byo(_) => None,
-    });
-    let enrolled_byo = installation_storage.as_ref().and_then(|storage| match storage {
-        control_plane::InstallationStorageConfig::Managed(_) => None,
-        control_plane::InstallationStorageConfig::Byo(storage) => Some(storage),
-    });
-    let bucket = managed_storage
-        .map(|storage| storage.bucket.clone())
-        .or_else(|| enrolled_byo.map(|storage| storage.bucket.clone()))
-        .or(options.bucket)
-        .context("no storage bucket is configured")?;
-    let endpoint = managed_storage
-        .map(|storage| storage.endpoint.clone())
-        .or_else(|| enrolled_byo.and_then(|storage| storage.endpoint.clone()))
-        .or(options.endpoint);
-    let region = managed_storage
-        .map(|storage| storage.region.clone())
-        .or_else(|| enrolled_byo.map(|storage| storage.region.clone()))
-        .or(options.region)
+    let bucket = options
+        .bucket
+        .expect("non-dry-run deploy validated its bucket");
+    let endpoint = options.endpoint;
+    let region = options
+        .region
         .or_else(|| std::env::var("AWS_REGION").ok())
         .unwrap_or_else(|| "us-east-1".to_string());
-    let client = s3(endpoint.as_deref(), &region, managed_storage).await;
-    validate_bucket(&client, &bucket, managed_storage.is_some()).await?;
+    let client = s3(endpoint.as_deref(), &region, None).await;
+    validate_bucket(&client, &bucket, false).await?;
     let started = std::time::Instant::now();
     deploy::write(&client, &bucket, &built).await?;
     println!(

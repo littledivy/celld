@@ -333,7 +333,6 @@ assert.equal(final.code, 0, final.output);
 const runtime = await Deno.makeTempDir();
 const child = new Deno.Command(celld, {
   args: [
-    "--no-control-plane",
     "--bucket",
     "s3://managed-test",
     "--endpoint",

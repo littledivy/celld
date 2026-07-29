@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 
 const root = new URL("../landing/public/starters/vite-chat/", import.meta.url);
 
-Deno.test("Vite chat starter deploys an ordinary Vite asset directory", async () => {
+Deno.test("Vite chat starter is honest about standalone asset deployment", async () => {
   const expected = [
     "init.sh",
     "package.json",
@@ -22,7 +22,8 @@ Deno.test("Vite chat starter deploys an ordinary Vite asset directory", async ()
   for (const path of expected.slice(1)) {
     assert.match(initializer, new RegExp(path.replace(".", "\\.")));
   }
-  assert.match(initializer, /control\?view=deploy/);
+  assert.match(initializer, /does not support asset-bearing projects yet/);
+  assert.doesNotMatch(initializer, /celld token|control\?view=deploy/);
 
   const packageJson = JSON.parse(source.get("package.json")!);
   assert.equal(packageJson.scripts.build, "tsc && vite build");

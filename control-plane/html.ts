@@ -100,79 +100,72 @@ export function docsPage(): string {
     null,
     `<div class="stack">
       <section>
-        <p class="eyebrow">Quickstart · private preview</p>
-        <h1>Deploy a Worker to your own celld node</h1>
-        <p class="lede">The managed control plane handles enrollment and accepts ordinary
-          Wrangler Worker deployments. Compute and requests stay on your machine; the bucket is
-          the deployment and state authority.</p>
+        <p class="eyebrow">Quickstart · open-source alpha</p>
+        <h1>Run Durable Objects on your own machines</h1>
+        <p class="lede">Cells is a standalone runtime. You supply an S3-compatible bucket and
+          credentials; the bucket holds deployments, SQLite replicas, leases, and ownership
+          records. No account or join service is involved.</p>
         <ol class="steps">
-          <li><strong>Install</strong><span>Install the signed stable celld and Litestream binaries.</span></li>
-          <li><strong>Enroll</strong><span>Start celld and approve the one-time link it prints. Each
-            machine has its own installation and needs its own approval today.</span></li>
-          <li><strong>Authorize</strong><span>Run <code>celld token</code>. It prints the two Wrangler
-            environment exports and the exact deploy command. If an older preview binary does not
-            have that command, copy the same exports from
-            <a href="/control?view=deploy">the Deploy tab</a>.</span></li>
-          <li><strong>Deploy</strong><span>From a Worker project, export those values and run
-            <code>npx wrangler@4 deploy</code>.</span></li>
+          <li><strong>Install</strong><span>Install the checksum-verified celld and pinned
+            Litestream binaries.</span></li>
+          <li><strong>Configure storage</strong><span>Create a bucket and export its standard S3
+            credentials. R2 uses region <code>auto</code> and its account S3 endpoint.</span></li>
+          <li><strong>Deploy</strong><span>Install <code>esbuild</code>, then run
+            <code>celld deploy</code> in a supported Wrangler project.</span></li>
+          <li><strong>Run</strong><span>Start every node with the same bucket settings. Nodes
+            discover owners and peers through bucket leases.</span></li>
         </ol>
         <div class="terminal command-lines">
           <code>curl -fsSL https://celld.dev/install.sh | sh
-celld
-celld token
-npx wrangler@4 deploy</code>
+export AWS_ACCESS_KEY_ID=...
+export AWS_SECRET_ACCESS_KEY=...
+export AWS_REGION=auto
+export S3_ENDPOINT=https://ACCOUNT_ID.r2.cloudflarestorage.com
+celld deploy . --bucket s3://YOUR-BUCKET --endpoint "$S3_ENDPOINT"
+celld --bucket s3://YOUR-BUCKET --endpoint "$S3_ENDPOINT"</code>
         </div>
-        <p class="hint">Wrangler 4 requires Node.js 20.18 or newer. The URL Wrangler prints is a
-          compatibility placeholder. celld reloads itself after applying the deployment; the
-          public URL is the exe.dev VM URL configured below.</p>
+        <p class="hint"><code>celld deploy</code> invokes <code>esbuild</code> from
+          <code>PATH</code>. It supports modules and Durable Object bindings and refuses unknown
+          Wrangler configuration instead of silently dropping it. Existing nodes load a new
+          deployment when restarted.</p>
       </section>
       <section>
-        <h2>Start with a normal Vite asset deployment</h2>
-        <p class="lede">This starter is a real Vite client plus a Durable Object WebSocket room.
-          Vite writes its ordinary multi-file build to <code>dist</code>; Wrangler deploys that
-          directory with the Worker, and <code>/api/*</code> runs the Durable Object API first.</p>
+        <h2>Start with the SQLite counter</h2>
+        <p class="lede">The public repository includes small examples for stateless Workers,
+          SQLite-backed Durable Objects, request bodies, service bindings, hibernatable
+          WebSockets, and alarms. The counter is the shortest durable path.</p>
         <div class="terminal command-lines">
-          <code>curl -fsSL https://celld.dev/starters/vite-chat/init.sh | sh -s -- team-chat
-cd team-chat
-npm install
-npm run worker:dev</code>
+          <code>git clone https://github.com/denoland/cells
+cd cells/examples/counter
+celld deploy . --bucket s3://YOUR-BUCKET --endpoint "$S3_ENDPOINT"
+celld --bucket s3://YOUR-BUCKET --endpoint "$S3_ENDPOINT"</code>
         </div>
-        <p class="hint">Change <code>name</code> in <code>wrangler.jsonc</code> before deploying
-          more than one copy. Run <code>npm run deploy</code> after applying the exports printed by
-          <code>celld token</code>.</p>
+        <p class="hint">Static-asset directories, routes, variables, and non-Durable-Object
+          bindings are not accepted by the first standalone deploy path. Unsupported keys fail
+          before anything is written.</p>
       </section>
       <section>
-        <h2>Native Vite assets deploy with the Worker</h2>
-        <p class="lede">Durable Objects, bindings, modules, WebSockets, and Wrangler's
-          <code>assets.directory</code> upload protocol use one versioned deployment. Asset bodies
-          are content-addressed in the fleet bucket and fetched lazily by each celld, so CMCP stays
-          off the serving path and a deploy does not copy the whole directory to every machine.</p>
-        <p>The starter uses SPA fallback, an <code>ASSETS</code> fetch binding, and
-          <code>run_worker_first</code> for its API. Every active node in a fleet must run an
-          assets-capable celld; deployment stops with an upgrade error if one does not.</p>
-      </section>
-      <section>
-        <h2>Run a single preview node on the public app port</h2>
+        <h2>Add nodes without a join command</h2>
+        <p class="lede">Every node receives the same bucket and credentials. Nodes must also reach
+          one another at their advertised addresses. Use a private VPC, WireGuard, or Tailscale;
+          do not expose celld's peer port directly to the public internet.</p>
         <div class="terminal command-lines">
-          <code>ssh exe.dev new
-ssh -o StrictHostKeyChecking=accept-new YOUR-VM.exe.xyz \
-  '$HOME/.local/bin/celld --listen 0.0.0.0:8000 --advertise 127.0.0.1:8000'
-ssh exe.dev share port YOUR-VM 8000
-ssh exe.dev share set-public YOUR-VM
-curl -fsS https://YOUR-VM.exe.xyz</code>
+          <code>celld --bucket s3://YOUR-BUCKET --endpoint "$S3_ENDPOINT" \
+  --listen 0.0.0.0:8080 --advertise NODE_PRIVATE_NAME:8080
+
+celld diagnose --bucket s3://YOUR-BUCKET --endpoint "$S3_ENDPOINT" \
+  --peer NODE_SESSION_ID</code>
         </div>
-        <p class="hint">Run celld in a terminal and leave it running while you approve enrollment
-          and deploy. The two <code>share</code> commands select port 8000 and remove exe.dev's
-          default login wall. That loopback advertisement is for a single-node preview. A
-          multi-node fleet must advertise an address every peer can reach; exe.dev's public
-          application proxy is not a private peer network.</p>
+        <p class="hint">The bucket provides discovery and authority, not network reachability.
+          Peer HTTP does not terminate TLS in v0.0.1; the supported topology supplies privacy
+          through the trusted network or encrypted overlay.</p>
       </section>
       <section>
-        <h2>The public engine repository is not open yet</h2>
-        <p class="lede">Cells is intended to ship under MIT. During the private preview, use the
-          signed installer above. The repository link will appear here when the source release is
-          public; this page deliberately does not send you to a dead GitHub URL.</p>
-        <a class="button" href="/control">Open the control panel</a>
+        <h2>Source and limits</h2>
+        <p class="lede">The engine and bucket protocol are MIT licensed. v0.0.1 is an alpha:
+          Linux is the production target, nodes need direct private reachability, and the supported
+          Worker surface is intentionally smaller than Cloudflare's complete platform.</p>
+        <a class="button" href="https://github.com/denoland/cells">View the source</a>
       </section>
     </div>`,
   );

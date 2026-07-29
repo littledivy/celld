@@ -128,11 +128,12 @@ else
   echo "This older release does not include pinned Litestream."
 fi
 echo
-echo "Start celld with:"
-echo "  $celld_bin"
+echo "Next:"
+echo "  $celld_bin --help"
 echo
-echo "Run without the Managed Control Plane with:"
-echo "  $celld_bin --no-control-plane"
+echo "Deploy and run against your S3-compatible bucket:"
+echo "  $celld_bin deploy . --bucket s3://YOUR_BUCKET"
+echo "  $celld_bin --bucket s3://YOUR_BUCKET"
 
 case ":${PATH:-}:" in
   *":$install_root/bin:"*) ;;

@@ -31,11 +31,14 @@ Put `~/.local/bin` on your `PATH` if the installer asks you to.
 
 ## Run it
 
-Standalone mode uses the standard AWS credential chain. Point it at a bucket
-that contains a Cells deployment, then give peers an address they can reach:
+Cells uses the standard AWS credential chain. Deploy to an S3-compatible
+bucket, then start celld against the same bucket:
 
 ```sh
-celld --no-control-plane \
+celld deploy . \
+  --bucket s3://my-cells-bucket
+
+celld \
   --bucket s3://my-cells-bucket \
   --listen 0.0.0.0:8080 \
   --advertise 10.0.0.12:8080
@@ -45,20 +48,10 @@ Use `--endpoint` for another S3-compatible service and `--region` when it
 cannot be inferred. A fleet runs one application, and every node loads its
 latest successfully committed deployment from `deploy/current.json`. Run
 `celld --help` for the complete command line.
-
-Deployment objects use the documented types in `src/protocol.rs`. For a
-smoother Wrangler workflow, the optional managed control plane can create the
-bucket contract and issue deployment credentials:
-
-```sh
-celld
-# Approve the one-time browser link, then in another shell:
-eval "$(celld token --format shell)"
-npx wrangler deploy
-```
-
-The control plane is deployment plumbing only. Runtime traffic, cell state,
-bucket credentials, and ownership stay on your infrastructure.
+Deployment objects use the documented types in `src/protocol.rs`. `celld
+deploy` invokes `esbuild` from `PATH`, accepts the supported Wrangler config
+subset, and writes those objects directly. Every node discovers owners and
+peers from bucket leases; there is no account or join service.
 
 ## Build from source
 

@@ -41,10 +41,10 @@ pub struct Options {
 pub fn print_help() {
     println!(
         "celld deploy — build a Worker with esbuild and write it to the fleet bucket\n\n\
-USAGE:\n  celld deploy [PROJECT] [OPTIONS]\n\n\
+USAGE:\n  celld deploy [PROJECT] --bucket s3://NAME [OPTIONS]\n\n\
 PROJECT is a directory or a Wrangler config; it defaults to the working\n\
 directory, where celld looks for wrangler.jsonc or wrangler.json.\n\n\
-OPTIONS:\n  --config PATH          Same as passing PROJECT positionally\n  --bucket s3://NAME     Fleet bucket; defaults to the local enrollment\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region\n  --dry-run              Bundle and print the version without writing\n  -h, --help             Show this help\n\n\
+OPTIONS:\n  --config PATH          Same as passing PROJECT positionally\n  --bucket s3://NAME     Fleet bucket; uses the standard AWS credential chain\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region\n  --dry-run              Bundle and print the version without writing\n  -h, --help             Show this help\n\n\
 Requires `esbuild` on PATH. Assets, routes, and vars are not supported here;\n\
 deploy those with Wrangler. Nodes load a deployment at startup, so an existing\n\
 node keeps serving the old version until it restarts."

@@ -121,7 +121,7 @@ start_celld() {
   CELLS_IDLE_EVICT_S=3 CELLS_WORKERS=1 CELLS_TTL_MS=5000 \
   CELLS_WAKER_TICK_MS=5000 \
   TMPDIR="$RUN/runtime" RUST_LOG=info LITESTREAM_BIN="${LITESTREAM_BIN:-litestream}" \
-  "$BIN" --no-control-plane --bucket "s3://$BUCKET" --endpoint "$S3" \
+  "$BIN" --bucket "s3://$BUCKET" --endpoint "$S3" \
     --listen "127.0.0.1:$CELLD_PORT" \
     >>"$RUN/celld.log" 2>&1 &
   CELLD_PID=$!

@@ -186,13 +186,12 @@ Deno.test("landing page holds its mobile layout at phone widths", async () => {
           "S3 state storage",
           "S3 lease writes",
           "S3 alarm coordination",
-          "optional control plane",
-          "200 × 8 GB node",
+          "100 × 8 GB node",
         ]
       ) {
         assert.ok(
           tip.text.includes(line),
-          `managed tooltip is missing ${line}`,
+          `self-hosted tooltip is missing ${line}`,
         );
       }
     }

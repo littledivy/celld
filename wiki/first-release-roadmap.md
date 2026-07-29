@@ -1,6 +1,6 @@
 # Roadmap to the first release
 
-**Status: proposed, 2026-07-29.**
+**Status: in progress, 2026-07-29.**
 
 The first release is **Cells v0.0.1: a standalone, open-source alpha**. It does
 not launch, advertise, or require CMCP. The managed product gets its own
@@ -19,7 +19,7 @@ operability, and the cost model published on the website.
 ## Progress checklist
 
 - [x] Define the standalone-only v0.0.1 contract and release gates.
-- [ ] Make the public CLI and artifact standalone-first.
+- [x] Make the public CLI and artifact standalone-first.
 - [ ] Authenticate and version all peer traffic.
 - [ ] Bound stale routing and complete cross-node WebSockets.
 - [ ] Add fleet-wide diagnostics, load publication, and pressure shedding.
@@ -89,9 +89,17 @@ critical path or announcement. Its existing checklist remains in
 
 ## Gate 0: make the public CLI match the product
 
-Today argument-free celld prefers managed enrollment and standalone requires
-`--no-control-plane`. That is backwards for an open-source release which does
-not mention a managed product.
+Completed 2026-07-29. The public CLI, README, installer output, quickstart, and
+landing page now use the direct bucket path. Bare `celld` prints standalone
+help without network access, `--bucket` selects standalone operation without a
+mode flag, and deploy requires an explicit bucket. Managed compatibility is
+reachable only through an explicit, undocumented flag.
+
+The process matrix runs standalone startup, two-node routing, restart,
+diagnostics, and the native deployment path with the same bucket-first commands
+shown to users. Its configured control endpoint records no request from
+ordinary startup. Parser tests retain the old `--no-control-plane` spelling
+only as a compatibility guard.
 
 For v0.0.1:
 

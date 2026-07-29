@@ -182,14 +182,27 @@ fn parse_action(
         return Ok(Action::Help);
     }
 
+    let runtime_arguments_present = !arguments.is_empty();
     let env = |name: &str| {
         environment
             .get(name)
             .map(String::as_str)
             .filter(|value| !value.trim().is_empty())
     };
-    let mut control_plane =
-        !env("CELLD_CLOUD").is_some_and(|value| value.eq_ignore_ascii_case("off"));
+    // Standalone is the public default. Managed startup remains an explicit
+    // compatibility path while the managed product is developed separately;
+    // no ordinary invocation may discover or contact it implicitly.
+    let environment_control_plane = match env("CELLD_CLOUD") {
+        Some(value) if value.eq_ignore_ascii_case("on") => Some(true),
+        Some(value) if value.eq_ignore_ascii_case("off") => Some(false),
+        Some(value) => {
+            return Err(anyhow!(
+                "CELLD_CLOUD must be `on` or `off`, not {value:?}"
+            ))
+        }
+        None => None,
+    };
+    let mut control_plane_override = None;
     let mut bucket = env("CELLS_BUCKET").map(parse_bucket).transpose()?;
     let mut endpoint = env("S3_ENDPOINT").map(normalize_endpoint).transpose()?;
     let mut region = env("AWS_REGION")
@@ -203,7 +216,10 @@ fn parse_action(
     let mut args = arguments.into_iter();
     while let Some(argument) = args.next() {
         match argument.as_str() {
-            "--no-control-plane" | "--no-control-pane" => control_plane = false,
+            "--control-plane" => select_control_plane(&mut control_plane_override, true)?,
+            "--no-control-plane" | "--no-control-pane" => {
+                select_control_plane(&mut control_plane_override, false)?
+            }
             "--bucket" => {
                 bucket = Some(parse_bucket(
                     &args.next().context("--bucket requires a value")?,
@@ -245,9 +261,20 @@ fn parse_action(
             "region must contain only ASCII letters, numbers, and hyphens"
         ));
     }
+    if !diagnose
+        && !runtime_arguments_present
+        && bucket.is_none()
+        && control_plane_override.is_none()
+        && environment_control_plane.is_none()
+    {
+        return Ok(Action::Help);
+    }
+    let control_plane = control_plane_override
+        .or(environment_control_plane)
+        .unwrap_or(false);
     if !control_plane && bucket.is_none() {
         return Err(anyhow!(
-            "--no-control-plane requires --bucket (or CELLS_BUCKET)"
+            "standalone operation requires --bucket (or CELLS_BUCKET)"
         ));
     }
 
@@ -280,6 +307,14 @@ fn parse_action(
     } else {
         Ok(Action::Run(settings))
     }
+}
+
+fn select_control_plane(selected: &mut Option<bool>, requested: bool) -> anyhow::Result<()> {
+    if selected.is_some_and(|current| current != requested) {
+        return Err(anyhow!("--control-plane conflicts with --no-control-plane"));
+    }
+    *selected = Some(requested);
+    Ok(())
 }
 
 /// Descriptors one resident cell holds: its SQLite database, WAL, and shared-
@@ -499,11 +534,11 @@ fn validate_peer_id(value: &str) -> anyhow::Result<()> {
 pub fn print_help() {
     println!(
         "celld — self-hosted Durable Objects\n\n\
-USAGE:\n  celld [OPTIONS]\n  celld connect [OPTIONS]\n  celld deploy [OPTIONS]\n  celld diagnose [OPTIONS] [--peer NODE_ID]...\n  celld credentials refresh\n  celld token\n  celld disconnect --yes\n\n\
-OPTIONS:\n  --no-control-plane     Run standalone (requires --bucket)\n  --bucket s3://NAME     Use a BYO bucket with the standard AWS credential chain\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region (default: AWS_REGION or us-east-1)\n  --listen IP:PORT       Listener; explicit conflicts fail\n  --advertise ADDR:PORT  Address peers can reach: IP:PORT or HOST:PORT\n                         (required when --listen is 0.0.0.0 or ::)\n  -h, --help             Show this help\n\n\
-With no arguments, celld uses the Managed Control Plane and binds the first\n\
-free loopback port beginning at 8080. Run `celld connect --help` for\n\
-enrollment options."
+USAGE:\n  celld --bucket s3://NAME [OPTIONS]\n  celld deploy [PROJECT] --bucket s3://NAME [OPTIONS]\n  celld diagnose --bucket s3://NAME [OPTIONS] [--peer NODE_ID]...\n\n\
+OPTIONS:\n  --bucket s3://NAME     Fleet bucket; uses the standard AWS credential chain\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region (default: AWS_REGION or us-east-1)\n  --listen IP:PORT       Listener; explicit conflicts fail (default: 127.0.0.1:8080)\n  --advertise ADDR:PORT  Address peers can reach: IP:PORT or HOST:PORT\n                         (required when --listen is 0.0.0.0 or ::)\n  -h, --help             Show this help\n\n\
+Deploy an application to the bucket first, then start every node with the\n\
+same bucket settings. Nodes discover one another through bucket leases; there\n\
+is no join command."
     );
 }
 
@@ -511,8 +546,7 @@ pub fn print_diagnose_help() {
     println!(
         "celld diagnose — non-mutating fleet connectivity checks\n\n\
 USAGE:\n  celld diagnose [OPTIONS] [--peer NODE_ID]...\n\n\
-OPTIONS:\n  --no-control-plane     Use a standalone/BYO bucket\n  --bucket s3://NAME     Fleet storage bucket\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region\n  --listen IP:PORT       Verify that this listener can be bound\n  --advertise IP:PORT    Validate the address peers should use\n  --peer NODE_ID         Verify one live node with a signed direct probe; repeatable\n  -h, --help             Show this help\n\n\
-Managed diagnostics use the existing local enrollment and never start one.\n\
+OPTIONS:\n  --bucket s3://NAME     Fleet bucket; uses the standard AWS credential chain\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region\n  --listen IP:PORT       Verify that this listener can be bound\n  --advertise ADDR:PORT  Validate the address peers should use\n  --peer NODE_ID         Verify one live node with a signed direct probe; repeatable\n  -h, --help             Show this help\n\n\
 The command reads bucket/node records and opens direct probes; it does not\n\
 acquire a node lease or change cell ownership."
     );
@@ -538,20 +572,18 @@ mod tests {
     }
 
     #[test]
-    fn managed_start_is_the_default_and_uses_auto_loopback() {
-        let settings = run(parse_action(Vec::new(), &HashMap::new()).unwrap());
-        assert!(settings.control_plane);
-        assert_eq!(settings.listen, Listen::AutoLoopback);
+    fn bare_start_shows_standalone_help() {
         assert_eq!(
-            settings.credential_source,
-            CredentialSource::ManagedInstallation
+            parse_action(Vec::new(), &HashMap::new()).unwrap(),
+            Action::Help
         );
     }
 
     #[test]
-    fn managed_byo_bucket_uses_the_standard_aws_credential_chain() {
+    fn explicit_managed_byo_bucket_uses_the_standard_aws_credential_chain() {
         let settings = run(parse_action(
             vec![
+                "--control-plane".to_string(),
                 "--bucket".to_string(),
                 "s3://customer-bucket".to_string(),
                 "--endpoint".to_string(),
@@ -574,14 +606,16 @@ mod tests {
     #[test]
     fn standalone_requires_only_a_bucket() {
         assert!(
-            parse_action(vec!["--no-control-plane".to_string()], &HashMap::new())
+            parse_action(
+                vec!["--listen".to_string(), "127.0.0.1:9000".to_string()],
+                &HashMap::new()
+            )
                 .unwrap_err()
                 .to_string()
                 .contains("--bucket")
         );
         let settings = run(parse_action(
             vec![
-                "--no-control-plane".to_string(),
                 "--bucket".to_string(),
                 "s3://fleet".to_string(),
             ],
@@ -596,7 +630,6 @@ mod tests {
         let action = parse_action(
             vec![
                 "diagnose".to_string(),
-                "--no-control-plane".to_string(),
                 "--bucket".to_string(),
                 "s3://fleet".to_string(),
                 "--peer".to_string(),
@@ -619,7 +652,6 @@ mod tests {
     fn command_line_overrides_compatibility_environment() {
         let settings = run(parse_action(
             vec![
-                "--no-control-plane".to_string(),
                 "--bucket".to_string(),
                 "s3://cli-bucket".to_string(),
                 "--endpoint".to_string(),
@@ -747,7 +779,6 @@ mod tests {
     fn debug_output_contains_configuration_but_no_credential_values() {
         let settings = run(parse_action(
             vec![
-                "--no-control-plane".to_string(),
                 "--bucket".to_string(),
                 "fleet".to_string(),
             ],
@@ -791,7 +822,10 @@ mod tests {
 
     #[tokio::test]
     async fn auto_loopback_reserves_distinct_ports_for_two_processes() {
-        let settings = run(parse_action(Vec::new(), &HashMap::new()).unwrap());
+        let settings = run(parse_action(
+            vec!["--control-plane".to_string()],
+            &HashMap::new(),
+        ).unwrap());
         let first = super::bind_listener(&settings).await.unwrap();
         let second = super::bind_listener(&settings).await.unwrap();
         assert!(first.listen.ip().is_loopback());
@@ -806,7 +840,10 @@ mod tests {
     async fn explicit_listen_conflict_fails_without_scanning() {
         let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = occupied.local_addr().unwrap();
-        let mut settings = run(parse_action(Vec::new(), &HashMap::new()).unwrap());
+        let mut settings = run(parse_action(
+            vec!["--control-plane".to_string()],
+            &HashMap::new(),
+        ).unwrap());
         settings.listen = Listen::Explicit(address.to_string());
         let error = super::bind_listener(&settings).await.unwrap_err();
         assert!(error.to_string().contains("bind --listen"));
@@ -814,7 +851,10 @@ mod tests {
 
     #[tokio::test]
     async fn unspecified_listener_requires_an_advertised_address() {
-        let mut settings = run(parse_action(Vec::new(), &HashMap::new()).unwrap());
+        let mut settings = run(parse_action(
+            vec!["--control-plane".to_string()],
+            &HashMap::new(),
+        ).unwrap());
         settings.listen = Listen::Explicit("0.0.0.0:0".to_string());
         let error = super::bind_listener(&settings).await.unwrap_err();
         assert!(error.to_string().contains("--advertise is required"));

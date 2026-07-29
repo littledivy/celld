@@ -7,7 +7,6 @@
 import type { ReactNode } from "react";
 
 const DOCS = "/docs";
-const CONTROL = "/control";
 
 function Section(
   { id, title, children }: { id?: string; title: string; children: ReactNode },
@@ -494,7 +493,6 @@ const SPEC = {
   cellStateMB: 5, //      assumed avg SQLite+LTX per resident cell in the bucket
   leaseSecs: 30, //       per-node lease renewal cadence (1 conditional PUT each)
   wakerTickSecs: 60, //   alarm waker cadence: 1 O(due) LIST/fleet + 1 GET/node
-  controlPlanePerCellMo: 0.01, // $10 per 1,000 resident cell-months, prorated
 };
 const cellsPerBox = SPEC.residentCellsPerNode;
 const nodeCount = (n: number) => Math.max(1, Math.ceil(n / cellsPerBox));
@@ -523,9 +521,7 @@ const boxCost = (n: number) =>
   wakerFleetUSD +
   n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo;
 const CEc = (n: number) => boxCost(n); // Cells base infrastructure
-const managedFee = (n: number) =>
-  DOc(n) > CEc(n) ? n * SPEC.controlPlanePerCellMo : 0;
-const CEm = (n: number) => boxCost(n) + managedFee(n); // published Cells total
+const CEm = CEc; // published Cells total
 const poly = (pts: [number, number][]) =>
   pts.map(([n, c]) => `${clx(n).toFixed(1)},${cly(c).toFixed(1)}`).join(" ");
 const commas = (x: number) =>
@@ -573,7 +569,7 @@ for (let n = 0.1; n <= 1e5; n *= 1.02) {
   }
 }
 // the same terms boxCost() sums, itemized — rows add up to the plotted total
-const cellsInvFor = (n: number, controlPlane = 0) => {
+const cellsInvFor = (n: number) => {
   const nodes = nodeCount(n);
   const boxLabel = `${
     commas(nodes)
@@ -583,9 +579,6 @@ const cellsInvFor = (n: number, controlPlane = 0) => {
     ["S3 state storage", n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo],
     ["S3 lease writes", nodes * leasePerNodeUSD],
     ["S3 alarm coordination", wakerFleetUSD + nodes * wakerPerNodeUSD],
-    ...(controlPlane > 0
-      ? [["optional control plane", controlPlane] as [string, number]]
-      : []),
   ] as [string, number][])
     .sort((a, b) => b[1] - a[1])
     .map(([label, usd]) => `${label}|${moneyFine(usd)}`).join(";");
@@ -599,7 +592,7 @@ function CostChart() {
         <svg
           viewBox={`0 0 ${CH.VBW} ${CH.VBH}`}
           role="img"
-          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects and Cells with the managed control plane included. Cells adds whole 8 GB nodes in 1,000-resident-cell steps. Durable Objects is cheaper for a handful of resident cells on its free tier; past that Cells is far cheaper and the gap widens with scale."
+          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects and self-hosted Cells. Cells adds whole 8 GB nodes in 1,000-resident-cell steps. Durable Objects is cheaper for a handful of resident cells on its free tier; past that Cells is far cheaper and the gap widens with scale."
         >
           <defs>
             <clipPath id="plot">
@@ -741,7 +734,7 @@ function CostChart() {
               data-do={money(DOc(n))}
               data-cells={moneyFine(CEm(n))}
               data-ratio={Math.round(DOc(n) / CEm(n)) + "×"}
-              data-inv={cellsInvFor(n, managedFee(n))}
+              data-inv={cellsInvFor(n)}
             >
               <title>
                 {`${commas(n)} resident Cells — ${
@@ -834,9 +827,7 @@ function CostChart() {
         <li>
           Cells: whole {money(SPEC.boxUSD)} / {SPEC.boxRamGB}{" "}
           GB nodes (DigitalOcean us-east list), capped at{" "}
-          {commas(cellsPerBox)} resident cells each; capacity is added in steps. The plotted total includes the managed
-          control plane at $10 per 1,000 resident cell-months, prorated, once
-          base Cells becomes cheaper than DO.
+          {commas(cellsPerBox)} resident cells each; capacity is added in steps.
         </li>
         <li>
           Base cost before workload: application traffic and writes add compute
@@ -856,7 +847,7 @@ const points = [
   <>
     SQLite state in <b>your own S3-compatible bucket</b>
   </>,
-  <>No account or hosted control plane required</>,
+  <>No account or hosted service required</>,
   <>Orders of magnitude cheaper at scale</>,
 ];
 
@@ -968,7 +959,7 @@ const lockin = [
     p: (
       <>
         The deployment protocol is a versioned bucket format. Run with{" "}
-        <span className="mono">--no-control-plane</span>; no celld.dev account
+        <span className="mono">celld --bucket</span>; no celld.dev account
         participates in serving or ownership.
       </>
     ),
@@ -983,7 +974,6 @@ const tiers: {
   label: string;
   items: ReactNode[];
   cta: ReactNode;
-  managed?: boolean;
 }[] = [
   {
     badge: "Open source",
@@ -998,27 +988,6 @@ const tiers: {
       <>No celld.dev account or hosted dependency</>,
     ],
     cta: <a className="btn" href={DOCS}>Read the docs →</a>,
-  },
-  {
-    badge: "Optional managed",
-    name: "Control Plane",
-    price: <>$10<small> / 1,000 resident cells / mo</small></>,
-    priceAlt: <>prorated · starts past the modeled cost crossover</>,
-    label:
-      "Keep celld on your machines. Add the operational conveniences without putting celld.dev on the serving or ownership path.",
-    items: [
-      <>Browser enrollment and Wrangler deployment history</>,
-      <>Fleet visibility and credential rotation</>,
-      <>Managed bucket or bring your own storage</>,
-      <>Your machines and traffic; bucket leases stay authoritative</>,
-      <>Remove it at any time; the engine keeps running</>,
-    ],
-    cta: (
-      <a className="btn primary" href={CONTROL}>
-        Use the managed control plane
-      </a>
-    ),
-    managed: true,
   },
 ];
 
@@ -1098,11 +1067,6 @@ export default function App() {
     <>
       <header className="plate">
         <div className="wrap">
-          {/* the only chrome above the nameplate: sign-in for the optional
-              managed control plane. /control serves the signed-out page. */}
-          <nav className="topnav">
-            <a className="btn topnav-login" href={CONTROL}>Log in</a>
-          </nav>
           <div className="hero-head">
             <div className="brand-row">
               <span className="mark hero" aria-hidden="true" />
@@ -1215,8 +1179,7 @@ export default function App() {
         <div className="install mb24">
           <code id="cmd2">
             <span className="p">$</span> celld{" "}
-            <span className="a">--no-control-plane</span>{" "}
-            --bucket s3://YOUR-BUCKET
+            <span className="a">--bucket</span> s3://YOUR-BUCKET
           </code>
           <Copy />
         </div>
@@ -1256,16 +1219,16 @@ export default function App() {
             <h2 className="stitle">Pricing</h2>
           </div>
           <p className="lead mb8">
-            The engine is free and complete. Add the managed control plane only
-            if you want celld.dev to handle the operational plumbing.
+            The engine is free and complete. You supply the machines and an
+            S3-compatible bucket.
           </p>
           <div className="tiers">
             {tiers.map((tier) => (
               <div
-                className={tier.managed ? "tier hi" : "tier"}
+                className="tier"
                 key={tier.name}
               >
-                {tier.managed ? null : <Sticker />}
+                <Sticker />
                 <div className="badge">{tier.badge}</div>
                 <h3>{tier.name}</h3>
                 <div className="price">{tier.price}</div>
@@ -1279,12 +1242,6 @@ export default function App() {
                 {tier.cta}
               </div>
             ))}
-          </div>
-          <div className="note">
-            Managed control plane billing is $0 until the modeled Cells /
-            Durable Objects cost crossover, then $0.01 per resident cell-month.
-            Standalone <span className="mono">celld</span> remains the complete
-            $0 path.
           </div>
         </div>
       </section>

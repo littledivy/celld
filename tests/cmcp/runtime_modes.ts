@@ -130,7 +130,6 @@ async function litestreamDiesAfterSigkill(): Promise<void> {
   const port = availableLoopbackPort();
   const child = new Deno.Command(binary, {
     args: [
-      "--no-control-plane",
       "--bucket",
       "s3://managed-test",
       "--endpoint",
@@ -234,7 +233,6 @@ async function invalidLitestreamBinaryFailsBeforeServing(): Promise<void> {
   const port = availableLoopbackPort();
   const child = new Deno.Command(binary, {
     args: [
-      "--no-control-plane",
       "--bucket",
       "s3://managed-test",
       "--endpoint",
@@ -297,7 +295,6 @@ async function replicationProcessExitSelfFences(): Promise<void> {
   const port = availableLoopbackPort();
   const child = new Deno.Command(binary, {
     args: [
-      "--no-control-plane",
       "--bucket",
       "s3://managed-test",
       "--endpoint",
@@ -758,6 +755,7 @@ async function byoEnrollmentColdStartsWithoutControlPlane(): Promise<void> {
   try {
     child = new Deno.Command(binary, {
       args: [
+        "--control-plane",
         "--bucket",
         "s3://managed-test",
         "--endpoint",
@@ -800,6 +798,7 @@ async function byoEnrollmentColdStartsWithoutControlPlane(): Promise<void> {
     ).length;
     child = new Deno.Command(binary, {
       args: [
+        "--control-plane",
         "--listen",
         `127.0.0.1:${port}`,
       ],
@@ -1120,9 +1119,32 @@ async function standaloneNeverContactsControlPlane(): Promise<void> {
     );
   });
   const configDirectory = await Deno.makeTempDir({ prefix: "cells-standalone-mode-" });
+  const environment = {
+    CELLD_CONFIG_DIR: configDirectory,
+    CELLD_CONTROL_URL: origin(control),
+    AWS_ACCESS_KEY_ID: "standalone-access",
+    AWS_SECRET_ACCESS_KEY: "standalone-secret",
+    AWS_REGION: "us-east-1",
+    AWS_EC2_METADATA_DISABLED: "true",
+    RUST_LOG: "error",
+  };
+  const bare = await new Deno.Command(binary, {
+    env: environment,
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  const bareOutput = new TextDecoder().decode(bare.stdout) +
+    new TextDecoder().decode(bare.stderr);
+  assert.equal(bare.success, true);
+  assert.match(bareOutput, /celld --bucket s3:\/\/NAME/);
+  assert.deepEqual(
+    controlRequests,
+    [],
+    "bare startup must show standalone help without contacting the configured control origin",
+  );
+
   const child = new Deno.Command(binary, {
     args: [
-      "--no-control-plane",
       "--bucket",
       "s3://standalone-test",
       "--endpoint",
@@ -1130,15 +1152,7 @@ async function standaloneNeverContactsControlPlane(): Promise<void> {
       "--listen",
       "127.0.0.1:0",
     ],
-    env: {
-      CELLD_CONFIG_DIR: configDirectory,
-      CELLD_CONTROL_URL: origin(control),
-      AWS_ACCESS_KEY_ID: "standalone-access",
-      AWS_SECRET_ACCESS_KEY: "standalone-secret",
-      AWS_REGION: "us-east-1",
-      AWS_EC2_METADATA_DISABLED: "true",
-      RUST_LOG: "error",
-    },
+    env: environment,
     stdout: "null",
     stderr: "null",
   }).spawn();
@@ -1150,7 +1164,7 @@ async function standaloneNeverContactsControlPlane(): Promise<void> {
     assert.deepEqual(
       controlRequests,
       [],
-      "--no-control-plane must never contact the configured control origin",
+      "standalone bucket startup must never contact the configured control origin",
     );
   } finally {
     await stop([child], [control, bucket], [configDirectory]);
@@ -2383,7 +2397,6 @@ async function workerdCompatibilityRunsAcrossRuntimeModes(
       const child = new Deno.Command(binary, {
         args: mode.config === undefined
           ? [
-            "--no-control-plane",
             "--bucket",
             "s3://managed-test",
             "--endpoint",
@@ -2391,7 +2404,7 @@ async function workerdCompatibilityRunsAcrossRuntimeModes(
             "--listen",
             `127.0.0.1:${standalonePort}`,
           ]
-          : [],
+          : ["--control-plane"],
         env: {
           ...commonEnvironment,
           CELLD_CONFIG_DIR: mode.config ?? standaloneConfig,
@@ -2621,7 +2634,6 @@ async function sameWorkerServesAcrossRuntimeModes(
     const standalonePort = availableLoopbackPort();
     const standalone = new Deno.Command(binary, {
       args: [
-        "--no-control-plane",
         "--bucket",
         "s3://managed-test",
         "--endpoint",
@@ -2657,7 +2669,6 @@ async function sameWorkerServesAcrossRuntimeModes(
     await new Promise((resolve) => setTimeout(resolve, 1_200));
     const standaloneRestart = new Deno.Command(binary, {
       args: [
-        "--no-control-plane",
         "--bucket",
         "s3://managed-test",
         "--endpoint",
@@ -2697,7 +2708,6 @@ async function sameWorkerServesAcrossRuntimeModes(
     await new Promise((resolve) => setTimeout(resolve, 1_200));
     const standaloneRemote = new Deno.Command(binary, {
       args: [
-        "--no-control-plane",
         "--bucket",
         "s3://managed-test",
         "--endpoint",
@@ -2735,7 +2745,7 @@ async function sameWorkerServesAcrossRuntimeModes(
 
     const onlinePort = availableLoopbackPort();
     const online = new Deno.Command(binary, {
-      args: ["--listen", `127.0.0.1:${onlinePort}`],
+      args: ["--control-plane", "--listen", `127.0.0.1:${onlinePort}`],
       env: {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: onlineConfig,
@@ -2772,7 +2782,7 @@ async function sameWorkerServesAcrossRuntimeModes(
     );
     const onlineRestartPort = onlinePort;
     const onlineRestart = new Deno.Command(binary, {
-      args: ["--listen", `127.0.0.1:${onlineRestartPort}`],
+      args: ["--control-plane", "--listen", `127.0.0.1:${onlineRestartPort}`],
       env: {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: onlineConfig,
@@ -2863,6 +2873,7 @@ async function sameWorkerServesAcrossRuntimeModes(
     const diagnosed = await new Deno.Command(binary, {
       args: [
         "diagnose",
+        "--control-plane",
         "--listen",
         "127.0.0.1:0",
         "--peer",
@@ -2950,7 +2961,7 @@ async function sameWorkerServesAcrossRuntimeModes(
     onlineControlAvailable = true;
     const onlineRemotePort = onlinePort;
     const onlineRemote = new Deno.Command(binary, {
-      args: ["--listen", `127.0.0.1:${onlineRemotePort}`],
+      args: ["--control-plane", "--listen", `127.0.0.1:${onlineRemotePort}`],
       env: {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: onlineConfig,
@@ -2980,7 +2991,7 @@ async function sameWorkerServesAcrossRuntimeModes(
 
     const offlinePort = availableLoopbackPort();
     const offline = new Deno.Command(binary, {
-      args: ["--listen", `127.0.0.1:${offlinePort}`],
+      args: ["--control-plane", "--listen", `127.0.0.1:${offlinePort}`],
       env: {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: offlineConfig,
@@ -3017,7 +3028,7 @@ async function sameWorkerServesAcrossRuntimeModes(
     );
     const offlineRestartPort = offlinePort;
     const offlineRestart = new Deno.Command(binary, {
-      args: ["--listen", `127.0.0.1:${offlineRestartPort}`],
+      args: ["--control-plane", "--listen", `127.0.0.1:${offlineRestartPort}`],
       env: {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: offlineConfig,
@@ -3078,7 +3089,7 @@ async function sameWorkerServesAcrossRuntimeModes(
     await new Promise((resolve) => setTimeout(resolve, 1_200));
     const offlineRemotePort = offlinePort;
     const offlineRemote = new Deno.Command(binary, {
-      args: ["--listen", `127.0.0.1:${offlineRemotePort}`],
+      args: ["--control-plane", "--listen", `127.0.0.1:${offlineRemotePort}`],
       env: {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: offlineConfig,
@@ -3207,6 +3218,7 @@ async function managedStartupFailureStatesAreSpecific(): Promise<void> {
       }),
     );
     const child = new Deno.Command(binary, {
+      args: ["--control-plane"],
       env: {
         CELLD_CONFIG_DIR: configDirectory,
         TMPDIR: runtimeDirectory,
@@ -3280,6 +3292,7 @@ async function revokedControlCredentialDoesNotStopServing(): Promise<void> {
   );
   const before = await listeningDemoPorts();
   const child = new Deno.Command(binary, {
+    args: ["--control-plane"],
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
@@ -3384,6 +3397,7 @@ async function twoCachedManagedNodesStartWhileControlIsUnavailable(): Promise<vo
   try {
     children.push(
       new Deno.Command(binary, {
+        args: ["--control-plane"],
         env: environment,
         stdout: "null",
         stderr: "inherit",
@@ -3392,6 +3406,7 @@ async function twoCachedManagedNodesStartWhileControlIsUnavailable(): Promise<vo
     const first = await waitForManagedNodes(uniqueBody, 1);
     children.push(
       new Deno.Command(binary, {
+        args: ["--control-plane"],
         env: environment,
         stdout: "null",
         stderr: "inherit",
@@ -3500,6 +3515,7 @@ async function warmManagedRestartUsesSavedEnrollment(): Promise<void> {
   try {
     const beforeFirst = await listeningDemoPorts();
     const first = new Deno.Command(binary, {
+      args: ["--control-plane"],
       env: environment,
       stdout: "null",
       stderr: "inherit",
@@ -3514,6 +3530,7 @@ async function warmManagedRestartUsesSavedEnrollment(): Promise<void> {
 
     const beforeSecond = await listeningDemoPorts();
     const second = new Deno.Command(binary, {
+      args: ["--control-plane"],
       env: environment,
       stdout: "null",
       stderr: "inherit",
@@ -3664,6 +3681,7 @@ async function twoBareManagedNodesProxyAndFailOver(): Promise<void> {
   try {
     const beforeA = await listeningDemoPorts();
     const nodeA = new Deno.Command(binary, {
+      args: ["--control-plane"],
       env: environment,
       stdout: "piped",
       stderr: "piped",
@@ -3678,6 +3696,7 @@ async function twoBareManagedNodesProxyAndFailOver(): Promise<void> {
 
     const beforeB = await listeningDemoPorts();
     const nodeB = new Deno.Command(binary, {
+      args: ["--control-plane"],
       env: environment,
       stdout: "piped",
       stderr: "piped",
@@ -3824,7 +3843,6 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
   const startNode = (port: number, runtime: string) =>
     new Deno.Command(binary, {
       args: [
-        "--no-control-plane",
         "--bucket",
         "s3://managed-test",
         "--endpoint",
@@ -3870,7 +3888,6 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     const diagnosed = await new Deno.Command(binary, {
       args: [
         "diagnose",
-        "--no-control-plane",
         "--bucket",
         "s3://managed-test",
         "--endpoint",
@@ -4003,6 +4020,7 @@ async function lazyShadowOnlyObservesRelease(): Promise<void> {
   );
   const existingPorts = await listeningDemoPorts();
   const child = new Deno.Command(binary, {
+    args: ["--control-plane"],
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
@@ -4199,6 +4217,7 @@ async function sqliteExplorerReadsHibernatedReplica(): Promise<void> {
   );
   const existingPorts = await listeningDemoPorts();
   const child = new Deno.Command(binary, {
+    args: ["--control-plane"],
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
@@ -4437,6 +4456,7 @@ async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
   );
   const existingPorts = await listeningDemoPorts();
   const child = new Deno.Command(binary, {
+    args: ["--control-plane"],
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
@@ -4743,8 +4763,7 @@ async function lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes(
     const existingPorts = await listeningDemoPorts();
     const standalonePort = availableLoopbackPort();
     const child = new Deno.Command(binary, {
-      args: mode.managed ? [] : [
-        "--no-control-plane",
+      args: mode.managed ? ["--control-plane"] : [
         "--bucket",
         "s3://managed-test",
         "--endpoint",
@@ -4858,7 +4877,6 @@ async function shadowWakeEntriesMirrorCommittedAlarms(): Promise<void> {
   const port = availableLoopbackPort();
   const child = new Deno.Command(binary, {
     args: [
-      "--no-control-plane",
       "--bucket",
       "s3://managed-test",
       "--endpoint",

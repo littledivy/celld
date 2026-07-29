@@ -12,12 +12,10 @@ Durable Object surface supported by `celld`:
 - `wsecho/` — WebSocket echo with hibernation
 - `alarm/` — a Durable Object alarm handler
 
-After connecting the optional managed control plane, deploy an example from its
-directory:
+Deploy an example from its directory to the same bucket the nodes use:
 
 ```sh
-eval "$(celld token --format shell)"
-npx wrangler deploy
+celld deploy . --bucket s3://my-cells-bucket
 ```
 
 They are examples, not the complete compatibility test suite.

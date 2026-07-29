@@ -20,21 +20,15 @@ const user: SessionUser = {
   expiresAt: Date.now() + 60_000,
 };
 
-Deno.test("public quickstart names every current deployment boundary", () => {
+Deno.test("public quickstart is standalone and names its deployment boundaries", () => {
   const page = docsPage();
-  assert.match(page, /celld token/);
-  assert.match(page, /npx wrangler@4 deploy/);
-  assert.match(page, /starters\/vite-chat\/init\.sh/);
-  assert.match(page, /Node\.js 20\.18 or newer/);
-  assert.match(page, /assets\.directory/);
-  assert.match(page, /content-addressed in the fleet bucket/);
-  assert.doesNotMatch(page, /unsupported static-assets protocol/);
-  assert.match(page, /Each\s+machine has its own installation and needs its own approval/);
-  assert.match(page, /0\.0\.0\.0:8000/);
-  assert.match(page, /share port YOUR-VM 8000/);
-  assert.match(page, /share set-public YOUR-VM/);
-  assert.match(page, /older preview binary/);
-  assert.doesNotMatch(page, /github\.com\/denoland\/cells/);
+  assert.match(page, /celld deploy \. --bucket/);
+  assert.match(page, /celld --bucket/);
+  assert.match(page, /ACCOUNT_ID\.r2\.cloudflarestorage\.com/);
+  assert.match(page, /github\.com\/denoland\/cells/);
+  assert.match(page, /Static-asset directories/);
+  assert.match(page, /WireGuard, or Tailscale/);
+  assert.doesNotMatch(page, /celld token|wrangler@4 deploy|managed control plane|CMCP/i);
 });
 
 function claim(status: BrowserClaim["status"]): BrowserClaim {

@@ -325,7 +325,6 @@ function startCelld(
 ): Deno.ChildProcess {
   return new Deno.Command(celld, {
     args: [
-      "--no-control-plane",
       "--bucket",
       "s3://managed-test",
       "--endpoint",

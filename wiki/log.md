@@ -5571,3 +5571,17 @@
   The manifest records endpoint, location setting, credential scope, and a
   dated rate snapshot but never secrets; a dedicated bucket makes later
   retention and cleanup unambiguous.
+- 2026-07-29 (Standalone is now the public default) Completed Gate 0 of
+  [[first-release-roadmap]]. Bare `celld` prints standalone bucket-first help
+  and performs no network access; `celld --bucket ...`, diagnostics, and
+  `celld deploy --bucket ...` use the standard AWS credential chain without
+  discovering enrollment or celld.dev. The public README, examples, install
+  script, docs, starter, and landing page no longer advertise the managed
+  product. Managed behavior remains an explicit undocumented compatibility
+  path for private development. Updated the black-box runtime matrix so its
+  standalone startup, two-node routing, restart, diagnostics, native deploy,
+  real-Litestream, and alarm fixtures exercise the exact public commands
+  without `--no-control-plane`. Evidence: `deno task test`, `cargo test
+  --locked`, and `deno task test:private` passed; after removing the legacy
+  flag from the fixtures, the runtime mode matrix and native deploy test also
+  passed directly.

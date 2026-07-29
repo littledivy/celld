@@ -282,7 +282,7 @@ function startCelld(
   port: number,
 ): { child: Deno.ChildProcess; output: Promise<string> } {
   const child = new Deno.Command(celld, {
-    args: ["--listen", `127.0.0.1:${port}`],
+    args: ["--control-plane", "--listen", `127.0.0.1:${port}`],
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
