@@ -6,6 +6,9 @@ Deno.test("dynamic pages allow only same-origin scripts", () => {
   const policy = response.headers.get("Content-Security-Policy");
   assert.match(policy ?? "", /script-src 'self'/);
   assert.doesNotMatch(policy ?? "", /script-src[^;]*'unsafe-inline'/);
+  // Background revocation needs fetch; keep it same-origin only.
+  assert.match(policy ?? "", /connect-src 'self'/);
+  assert.doesNotMatch(policy ?? "", /connect-src[^;]*\*/);
 });
 
 Deno.test("control copy handler has synchronous and modern clipboard paths", async () => {

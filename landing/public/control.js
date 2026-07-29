@@ -71,11 +71,76 @@ document.addEventListener("submit", (event) => {
     confirmation.name = "confirmation";
     confirmation.value = form.dataset.confirmValue;
     form.appendChild(confirmation);
+    if (form.hasAttribute("data-async")) {
+      submitAsync(form);
+      return;
+    }
     form.dataset.confirmed = "1";
     form.requestSubmit();
   }, { once: true });
   dialog.showModal();
 });
+
+// Rows that only disappear on success post in the background instead of
+// navigating. The handler redirects on success, so an opaque redirect is the
+// success signal; anything readable is an error the server chose to render.
+async function submitAsync(form) {
+  const row = form.closest("tr");
+  const note = row?.nextElementSibling?.classList.contains("cred-note")
+    ? row.nextElementSibling
+    : null;
+  const button = form.querySelector("button");
+  button.disabled = true;
+  button.classList.add("is-submitting");
+  row?.setAttribute("aria-busy", "true");
+  let failure = null;
+  try {
+    const response = await fetch(form.action, {
+      method: "POST",
+      body: new FormData(form),
+      redirect: "manual",
+      credentials: "same-origin",
+    });
+    if (response.type !== "opaqueredirect" && !response.ok) {
+      failure = await response.text().catch(() => "") || "Request failed.";
+    }
+  } catch {
+    failure = "Could not reach the control plane.";
+  }
+  if (failure) {
+    button.disabled = false;
+    button.classList.remove("is-submitting");
+    row?.removeAttribute("aria-busy");
+    form.querySelector("[name=confirmation]")?.remove();
+    showRowError(row, failure);
+    return;
+  }
+  const table = row?.closest("table");
+  for (const element of [row, note]) element?.classList.add("leaving");
+  setTimeout(() => {
+    for (const element of [row, note]) element?.remove();
+    if (table && !table.querySelector("tbody tr")) {
+      const empty = document.createElement("p");
+      empty.className = "empty";
+      empty.textContent = "No enrolled installations.";
+      table.closest(".cred-table")?.replaceWith(empty);
+    }
+  }, 200);
+}
+
+function showRowError(row, message) {
+  if (!row) return;
+  const existing = row.nextElementSibling;
+  if (existing?.classList.contains("cred-error")) existing.remove();
+  const cell = document.createElement("td");
+  cell.colSpan = row.children.length;
+  cell.className = "bad";
+  cell.textContent = message.slice(0, 300);
+  const error = document.createElement("tr");
+  error.className = "cred-note cred-error";
+  error.appendChild(cell);
+  row.after(error);
+}
 
 document.addEventListener("submit", (event) => {
   const form = event.target;

@@ -78,8 +78,8 @@ export function html(value: string, init: ResponseInit = {}): Response {
   headers.set(
     "Content-Security-Policy",
     "default-src 'none'; img-src https://lh3.googleusercontent.com; " +
-      "style-src 'unsafe-inline'; script-src 'self'; form-action 'self'; " +
-      "base-uri 'none'; frame-ancestors 'none'",
+      "style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; " +
+      "form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
   );
   headers.set("Referrer-Policy", "no-referrer");
   headers.set("X-Content-Type-Options", "nosniff");

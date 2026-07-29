@@ -871,10 +871,11 @@ function confirmForm(
   title: string,
   body: string,
   label: string,
-  { danger = false, hidden = {}, icon = "" }: {
+  { danger = false, hidden = {}, icon = "", async = false }: {
     danger?: boolean;
     hidden?: Record<string, string>;
     icon?: string;
+    async?: boolean;
   } = {},
 ): string {
   const fields = Object.entries(hidden).map(([name, field]) =>
@@ -885,7 +886,7 @@ function confirmForm(
     : escapeHtml(label);
   return `<form method="post" action="${escapeAttribute(action)}"
     data-confirm="${escapeAttribute(body)}" data-confirm-title="${escapeAttribute(title)}"
-    data-confirm-action="${escapeAttribute(label)}"
+    data-confirm-action="${escapeAttribute(label)}"${async ? " data-async" : ""}
     data-confirm-value="${escapeAttribute(value)}">${fields}
     <button type="submit" title="${escapeAttribute(label)}"
       class="${danger ? "danger" : "quiet"}${icon ? " icon" : ""}">${face}</button>
@@ -917,7 +918,7 @@ function installationCredentialControls(
     `${sessions}Revocation affects every local process sharing this installation, and removes ` +
       "it from this table. Other installations in the fleet keep their own credentials.",
     "Revoke",
-    { danger: true, icon: TRASH_ICON },
+    { danger: true, icon: TRASH_ICON, async: true },
   );
   return `${rotate}${revoke}`;
 }
@@ -1164,7 +1165,12 @@ function shell(title: string, user: SessionUser | null, content: string): string
     .cred-actions button { margin: 0; padding: 3px 9px; font-size: 13px; }
     .cred-actions button.icon { display: grid; place-items: center; padding: 5px; }
     .cred-note td { color: var(--muted); font-size: 13px; white-space: normal; }
-    .cred-note .bad { color: var(--bad); }
+    .cred-note .bad, .cred-note td.bad { color: var(--bad); }
+    .cred-table tbody tr { transition: opacity .18s ease; }
+    .cred-table tbody tr[aria-busy="true"] { opacity: .5; }
+    .cred-table tbody tr.leaving { opacity: 0; }
+    .cred-actions button.icon.is-submitting svg { display: none; }
+    .cred-actions button.icon.is-submitting:after { width: 14px; height: 14px; margin: 0; }
     .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden;
       clip-path: inset(50%); white-space: nowrap; }
     button.danger { margin: 0; border-color: var(--line); color: var(--bad);
