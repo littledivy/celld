@@ -1,11 +1,13 @@
-# GitHub pull-request previews over managed preview ingress
+# OAuth-protected GitHub pull-request previews
 
-**Status:** proposed  
+**Status:** accepted direction; protocol spike required
+
 **Decision:** a pull request gets an ephemeral, isolated Cells environment and
 an HTTPS hostname under `previews.celld.dev`. CMCP terminates preview traffic at
 Cloudflare and carries it over an outbound tunnel to a connected preview
-runner. Normal production Cells traffic remains direct and CMCP stays out of
-that data path.
+runner. Every request requires GitHub OAuth authorization; public previews are
+not supported. Normal production Cells traffic remains direct and CMCP stays
+out of that data path.
 
 ## The experience
 
@@ -23,9 +25,14 @@ green. Closing or merging the pull request tears the environment down after a
 short retention window.
 
 The hostname contains the PR number for recognition and a random suffix so
-preview URLs are not usefully enumerable. A repository may opt into
-authenticated previews later; v1 previews are explicitly public bearer
-capabilities.
+preview URLs are not usefully enumerable. The suffix is defense in depth, not
+authorization. On first visit the edge requires GitHub login and verifies the
+user against the repository's preview access policy before it forwards any
+application traffic.
+
+V1 permits repository collaborators by default. An installation may narrow
+that to an organization or explicit GitHub users. It may not make a preview
+public or mint a general-purpose application token.
 
 ## Why this is a separate path
 
@@ -49,6 +56,24 @@ ingress is a separate, explicitly managed product where CMCP is intentionally
 in the request path. Losing CMCP makes a preview URL unavailable; it does not
 affect a production fleet's direct ingress, ownership, state, or bucket-backed
 serving.
+
+This managed path is intentional because a self-hosted runner may expose only
+localhost, a private VPC address, or a private tailnet address. CMCP knows the
+runner's identity and outbound control session, but it cannot dial such an
+address and a reviewer may not belong to the same private network. Requiring
+customer DNS, TLS, firewall, or tunnel setup would defeat the zero-configuration
+preview experience.
+
+The runner therefore opens a second outbound connection dedicated to preview
+traffic. Application bytes never share the presence and command socket:
+
+```text
+control socket   deployments, presence, desired state, inspection
+preview tunnel   OAuth-authorized ephemeral HTTP and WebSocket traffic
+```
+
+Customer-owned ingress remains an alternative for organizations that cannot
+allow preview data through CMCP.
 
 ## Cloudflare edge setup
 
@@ -188,6 +213,18 @@ Unknown, expired, stopped, or superseded names return `404`; a preview that is
 still starting returns a small `503` page with `Retry-After`. The Worker never
 accepts a preview ID from a request header or query parameter.
 
+Before contacting `PreviewIngress`, the Worker validates a short-lived,
+HTTP-only preview session cookie. A missing or expired session redirects to
+CMCP's GitHub OAuth flow. The callback verifies OAuth state, the GitHub
+identity, current repository access, preview generation, and expiry before
+setting a cookie scoped to the exact preview hostname. OAuth codes and bearer
+tokens never enter the application tunnel or a preview URL.
+
+The same cookie authorizes a browser WebSocket upgrade. V1 has no anonymous
+mode and no long-lived service credential. Automated browser checks may later
+exchange GitHub Actions identity for a generation-scoped token with the same
+expiry and limits; that is a separate protocol decision.
+
 The Worker forwards the request to the `PreviewIngress` Durable Object named
 by an unguessable preview ID. D1 is lifecycle metadata; the Durable Object is
 the live connection and request coordinator.
@@ -229,10 +266,11 @@ credible preview system.
 ## Request and cold-start flow
 
 1. The browser requests the preview hostname.
-2. The dispatch Worker resolves its active preview generation.
-3. `PreviewIngress` finds a ready tunnel and opens a stream.
-4. The runner forwards the request to the child's loopback listener.
-5. Response headers and body stream back over the same tunnel.
+2. The dispatch Worker requires GitHub OAuth and repository authorization.
+3. The Worker resolves the active, unexpired preview generation.
+4. `PreviewIngress` finds a ready tunnel and opens a stream.
+5. The runner forwards the request to the child's loopback listener.
+6. Response headers and body stream back over the same tunnel.
 
 If there is no ready tunnel:
 
@@ -276,14 +314,18 @@ not isolation.
 - A preview bundle is untrusted application code.
 - Builds run in disposable builders with no production credentials.
 - Fork PRs require approval; default branch policy is repository-configurable.
+- Preview traffic always requires a short-lived GitHub-authenticated session;
+  public previews are not a configuration option.
+- Authorization is rechecked when a session is minted and sessions expire
+  quickly. Removing repository access prevents a new session and revocation
+  can invalidate outstanding sessions.
 - Preview storage, deployment, runner, and tunnel credentials are all
   short-lived and scoped to one preview generation.
 - The runner launches each child with OS-level memory, CPU, process, file, and
   network limits. A separate process is necessary but not sufficient; the
   implementation should use the strongest sandbox available on the host.
-- The public hostname is an unguessable capability in v1. Logs and PR comments
-  therefore contain sensitive URLs. Optional GitHub-login or Cloudflare
-  Access policy can follow.
+- The hostname's random suffix prevents useful enumeration but grants no
+  access by itself.
 - The edge enforces request-body, response-body, header, concurrency,
   bandwidth, idle, and WebSocket-duration limits before forwarding.
 - The tunnel authenticates both the enrolled runner and the exact preview
@@ -291,6 +333,38 @@ not isolation.
   guessing an ID.
 - Closing a PR revokes routing before asynchronous process and bucket cleanup,
   so teardown fails closed.
+
+OAuth constrains exposure but does not make CMCP disappear from the preview
+data path. CMCP and Cloudflare transiently handle application headers, bodies,
+cookies, uploads, and WebSocket frames. The service must:
+
+- be explicitly enabled per fleet;
+- never log request or response bodies, cookies, authorization headers, or
+  arbitrary application headers;
+- redact URLs according to a documented query-string policy;
+- publish retention and subprocess-isolation behavior before availability;
+- impose hard per-preview lifetime, byte, concurrency, and request limits; and
+- describe itself as authenticated preview ingress, not production hosting.
+
+These controls reduce accidental production use; they cannot prove that an
+authenticated user has not put production-like data in a preview.
+
+## Product limits
+
+Managed preview ingress is deliberately unsuitable for production:
+
+- it is bound to an open GitHub pull request and immutable head SHA;
+- it expires automatically after a short maximum lifetime;
+- authentication cannot be disabled;
+- custom domains are not accepted;
+- availability and stable addressing are not promised;
+- traffic and resource quotas are intentionally small; and
+- PR close, repository uninstall, or access revocation fences routing
+  immediately.
+
+This is a product boundary rather than a claim that OAuth can classify data.
+Customers needing durable, anonymous, machine-to-machine, or high-volume
+traffic must use their own ingress to a normal Cells fleet.
 
 ## Failure behavior
 
@@ -337,6 +411,7 @@ must exist before broad availability.
 
 - Manually create one preview record and wildcard hostname.
 - Start one loopback HTTP fixture on a connected node.
+- Require GitHub OAuth before the first application byte is forwarded.
 - Prove buffered HTTP, streaming response, cancellation, and WebSocket echo
   over the outbound tunnel.
 - Measure first-byte overhead, sustained throughput, and memory per stream.
@@ -360,8 +435,8 @@ must exist before broad availability.
 
 - Disposable builds.
 - Explicit fork approval.
-- Authenticated/private previews.
-- Runner pools, reassignment, quotas, billing meters, and custom domains.
+- Repository and organization authorization policies.
+- Runner pools, reassignment, quotas, and billing meters.
 
 ## Entrance criteria
 
@@ -380,6 +455,10 @@ true:
    secret.
 8. The browser-visible URL is created without requiring inbound ports, DNS, or
    TLS configuration on the self-hosted node.
+9. No application request reaches a preview tunnel before GitHub OAuth and
+   repository authorization succeed.
+10. Public access cannot be enabled by repository configuration or a deploy
+    manifest.
 
 ## Open questions
 
@@ -393,3 +472,5 @@ true:
   inactivity TTL.
 - When multiple eligible runners exist, whether assignment is sticky,
   capacity-based, or user-selected.
+- The exact collaborator, organization, and explicit-user policy model and
+  revocation latency.

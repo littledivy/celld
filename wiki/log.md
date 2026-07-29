@@ -5326,3 +5326,13 @@
   and zero deployments. The Deploy tab now shows populated environments, or
   the default `prod` target for a brand-new fleet, instead of presenting empty
   historical rows as valid Wrangler destinations.
+- 2026-07-28 (Managed PR previews are private by construction) The preview
+  design now requires GitHub OAuth and repository authorization before any
+  application byte enters the tunnel. Public preview URLs and general-purpose
+  service tokens are excluded from v1. CMCP still intentionally carries this
+  optional preview traffic because connected runners may be reachable only on
+  localhost, a private VPC, or a tailnet; a separate outbound preview tunnel
+  supplies the zero-configuration path without mixing data with the control
+  socket. Automatic expiry, immutable PR binding, strict quotas, and no custom
+  domains make the product unsuitable for production, while customer-owned
+  ingress remains available for workloads that cannot transit CMCP.
