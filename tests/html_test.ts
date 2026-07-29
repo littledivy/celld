@@ -632,10 +632,18 @@ Deno.test("installation controls state the shared-credential blast radius", () =
   assert.match(rotating, /old credential\s+remains valid until/);
   assert.doesNotMatch(rotating, />Rotate</);
 
-  // Revoking drops the installation from the table entirely.
+  // Revoking drops the installation from the table but not from the page: a
+  // celld still running under that credential is why the bucket is failing.
   fleet.environments[0].instances[0].credentialStatus = "revoked";
   const revoked = consolePage(user, fleet, "deploy-token", false, "system");
-  assert.doesNotMatch(revoked, /installation-1/);
   assert.doesNotMatch(revoked, />Revoke</);
   assert.match(revoked, /No enrolled installations/);
+  assert.match(revoked, /1 revoked installation</);
+  assert.match(revoked, /1 node session still connected and failing against the bucket/);
+
+  // With nothing still running under it, the warning goes away.
+  fleet.nodes = [];
+  const quiet = consolePage(user, fleet, "deploy-token", false, "system");
+  assert.match(quiet, /1 revoked installation</);
+  assert.doesNotMatch(quiet, /still connected and failing/);
 });

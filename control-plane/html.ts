@@ -833,13 +833,53 @@ function installationsList(fleet: FleetSummary): string {
       </tr>${installationNote(installation, fleet.storage.origin)}`;
       })
   ).join("");
-  return rows
+  const table = rows
     ? `<div class="cred-table"><table>
         <thead><tr><th>Installation</th><th>Platform</th><th>Version</th><th>Credential</th>
           <th>Sessions</th><th></th></tr></thead>
         <tbody>${rows}</tbody>
       </table></div>`
     : `<p class="empty">No enrolled installations.</p>`;
+  return table + revokedInstallations(fleet);
+}
+
+/** Revoked installations leave the table but not the page. A celld whose
+ * credential was revoked keeps running and keeps failing against the bucket,
+ * and this is the only place that explains why. */
+function revokedInstallations(fleet: FleetSummary): string {
+  const revoked = fleet.environments.flatMap((environment) =>
+    environment.instances
+      .filter((installation) => installation.credentialStatus === "revoked")
+      .map((installation) => {
+        const sessions = fleet.nodes.filter((node) =>
+          node.installationId === installation.id
+        ).length;
+        const meta = [
+          environment.slug,
+          [installation.platform, installation.version].filter(Boolean).join(" · ") || "celld",
+        ].join(" · ");
+        return `<li><strong title="${escapeAttribute(installation.id)}">${
+          escapeHtml(installation.name ?? installation.id)
+        }</strong> <span class="dim">${escapeHtml(meta)}</span>${
+          sessions
+            ? `<span class="bad"> · ${sessions} node session${
+              sessions === 1 ? "" : "s"
+            } still connected and failing against the bucket; stop or re-enroll ${
+              sessions === 1 ? "it" : "them"
+            }</span>`
+            : ""
+        }</li>`;
+      })
+  );
+  if (!revoked.length) return "";
+  return `<details class="revoked-list">
+    <summary>${formatCount(revoked.length)} revoked installation${
+    revoked.length === 1 ? "" : "s"
+  }</summary>
+    <p class="hint">Revoked credentials cannot be restored. A celld still running under one
+      cannot reach the bucket and must be stopped or re-enrolled.</p>
+    <ul>${revoked.join("")}</ul>
+  </details>`;
 }
 
 function installationNote(
@@ -1171,6 +1211,11 @@ function shell(
     .cred-actions form { margin: 0; }
     .cred-actions button { margin: 0; padding: 3px 9px; font-size: 13px; }
     .cred-actions button.icon { display: grid; place-items: center; padding: 5px; }
+    .revoked-list { margin-top: 16px; }
+    .revoked-list summary { color: var(--muted); font-size: 13px; cursor: pointer; }
+    .revoked-list ul { margin: 8px 0 0; padding-left: 18px; font-size: 14px; }
+    .revoked-list li { margin-bottom: 4px; }
+    .revoked-list .bad { color: var(--bad); }
     .cred-note td { color: var(--muted); font-size: 13px; white-space: normal; }
     .cred-note .bad, .cred-note td.bad { color: var(--bad); }
     .cred-table tbody tr { transition: opacity .18s ease; }
