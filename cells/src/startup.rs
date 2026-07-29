@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use tokio::net::TcpListener;
+use tracing::warn;
 
 const DEFAULT_REGION: &str = "us-east-1";
 const AUTO_LISTEN_START: u16 = 8080;
@@ -278,6 +279,42 @@ fn parse_action(
         Ok(Action::Diagnose { settings, peers })
     } else {
         Ok(Action::Run(settings))
+    }
+}
+
+/// Descriptors one resident cell holds: its SQLite database, WAL, and shared-
+/// memory file, plus what replication keeps open for them. Measured at ~7 on
+/// Linux (`tests/p0/perf/density.sh`); budgeted at 8.
+const FDS_PER_CELL: u64 = 8;
+
+/// Below this the node cannot reach the density the runtime is designed for,
+/// so say so at startup rather than at the failing activation.
+const MIN_RESIDENT_CELLS: u64 = 1_000;
+
+/// Raise the descriptor limit to its hard ceiling, and warn when even that
+/// bounds residency. Left at the stock 1024 a node stops near 120 resident
+/// cells and reports it as `unable to open database file` from whichever
+/// activation happens to be next — an error that names neither the limit nor
+/// the cell count it implies. litestream inherits this limit as our child.
+pub fn raise_file_limit() {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return;
+    }
+    if limit.rlim_cur < limit.rlim_max {
+        limit.rlim_cur = limit.rlim_max;
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    }
+    let cells = limit.rlim_cur as u64 / FDS_PER_CELL;
+    if cells < MIN_RESIDENT_CELLS {
+        warn!(
+            event = "file_limit_bounds_residency",
+            open_files = limit.rlim_cur as u64,
+            resident_cells = cells,
+            "the open-file limit caps this node near {cells} resident cells; \
+             raise it (ulimit -n {}, or LimitNOFILE= in the unit file)",
+            MIN_RESIDENT_CELLS * FDS_PER_CELL
+        );
     }
 }
 

@@ -1,0 +1,27 @@
+{
+  "version": "v1",
+  "script_name": "density",
+  "main_module": "index.js",
+  "do_classes": [
+    "Cell"
+  ],
+  "sqlite_classes": [
+    "Cell"
+  ],
+  "modules": [
+    {
+      "name": "index.js",
+      "bytes": 0,
+      "sha256": "fixed-host-density-fixture"
+    }
+  ],
+  "raw_metadata": {
+    "bindings": [
+      {
+        "type": "durable_object_namespace",
+        "name": "CELL",
+        "class_name": "Cell"
+      }
+    ]
+  }
+}

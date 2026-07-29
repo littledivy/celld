@@ -2193,6 +2193,7 @@ async fn async_main() -> anyhow::Result<()> {
         }
         startup::Action::Run(settings) => settings,
     };
+    startup::raise_file_limit();
     // Reserve the listener before enrollment, bucket access, replication, or
     // ownership side effects. Two bare local starts therefore deterministically
     // choose distinct ports.
