@@ -504,6 +504,10 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
   const unavailableCells = consolePage(user, fleet, "deploy-token", false, "cells");
   assert.match(unavailableCells, /Active cell inventory is unavailable/);
 
+  // Only the nodes view refreshes itself; the rest change on a click.
+  assert.match(consolePage(user, fleet, "deploy-token", false, "nodes"), /<main data-live>/);
+  assert.doesNotMatch(consolePage(user, fleet, "deploy-token", false, "cells"), /data-live/);
+
   const system = consolePage(user, fleet, "deploy-token", false, "system");
   assert.match(system, /s3:\/\/fleet-bucket/);
   assert.match(system, /This page can be unavailable without affecting serving/);

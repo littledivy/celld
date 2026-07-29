@@ -128,6 +128,36 @@ async function submitAsync(form) {
   }, 200);
 }
 
+// Views marked live re-fetch themselves and swap in the server's own markup, so
+// a node that enrolls elsewhere appears without a reload. Held back while the
+// tab is hidden, a dialog is open, or a request is in flight, so a refresh never
+// lands on top of something the operator is doing.
+const LIVE_INTERVAL_MS = 5000;
+
+function startLiveRefresh() {
+  const live = document.querySelector("main[data-live]");
+  if (!live) return;
+  setInterval(async () => {
+    if (document.visibilityState !== "visible") return;
+    if (document.getElementById("confirm-dialog")?.open) return;
+    if (document.querySelector(".is-submitting")) return;
+    let markup;
+    try {
+      const response = await fetch(location.href, { credentials: "same-origin" });
+      if (!response.ok) return;
+      markup = await response.text();
+    } catch {
+      return;
+    }
+    const fresh = new DOMParser().parseFromString(markup, "text/html")
+      .querySelector("main[data-live]");
+    // A signed-out or redirected response has no live view; leave the page be.
+    if (fresh && fresh.innerHTML !== live.innerHTML) live.innerHTML = fresh.innerHTML;
+  }, LIVE_INTERVAL_MS);
+}
+
+startLiveRefresh();
+
 function showRowError(row, message) {
   if (!row) return;
   const existing = row.nextElementSibling;

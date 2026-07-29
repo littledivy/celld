@@ -204,7 +204,9 @@ export function consolePage(
   const content = fleet
     ? fleetView(fleet, cells, deployToken!, connected, view, now, explorer)
     : onboarding(connected);
-  return shell("Managed Control Plane", user, content);
+  // Nodes come and go without the operator doing anything here, so that view
+  // refreshes itself. The others change only in response to a click.
+  return shell("Managed Control Plane", user, content, view === "nodes");
 }
 
 export function managedStorageExportPage(
@@ -978,7 +980,12 @@ function formatBytes(value: number): string {
   return `${amount >= 10 ? amount.toFixed(1) : amount.toFixed(2)} ${units[unit]}`;
 }
 
-function shell(title: string, user: SessionUser | null, content: string): string {
+function shell(
+  title: string,
+  user: SessionUser | null,
+  content: string,
+  live = false,
+): string {
   const account = user
     ? `<div class="account">
         ${user.pictureUrl ? `<img src="${escapeAttribute(user.pictureUrl)}" alt="">` : ""}
@@ -1208,7 +1215,7 @@ function shell(title: string, user: SessionUser | null, content: string): string
 </head>
 <body>
   <header><div class="bar"><a class="brand" href="/">cells</a>${account}</div></header>
-  <main>${content}</main>
+  <main${live ? " data-live" : ""}>${content}</main>
   <dialog id="confirm-dialog">
     <form method="dialog">
       <h2 id="confirm-title"></h2>
