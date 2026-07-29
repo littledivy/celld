@@ -143,7 +143,8 @@ Deno.test("console contains long deployment commands without widening the page",
   assert.match(page, /\.stack \{[^}]*min-width: 0/);
   assert.match(page, /\.terminal\.block \{[^}]*width: 100%;[^}]*max-width: 100%/);
   assert.match(page, /\.terminal\.block code \{[^}]*width: max-content/);
-  assert.equal(page.match(/class="copy-button"/g)?.length, 1);
+  // Two commands per deployable environment: Wrangler and celld.
+  assert.equal(page.match(/class="copy-button"/g)?.length, 2);
   assert.match(page, /<script src="\/control\.js" defer><\/script>/);
   assert.match(page, /CLOUDFLARE_ACCOUNT_ID=&#039;environment-1&#039;/);
   assert.doesNotMatch(page, /northstar-r5/);
@@ -155,6 +156,16 @@ Deno.test("console contains long deployment commands without widening the page",
       `CLOUDFLARE_API_TOKEN=&#039;${"x".repeat(256)}&#039;`,
     ),
   );
+
+  // Both paths are offered, each next to what it costs. The workers.dev URL
+  // Wrangler prints is not ours and does not resolve, and celld cannot bundle
+  // without esbuild; a deploy page that omits either sends people somewhere
+  // that does not exist or to a command that stops on them.
+  assert.match(page, /<code id="celld-deploy-\d+">celld deploy<\/code>/);
+  assert.match(page, /hello\.celld\.workers\.dev/);
+  assert.match(page, /is not yours/);
+  assert.match(page, /Requires <code>esbuild<\/code> on PATH/);
+  assert.equal(page.match(/class="notice warning"/g)?.length, 2);
 });
 
 Deno.test("fleet views keep presence and bucket authority distinct", () => {

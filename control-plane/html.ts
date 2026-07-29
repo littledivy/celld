@@ -698,7 +698,7 @@ function formatPreviewValue(entry: CellPreviewValue | undefined): string {
   return `<code>${escapeHtml(String(entry.value ?? ""))}${suffix}</code>`;
 }
 
-/** Deploy: the copy-pastable Wrangler command, then history. */
+/** Deploy: the two copy-pastable commands and what each costs, then history. */
 function deployView(fleet: FleetSummary, deployToken: string): string {
   const populated = fleet.environments.filter((environment) =>
     environment.instances.length > 0 || environment.deployments.length > 0
@@ -708,8 +708,9 @@ function deployView(fleet: FleetSummary, deployToken: string): string {
       fleet.environments[0],
   ].filter((environment) => environment !== undefined);
   const environments = deployable.map((environment, index) => {
-    const commandId = `wrangler-deploy-${index}`;
-    const command = [
+    const wranglerId = `wrangler-deploy-${index}`;
+    const celldId = `celld-deploy-${index}`;
+    const wrangler = [
       `CLOUDFLARE_API_TOKEN='${deployToken}' \\`,
       `CLOUDFLARE_ACCOUNT_ID='${environment.id}' \\`,
       "CLOUDFLARE_API_BASE_URL=https://celld.dev/client/v4 \\",
@@ -717,14 +718,45 @@ function deployView(fleet: FleetSummary, deployToken: string): string {
     ].join("\n");
     return `<section>
       <h2>${escapeHtml(environment.slug)}</h2>
-      <p class="hint">Run this from a Worker project to deploy into
-        <code>${escapeHtml(environment.slug)}</code>.</p>
+      <p class="hint">Either command deploys a Worker project into
+        <code>${escapeHtml(environment.slug)}</code>. They are interchangeable, but
+        they do not agree on a version hash for identical source, so prefer one.</p>
+
+      <h3>Wrangler</h3>
       <div class="copy-row">
-        <div class="terminal block command-lines"><code id="${commandId}">${
-      escapeHtml(command)
+        <div class="terminal block command-lines"><code id="${wranglerId}">${
+      escapeHtml(wrangler)
     }</code></div>
-        <button type="button" class="copy-button" data-copy-target="${commandId}"
+        <button type="button" class="copy-button" data-copy-target="${wranglerId}"
           aria-label="Copy complete Wrangler deploy command">Copy</button>
+      </div>
+      <div class="notice warning">
+        <p>Wrangler prints a <code>workers.dev</code> URL on success, like
+          <code>https://hello.celld.workers.dev</code>. <strong>That hostname does not
+          exist and is not yours.</strong> Wrangler builds it from a field our API has
+          to return and appends <code>.workers.dev</code> itself; nothing we send can
+          suppress it. Set <code>"workers_dev": false</code> in your config and it
+          prints nothing instead.</p>
+        <p>This path also needs an enrolled <code>celld</code> running: the node is
+          what writes the deployment to your bucket, so with none connected the
+          command fails after twenty seconds.</p>
+      </div>
+
+      <h3>celld</h3>
+      <div class="copy-row">
+        <div class="terminal block command-lines"><code id="${celldId}">celld deploy</code></div>
+        <button type="button" class="copy-button" data-copy-target="${celldId}"
+          aria-label="Copy celld deploy command">Copy</button>
+      </div>
+      <div class="notice warning">
+        <p><strong>Requires <code>esbuild</code> on PATH</strong>, which does the
+          bundling. Without it the command stops and says so.</p>
+        <p>Run it from a machine enrolled in <code>${escapeHtml(environment.slug)}</code>:
+          it reads that enrollment for the bucket, so it needs no token and no running
+          node. It understands <code>main</code>, <code>durable_objects</code>,
+          <code>migrations</code>, and the compatibility keys; a config carrying
+          assets, routes, or vars is refused by name rather than deployed without
+          them. Deploy those with Wrangler.</p>
       </div>
       ${deploymentHistory(environment.deployments)}
     </section>`;
