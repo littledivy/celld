@@ -1,7 +1,7 @@
 # Pricing: resident cells, under the cheapness ceiling
 
 **Summary.** The landing page currently publishes the optional Managed Control
-Plane at **$5 per 1,000 resident cell-months, prorated** (`$0.005` per
+Plane at **$10 per 1,000 resident cell-months, prorated** (`$0.01` per
 resident cell-month). The MIT engine remains **$0 forever**, with no account
 or hosted dependency. A resident cell-month is a time integral, not a peak or
 a count of distinct cells: 30 days of one authoritative in-memory cell. The
@@ -11,8 +11,12 @@ then the linear rate. That allowance is a proposal until the chart, contract,
 meter, and invoice tests adopt the same formula; production billing has not
 shipped.
 
-The prior **$10 per 1,000, first 1,000 free** control-plane price is historical,
-not current. The old managed-storage rates on this page likewise predate a
+The rate returned to **$10 per 1,000** on 2026-07-28, when the cost chart's
+node price was corrected from $8 (Hetzner EU) to $48 (us-east list) and $5 /
+1,000 no longer reflected the value delivered. The **first 1,000 free** tier
+that accompanied the original $10 price is _not_ restored: the allowance is
+still the two-cell-month crossover rule below. The old managed-storage rates
+on this page likewise predate a
 recoverable billing source and are not a current public commitment. BYO bucket
 remains the escape from managed-storage custody while retaining the rest of
 the control plane.
@@ -22,8 +26,9 @@ per-seat ("price the workflow, not the infrastructure") → flat self-serve
 Tailscale shape → per cell under management (ry, 2026-07-23: "pricing is
 probably number of cells — our previous version") → shipped as resident-cell
 metering (ry, 2026-07-25, initially "$10 / 1000 cells" with the first 1,000
-free) → **$5 / 1,000 resident cell-months, beginning near the modeled cost
-crossover** (ry, 2026-07-27). The workflow/seats thesis was overtaken by
+free) → $5 / 1,000 beginning near the modeled cost crossover (ry, 2026-07-27)
+→ **$10 / 1,000 resident cell-months, same crossover allowance** (ry,
+2026-07-28). The workflow/seats thesis was overtaken by
 events; what survived every iteration is the constraint, not the unit:
 **linear, published, self-serve — checkout is a button, not a call**
 ([[maintenance-free]]).
@@ -95,7 +100,7 @@ The recommended billing formula is:
 ```
 account_resident_cell_months = sum(all fleets and environments)
 billable_resident_cell_months = max(0, account_resident_cell_months - 2)
-managed_control_plane_charge = billable_resident_cell_months * $0.005
+managed_control_plane_charge = billable_resident_cell_months * $0.01
 ```
 
 The fixed two-cell-month allowance encodes the modeled Cells/DO crossover
@@ -106,9 +111,9 @@ favouring rule is simpler than prorating pennies and must not be reset by
 cancel/recreate churn.
 
 The landing chart currently implements a different discontinuous rule: zero
-while modeled DO cost is at or below modeled Cells cost, then `$0.005` times
-**all** resident cells. At ten continuously resident cells it therefore shows
-`$0.05`, while the allowance formula invoices `$0.04`. Before charging anyone,
+while modeled DO cost is at or below modeled Cells cost, then `$0.01` times
+**all** resident cells. At twenty continuously resident cells it therefore
+shows `$0.20`, while the allowance formula invoices `$0.18`. Before charging anyone,
 choose one rule and make the chart, pricing card, contract, meter, preview, and
 invoice fixtures identical. The allowance formula is preferred because a
 customer can calculate it without replaying our infrastructure-cost model.
@@ -195,7 +200,7 @@ FROM events
 WHERE event_name = 'resident_cell_seconds'
 ```
 
-Apply a usage allowance of `2` to that metric and a unit price of `$0.005`,
+Apply a usage allowance of `2` to that metric and a unit price of `$0.01`,
 billed monthly in arrears. Keep the raw event dimensions for customer-visible
 fleet breakdowns, but apply the allowance after account-wide aggregation.
 
@@ -239,37 +244,44 @@ price and paid managed-storage billing remains unresolved.
 Assumptions: DO duration $12.50/M GB-s after 400,000 GB-s included; one
 always-resident 128 MB object burns 331,776 GB-s/month ⇒ **DO ≈ $4.15 × N −
 $5**. The landing chart shows one Cells total, with the managed control plane
-included: whole **$8 / 8 GB nodes**, each capped at **500 resident cells**,
-plus bucket coordination and the control-plane fee. It buys
-`ceil(N / 500)` nodes, so its line is a step function, not prorated RAM. This
-is not a claim that a large production fleet should keep buying identical
-small VMs. Bigger machines, workload-aware placement, redundancy, and volume
-pricing belong in a real capacity plan.
+included: whole **$48 / 8 GB nodes** (DigitalOcean basic 4 vCPU / 8 GB,
+us-east on-demand list — Vultr $40, Lightsail $44, GCP e2-standard-2 $49 sit in
+the same band; the older $8 figure was Hetzner CX32 in the EU and does not
+match the us-east-1 bucket the rest of the model prices), each capped at
+**1,000 resident cells**, plus bucket coordination and the control-plane fee.
+It buys `ceil(N / 1000)` nodes, so its line is a step function, not prorated
+RAM. This is not a claim that a large production fleet should keep buying
+identical small VMs. Bigger machines, workload-aware placement, redundancy,
+and volume pricing belong in a real capacity plan.
 
-The 500-cell cap is also not derived by selling every measured byte. Trivial
-resident cells measured ~3.32–4 MB marginal RSS, but 500 × 4 MB consumes only
-~2 GB of an 8 GB node. The remaining ~6 GB is explicit room for OS and base
-processes, activation and ownership churn, application heaps, file cache, and
-CPU headroom. Application traffic and writes can require still more compute
+The 1,000-cell cap is the top of the **measured** range, not the ceiling:
+trivial resident cells measured ~3.32–4 MB marginal RSS, linear to 1,000, so
+1,000 × 4 MB is ~3.4 GB of an 8 GB node and the ~1,800 implied by extrapolating
+the slope is deliberately not monetized. It is the same trivial-idle-cell
+condition every other input to the chart assumes (4 MB RSS, 5 MB of state per
+cell, DO's 128 MB always-resident object). The remaining ~4.6 GB is explicit
+room for OS and base processes, activation and ownership churn, application
+heaps, file cache, and CPU headroom — 1,000 resident cells is also 1,000 OS
+threads, which binds before RAM does on a 4 vCPU box. Application traffic and writes can require still more compute
 and bucket operations; the chart is the resident fleet's base cost. Fee =
-`$0.005` per resident cell-month after the proposed two-cell-month account
+`$0.01` per resident cell-month after the proposed two-cell-month account
 allowance.
 
 | resident cells (24/7) | Cloudflare DO | Cells base infra | control plane | Cells total | customer saves |
 | --------------------- | ------------- | ---------------- | ------------- | ----------- | -------------- |
-| 1                     | $0            | ~$9              | $0.00         | ~$9         | **−$9**        |
-| 10                    | $36           | ~$9              | $0.04         | ~$9         | ~$27           |
-| 100                   | $410          | ~$9              | $0.49         | ~$9.50      | ~$400          |
-| 500                   | $2,069        | ~$9              | $2.49         | ~$11.50     | ~$2,058        |
-| 1,000                 | $4,142        | ~$17             | $4.99         | ~$22        | ~$4,120        |
-| 5,000                 | $20,731       | ~$85             | $24.99        | ~$110       | ~$20,621       |
-| 10,000                | $41,467       | ~$170            | $49.99        | ~$220       | ~$41,247       |
+| 1                     | $0            | ~$49             | $0.00         | ~$49        | **−$49**       |
+| 10                    | $36           | ~$49             | $0.08         | ~$49        | **−$13**       |
+| 100                   | $410          | ~$49             | $0.98         | ~$50        | ~$360          |
+| 500                   | $2,069        | ~$49             | $4.98         | ~$54        | ~$2,015        |
+| 1,000                 | $4,142        | ~$49             | $9.98         | ~$59        | ~$4,083        |
+| 5,000                 | $20,731       | ~$243            | $49.98        | ~$293       | ~$20,438       |
+| 10,000                | $41,467       | ~$486            | $99.98        | ~$586       | ~$40,881       |
 
 Caveats that keep this honest: DO figures are **duration only** (requests,
 rows and storage add to their side, so DO is understated), and they assume
 work that genuinely cannot hibernate — see the duty-cycle correction below.
-The crossover is visible in row one: **at 1-2 resident cells self-hosting
-loses**, because a box costs more than DO's free allowance.
+The crossover is visible in the first two rows: **below ~12 resident cells
+self-hosting loses**, because a box costs more than DO's free allowance.
 
 What the table says: the public comparison should price the control plane in,
 not draw a cheaper self-hosted line and ask the reader to mentally add the

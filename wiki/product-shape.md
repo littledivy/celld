@@ -103,7 +103,7 @@ a residual "serverless waker" framing lingered until 2026-07-25, when the
 waker shipped in-engine.
 
 **Metering.** The billing answer is the closed convenience layer, published
-and self-serve ([[pricing]]): **Managed Control Plane $5 per 1,000 30-day
+and self-serve ([[pricing]]): **Managed Control Plane $10 per 1,000 30-day
 resident cell-months, prorated**; the recommended contract applies a
 two-cell-month allowance once per billing account. The engine and BYO/manual
 path remain $0. BYO bucket escapes managed-storage custody while keeping the

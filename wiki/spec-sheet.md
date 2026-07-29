@@ -42,16 +42,16 @@ Exceeding these is a design violation, not a performance question.
 | celld base process RSS          | ~40 MB celld + ~37 MB litestream | MEASURED (REMEASURE §2, base 77 MB total)                             |
 | Usable fraction of box RAM      | 60–85 %                     | PREDICTED (remainder: OS, page cache, base processes)                      |
 | **Resident cells / 8 GB box**   | **~1,800** (trivial cells)  | derived from MEASURED marginal at 6 GB usable; app state subtracts directly (a 30 MB cell ⇒ ~190/box) |
-| **Landing cost-model cap / 8 GB node** | **500 resident cells** | CONSERVATIVE MODEL (2026-07-27): leaves ~6 GB outside the measured trivial-cell slope for churn, activation, application heaps, file cache, base processes, and CPU headroom |
+| **Landing cost-model cap / 8 GB node** | **1,000 resident cells** | CONSERVATIVE MODEL (2026-07-28, was 500): the top of the MEASURED linear range; ~3.4 GB used, ~4.6 GB left for churn, activation, application heaps, file cache, base processes, and the CPU cost of 1,000 threads. The extrapolated ~1,800 is not monetized |
 | Hibernated cells / node         | **~6,000** on 8 GB, memory-bound | MEASURED (RESULTS G0.2): litestream ~1 MB/registered db                |
 
 Density is bounded by **application state**, which the customer controls and
 which is proportional to the value they get — not by runtime overhead, which
 is pure waste (RESULTS G0.4 discussion). The measured 3.32 MB trivial-cell
 marginal is a ceiling experiment, not a fleet-planning promise. The public
-cost chart therefore uses 500 residents per 8 GB node and buys whole nodes in
-steps. It deliberately does not monetize all RAM implied by the trivial-cell
-slope.
+cost chart therefore uses 1,000 residents per 8 GB node — the largest fleet the
+slope was measured at — and buys whole nodes in steps. It deliberately does not
+monetize the ~1,800 the slope extrapolates to.
 
 **History.** v0 predicted resident typ 30 MB (⇒ 200/box) — measured 9× denser;
 the 30 MB figure survives only as "a cell holding ~27 MB of app data".
@@ -108,8 +108,8 @@ p50 6.0 / p99 14.8 ms — same shape, slower box.
 
 | parameter                          | value                                       | status                                                                 |
 | ---------------------------------- | ------------------------------------------- | ---------------------------------------------------------------------- |
-| $ / resident cell / month          | **~$0.0044** trivial; ~$0.04 at 30 MB/cell  | derived from MEASURED density ($8 box, ~1,800 / ~190 cells)            |
-| $ / hibernated cell / month        | **~$0.0013** RAM share + bucket bytes       | derived from MEASURED ~6k/8 GB ceiling                                 |
+| $ / resident cell / month          | **~$0.027** trivial; ~$0.25 at 30 MB/cell   | derived from MEASURED density ($48 box, ~1,800 / ~190 cells)           |
+| $ / hibernated cell / month        | **~$0.008** RAM share + bucket bytes        | derived from MEASURED ~6k/8 GB ceiling                                 |
 | $ / million activations            | $5–20                                       | PREDICTED; op shape 1 CAS PUT + ~12 GETs                               |
 | Waker cost                         | **$0.22/fleet-mo** (60 s-tick LIST) + ~$0.017/node-mo (waker-lease GETs) | $ PREDICTED from S3 list prices; op shape MEASURED O(due), zero wake-prefix ops on alarmless fleets ([[alarms]]) |
 | DO equivalent, resident cell       | **$4.15/mo**                                | external list pricing: 331,776 GB-s × $12.50/M ([[do-cost-crossover]]) |
@@ -125,15 +125,21 @@ cost RAM until the replication model changes. The waker was once priced as
 
 ### Density sensitivity — why this section is the whole argument
 
+Box basis: **$48/mo** for 8 GB in us-east (DigitalOcean basic 4 vCPU / 8 GB
+list; Vultr $40, Lightsail $44, GCP $49). Hetzner CX32 in the EU is ~$8 for the
+same RAM and divides every $/cell figure below by 6 — quote the host with the
+number.
+
 | per-cell footprint               | cells / 8 GB box | $/cell/mo   | ratio vs DO (24/7) |
 | -------------------------------- | ---------------- | ----------- | ------------------ |
-| **3.32 MB (measured, trivial)**  | **~1,800**       | **$0.0044** | **~940×**          |
-| ~30 MB (~27 MB app state)        | ~190             | $0.04       | ~100×              |
-| 100 MB (worst case)              | ~60              | $0.13       | ~30×               |
+| **3.32 MB (measured, trivial)**  | **~1,800**       | **$0.027**  | **~155×**          |
+| ~30 MB (~27 MB app state)        | ~190             | $0.25       | ~16×               |
+| 100 MB (worst case)              | ~60              | $0.80       | ~5×                |
 
-**Even the worst case wins by ~30×.** The cost thesis in
-[[do-cost-crossover]] is not fragile to density — density changes whether the
-headline is 30× or 940×, not whether there is one. What density _does_ control
+**Even the worst case wins by ~5×** on us-east list pricing, and DO's $4.15 is
+duration only (requests, rows and storage add to their side). The cost thesis
+in [[do-cost-crossover]] is not fragile to density — density changes whether
+the headline is 5× or 155×, not whether there is one. What density _does_ control
 is how many boxes a customer buys, and therefore what any
 infrastructure-proportional price could ever collect ([[pricing]]).
 

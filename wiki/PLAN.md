@@ -193,7 +193,7 @@ the trust-boundary warning (plaintext HTTP), `check-bucket` matrix.
 
 **Billing**: build the resident-cell-time meter and replay-safe CMCP usage
 ledger first (`wiki/pricing.md`). The published optional-control-plane rate is
-`$0.005` per 30-day resident cell-month; the proposed executable crossover is
+`$0.01` per 30-day resident cell-month; the proposed executable crossover is
 a two-cell-month monthly account allowance. Stripe can collect a first linear
 usage invoice. The previous condition for evaluating Orb is now satisfied:
 resident cell-time is a real usage dimension. Shadow Orb and Stripe for at

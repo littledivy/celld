@@ -453,11 +453,16 @@ for (const e of [0, 1, 2, 3, 4, 5]) {
 const SPEC = {
   rssMB: 4, //          MEASURED ~4 MB RSS per active cell (ry, 2026-07, still optimising)
   boxRamGB: 8, //       reference node (spec-sheet density basis)
-  residentCellsPerNode: 500, // conservative operating cap: the measured trivial-cell
-  //                         RSS would fit far more, but churn, activation,
-  //                         application heaps, file cache, and CPU need headroom
-  boxUSD: 8, //         $/mo, one whole 8 GB Hetzner-class node. The chart adds
-  //                    nodes in steps; it does not pretend capacity is divisible.
+  residentCellsPerNode: 1000, // the largest fleet the density slope was actually
+  //                         MEASURED at (linear to 1,000; ~3.4 GB of 8 used).
+  //                         Same trivial-idle-cell condition the rest of the
+  //                         model assumes. ~1,800 is the extrapolated ceiling
+  //                         and is deliberately not monetized: the remainder is
+  //                         churn, activation, file cache, and CPU headroom.
+  boxUSD: 48, //        $/mo, DigitalOcean basic 4 vCPU / 8 GB, us-east on-demand
+  //                    list (2026-07; Vultr $40, Lightsail $44, GCP e2 $49 —
+  //                    same ballpark). The chart adds whole nodes in steps; it
+  //                    does not pretend capacity is divisible.
   // DO's published tariff, entered as-is (raw/do-docs platform__pricing.md):
   // Workers Free: $0, duration capped at 13k GB-s/day ≈ 1.2 always-resident
   // cells; Workers Paid: $5/mo including 400k GB-s/mo ≈ 1.2 cells, then
@@ -487,7 +492,7 @@ const SPEC = {
   cellStateMB: 5, //      assumed avg SQLite+LTX per resident cell in the bucket
   leaseSecs: 30, //       per-node lease renewal cadence (1 conditional PUT each)
   wakerTickSecs: 60, //   alarm waker cadence: 1 O(due) LIST/fleet + 1 GET/node
-  controlPlanePerCellMo: 0.005, // $5 per 1,000 resident cell-months, prorated
+  controlPlanePerCellMo: 0.01, // $10 per 1,000 resident cell-months, prorated
 };
 const cellsPerBox = SPEC.residentCellsPerNode;
 const nodeCount = (n: number) => Math.max(1, Math.ceil(n / cellsPerBox));
@@ -505,7 +510,7 @@ const wakerPerNodeUSD = SEC_MO / SPEC.wakerTickSecs / 1000 * SPEC.s3GetPer1k;
 // cell at $0 — stated in the caption; a log axis cannot draw zero.)
 const DOc = (n: number) =>
   SPEC.doPlanUSD + Math.max(0, n - SPEC.doFreeCellMo) * SPEC.doPerCellMo;
-// Cells self-hosted: whole 8 GB nodes (≥1, 500 residents each) + the S3 costs
+// Cells self-hosted: whole 8 GB nodes (≥1, 1,000 residents each) + the S3 costs
 // that scale with the fleet — bucket storage, the per-node lease, and the
 // alarm-waker coordination (fleet-flat LIST + per-node GET). This is the base
 // cost before application traffic; workload can require more compute and bucket
@@ -538,7 +543,7 @@ const sampleLine = (f: (n: number) => number): [number, number][] => {
   return pts;
 };
 // Preserve every whole-node jump. Logarithmic samples alone would round the
-// 500-cell boundaries into a misleading smooth diagonal.
+// 1,000-cell boundaries into a misleading smooth diagonal.
 const sampleNodeSteps = (f: (n: number) => number): [number, number][] => {
   const pts = sampleLine(f);
   for (let boundary = cellsPerBox; boundary < 100_000; boundary += cellsPerBox) {
@@ -555,6 +560,8 @@ const slopeDeg = (f: (n: number) => number, n: number) => {
   return Math.atan2(cly(f(b)) - cly(f(a)), clx(b) - clx(a)) * 180 / Math.PI;
 };
 const DOTS = [10, 100, 1000, 10000, 100000];
+// At 10 the two lines are crossing, so a Cells dot there overlaps the DO one.
+const DOTS_CELLS = DOTS.filter((n) => n !== 10);
 // smallest resident count where Cells beats DO; left of it DO's free tier wins.
 let crossN = 0.1;
 for (let n = 0.1; n <= 1e5; n *= 1.02) {
@@ -590,7 +597,7 @@ function CostChart() {
         <svg
           viewBox={`0 0 ${CH.VBW} ${CH.VBH}`}
           role="img"
-          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects and Cells with the managed control plane included. Cells adds whole 8 GB nodes in 500-resident-cell steps. Durable Objects is cheaper for a handful of resident cells on its free tier; past that Cells is far cheaper and the gap widens with scale."
+          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects and Cells with the managed control plane included. Cells adds whole 8 GB nodes in 1,000-resident-cell steps. Durable Objects is cheaper for a handful of resident cells on its free tier; past that Cells is far cheaper and the gap widens with scale."
         >
           <defs>
             <clipPath id="plot">
@@ -721,7 +728,7 @@ function CostChart() {
               </circle>
             );
           })}
-          {DOTS.map((n) => (
+          {DOTS_CELLS.map((n) => (
             <circle
               key={`cells${n}`}
               cx={clx(n)}
@@ -823,9 +830,10 @@ function CostChart() {
           cell-month; its free plan covers toy scale.
         </li>
         <li>
-          Cells: whole $8 / 8 GB nodes, capped at 500 resident cells each;
-          capacity is added in steps. The plotted total includes the managed
-          control plane at $5 per 1,000 resident cell-months, prorated, once
+          Cells: whole {money(SPEC.boxUSD)} / {SPEC.boxRamGB}{" "}
+          GB nodes (DigitalOcean us-east list), capped at{" "}
+          {commas(cellsPerBox)} resident cells each; capacity is added in steps. The plotted total includes the managed
+          control plane at $10 per 1,000 resident cell-months, prorated, once
           base Cells becomes cheaper than DO.
         </li>
         <li>
@@ -992,7 +1000,7 @@ const tiers: {
   {
     badge: "Optional managed",
     name: "Control Plane",
-    price: <>$5<small> / 1,000 resident cells / mo</small></>,
+    price: <>$10<small> / 1,000 resident cells / mo</small></>,
     priceAlt: <>prorated · starts past the modeled cost crossover</>,
     label:
       "Keep celld on your machines. Add the operational conveniences without putting celld.dev on the serving or ownership path.",
@@ -1019,8 +1027,8 @@ const tiers: {
 // slope + durability rows are from p0/RESULTS.md + P0C-FENCING.md; the fleet
 // extrapolation and hibernation target are predicted. DENSITY: RSS per trivial
 // active cell is MEASURED ~4 MB (ry, 2026-07); the public cost model caps an
-// 8 GB node at 500 residents so the remainder is explicit operational headroom,
-// not silently sellable capacity.
+// 8 GB node at 1,000 residents — the top of the measured range — so the
+// extrapolated remainder stays explicit headroom, not sellable capacity.
 const KEYCHAR: { g: string; rows: [string, string, string][] }[] = [
   {
     g: "",
@@ -1267,7 +1275,7 @@ export default function App() {
           </div>
           <div className="note">
             Managed control plane billing is $0 until the modeled Cells /
-            Durable Objects cost crossover, then $0.005 per resident cell-month.
+            Durable Objects cost crossover, then $0.01 per resident cell-month.
             Standalone <span className="mono">celld</span> remains the complete
             $0 path.
           </div>
