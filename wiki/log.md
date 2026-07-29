@@ -5451,3 +5451,29 @@
   decides the actual saving, and that is unmeasured. The snapshot is still
   worth having for activation latency (it skips compiling ~200 KB of JS on
   every cold cell), which is a different budget and was not measured here.
+- 2026-07-29 (Deferring the prelude recovers 96% of it; the snapshot recovered
+  23%) Prototyped the lever the snapshot result pointed at. `p0i lazy` installs
+  the prelude's sixteen globals as deferred accessors — `SetLazyDataProperty`,
+  the same V8 mechanism `install_lazy_globals` already uses for six other
+  groups — and never reads them: **1,200 KB/isolate against 1,499 eager and
+  1,188 bare**, so sixteen accessors cost 12 KB and recover 299 of the 311.
+  That is 11% of celld's per-cell 2.71 MB, 8% of the 3.7 MB total, 292 MB
+  across a 1,000-cell node, and it is an upper bound assuming the cell touches
+  none of the eight scripts. Priced individually (prefix measurements,
+  differenced): streams 79 KB, writable_stream 76, text_encoding 61, url 36,
+  url_search_params 29, headers 25, text_encoding_streams 7.5, atob_btoa 3 —
+  **the streams family alone is 163 KB, 51% of the prelude**, and a handler
+  returning `new Response("ok")` never touches it. Two findings the probe
+  settled rather than assumed. First, `js.rs:8926` stubs missing Web APIs with
+  `if (!globalThis[n])` over a list containing ReadableStream, WritableStream,
+  TransformStream, TextEncoderStream and TextDecoderStream — that read fires
+  the getter at install time and would defeat the whole thing; `in` and key
+  enumeration fire nothing (measured 0 getters), so the line must become an
+  `in` test. Second, a deferred script must not assign its own global: doing so
+  while its getter is on the stack is a fatal V8 CHECK, not a soft failure —
+  the first prototype crashed the process. Wrapping each source in
+  `(function (globalThis) { …; return globalThis; })({})` shadows the global
+  with a sandbox the getter reads back, so the eight sources need no rewriting.
+  Still unmeasured: which of the eight a real bundle touches at module scope,
+  which needs the conversion in celld and the density harness re-run against a
+  real worker rather than a trivial fixture.

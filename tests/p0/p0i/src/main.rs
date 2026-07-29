@@ -9,6 +9,8 @@
 //
 // The gap between `bare` and `prelude` is the price of not sharing compiled
 // Web-API code between cells.
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::env;
 
 /// The eager set `js.rs::install_prelude` runs in every isolate, in order.
@@ -50,6 +52,9 @@ struct Mode {
     /// into it. Leaked, so every isolate borrows one buffer rather than
     /// carrying its own copy — V8 requires the blob to outlive the isolate.
     snapshot: Option<&'static [u8]>,
+    /// Install the prelude's globals as deferred accessors and never read
+    /// them: what a cell pays for a Web API it does not touch.
+    lazy: bool,
 }
 
 /// The prelude calls into Rust ops at load time. We are measuring memory, not
@@ -108,7 +113,25 @@ fn make_isolate(mode: &Mode, ran: &mut usize) -> v8::OwnedIsolate {
         // snapshot's default context, so the prelude is already installed.
         let context = v8::Context::new(hs, Default::default());
         let scope = &mut v8::ContextScope::new(hs, context);
-        if mode.snapshot.is_none() && !mode.prelude.is_empty() {
+        if mode.lazy {
+            let code = v8::String::new(scope, OP_STUBS).unwrap();
+            v8::Script::compile(scope, code, None).unwrap().run(scope);
+            let global = context.global(scope);
+            for (name, index) in PRELUDE_GLOBALS {
+                let key = v8::String::new(scope, name).unwrap();
+                let data = v8::Integer::new(scope, *index as i32);
+                global.set_lazy_data_property_with_data(
+                    scope,
+                    key.into(),
+                    lazy_getter,
+                    data.into(),
+                    v8::PropertyAttribute::NONE,
+                    v8::SideEffectType::HasSideEffect,
+                    v8::SideEffectType::HasSideEffect,
+                );
+            }
+            *ran += 1;
+        } else if mode.snapshot.is_none() && !mode.prelude.is_empty() {
             let code = v8::String::new(scope, OP_STUBS).unwrap();
             v8::Script::compile(scope, code, None).unwrap().run(scope);
             for (_name, src) in &mode.prelude {
@@ -151,6 +174,121 @@ fn make_isolate(mode: &Mode, ran: &mut usize) -> v8::OwnedIsolate {
     isolate
 }
 
+/// Globals the eager prelude defines, and the script index that defines each.
+/// Lazy installation needs the mapping up front — that is the whole trade:
+/// you must know the names to defer the work behind them.
+const PRELUDE_GLOBALS: &[(&str, usize)] = &[
+    ("TextEncoder", 0), ("TextDecoder", 0),
+    ("URLSearchParams", 1),
+    ("URL", 2),
+    ("atob", 3), ("btoa", 3),
+    ("Headers", 4),
+    ("ReadableStream", 5), ("ReadableStreamDefaultReader", 5),
+    ("ByteLengthQueuingStrategy", 5), ("CountQueuingStrategy", 5),
+    ("WritableStream", 6), ("WritableStreamDefaultWriter", 6),
+    ("TransformStream", 6),
+    ("TextEncoderStream", 7), ("TextDecoderStream", 7),
+];
+
+thread_local! {
+    static LAZY_SOURCES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static LAZY_FIRED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Runs the script behind a deferred global the first time one is read. V8
+/// then swaps the accessor for the returned value, so this fires at most once
+/// per name per isolate.
+fn lazy_getter(
+    scope: &mut v8::PinScope,
+    name: v8::Local<v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    LAZY_FIRED.with(|c| c.set(c.get() + 1));
+    let index = args.data().integer_value(scope).unwrap() as usize;
+    let src = LAZY_SOURCES.with(|s| s.borrow()[index].clone());
+    // The script assigns `globalThis.X = ...`, and assigning to the very
+    // accessor whose getter is running is a fatal V8 CHECK. Shadow globalThis
+    // with a parameter so the assignments land in a sandbox we can read back
+    // — the same effect as rewriting each script to return its exports, with
+    // no edit to the script.
+    let wrapped = format!("(function (globalThis) {{\n{src}\n;return globalThis;\n}})({{}})");
+    let code = v8::String::new(scope, &wrapped).unwrap();
+    let Some(script) = v8::Script::compile(scope, code, None) else {
+        return rv.set_undefined();
+    };
+    let Some(exports) = script.run(scope) else {
+        return rv.set_undefined();
+    };
+    let exports: v8::Local<v8::Object> = exports.try_into().unwrap();
+    // Siblings from the same script are still accessors; define them now or
+    // reading one would run the script a second time. Never this one — V8
+    // requires it to still be an accessor when the getter returns.
+    let global = scope.get_current_context().global(scope);
+    for (other, other_index) in PRELUDE_GLOBALS {
+        if *other_index != index {
+            continue;
+        }
+        let key = v8::String::new(scope, other).unwrap();
+        let Some(value) = exports.get(scope, key.into()) else {
+            continue;
+        };
+        if name.strict_equals(key.into()) {
+            return rv.set(value);
+        }
+        global.create_data_property(scope, key.into(), value);
+    }
+    rv.set_undefined();
+}
+
+/// Does deferring actually defer? Prove that `in` and key enumeration leave a
+/// lazy global untouched and a plain read materializes it — the harness at
+/// js.rs:8926 probes with `!globalThis[n]`, which would defeat the whole
+/// thing.
+fn lazy_probe(prelude: &[(String, String)]) {
+    LAZY_SOURCES.with(|s| {
+        *s.borrow_mut() = prelude.iter().map(|(_, src)| src.clone()).collect()
+    });
+    let mut isolate = v8::Isolate::new(Default::default());
+    v8::scope!(let hs, &mut isolate);
+    let context = v8::Context::new(hs, Default::default());
+    let scope = &mut v8::ContextScope::new(hs, context);
+    let code = v8::String::new(scope, OP_STUBS).unwrap();
+    v8::Script::compile(scope, code, None).unwrap().run(scope);
+    let global = context.global(scope);
+    for (name, index) in PRELUDE_GLOBALS {
+        let key = v8::String::new(scope, name).unwrap();
+        let data = v8::Integer::new(scope, *index as i32);
+        global.set_lazy_data_property_with_data(
+            scope,
+            key.into(),
+            lazy_getter,
+            data.into(),
+            v8::PropertyAttribute::NONE,
+            v8::SideEffectType::HasSideEffect,
+            v8::SideEffectType::HasSideEffect,
+        );
+    }
+    let mut check = |what: &str, src: &str| {
+        LAZY_FIRED.with(|c| c.set(0));
+        let code = v8::String::new(scope, src).unwrap();
+        let value = v8::Script::compile(scope, code, None).unwrap().run(scope);
+        let fired = LAZY_FIRED.with(|c| c.get());
+        let result = value
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| "<threw>".into());
+        println!(
+            "{{\"probe\":\"{what}\",\"result\":\"{result}\",\"getters_fired\":{fired}}}"
+        );
+    };
+    check("has_in", "'ReadableStream' in globalThis");
+    check("own_keys", "Object.keys(globalThis).length");
+    check("get_own_property_names", "Object.getOwnPropertyNames(globalThis).length");
+    check("harness_probe_today", "!globalThis['ReadableStream']");
+    check("harness_probe_fixed", "!('WritableStream' in globalThis)");
+    check("plain_read", "typeof URL");
+}
+
 fn density(label: &str, n: usize, step: usize, mode: Mode) {
     let base = rss_kb();
     let mut ran = 0;
@@ -191,9 +329,17 @@ fn density(label: &str, n: usize, step: usize, mode: Mode) {
     std::mem::forget(live);
 }
 
+/// `P0I_PRELUDE_COUNT=k` keeps only the first k scripts. They are order-
+/// dependent (url.js needs URLSearchParams), so pricing them individually
+/// means measuring prefixes and differencing.
 fn read_prelude(dir: &str) -> Vec<(String, String)> {
+    let count = env::var("P0I_PRELUDE_COUNT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(PRELUDE.len());
     PRELUDE
         .iter()
+        .take(count)
         .map(|name| {
             let path = format!("{dir}/{name}");
             (name.to_string(), std::fs::read_to_string(&path).unwrap())
@@ -217,8 +363,20 @@ fn main() {
     let p = |i: usize, d: usize| a.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
     let n = p(2, 500);
     let step = p(3, 100);
-    let empty = Mode { heap_kb: 0, prelude: vec![], snapshot: None };
+    let empty = Mode { heap_kb: 0, prelude: vec![], snapshot: None, lazy: false };
     match cmd {
+        "lazy" | "lazyprobe" => {
+            let dir = a.get(4).cloned().unwrap_or_else(|| "prelude".into());
+            let prelude = read_prelude(&dir);
+            LAZY_SOURCES.with(|s| {
+                *s.borrow_mut() =
+                    prelude.iter().map(|(_, src)| src.clone()).collect()
+            });
+            if cmd == "lazyprobe" {
+                return lazy_probe(&prelude);
+            }
+            density("lazy", n, step, Mode { prelude, lazy: true, ..empty })
+        }
         "bare" => density("bare", n, step, empty),
         "heap" => density("heap", n, step, Mode { heap_kb: p(4, 100), ..empty }),
         "prelude" => {
@@ -233,7 +391,8 @@ fn main() {
             density(cmd, n, step, Mode { snapshot: Some(blob), ..empty })
         }
         _ => eprintln!(
-            "usage: p0i bare|heap|prelude|snapshot|snapshot-clear N STEP [KB|DIR]"
+            "usage: p0i bare|heap|prelude|snapshot|snapshot-clear|lazy|lazyprobe \
+             N STEP [KB|DIR]"
         ),
     }
 }

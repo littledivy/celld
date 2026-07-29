@@ -113,17 +113,86 @@ V8 flags do not touch the floor either: `--max-semi-space-size=1`, `=2`,
 `--single-threaded`, `--jitless`, and `--lite-mode` all leave a bare isolate at
 1,196 KB. The 1.19 MB is V8's fixed per-isolate structure.
 
-**What would actually work is laziness, not sharing.** An isolate that never
-runs the prelude costs the bare 1,188 KB, so deferring it saves the whole 311
-— four times what the snapshot recovers — for any cell that never touches
-`URL`, `Headers`, or `TextEncoder`. celld already has the mechanism
-(`install_lazy_globals`); the eager eight are simply not on it. The savings
-then depend on what a real worker touches at module scope, which this pass did
-not measure.
-
 The snapshot remains worth having for **activation latency** — it skips
 compiling ~200 KB of JS on every cold cell — but that is a different budget,
 and this pass did not measure it.
+
+## §2c Laziness recovers 96% — prototyped and probed
+
+`p0i lazy` installs the prelude's sixteen globals as **deferred accessors**
+(`Object::SetLazyDataProperty`, the mechanism `install_lazy_globals` already
+uses for six other groups) and never reads them:
+
+| per isolate                       | KB/isolate | recovers |
+| --------------------------------- | ---------- | -------- |
+| bare isolate + context            | 1,188      | —        |
+| eager prelude (today)             | 1,499      | —        |
+| prelude from a snapshot           | 1,429      | 70 (23%) |
+| **prelude deferred, untouched**   | **1,200**  | **299 (96%)** |
+
+Sixteen deferred accessors cost **12 KB per isolate**. That is 299 KB/cell
+recovered — **11% of celld's 2.71 MB, 8% of the 3.7 MB total, 292 MB across a
+1,000-cell node** — and it is an upper bound: it assumes the cell touches none
+of the eight scripts.
+
+**What each script costs** (prefix measurements, differenced, N=400), i.e. the
+menu of what deferring each one is worth:
+
+| script                   | KB/isolate |
+| ------------------------ | ---------- |
+| streams.js               | 79.0       |
+| writable_stream.js       | 76.4       |
+| text_encoding.js         | 61.2       |
+| url.js                   | 36.4       |
+| url_search_params.js     | 28.6       |
+| headers.js               | 24.8       |
+| text_encoding_streams.js | 7.5        |
+| atob_btoa.js             | 3.1        |
+
+**The streams family is 163 KB — 51% of the prelude** — and a handler that
+returns `new Response("ok")` never touches it. `Headers` is 25 KB and most
+workers touch it on the first request, so it would come back immediately.
+
+### Two things the probe settled that were otherwise assumptions
+
+**1. Reading a global is not the only way to touch it, and the harness picks
+the wrong one.** `js.rs:8926` stubs missing Web APIs with
+`if (!globalThis[n]) globalThis[n] = class {};` over a list that includes
+`ReadableStream`, `WritableStream`, `TransformStream`, `TextEncoderStream`, and
+`TextDecoderStream` — all of them prelude-provided. That `[[Get]]` fires the
+getter at install time and would defeat the whole thing. Measured, per probe
+(`getters_fired`):
+
+| expression                                      | fired |
+| ----------------------------------------------- | ----- |
+| `'ReadableStream' in globalThis`                | **0** |
+| `Object.keys(globalThis)`                       | **0** |
+| `Object.getOwnPropertyNames(globalThis)`        | **0** |
+| `!globalThis['ReadableStream']` (today's line)  | **1** |
+| `!('WritableStream' in globalThis)` (the fix)   | **0** |
+| `typeof URL`                                    | 1     |
+
+`[[HasProperty]]` and key enumeration leave a deferred global alone; only a
+read materializes it. So the harness line must become an `in` test.
+
+**2. A deferred script must not assign its own global.** The prelude scripts
+do `globalThis.URL = ...`, and assigning to the accessor whose getter is
+currently on the stack is a **fatal V8 CHECK** (`LookupIterator::ACCESSOR ==
+it.state()`) — the prototype crashed the process on the first attempt, which
+is why the existing `LAZY_GLOBALS` scripts return an exports object instead.
+That does **not** require rewriting the eight sources: wrapping each in
+`(function (globalThis) { …src…; return globalThis; })({})` shadows the global
+object with a sandbox the getter reads back, and defines the script's sibling
+names as data properties on the way out. Verified working — `typeof URL`
+returns `"function"` after exactly one getter call.
+
+### What is still unmeasured
+
+Which of the eight a **real** worker touches at module scope. A bundle that
+constructs a `Headers` or a `TextEncoder` while evaluating pays that script's
+cost immediately, and the 299 KB shrinks accordingly. That number needs the
+conversion done in celld and the density harness re-run against a real bundle,
+not a trivial fixture.
 
 ## §3 The descriptor limit — a real ceiling nobody had written down
 
