@@ -711,6 +711,7 @@ pub fn installation_storage() -> anyhow::Result<InstallationStorageConfig> {
 
 pub fn start_presence_agent(
     s3: S3Client,
+    repl: Arc<crate::replication::NodeRepl>,
     bucket: String,
     litestream: String,
     endpoint: Option<String>,
@@ -740,6 +741,7 @@ pub fn start_presence_agent(
             let result = presence_session(
                 &config,
                 &s3,
+                &repl,
                 &bucket,
                 &litestream,
                 endpoint.as_deref(),
@@ -789,6 +791,7 @@ pub fn start_presence_agent(
 async fn presence_session(
     config: &CloudConfig,
     s3: &S3Client,
+    repl: &Arc<crate::replication::NodeRepl>,
     bucket: &str,
     litestream: &str,
     endpoint: Option<&str>,
@@ -916,11 +919,13 @@ async fn presence_session(
                                 let response = handle_explorer_request(
                                     message.as_ref().unwrap(),
                                     s3,
+                                    repl,
                                     bucket,
                                     litestream,
                                     endpoint,
                                     region,
                                     storage_credentials,
+                                    owned_cell_inventory,
                                 ).await;
                                 socket
                                     .send(tokio_tungstenite::tungstenite::Message::Text(
@@ -962,11 +967,13 @@ async fn presence_session(
 async fn handle_explorer_request(
     message: &serde_json::Value,
     s3: &S3Client,
+    repl: &Arc<crate::replication::NodeRepl>,
     bucket: &str,
     litestream: &str,
     endpoint: Option<&str>,
     region: &str,
     storage_credentials: Option<&crate::replication::StorageCredentials>,
+    owned_cell_inventory: &Mutex<HashMap<String, u64>>,
 ) -> serde_json::Value {
     let request_id = message
         .get("request_id")
@@ -1008,30 +1015,51 @@ async fn handle_explorer_request(
                 }
                 _ => return explorer_error(request_id, "invalid_request"),
             };
-            match crate::replication::restore_snapshot(
-                s3,
-                litestream,
-                bucket,
-                cell,
-                endpoint,
-                region,
-                storage_credentials,
-            )
-            .await
-            {
-                Ok(Some(snapshot)) => {
-                    let cell = cell.to_string();
-                    match tokio::task::spawn_blocking(move || {
-                        inspect_snapshot(snapshot, &cell, table.as_deref())
-                    })
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(error) => Err(anyhow!("inspection task failed: {error}")),
+            let active_epoch = owned_cell_inventory.lock().unwrap().get(cell).copied();
+            if let Some(epoch) = active_epoch {
+                let repl = repl.clone();
+                let cell = cell.to_string();
+                match tokio::task::spawn_blocking(move || {
+                    let Some(snapshot) = repl.snapshot_active(&cell, epoch)? else {
+                        return Ok(None);
+                    };
+                    inspect_snapshot(snapshot, &cell, table.as_deref(), "active").map(Some)
+                })
+                .await
+                {
+                    Ok(Ok(Some(result))) => Ok(result),
+                    Ok(Ok(None)) => {
+                        return explorer_error(request_id, "active_snapshot_unavailable");
                     }
+                    Ok(Err(error)) => Err(error.context("inspect active cell snapshot")),
+                    Err(error) => Err(anyhow!("active inspection task failed: {error}")),
                 }
-                Ok(None) => return explorer_error(request_id, "snapshot_not_found"),
-                Err(error) => Err(error.context("restore replicated snapshot")),
+            } else {
+                match crate::replication::restore_snapshot(
+                    s3,
+                    litestream,
+                    bucket,
+                    cell,
+                    endpoint,
+                    region,
+                    storage_credentials,
+                )
+                .await
+                {
+                    Ok(Some(snapshot)) => {
+                        let cell = cell.to_string();
+                        match tokio::task::spawn_blocking(move || {
+                            inspect_snapshot(snapshot, &cell, table.as_deref(), "replicated")
+                        })
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(error) => Err(anyhow!("inspection task failed: {error}")),
+                        }
+                    }
+                    Ok(None) => return explorer_error(request_id, "snapshot_not_found"),
+                    Err(error) => Err(error.context("restore replicated snapshot")),
+                }
             }
         }
         _ => return explorer_error(request_id, "invalid_request"),
@@ -1122,6 +1150,7 @@ fn inspect_snapshot(
     snapshot: crate::replication::RestoredSnapshot,
     cell: &str,
     selected_table: Option<&str>,
+    source: &str,
 ) -> anyhow::Result<serde_json::Value> {
     let connection = Connection::open_with_flags(
         snapshot.path(),
@@ -1169,6 +1198,7 @@ fn inspect_snapshot(
     Ok(serde_json::json!({
         "cell_id": cell,
         "epoch": snapshot.epoch,
+        "source": source,
         "tables": tables,
         "tables_truncated": tables_truncated,
         "preview": preview,
@@ -1314,7 +1344,7 @@ fn presence_request(
     );
     request.headers_mut().insert(
         HeaderName::from_static("x-cells-capabilities"),
-        HeaderValue::from_static("assets-v1,sqlite-explorer-v1"),
+        HeaderValue::from_static("assets-v1,sqlite-explorer-v1,sqlite-explorer-v2"),
     );
     request.headers_mut().insert(
         HeaderName::from_static("x-cells-hostname"),
@@ -2598,7 +2628,7 @@ mod tests {
         assert!(request.headers().contains_key("x-cells-version"));
         assert_eq!(
             request.headers()["x-cells-capabilities"],
-            "assets-v1,sqlite-explorer-v1"
+            "assets-v1,sqlite-explorer-v1,sqlite-explorer-v2"
         );
         assert_eq!(request.headers()["x-cells-hostname"], "host-one");
         assert_eq!(request.headers()["x-cells-os"], std::env::consts::OS);

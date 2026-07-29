@@ -2961,7 +2961,7 @@ async fn async_main() -> anyhow::Result<()> {
         .fallback(any(handle))
         .with_state(AppState {
             workers,
-            cx,
+            cx: cx.clone(),
             assets: asset_resolver,
         });
     runtime_ready.store(true, Ordering::SeqCst);
@@ -2969,6 +2969,7 @@ async fn async_main() -> anyhow::Result<()> {
         control_plane::start_deploy_agent(c.clone(), bucket.clone(), runtime_ready.clone());
         control_plane::start_presence_agent(
             c,
+            cx.repl.clone(),
             bucket,
             litestream,
             endpoint,

@@ -118,3 +118,59 @@ Deno.test("cell inspection turns protocol failures into operator guidance", asyn
     error: "connected celld nodes could not restore this replicated snapshot",
   });
 });
+
+Deno.test("active inspection targets its owner and preserves live snapshot provenance", async () => {
+  let body: Record<string, unknown> | null = null;
+  const env = {
+    FLEET_PRESENCE: {
+      idFromName: (name: string) => name,
+      get: () => ({
+        fetch: (_url: string, init?: RequestInit) => {
+          body = JSON.parse(String(init?.body));
+          return Promise.resolve(Response.json({
+            ok: true,
+            result: {
+              cell_id: "ChatRoom:one",
+              epoch: 4,
+              source: "active",
+              tables: [],
+              tables_truncated: false,
+              preview: null,
+            },
+          }));
+        },
+      }),
+    },
+  } as unknown as Env;
+  const result = await inspectCell(
+    env,
+    "fleet-one",
+    "ChatRoom:one",
+    null,
+    "node-owner",
+  );
+  assert.equal(result.value?.source, "active");
+  assert.deepEqual(body, {
+    operation: "inspect_cell",
+    cell_id: "ChatRoom:one",
+    table: null,
+    target_node_session_id: "node-owner",
+  });
+});
+
+Deno.test("active inspection explains that its owner needs an update", async () => {
+  const result = await inspectCell(
+    envWithResponse(Response.json(
+      { ok: false, error: "active_node_unavailable" },
+      { status: 503 },
+    )),
+    "fleet-one",
+    "ChatRoom:one",
+    null,
+    "node-owner",
+  );
+  assert.deepEqual(result, {
+    value: null,
+    error: "the owning celld disconnected or must be updated for live SQLite inspection",
+  });
+});

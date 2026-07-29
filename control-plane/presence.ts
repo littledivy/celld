@@ -120,6 +120,7 @@ interface ExplorerRequest {
   cursor?: string | null;
   cell_id?: string;
   table?: string | null;
+  target_node_session_id?: string;
 }
 
 interface ExplorerResponse {
@@ -149,7 +150,8 @@ function validExplorerRequest(request: ExplorerRequest): boolean {
     return (request.cursor === undefined || request.cursor === null ||
       (typeof request.cursor === "string" && request.cursor.length <= 2_048)) &&
       request.cell_id === undefined &&
-      request.table === undefined;
+      request.table === undefined &&
+      request.target_node_session_id === undefined;
   }
   if (request.operation === "inspect_cell") {
     return typeof request.cell_id === "string" &&
@@ -157,6 +159,10 @@ function validExplorerRequest(request: ExplorerRequest): boolean {
       request.cell_id.length <= MAX_ACTIVE_CELL_ID_LENGTH &&
       (request.table === undefined || request.table === null ||
         (typeof request.table === "string" && request.table.length <= 200)) &&
+      (request.target_node_session_id === undefined ||
+        (typeof request.target_node_session_id === "string" &&
+          request.target_node_session_id.length >= 8 &&
+          request.target_node_session_id.length <= 100)) &&
       request.cursor === undefined;
   }
   return false;
@@ -170,6 +176,8 @@ function explorerErrorStatus(error: string | undefined): number {
   if (
     error === "no_connected_node" ||
     error === "no_compatible_node" ||
+    error === "active_node_unavailable" ||
+    error === "active_snapshot_unavailable" ||
     error === "node_transport_unavailable" ||
     error === "inspection_timed_out" ||
     error?.includes("disconnected") ||
@@ -389,6 +397,8 @@ export class FleetPresence {
     if (!validExplorerRequest(body)) {
       return Response.json({ error: "invalid_request" }, { status: 400 });
     }
+    const targetNodeSessionId = body.target_node_session_id;
+    const requiredCapability = targetNodeSessionId ? "sqlite-explorer-v2" : "sqlite-explorer-v1";
     const candidates = this.state.getWebSockets()
       .map((socket) => ({
         socket,
@@ -396,12 +406,16 @@ export class FleetPresence {
       }))
       .filter((candidate): candidate is { socket: WebSocket; node: NodeSession } =>
         candidate.node !== null && candidate.node.serving &&
-        candidate.node.capabilities?.includes("sqlite-explorer-v1") === true
+        candidate.node.capabilities?.includes(requiredCapability) === true &&
+        (!targetNodeSessionId || candidate.node.nodeSessionId === targetNodeSessionId)
       )
       .sort((left, right) => right.node.updatedAt - left.node.updatedAt)
       .slice(0, MAX_EXPLORER_ATTEMPTS);
     if (!candidates.length) {
-      return Response.json({ error: "no_compatible_node" }, { status: 503 });
+      return Response.json(
+        { error: targetNodeSessionId ? "active_node_unavailable" : "no_compatible_node" },
+        { status: 503 },
+      );
     }
     let result: ExplorerResponse = { ok: false, error: "inspection_failed" };
     for (const candidate of candidates) {

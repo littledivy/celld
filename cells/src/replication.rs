@@ -275,6 +275,44 @@ dbs:
             .join("db.sqlite")
     }
 
+    /// Copy one resident database into a private, read-only inspection
+    /// snapshot. SQLite's backup API includes committed WAL state without
+    /// checkpointing or interfering with Litestream's ownership of the WAL.
+    ///
+    /// The caller supplies the epoch from the node's resident-cell inventory.
+    /// A missing source means the cell crossed the hibernation boundary while
+    /// the inspection request was in flight.
+    pub fn snapshot_active(
+        &self,
+        cell: &str,
+        epoch: u64,
+    ) -> anyhow::Result<Option<RestoredSnapshot>> {
+        let source = self.db_path(cell, epoch);
+        if !source
+            .symlink_metadata()
+            .map(|metadata| metadata.file_type().is_file())
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        let directory = std::env::temp_dir().join(format!(
+            "celld-inspect-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>(),
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&directory)?;
+        let path = directory.join("snapshot.sqlite");
+        let snapshot = RestoredSnapshot { epoch, path, directory };
+        sqlite_snapshot(&source, snapshot.path())?;
+        Ok(Some(snapshot))
+    }
+
     /// Poll the node-level replicator without blocking. A returned status is
     /// terminal: directory-watch replication is expected to live as long as
     /// celld, so the runtime must stop serving rather than silently extend its

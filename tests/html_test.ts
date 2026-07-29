@@ -349,6 +349,7 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
       inspection: {
         cellId: "room:archived",
         epoch: 9,
+        source: "replicated",
         tables: [{
           name: "messages",
           kind: "table",

@@ -435,6 +435,86 @@ Deno.test("explorer retries a different compatible node after restore failure", 
   assert.equal(payload.ok, true);
 });
 
+Deno.test("active cell inspection is sent only to its v2 owner", async () => {
+  const other = new FakeSocket(node({
+    nodeSessionId: "node-other",
+    capabilities: ["sqlite-explorer-v1", "sqlite-explorer-v2"],
+    updatedAt: 20,
+  }));
+  const owner = new FakeSocket(node({
+    nodeSessionId: "node-owner",
+    capabilities: ["sqlite-explorer-v1", "sqlite-explorer-v2"],
+    updatedAt: 10,
+  }));
+  const presence = new FleetPresence(
+    {
+      getWebSockets: () => [
+        other as unknown as WebSocket,
+        owner as unknown as WebSocket,
+      ],
+    } as unknown as DurableObjectState,
+    { DB: new FakeDb() as unknown as D1Database } as Env,
+  );
+  const responsePromise = presence.fetch(
+    new Request("https://presence.internal/explorer", {
+      method: "POST",
+      body: JSON.stringify({
+        operation: "inspect_cell",
+        cell_id: "ChatRoom:one",
+        target_node_session_id: "node-owner",
+      }),
+    }),
+  );
+  let request: Record<string, unknown> | undefined;
+  for (let attempt = 0; attempt < 10 && !request; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    request = owner.sent
+      .map((message) => JSON.parse(message))
+      .find((message) => message.type === "explorer_request");
+  }
+  assert.ok(request);
+  assert.equal(request.target_node_session_id, "node-owner");
+  assert.equal(other.sent.length, 0);
+  await presence.webSocketMessage(
+    owner as unknown as WebSocket,
+    JSON.stringify({
+      type: "explorer_response",
+      request_id: request.request_id,
+      ok: true,
+      result: {
+        cell_id: "ChatRoom:one",
+        epoch: 2,
+        source: "active",
+        tables: [],
+        tables_truncated: false,
+        preview: null,
+      },
+    }),
+  );
+  assert.equal((await responsePromise).status, 200);
+});
+
+Deno.test("active cell inspection requires its owner to support v2", async () => {
+  const owner = new FakeSocket(node({ nodeSessionId: "node-owner" }));
+  const presence = new FleetPresence(
+    { getWebSockets: () => [owner as unknown as WebSocket] } as unknown as DurableObjectState,
+    { DB: new FakeDb() as unknown as D1Database } as Env,
+  );
+  const response = await presence.fetch(
+    new Request("https://presence.internal/explorer", {
+      method: "POST",
+      body: JSON.stringify({
+        operation: "inspect_cell",
+        cell_id: "ChatRoom:one",
+        target_node_session_id: "node-owner",
+      }),
+    }),
+  );
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { error: "active_node_unavailable" });
+  assert.equal(owner.sent.length, 0);
+});
+
 Deno.test("explorer requires a connected serving node", async () => {
   const presence = new FleetPresence(
     { getWebSockets: () => [] } as unknown as DurableObjectState,

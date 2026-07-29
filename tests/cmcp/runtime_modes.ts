@@ -4152,7 +4152,7 @@ async function sqliteExplorerReadsHibernatedReplica(): Promise<void> {
     ) {
       assert.match(
         request.headers.get("X-Cells-Capabilities") ?? "",
-        /sqlite-explorer-v1/,
+        /sqlite-explorer-v2/,
       );
       const { socket, response } = Deno.upgradeWebSocket(request);
       socket.onopen = () => presenceSocket = socket;
@@ -4240,6 +4240,27 @@ async function sqliteExplorerReadsHibernatedReplica(): Promise<void> {
       presenceMessages.some((message) => message.owned_cells === 1),
       "the fixture cell must first become resident",
     );
+    const residentPresence = presenceMessages.findLast((message) =>
+      message.owned_cells === 1 && Array.isArray(message.cells)
+    );
+    const residentCell = (residentPresence?.cells as Array<{ id: string }> | undefined)?.[0]?.id;
+    assert.match(residentCell ?? "", /^TestObject:[0-9a-f]{64}$/);
+    const explorerSocket = presenceSocket as WebSocket | null;
+    assert.ok(explorerSocket, "celld must keep its outbound control socket connected");
+    explorerSocket.send(JSON.stringify({
+      type: "explorer_request",
+      request_id: "inspect-active",
+      operation: "inspect_cell",
+      cell_id: residentCell,
+      table: "notes",
+    }));
+    const activeInspection = await responseFor("inspect-active");
+    assert.equal(activeInspection.ok, true, JSON.stringify(activeInspection));
+    assert.equal(
+      (activeInspection.result as { source?: string }).source,
+      "active",
+      "resident cells must be inspected from an owning-node snapshot",
+    );
     const residentMessage = presenceMessages.findLastIndex((message) => message.owned_cells === 1);
     const hibernationDeadline = Date.now() + 15_000;
     while (
@@ -4252,8 +4273,6 @@ async function sqliteExplorerReadsHibernatedReplica(): Promise<void> {
       presenceMessages.slice(residentMessage + 1).some((message) => message.owned_cells === 0),
       "the fixture cell must hibernate before inspection",
     );
-    const explorerSocket = presenceSocket as WebSocket | null;
-    assert.ok(explorerSocket, "celld must keep its outbound control socket connected");
     const writesBeforeInspection = bucket.requests.filter((request) =>
       request.method === "PUT" && request.pathname.includes("/cells/")
     ).length;
@@ -4280,6 +4299,7 @@ async function sqliteExplorerReadsHibernatedReplica(): Promise<void> {
     assert.equal(inspected.ok, true, JSON.stringify(inspected));
     const result = inspected.result as {
       epoch: number;
+      source: string;
       tables: Array<{ name: string; sql: string }>;
       preview: {
         table: string;
@@ -4288,6 +4308,7 @@ async function sqliteExplorerReadsHibernatedReplica(): Promise<void> {
       };
     };
     assert.equal(result.epoch, 1);
+    assert.equal(result.source, "replicated");
     assert.match(
       result.tables.find((table) =>
         table.name === "notes"

@@ -149,12 +149,23 @@ async function route(request: Request, env: Env): Promise<Response> {
       const selectedTable = selectedCell
         ? boundedQueryValue(url.searchParams.get("table"), 200)
         : null;
+      const selectedOwner = selectedCell
+        ? fleet.nodes
+          .filter((node) => node.cells?.some((cell) => cell.id === selectedCell))
+          .sort((left, right) => right.updatedAt - left.updatedAt)[0] ?? null
+        : null;
       const [pageResult, inspectionResult] = await Promise.all([
         !nodeFilter && !selectedCell
           ? durableCellPage(env, fleet.id, cursor)
           : Promise.resolve({ value: null, error: null }),
         selectedCell
-          ? inspectCell(env, fleet.id, selectedCell, selectedTable)
+          ? inspectCell(
+            env,
+            fleet.id,
+            selectedCell,
+            selectedTable,
+            selectedOwner?.nodeSessionId ?? null,
+          )
           : Promise.resolve({ value: null, error: null }),
       ]);
       if (pageResult.value) {

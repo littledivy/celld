@@ -35,6 +35,7 @@ export interface CellTablePreview {
 export interface CellInspection {
   cellId: string;
   epoch: number;
+  source: "active" | "replicated";
   tables: CellTable[];
   tablesTruncated: boolean;
   preview: CellTablePreview | null;
@@ -77,11 +78,13 @@ export async function inspectCell(
   fleetId: string,
   cellId: string,
   table: string | null,
+  targetNodeSessionId: string | null = null,
 ): Promise<ExplorerResult<CellInspection>> {
   const response = await explorerRequest(env, fleetId, {
     operation: "inspect_cell",
     cell_id: cellId,
     table,
+    ...(targetNodeSessionId ? { target_node_session_id: targetNodeSessionId } : {}),
   });
   if (!response.ok) return { value: null, error: response.error };
   const result = response.result as Record<string, unknown> | null;
@@ -91,6 +94,8 @@ export async function inspectCell(
     typeof result.epoch !== "number" ||
     !Number.isSafeInteger(result.epoch) ||
     result.epoch < 1 ||
+    (result.source !== undefined && result.source !== "active" &&
+      result.source !== "replicated") ||
     !Array.isArray(result.tables)
   ) {
     return { value: null, error: "invalid node inspection response" };
@@ -109,6 +114,7 @@ export async function inspectCell(
     value: {
       cellId,
       epoch: result.epoch,
+      source: result.source === "active" ? "active" : "replicated",
       tables,
       tablesTruncated: result.tables_truncated === true,
       preview,
@@ -154,6 +160,10 @@ function explorerErrorMessage(error: string): string {
       return "upgrade a connected celld to use SQLite inspection";
     case "snapshot_not_found":
       return "no completed bucket replica exists for this cell";
+    case "active_node_unavailable":
+      return "the owning celld disconnected or must be updated for live SQLite inspection";
+    case "active_snapshot_unavailable":
+      return "the cell changed residency while inspection was starting; return to All cells and retry";
     case "inspection_failed":
       return "connected celld nodes could not restore this replicated snapshot";
     case "table_not_found":

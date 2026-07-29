@@ -521,8 +521,13 @@ function cellsView(
           escapeHtml(explorer.inspectionError)
         }</div>`
         : inspection
-        ? `<p class="hint">Read-only replicated snapshot · epoch ${inspection.epoch}. It may trail
-            current writes by the fleet's replication window and does not wake application code.</p>
+        ? `<p class="hint">${
+          inspection.source === "active"
+            ? `Read-only snapshot from the owning node · epoch ${inspection.epoch}. It includes
+              committed writes captured without pausing application code.`
+            : `Read-only replicated snapshot · epoch ${inspection.epoch}. It may trail current
+              writes by the fleet's replication window and does not wake application code.`
+        }</p>
            <h3>Schema</h3>
            ${
           tableLinks
