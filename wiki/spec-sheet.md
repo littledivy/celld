@@ -58,7 +58,8 @@ monetize the ~1,620 the slope extrapolates to.
 
 Of that 3.7 MB, **only 1.19 MB is the isolate** — isolate-per-cell is the
 cheapest part of a cell, not the reason it costs what it does
-(REMEASURE-2026-07-29 §2).
+(REMEASURE-2026-07-29 §2). What the rest is, and how little any of it can be
+recovered, is [[cell-memory-optimization]].
 
 **History.** v0 predicted resident typ 30 MB (⇒ 200/box) — measured 9× denser;
 the 30 MB figure survives only as "a cell holding ~27 MB of app data".

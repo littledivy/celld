@@ -103,6 +103,9 @@ historical records, never edited — with their executable harnesses in
   got real Cloudflare Agents and the full Dactyl Worker running.
 - [http-performance](http-performance.md) — **the durable request-path perf
   reference**: measured levers, five-number methodology, current numbers.
+- [cell-memory-optimization](cell-memory-optimization.md) — what the 3.7 MB
+  is made of; snapshots and V8 flags rejected, deferral proven; read the
+  ceiling section before starting any of it.
 - [alarms](alarms.md) — wake-on-alarm for hibernated cells: DO contract,
   the shipped three-tier design, economics, verification.
 - [object-storage-cas](object-storage-cas.md) — CAS support matrix;

@@ -5477,3 +5477,19 @@
   Still unmeasured: which of the eight a real bundle touches at module scope,
   which needs the conversion in celld and the density harness re-run against a
   real worker rather than a trivial fixture.
+- 2026-07-29 (Cell-memory optimization parked in one page) The question that
+  started this — is 4 MB per trivial resident cell real, given an isolate per
+  cell — is answered and closed: yes, 3.7 settled and 4.2 at a replication
+  peak. Everything explored afterwards is optimization with a known-modest
+  ceiling, so it is parked in [[cell-memory-optimization]] rather than left as
+  loose log entries: the five-row breakdown (two rows of which are still
+  guesses worth a third of the cell), snapshots and V8 flags tried and
+  rejected, deferral proven at 96% with the two ways a conversion can go wrong,
+  and — the part written to be read first — the ceiling. A realistic outcome of
+  the whole programme is ~15% and the 4 MB nameplate does not move, because a
+  replication peak still lands at 3.55 after the prelude work. The page names
+  litestream (1.06 MB settled, 1.49 at peak, 29% of the cell, larger than the
+  prelude and harness combined and completely unattacked) and the CPU cost of
+  1,000 threads per node as the targets that would matter more, and closes on
+  the original framing that still holds: density is bounded by application
+  state, not runtime overhead. Nothing in it is scheduled.
