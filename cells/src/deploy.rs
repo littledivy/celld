@@ -37,8 +37,10 @@ pub struct Options {
 pub fn print_help() {
     println!(
         "celld deploy — build a Worker with esbuild and write it to the fleet bucket\n\n\
-USAGE:\n  celld deploy [OPTIONS]\n\n\
-OPTIONS:\n  --config PATH          Wrangler config (default: ./wrangler.jsonc, ./wrangler.json)\n  --bucket s3://NAME     Fleet bucket; defaults to the local enrollment\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region\n  --dry-run              Bundle and print the version without writing\n  -h, --help             Show this help\n\n\
+USAGE:\n  celld deploy [PROJECT] [OPTIONS]\n\n\
+PROJECT is a directory or a Wrangler config; it defaults to the working\n\
+directory, where celld looks for wrangler.jsonc or wrangler.json.\n\n\
+OPTIONS:\n  --config PATH          Same as passing PROJECT positionally\n  --bucket s3://NAME     Fleet bucket; defaults to the local enrollment\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region\n  --dry-run              Bundle and print the version without writing\n  -h, --help             Show this help\n\n\
 Requires `esbuild` on PATH. Assets, routes, and vars are not supported here;\n\
 deploy those with Wrangler. Nodes load a deployment at startup, so an existing\n\
 node keeps serving the old version until it restarts."
@@ -74,7 +76,11 @@ pub fn options_from_arguments(
             "--region" => {
                 options.region = Some(arguments.next().context("--region requires a value")?);
             }
-            other => bail!("unknown argument for `celld deploy`: {other}"),
+            other if other.starts_with('-') => {
+                bail!("unknown argument for `celld deploy`: {other}")
+            }
+            other if options.config.is_none() => options.config = Some(PathBuf::from(other)),
+            other => bail!("`celld deploy` takes one project path, and already has one: {other}"),
         }
     }
     Ok(Some(options))
@@ -83,7 +89,10 @@ pub fn options_from_arguments(
 /// What a config resolves to once the allowlist has been applied.
 struct Project {
     script_name: String,
-    entry: PathBuf,
+    /// Entry relative to the project root. esbuild stamps this path into the
+    /// bundle, so it must not depend on the working directory celld was
+    /// invoked from — identical source would otherwise hash two ways.
+    entry: String,
     metadata: Value,
     do_classes: Vec<String>,
     sqlite_classes: Vec<String>,
@@ -102,10 +111,11 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
     let config_path = resolve_config(options.config.clone())?;
     let root = config_path
         .parent()
+        .filter(|path| !path.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let project = read_project(&config_path, &root)?;
-    let bundle = run_esbuild(&project.entry)?;
+    let bundle = run_esbuild(&root, &project.entry)?;
 
     // esbuild emits one module, so the graph is always a single entry.
     let module_name = "index.js".to_string();
@@ -214,23 +224,25 @@ async fn put(client: &Client, bucket: &str, key: &str, body: Vec<u8>) -> anyhow:
     Ok(())
 }
 
-fn resolve_config(explicit: Option<PathBuf>) -> anyhow::Result<PathBuf> {
-    if let Some(path) = explicit {
-        if !path.exists() {
-            bail!("no Wrangler config at {}", path.display());
-        }
-        return Ok(path);
-    }
+/// A path may name the config itself or the directory holding it; with no
+/// path at all, the working directory.
+fn resolve_config(given: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    let directory = match given {
+        Some(path) if path.is_dir() => path,
+        Some(path) if path.exists() => return Ok(path),
+        Some(path) => bail!("no Wrangler config or project directory at {}", path.display()),
+        None => PathBuf::from("."),
+    };
     for candidate in ["wrangler.jsonc", "wrangler.json"] {
-        let path = PathBuf::from(candidate);
+        let path = directory.join(candidate);
         if path.exists() {
             return Ok(path);
         }
     }
-    if PathBuf::from("wrangler.toml").exists() {
+    if directory.join("wrangler.toml").exists() {
         bail!("wrangler.toml is not supported; convert it to wrangler.jsonc");
     }
-    bail!("no wrangler.jsonc or wrangler.json in the current directory")
+    bail!("no wrangler.jsonc or wrangler.json in {}", directory.display())
 }
 
 fn read_project(path: &Path, root: &Path) -> anyhow::Result<Project> {
@@ -263,10 +275,10 @@ fn read_project(path: &Path, root: &Path) -> anyhow::Result<Project> {
     let main = object
         .get("main")
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("config has no `main`"))?;
-    let entry = root.join(main);
-    if !entry.exists() {
-        bail!("entry point {} does not exist", entry.display());
+        .ok_or_else(|| anyhow!("config has no `main`"))?
+        .trim_start_matches("./");
+    if !root.join(main).exists() {
+        bail!("entry point {} does not exist", root.join(main).display());
     }
 
     let sqlite_classes = object
@@ -329,19 +341,20 @@ fn read_project(path: &Path, root: &Path) -> anyhow::Result<Project> {
 
     Ok(Project {
         script_name,
-        entry,
+        entry: main.to_string(),
         metadata: Value::Object(metadata),
         do_classes,
         sqlite_classes,
     })
 }
 
-fn run_esbuild(entry: &Path) -> anyhow::Result<Vec<u8>> {
+fn run_esbuild(root: &Path, entry: &str) -> anyhow::Result<Vec<u8>> {
     // node: builtins stay external. Wrangler polyfills them with unenv; celld
     // implements the workerd `nodejs_compat` subset itself, so the runtime
     // provides them.
     let binary = std::env::var("CELLS_ESBUILD").unwrap_or_else(|_| "esbuild".to_string());
     let output = Command::new(&binary)
+        .current_dir(root)
         .arg(entry)
         .arg("--bundle")
         .arg("--format=esm")

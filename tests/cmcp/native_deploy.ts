@@ -249,6 +249,26 @@ const again = await deploy(project, esbuild, s3.origin());
 assert.equal(again.code, 0, again.output);
 assert.match(again.output, new RegExp(`version ${version}`));
 
+// ...and identity must not depend on how the project was named. esbuild
+// stamps the entry path into the bundle, so invoking from elsewhere with a
+// path argument once produced a different version for identical source.
+for (
+  const [label, cwd, argument] of [
+    ["path argument", workspace, project],
+    ["trailing slash", workspace, `${project}/`],
+    ["config file", workspace, `${project}/wrangler.jsonc`],
+    ["parent directory", `${project}/src`, project],
+  ] as const
+) {
+  const elsewhere = await deploy(cwd, esbuild, s3.origin(), ["--dry-run", argument]);
+  assert.equal(elsewhere.code, 0, `${label}:\n${elsewhere.output}`);
+  assert.match(
+    elsewhere.output,
+    new RegExp(`version ${version}`),
+    `${label} produced a different version for identical source`,
+  );
+}
+
 await Deno.writeTextFile(
   `${project}/src/counter.ts`,
   (await Deno.readTextFile(`${project}/src/counter.ts`)).replace("count:", "total:"),
