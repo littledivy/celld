@@ -72,6 +72,13 @@ different ownership. No shared fate.
 
 ### 2. Ephemeral preview / PR environments
 
+**2026-07-28 update:** the concrete managed ingress and GitHub lifecycle is
+now specified in
+[[designs/github-pr-previews]]. That design preserves the newer
+one-current-application-per-fleet rule by supervising one isolated `celld`
+child per preview; the prefix-only sketch below is historical and is not a
+sufficient credential or process isolation boundary.
+
 An environment is cheap — it is a prefix, not infrastructure. A per-branch
 environment (`agent-pr-1234`) gets its own cell namespace on demand and is torn
 down by **deleting the prefix** (`cells/pr-1234/**`, `deploy/agent/pr-1234/**`).
@@ -132,5 +139,4 @@ The wrangler environment model (well-established; the specific CF-API
 transmission unverified — reference doc not archived). Cross-referenced to
 [[worker-do-dispatch]], [[deployments]], `p0/P0H-DEPLOY.md`, [[product-shape]],
 [[scope-beyond-do]]. Design is inference; not yet built.
-
 

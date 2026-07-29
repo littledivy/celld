@@ -158,6 +158,9 @@ historical records, never edited — with their executable harnesses in
   for Wrangler `assets.directory`: versioned content-addressed blobs, lazy
   per-node caching, CMCP upload sessions, and the same standalone bucket
   format.
+- [designs/github-pr-previews](designs/github-pr-previews.md) — proposed
+  GitHub App and wildcard preview ingress: one isolated Cells environment per
+  PR, reached through an outbound tunnel to a self-hosted preview runner.
 - [designs/sqlite-explorer](designs/sqlite-explorer.md) — read-only durable
   cell inventory, schema inspection, and bounded table previews from bucket
   replicas without waking application code.
