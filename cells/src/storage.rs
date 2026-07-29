@@ -1384,6 +1384,9 @@ pub fn sql_statement_cache_stats(scope: &str) -> (usize, usize, usize) {
     })
 }
 
+// Single-key helpers used only by the conformance corpus; the runtime goes
+// through the batched forms.
+#[cfg(test)]
 pub fn get(scope: &str, key: &str) -> Option<String> {
     with(scope, |c| {
         c.query_row(
@@ -1448,6 +1451,7 @@ pub fn get_many_stored(
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
+#[cfg(test)]
 pub fn put(scope: &str, key: &str, val: &str) {
     with(scope, |c| {
         c.execute(

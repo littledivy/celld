@@ -1304,12 +1304,6 @@ impl WorkerConfig {
         self.asset_binding = binding;
         self
     }
-
-    pub fn script_name(&self) -> &str { &self.script_name }
-
-    pub fn services(&self) -> &[(String, String, Option<String>)] {
-        &self.services
-    }
 }
 
 pub struct Worker {
@@ -1466,6 +1460,10 @@ impl Worker {
     /// Compile the worker module, wire the DO harness, and extract the entry
     /// `fetch`. `do_classes` come from the manifest; `bindings` maps a binding
     /// name to a DO class name (from wrangler metadata).
+    ///
+    /// The runtime builds a `WorkerConfig` directly; this flat-argument form
+    /// exists for the conformance corpus.
+    #[cfg(test)]
     pub fn load(src: &str, script_name: &str, do_classes: &[String],
                 bindings: &[(String, String)],
                 r2_bindings: &[String], ai_binding: Option<&str>,
@@ -1795,6 +1793,7 @@ impl Worker {
     }
 
     /// JSON-flavored `dispatch_rpc_data`, the test harness's entry point.
+    #[cfg(test)]
     pub fn dispatch_rpc(&mut self, scope: &str, method: &str, args: &str,
                         rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<String> {
         let args = RpcData::Json(args.into());

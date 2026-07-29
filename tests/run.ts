@@ -44,13 +44,11 @@ async function conformance() {
       "--features",
       "conformance-tests",
       "--locked",
+      // No -A: the crate is clippy-clean. The argument-count ceiling lives in
+      // cells/clippy.toml so a local run and this gate agree.
       "--",
       "-D",
       "warnings",
-      "-A",
-      "dead-code",
-      "-A",
-      "clippy::too_many_arguments",
     ],
     { cwd: cellsRepo, env: privateTestEnv },
   );
