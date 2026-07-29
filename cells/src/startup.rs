@@ -302,14 +302,21 @@ pub fn raise_file_limit() {
         return;
     }
     if limit.rlim_cur < limit.rlim_max {
-        limit.rlim_cur = limit.rlim_max;
-        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+        let raised = libc::rlimit { rlim_cur: limit.rlim_max, ..limit };
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) };
+        // Re-read rather than assume the raise took: macOS reports an
+        // unlimited hard limit, refuses it as a soft limit, and caps the
+        // process at kern.maxfilesperproc. Trusting the requested value there
+        // silences this warning in exactly the case it exists to report.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+            return;
+        }
     }
-    let cells = limit.rlim_cur as u64 / FDS_PER_CELL;
+    let cells = limit.rlim_cur / FDS_PER_CELL;
     if cells < MIN_RESIDENT_CELLS {
         warn!(
             event = "file_limit_bounds_residency",
-            open_files = limit.rlim_cur as u64,
+            open_files = limit.rlim_cur,
             resident_cells = cells,
             "the open-file limit caps this node near {cells} resident cells; \
              raise it (ulimit -n {}, or LimitNOFILE= in the unit file)",
