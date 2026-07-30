@@ -6070,3 +6070,16 @@
   trace checksums or aggregate manifest hashes before touching the fleet; the
   workload manifest is explicitly the chat run's preregistration, distinct
   from the fleet/density `preregister.json`.
+- 2026-07-30 (The paid-run shape now matches the committed release criterion)
+  A pre-provision audit caught two gaps before they could invalidate the
+  expensive evidence. The DigitalOcean configuration had ten total nodes,
+  although takeover and shedding require ten loaded nodes plus a spare; it now
+  provisions eleven and quotes the ten-loaded-node website denominator
+  separately from total experiment exposure. The chatroom also lacked the
+  roadmap's controlled application heap. Every room now initializes and
+  retains exactly 102,400 bytes, exposes the count through `/verify`, records
+  it in the immutable trace and aggregate summary, and fails verification on a
+  mismatch. A focused Deno test proves the allocation is initialized and
+  retained. The earlier 1,000/1,250-room results remain valid for replication
+  and routing findings but do not substantiate the final heap-inclusive
+  capacity claim.

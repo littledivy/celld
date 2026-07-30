@@ -276,12 +276,14 @@ These are lab observations, not yet the website cost denominator.
   five guests and cannot validate either 10,000 resident cells or the website's
   per-machine cost model.
 - The harness now supports that run directly: `LAB_PROVIDER=digitalocean`,
-  ten loaded `s-4vcpu-8gb` nodes, provider inventory captured with every
-  snapshot, and guarded tag-scoped destruction. `provider-check` reads the
-  current SKU price from the DigitalOcean API and validates the region and SSH
-  key before provisioning; the derived per-node/hourly/monthly denominator is
-  bound into later evidence as `provider-quote.json`. The remaining manual
-  prerequisite is a scoped DigitalOcean token in ignored lab state.
+  ten loaded `s-4vcpu-8gb` nodes plus an eleventh failure-test spare, provider
+  inventory captured with every snapshot, and guarded tag-scoped destruction.
+  `provider-check` reads the current SKU price from the DigitalOcean API and
+  validates the region and SSH key before provisioning. It records the
+  ten-loaded-node hourly/monthly website denominator separately from the
+  eleven-node experiment exposure; both are bound into later evidence as
+  `provider-quote.json`. The remaining manual prerequisite is a scoped
+  DigitalOcean token in ignored lab state.
 - The driver side is also bounded before the paid run. `run-chat.ts` generates
   one trace, starts eight local Deno shards at a shared future timestamp,
   treats more than one second of start skew as an error, assigns one durable
@@ -292,7 +294,10 @@ These are lab observations, not yet the website cost denominator.
   and 0.25 messages per room-second for five minutes, with the existing churn,
   idempotency, idle, slow-reader, and alarm stimulus. The staircase is
   1,000→2,500→5,000→7,500→10,000 fresh rooms at fixed per-room rate and
-  1,250/1,000 high/low watermarks.
+  1,250/1,000 high/low watermarks. Each room now allocates, initializes, and
+  retains the preregistered 100 KiB application heap for its full resident
+  lifetime. The trace records 102,400 bytes, the room verification endpoint
+  reports it, and the independent verifier rejects any mismatch.
 - The controller's real positive-path check used two synchronized shards
   against all five standalone exe.dev nodes. It opened 40 WebSockets for 20
   uniquely prefixed rooms, transported 44 client message IDs, verified 45
@@ -359,4 +364,6 @@ These are lab observations, not yet the website cost denominator.
   manual manifest join. The collector also verifies the terminal trace
   checksum and the controller's manifest SHA-256 before binding a result,
   preventing an unrelated trace and result stream from being packaged
-  together.
+  together. This exploratory run predates the explicit 100 KiB retained-heap
+  fixture, so it proves the replication fix and pooled attach boundary but is
+  not evidence for the final heap-inclusive capacity claim.
