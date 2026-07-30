@@ -244,7 +244,7 @@ fn parse_action(
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--control-plane" => select_control_plane(&mut control_plane_override, true)?,
-            "--no-control-plane" | "--no-control-pane" => {
+            "--no-control-plane" => {
                 select_control_plane(&mut control_plane_override, false)?
             }
             "--bucket" => {
