@@ -1,4 +1,4 @@
-[![Private release gate](https://github.com/denoland/celld.dev/actions/workflows/release-edge.yml/badge.svg)](https://github.com/denoland/celld.dev/actions/workflows/release-edge.yml)
+[![Full private tests](https://github.com/denoland/celld.dev/actions/workflows/full-tests.yml/badge.svg)](https://github.com/denoland/celld.dev/actions/workflows/full-tests.yml)
 
 # Cells
 

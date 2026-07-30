@@ -24,6 +24,18 @@ reliable (single-tenant blast radius, legible failure) and ~an order of
 magnitude cheaper for resident fleets. The moat is the private verification
 corpus in `tests/`, not the engine code.
 
+**Status (2026-07-30).** `denoland/celld` is **public** but unannounced —
+discovery starts with the announcement, nothing before it. Distribution is
+attested GitHub Releases built by the public repo's own single `Release`
+workflow (candidate ref → draft → verified promote → publish → container
+phase); the R2 channel pipeline is retired. Release assets are exactly the
+three `celld` binaries; Litestream and esbuild are ordinary external PATH
+dependencies. Peer protocol is 2 (WebSocket acceptance travels in-band, so
+proxied peer links work); DO writes run ~4.6–7.4x faster after dropping
+SQLite's silent per-commit fsync (see [[exe-dev-cluster-dx]]). Remaining
+before the announcement: enable release immutability after the final
+verified cycle, then the end-to-end anonymous checks in [[releases]].
+
 **Reading order for a new agent:**
 
 1. [DESIGN](DESIGN.md) — what and why: architecture, cost thesis, product.
@@ -227,10 +239,10 @@ historical records, never edited — with their executable harnesses in
   recovery handoff.
 - [hosted-coordination](hosted-coordination.md) — the non-authoritative
   presence DO and its outage-independence gates.
-- [releases](releases.md) — the private release gate, four-platform builds,
-  immutable R2 layout, edge/stable channels.
+- [releases](releases.md) — attested GitHub Releases via the candidate-ref
+  flow; leak gates; verified promotion; launch sequence.
 - [installation-and-updates](installation-and-updates.md) — operator-facing
-  install/update; standalone path; promotion runbook.
+  install/update; standalone path.
 
 ## Business
 

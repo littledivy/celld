@@ -87,6 +87,14 @@ runtime dependencies. The immutable release contains:
 - schema-3 `release.json` with byte length, SHA-256, and immutable URL for
   every artifact and document.
 
+**2026-07-30 update:** the R2 pipeline above is retired. GitHub Release
+assets are the three `celld` binaries alone (accepted risk recorded in
+[[releases]]): litestream is no longer distributed, and the notice
+obligation rests on the repository's `LICENSE` with
+`ops/third-party-notices.md` as the private inventory. The lock-graph
+audit method below still applies and should be repeated on dependency
+changes.
+
 The installer verifies the complete selected payload before changing its
 single runtime-pair pointer. The publisher uploads `release.json` last, then
 advances a channel.

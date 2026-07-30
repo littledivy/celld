@@ -636,9 +636,9 @@ single atomic pointer, so an exact previous SHA rolls back celld and
 Litestream together; a guarded uninstaller refuses unrelated entrypoints.
 Schema-3 release manifests and `SHA256SUMS` cover the licenses, lowercase
 documentation, and all eight binaries. The dependency audit is recorded in
-[[release-license-audit]]. This gate remains open until the final tested
-snapshot/tag is exported to `denoland/celld` and its stable bytes are
-rehearsed.
+[[release-license-audit]]. (2026-07-30: this R2 machinery is retired —
+distribution is attested GitHub Releases, see [[releases]]; the paragraphs
+above are historical.)
 
 ## Gate 5: release rehearsal
 

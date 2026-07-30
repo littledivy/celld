@@ -31,27 +31,29 @@ for the current flow is [[github-releases-plan]].
 - Public `main` only ever fast-forwards, to the verified release commit.
   Force-push is break-glass retraction only, and the leak gate — not
   force-push — is the real protection, because GitHub caches unreachable
-  objects. **Pre-launch exception:** until the public launch, refreshes of
+  objects. **Pre-announcement exception:** the repository has been public
+  since 2026-07-30 but is unannounced; until the announcement, refreshes of
   v0.0.1 continue to force-push a single synthetic root commit over `main`
-  (and move the tag), keeping the repository at exactly one commit; the
-  append-only chain begins at launch.
+  (and move the tag), keeping the repository at exactly one commit. The
+  append-only chain and release immutability begin at the announcement.
 - Release identity is the public tag (`v0.0.1`); `celld/Cargo.toml` is the
   version's source of truth. The tag→private-SHA mapping is recorded in
   [[log]] after a successful publication only.
 
 ## Launch sequence
 
-1. Flip repository visibility to public (also makes the GHCR package
-   eligible to be made public; flip that too).
-2. Run one full release cycle at a **new version** — not a v0.0.1
-   republish — so attestations attach and nothing published needs to move.
-3. Enable **release immutability** in the public repo settings. Everything
-   mutable in this flow happens in the draft phase, so immutability is
-   compatible by construction; enabling it before step 2 would block the
-   final tag move. From then on, retraction requires an admin visibly
-   disabling the setting — the audit trail is the point.
-4. Verify end to end: anonymous `curl celld.dev/install.sh | sh`,
-   `gh attestation verify` on a downloaded asset, anonymous `docker pull`.
+1. ~~Flip repository visibility to public; flip the GHCR package too.~~
+   Done 2026-07-30. Attestations attach from the first post-flip cycle.
+2. Final verified release cycle, then verify end to end: anonymous
+   `curl celld.dev/install.sh | sh`, `gh attestation verify` on a
+   downloaded asset, anonymous `docker pull`.
+3. Enable **release immutability** in the public repo settings after the
+   last v0.0.1 refresh. Everything mutable in this flow happens in the
+   draft phase, so immutability is compatible by construction; from then
+   on, published releases and their tags are frozen, later releases bump
+   the version, and retraction requires an admin visibly disabling the
+   setting — the audit trail is the point.
+4. Announce. Discovery starts here, nothing before it.
 
 ## Flow
 

@@ -21,7 +21,9 @@ nothing ran on a pull request at all. CI is now tiered by cost:
   simulator at 1,000 seeds *including the teeth meta-test*. Budget: five
   minutes. Anything slower belongs in the release gate — a slow quick
   tier gets ignored, and an ignored gate is the same as no gate.
-- **Full — `release-edge.yml`, before anything is published.** Everything
+- **Full — `full-tests.yml`, on `main` pushes that touch `celld/`,
+  `tests/`, or the Deno task wiring (docs-only commits skip it; dispatch
+  manually before staging a release).** Everything
   above plus the private conformance corpus, the deep simulation
   (40,000 seeds — the faithful entry model needs ~2,050 steps per seed
   against the old ~850, so this explores about as many total schedules as
@@ -41,11 +43,11 @@ merely a non-zero exit — a compile error must not read as a caught bug.
 
 Public and private CI have deliberately different jobs:
 
-- `celld.dev/.github/workflows/release-edge.yml` polls trusted public `main`.
-  For each new exact SHA it runs the private Workerd-derived conformance corpus
-  and deterministic simulator in this private repository, then builds four
-  native release binaries and publishes them only if every gate succeeds
-  ([[releases]]).
+- `celld.dev/.github/workflows/full-tests.yml` runs the private
+  Workerd-derived conformance corpus, deep simulation, and the alarm e2e on
+  engine-touching `main` pushes. Distribution is separate: the public
+  repository's own `Release` workflow builds, attests, and drafts from the
+  candidate ref ([[releases]]); nothing publishes from private CI.
 
 Both workflows cache Cargo downloads without caching the multi-gigabyte
 `target/` tree. The hidden tests run only after code reaches trusted `main`;
