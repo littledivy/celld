@@ -784,6 +784,91 @@ esac
   }
 });
 
+Deno.test("release lab prepares provisioned nodes concurrently", async () => {
+  const state = await Deno.makeTempDir({ prefix: "celld-parallel-setup-" });
+  const config = `${state}/config.env`;
+  const fleet = fileURLToPath(
+    new URL("./release-lab/fleet.sh", import.meta.url),
+  );
+
+  try {
+    await Deno.writeTextFile(
+      config,
+      [
+        "LAB_PREFIX=celld-lab-parallel",
+        "LAB_BUCKET=fresh-release-bucket",
+        "LAB_R2_ACCOUNT_ID=account",
+        "LAB_PROVIDER=vultr",
+        "LAB_NODE_COUNT=2",
+        "LAB_LOADED_NODE_COUNT=2",
+        "LAB_VM_CPU=4",
+        "LAB_VM_MEMORY=8GB",
+        "LAB_VM_DISK=160GB",
+        "LAB_VM_IMAGE=default",
+        "",
+      ].join("\n"),
+    );
+    await Deno.writeTextFile(
+      `${state}/fleet-vms.json`,
+      JSON.stringify([
+        {
+          provider: "vultr",
+          vm_name: "celld-lab-parallel-n1",
+          vm_id: "instance-1",
+          ipv4: "192.0.2.1",
+        },
+        {
+          provider: "vultr",
+          vm_name: "celld-lab-parallel-n2",
+          vm_id: "instance-2",
+          ipv4: "192.0.2.2",
+        },
+      ]),
+    );
+    await Deno.writeTextFile(
+      `${state}/ssh`,
+      `#!/bin/sh
+case "$*" in
+  *" true") exit 0 ;;
+  *"bash -s")
+    target=$(printf '%s\\n' "$*" | sed -n 's/.*root@\\([^ ]*\\).*/\\1/p')
+    cat > ${JSON.stringify(state)}/setup-"$target".sh
+    touch ${JSON.stringify(state)}/started-"$target"
+    attempts=0
+    while [ "$(find ${JSON.stringify(state)} -name 'started-*' | wc -l | tr -d ' ')" -lt 2 ]; do
+      attempts=$((attempts + 1))
+      [ "$attempts" -lt 100 ] || exit 42
+      sleep 0.01
+    done
+    ;;
+esac
+`,
+    );
+    await Deno.chmod(`${state}/ssh`, 0o700);
+
+    const result = await new Deno.Command(fleet, {
+      args: ["setup"],
+      env: {
+        LAB_STATE_DIR: state,
+        LAB_CONFIG: config,
+        PATH: `${state}:${Deno.env.get("PATH")!}`,
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(result.code, 0, new TextDecoder().decode(result.stderr));
+    const output = new TextDecoder().decode(result.stdout);
+    assert.match(output, /setting up celld-lab-parallel-n1/);
+    assert.match(output, /setting up celld-lab-parallel-n2/);
+    for (const address of ["192.0.2.1", "192.0.2.2"]) {
+      const setup = await Deno.readTextFile(`${state}/setup-${address}.sh`);
+      assert.equal(setup.match(/DPkg::Lock::Timeout=300/g)?.length, 2);
+    }
+  } finally {
+    await Deno.remove(state, { recursive: true });
+  }
+});
+
 Deno.test("release lab upload selects the preregistered gated candidate", async () => {
   const state = await Deno.makeTempDir({ prefix: "celld-gated-upload-" });
   const config = `${state}/config.env`;

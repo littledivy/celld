@@ -1548,13 +1548,12 @@ wait_node_ssh() {
   done
 }
 
-setup_nodes() {
-  local node
-  for node in "${ALL_NODES[@]}"; do
-    echo "setting up $node"
-    wait_node_ssh "$node"
-    ssh "${SSH_OPTS[@]}" "$(target "$node")" \
-      "bash -s" <<'REMOTE'
+setup_node() {
+  local node=$1
+  echo "setting up $node"
+  wait_node_ssh "$node"
+  ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+    "bash -s" <<'REMOTE'
 set -euo pipefail
 sudo apt-get -o DPkg::Lock::Timeout=300 update -qq
 packages=(ca-certificates curl dnsutils iptables jq procps sysstat zstd)
@@ -1575,7 +1574,24 @@ fi
 sudo systemctl enable --now tailscaled
 sudo systemctl enable --now docker
 REMOTE
+}
+
+setup_nodes() {
+  local node pid failed=0
+  local -a pids=()
+  for node in "${ALL_NODES[@]}"; do
+    setup_node "$node" &
+    pids+=("$!")
   done
+  for pid in "${pids[@]}"; do
+    if ! wait "$pid"; then
+      failed=1
+    fi
+  done
+  if ((failed)); then
+    echo "one or more node setups failed" >&2
+    return 1
+  fi
 }
 
 overlay() {

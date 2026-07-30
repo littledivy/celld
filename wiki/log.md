@@ -6682,3 +6682,18 @@
   container phase off the release event. Mapping: public v0.0.1 /
   `3945aa86` <- private `41520fa`. Release assets are now three celld
   binaries plus SHA256SUMS; litestream is nowhere in the distribution.
+- 2026-07-30 (Six-node setup became concurrent) The protected Vultr lab was
+  recreated for the 6,000-cell step with six `vc2-4c-8gb` workload nodes and
+  a separate one-core reaper. Reusing the exact cached `c44b5b0` image avoided
+  a local Rust/container rebuild, but fresh-host setup exposed another
+  iteration cost: Docker and Tailscale package installation walked all six
+  hosts serially. Setup now starts one bounded, idempotent job per provisioned
+  host and aggregates every result before succeeding. A deterministic
+  two-host barrier test fails if the first setup is allowed to finish before
+  the second begins, while retaining the apt-lock assertions from the prior
+  incident. The full release-lab harness and repository check pass.
+
+  The candidate is installed on all six hosts, but the workload remains
+  intentionally stopped until all fresh Tailscale identities are authorized.
+  Public-IP peer traffic is not an acceptable shortcut. The independent
+  reaper is active and the workload lease remains three hours.
