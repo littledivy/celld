@@ -48,8 +48,8 @@ attempt from that user. The result collector preserves those counters.
 
 Requirements on the operator machine:
 
-- authenticated `ssh exe.dev` for the small boundary fleet, or a scoped
-  DigitalOcean token and existing account SSH key for the cost-model fleet;
+- authenticated `ssh exe.dev` for the small boundary fleet, or a scoped DigitalOcean token and
+  existing account SSH key for the cost-model fleet;
 - authenticated `gh`;
 - authenticated Tailscale client with access to the intended tailnet;
 - Deno, `jq`, `curl`, `gzip`, and `shasum`;
@@ -93,11 +93,10 @@ the API token, so both supported minting paths can derive it in memory. Then min
 
 ## Ten-node cost-model fleet
 
-The website prices self-hosting as whole $48/month DigitalOcean Basic nodes with
-4 shared vCPUs, 8 GB RAM, and 1,000 resident cells per node. The final
-10,000-cell experiment therefore uses ten `s-4vcpu-8gb` droplets in one region,
-not the pooled exe.dev account. DigitalOcean reports the current monthly and
-hourly fleet prices from its API before any droplet is created.
+The website prices self-hosting as whole $48/month DigitalOcean Basic nodes with 4 shared vCPUs, 8
+GB RAM, and 1,000 resident cells per node. The final 10,000-cell experiment therefore uses ten
+`s-4vcpu-8gb` droplets in one region, not the pooled exe.dev account. DigitalOcean reports the
+current monthly and hourly fleet prices from its API before any droplet is created.
 
 Set these fields in the ignored `.state/config.env`:
 
@@ -124,21 +123,19 @@ The file contains only:
 DIGITALOCEAN_ACCESS_TOKEN='a token able to read account metadata and manage droplets and tags'
 ```
 
-Validate the account, region, SKU, SSH key, and exact price before the paid
-mutation:
+Validate the account, region, SKU, SSH key, and exact price before the paid mutation:
 
 ```sh
 ./fleet.sh provider-check
 ./fleet.sh provision
 ```
 
-`provider-check` saves the API response-derived price denominator as
-`.state/provider-quote.json`; every later evidence snapshot copies it alongside
-the normalized fleet inventory.
+`provider-check` saves the API response-derived price denominator as `.state/provider-quote.json`;
+every later evidence snapshot copies it alongside the normalized fleet inventory.
 
-Provisioning and destruction are name- and tag-scoped. `destroy` resolves every
-droplet ID from the captured provider inventory, refuses an untagged collision,
-and still requires the exact run prefix as a confirmation argument.
+Provisioning and destruction are name- and tag-scoped. `destroy` resolves every droplet ID from the
+captured provider inventory, refuses an untagged collision, and still requires the exact run prefix
+as a confirmation argument.
 
 ## Provision and authenticate the overlay
 
@@ -171,12 +168,12 @@ release gate:
 
 The script archives an exact commit rather than the dirty worktree, uses the public
 `celld/Dockerfile` to build a `linux/amd64` OCI image with pinned Litestream and esbuild, and reuses
-Docker BuildKit caches without creating a host Cargo target directory. It compresses the image
-once, loads it on every configured node in parallel, and records the image identity under ignored
+Docker BuildKit caches without creating a host Cargo target directory. It compresses the image once,
+loads it on every configured node in parallel, and records the image identity under ignored
 `.state/dev-artifacts/`. `configure` then runs the image under systemd with host networking and
 `/var/lib/celld` mounted from the VM. The build is explicitly ungated: after the focused
-reproduction passes, run the complete release workflow below and reinstall its celld/Litestream
-pair before collecting release evidence or publishing.
+reproduction passes, run the complete release workflow below and reinstall its celld/Litestream pair
+before collecting release evidence or publishing.
 
 Every process start generates its own node-session ID and uses a distinct directory below
 `/var/lib/celld/sessions`. Dead session directories stay mounted for same-host crash recovery, but
@@ -212,14 +209,12 @@ n1 and transfers the density fixture through `git archive` from the exact clean 
 
 ## Pull the gated public container
 
-After the matching source snapshot is exported to `denoland/celld`, its public
-workflow publishes x86-64 and ARM64 images. The workflow updates `latest` and
-the Cargo-version tag, retains `sha-<public-commit>`, and verifies that the
-resulting manifest can be inspected anonymously. Release evidence uses the
-manifest digest, never a mutable tag.
+After the matching source snapshot is exported to `denoland/celld`, its public workflow publishes
+x86-64 and ARM64 images. The workflow updates `latest` and the Cargo-version tag, retains
+`sha-<public-commit>`, and verifies that the resulting manifest can be inspected anonymously.
+Release evidence uses the manifest digest, never a mutable tag.
 
-Resolve the public commit and digest, then bind them to the corresponding
-monorepo candidate:
+Resolve the public commit and digest, then bind them to the corresponding monorepo candidate:
 
 ```sh
 public_sha=$(git ls-remote https://github.com/denoland/celld \
@@ -234,12 +229,11 @@ source_commit=$(git -C ../.. rev-parse HEAD)
   "$source_commit"
 ```
 
-`pull-image` requires a digest-shaped reference, checks the image's public
-revision and Cargo version on every node, extracts the exact celld,
-Litestream, and esbuild binaries, records their hashes, and uploads fixtures
-from the explicitly named monorepo commit. Every node pulls missing registry
-layers in parallel, so a ten-node iteration no longer copies the complete OCI
-archive ten times from the operator machine.
+`pull-image` requires a digest-shaped reference, checks the image's public revision and Cargo
+version on every node, extracts the exact celld, Litestream, and esbuild binaries, records their
+hashes, and uploads fixtures from the explicitly named monorepo commit. Every node pulls missing
+registry layers in parallel, so a ten-node iteration no longer copies the complete OCI archive ten
+times from the operator machine.
 
 ## Configure, deploy, and start
 
@@ -299,8 +293,7 @@ At each healthy step, collect host and fleet state:
 ./fleet.sh collect density-healthy
 ```
 
-For a chat run, bind the exact generated trace and JSONL result into the
-snapshot:
+For a chat run, bind the exact generated trace and JSONL result into the snapshot:
 
 ```sh
 ./fleet.sh collect chat-healthy \
@@ -308,12 +301,11 @@ snapshot:
   .state/results/chat-run.jsonl
 ```
 
-Collection derives the candidate commit and image identity from the installed
-runtime selector rather than the older preregistration. It copies the
-ungated/gated artifact inventory when present, hashes both workload files, and
-records celld RSS, Litestream RSS, whole-container state, the active watch's
-SQLite count, retained local crash-history files, and the exact non-secret
-runtime policy separately.
+Collection derives the candidate commit and image identity from the installed runtime selector
+rather than the older preregistration. It copies the ungated/gated artifact inventory when present,
+hashes both workload files, and records celld RSS, Litestream RSS, whole-container state, the active
+watch's SQLite count, retained local crash-history files, and the exact non-secret runtime policy
+separately.
 
 Raise the target until the first repeatable boundary appears in memory, CPU, threads, descriptors,
 replication health, latency, or errors. A final sacrificial step may fail. Record both the failed
@@ -327,8 +319,8 @@ Pass `--resume-existing` to run the hold phase against the existing namespace st
 after a stopped boundary or while observing pressure-triggered ownership transfer.
 
 To repeat the empty-disk condition after a sacrificial boundary, stop the fleet and preserve every
-node's local state under a unique label before restarting. This moves rather than deletes the
-old directories and refuses to operate while a service is active:
+node's local state under a unique label before restarting. This moves rather than deletes the old
+directories and refuses to operate while a service is active:
 
 ```sh
 ./fleet.sh stop-all
@@ -405,25 +397,22 @@ deno run -A swarm.ts \
   --generate-only
 ```
 
-Remove `--generate-only` with every other argument unchanged to execute that
-exact trace. Direct `swarm.ts` runs default their room prefix from the seed, so
-rerunning the same seed deliberately exercises idempotency against the same
-rooms. Pass an explicit `--run-prefix` for a fresh namespace.
+Remove `--generate-only` with every other argument unchanged to execute that exact trace. Direct
+`swarm.ts` runs default their room prefix from the seed, so rerunning the same seed deliberately
+exercises idempotency against the same rooms. Pass an explicit `--run-prefix` for a fresh namespace.
 
-For a larger swarm, use `run-chat.ts`. It writes one immutable manifest, starts
-all local driver processes against a common future wall-clock instant, fails a
-late shard, assigns exactly one verifier, preserves each shard's stdout,
-stderr, and raw JSONL, and joins every record into one collector-ready
-`results.jsonl`. A nonzero shard, checksum disagreement, driver error, or
-verification error makes the controller nonzero. A controller deadline
-terminates stuck shards and still emits their partial or missing-output
-records; the final command sets the explicit 15-minute bound.
+For a larger swarm, use `run-chat.ts`. It writes one immutable manifest, starts all local driver
+processes against a common future wall-clock instant, fails a late shard, assigns exactly one
+verifier, preserves each shard's stdout, stderr, and raw JSONL, and joins every record into one
+collector-ready `results.jsonl`. A nonzero shard, checksum disagreement, driver error, or
+verification error makes the controller nonzero. A controller deadline terminates stuck shards and
+still emits their partial or missing-output records; the final command sets the explicit 15-minute
+bound.
 
-The controller supplies a unique timestamped `--run-prefix` unless one is
-explicitly provided. The seed can therefore remain fixed to preserve the same
-stimulus distribution without accidentally attaching a new experiment to
-durable rooms retained from an older run. The chosen prefix is part of the
-manifest and aggregate summary.
+The controller supplies a unique timestamped `--run-prefix` unless one is explicitly provided. The
+seed can therefore remain fixed to preserve the same stimulus distribution without accidentally
+attaching a new experiment to durable rooms retained from an older run. The chosen prefix is part of
+the manifest and aggregate summary.
 
 Build ingress arguments from every configured loaded node:
 
@@ -438,10 +427,9 @@ done < <(
 )
 ```
 
-The final workload keeps the shape already proven by the smaller hill-climb
-runs: two clients per SQLite-backed room, 0.25 messages per room-second,
-churn, reconnects, duplicate IDs, idle cohorts, paused readers, and alarms.
-Eight driver processes split the 20,000 WebSockets while the controller
+The final workload keeps the shape already proven by the smaller hill-climb runs: two clients per
+SQLite-backed room, 0.25 messages per room-second, churn, reconnects, duplicate IDs, idle cohorts,
+paused readers, and alarms. Eight driver processes split the 20,000 WebSockets while the controller
 records global connection and scheduling distributions:
 
 ```sh
@@ -473,12 +461,10 @@ deno run -A run-chat.ts \
   --seed 20260730
 ```
 
-Use fresh seeds and the same per-room rate at 1,000, 2,500, 5,000, 7,500,
-and 10,000 rooms. Preserve a bound snapshot after every healthy step and the
-first failed step; do not tune through several variables at once. For ten
-loaded nodes, set resident high/low watermarks to 1,250/1,000 before the
-staircase so the website's 1,000 residents/node target retains 25% admission
-headroom.
+Use fresh seeds and the same per-room rate at 1,000, 2,500, 5,000, 7,500, and 10,000 rooms. Preserve
+a bound snapshot after every healthy step and the first failed step; do not tune through several
+variables at once. For ten loaded nodes, set resident high/low watermarks to 1,250/1,000 before the
+staircase so the website's 1,000 residents/node target retains 25% admission headroom.
 
 ## Evidence and cleanup
 
