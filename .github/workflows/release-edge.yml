@@ -317,7 +317,7 @@ jobs:
       - name: Finalize checksums and manifest
         run: |
           cp celld/LICENSE release-out/LICENSE
-          cp celld/docs/third-party-notices.md release-out/third-party-notices.md
+          cp ops/third-party-notices.md release-out/third-party-notices.md
           cp celld/docs/security.md release-out/security.md
           cp celld/docs/support.md release-out/support.md
           cp celld/docs/limitations.md release-out/limitations.md

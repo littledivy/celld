@@ -16,7 +16,6 @@ not require a control plane or join service.
 - [Support matrix](support.md)
 - [v0.0.1 limitations](limitations.md)
 - [Security policy](security.md)
-- [Third-party notices](third-party-notices.md)
 
 ## Install
 

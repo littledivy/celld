@@ -3,7 +3,9 @@
 **Result, 2026-07-29.** The runtime pair and installer payload have a
 permissive distribution path. The release now ships the Cells MIT license, the
 license copied from the exact pinned Litestream commit, and
-`third-party-notices.md` containing the rusty_v8, V8, and Unicode notices.
+`third-party-notices.md` containing the rusty_v8, V8, and Unicode notices
+(kept privately at `ops/third-party-notices.md`; it ships with binary
+releases but is deliberately absent from the public source repo).
 esbuild is an operator-installed deploy-time dependency and is not in the
 release payload.
 
