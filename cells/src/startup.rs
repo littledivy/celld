@@ -348,7 +348,7 @@ fn select_control_plane(selected: &mut Option<bool>, requested: bool) -> anyhow:
 
 /// Descriptors one resident cell holds: its SQLite database, WAL, and shared-
 /// memory file, plus what replication keeps open for them. Measured at ~7 on
-/// Linux (`tests/p0/perf/density.sh`); budgeted at 8.
+/// Linux; budgeted at 8.
 const FDS_PER_CELL: u64 = 8;
 
 /// Below this the node cannot reach the density the runtime is designed for,
