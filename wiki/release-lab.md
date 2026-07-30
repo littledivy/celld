@@ -224,6 +224,16 @@ The 2026-07-30 pressure runs proved why the loop matters:
   while preserving an operator-provided `GOMEMLIMIT`. The trace checksum is
   `27d1cd2f1254f8d6`; bound snapshot:
   `20260730T090938Z-chat-750x2-gomem512-green`.
+- Exact candidate `24bd3dd` then proved the built-in memory default: the
+  service environment omitted `GOMEMLIMIT`, each Litestream child received
+  `512MiB`, no process OOMed or restarted, and all 750 ledgers verified.
+  Two initial opens through the busiest ingress still crossed ten seconds,
+  however. Raising the stateless pool from 16 to 32 reduced that to one miss
+  but did not remove it; successful attach max reached 9,978 ms. Because the
+  current exe.dev account shares only two vCPUs across all five guests, adding
+  another 40–50 MiB/node of idle isolate memory is not a justified default
+  change. Keep 16, preserve these near-green runs, and evaluate the fixed
+  ten-second cold-activation SLO on dedicated machines.
 
 The earlier 300-to-400 focused green was not release evidence and exposed
 bursty placement: the fifth node admitted the expansion, reached its high

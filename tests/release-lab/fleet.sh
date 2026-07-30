@@ -68,7 +68,7 @@ need_config() {
   : "${LAB_IDLE_EVICT_S:=86400}"
   : "${LAB_TTL_MS:=10000}"
   : "${LAB_WORKERS:=16}"
-  : "${LAB_LITESTREAM_GOMEMLIMIT:=512MiB}"
+  : "${LAB_LITESTREAM_GOMEMLIMIT:=runtime-default}"
   : "${LAB_ESBUILD_VERSION:=0.28.1}"
   LAB_ENDPOINT="https://$LAB_R2_ACCOUNT_ID.r2.cloudflarestorage.com"
   LOADED_NODES=(
@@ -531,9 +531,11 @@ configure() {
         "CELLS_IDLE_EVICT_S=$LAB_IDLE_EVICT_S" \
         "CELLD_WORKERS=$LAB_WORKERS" \
         "CELLS_WORKERS=$LAB_WORKERS" \
-        "GOMEMLIMIT=$LAB_LITESTREAM_GOMEMLIMIT" \
         "RUST_LOG=info" \
         "LITESTREAM_BIN=/usr/local/bin/litestream"
+      if [[ "$LAB_LITESTREAM_GOMEMLIMIT" != runtime-default ]]; then
+        printf '%s\n' "GOMEMLIMIT=$LAB_LITESTREAM_GOMEMLIMIT"
+      fi
       if [[ -n "${LAB_MAX_RESIDENT_CELLS:-}" ]]; then
         printf '%s\n' \
           "CELLD_MAX_RESIDENT_CELLS=$LAB_MAX_RESIDENT_CELLS" \

@@ -5918,3 +5918,17 @@
   `20260730T090938Z-chat-750x2-gomem512-green`. celld now defaults its
   Litestream child to that Go heap limit, honors an operator-provided
   `GOMEMLIMIT`, and the lab records the setting in the evidence manifest.
+- 2026-07-30 (The exact heap-bound candidate isolated the remaining exe.dev
+  latency tail) Candidate `24bd3dd7090da75ef39f6679532483c3a2779528`
+  passed `GOMEMLIMIT=512MiB` to every Litestream child while the container
+  service environment deliberately omitted it, proving the built-in default.
+  It had no OOM or restart and verified all 750 ledgers, but two initial opens
+  through the busiest ingress crossed the fixed ten-second deadline. Raising
+  only the stateless pool from 16 to 32 reduced the miss to one; it did not
+  eliminate it, and successful attach max was already 9,978 ms. The extra
+  isolates cost roughly 40–50 MiB/node at idle. The 32-worker checksum is
+  `63e0752eb6a79192`; snapshot
+  `20260730T092258Z-chat-750x2-workers32-near-green`. The runtime default stays
+  at 16. Dedicated machines, rather than the current account's two shared
+  vCPUs across five guests, are the next valid environment for the
+  cold-activation SLO and 10,000-cell cost proof.
