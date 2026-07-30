@@ -146,6 +146,23 @@ The 2026-07-30 pressure runs proved why the loop matters:
   forever. Automatic enumeration now reports and skips expired sessions while
   continuing to fail malformed or unhealthy live peers. An explicit
   `--peer <expired-session>` still fails, preserving the targeted diagnostic.
+- The corrected `b921fa081d92d74e949ae635a7c641d98bed6f0a` candidate then
+  passed 400 rooms and 800 clients under the same two-minute shape: 7,846
+  transported client IDs, 7,850 durable messages including alarms, 947
+  opens/reconnects, all 400 ledgers independently verified, zero errors, and
+  no process restart or OOM. Connection p50/p95/p99/max was
+  469/3,846/6,006/7,472 ms. The fleet settled at 76/76/76/78/94 resident rooms.
+  A post-run sample put celld at 377–442 MiB RSS and Litestream at
+  220–818 MiB RSS; whole-container memory was 552 MiB–1.11 GiB. The wide
+  Litestream transient remained below the 2 GiB guest limit. Roughly three
+  minutes later it settled to 78–90 MiB and whole-container memory to
+  413–497 MiB while all 400 rooms stayed resident.
+- That green snapshot revealed one more evidence bug: its top-level candidate
+  came from an older preregistration even though installed paths and hashes
+  named `b921fa0`. Collection now derives the candidate from the installed
+  image selector, copies its artifact inventory and exact workload
+  manifest/results, hashes them, and separates active-watch SQLite files from
+  retained crash history.
 
 That is one focused green run, not release evidence. It still exposed bursty
 placement: the fifth node admitted the expansion, reached its high watermark,

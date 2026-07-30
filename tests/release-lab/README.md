@@ -217,6 +217,21 @@ At each healthy step, collect host and fleet state:
 ./fleet.sh collect density-healthy
 ```
 
+For a chat run, bind the exact generated trace and JSONL result into the
+snapshot:
+
+```sh
+./fleet.sh collect chat-healthy \
+  .state/results/chat-run-manifest.json \
+  .state/results/chat-run.jsonl
+```
+
+Collection derives the candidate commit and image identity from the installed
+runtime selector rather than the older preregistration. It copies the
+ungated/gated artifact inventory when present, hashes both workload files, and
+records celld RSS, Litestream RSS, whole-container state, the active watch's
+SQLite count, and retained local crash-history files separately.
+
 Raise the target until the first repeatable boundary appears in memory, CPU, threads, descriptors,
 replication health, latency, or errors. A final sacrificial step may fail. Record both the failed
 step and the last healthy step. Operational capacity is at most 80% of that first repeatable

@@ -5839,3 +5839,23 @@
   protocol incompatibility. Explicitly diagnosing an expired `--peer` remains
   a failure. The private process matrix asserts both paths; Cargo's 58 active
   tests pass.
+- 2026-07-30 (The 400-room chat step is green on isolated sessions) Candidate
+  `b921fa081d92d74e949ae635a7c641d98bed6f0a` ran 400 rooms, 800 clients, 100
+  messages/second, churn, reconnects, duplicates, paused readers, idle rooms,
+  and alarms for two minutes across five standalone nodes. It transported
+  7,846 client IDs, durably verified 7,850 messages across all 400 independent
+  SQLite ledgers, opened/reopened 947 connections, and reported zero errors.
+  Connection p50/p95/p99/max was 469/3,846/6,006/7,472 ms on the shared
+  DERP-relayed exe.dev fleet. Residency was 76/76/76/78/94, with no restart or
+  OOM. Post-run celld RSS was 377–442 MiB/node; Litestream was
+  220–818 MiB/node and whole-container memory 552 MiB–1.11 GiB. The run's
+  checksum is `cbedc8138c2c6bb6`. About three minutes later Litestream settled
+  to 78–90 MiB and whole-container memory to 413–497 MiB while active-watch
+  counts still exactly matched 76/76/76/78/94 residency.
+- 2026-07-30 (Release-lab snapshots bind runtime to workload) The first green
+  snapshot copied `candidate_commit` from the stale density preregistration
+  (`aa075cc`) even though installed paths and hashes identified `b921fa0`.
+  Collection now derives fast-lane identity from the installed image selector,
+  includes the exact artifact inventory, copies and hashes the supplied trace
+  manifest and JSONL results, and reports the active Litestream watch/count
+  separately from all retained local crash-history databases.

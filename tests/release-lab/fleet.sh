@@ -35,7 +35,8 @@ Commands:
   fresh-local-state LABEL      preserve and replace stopped fleet state
   status                       show service and load state on every node
   diagnose                     enumerate and probe the fleet from n1
-  collect [LABEL]              collect a timestamped, non-secret snapshot
+  collect [LABEL] [TRACE RESULTS]
+                               collect a timestamped, non-secret snapshot
   destroy --confirm PREFIX     permanently delete only this tagged fleet
 
 Order: init, provision, setup, overlay, upload, configure, deploy, start-loaded.
@@ -736,17 +737,49 @@ diagnose() {
 
 collect() {
   local label=${1:-snapshot}
-  local stamp out node candidate_commit artifact_inventory
+  local workload_manifest=${2:-}
+  local workload_results=${3:-}
+  local stamp out node candidate_commit artifact_inventory runtime_image candidate_mode
+  local workload_manifest_sha256= workload_results_sha256= workload_trace_checksum=
+  if [[ -n "$workload_manifest" || -n "$workload_results" ]]; then
+    if [[ -z "$workload_manifest" || -z "$workload_results" ]]; then
+      echo "collect requires both TRACE and RESULTS" >&2
+      exit 2
+    fi
+    if [[ ! -f "$workload_manifest" || ! -f "$workload_results" ]]; then
+      echo "collect trace or results file does not exist" >&2
+      exit 2
+    fi
+  fi
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   out="$STATE/results/$stamp-$label"
   candidate_commit=$(jq -er '.candidate_commit' "$STATE/preregister.json")
+  candidate_mode=gated-release
   artifact_inventory="$STATE/artifacts/$candidate_commit/inventory.json"
+  runtime_image=
+  if [[ -f "$STATE/runtime-image.env" ]]; then
+    # shellcheck disable=SC1090
+    source "$STATE/runtime-image.env"
+    runtime_image=${LAB_RUNTIME_IMAGE:-}
+    if [[ "$runtime_image" =~ ^celld-release-lab:([0-9a-f]{40})$ ]]; then
+      candidate_commit=${BASH_REMATCH[1]}
+      candidate_mode=ungated-fast-loop
+      artifact_inventory="$STATE/dev-artifacts/$candidate_commit/inventory.json"
+    fi
+  fi
   mkdir -p "$out"
   cp "$STATE/fleet-vms.json" "$out/exe-vms.json"
   cp "$STATE/overlay.json" "$out/overlay.json"
   cp "$STATE/preregister.json" "$out/preregister.json"
   if [[ -f "$artifact_inventory" ]]; then
     cp "$artifact_inventory" "$out/artifact-inventory.json"
+  fi
+  if [[ -n "$workload_manifest" ]]; then
+    cp "$workload_manifest" "$out/workload-manifest.json"
+    cp "$workload_results" "$out/workload-results.jsonl"
+    workload_manifest_sha256=$(shasum -a 256 "$workload_manifest" | awk '{print $1}')
+    workload_results_sha256=$(shasum -a 256 "$workload_results" | awk '{print $1}')
+    workload_trace_checksum=$(jq -er '.trace_checksum' "$workload_manifest")
   fi
   for node in "${ALL_NODES[@]}"; do
     ssh "${SSH_OPTS[@]}" "$(target "$node")" \
@@ -764,6 +797,8 @@ threads=0
 fds=0
 litestream_rss_kb=0
 local_sqlite_files=0
+active_sqlite_files=0
+active_watch=
 if [[ -n "$pid" && "$pid" != 0 && -r "/proc/$pid/status" ]]; then
   rss_kb=$(awk '/^VmRSS:/{print $2}' "/proc/$pid/status")
   threads=$(awk '/^Threads:/{print $2}' "/proc/$pid/status")
@@ -771,9 +806,23 @@ if [[ -n "$pid" && "$pid" != 0 && -r "/proc/$pid/status" ]]; then
 fi
 container_stats=$(docker stats --no-stream --format '{{json .}}' celld 2>/dev/null || true)
 container_processes=$(docker top celld -eo pid,ppid,rss,comm 2>/dev/null || true)
+litestream_pid=
 if [[ -n "$container_processes" ]]; then
   litestream_rss_kb=$(awk 'NR > 1 && $4 == "litestream" { total += $3 } END { print total + 0 }' \
     <<<"$container_processes")
+  litestream_pid=$(awk 'NR > 1 && $4 == "litestream" { print $1; exit }' \
+    <<<"$container_processes")
+fi
+if [[ -z "$litestream_pid" && "$pid" =~ ^[1-9][0-9]*$ ]]; then
+  litestream_pid=$(pgrep -P "$pid" -x litestream 2>/dev/null | head -1 || true)
+fi
+if [[ "$litestream_pid" =~ ^[1-9][0-9]*$ ]]; then
+  litestream_config=$(sudo sh -c "tr '\\000' '\\n' < /proc/$litestream_pid/cmdline" \
+    2>/dev/null | awk 'previous == "-config" { print; exit } { previous = $0 }')
+  if [[ "$litestream_config" == /*/node.litestream.yml ]]; then
+    active_watch=$(dirname "$litestream_config")
+    active_sqlite_files=$(sudo find "$active_watch" -type f -name db.sqlite 2>/dev/null | wc -l)
+  fi
 fi
 local_sqlite_files=$(sudo find /var/lib/celld -type f -name db.sqlite 2>/dev/null | wc -l)
 installed_celld=$(readlink -f /usr/local/bin/celld 2>/dev/null || true)
@@ -794,6 +843,8 @@ jq -n \
   --argjson threads "$threads" \
   --argjson fds "$fds" \
   --argjson local_sqlite_files "$local_sqlite_files" \
+  --argjson active_sqlite_files "$active_sqlite_files" \
+  --arg active_watch "$active_watch" \
   --arg container_stats "$container_stats" \
   --arg container_processes "$container_processes" \
   --arg load "$(cut -d' ' -f1-3 /proc/loadavg)" \
@@ -817,6 +868,7 @@ jq -n \
     litestream:{rss_kb:$litestream_rss_kb},
     container:{stats:$container_stats,processes:$container_processes},
     local_sqlite_files:$local_sqlite_files,
+    active_watch:{path:$active_watch,sqlite_files:$active_sqlite_files},
     runtime:{
       candidate_commit:$candidate_commit,
       celld_sha256:$celld_sha256,
@@ -841,14 +893,26 @@ REMOTE
   jq -n \
     --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --arg candidate_commit "$candidate_commit" \
+    --arg candidate_mode "$candidate_mode" \
+    --arg runtime_image "$runtime_image" \
     --arg bucket "$LAB_BUCKET" \
     --arg endpoint "$LAB_ENDPOINT" \
     --arg snapshot_label "$label" \
+    --arg workload_manifest_sha256 "$workload_manifest_sha256" \
+    --arg workload_results_sha256 "$workload_results_sha256" \
+    --arg workload_trace_checksum "$workload_trace_checksum" \
     '{
       schema:1,
       captured_at:$captured_at,
       label:$snapshot_label,
       candidate_commit:$candidate_commit,
+      candidate_mode:$candidate_mode,
+      runtime_image:$runtime_image,
+      workload:{
+        manifest_sha256:$workload_manifest_sha256,
+        results_sha256:$workload_results_sha256,
+        trace_checksum:$workload_trace_checksum
+      },
       storage:{bucket:$bucket,endpoint:$endpoint}
     }' >"$out/manifest.json"
   echo "$out"
