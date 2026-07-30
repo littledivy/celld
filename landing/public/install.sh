@@ -69,7 +69,10 @@ curl --proto '=https' --tlsv1.2 -fsSL \
 download_and_verify() {
   release_name=$1
   destination=$2
-  archive="$temporary_dir/$release_name"
+  # Keep the download path distinct from its final staged path. GNU mv rejects
+  # moving a file onto itself, which applies to top-level release documents
+  # such as LICENSE when the two paths would otherwise be identical.
+  archive="$temporary_dir/.download-$release_name"
   expected_sha256="$(awk -v name="$release_name" '$2 == name { print $1 }' "$checksums")"
   case "$expected_sha256" in
     *[!0-9a-f]*)
