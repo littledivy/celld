@@ -32,8 +32,9 @@ Conversely, do not turn a green fast-lane result into a release claim.
    worktree is never a candidate.
 3. Preregister the workload, duration, timeout, error bound, resource bound,
    and expected ownership transition before running it.
-4. Build with `tests/release-lab/fast-candidate.sh`. Reuse the exact image and
-   archive when they already exist.
+4. Build with `tests/release-lab/fast-candidate.sh --build-only` while provider
+   setup is still in flight, then rerun without the flag to upload. Reuse the
+   exact image and archive when they already exist.
 5. Preserve rather than delete prior node state. Use a fresh workload
    namespace for an independent repetition.
 6. Reproduce the smallest known-red transition first. For the current

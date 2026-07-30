@@ -6,6 +6,15 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$ROOT/../.." && pwd)
 STATE=${LAB_STATE_DIR:-"$ROOT/.state"}
+upload=1
+if [[ "${1:-}" == --build-only ]]; then
+  upload=0
+  shift
+fi
+if (($# > 1)); then
+  echo "usage: ./fast-candidate.sh [--build-only] [COMMITISH]" >&2
+  exit 2
+fi
 COMMITISH=${1:-HEAD}
 
 cd "$REPO"
@@ -112,5 +121,9 @@ jq -n \
     }
   }' >"$artifact_dir/inventory.json"
 
-"$ROOT/fleet.sh" upload-image "$archive" "$image" "$commit"
+if ((upload)); then
+  "$ROOT/fleet.sh" upload-image "$archive" "$image" "$commit"
+else
+  echo "built without uploading; rerun without --build-only after provisioning"
+fi
 echo "$artifact_dir"

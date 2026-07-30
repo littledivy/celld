@@ -231,6 +231,7 @@ Use a local Docker build for focused red/green iterations before spending time o
 release gate:
 
 ```sh
+./fast-candidate.sh --build-only HEAD
 ./fast-candidate.sh HEAD
 ./fleet.sh configure
 ./fleet.sh start-loaded
@@ -240,10 +241,12 @@ The script archives an exact commit rather than the dirty worktree, uses the pub
 `celld/Dockerfile` to build a `linux/amd64` OCI image with pinned Litestream and esbuild, and reuses
 Docker BuildKit caches without creating a host Cargo target directory. It compresses the image once,
 loads it on every configured node in parallel, and records the image identity under ignored
-`.state/dev-artifacts/`. `configure` then runs the image under systemd with host networking and
-`/var/lib/celld` mounted from the VM. The build is explicitly ungated: after the focused
-reproduction passes, run the complete release workflow below and reinstall its celld/Litestream pair
-before collecting release evidence or publishing.
+`.state/dev-artifacts/`. `--build-only` prepares that exact cached image before any fleet node
+exists; rerunning without it reuses the archive and performs only the upload/install stage.
+`configure` then runs the image under systemd with host networking and `/var/lib/celld` mounted from
+the VM. The build is explicitly ungated: after the focused reproduction passes, run the complete
+release workflow below and reinstall its celld/Litestream pair before collecting release evidence or
+publishing.
 
 Every process start generates its own node-session ID and uses a distinct directory below
 `/var/lib/celld/sessions`. Dead session directories stay mounted for same-host crash recovery, but
