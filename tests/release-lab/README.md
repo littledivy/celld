@@ -1,7 +1,8 @@
 # Standalone release lab
 
-This directory operates the pre-workload release gate: four loaded `celld` nodes, a fifth spare,
-Tailscale peer networking, and one dedicated R2 bucket. There is no CMCP enrollment, installation
+This directory operates the standalone release gate: a configurable `celld` fleet, Tailscale peer
+networking, and one dedicated R2 bucket. The default is four loaded exe.dev nodes plus a spare; the
+website cost-model run is ten loaded DigitalOcean nodes. There is no CMCP enrollment, installation
 record, presence socket, or managed storage provisioning anywhere in the path.
 
 The lab deliberately reuses the small density fixture in `tests/p0/perf`. It retains a controlled
@@ -12,8 +13,8 @@ exposed the substrate boundary.
 ## Fixed resources
 
 - R2 bucket: `cells-release-lab-20260729`
-- loaded VMs: `<prefix>-n1` through `<prefix>-n4`
-- spare VM: `<prefix>-n5`
+- default loaded VMs: `<prefix>-n1` through `<prefix>-n4`
+- default spare VM: `<prefix>-n5`
 - VM tag: `cells-release-lab`
 - candidate: exact successful `release-edge.yml` artifact for the checked-out commit
 - Litestream: version and commit from `celld/Cargo.toml` package metadata
@@ -47,7 +48,8 @@ attempt from that user. The result collector preserves those counters.
 
 Requirements on the operator machine:
 
-- authenticated `ssh exe.dev`;
+- authenticated `ssh exe.dev` for the small boundary fleet, or a scoped
+  DigitalOcean token and existing account SSH key for the cost-model fleet;
 - authenticated `gh`;
 - authenticated Tailscale client with access to the intended tailnet;
 - Deno, `jq`, `curl`, `gzip`, and `shasum`;
@@ -89,6 +91,55 @@ the API token, so both supported minting paths can derive it in memory. Then min
 ./mint-r2-credentials.sh
 ```
 
+## Ten-node cost-model fleet
+
+The website prices self-hosting as whole $48/month DigitalOcean Basic nodes with
+4 shared vCPUs, 8 GB RAM, and 1,000 resident cells per node. The final
+10,000-cell experiment therefore uses ten `s-4vcpu-8gb` droplets in one region,
+not the pooled exe.dev account. DigitalOcean reports the current monthly and
+hourly fleet prices from its API before any droplet is created.
+
+Set these fields in the ignored `.state/config.env`:
+
+```sh
+LAB_PROVIDER=digitalocean
+LAB_NODE_COUNT=10
+LAB_LOADED_NODE_COUNT=10
+LAB_DO_REGION=nyc3
+LAB_DO_SIZE=s-4vcpu-8gb
+LAB_DO_IMAGE=ubuntu-24-04-x64
+LAB_DO_SSH_KEY='an existing account SSH-key ID or fingerprint'
+```
+
+Store the provider token separately:
+
+```sh
+install -m 600 /dev/null .state/digitalocean.env
+$EDITOR .state/digitalocean.env
+```
+
+The file contains only:
+
+```sh
+DIGITALOCEAN_ACCESS_TOKEN='a token able to read account metadata and manage droplets and tags'
+```
+
+Validate the account, region, SKU, SSH key, and exact price before the paid
+mutation:
+
+```sh
+./fleet.sh provider-check
+./fleet.sh provision
+```
+
+`provider-check` saves the API response-derived price denominator as
+`.state/provider-quote.json`; every later evidence snapshot copies it alongside
+the normalized fleet inventory.
+
+Provisioning and destruction are name- and tag-scoped. `destroy` resolves every
+droplet ID from the captured provider inventory, refuses an untagged collision,
+and still requires the exact run prefix as a confirmation argument.
+
 ## Provision and authenticate the overlay
 
 ```sh
@@ -121,7 +172,7 @@ release gate:
 The script archives an exact commit rather than the dirty worktree, uses the public
 `celld/Dockerfile` to build a `linux/amd64` OCI image with pinned Litestream and esbuild, and reuses
 Docker BuildKit caches without creating a host Cargo target directory. It compresses the image
-once, loads it on all five exe.dev nodes in parallel, and records the image identity under ignored
+once, loads it on every configured node in parallel, and records the image identity under ignored
 `.state/dev-artifacts/`. `configure` then runs the image under systemd with host networking and
 `/var/lib/celld` mounted from the VM. The build is explicitly ungated: after the focused
 reproduction passes, run the complete release workflow below and reinstall its celld/Litestream
@@ -337,7 +388,7 @@ other generators to drain. The manifest checksum must match on every shard.
 Collected snapshots live under `.state/results/` and intentionally exclude credential files. Before
 publishing a report, verify:
 
-- `diagnose.txt` contains five compatible, reachable overlay peers;
+- `diagnose.txt` contains the configured number of compatible, reachable overlay peers;
 - all runtime and Litestream hashes match the candidate inventory;
 - `*-egress-deny.txt` has zero packets for the celld.dev rule;
 - the last healthy step and first failed step are both preserved;

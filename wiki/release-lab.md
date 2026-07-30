@@ -272,3 +272,10 @@ These are lab observations, not yet the website cost denominator.
   machines. The current exe.dev account pools two vCPUs and 8 GB across all
   five guests and cannot validate either 10,000 resident cells or the website's
   per-machine cost model.
+- The harness now supports that run directly: `LAB_PROVIDER=digitalocean`,
+  ten loaded `s-4vcpu-8gb` nodes, provider inventory captured with every
+  snapshot, and guarded tag-scoped destruction. `provider-check` reads the
+  current SKU price from the DigitalOcean API and validates the region and SSH
+  key before provisioning; the derived per-node/hourly/monthly denominator is
+  bound into later evidence as `provider-quote.json`. The remaining manual
+  prerequisite is a scoped DigitalOcean token in ignored lab state.

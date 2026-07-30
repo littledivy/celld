@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproducible 4-loaded + 1-spare standalone Cells fleet on exe.dev.
+# Reproducible standalone Cells fleet on exe.dev or DigitalOcean.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")" && pwd)
@@ -8,6 +8,7 @@ STATE=${LAB_STATE_DIR:-"$ROOT/.state"}
 CONFIG=${LAB_CONFIG:-"$STATE/config.env"}
 CREDENTIALS=${LAB_R2_CREDENTIAL_ENV:-"$STATE/r2-credentials.env"}
 TAG=cells-release-lab
+DO_CREDENTIALS=${LAB_DO_CREDENTIAL_ENV:-"$STATE/digitalocean.env"}
 SSH_OPTS=(
   -o StrictHostKeyChecking=accept-new
   -o ConnectTimeout=10
@@ -21,7 +22,8 @@ usage: ./fleet.sh COMMAND [ARGS]
 
 Commands:
   init                         create ignored state/config from the example
-  provision                    create the five tagged exe.dev VMs
+  provider-check               validate provider access, SKU, and SSH key
+  provision                    create the configured tagged fleet
   setup                        install node prerequisites and start tailscaled
   overlay                      print a login URL for each unauthenticated node
   overlay-status               verify all nodes and print their MagicDNS names
@@ -32,8 +34,8 @@ Commands:
   deploy                       deploy the density fixture directly to R2
   deploy-density               deploy the density fixture directly to R2
   deploy-chat                  deploy the durable chatroom directly to R2
-  start-loaded                 start n1..n4; leave the spare stopped
-  start-spare                  start n5
+  start-loaded                 start the configured loaded nodes
+  start-spare                  start any configured spare nodes
   start-all                    start all nodes
   wait-ready [SECONDS] [PEERS] wait for fresh load metrics from the active fleet
   stop-all                     stop celld on all nodes
@@ -59,6 +61,9 @@ need_config() {
   : "${LAB_BUCKET:?LAB_BUCKET is required}"
   : "${LAB_R2_ACCOUNT_ID:?LAB_R2_ACCOUNT_ID is required}"
   : "${LAB_R2_REGION:=auto}"
+  : "${LAB_PROVIDER:=exe}"
+  : "${LAB_NODE_COUNT:=5}"
+  : "${LAB_LOADED_NODE_COUNT:=4}"
   : "${LAB_VM_CPU:?LAB_VM_CPU is required}"
   : "${LAB_VM_MEMORY:?LAB_VM_MEMORY is required}"
   : "${LAB_VM_DISK:?LAB_VM_DISK is required}"
@@ -70,32 +75,199 @@ need_config() {
   : "${LAB_WORKERS:=16}"
   : "${LAB_LITESTREAM_GOMEMLIMIT:=runtime-default}"
   : "${LAB_ESBUILD_VERSION:=0.28.1}"
+  if [[ "$LAB_PROVIDER" != exe && "$LAB_PROVIDER" != digitalocean ]]; then
+    echo "LAB_PROVIDER must be exe or digitalocean" >&2
+    exit 2
+  fi
+  if [[ ! "$LAB_NODE_COUNT" =~ ^[1-9][0-9]*$ ||
+        ! "$LAB_LOADED_NODE_COUNT" =~ ^[1-9][0-9]*$ ||
+        "$LAB_LOADED_NODE_COUNT" -gt "$LAB_NODE_COUNT" ]]; then
+    echo "node counts must be positive integers with loaded <= total" >&2
+    exit 2
+  fi
   LAB_ENDPOINT="https://$LAB_R2_ACCOUNT_ID.r2.cloudflarestorage.com"
-  LOADED_NODES=(
-    "$LAB_PREFIX-n1"
-    "$LAB_PREFIX-n2"
-    "$LAB_PREFIX-n3"
-    "$LAB_PREFIX-n4"
-  )
-  SPARE_NODE="$LAB_PREFIX-n5"
-  ALL_NODES=("${LOADED_NODES[@]}" "$SPARE_NODE")
+  LOADED_NODES=()
+  SPARE_NODES=()
+  ALL_NODES=()
+  local index node
+  for ((index = 1; index <= LAB_NODE_COUNT; index++)); do
+    node="$LAB_PREFIX-n$index"
+    ALL_NODES+=("$node")
+    if ((index <= LAB_LOADED_NODE_COUNT)); then
+      LOADED_NODES+=("$node")
+    else
+      SPARE_NODES+=("$node")
+    fi
+  done
 }
 
 target() {
-  printf '%s.exe.xyz' "$1"
+  local node=$1 ip
+  case "$LAB_PROVIDER" in
+    exe)
+      printf '%s.exe.xyz' "$node"
+      ;;
+    digitalocean)
+      if [[ ! -f "$STATE/fleet-vms.json" ]]; then
+        echo "missing provider inventory; run ./fleet.sh provision" >&2
+        return 1
+      fi
+      ip=$(jq -er --arg name "$node" \
+        '.[] | select(.vm_name == $name) | .ipv4' "$STATE/fleet-vms.json")
+      printf 'root@%s' "$ip"
+      ;;
+  esac
+}
+
+load_do_credentials() {
+  if [[ ! -f "$DO_CREDENTIALS" ]]; then
+    echo "missing $DO_CREDENTIALS" >&2
+    echo "create it mode 600 with DIGITALOCEAN_ACCESS_TOKEN='...'" >&2
+    return 1
+  fi
+  # shellcheck disable=SC1090
+  source "$DO_CREDENTIALS"
+  : "${DIGITALOCEAN_ACCESS_TOKEN:?DIGITALOCEAN_ACCESS_TOKEN is required}"
+}
+
+do_api() {
+  local method=$1 path=$2 body=${3:-}
+  local -a args=(
+    --fail-with-body --silent --show-error
+    --request "$method"
+    --header "Authorization: Bearer $DIGITALOCEAN_ACCESS_TOKEN"
+    --header "Content-Type: application/json"
+  )
+  if [[ -n "$body" ]]; then
+    args+=(--data "$body")
+  fi
+  curl "${args[@]}" "https://api.digitalocean.com/v2$path"
+}
+
+ensure_do_tag() {
+  local tag=$1
+  if ! do_api GET "/tags/$tag" >/dev/null 2>&1; then
+    do_api POST /tags "$(jq -cn --arg name "$tag" '{name:$name}')" >/dev/null
+  fi
 }
 
 refresh_inventory() {
   mkdir -p "$STATE"
-  ssh exe.dev ls --json >"$STATE/exe-vms.json"
-  jq \
-    --arg prefix "$LAB_PREFIX-" \
-    '[.vms[] | select(.vm_name | startswith($prefix))]' \
-    "$STATE/exe-vms.json" >"$STATE/fleet-vms.json"
+  case "$LAB_PROVIDER" in
+    exe)
+      ssh exe.dev ls --json >"$STATE/provider-vms.json"
+      jq \
+        --arg prefix "$LAB_PREFIX-" \
+        '[.vms[] | select(.vm_name | startswith($prefix)) |
+          . + {provider:"exe", ipv4:null}]' \
+        "$STATE/provider-vms.json" >"$STATE/fleet-vms.json"
+      ;;
+    digitalocean)
+      load_do_credentials
+      do_api GET "/droplets?tag_name=$TAG&per_page=200" >"$STATE/provider-vms.json"
+      jq \
+        --arg prefix "$LAB_PREFIX-" \
+        '[.droplets[] | select(.name | startswith($prefix)) | {
+          provider:"digitalocean",
+          vm_name:.name,
+          vm_id:.id,
+          ipv4:([.networks.v4[] | select(.type == "public") | .ip_address][0]),
+          private_ipv4:([.networks.v4[] | select(.type == "private") | .ip_address][0]),
+          status,
+          region:.region.slug,
+          size:.size_slug,
+          image:.image.slug,
+          tags
+        }]' \
+        "$STATE/provider-vms.json" >"$STATE/fleet-vms.json"
+      ;;
+  esac
 }
 
 vm_record() {
   jq -c --arg name "$1" '.[] | select(.vm_name == $name)' "$STATE/fleet-vms.json"
+}
+
+provider_check() {
+  mkdir -p "$STATE"
+  case "$LAB_PROVIDER" in
+    exe)
+      refresh_inventory
+      jq -n \
+        --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --argjson nodes "$LAB_NODE_COUNT" \
+        --argjson loaded "$LAB_LOADED_NODE_COUNT" \
+        '{
+          captured_at:$captured_at,
+          provider:"exe",
+          nodes:$nodes,
+          loaded_nodes:$loaded
+        }' >"$STATE/provider-quote.json"
+      jq -r \
+        '"provider=\(.provider) nodes=\(.nodes) loaded=\(.loaded_nodes)"' \
+        "$STATE/provider-quote.json"
+      ;;
+    digitalocean)
+      : "${LAB_DO_REGION:?LAB_DO_REGION is required for DigitalOcean}"
+      : "${LAB_DO_SIZE:?LAB_DO_SIZE is required for DigitalOcean}"
+      : "${LAB_DO_IMAGE:?LAB_DO_IMAGE is required for DigitalOcean}"
+      : "${LAB_DO_SSH_KEY:?LAB_DO_SSH_KEY is required for DigitalOcean}"
+      load_do_credentials
+      local account sizes keys
+      account=$(do_api GET /account)
+      sizes=$(do_api GET "/sizes?per_page=200")
+      keys=$(do_api GET "/account/keys?per_page=200")
+      jq -e \
+        --arg slug "$LAB_DO_SIZE" \
+        --arg region "$LAB_DO_REGION" \
+        '.sizes[] | select(.slug == $slug and .available and
+          (.regions | index($region) != null))' \
+        <<<"$sizes" >/dev/null || {
+          echo "$LAB_DO_SIZE is not available in $LAB_DO_REGION" >&2
+          return 1
+        }
+      jq -e \
+        --arg key "$LAB_DO_SSH_KEY" \
+        '.ssh_keys[] | select((.id | tostring) == $key or .fingerprint == $key)' \
+        <<<"$keys" >/dev/null || {
+          echo "LAB_DO_SSH_KEY does not match an account SSH key" >&2
+          echo "available key IDs, names, and fingerprints:" >&2
+          jq -r '.ssh_keys[] | [.id, .name, .fingerprint] | @tsv' <<<"$keys" >&2
+          return 1
+        }
+      jq -n \
+        --arg slug "$LAB_DO_SIZE" \
+        --arg region "$LAB_DO_REGION" \
+        --argjson count "$LAB_NODE_COUNT" \
+        --argjson loaded "$LAB_LOADED_NODE_COUNT" \
+        --arg status "$(jq -r '.account.status' <<<"$account")" \
+        --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --argjson size "$(jq --arg slug "$LAB_DO_SIZE" \
+          '.sizes[] | select(.slug == $slug)' <<<"$sizes")" \
+        '{
+          captured_at:$captured_at,
+          provider:"digitalocean",
+          account_status:$status,
+          region:$region,
+          size:$slug,
+          nodes:$count,
+          loaded_nodes:$loaded,
+          per_node_monthly_usd:$size.price_monthly,
+          per_node_hourly_usd:$size.price_hourly,
+          fleet_monthly_cap_usd:($size.price_monthly * $count),
+          fleet_hourly_usd:
+            (($size.price_hourly * $count * 100000 | round) / 100000)
+        }' >"$STATE/provider-quote.json"
+      jq -r \
+        '"provider=\(.provider) account_status=\(.account_status) " +
+        "region=\(.region) size=\(.size) nodes=\(.nodes) " +
+        "loaded=\(.loaded_nodes) " +
+        "per_node_monthly_usd=\(.per_node_monthly_usd) " +
+        "fleet_monthly_cap_usd=\(.fleet_monthly_cap_usd) " +
+        "fleet_hourly_usd=\(.fleet_hourly_usd)"' \
+        "$STATE/provider-quote.json"
+      ;;
+  esac
 }
 
 run_as_celld() {
@@ -122,12 +294,21 @@ init() {
 }
 
 provision() {
+  provider_check
   refresh_inventory
+  if [[ "$LAB_PROVIDER" == digitalocean ]]; then
+    ensure_do_tag "$TAG"
+    ensure_do_tag "$LAB_PREFIX"
+  fi
   local node record
   local -a create_args
   for node in "${ALL_NODES[@]}"; do
     record=$(vm_record "$node")
     if [[ -n "$record" ]]; then
+      if [[ "$(wc -l <<<"$record" | tr -d ' ')" -ne 1 ]]; then
+        echo "refusing duplicate provider records named $node" >&2
+        exit 1
+      fi
       if ! jq -e --arg tag "$TAG" '(.tags // []) | index($tag) != null' <<<"$record" >/dev/null; then
         echo "refusing name collision with untagged VM: $node" >&2
         exit 1
@@ -136,24 +317,72 @@ provision() {
       continue
     fi
     echo "creating $node"
-    create_args=(
-      "--name=$node"
-      "--cpu=$LAB_VM_CPU"
-      "--memory=$LAB_VM_MEMORY"
-      "--disk=$LAB_VM_DISK"
-      "--tag=$TAG"
-      "--comment=standalone-cells-v0.0.1-release-lab-node"
-      --no-email
-      --json
-    )
-    if [[ "$LAB_VM_IMAGE" != default ]]; then
-      create_args+=("--image=$LAB_VM_IMAGE")
-    fi
-    ssh exe.dev new "${create_args[@]}"
+    case "$LAB_PROVIDER" in
+      exe)
+        create_args=(
+          "--name=$node"
+          "--cpu=$LAB_VM_CPU"
+          "--memory=$LAB_VM_MEMORY"
+          "--disk=$LAB_VM_DISK"
+          "--tag=$TAG"
+          "--comment=standalone-cells-v0.0.1-release-lab-node"
+          --no-email
+          --json
+        )
+        if [[ "$LAB_VM_IMAGE" != default ]]; then
+          create_args+=("--image=$LAB_VM_IMAGE")
+        fi
+        ssh exe.dev new "${create_args[@]}"
+        ;;
+      digitalocean)
+        local body
+        body=$(jq -cn \
+          --arg name "$node" \
+          --arg region "$LAB_DO_REGION" \
+          --arg size "$LAB_DO_SIZE" \
+          --arg image "$LAB_DO_IMAGE" \
+          --arg key "$LAB_DO_SSH_KEY" \
+          --arg tag "$TAG" \
+          --arg run "$LAB_PREFIX" \
+          '{
+            name:$name,
+            region:$region,
+            size:$size,
+            image:$image,
+            ssh_keys:[
+              ($key | if test("^[0-9]+$") then tonumber else . end)
+            ],
+            backups:false,
+            ipv6:false,
+            monitoring:true,
+            tags:[$tag, $run]
+          }')
+        do_api POST /droplets "$body" >/dev/null
+        ;;
+    esac
   done
-  refresh_inventory
-  if [[ "$(jq 'length' "$STATE/fleet-vms.json")" -ne 5 ]]; then
-    echo "expected five fleet VMs" >&2
+  if [[ "$LAB_PROVIDER" == digitalocean ]]; then
+    local deadline=$((SECONDS + 600))
+    while ((SECONDS < deadline)); do
+      refresh_inventory
+      if [[ "$(jq '[.[] | select(
+        .status == "active" and (.ipv4 // "") != "")] | length' \
+        "$STATE/fleet-vms.json")" -eq "$LAB_NODE_COUNT" ]]; then
+        break
+      fi
+      sleep 5
+    done
+  else
+    refresh_inventory
+  fi
+  if [[ "$(jq 'length' "$STATE/fleet-vms.json")" -ne "$LAB_NODE_COUNT" ]]; then
+    echo "expected $LAB_NODE_COUNT fleet VMs" >&2
+    exit 1
+  fi
+  if [[ "$LAB_PROVIDER" == digitalocean ]] &&
+     ! jq -e 'all(.[]; .status == "active" and (.ipv4 // "") != "")' \
+       "$STATE/fleet-vms.json" >/dev/null; then
+    echo "DigitalOcean fleet did not become active within 600 seconds" >&2
     exit 1
   fi
   echo "inventory=$STATE/fleet-vms.json"
@@ -171,7 +400,10 @@ setup_nodes() {
       "INSTALL_BUILD_TOOLS=$build_tools bash -s" <<'REMOTE'
 set -euo pipefail
 sudo apt-get update -qq
-packages=(ca-certificates curl dnsutils iptables jq procps sysstat)
+packages=(ca-certificates curl dnsutils iptables jq procps sysstat zstd)
+if ! command -v docker >/dev/null 2>&1; then
+  packages+=(docker.io)
+fi
 if [[ "$INSTALL_BUILD_TOOLS" == 1 ]]; then
   packages+=(nodejs npm)
 fi
@@ -182,7 +414,11 @@ if ! id celld >/dev/null 2>&1; then
 fi
 sudo install -d -o root -g root -m 755 /opt/cells-lab /opt/cells-lab/releases
 sudo install -d -o celld -g celld -m 750 /var/lib/celld
+if ! command -v tailscale >/dev/null 2>&1; then
+  curl -fsSL https://tailscale.com/install.sh | sh
+fi
 sudo systemctl enable --now tailscaled
+sudo systemctl enable --now docker
 REMOTE
   done
 }
@@ -778,7 +1014,10 @@ collect() {
     fi
   fi
   mkdir -p "$out"
-  cp "$STATE/fleet-vms.json" "$out/exe-vms.json"
+  cp "$STATE/fleet-vms.json" "$out/fleet-vms.json"
+  if [[ -f "$STATE/provider-quote.json" ]]; then
+    cp "$STATE/provider-quote.json" "$out/provider-quote.json"
+  fi
   cp "$STATE/overlay.json" "$out/overlay.json"
   cp "$STATE/preregister.json" "$out/preregister.json"
   cp "$CONFIG" "$out/lab-config.env"
@@ -933,6 +1172,9 @@ REMOTE
     --arg workload_results_sha256 "$workload_results_sha256" \
     --arg workload_trace_checksum "$workload_trace_checksum" \
     --arg workload_started_at "$workload_started_at" \
+    --arg provider "$LAB_PROVIDER" \
+    --argjson node_count "$LAB_NODE_COUNT" \
+    --argjson loaded_node_count "$LAB_LOADED_NODE_COUNT" \
     '{
       schema:1,
       captured_at:$captured_at,
@@ -953,6 +1195,11 @@ REMOTE
         manifest_sha256:$workload_manifest_sha256,
         results_sha256:$workload_results_sha256,
         trace_checksum:$workload_trace_checksum
+      },
+      fleet:{
+        provider:$provider,
+        node_count:$node_count,
+        loaded_node_count:$loaded_node_count
       },
       storage:{bucket:$bucket,endpoint:$endpoint}
     }' >"$out/manifest.json"
@@ -976,7 +1223,20 @@ destroy() {
       exit 1
     fi
   done
-  ssh exe.dev rm "${ALL_NODES[@]}"
+  case "$LAB_PROVIDER" in
+    exe)
+      ssh exe.dev rm "${ALL_NODES[@]}"
+      ;;
+    digitalocean)
+      for node in "${ALL_NODES[@]}"; do
+        record=$(vm_record "$node")
+        if [[ -n "$record" ]]; then
+          do_api DELETE "/droplets/$(jq -er '.vm_id' <<<"$record")"
+          echo "deleted $node"
+        fi
+      done
+      ;;
+  esac
   echo "deleted tagged fleet ${ALL_NODES[*]}"
 }
 
@@ -993,6 +1253,7 @@ case "$command" in
   *)
     need_config
     case "$command" in
+      provider-check) provider_check "$@" ;;
       provision) provision "$@" ;;
       setup) setup_nodes "$@" ;;
       overlay) overlay "$@" ;;
@@ -1005,7 +1266,13 @@ case "$command" in
       deploy-density) deploy_fixture tests/p0/perf/density ;;
       deploy-chat) deploy_fixture tests/release-lab/chatroom ;;
       start-loaded) start_nodes "${LOADED_NODES[@]}" ;;
-      start-spare) start_nodes "$SPARE_NODE" ;;
+      start-spare)
+        if [[ "${#SPARE_NODES[@]}" -eq 0 ]]; then
+          echo "no spare nodes are configured" >&2
+          exit 2
+        fi
+        start_nodes "${SPARE_NODES[@]}"
+        ;;
       start-all) start_nodes "${ALL_NODES[@]}" ;;
       wait-ready) wait_ready "$@" ;;
       stop-all) stop_all ;;

@@ -5932,3 +5932,19 @@
   at 16. Dedicated machines, rather than the current account's two shared
   vCPUs across five guests, are the next valid environment for the
   cold-activation SLO and 10,000-cell cost proof.
+- 2026-07-30 (The release lab can now reproduce the website cost denominator)
+  The five-node exe.dev services were stopped after their evidence was
+  preserved and the rejected 32-worker experiment was reset to the accepted
+  16-worker runtime default. The harness is no longer hard-coded to four
+  loaded nodes plus one spare: one provider and loaded/total node counts now
+  drive provisioning, setup, SSH targets, upload, runtime control, collection,
+  and guarded destruction. The final configuration is ten loaded
+  DigitalOcean `s-4vcpu-8gb` nodes in `nyc3`, matching the website's measured
+  1,000-resident-per-$48-node claim exactly. Before creating anything,
+  `provider-check` validates account status, region availability, SKU, and an
+  existing SSH key, then captures the API-derived hourly and monthly price
+  denominator. Every workload snapshot preserves that quote and a normalized
+  provider inventory. A mocked DigitalOcean response verified the exact
+  ten-node calculation: $48/node/month, $480/month fleet cap, and $0.7143/hour
+  while the experiment exists. Actual provisioning is waiting only on a
+  scoped DigitalOcean token and SSH-key selection in ignored lab state.
