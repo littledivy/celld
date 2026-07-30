@@ -110,6 +110,14 @@ impl Drop for SqlCursor {
 
 fn schema(c: &Connection) -> anyhow::Result<()> {
     c.pragma_update(None, "journal_mode", "WAL")?;
+    // NORMAL, not the FULL default: with WAL, commits then skip the
+    // per-commit WAL fsync (measured 1.4ms -> 19us per put on cloud
+    // disks; the fsync was the entire single-cell write budget).
+    // Process crashes lose nothing. An OS/power crash may lose the
+    // last commits locally — celld's durability boundary for node
+    // loss is Litestream replication either way, and Litestream's own
+    // documentation recommends NORMAL under replication.
+    c.pragma_update(None, "synchronous", "NORMAL")?;
     c.execute(
         "CREATE TABLE IF NOT EXISTS kv \
          (scope TEXT, k TEXT, v TEXT, PRIMARY KEY(scope,k))",
