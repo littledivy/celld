@@ -46,7 +46,8 @@ use tracing::warn;
 
 /// A request for one Worker isolate (stateless; any isolate serves any request).
 enum WorkerJob {
-    Fetch { url: String, method: String, body: Vec<u8>, headers: Vec<(String, String)>,
+    Fetch { queued_at: Instant,
+            url: String, method: String, body: Vec<u8>, headers: Vec<(String, String)>,
             request_id: Option<js::RequestId>,
             reply: tokio::sync::oneshot::Sender<anyhow::Result<js::HttpResponse>> },
     /// A service binding with `entrypoint = "Name"` calling one of its
@@ -252,12 +253,24 @@ struct WorkerPool {
 }
 
 impl WorkerPool {
-    fn new(config: Arc<js::WorkerConfig>, workers: usize) -> Self {
+    fn new(
+        config: Arc<js::WorkerConfig>,
+        workers: usize,
+        node: &str,
+        region: &str,
+    ) -> Self {
         debug_assert!(workers > 0);
         let (tx, rx) = mpsc::channel();
         let rx = Arc::new(Mutex::new(rx));
+        let node: Arc<str> = node.into();
+        let region: Arc<str> = region.into();
         for _ in 0..workers {
-            spawn_worker_with(config.clone(), rx.clone());
+            spawn_worker_with(
+                config.clone(),
+                rx.clone(),
+                node.clone(),
+                region.clone(),
+            );
         }
         Self { tx }
     }
@@ -813,6 +826,8 @@ fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
 fn spawn_worker_with(
     config: Arc<js::WorkerConfig>,
     rx: Arc<Mutex<mpsc::Receiver<WorkerJob>>>,
+    node: Arc<str>,
+    region: Arc<str>,
 ) {
     thread::spawn(move || {
         asyncrt::init();
@@ -827,11 +842,28 @@ fn spawn_worker_with(
             };
             match job {
                 WorkerJob::Fetch {
-                    url, method, body, headers, request_id, reply,
+                    queued_at, url, method, body, headers, request_id, reply,
                 } => {
-                    if let Err(error) = w.fetch_and_reply_id(
-                        &url, &method, &body, &headers, request_id, reply)
-                    {
+                    let queue_wait_us = queued_at.elapsed().as_micros() as u64;
+                    let execution_started = Instant::now();
+                    let result = w.fetch_and_reply_id(
+                        &url, &method, &body, &headers, request_id, reply);
+                    let execution_us = execution_started.elapsed().as_micros() as u64;
+                    if let Some(request_id) = request_id {
+                        info!(
+                            event = "worker_fetch_timing",
+                            outcome = if result.is_ok() { "completed" } else { "reload_error" },
+                            request_id = %js::request_id_string(request_id),
+                            node = %node,
+                            region = %region,
+                            runtime_version = env!("CARGO_PKG_VERSION"),
+                            total_us = queued_at.elapsed().as_micros() as u64,
+                            queue_wait_us,
+                            execution_us,
+                            "stateless Worker fetch completed"
+                        );
+                    }
+                    if let Err(error) = result {
                         warn!(%error, "worker isolate reload failed");
                         break;
                     }
@@ -2687,6 +2719,7 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
             })
             .map_err(|_| ()),
         None => st.workers.send(WorkerJob::Fetch {
+            queued_at: worker_started,
             url, method, body, headers, request_id: Some(request_id), reply,
         })
             .map_err(|_| ()),
@@ -3669,7 +3702,12 @@ async fn async_main() -> anyhow::Result<()> {
         .and_then(|v| v.parse().ok())
         .filter(|n| *n > 0)
         .unwrap_or(DEFAULT_STATELESS_WORKERS);
-    let workers = Arc::new(WorkerPool::new(cx.worker_config.clone(), n_workers));
+    let workers = Arc::new(WorkerPool::new(
+        cx.worker_config.clone(),
+        n_workers,
+        &node,
+        &region,
+    ));
     debug!(n_workers, "worker pool up");
 
     // Service-binding co-hosting. Every script reachable through [[services]]
@@ -3746,7 +3784,7 @@ async fn async_main() -> anyhow::Result<()> {
                     .map(str::to_string),
             ),
         );
-        let pool = Arc::new(WorkerPool::new(target_config, 2));
+        let pool = Arc::new(WorkerPool::new(target_config, 2, &node, &region));
         info!(script = %target, "co-hosted service binding target");
         if let Some(resolver) = target_assets {
             asset_resolvers.insert(target.clone(), resolver);
@@ -3815,6 +3853,7 @@ async fn async_main() -> anyhow::Result<()> {
             // An id makes the target's request abortable from this thread.
             let request_id = js::next_request_id();
             if pool.send(WorkerJob::Fetch {
+                queued_at: Instant::now(),
                 url: req.url, method: req.method, body: req.body,
                 headers: req.headers, request_id: Some(request_id), reply,
             }).is_err() {

@@ -4638,6 +4638,27 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     ) {
       assert.match(isolateStartupTiming, new RegExp(`\\b${field}=`));
     }
+    const workerFetchTiming = logs.split("\n").find((line) =>
+      line.includes('event="worker_fetch_timing"') &&
+      line.includes('outcome="completed"')
+    );
+    assert.ok(
+      workerFetchTiming,
+      "a stateless Worker fetch must emit queue and execution phases",
+    );
+    for (
+      const field of [
+        "request_id",
+        "node",
+        "region",
+        "runtime_version",
+        "total_us",
+        "queue_wait_us",
+        "execution_us",
+      ]
+    ) {
+      assert.match(workerFetchTiming, new RegExp(`\\b${field}=`));
+    }
     const websocketTiming = logs.split("\n").find((line) =>
       line.includes('event="websocket_connection_timing"') &&
       line.includes('outcome="accepted"')

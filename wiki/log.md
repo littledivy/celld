@@ -6550,3 +6550,21 @@
   event to appear before releasing that barrier; reintroducing the readiness
   wait therefore deadlocks the test. The same exact workload and seed must be
   repeated before treating the causal correction as confirmed.
+- 2026-07-30 (Decoupling startup removed the fence and exposed the next queue)
+  Exact candidate `6dd7c15063c2b0832f8336fcb2c6045ea3924a56` repeated the
+  same 2,000-room shape and seed from clean local disks. Both nodes stayed
+  active with zero restarts. The run still failed, but progressed from 1,556
+  to 2,482 connection opens and from 428 to 1,153 verified ledgers. The
+  preserved snapshot is `20260730T192541Z-observer-fix-red`.
+
+  The asynchronous isolate distribution confirms the observer effect was
+  removed: p50/p95/p99 fell to 36/139/305 ms, with a 471 ms maximum. The next
+  bottleneck is above cell dispatch. `websocket_route_timing` measured
+  1.57 seconds at p50 and local/remote dispatch only 22 ms at p50, while the
+  outer stateless Worker phase measured 7.50 seconds at p50. Sixteen Worker
+  isolates therefore appear to be queueing the open-loop connection ramp
+  while they await ownership I/O. The runtime now emits a correlated
+  `worker_fetch_timing` event that separates shared-pool queue wait from actual
+  Worker execution. The next bounded experiment increases that I/O
+  concurrency only after capturing the queue distribution; it does not
+  reinterpret the no-fence run as green.

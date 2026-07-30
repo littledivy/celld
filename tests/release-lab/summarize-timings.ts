@@ -16,6 +16,12 @@ const CELL_PHASES = [
 
 const ISOLATE_STARTUP_PHASES = ["total_us"] as const;
 
+const WORKER_FETCH_PHASES = [
+  "total_us",
+  "queue_wait_us",
+  "execution_us",
+] as const;
+
 const WEBSOCKET_PHASES = [
   "total_us",
   "body_read_us",
@@ -34,6 +40,7 @@ export function parseTimingLine(line: string): TimingFields | undefined {
   if (
     !line.includes('event="cell_route_timing"') &&
     !line.includes('event="cell_isolate_startup_timing"') &&
+    !line.includes('event="worker_fetch_timing"') &&
     !line.includes('event="websocket_connection_timing"') &&
     !line.includes('event="websocket_route_timing"')
   ) {
@@ -111,6 +118,9 @@ function summarizeTimingEvents(events: TimingFields[]) {
   const isolateStartups = events.filter(
     (event) => event.event === "cell_isolate_startup_timing",
   );
+  const workerFetches = events.filter(
+    (event) => event.event === "worker_fetch_timing",
+  );
   const websocketConnections = events.filter(
     (event) => event.event === "websocket_connection_timing",
   );
@@ -128,6 +138,11 @@ function summarizeTimingEvents(events: TimingFields[]) {
       isolateStartups,
       ISOLATE_STARTUP_PHASES,
       ["outcome", "failure_phase", "fresh"],
+    ),
+    worker_fetch: summarizeEvent(
+      workerFetches,
+      WORKER_FETCH_PHASES,
+      ["outcome"],
     ),
     websocket_connection: summarizeEvent(
       websocketConnections,

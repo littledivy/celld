@@ -21,6 +21,12 @@ const isolate = (total: number, outcome = "ready") =>
   `scope="room-${total}" node=n1 region=ewr runtime_version="0.0.1" ` +
   `epoch=1 fresh=true total_us=${total}`;
 
+const workerFetch = (queue: number, execution: number) =>
+  `Jul 30 12:00:00 n1 celld[10]: INFO celld: stateless Worker fetch completed ` +
+  `event="worker_fetch_timing" outcome="completed" request_id=0001 ` +
+  `node=n1 region=ewr runtime_version="0.0.1" total_us=${queue + execution} ` +
+  `queue_wait_us=${queue} execution_us=${execution}`;
+
 const websocket = (total: number, route: string) =>
   `Jul 30 12:00:01 n1 celld[10]: INFO celld: WebSocket connection resolved ` +
   `event="websocket_connection_timing" outcome="accepted" route="${route}" ` +
@@ -63,6 +69,7 @@ Deno.test("phase timing parser ignores unrelated logs and preserves stable field
     registry_insert_us: "4",
   });
   assert.equal(parseTimingLine(isolate(300))?.event, "cell_isolate_startup_timing");
+  assert.equal(parseTimingLine(workerFetch(100, 200))?.event, "worker_fetch_timing");
   assert.equal(
     parseTimingLine(`${cell(600)} isolate_startup_us=300`)?.isolate_startup_us,
     "300",
@@ -79,6 +86,8 @@ Deno.test("phase timing summary reports distributions and route outcomes", () =>
     ),
     isolate(300),
     isolate(500),
+    workerFetch(100, 200),
+    workerFetch(300, 400),
     websocket(400, "local"),
     websocket(800, "remote"),
     websocketRoute(250, "remote"),
@@ -105,6 +114,11 @@ Deno.test("phase timing summary reports distributions and route outcomes", () =>
   assert.deepEqual(summary.cell_isolate_startup.groups.outcome, { ready: 2 });
   assert.equal(summary.cell_isolate_startup.phases.total_us.p50_us, 300);
   assert.equal(summary.cell_isolate_startup.phases.total_us.p99_us, 500);
+  assert.equal(summary.worker_fetch.count, 2);
+  assert.equal(summary.worker_fetch.phases.queue_wait_us.p50_us, 100);
+  assert.equal(summary.worker_fetch.phases.queue_wait_us.p99_us, 300);
+  assert.equal(summary.worker_fetch.phases.execution_us.p50_us, 200);
+  assert.equal(summary.worker_fetch.phases.execution_us.p99_us, 400);
   assert.deepEqual(summary.websocket_connection.groups.route, {
     local: 1,
     remote: 1,
@@ -124,12 +138,15 @@ Deno.test("phase timing file summary streams journals beyond the spread argument
     const unrelated = "INFO unrelated\n".repeat(150_000);
     await Deno.writeTextFile(
       path,
-      `${unrelated}${cell(123)}\r\n${isolate(234)}\n${websocket(456, "remote")}\n`,
+      `${unrelated}${cell(123)}\r\n${isolate(234)}\n${workerFetch(345, 456)}\n${
+        websocket(456, "remote")
+      }\n`,
     );
     const summary = await summarizeTimingFiles([path]);
     assert.equal(summary.cell_route.count, 1);
     assert.equal(summary.cell_route.phases.total_us.p50_us, 123);
     assert.equal(summary.cell_isolate_startup.phases.total_us.p50_us, 234);
+    assert.equal(summary.worker_fetch.phases.queue_wait_us.p50_us, 345);
     assert.equal(summary.websocket_connection.count, 1);
     assert.equal(summary.websocket_connection.phases.total_us.p50_us, 456);
   } finally {
