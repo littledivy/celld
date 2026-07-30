@@ -365,6 +365,7 @@ vultr_api() {
   local method=$1 path=$2 body=${3:-}
   local -a args=(
     --fail-with-body --silent --show-error
+    --ipv4
     --request "$method"
     --header "Authorization: Bearer $VULTR_API_KEY"
     --header "Content-Type: application/json"
