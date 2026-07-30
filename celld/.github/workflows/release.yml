@@ -128,11 +128,11 @@ jobs:
           path: assets
           merge-multiple: true
 
+      # Assets are minimal: the binaries and their checksums. Licensing and
+      # docs live in the repository itself.
       - name: Assemble assets and checksums
         run: |
           set -euo pipefail
-          cp LICENSE assets/LICENSE
-          cp docs/security.md docs/support.md docs/limitations.md assets/
           cd assets
           for target in \
             x86_64-unknown-linux-gnu \
@@ -168,11 +168,21 @@ jobs:
           if [ "$existing" = "true" ]; then
             gh release delete "$tag" --yes
           fi
-          notes="Built from $GITHUB_SHA by GitHub Actions. Verify any asset:"
-          notes="$notes \`gh attestation verify <asset> --repo $GITHUB_REPOSITORY\`"
+          # The release body is the release commit's message: subject
+          # dropped (it is the title), trailers stripped, hard wraps
+          # unfolded so paragraphs and bullets render without awkward
+          # line breaks.
+          git log -1 --format=%b "$GITHUB_SHA" |
+            sed '/^[A-Za-z-]*-by:/d' |
+            awk '
+              /^$/  { if (buf != "") print buf; buf = ""; print; next }
+              /^- / { if (buf != "") print buf; buf = $0; next }
+                    { buf = (buf == "" ? $0 : buf " " $0) }
+              END   { if (buf != "") print buf }
+            ' > /tmp/notes.md
           gh release create "$tag" \
             --draft \
             --target "$GITHUB_SHA" \
             --title "$tag" \
-            --notes "$notes" \
+            --notes-file /tmp/notes.md \
             assets/*

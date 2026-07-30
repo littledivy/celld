@@ -29,8 +29,8 @@ The installer:
 1. detects macOS/Linux and x86-64/ARM64;
 2. resolves the newest GitHub release tag from the
    `releases/latest/download` redirect;
-3. downloads `SHA256SUMS`, the matching celld/Litestream gzips, licenses,
-   support matrix, limitations, and security policy from that exact release;
+3. downloads `SHA256SUMS` and the matching celld/Litestream gzips from that
+   exact release;
 4. verifies every file before making it reachable;
 5. retains the complete pair under
    `~/.local/lib/celld/releases/<tag>`;

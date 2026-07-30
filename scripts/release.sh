@@ -125,10 +125,6 @@ promote() {
   "$assets/celld" --version | grep -F "$version"
   "$assets/litestream" version >/dev/null
 
-  echo "release: attaching third-party notices"
-  gh release upload "$tag" ops/third-party-notices.md \
-    --repo "$PUBLIC_REPO" --clobber
-
   local candidate
   candidate=$(git ls-remote "$PUBLIC_URL" "$CANDIDATE_REF" | cut -f1)
   test -n "$candidate" ||

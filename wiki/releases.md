@@ -73,12 +73,16 @@ for the current flow is [[github-releases-plan]].
 3. `release.sh promote` — downloads the draft assets, verifies checksums,
    unpacks the host target's pair, runs `tests/cmcp/assets_runtime.ts`,
    `runtime_modes.ts`, and `native_deploy.ts` against the exact release
-   binary, attaches `ops/third-party-notices.md` (the V8/ICU notice
-   obligations attach to binaries, and the file is deliberately not in the
-   public tree), publishes the release, fast-forwards public `main` to the
+   binary, publishes the release, fast-forwards public `main` to the
    candidate commit, and deletes the candidate ref. Publishing creates the
    tag, which triggers the public container workflow: GHCR images with the
-   same provenance attestation.
+   same provenance attestation. Release assets are deliberately minimal —
+   binaries plus `SHA256SUMS`; licensing text lives in the repository, and
+   the release body is the release commit's message. (Accepted risk,
+   decided 2026-07-30: no license or third-party-notice files ship in the
+   release assets; the V8/ICU binary-notice obligation is covered only by
+   the repo's LICENSE being adjacent. `ops/third-party-notices.md` remains
+   the private inventory.)
 4. `release.sh abandon` — deletes the draft and the candidate ref; public
    `main` and tags are untouched. Residue of an abandoned candidate is one
    public Actions run for an orphaned commit, acceptable under the

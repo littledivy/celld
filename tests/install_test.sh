@@ -58,18 +58,6 @@ populate_release() {
         "$(sha256 "$archive")" "$component-$target.gz" >> "$release_checksums"
     done
   done
-  for document in \
-    LICENSE \
-    LITESTREAM_LICENSE \
-    third-party-notices.md \
-    security.md \
-    support.md \
-    limitations.md; do
-    printf '%s\n' "$document" > "$release_root/$document"
-    printf '%s  %s\n' \
-      "$(sha256 "$release_root/$document")" \
-      "$document" >> "$release_checksums"
-  done
 }
 
 populate_release "$release_id" true
@@ -166,9 +154,6 @@ run_case() {
   test "$(readlink "$install_root/bin/celld")" = "../lib/celld/launch-celld"
   test "$(readlink "$install_root/bin/litestream")" = \
     "../lib/celld/launch-litestream"
-  cmp \
-    "$fixture_root/download/$release_id/third-party-notices.md" \
-    "$install_root/lib/celld/releases/$release_id/third-party-notices.md"
   if [ -e "$test_root/executed-$target" ]; then
     echo "installer executed the installed binary for $target" >&2
     exit 1
@@ -194,12 +179,6 @@ fi
 # shadow an operator's own litestream entrypoint.
 nolite_release="v0.0.0"
 populate_release "$nolite_release" false
-rm "$fixture_root/download/$nolite_release/LITESTREAM_LICENSE"
-grep -v ' LITESTREAM_LICENSE$' \
-  "$fixture_root/download/$nolite_release/SHA256SUMS" \
-  > "$fixture_root/download/$nolite_release/SHA256SUMS.tmp"
-mv "$fixture_root/download/$nolite_release/SHA256SUMS.tmp" \
-  "$fixture_root/download/$nolite_release/SHA256SUMS"
 nolite_install="$test_root/nolite-install"
 mkdir -p "$nolite_install/bin"
 printf 'existing litestream\n' > "$nolite_install/bin/litestream"

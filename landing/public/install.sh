@@ -111,19 +111,6 @@ else
   has_pinned_litestream=false
 fi
 
-for document in \
-  LICENSE \
-  LITESTREAM_LICENSE \
-  third-party-notices.md \
-  security.md \
-  support.md \
-  limitations.md; do
-  if awk -v name="$document" '$2 == name { found = 1 } END { exit !found }' "$checksums"
-  then
-    download_and_verify "$document" "$temporary_dir/$document"
-  fi
-done
-
 # A version directory is complete before it becomes reachable. Reusing an
 # immutable SHA is allowed only when every retained byte matches a fresh,
 # checksum-verified download.
