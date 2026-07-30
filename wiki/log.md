@@ -6171,3 +6171,18 @@
   then the reaper; the timer is the crash or disconnect fallback. Paid
   provisioning remains disabled until the remote dry run is green and the
   local reaper switch records that fact.
+- 2026-07-30 (The Vultr dead-man switch passed its live preflight) The
+  dedicated `ry-celld-reaper-20260730-n1` instance is active in `ewr`; its
+  five-minute timer is enabled, and a remote dry run found no expired lab
+  instances. The provisioner is now armed, and renewing the three-hour
+  workload lease also renews the reaper's four-hour lease. The temporary
+  account-level `/32` API allowlist used while diagnosing Vultr token egress
+  was removed after the dedicated token's own source-IP restriction worked.
+  No workload node has been created.
+
+  The remaining mutation gate is storage. The newly rolled R2 credentials can
+  access the historical `cells-release-lab-20260729` bucket but are denied on
+  the empty `celld-v0-0-1-release-proof-20260730` bucket selected by the frozen
+  run contract. They must be replaced or retargeted to Object Read & Write on
+  the empty proof bucket before credentials are minted, the clean-start check
+  passes, or the first paid workload VM is provisioned.
