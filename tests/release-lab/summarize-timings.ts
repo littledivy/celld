@@ -8,9 +8,13 @@ const CELL_PHASES = [
   "ownership_acquire_us",
   "replica_discovery_us",
   "restore_us",
+  // Retain the synchronous field when summarizing journals from the first
+  // timing candidate. New runtimes report startup asynchronously below.
   "isolate_startup_us",
   "registry_insert_us",
 ] as const;
+
+const ISOLATE_STARTUP_PHASES = ["total_us"] as const;
 
 const WEBSOCKET_PHASES = [
   "total_us",
@@ -29,6 +33,7 @@ type TimingFields = Record<string, string>;
 export function parseTimingLine(line: string): TimingFields | undefined {
   if (
     !line.includes('event="cell_route_timing"') &&
+    !line.includes('event="cell_isolate_startup_timing"') &&
     !line.includes('event="websocket_connection_timing"') &&
     !line.includes('event="websocket_route_timing"')
   ) {
@@ -103,6 +108,9 @@ export function summarizeTimingLines(lines: Iterable<string>) {
 
 function summarizeTimingEvents(events: TimingFields[]) {
   const cellRoutes = events.filter((event) => event.event === "cell_route_timing");
+  const isolateStartups = events.filter(
+    (event) => event.event === "cell_isolate_startup_timing",
+  );
   const websocketConnections = events.filter(
     (event) => event.event === "websocket_connection_timing",
   );
@@ -114,6 +122,11 @@ function summarizeTimingEvents(events: TimingFields[]) {
     cell_route: summarizeEvent(
       cellRoutes,
       CELL_PHASES,
+      ["outcome", "failure_phase", "fresh"],
+    ),
+    cell_isolate_startup: summarizeEvent(
+      isolateStartups,
+      ISOLATE_STARTUP_PHASES,
       ["outcome", "failure_phase", "fresh"],
     ),
     websocket_connection: summarizeEvent(

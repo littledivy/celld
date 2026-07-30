@@ -69,7 +69,8 @@ minimum on a single latency chart.
 Each collected snapshot includes `phase-timings.json`. It summarizes the
 canonical `cell_route_timing` event (latch, ownership and node lookup,
 capacity lookup, lease permit, conditional ownership acquisition, replica
-discovery, restore, isolate startup, and registry insertion) and the
+discovery, restore, and registry insertion), the asynchronous
+`cell_isolate_startup_timing` event, and the
 `websocket_route_timing` event (route resolution and local dispatch or peer
 proxy), plus the outer `websocket_connection_timing` event (body read and
 Worker dispatch), at p50, p95, p99, max, and mean. The outer event ends when

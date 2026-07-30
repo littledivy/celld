@@ -1691,6 +1691,170 @@ async function assertCrossNodeWebSocketBroadcast(
   }
 }
 
+async function activationTimingDoesNotWaitForIsolateStartup(): Promise<void> {
+  const source = `
+    export class TestObject {
+      fetch() { return new Response("startup-barrier-ready"); }
+    }
+    export default {
+      fetch(request, env) {
+        return env.OBJECT.getByName("startup-barrier").fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const runtimeDirectory = await Deno.makeTempDir({
+    prefix: "celld-activation-timing-barrier-",
+  });
+  const barrier = `${runtimeDirectory}/release-cell-startup`;
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "10000",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      CELLD_TEST_CELL_STARTUP_BARRIER: barrier,
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "celld=info",
+    },
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  const observed: string[] = [];
+  const childStatus = child.status.then((status) => {
+    observed.push(`celld exited code=${status.code} success=${status.success}`);
+    return status;
+  });
+  let routeResolve: ((line: string) => void) | undefined;
+  let startupResolve: ((line: string) => void) | undefined;
+  const routeObserved = new Promise<string>((resolve) => routeResolve = resolve);
+  const startupObserved = new Promise<string>((resolve) => startupResolve = resolve);
+  const pumpLogs = async (stream: ReadableStream<Uint8Array>) => {
+    const decoder = new TextDecoder();
+    let pending = "";
+    for await (const chunk of stream) {
+      pending += decoder.decode(chunk, { stream: true });
+      let newline;
+      while ((newline = pending.indexOf("\n")) !== -1) {
+        const line = pending.slice(0, newline);
+        pending = pending.slice(newline + 1);
+        observed.push(line);
+        if (
+          line.includes('event="cell_route_timing"') &&
+          line.includes('outcome="activated"')
+        ) {
+          routeResolve?.(line);
+          routeResolve = undefined;
+        }
+        if (
+          line.includes('event="cell_isolate_startup_timing"') &&
+          line.includes('outcome="ready"')
+        ) {
+          startupResolve?.(line);
+          startupResolve = undefined;
+        }
+      }
+    }
+  };
+  const logPump = Promise.all([
+    pumpLogs(child.stdout),
+    pumpLogs(child.stderr),
+  ]);
+  const within = async <T>(promise: Promise<T>, label: string) => {
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(
+            () => reject(new Error(`${label}:\n${observed.join("\n")}`)),
+            10_000,
+          );
+        }),
+      ]);
+    } finally {
+      if (timeout !== undefined) clearTimeout(timeout);
+    }
+  };
+
+  try {
+    const listenDeadline = Date.now() + 10_000;
+    while (true) {
+      try {
+        const connection = await Deno.connect({
+          hostname: "127.0.0.1",
+          port,
+        });
+        connection.close();
+        break;
+      } catch {
+        if (Date.now() >= listenDeadline) {
+          throw new Error(`celld did not listen:\n${observed.join("\n")}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    }
+
+    const response = (async () => {
+      const deadline = Date.now() + 10_000;
+      while (true) {
+        try {
+          return await fetch(`http://127.0.0.1:${port}/`, {
+            signal: AbortSignal.timeout(15_000),
+          });
+        } catch (error) {
+          if (Date.now() >= deadline) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+      }
+    })().then(
+      (value) => ({ value, error: undefined }),
+      (error) => ({ value: undefined, error }),
+    );
+    await within(
+      routeObserved,
+      "activation stayed coupled to the blocked isolate startup",
+    );
+    await assert.rejects(
+      Deno.stat(barrier),
+      Deno.errors.NotFound,
+      "the test must observe route completion before releasing isolate startup",
+    );
+    await Deno.writeTextFile(barrier, "continue");
+    const fetched = await response;
+    if (fetched.error) throw fetched.error;
+    assert.equal(await fetched.value.text(), "startup-barrier-ready");
+    await within(startupObserved, "isolate startup timing was not emitted");
+  } finally {
+    await Deno.writeTextFile(barrier, "continue").catch(() => {});
+    await stop([child], [bucket.server], [runtimeDirectory]);
+    await logPump;
+    await childStatus;
+  }
+}
+
 async function waitForJson(
   port: number,
   path = "/",
@@ -4448,11 +4612,31 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
         "ownership_acquire_us",
         "replica_discovery_us",
         "restore_us",
-        "isolate_startup_us",
         "registry_insert_us",
       ]
     ) {
       assert.match(routeTiming, new RegExp(`\\b${field}=`));
+    }
+    const isolateStartupTiming = logs.split("\n").find((line) =>
+      line.includes('event="cell_isolate_startup_timing"') &&
+      line.includes('outcome="ready"')
+    );
+    assert.ok(
+      isolateStartupTiming,
+      "cold activation must emit its asynchronous isolate startup timing event",
+    );
+    for (
+      const field of [
+        "scope",
+        "node",
+        "region",
+        "runtime_version",
+        "epoch",
+        "fresh",
+        "total_us",
+      ]
+    ) {
+      assert.match(isolateStartupTiming, new RegExp(`\\b${field}=`));
     }
     const websocketTiming = logs.split("\n").find((line) =>
       line.includes('event="websocket_connection_timing"') &&
@@ -5903,6 +6087,7 @@ async function wakeEntriesMirrorCommittedAlarms(): Promise<void> {
 if (selectedSuite === "capacity") {
   await pressureSheddingMovesCellsToSpare();
 } else if (selectedSuite === "routing") {
+  await activationTimingDoesNotWaitForIsolateStartup();
   await liveOwnerRoutingDoesNotCauseTakeover();
 } else if (selectedSuite === "explorer") {
   await sqliteExplorerReadsHibernatedReplica();
@@ -5940,6 +6125,7 @@ if (selectedSuite === "all") {
   await twoCachedManagedNodesStartWhileControlIsUnavailable();
   await warmManagedRestartUsesSavedEnrollment();
   await twoBareManagedNodesProxyAndFailOver();
+  await activationTimingDoesNotWaitForIsolateStartup();
   await liveOwnerRoutingDoesNotCauseTakeover();
   await pressureSheddingMovesCellsToSpare();
   await sqliteExplorerReadsHibernatedReplica();

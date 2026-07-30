@@ -6518,7 +6518,6 @@
   a commit-only relabel reused every BuildKit layer in four seconds, and the
   existing 86 MiB archive loaded on both nodes in parallel. The fleet is
   explicitly development-only because it reuses the prior R2 bucket.
-  remain at zero until the live remote dry run is green.
 - 2026-07-30 (v0.0.1 re-published with minimal assets and commit-message
   notes) Release assets are now the six binary gzips plus `SHA256SUMS` —
   no license or doc files, an accepted risk recorded in [[releases]] — and
@@ -6529,3 +6528,25 @@
   the same single root commit. Final mapping: public v0.0.1 / `b215a7b6`
   ← private `2bc2288`. The celld.dev worker was redeployed twice today;
   the served installer no longer downloads document assets.
+- 2026-07-30 (The first phase-timed repetition found an observer effect) The
+  exact 2,000-room, 4,000-client repetition failed after opening only 1,556
+  connections and verifying 428 ledgers. One of the two nodes missed its
+  authoritative lease and self-fenced once. The preserved snapshot is
+  `20260730T185657Z-chat-2000-phase-self-fence-red`; its 10,755 cell-route
+  events localize the overload: route p50/p95/p99 was
+  2.19/22.06/34.40 seconds, isolate startup reached 10.15/17.64 seconds at
+  p95/p99, and node-lease lookup reached 7.18/31.24 seconds. Collection also
+  found that spreading a large journal into one JavaScript call overflowed the
+  argument stack; collection now streams 64 KiB chunks, with a 150,000-line
+  regression.
+
+  The timing candidate itself had changed activation semantics: it waited for
+  V8 readiness while retaining the per-scope activation latch and activation
+  lease reference. Before instrumentation, the cell was registered
+  immediately and dispatch naturally queued on its channel until startup
+  completed. Isolate startup now emits a separate asynchronous canonical
+  event, so route timing remains observation-only. A private black-box test
+  blocks isolate startup behind a file barrier and requires the activation
+  event to appear before releasing that barrier; reintroducing the readiness
+  wait therefore deadlocks the test. The same exact workload and seed must be
+  repeated before treating the causal correction as confirmed.
