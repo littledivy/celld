@@ -848,6 +848,116 @@ create_reaper_api_key() {
   chmod 600 "$STATE/reaper-api-key.json"
 }
 
+reaper_api_key_owner() {
+  local api_key_id=$1 users user_id keys
+  local -a owners=()
+  users=$(vultr_api GET "/users?per_page=500")
+  if ! jq -e \
+    '(.meta.total // (.users | length)) <= (.users | length)' \
+    <<<"$users" >/dev/null; then
+    echo "Vultr user inventory exceeds one 500-user page; refusing partial API-key lookup" >&2
+    return 1
+  fi
+  while IFS= read -r user_id; do
+    keys=$(vultr_api GET "/users/$user_id/apikeys")
+    if ! jq -e \
+      '(.meta.total // (.api_keys | length)) <= (.api_keys | length)' \
+      <<<"$keys" >/dev/null; then
+      echo "Vultr API-key inventory exceeds one page for user $user_id" >&2
+      return 1
+    fi
+    if jq -e --arg id "$api_key_id" \
+      'any(.api_keys[]; .id == $id)' <<<"$keys" >/dev/null; then
+      owners+=("$user_id")
+    fi
+  done < <(jq -er '.users[].id' <<<"$users")
+  if ((${#owners[@]} != 1)); then
+    echo "expected exactly one owner for reaper API key $api_key_id; found ${#owners[@]}" >&2
+    return 1
+  fi
+  printf '%s\n' "${owners[0]}"
+}
+
+ensure_reaper_api_allowlist() {
+  local reaper_ip=$1 api_key_id owner_id whitelist count created=false
+  local record_tmp
+  if [[ ! -f "$STATE/reaper-api-key.json" ]]; then
+    echo "missing dedicated reaper API-key record" >&2
+    return 1
+  fi
+  api_key_id=$(jq -er '.id' "$STATE/reaper-api-key.json")
+  owner_id=$(reaper_api_key_owner "$api_key_id")
+  whitelist=$(vultr_api GET "/users/$owner_id/ip-whitelist")
+  if ! jq -e \
+    '(.meta.total // (.ip_whitelist | length)) <= (.ip_whitelist | length)' \
+    <<<"$whitelist" >/dev/null; then
+    echo "Vultr IP allowlist exceeds one page for user $owner_id" >&2
+    return 1
+  fi
+  count=$(jq -er --arg subnet "$reaper_ip" \
+    '[.ip_whitelist[] |
+      select(.subnet == $subnet and (.subnet_size | tonumber) == 32)] |
+      length' <<<"$whitelist")
+  if ((count > 1)); then
+    echo "duplicate Vultr IP allowlist entries for $reaper_ip/32" >&2
+    return 1
+  fi
+  if ((count == 0)); then
+    vultr_api POST "/users/$owner_id/ip-whitelist" "$(jq -cn \
+      --arg subnet "$reaper_ip" \
+      '{subnet:$subnet,subnet_size:32}')" >/dev/null
+    created=true
+    echo "allowed dedicated reaper source $reaper_ip/32"
+  else
+    echo "adopted dedicated reaper source $reaper_ip/32"
+  fi
+  record_tmp=$(mktemp "$STATE/reaper-api-key.json.XXXXXX")
+  jq \
+    --arg owner_user_id "$owner_id" \
+    --arg allowlist_subnet "$reaper_ip" \
+    --argjson allowlist_created "$created" \
+    '. + {
+      owner_user_id:$owner_user_id,
+      allowlist_subnet:$allowlist_subnet,
+      allowlist_subnet_size:32,
+      allowlist_managed:true,
+      allowlist_created:$allowlist_created
+    }' "$STATE/reaper-api-key.json" >"$record_tmp"
+  chmod 600 "$record_tmp"
+  mv "$record_tmp" "$STATE/reaper-api-key.json"
+}
+
+remove_reaper_api_allowlist() {
+  local expected_ip=$1 owner_id subnet subnet_size whitelist count
+  if [[ ! -f "$STATE/reaper-api-key.json" ]] ||
+    ! jq -e '.allowlist_managed == true' \
+      "$STATE/reaper-api-key.json" >/dev/null; then
+    return
+  fi
+  owner_id=$(jq -er '.owner_user_id' "$STATE/reaper-api-key.json")
+  subnet=$(jq -er '.allowlist_subnet' "$STATE/reaper-api-key.json")
+  subnet_size=$(jq -er '.allowlist_subnet_size' "$STATE/reaper-api-key.json")
+  if [[ "$subnet" != "$expected_ip" || "$subnet_size" != 32 ]]; then
+    echo "refusing to remove reaper allowlist entry that does not match $expected_ip/32" >&2
+    return 1
+  fi
+  whitelist=$(vultr_api GET "/users/$owner_id/ip-whitelist")
+  count=$(jq -er --arg subnet "$subnet" \
+    '[.ip_whitelist[] |
+      select(.subnet == $subnet and (.subnet_size | tonumber) == 32)] |
+      length' <<<"$whitelist")
+  if ((count > 1)); then
+    echo "refusing duplicate Vultr IP allowlist entries for $subnet/32" >&2
+    return 1
+  fi
+  if ((count == 1)); then
+    vultr_api DELETE "/users/$owner_id/ip-whitelist" "$(jq -cn \
+      --arg subnet "$subnet" \
+      '{subnet:$subnet,subnet_size:32}')" >/dev/null
+    echo "removed dedicated reaper source $subnet/32"
+  fi
+}
+
 refresh_reaper_inventory() {
   if [[ "$LAB_PROVIDER" != vultr ]]; then
     echo "the dedicated reaper is only supported for Vultr" >&2
@@ -941,16 +1051,36 @@ reaper_status() {
     return 1
   fi
   target="root@$(jq -er '.ipv4' <<<"$record")"
-  ssh "${SSH_OPTS[@]}" "$target" \
+  if ! ssh "${SSH_OPTS[@]}" "$target" \
     'sudo systemctl is-enabled cells-release-lab-reaper.timer &&
      sudo systemctl is-active cells-release-lab-reaper.timer &&
      set -a &&
      source /etc/cells-release-lab-reaper.env &&
      set +a &&
-     /usr/local/sbin/cells-release-lab-reaper --dry-run'
+     /usr/local/sbin/cells-release-lab-reaper --dry-run'; then
+    return 1
+  fi
   jq -r \
     '"reaper=\(.vm_name) id=\(.vm_id) ip=\(.ipv4) status=\(.status) " +
     "server_status=\(.server_status) plan=\(.size)"' <<<"$record"
+}
+
+wait_reaper_status() {
+  local deadline output
+  deadline=$((SECONDS + ${LAB_VULTR_REAPER_API_READY_SECONDS:-900}))
+  while true; do
+    if output=$(reaper_status 2>&1); then
+      printf '%s\n' "$output"
+      return
+    fi
+    if [[ "$output" != *"Unauthorized IP address"* ]] ||
+      ((SECONDS >= deadline)); then
+      printf '%s\n' "$output" >&2
+      return 1
+    fi
+    echo "waiting for Vultr to authorize the dedicated reaper source IP" >&2
+    sleep "${LAB_VULTR_REAPER_API_RETRY_SECONDS:-10}"
+  done
 }
 
 provision_reaper() {
@@ -1061,6 +1191,18 @@ provision_reaper() {
     } | ssh "${SSH_OPTS[@]}" "$target" \
       'sudo install -o root -g root -m 600 /dev/stdin /etc/cells-release-lab-reaper.env'
   fi
+  ensure_reaper_api_allowlist "$(jq -er '.ipv4' <<<"$record")"
+  {
+    printf 'LAB_REAPER_API_OWNER_USER_ID=%q\n' \
+      "$(jq -er '.owner_user_id' "$STATE/reaper-api-key.json")"
+    printf 'LAB_REAPER_ALLOWLIST_SUBNET=%q\n' \
+      "$(jq -er '.allowlist_subnet' "$STATE/reaper-api-key.json")"
+  } | ssh "${SSH_OPTS[@]}" "$target" \
+    'sudo sed -i \
+       -e "/^LAB_REAPER_API_OWNER_USER_ID=/d" \
+       -e "/^LAB_REAPER_ALLOWLIST_SUBNET=/d" \
+       /etc/cells-release-lab-reaper.env &&
+     sudo tee -a /etc/cells-release-lab-reaper.env >/dev/null'
   ssh "${SSH_OPTS[@]}" "$target" 'bash -s' <<'REMOTE'
 set -euo pipefail
 sudo apt-get update -qq
@@ -1094,7 +1236,7 @@ UNIT
 sudo systemctl daemon-reload
 sudo systemctl enable --now cells-release-lab-reaper.timer
 REMOTE
-  reaper_status
+  wait_reaper_status
   unset REAPER_API_TOKEN 2>/dev/null || true
   jq -n \
     --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
@@ -2390,25 +2532,38 @@ REMOTE
 
 destroy_reaper() {
   refresh_reaper_inventory
-  local record
+  local record reaper_ip api_key_id
   record=$(cat "$STATE/reaper-vm.json")
   if [[ "$record" == null ]]; then
+    if [[ -f "$STATE/reaper-api-key.json" ]]; then
+      api_key_id=$(jq -er '.id' "$STATE/reaper-api-key.json")
+      if vultr_api GET "/apikeys/$api_key_id" >/dev/null 2>&1; then
+        vultr_api DELETE "/apikeys/$api_key_id"
+        echo "revoked dedicated reaper API key id=$api_key_id"
+      fi
+      if jq -e '.allowlist_managed == true' \
+        "$STATE/reaper-api-key.json" >/dev/null; then
+        remove_reaper_api_allowlist \
+          "$(jq -er '.allowlist_subnet' "$STATE/reaper-api-key.json")"
+      fi
+    fi
     return
   fi
   if ! validate_reaper_record "$record"; then
     echo "refusing to delete malformed dedicated reaper" >&2
     return 1
   fi
+  reaper_ip=$(jq -er '.ipv4' <<<"$record")
   vultr_api DELETE "/instances/$(jq -er '.vm_id' <<<"$record")"
   echo "deleted $LAB_VULTR_REAPER_NAME"
   if [[ -f "$STATE/reaper-api-key.json" ]]; then
-    local api_key_id
     api_key_id=$(jq -er '.id' "$STATE/reaper-api-key.json")
     if vultr_api GET "/apikeys/$api_key_id" >/dev/null 2>&1; then
       vultr_api DELETE "/apikeys/$api_key_id"
       echo "revoked dedicated reaper API key id=$api_key_id"
     fi
   fi
+  remove_reaper_api_allowlist "$reaper_ip"
 }
 
 destroy() {

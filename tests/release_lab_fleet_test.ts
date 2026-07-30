@@ -156,7 +156,11 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
   );
   const deleted: string[] = [];
   const revokedKeys: string[] = [];
+  const removedAllowlist: Record<string, unknown>[] = [];
+  const addedAllowlist: Record<string, unknown>[] = [];
   const created: Record<string, unknown>[] = [];
+  const apiKeys: Record<string, unknown>[] = [];
+  let ipWhitelist: Record<string, unknown>[] = [];
   let instances: Record<string, unknown>[] = [];
   const server = Deno.serve(
     { hostname: "127.0.0.1", port: 0, onListen: () => {} },
@@ -170,6 +174,37 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
       if (request.method === "DELETE" && url.pathname.startsWith("/v2/apikeys/")) {
         revokedKeys.push(url.pathname.split("/").at(-1)!);
         return new Response(null, { status: 204 });
+      }
+      if (
+        request.method === "DELETE" &&
+        url.pathname === "/v2/users/user-1/ip-whitelist"
+      ) {
+        const body = await request.json() as Record<string, unknown>;
+        removedAllowlist.push(body);
+        ipWhitelist = ipWhitelist.filter((entry) =>
+          entry.subnet !== body.subnet ||
+          entry.subnet_size !== body.subnet_size
+        );
+        return new Response(null, { status: 204 });
+      }
+      if (
+        request.method === "POST" &&
+        url.pathname === "/v2/users/user-1/ip-whitelist"
+      ) {
+        const body = await request.json() as Record<string, unknown>;
+        addedAllowlist.push(body);
+        ipWhitelist.push(body);
+        return json({ ip_whitelist: body });
+      }
+      if (request.method === "POST" && url.pathname === "/v2/apikeys") {
+        const body = await request.json() as Record<string, unknown>;
+        const apiKey = {
+          id: "reaper-key",
+          name: body.name,
+          date_expire: body.date_expire,
+        };
+        apiKeys.push(apiKey);
+        return json({ api_key: { ...apiKey, api_key: "dedicated-token" } });
       }
       if (request.method === "POST" && url.pathname === "/v2/instances") {
         const body = await request.json() as Record<string, unknown>;
@@ -198,28 +233,52 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
         instance.tags = body.tags;
         return json({ instance });
       }
+      if (
+        request.method === "GET" &&
+        url.pathname.startsWith("/v2/apikeys/")
+      ) {
+        const id = url.pathname.split("/").at(-1)!;
+        const apiKey = apiKeys.find((candidate) => candidate.id === id);
+        return apiKey ? json({ api_key: apiKey }) : new Response("not found", { status: 404 });
+      }
       switch (url.pathname) {
         case "/v2/account":
           return json({ account: { email: "lab@example.com" } });
         case "/v2/plans":
           return json({
-            plans: [{
-              id: "vc2-4c-8gb",
-              vcpu_count: 4,
-              ram: 8192,
-              disk: 160,
-              bandwidth: 4096,
-              monthly_cost: 40,
-              hourly_cost: 0.055,
-              locations: ["ewr"],
-              deploy_ondemand: true,
-              location_cost: {},
-            }],
+            plans: [
+              {
+                id: "vc2-4c-8gb",
+                vcpu_count: 4,
+                ram: 8192,
+                disk: 160,
+                bandwidth: 4096,
+                monthly_cost: 40,
+                hourly_cost: 0.055,
+                locations: ["ewr"],
+                deploy_ondemand: true,
+                location_cost: {},
+              },
+              {
+                id: "vc2-1c-1gb",
+                vcpu_count: 1,
+                ram: 1024,
+                disk: 25,
+                bandwidth: 1024,
+                monthly_cost: 5,
+                hourly_cost: 0.007,
+                locations: ["ewr"],
+                deploy_ondemand: true,
+                location_cost: {},
+              },
+            ],
           });
         case "/v2/regions":
           return json({ regions: [{ id: "ewr" }] });
         case "/v2/regions/ewr/availability":
-          return json({ available_plans: ["vc2-4c-8gb"] });
+          return json({
+            available_plans: ["vc2-4c-8gb", "vc2-1c-1gb"],
+          });
         case "/v2/os":
           return json({
             os: [{
@@ -235,6 +294,28 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
           return json({
             instances,
             meta: { total: instances.length },
+          });
+        case "/v2/apikeys":
+          return json({
+            api_keys: apiKeys,
+            meta: { total: apiKeys.length },
+          });
+        case "/v2/users":
+          return json({
+            users: [{ id: "user-1" }, { id: "user-2" }],
+            meta: { total: 2 },
+          });
+        case "/v2/users/user-1/apikeys":
+          return json({
+            api_keys: apiKeys,
+            meta: { total: apiKeys.length },
+          });
+        case "/v2/users/user-2/apikeys":
+          return json({ api_keys: [], meta: { total: 0 } });
+        case "/v2/users/user-1/ip-whitelist":
+          return json({
+            ip_whitelist: ipWhitelist,
+            meta: { total: ipWhitelist.length },
           });
         default:
           return new Response("not found", { status: 404 });
@@ -267,6 +348,8 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
         "LAB_VULTR_REGION=ewr",
         "LAB_VULTR_PLAN=vc2-4c-8gb",
         "LAB_VULTR_OS_ID=2284",
+        "LAB_VULTR_SSH_KEY=key-1",
+        "LAB_VULTR_REAPER_PREFIX=ry-celld-reaper-test",
         "LAB_VULTR_REAPER_ARMED=1",
         "LAB_VM_CPU=1",
         "LAB_VM_MEMORY=8GB",
@@ -370,6 +453,131 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
       1,
     );
 
+    const remoteEnv = `${state}/remote-reaper.env`;
+    const reaperFailureCount = `${state}/reaper-failures`;
+    await Deno.writeTextFile(
+      `${state}/ssh`,
+      `#!/bin/sh
+case "$*" in
+  *"sudo test -f /etc/cells-release-lab-reaper.env"*)
+    test -f ${JSON.stringify(remoteEnv)}
+    ;;
+  *"sudo install -o root -g root -m 600 /dev/stdin /etc/cells-release-lab-reaper.env"*)
+    cat > ${JSON.stringify(remoteEnv)}
+    ;;
+  *"sudo sed -i"*)
+    cat >> ${JSON.stringify(remoteEnv)}
+    ;;
+  *"cells-release-lab-reaper --dry-run"*)
+    if [ "\${SSH_REAPER_FAIL:-0}" = 1 ]; then
+      printf 'curl: (22) Unauthorized IP address\\n' >&2
+      exit 22
+    fi
+    failures=0
+    if [ -f ${JSON.stringify(reaperFailureCount)} ]; then
+      failures=$(cat ${JSON.stringify(reaperFailureCount)})
+    fi
+    if [ "$failures" -lt "\${SSH_REAPER_FAIL_COUNT:-0}" ]; then
+      failures=$((failures + 1))
+      printf '%s\\n' "$failures" > ${JSON.stringify(reaperFailureCount)}
+      printf 'curl: (22) Unauthorized IP address\\n' >&2
+      exit 22
+    fi
+    printf 'enabled\\nactive\\nno expired Vultr release-lab instances\\n'
+    ;;
+  *"bash -s"*)
+    cat >/dev/null
+    ;;
+esac
+`,
+    );
+    await Deno.chmod(`${state}/ssh`, 0o700);
+    await Deno.writeTextFile(`${state}/scp`, "#!/bin/sh\nexit 0\n");
+    await Deno.chmod(`${state}/scp`, 0o700);
+
+    const provisionedReaper = await run(fleet, ["provision-reaper"], {
+      LAB_STATE_DIR: state,
+      LAB_CONFIG: config,
+    });
+    assert.equal(
+      provisionedReaper.code,
+      0,
+      new TextDecoder().decode(provisionedReaper.stderr),
+    );
+    assert.equal(apiKeys.length, 1);
+    assert.deepEqual(addedAllowlist, [{
+      subnet: "192.0.2.2",
+      subnet_size: 32,
+    }]);
+    const reaperApiKey = JSON.parse(
+      await Deno.readTextFile(`${state}/reaper-api-key.json`),
+    );
+    assert.equal(reaperApiKey.owner_user_id, "user-1");
+    assert.equal(reaperApiKey.allowlist_subnet, "192.0.2.2");
+    assert.equal(reaperApiKey.allowlist_managed, true);
+    assert.equal(reaperApiKey.allowlist_created, true);
+    assert.match(
+      await Deno.readTextFile(remoteEnv),
+      /LAB_REAPER_API_OWNER_USER_ID=user-1/,
+    );
+    assert.match(
+      await Deno.readTextFile(remoteEnv),
+      /LAB_REAPER_ALLOWLIST_SUBNET=192\.0\.2\.2/,
+    );
+
+    const reprovisionedReaper = await run(fleet, ["provision-reaper"], {
+      LAB_STATE_DIR: state,
+      LAB_CONFIG: config,
+      LAB_VULTR_REAPER_API_READY_SECONDS: "5",
+      LAB_VULTR_REAPER_API_RETRY_SECONDS: "0",
+      SSH_REAPER_FAIL_COUNT: "1",
+    });
+    assert.equal(
+      reprovisionedReaper.code,
+      0,
+      new TextDecoder().decode(reprovisionedReaper.stderr),
+    );
+    assert.equal(apiKeys.length, 1);
+    assert.equal(addedAllowlist.length, 1);
+    assert.match(
+      new TextDecoder().decode(reprovisionedReaper.stderr),
+      /waiting for Vultr to authorize the dedicated reaper source IP/,
+    );
+
+    const failedStatus = await run(fleet, ["reaper-status"], {
+      LAB_STATE_DIR: state,
+      LAB_CONFIG: config,
+      SSH_REAPER_FAIL: "1",
+    });
+    assert.notEqual(failedStatus.code, 0);
+    assert.match(
+      new TextDecoder().decode(failedStatus.stderr),
+      /Unauthorized IP address/,
+    );
+
+    const destroyedFleet = await run(
+      fleet,
+      ["destroy", "--confirm", "celld-lab-20260730"],
+      {
+        LAB_STATE_DIR: state,
+        LAB_CONFIG: config,
+      },
+    );
+    assert.equal(
+      destroyedFleet.code,
+      0,
+      new TextDecoder().decode(destroyedFleet.stderr),
+    );
+    assert.deepEqual(deleted, ["instance-1", "instance-2"]);
+    assert.deepEqual(revokedKeys, ["reaper-key"]);
+    assert.deepEqual(removedAllowlist, [{
+      subnet: "192.0.2.2",
+      subnet_size: 32,
+    }]);
+    deleted.length = 0;
+    revokedKeys.length = 0;
+    removedAllowlist.length = 0;
+
     const now = 2_000_000_000;
     const leaseTags = (runTag: string, expires: number) => [
       "cells-release-lab",
@@ -409,7 +617,10 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
       LAB_REAPER_NOW: String(now),
       LAB_REAPER_INSTANCE_ID: "sentinel",
       LAB_REAPER_API_KEY_ID: "reaper-key",
+      LAB_REAPER_API_OWNER_USER_ID: "user-1",
+      LAB_REAPER_ALLOWLIST_SUBNET: "192.0.2.200",
     };
+    ipWhitelist = [{ subnet: "192.0.2.200", subnet_size: 32 }];
     const dryRun = await run(reaper, ["--dry-run"], reaperEnv);
     assert.equal(dryRun.code, 0, new TextDecoder().decode(dryRun.stderr));
     assert.match(
@@ -425,7 +636,11 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
       new TextDecoder().decode(confirmed.stderr),
     );
     assert.deepEqual(deleted, ["expired", "sentinel"]);
-    assert.deepEqual(revokedKeys, ["reaper-key"]);
+    assert.deepEqual(revokedKeys, []);
+    assert.deepEqual(removedAllowlist, [{
+      subnet: "192.0.2.200",
+      subnet_size: 32,
+    }]);
   } finally {
     await server.shutdown();
     await Deno.remove(state, { recursive: true });

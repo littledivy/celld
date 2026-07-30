@@ -6479,3 +6479,17 @@
   public v0.0.1 / `aa3806f8` ← private `e686f87`. Attestations and
   anonymous downloads activate at the visibility flip; the celld.dev worker
   was redeployed so `install.sh` now fetches from GitHub Releases.
+- 2026-07-30 (The Vultr dead-man now owns its source-IP lifecycle) Recreating
+  the dedicated reaper exposed a previously manual dependency: Vultr API keys
+  inherit a per-user IP allowlist, so a fresh token on a fresh VM returned
+  `Unauthorized IP address` even though the token itself was valid. The lab
+  now finds the one Vultr user that owns the generated key, creates or adopts
+  only the reaper VM's exact `/32`, records that ownership, installs the
+  non-secret cleanup coordinates beside the root-only token, and tolerates
+  Vultr's authorization propagation delay before declaring the dead-man
+  ready. Normal teardown revokes the key and removes the `/32`. On crash
+  expiry the reaper deletes itself last and removes the `/32`; the locked-out
+  key then expires at its existing seven-day deadline. Mock-provider coverage
+  ratchets single-owner discovery, exact allowlist creation, idempotent
+  reprovisioning, normal cleanup, and dead-man cleanup. Paid workload nodes
+  remain at zero until the live remote dry run is green.

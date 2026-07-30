@@ -137,10 +137,17 @@ Vultr bills stopped instances until they are destroyed. The normal end-of-sessio
 therefore `./fleet.sh destroy --confirm "$LAB_PREFIX"`, not a power-off. The crash/disconnect
 fallback is a dedicated 1-vCPU/1-GB Vultr reaper outside the workload and website-cost denominator.
 It creates a separate seven-day Vultr token, stores it root-only, and checks every five minutes; the
-operator token is never copied to a VM. It deletes only expired instances with an exact four-tag
-lease: the release-lab owner, run prefix, auto-reaper marker, and Unix expiry. Its own lease is one
-hour longer than the fleet lease. It deletes itself last and then revokes its token; normal teardown
-also revokes the token.
+operator token is never copied to a VM. Vultr applies API source-IP restrictions per user rather
+than per token, so provisioning discovers the dedicated token's exact owner, adopts or creates only
+the reaper VM's `/32`, and waits for that authorization to become effective before arming the fleet.
+It deletes only expired instances with an exact four-tag lease: the release-lab owner, run prefix,
+auto-reaper marker, and Unix expiry. Its own lease is one hour longer than the fleet lease.
+
+On a dead-man expiry the reaper deletes itself last and removes its exact source `/32`; its token is
+then unusable from the former VM address and expires after seven days. One credential cannot both
+revoke itself and then remove a user-wide source rule. Normal operator teardown has a separate
+credential, so it revokes the token and removes the `/32`. This makes stale shared-user allowlist
+entries a tested cleanup failure, not an accepted leak.
 
 ```sh
 ./fleet.sh provision-reaper
