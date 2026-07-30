@@ -1,12 +1,15 @@
 const MAX_BODY_BYTES = 16 * 1024;
 const MAX_HISTORY_LIMIT = 1000;
 const INITIAL_CHECKSUM = "cbf29ce484222325";
+export const RETAINED_HEAP_BYTES = 100 * 1024;
 const textEncoder = new TextEncoder();
 
 export class ChatRoom {
   constructor(state) {
     this.state = state;
     this.sql = state.storage.sql;
+    this.retainedHeap = new Uint8Array(RETAINED_HEAP_BYTES);
+    this.retainedHeap.fill(0xa5);
     this.ensureSchema();
   }
 
@@ -133,6 +136,7 @@ export class ChatRoom {
       count: Number(row.count),
       final_sequence: Number(row.final_sequence),
       rolling_checksum: final?.checksum ?? INITIAL_CHECKSUM,
+      retained_heap_bytes: this.retainedHeap.byteLength,
     };
   }
 

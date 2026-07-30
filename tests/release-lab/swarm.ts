@@ -1,5 +1,5 @@
 import { dirname } from "node:path";
-import { rollingChecksum } from "./chatroom/index.js";
+import { RETAINED_HEAP_BYTES, rollingChecksum } from "./chatroom/index.js";
 
 const INITIAL_CHECKSUM = "cbf29ce484222325";
 
@@ -142,6 +142,7 @@ export interface TraceManifest {
     slow_client_fraction: number;
     slow_pause_ms: number;
     alarm_room_fraction: number;
+    retained_heap_bytes: number;
     run_prefix: string;
   };
   ingresses: string[];
@@ -175,6 +176,7 @@ interface VerifyPayload {
   count: number;
   final_sequence: number;
   rolling_checksum: string;
+  retained_heap_bytes: number;
 }
 
 if (import.meta.main) {
@@ -389,6 +391,7 @@ export function generateManifest(
       slow_client_fraction: options.slowClientFraction,
       slow_pause_ms: options.slowPauseMs,
       alarm_room_fraction: options.alarmRoomFraction,
+      retained_heap_bytes: RETAINED_HEAP_BYTES,
       run_prefix: options.runPrefix,
     },
     ingresses: options.ingresses,
@@ -755,6 +758,7 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
     sends_waited_for_open: sendsWaitedForOpen,
     rooms_verified: verification.rooms,
     durable_messages: verification.messages,
+    retained_heap_bytes: RETAINED_HEAP_BYTES,
     errors,
   };
   emit(summary);
@@ -841,7 +845,8 @@ async function verifyRooms(
     if (
       endpoint.count !== count ||
       endpoint.final_sequence !== cursor ||
-      endpoint.rolling_checksum !== checksum
+      endpoint.rolling_checksum !== checksum ||
+      endpoint.retained_heap_bytes !== RETAINED_HEAP_BYTES
     ) {
       recordError("verify_endpoint_mismatch", { room, cursor, count, checksum, endpoint });
     }

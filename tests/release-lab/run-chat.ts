@@ -23,6 +23,7 @@ interface ShardSummary {
   connection_opens: number;
   rooms_verified: number;
   durable_messages: number;
+  retained_heap_bytes: number;
   errors: Record<string, number>;
 }
 
@@ -238,6 +239,7 @@ async function run(options: ControllerOptions) {
       rooms: manifest.shape.rooms,
       clients: manifest.shape.clients,
       events: manifest.events.length,
+      retained_heap_bytes: manifest.shape.retained_heap_bytes,
       run_prefix: manifest.shape.run_prefix,
     },
     shards: options.shards,
