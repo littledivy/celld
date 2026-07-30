@@ -37,6 +37,20 @@ for the current flow is [[github-releases-plan]].
   version's source of truth. The tag→private-SHA mapping is recorded in
   [[log]] after a successful publication only.
 
+## Launch sequence
+
+1. Flip repository visibility to public (also makes the GHCR package
+   eligible to be made public; flip that too).
+2. Run one full release cycle at a **new version** — not a v0.0.1
+   republish — so attestations attach and nothing published needs to move.
+3. Enable **release immutability** in the public repo settings. Everything
+   mutable in this flow happens in the draft phase, so immutability is
+   compatible by construction; enabling it before step 2 would block the
+   final tag move. From then on, retraction requires an admin visibly
+   disabling the setting — the audit trail is the point.
+4. Verify end to end: anonymous `curl celld.dev/install.sh | sh`,
+   `gh attestation verify` on a downloaded asset, anonymous `docker pull`.
+
 ## Flow
 
 `scripts/release.sh` drives it:
