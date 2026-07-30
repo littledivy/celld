@@ -431,3 +431,67 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
     await Deno.remove(state, { recursive: true });
   }
 });
+
+Deno.test("release lab operations target only incrementally provisioned nodes", async () => {
+  const state = await Deno.makeTempDir({ prefix: "celld-incremental-ops-" });
+  const config = `${state}/config.env`;
+  const fleet = fileURLToPath(
+    new URL("./release-lab/fleet.sh", import.meta.url),
+  );
+  const sshLog = `${state}/ssh.log`;
+
+  try {
+    await Deno.writeTextFile(
+      config,
+      [
+        "LAB_PREFIX=celld-lab-incremental",
+        "LAB_BUCKET=fresh-release-bucket",
+        "LAB_R2_ACCOUNT_ID=account",
+        "LAB_PROVIDER=vultr",
+        "LAB_NODE_COUNT=11",
+        "LAB_LOADED_NODE_COUNT=10",
+        "LAB_VM_CPU=4",
+        "LAB_VM_MEMORY=8GB",
+        "LAB_VM_DISK=160GB",
+        "LAB_VM_IMAGE=default",
+        "",
+      ].join("\n"),
+    );
+    await Deno.writeTextFile(
+      `${state}/fleet-vms.json`,
+      JSON.stringify([{
+        provider: "vultr",
+        vm_name: "celld-lab-incremental-n1",
+        vm_id: "instance-1",
+        ipv4: "192.0.2.1",
+      }]),
+    );
+    await Deno.writeTextFile(
+      `${state}/ssh`,
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(sshLog)}\n`,
+    );
+    await Deno.chmod(`${state}/ssh`, 0o700);
+
+    const result = await new Deno.Command(fleet, {
+      args: ["setup"],
+      env: {
+        LAB_STATE_DIR: state,
+        LAB_CONFIG: config,
+        PATH: `${state}:${Deno.env.get("PATH")!}`,
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(result.code, 0, new TextDecoder().decode(result.stderr));
+    assert.match(
+      new TextDecoder().decode(result.stdout),
+      /setting up celld-lab-incremental-n1/,
+    );
+    const targets = (await Deno.readTextFile(sshLog)).trim().split("\n");
+    assert.equal(targets.length, 1);
+    assert.match(targets[0], /root@192\.0\.2\.1/);
+    assert.doesNotMatch(targets[0], /incremental-n2/);
+  } finally {
+    await Deno.remove(state, { recursive: true });
+  }
+});

@@ -460,6 +460,43 @@ vm_record() {
   jq -c --arg name "$1" '.[] | select(.vm_name == $name)' "$STATE/fleet-vms.json"
 }
 
+select_provisioned_nodes() {
+  if [[ ! -f "$STATE/fleet-vms.json" ]]; then
+    echo "missing provider inventory; run ./fleet.sh provision-step first" >&2
+    return 1
+  fi
+  local inventory_count record_count index node
+  inventory_count=$(jq 'length' "$STATE/fleet-vms.json")
+  ALL_NODES=()
+  LOADED_NODES=()
+  SPARE_NODES=()
+  for ((index = 1; index <= LAB_NODE_COUNT; index++)); do
+    node="$LAB_PREFIX-n$index"
+    record_count=$(jq --arg name "$node" \
+      '[.[] | select(.vm_name == $name)] | length' "$STATE/fleet-vms.json")
+    if [[ "$record_count" -gt 1 ]]; then
+      echo "provider inventory contains duplicate records named $node" >&2
+      return 1
+    fi
+    if [[ "$record_count" -eq 1 ]]; then
+      ALL_NODES+=("$node")
+      if ((index <= LAB_LOADED_NODE_COUNT)); then
+        LOADED_NODES+=("$node")
+      else
+        SPARE_NODES+=("$node")
+      fi
+    fi
+  done
+  if [[ "${#ALL_NODES[@]}" -ne "$inventory_count" ]]; then
+    echo "provider inventory contains an unexpected release-lab node name" >&2
+    return 1
+  fi
+  if [[ "${#ALL_NODES[@]}" -eq 0 ]]; then
+    echo "provider inventory contains no provisioned nodes" >&2
+    return 1
+  fi
+}
+
 provider_check() {
   mkdir -p "$STATE"
   local requested_nodes=${1:-$LAB_NODE_COUNT}
@@ -1336,23 +1373,16 @@ provision_step() {
 }
 
 setup_nodes() {
-  local node build_tools
+  local node
   for node in "${ALL_NODES[@]}"; do
     echo "setting up $node"
-    build_tools=0
-    if [[ "$node" == "${LOADED_NODES[0]}" ]]; then
-      build_tools=1
-    fi
     ssh "${SSH_OPTS[@]}" "$(target "$node")" \
-      "INSTALL_BUILD_TOOLS=$build_tools bash -s" <<'REMOTE'
+      "bash -s" <<'REMOTE'
 set -euo pipefail
 sudo apt-get update -qq
 packages=(ca-certificates curl dnsutils iptables jq procps sysstat zstd)
 if ! command -v docker >/dev/null 2>&1; then
   packages+=(docker.io)
-fi
-if [[ "$INSTALL_BUILD_TOOLS" == 1 ]]; then
-  packages+=(nodejs npm)
 fi
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${packages[@]}"
 if ! id celld >/dev/null 2>&1; then
@@ -1477,7 +1507,11 @@ upload() {
   echo "uploading exact fixture sources and esbuild to ${LOADED_NODES[0]}"
   git archive --format=tar HEAD tests/p0/perf/density tests/release-lab/chatroom |
     ssh "${SSH_OPTS[@]}" "$(target "${LOADED_NODES[0]}")" \
-      "sudo install -d -o root -g root -m 755 '/opt/cells-lab/source/$commit' &&
+      "if ! command -v npm >/dev/null 2>&1; then
+         sudo apt-get update -qq &&
+         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs npm
+       fi &&
+       sudo install -d -o root -g root -m 755 '/opt/cells-lab/source/$commit' &&
        sudo tar -xf - -C '/opt/cells-lab/source/$commit' &&
        sudo npm install --global --prefix /opt/cells-lab 'esbuild@$LAB_ESBUILD_VERSION' >/dev/null"
 }
@@ -2414,6 +2448,14 @@ case "$command" in
   *)
     need_config
     case "$command" in
+      setup | overlay | overlay-status | upload | upload-celld | upload-image | \
+        pull-image | configure | deploy | deploy-density | deploy-chat | \
+        start-loaded | start-spare | start-all | wait-ready | stop-all | \
+        fresh-local-state | status | diagnose | collect)
+        select_provisioned_nodes
+        ;;
+    esac
+    case "$command" in
       preregister-check) preregister_check "$@" ;;
       provider-check) provider_check "$@" ;;
       provision-reaper) provision_reaper "$@" ;;
@@ -2436,7 +2478,7 @@ case "$command" in
       start-loaded) start_nodes "${LOADED_NODES[@]}" ;;
       start-spare)
         if [[ "${#SPARE_NODES[@]}" -eq 0 ]]; then
-          echo "no spare nodes are configured" >&2
+          echo "no spare nodes are provisioned" >&2
           exit 2
         fi
         start_nodes "${SPARE_NODES[@]}"

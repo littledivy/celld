@@ -6186,3 +6186,21 @@
   run contract. They must be replaced or retargeted to Object Read & Write on
   the empty proof bucket before credentials are minted, the clean-start check
   passes, or the first paid workload VM is provisioned.
+- 2026-07-30 (The paid Vultr staircase reached one provisioned node) Fresh
+  bucket-scoped R2 credentials minted successfully through local signing, and
+  `storage-check --require-empty` proved that
+  `celld-v0-0-1-release-proof-20260730` contained no objects. The frozen
+  candidate, 10+1 contract, provider shape, and live price preflights all
+  passed before `ry-celld-lab-20260730-n1` was created. Current workload
+  exposure is one `vc2-4c-8gb` instance at $0.055/hour; the separately leased
+  reaper remains active.
+
+  First bootstrap exposed an incremental-staircase bug: operational commands
+  iterated all eleven planned names and attempted an empty `n2` address after
+  successfully setting up `n1`. They now derive their loaded and spare sets
+  from the captured provider inventory, with a regression proving that an
+  eleven-node plan containing one provisioned VM issues exactly one setup
+  call. Setup also no longer installs Ubuntu's very large Node/npm dependency
+  tree eagerly. The gated GHCR path already includes esbuild; the legacy
+  binary-upload path installs Node/npm lazily on its fixture node if needed.
+  Node 1 is bootstrapped and awaiting one-time Tailscale authorization.
