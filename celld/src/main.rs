@@ -1302,6 +1302,52 @@ fn remote_route(owner: ownership::ResolvedOwner) -> anyhow::Result<CellRoute> {
     Ok(CellRoute::Remote(owner))
 }
 
+async fn finish_activation(
+    cx: Arc<Ctx>,
+    scope: String,
+    epoch: u64,
+    lease_permit: ownership::ActivationPermit,
+    _activation_guard: tokio::sync::OwnedMutexGuard<()>,
+) -> anyhow::Result<CellRoute> {
+    let db = cx
+        .repl
+        .activate(replication::ActivationOptions {
+            client: &cx.c,
+            litestream: &cx.litestream,
+            bucket: &cx.bucket,
+            cell: &scope,
+            epoch,
+            endpoint: cx.endpoint.as_deref(),
+            region: &cx.region,
+            credentials: cx.storage_credentials.as_ref(),
+        })
+        .await?
+        .to_string_lossy()
+        .into_owned();
+    let cell = spawn_cell(&scope, &db, &cx);
+    let mut reg = cx.registry.lock().unwrap();
+    if let Some(existing) = reg.get(&scope) {
+        let route = existing
+            .route()
+            .context("resident cell began closing during serialized activation")?;
+        let _ = cell.tx.send(CellJob::Shutdown);
+        return Ok(route);
+    }
+    let route = cell
+        .route()
+        .context("new cell began closing before registry insertion")?;
+    reg.insert(scope.clone(), cell);
+    cx.owed_activations.lock().unwrap().remove(&scope);
+    cx.owned_cell_inventory
+        .lock()
+        .unwrap()
+        .insert(scope.clone(), epoch);
+    lease_permit.commit();
+    cx.owned_cells.fetch_add(1, Ordering::Relaxed);
+    info!(%scope, epoch, "activated cell isolate");
+    Ok(route)
+}
+
 /// Ensure `scope` runs somewhere: resident here → its cell tx; owned by a live
 /// peer → that address; otherwise acquire/wake (fresh epoch) + restore + spawn
 /// its isolate locally. Activation runs OUTSIDE the registry lock.
@@ -1319,7 +1365,7 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
     let latch = cx.activating.lock().unwrap()
         .entry(scope.to_string())
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone();
-    let _guard = latch.lock().await;
+    let activation_guard = latch.lock_owned().await;
     // recheck: a prior holder of the latch may have activated it already
     if let Some(route) = cx
         .registry
@@ -1370,43 +1416,16 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
     // From here the bucket records us as owner. Any failure below leaves the
     // cell owned but not running, so record the debt before we can fail.
     cx.owed_activations.lock().unwrap().insert(scope.to_string());
-    let db = cx
-        .repl
-        .activate(replication::ActivationOptions {
-            client: &cx.c,
-            litestream: &cx.litestream,
-            bucket: &cx.bucket,
-            cell: scope,
-            epoch,
-            endpoint: cx.endpoint.as_deref(),
-            region: &cx.region,
-            credentials: cx.storage_credentials.as_ref(),
-        })
-        .await?
-        .to_string_lossy()
-        .into_owned();
-    let cell = spawn_cell(scope, &db, cx);
-    let mut reg = cx.registry.lock().unwrap();
-    if let Some(existing) = reg.get(scope) { // concurrent activation won
-        let route = existing
-            .route()
-            .context("resident cell began closing during serialized activation")?;
-        let _ = cell.tx.send(CellJob::Shutdown);
-        return Ok(route);
-    }
-    let route = cell
-        .route()
-        .context("new cell began closing before registry insertion")?;
-    reg.insert(scope.to_string(), cell);
-    cx.owed_activations.lock().unwrap().remove(scope);
-    cx.owned_cell_inventory
-        .lock()
-        .unwrap()
-        .insert(scope.to_string(), epoch);
-    lease_permit.commit();
-    cx.owned_cells.fetch_add(1, Ordering::Relaxed);
-    info!(%scope, epoch, "activated cell isolate");
-    Ok(route)
+    let activation = tokio::spawn(finish_activation(
+        cx.clone(),
+        scope.to_string(),
+        epoch,
+        lease_permit,
+        activation_guard,
+    ));
+    activation
+        .await
+        .map_err(|error| anyhow::anyhow!("cell activation task failed: {error}"))?
 }
 
 /// Route one DO call: run it in the local cell isolate, or proxy to the owner.
