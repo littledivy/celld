@@ -558,6 +558,9 @@ Deno.test("release lab upload selects the preregistered gated candidate", async 
         'case "$*" in',
         "  *sha256sum*litestream*) printf 'litestream-hash\\n' ;;",
         "  *sha256sum*celld*) printf 'celld-hash\\n' ;;",
+        // The fixture upload pipes `git archive` into ssh; a mock that
+        // exits without draining stdin SIGPIPEs the archive under load.
+        "  *tar\\ -xf*) cat >/dev/null ;;",
         "esac",
         "",
       ].join("\n"),
