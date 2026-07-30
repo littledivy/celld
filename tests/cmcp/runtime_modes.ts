@@ -6,7 +6,16 @@ const binary = Deno.args[0];
 const selectedSuite = Deno.args[1] ?? "all";
 if (
   !binary ||
-  !["all", "workerd", "byo", "origins", "explorer", "routing", "capacity"].includes(
+  ![
+    "all",
+    "workerd",
+    "byo",
+    "origins",
+    "explorer",
+    "routing",
+    "capacity",
+    "replication",
+  ].includes(
     selectedSuite,
   )
 ) {
@@ -214,6 +223,7 @@ async function waitForPidFile(path: string): Promise<[number, number]> {
 
 async function litestreamDiesAfterSigkill(): Promise<void> {
   const expectedBody = `litestream-supervisor-${crypto.randomUUID()}`;
+  const logMarker = `litestream-operational-log-${crypto.randomUUID()}`;
   const bucket = managedBucket(`export default {
     fetch() { return new Response(${JSON.stringify(expectedBody)}); }
   };`);
@@ -240,6 +250,7 @@ async function litestreamDiesAfterSigkill(): Promise<void> {
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
       CELLD_FAKE_LITESTREAM_PID_FILE: pidFile,
       CELLD_FAKE_LITESTREAM_IGNORE_PARENT: "1",
+      CELLD_FAKE_LITESTREAM_LOG_MARKER: logMarker,
       CELLD_NODE: "litestream-supervisor-sigkill",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "1000",
@@ -248,7 +259,7 @@ async function litestreamDiesAfterSigkill(): Promise<void> {
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
       AWS_REGION: "auto",
       AWS_EC2_METADATA_DISABLED: "true",
-      RUST_LOG: "error",
+      RUST_LOG: "info",
     },
     stdout: "null",
     stderr: "piped",
@@ -281,6 +292,12 @@ async function litestreamDiesAfterSigkill(): Promise<void> {
     child.kill("SIGKILL");
     const status = await waitForExit(child, 5_000);
     assert.equal(status.success, false);
+    const errors = await new Response(child.stderr).text();
+    assert.doesNotMatch(
+      errors,
+      new RegExp(logMarker),
+      "Litestream operational logs must be drained at debug, not inherited by celld",
+    );
 
     const reapDeadline = Date.now() + 5_000;
     while (
@@ -6105,7 +6122,11 @@ async function wakeEntriesMirrorCommittedAlarms(): Promise<void> {
   }
 }
 
-if (selectedSuite === "capacity") {
+if (selectedSuite === "replication") {
+  await litestreamDiesAfterSigkill();
+  await invalidLitestreamBinaryFailsBeforeServing();
+  await replicationProcessExitSelfFences();
+} else if (selectedSuite === "capacity") {
   await pressureSheddingMovesCellsToSpare();
 } else if (selectedSuite === "routing") {
   await activationTimingDoesNotWaitForIsolateStartup();
@@ -6135,7 +6156,8 @@ if (
   selectedSuite !== "byo" &&
   selectedSuite !== "explorer" &&
   selectedSuite !== "routing" &&
-  selectedSuite !== "capacity"
+  selectedSuite !== "capacity" &&
+  selectedSuite !== "replication"
 ) {
   await workerdCompatibilityRunsAcrossRuntimeModes("managed_r2");
   await workerdCompatibilityRunsAcrossRuntimeModes("byo");

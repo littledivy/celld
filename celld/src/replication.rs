@@ -594,6 +594,28 @@ fn apply_litestream_memory_limit(command: &mut Command) {
     );
 }
 
+fn pipe_litestream_logs(command: &mut Command) {
+    // Litestream emits operational detail for every database sync. A dense
+    // node can produce thousands of lines per second, so never let the child
+    // inherit the service's journal directly: journal backpressure can stall
+    // Litestream while it owns a SQLite checkpoint lock.
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+}
+
+fn forward_litestream_logs(child: &mut Child) {
+    for pipe in [
+        child.stdout.take().map(|out| Box::new(out) as Box<dyn std::io::Read + Send>),
+        child.stderr.take().map(|err| Box::new(err) as Box<dyn std::io::Read + Send>),
+    ].into_iter().flatten() {
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(pipe).lines().map_while(Result::ok) {
+                debug!(target: "litestream", "{line}");
+            }
+        });
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn spawn_replicator(
     litestream: &str,
@@ -611,6 +633,7 @@ fn spawn_replicator(
         .args(["replicate", "-config"])
         .arg(cfg)
         .env("AWS_REGION", region);
+    pipe_litestream_logs(&mut command);
     apply_credentials(&mut command, credentials);
     apply_litestream_memory_limit(&mut command);
     // SAFETY: this closure runs after fork and before exec. It invokes only
@@ -628,7 +651,8 @@ fn spawn_replicator(
             Ok(())
         });
     }
-    let child = command.spawn().context("litestream failed to start")?;
+    let mut child = command.spawn().context("litestream failed to start")?;
+    forward_litestream_logs(&mut child);
     Ok((child, None))
 }
 
@@ -650,11 +674,8 @@ fn spawn_replicator(
         .args(["replicate", "-config"])
         .arg(cfg)
         .env("AWS_REGION", region)
-        .stdin(Stdio::piped())
-        // litestream's own logging is operational detail: forward it at debug
-        // so a default RUST_LOG=info startup stays readable
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdin(Stdio::piped());
+    pipe_litestream_logs(&mut command);
     apply_credentials(&mut command, credentials);
     apply_litestream_memory_limit(&mut command);
     let mut child = command.spawn()?;
@@ -662,17 +683,7 @@ fn spawn_replicator(
         .stdin
         .take()
         .ok_or_else(|| anyhow::anyhow!("litestream supervisor stdin was not piped"))?;
-    for pipe in [
-        child.stdout.take().map(|out| Box::new(out) as Box<dyn std::io::Read + Send>),
-        child.stderr.take().map(|err| Box::new(err) as Box<dyn std::io::Read + Send>),
-    ].into_iter().flatten() {
-        std::thread::spawn(move || {
-            use std::io::BufRead;
-            for line in std::io::BufReader::new(pipe).lines().map_while(Result::ok) {
-                debug!(target: "litestream", "{line}");
-            }
-        });
-    }
+    forward_litestream_logs(&mut child);
     let ready_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if supervisor_ready.is_file() {

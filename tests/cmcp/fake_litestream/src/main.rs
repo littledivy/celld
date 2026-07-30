@@ -41,6 +41,9 @@ fn replicate(config_path: &Path) -> Result<(), String> {
         fs::write(path, format!("{} {parent}\n", std::process::id()))
             .map_err(|error| error.to_string())?;
     }
+    if let Ok(marker) = std::env::var("CELLD_FAKE_LITESTREAM_LOG_MARKER") {
+        eprintln!("{marker}");
+    }
     let ignore_parent = std::env::var_os("CELLD_FAKE_LITESTREAM_IGNORE_PARENT").is_some();
     let pause_file = std::env::var_os("CELLD_FAKE_LITESTREAM_PAUSE_FILE").map(PathBuf::from);
     let exit_file = std::env::var_os("CELLD_FAKE_LITESTREAM_EXIT_FILE").map(PathBuf::from);
