@@ -68,15 +68,14 @@ async function publicHelpListsConfigurationSurface(): Promise<void> {
   assert.match(help, /^ENVIRONMENT:$/m);
   for (
     const name of [
-      "CELLS_BUCKET",
+      "CELLD_BUCKET",
       "S3_ENDPOINT",
       "AWS_ACCESS_KEY_ID",
-      "CELLS_ADVERTISE",
+      "CELLD_ADVERTISE",
       "LITESTREAM_BIN",
-      "CELLS_ESBUILD",
-      "CELLS_MAX_RESIDENT_CELLS",
-      "CELLS_ALARM_WAKE",
-      "CELLS_VARS_FILE",
+      "CELLD_ESBUILD",
+      "CELLD_MAX_RESIDENT_CELLS",
+      "CELLD_VARS_FILE",
       "RUST_LOG",
     ]
   ) {
@@ -237,12 +236,12 @@ async function litestreamDiesAfterSigkill(): Promise<void> {
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
-      CELLS_FAKE_LITESTREAM_PID_FILE: pidFile,
-      CELLS_FAKE_LITESTREAM_IGNORE_PARENT: "1",
-      CELLS_NODE: "litestream-supervisor-sigkill",
-      CELLS_WORKERS: "1",
-      CELLS_TTL_MS: "1000",
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_FAKE_LITESTREAM_PID_FILE: pidFile,
+      CELLD_FAKE_LITESTREAM_IGNORE_PARENT: "1",
+      CELLD_NODE: "litestream-supervisor-sigkill",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "1000",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -341,9 +340,9 @@ async function invalidLitestreamBinaryFailsBeforeServing(): Promise<void> {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: `${runtimeDirectory}/does-not-exist`,
-      CELLS_NODE: "invalid-litestream-startup",
-      CELLS_WORKERS: "1",
-      CELLS_TTL_MS: "1000",
+      CELLD_NODE: "invalid-litestream-startup",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "1000",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -402,11 +401,11 @@ async function replicationProcessExitSelfFences(): Promise<void> {
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
-      CELLS_FAKE_LITESTREAM_EXIT_FILE: exitFile,
-      CELLS_NODE: "litestream-health-fence",
-      CELLS_WORKERS: "1",
-      CELLS_TTL_MS: "1000",
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_FAKE_LITESTREAM_EXIT_FILE: exitFile,
+      CELLD_NODE: "litestream-health-fence",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "1000",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -839,9 +838,9 @@ async function byoEnrollmentColdStartsWithoutControlPlane(): Promise<void> {
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
     CELLD_CONTROL_URL: origin(control),
-    LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
-    CELLS_WORKERS: "1",
-    CELLS_TTL_MS: "1000",
+    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+    CELLD_WORKERS: "1",
+    CELLD_TTL_MS: "1000",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
     AWS_ACCESS_KEY_ID: "byo-access-key",
     AWS_SECRET_ACCESS_KEY: "byo-storage-secret",
@@ -864,7 +863,7 @@ async function byoEnrollmentColdStartsWithoutControlPlane(): Promise<void> {
       ],
       env: {
         ...commonEnvironment,
-        CELLS_NODE: "cmcp-byo-enrollment",
+        CELLD_NODE: "cmcp-byo-enrollment",
       },
       stdout: "null",
       stderr: "piped",
@@ -901,7 +900,7 @@ async function byoEnrollmentColdStartsWithoutControlPlane(): Promise<void> {
       ],
       env: {
         ...commonEnvironment,
-        CELLS_NODE: "cmcp-byo-offline-restart",
+        CELLD_NODE: "cmcp-byo-offline-restart",
       },
       stdout: "null",
       stderr: "piped",
@@ -2532,10 +2531,10 @@ async function workerdCompatibilityRunsAcrossRuntimeModes(
 
   const children: Deno.ChildProcess[] = [];
   const commonEnvironment = {
-    LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
-    CELLS_WORKERS: "1",
-    CELLS_TTL_MS: "1000",
-    CELLS_PRESENCE_HEARTBEAT_MS: "100",
+    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+    CELLD_WORKERS: "1",
+    CELLD_TTL_MS: "1000",
+    CELLD_PRESENCE_HEARTBEAT_MS: "100",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
     AWS_EC2_METADATA_DISABLED: "true",
     RUST_LOG: "error",
@@ -2574,7 +2573,7 @@ async function workerdCompatibilityRunsAcrossRuntimeModes(
           ...commonEnvironment,
           CELLD_CONFIG_DIR: mode.config ?? standaloneConfig,
           TMPDIR: runtimeDirectories[index],
-          CELLS_NODE: `workerd-compatibility-${mode.name}`,
+          CELLD_NODE: `workerd-compatibility-${mode.name}`,
           AWS_ACCESS_KEY_ID: "standalone-access",
           AWS_SECRET_ACCESS_KEY: "standalone-secret",
           AWS_REGION: "auto",
@@ -2782,12 +2781,12 @@ async function sameWorkerServesAcrossRuntimeModes(
   );
 
   const commonEnvironment = {
-    LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
-    CELLS_FAKE_LITESTREAM_PAUSE_FILE: replicationPauseFile,
-    CELLS_WORKERS: "1",
-    CELLS_TTL_MS: "1000",
-    CELLS_PRESENCE_HEARTBEAT_MS: "100",
-    CELLS_PRESENCE_SHADOW: "on",
+    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+    CELLD_FAKE_LITESTREAM_PAUSE_FILE: replicationPauseFile,
+    CELLD_WORKERS: "1",
+    CELLD_TTL_MS: "1000",
+    CELLD_PRESENCE_HEARTBEAT_MS: "100",
+    CELLD_PRESENCE_SHADOW: "on",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
     AWS_ACCESS_KEY_ID: "standard-chain-access",
     AWS_SECRET_ACCESS_KEY: "standard-chain-secret",
@@ -2809,7 +2808,7 @@ async function sameWorkerServesAcrossRuntimeModes(
       env: {
         ...commonEnvironment,
         TMPDIR: standaloneRuntime,
-        CELLS_NODE: "parity-standalone-before-crash",
+        CELLD_NODE: "parity-standalone-before-crash",
         AWS_ACCESS_KEY_ID: "standalone-access",
         AWS_SECRET_ACCESS_KEY: "standalone-secret",
         AWS_REGION: "auto",
@@ -2844,7 +2843,7 @@ async function sameWorkerServesAcrossRuntimeModes(
       env: {
         ...commonEnvironment,
         TMPDIR: standaloneRuntime,
-        CELLS_NODE: "parity-standalone-after-crash",
+        CELLD_NODE: "parity-standalone-after-crash",
         AWS_ACCESS_KEY_ID: "standalone-access",
         AWS_SECRET_ACCESS_KEY: "standalone-secret",
         AWS_REGION: "auto",
@@ -2883,7 +2882,7 @@ async function sameWorkerServesAcrossRuntimeModes(
       env: {
         ...commonEnvironment,
         TMPDIR: standaloneRemoteRuntime,
-        CELLS_NODE: "parity-standalone-after-host-loss",
+        CELLD_NODE: "parity-standalone-after-host-loss",
         AWS_ACCESS_KEY_ID: "standalone-access",
         AWS_SECRET_ACCESS_KEY: "standalone-secret",
         AWS_REGION: "auto",
@@ -2915,7 +2914,7 @@ async function sameWorkerServesAcrossRuntimeModes(
         ...commonEnvironment,
         CELLD_CONFIG_DIR: onlineConfig,
         TMPDIR: onlineRuntime,
-        CELLS_NODE: "parity-managed-online-before-crash",
+        CELLD_NODE: "parity-managed-online-before-crash",
         RUST_LOG: "info",
       },
       stdout: "piped",
@@ -2952,7 +2951,7 @@ async function sameWorkerServesAcrossRuntimeModes(
         ...commonEnvironment,
         CELLD_CONFIG_DIR: onlineConfig,
         TMPDIR: onlineRuntime,
-        CELLS_NODE: "parity-managed-online-after-crash",
+        CELLD_NODE: "parity-managed-online-after-crash",
         RUST_LOG: "info",
       },
       stdout: "piped",
@@ -3131,7 +3130,7 @@ async function sameWorkerServesAcrossRuntimeModes(
         ...commonEnvironment,
         CELLD_CONFIG_DIR: onlineConfig,
         TMPDIR: onlineRemoteRuntime,
-        CELLS_NODE: "parity-managed-online-after-host-loss",
+        CELLD_NODE: "parity-managed-online-after-host-loss",
         RUST_LOG: "info",
       },
       stdout: "piped",
@@ -3161,7 +3160,7 @@ async function sameWorkerServesAcrossRuntimeModes(
         ...commonEnvironment,
         CELLD_CONFIG_DIR: offlineConfig,
         TMPDIR: offlineRuntime,
-        CELLS_NODE: "parity-managed-offline-before-crash",
+        CELLD_NODE: "parity-managed-offline-before-crash",
         RUST_LOG: "info",
       },
       stdout: "piped",
@@ -3198,7 +3197,7 @@ async function sameWorkerServesAcrossRuntimeModes(
         ...commonEnvironment,
         CELLD_CONFIG_DIR: offlineConfig,
         TMPDIR: offlineRuntime,
-        CELLS_NODE: "parity-managed-offline-after-crash",
+        CELLD_NODE: "parity-managed-offline-after-crash",
         RUST_LOG: "info",
       },
       stdout: "piped",
@@ -3259,7 +3258,7 @@ async function sameWorkerServesAcrossRuntimeModes(
         ...commonEnvironment,
         CELLD_CONFIG_DIR: offlineConfig,
         TMPDIR: offlineRemoteRuntime,
-        CELLS_NODE: "parity-managed-offline-after-host-loss",
+        CELLD_NODE: "parity-managed-offline-after-host-loss",
         RUST_LOG: "info",
       },
       stdout: "piped",
@@ -3461,9 +3460,9 @@ async function revokedControlCredentialDoesNotStopServing(): Promise<void> {
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
-      CELLS_WORKERS: "1",
-      CELLS_TTL_MS: "60000",
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "60000",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
       AWS_EC2_METADATA_DISABLED: "true",
       RUST_LOG: "info",
@@ -3551,9 +3550,9 @@ async function twoCachedManagedNodesStartWhileControlIsUnavailable(): Promise<vo
   const environment = {
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
-    LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
-    CELLS_WORKERS: "1",
-    CELLS_TTL_MS: "60000",
+    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+    CELLD_WORKERS: "1",
+    CELLD_TTL_MS: "60000",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
     AWS_EC2_METADATA_DISABLED: "true",
     RUST_LOG: "error",
@@ -3664,9 +3663,9 @@ async function warmManagedRestartUsesSavedEnrollment(): Promise<void> {
   const environment = {
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
-    LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
-    CELLS_WORKERS: "1",
-    CELLS_TTL_MS: "60000",
+    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+    CELLD_WORKERS: "1",
+    CELLD_TTL_MS: "60000",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
     AWS_EC2_METADATA_DISABLED: "true",
     RUST_LOG: "error",
@@ -3834,10 +3833,10 @@ async function twoBareManagedNodesProxyAndFailOver(): Promise<void> {
   const environment = {
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
-    LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
-    CELLS_WORKERS: "1",
-    CELLS_TTL_MS: "1000",
-    CELLS_PRESENCE_HEARTBEAT_MS: "100",
+    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+    CELLD_WORKERS: "1",
+    CELLD_TTL_MS: "1000",
+    CELLD_PRESENCE_HEARTBEAT_MS: "100",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
     AWS_EC2_METADATA_DISABLED: "true",
     RUST_LOG: "info",
@@ -4023,9 +4022,9 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
   while (portB === portA) portB = availableLoopbackPort();
   const children: Deno.ChildProcess[] = [];
   const commonEnvironment = {
-    LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
-    CELLS_WORKERS: "1",
-    CELLS_TTL_MS: "60000",
+    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+    CELLD_WORKERS: "1",
+    CELLD_TTL_MS: "60000",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
     AWS_ACCESS_KEY_ID: "standalone-access",
     AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -4362,10 +4361,10 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
   while (portSpare === portLoaded) portSpare = availableLoopbackPort();
   const children: Deno.ChildProcess[] = [];
   const commonEnvironment = {
-    LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
-    CELLS_WORKERS: "1",
-    CELLS_TTL_MS: "3000",
-    CELLS_IDLE_EVICT_S: "3600",
+    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+    CELLD_WORKERS: "1",
+    CELLD_TTL_MS: "3000",
+    CELLD_IDLE_EVICT_S: "3600",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
     AWS_ACCESS_KEY_ID: "standalone-access",
     AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -4393,11 +4392,11 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
       env: {
         ...commonEnvironment,
         TMPDIR: runtime,
-        CELLS_NODE: node,
+        CELLD_NODE: node,
         ...(pressure
           ? {
-            CELLS_MAX_RESIDENT_CELLS: "4",
-            CELLS_RESIDENT_LOW_WATER: "2",
+            CELLD_MAX_RESIDENT_CELLS: "4",
+            CELLD_RESIDENT_LOW_WATER: "2",
           }
           : {}),
       },
@@ -4768,13 +4767,13 @@ async function lazyShadowOnlyObservesRelease(): Promise<void> {
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
-      CELLS_WORKERS: "1",
-      CELLS_TTL_MS: "1000",
-      CELLS_IDLE_EVICT_S: "1",
-      CELLS_LEASE_LINGER_MS: "0",
-      CELLS_LAZY_NODE_LEASE: "shadow",
-      CELLS_PRESENCE_HEARTBEAT_MS: "100",
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "1000",
+      CELLD_IDLE_EVICT_S: "1",
+      CELLD_LEASE_LINGER_MS: "0",
+      CELLD_LAZY_NODE_LEASE: "shadow",
+      CELLD_PRESENCE_HEARTBEAT_MS: "100",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
       AWS_EC2_METADATA_DISABLED: "true",
       RUST_LOG: "info",
@@ -4965,11 +4964,11 @@ async function sqliteExplorerReadsHibernatedReplica(): Promise<void> {
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
-      CELLS_WORKERS: "1",
-      CELLS_TTL_MS: "1000",
-      CELLS_IDLE_EVICT_S: "1",
-      CELLS_PRESENCE_HEARTBEAT_MS: "100",
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "1000",
+      CELLD_IDLE_EVICT_S: "1",
+      CELLD_PRESENCE_HEARTBEAT_MS: "100",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
       AWS_EC2_METADATA_DISABLED: "true",
       RUST_LOG: "error",
@@ -5204,11 +5203,11 @@ async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
-      CELLS_WORKERS: "1",
-      CELLS_TTL_MS: "1000",
-      CELLS_IDLE_EVICT_S: "1",
-      CELLS_LAZY_NODE_LEASE: "on",
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "1000",
+      CELLD_IDLE_EVICT_S: "1",
+      CELLD_LAZY_NODE_LEASE: "on",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
       AWS_EC2_METADATA_DISABLED: "true",
       RUST_LOG: "error",
@@ -5518,13 +5517,13 @@ async function lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes(
       env: {
         CELLD_CONFIG_DIR: configDirectory,
         TMPDIR: runtimeDirectory,
-        LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
-        CELLS_NODE: `lazy-fence-${mode.name}`,
-        CELLS_WORKERS: "1",
-        CELLS_TTL_MS: "1000",
-        CELLS_IDLE_EVICT_S: "60",
-        CELLS_LEASE_LINGER_MS: "0",
-        CELLS_LAZY_NODE_LEASE: "on",
+        LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+        CELLD_NODE: `lazy-fence-${mode.name}`,
+        CELLD_WORKERS: "1",
+        CELLD_TTL_MS: "1000",
+        CELLD_IDLE_EVICT_S: "60",
+        CELLD_LEASE_LINGER_MS: "0",
+        CELLD_LAZY_NODE_LEASE: "on",
         CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
         AWS_ACCESS_KEY_ID: "standalone-access",
         AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -5579,7 +5578,7 @@ async function lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes(
   }
 }
 
-async function shadowWakeEntriesMirrorCommittedAlarms(): Promise<void> {
+async function wakeEntriesMirrorCommittedAlarms(): Promise<void> {
   const source = `
     export class Agent {
       constructor(state) { this.state = state; }
@@ -5603,7 +5602,7 @@ async function shadowWakeEntriesMirrorCommittedAlarms(): Promise<void> {
     }
     export default {
       fetch(request, env) {
-        return env.AGENT.getByName("wake-shadow").fetch(request);
+        return env.AGENT.getByName("wake-entries").fetch(request);
       }
     };`;
   const bucket = managedBucket(source, {
@@ -5617,7 +5616,7 @@ async function shadowWakeEntriesMirrorCommittedAlarms(): Promise<void> {
       }],
     },
   });
-  const runtimeDirectory = await Deno.makeTempDir({ prefix: "cells-wake-shadow-" });
+  const runtimeDirectory = await Deno.makeTempDir({ prefix: "celld-wake-entries-" });
   const port = availableLoopbackPort();
   const child = new Deno.Command(binary, {
     args: [
@@ -5630,10 +5629,12 @@ async function shadowWakeEntriesMirrorCommittedAlarms(): Promise<void> {
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
-      CELLS_WORKERS: "1",
-      CELLS_TTL_MS: "60000",
-      CELLS_ALARM_WAKE: "shadow",
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "60000",
+      // the alarm is ~8 s out; a 2 s residency window puts it on the
+      // hibernate-behind-an-entry path instead of keeping the cell pinned
+      CELLD_ALARM_RESIDENT_MS: "2000",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
       AWS_REGION: "auto",
@@ -5644,14 +5645,15 @@ async function shadowWakeEntriesMirrorCommittedAlarms(): Promise<void> {
     stderr: "inherit",
   }).spawn();
 
+  // wake/waker.json is the per-fleet waker lease, not an alarm entry: it is
+  // renewed on a tick, so counting it would make every assertion below a
+  // function of elapsed time rather than of committed alarms.
+  const isEntry = (pathname: string) =>
+    pathname.includes("/wake/") && !pathname.includes("waker.json");
   const wakePuts = () =>
-    bucket.requests.filter((request) =>
-      request.method === "PUT" && request.pathname.includes("/wake/")
-    );
+    bucket.requests.filter((request) => request.method === "PUT" && isEntry(request.pathname));
   const wakeDeletes = () =>
-    bucket.requests.filter((request) =>
-      request.method === "DELETE" && request.pathname.includes("/wake/")
-    );
+    bucket.requests.filter((request) => request.method === "DELETE" && isEntry(request.pathname));
   try {
     const armed = await waitForJson(port, "/arm").catch(() => null);
     // /arm returns a bare number; refetch as text via waitForBody-style poll
@@ -5709,9 +5711,7 @@ async function shadowWakeEntriesMirrorCommittedAlarms(): Promise<void> {
 
     // quiet-fleet gate: with no alarm armed, the flusher produces ZERO
     // wake-prefix operations — cost is O(changed alarms), never O(time)
-    const wakeOps = () =>
-      bucket.requests.filter((request) => request.pathname.includes("/wake/"))
-        .length;
+    const wakeOps = () => bucket.requests.filter((request) => isEntry(request.pathname)).length;
     const quietBaseline = wakeOps();
     await new Promise((resolve) => setTimeout(resolve, 12_000));
     assert.equal(
@@ -5769,7 +5769,7 @@ if (selectedSuite === "all") {
   await sqliteExplorerReadsHibernatedReplica();
   await lazyShadowOnlyObservesRelease();
   await lazyIdleNodeStopsAuthoritativeLeaseWrites();
-  await shadowWakeEntriesMirrorCommittedAlarms();
+  await wakeEntriesMirrorCommittedAlarms();
 }
 if (selectedSuite === "all" || selectedSuite === "origins") {
   await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes("managed_r2");

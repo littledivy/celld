@@ -18,31 +18,13 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use tracing::{info, warn};
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum Mode { Off, Shadow, On }
-
-/// CELLS_ALARM_WAKE: "on" (default) | "shadow" | "off".
-/// On hibernates alarm-bearing cells behind durable wake entries and wakes
-/// them when due; shadow writes entries but keeps the residency pin; off is
-/// the pre-wake behavior (pin forever, no entries, no waker).
-pub fn mode() -> Mode {
-    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("CELLS_ALARM_WAKE").as_deref() {
-        Ok("shadow") => Mode::Shadow,
-        Ok("off") => Mode::Off,
-        _ => Mode::On,
-    })
-}
-
-pub fn enabled() -> bool { mode() != Mode::Off }
-
 /// Stay-resident threshold: alarms due sooner than this keep their cell
 /// resident when residency is cheaper than a wake cycle. Alarms further out
 /// hibernate behind an entry.
 pub fn resident_ms() -> i64 {
     static MS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
-        std::env::var("CELLS_ALARM_RESIDENT_MS").ok()
+        std::env::var("CELLD_ALARM_RESIDENT_MS").ok()
             .and_then(|v| v.parse().ok()).unwrap_or(3_600_000)
     })
 }

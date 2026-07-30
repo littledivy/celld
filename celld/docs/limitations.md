@@ -1,13 +1,13 @@
 # v0.0.1 limitations
 
-Cells v0.0.1 is an alpha of the standalone engine, not a drop-in replacement
+celld v0.0.1 is an alpha of the standalone engine, not a drop-in replacement
 for the entire Cloudflare Workers platform.
 
 - A fleet runs one application deployment. There is no public multi-tenant
   scheduler, account service, managed ingress, or global placement layer.
 - celld's peer HTTP does not terminate TLS. Use a private network or encrypted
   overlay and terminate public TLS in a separate ingress proxy.
-- The fleet bucket is administrative authority. Cells does not make shared or
+- The fleet bucket is administrative authority. celld does not make shared or
   broadly scoped object-store credentials safe.
 - `celld deploy` requires `esbuild` on `PATH`, accepts `wrangler.json` or
   `wrangler.jsonc`, and deliberately rejects unsupported configuration instead

@@ -4,11 +4,11 @@ const celldRepo = Deno.env.get("CELLD_REPO") ??
 
 const privateTestEnv = {
   ...Deno.env.toObject(),
-  CELLS_CONFORMANCE_ACTOR_CACHE_TESTS: `${runtimeRoot}/workerd/cpp-ports/actor_cache.rs`,
-  CELLS_CONFORMANCE_ACTOR_SQLITE_TESTS: `${runtimeRoot}/workerd/cpp-ports/actor_sqlite.rs`,
-  CELLS_CONFORMANCE_SQLITE_KV_TESTS: `${runtimeRoot}/workerd/cpp-ports/sqlite_kv.rs`,
-  CELLS_CONFORMANCE_JS_RUNTIME_TESTS: `${runtimeRoot}/workerd/js/actor_sqlite_runtime.rs`,
-  CELLS_CONFORMANCE_WEB_PLATFORM_TESTS: `${runtimeRoot}/workerd/js/web_platform.rs`,
+  CELLD_CONFORMANCE_ACTOR_CACHE_TESTS: `${runtimeRoot}/workerd/cpp-ports/actor_cache.rs`,
+  CELLD_CONFORMANCE_ACTOR_SQLITE_TESTS: `${runtimeRoot}/workerd/cpp-ports/actor_sqlite.rs`,
+  CELLD_CONFORMANCE_SQLITE_KV_TESTS: `${runtimeRoot}/workerd/cpp-ports/sqlite_kv.rs`,
+  CELLD_CONFORMANCE_JS_RUNTIME_TESTS: `${runtimeRoot}/workerd/js/actor_sqlite_runtime.rs`,
+  CELLD_CONFORMANCE_WEB_PLATFORM_TESTS: `${runtimeRoot}/workerd/js/web_platform.rs`,
 };
 
 async function run(
@@ -83,7 +83,7 @@ async function conformance() {
       cwd: celldRepo,
       env: {
         ...privateTestEnv,
-        CELLS_TEST_LITESTREAM_BIN:
+        CELLD_TEST_LITESTREAM_BIN:
           `${runtimeRoot}/cmcp/fake_litestream/target/debug/cells-fake-litestream`,
       },
     },
@@ -100,7 +100,7 @@ async function conformance() {
       cwd: celldRepo,
       env: {
         ...privateTestEnv,
-        CELLS_TEST_LITESTREAM_BIN:
+        CELLD_TEST_LITESTREAM_BIN:
           `${runtimeRoot}/cmcp/fake_litestream/target/debug/cells-fake-litestream`,
       },
     },
@@ -117,12 +117,12 @@ async function conformance() {
       cwd: celldRepo,
       env: {
         ...privateTestEnv,
-        CELLS_TEST_LITESTREAM_BIN:
+        CELLD_TEST_LITESTREAM_BIN:
           `${runtimeRoot}/cmcp/fake_litestream/target/debug/cells-fake-litestream`,
       },
     },
   );
-  const realLitestream = Deno.env.get("CELLS_REAL_LITESTREAM_BIN");
+  const realLitestream = Deno.env.get("CELLD_REAL_LITESTREAM_BIN");
   if (realLitestream) {
     await run(
       "deno",
@@ -135,8 +135,8 @@ async function conformance() {
       ],
       { cwd: celldRepo, env: privateTestEnv },
     );
-  } else if (Deno.env.get("CELLS_REQUIRE_REAL_LITESTREAM") === "1") {
-    throw new Error("CELLS_REAL_LITESTREAM_BIN is required by this release gate");
+  } else if (Deno.env.get("CELLD_REQUIRE_REAL_LITESTREAM") === "1") {
+    throw new Error("CELLD_REAL_LITESTREAM_BIN is required by this release gate");
   }
 }
 

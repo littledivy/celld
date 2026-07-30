@@ -100,7 +100,7 @@ jq -er \
         "AWS_REGION=" + ($region | @sh),
         "AWS_EC2_METADATA_DISABLED=true",
         "S3_ENDPOINT=" + ($endpoint | @sh),
-        "CELLS_BUCKET=" + ($bucket | @sh),
+        "CELLD_BUCKET=" + ($bucket | @sh),
         "LAB_R2_MINTED_AT=" + ($minted | @sh),
         "LAB_R2_TTL_SECONDS=" + (($ttl | tostring) | @sh)
       ]

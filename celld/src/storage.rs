@@ -2527,15 +2527,15 @@ mod smoke_tests {
 
 #[cfg(all(test, feature = "conformance-tests"))]
 mod conformance_actor_cache_tests {
-    include!(env!("CELLS_CONFORMANCE_ACTOR_CACHE_TESTS"));
+    include!(env!("CELLD_CONFORMANCE_ACTOR_CACHE_TESTS"));
 }
 
 #[cfg(all(test, feature = "conformance-tests"))]
 mod conformance_actor_sqlite_tests {
-    include!(env!("CELLS_CONFORMANCE_ACTOR_SQLITE_TESTS"));
+    include!(env!("CELLD_CONFORMANCE_ACTOR_SQLITE_TESTS"));
 }
 
 #[cfg(all(test, feature = "conformance-tests"))]
 mod conformance_sqlite_kv_tests {
-    include!(env!("CELLS_CONFORMANCE_SQLITE_KV_TESTS"));
+    include!(env!("CELLD_CONFORMANCE_SQLITE_KV_TESTS"));
 }

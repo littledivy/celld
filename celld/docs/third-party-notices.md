@@ -1,12 +1,12 @@
 # Third-party notices
 
-The celld distribution contains the MIT-licensed Cells engine and installs a
+The celld distribution contains the MIT-licensed celld engine and installs a
 separate, pinned Litestream executable. The exact source graph is fixed by
 `Cargo.lock`, the Litestream pins in `Cargo.toml`, and the release manifest.
 
 The release payload includes:
 
-- `LICENSE`, the Cells MIT license;
+- `LICENSE`, the celld MIT license;
 - `LITESTREAM_LICENSE`, the Apache License 2.0 copied from the exact pinned
   Litestream commit; and
 - this notice.

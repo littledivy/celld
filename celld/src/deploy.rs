@@ -442,7 +442,7 @@ fn run_esbuild(root: &Path, entry: &str) -> anyhow::Result<Vec<u8>> {
     // node: builtins stay external. Wrangler polyfills them with unenv; celld
     // implements the workerd `nodejs_compat` subset itself, so the runtime
     // provides them.
-    let binary = std::env::var("CELLS_ESBUILD").unwrap_or_else(|_| "esbuild".to_string());
+    let binary = std::env::var("CELLD_ESBUILD").unwrap_or_else(|_| "esbuild".to_string());
     let output = Command::new(&binary)
         .current_dir(root)
         .arg(entry)
@@ -458,7 +458,7 @@ fn run_esbuild(root: &Path, entry: &str) -> anyhow::Result<Vec<u8>> {
                 anyhow!(
                     "esbuild not found ({binary}).\n\
                      `celld deploy` bundles with esbuild; install it and retry,\n\
-                     or set CELLS_ESBUILD to its path."
+                     or set CELLD_ESBUILD to its path."
                 )
             } else {
                 anyhow!("run esbuild: {error}")

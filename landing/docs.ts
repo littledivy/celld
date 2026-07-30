@@ -92,8 +92,8 @@ function pageTemplate(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${escapeHtml(page.title)} · Cells</title>
-  <meta name="description" content="Documentation for the self-hosted Cells runtime." />
+  <title>${escapeHtml(page.title)} · celld</title>
+  <meta name="description" content="Documentation for the self-hosted celld runtime." />
   <link rel="canonical" href="https://celld.dev${canonicalPath}" />
   <link rel="icon" href="/cells-mark.svg" />
   ${stylesheetTags}
@@ -101,7 +101,7 @@ function pageTemplate(
 <body class="docs-body">
   <header class="docs-header">
     <div class="wrap docs-header-inner">
-      <a class="docs-brand mono" href="/"><span class="mark docs-mark"></span>cells</a>
+      <a class="docs-brand mono" href="/"><span class="mark docs-mark"></span>celld</a>
       <nav aria-label="Documentation links">
         <a href="https://github.com/denoland/celld">source</a>
         <a href="/">celld.dev</a>
@@ -115,7 +115,7 @@ function pageTemplate(
     </article>
   </main>
   <footer class="docs-footer">
-    <div class="wrap">Cells is MIT licensed. Documentation is generated from
+    <div class="wrap">celld is MIT licensed. Documentation is generated from
       <code>celld/docs/</code>.</div>
   </footer>
 </body>

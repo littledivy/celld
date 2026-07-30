@@ -117,9 +117,9 @@ mc cp --quiet "$RUN/current.json" alarm/$BUCKET/deploy/current.json >/dev/null
 start_celld() {
   AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \
   AWS_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true \
-  CELLS_ALARM_WAKE=on CELLS_ALARM_RESIDENT_MS=2000 \
-  CELLS_IDLE_EVICT_S=3 CELLS_WORKERS=1 CELLS_TTL_MS=5000 \
-  CELLS_WAKER_TICK_MS=5000 \
+  CELLD_ALARM_RESIDENT_MS=2000 \
+  CELLD_IDLE_EVICT_S=3 CELLD_WORKERS=1 CELLD_TTL_MS=5000 \
+  CELLD_WAKER_TICK_MS=5000 \
   TMPDIR="$RUN/runtime" RUST_LOG=info LITESTREAM_BIN="${LITESTREAM_BIN:-litestream}" \
   "$BIN" --bucket "s3://$BUCKET" --endpoint "$S3" \
     --listen "127.0.0.1:$CELLD_PORT" \

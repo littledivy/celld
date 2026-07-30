@@ -29,16 +29,8 @@ curl -fsSL https://celld.dev/install.sh | sh
 
 Put `~/.local/bin` on your `PATH` if the installer asks you to.
 
-Install an exact immutable release by commit SHA:
-
-```sh
-curl -fsSL https://celld.dev/install.sh |
-  CELLD_VERSION=0123456789abcdef0123456789abcdef01234567 sh
-```
-
 The installer keeps verified releases under `~/.local/lib/celld/releases` and
-atomically switches one `current` pointer. Rerun it with the previous exact SHA
-to roll back both celld and Litestream. To remove Cells, use the guarded
+atomically switches one `current` pointer. To remove celld, use the guarded
 uninstaller:
 
 ```sh
@@ -126,13 +118,13 @@ Pressure shedding is opt-in while the first release's safe defaults are being
 measured. Set a resident-cell high and low watermark on loaded nodes:
 
 ```sh
-CELLS_MAX_RESIDENT_CELLS=1000 \
-CELLS_RESIDENT_LOW_WATER=800 \
+CELLD_MAX_RESIDENT_CELLS=1000 \
+CELLD_RESIDENT_LOW_WATER=800 \
 celld --bucket s3://my-cells-bucket --listen 0.0.0.0:8080 \
   --advertise node-a.internal:8080
 ```
 
-On Linux, `CELLS_MAX_RSS_MB` and `CELLS_MAX_CPU_PERCENT` add process-memory and
+On Linux, `CELLD_MAX_RSS_MB` and `CELLD_MAX_CPU_PERCENT` add process-memory and
 CPU triggers; the resident-cell watermark is portable. Under pressure, celld
 durably replicates and fences least-recently used idle cells, publishes them as
 unowned without resetting their epoch, and refuses to reacquire new unowned

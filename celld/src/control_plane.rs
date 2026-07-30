@@ -814,7 +814,7 @@ async fn presence_session(
         %advertise,
         "node session connected to the Managed Control Plane"
     );
-    let heartbeat_period = std::env::var("CELLS_PRESENCE_HEARTBEAT_MS")
+    let heartbeat_period = std::env::var("CELLD_PRESENCE_HEARTBEAT_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| (50..=30_000).contains(value))
@@ -822,7 +822,7 @@ async fn presence_session(
         .unwrap_or(Duration::from_secs(30));
     let mut heartbeat = tokio::time::interval(heartbeat_period);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let shadow_presence = std::env::var("CELLS_PRESENCE_SHADOW").as_deref() == Ok("on");
+    let shadow_presence = std::env::var("CELLD_PRESENCE_SHADOW").as_deref() == Ok("on");
     loop {
         tokio::select! {
             _ = heartbeat.tick() => {

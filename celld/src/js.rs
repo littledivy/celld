@@ -442,7 +442,7 @@ fn bytes_value<'s>(
 fn handler_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| Duration::from_secs(
-        std::env::var("CELLS_HANDLER_BUDGET_S").ok()
+        std::env::var("CELLD_HANDLER_BUDGET_S").ok()
             .and_then(|value| value.parse().ok()).filter(|seconds| *seconds > 0)
             .unwrap_or(300),
     ))
@@ -766,36 +766,6 @@ fn run_loop<'s>(
     })? {
         RunLoopOutcome::Complete(value) => Ok(value),
         RunLoopOutcome::RequestCancelled => Err(anyhow!("The client has disconnected")),
-    }
-}
-
-/// Result of a cooperative dispatch step: a settled response, or a still-pending
-/// handler promise the caller must keep driving.
-pub enum Dispatch {
-    Done(HttpResponse),
-    Pending(v8::Global<v8::Promise>),
-}
-
-/// Drain microtasks and read the handler promise's state: settled → `Done`
-/// (closing the event context), pending → `Pending` (a `Global` that survives
-/// the caller's await). No blocking.
-fn settle(tc: &mut v8::PinScope, promise: v8::Local<v8::Promise>) -> Result<Dispatch> {
-    tc.perform_microtask_checkpoint();
-    if let Some(error) = take_execution_termination(tc) {
-        let _ = end_event_context(tc);
-        return Err(error);
-    }
-    match promise.state() {
-        v8::PromiseState::Fulfilled => {
-            let _wait_until = end_event_context(tc)?;
-            Ok(Dispatch::Done(read_response(tc, promise.result(tc), None)?))
-        }
-        v8::PromiseState::Rejected => {
-            let reason = reject_reason(tc, promise);
-            let _ = end_event_context(tc);
-            Err(anyhow!("handler rejected: {reason}"))
-        }
-        v8::PromiseState::Pending => Ok(Dispatch::Pending(v8::Global::new(tc, promise))),
     }
 }
 
@@ -1431,7 +1401,7 @@ extern "C" fn near_heap_limit(
 }
 
 fn v8_heap_limit_bytes() -> usize {
-    std::env::var("CELLS_V8_HEAP_LIMIT_MB")
+    std::env::var("CELLD_V8_HEAP_LIMIT_MB")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .and_then(|megabytes| megabytes.checked_mul(1024 * 1024))
@@ -1917,6 +1887,10 @@ impl Worker {
         Ok(())
     }
 
+    /// Run the worker `fetch` and reply on the oneshot. Only the conformance
+    /// corpus uses this — it drives one request at a time and registers no
+    /// signal, so the shipped binary never needs it.
+    #[cfg(all(test, feature = "conformance-tests"))]
     pub fn fetch_and_reply(
         &mut self,
         url: &str,
@@ -2022,82 +1996,9 @@ impl Worker {
         }
     }
 
-    /// Cooperative dispatch: start the worker `fetch` and hand control back
-    /// WITHOUT blocking. `fetch_begin` runs the handler and settles synchronously
-    /// resolved promises (the hot path — hello, sync-storage DOs — returns
-    /// `Done` with no await, no op spawn). If the handler awaited real async work
-    /// it returns `Pending(promise)`; the caller drives ops on its own runtime
-    /// and feeds each completion to `fetch_pump` until it settles. No `block_on`
-    /// on the event loop. Callers MUST serialize per isolate (the input gate) so
-    /// the per-thread op queue isn't shared between concurrent requests.
-    pub fn fetch_begin(
-        &mut self, url: &str, method: &str, body: &[u8], headers: &[(String, String)],
-    ) -> Result<Dispatch> {
-        let result = self.fetch_begin_inner(url, method, body, headers);
-        if !matches!(&result, Ok(Dispatch::Pending(_))) {
-            self.reload_after_process_exit()?;
-        }
-        result
-    }
-
-    fn fetch_begin_inner(
-        &mut self, url: &str, method: &str, body: &[u8], headers: &[(String, String)],
-    ) -> Result<Dispatch> {
-        let context_g = self.context.clone();
-        let fetch = self.fetch.clone();
-        v8::scope!(let hs, &mut self.isolate);
-        let context = v8::Local::new(hs, context_g);
-        let cs = &mut v8::ContextScope::new(hs, context);
-        let tc = std::pin::pin!(v8::TryCatch::new(cs));
-        let tc = &mut tc.init();
-        let req = make_request(tc, url, method, body, headers)?;
-        let env = harness_env(tc)?;
-        let recv = v8::undefined(tc).into();
-        let f = v8::Local::new(tc, fetch);
-        let ectx = begin_event_context(tc)?;
-        let Some(ret) = f.call(tc, recv, &[req, env, ectx]) else {
-            let error = take_execution_termination(tc)
-                .unwrap_or_else(|| anyhow!("fetch threw: {}", exc!(tc)));
-            let _ = end_event_context(tc);
-            return Err(error);
-        };
-        let promise = match ret.try_cast::<v8::Promise>() {
-            Ok(promise) => promise,
-            Err(_) => resolved_promise(tc, ret)?,
-        };
-        settle(tc, promise)
-    }
-
-    /// Resolve one completed op into the isolate and re-check the handler promise.
-    pub fn fetch_pump(
-        &mut self, promise_g: &v8::Global<v8::Promise>, id: u64,
-        res: Result<asyncrt::OpOut, String>,
-    ) -> Result<Dispatch> {
-        let result = self.fetch_pump_inner(promise_g, id, res);
-        if !matches!(&result, Ok(Dispatch::Pending(_))) {
-            self.reload_after_process_exit()?;
-        }
-        result
-    }
-
-    fn fetch_pump_inner(
-        &mut self, promise_g: &v8::Global<v8::Promise>, id: u64,
-        res: Result<asyncrt::OpOut, String>,
-    ) -> Result<Dispatch> {
-        let context_g = self.context.clone();
-        v8::scope!(let hs, &mut self.isolate);
-        let context = v8::Local::new(hs, context_g);
-        let cs = &mut v8::ContextScope::new(hs, context);
-        let tc = std::pin::pin!(v8::TryCatch::new(cs));
-        let tc = &mut tc.init();
-        resolve_res(tc, id, res);
-        let promise = v8::Local::new(tc, promise_g);
-        settle(tc, promise)
-    }
-
     /// Run the worker `fetch` in a CELL isolate, pumping this cell's job
     /// receiver so an in-isolate `env.NS.get(ownScope).fetch()` resolves without
-    /// a host hop. Identical to `fetch_and_reply` except the event loop is
+    /// a host hop. Identical to `fetch_and_reply_id` except the event loop is
     /// driven with `Some(rx)`.
     pub fn worker_fetch_and_reply(
         &mut self,
@@ -2295,7 +2196,6 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__zlib_stream_push" => op_zlib_stream_push,
         "__zlib_stream_end" => op_zlib_stream_end,
         "__zlib_stream_drop" => op_zlib_stream_drop,
-        "__asset_get" => op_asset_get,
     }
     #[cfg(all(test, feature = "conformance-tests"))]
     ops! { scope, global,
@@ -2592,7 +2492,7 @@ fn op_fetch(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut r
         let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
         // a timeout bounds a black-hole host: the future settles (Err) instead
         // of parking run_loop forever — the hang the Drop guard can't catch.
-        let fetch_timeout = std::env::var("CELLS_FETCH_TIMEOUT_S").ok()
+        let fetch_timeout = std::env::var("CELLD_FETCH_TIMEOUT_S").ok()
             .and_then(|value| value.parse().ok()).filter(|seconds| *seconds > 0)
             .unwrap_or(120);
         let mut rb = client.request(m, &url)
@@ -3800,62 +3700,8 @@ fn op_zlib_stream_drop(scope: &mut v8::PinScope,
     ZLIB_STREAMS.with(|streams| streams.borrow_mut().remove(&id));
 }
 
-fn op_asset_get(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
-                mut rv: v8::ReturnValue<v8::Value>) {
-    let url = args.get(0).to_rust_string_lossy(scope);
-    let path = url::Url::parse(&url).ok().map(|url| url.path().to_string())
-        .unwrap_or(url);
-    let response = std::env::var("CELLS_ASSETS_DIR").ok()
-        .and_then(|root| asset_path(&root, &path))
-        .and_then(|path| std::fs::read_to_string(&path).ok().map(|body| (path, body)))
-        .map(|(path, body)| serde_json::json!({
-            "status": 200,
-            "body": body,
-            "headers": [["content-type", asset_content_type(&path)]],
-        }))
-        .unwrap_or_else(|| serde_json::json!({
-            "status": 404,
-            "body": "Not found",
-            "headers": [["content-type", "text/plain; charset=utf-8"]],
-        }));
-    rv.set(v8::String::new(scope, &response.to_string()).unwrap().into());
-}
 
-pub(crate) fn asset_path(root: &str, request_path: &str) -> Option<std::path::PathBuf> {
-    let root = std::path::Path::new(root);
-    let relative = request_path.trim_start_matches('/');
-    if std::path::Path::new(relative).components()
-        .any(|part| !matches!(part, std::path::Component::Normal(_)))
-        && !relative.is_empty()
-    {
-        return None;
-    }
-    let exact = root.join(relative);
-    if exact.is_file() { return Some(exact); }
-    let index = exact.join("index.html");
-    if index.is_file() { return Some(index); }
-    if relative == "p" || relative.starts_with("p/") {
-        let app = root.join("p/index.html");
-        if app.is_file() { return Some(app); }
-    }
-    None
-}
 
-pub(crate) fn asset_content_type(path: &std::path::Path) -> &'static str {
-    match path.extension().and_then(|ext| ext.to_str()).unwrap_or("") {
-        "html" => "text/html; charset=utf-8",
-        "js" => "text/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "json" | "map" => "application/json",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "woff2" => "font/woff2",
-        "xml" => "application/xml",
-        "txt" => "text/plain; charset=utf-8",
-        _ => "application/octet-stream",
-    }
-}
 
 fn op_ws_send(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let id = args.get(0).to_integer(scope).map(|n| n.value() as u64).unwrap_or(0);
@@ -4203,7 +4049,7 @@ fn op_actor_abort(
         .termination
         .lock()
         .expect("termination lock poisoned") = Some(ExecutionTermination {
-            error: format!("__CELLS_ACTOR_ABORT__:{reason}"),
+            error: format!("__CELLD_ACTOR_ABORT__:{reason}"),
             actor_scope: Some(cell),
         });
     scope.terminate_execution();
@@ -4234,7 +4080,7 @@ fn op_process_exit(
         .lock()
         .expect("termination lock poisoned") = Some(ExecutionTermination {
             error: format!(
-                "__CELLS_PROCESS_EXIT__:The Node.js process.exit({code}) API was called."
+                "__CELLD_PROCESS_EXIT__:The Node.js process.exit({code}) API was called."
             ),
             actor_scope,
         });
@@ -5365,7 +5211,7 @@ mod smoke_tests {
           import { DurableObject } from "cloudflare:workers";
           export class RoutingErrorDO extends DurableObject {
             probe() {
-              const marker = "__CELLS_DO_ROUTING_ERROR__:";
+              const marker = "__CELLD_DO_ROUTING_ERROR__:";
               const error = __durableObjectRoutingError(new Error(
                 marker + JSON.stringify({
                   scope: "RoutingErrorDO:abc",
@@ -5999,12 +5845,12 @@ mod smoke_tests {
 
 #[cfg(all(test, feature = "conformance-tests"))]
 mod conformance_runtime_tests {
-    include!(env!("CELLS_CONFORMANCE_JS_RUNTIME_TESTS"));
+    include!(env!("CELLD_CONFORMANCE_JS_RUNTIME_TESTS"));
 }
 
 #[cfg(all(test, feature = "conformance-tests"))]
 mod conformance_web_platform_tests {
-    include!(env!("CELLS_CONFORMANCE_WEB_PLATFORM_TESTS"));
+    include!(env!("CELLD_CONFORMANCE_WEB_PLATFORM_TESTS"));
 }
 
 fn register_class(scope: &mut v8::PinScope, name: &str, cls: v8::Local<v8::Value>) -> Result<()> {
@@ -6168,7 +6014,7 @@ fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Result<()> {
         for name in r2_bindings {
             lines.push_str(&format!("e[{:?}] = __makeR2Bucket({:?});\n", name, name));
         }
-        if let (Some(name), Ok(url)) = (ai_binding, std::env::var("CELLS_AI_URL")) {
+        if let (Some(name), Ok(url)) = (ai_binding, std::env::var("CELLD_AI_URL")) {
             lines.push_str(&format!("e[{:?}] = __makeAiBinding({:?});\n", name, url));
         }
         for (binding, script, entrypoint) in services {
@@ -6188,8 +6034,6 @@ fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Result<()> {
                 "e[{:?}] = __makeAssetsBinding({:?});\n",
                 name, script_name
             ));
-        } else if std::env::var_os("CELLS_ASSETS_DIR").is_some() {
-            lines.push_str("e.ASSETS = globalThis.__assetsBinding;\n");
         }
         lines.push_str("})();");
         lines

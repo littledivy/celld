@@ -1,6 +1,6 @@
 # Support matrix
 
-Cells v0.0.1 is a self-supported open-source alpha. The latest published
+celld v0.0.1 is a self-supported open-source alpha. The latest published
 v0.0.1 build is the only supported release line; security and correctness
 fixes are not backported to older alpha commits.
 
@@ -31,7 +31,7 @@ prebuilt artifacts. Building from source on them is experimental.
   versions, and pinned Litestream runtime.
 - Cloudflare R2 is the release-tested object store. MinIO is used in
   conformance and local testing. Other S3-compatible stores must provide the
-  conditional-write semantics Cells requires and are not yet release-tested.
+  conditional-write semantics celld requires and are not yet release-tested.
 
 For bugs and operational questions, include `celld --version`, the target
 triple, object-store implementation, topology, and a redacted `celld diagnose`

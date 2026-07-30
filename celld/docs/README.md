@@ -1,6 +1,6 @@
-# Cells documentation
+# celld documentation
 
-Cells is a standalone runtime for running Cloudflare Workers and Durable
+celld is a standalone runtime for running Cloudflare Workers and Durable
 Objects on your own machines. A fleet shares one S3-compatible bucket and does
 not require a control plane or join service.
 
@@ -32,7 +32,7 @@ Rerun the installer with a previous SHA to roll back both binaries.
 
 ## Configure object storage
 
-Cells uses the standard AWS credential chain. For Cloudflare R2, create a
+celld uses the standard AWS credential chain. For Cloudflare R2, create a
 bucket and an S3 API token with access to that bucket, then set:
 
 ```sh
@@ -40,7 +40,7 @@ export AWS_ACCESS_KEY_ID=...
 export AWS_SECRET_ACCESS_KEY=...
 export AWS_REGION=auto
 export S3_ENDPOINT=https://ACCOUNT_ID.r2.cloudflarestorage.com
-export CELLS_BUCKET=s3://YOUR-BUCKET
+export CELLD_BUCKET=s3://YOUR-BUCKET
 ```
 
 Treat access to the fleet bucket and its credentials as fleet-administrator
@@ -56,7 +56,7 @@ project:
 git clone https://github.com/denoland/celld
 cd celld/examples/counter
 celld deploy . \
-  --bucket "$CELLS_BUCKET" \
+  --bucket "$CELLD_BUCKET" \
   --endpoint "$S3_ENDPOINT" \
   --region "$AWS_REGION"
 ```
@@ -71,7 +71,7 @@ For local development, the default listener is enough:
 
 ```sh
 celld \
-  --bucket "$CELLS_BUCKET" \
+  --bucket "$CELLD_BUCKET" \
   --endpoint "$S3_ENDPOINT" \
   --region "$AWS_REGION"
 ```
@@ -81,7 +81,7 @@ nodes and ingress can actually reach:
 
 ```sh
 celld \
-  --bucket "$CELLS_BUCKET" \
+  --bucket "$CELLD_BUCKET" \
   --endpoint "$S3_ENDPOINT" \
   --region "$AWS_REGION" \
   --listen 0.0.0.0:8080 \
@@ -107,7 +107,7 @@ peer without acquiring a lease or changing ownership:
 
 ```sh
 celld diagnose \
-  --bucket "$CELLS_BUCKET" \
+  --bucket "$CELLD_BUCKET" \
   --endpoint "$S3_ENDPOINT" \
   --region "$AWS_REGION"
 ```
@@ -122,21 +122,21 @@ unreachable peers, authentication failures, and protocol incompatibility.
 
 | variable | purpose |
 | --- | --- |
-| `CELLS_BUCKET` | Fleet bucket, equivalent to `--bucket` |
+| `CELLD_BUCKET` | Fleet bucket, equivalent to `--bucket` |
 | `S3_ENDPOINT` | S3-compatible endpoint, equivalent to `--endpoint` |
 | `AWS_REGION`, `AWS_DEFAULT_REGION` | Storage region |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | Explicit AWS credentials; the normal AWS credential chain is also supported |
 | `CELLD_ADDR` | Listener, equivalent to `--listen` |
-| `CELLS_ADVERTISE` | Peer-reachable address, equivalent to `--advertise` |
-| `CELLS_UNSAFE_PUBLIC_ADVERTISE` | Permit a literal public peer IP when set to `on` |
-| `CELLS_NODE` | Explicit node-session ID |
-| `CELLS_WATCH` | Local SQLite/Litestream working directory |
+| `CELLD_ADVERTISE` | Peer-reachable address, equivalent to `--advertise` |
+| `CELLD_UNSAFE_PUBLIC_ADVERTISE` | Permit a literal public peer IP when set to `on` |
+| `CELLD_NODE` | Explicit node-session ID |
+| `CELLD_WATCH` | Local SQLite/Litestream working directory |
 | `LITESTREAM_BIN` | Litestream executable path |
-| `CELLS_ESBUILD` | esbuild executable path |
-| `CELLS_WORKERS` | Stateless Worker pool size (default: 16) |
-| `CELLS_MAX_RESIDENT_CELLS`, `CELLS_RESIDENT_LOW_WATER` | Resident-cell pressure thresholds |
-| `CELLS_MAX_RSS_MB`, `CELLS_MAX_CPU_PERCENT` | Linux process-pressure thresholds |
-| `CELLS_VAR_*`, `CELLS_VARS_FILE` | Worker variable overrides |
+| `CELLD_ESBUILD` | esbuild executable path |
+| `CELLD_WORKERS` | Stateless Worker pool size (default: 16) |
+| `CELLD_MAX_RESIDENT_CELLS`, `CELLD_RESIDENT_LOW_WATER` | Resident-cell pressure thresholds |
+| `CELLD_MAX_RSS_MB`, `CELLD_MAX_CPU_PERCENT` | Linux process-pressure thresholds |
+| `CELLD_VAR_*`, `CELLD_VARS_FILE` | Worker variable overrides |
 | `GOMEMLIMIT` | Litestream Go heap limit (default child: `512MiB`) |
 | `RUST_LOG` | Runtime log filter |
 

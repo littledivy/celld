@@ -1,11 +1,11 @@
 # Security policy
 
-Cells v0.0.1 is an alpha. Security fixes are made on the latest release line;
+celld v0.0.1 is an alpha. Security fixes are made on the latest release line;
 older alpha builds do not receive backports.
 
 ## Report a vulnerability
 
-Email [ry@deno.com](mailto:ry@deno.com) with the subject `Cells security`.
+Email [ry@deno.com](mailto:ry@deno.com) with the subject `celld security`.
 Please include the affected celld version or commit, the deployment topology,
 and enough detail to reproduce the issue. Do not open a public issue or publish
 an exploit before we have coordinated a fix.

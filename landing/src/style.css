@@ -1254,9 +1254,10 @@ footer a:hover {
 .docs-body {
   min-height: 100vh;
 }
+/* the header rides on the page, not on a bar of its own — it scrolls away
+   (only .docs-nav is sticky), so it needs no surface to sit on */
 .docs-header {
   border-bottom: 1px solid var(--line);
-  background: var(--panel);
 }
 .docs-header-inner {
   min-height: 64px;

@@ -125,7 +125,7 @@ async function deploy(
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_EC2_METADATA_DISABLED: "true",
   };
-  if (esbuild) environment.CELLS_ESBUILD = esbuild;
+  if (esbuild) environment.CELLD_ESBUILD = esbuild;
   const result = await new Deno.Command(celld, {
     args: [
       "deploy",
@@ -348,9 +348,9 @@ const child = new Deno.Command(celld, {
     AWS_ACCESS_KEY_ID: "fixture-access",
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_EC2_METADATA_DISABLED: "true",
-    LITESTREAM_BIN: Deno.env.get("CELLS_TEST_LITESTREAM_BIN") ?? "true",
-    CELLS_NODE: `native-deploy-${crypto.randomUUID()}`,
-    CELLS_WORKERS: "1",
+    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+    CELLD_NODE: `native-deploy-${crypto.randomUUID()}`,
+    CELLD_WORKERS: "1",
     RUST_LOG: "celld=info",
   },
   stdout: "piped",

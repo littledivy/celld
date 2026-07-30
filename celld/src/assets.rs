@@ -112,12 +112,12 @@ impl AssetResolver {
         validate_index(&index, reference)?;
         let header_rules = parse_header_rules(index.config.headers.as_deref().unwrap_or(""))?;
         let redirect_rules = parse_redirect_rules(index.config.redirects.as_deref().unwrap_or(""))?;
-        let cache_root = std::env::var_os("CELLS_ASSET_CACHE_DIR")
+        let cache_root = std::env::var_os("CELLD_ASSET_CACHE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("celld").join("asset-cache"));
         std::fs::create_dir_all(&cache_root)
             .with_context(|| format!("create asset cache directory {}", cache_root.display()))?;
-        let cache_max_bytes = std::env::var("CELLS_ASSET_CACHE_BYTES")
+        let cache_max_bytes = std::env::var("CELLD_ASSET_CACHE_BYTES")
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(DEFAULT_ASSET_CACHE_BYTES);

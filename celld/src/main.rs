@@ -241,7 +241,7 @@ impl Cell {
 // complete. This is I/O concurrency, not a CPU-sized execution pool.
 const DEFAULT_STATELESS_WORKERS: usize = 16;
 
-/// Shared-queue pool of stateless Worker isolates (scale via `CELLS_WORKERS`).
+/// Shared-queue pool of stateless Worker isolates (scale via `CELLD_WORKERS`).
 ///
 /// A queue per isolate creates head-of-line blocking: one slow remote request
 /// strands every later request round-robined to that isolate even while another
@@ -272,262 +272,6 @@ impl WorkerPool {
 /// `__do_call` double-hop (the async park + second isolate). Measured 2.5-5.4×
 /// faster than the pool on the DO path, and faster even for cross-cell requests.
 /// Pure workers (no resident cells) and WS upgrades fall back to the pool.
-/// `CELLS_NO_INLINE` reverts to the stateless worker pool for every request.
-fn inline_worker() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CELLS_NO_INLINE").is_err())
-}
-
-/// Prototype flag (hello/worker path only): serve HTTP on each worker isolate's
-/// OWN thread via SO_REUSEPORT — no mpsc, no oneshot, no cross-thread handoff.
-/// This follows the one-reactor-per-thread model and skips Axum
-/// (DO/WebSocket/RPC routes) as a throughput probe.
-fn inproc() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CELLS_INPROC").is_ok())
-}
-
-/// Cooperative event loop for the inproc reactor: sync handlers settle inline,
-/// async handlers drive ops on the reactor runtime with no `block_on`. Default
-/// off keeps the synchronous-only fast path.
-fn coop() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CELLS_COOP").is_ok())
-}
-
-/// Prototype flag: keep the SINGLE multi-thread tokio, but run the worker
-/// isolate INLINE on whatever tokio worker thread picks up the request, using a
-/// **thread-local** isolate (one per tokio worker thread — no channel, no
-/// migration, no unsafe). Sync handlers only (they never await mid-execution, so
-/// the isolate never leaves its thread).
-fn pool_mode() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CELLS_POOL").is_ok())
-}
-
-thread_local! {
-    /// One isolate pinned to this tokio worker thread, built on first use.
-    static TL_WORKER: std::cell::RefCell<Option<js::Worker>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Run the worker `fetch` inline on the current tokio worker thread's isolate.
-/// No await while the isolate is borrowed, so the thread-local can't be aliased
-/// and the future stays Send. hello settles synchronously via the oneshot.
-fn pool_fetch(
-    cx: &Arc<Ctx>, url: String, method: String, body: Vec<u8>,
-    headers: Vec<(String, String)>,
-) -> Response {
-    TL_WORKER.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.is_none() {
-            asyncrt::init();
-            match js::Worker::load_config(cx.worker_config.clone(), &[]) {
-                Ok(w) => *slot = Some(w),
-                Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("worker load: {e}")).into_response(),
-            }
-        }
-        let (tx, mut rx) = tokio::sync::oneshot::channel();
-        let lifecycle = slot
-            .as_mut()
-            .expect("worker initialized")
-            .fetch_and_reply(&url, &method, &body, &headers, tx);
-        if let Err(error) = lifecycle {
-            warn!(%error, "worker isolate reload failed");
-            *slot = None;
-        }
-        match rx.try_recv() {
-            Ok(Ok(r)) => http_response(r),
-            Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR,
-                format!("worker error: {e}")).into_response(),
-            Err(_) => (StatusCode::INTERNAL_SERVER_ERROR,
-                "async handler unsupported in pool probe").into_response(),
-        }
-    })
-}
-
-/// A TcpListener bound with SO_REUSEPORT so N threads share one port and the
-/// kernel load-balances connections across them.
-fn reuseport_listener(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
-    let socket = if addr.is_ipv4() {
-        tokio::net::TcpSocket::new_v4()?
-    } else {
-        tokio::net::TcpSocket::new_v6()?
-    };
-    socket.set_reuseaddr(true)?;
-    socket.set_reuseport(true)?;
-    socket.bind(addr)?;
-    socket.listen(1024)
-}
-
-/// One worker thread: owns a V8 isolate AND its own hyper server on `addr`. A
-/// request is parsed and dispatched into V8 **on this same thread** — the
-/// isolate never receives work over a channel. hello resolves synchronously, so
-/// `fetch` never nests a runtime (see js::run_loop). Async handlers would nest
-/// and are out of scope for this probe.
-fn inproc_worker(cx: Arc<Ctx>, addr: std::net::SocketAddr) {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-    asyncrt::init();
-    let w = match js::Worker::load_config(cx.worker_config.clone(), &[]) {
-        Ok(w) => w,
-        Err(e) => { warn!(%e, "inproc worker load failed"); return; }
-    };
-    let w = Rc::new(RefCell::new(w));
-    // One input gate per isolate: serializes requests so the per-thread op queue
-    // is never shared between two in-flight handlers (the DO input gate).
-    let gate = Rc::new(tokio::sync::Mutex::new(()));
-    let coop = coop();
-    // ONE runtime per thread — drives hyper serving AND this isolate's JS ops.
-    let rt = asyncrt::runtime();
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&rt, async move {
-        let listener = match reuseport_listener(addr) {
-            Ok(l) => l,
-            Err(e) => { warn!(%e, "inproc reuseport bind failed"); return; }
-        };
-        loop {
-            let Ok((stream, _)) = listener.accept().await else { continue };
-            let _ = stream.set_nodelay(true);
-            let (w, gate) = (w.clone(), gate.clone());
-            tokio::task::spawn_local(async move {
-                let io = hyper_util::rt::TokioIo::new(stream);
-                let svc = hyper::service::service_fn(move |req| {
-                    let (w, gate) = (w.clone(), gate.clone());
-                    async move {
-                        if coop {
-                            inproc_serve_coop(w, gate, req).await
-                        } else {
-                            inproc_serve_one(w, req).await
-                        }
-                    }
-                });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(io, svc).await;
-            });
-        }
-    });
-}
-
-/// Cooperative serve: sync handlers settle in one `fetch_begin` (no await, no op
-/// spawn); async handlers drive their ops on THIS runtime and never block it.
-/// The gate serializes per isolate.
-async fn inproc_serve_coop(
-    w: std::rc::Rc<std::cell::RefCell<js::Worker>>,
-    gate: std::rc::Rc<tokio::sync::Mutex<()>>,
-    req: hyper::Request<hyper::body::Incoming>,
-) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, std::convert::Infallible> {
-    use http_body_util::BodyExt;
-    let method = req.method().as_str().to_string();
-    let pq = req.uri().path_and_query().map(|x| x.as_str().to_string())
-        .unwrap_or_else(|| "/".into());
-    let url = format!("http://cell{pq}");
-    let headers: Vec<(String, String)> = req.headers().iter()
-        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or_default().to_string()))
-        .collect();
-    let body = req.into_body().collect().await
-        .map(|b| b.to_bytes().to_vec())
-        .unwrap_or_default();
-
-    let _guard = gate.lock().await; // input gate: one handler per isolate
-    let result = coop_drive(&w, &url, &method, &body, &headers).await;
-    Ok(match result {
-        Ok(r) => hello_response(r),
-        Err(e) => hyper::Response::builder().status(500)
-            .body(http_body_util::Full::new(hyper::body::Bytes::from(format!("worker error: {e}"))))
-            .unwrap(),
-    })
-}
-
-/// Drive one handler to completion without blocking the runtime: start it, then
-/// pump op completions (spawned on THIS runtime) into the isolate until the
-/// handler promise settles. The isolate is borrowed only across the synchronous
-/// begin/pump calls, never across an await.
-async fn coop_drive(
-    w: &std::rc::Rc<std::cell::RefCell<js::Worker>>,
-    url: &str, method: &str, body: &[u8], headers: &[(String, String)],
-) -> anyhow::Result<js::HttpResponse> {
-    let mut promise = match w.borrow_mut().fetch_begin(url, method, body, headers)? {
-        js::Dispatch::Done(r) => return Ok(r),          // sync hot path
-        js::Dispatch::Pending(p) => p,
-    };
-    let mut region: tokio::task::JoinSet<(u64, Result<asyncrt::OpOut, String>)> =
-        tokio::task::JoinSet::new();
-    for (id, fut) in asyncrt::drain_spawns() {
-        region.spawn_on(async move { (id, fut.await) }, &asyncrt::handle());
-    }
-    loop {
-        let Some(joined) = region.join_next().await else {
-            anyhow::bail!("handler stalled: awaited work with no pending op");
-        };
-        let (id, res) = match joined {
-            Ok(pair) => pair,
-            Err(_) => continue, // op task aborted
-        };
-        match w.borrow_mut().fetch_pump(&promise, id, res)? {
-            js::Dispatch::Done(r) => return Ok(r),
-            js::Dispatch::Pending(p) => {
-                promise = p;
-                for (id, fut) in asyncrt::drain_spawns() {
-                    region.spawn_on(async move { (id, fut.await) }, &asyncrt::handle());
-                }
-            }
-        }
-    }
-}
-
-/// Build a hyper response from a worker HttpResponse (shared by inproc paths).
-fn hello_response(resp: js::HttpResponse) -> hyper::Response<http_body_util::Full<hyper::body::Bytes>> {
-    let mut builder = hyper::Response::builder().status(resp.status);
-    for (name, value) in &resp.headers {
-        if matches!(name.as_str(), "connection" | "content-length" | "transfer-encoding") {
-            continue;
-        }
-        builder = builder.header(name, value);
-    }
-    builder.body(http_body_util::Full::new(hyper::body::Bytes::from(resp.body))).unwrap()
-}
-
-/// Handle one request entirely on the isolate's thread: parse → V8 (sync) →
-/// response. The isolate is borrowed only across the synchronous `fetch`, never
-/// across an await, so interleaved connections on this thread are safe.
-async fn inproc_serve_one(
-    w: std::rc::Rc<std::cell::RefCell<js::Worker>>,
-    req: hyper::Request<hyper::body::Incoming>,
-) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, std::convert::Infallible> {
-    use http_body_util::BodyExt;
-    let method = req.method().as_str().to_string();
-    let pq = req.uri().path_and_query().map(|x| x.as_str().to_string())
-        .unwrap_or_else(|| "/".into());
-    let url = format!("http://cell{pq}");
-    let headers: Vec<(String, String)> = req.headers().iter()
-        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or_default().to_string()))
-        .collect();
-    let body = req.into_body().collect().await
-        .map(|b| b.to_bytes().to_vec())
-        .unwrap_or_default();
-    // hello resolves synchronously: fetch_and_reply settles the oneshot before
-    // returning, so try_recv gets it in-thread with no await.
-    let (tx, mut rx) = tokio::sync::oneshot::channel();
-    if let Err(error) = w
-        .borrow_mut()
-        .fetch_and_reply(&url, &method, &body, &headers, tx)
-    {
-        warn!(%error, "inproc worker isolate reload failed");
-    }
-    let resp = match rx.try_recv() {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => return Ok(hyper::Response::builder().status(500)
-            .body(http_body_util::Full::new(hyper::body::Bytes::from(format!("worker error: {e}"))))
-            .unwrap()),
-        Err(_) => return Ok(hyper::Response::builder().status(500)
-            .body(http_body_util::Full::new(hyper::body::Bytes::from_static(b"async handler unsupported in inproc probe")))
-            .unwrap()),
-    };
-    Ok(hello_response(resp))
-}
-
 /// Everything the router needs, shared (Arc) across tasks.
 struct Ctx {
     c: Client,
@@ -580,26 +324,26 @@ struct PressureConfig {
 impl PressureConfig {
     fn from_environment() -> anyhow::Result<Self> {
         let resident_high = parse_positive_environment::<usize>(
-            "CELLS_MAX_RESIDENT_CELLS",
+            "CELLD_MAX_RESIDENT_CELLS",
         )?;
         let resident_low = match (
             resident_high,
-            parse_positive_environment::<usize>("CELLS_RESIDENT_LOW_WATER")?,
+            parse_positive_environment::<usize>("CELLD_RESIDENT_LOW_WATER")?,
         ) {
             (Some(high), Some(low)) if low < high => low,
             (Some(high), Some(low)) => anyhow::bail!(
-                "CELLS_RESIDENT_LOW_WATER ({low}) must be below \
-                 CELLS_MAX_RESIDENT_CELLS ({high})"
+                "CELLD_RESIDENT_LOW_WATER ({low}) must be below \
+                 CELLD_MAX_RESIDENT_CELLS ({high})"
             ),
             (Some(high), None) => high.saturating_mul(4) / 5,
             (None, Some(_)) => anyhow::bail!(
-                "CELLS_RESIDENT_LOW_WATER requires CELLS_MAX_RESIDENT_CELLS"
+                "CELLD_RESIDENT_LOW_WATER requires CELLD_MAX_RESIDENT_CELLS"
             ),
             (None, None) => 0,
         };
-        let rss_high_bytes = parse_positive_environment::<u64>("CELLS_MAX_RSS_MB")?
+        let rss_high_bytes = parse_positive_environment::<u64>("CELLD_MAX_RSS_MB")?
             .map(|megabytes| megabytes.saturating_mul(1024 * 1024));
-        let cpu_high_x100 = parse_positive_environment::<u64>("CELLS_MAX_CPU_PERCENT")?
+        let cpu_high_x100 = parse_positive_environment::<u64>("CELLD_MAX_CPU_PERCENT")?
             .map(|percent| percent.saturating_mul(100));
         Ok(Self {
             resident_high,
@@ -802,7 +546,7 @@ enum CellRoute {
     Remote(ownership::ResolvedOwner),
 }
 
-const DURABLE_OBJECT_ROUTING_ERROR_MARKER: &str = "__CELLS_DO_ROUTING_ERROR__:";
+const DURABLE_OBJECT_ROUTING_ERROR_MARKER: &str = "__CELLD_DO_ROUTING_ERROR__:";
 const STALE_ROUTE_HEADER: &str = "x-cells-route-error";
 const STALE_ROUTE_VALUE: &str = "stale-owner";
 const REMOTE_ABORT_TTL: Duration = Duration::from_secs(600);
@@ -986,7 +730,7 @@ fn worker_vars(manifest: &Manifest) -> Vec<(String, String)> {
             }
         }
     }
-    if let Ok(path) = std::env::var("CELLS_VARS_FILE") {
+    if let Ok(path) = std::env::var("CELLD_VARS_FILE") {
         match std::fs::read_to_string(&path) {
             Ok(contents) => {
                 for line in contents.lines() {
@@ -1002,11 +746,11 @@ fn worker_vars(manifest: &Manifest) -> Vec<(String, String)> {
                     vars.insert(name.to_string(), value.to_string());
                 }
             }
-            Err(e) => warn!(%e, %path, "could not read CELLS_VARS_FILE"),
+            Err(e) => warn!(%e, %path, "could not read CELLD_VARS_FILE"),
         }
     }
     for (name, value) in std::env::vars() {
-        if let Some(name) = name.strip_prefix("CELLS_VAR_") {
+        if let Some(name) = name.strip_prefix("CELLD_VAR_") {
             if !name.is_empty() { vars.insert(name.to_string(), value); }
         }
     }
@@ -2237,18 +1981,6 @@ fn http_response(response: js::HttpResponse) -> Response {
     builder.body(body).unwrap()
 }
 
-fn static_asset_response(path: &str, head: bool) -> Option<Response> {
-    let root = std::env::var("CELLS_ASSETS_DIR").ok()?;
-    let path = js::asset_path(&root, path)?;
-    let bytes = std::fs::read(&path).ok()?;
-    let body = if head { Vec::new() } else { bytes };
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", js::asset_content_type(&path))
-        .header("cache-control", "public, max-age=300")
-        .body(Body::from(body))
-        .ok()
-}
 
 /// Ingress: hand the request to any Worker isolate (round-robin). The Worker's
 /// `env.DO.get(id).fetch()` routes to a cell via `__do_call`/`run_do`.
@@ -2285,8 +2017,6 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
                     }
                 }
             }
-        } else if let Some(response) = static_asset_response(path, head) {
-            return response;
         }
     }
     let url = format!("http://cell{}", req.uri());
@@ -2305,17 +2035,12 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
     };
     let body = axum::body::to_bytes(req.into_body(), usize::MAX).await
         .map(|b| b.to_vec()).unwrap_or_default();
-    // Thread-local isolate pool: run the worker inline on this tokio worker
-    // thread. No channel, no cross-thread handoff. Sync handlers only.
-    if pool_mode() && upgrade.is_none() {
-        return pool_fetch(&st.cx, url, method, body, headers);
-    }
     let (reply, rx) = tokio::sync::oneshot::channel();
     let request_id = js::next_request_id();
-    // Fast path (CELLS_INLINE_WORKER): run the worker `fetch` inside a resident
-    // cell isolate, so `env.NS.get(ownScope)` resolves in-isolate with no
-    // `__do_call` hop. Falls back to the stateless worker pool otherwise.
-    let cell_route = if inline_worker() && upgrade.is_none() {
+    // Run the worker `fetch` inside a resident cell isolate, so
+    // `env.NS.get(ownScope)` resolves in-isolate with no `__do_call` hop.
+    // Falls back to the stateless worker pool otherwise.
+    let cell_route = if upgrade.is_none() {
         let reg = st.cx.registry.lock().unwrap();
         let n = reg.len();
         if n == 0 {
@@ -2970,10 +2695,10 @@ fn main() -> anyhow::Result<()> {
         .install_default()
         .ok();
     // Configurable worker-thread count so the thread-local-pool model can be
-    // swept (CELLS_TOKIO_THREADS); defaults to tokio's num_cpus.
+    // swept (CELLD_TOKIO_THREADS); defaults to tokio's num_cpus.
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
-    if let Some(n) = std::env::var("CELLS_TOKIO_THREADS")
+    if let Some(n) = std::env::var("CELLD_TOKIO_THREADS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|&value| value > 0)
@@ -3097,19 +2822,19 @@ async fn async_main() -> anyhow::Result<()> {
            do_classes = ?manifest.do_classes, text_modules = text.len(), "loaded deploy from bucket");
 
     // --- per-node lease (the only heartbeat) ---
-    let node = std::env::var("CELLS_NODE").unwrap_or_else(|_| random_node_session_id());
+    let node = std::env::var("CELLD_NODE").unwrap_or_else(|_| random_node_session_id());
     let peer_auth = Arc::new(peer_auth::PeerAuth::new(
         peer_auth::load_or_create(&c, &bucket).await?,
         node.clone(),
     )?);
     let probe_public_key = peer_probe::install_signer()?;
-    let ttl_ms: u64 = std::env::var("CELLS_TTL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
-    let lease_mode = match std::env::var("CELLS_LAZY_NODE_LEASE").as_deref() {
+    let ttl_ms: u64 = std::env::var("CELLD_TTL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
+    let lease_mode = match std::env::var("CELLD_LAZY_NODE_LEASE").as_deref() {
         Ok("on") => ownership::LeaseLifecycleMode::Lazy,
         Ok("shadow") => ownership::LeaseLifecycleMode::Shadow,
         _ => ownership::LeaseLifecycleMode::Continuous,
     };
-    let lease_linger_ms = std::env::var("CELLS_LEASE_LINGER_MS")
+    let lease_linger_ms = std::env::var("CELLD_LEASE_LINGER_MS")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(if settings.control_plane { 0 } else { ttl_ms });
@@ -3128,7 +2853,7 @@ async fn async_main() -> anyhow::Result<()> {
     let pressure_config = PressureConfig::from_environment()?;
 
     let litestream = litestream_binary()?;
-    let watch = std::env::var("CELLS_WATCH").unwrap_or_else(|_| {
+    let watch = std::env::var("CELLD_WATCH").unwrap_or_else(|_| {
         std::env::temp_dir()
             .join("celld")
             .join(&node)
@@ -3171,8 +2896,8 @@ async fn async_main() -> anyhow::Result<()> {
     let bindings = worker_do_bindings(&manifest);
     let r2_bindings = worker_r2_bindings(&manifest);
     let ai_binding = worker_ai_binding(&manifest)
-        .or_else(|| std::env::var("CELLS_AI_BINDING").ok())
-        .or_else(|| std::env::var_os("CELLS_AI_URL").map(|_| "AI".to_string()));
+        .or_else(|| std::env::var("CELLD_AI_BINDING").ok())
+        .or_else(|| std::env::var_os("CELLD_AI_URL").map(|_| "AI".to_string()));
     let vars = worker_vars(&manifest);
     let compat = worker_compat(&manifest.raw_metadata);
     let owned_cells = Arc::new(AtomicUsize::new(0));
@@ -3232,51 +2957,14 @@ async fn async_main() -> anyhow::Result<()> {
         websocket_counts: Mutex::new(HashMap::new()),
     });
 
-    // Worker pool (stateless tier — scale with CELLS_WORKERS).
-    let n_workers: usize = std::env::var("CELLS_WORKERS")
+    // Worker pool (stateless tier — scale with CELLD_WORKERS).
+    let n_workers: usize = std::env::var("CELLD_WORKERS")
         .ok()
         .and_then(|v| v.parse().ok())
         .filter(|n| *n > 0)
         .unwrap_or(DEFAULT_STATELESS_WORKERS);
     let workers = Arc::new(WorkerPool::new(cx.worker_config.clone(), n_workers));
     debug!(n_workers, "worker pool up");
-
-    // Pre-activate the configured cell set (CELLS_CELLS; empty ⇒ pure on-demand).
-    let cells: Vec<String> = std::env::var("CELLS_CELLS")
-        .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
-        .unwrap_or_default();
-    for sc in &cells {
-        let lease_permit = lease_manager.begin_activation().await?;
-        let epoch = loop {
-            match ownership::acquire_cell(&c, &bucket, sc, &node).await? {
-                Some(e) => break e,
-                None => {
-                    info!(cell = %sc, "owned by a live node; waiting for its lease to lapse");
-                    tokio::time::sleep(Duration::from_millis(ttl_ms / 2)).await;
-                }
-            }
-        };
-        let db = repl
-            .activate(replication::ActivationOptions {
-                client: &c,
-                litestream: &litestream,
-                bucket: &bucket,
-                cell: sc,
-                epoch,
-                endpoint: endpoint.as_deref(),
-                region: &region,
-                credentials: storage_credentials.as_ref(),
-            })
-            .await?
-            .to_string_lossy()
-            .into_owned();
-        cx.epochs.lock().unwrap().insert(sc.clone(), epoch);
-        cx.registry.lock().unwrap().insert(sc.clone(), spawn_cell(sc, &db, &cx));
-        cx.owned_cell_inventory.lock().unwrap().insert(sc.clone(), epoch);
-        lease_permit.commit();
-        cx.owned_cells.fetch_add(1, Ordering::Relaxed);
-        info!(%node, cell = %sc, epoch, "acquired + activated");
-    }
 
     // Service-binding co-hosting. Every script reachable through [[services]]
     // is loaded from the same bucket and gets its own pool in this process, so
@@ -3285,8 +2973,8 @@ async fn async_main() -> anyhow::Result<()> {
     // bindings are resolved too, otherwise `env.OTHER` inside it would be
     // silently undefined. `visited` breaks cycles (A->B->A is legal at runtime
     // — it is just a nested fetch — but must not loop while loading) and
-    // CELLS_MAX_COHOSTED bounds how many isolates one manifest can pull in.
-    let max_cohosted: usize = std::env::var("CELLS_MAX_COHOSTED")
+    // CELLD_MAX_COHOSTED bounds how many isolates one manifest can pull in.
+    let max_cohosted: usize = std::env::var("CELLD_MAX_COHOSTED")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(8);
@@ -3501,7 +3189,7 @@ async fn async_main() -> anyhow::Result<()> {
 
     // Eviction sweep: hibernate cells idle past the threshold — shut the isolate
     // thread, release replication. A later request re-activates (fresh epoch).
-    let idle_evict_s: u64 = std::env::var("CELLS_IDLE_EVICT_S")
+    let idle_evict_s: u64 = std::env::var("CELLD_IDLE_EVICT_S")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(300);
     let scx = cx.clone();
     let flusher = std::sync::Arc::new(wake::WakeFlusher::new());
@@ -3588,25 +3276,23 @@ async fn async_main() -> anyhow::Result<()> {
             // Every committed alarm change reaches the bucket within one tick,
             // so a wake hint survives fence, crash, and deploy. This reads only
             // the lock-free next_alarm_ms mirror, never the request path.
-            if wake::enabled() {
-                let alarms: Vec<(String, i64, i64)> = scx.registry.lock().unwrap()
-                    .iter()
-                    .map(|(s, c)| (
-                        s.clone(),
-                        c.next_alarm_ms.load(Ordering::Acquire),
-                        c.activation_alarm_ms.load(Ordering::Acquire),
-                    ))
-                    .collect();
-                for (scope, ms, activated_with) in alarms {
-                    // A cell this process did not hibernate carries an entry
-                    // it has no record of. Adopt it from the alarm the cell
-                    // restored with, so a consume deletes it instead of
-                    // leaving it to be re-LISTed and re-woken forever.
-                    if !sweep_flusher.tracks(&scope) {
-                        sweep_flusher.adopt(&scope, activated_with);
-                    }
-                    sweep_flusher.reconcile(&scx.c, &scx.bucket, &scope, ms).await;
+            let alarms: Vec<(String, i64, i64)> = scx.registry.lock().unwrap()
+                .iter()
+                .map(|(s, c)| (
+                    s.clone(),
+                    c.next_alarm_ms.load(Ordering::Acquire),
+                    c.activation_alarm_ms.load(Ordering::Acquire),
+                ))
+                .collect();
+            for (scope, ms, activated_with) in alarms {
+                // A cell this process did not hibernate carries an entry
+                // it has no record of. Adopt it from the alarm the cell
+                // restored with, so a consume deletes it instead of
+                // leaving it to be re-LISTed and re-woken forever.
+                if !sweep_flusher.tracks(&scope) {
+                    sweep_flusher.adopt(&scope, activated_with);
                 }
+                sweep_flusher.reconcile(&scx.c, &scx.bucket, &scope, ms).await;
             }
             // Retry activations we owe. A cell whose ownership CAS won and
             // whose activation then failed is invisible to every recovery
@@ -3638,21 +3324,19 @@ async fn async_main() -> anyhow::Result<()> {
             // fresh epoch, like any wake); the spawned cell's own scheduler
             // fires the alarm, and the flusher's next pass deletes the entry
             // once the alarm is consumed.
-            if wake::mode() == wake::Mode::On {
-                let now = now_ms();
-                for scope in sweep_flusher.due_cells(now) {
-                    if scx.registry.lock().unwrap().contains_key(&scope) {
-                        continue; // resident again; its own scheduler owns it
+            let now = now_ms();
+            for scope in sweep_flusher.due_cells(now) {
+                if scx.registry.lock().unwrap().contains_key(&scope) {
+                    continue; // resident again; its own scheduler owns it
+                }
+                match ensure_cell(&scx, &scope).await {
+                    Ok(route @ CellRoute::Local { .. }) => {
+                        js::touch(&scope);
+                        wake_guards.push(route);
+                        info!(%scope, "alarm wake activated hibernated cell");
                     }
-                    match ensure_cell(&scx, &scope).await {
-                        Ok(route @ CellRoute::Local { .. }) => {
-                            js::touch(&scope);
-                            wake_guards.push(route);
-                            info!(%scope, "alarm wake activated hibernated cell");
-                        }
-                        Ok(CellRoute::Remote(_)) => sweep_flusher.forget(&scope),
-                        Err(e) => warn!(%scope, error = %e, "alarm wake failed"),
-                    }
+                    Ok(CellRoute::Remote(_)) => sweep_flusher.forget(&scope),
+                    Err(e) => warn!(%scope, error = %e, "alarm wake failed"),
                 }
             }
             let mut scopes: Vec<(String, u64)> = scx
@@ -3733,13 +3417,10 @@ async fn async_main() -> anyhow::Result<()> {
                     // records what the pin costs instead.
                     let next_alarm_ms = cell.next_alarm_ms.load(Ordering::Acquire);
                     if next_alarm_ms >= 0 {
-                        let lift = wake::mode() == wake::Mode::On
-                            && next_alarm_ms - now_ms() > wake::resident_ms()
+                        let lift = next_alarm_ms - now_ms() > wake::resident_ms()
                             && sweep_flusher.covered(&scope, next_alarm_ms);
                         if !lift {
-                            if wake::enabled() {
-                                sweep_flusher.log_pinned(&scope, next_alarm_ms, idle);
-                            }
+                            sweep_flusher.log_pinned(&scope, next_alarm_ms, idle);
                             continue;
                         }
                     }
@@ -3836,185 +3517,155 @@ async fn async_main() -> anyhow::Result<()> {
     // Drain on SIGTERM so every armed resident cell's wake entry reaches the
     // bucket before the process dies and a deploy or stop cannot orphan an
     // alarm. Installed only when wake mode is active.
-    if wake::enabled() {
-        let dcx = cx.clone();
-        let dflusher = flusher.clone();
-        tokio::spawn(async move {
-            let mut term = match tokio::signal::unix::signal(
-                tokio::signal::unix::SignalKind::terminate(),
-            ) {
-                Ok(term) => term,
-                Err(e) => { warn!(%e, "sigterm drain unavailable"); return; }
-            };
-            term.recv().await;
-            let alarms: Vec<(String, i64)> = dcx.registry.lock().unwrap()
-                .iter()
-                .map(|(s, c)| (s.clone(), c.next_alarm_ms.load(Ordering::Acquire)))
-                .collect();
-            for (scope, ms) in &alarms {
-                dflusher.reconcile(&dcx.c, &dcx.bucket, scope, *ms).await;
-            }
-            info!(cells = alarms.len(), "wake entries drained; exiting on SIGTERM");
-            std::process::exit(0);
-        });
-    }
+    let dcx = cx.clone();
+    let dflusher = flusher.clone();
+    tokio::spawn(async move {
+        let mut term = match tokio::signal::unix::signal(
+            tokio::signal::unix::SignalKind::terminate(),
+        ) {
+            Ok(term) => term,
+            Err(e) => { warn!(%e, "sigterm drain unavailable"); return; }
+        };
+        term.recv().await;
+        let alarms: Vec<(String, i64)> = dcx.registry.lock().unwrap()
+            .iter()
+            .map(|(s, c)| (s.clone(), c.next_alarm_ms.load(Ordering::Acquire)))
+            .collect();
+        for (scope, ms) in &alarms {
+            dflusher.reconcile(&dcx.c, &dcx.bucket, scope, *ms).await;
+        }
+        info!(cells = alarms.len(), "wake entries drained; exiting on SIGTERM");
+        std::process::exit(0);
+    });
 
     // One leased waker per fleet lists due wake buckets each tick and revives
     // cells with no live owner. The lease is advisory: it avoids every node
     // polling, while concurrent wakers still race activation CAS harmlessly.
-    if wake::mode() == wake::Mode::On {
-        let wcx = cx.clone();
-        let wake_flusher = flusher.clone();
-        tokio::spawn(async move {
-            let tick_ms: u64 = std::env::var("CELLS_WAKER_TICK_MS").ok()
-                .and_then(|v| v.parse().ok()).unwrap_or(60_000);
-            let mut tick = tokio::time::interval(Duration::from_millis(tick_ms));
-            let mut guards: Vec<CellRoute> = Vec::new();
-            // Nodes already swept. A dead node's record lingers until some
-            // process overwrites it, so without this the sweep would re-LIST
-            // every cell on every tick forever.
-            let mut swept: std::collections::HashSet<String> = std::collections::HashSet::new();
-            loop {
-                tick.tick().await;
-                guards.clear();
-                if !wake::try_hold_waker(
-                    &wcx.c, &wcx.bucket, &wcx.node, now_ms(), (tick_ms * 3) as i64,
-                ).await {
-                    continue;
+    let wcx = cx.clone();
+    let wake_flusher = flusher.clone();
+    tokio::spawn(async move {
+        let tick_ms: u64 = std::env::var("CELLD_WAKER_TICK_MS").ok()
+            .and_then(|v| v.parse().ok()).unwrap_or(60_000);
+        let mut tick = tokio::time::interval(Duration::from_millis(tick_ms));
+        let mut guards: Vec<CellRoute> = Vec::new();
+        // Nodes already swept. A dead node's record lingers until some
+        // process overwrites it, so without this the sweep would re-LIST
+        // every cell on every tick forever.
+        let mut swept: std::collections::HashSet<String> = std::collections::HashSet::new();
+        loop {
+            tick.tick().await;
+            guards.clear();
+            if !wake::try_hold_waker(
+                &wcx.c, &wcx.bucket, &wcx.node, now_ms(), (tick_ms * 3) as i64,
+            ).await {
+                continue;
+            }
+            // A wake entry is written by the owner's own reconcile pass,
+            // so an owner that died between arming an alarm and its next
+            // sweep left no entry. Entry-driven discovery cannot see that
+            // alarm until the dead owner's cells are activated.
+            // Activating the dead node's cells restores their truth,
+            // which is the only way to learn an alarm is armed.
+            //
+            // Paid per death (one LIST of nodes/, then one LIST of cells/
+            // plus a GET per cell for each newly dead node) rather than
+            // per arm. Arms are frequent and deaths are rare, so
+            // insuring the rare event at per-arm cost is backwards —
+            // a synchronous entry PUT on every setAlarm costs ~$2,160/mo
+            // at 10k cells arming once a minute, against ~$0.04 per death
+            // at 100k cells here.
+            //
+            // Advisory, like every other wake tier: a skewed clock that
+            // declares a healthy node dead cannot steal its cells, because
+            // acquire_cell re-reads the owner's lease and refuses the
+            // takeover. Being wrong costs one wasted activation attempt.
+            for node in ownership::dead_nodes(&wcx.c, &wcx.bucket, now_ms() as u64).await {
+                if swept.contains(&node) { continue; }
+                let cells = ownership::cells_owned_by(&wcx.c, &wcx.bucket, &node).await;
+                if !cells.is_empty() {
+                    info!(%node, cells = cells.len(), "sweeping cells of a dead node");
                 }
-                // A wake entry is written by the owner's own reconcile pass,
-                // so an owner that died between arming an alarm and its next
-                // sweep left no entry. Entry-driven discovery cannot see that
-                // alarm until the dead owner's cells are activated.
-                // Activating the dead node's cells restores their truth,
-                // which is the only way to learn an alarm is armed.
-                //
-                // Paid per death (one LIST of nodes/, then one LIST of cells/
-                // plus a GET per cell for each newly dead node) rather than
-                // per arm. Arms are frequent and deaths are rare, so
-                // insuring the rare event at per-arm cost is backwards —
-                // a synchronous entry PUT on every setAlarm costs ~$2,160/mo
-                // at 10k cells arming once a minute, against ~$0.04 per death
-                // at 100k cells here.
-                //
-                // Advisory, like every other wake tier: a skewed clock that
-                // declares a healthy node dead cannot steal its cells, because
-                // acquire_cell re-reads the owner's lease and refuses the
-                // takeover. Being wrong costs one wasted activation attempt.
-                for node in ownership::dead_nodes(&wcx.c, &wcx.bucket, now_ms() as u64).await {
-                    if swept.contains(&node) { continue; }
-                    let cells = ownership::cells_owned_by(&wcx.c, &wcx.bucket, &node).await;
-                    if !cells.is_empty() {
-                        info!(%node, cells = cells.len(), "sweeping cells of a dead node");
-                    }
-                    let mut complete = true;
-                    for scope in cells {
-                        if wcx.registry.lock().unwrap().contains_key(&scope) { continue; }
-                        match ensure_cell(&wcx, &scope).await {
-                            Ok(route @ CellRoute::Local { .. }) => {
-                                js::touch(&scope);
-                                guards.push(route);
-                                info!(%scope, %node, "death sweep activated orphaned cell");
-                            }
-                            Ok(CellRoute::Remote(_)) => {}
-                            Err(e) => {
-                                complete = false;
-                                warn!(%scope, error = %e, "death sweep failed");
-                            }
-                        }
-                    }
-                    // Mark swept only once every cell was reached. Marking on
-                    // entry would retire a node after a partial sweep and
-                    // strand whatever it did not get to — the failure this
-                    // whole mechanism exists to prevent.
-                    if complete { swept.insert(node); }
-                }
-
-                for (scope, entry_due) in
-                    wake::due_scan(&wcx.c, &wcx.bucket, now_ms()).await
-                {
-                    if wcx.registry.lock().unwrap().contains_key(&scope) {
-                        continue;
-                    }
-                    if matches!(
-                        ownership::resolve_owner(&wcx.c, &wcx.bucket, &scope).await,
-                        Ok(Some(_))
-                    ) {
-                        continue; // a live owner's heap or boot scan covers it
-                    }
+                let mut complete = true;
+                for scope in cells {
+                    if wcx.registry.lock().unwrap().contains_key(&scope) { continue; }
                     match ensure_cell(&wcx, &scope).await {
                         Ok(route @ CellRoute::Local { .. }) => {
                             js::touch(&scope);
-                            // own the entry that woke us, so the sweep deletes
-                            // it whether the alarm fires or the truth turns
-                            // out to have nothing armed at all
-                            wake_flusher.adopt(&scope, entry_due);
                             guards.push(route);
-                            info!(%scope, "waker revived orphaned alarm cell");
+                            info!(%scope, %node, "death sweep activated orphaned cell");
                         }
                         Ok(CellRoute::Remote(_)) => {}
-                        Err(e) => warn!(%scope, error = %e, "waker revival failed"),
+                        Err(e) => {
+                            complete = false;
+                            warn!(%scope, error = %e, "death sweep failed");
+                        }
                     }
                 }
+                // Mark swept only once every cell was reached. Marking on
+                // entry would retire a node after a partial sweep and
+                // strand whatever it did not get to — the failure this
+                // whole mechanism exists to prevent.
+                if complete { swept.insert(node); }
             }
-        });
-    }
+
+            for (scope, entry_due) in
+                wake::due_scan(&wcx.c, &wcx.bucket, now_ms()).await
+            {
+                if wcx.registry.lock().unwrap().contains_key(&scope) {
+                    continue;
+                }
+                if matches!(
+                    ownership::resolve_owner(&wcx.c, &wcx.bucket, &scope).await,
+                    Ok(Some(_))
+                ) {
+                    continue; // a live owner's heap or boot scan covers it
+                }
+                match ensure_cell(&wcx, &scope).await {
+                    Ok(route @ CellRoute::Local { .. }) => {
+                        js::touch(&scope);
+                        // own the entry that woke us, so the sweep deletes
+                        // it whether the alarm fires or the truth turns
+                        // out to have nothing armed at all
+                        wake_flusher.adopt(&scope, entry_due);
+                        guards.push(route);
+                        info!(%scope, "waker revived orphaned alarm cell");
+                    }
+                    Ok(CellRoute::Remote(_)) => {}
+                    Err(e) => warn!(%scope, error = %e, "waker revival failed"),
+                }
+            }
+        }
+    });
 
     // At boot, one paginated LIST of the wake prefix revives cells whose
     // alarms came due while no process was watching. Entries are hints: a cell
     // whose restored truth has nothing due simply re-hibernates.
-    if wake::mode() == wake::Mode::On {
-        let bcx = cx.clone();
-        let boot_flusher = flusher.clone();
-        tokio::spawn(async move {
-            let due = wake::due_scan(&bcx.c, &bcx.bucket, now_ms()).await;
-            if due.is_empty() {
-                debug!("wake boot scan complete: no due entries");
-            } else {
-                info!(count = due.len(), "wake boot scan found due alarms");
-            }
-            for (scope, entry_due) in due {
-                match ensure_cell(&bcx, &scope).await {
-                    Ok(CellRoute::Local { .. }) => {
-                        boot_flusher.adopt(&scope, entry_due);
-                        info!(%scope, "boot scan woke cell with due alarm");
-                    }
-                    Ok(CellRoute::Remote(_)) => {
-                        // a lease still looks live (possibly a dead node's,
-                        // until its TTL lapses) — the waker tick retries
-                        info!(%scope, "boot scan deferred to apparent owner");
-                    }
-                    Err(e) => warn!(%scope, error = %e, "boot scan wake failed"),
+    let bcx = cx.clone();
+    let boot_flusher = flusher.clone();
+    tokio::spawn(async move {
+        let due = wake::due_scan(&bcx.c, &bcx.bucket, now_ms()).await;
+        if due.is_empty() {
+            debug!("wake boot scan complete: no due entries");
+        } else {
+            info!(count = due.len(), "wake boot scan found due alarms");
+        }
+        for (scope, entry_due) in due {
+            match ensure_cell(&bcx, &scope).await {
+                Ok(CellRoute::Local { .. }) => {
+                    boot_flusher.adopt(&scope, entry_due);
+                    info!(%scope, "boot scan woke cell with due alarm");
                 }
+                Ok(CellRoute::Remote(_)) => {
+                    // a lease still looks live (possibly a dead node's,
+                    // until its TTL lapses) — the waker tick retries
+                    info!(%scope, "boot scan deferred to apparent owner");
+                }
+                Err(e) => warn!(%scope, error = %e, "boot scan wake failed"),
             }
-        });
-    }
+        }
+    });
 
     let _keep = repl; // its Drop kills the node litestream
-
-    // In-thread serve prototype (hello/worker path): each isolate serves its own
-    // HTTP on the shared port via SO_REUSEPORT — no channels, no cross-thread
-    // handoff. Skips the axum DO/ws/rpc routes; a throughput probe only.
-    if inproc() && asset_resolver.is_none() {
-        // The prototype creates its own SO_REUSEPORT listeners. Release the
-        // startup reservation only after every other initialization step has
-        // succeeded and immediately before creating those listeners.
-        drop(listener);
-        let n: usize = std::env::var("CELLS_WORKERS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(DEFAULT_STATELESS_WORKERS);
-        let addr: std::net::SocketAddr = listen.parse()
-            .map_err(|e| anyhow::anyhow!("CELLD_ADDR {listen}: {e}"))?;
-        for _ in 0..n {
-            let cx_ = cx.clone();
-            thread::spawn(move || inproc_worker(cx_, addr));
-        }
-        info!("celld INPROC serving {script} on {listen} — {n} in-thread workers");
-        std::future::pending::<()>().await;
-        return Ok(());
-    }
 
     let state = AppState {
         workers,

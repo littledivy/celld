@@ -37,13 +37,13 @@ fn replicate(config_path: &Path) -> Result<(), String> {
         .ok_or_else(|| "replication config has no replica URL".to_string())?;
     let destination = http_url(&replica)?;
     let parent = unsafe { libc::getppid() };
-    if let Some(path) = std::env::var_os("CELLS_FAKE_LITESTREAM_PID_FILE") {
+    if let Some(path) = std::env::var_os("CELLD_FAKE_LITESTREAM_PID_FILE") {
         fs::write(path, format!("{} {parent}\n", std::process::id()))
             .map_err(|error| error.to_string())?;
     }
-    let ignore_parent = std::env::var_os("CELLS_FAKE_LITESTREAM_IGNORE_PARENT").is_some();
-    let pause_file = std::env::var_os("CELLS_FAKE_LITESTREAM_PAUSE_FILE").map(PathBuf::from);
-    let exit_file = std::env::var_os("CELLS_FAKE_LITESTREAM_EXIT_FILE").map(PathBuf::from);
+    let ignore_parent = std::env::var_os("CELLD_FAKE_LITESTREAM_IGNORE_PARENT").is_some();
+    let pause_file = std::env::var_os("CELLD_FAKE_LITESTREAM_PAUSE_FILE").map(PathBuf::from);
+    let exit_file = std::env::var_os("CELLD_FAKE_LITESTREAM_EXIT_FILE").map(PathBuf::from);
     let mut sequence = 0_u64;
 
     while ignore_parent || unsafe { libc::getppid() } == parent {

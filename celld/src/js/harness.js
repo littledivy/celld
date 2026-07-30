@@ -388,16 +388,6 @@ globalThis.fetch = async (input, init) => {
   response.url = req.url;
   return response;
 };
-globalThis.__assetsBinding = {
-  async fetch(input, init) {
-    const req = input instanceof Request ? new Request(input, init) : new Request(input, init);
-    const response = JSON.parse(__asset_get(req.url));
-    return new Response(response.body, {
-      status: response.status,
-      headers: response.headers,
-    });
-  },
-};
 globalThis.__makeAssetsBinding = (script) => ({
   async fetch(input, init) {
     const req = input instanceof Request ? new Request(input, init) : new Request(input, init);
@@ -936,7 +926,7 @@ globalThis.DurableObjectRoutingError = class DurableObjectRoutingError
   }
 };
 const __durableObjectRoutingError = (error) => {
-  const marker = "__CELLS_DO_ROUTING_ERROR__:";
+  const marker = "__CELLD_DO_ROUTING_ERROR__:";
   const message = String(error && error.message || error);
   const offset = message.indexOf(marker);
   if (offset < 0) return null;
@@ -2582,8 +2572,8 @@ function makeNamespace(className) {
       // so Object.keys(stub) stays Workerd's [id, name].
       const target = { id, name: dispatchName };
       Object.defineProperty(target, "__celldDo", { value: id });
-      const abortMarker = "__CELLS_ACTOR_ABORT__:";
-      const processExitMarker = "__CELLS_PROCESS_EXIT__:";
+      const abortMarker = "__CELLD_ACTOR_ABORT__:";
+      const processExitMarker = "__CELLD_PROCESS_EXIT__:";
       let brokenReason = null;
       const invoke = async (operation) => {
         if (brokenReason !== null) throw new Error(brokenReason);

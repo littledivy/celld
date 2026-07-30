@@ -335,9 +335,9 @@ function startCelld(
     env: {
       TMPDIR: runtime,
       LITESTREAM_BIN: litestream,
-      CELLS_NODE: node,
-      CELLS_WORKERS: "1",
-      CELLS_TTL_MS: "1000",
+      CELLD_NODE: node,
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "1000",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
       AWS_ACCESS_KEY_ID: "fixture-access",
       AWS_SECRET_ACCESS_KEY: "fixture-secret",

@@ -222,19 +222,19 @@ fn parse_action(
         None => None,
     };
     let mut control_plane_override = None;
-    let mut bucket = env("CELLS_BUCKET").map(parse_bucket).transpose()?;
+    let mut bucket = env("CELLD_BUCKET").map(parse_bucket).transpose()?;
     let mut endpoint = env("S3_ENDPOINT").map(normalize_endpoint).transpose()?;
     let mut region = env("AWS_REGION")
         .or_else(|| env("AWS_DEFAULT_REGION"))
         .unwrap_or(DEFAULT_REGION)
         .to_string();
     let mut listen = env("CELLD_ADDR").map(str::to_string);
-    let mut advertise = env("CELLS_ADVERTISE").map(str::to_string);
-    let mut unsafe_public_advertise = match env("CELLS_UNSAFE_PUBLIC_ADVERTISE") {
+    let mut advertise = env("CELLD_ADVERTISE").map(str::to_string);
+    let mut unsafe_public_advertise = match env("CELLD_UNSAFE_PUBLIC_ADVERTISE") {
         Some(value) if value.eq_ignore_ascii_case("on") => true,
         Some(value) if value.eq_ignore_ascii_case("off") => false,
         Some(value) => anyhow::bail!(
-            "CELLS_UNSAFE_PUBLIC_ADVERTISE must be `on` or `off`, not {value:?}"
+            "CELLD_UNSAFE_PUBLIC_ADVERTISE must be `on` or `off`, not {value:?}"
         ),
         None => false,
     };
@@ -302,7 +302,7 @@ fn parse_action(
         .unwrap_or(false);
     if !control_plane && bucket.is_none() {
         return Err(anyhow!(
-            "standalone operation requires --bucket (or CELLS_BUCKET)"
+            "standalone operation requires --bucket (or CELLD_BUCKET)"
         ));
     }
 
@@ -589,46 +589,43 @@ OPTIONS:
   -V, --version          Show the celld version
 
 ENVIRONMENT:
-  CELLS_BUCKET                    Fleet bucket; same as --bucket
+  CELLD_BUCKET                    Fleet bucket; same as --bucket
   S3_ENDPOINT                     S3-compatible endpoint; same as --endpoint
   AWS_REGION, AWS_DEFAULT_REGION  Storage region (default: us-east-1)
   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN
                                   Explicit credentials in the standard AWS chain
   CELLD_ADDR                      Listener; same as --listen
-  CELLS_ADVERTISE                 Peer-reachable address; same as --advertise
-  CELLS_UNSAFE_PUBLIC_ADVERTISE   `on` permits a literal public peer IP
-  CELLS_NODE                      Node-session ID (default: generated)
-  CELLS_WATCH                     Local SQLite/Litestream working directory
-  LITESTREAM_BIN, CELLS_ESBUILD   Override helper executable paths
-  CELLS_WORKERS                   Stateless Worker pool size (default: 16)
-  CELLS_MAX_COHOSTED              Service-binding isolate limit (default: 8)
-  CELLS_IDLE_EVICT_S              Idle-cell eviction age (default: 300)
-  CELLS_TTL_MS                    Node lease lifetime (default: 10000)
-  CELLS_LEASE_LINGER_MS           Empty-node lease linger (default: lease TTL)
-  CELLS_MAX_RESIDENT_CELLS        Enable resident-cell pressure shedding
-  CELLS_RESIDENT_LOW_WATER        Resident recovery target (default: 80%)
-  CELLS_MAX_RSS_MB                Linux RSS pressure threshold
-  CELLS_MAX_CPU_PERCENT           Linux CPU pressure threshold
-  CELLS_ALARM_WAKE                Alarm wake mode: on, shadow, or off
-  CELLS_ALARM_RESIDENT_MS         Near-alarm residency window (default: 3600000)
-  CELLS_WAKER_TICK_MS             Orphan-alarm scan interval (default: 60000)
-  CELLS_V8_HEAP_LIMIT_MB          Per-isolate V8 heap limit
-  CELLS_FETCH_TIMEOUT_S           Outbound fetch timeout (default: 120)
-  CELLS_HANDLER_BUDGET_S          JavaScript handler budget (default: 300)
-  CELLS_ASSET_CACHE_DIR           Downloaded static-asset cache directory
-  CELLS_ASSET_CACHE_BYTES         Asset cache limit (default: 536870912)
-  CELLS_VARS_FILE, CELLS_VAR_*    Worker variable overrides
-  CELLS_TOKIO_THREADS             Tokio runtime worker threads
+  CELLD_ADVERTISE                 Peer-reachable address; same as --advertise
+  CELLD_UNSAFE_PUBLIC_ADVERTISE   `on` permits a literal public peer IP
+  CELLD_NODE                      Node-session ID (default: generated)
+  CELLD_WATCH                     Local SQLite/Litestream working directory
+  LITESTREAM_BIN, CELLD_ESBUILD   Override helper executable paths
+  CELLD_WORKERS                   Stateless Worker pool size (default: 16)
+  CELLD_MAX_COHOSTED              Service-binding isolate limit (default: 8)
+  CELLD_VARS_FILE, CELLD_VAR_*    Worker variable overrides
+  CELLD_ASSET_CACHE_DIR           Downloaded static-asset cache directory
+  CELLD_ASSET_CACHE_BYTES         Asset cache limit (default: 536870912)
+
+TUNING:
+  CELLD_TTL_MS                    Node lease lifetime (default: 10000)
+  CELLD_LEASE_LINGER_MS           Empty-node lease linger (default: lease TTL)
+  CELLD_IDLE_EVICT_S              Idle-cell eviction age (default: 300)
+  CELLD_MAX_RESIDENT_CELLS        Enable resident-cell pressure shedding
+  CELLD_RESIDENT_LOW_WATER        Resident recovery target (default: 80%)
+  CELLD_MAX_RSS_MB                Linux RSS pressure threshold
+  CELLD_MAX_CPU_PERCENT           Linux CPU pressure threshold
+  CELLD_ALARM_RESIDENT_MS         Near-alarm residency window (default: 3600000)
+  CELLD_WAKER_TICK_MS             Orphan-alarm scan interval (default: 60000)
+  CELLD_V8_HEAP_LIMIT_MB          Per-isolate V8 heap limit
+  CELLD_FETCH_TIMEOUT_S           Outbound fetch timeout (default: 120)
+  CELLD_HANDLER_BUDGET_S          JavaScript handler budget (default: 300)
+  CELLD_TOKIO_THREADS             Tokio runtime worker threads
   GOMEMLIMIT                      Litestream Go heap limit (default child: 512MiB)
   RUST_LOG                        Runtime log filter (default: info)
 
-EXPERIMENTAL ENVIRONMENT:
-  CELLS_CELLS                     Comma-separated cells to pre-activate
-  CELLS_LAZY_NODE_LEASE           Node lease experiment: on or shadow
-  CELLS_NO_INLINE, CELLS_INPROC, CELLS_COOP, CELLS_POOL
-                                  Runtime scheduling experiments
-  CELLS_ASSETS_DIR                Legacy local asset source
-  CELLS_AI_BINDING, CELLS_AI_URL  Experimental AI binding and endpoint
+EXPERIMENTAL:
+  CELLD_LAZY_NODE_LEASE           Node lease lifecycle: on or shadow
+  CELLD_AI_BINDING, CELLD_AI_URL  AI binding name and endpoint
 
 Deploy an application to the bucket first, then start every node with the
 same bucket settings. Nodes discover one another through bucket leases; there
@@ -762,7 +759,7 @@ mod tests {
                 "127.0.0.1:9000".to_string(),
             ],
             &env(&[
-                ("CELLS_BUCKET", "env-bucket"),
+                ("CELLD_BUCKET", "env-bucket"),
                 ("S3_ENDPOINT", "https://env.example.com"),
                 ("CELLD_ADDR", "127.0.0.1:8000"),
             ]),
@@ -789,7 +786,7 @@ mod tests {
             Vec::new(),
             &env(&[
                 ("CELLD_CLOUD", "off"),
-                ("CELLS_BUCKET", "fleet"),
+                ("CELLD_BUCKET", "fleet"),
                 ("CELLD_ADDR", "127.0.0.1:8123"),
             ]),
         )

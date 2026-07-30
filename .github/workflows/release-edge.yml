@@ -137,8 +137,8 @@ jobs:
 
       - name: Verify control plane and private runtime corpus
         env:
-          CELLS_REAL_LITESTREAM_BIN: ${{ runner.temp }}/litestream
-          CELLS_REQUIRE_REAL_LITESTREAM: "1"
+          CELLD_REAL_LITESTREAM_BIN: ${{ runner.temp }}/litestream
+          CELLD_REQUIRE_REAL_LITESTREAM: "1"
         run: |
           deno task check
           deno task test
