@@ -1,5 +1,5 @@
 [Unit]
-Description=celld end-to-end demonstration node
+Description=celld cluster node (see wiki/exe-dev-cluster-dx.md)
 After=docker.service network-online.target
 Wants=network-online.target
 
