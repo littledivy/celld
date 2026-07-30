@@ -39,6 +39,14 @@ for the current flow is [[github-releases-plan]].
 - Release identity is the public tag (`v0.0.1`); `celld/Cargo.toml` is the
   version's source of truth. The tag→private-SHA mapping is recorded in
   [[log]] after a successful publication only.
+- The release commit is SSH-signed so GitHub shows it **Verified**. This
+  is separate from the binary attestations (the stronger guarantee) and
+  needs a one-time account setup: register the public half of
+  `CELLD_RELEASE_SIGNING_KEY` as a **signing** key (Settings → SSH and GPG
+  keys → New SSH key → key type *Signing*) on the account owning the
+  committer email `ry@tinyclouds.org`, and that email must be verified on
+  the account. `release.sh stage` reads `CELLD_RELEASE_SIGNING_KEY` (path
+  to the private key) and warns, rather than fails, when it is unset.
 
 ## Launch sequence
 

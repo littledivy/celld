@@ -35,6 +35,19 @@ tag="v$version"
 author_name="Ryan Dahl"
 author_email="ry@tinyclouds.org"
 
+# SSH-sign the release commit so GitHub marks it Verified. Point
+# CELLD_RELEASE_SIGNING_KEY at a private key whose public half is
+# registered as a *signing* key on the account owning $author_email (and
+# that email must be verified). Without it the commit is still published,
+# just Unverified.
+config_args=()
+sign_flag=()
+if [ -n "${CELLD_RELEASE_SIGNING_KEY:-}" ]; then
+  config_args=(-c "gpg.format=ssh"
+               -c "user.signingkey=$CELLD_RELEASE_SIGNING_KEY")
+  sign_flag=(-S)
+fi
+
 usage() {
   sed -n '2,16p' "$0" >&2
   exit 2
@@ -92,10 +105,13 @@ EOF
   echo "release: edit the commit message, then continue"
   "${EDITOR:-vi}" "$message"
 
+  test ${#sign_flag[@]} -gt 0 ||
+    echo "release: CELLD_RELEASE_SIGNING_KEY unset — commit will be Unverified" >&2
   local candidate
   candidate=$(GIT_AUTHOR_NAME="$author_name" GIT_AUTHOR_EMAIL="$author_email" \
     GIT_COMMITTER_NAME="$author_name" GIT_COMMITTER_EMAIL="$author_email" \
-    git commit-tree "$tree" "${parent_args[@]}" < "$message")
+    git "${config_args[@]}" commit-tree "${sign_flag[@]}" \
+    "$tree" "${parent_args[@]}" < "$message")
 
   git push --force "$PUBLIC_URL" "$candidate:$CANDIDATE_REF"
   echo "release: staged candidate $candidate (tree $tree) from private $head"
