@@ -6369,3 +6369,26 @@
   lease refresh is amortized per node rather than repeated per cell, while
   stale-route responses continue to invalidate cached ownership. Do not add a
   third paid workload VM until this is fixed and the same trace is rerun.
+- 2026-07-30 (Sharing node-lease refreshes removed the reconnect tail) Exact
+  candidate `3529e5b5060bc1a9fcd3c052826d415fa1594abf` split cell ownership
+  mappings from the frequently renewed node record. An expired route now
+  coalesces one node-lease GET across every cell routed to that node; a private
+  black-box regression lets the lease cache expire, routes two independently
+  owned cells, and requires one shared node GET while preserving the existing
+  stale-owner, authentication, WebSocket, and owner-loss checks.
+
+  The same two Vultr nodes repeated the exact 2,000-room/4,000-client seed and
+  workload shape. All 2,000 ledgers verified, the run again retained 93,155
+  durable messages, and there were zero errors. Aggregate connection latency
+  improved from 644/1,240/1,996 ms p50/p95/p99 to 536/984/1,330 ms; max fell
+  from 2,560 to 2,186 ms. The effect was concentrated exactly where predicted:
+  initial opens were essentially unchanged (672→664 ms p50, 1,200→1,199 ms
+  p99), while reconnects through a different ingress improved from 556→461 ms
+  p50 and 2,165→1,393 ms p99. The recurring route-expiry cliff is gone; fresh
+  cell admission is now the dominant connection-latency target.
+
+  A live sample's roughly 3,598 WebSockets was not a connection ceiling. It
+  landed during the trace's deliberate idle interval: ten percent of 2,000
+  rooms times two clients intentionally disconnects 400 of the 4,000 modeled
+  clients, making approximately 3,600 live connections the expected
+  denominator. The two-connection difference was ordinary short churn.
