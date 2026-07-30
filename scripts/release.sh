@@ -19,6 +19,13 @@ PUBLIC_REPO="denoland/celld"
 PUBLIC_URL="https://github.com/denoland/celld.git"
 CANDIDATE_REF="refs/heads/candidate"
 
+# Until the public announcement, releases refresh v0.0.1 in place: the
+# candidate is a root commit, promote force-pushes it over main, and a
+# published release for the tag is replaced. Flip to 0 at the
+# announcement to get the append-only chain and fast-forward-only main
+# (then enable release immutability in the repo settings).
+PRE_ANNOUNCEMENT=1
+
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 
@@ -60,9 +67,20 @@ stage() {
   git archive "HEAD:celld" | tar -x -C "$tmp"
   leak_gate "$tmp"
 
-  parent=$(git ls-remote "$PUBLIC_URL" refs/heads/main | cut -f1)
-  test -n "$parent" ||
-    { echo "release: cannot resolve public main" >&2; exit 1; }
+  local parent_args=()
+  if [ "$PRE_ANNOUNCEMENT" = 1 ]; then
+    published=$(gh release view "$tag" --repo "$PUBLIC_REPO" \
+      --json isDraft --jq .isDraft 2>/dev/null || echo absent)
+    if [ "$published" = "false" ]; then
+      echo "release: replacing published $tag (pre-announcement practice)"
+      gh release delete "$tag" --repo "$PUBLIC_REPO" --yes --cleanup-tag
+    fi
+  else
+    parent=$(git ls-remote "$PUBLIC_URL" refs/heads/main | cut -f1)
+    test -n "$parent" ||
+      { echo "release: cannot resolve public main" >&2; exit 1; }
+    parent_args=(-p "$parent")
+  fi
 
   local message="$tmp/message"
   cat > "$message" <<EOF
@@ -77,7 +95,7 @@ EOF
   local candidate
   candidate=$(GIT_AUTHOR_NAME="$author_name" GIT_AUTHOR_EMAIL="$author_email" \
     GIT_COMMITTER_NAME="$author_name" GIT_COMMITTER_EMAIL="$author_email" \
-    git commit-tree "$tree" -p "$parent" < "$message")
+    git commit-tree "$tree" "${parent_args[@]}" < "$message")
 
   git push --force "$PUBLIC_URL" "$candidate:$CANDIDATE_REF"
   echo "release: staged candidate $candidate (tree $tree) from private $head"
@@ -124,9 +142,13 @@ promote() {
   test -n "$candidate" ||
     { echo "release: no candidate ref on the public repo" >&2; exit 1; }
 
-  echo "release: publishing $tag and fast-forwarding public main"
+  echo "release: publishing $tag and updating public main"
   gh release edit "$tag" --repo "$PUBLIC_REPO" --draft=false --latest
-  git push "$PUBLIC_URL" "$candidate:refs/heads/main"
+  if [ "$PRE_ANNOUNCEMENT" = 1 ]; then
+    git push --force "$PUBLIC_URL" "$candidate:refs/heads/main"
+  else
+    git push "$PUBLIC_URL" "$candidate:refs/heads/main"
+  fi
   git push "$PUBLIC_URL" ":$CANDIDATE_REF"
   echo "release: $tag published from $candidate"
   echo "release: record the version->private-SHA mapping in wiki/log.md"
