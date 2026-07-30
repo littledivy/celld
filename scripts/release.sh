@@ -81,7 +81,7 @@ EOF
 
   git push --force "$PUBLIC_URL" "$candidate:$CANDIDATE_REF"
   echo "release: staged candidate $candidate (tree $tree) from private $head"
-  echo "release: the public Build release workflow will draft $tag"
+  echo "release: the public Release workflow will draft $tag"
 }
 
 promote() {

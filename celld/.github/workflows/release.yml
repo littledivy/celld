@@ -1,4 +1,4 @@
-name: Build release
+name: Release
 
 # Runs on the release-candidate ref. Builds every native target, attests
 # provenance, and uploads everything to a DRAFT GitHub release. Publishing

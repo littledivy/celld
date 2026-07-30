@@ -62,7 +62,7 @@ for the current flow is [[github-releases-plan]].
    release commit message for editing (`Co-authored-by:` trailers ordered
    by contribution value, largest first), and force-pushes the scratch
    `candidate` ref. Force here is fine: the ref is invisible staging.
-2. The public repository's `Build release` workflow (trigger: `candidate`
+2. The public repository's `Release` workflow (trigger: `candidate`
    push) builds `celld` for the three native targets (Linux x86-64/ARM64,
    macOS Apple Silicon — Apple x86 was dropped 2026-07-30: slowest runner,
    no users) on GitHub-hosted runners, writes `SHA256SUMS`, runs
