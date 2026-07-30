@@ -11,6 +11,10 @@ permissions:
 env:
   IMAGE: ghcr.io/denoland/celld
 
+concurrency:
+  group: publish-container-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     name: Build ${{ matrix.platform }}
@@ -28,6 +32,7 @@ jobs:
             platform: linux/arm64
             suffix: arm64
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
 
@@ -44,17 +49,34 @@ jobs:
           printf '%s' "$GHCR_TOKEN" |
             docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 
+      - name: Test architecture image
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
+          cache="$IMAGE:buildcache-${{ matrix.suffix }}"
+          docker buildx build \
+            --platform "${{ matrix.platform }}" \
+            --target test \
+            --build-arg "CELLD_COMMIT=$GITHUB_SHA" \
+            --build-arg "CELLD_VERSION=$version" \
+            --cache-from "type=registry,ref=$cache" \
+            --cache-to "type=registry,ref=$cache,mode=max" \
+            .
+
       - name: Build and push architecture image
         run: |
           set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
           tag="$IMAGE:$GITHUB_SHA-${{ matrix.suffix }}"
           cache="$IMAGE:buildcache-${{ matrix.suffix }}"
           docker buildx build \
             --platform "${{ matrix.platform }}" \
             --build-arg "CELLD_COMMIT=$GITHUB_SHA" \
-            --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \
+            --build-arg "CELLD_VERSION=$version" \
             --cache-from "type=registry,ref=$cache" \
             --cache-to "type=registry,ref=$cache,mode=max" \
+            --provenance=mode=max \
+            --sbom=true \
             --tag "$tag" \
             --push \
             .
@@ -80,8 +102,15 @@ jobs:
           version=${GITHUB_REF_NAME#v}
           docker buildx imagetools create \
             --tag "$IMAGE:$GITHUB_SHA" \
+            --tag "$IMAGE:sha-$GITHUB_SHA" \
             --tag "$IMAGE:$GITHUB_REF_NAME" \
             --tag "$IMAGE:$version" \
             --tag "$IMAGE:latest" \
             "$IMAGE:$GITHUB_SHA-amd64" \
             "$IMAGE:$GITHUB_SHA-arm64"
+
+      - name: Verify anonymous manifest access
+        run: |
+          set -euo pipefail
+          docker logout ghcr.io
+          docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA"

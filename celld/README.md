@@ -45,6 +45,35 @@ uninstaller:
 curl -fsSL https://celld.dev/uninstall.sh | sh
 ```
 
+## Container
+
+The release image includes `celld`, the pinned Litestream binary, and esbuild
+for `celld deploy`. It is published for Linux x86-64 and ARM64:
+
+```sh
+docker pull ghcr.io/denoland/celld:0.0.1
+docker run --rm ghcr.io/denoland/celld:0.0.1 --version
+```
+
+`latest` and the Cargo version are convenient mutable tags. Use
+`sha-<40-character-public-commit>` when the exact image must be immutable.
+Persist the runtime's local state and pass the standard AWS credential
+environment through:
+
+```sh
+docker volume create celld-state
+docker run --rm --network host \
+  -e AWS_ACCESS_KEY_ID \
+  -e AWS_SECRET_ACCESS_KEY \
+  -e AWS_SESSION_TOKEN \
+  -e TMPDIR=/var/lib/celld/sessions \
+  -v celld-state:/var/lib/celld \
+  ghcr.io/denoland/celld:0.0.1 \
+  --bucket s3://my-cells-bucket \
+  --listen 0.0.0.0:8080 \
+  --advertise node-a.internal:8080
+```
+
 ## Run it
 
 Cells uses the standard AWS credential chain. Deploy to an S3-compatible

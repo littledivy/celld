@@ -4,6 +4,7 @@ ARG RUST_VERSION=1.97.1
 ARG GO_VERSION=1.25.12
 ARG ESBUILD_VERSION=0.28.1
 ARG CELLD_COMMIT=unknown
+ARG CELLD_VERSION=unknown
 
 FROM rust:${RUST_VERSION}-bookworm AS celld-build
 ARG TARGETARCH
@@ -61,10 +62,16 @@ RUN --mount=type=cache,id=litestream-go-build,target=/root/.cache/go-build,shari
 
 FROM node:22-bookworm-slim AS esbuild
 ARG ESBUILD_VERSION
+ARG TARGETARCH
 RUN npm install --global "esbuild@${ESBUILD_VERSION}" && \
+    case "${TARGETARCH}" in \
+      amd64) ESBUILD_ARCH=x64 ;; \
+      arm64) ESBUILD_ARCH=arm64 ;; \
+      *) echo "unsupported esbuild architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac && \
     mkdir -p /out && \
     install -m 755 \
-      /usr/local/lib/node_modules/esbuild/node_modules/@esbuild/linux-x64/bin/esbuild \
+      "/usr/local/lib/node_modules/esbuild/node_modules/@esbuild/linux-${ESBUILD_ARCH}/bin/esbuild" \
       /out/esbuild && \
     test "$(/out/esbuild --version)" = "${ESBUILD_VERSION}"
 
@@ -73,10 +80,12 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 ARG CELLD_COMMIT
+ARG CELLD_VERSION
 ARG ESBUILD_VERSION
 LABEL org.opencontainers.image.title="celld" \
       org.opencontainers.image.source="https://github.com/denoland/celld" \
       org.opencontainers.image.revision="${CELLD_COMMIT}" \
+      org.opencontainers.image.version="${CELLD_VERSION}" \
       dev.celld.esbuild.version="${ESBUILD_VERSION}"
 COPY --from=celld-build /out/celld /usr/local/bin/celld
 COPY --from=litestream-build /out/litestream /usr/local/bin/litestream

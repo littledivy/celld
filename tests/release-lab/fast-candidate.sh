@@ -25,15 +25,20 @@ command -v zstd >/dev/null || {
   exit 1
 }
 
+cargo_toml=$(git show "$commit:celld/Cargo.toml")
 LITESTREAM_VERSION=$(sed -n \
-  's/^litestream-version = "\(.*\)"$/\1/p' "$REPO/celld/Cargo.toml")
+  's/^litestream-version = "\(.*\)"$/\1/p' <<<"$cargo_toml")
 LITESTREAM_SHA=$(sed -n \
-  's/^litestream-commit = "\(.*\)"$/\1/p' "$REPO/celld/Cargo.toml")
+  's/^litestream-commit = "\(.*\)"$/\1/p' <<<"$cargo_toml")
+CELLD_VERSION=$(sed -n \
+  's/^version = "\(.*\)"$/\1/p' <<<"$cargo_toml" | head -1)
 : "${LITESTREAM_VERSION:?missing LITESTREAM_VERSION}"
 : "${LITESTREAM_SHA:?missing LITESTREAM_SHA}"
+config_example=$(git show "$commit:tests/release-lab/config.env.example")
 ESBUILD_VERSION=$(sed -n \
-  's/^LAB_ESBUILD_VERSION=//p' "$ROOT/config.env.example")
+  's/^LAB_ESBUILD_VERSION=//p' <<<"$config_example")
 : "${ESBUILD_VERSION:?missing LAB_ESBUILD_VERSION}"
+: "${CELLD_VERSION:?missing CELLD_VERSION}"
 
 if ! docker image inspect "$image" >/dev/null 2>&1; then
   echo "building $image locally for linux/amd64"
@@ -43,8 +48,9 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
   docker buildx build \
     --platform linux/amd64 \
     --load \
-    --file "$REPO/celld/Dockerfile" \
+    --file "$context/Dockerfile" \
     --build-arg "CELLD_COMMIT=$commit" \
+    --build-arg "CELLD_VERSION=$CELLD_VERSION" \
     --build-arg "ESBUILD_VERSION=$ESBUILD_VERSION" \
     --tag "$image" \
     "$context"
@@ -57,6 +63,13 @@ actual_commit=$(docker image inspect \
   "$image")
 if [[ "$actual_commit" != "$commit" ]]; then
   echo "image revision mismatch: expected $commit, got $actual_commit" >&2
+  exit 1
+fi
+actual_version=$(docker image inspect \
+  --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' \
+  "$image")
+if [[ "$actual_version" != "$CELLD_VERSION" ]]; then
+  echo "image version mismatch: expected $CELLD_VERSION, got $actual_version" >&2
   exit 1
 fi
 
@@ -76,6 +89,7 @@ jq -n \
   --arg litestream_version "$LITESTREAM_VERSION" \
   --arg litestream_commit "$LITESTREAM_SHA" \
   --arg esbuild_version "$ESBUILD_VERSION" \
+  --arg celld_version "$CELLD_VERSION" \
   '{
     schema: 1,
     mode: "ungated-fast-loop",
@@ -83,6 +97,7 @@ jq -n \
     built_at: $built_at,
     build_host: "local-docker",
     target: "x86_64-unknown-linux-gnu",
+    celld_version: $celld_version,
     image: {
       reference: $image,
       id: $image_id,

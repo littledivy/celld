@@ -5987,3 +5987,30 @@
   snapshot `20260730T094428Z-controller-sharded-green`. The five services were
   stopped after collection; this proves the sharded stimulus/evidence path,
   not the final density denominator.
+- 2026-07-30 (The public container path is cacheable, multi-architecture, and
+  digest-pinned) The exported `celld` tree now carries its own GHCR workflow.
+  A version-matching public release tag tests and builds on native Linux x86-64
+  and ARM64 runners, reuses architecture-specific registry BuildKit caches,
+  publishes `latest`, `v<version>`, the Cargo version, the raw public commit,
+  and `sha-<public-commit>`, emits provenance and an SBOM, and finally logs out
+  before inspecting the manifest so a private package cannot masquerade as a
+  usable release. The Dockerfile's esbuild stage now selects `linux-x64` or
+  `linux-arm64` instead of silently making the image amd64-only; both stages
+  built successfully under Buildx. The fast candidate builder now reads every
+  pin and version from the selected commit and uses that commit's Dockerfile,
+  rather than combining an archived source tree with mutable worktree
+  metadata. The fleet's new `pull-image` path accepts only a GHCR digest,
+  verifies public revision and Cargo version on every node, extracts and
+  hashes celld/Litestream/esbuild, and separately binds the public image to the
+  named monorepo candidate and fixtures. Actual GHCR publication remains a
+  final public-export rehearsal step.
+- 2026-07-30 (The Docker test target removed the last Clippy suppression debt)
+  The first exact staged container test passed all 58 active release tests but
+  failed `cargo clippy --release --all-targets --locked -- -D warnings` on
+  `WorkerPool::send`: returning `mpsc::SendError<WorkerJob>` made the error
+  variant at least 144 bytes. Every caller only asks whether enqueueing failed,
+  so the pool now maps the disconnected-channel error to `()`, preserving the
+  behavior without an allow attribute or threshold file. Rebuilding the exact
+  staged tree then passed 58 tests (1 ignored), strict release Clippy, the
+  complete amd64 image, executable version checks for celld 0.0.1, Litestream
+  v0.5.15, and esbuild 0.28.1, and OCI revision/version label checks.

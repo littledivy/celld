@@ -25,6 +25,7 @@ operability, and the cost model published on the website.
 - [x] Add fleet-wide diagnostics, load publication, and pressure shedding.
 - [ ] Fill four exe.dev nodes and a spare against a dedicated R2 bucket.
 - [x] Build the durable chatroom and seeded WebSocket client swarm.
+- [x] Add a cached multi-architecture GHCR build and digest-pinned fleet pull.
 - [ ] Run and publish the 10,000-room cost, capacity, and failure report.
 - [ ] Reconcile the website and support claims with measured results.
 - [ ] Complete release hygiene, rehearsal, immutable publication, and rollback.
@@ -605,9 +606,13 @@ GitHub Releases may mirror artifacts for discoverability later. R2 can remain
 the release authority for v0.0.1. esbuild stays an explicit deploy-time
 dependency resolved from `PATH`; it is not silently downloaded or bundled.
 
-Docker is optional after the native release is proven. If published, the image
-contains the exact already-tested `celld`/Litestream pair and does not become a
-second build authority.
+Docker remains secondary to the native release authority. The public source
+snapshot now carries a release-tag workflow on native x86-64/ARM64 runners that
+rebuilds the exact gated source and dependency pins, runs the Dockerfile's
+release tests, publishes `latest`, Cargo-version, and public-commit tags, and
+verifies anonymous access to the resulting manifest. Fleet evidence resolves
+that manifest to a digest before pulling it. Live GHCR publication is still
+part of the final rehearsal.
 
 Release hygiene completed locally 2026-07-29 and simplified 2026-07-30. The
 public tree has a security policy and private vulnerability contact; lowercase

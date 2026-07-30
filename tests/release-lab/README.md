@@ -210,6 +210,37 @@ Download and inventory the x86-64 Linux artifact, then install it:
 `upload` verifies binary SHA-256 values on every VM. It also installs the pinned esbuild version on
 n1 and transfers the density fixture through `git archive` from the exact clean commit.
 
+## Pull the gated public container
+
+After the matching source snapshot is exported to `denoland/celld`, its public
+workflow publishes x86-64 and ARM64 images. The workflow updates `latest` and
+the Cargo-version tag, retains `sha-<public-commit>`, and verifies that the
+resulting manifest can be inspected anonymously. Release evidence uses the
+manifest digest, never a mutable tag.
+
+Resolve the public commit and digest, then bind them to the corresponding
+monorepo candidate:
+
+```sh
+public_sha=$(git ls-remote https://github.com/denoland/celld \
+  refs/heads/main | cut -f1)
+tag="ghcr.io/denoland/celld:sha-$public_sha"
+digest=$(docker buildx imagetools inspect "$tag" |
+  awk '$1 == "Digest:" { print $2; exit }')
+source_commit=$(git -C ../.. rev-parse HEAD)
+./fleet.sh pull-image \
+  "ghcr.io/denoland/celld@$digest" \
+  "$public_sha" \
+  "$source_commit"
+```
+
+`pull-image` requires a digest-shaped reference, checks the image's public
+revision and Cargo version on every node, extracts the exact celld,
+Litestream, and esbuild binaries, records their hashes, and uploads fixtures
+from the explicitly named monorepo commit. Every node pulls missing registry
+layers in parallel, so a ten-node iteration no longer copies the complete OCI
+archive ten times from the operator machine.
+
 ## Configure, deploy, and start
 
 ```sh

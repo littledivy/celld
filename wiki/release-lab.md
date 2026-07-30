@@ -65,11 +65,14 @@ large host or remote `target/` tree. Exact-commit images and their compressed
 archives are also reused. Uploads are parallel and skip nodes that already
 hold the matching image revision.
 
-For a gated release, GHCR is the distribution cache. Its architecture images
-use stable registry-cache references; nodes pull only missing layers. Before a
-release is announced, the version tags may be repointed while v0.0.1 is being
-defined. After announcement, treat the Git tag and human-readable container
-tags as immutable; digest pins are always immutable.
+For a gated release, GHCR is the distribution cache. Native x86-64 and ARM64
+runners reuse architecture-specific registry-backed BuildKit caches; nodes
+pull only missing image layers. Before a release is announced, the version tags
+may be repointed while v0.0.1 is being defined. After announcement, treat the
+Git tag and human-readable container tags as immutable; digest pins are always
+immutable. The lab's `pull-image` command accepts only a GHCR manifest digest,
+validates the public revision and Cargo version on every node, and records the
+extracted component hashes.
 
 ## Current measured loop
 
@@ -255,8 +258,8 @@ These are lab observations, not yet the website cost denominator.
 
 - Measure cold and warm build, pack, transfer/pull, configure, readiness, and
   experiment durations separately on every substantial harness change.
-- Prefer GHCR pull over archive upload once a candidate has passed the private
-  gate.
+- Use the implemented GHCR digest pull instead of archive upload once a
+  candidate has passed the private gate and its public source snapshot exists.
 - Replace lowest-load burst placement with deterministic, capacity-aware
   placement and enforce the high watermark across in-flight activations.
 - Add a verifier that reads every seeded value and confirms fencing epochs

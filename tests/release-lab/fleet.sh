@@ -30,6 +30,8 @@ Commands:
   upload [ARTIFACT_DIR]        install the exact gated runtime pair and fixtures
   upload-celld FILE COMMIT     fast-loop install one ungated celld build
   upload-image FILE IMAGE SHA  load one ungated OCI image on every node
+  pull-image IMAGE REVISION SOURCE_COMMIT
+                               pull one immutable gated GHCR image on every node
   configure                    install credentials and systemd units
   deploy                       deploy the density fixture directly to R2
   deploy-density               deploy the density fixture directly to R2
@@ -424,14 +426,14 @@ REMOTE
 }
 
 overlay() {
-  local node status backend auth_url up_output attempt
+  local node status backend auth_url up_output
   for node in "${ALL_NODES[@]}"; do
     echo "=== $node ==="
     up_output=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       "sudo tailscale up --reset --hostname '$node' --accept-dns=true --timeout=2s" \
       2>&1 || true)
     auth_url=""
-    for attempt in 1 2 3 4 5; do
+    for _ in 1 2 3 4 5; do
       status=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" 'tailscale status --json')
       backend=$(jq -r '.BackendState' <<<"$status")
       auth_url=$(jq -r '.AuthURL // empty' <<<"$status")
@@ -695,8 +697,141 @@ REMOTE
     ssh "${SSH_OPTS[@]}" "$(target "${LOADED_NODES[0]}")" \
       "sudo install -d -o root -g root -m 755 '/opt/cells-lab/source/$commit' &&
        sudo tar -xf - -C '/opt/cells-lab/source/$commit'"
-  printf 'LAB_RUNTIME_IMAGE=%q\n' "$image" >"$STATE/runtime-image.env"
+  {
+    printf 'LAB_RUNTIME_IMAGE=%q\n' "$image"
+    printf 'LAB_RUNTIME_CANDIDATE_COMMIT=%q\n' "$commit"
+    printf 'LAB_RUNTIME_IMAGE_REVISION=%q\n' "$commit"
+    printf 'LAB_RUNTIME_MODE=%q\n' ungated-fast-loop
+  } >"$STATE/runtime-image.env"
   echo "installed ungated image $image ($expected); run configure before starting"
+}
+
+pull_image() {
+  local image=${1:-}
+  local revision=${2:-}
+  local source_commit=${3:-}
+  local version node pid failed=0
+  local -a pids=()
+  if [[ ! "$image" =~ ^ghcr\.io/denoland/celld@sha256:[0-9a-f]{64}$ ]]; then
+    echo "pull-image requires an immutable ghcr.io/denoland/celld digest" >&2
+    exit 2
+  fi
+  if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "pull-image REVISION must be the full public commit SHA" >&2
+    exit 2
+  fi
+  if [[ ! "$source_commit" =~ ^[0-9a-f]{40}$ ]] ||
+     ! git -C "$REPO" cat-file -e "$source_commit:celld/Cargo.toml"; then
+    echo "pull-image SOURCE_COMMIT must be a local monorepo commit" >&2
+    exit 2
+  fi
+  version=$(git -C "$REPO" show "$source_commit:celld/Cargo.toml" |
+    sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)
+  : "${version:?could not resolve source package version}"
+  stop_all
+  for node in "${ALL_NODES[@]}"; do
+    (
+      echo "pulling $image on $node"
+      ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+        "bash -s -- '$image' '$revision' '$source_commit' '$version'" <<'REMOTE'
+set -euo pipefail
+image=$1
+revision=$2
+source_commit=$3
+version=$4
+sudo docker pull "$image" >/dev/null
+actual_revision=$(sudo docker image inspect \
+  --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' \
+  "$image")
+actual_version=$(sudo docker image inspect \
+  --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' \
+  "$image")
+test "$actual_revision" = "$revision"
+test "$actual_version" = "$version"
+container=$(sudo docker create "$image")
+trap 'sudo docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+sudo rm -f \
+  "/tmp/celld-$source_commit" \
+  "/tmp/litestream-$source_commit" \
+  "/tmp/esbuild-$source_commit"
+sudo docker cp "$container:/usr/local/bin/celld" "/tmp/celld-$source_commit"
+sudo docker cp \
+  "$container:/usr/local/bin/litestream" \
+  "/tmp/litestream-$source_commit"
+sudo docker cp "$container:/usr/local/bin/esbuild" "/tmp/esbuild-$source_commit"
+remote_dir="/opt/cells-lab/dev/$source_commit"
+sudo install -d -o root -g root -m 755 "$remote_dir"
+sudo install -o root -g root -m 755 \
+  "/tmp/celld-$source_commit" "$remote_dir/celld"
+sudo install -o root -g root -m 755 \
+  "/tmp/litestream-$source_commit" "$remote_dir/litestream"
+sudo install -o root -g root -m 755 \
+  "/tmp/esbuild-$source_commit" "$remote_dir/esbuild"
+sudo install -d -o root -g root -m 755 /opt/cells-lab/bin
+sudo ln -sfn "$remote_dir/celld" /usr/local/bin/celld
+sudo ln -sfn "$remote_dir/litestream" /usr/local/bin/litestream
+sudo ln -sfn "$remote_dir/esbuild" /opt/cells-lab/bin/esbuild
+sudo rm -f \
+  "/tmp/celld-$source_commit" \
+  "/tmp/litestream-$source_commit" \
+  "/tmp/esbuild-$source_commit"
+REMOTE
+    ) &
+    pids+=("$!")
+  done
+  for pid in "${pids[@]}"; do
+    if ! wait "$pid"; then
+      failed=1
+    fi
+  done
+  if ((failed)); then
+    echo "one or more immutable image pulls failed" >&2
+    exit 1
+  fi
+  echo "uploading exact fixture sources to ${LOADED_NODES[0]}"
+  git -C "$REPO" archive --format=tar "$source_commit" \
+    tests/p0/perf/density tests/release-lab/chatroom |
+    ssh "${SSH_OPTS[@]}" "$(target "${LOADED_NODES[0]}")" \
+      "sudo install -d -o root -g root -m 755 '/opt/cells-lab/source/$source_commit' &&
+       sudo tar -xf - -C '/opt/cells-lab/source/$source_commit'"
+  local component_hashes
+  component_hashes=$(ssh "${SSH_OPTS[@]}" "$(target "${LOADED_NODES[0]}")" \
+    'sha256sum /usr/local/bin/celld /usr/local/bin/litestream /opt/cells-lab/bin/esbuild')
+  local artifact_dir="$STATE/ghcr-artifacts/$source_commit"
+  mkdir -p "$artifact_dir"
+  jq -n \
+    --arg source_commit "$source_commit" \
+    --arg public_revision "$revision" \
+    --arg version "$version" \
+    --arg image "$image" \
+    --arg celld_sha256 "$(awk '$2 == "/usr/local/bin/celld" { print $1 }' \
+      <<<"$component_hashes")" \
+    --arg litestream_sha256 "$(awk '$2 == "/usr/local/bin/litestream" { print $1 }' \
+      <<<"$component_hashes")" \
+    --arg esbuild_sha256 "$(awk '$2 == "/opt/cells-lab/bin/esbuild" { print $1 }' \
+      <<<"$component_hashes")" \
+    --arg installed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{
+      schema:1,
+      mode:"gated-ghcr",
+      candidate_commit:$source_commit,
+      public_revision:$public_revision,
+      celld_version:$version,
+      installed_at:$installed_at,
+      image:{reference:$image},
+      components:{
+        celld:{sha256:$celld_sha256},
+        litestream:{sha256:$litestream_sha256},
+        esbuild:{sha256:$esbuild_sha256}
+      }
+    }' >"$artifact_dir/inventory.json"
+  {
+    printf 'LAB_RUNTIME_IMAGE=%q\n' "$image"
+    printf 'LAB_RUNTIME_CANDIDATE_COMMIT=%q\n' "$source_commit"
+    printf 'LAB_RUNTIME_IMAGE_REVISION=%q\n' "$revision"
+    printf 'LAB_RUNTIME_MODE=%q\n' gated-ghcr
+  } >"$STATE/runtime-image.env"
+  echo "installed gated image $image; run configure before starting"
 }
 
 install_egress_deny() {
@@ -846,8 +981,11 @@ deploy_fixture() {
     # shellcheck disable=SC1090
     source "$STATE/runtime-image.env"
     runtime_image=${LAB_RUNTIME_IMAGE:-}
+    commit=${LAB_RUNTIME_CANDIDATE_COMMIT:-}
   fi
-  if [[ "$runtime_image" =~ ^celld-release-lab:([0-9a-f]{40})$ ]]; then
+  if [[ -n "$commit" ]]; then
+    :
+  elif [[ "$runtime_image" =~ ^celld-release-lab:([0-9a-f]{40})$ ]]; then
     commit=${BASH_REMATCH[1]}
   else
     commit=$(cd "$REPO" && git rev-parse HEAD)
@@ -985,8 +1123,8 @@ collect() {
   local workload_manifest=${2:-}
   local workload_results=${3:-}
   local stamp out node candidate_commit artifact_inventory runtime_image candidate_mode
-  local workload_manifest_sha256= workload_results_sha256= workload_trace_checksum=
-  local workload_started_at=
+  local workload_manifest_sha256="" workload_results_sha256="" workload_trace_checksum=""
+  local workload_started_at=""
   if [[ -n "$workload_manifest" || -n "$workload_results" ]]; then
     if [[ -z "$workload_manifest" || -z "$workload_results" ]]; then
       echo "collect requires both TRACE and RESULTS" >&2
@@ -1003,11 +1141,26 @@ collect() {
   candidate_mode=gated-release
   artifact_inventory="$STATE/artifacts/$candidate_commit/inventory.json"
   runtime_image=
+  local runtime_candidate_commit="" runtime_image_revision="" runtime_mode=""
   if [[ -f "$STATE/runtime-image.env" ]]; then
     # shellcheck disable=SC1090
     source "$STATE/runtime-image.env"
     runtime_image=${LAB_RUNTIME_IMAGE:-}
-    if [[ "$runtime_image" =~ ^celld-release-lab:([0-9a-f]{40})$ ]]; then
+    runtime_candidate_commit=${LAB_RUNTIME_CANDIDATE_COMMIT:-}
+    runtime_image_revision=${LAB_RUNTIME_IMAGE_REVISION:-}
+    runtime_mode=${LAB_RUNTIME_MODE:-}
+    if [[ "$runtime_candidate_commit" =~ ^[0-9a-f]{40}$ ]]; then
+      candidate_commit=$runtime_candidate_commit
+      candidate_mode=${runtime_mode:-container}
+      case "$candidate_mode" in
+        ungated-fast-loop)
+          artifact_inventory="$STATE/dev-artifacts/$candidate_commit/inventory.json"
+          ;;
+        gated-ghcr)
+          artifact_inventory="$STATE/ghcr-artifacts/$candidate_commit/inventory.json"
+          ;;
+      esac
+    elif [[ "$runtime_image" =~ ^celld-release-lab:([0-9a-f]{40})$ ]]; then
       candidate_commit=${BASH_REMATCH[1]}
       candidate_mode=ungated-fast-loop
       artifact_inventory="$STATE/dev-artifacts/$candidate_commit/inventory.json"
@@ -1159,6 +1312,7 @@ REMOTE
     --arg candidate_commit "$candidate_commit" \
     --arg candidate_mode "$candidate_mode" \
     --arg runtime_image "$runtime_image" \
+    --arg runtime_image_revision "$runtime_image_revision" \
     --argjson workers "$LAB_WORKERS" \
     --arg litestream_gomemlimit "$LAB_LITESTREAM_GOMEMLIMIT" \
     --argjson ttl_ms "$LAB_TTL_MS" \
@@ -1182,6 +1336,7 @@ REMOTE
       candidate_commit:$candidate_commit,
       candidate_mode:$candidate_mode,
       runtime_image:$runtime_image,
+      runtime_image_revision:$runtime_image_revision,
       runtime_policy:{
         workers:$workers,
         litestream_gomemlimit:$litestream_gomemlimit,
@@ -1261,6 +1416,7 @@ case "$command" in
       upload) upload "$@" ;;
       upload-celld) upload_celld "$@" ;;
       upload-image) upload_image "$@" ;;
+      pull-image) pull_image "$@" ;;
       configure) configure "$@" ;;
       deploy) deploy_fixture tests/p0/perf/density ;;
       deploy-density) deploy_fixture tests/p0/perf/density ;;

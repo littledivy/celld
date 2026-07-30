@@ -262,8 +262,8 @@ impl WorkerPool {
         Self { tx }
     }
 
-    fn send(&self, job: WorkerJob) -> Result<(), mpsc::SendError<WorkerJob>> {
-        self.tx.send(job)
+    fn send(&self, job: WorkerJob) -> Result<(), ()> {
+        self.tx.send(job).map_err(|_| ())
     }
 }
 
