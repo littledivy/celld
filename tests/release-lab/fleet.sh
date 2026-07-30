@@ -177,16 +177,31 @@ REMOTE
 }
 
 overlay() {
-  local node status backend auth_url
+  local node status backend auth_url up_output attempt
   for node in "${ALL_NODES[@]}"; do
     echo "=== $node ==="
-    ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+    up_output=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       "sudo tailscale up --reset --hostname '$node' --accept-dns=true --timeout=2s" \
-      2>&1 || true
-    status=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" 'tailscale status --json')
-    backend=$(jq -r '.BackendState' <<<"$status")
+      2>&1 || true)
+    auth_url=""
+    for attempt in 1 2 3 4 5; do
+      status=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" 'tailscale status --json')
+      backend=$(jq -r '.BackendState' <<<"$status")
+      auth_url=$(jq -r '.AuthURL // empty' <<<"$status")
+      if [[ "$backend" != NeedsLogin || -n "$auth_url" ]]; then
+        break
+      fi
+      sleep 1
+    done
     if [[ "$backend" == NeedsLogin ]]; then
-      auth_url=$(jq -er '.AuthURL' <<<"$status")
+      if [[ -z "$auth_url" ]]; then
+        auth_url=$(awk '/https:\/\/login\.tailscale\.com\/a\// { print $1; exit }' \
+          <<<"$up_output")
+      fi
+      if [[ -z "$auth_url" ]]; then
+        echo "could not obtain a Tailscale login URL for $node" >&2
+        exit 1
+      fi
       echo "authenticate $node: $auth_url"
     else
       echo "$node: $backend"
