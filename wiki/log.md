@@ -6249,3 +6249,36 @@
   2,895 file descriptors. Admission rate is therefore an explicit experiment
   dimension; a node-capacity claim must hold the final fleet's per-node ramp
   constant rather than dividing only the steady resident count.
+- 2026-07-30 (One 8-GiB node passed the website's 1,000-resident denominator)
+  After another preserved-state restart, one `vc2-4c-8gb` ran the final
+  per-node chat shape: 1,000 fresh rooms, 2,000 clients, a 120-second admission
+  ramp, 300 seconds of workload, and 0.25 messages per room-second. Four
+  external driver shards executed 53,409 scheduled events and observed 48,229
+  durable messages. All 1,000 ledgers verified, every shard exited cleanly,
+  there were zero driver or integrity errors, and connection latency was 201
+  ms p50, 839 ms p95, 980 ms p99, and 1,228 ms max.
+
+  Live samples reached all 1,000 resident cells and 2,000 open WebSockets
+  without pressure or shedding. The celld systemd cgroup peaked at
+  6,587,322,368 bytes and settled near 5.85 GB after verification; the celld
+  parent retained about 4.37 GiB RSS and Litestream about 0.47 GiB. The host
+  retained about 2.14 GiB available memory, satisfying the frozen one-GiB
+  headroom gate. This validates 1,000 residents per 8-GiB node for the real
+  chat workload, but it does not validate the landing page's narrower
+  trivial-cell claim that only about 4 GB is used; workload and replication
+  overhead must remain explicit.
+
+  The fresh R2 bucket contained 59,440 objects totaling 60,510,958 bytes after
+  approximately 6,100 active cell-minutes across the shakedown, failed,
+  normalized, and final-node runs. Retained object creation is only a lower
+  bound on Class A operations, but at the current $4.50/million Standard R2
+  tariff it extrapolates to roughly $1.90 per continuously-writing cell-month
+  before the account-wide free tier. That agrees with the existing
+  write-heavy warning: the landing chart is base infrastructure for low-write
+  residents, not an all-in price for this continuously-writing workload.
+
+  The paid staircase then advanced from one to two workload VMs, increasing
+  current compute exposure from $0.055/hour to $0.11/hour. The second node's
+  bootstrap confirmed that deferring Node/npm removed the earlier dependency
+  explosion. It is awaiting Tailscale authorization before the first
+  standalone cross-node forwarding run.
