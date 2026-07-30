@@ -2352,7 +2352,10 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
                     };
                     if target.peer_node.is_some() {
                         if let Err(error) = remote_ws_task(cx, target, ws).await {
-                            warn!(%error, "remote WebSocket tunnel failed");
+                            warn!(
+                                error = %format!("{error:#}"),
+                                "remote WebSocket tunnel failed"
+                            );
                         }
                     } else {
                         ws_task(cx, target.scope, target.id, ws).await;
