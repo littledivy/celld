@@ -19,7 +19,9 @@ not require a control plane or join service.
 
 ## Install
 
-The installer downloads checksum-verified `celld` and Litestream binaries:
+The installer downloads the checksum-verified `celld` binary. Running a
+node also needs [Litestream](https://litestream.io) on `PATH` (or
+`LITESTREAM_BIN`), and `celld deploy` needs esbuild:
 
 ```sh
 curl -fsSL https://celld.dev/install.sh | sh

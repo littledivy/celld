@@ -7,9 +7,8 @@
 #                                public "Build release" workflow then builds,
 #                                attests, and uploads a DRAFT release
 #   release.sh promote           download the draft's exact assets, verify
-#                                them against the black-box suites, attach
-#                                the third-party notices, publish the
-#                                release, fast-forward public main, and
+#                                them against the black-box suites, publish
+#                                the release, fast-forward public main, and
 #                                delete the candidate ref
 #   release.sh abandon           delete the draft release and candidate ref
 #
@@ -110,8 +109,7 @@ promote() {
     *) echo "release: unsupported verification host" >&2; exit 1 ;;
   esac
   gzip -dc "$assets/celld-$target.gz" > "$assets/celld"
-  gzip -dc "$assets/litestream-$target.gz" > "$assets/litestream"
-  chmod 755 "$assets/celld" "$assets/litestream"
+  chmod 755 "$assets/celld"
 
   echo "release: running black-box verification against the exact bytes"
   local fake="tests/cmcp/fake_litestream"
@@ -123,7 +121,6 @@ promote() {
   CELLD_TEST_LITESTREAM_BIN="$fake/target/debug/cells-fake-litestream" \
     deno run -A tests/cmcp/native_deploy.ts "$assets/celld"
   "$assets/celld" --version | grep -F "$version"
-  "$assets/litestream" version >/dev/null
 
   local candidate
   candidate=$(git ls-remote "$PUBLIC_URL" "$CANDIDATE_REF" | cut -f1)

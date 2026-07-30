@@ -1,8 +1,10 @@
 # Installing, starting, and updating celld
 
 **Summary.** v0.0.1 installs and starts as a standalone engine. The installer
-verifies a celld/Litestream pair, retains it by exact release SHA, and
-atomically changes one `current` pointer. It never executes either binary.
+verifies the `celld` binary, retains it by exact release tag, and atomically
+changes one `current` pointer. It never executes the binary. Litestream and
+esbuild are ordinary external `PATH` dependencies (Unix convention); the
+daemon verifies Litestream at boot and exits immediately if it is missing.
 Bare `celld` prints bucket-first help and makes no network request; a usable
 runtime always names its bucket. Managed enrollment remains private
 development code and is not part of the first public release.
@@ -29,17 +31,15 @@ The installer:
 1. detects macOS/Linux and x86-64/ARM64;
 2. resolves the newest GitHub release tag from the
    `releases/latest/download` redirect;
-3. downloads `SHA256SUMS` and the matching celld/Litestream gzips from that
-   exact release;
+3. downloads `SHA256SUMS` and the matching celld gzip from that exact
+   release;
 4. verifies every file before making it reachable;
-5. retains the complete pair under
-   `~/.local/lib/celld/releases/<tag>`;
+5. retains the release under `~/.local/lib/celld/releases/<tag>`;
 6. atomically switches `~/.local/lib/celld/current`; and
-7. exposes both binaries through `~/.local/bin`.
+7. exposes `celld` through `~/.local/bin`.
 
-It does **not** execute either downloaded binary. `celld` prefers its sibling
-Litestream over an unrelated binary elsewhere in `PATH`, while
-`LITESTREAM_BIN` remains an explicit developer/operator override. Installation
+It does **not** execute the downloaded binary. Litestream comes from `PATH`,
+with `LITESTREAM_BIN` as an explicit developer/operator override. Installation
 must not accidentally start a partially configured service, turn a package
 update into an enrollment attempt, or leave a daemon attached to the
 installer's terminal.

@@ -651,7 +651,10 @@ fn spawn_replicator(
             Ok(())
         });
     }
-    let mut child = command.spawn().context("litestream failed to start")?;
+    let mut child = command.spawn().context(
+        "litestream failed to start; install litestream \
+         (https://litestream.io) or set LITESTREAM_BIN",
+    )?;
     forward_litestream_logs(&mut child);
     Ok((child, None))
 }
@@ -678,7 +681,8 @@ fn spawn_replicator(
     pipe_litestream_logs(&mut command);
     apply_credentials(&mut command, credentials);
     apply_litestream_memory_limit(&mut command);
-    let mut child = command.spawn()?;
+    use anyhow::Context;
+    let mut child = command.spawn().context("litestream failed to start; install litestream (https://litestream.io) or set LITESTREAM_BIN")?;
     let supervisor_stdin = child
         .stdin
         .take()
@@ -734,10 +738,12 @@ pub fn run_litestream_supervisor() -> anyhow::Result<()> {
     let litestream = arguments
         .next()
         .ok_or_else(|| anyhow::anyhow!("litestream supervisor omitted the executable"))?;
+    use anyhow::Context;
     let mut child = Command::new(litestream)
         .args(arguments)
         .stdin(Stdio::null())
-        .spawn()?;
+        .spawn()
+        .context("litestream failed to start; install litestream (https://litestream.io) or set LITESTREAM_BIN")?;
     if let Err(error) = std::fs::write(&ready_path, b"ready\n") {
         let _ = child.kill();
         let _ = child.wait();

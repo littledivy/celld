@@ -65,15 +65,13 @@ for the current flow is [[github-releases-plan]].
 2. The public repository's `Build release` workflow (trigger: `candidate`
    push) builds `celld` for the three native targets (Linux x86-64/ARM64,
    macOS Apple Silicon — Apple x86 was dropped 2026-07-30: slowest runner,
-   no users) on GitHub-hosted
-   runners, builds the pinned Litestream from the commit in
-   `celld/Cargo.toml`, writes `SHA256SUMS`, runs
+   no users) on GitHub-hosted runners, writes `SHA256SUMS`, runs
    `actions/attest-build-provenance` (skipped automatically while the
    repository is not public), and uploads everything to a **draft**
    release named from the Cargo version. Drafts are invisible without push
    access; a rerun replaces the draft.
 3. `release.sh promote` — downloads the draft assets, verifies checksums,
-   unpacks the host target's pair, runs `tests/cmcp/assets_runtime.ts`,
+   unpacks the host target's binary, runs `tests/cmcp/assets_runtime.ts`,
    `runtime_modes.ts`, and `native_deploy.ts` against the exact release
    binary, publishes the release, fast-forwards public `main` to the
    candidate commit, and deletes the candidate ref. Publishing creates the
@@ -98,15 +96,16 @@ GitHub's `releases/latest/download` redirect, then fetches every asset from
 that exact release so a concurrent publication cannot mix versions. It
 verifies `SHA256SUMS`, stages a complete immutable directory under
 `~/.local/lib/celld/releases/<tag>`, and atomically switches the single
-`current` pointer through which both entrypoints resolve. It never executes
-either installed binary.
+`current` pointer the entrypoint resolves through. It never executes the
+installed binary. Litestream and esbuild are ordinary external `PATH`
+dependencies; the daemon verifies Litestream at boot.
 
 ```sh
 curl -fsSL https://celld.dev/install.sh | sh                        # newest
 curl -fsSL https://celld.dev/install.sh | CELLD_VERSION=v0.0.1 sh   # pinned
 ```
 
-Rerunning with a previous tag is a runtime-pair rollback. Retained releases
+Rerunning with a previous tag is a rollback. Retained releases
 installed by the retired R2 flow (40-hex ids) keep launching through the
 entrypoints. Anyone can verify provenance of a downloaded asset once the
 repository is public:

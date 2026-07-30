@@ -112,20 +112,11 @@ download_and_verify() {
 download_and_verify "celld-$target.gz" "$temporary_dir/celld.gz"
 gzip -dc "$temporary_dir/celld.gz" > "$temporary_dir/celld"
 chmod 755 "$temporary_dir/celld"
-if awk -v name="litestream-$target.gz" '$2 == name { found = 1 } END { exit !found }' "$checksums"
-then
-  download_and_verify "litestream-$target.gz" "$temporary_dir/litestream.gz"
-  gzip -dc "$temporary_dir/litestream.gz" > "$temporary_dir/litestream"
-  chmod 755 "$temporary_dir/litestream"
-  has_pinned_litestream=true
-else
-  has_pinned_litestream=false
-fi
 
 # A version directory is complete before it becomes reachable. Reusing an
 # immutable SHA is allowed only when every retained byte matches a fresh,
 # checksum-verified download.
-rm -f "$temporary_dir/celld.gz" "$temporary_dir/litestream.gz" "$checksums"
+rm -f "$temporary_dir/celld.gz" "$checksums"
 if [ -e "$release_dir" ]; then
   for installed_file in "$temporary_dir"/*; do
     retained_file="$release_dir/$(basename "$installed_file")"
@@ -139,16 +130,14 @@ else
   temporary_dir=""
 fi
 
-# Both entrypoints resolve through this one regular-file pointer. Every update
-# and rollback is one atomic rename and therefore switches the celld/Litestream
-# pair together on POSIX systems without relying on platform-specific symlink
-# replacement behavior.
+# The entrypoint resolves through this one regular-file pointer, so every
+# update and rollback is a single atomic rename, without relying on
+# platform-specific symlink replacement behavior.
 pointer="$library_root/.current.$$"
 printf '%s\n' "$release_id" > "$pointer"
 mv -f "$pointer" "$library_root/current"
 
 launcher_celld="$library_root/.launch-celld.$$"
-launcher_litestream="$library_root/.launch-litestream.$$"
 cat > "$launcher_celld" <<'EOF'
 #!/bin/sh
 set -eu
@@ -159,26 +148,10 @@ case "$release_id" in
   ''|.*|*[!0-9A-Za-z.-]*) exit 126 ;;
 esac
 selected="$release_root/releases/$release_id"
-if [ -z "${LITESTREAM_BIN+x}" ] && [ -x "$selected/litestream" ]; then
-  LITESTREAM_BIN="$selected/litestream"
-  export LITESTREAM_BIN
-fi
 exec "$selected/celld" "$@"
 EOF
-cat > "$launcher_litestream" <<'EOF'
-#!/bin/sh
-set -eu
-release_root=$(CDPATH= cd -- "$(dirname "$0")/../lib/celld" && pwd)
-release_id=$(cat "$release_root/current")
-# Release tags (v0.0.1) and legacy hex ids; never a path.
-case "$release_id" in
-  ''|.*|*[!0-9A-Za-z.-]*) exit 126 ;;
-esac
-exec "$release_root/releases/$release_id/litestream" "$@"
-EOF
-chmod 755 "$launcher_celld" "$launcher_litestream"
+chmod 755 "$launcher_celld"
 mv -f "$launcher_celld" "$library_root/launch-celld"
-mv -f "$launcher_litestream" "$library_root/launch-litestream"
 
 install_entrypoint() {
   name=$1
@@ -188,29 +161,18 @@ install_entrypoint() {
 }
 
 install_entrypoint celld
-if [ "$has_pinned_litestream" = true ]; then
-  install_entrypoint litestream
-fi
 
 celld_bin="$bin_dir/celld"
-litestream_bin="$bin_dir/litestream"
 if [ ! -x "$celld_bin" ]; then
   echo "celld: install completed but $celld_bin was not found" >&2
-  exit 1
-fi
-if [ "$has_pinned_litestream" = true ] && [ ! -x "$litestream_bin" ]; then
-  echo "celld: install completed but $litestream_bin was not found" >&2
   exit 1
 fi
 
 echo
 echo "Installed celld at $celld_bin"
 echo "Selected immutable release $release_id"
-if [ "$has_pinned_litestream" = true ]; then
-  echo "Installed its pinned Litestream at $litestream_bin"
-else
-  echo "This older release does not include pinned Litestream."
-fi
+echo "celld also needs litestream (https://litestream.io) on PATH to run"
+echo "a node, and esbuild for 'celld deploy'."
 echo
 echo "Next:"
 echo "  $celld_bin --help"

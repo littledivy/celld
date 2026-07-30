@@ -21,13 +21,19 @@ execution. The bucket is the durable source of truth; nodes are replaceable.
 
 ## Install
 
-The installer downloads checksum-verified `celld` and Litestream binaries:
+The installer downloads the checksum-verified `celld` binary:
 
 ```sh
 curl -fsSL https://celld.dev/install.sh | sh
 ```
 
 Put `~/.local/bin` on your `PATH` if the installer asks you to.
+
+celld follows the Unix convention of using ordinary external tools from
+`PATH`: running a node needs [Litestream](https://litestream.io) (or set
+`LITESTREAM_BIN`), and `celld deploy` needs
+[esbuild](https://esbuild.github.io). The daemon verifies Litestream at
+startup and exits immediately if it is missing.
 
 The installer keeps verified releases under `~/.local/lib/celld/releases` and
 atomically switches one `current` pointer. To remove celld, use the guarded

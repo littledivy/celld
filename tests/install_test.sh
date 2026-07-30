@@ -17,15 +17,7 @@ if [ -n "${TEST_EXEC_MARKER:-}" ]; then
 fi
 exit 0
 EOF
-litestream_payload="$test_root/litestream"
-cat > "$litestream_payload" <<'EOF'
-#!/bin/sh
-if [ -n "${TEST_LITESTREAM_EXEC_MARKER:-}" ]; then
-  printf 'executed\n' > "$TEST_LITESTREAM_EXEC_MARKER"
-fi
-exit 0
-EOF
-chmod 755 "$celld_payload" "$litestream_payload"
+chmod 755 "$celld_payload"
 
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -37,7 +29,6 @@ sha256() {
 
 populate_release() {
   tag=$1
-  with_litestream=$2
   release_root="$fixture_root/download/$tag"
   mkdir -p "$release_root"
   release_checksums="$release_root/SHA256SUMS"
@@ -46,11 +37,7 @@ populate_release() {
     aarch64-apple-darwin \
     aarch64-unknown-linux-gnu \
     x86_64-unknown-linux-gnu; do
-    components="celld"
-    if [ "$with_litestream" = true ]; then
-      components="celld litestream"
-    fi
-    for component in $components; do
+    for component in celld; do
       eval "payload=\${${component}_payload}"
       archive="$release_root/$component-$target.gz"
       gzip -9 -n -c "$payload" > "$archive"
@@ -60,7 +47,7 @@ populate_release() {
   done
 }
 
-populate_release "$release_id" true
+populate_release "$release_id"
 
 cat > "$mock_bin/uname" <<'EOF'
 #!/bin/sh
@@ -144,22 +131,12 @@ run_case() {
     TEST_UNAME_SYSTEM="$system" \
     TEST_UNAME_MACHINE="$machine" \
     TEST_EXEC_MARKER="$test_root/executed-$target" \
-    TEST_LITESTREAM_EXEC_MARKER="$test_root/litestream-executed-$target" \
     CELLD_INSTALL_ROOT="$install_root" >/dev/null
   cmp "$celld_payload" "$install_root/lib/celld/releases/$release_id/celld"
-  cmp \
-    "$litestream_payload" \
-    "$install_root/lib/celld/releases/$release_id/litestream"
   test "$(cat "$install_root/lib/celld/current")" = "$release_id"
   test "$(readlink "$install_root/bin/celld")" = "../lib/celld/launch-celld"
-  test "$(readlink "$install_root/bin/litestream")" = \
-    "../lib/celld/launch-litestream"
   if [ -e "$test_root/executed-$target" ]; then
     echo "installer executed the installed binary for $target" >&2
-    exit 1
-  fi
-  if [ -e "$test_root/litestream-executed-$target" ]; then
-    echo "installer executed Litestream for $target" >&2
     exit 1
   fi
 }
@@ -175,22 +152,6 @@ if TEST_UNAME_SYSTEM=Darwin TEST_UNAME_MACHINE=x86_64 \
   exit 1
 fi
 
-# A release without a pinned Litestream installs celld alone and does not
-# shadow an operator's own litestream entrypoint.
-nolite_release="v0.0.0"
-populate_release "$nolite_release" false
-nolite_install="$test_root/nolite-install"
-mkdir -p "$nolite_install/bin"
-printf 'existing litestream\n' > "$nolite_install/bin/litestream"
-run_installer \
-  TEST_UNAME_SYSTEM=Linux \
-  TEST_UNAME_MACHINE=x86_64 \
-  CELLD_INSTALL_ROOT="$nolite_install" \
-  CELLD_VERSION="$nolite_release" >/dev/null
-cmp "$celld_payload" \
-  "$nolite_install/lib/celld/releases/$nolite_release/celld"
-test "$(cat "$nolite_install/bin/litestream")" = "existing litestream"
-
 # An invalid pinned version must be rejected before any download.
 for bad_version in "../evil" "0.0.1" "v0.0.1/../x" "stable"; do
   if run_installer \
@@ -203,12 +164,13 @@ for bad_version in "../evil" "0.0.1" "v0.0.1/../x" "stable"; do
   fi
 done
 
+cp "$fixture_root/download/$release_id/celld-x86_64-unknown-linux-gnu.gz" \
+  "$test_root/celld-archive-backup.gz"
 printf 'corrupt' >> \
-  "$fixture_root/download/$release_id/litestream-x86_64-unknown-linux-gnu.gz"
+  "$fixture_root/download/$release_id/celld-x86_64-unknown-linux-gnu.gz"
 corrupt_install="$test_root/corrupt-install"
 mkdir -p "$corrupt_install/bin"
 printf 'previous celld\n' > "$corrupt_install/bin/celld"
-printf 'previous litestream\n' > "$corrupt_install/bin/litestream"
 if run_installer \
   TEST_UNAME_SYSTEM=Linux \
   TEST_UNAME_MACHINE=x86_64 \
@@ -217,9 +179,8 @@ if run_installer \
   exit 1
 fi
 test "$(cat "$corrupt_install/bin/celld")" = "previous celld"
-test "$(cat "$corrupt_install/bin/litestream")" = "previous litestream"
-gzip -9 -n -c "$litestream_payload" \
-  > "$fixture_root/download/$release_id/litestream-x86_64-unknown-linux-gnu.gz"
+mv "$test_root/celld-archive-backup.gz" \
+  "$fixture_root/download/$release_id/celld-x86_64-unknown-linux-gnu.gz"
 
 rollback_install="$test_root/rollback-install"
 run_installer \
@@ -228,7 +189,7 @@ run_installer \
   CELLD_INSTALL_ROOT="$rollback_install" >/dev/null
 
 next_release_id="v0.0.2"
-populate_release "$next_release_id" true
+populate_release "$next_release_id"
 printf '%s\n' "$next_release_id" > "$fixture_root/latest"
 printf 'corrupt' >> \
   "$fixture_root/download/$next_release_id/celld-x86_64-unknown-linux-gnu.gz"
@@ -271,7 +232,6 @@ printf '%s\n' "$release_id" > "$rollback_install/lib/celld/current"
 
 CELLD_INSTALL_ROOT="$rollback_install" sh landing/public/uninstall.sh >/dev/null
 test ! -e "$rollback_install/bin/celld"
-test ! -e "$rollback_install/bin/litestream"
 test ! -e "$rollback_install/lib/celld"
 
 foreign_install="$test_root/foreign-install"

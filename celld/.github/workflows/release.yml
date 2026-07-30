@@ -62,58 +62,10 @@ jobs:
           path: out/celld-${{ matrix.target }}.gz
           if-no-files-found: error
 
-  build-litestream:
-    name: Build pinned Litestream (all targets)
-    runs-on: ubuntu-22.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Build from the commit pinned in Cargo.toml
-        run: |
-          set -euo pipefail
-          sha=$(sed -n 's/^litestream-commit = "\(.*\)"$/\1/p' Cargo.toml)
-          version=$(sed -n 's/^litestream-version = "\(.*\)"$/\1/p' Cargo.toml)
-          test -n "$sha" && test -n "$version"
-          git init litestream-src
-          git -C litestream-src remote add origin \
-            https://github.com/benbjohnson/litestream.git
-          git -C litestream-src fetch --depth=1 origin "$sha"
-          git -C litestream-src checkout "$sha"
-          mkdir -p out
-          for pair in \
-            linux/amd64/x86_64-unknown-linux-gnu \
-            linux/arm64/aarch64-unknown-linux-gnu \
-            darwin/arm64/aarch64-apple-darwin; do
-            goos=${pair%%/*}
-            rest=${pair#*/}
-            goarch=${rest%%/*}
-            target=${rest#*/}
-            (cd litestream-src && CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
-              go build -trimpath \
-                -ldflags "-X main.Version=$version" \
-                -o "../out/litestream-$target" \
-                ./cmd/litestream)
-            gzip -9 -n -c "out/litestream-$target" \
-              > "out/litestream-$target.gz"
-            rm "out/litestream-$target"
-          done
-          # The native binary is runnable here; spot-check its stamp.
-          gzip -dc out/litestream-x86_64-unknown-linux-gnu.gz > /tmp/ls
-          chmod 755 /tmp/ls
-          test "$(/tmp/ls version)" = "$version"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: litestream
-          path: out/litestream-*.gz
-          if-no-files-found: error
-
   draft-release:
     name: Attest and draft the release
     needs:
       - build-celld
-      - build-litestream
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions:
@@ -139,7 +91,6 @@ jobs:
             aarch64-unknown-linux-gnu \
             aarch64-apple-darwin; do
             test -f "celld-$target.gz"
-            test -f "litestream-$target.gz"
           done
           sha256sum ./* | sed 's|\./||' > /tmp/SHA256SUMS
           mv /tmp/SHA256SUMS SHA256SUMS

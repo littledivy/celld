@@ -4469,63 +4469,34 @@ async fn async_main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Litestream is an ordinary external dependency, like esbuild: found on
+/// PATH, overridable with LITESTREAM_BIN. The daemon verifies it at boot
+/// and crashes immediately rather than at the first cell request;
+/// subcommands like `celld deploy` never call this.
 fn litestream_binary() -> anyhow::Result<String> {
-    let current_exe = std::env::current_exe().context("resolve current celld executable")?;
-    Ok(resolve_litestream_binary(
-        std::env::var("LITESTREAM_BIN").ok(),
-        &current_exe,
-        Path::is_file,
-    ))
-}
-
-fn resolve_litestream_binary(
-    configured: Option<String>,
-    current_exe: &Path,
-    is_file: impl Fn(&Path) -> bool,
-) -> String {
-    if let Some(configured) = configured {
-        return configured;
-    }
-    if let Some(directory) = current_exe.parent() {
-        let sibling = directory.join("litestream");
-        if is_file(&sibling) {
-            return sibling.to_string_lossy().into_owned();
-        }
-    }
-    "litestream".to_string()
+    let litestream =
+        std::env::var("LITESTREAM_BIN").unwrap_or_else(|_| "litestream".to_string());
+    let output = std::process::Command::new(&litestream)
+        .arg("version")
+        .output()
+        .with_context(|| {
+            format!(
+                "litestream not found at {litestream:?}; install litestream \
+                 (https://litestream.io) or set LITESTREAM_BIN"
+            )
+        })?;
+    let version = String::from_utf8_lossy(&output.stdout);
+    info!(litestream = %litestream, version = %version.trim(), "litestream");
+    Ok(litestream)
 }
 
 #[cfg(test)]
 mod compatibility_tests {
     use super::{
-        resolve_litestream_binary, websocket_close_details, worker_compat,
+        websocket_close_details, worker_compat,
         AdvisoryActivity, CellActivity,
     };
     use serde_json::json;
-    use std::path::Path;
-
-    #[test]
-    fn release_sibling_litestream_precedes_path_lookup() {
-        let current_exe = Path::new("/opt/cells/bin/celld");
-        assert_eq!(
-            resolve_litestream_binary(None, current_exe, |path| {
-                path == Path::new("/opt/cells/bin/litestream")
-            }),
-            "/opt/cells/bin/litestream"
-        );
-        assert_eq!(
-            resolve_litestream_binary(
-                Some("/custom/litestream".to_string()),
-                current_exe,
-                |_| true,
-            ),
-            "/custom/litestream"
-        );
-        assert_eq!(
-            resolve_litestream_binary(None, current_exe, |_| false),
-            "litestream"
-        );
-    }
 
     #[test]
     fn delete_all_alarm_behavior_follows_date_and_explicit_flags() {
