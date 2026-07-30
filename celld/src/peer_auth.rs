@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const PROTOCOL_VERSION: u16 = 1;
-pub const PROTOCOL_VERSION_TEXT: &str = "1";
+pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION_TEXT: &str = "2";
 pub const RESPONSE_VERSION_HEADER: &str = "x-cells-peer-version";
 
 const SECRET_KEY: &str = "fleet/peer-auth.json";

@@ -2036,6 +2036,11 @@ async fn proxy(
             None,
         )
     };
+    // The owner signals WebSocket acceptance as 200 + x-celld-ws-target
+    // on the wire: a bare 101 on this non-upgrade POST does not survive
+    // standards-compliant intermediaries between peers. Restore the 101
+    // the worker expects here.
+    let status = if ws.is_some() && status == 200 { 101 } else { status };
     let response = js::HttpResponse {
         status,
         body,
@@ -2556,7 +2561,15 @@ fn is_named_current_pointer(key: &str) -> bool {
 }
 
 fn http_response(response: js::HttpResponse) -> Response {
-    let mut builder = Response::builder().status(response.status);
+    // A WebSocket acceptance travels as 200 + x-celld-ws-target: the /__do
+    // exchange is a plain POST, and intermediaries drop headers on an
+    // out-of-context 101. The proxying client restores the 101.
+    let status = if response.ws.is_some() && response.status == 101 {
+        200
+    } else {
+        response.status
+    };
+    let mut builder = Response::builder().status(status);
     for (name, value) in response.headers {
         if matches!(name.as_str(), "connection" | "content-length" | "transfer-encoding") {
             continue;

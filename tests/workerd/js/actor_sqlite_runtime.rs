@@ -2687,12 +2687,16 @@ fn cross_node_proxy_preserves_streaming_response_backpressure() {
         let _ = socket.read(&mut request).unwrap();
         socket
             .write_all(
-                b"HTTP/1.1 200 OK\r\n\
-                  x-cells-peer-version: 1\r\n\
-                  x-celld-body-stream: 1\r\n\
-                  transfer-encoding: chunked\r\n\
-                  connection: close\r\n\r\n\
-                  5\r\nhello\r\n",
+                format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     x-cells-peer-version: {}\r\n\
+                     x-celld-body-stream: 1\r\n\
+                     transfer-encoding: chunked\r\n\
+                     connection: close\r\n\r\n\
+                     5\r\nhello\r\n",
+                    crate::peer_auth::PROTOCOL_VERSION_TEXT,
+                )
+                .as_bytes(),
             )
             .unwrap();
         socket.flush().unwrap();
