@@ -6282,3 +6282,23 @@
   bootstrap confirmed that deferring Node/npm removed the earlier dependency
   explosion. It is awaiting Tailscale authorization before the first
   standalone cross-node forwarding run.
+- 2026-07-30 (Standalone cross-node routing passed on two Vultr nodes) Both
+  nodes independently enumerated the bucket's node leases, discarded three
+  expired process sessions, validated the two live peers through signed direct
+  probes, and advertised their Tailscale MagicDNS addresses. CMCP remained
+  disabled.
+
+  An authoritative route proof created one fresh room through node 1, read its
+  new `own.json`, and resolved the referenced live node record to
+  `ry-celld-lab-20260730-n1.tail9a48e.ts.net:8080`. Reading the same room
+  through node 2 returned the identical response while `own.json` remained on
+  node 1. Because the owner lease was live and unchanged, the successful node
+  2 ingress necessarily traversed celld's signed cross-node proxy path.
+
+  A larger two-ingress run then created 400 fresh rooms and attached 800
+  clients at the normalized final-fleet admission rate. Two driver shards
+  executed 8,486 events and observed 7,039 durable messages with zero errors;
+  all 400 ledgers verified. Connection latency was 526 ms p50, 881 ms p95,
+  1,005 ms p99, and 1,138 ms max. A live sample showed 202 resident cells on
+  each node, with approximately 0.8 GiB RSS and 14% CPU apiece. Standalone
+  capacity-aware placement therefore balanced this step without CMCP.
