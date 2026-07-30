@@ -31,19 +31,15 @@ populate_release() {
   tag=$1
   release_root="$fixture_root/download/$tag"
   mkdir -p "$release_root"
-  release_checksums="$release_root/SHA256SUMS"
-  : > "$release_checksums"
+  : > "$release_root/SHA256SUMS"
   for target in \
     aarch64-apple-darwin \
     aarch64-unknown-linux-gnu \
     x86_64-unknown-linux-gnu; do
-    for component in celld; do
-      eval "payload=\${${component}_payload}"
-      archive="$release_root/$component-$target.gz"
-      gzip -9 -n -c "$payload" > "$archive"
-      printf '%s  %s\n' \
-        "$(sha256 "$archive")" "$component-$target.gz" >> "$release_checksums"
-    done
+    archive="$release_root/celld-$target.gz"
+    gzip -9 -n -c "$celld_payload" > "$archive"
+    printf '%s  %s\n' "$(sha256 "$archive")" "celld-$target.gz" \
+      >> "$release_root/SHA256SUMS"
   done
 }
 
@@ -69,29 +65,16 @@ url=""
 resolve_effective=false
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    -o)
-      output="$2"
-      shift 2
-      ;;
+    -o) output="$2"; shift 2 ;;
     -w)
       case "$2" in
         *url_effective*) resolve_effective=true ;;
       esac
       shift 2
       ;;
-    --proto)
-      shift 2
-      ;;
-    --tlsv1.2)
-      shift
-      ;;
-    -*)
-      shift
-      ;;
-    *)
-      url="$1"
-      shift
-      ;;
+    --proto) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
   esac
 done
 base="https://fixtures.invalid/releases"
@@ -102,8 +85,7 @@ if [ "$resolve_effective" = true ]; then
   printf '%s' "$base/download/$latest/$asset"
   exit 0
 fi
-relative="${url#"$base"/}"
-source_file="$TEST_RELEASE_ROOT/$relative"
+source_file="$TEST_RELEASE_ROOT/${url#"$base"/}"
 [ -f "$source_file" ]
 if [ -n "$output" ]; then
   cp "$source_file" "$output"
@@ -133,8 +115,8 @@ run_case() {
     TEST_EXEC_MARKER="$test_root/executed-$target" \
     CELLD_INSTALL_ROOT="$install_root" >/dev/null
   cmp "$celld_payload" "$install_root/lib/celld/releases/$release_id/celld"
-  test "$(cat "$install_root/lib/celld/current")" = "$release_id"
-  test "$(readlink "$install_root/bin/celld")" = "../lib/celld/launch-celld"
+  test "$(readlink "$install_root/bin/celld")" = \
+    "../lib/celld/releases/$release_id/celld"
   if [ -e "$test_root/executed-$target" ]; then
     echo "installer executed the installed binary for $target" >&2
     exit 1
@@ -164,30 +146,12 @@ for bad_version in "../evil" "0.0.1" "v0.0.1/../x" "stable"; do
   fi
 done
 
-cp "$fixture_root/download/$release_id/celld-x86_64-unknown-linux-gnu.gz" \
-  "$test_root/celld-archive-backup.gz"
-printf 'corrupt' >> \
-  "$fixture_root/download/$release_id/celld-x86_64-unknown-linux-gnu.gz"
+# A corrupt artifact is rejected and the previous entrypoint survives.
 corrupt_install="$test_root/corrupt-install"
-mkdir -p "$corrupt_install/bin"
-printf 'previous celld\n' > "$corrupt_install/bin/celld"
-if run_installer \
-  TEST_UNAME_SYSTEM=Linux \
-  TEST_UNAME_MACHINE=x86_64 \
-  CELLD_INSTALL_ROOT="$corrupt_install" >/dev/null 2>&1; then
-  echo "installer accepted an artifact with the wrong checksum" >&2
-  exit 1
-fi
-test "$(cat "$corrupt_install/bin/celld")" = "previous celld"
-mv "$test_root/celld-archive-backup.gz" \
-  "$fixture_root/download/$release_id/celld-x86_64-unknown-linux-gnu.gz"
-
-rollback_install="$test_root/rollback-install"
 run_installer \
   TEST_UNAME_SYSTEM=Linux \
   TEST_UNAME_MACHINE=x86_64 \
-  CELLD_INSTALL_ROOT="$rollback_install" >/dev/null
-
+  CELLD_INSTALL_ROOT="$corrupt_install" >/dev/null
 next_release_id="v0.0.2"
 populate_release "$next_release_id"
 printf '%s\n' "$next_release_id" > "$fixture_root/latest"
@@ -196,44 +160,44 @@ printf 'corrupt' >> \
 if run_installer \
   TEST_UNAME_SYSTEM=Linux \
   TEST_UNAME_MACHINE=x86_64 \
-  CELLD_INSTALL_ROOT="$rollback_install" >/dev/null 2>&1; then
-  echo "failed update unexpectedly changed the selected runtime pair" >&2
+  CELLD_INSTALL_ROOT="$corrupt_install" >/dev/null 2>&1; then
+  echo "installer accepted an artifact with the wrong checksum" >&2
   exit 1
 fi
-test "$(cat "$rollback_install/lib/celld/current")" = "$release_id"
-cp \
-  "$fixture_root/download/$release_id/celld-x86_64-unknown-linux-gnu.gz" \
+test "$(readlink "$corrupt_install/bin/celld")" = \
+  "../lib/celld/releases/$release_id/celld"
+test ! -e "$corrupt_install/lib/celld/releases/$next_release_id"
+
+# A repaired release updates, and pinning the old tag rolls back while
+# retaining the new release directory.
+cp "$fixture_root/download/$release_id/celld-x86_64-unknown-linux-gnu.gz" \
   "$fixture_root/download/$next_release_id/celld-x86_64-unknown-linux-gnu.gz"
-
+awk -v sum="$(sha256 "$fixture_root/download/$next_release_id/celld-x86_64-unknown-linux-gnu.gz")" \
+  '$2 == "celld-x86_64-unknown-linux-gnu.gz" { $1 = sum } { print $1 "  " $2 }' \
+  "$fixture_root/download/$next_release_id/SHA256SUMS" \
+  > "$fixture_root/download/$next_release_id/SHA256SUMS.new"
+mv "$fixture_root/download/$next_release_id/SHA256SUMS.new" \
+  "$fixture_root/download/$next_release_id/SHA256SUMS"
 run_installer \
   TEST_UNAME_SYSTEM=Linux \
   TEST_UNAME_MACHINE=x86_64 \
-  CELLD_INSTALL_ROOT="$rollback_install" >/dev/null
-test "$(cat "$rollback_install/lib/celld/current")" = "$next_release_id"
-
+  CELLD_INSTALL_ROOT="$corrupt_install" >/dev/null
+test "$(readlink "$corrupt_install/bin/celld")" = \
+  "../lib/celld/releases/$next_release_id/celld"
 run_installer \
   TEST_UNAME_SYSTEM=Linux \
   TEST_UNAME_MACHINE=x86_64 \
-  CELLD_INSTALL_ROOT="$rollback_install" \
+  CELLD_INSTALL_ROOT="$corrupt_install" \
   CELLD_VERSION="$release_id" >/dev/null
-test "$(cat "$rollback_install/lib/celld/current")" = "$release_id"
-test -d "$rollback_install/lib/celld/releases/$next_release_id"
+test "$(readlink "$corrupt_install/bin/celld")" = \
+  "../lib/celld/releases/$release_id/celld"
+test -d "$corrupt_install/lib/celld/releases/$next_release_id"
 
-# A retained legacy hex release keeps launching through the entrypoints.
-legacy_hex="dddddddddddddddddddddddddddddddddddddddd"
-mkdir -p "$rollback_install/lib/celld/releases/$legacy_hex"
-cp "$celld_payload" "$rollback_install/lib/celld/releases/$legacy_hex/celld"
-chmod 755 "$rollback_install/lib/celld/releases/$legacy_hex/celld"
-printf '%s\n' "$legacy_hex" > "$rollback_install/lib/celld/current"
-TEST_EXEC_MARKER="$test_root/legacy-executed" \
-  "$rollback_install/bin/celld"
-test -e "$test_root/legacy-executed"
-printf '%s\n' "$release_id" > "$rollback_install/lib/celld/current"
+CELLD_INSTALL_ROOT="$corrupt_install" sh landing/public/uninstall.sh >/dev/null
+test ! -e "$corrupt_install/bin/celld"
+test ! -e "$corrupt_install/lib/celld"
 
-CELLD_INSTALL_ROOT="$rollback_install" sh landing/public/uninstall.sh >/dev/null
-test ! -e "$rollback_install/bin/celld"
-test ! -e "$rollback_install/lib/celld"
-
+# The uninstaller refuses entrypoints it does not own.
 foreign_install="$test_root/foreign-install"
 mkdir -p "$foreign_install/bin" "$foreign_install/lib/celld"
 printf 'foreign\n' > "$foreign_install/bin/litestream"

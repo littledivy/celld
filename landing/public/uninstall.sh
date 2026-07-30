@@ -11,23 +11,25 @@ fi
 
 celld_link="$install_root/bin/celld"
 litestream_link="$install_root/bin/litestream"
-expected_celld="../lib/celld/launch-celld"
-expected_litestream="../lib/celld/launch-litestream"
 
+# Owned entrypoints are symlinks into ../lib/celld/ — the current direct
+# release links and the retired launcher indirection both match.
 check_entrypoint() {
   path=$1
-  expected=$2
   if [ ! -e "$path" ] && [ ! -L "$path" ]; then
     return
   fi
-  if [ ! -L "$path" ] || [ "$(readlink "$path")" != "$expected" ]; then
-    echo "celld: refusing to remove entrypoint not owned by this installer: $path" >&2
-    exit 1
-  fi
+  case "$([ -L "$path" ] && readlink "$path")" in
+    ../lib/celld/*) ;;
+    *)
+      echo "celld: refusing to remove entrypoint not owned by this installer: $path" >&2
+      exit 1
+      ;;
+  esac
 }
 
-check_entrypoint "$celld_link" "$expected_celld"
-check_entrypoint "$litestream_link" "$expected_litestream"
+check_entrypoint "$celld_link"
+check_entrypoint "$litestream_link"
 
 [ ! -L "$celld_link" ] || rm "$celld_link"
 [ ! -L "$litestream_link" ] || rm "$litestream_link"

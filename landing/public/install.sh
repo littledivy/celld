@@ -10,15 +10,9 @@ if [ -z "$install_root" ] || [ "$install_root" = "/.local" ]; then
 fi
 
 case "$(uname -s)-$(uname -m)" in
-  Linux-x86_64|Linux-amd64)
-    target="x86_64-unknown-linux-gnu"
-    ;;
-  Linux-aarch64|Linux-arm64)
-    target="aarch64-unknown-linux-gnu"
-    ;;
-  Darwin-arm64|Darwin-aarch64)
-    target="aarch64-apple-darwin"
-    ;;
+  Linux-x86_64|Linux-amd64) target="x86_64-unknown-linux-gnu" ;;
+  Linux-aarch64|Linux-arm64) target="aarch64-unknown-linux-gnu" ;;
+  Darwin-arm64|Darwin-aarch64) target="aarch64-apple-darwin" ;;
   *)
     echo "celld: no prebuilt release exists for $(uname -s) $(uname -m) yet" >&2
     exit 1
@@ -26,29 +20,25 @@ case "$(uname -s)-$(uname -m)" in
 esac
 
 if [ -n "${CELLD_VERSION:-}" ]; then
-  release_id="$CELLD_VERSION"
+  version="$CELLD_VERSION"
 else
   # GitHub redirects latest/download/<asset> to the newest release's tag.
-  # Resolve the tag once, then fetch every asset from that exact release so
-  # a release published mid-install cannot mix versions.
   if ! effective="$(curl --proto '=https' --tlsv1.2 -fsSLI -o /dev/null \
     -w '%{url_effective}' "$release_base/latest/download/SHA256SUMS")"; then
     echo "celld: could not resolve the latest release from $release_base" >&2
     echo "celld: check your network, or pin one with CELLD_VERSION=vX.Y.Z" >&2
     exit 1
   fi
-  release_id="${effective%/SHA256SUMS}"
-  release_id="${release_id##*/}"
+  version="${effective%/SHA256SUMS}"
+  version="${version##*/}"
 fi
 
-case "$release_id" in
+# A version tag, never a path.
+case "$version" in
   v[0-9]*) ;;
-  *)
-    echo "celld: release version must be a tag such as v0.0.1" >&2
-    exit 1
-    ;;
+  *) echo "celld: release version must be a tag such as v0.0.1" >&2; exit 1 ;;
 esac
-case "$release_id" in
+case "$version" in
   *[!0-9A-Za-z.-]*)
     echo "celld: release version contains invalid characters" >&2
     exit 1
@@ -56,130 +46,61 @@ case "$release_id" in
 esac
 
 bin_dir="$install_root/bin"
-library_root="$install_root/lib/celld"
-releases_dir="$library_root/releases"
-release_dir="$releases_dir/$release_id"
-mkdir -p "$bin_dir" "$releases_dir"
-temporary_dir="$(mktemp -d "$library_root/.install.XXXXXX")"
-trap '[ -z "$temporary_dir" ] || rm -rf "$temporary_dir"' EXIT HUP INT TERM
-checksums="$temporary_dir/SHA256SUMS"
+release_dir="$install_root/lib/celld/releases/$version"
+release_url="$release_base/download/$version"
+mkdir -p "$bin_dir" "$install_root/lib/celld/releases"
 
-release_url="$release_base/download/$release_id"
-echo "Downloading celld $release_id for $target"
-if ! curl --proto '=https' --tlsv1.2 -fsSL \
-  "$release_url/SHA256SUMS" -o "$checksums"; then
-  echo "celld: failed to download $release_url/SHA256SUMS" >&2
-  echo "celld: does release $release_id exist and is it public?" >&2
-  exit 1
-fi
-
-download_and_verify() {
-  release_name=$1
-  destination=$2
-  # Keep the download path distinct from its final staged path. GNU mv rejects
-  # moving a file onto itself, which applies to top-level release documents
-  # such as LICENSE when the two paths would otherwise be identical.
-  archive="$temporary_dir/.download-$release_name"
-  expected_sha256="$(awk -v name="$release_name" '$2 == name { print $1 }' "$checksums")"
-  case "$expected_sha256" in
-    *[!0-9a-f]*)
-      echo "celld: release checksum file is invalid" >&2
-      exit 1
-      ;;
-  esac
-  if [ "${#expected_sha256}" -ne 64 ]; then
-    echo "celld: release checksum is missing or invalid for $release_name" >&2
-    exit 1
-  fi
-
-  if ! curl --proto '=https' --tlsv1.2 -fsSL \
-    "$release_url/$release_name" -o "$archive"; then
-    echo "celld: failed to download $release_url/$release_name" >&2
-    exit 1
-  fi
-  if command -v sha256sum >/dev/null 2>&1; then
-    actual_sha256="$(sha256sum "$archive" | awk '{print $1}')"
-  else
-    actual_sha256="$(shasum -a 256 "$archive" | awk '{print $1}')"
-  fi
-  if [ "$actual_sha256" != "$expected_sha256" ]; then
-    echo "celld: release checksum mismatch for $release_name" >&2
-    exit 1
-  fi
-  mv "$archive" "$destination"
-}
-
-download_and_verify "celld-$target.gz" "$temporary_dir/celld.gz"
-gzip -dc "$temporary_dir/celld.gz" > "$temporary_dir/celld"
-chmod 755 "$temporary_dir/celld"
-
-# A version directory is complete before it becomes reachable. Reusing an
-# immutable SHA is allowed only when every retained byte matches a fresh,
-# checksum-verified download.
-rm -f "$temporary_dir/celld.gz" "$checksums"
-if [ -e "$release_dir" ]; then
-  for installed_file in "$temporary_dir"/*; do
-    retained_file="$release_dir/$(basename "$installed_file")"
-    if [ ! -f "$retained_file" ] || ! cmp -s "$installed_file" "$retained_file"; then
-      echo "celld: retained release $release_id does not match published bytes" >&2
+if [ ! -x "$release_dir/celld" ]; then
+  staging="$(mktemp -d "$install_root/lib/celld/.install.XXXXXX")"
+  trap '[ -z "$staging" ] || rm -rf "$staging"' EXIT HUP INT TERM
+  echo "Downloading celld $version for $target"
+  for name in SHA256SUMS "celld-$target.gz"; do
+    if ! curl --proto '=https' --tlsv1.2 -fsSL \
+      "$release_url/$name" -o "$staging/$name"; then
+      echo "celld: failed to download $release_url/$name" >&2
+      echo "celld: does release $version exist and is it public?" >&2
       exit 1
     fi
   done
-else
-  mv "$temporary_dir" "$release_dir"
-  temporary_dir=""
+  expected="$(awk -v name="celld-$target.gz" \
+    '$2 == name { print $1 }' "$staging/SHA256SUMS")"
+  case "$expected" in
+    *[!0-9a-f]*) expected="" ;;
+  esac
+  if [ "${#expected}" -ne 64 ]; then
+    echo "celld: release checksum is missing or invalid" >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$staging/celld-$target.gz" | awk '{print $1}')"
+  else
+    actual="$(shasum -a 256 "$staging/celld-$target.gz" | awk '{print $1}')"
+  fi
+  if [ "$actual" != "$expected" ]; then
+    echo "celld: release checksum mismatch" >&2
+    exit 1
+  fi
+  gzip -dc "$staging/celld-$target.gz" > "$staging/celld"
+  chmod 755 "$staging/celld"
+  rm "$staging/celld-$target.gz" "$staging/SHA256SUMS"
+  # The release directory appears only after verification, atomically.
+  mv "$staging" "$release_dir"
+  staging=""
 fi
 
-# The entrypoint resolves through this one regular-file pointer, so every
-# update and rollback is a single atomic rename, without relying on
-# platform-specific symlink replacement behavior.
-pointer="$library_root/.current.$$"
-printf '%s\n' "$release_id" > "$pointer"
-mv -f "$pointer" "$library_root/current"
-
-launcher_celld="$library_root/.launch-celld.$$"
-cat > "$launcher_celld" <<'EOF'
-#!/bin/sh
-set -eu
-release_root=$(CDPATH= cd -- "$(dirname "$0")/../lib/celld" && pwd)
-release_id=$(cat "$release_root/current")
-# Release tags (v0.0.1) and legacy hex ids; never a path.
-case "$release_id" in
-  ''|.*|*[!0-9A-Za-z.-]*) exit 126 ;;
-esac
-selected="$release_root/releases/$release_id"
-exec "$selected/celld" "$@"
-EOF
-chmod 755 "$launcher_celld"
-mv -f "$launcher_celld" "$library_root/launch-celld"
-
-install_entrypoint() {
-  name=$1
-  temporary_link="$bin_dir/.$name.$$"
-  ln -s "../lib/celld/launch-$name" "$temporary_link"
-  mv -f "$temporary_link" "$bin_dir/$name"
-}
-
-install_entrypoint celld
-
-celld_bin="$bin_dir/celld"
-if [ ! -x "$celld_bin" ]; then
-  echo "celld: install completed but $celld_bin was not found" >&2
-  exit 1
-fi
+# The entrypoint is one symlink, swapped atomically; rerunning with a
+# previous CELLD_VERSION is a rollback.
+swap="$bin_dir/.celld.$$"
+ln -s "../lib/celld/releases/$version/celld" "$swap"
+mv -f "$swap" "$bin_dir/celld"
 
 echo
-echo "Installed celld at $celld_bin"
-echo "Selected immutable release $release_id"
+echo "Installed celld $version at $bin_dir/celld"
 echo "celld also needs litestream (https://litestream.io) on PATH to run"
 echo "a node, and esbuild for 'celld deploy'."
 echo
 echo "Next:"
-echo "  $celld_bin --help"
-echo
-echo "Deploy and run against your S3-compatible bucket:"
-echo "  $celld_bin deploy . --bucket s3://YOUR_BUCKET"
-echo "  $celld_bin --bucket s3://YOUR_BUCKET"
+echo "  $bin_dir/celld --help"
 
 case ":${PATH:-}:" in
   *":$install_root/bin:"*) ;;
