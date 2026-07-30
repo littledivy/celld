@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 
 Deno.env.set("NO_COLOR", "1");
 
+const PEER_PROTOCOL_VERSION = 2;
+const PEER_PROTOCOL_VERSION_TEXT = String(PEER_PROTOCOL_VERSION);
+
 const binary = Deno.args[0];
 const selectedSuite = Deno.args[1] ?? "all";
 if (
@@ -124,7 +127,7 @@ async function signedPeerHeaders(options: {
   const timestamp = options.timestamp ?? Date.now();
   const canonical = [
     "cells-peer-request-v1",
-    "1",
+    PEER_PROTOCOL_VERSION_TEXT,
     options.method,
     options.path,
     bodyHash,
@@ -146,7 +149,7 @@ async function signedPeerHeaders(options: {
     new TextEncoder().encode(canonical),
   );
   return new Headers({
-    "x-cells-peer-version": "1",
+    "x-cells-peer-version": PEER_PROTOCOL_VERSION_TEXT,
     "x-cells-peer-source": options.source,
     "x-cells-peer-target": options.target,
     "x-cells-peer-timestamp": String(timestamp),
@@ -1882,18 +1885,27 @@ async function waitForJson(
   path = "/",
 ): Promise<Record<string, unknown>> {
   const deadline = Date.now() + 20_000;
+  let lastFailure = "no response";
   while (Date.now() < deadline) {
     try {
       const response = await fetch(`http://127.0.0.1:${port}${path}`, {
         signal: AbortSignal.timeout(500),
       });
-      return await response.json();
-    } catch {
+      const text = await response.text();
+      try {
+        return JSON.parse(text);
+      } catch {
+        lastFailure = `HTTP ${response.status}: ${text.slice(0, 256)}`;
+      }
+    } catch (error) {
       // Startup has not bound and loaded the deployment yet.
+      lastFailure = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  throw new Error(`runtime on port ${port} did not return JSON`);
+  throw new Error(
+    `runtime on port ${port} did not return JSON; last failure: ${lastFailure}`,
+  );
 }
 
 async function callWorkerdRpc(
@@ -4307,7 +4319,7 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     );
     assert.equal(
       JSON.parse(ownerLease).peer_protocol,
-      1,
+      PEER_PROTOCOL_VERSION,
       "node leases must advertise the authenticated peer protocol",
     );
     const storedPeerSecret = bucket.readText("fleet/peer-auth.json");
@@ -4321,7 +4333,10 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       method: "POST",
     });
     assert.equal(unsigned.status, 401);
-    assert.equal(unsigned.headers.get("x-cells-peer-version"), "1");
+    assert.equal(
+      unsigned.headers.get("x-cells-peer-version"),
+      PEER_PROTOCOL_VERSION_TEXT,
+    );
 
     const replayHeaders = await signedPeerHeaders({
       key: peerSecret.key,
@@ -4336,7 +4351,10 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       headers: replayHeaders,
     });
     assert.equal(accepted.status, 204);
-    assert.equal(accepted.headers.get("x-cells-peer-version"), "1");
+    assert.equal(
+      accepted.headers.get("x-cells-peer-version"),
+      PEER_PROTOCOL_VERSION_TEXT,
+    );
     const replayed = await fetch(`http://127.0.0.1:${portA}${abortPath}`, {
       method: "POST",
       headers: replayHeaders,
@@ -4394,10 +4412,13 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
 
     const incompatible = await fetch(`http://127.0.0.1:${portA}${abortPath}`, {
       method: "POST",
-      headers: { "x-cells-peer-version": "2" },
+      headers: { "x-cells-peer-version": "1" },
     });
     assert.equal(incompatible.status, 426);
-    assert.equal(incompatible.headers.get("x-cells-peer-version"), "1");
+    assert.equal(
+      incompatible.headers.get("x-cells-peer-version"),
+      PEER_PROTOCOL_VERSION_TEXT,
+    );
 
     const peer = startNode(portB, runtimeB);
     children.push(peer);
@@ -4724,6 +4745,13 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     ) {
       assert.match(websocketRouteTiming, new RegExp(`\\b${field}=`));
     }
+  } catch (error) {
+    await stop(children, [], []);
+    const logs = (await Promise.all(childLogs))
+      .map((log) => log.slice(-16_384))
+      .join("\n");
+    console.error(`routing child logs (tail):\n${logs}`);
+    throw error;
   } finally {
     await stop(children, [bucket.server], [runtimeA, runtimeB]);
   }
@@ -4987,7 +5015,7 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
         expires_ms: 1,
         addr: "127.0.0.1:9",
         probe_public_key: "00".repeat(32),
-        peer_protocol: 1,
+        peer_protocol: PEER_PROTOCOL_VERSION,
       }),
     );
     bucket.writeText("nodes/malformed-diagnostic.json", "{not-json");
@@ -4998,7 +5026,7 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
         expires_ms: Date.now() + 60_000,
         addr: "8.8.8.8:80",
         probe_public_key: "00".repeat(32),
-        peer_protocol: 1,
+        peer_protocol: PEER_PROTOCOL_VERSION,
       }),
     );
     bucket.writeText(
@@ -5008,7 +5036,7 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
         expires_ms: Date.now() + 60_000,
         addr: "127.0.0.1:9",
         probe_public_key: "00".repeat(32),
-        peer_protocol: 1,
+        peer_protocol: PEER_PROTOCOL_VERSION,
       }),
     );
     bucket.writeText(
@@ -5018,7 +5046,7 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
         expires_ms: Date.now() + 60_000,
         addr: "127.0.0.1:9",
         probe_public_key: "00".repeat(32),
-        peer_protocol: 2,
+        peer_protocol: 1,
       }),
     );
     const unhealthyFleet = await new Deno.Command(binary, {
@@ -5052,7 +5080,7 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
     );
     assert.match(
       unhealthyOutput,
-      /fail peer incompatible-diagnostic at 127\.0\.0\.1:9: .*incompatible peer protocol 2/,
+      /fail peer incompatible-diagnostic at 127\.0\.0\.1:9: .*incompatible peer protocol 1/,
     );
     assert.match(unhealthyOutput, /ok peer pressure-loaded /);
     assert.match(unhealthyOutput, /ok peer pressure-spare /);
