@@ -2,7 +2,7 @@
 
 Re-derivation of the one number the public cost model rests on: **RAM per
 trivial resident cell**, asked as "is that still true if we create an isolate
-per cell?" It is, and it always was one — `spawn_cell` (`cells/src/main.rs`)
+per cell?" It is, and it always was one — `spawn_cell` (`celld/src/main.rs`)
 gives every cell its own OS thread and `Worker::load_config` builds it a fresh
 `v8::Isolate`. Nothing shares an isolate between cells.
 
@@ -156,7 +156,8 @@ workers touch it on the first request, so it would come back immediately.
 ### Two things the probe settled that were otherwise assumptions
 
 **1. Reading a global is not the only way to touch it, and the harness picks
-the wrong one.** `js.rs:8926` stubs missing Web APIs with
+the wrong one.** The stub loop in `celld/src/js/harness.js` fills missing Web
+APIs with
 `if (!globalThis[n]) globalThis[n] = class {};` over a list that includes
 `ReadableStream`, `WritableStream`, `TransformStream`, `TextEncoderStream`, and
 `TextDecoderStream` — all of them prelude-provided. That `[[Get]]` fires the

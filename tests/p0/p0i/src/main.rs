@@ -5,7 +5,8 @@
 //   p0i bare N STEP            empty isolate + context
 //   p0i heap N STEP KB         + KB of touched JS heap
 //   p0i prelude N STEP DIR     + celld's eager per-isolate prelude, compiled
-//                              and run exactly as js.rs does
+//                              and run exactly as js.rs does. DIR is
+//                              celld/src/js.
 //
 // The gap between `bare` and `prelude` is the price of not sharing compiled
 // Web-API code between cells.
@@ -242,9 +243,9 @@ fn lazy_getter(
 }
 
 /// Does deferring actually defer? Prove that `in` and key enumeration leave a
-/// lazy global untouched and a plain read materializes it — the harness at
-/// js.rs:8926 probes with `!globalThis[n]`, which would defeat the whole
-/// thing.
+/// lazy global untouched and a plain read materializes it — the stub loop in
+/// `celld/src/js/harness.js` probes with `!globalThis[n]`, which would defeat
+/// the whole thing.
 fn lazy_probe(prelude: &[(String, String)]) {
     LAZY_SOURCES.with(|s| {
         *s.borrow_mut() = prelude.iter().map(|(_, src)| src.clone()).collect()
