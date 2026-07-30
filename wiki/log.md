@@ -6132,3 +6132,15 @@
   while retaining the raw-token derivation path (`73e075e`). The only remaining
   pre-provision inputs are fresh-bucket-scoped R2 credentials and a
   DigitalOcean API token/SSH-key selection; no paid droplet exists yet.
+- 2026-07-30 (Paid provisioning now refuses configuration drift before
+  mutation) `fleet.sh preregister-check` binds the configured provider,
+  loaded/spare counts, bucket endpoint, retained heap, worker count, resident
+  watermarks, DigitalOcean shape, 10,000-room target, zero-error gates, and
+  exact gated artifact inventory to the frozen preregistration. `provision`
+  runs it before touching storage or a compute-provider API. An executable
+  regression proves that changing ten loaded nodes to nine leaves both storage
+  and provider preflight state absent (`4f88373`). The R2 credential reader
+  also accepts the current `CELLD_BUCKET` field while retaining the exact
+  candidate's legacy `CELLS_BUCKET` alias, and fails closed if both disagree;
+  this prevents the in-flight environment rename from breaking newly minted
+  credentials (`46618b5`).
