@@ -202,6 +202,28 @@ The 2026-07-30 pressure runs proved why the loop matters:
   cold cell. v0.0.1 defaults it to 16. The environment override remains for
   unusually small or large hosts, and future work should make remote
   activation non-occupying rather than indefinitely increasing the pool.
+- The first 750-room/1,500-client step opened connections successfully
+  (p50/p95/p99/max 349/2,338/3,032/5,298 ms) but then reproduced a real density
+  boundary. Litestream reached roughly 1.13–1.16 GiB RSS and was OOM-killed on
+  four nodes during the captured workload window; the fifth followed while
+  evidence was being collected. celld self-fenced and systemd restarted it,
+  correctly turning the replication loss into a visible socket cascade rather
+  than serving outside the durability window. The red trace checksum is
+  `2a2aafb037aa80a4` and its bound snapshot is
+  `20260730T090056Z-chat-750x2-56baf78-red`.
+- Litestream sends each small LTX object through the AWS uploader's 5 MiB
+  buffering path, with an uploader per watched database. A synchronized
+  database population can therefore create far more temporary Go heap than
+  the LTX payloads imply. Replaying the identical 750-room shape with a
+  Litestream-only `GOMEMLIMIT=512MiB` passed: 11,922 transported IDs, 11,929
+  durable messages, 1,799 opens/reconnects, all 750 ledgers, and zero errors.
+  Attach p50/p95/p99/max was 360/1,353/3,375/6,285 ms; residency converged to
+  145/145/146/152/162 without pressure or shedding. No process restarted or
+  OOMed. Post-run Litestream RSS was 197–568 MiB and whole-container memory
+  859 MiB–1.26 GiB. Candidate `56baf78` now applies that child-process default
+  while preserving an operator-provided `GOMEMLIMIT`. The trace checksum is
+  `27d1cd2f1254f8d6`; bound snapshot:
+  `20260730T090938Z-chat-750x2-gomem512-green`.
 
 The earlier 300-to-400 focused green was not release evidence and exposed
 bursty placement: the fifth node admitted the expansion, reached its high

@@ -28,6 +28,7 @@ use tracing::warn;
 
 const RUNTIME_LOCK: &str = ".celld-runtime.lock";
 const SUPERVISOR_ARGUMENT: &str = "__litestream-supervisor";
+const DEFAULT_LITESTREAM_GOMEMLIMIT: &str = "512MiB";
 
 pub struct NodeRepl {
     watch: PathBuf,
@@ -565,6 +566,14 @@ fn apply_credentials(command: &mut Command, credentials: Option<&StorageCredenti
     }
 }
 
+fn apply_litestream_memory_limit(command: &mut Command) {
+    command.env(
+        "GOMEMLIMIT",
+        std::env::var_os("GOMEMLIMIT")
+            .unwrap_or_else(|| DEFAULT_LITESTREAM_GOMEMLIMIT.into()),
+    );
+}
+
 #[cfg(target_os = "linux")]
 fn spawn_replicator(
     litestream: &str,
@@ -583,6 +592,7 @@ fn spawn_replicator(
         .arg(cfg)
         .env("AWS_REGION", region);
     apply_credentials(&mut command, credentials);
+    apply_litestream_memory_limit(&mut command);
     // SAFETY: this closure runs after fork and before exec. It invokes only
     // libc syscalls and constructs an io::Error on the immediate failure path.
     unsafe {
@@ -626,6 +636,7 @@ fn spawn_replicator(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     apply_credentials(&mut command, credentials);
+    apply_litestream_memory_limit(&mut command);
     let mut child = command.spawn()?;
     let supervisor_stdin = child
         .stdin

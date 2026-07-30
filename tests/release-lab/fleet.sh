@@ -8,7 +8,12 @@ STATE=${LAB_STATE_DIR:-"$ROOT/.state"}
 CONFIG=${LAB_CONFIG:-"$STATE/config.env"}
 CREDENTIALS=${LAB_R2_CREDENTIAL_ENV:-"$STATE/r2-credentials.env"}
 TAG=cells-release-lab
-SSH_OPTS=(-o StrictHostKeyChecking=accept-new)
+SSH_OPTS=(
+  -o StrictHostKeyChecking=accept-new
+  -o ConnectTimeout=10
+  -o ServerAliveInterval=5
+  -o ServerAliveCountMax=3
+)
 
 usage() {
   cat <<'EOF'
@@ -63,6 +68,7 @@ need_config() {
   : "${LAB_IDLE_EVICT_S:=86400}"
   : "${LAB_TTL_MS:=10000}"
   : "${LAB_WORKERS:=16}"
+  : "${LAB_LITESTREAM_GOMEMLIMIT:=512MiB}"
   : "${LAB_ESBUILD_VERSION:=0.28.1}"
   LAB_ENDPOINT="https://$LAB_R2_ACCOUNT_ID.r2.cloudflarestorage.com"
   LOADED_NODES=(
@@ -525,6 +531,7 @@ configure() {
         "CELLS_IDLE_EVICT_S=$LAB_IDLE_EVICT_S" \
         "CELLD_WORKERS=$LAB_WORKERS" \
         "CELLS_WORKERS=$LAB_WORKERS" \
+        "GOMEMLIMIT=$LAB_LITESTREAM_GOMEMLIMIT" \
         "RUST_LOG=info" \
         "LITESTREAM_BIN=/usr/local/bin/litestream"
       if [[ -n "${LAB_MAX_RESIDENT_CELLS:-}" ]]; then
@@ -912,6 +919,7 @@ REMOTE
     --arg candidate_mode "$candidate_mode" \
     --arg runtime_image "$runtime_image" \
     --argjson workers "$LAB_WORKERS" \
+    --arg litestream_gomemlimit "$LAB_LITESTREAM_GOMEMLIMIT" \
     --argjson ttl_ms "$LAB_TTL_MS" \
     --argjson idle_evict_s "$LAB_IDLE_EVICT_S" \
     --arg max_resident_cells "${LAB_MAX_RESIDENT_CELLS:-}" \
@@ -932,6 +940,7 @@ REMOTE
       runtime_image:$runtime_image,
       runtime_policy:{
         workers:$workers,
+        litestream_gomemlimit:$litestream_gomemlimit,
         ttl_ms:$ttl_ms,
         idle_evict_s:$idle_evict_s,
         max_resident_cells:$max_resident_cells,

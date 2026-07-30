@@ -5896,3 +5896,25 @@
   remote cold activation occupies an ingress isolate, this pool is I/O
   concurrency rather than a CPU-count pool; v0.0.1 now defaults it to 16 while
   retaining the environment override.
+- 2026-07-30 (A Litestream heap bound raised the five-node chat boundary from
+  500 to 750 rooms) The first exact-`56baf78` 750-room/1,500-client trace
+  attached successfully with p50/p95/p99/max
+  349/2,338/3,032/5,298 ms, then kernels killed Litestream at roughly
+  1.13–1.16 GiB RSS. celld self-fenced and systemd restarted it on every node,
+  producing the expected socket and verification cascade. Inspection of the
+  pinned Litestream source showed that every small LTX object passes through
+  the AWS uploader's 5 MiB buffer path and every watched database owns an
+  uploader, making transient Go heap proportional to the synchronized
+  population rather than payload size. The red checksum is
+  `2a2aafb037aa80a4`; snapshot
+  `20260730T090056Z-chat-750x2-56baf78-red`. The same shape with
+  Litestream-only `GOMEMLIMIT=512MiB` then transported 11,922 IDs, durably
+  verified 11,929 messages across every ledger, opened/reopened 1,799
+  connections, and reported zero errors. Attach p50/p95/p99/max was
+  360/1,353/3,375/6,285 ms; 145/145/146/152/162 rooms remained resident with
+  no pressure, shed, restart, or OOM. Post-run Litestream RSS was 197–568 MiB
+  and whole-container memory was 859 MiB–1.26 GiB. The green checksum is
+  `27d1cd2f1254f8d6`; snapshot
+  `20260730T090938Z-chat-750x2-gomem512-green`. celld now defaults its
+  Litestream child to that Go heap limit, honors an operator-provided
+  `GOMEMLIMIT`, and the lab records the setting in the evidence manifest.

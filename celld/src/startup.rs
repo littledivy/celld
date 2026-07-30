@@ -619,6 +619,7 @@ ENVIRONMENT:
   CELLS_ASSET_CACHE_BYTES         Asset cache limit (default: 536870912)
   CELLS_VARS_FILE, CELLS_VAR_*    Worker variable overrides
   CELLS_TOKIO_THREADS             Tokio runtime worker threads
+  GOMEMLIMIT                      Litestream Go heap limit (default child: 512MiB)
   RUST_LOG                        Runtime log filter (default: info)
 
 EXPERIMENTAL ENVIRONMENT:

@@ -137,6 +137,7 @@ unreachable peers, authentication failures, and protocol incompatibility.
 | `CELLS_MAX_RESIDENT_CELLS`, `CELLS_RESIDENT_LOW_WATER` | Resident-cell pressure thresholds |
 | `CELLS_MAX_RSS_MB`, `CELLS_MAX_CPU_PERCENT` | Linux process-pressure thresholds |
 | `CELLS_VAR_*`, `CELLS_VARS_FILE` | Worker variable overrides |
+| `GOMEMLIMIT` | Litestream Go heap limit (default child: `512MiB`) |
 | `RUST_LOG` | Runtime log filter |
 
 The help output also names the advanced runtime tuning switches and their
