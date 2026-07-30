@@ -6518,3 +6518,14 @@
   a commit-only relabel reused every BuildKit layer in four seconds, and the
   existing 86 MiB archive loaded on both nodes in parallel. The fleet is
   explicitly development-only because it reuses the prior R2 bucket.
+  remain at zero until the live remote dry run is green.
+- 2026-07-30 (v0.0.1 re-published with minimal assets and commit-message
+  notes) Release assets are now the six binary gzips plus `SHA256SUMS` —
+  no license or doc files, an accepted risk recorded in [[releases]] — and
+  the release body is the release commit's message with wraps unfolded.
+  The cycle ran again end to end: draft built from candidate, checksums
+  and all three cmcp black-box suites passed against the exact
+  aarch64-apple-darwin bytes, published, and public `main` force-set to
+  the same single root commit. Final mapping: public v0.0.1 / `b215a7b6`
+  ← private `2bc2288`. The celld.dev worker was redeployed twice today;
+  the served installer no longer downloads document assets.
