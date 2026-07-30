@@ -2710,12 +2710,28 @@ fn cross_node_proxy_preserves_streaming_response_backpressure() {
         peer_protocol: crate::peer_auth::PROTOCOL_VERSION,
     };
     let mut response = asyncrt::block_on(async {
+        let storage_config = crate::control_plane::ManagedStorageConfig {
+            bucket: "stream-test".to_string(),
+            endpoint: "http://127.0.0.1:1".to_string(),
+            region: "auto".to_string(),
+            access_key_id: "stream-test".to_string(),
+            secret_access_key: "stream-test".to_string(),
+            session_token: None,
+        };
+        let storage = crate::s3(
+            Some(&storage_config.endpoint),
+            &storage_config.region,
+            Some(&storage_config),
+        )
+        .await;
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
             crate::proxy(
                 crate::PeerClient {
                     http: &client,
                     auth: &auth,
+                    storage: &storage,
+                    bucket: &storage_config.bucket,
                 },
                 &owner,
                 crate::DoRequest {
