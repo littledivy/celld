@@ -7,7 +7,8 @@ license = "MIT"
 
 [package.metadata.release]
 litestream-version = "v0.5.15"
-litestream-commit = "4e3f0c0f98a8808788c721b3637b41e7f9ce4a9c"
+litestream-commit = "5a2624418478f358cf85ed7d4606eb55029194ec"
+litestream-upstream-pr = 1328
 
 [features]
 conformance-tests = []
