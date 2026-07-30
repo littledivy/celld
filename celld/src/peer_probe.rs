@@ -102,9 +102,21 @@ pub async fn probe(
         .header("x-cells-probe-challenge", &challenge)
         .send()
         .await
-        .with_context(|| format!("connect directly to node {} at {}", node.node, node.addr))?
-        .error_for_status()
-        .with_context(|| format!("node {} rejected the signed probe", node.node))?;
+        .with_context(|| format!("connect directly to node {} at {}", node.node, node.addr))?;
+    let status = response.status();
+    if !status.is_success() {
+        // Distinguish an authentication rejection from an intermediary
+        // (a proxy 502 is not the node speaking).
+        return Err(if status.as_u16() == 401 || status.as_u16() == 403 {
+            anyhow!("node {} rejected the signed probe (HTTP {status})", node.node)
+        } else {
+            anyhow!(
+                "node {} probe failed with HTTP {status}; an intermediary \
+                 may have answered instead of the node",
+                node.node
+            )
+        });
+    }
     crate::peer_auth::validate_response(response.headers())?;
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.context("read signed peer probe")? {
