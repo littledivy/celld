@@ -6342,3 +6342,30 @@
   greps clean. Remaining review findings (control-plane gating decision,
   README quickstart reshape, JS prelude license attribution) are recorded in
   the session audit and await decisions.
+- 2026-07-30 (The full two-node denominator passed, exposing route-cache
+  latency) The same standalone fleet then ran 2,000 fresh rooms and 4,000
+  clients through both ingress nodes: eight driver shards, a 120-second ramp,
+  300 seconds at 0.25 messages per room-second, 103,207 scheduled events, and
+  93,155 observed durable messages. All 2,000 ledgers verified and every shard
+  exited with zero driver or integrity errors. Placement settled at 1,001 and
+  999 resident cells; each node used about 3.35 GiB RSS and 58–64% CPU during
+  the live sample, with no pressure or shedding.
+
+  Connection latency regressed to 644 ms p50, 1,240 ms p95, 1,996 ms p99, and
+  2,560 ms max. The driver ran on the operator's Mac: its direct Tailscale path
+  to Vultr measured about 80 ms RTT and 164–166 ms HTTP TTFB. That WAN leg is
+  real but does not explain the whole result. Warm same-owner WebSocket opens
+  from inside Vultr measured about 3 ms, while an immediate repeat through the
+  non-owner measured 5–6 ms. The signed cross-node proxy itself is therefore
+  fast.
+
+  The first forwarded open after route expiry measured roughly 190–284 ms
+  inside Vultr. `resolve_owner_cached` currently expires the cell's combined
+  ownership-and-node route with the ten-second node lease, then performs two
+  sequential R2 GETs (`own.json`, followed by the node lease) to recover it.
+  An immediate repeat hit the cache and fell from 284 ms to 5 ms. This makes
+  route discovery—not inter-node transport—the next hill-climb target.
+  Ownership mapping and fleet-node freshness should be cached separately so a
+  lease refresh is amortized per node rather than repeated per cell, while
+  stale-route responses continue to invalidate cached ownership. Do not add a
+  third paid workload VM until this is fixed and the same trace is rerun.
