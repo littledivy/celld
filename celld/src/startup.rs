@@ -2,12 +2,19 @@ use anyhow::{anyhow, Context};
 use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tracing::warn;
 
 const DEFAULT_REGION: &str = "us-east-1";
 const AUTO_LISTEN_START: u16 = 8080;
 const AUTO_LISTEN_END: u16 = 8099;
+/// `TcpListener::bind` inherits socket2's historical backlog of 128. That is
+/// smaller than a routine reconnect cohort at the target fleet density: 1,200
+/// chat clients returning together filled every node's accept queue and
+/// produced connection resets while the runtime itself remained healthy.
+/// Request the common Linux `somaxconn` default; the kernel still applies its
+/// configured ceiling.
+const LISTEN_BACKLOG: u32 = 4_096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CredentialSource {
@@ -389,12 +396,22 @@ pub fn raise_file_limit() {
     }
 }
 
+fn bind_tcp_listener(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = match address {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    socket.listen(LISTEN_BACKLOG)
+}
+
 pub async fn bind_listener(settings: &RuntimeSettings) -> anyhow::Result<BoundListener> {
     let (listener, listen) = match &settings.listen {
         Listen::Explicit(address) => {
             let address = parse_socket_address(address, "--listen")?;
-            let listener = TcpListener::bind(address)
-                .await
+            let listener = bind_tcp_listener(address)
                 .with_context(|| format!("bind --listen {address}"))?;
             let listen = listener.local_addr().context("read bound listen address")?;
             (listener, listen)
@@ -404,7 +421,7 @@ pub async fn bind_listener(settings: &RuntimeSettings) -> anyhow::Result<BoundLi
             let mut bound = None;
             for port in AUTO_LISTEN_START..=AUTO_LISTEN_END {
                 let address = SocketAddr::from(([127, 0, 0, 1], port));
-                match TcpListener::bind(address).await {
+                match bind_tcp_listener(address) {
                     Ok(listener) => {
                         bound = Some((listener, address));
                         break;
@@ -957,5 +974,10 @@ mod tests {
         settings.listen = Listen::Explicit("0.0.0.0:0".to_string());
         let error = super::bind_listener(&settings).await.unwrap_err();
         assert!(error.to_string().contains("--advertise is required"));
+    }
+
+    #[cfg(celld_internal_tests)]
+    mod private {
+        include!(env!("CELLD_CONFORMANCE_STARTUP_TESTS"));
     }
 }

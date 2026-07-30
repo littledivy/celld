@@ -6700,6 +6700,26 @@
   and the independent reaper were deleted. Vultr's authoritative inventories
   were empty afterward; the reaper API key was revoked and its source `/32`
   allowlist entry removed.
+- 2026-07-30 (The 6,000-cell step exposed the TCP accept queue) The recreated
+  six-node fleet held 5,996–6,000 resident cells evenly at about 1,000 per
+  node. Its first five-minute chat run verified all 6,000 durable ledgers and
+  167,890 stored messages. Connection p50/p95/p99/max was
+  571/1,040/2,117/6,753 ms and event lateness p99/max was 10/47 ms. It was
+  nevertheless red: 149 WebSockets reset and 1,444 later sends found no open
+  socket.
+
+  Every reset occurred in one 41 ms interval, 180.483–180.524 seconds after
+  start. The corresponding manifest events were all members of the deliberate
+  1,200-client idle-room reconnect cohort scheduled at 180.100 seconds. Every
+  Vultr kernel logged `Possible SYN flooding on 0.0.0.0:8080` at that exact
+  second. Live inspection found `somaxconn=4096` but celld's listen queue at
+  128, inherited from the convenience listener bind. The runtime now creates
+  its TCP socket explicitly and requests a 4,096-entry backlog, still capped
+  by the host. A private Linux regression queues 256 connections without
+  accepting them, which crosses the old limit. Snapshot:
+  `20260730T223826Z-six-node-6000-red`. The exact synchronized workload is
+  retained for the red/green repetition; jittering normal idle returns remains
+  a separate realism improvement rather than a way to hide this boundary.
 - 2026-07-30 (Public flip verified end to end; v0.0.1 is attested) The
   repository and GHCR package went public (unannounced — discovery starts
   at the announcement). The final cycle published v0.0.1 with exactly
