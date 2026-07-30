@@ -847,6 +847,7 @@ pub async fn capacity_peer(
     c: &Client,
     bucket: &str,
     local_node: &str,
+    below_resident_cells: Option<usize>,
 ) -> anyhow::Result<Option<ResolvedOwner>> {
     let mut best: Option<NodeRec> = None;
     for node in diagnostic_node_ids(c, bucket).await? {
@@ -862,6 +863,8 @@ pub async fn capacity_peer(
             || record.addr.is_empty()
             || record.load.sampled_ms == 0
             || record.load.pressured
+            || below_resident_cells
+                .is_some_and(|local| record.load.resident_cells >= local)
         {
             continue;
         }

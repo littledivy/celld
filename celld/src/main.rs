@@ -1367,6 +1367,14 @@ async fn finish_activation(
 /// peer → that address; otherwise acquire/wake (fresh epoch) + restore + spawn
 /// its isolate locally. Activation runs OUTSIDE the registry lock.
 async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
+    ensure_cell_with_admission(cx, scope, false).await
+}
+
+async fn ensure_cell_with_admission(
+    cx: &Arc<Ctx>,
+    scope: &str,
+    force_admit: bool,
+) -> anyhow::Result<CellRoute> {
     if let Some(route) = cx
         .registry
         .lock()
@@ -1396,15 +1404,28 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
             return remote_route(owner);
         }
     }
-    if cx.pressure.load(Ordering::Acquire)
+    let local_resident_cells = cx.owned_cells.load(Ordering::Relaxed);
+    let hard_capacity = cx.pressure.load(Ordering::Acquire)
         || cx
             .pressure_config
             .resident_high
-            .is_some_and(|high| cx.owned_cells.load(Ordering::Relaxed) >= high)
-    {
-        if let Some(peer) = ownership::capacity_peer(&cx.c, &cx.bucket, &cx.node).await? {
+            .is_some_and(|high| local_resident_cells >= high);
+    let balance_new_cell = cx.pressure_config.resident_low > 0
+        && local_resident_cells >= cx.pressure_config.resident_low;
+    if !force_admit && (hard_capacity || balance_new_cell) {
+        let below_resident_cells = (!hard_capacity).then_some(local_resident_cells);
+        if let Some(peer) = ownership::capacity_peer(
+            &cx.c,
+            &cx.bucket,
+            &cx.node,
+            below_resident_cells,
+        )
+        .await?
+        {
             return remote_route(peer);
         }
+    }
+    if hard_capacity {
         anyhow::bail!(
             "node is at capacity and no healthy fleet peer can admit this unowned cell"
         );
@@ -1611,6 +1632,7 @@ async fn proxy(
         "bodyBase64": base64::engine::general_purpose::STANDARD.encode(request.body),
         "headers": request.headers,
         "requestId": request_id,
+        "admit": owner.epoch == 0,
     }).to_string();
     let path = format!("/__do/{}", request.scope);
     let request_builder = peer.auth.sign(
@@ -1702,12 +1724,14 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
                     js::RpcData::Json(json) => serde_json::json!({
                         "name": name,
                         "method": method,
+                        "admit": owner.epoch == 0,
                         "args": serde_json::from_str::<serde_json::Value>(json)
                             .unwrap_or_else(|_| serde_json::json!([])),
                     }),
                     js::RpcData::V8(bytes) => serde_json::json!({
                         "name": name,
                         "method": method,
+                        "admit": owner.epoch == 0,
                         "sc": base64::engine::general_purpose::STANDARD
                             .encode(bytes),
                     }),
@@ -2420,10 +2444,11 @@ async fn do_handle(
         .get("requestId")
         .and_then(|value| value.as_str())
         .and_then(js::parse_request_id);
+    let force_admit = v.get("admit").and_then(|value| value.as_bool()).unwrap_or(false);
     let headers: Vec<(String, String)> = serde_json::from_value(
         v.get("headers").cloned().unwrap_or_else(|| serde_json::json!([])),
     ).unwrap_or_default();
-    let result = match ensure_cell(&st.cx, &scope).await {
+    let result = match ensure_cell_with_admission(&st.cx, &scope, force_admit).await {
         Ok(CellRoute::Local { tx, _activity }) => {
             run_do_local(
                 &st.cx,
@@ -2497,6 +2522,7 @@ async fn rpc_handle(
     let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
     let name = v.get("name").and_then(|x| x.as_str());
     let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("");
+    let force_admit = v.get("admit").and_then(|value| value.as_bool()).unwrap_or(false);
     // `sc` carries base64 structured-clone bytes; `args` is the legacy JSON
     // flavor. The response mirrors the request: raw clone bytes or JSON text.
     let args = match v.get("sc").and_then(|x| x.as_str()) {
@@ -2509,7 +2535,7 @@ async fn rpc_handle(
                 .to_string(),
         ),
     };
-    let result = match ensure_cell(&st.cx, &scope).await {
+    let result = match ensure_cell_with_admission(&st.cx, &scope, force_admit).await {
         Ok(CellRoute::Local { tx, _activity }) => {
             let (reply, rx) = tokio::sync::oneshot::channel();
             let sent = tx
