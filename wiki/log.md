@@ -6229,3 +6229,23 @@
   returned HTTP 403. GHCR is therefore not yet valid public distribution
   evidence; the lab used the already gated binary pair without weakening the
   candidate boundary.
+- 2026-07-30 (The first failed chat step isolated admission rate) Adding 400
+  fresh rooms over 20 seconds drove 800 clients at 40 connection attempts per
+  second into the single node. All 400 ledgers remained readable, but 163
+  WebSocket opens hit the ten-second timeout, 790 sends found no open socket,
+  and connection p99 reached 9.9 seconds. The bound failure snapshot recorded
+  500 total resident cells, about 1.88 GiB celld RSS, 525 threads, and 3,617
+  file descriptors. The host still had 5 GiB available, no swap use, low disk
+  occupancy, and substantial idle CPU after the run. During the 90-second
+  interval, INFO logging emitted roughly 19,000 replica-sync records and
+  Litestream uploaded roughly 3,600 LTX files.
+
+  The planned 10-node final ramp admits about 16.7 connections per second per
+  node, not 40. After preserving the failed local state and restarting with
+  zero residents, the same 400-room shape was repeated at that normalized
+  per-node rate. It passed: 800 clients, 5,639 scheduled events, zero errors,
+  all 400 ledgers verified, 193 ms connection p50, 842 ms p95, and 977 ms p99.
+  The quiet node retained 400 cells with about 1.55 GiB RSS, 425 threads, and
+  2,895 file descriptors. Admission rate is therefore an explicit experiment
+  dimension; a node-capacity claim must hold the final fleet's per-node ramp
+  constant rather than dividing only the steady resident count.
