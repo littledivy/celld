@@ -133,6 +133,7 @@ boot/list traffic cannot contaminate the cost denominator. Mint credentials for 
 validate that it exists and is empty:
 
 ```sh
+./fleet.sh preregister-check
 ./fleet.sh storage-check --require-empty
 ```
 
@@ -349,7 +350,7 @@ directories and refuses to operate while a service is active:
 ./fleet.sh wait-ready
 ```
 
-After the small run, fill and commit these fields in `.state/preregister.json` before the scale-out
+After the small run, fill and freeze these fields in `.state/preregister.json` before the scale-out
 proof:
 
 - density step and hold duration;

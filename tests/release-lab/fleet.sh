@@ -22,6 +22,7 @@ usage: ./fleet.sh COMMAND [ARGS]
 
 Commands:
   init                         create ignored state/config from the example
+  preregister-check            validate frozen experiment intent against config
   storage-check [--require-empty]
                                validate R2 credentials and capture bucket state
   provider-check               validate provider access, SKU, and SSH key
@@ -154,6 +155,89 @@ load_r2_credentials() {
     echo "R2 credentials are scoped to ${CELLS_BUCKET:-<unset>}, not $LAB_BUCKET" >&2
     return 1
   fi
+}
+
+preregister_check() {
+  local preregistration="$STATE/preregister.json"
+  if [[ ! -f "$preregistration" ]]; then
+    echo "missing $preregistration; run ./fleet.sh init and freeze the experiment" >&2
+    return 1
+  fi
+  if ! jq -e . "$preregistration" >/dev/null; then
+    echo "invalid JSON in $preregistration" >&2
+    return 1
+  fi
+
+  local candidate expected_heap_bytes spare_nodes schema status
+  candidate=$(jq -er '.candidate_commit' "$preregistration")
+  if [[ ! "$candidate" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "preregistered candidate_commit must be a full lowercase Git SHA" >&2
+    return 1
+  fi
+  expected_heap_bytes=$((LAB_HEAP_KB * 1024))
+  spare_nodes=$((LAB_NODE_COUNT - LAB_LOADED_NODE_COUNT))
+  if ! jq -e \
+    --arg provider "$LAB_PROVIDER" \
+    --arg bucket "$LAB_BUCKET" \
+    --arg endpoint "$LAB_ENDPOINT" \
+    --argjson loaded "$LAB_LOADED_NODE_COUNT" \
+    --argjson spare "$spare_nodes" \
+    --argjson heap "$expected_heap_bytes" \
+    '
+      .fleet.provider == $provider and
+      .fleet.loaded_nodes == $loaded and
+      .fleet.spare_nodes == $spare and
+      .storage.bucket == $bucket and
+      .storage.endpoint == $endpoint and
+      (
+        (.runtime.retained_heap_bytes_per_room // (.density.retained_heap_kb_per_cell * 1024))
+        == $heap
+      )
+    ' "$preregistration" >/dev/null; then
+    echo "preregistration does not match configured fleet, storage, or retained heap" >&2
+    return 1
+  fi
+
+  schema=$(jq -er '.schema' "$preregistration")
+  status=$(jq -er '.status' "$preregistration")
+  if ((schema >= 2)) && [[ "$status" == paid-* ]]; then
+    : "${LAB_MAX_RESIDENT_CELLS:?LAB_MAX_RESIDENT_CELLS is required for a paid proof}"
+    : "${LAB_RESIDENT_LOW_WATER:?LAB_RESIDENT_LOW_WATER is required for a paid proof}"
+    if [[ "$LAB_PROVIDER" != digitalocean ]]; then
+      echo "paid proof preregistration requires LAB_PROVIDER=digitalocean" >&2
+      return 1
+    fi
+    if ! jq -e \
+      --arg region "${LAB_DO_REGION:-}" \
+      --arg size "${LAB_DO_SIZE:-}" \
+      --arg image "${LAB_DO_IMAGE:-}" \
+      --argjson workers "$LAB_WORKERS" \
+      --argjson max_resident "$LAB_MAX_RESIDENT_CELLS" \
+      --argjson low_water "$LAB_RESIDENT_LOW_WATER" \
+      '
+        .fleet.region == $region and
+        .fleet.size == $size and
+        .fleet.image == $image and
+        .storage.clean_start_required == true and
+        .runtime.workers_per_node == $workers and
+        .runtime.max_resident_cells_per_node == $max_resident and
+        .runtime.resident_low_water_per_node == $low_water and
+        .workload.room_steps[-1] == 10000 and
+        .healthy_step_gates.driver_errors == 0 and
+        .healthy_step_gates.lost_acknowledged_messages == 0
+      ' "$preregistration" >/dev/null; then
+      echo "paid preregistration does not match configured runtime or 10,000-room proof" >&2
+      return 1
+    fi
+    local inventory="$STATE/artifacts/$candidate/inventory.json"
+    if [[ ! -f "$inventory" ]] ||
+      [[ "$(jq -er '.candidate_commit' "$inventory")" != "$candidate" ]]; then
+      echo "missing exact gated artifact inventory for preregistered candidate $candidate" >&2
+      return 1
+    fi
+  fi
+
+  echo "preregistered candidate=$candidate provider=$LAB_PROVIDER loaded=$LAB_LOADED_NODE_COUNT spare=$spare_nodes bucket=$LAB_BUCKET"
 }
 
 storage_check() {
@@ -423,6 +507,7 @@ init() {
 }
 
 provision() {
+  preregister_check
   if [[ "$LAB_PROVIDER" == digitalocean ]]; then
     storage_check --require-empty
   fi
@@ -1565,6 +1650,7 @@ case "$command" in
   *)
     need_config
     case "$command" in
+      preregister-check) preregister_check "$@" ;;
       provider-check) provider_check "$@" ;;
       storage-check) storage_check "$@" ;;
       provision) provision "$@" ;;

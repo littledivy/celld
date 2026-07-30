@@ -4,10 +4,10 @@
   "candidate_commit": null,
   "litestream": {
     "version": "v0.5.15",
-    "commit": "4e3f0c0f98a8808788c721b3637b41e7f9ce4a9c"
+    "commit": "5a2624418478f358cf85ed7d4606eb55029194ec"
   },
   "fleet": {
-    "provider": "exe.dev",
+    "provider": "exe",
     "loaded_nodes": 4,
     "spare_nodes": 1,
     "cpu_per_node": 1,
