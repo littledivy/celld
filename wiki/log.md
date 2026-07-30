@@ -5791,3 +5791,24 @@
   run. Exact Docker release tests passed 58 tests (1 ignored) plus strict
   release Clippy. The shared 8 GB/two-vCPU, DERP-relayed exe.dev fleet remains
   unsuitable for the final 10,000-cell website-cost proof.
+- 2026-07-30 (The first realistic chat trace removed two false bottlenecks)
+  Ran 100 SQLite-backed rooms, 200 WebSocket clients, five independent
+  ingresses, 50 messages/second, churn, abrupt closes, duplicate IDs, paused
+  readers, idle rooms, and an alarm without a control plane. The first trace
+  exposed per-isolate round-robin Worker queues: a slow remote request could
+  strand later cross-node handshakes for ten seconds while another isolate
+  became free. Candidate `ac58af6` replaced them with one shared oldest-first
+  queue and a fresh connection-only run opened all 200 sockets without error.
+  The complete trace then showed that the driver itself treated a send during
+  an in-progress handshake and an intentional close superseding a handshake as
+  runtime failures. It now waits on that same bounded open promise, preserves
+  the ten-second deadline, classifies intentional supersession, and reports
+  attach latency. The identical full trace passed with 2,562 transported IDs,
+  2,563 durable IDs including the alarm, all 100 ledgers independently
+  verified, and no errors; connect p50/p95/p99/max was
+  158/3,083/3,793/4,496 ms on the shared DERP-relayed fleet. The loop also
+  filled every 10 GB VM disk with superseded candidate images and extracted
+  runtime triples. Removing only rebuildable old candidates recovered
+  3.2–3.7 GB per node; future uploads retain the installed rollback point and
+  incoming candidate, require 1 GiB free before transfer, and leave evidence
+  and preserved cell state untouched.

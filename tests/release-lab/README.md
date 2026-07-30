@@ -127,6 +127,11 @@ once, loads it on all five exe.dev nodes in parallel, and records the image iden
 reproduction passes, run the complete release workflow below and reinstall its celld/Litestream
 pair before collecting release evidence or publishing.
 
+Before each upload, the stopped nodes retain only the currently installed rollback commit and the
+incoming candidate in Docker, `/opt/cells-lab/dev`, and `/opt/cells-lab/source`. The upload fails
+before transfer if that bounded cleanup leaves less than 1 GiB free. Collected evidence and
+preserved cell state are not pruned.
+
 ## Install the exact runtime pair
 
 The private release gate must complete successfully for the current commit. Dispatch it explicitly

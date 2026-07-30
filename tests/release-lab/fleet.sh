@@ -350,6 +350,46 @@ upload_image() {
 
   for node in "${ALL_NODES[@]}"; do
     (
+      # Keep only the installed rollback point and the candidate about to be
+      # loaded. Repeated 545 MB images plus extracted runtime triples filled
+      # the lab's 10 GB root disks before the ninth hill-climb iteration.
+      ssh "${SSH_OPTS[@]}" "$(target "$node")" "bash -s -- '$image'" <<'REMOTE'
+set -euo pipefail
+wanted_image=$1
+wanted_commit=${wanted_image#celld-release-lab:}
+installed_celld=$(readlink -f /usr/local/bin/celld 2>/dev/null || true)
+installed_commit=
+if [[ "$installed_celld" =~ ^/opt/cells-lab/dev/([0-9a-f]{40})/celld$ ]]; then
+  installed_commit=${BASH_REMATCH[1]}
+fi
+while IFS= read -r candidate_image; do
+  [[ -n "$candidate_image" ]] || continue
+  candidate_commit=${candidate_image#celld-release-lab:}
+  if [[ "$candidate_commit" != "$wanted_commit" &&
+        "$candidate_commit" != "$installed_commit" ]]; then
+    sudo docker image rm "$candidate_image" >/dev/null
+  fi
+done < <(sudo docker images --format '{{.Repository}}:{{.Tag}}' |
+  grep '^celld-release-lab:[0-9a-f]\{40\}$' || true)
+for root in /opt/cells-lab/dev /opt/cells-lab/source; do
+  [[ -d "$root" ]] || continue
+  for candidate_dir in "$root"/*; do
+    [[ -d "$candidate_dir" ]] || continue
+    candidate_commit=${candidate_dir##*/}
+    [[ "$candidate_commit" =~ ^[0-9a-f]{40}$ ]] || continue
+    if [[ "$candidate_commit" != "$wanted_commit" &&
+          "$candidate_commit" != "$installed_commit" ]]; then
+      sudo rm -rf -- "$candidate_dir"
+    fi
+  done
+done
+available=$(df --output=avail -B1 / | tail -1 | tr -d ' ')
+if ((available < 1073741824)); then
+  echo "less than 1 GiB free after bounded candidate cleanup" >&2
+  df -h / >&2
+  exit 1
+fi
+REMOTE
       remote_revision=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" \
         "sudo docker image inspect --format '{{ index .Config.Labels \"org.opencontainers.image.revision\" }}' '$image' 2>/dev/null" || true)
       if [[ "$remote_revision" != "$commit" ]]; then

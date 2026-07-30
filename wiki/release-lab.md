@@ -85,6 +85,14 @@ The superseded remote builder had accumulated a 13 GB Cargo target tree:
 That incident is why cache ownership and bounded disk use are part of this
 playbook rather than an implementation detail.
 
+The same failure mode later appeared on the fleet itself. Eight 545 MB
+candidate images plus their extracted runtime triples filled each 10 GB root
+disk before candidate `80b314a` could install. Removing only superseded,
+rebuildable candidates recovered 3.2–3.7 GB per node (100% down to 61–67%).
+`upload-image` now performs that bounded cleanup before transfer, retaining the
+installed rollback point and incoming candidate, and requires at least 1 GiB
+free. It never prunes collected results or preserved cell state.
+
 The 2026-07-30 pressure runs proved why the loop matters:
 
 - A 400-cell sweep starved a 10-second node lease because synchronous
@@ -107,6 +115,19 @@ The 2026-07-30 pressure runs proved why the loop matters:
   300-to-400 expansion completed 100/100 activations and 1,200/1,200
   post-expansion requests with no restart or request error. The fleet converged
   to 76–81 residents per node.
+- The first realistic 100-room/200-client chat run found a second queueing
+  boundary: per-isolate round-robin queues stranded cross-node WebSocket opens
+  behind slow peer requests. Candidate `ac58af6` replaced them with one shared
+  oldest-first queue. A fresh 100-room connection probe then opened all 200
+  sockets with no error. Under the complete write/churn/alarm trace, every
+  connection also opened and all 100 durable ledgers verified; the apparent
+  residual failures were sends scheduled while their handshake was still in
+  progress and an intentional churn-close superseding one pending open.
+  Candidate `c9dcf36` made the driver wait for the existing bounded handshake,
+  classify intentional supersession, and report attach latency. The identical
+  full trace then passed with 2,562 transported message IDs, 2,563 durable IDs
+  including the alarm, no errors, and connect p50/p95/p99/max of
+  158/3,083/3,793/4,496 ms on the shared DERP-relayed fleet.
 
 That is one focused green run, not release evidence. It still exposed bursty
 placement: the fifth node admitted the expansion, reached its high watermark,
@@ -135,7 +156,8 @@ website cost denominator.
   advance, rather than treating HTTP success alone as correctness.
 - Emit one machine-readable run manifest joining Git commit, image digest,
   workload parameters, preregistration, fleet inventory, and evidence paths.
-- Add automatic disk accounting and conservative BuildKit cache pruning.
+- Add local BuildKit disk accounting and conservative cache pruning; remote
+  candidate retention is now bounded.
 - Keep the focused reproduction below five minutes once caches are warm.
 - Repeat the clean 300-to-400 transition from empty local state before
   promotion.
