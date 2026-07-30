@@ -6673,3 +6673,12 @@
   the authoritative Vultr workload and reaper inventories until both are
   empty, fails with the remaining records on timeout, and leaves the local
   caches truthful. Mock-provider coverage requires both empty postconditions.
+- 2026-07-30 (v0.0.1 re-published litestream-free through the merged
+  Release workflow) The single-workflow pipeline ran clean end to end: the
+  candidate-phase container smoke build caught a release-profile-only
+  clippy failure on its first outing (a debug-gated `Path` use), the
+  binaries drafted with exactly four assets, promote verified checksums
+  and the cmcp suites against the exact bytes, and publishing fired the
+  container phase off the release event. Mapping: public v0.0.1 /
+  `3945aa86` <- private `41520fa`. Release assets are now three celld
+  binaries plus SHA256SUMS; litestream is nowhere in the distribution.
