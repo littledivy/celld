@@ -1,4 +1,5 @@
-// node:stream for Cells — readable-stream@4.2.0 (MIT, Node.js contributors),
+// node:stream for celld. Copyright Joyent, Inc., Node.js contributors, and
+// the Deno authors (MIT) — readable-stream@4.2.0 (MIT, Node.js contributors),
 // via the esbuild bundle Deno ships as ext/node/polyfills/_stream.mjs (MIT,
 // the Deno authors). Workerd's node:stream at commit
 // 191a27f941300dd8956f2afeb66c10a651108c0b is the same Readable/Writable/

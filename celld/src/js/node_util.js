@@ -123,7 +123,7 @@
   };
 
 // Copyright (c) 2017-2022 Cloudflare, Inc.
-// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// Licensed under the Apache 2.0 license found in Workerd's LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 //
 // Adapted from Deno and Node.js:
@@ -361,7 +361,7 @@ function parseEnv(content) {
 }
 
 // Copyright (c) 2017-2022 Cloudflare, Inc.
-// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// Licensed under the Apache 2.0 license found in Workerd's LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 //
 // Adapted from Deno and Node.js:
@@ -861,7 +861,7 @@ const internal = {
 const Buffer = globalThis.Buffer;
 
 // Copyright (c) 2017-2022 Cloudflare, Inc.
-// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// Licensed under the Apache 2.0 license found in Workerd's LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 //
 // Adapted from Deno, Node.js and DefinitelyTyped:
@@ -3306,7 +3306,7 @@ function formatJsgResourceType(config, depth, options) {
 }
 
 // Copyright (c) 2017-2022 Cloudflare, Inc.
-// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// Licensed under the Apache 2.0 license found in Workerd's LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 //
 // Adapted from Node.js. Copyright Joyent, Inc. and other Node contributors.
@@ -3826,7 +3826,7 @@ function isDeepStrictEqual(val1, val2) {
 }
 
 // Copyright (c) 2017-2023 Cloudflare, Inc.
-// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// Licensed under the Apache 2.0 license found in Workerd's LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 //
 // Copyright Joyent, Inc. and other Node contributors.
