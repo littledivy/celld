@@ -1,0 +1,182 @@
+name: Build release
+
+# Runs on the release-candidate ref. Builds every native target, attests
+# provenance, and uploads everything to a DRAFT GitHub release. Publishing
+# the draft is a separate, human-approved step after the candidate binaries
+# pass verification; a failed candidate is deleted and main never moves.
+on:
+  push:
+    branches:
+      - candidate
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: 1.97.1
+
+jobs:
+  build-celld:
+    name: Build celld ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-14
+            target: aarch64-apple-darwin
+          - runner: macos-13
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          cargo build --release --locked
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          target/release/celld --version | grep -F "$version"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          # -n omits name and timestamp so the envelope is reproducible
+          # whenever the binary is.
+          gzip -9 -n -c target/release/celld \
+            > "out/celld-${{ matrix.target }}.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: celld-${{ matrix.target }}
+          path: out/celld-${{ matrix.target }}.gz
+          if-no-files-found: error
+
+  build-litestream:
+    name: Build pinned Litestream (all targets)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build from the commit pinned in Cargo.toml
+        run: |
+          set -euo pipefail
+          sha=$(sed -n 's/^litestream-commit = "\(.*\)"$/\1/p' Cargo.toml)
+          version=$(sed -n 's/^litestream-version = "\(.*\)"$/\1/p' Cargo.toml)
+          test -n "$sha" && test -n "$version"
+          git init litestream-src
+          git -C litestream-src remote add origin \
+            https://github.com/benbjohnson/litestream.git
+          git -C litestream-src fetch --depth=1 origin "$sha"
+          git -C litestream-src checkout "$sha"
+          mkdir -p out
+          for pair in \
+            linux/amd64/x86_64-unknown-linux-gnu \
+            linux/arm64/aarch64-unknown-linux-gnu \
+            darwin/arm64/aarch64-apple-darwin \
+            darwin/amd64/x86_64-apple-darwin; do
+            goos=${pair%%/*}
+            rest=${pair#*/}
+            goarch=${rest%%/*}
+            target=${rest#*/}
+            (cd litestream-src && CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath \
+                -ldflags "-X main.Version=$version" \
+                -o "../out/litestream-$target" \
+                ./cmd/litestream)
+            gzip -9 -n -c "out/litestream-$target" \
+              > "out/litestream-$target.gz"
+            rm "out/litestream-$target"
+          done
+          # The native binary is runnable here; spot-check its stamp.
+          gzip -dc out/litestream-x86_64-unknown-linux-gnu.gz > /tmp/ls
+          chmod 755 /tmp/ls
+          test "$(/tmp/ls version)" = "$version"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: litestream
+          path: out/litestream-*.gz
+          if-no-files-found: error
+
+  draft-release:
+    name: Attest and draft the release
+    needs:
+      - build-celld
+      - build-litestream
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Assemble assets and checksums
+        run: |
+          set -euo pipefail
+          cp LICENSE assets/LICENSE
+          cp docs/security.md docs/support.md docs/limitations.md assets/
+          cd assets
+          for target in \
+            x86_64-unknown-linux-gnu \
+            aarch64-unknown-linux-gnu \
+            aarch64-apple-darwin \
+            x86_64-apple-darwin; do
+            test -f "celld-$target.gz"
+            test -f "litestream-$target.gz"
+          done
+          sha256sum ./* | sed 's|\./||' > /tmp/SHA256SUMS
+          mv /tmp/SHA256SUMS SHA256SUMS
+
+      # Attestations require a public repository; until the visibility flip
+      # this step is skipped and drafts carry checksums only.
+      - name: Attest build provenance
+        if: github.event.repository.visibility == 'public'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: assets/*.gz
+
+      - name: Create or refresh the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          tag="v$version"
+          existing=$(gh release view "$tag" --json isDraft \
+            --jq .isDraft 2>/dev/null || echo "absent")
+          if [ "$existing" = "false" ]; then
+            echo "release $tag is already published; bump the version" >&2
+            exit 1
+          fi
+          if [ "$existing" = "true" ]; then
+            gh release delete "$tag" --yes
+          fi
+          notes="Built from $GITHUB_SHA by GitHub Actions. Verify any asset:"
+          notes="$notes \`gh attestation verify <asset> --repo $GITHUB_REPOSITORY\`"
+          gh release create "$tag" \
+            --draft \
+            --target "$GITHUB_SHA" \
+            --title "$tag" \
+            --notes "$notes" \
+            assets/*

@@ -92,6 +92,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
       - name: Log in to GHCR
         env:
@@ -112,6 +114,24 @@ jobs:
             --tag "$IMAGE:latest" \
             "$IMAGE:$GITHUB_SHA-amd64" \
             "$IMAGE:$GITHUB_SHA-arm64"
+
+      - name: Resolve manifest digest
+        id: digest
+        run: |
+          set -euo pipefail
+          digest=$(docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA" \
+            --format '{{json .Manifest.Digest}}' | tr -d '"')
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      # Attestations require a public repository; skipped until the
+      # visibility flip.
+      - name: Attest image provenance
+        if: github.event.repository.visibility == 'public'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/denoland/celld
+          subject-digest: ${{ steps.digest.outputs.digest }}
+          push-to-registry: true
 
       - name: Verify anonymous manifest access
         run: |
