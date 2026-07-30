@@ -2,8 +2,7 @@
 set -eu
 
 install_root="${CELLD_INSTALL_ROOT:-${HOME:-}/.local}"
-release_base="${CELLD_RELEASES_URL:-https://celld.dev/releases}"
-channel="${CELLD_CHANNEL:-stable}"
+release_base="${CELLD_RELEASES_URL:-https://github.com/denoland/celld/releases}"
 
 if [ -z "$install_root" ] || [ "$install_root" = "/.local" ]; then
   echo "celld: set CELLD_INSTALL_ROOT because no home directory was detected" >&2
@@ -32,26 +31,28 @@ esac
 if [ -n "${CELLD_VERSION:-}" ]; then
   release_id="$CELLD_VERSION"
 else
-  case "$channel" in
-    edge|stable) ;;
-    *)
-      echo "celld: CELLD_CHANNEL must be edge or stable" >&2
-      exit 1
-      ;;
-  esac
-  release_id="$(curl --proto '=https' --tlsv1.2 -fsSL "$release_base/channels/$channel")"
+  # GitHub redirects latest/download/<asset> to the newest release's tag.
+  # Resolve the tag once, then fetch every asset from that exact release so
+  # a release published mid-install cannot mix versions.
+  effective="$(curl --proto '=https' --tlsv1.2 -fsSLI -o /dev/null \
+    -w '%{url_effective}' "$release_base/latest/download/SHA256SUMS")"
+  release_id="${effective%/SHA256SUMS}"
+  release_id="${release_id##*/}"
 fi
 
 case "$release_id" in
-  *[!0-9a-f]*)
-    echo "celld: release channel returned an invalid commit SHA" >&2
+  v[0-9]*) ;;
+  *)
+    echo "celld: release version must be a tag such as v0.0.1" >&2
     exit 1
     ;;
 esac
-if [ "${#release_id}" -ne 40 ] && [ "${#release_id}" -ne 64 ]; then
-  echo "celld: release channel returned an invalid commit SHA" >&2
-  exit 1
-fi
+case "$release_id" in
+  *[!0-9A-Za-z.-]*)
+    echo "celld: release version contains invalid characters" >&2
+    exit 1
+    ;;
+esac
 
 bin_dir="$install_root/bin"
 library_root="$install_root/lib/celld"
@@ -62,9 +63,10 @@ temporary_dir="$(mktemp -d "$library_root/.install.XXXXXX")"
 trap '[ -z "$temporary_dir" ] || rm -rf "$temporary_dir"' EXIT HUP INT TERM
 checksums="$temporary_dir/SHA256SUMS"
 
+release_url="$release_base/download/$release_id"
 echo "Downloading celld $release_id for $target"
 curl --proto '=https' --tlsv1.2 -fsSL \
-  "$release_base/$release_id/SHA256SUMS" -o "$checksums"
+  "$release_url/SHA256SUMS" -o "$checksums"
 
 download_and_verify() {
   release_name=$1
@@ -86,7 +88,7 @@ download_and_verify() {
   fi
 
   curl --proto '=https' --tlsv1.2 -fsSL \
-    "$release_base/$release_id/$release_name" -o "$archive"
+    "$release_url/$release_name" -o "$archive"
   if command -v sha256sum >/dev/null 2>&1; then
     actual_sha256="$(sha256sum "$archive" | awk '{print $1}')"
   else
@@ -157,12 +159,10 @@ cat > "$launcher_celld" <<'EOF'
 set -eu
 release_root=$(CDPATH= cd -- "$(dirname "$0")/../lib/celld" && pwd)
 release_id=$(cat "$release_root/current")
+# Release tags (v0.0.1) and legacy hex ids; never a path.
 case "$release_id" in
-  *[!0-9a-f]*) exit 126 ;;
+  ''|.*|*[!0-9A-Za-z.-]*) exit 126 ;;
 esac
-if [ "${#release_id}" -ne 40 ] && [ "${#release_id}" -ne 64 ]; then
-  exit 126
-fi
 selected="$release_root/releases/$release_id"
 if [ -z "${LITESTREAM_BIN+x}" ] && [ -x "$selected/litestream" ]; then
   LITESTREAM_BIN="$selected/litestream"
@@ -175,12 +175,10 @@ cat > "$launcher_litestream" <<'EOF'
 set -eu
 release_root=$(CDPATH= cd -- "$(dirname "$0")/../lib/celld" && pwd)
 release_id=$(cat "$release_root/current")
+# Release tags (v0.0.1) and legacy hex ids; never a path.
 case "$release_id" in
-  *[!0-9a-f]*) exit 126 ;;
+  ''|.*|*[!0-9A-Za-z.-]*) exit 126 ;;
 esac
-if [ "${#release_id}" -ne 40 ] && [ "${#release_id}" -ne 64 ]; then
-  exit 126
-fi
 exec "$release_root/releases/$release_id/litestream" "$@"
 EOF
 chmod 755 "$launcher_celld" "$launcher_litestream"
