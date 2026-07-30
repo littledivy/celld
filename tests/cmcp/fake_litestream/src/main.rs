@@ -30,6 +30,9 @@ fn run() -> Result<(), String> {
 
 fn replicate(config_path: &Path) -> Result<(), String> {
     let config = fs::read_to_string(config_path).map_err(|error| error.to_string())?;
+    if let Some(path) = std::env::var_os("CELLD_FAKE_LITESTREAM_CONFIG_FILE") {
+        fs::write(path, &config).map_err(|error| error.to_string())?;
+    }
     let watch = config_value(&config, "dir")
         .map(PathBuf::from)
         .ok_or_else(|| "replication config has no directory".to_string())?;

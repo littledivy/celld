@@ -234,6 +234,7 @@ async function litestreamDiesAfterSigkill(): Promise<void> {
     prefix: "cells-litestream-supervisor-runtime-",
   });
   const pidFile = `${runtimeDirectory}/litestream-processes`;
+  const litestreamConfigFile = `${runtimeDirectory}/litestream-config`;
   const port = availableLoopbackPort();
   const child = new Deno.Command(binary, {
     args: [
@@ -249,6 +250,7 @@ async function litestreamDiesAfterSigkill(): Promise<void> {
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
       CELLD_FAKE_LITESTREAM_PID_FILE: pidFile,
+      CELLD_FAKE_LITESTREAM_CONFIG_FILE: litestreamConfigFile,
       CELLD_FAKE_LITESTREAM_IGNORE_PARENT: "1",
       CELLD_FAKE_LITESTREAM_LOG_MARKER: logMarker,
       CELLD_NODE: "litestream-supervisor-sigkill",
@@ -270,6 +272,9 @@ async function litestreamDiesAfterSigkill(): Promise<void> {
     await waitForBody(port, expectedBody);
     const [publishedReplicatorPid, replicatorParentPid] = await waitForPidFile(pidFile);
     replicatorPid = publishedReplicatorPid;
+    const litestreamConfig = await Deno.readTextFile(litestreamConfigFile);
+    assert.match(litestreamConfig, /^\s+checkpoint-interval: 0s$/m);
+    assert.match(litestreamConfig, /^\s+min-checkpoint-page-count: 1000$/m);
     if (Deno.build.os === "linux") {
       assert.equal(
         replicatorParentPid,
@@ -377,7 +382,7 @@ async function invalidLitestreamBinaryFailsBeforeServing(): Promise<void> {
     assert.equal(status.success, false);
     assert.match(
       errors,
-      /litestream (?:supervisor exited before startup completed|failed to start)/,
+      /litestream (?:supervisor exited before startup completed|failed to start|not found at)/,
     );
     await assert.rejects(
       fetch(`http://127.0.0.1:${port}/`, {

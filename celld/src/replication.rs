@@ -254,6 +254,10 @@ impl NodeRepl {
         })?;
         let cfg = watch.join("node.litestream.yml");
         let url = storage_url(format!("s3://{bucket}/cells"), endpoint, region);
+        // A time-based checkpoint makes every low-write database periodically
+        // take a writer barrier. At high density those barriers form cohorts
+        // and stall unrelated cells together. Keep checkpoints workload-shaped
+        // and bounded instead: 1,000 pages is about 4 MiB per resident cell.
         std::fs::write(
             &cfg,
             format!(
@@ -268,6 +272,8 @@ dbs:
     pattern: "*.sqlite"
     recursive: true
     watch: true
+    checkpoint-interval: 0s
+    min-checkpoint-page-count: 1000
     replica:
       url: {url}
       sync-interval: 1s
