@@ -6315,3 +6315,30 @@
   by contribution value, largest first (Yusuke Tanaka, then William Perron) —
   recorded as policy in [[releases]]. Repository visibility remains as it was;
   no repo settings were changed.
+- 2026-07-30 (The public snapshot was audited and hardened before launch) A
+  three-way review of the exported tree (visitor surface, Rust, JS prelude)
+  drove immediate fixes: `celld deploy` now honors `CELLD_BUCKET`,
+  `S3_ENDPOINT`, and `AWS_DEFAULT_REGION` like the runtime (previously an
+  operator following the docs deployed to real AWS); the wsecho example now
+  documents the public client WebSocket path rather than the internal
+  peer-auth route; `atob_btoa.js` no longer claims host ops are stripped
+  (they are non-enumerable for the isolate's lifetime). The public
+  `conformance-tests` Cargo feature — unbuildable outside this repo and a
+  standing `--all-features` trap — was replaced with a private
+  `--cfg celld_internal_tests` set by `tests/run.ts` via RUSTFLAGS; the five
+  gated helpers a reviewer called unreferenced were kept because the injected
+  corpus uses all of them. `third-party-notices.md` moved out of the public
+  tree to `ops/` (the obligations attach to binary releases, which still ship
+  it; its Litestream commit now matches the Cargo.toml pin). README naming
+  drift (Cells → celld) was fixed and the subtitle now matches the site. The
+  container publish workflow failed in seconds because registry cache export,
+  provenance, and SBOM need the docker-container buildx driver; a
+  setup-buildx step fixes it. Exported private commit `a753ee8e` as public
+  root `d074feada050ccfa08abcff38fd235567df7db16` (tree `8212a185`) and
+  atomically force-updated `denoland/celld` `main` and `v0.0.1`. Validation:
+  58 standalone tests and strict Clippy on an isolated copy of the exact
+  exported tree, full private suite (conformance corpus under the new cfg,
+  1,000 simulator seeds, all four sabotage teeth), all Deno checks. Leak
+  greps clean. Remaining review findings (control-plane gating decision,
+  README quickstart reshape, JS prelude license attribution) are recorded in
+  the session audit and await decisions.
