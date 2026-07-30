@@ -1,6 +1,7 @@
 interface Options {
   ingresses: string[];
   runPrefix: string;
+  resumeExisting: boolean;
   ownerNodes: number;
   startPerNode: number;
   targetPerNode: number;
@@ -24,7 +25,7 @@ const options = parseOptions(Deno.args);
 let stopping = false;
 Deno.addSignalListener("SIGINT", () => stopping = true);
 
-let activeCells = 0;
+let activeCells = options.resumeExisting ? options.startPerNode * options.ownerNodes : 0;
 let cycle = 0;
 for (
   let perNode = options.startPerNode;
@@ -67,6 +68,10 @@ for (
       return requestCell(ingress, cell, options.heapKb, writeId);
     }, options.concurrency);
     held.push(...sweep);
+    emit({
+      ...sample("hold_sweep", perNode, targetCells, sweep),
+      cycle: currentCycle,
+    });
     if (errorRate(sweep) > options.stopErrorRate) break;
   }
   const heldSample = sample("hold", perNode, targetCells, held);
@@ -206,6 +211,7 @@ function parseOptions(args: string[]): Options {
   const options: Options = {
     ingresses: [],
     runPrefix: "",
+    resumeExisting: false,
     ownerNodes: 0,
     startPerNode: 25,
     targetPerNode: 250,
@@ -230,6 +236,9 @@ function parseOptions(args: string[]): Options {
         break;
       case "--run-prefix":
         options.runPrefix = runPrefix(flag, value());
+        break;
+      case "--resume-existing":
+        options.resumeExisting = true;
         break;
       case "--owner-nodes":
         options.ownerNodes = integer(flag, value(), 1);
@@ -265,7 +274,7 @@ function parseOptions(args: string[]): Options {
       case "-h":
         console.log(
           "usage: deno run --allow-net density-ramp.ts --ingress URL... " +
-            "[--run-prefix SLUG] " +
+            "[--run-prefix SLUG] [--resume-existing] " +
             "[--owner-nodes 4] [--start-per-node 25] " +
             "[--target-per-node 250] [--step-per-node 25] " +
             "[--hold-seconds 60] [--heap-kb 100] " +

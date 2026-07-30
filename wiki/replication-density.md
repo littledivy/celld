@@ -110,7 +110,7 @@ db instance and the old one is dropped.
 
 The feature is upstream-tested (`TestDirectoryMonitor_*`) and the pin is a
 release: v0.5.15 = the proven commit (4e3f0c0), recorded in
-`celld/release/litestream.env` and shipped in our container.
+`celld/Cargo.toml` and shipped in our container.
 History: this began as a depend-on-unreleased-HEAD decision (ry: we bundle
 the binary, so "unreleased" just means pinning a known-good commit); the
 commit was later tagged v0.5.15, retiring the caveat.
@@ -262,4 +262,3 @@ MinIO; hibernated-density remeasure 2026-07-24. Cross-ref
 [[idle-economics]], [[do-cost-crossover]], [[design-principles]] #6,
 [[object-storage-cas]], [[litestream-05]], [[alarms]];
 `celld/src/replication.rs`.
-

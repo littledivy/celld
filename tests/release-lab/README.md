@@ -16,7 +16,7 @@ exposed the substrate boundary.
 - spare VM: `<prefix>-n5`
 - VM tag: `cells-release-lab`
 - candidate: exact successful `release-edge.yml` artifact for the checked-out commit
-- Litestream: version and commit from `celld/release/litestream.env`
+- Litestream: version and commit from `celld/Cargo.toml` package metadata
 
 The default exe.dev Individual Small plan has 2 vCPU and 8 GB RAM shared across all VMs, and exe.dev
 enforces a 2 GB minimum allocation per VM. This harness therefore allocates five 2 GB guests, keeps
@@ -107,6 +107,26 @@ tailnet, then freeze the peer inventory:
 The resulting `.state/overlay.json` contains only node names, MagicDNS names, and Tailscale IPs. It
 contains no key material.
 
+## Fast candidate loop
+
+Use a local Docker build for focused red/green iterations before spending time on the complete
+release gate:
+
+```sh
+./fast-candidate.sh HEAD
+./fleet.sh configure
+./fleet.sh start-loaded
+```
+
+The script archives an exact commit rather than the dirty worktree, uses the public
+`celld/Dockerfile` to build a `linux/amd64` OCI image with pinned Litestream and esbuild, and reuses
+Docker BuildKit caches without creating a host Cargo target directory. It compresses the image
+once, loads it on all five exe.dev nodes in parallel, and records the image identity under ignored
+`.state/dev-artifacts/`. `configure` then runs the image under systemd with host networking and
+`/var/lib/celld` mounted from the VM. The build is explicitly ungated: after the focused
+reproduction passes, run the complete release workflow below and reinstall its celld/Litestream
+pair before collecting release evidence or publishing.
+
 ## Install the exact runtime pair
 
 The private release gate must complete successfully for the current commit. Dispatch it explicitly
@@ -134,12 +154,17 @@ n1 and transfers the density fixture through `git archive` from the exact clean 
 ./fleet.sh configure
 ./fleet.sh deploy
 ./fleet.sh start-loaded
+./fleet.sh wait-ready
 ./fleet.sh diagnose
 ./fleet.sh collect empty-spare
 ```
 
 The spare is configured but stopped. Starting the first four nodes directly from R2 proves the
 standalone path before load is introduced.
+
+`configure` writes both the current `CELLD_*` names and the legacy `CELLS_*` aliases. That keeps the
+exact gated candidate reproducible while the environment-variable rename is in flight; remove the
+aliases only after gating a replacement candidate.
 
 ## Density staircase
 
@@ -182,8 +207,23 @@ Raise the target until the first repeatable boundary appears in memory, CPU, thr
 replication health, latency, or errors. A final sacrificial step may fail. Record both the failed
 step and the last healthy step. Operational capacity is at most 80% of that first repeatable
 boundary. Use a new `--run-prefix` for each independent repetition so the staircase creates a fresh
-cell namespace without deleting prior bucket evidence; omitting it retains the original `c0`,
-`c1`, … names for compatibility.
+cell namespace without deleting prior bucket evidence; omitting it retains the original `c0`, `c1`,
+… names for compatibility.
+
+Pass `--resume-existing` to run the hold phase against the existing namespace starting at
+`--start-per-node`, without reseeding those cells through their original owners. This is useful
+after a stopped boundary or while observing pressure-triggered ownership transfer.
+
+To repeat the empty-disk condition after a sacrificial boundary, stop the fleet and preserve each
+loaded node's local state under a unique label before restarting. This moves rather than deletes the
+old directories and refuses to operate while a service is active:
+
+```sh
+./fleet.sh stop-all
+./fleet.sh fresh-local-state boundary-1
+./fleet.sh start-loaded
+./fleet.sh wait-ready
+```
 
 After the small run, fill and commit these fields in `.state/preregister.json` before the scale-out
 proof:

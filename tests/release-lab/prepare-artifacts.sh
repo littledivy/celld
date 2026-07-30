@@ -61,7 +61,10 @@ for component in celld litestream; do
 done
 
 # shellcheck disable=SC1091
-source celld/release/litestream.env
+LITESTREAM_VERSION=$(sed -n \
+  's/^litestream-version = "\(.*\)"$/\1/p' celld/Cargo.toml)
+LITESTREAM_SHA=$(sed -n \
+  's/^litestream-commit = "\(.*\)"$/\1/p' celld/Cargo.toml)
 jq -n \
   --arg schema "1" \
   --arg commit "$commit" \

@@ -23,7 +23,7 @@ in `denoland/celld`, with leak gates and human-approved force pushes; see
   commit SHA plus a newline and are updated last.
 - Stable promotion reuses the already-tested bytes. It never rebuilds.
 - The release commit pins the exact Litestream version and source SHA in
-  `celld/release/litestream.env`; the release identifier
+  `celld/Cargo.toml` package metadata; the release identifier
   therefore determines both executables.
 - The `celld/` tree remains independently buildable and testable; releases
   add a private compatibility gate rather than a private runtime

@@ -5,7 +5,7 @@ v2. Shipped and relevant: LTX format with compaction (fast PITR + forking),
 wildcard/directory multi-DB replication from one process, read VFS. celld
 pins **v0.5.15** (git 4e3f0c0), bundled and launched under celld's own
 supervisor (`celld/src/replication.rs`,
-`release/litestream.env`). Caveats that matter: the native S3 lease is dead
+the release metadata in `Cargo.toml`). Caveats that matter: the native S3 lease is dead
 code — **not wired into the `replicate` daemon** as of v0.5.15
 (`NewLeaser()` is called only from its own test file, no config key exists;
 measured, `p0/P0C-FENCING.md`), so no design may treat it as a second
@@ -101,4 +101,3 @@ thing is a Go sidecar — no mature embeddable Rust equivalent exists
 mtlynch's hold-off advice re 0.5.0-0.5.2,
 https://mtlynch.io/notes/hold-off-on-litestream-0.5.0/ — are superseded by the
 release history above but consistent with the still-open restore issues.)
-

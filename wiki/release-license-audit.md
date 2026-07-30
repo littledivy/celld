@@ -8,7 +8,7 @@ esbuild is an operator-installed deploy-time dependency and is not in the
 release payload.
 
 This is an engineering inventory, not legal advice. Repeat it whenever
-`celld/Cargo.lock`, `celld/release/litestream.env`, the V8 crate, or the
+`celld/Cargo.lock`, the Litestream pins in `celld/Cargo.toml`, the V8 crate, or the
 release payload changes.
 
 ## celld

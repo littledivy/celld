@@ -134,6 +134,9 @@ historical records, never edited — with their executable harnesses in
 - [first-release-roadmap](first-release-roadmap.md) — what must be true before
   v0.0.1: standalone multi-node correctness, the durable chatroom workload,
   the 10,000-cell cost/failure experiment, and release hygiene.
+- [release-lab](release-lab.md) — the repeatable multi-node hill-climb loop:
+  fast exact-commit candidates, cache boundaries, evidence, and promotion into
+  the full release gate.
 - [adding-nodes](adding-nodes.md) — there is no join; bucket as routing
   table; shedding; the rebalance gap.
 - [regional-pinning](regional-pinning.md) — what a cell is bound to;

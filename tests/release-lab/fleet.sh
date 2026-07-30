@@ -21,6 +21,8 @@ Commands:
   overlay                      print a login URL for each unauthenticated node
   overlay-status               verify all nodes and print their MagicDNS names
   upload [ARTIFACT_DIR]        install the exact gated runtime pair and fixtures
+  upload-celld FILE COMMIT     fast-loop install one ungated celld build
+  upload-image FILE IMAGE SHA  load one ungated OCI image on every node
   configure                    install credentials and systemd units
   deploy                       deploy the density fixture directly to R2
   deploy-density               deploy the density fixture directly to R2
@@ -28,7 +30,9 @@ Commands:
   start-loaded                 start n1..n4; leave the spare stopped
   start-spare                  start n5
   start-all                    start all nodes
+  wait-ready [SECONDS]         wait for fresh load metrics from every loaded node
   stop-all                     stop celld on all nodes
+  fresh-local-state LABEL      preserve and replace stopped loaded-node state
   status                       show service and load state on every node
   diagnose                     enumerate and probe the fleet from n1
   collect [LABEL]              collect a timestamped, non-secret snapshot
@@ -288,6 +292,120 @@ upload() {
        sudo npm install --global --prefix /opt/cells-lab 'esbuild@$LAB_ESBUILD_VERSION' >/dev/null"
 }
 
+upload_celld() {
+  local file=${1:-}
+  local commit=${2:-}
+  local node remote_dir expected actual
+  if [[ ! -f "$file" || ! -x "$file" ]]; then
+    echo "upload-celld requires an executable celld file" >&2
+    exit 2
+  fi
+  if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "upload-celld commit must be a full lowercase Git SHA" >&2
+    exit 2
+  fi
+  file=$(cd "$(dirname "$file")" && pwd)/$(basename "$file")
+  expected=$(shasum -a 256 "$file" | cut -d' ' -f1)
+  stop_all
+  for node in "${ALL_NODES[@]}"; do
+    echo "uploading fast-loop celld to $node"
+    remote_dir="/opt/cells-lab/dev/$commit"
+    scp "${SSH_OPTS[@]}" -q "$file" "$(target "$node"):/tmp/celld-$commit"
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+      "sudo install -d -o root -g root -m 755 '$remote_dir' &&
+       sudo install -o root -g root -m 755 '/tmp/celld-$commit' '$remote_dir/celld' &&
+       rm -f '/tmp/celld-$commit' &&
+       sudo ln -sfn '$remote_dir/celld' /usr/local/bin/celld"
+    actual=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+      "sha256sum '$remote_dir/celld' | cut -d' ' -f1")
+    if [[ "$actual" != "$expected" ]]; then
+      echo "$node celld checksum mismatch" >&2
+      exit 1
+    fi
+  done
+  echo "installed ungated celld $commit ($expected); run the full release gate before publication"
+}
+
+upload_image() {
+  local file=${1:-}
+  local image=${2:-}
+  local commit=${3:-}
+  local expected node pid failed=0
+  local -a pids=()
+  if [[ ! -f "$file" ]]; then
+    echo "upload-image requires a zstd-compressed Docker archive" >&2
+    exit 2
+  fi
+  if [[ ! "$image" =~ ^celld-release-lab:[0-9a-f]{40}$ ]]; then
+    echo "upload-image image must be celld-release-lab:<full Git SHA>" >&2
+    exit 2
+  fi
+  if [[ ! "$commit" =~ ^[0-9a-f]{40}$ || "$image" != "celld-release-lab:$commit" ]]; then
+    echo "upload-image commit must match the image tag" >&2
+    exit 2
+  fi
+  file=$(cd "$(dirname "$file")" && pwd)/$(basename "$file")
+  expected=$(shasum -a 256 "$file" | cut -d' ' -f1)
+  stop_all
+
+  for node in "${ALL_NODES[@]}"; do
+    (
+      remote_revision=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+        "sudo docker image inspect --format '{{ index .Config.Labels \"org.opencontainers.image.revision\" }}' '$image' 2>/dev/null" || true)
+      if [[ "$remote_revision" != "$commit" ]]; then
+        echo "uploading $image to $node"
+        scp "${SSH_OPTS[@]}" -q "$file" "$(target "$node"):/tmp/celld-image-$commit.tar.zst"
+      else
+        echo "reusing $image on $node"
+      fi
+      ssh "${SSH_OPTS[@]}" "$(target "$node")" "bash -s -- '$image' '$commit' '$expected'" <<'REMOTE'
+set -euo pipefail
+image=$1
+commit=$2
+expected=$3
+archive="/tmp/celld-image-$commit.tar.zst"
+revision=$(sudo docker image inspect \
+  --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' \
+  "$image" 2>/dev/null || true)
+if [[ "$revision" != "$commit" ]]; then
+  actual=$(sha256sum "$archive" | cut -d' ' -f1)
+  test "$actual" = "$expected"
+  zstd -dc "$archive" | sudo docker image load >/dev/null
+  rm -f "$archive"
+fi
+revision=$(sudo docker image inspect \
+  --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' \
+  "$image")
+test "$revision" = "$commit"
+container=$(sudo docker create "$image")
+trap 'sudo docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+sudo rm -f "/tmp/celld-$commit" "/tmp/litestream-$commit"
+sudo docker cp "$container:/usr/local/bin/celld" "/tmp/celld-$commit"
+sudo docker cp "$container:/usr/local/bin/litestream" "/tmp/litestream-$commit"
+remote_dir="/opt/cells-lab/dev/$commit"
+sudo install -d -o root -g root -m 755 "$remote_dir"
+sudo install -o root -g root -m 755 "/tmp/celld-$commit" "$remote_dir/celld"
+sudo install -o root -g root -m 755 "/tmp/litestream-$commit" "$remote_dir/litestream"
+sudo ln -sfn "$remote_dir/celld" /usr/local/bin/celld
+sudo ln -sfn "$remote_dir/litestream" /usr/local/bin/litestream
+sudo rm -f "/tmp/celld-$commit" "/tmp/litestream-$commit"
+REMOTE
+    ) &
+    pids+=("$!")
+  done
+  for pid in "${pids[@]}"; do
+    if ! wait "$pid"; then
+      failed=1
+    fi
+  done
+  if ((failed)); then
+    echo "one or more image uploads failed" >&2
+    exit 1
+  fi
+  printf 'LAB_RUNTIME_IMAGE=%q\n' "$image" >"$STATE/runtime-image.env"
+  echo "installed ungated image $image ($expected); run configure before starting"
+}
+
 install_egress_deny() {
   local node=$1
   ssh "${SSH_OPTS[@]}" "$(target "$node")" 'bash -s' <<'REMOTE'
@@ -318,28 +436,58 @@ configure() {
     echo "missing overlay inventory; run ./fleet.sh overlay-status" >&2
     exit 1
   fi
-  local node dns pressure
+  local runtime_image=
+  if [[ -f "$STATE/runtime-image.env" ]]; then
+    # shellcheck disable=SC1090
+    source "$STATE/runtime-image.env"
+    runtime_image=${LAB_RUNTIME_IMAGE:-}
+  fi
+  local node dns pressure exec_start exec_start_pre exec_stop service_user container_uid container_gid
   for node in "${ALL_NODES[@]}"; do
     dns=$(jq -er --arg node "$node" '.[] | select(.node == $node) | .dns' \
       "$STATE/overlay.json")
     echo "configuring $node ($dns)"
     {
-      grep -E '^(AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AWS_REGION|AWS_EC2_METADATA_DISABLED)=' \
-        "$CREDENTIALS"
+      (
+        set -a
+        # shellcheck disable=SC1090
+        source "$CREDENTIALS"
+        set +a
+        for credential_name in \
+          AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION AWS_EC2_METADATA_DISABLED; do
+          credential_value=${!credential_name:-}
+          if [[ "$credential_value" == *$'\n'* ]]; then
+            echo "$credential_name must not contain a newline" >&2
+            exit 1
+          fi
+          if [[ -n "$credential_value" ]]; then
+            printf '%s=%s\n' "$credential_name" "$credential_value"
+          fi
+        done
+      )
       printf '%s\n' \
         "CELLD_CLOUD=off" \
+        "CELLD_NODE=$node" \
         "CELLS_NODE=$node" \
+        "CELLD_WATCH=/var/lib/celld" \
         "CELLS_WATCH=/var/lib/celld" \
+        "CELLD_TTL_MS=$LAB_TTL_MS" \
         "CELLS_TTL_MS=$LAB_TTL_MS" \
+        "CELLD_IDLE_EVICT_S=$LAB_IDLE_EVICT_S" \
         "CELLS_IDLE_EVICT_S=$LAB_IDLE_EVICT_S" \
+        "CELLD_WORKERS=$LAB_WORKERS" \
         "CELLS_WORKERS=$LAB_WORKERS" \
         "RUST_LOG=info" \
         "LITESTREAM_BIN=/usr/local/bin/litestream"
       if [[ -n "${LAB_MAX_RESIDENT_CELLS:-}" ]]; then
-        printf 'CELLS_MAX_RESIDENT_CELLS=%s\n' "$LAB_MAX_RESIDENT_CELLS"
+        printf '%s\n' \
+          "CELLD_MAX_RESIDENT_CELLS=$LAB_MAX_RESIDENT_CELLS" \
+          "CELLS_MAX_RESIDENT_CELLS=$LAB_MAX_RESIDENT_CELLS"
       fi
       if [[ -n "${LAB_RESIDENT_LOW_WATER:-}" ]]; then
-        printf 'CELLS_RESIDENT_LOW_WATER=%s\n' "$LAB_RESIDENT_LOW_WATER"
+        printf '%s\n' \
+          "CELLD_RESIDENT_LOW_WATER=$LAB_RESIDENT_LOW_WATER" \
+          "CELLS_RESIDENT_LOW_WATER=$LAB_RESIDENT_LOW_WATER"
       fi
     } | ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       'sudo install -o celld -g celld -m 600 /dev/stdin /etc/cells-release-lab.env'
@@ -348,19 +496,35 @@ configure() {
     if [[ -n "${LAB_MAX_RESIDENT_CELLS:-}" ]]; then
       pressure=" high=$LAB_MAX_RESIDENT_CELLS low=${LAB_RESIDENT_LOW_WATER:-auto}"
     fi
+    if [[ -n "$runtime_image" ]]; then
+      container_uid=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" 'id -u celld')
+      container_gid=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" 'id -g celld')
+      service_user=root
+      exec_start_pre="ExecStartPre=-/usr/bin/docker rm -f celld"
+      exec_start="ExecStart=/usr/bin/docker run --rm --name celld --network host --user $container_uid:$container_gid --env-file /etc/cells-release-lab.env --volume /var/lib/celld:/var/lib/celld $runtime_image --bucket s3://$LAB_BUCKET --endpoint $LAB_ENDPOINT --region $LAB_R2_REGION --listen 0.0.0.0:$LAB_PORT --advertise $dns:$LAB_PORT"
+      exec_stop="ExecStop=-/usr/bin/docker stop --time 30 celld"
+    else
+      service_user=celld
+      exec_start_pre=
+      exec_start="ExecStart=/usr/local/bin/celld --bucket s3://$LAB_BUCKET --endpoint $LAB_ENDPOINT --region $LAB_R2_REGION --listen 0.0.0.0:$LAB_PORT --advertise $dns:$LAB_PORT"
+      exec_stop=
+    fi
+
     ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       "sudo tee /etc/systemd/system/celld.service >/dev/null" <<UNIT
 [Unit]
 Description=Cells standalone release lab
-After=network-online.target tailscaled.service
-Wants=network-online.target tailscaled.service
+After=network-online.target tailscaled.service docker.service
+Wants=network-online.target tailscaled.service docker.service
 
 [Service]
 Type=simple
-User=celld
+User=$service_user
 Group=celld
 EnvironmentFile=/etc/cells-release-lab.env
-ExecStart=/usr/local/bin/celld --bucket s3://$LAB_BUCKET --endpoint $LAB_ENDPOINT --region $LAB_R2_REGION --listen 0.0.0.0:$LAB_PORT --advertise $dns:$LAB_PORT
+$exec_start_pre
+$exec_start
+$exec_stop
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=30
@@ -388,6 +552,7 @@ deploy_fixture() {
   commit=$(cd "$REPO" && git rev-parse HEAD)
   run_as_celld "$node" \
     env "PATH=/opt/cells-lab/bin:/usr/local/bin:/usr/bin:/bin" \
+    "CELLD_ESBUILD=/opt/cells-lab/bin/esbuild" \
     "CELLS_ESBUILD=/opt/cells-lab/bin/esbuild" \
     /usr/local/bin/celld deploy \
     "/opt/cells-lab/source/$commit/$fixture" \
@@ -404,11 +569,69 @@ start_nodes() {
   done
 }
 
+wait_ready() {
+  local timeout=${1:-120}
+  local deadline output peer_count diagnose_ok
+  if [[ ! "$timeout" =~ ^[1-9][0-9]*$ ]]; then
+    echo "wait-ready timeout must be a positive integer" >&2
+    exit 2
+  fi
+  deadline=$((SECONDS + timeout))
+  while ((SECONDS < deadline)); do
+    diagnose_ok=0
+    if output=$(diagnose "${LOADED_NODES[@]}" 2>&1); then
+      diagnose_ok=1
+    fi
+    peer_count=$(grep -c '^ok peer ' <<<"$output" || true)
+    if [[ "$diagnose_ok" -eq 1 ]] &&
+       [[ "$peer_count" -eq "${#LOADED_NODES[@]}" ]] &&
+       ! grep -Eq 'load_age_ms=unknown|rss_bytes=0' <<<"$output"; then
+      printf '%s\n' "$output"
+      return
+    fi
+    sleep 2
+  done
+  printf '%s\n' "$output" >&2
+  echo "loaded nodes did not publish fresh process metrics within ${timeout}s" >&2
+  exit 1
+}
+
 stop_all() {
   local node
   for node in "${ALL_NODES[@]}"; do
     echo "stopping $node"
     ssh "${SSH_OPTS[@]}" "$(target "$node")" 'sudo systemctl stop celld' || true
+  done
+}
+
+fresh_local_state() {
+  local label=${1:-}
+  local node backup active
+  if [[ ! "$label" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]]; then
+    echo "fresh-local-state label must be a lowercase alphanumeric slug" >&2
+    exit 2
+  fi
+  backup="/var/lib/celld-preserved-$label"
+  for node in "${LOADED_NODES[@]}"; do
+    active=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+      'systemctl is-active celld 2>/dev/null || true')
+    if [[ "$active" != inactive && "$active" != failed ]]; then
+      echo "refusing to replace local state while $node is $active" >&2
+      exit 1
+    fi
+    if ssh "${SSH_OPTS[@]}" "$(target "$node")" "test -e '$backup'"; then
+      echo "refusing to overwrite $node:$backup" >&2
+      exit 1
+    fi
+  done
+  for node in "${LOADED_NODES[@]}"; do
+    echo "preserving $node:/var/lib/celld as $backup"
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" "
+      set -e
+      sudo mv /var/lib/celld '$backup'
+      sudo install -d -o celld -g celld -m 750 /var/lib/celld
+      sudo du -sh '$backup'
+    "
   done
 }
 
@@ -428,12 +651,18 @@ status() {
 }
 
 diagnose() {
+  local peer_args=()
+  local peer
+  for peer in "$@"; do
+    peer_args+=(--peer "$peer")
+  done
   run_as_celld "${LOADED_NODES[0]}" \
     /usr/local/bin/celld diagnose \
     --listen 127.0.0.1:0 \
     --bucket "s3://$LAB_BUCKET" \
     --endpoint "$LAB_ENDPOINT" \
-    --region "$LAB_R2_REGION"
+    --region "$LAB_R2_REGION" \
+    "${peer_args[@]}"
 }
 
 collect() {
@@ -465,11 +694,10 @@ if [[ -n "$pid" && "$pid" != 0 && -r "/proc/$pid/status" ]]; then
   threads=$(awk '/^Threads:/{print $2}' "/proc/$pid/status")
   fds=$(sudo find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
 fi
-release_dir="/opt/cells-lab/releases/$candidate_commit"
-celld_sha256=$(sha256sum "$release_dir/celld" 2>/dev/null | awk '{print $1}')
-litestream_sha256=$(sha256sum "$release_dir/litestream" 2>/dev/null | awk '{print $1}')
 installed_celld=$(readlink -f /usr/local/bin/celld 2>/dev/null || true)
 installed_litestream=$(readlink -f /usr/local/bin/litestream 2>/dev/null || true)
+celld_sha256=$(sha256sum "$installed_celld" 2>/dev/null | awk '{print $1}')
+litestream_sha256=$(sha256sum "$installed_litestream" 2>/dev/null | awk '{print $1}')
 systemd_state=$(systemctl show celld \
   -p NRestarts -p ExecMainCode -p ExecMainStatus -p Result \
   -p ActiveEnterTimestamp -p InactiveEnterTimestamp 2>/dev/null || true)
@@ -576,6 +804,8 @@ case "$command" in
       overlay) overlay "$@" ;;
       overlay-status) overlay_status "$@" ;;
       upload) upload "$@" ;;
+      upload-celld) upload_celld "$@" ;;
+      upload-image) upload_image "$@" ;;
       configure) configure "$@" ;;
       deploy) deploy_fixture tests/p0/perf/density ;;
       deploy-density) deploy_fixture tests/p0/perf/density ;;
@@ -583,7 +813,9 @@ case "$command" in
       start-loaded) start_nodes "${LOADED_NODES[@]}" ;;
       start-spare) start_nodes "$SPARE_NODE" ;;
       start-all) start_nodes "${ALL_NODES[@]}" ;;
+      wait-ready) wait_ready "$@" ;;
       stop-all) stop_all ;;
+      fresh-local-state) fresh_local_state "$@" ;;
       status) status ;;
       diagnose) diagnose ;;
       collect) collect "$@" ;;

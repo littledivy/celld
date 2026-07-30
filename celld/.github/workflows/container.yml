@@ -1,0 +1,87 @@
+name: Publish container
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/denoland/celld
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            platform: linux/amd64
+            suffix: amd64
+          - runner: ubuntu-22.04-arm
+            platform: linux/arm64
+            suffix: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Validate release tag
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          test "$GITHUB_REF_NAME" = "v$version"
+
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" |
+            docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build and push architecture image
+        run: |
+          set -euo pipefail
+          tag="$IMAGE:$GITHUB_SHA-${{ matrix.suffix }}"
+          cache="$IMAGE:buildcache-${{ matrix.suffix }}"
+          docker buildx build \
+            --platform "${{ matrix.platform }}" \
+            --build-arg "CELLD_COMMIT=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \
+            --cache-from "type=registry,ref=$cache" \
+            --cache-to "type=registry,ref=$cache,mode=max" \
+            --tag "$tag" \
+            --push \
+            .
+
+  publish:
+    name: Publish multi-architecture tag
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" |
+            docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Publish immutable and release tags
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
+          docker buildx imagetools create \
+            --tag "$IMAGE:$GITHUB_SHA" \
+            --tag "$IMAGE:$GITHUB_REF_NAME" \
+            --tag "$IMAGE:$version" \
+            --tag "$IMAGE:latest" \
+            "$IMAGE:$GITHUB_SHA-amd64" \
+            "$IMAGE:$GITHUB_SHA-arm64"

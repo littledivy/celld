@@ -34,6 +34,11 @@ bitrot and avoids publishing the private testing and research layout.
   (root AGENTS.md carries the monorepo contract). The public tree must remain
   independently buildable and testable; it may expose a narrow injection point
   for private tests, but must not copy the private corpus back in.
+- **Keep the public root insanely simple:** do not increase the number of
+  top-level items in `celld/` lightly. Every root entry must be necessary to
+  understand, build, use, or legally distribute celld; fold small release
+  metadata into an existing source of truth and place supporting machinery
+  outside the exported tree whenever possible.
 - **Protect established fast paths:** exceptional semantics pay their own
   costs. Buffered responses and unsignaled requests must not acquire
   streaming/cancellation-only allocations, channels, tasks, registries, or
