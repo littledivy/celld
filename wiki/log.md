@@ -6161,10 +6161,12 @@
   three-hour Unix expiry). The initial GitHub-hosted reaper design could not
   provide fixed API egress, and putting the account-wide credential on an
   existing operator VM was rejected. The replacement is a dedicated
-  1-vCPU/1-GB Vultr reaper outside the workload denominator. It stores the
-  token root-only, checks every five minutes, holds a four-hour lease, and
-  deletes itself last. A mock API regression proves deletion ordering and
-  proves that unexpired, mislabeled, or extra-tagged instances are not touched.
+  1-vCPU/1-GB Vultr reaper outside the workload denominator. The operator token
+  stays local; provisioning creates a separate seven-day token stored root-only
+  on the reaper. It checks every five minutes, holds a four-hour lease, deletes
+  itself last, and then revokes its token. A mock API regression proves
+  deletion and revocation ordering and proves that unexpired, mislabeled, or
+  extra-tagged instances are not touched.
   Normal session completion still explicitly destroys the workload fleet and
   then the reaper; the timer is the crash or disconnect fallback. Paid
   provisioning remains disabled until the remote dry run is green and the

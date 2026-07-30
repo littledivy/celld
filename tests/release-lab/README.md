@@ -136,9 +136,11 @@ VULTR_API_KEY='a token able to read account metadata and manage instances'
 Vultr bills stopped instances until they are destroyed. The normal end-of-session action is
 therefore `./fleet.sh destroy --confirm "$LAB_PREFIX"`, not a power-off. The crash/disconnect
 fallback is a dedicated 1-vCPU/1-GB Vultr reaper outside the workload and website-cost denominator.
-It stores the Vultr credential root-only and checks every five minutes. It deletes only expired
-instances with an exact four-tag lease: the release-lab owner, run prefix, auto-reaper marker, and
-Unix expiry. Its own lease is one hour longer than the fleet lease, and it deletes itself last.
+It creates a separate seven-day Vultr token, stores it root-only, and checks every five minutes; the
+operator token is never copied to a VM. It deletes only expired instances with an exact four-tag
+lease: the release-lab owner, run prefix, auto-reaper marker, and Unix expiry. Its own lease is one
+hour longer than the fleet lease. It deletes itself last and then revokes its token; normal teardown
+also revokes the token.
 
 ```sh
 ./fleet.sh provision-reaper

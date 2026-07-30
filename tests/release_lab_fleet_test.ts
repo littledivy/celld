@@ -155,6 +155,7 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
     new URL("./release-lab/reap-vultr.sh", import.meta.url),
   );
   const deleted: string[] = [];
+  const revokedKeys: string[] = [];
   const created: Record<string, unknown>[] = [];
   let instances: Record<string, unknown>[] = [];
   const server = Deno.serve(
@@ -164,6 +165,10 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
       const json = (value: unknown) => Response.json(value);
       if (request.method === "DELETE" && url.pathname.startsWith("/v2/instances/")) {
         deleted.push(url.pathname.split("/").at(-1)!);
+        return new Response(null, { status: 204 });
+      }
+      if (request.method === "DELETE" && url.pathname.startsWith("/v2/apikeys/")) {
+        revokedKeys.push(url.pathname.split("/").at(-1)!);
         return new Response(null, { status: 204 });
       }
       if (request.method === "POST" && url.pathname === "/v2/instances") {
@@ -403,6 +408,7 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
       VULTR_API_KEY: "test-token",
       LAB_REAPER_NOW: String(now),
       LAB_REAPER_INSTANCE_ID: "sentinel",
+      LAB_REAPER_API_KEY_ID: "reaper-key",
     };
     const dryRun = await run(reaper, ["--dry-run"], reaperEnv);
     assert.equal(dryRun.code, 0, new TextDecoder().decode(dryRun.stderr));
@@ -419,6 +425,7 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
       new TextDecoder().decode(confirmed.stderr),
     );
     assert.deepEqual(deleted, ["expired", "sentinel"]);
+    assert.deepEqual(revokedKeys, ["reaper-key"]);
   } finally {
     await server.shutdown();
     await Deno.remove(state, { recursive: true });

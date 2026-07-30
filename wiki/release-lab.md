@@ -289,11 +289,13 @@ These are lab observations, not yet the website cost denominator.
 - A stopped Vultr instance remains billable, so end-of-session cleanup means
   destruction. Every paid instance has an exact four-tag, three-hour lease. A
   dedicated 1-vCPU/1-GB Vultr reaper sits outside the workload and cost-model
-  denominator, stores the account credential root-only, and checks every five
-  minutes. It deletes only expired instances whose ownership, run-prefix,
-  reaper, and expiry tags all agree with the instance label. Its own lease is
-  four hours, and deletion ordering keeps it alive until expired workload VMs
-  are gone. Normal cleanup still uses the stricter interactive
+  denominator, uses a separate seven-day token stored root-only, and checks
+  every five minutes; the operator token never leaves the operator machine. It
+  deletes only expired instances whose ownership, run-prefix, reaper, and
+  expiry tags all agree with the instance label. Its own lease is four hours,
+  and deletion ordering keeps it alive until expired workload VMs are gone,
+  then revokes the token after scheduling its own deletion. Normal cleanup
+  still uses the stricter interactive
   `destroy --confirm PREFIX` path and deletes the reaper last. Provisioning
   fails closed until the remote dry run succeeds and the reaper is explicitly
   armed locally. The remaining manual prerequisite is temporary object

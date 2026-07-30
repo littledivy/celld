@@ -777,6 +777,40 @@ provider_check() {
   esac
 }
 
+future_utc() {
+  if date -u -v+"$1"d +%Y-%m-%dT%H:%M:%SZ 2>/dev/null; then
+    return
+  fi
+  date -u -d "+$1 days" +%Y-%m-%dT%H:%M:%SZ
+}
+
+create_reaper_api_key() {
+  load_vultr_credentials
+  local keys response expires_at count
+  keys=$(vultr_api GET "/apikeys")
+  count=$(jq -er --arg name "$LAB_VULTR_REAPER_PREFIX" \
+    '[.api_keys[] | select(.name == $name)] | length' <<<"$keys")
+  if ((count > 0)); then
+    echo "refusing collision with an existing API key named $LAB_VULTR_REAPER_PREFIX" >&2
+    return 1
+  fi
+  expires_at=$(future_utc 7)
+  response=$(vultr_api POST /apikeys "$(jq -cn \
+    --arg name "$LAB_VULTR_REAPER_PREFIX" \
+    --arg expires_at "$expires_at" \
+    '{name:$name,expire:true,date_expire:$expires_at}')")
+  REAPER_API_KEY_ID=$(jq -er '.api_key.id' <<<"$response")
+  REAPER_API_TOKEN=$(jq -er \
+    '.api_key.api_key // .api_key.key // .api_key.token' <<<"$response")
+  jq -n \
+    --arg id "$REAPER_API_KEY_ID" \
+    --arg name "$LAB_VULTR_REAPER_PREFIX" \
+    --arg expires_at "$expires_at" \
+    '{id:$id,name:$name,expires_at:$expires_at}' \
+    >"$STATE/reaper-api-key.json"
+  chmod 600 "$STATE/reaper-api-key.json"
+}
+
 refresh_reaper_inventory() {
   if [[ "$LAB_PROVIDER" != vultr ]]; then
     echo "the dedicated reaper is only supported for Vultr" >&2
@@ -979,11 +1013,17 @@ provision_reaper() {
   done
 
   scp "${SSH_OPTS[@]}" -q "$ROOT/reap-vultr.sh" "$target:/tmp/reap-vultr.sh"
-  {
-    printf 'VULTR_API_KEY=%q\n' "$VULTR_API_KEY"
-    printf 'LAB_REAPER_INSTANCE_ID=%q\n' "$vm_id"
-  } | ssh "${SSH_OPTS[@]}" "$target" \
-    'sudo install -o root -g root -m 600 /dev/stdin /etc/cells-release-lab-reaper.env'
+  if [[ ! -f "$STATE/reaper-api-key.json" ]] ||
+    ! ssh "${SSH_OPTS[@]}" "$target" \
+      'sudo test -f /etc/cells-release-lab-reaper.env'; then
+    create_reaper_api_key
+    {
+      printf 'VULTR_API_KEY=%q\n' "$REAPER_API_TOKEN"
+      printf 'LAB_REAPER_INSTANCE_ID=%q\n' "$vm_id"
+      printf 'LAB_REAPER_API_KEY_ID=%q\n' "$REAPER_API_KEY_ID"
+    } | ssh "${SSH_OPTS[@]}" "$target" \
+      'sudo install -o root -g root -m 600 /dev/stdin /etc/cells-release-lab-reaper.env'
+  fi
   ssh "${SSH_OPTS[@]}" "$target" 'bash -s' <<'REMOTE'
 set -euo pipefail
 sudo apt-get update -qq
@@ -1018,6 +1058,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now cells-release-lab-reaper.timer
 REMOTE
   reaper_status
+  unset REAPER_API_TOKEN 2>/dev/null || true
   jq -n \
     --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --argjson plan "$plan" \
@@ -2305,6 +2346,14 @@ destroy_reaper() {
   fi
   vultr_api DELETE "/instances/$(jq -er '.vm_id' <<<"$record")"
   echo "deleted $LAB_VULTR_REAPER_NAME"
+  if [[ -f "$STATE/reaper-api-key.json" ]]; then
+    local api_key_id
+    api_key_id=$(jq -er '.id' "$STATE/reaper-api-key.json")
+    if vultr_api GET "/apikeys/$api_key_id" >/dev/null 2>&1; then
+      vultr_api DELETE "/apikeys/$api_key_id"
+      echo "revoked dedicated reaper API key id=$api_key_id"
+    fi
+  fi
 }
 
 destroy() {

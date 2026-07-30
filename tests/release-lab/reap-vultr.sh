@@ -92,6 +92,11 @@ while IFS= read -r candidate; do
   if ((confirm)); then
     vultr_api DELETE "/instances/$id" >/dev/null
     echo "deleted expired instance label=$label id=$id expires_at=$expires_at"
+    if [[ "$id" == "${LAB_REAPER_INSTANCE_ID:-}" &&
+          -n "${LAB_REAPER_API_KEY_ID:-}" ]]; then
+      vultr_api DELETE "/apikeys/$LAB_REAPER_API_KEY_ID" >/dev/null
+      echo "revoked dedicated reaper API key id=$LAB_REAPER_API_KEY_ID"
+    fi
   else
     echo "would delete expired instance label=$label id=$id expires_at=$expires_at"
   fi
