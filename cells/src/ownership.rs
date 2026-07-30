@@ -59,6 +59,16 @@ pub struct NodeLoad {
     pub shed_cells: u64,
 }
 
+pub struct NodeLoadSample {
+    pub resident_cells: usize,
+    pub host_websockets: usize,
+    pub rss_bytes: u64,
+    pub cpu_percent_x100: u64,
+    pub open_fds: u64,
+    pub fd_limit: u64,
+    pub pressured: bool,
+}
+
 #[derive(Default)]
 pub struct NodeLoadState {
     sampled_ms: AtomicU64,
@@ -73,27 +83,18 @@ pub struct NodeLoadState {
 }
 
 impl NodeLoadState {
-    pub fn update(
-        &self,
-        resident_cells: usize,
-        host_websockets: usize,
-        rss_bytes: u64,
-        cpu_percent_x100: u64,
-        open_fds: u64,
-        fd_limit: u64,
-        pressured: bool,
-    ) {
+    pub fn update(&self, sample: NodeLoadSample) {
         self.sampled_ms.store(now_ms(), Ordering::Relaxed);
         self.resident_cells
-            .store(resident_cells, Ordering::Relaxed);
+            .store(sample.resident_cells, Ordering::Relaxed);
         self.host_websockets
-            .store(host_websockets, Ordering::Relaxed);
-        self.rss_bytes.store(rss_bytes, Ordering::Relaxed);
+            .store(sample.host_websockets, Ordering::Relaxed);
+        self.rss_bytes.store(sample.rss_bytes, Ordering::Relaxed);
         self.cpu_percent_x100
-            .store(cpu_percent_x100, Ordering::Relaxed);
-        self.open_fds.store(open_fds, Ordering::Relaxed);
-        self.fd_limit.store(fd_limit, Ordering::Relaxed);
-        self.pressured.store(pressured, Ordering::Relaxed);
+            .store(sample.cpu_percent_x100, Ordering::Relaxed);
+        self.open_fds.store(sample.open_fds, Ordering::Relaxed);
+        self.fd_limit.store(sample.fd_limit, Ordering::Relaxed);
+        self.pressured.store(sample.pressured, Ordering::Relaxed);
     }
 
     pub fn record_shed(&self) {
@@ -148,6 +149,17 @@ pub enum LeaseLifecycleMode {
     Continuous,
     Shadow,
     Lazy,
+}
+
+pub struct NodeLeaseOptions<'a> {
+    pub client: &'a Client,
+    pub bucket: &'a str,
+    pub node: &'a str,
+    pub addr: &'a str,
+    pub probe_public_key: &'a str,
+    pub ttl_ms: u64,
+    pub linger_ms: u64,
+    pub mode: LeaseLifecycleMode,
 }
 
 pub struct NodeLeaseManager {
@@ -261,17 +273,14 @@ async fn read<T: for<'de> Deserialize<'de>>(
 
 impl NodeLease {
     /// Acquire (or take over a stale) node lease.
-    pub async fn acquire(
-        c: &Client,
-        bucket: &str,
-        node: &str,
-        addr: &str,
-        probe_public_key: &str,
-        ttl_ms: u64,
-        load: Arc<NodeLoadState>,
-        class_a_writes: &AtomicU64,
-        class_b_reads: &AtomicU64,
-    ) -> anyhow::Result<NodeLease> {
+    async fn acquire(manager: &NodeLeaseManager) -> anyhow::Result<NodeLease> {
+        let c = &manager.c;
+        let bucket = &manager.bucket;
+        let node = &manager.node;
+        let addr = &manager.addr;
+        let probe_public_key = &manager.probe_public_key;
+        let ttl_ms = manager.ttl_ms;
+        let load = manager.load.clone();
         let key = format!("nodes/{node}.json");
         let rec = NodeRec {
             node: node.into(),
@@ -283,10 +292,10 @@ impl NodeLease {
         };
         let body = || ByteStream::from(serde_json::to_vec(&rec).unwrap());
         // create-if-absent, else overwrite our own (nodes are singletons by id)
-        class_b_reads.fetch_add(1, Ordering::Relaxed);
+        manager.class_b_reads.fetch_add(1, Ordering::Relaxed);
         let etag = match read::<NodeRec>(c, bucket, &key).await? {
             None => {
-                class_a_writes.fetch_add(1, Ordering::Relaxed);
+                manager.class_a_writes.fetch_add(1, Ordering::Relaxed);
                 c.put_object()
                     .bucket(bucket)
                     .key(&key)
@@ -298,7 +307,7 @@ impl NodeLease {
                     .map_err(|e| anyhow::anyhow!("node lease create: {e}"))?
             }
             Some((_, etag)) => {
-                class_a_writes.fetch_add(1, Ordering::Relaxed);
+                manager.class_a_writes.fetch_add(1, Ordering::Relaxed);
                 c.put_object()
                     .bucket(bucket)
                     .key(&key)
@@ -387,26 +396,17 @@ impl ShadowDecisionBuffer {
 }
 
 impl NodeLeaseManager {
-    pub async fn start(
-        c: &Client,
-        bucket: &str,
-        node: &str,
-        addr: &str,
-        probe_public_key: &str,
-        ttl_ms: u64,
-        linger_ms: u64,
-        mode: LeaseLifecycleMode,
-    ) -> anyhow::Result<Arc<Self>> {
+    pub async fn start(options: NodeLeaseOptions<'_>) -> anyhow::Result<Arc<Self>> {
         let load = Arc::new(NodeLoadState::default());
         let manager = Arc::new(Self {
-            c: c.clone(),
-            bucket: bucket.to_string(),
-            node: node.to_string(),
-            addr: addr.to_string(),
-            probe_public_key: probe_public_key.to_string(),
-            ttl_ms,
-            linger: Duration::from_millis(linger_ms),
-            mode,
+            c: options.client.clone(),
+            bucket: options.bucket.to_string(),
+            node: options.node.to_string(),
+            addr: options.addr.to_string(),
+            probe_public_key: options.probe_public_key.to_string(),
+            ttl_ms: options.ttl_ms,
+            linger: Duration::from_millis(options.linger_ms),
+            mode: options.mode,
             active_cells: AtomicUsize::new(0),
             last_inactive: Mutex::new(Instant::now()),
             shadow_release_reported: AtomicBool::new(false),
@@ -418,7 +418,7 @@ impl NodeLeaseManager {
             shadow_decisions: Mutex::new(ShadowDecisionBuffer::default()),
             load,
         });
-        if mode != LeaseLifecycleMode::Lazy {
+        if options.mode != LeaseLifecycleMode::Lazy {
             manager.ensure_lease().await?;
         }
         tokio::spawn(manager.clone().renewal_loop());
@@ -452,20 +452,7 @@ impl NodeLeaseManager {
     async fn ensure_lease(&self) -> anyhow::Result<()> {
         let mut lease = self.lease.lock().await;
         if lease.is_none() {
-            *lease = Some(
-                NodeLease::acquire(
-                    &self.c,
-                    &self.bucket,
-                    &self.node,
-                    &self.addr,
-                    &self.probe_public_key,
-                    self.ttl_ms,
-                    self.load.clone(),
-                    &self.class_a_writes,
-                    &self.class_b_reads,
-                )
-                .await?,
-            );
+            *lease = Some(NodeLease::acquire(self).await?);
             *self.lease_started.lock().unwrap() = Some(Instant::now());
             debug!(
                 node = %self.node,

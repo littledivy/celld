@@ -24,7 +24,6 @@ import {
   connectPage,
   consolePage,
   consoleView,
-  docsPage,
   durableCellSummaries,
 } from "./html.ts";
 import { html, json } from "./http.ts";
@@ -72,16 +71,9 @@ async function route(request: Request, env: Env): Promise<Response> {
 
   if (
     (request.method === "GET" || request.method === "HEAD") &&
-    (url.pathname === "/docs" || url.pathname === "/quickstart")
+    url.pathname === "/quickstart"
   ) {
-    const response = html(docsPage());
-    return request.method === "HEAD"
-      ? new Response(null, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
-      })
-      : response;
+    return Response.redirect(new URL("/docs", request.url).toString(), 308);
   }
 
   if (request.method === "GET" && url.pathname === "/auth/google") {

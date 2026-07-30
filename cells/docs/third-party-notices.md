@@ -2,7 +2,7 @@
 
 The celld distribution contains the MIT-licensed Cells engine and installs a
 separate, pinned Litestream executable. The exact source graph is fixed by
-`Cargo.lock`, `litestream-release.env`, and the release manifest.
+`Cargo.lock`, `release/litestream.env`, and the release manifest.
 
 The release payload includes:
 

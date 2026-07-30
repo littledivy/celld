@@ -1747,7 +1747,7 @@
   chain (deno3's async runtime celld lacks) — a real subproject. Did the
   high-value self-contained subset instead: **URL/URLSearchParams,
   TextEncoder/TextDecoder, atob/btoa, and Headers**, vendored from deno3 into
-  crates/celld/prelude/ and run as an isolate prelude before the worker.
+  crates/celld/src/js/ and run as an isolate prelude before the worker.
   text_encoding.js and url_search_params.js are pure JS (zero ops); url.js needs
   only $$urlParse (backed by the WHATWG-conformant Rust `url` crate — returns
   {protocol,username,password,host,port,pathname,search,hash, href}); atob/btoa
@@ -3510,7 +3510,7 @@
   _sizeFn branch, values/tee only run when called, and the start-less
   path replaced a queued microtask with a synchronous call.
 - 2026-07-25 (node:events for real, node:path vendored) ry: replace the
-  hand-rolled EventEmitter in prelude/node_events.js with a port of
+  hand-rolled EventEmitter in src/js/node_events.js with a port of
   Workerd's src/node/internal/events.ts: Node-compatible _events /
   _eventsCount / _maxListeners internals (bare function for one
   listener, array beyond, null-prototype storage), function-style
@@ -3529,7 +3529,7 @@
   shape, with per-group source citations: 25 groups, all passing, one
   first-run failure (a mustCall arrow wrapper eating `this`) that was in
   the test helper, not the runtime. Stretch: node:path landed the same
-  way — prelude/node_path.js is Workerd's internal_path.ts (posix +
+  way — src/js/node_path.js is Workerd's internal_path.ts (posix +
   win32) with types stripped and constants/validators inlined,
   path-test.js vendored verbatim; 12 groups, 11 passing, the last
   needing dynamic import() + process.getBuiltinModule (ledgered). Both
@@ -3683,7 +3683,7 @@
   Node's inspect), internal_comparisons.ts, internal_utils.ts, plus
   the validators/internal_errors subsets and debuglog, types stripped
   mechanically (tsc) and the node-internal imports inlined
-  (prelude/node_util.js, ~4.6k lines, still one LAZY_MODULES seam —
+  (src/js/node_util.js, ~4.6k lines, still one LAZY_MODULES seam —
   zero cost unimported; node:util/types became its own entry off the
   same source). Workerd's C++ node-internal:util builtin maps onto
   five new host ops (__util_type_flags bitmask over V8's Value
@@ -3770,7 +3770,7 @@
   see node-buffer-cases.md. Perf: the grown Buffer initially lived in
   the eager boot script and cost ~10% of isolate load (A/B median
   4390us -> 4815us); it now compiles lazily from
-  prelude/node_buffer.js — a self-guarded script shared by a
+  src/js/node_buffer.js — a self-guarded script shared by a
   LAZY_GLOBALS ["Buffer"] entry and the node:buffer LAZY_MODULES
   entry, with the harness/crypto internals reading the global at call
   time — bringing load back to ~4331-4362us median. Lesson from the
@@ -3781,7 +3781,7 @@
   the "partial node:crypto" line item is gone — the eager
   __cryptoModule block (createHash-via-JSON, randomBytes) left the
   boot script and node:crypto became a real LAZY_MODULES entry,
-  prelude/node_crypto.js: a port of Workerd's crypto_{hash,keys,
+  src/js/node_crypto.js: a port of Workerd's crypto_{hash,keys,
   pbkdf2,hkdf,random,util}.ts + crypto.ts at the pinned commit, with
   the C++ builtin mapped onto host ops ($$digest/$$hmacSign grew
   MD5+SHA-224 via the RustCrypto md-5 crate; new $$pbkdf2/$$hkdf ops
@@ -3817,7 +3817,7 @@
 - 2026-07-26 (real node:stream; workerd stream suites; hash_pipe
   cleared) ry: the __nodeStub silent pass-through for node:stream is
   gone — node:stream is a real LAZY_MODULES entry,
-  prelude/node_stream.js: the readable-stream@4.2.0 esbuild bundle
+  src/js/node_stream.js: the readable-stream@4.2.0 esbuild bundle
   Deno ships as ext/node/polyfills/_stream.mjs (MIT), vendored
   verbatim between markers (it is the same Node
   Readable/Writable/Duplex/Transform/PassThrough port Workerd carries
@@ -3841,7 +3841,7 @@
   byte-stream/compression lazies), stream/consumers
   (arrayBuffer/blob/buffer/json/text over async iterables); all four
   in REAL_MODULES. setImmediate/clearImmediate joined LAZY_GLOBALS
-  (prelude/set_immediate.js, zero-delay timeout) for the v24 suite's
+  (src/js/set_immediate.js, zero-delay timeout) for the v24 suite's
   write callbacks. Vendored verbatim and green:
   streams-nodejs-test.js (5/5) and streams-v24-nodejs-test.js (1/1,
   the v24 needDrain backpressure regression over a 6.4MB pipe).
@@ -3858,7 +3858,7 @@
 - 2026-07-26 (WHATWG legacy decoders via encoding_rs; encoding suite
   all green) ry: TextDecoder now accepts the full WHATWG label
   registry. The utf-8/utf-16 paths stay pure JS in
-  prelude/text_encoding.js — the utf-8 dispatch actually got cheaper
+  src/js/text_encoding.js — the utf-8 dispatch actually got cheaper
   (its own check now comes first) and gains no op calls. Every other
   label (windows-1252, big5, gbk/gb18030, iso-2022-jp, euc-jp/kr,
   shift_jis, x-user-defined, ibm866, …) is the slow path through four
@@ -3894,7 +3894,7 @@
   patternString/regexpString/groupNameList + hasRegexpGroups;
   $$urlPatternMatchInput returns the 8 canonicalized component values
   or null), while per-match regex execution stays in JS RegExp inside a
-  new lazy-global prelude (prelude/url_pattern.js, LAZY_GLOBALS entry
+  new lazy-global prelude (src/js/url_pattern.js, LAZY_GLOBALS entry
   ["URLPattern"]). JSON is the op boundary; both ops run only at
   construct/match-canonicalize time, never per-regex. The crate added
   exactly one package to Cargo.lock — its icu_properties/regex/url/serde
@@ -3914,7 +3914,7 @@
   last 11 streams-test failures — both remaining clusters.
   IdentityTransformStream/FixedLengthStream rebuilt from a
   TransformStream subclass into Workerd-style internal streams
-  (prelude/identity_transform_stream.js, still the lazy global): an
+  (src/js/identity_transform_stream.js, still the lazy global): an
   InternalController pipe holding at most one unconsumed write and one
   pending read, the write's promise resolving only when its bytes are
   read. That native shape is what the suite pins: concurrent reads
@@ -3947,7 +3947,7 @@
   green (242 passed in the crate).
 - 2026-07-26 (real node:async_hooks; ALS over CPED) ry: replaced the
   eager `__asyncHooks` boot-script shim with a real lazy
-  `node:async_hooks` (prelude/node_async_hooks.js, LAZY_MODULES +
+  `node:async_hooks` (src/js/node_async_hooks.js, LAZY_MODULES +
   REAL_MODULES), implementing Workerd's exact surface:
   AsyncLocalStorage (run/exit/getStore, `{defaultValue, name}` options,
   static bind/snapshot; enterWith/disable throw "not implemented" as in
@@ -5721,3 +5721,27 @@
   same trace checksum and the coordinator verified all 34 durable messages.
   Neither run had a trace, shard, duplicate, sequence, or checksum error. The
   live 100-room and fleet-scale gates remain outstanding.
+- 2026-07-30 (The public tree is source-shaped) Removed the repository
+  toolchain override and declared Rust 1.94.1 as the package minimum in
+  `Cargo.toml`. Removed `build.rs`; `celld --version` is now the ordinary
+  package version, while immutable release manifests and checksums identify
+  the exact commit and celld/Litestream pair. Moved the Litestream pin to
+  `release/litestream.env`, the embedded JavaScript runtime to `src/js/`, and
+  support, limitations, and audited binary-distribution notices to lowercase
+  files under `docs/`. The notices remain in the release payload because the
+  V8/ICU audit requires them, but no longer occupy the repository root.
+  Removed the custom Clippy argument threshold and replaced all 17 wide
+  interfaces it hid with cohesive request/configuration records across
+  dispatch, ownership, replication, peer authentication, and managed-presence
+  compatibility. Strict Clippy passes with its standard threshold. Added
+  `docs/README.md` as a GitHub-native table of contents and standalone
+  quickstart. The landing build now turns every `cells/docs/*.md` file into a
+  static pretty URL under `/docs`, and the old control-plane-owned copy is
+  gone. `celld -h` links `https://celld.dev/docs` and lists the public
+  standalone configuration and tuning environment variables. A local
+  production-shaped Wrangler build served `/docs/`, `/docs/support/`, and the
+  `/quickstart` redirect from the static asset bundle. Evidence: landing build,
+  `deno task check`, `deno task test`, Cargo test and strict Clippy, and
+  `deno task test:private` passed (260 conformance cases, real Wrangler assets,
+  full runtime matrix, native deploy, 300,000 simulator schedules with zero
+  violations, and all mutation teeth).

@@ -36,7 +36,7 @@ worker, nothing Cloudflare in the loop.
 - **Web APIs (partial lift, 2026-07-23):** `URL`/`URLSearchParams`,
   `TextEncoder`/`TextDecoder`, `atob`/`btoa`, and `Headers` are the real
   WPT-conformant implementations lifted from ry's `deno3` runtime
-  (`prelude/`), backed by three native ops (`$$urlParse` via the
+  (`src/js/`), backed by three native ops (`$$urlParse` via the
   `url` crate; base64 for atob/btoa). `Response`/`Request` are still minimal
   stubs — full streaming bodies need the async op runtime and are the next
   layer.

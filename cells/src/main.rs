@@ -1156,12 +1156,14 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                             }
                             w.dispatch_to_and_reply(
                                 &scope,
-                                &url,
-                                &method,
-                                &body,
-                                &headers,
+                                js::FetchRequest {
+                                    url: &url,
+                                    method: &method,
+                                    body: &body,
+                                    headers: &headers,
+                                    request_id,
+                                },
                                 &rx,
-                                request_id,
                                 reply,
                             );
                         }
@@ -1175,12 +1177,14 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
                             reply,
                         } => {
                             if let Err(error) = w.worker_fetch_and_reply(
-                                &url,
-                                &method,
-                                &body,
-                                &headers,
+                                js::FetchRequest {
+                                    url: &url,
+                                    method: &method,
+                                    body: &body,
+                                    headers: &headers,
+                                    request_id: Some(request_id),
+                                },
                                 &rx,
-                                Some(request_id),
                                 reply,
                             ) {
                                 warn!(%error, cell = %sc, "cell worker isolate reload failed");
@@ -1365,16 +1369,16 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
     cx.owed_activations.lock().unwrap().insert(scope.to_string());
     let db = cx
         .repl
-        .activate(
-            &cx.c,
-            &cx.litestream,
-            &cx.bucket,
-            scope,
+        .activate(replication::ActivationOptions {
+            client: &cx.c,
+            litestream: &cx.litestream,
+            bucket: &cx.bucket,
+            cell: scope,
             epoch,
-            cx.endpoint.as_deref(),
-            &cx.region,
-            cx.storage_credentials.as_ref(),
-        )
+            endpoint: cx.endpoint.as_deref(),
+            region: &cx.region,
+            credentials: cx.storage_credentials.as_ref(),
+        })
         .await?
         .to_string_lossy()
         .into_owned();
@@ -1403,81 +1407,62 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
 }
 
 /// Route one DO call: run it in the local cell isolate, or proxy to the owner.
+#[derive(Clone, Copy)]
+struct DoRequest<'a> {
+    scope: &'a str,
+    name: Option<&'a str>,
+    url: &'a str,
+    method: &'a str,
+    body: &'a [u8],
+    headers: &'a [(String, String)],
+    request_id: Option<js::RequestId>,
+}
+
+#[derive(Clone, Copy)]
+struct PeerClient<'a> {
+    http: &'a reqwest::Client,
+    auth: &'a peer_auth::PeerAuth,
+}
+
 async fn run_do_cancellable(
     cx: &Arc<Ctx>,
-    scope: &str,
-    name: Option<&str>,
-    url: &str,
-    method: &str,
-    body: &[u8],
-    headers: &[(String, String)],
-    request_id: Option<js::RequestId>,
+    request: DoRequest<'_>,
     mut cancel: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> anyhow::Result<js::HttpResponse> {
     for attempt in 0..2 {
-        match ensure_cell(cx, scope).await? {
+        match ensure_cell(cx, request.scope).await? {
             CellRoute::Local { tx, _activity } => {
-                return run_do_local(
-                    cx,
-                    tx,
-                    _activity,
-                    scope,
-                    name,
-                    url,
-                    method,
-                    body,
-                    headers,
-                    request_id,
-                    cancel,
-                )
-                .await;
+                return run_do_local(cx, tx, _activity, request, cancel).await;
             }
             CellRoute::Remote(owner) => {
-                let result = match (request_id, cancel.as_mut()) {
+                let result = match (request.request_id, cancel.as_mut()) {
                     (Some(request_id), Some(cancel)) => {
-                        let request = proxy(
-                            &cx.http,
-                            &cx.peer_auth,
-                            &owner,
-                            scope,
-                            name,
-                            url,
-                            method,
-                            body,
-                            headers,
-                            Some(request_id),
-                        );
-                        tokio::pin!(request);
+                        let proxied = proxy(PeerClient {
+                            http: &cx.http,
+                            auth: &cx.peer_auth,
+                        }, &owner, request);
+                        tokio::pin!(proxied);
                         tokio::select! {
-                            result = &mut request => result,
+                            result = &mut proxied => result,
                             cancelled = cancel => {
                                 if cancelled.is_ok() {
-                                    send_remote_abort(cx, &owner, scope, request_id).await;
+                                    send_remote_abort(
+                                        cx, &owner, request.scope, request_id,
+                                    ).await;
                                     Err(anyhow::anyhow!("The client has disconnected"))
                                 } else {
-                                    request.await
+                                    proxied.await
                                 }
                             }
                         }
                     }
-                    _ => {
-                        proxy(
-                            &cx.http,
-                            &cx.peer_auth,
-                            &owner,
-                            scope,
-                            name,
-                            url,
-                            method,
-                            body,
-                            headers,
-                            request_id,
-                        )
-                        .await
-                    }
+                    _ => proxy(PeerClient {
+                        http: &cx.http,
+                        auth: &cx.peer_auth,
+                    }, &owner, request).await,
                 };
                 if result.is_err() {
-                    cx.owner_cache.lock().unwrap().remove(scope);
+                    cx.owner_cache.lock().unwrap().remove(request.scope);
                 }
                 if attempt == 0
                     && result
@@ -1494,35 +1479,28 @@ async fn run_do_cancellable(
     unreachable!("bounded route retry returns from each terminal branch")
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_do_local(
     cx: &Arc<Ctx>,
     tx: mpsc::Sender<CellJob>,
     _activity: CellActivityGuard,
-    scope: &str,
-    name: Option<&str>,
-    url: &str,
-    method: &str,
-    body: &[u8],
-    headers: &[(String, String)],
-    request_id: Option<js::RequestId>,
+    request: DoRequest<'_>,
     cancel: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> anyhow::Result<js::HttpResponse> {
     let (reply, rx) = tokio::sync::oneshot::channel();
     let send_fetch = || {
         tx.send(CellJob::Fetch {
-            request_id,
-            scope: scope.into(),
-            name: name.map(str::to_owned),
-            url: url.into(),
-            method: method.into(),
-            body: body.to_vec(),
-            headers: headers.to_vec(),
+            request_id: request.request_id,
+            scope: request.scope.into(),
+            name: request.name.map(str::to_owned),
+            url: request.url.into(),
+            method: request.method.into(),
+            body: request.body.to_vec(),
+            headers: request.headers.to_vec(),
             reply,
         })
         .map_err(|_| anyhow::anyhow!("cell channel closed"))
     };
-    if let Some(request_id) = request_id {
+    if let Some(request_id) = request.request_id {
         let mut aborts = cx.remote_aborts.lock().unwrap();
         prune_remote_aborts(&mut aborts);
         if aborts.remove(&request_id).is_some() {
@@ -1534,7 +1512,7 @@ async fn run_do_local(
     } else {
         send_fetch()?;
     }
-    let cancel_task = match (request_id, cancel) {
+    let cancel_task = match (request.request_id, cancel) {
         (Some(request_id), Some(cancel)) => {
             let abort_tx = tx.clone();
             Some(tokio::spawn(async move {
@@ -1549,7 +1527,7 @@ async fn run_do_local(
     if let Some(cancel_task) = cancel_task {
         cancel_task.abort();
     }
-    if let Some(request_id) = request_id {
+    if let Some(request_id) = request.request_id {
         cx.remote_aborts.lock().unwrap().remove(&request_id);
     }
     result?
@@ -1576,45 +1554,38 @@ async fn send_remote_abort(
 }
 
 async fn proxy(
-    http: &reqwest::Client,
-    auth: &peer_auth::PeerAuth,
+    peer: PeerClient<'_>,
     owner: &ownership::ResolvedOwner,
-    scope: &str,
-    name: Option<&str>,
-    url: &str,
-    method: &str,
-    body: &[u8],
-    headers: &[(String, String)],
-    request_id: Option<js::RequestId>,
+    request: DoRequest<'_>,
 ) -> anyhow::Result<js::HttpResponse>
 {
     use base64::Engine;
-    let request_id = request_id.map(js::request_id_string);
+    let request_id = request.request_id.map(js::request_id_string);
     let b = serde_json::json!({
-        "name": name,
-        "url": url,
-        "method": method,
-        "bodyBase64": base64::engine::general_purpose::STANDARD.encode(body),
-        "headers": headers,
+        "name": request.name,
+        "url": request.url,
+        "method": request.method,
+        "bodyBase64": base64::engine::general_purpose::STANDARD.encode(request.body),
+        "headers": request.headers,
         "requestId": request_id,
     }).to_string();
-    let path = format!("/__do/{scope}");
-    let request = auth.sign(
-        http.post(format!("http://{}{}", owner.addr, path)),
+    let path = format!("/__do/{}", request.scope);
+    let request_builder = peer.auth.sign(
+        peer.http.post(format!("http://{}{}", owner.addr, path)),
         "POST",
         &path,
         b.as_bytes(),
         &owner.node,
     )?;
-    let r = request
+    let r = request_builder
         .body(b)
         .send()
         .await
-        .map_err(|error| owner_unreachable(scope, &owner.addr, error))?;
+        .map_err(|error| owner_unreachable(request.scope, &owner.addr, error))?;
     peer_auth::validate_response(r.headers())?;
     if response_is_stale(r.headers()) {
         return Err(anyhow::Error::new(StaleRoute {
-            scope: scope.to_string(),
+            scope: request.scope.to_string(),
         }));
     }
     let status = r.status().as_u16();
@@ -2407,13 +2378,15 @@ async fn do_handle(
                 &st.cx,
                 tx,
                 _activity,
-                &scope,
-                name,
-                url,
-                method,
-                &body,
-                &headers,
-                request_id,
+                DoRequest {
+                    scope: &scope,
+                    name,
+                    url,
+                    method,
+                    body: &body,
+                    headers: &headers,
+                    request_id,
+                },
                 None,
             )
             .await
@@ -3027,16 +3000,16 @@ async fn async_main() -> anyhow::Result<()> {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(if settings.control_plane { 0 } else { ttl_ms });
-    let lease_manager = ownership::NodeLeaseManager::start(
-        &c,
-        &bucket,
-        &node,
-        &advertise,
-        &probe_public_key,
+    let lease_manager = ownership::NodeLeaseManager::start(ownership::NodeLeaseOptions {
+        client: &c,
+        bucket: &bucket,
+        node: &node,
+        addr: &advertise,
+        probe_public_key: &probe_public_key,
         ttl_ms,
-        lease_linger_ms,
-        lease_mode,
-    )
+        linger_ms: lease_linger_ms,
+        mode: lease_mode,
+    })
     .await?;
     let node_load = lease_manager.load_state();
     let pressure_config = PressureConfig::from_environment()?;
@@ -3100,18 +3073,18 @@ async fn async_main() -> anyhow::Result<()> {
         info!(services = services.len(), "loaded service bindings");
     }
     let worker_config = Arc::new(
-        js::WorkerConfig::new(
+        js::WorkerConfig::new(js::WorkerConfigOptions {
             src,
-            manifest.script_name.clone(),
-            manifest.do_classes.clone(),
+            script_name: manifest.script_name.clone(),
+            do_classes: manifest.do_classes.clone(),
             bindings,
             r2_bindings,
             ai_binding,
             vars,
-            node.clone(),
+            node: node.clone(),
             text,
             compat,
-        )
+        })
         .with_services(services.clone())
         .with_asset_binding(
             asset_resolver
@@ -3171,16 +3144,16 @@ async fn async_main() -> anyhow::Result<()> {
             }
         };
         let db = repl
-            .activate(
-                &c,
-                &litestream,
-                &bucket,
-                sc,
+            .activate(replication::ActivationOptions {
+                client: &c,
+                litestream: &litestream,
+                bucket: &bucket,
+                cell: sc,
                 epoch,
-                endpoint.as_deref(),
-                &region,
-                storage_credentials.as_ref(),
-            )
+                endpoint: endpoint.as_deref(),
+                region: &region,
+                credentials: storage_credentials.as_ref(),
+            })
             .await?
             .to_string_lossy()
             .into_owned();
@@ -3246,18 +3219,18 @@ async fn async_main() -> anyhow::Result<()> {
             queue.push_back(next.clone());
         }
         let target_config = Arc::new(
-            js::WorkerConfig::new(
-                target_src,
-                target_manifest.script_name.clone(),
-                target_manifest.do_classes.clone(),
-                worker_do_bindings(&target_manifest),
-                worker_r2_bindings(&target_manifest),
-                worker_ai_binding(&target_manifest),
-                worker_vars(&target_manifest),
-                node.clone(),
-                target_text,
-                crate::worker_compat(&target_manifest.raw_metadata),
-            )
+            js::WorkerConfig::new(js::WorkerConfigOptions {
+                src: target_src,
+                script_name: target_manifest.script_name.clone(),
+                do_classes: target_manifest.do_classes.clone(),
+                bindings: worker_do_bindings(&target_manifest),
+                r2_bindings: worker_r2_bindings(&target_manifest),
+                ai_binding: worker_ai_binding(&target_manifest),
+                vars: worker_vars(&target_manifest),
+                node: node.clone(),
+                text: target_text,
+                compat: crate::worker_compat(&target_manifest.raw_metadata),
+            })
             .with_services(target_services)
             .with_asset_binding(
                 target_assets
@@ -3384,13 +3357,15 @@ async fn async_main() -> anyhow::Result<()> {
             tokio::spawn(async move {
                 let res = run_do_cancellable(
                     &cx_,
-                    &req.scope,
-                    req.name.as_deref(),
-                    &req.url,
-                    &req.method,
-                    &req.body,
-                    &req.headers,
-                    req.request_id,
+                    DoRequest {
+                        scope: &req.scope,
+                        name: req.name.as_deref(),
+                        url: &req.url,
+                        method: &req.method,
+                        body: &req.body,
+                        headers: &req.headers,
+                        request_id: req.request_id,
+                    },
                     req.cancel,
                 )
                 .await;
@@ -3464,7 +3439,7 @@ async fn async_main() -> anyhow::Result<()> {
                 false
             };
             scx.pressure.store(pressured, Ordering::Release);
-            scx.node_load.update(
+            scx.node_load.update(ownership::NodeLoadSample {
                 resident_cells,
                 host_websockets,
                 rss_bytes,
@@ -3472,7 +3447,7 @@ async fn async_main() -> anyhow::Result<()> {
                 open_fds,
                 fd_limit,
                 pressured,
-            );
+            });
             if pressured && !was_pressured {
                 warn!(
                     reason = trigger.unwrap_or("hysteresis"),
@@ -3922,22 +3897,22 @@ async fn async_main() -> anyhow::Result<()> {
     runtime_ready.store(true, Ordering::SeqCst);
     if settings.control_plane {
         control_plane::start_deploy_agent(c.clone(), bucket.clone(), runtime_ready.clone());
-        control_plane::start_presence_agent(
-            c,
-            cx.repl.clone(),
+        control_plane::start_presence_agent(control_plane::PresenceRuntime {
+            s3: c,
+            repl: cx.repl.clone(),
             bucket,
             litestream,
             endpoint,
             region,
             storage_credentials,
-            node,
-            advertise.clone(),
-            listen.clone(),
+            node_session_id: node,
+            advertise: advertise.clone(),
+            listen: listen.clone(),
             runtime_ready,
             owned_cells,
             owned_cell_inventory,
             lease_manager,
-        );
+        });
     }
     info!("serving {script}@{deploy_version} — http://{listen}/");
     axum::serve(listener, app).await?;

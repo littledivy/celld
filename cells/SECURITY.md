@@ -26,5 +26,5 @@ a trusted private network or an encrypted overlay such as WireGuard or
 Tailscale. Do not expose the peer listener to the public internet.
 
 Application authentication and public TLS termination remain the operator's
-responsibility. See [LIMITATIONS.md](LIMITATIONS.md) for the complete alpha
+responsibility. See [limitations](docs/limitations.md) for the complete alpha
 boundary.

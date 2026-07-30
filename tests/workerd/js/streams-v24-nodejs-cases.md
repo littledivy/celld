@@ -21,5 +21,5 @@ under test.
   after 10 s if the needDrain accounting deadlocks the pipe.
 - Global `setImmediate`/`clearImmediate` — the write callback completes
   through `setImmediate`, which Cells did not expose. Added as a
-  `LAZY_GLOBALS` entry (`prelude/set_immediate.js`, zero-delay timeout),
+  `LAZY_GLOBALS` entry (`src/js/set_immediate.js`, zero-delay timeout),
   so a bundle that never names it pays nothing.

@@ -1,5 +1,0 @@
-# The runtime's hot paths thread a lot of state explicitly rather than through
-# a context struct, so wide signatures are deliberate. This is a ceiling, not
-# an endorsement: it is set at the widest function we have, so anything worse
-# has to be argued for.
-too-many-arguments-threshold = 16

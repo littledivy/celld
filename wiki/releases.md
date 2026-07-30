@@ -23,7 +23,7 @@ in `denoland/cells`, with leak gates and human-approved force pushes; see
   commit SHA plus a newline and are updated last.
 - Stable promotion reuses the already-tested bytes. It never rebuilds.
 - The release commit pins the exact Litestream version and source SHA in
-  `cells/litestream-release.env`; the release identifier
+  `cells/release/litestream.env`; the release identifier
   therefore determines both executables.
 - The `cells/` tree remains independently buildable and testable; releases
   add a private compatibility gate rather than a private runtime
@@ -48,10 +48,10 @@ public/releases/<commit>/litestream-aarch64-unknown-linux-gnu.gz
 public/releases/<commit>/litestream-x86_64-unknown-linux-gnu.gz
 public/releases/<commit>/LICENSE
 public/releases/<commit>/LITESTREAM_LICENSE
-public/releases/<commit>/THIRD_PARTY_NOTICES.md
+public/releases/<commit>/third-party-notices.md
 public/releases/<commit>/SECURITY.md
-public/releases/<commit>/SUPPORT.md
-public/releases/<commit>/LIMITATIONS.md
+public/releases/<commit>/support.md
+public/releases/<commit>/limitations.md
 public/releases/<commit>/SHA256SUMS
 public/releases/<commit>/release.json
 public/releases/channels/edge

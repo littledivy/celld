@@ -19,7 +19,7 @@ for the entire Cloudflare Workers platform.
   flag, or arbitrary untrusted tenant program.
 - R2 Worker bindings are not implemented. The S3-compatible fleet bucket is
   celld infrastructure, not an application R2 binding.
-- Linux is the production target. See [SUPPORT.md](SUPPORT.md) for the macOS
+- Linux is the production target. See [support](support.md) for the macOS
   replication limitation and exact prebuilt targets.
 - Pressure shedding is opt-in until release measurements establish safe
   defaults. A new node receives released cells through ordinary traffic; there

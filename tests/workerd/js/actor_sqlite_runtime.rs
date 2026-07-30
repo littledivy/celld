@@ -6,7 +6,8 @@
 
 use super::{
     init_engine_for_tests, next_do_request_id, parse_request_id, request_id_string, CellJob,
-    Compat, DoCallReq, RpcCallReq, Worker, WorkerConfig,
+    Compat, DoCallReq, FetchRequest, RpcCallReq, Worker, WorkerConfig,
+    WorkerConfigOptions,
 };
 use crate::{asyncrt, storage};
 use serde_json::json;
@@ -179,29 +180,31 @@ fn test_worker_for_script_with_owned(
     init_engine_for_tests();
     asyncrt::init();
     Worker::load(
-        include_str!("actor-sqlite-runtime.js"),
-        script_name,
-        &[
-            "RuntimeStorageDO".to_string(),
-            "FailingInitializationDO".to_string(),
-            "WebSocketHibernationDO".to_string(),
-        ],
-        &[("NS".to_string(), "RuntimeStorageDO".to_string())],
-        &[],
-        None,
-        &[],
-        owned,
-        "test-node",
-        &[],
-        Compat {
-            delete_all_deletes_alarm,
-            // The upstream suites this fixture merges run with the js_rpc
-            // compat flag (actor-stub-test.wd-test), and the fixture classes
-            // deliberately do not extend DurableObject, exactly like
-            // upstream's DurableObjectExample.
-            js_rpc: true,
-            fetcher_get_put_delete: false,
+        WorkerConfigOptions {
+            src: include_str!("actor-sqlite-runtime.js").to_string(),
+            script_name: script_name.to_string(),
+            do_classes: vec![
+                "RuntimeStorageDO".to_string(),
+                "FailingInitializationDO".to_string(),
+                "WebSocketHibernationDO".to_string(),
+            ],
+            bindings: vec![("NS".to_string(), "RuntimeStorageDO".to_string())],
+            r2_bindings: Vec::new(),
+            ai_binding: None,
+            vars: Vec::new(),
+            node: "test-node".to_string(),
+            text: Vec::new(),
+            compat: Compat {
+                delete_all_deletes_alarm,
+                // The upstream suites this fixture merges run with the js_rpc
+                // compat flag (actor-stub-test.wd-test), and the fixture classes
+                // deliberately do not extend DurableObject, exactly like
+                // upstream's DurableObjectExample.
+                js_rpc: true,
+                fetcher_get_put_delete: false,
+            },
         },
+        owned,
     )
     .expect("load storage integration worker")
 }
@@ -271,12 +274,14 @@ fn fetch_do_with_headers(
     let (reply, result) = tokio::sync::oneshot::channel();
     worker.dispatch_to_and_reply(
         scope,
-        url,
-        method,
-        body.as_bytes(),
-        headers,
+        FetchRequest {
+            url,
+            method,
+            body: body.as_bytes(),
+            headers,
+            request_id: None,
+        },
         &receiver,
-        None,
         reply,
     );
     result
@@ -497,18 +502,18 @@ fn workerd_get_exported_handler_rejects_do_class_and_missing_entrypoints() {
         )
     };
     let config = std::sync::Arc::new(
-        WorkerConfig::new(
-            script.to_string(),
-            "getexportedhandler-script".to_string(),
-            vec!["ProbeDO".to_string(), "SomeActor".to_string()],
-            Vec::new(),
-            Vec::new(),
-            None,
-            Vec::new(),
-            "test-node".to_string(),
-            Vec::new(),
-            Compat::default(),
-        )
+        WorkerConfig::new(WorkerConfigOptions {
+            src: script.to_string(),
+            script_name: "getexportedhandler-script".to_string(),
+            do_classes: vec!["ProbeDO".to_string(), "SomeActor".to_string()],
+            bindings: Vec::new(),
+            r2_bindings: Vec::new(),
+            ai_binding: None,
+            vars: Vec::new(),
+            node: "test-node".to_string(),
+            text: Vec::new(),
+            compat: Compat::default(),
+        })
         .with_services(vec![
             entrypoint_service("TO_ACTOR", "SomeActor"),
             entrypoint_service("TO_UNBOUND", "UnboundActor"),
@@ -955,17 +960,19 @@ fn workerd_process_exit_during_module_evaluation_stops_evaluation() {
       export default { fetch() { return new Response("unreachable"); } };
     "#;
     let result = Worker::load(
-        source,
-        "process-exit-module-test",
+        WorkerConfigOptions {
+            src: source.to_string(),
+            script_name: "process-exit-module-test".to_string(),
+            do_classes: Vec::new(),
+            bindings: Vec::new(),
+            r2_bindings: Vec::new(),
+            ai_binding: None,
+            vars: Vec::new(),
+            node: "test-node".to_string(),
+            text: Vec::new(),
+            compat: Compat::default(),
+        },
         &[],
-        &[],
-        &[],
-        None,
-        &[],
-        &[],
-        "test-node",
-        &[],
-        Compat::default(),
     );
     let error = match result {
         Ok(_) => panic!("process.exit must stop module evaluation"),
@@ -1003,17 +1010,19 @@ fn workerd_process_exit_replaces_the_default_worker_isolate() {
       };
     "#;
     let mut worker = Worker::load(
-        source,
-        "process-exit-worker-test",
+        WorkerConfigOptions {
+            src: source.to_string(),
+            script_name: "process-exit-worker-test".to_string(),
+            do_classes: Vec::new(),
+            bindings: Vec::new(),
+            r2_bindings: Vec::new(),
+            ai_binding: None,
+            vars: Vec::new(),
+            node: "test-node".to_string(),
+            text: Vec::new(),
+            compat: Compat::default(),
+        },
         &[],
-        &[],
-        &[],
-        None,
-        &[],
-        &[],
-        "test-node",
-        &[],
-        Compat::default(),
     )
     .expect("load process-exit worker");
 
@@ -2177,12 +2186,14 @@ fn workerd_abort_signal_cancels_a_routed_durable_object_fetch() {
                     }
                     worker.dispatch_to_and_reply(
                         &scope,
-                        &url,
-                        &method,
-                        &body,
-                        &headers,
+                        FetchRequest {
+                            url: &url,
+                            method: &method,
+                            body: &body,
+                            headers: &headers,
+                            request_id,
+                        },
                         &route_receiver,
-                        request_id,
                         reply,
                     );
                 }
@@ -2333,12 +2344,14 @@ fn workerd_aborted_parent_request_does_not_abort_its_wait_until_subrequest() {
                         }
                         worker.dispatch_to_and_reply(
                             &scope,
-                            &url,
-                            &method,
-                            &body,
-                            &headers,
+                            FetchRequest {
+                                url: &url,
+                                method: &method,
+                                body: &body,
+                                headers: &headers,
+                                request_id,
+                            },
                             &receiver,
-                            request_id,
                             reply,
                         );
                     }
@@ -2429,12 +2442,14 @@ fn workerd_canceling_response_reader_aborts_the_producing_request() {
                     }
                     worker.dispatch_to_and_reply(
                         &scope,
-                        &url,
-                        &method,
-                        &body,
-                        &headers,
+                        FetchRequest {
+                            url: &url,
+                            method: &method,
+                            body: &body,
+                            headers: &headers,
+                            request_id,
+                        },
                         &route_receiver,
-                        request_id,
                         reply,
                     );
                 }
@@ -2529,12 +2544,14 @@ fn workerd_canceling_forwarded_response_reader_aborts_each_producing_request() {
                         }
                         worker.dispatch_to_and_reply(
                             &scope,
-                            &url,
-                            &method,
-                            &body,
-                            &headers,
+                            FetchRequest {
+                                url: &url,
+                                method: &method,
+                                body: &body,
+                                headers: &headers,
+                                request_id,
+                            },
                             &receiver,
-                            request_id,
                             reply,
                         );
                     }
@@ -2696,16 +2713,20 @@ fn cross_node_proxy_preserves_streaming_response_backpressure() {
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
             crate::proxy(
-                &client,
-                &auth,
+                crate::PeerClient {
+                    http: &client,
+                    auth: &auth,
+                },
                 &owner,
-                "RuntimeStorageDO:test",
-                None,
-                "http://example.com/",
-                "GET",
-                b"",
-                &[],
-                None,
+                crate::DoRequest {
+                    scope: "RuntimeStorageDO:test",
+                    name: None,
+                    url: "http://example.com/",
+                    method: "GET",
+                    body: b"",
+                    headers: &[],
+                    request_id: None,
+                },
             ),
         )
         .await

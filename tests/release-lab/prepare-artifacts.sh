@@ -61,7 +61,7 @@ for component in celld litestream; do
 done
 
 # shellcheck disable=SC1091
-source cells/litestream-release.env
+source cells/release/litestream.env
 jq -n \
   --arg schema "1" \
   --arg commit "$commit" \

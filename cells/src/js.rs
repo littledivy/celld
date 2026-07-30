@@ -97,6 +97,15 @@ pub fn set_do_call_tx(tx: tokio::sync::mpsc::UnboundedSender<DoCallReq>) { let _
 
 pub type RequestId = u128;
 
+#[derive(Clone, Copy)]
+pub struct FetchRequest<'a> {
+    pub url: &'a str,
+    pub method: &'a str,
+    pub body: &'a [u8],
+    pub headers: &'a [(String, String)],
+    pub request_id: Option<RequestId>,
+}
+
 /// Allocate an id for an ingress or service-binding request so it can be
 /// aborted mid-flight.
 pub fn next_request_id() -> RequestId { next_do_request_id() }
@@ -904,16 +913,13 @@ fn handle_reentrant_job(
         } => {
             let result = register_actor_name(tc, &scope, name.as_deref())
                 .and_then(|()| {
-                    call_dispatch_to(
-                        tc,
-                        &scope,
-                        &url,
-                        &method,
-                        &body,
-                        &headers,
-                        rx,
+                    call_dispatch_to(tc, &scope, FetchRequest {
+                        url: &url,
+                        method: &method,
+                        body: &body,
+                        headers: &headers,
                         request_id,
-                    )
+                    }, rx)
                 });
             let _ = reply.send(result);
         }
@@ -1065,21 +1071,23 @@ fn service_due_alarm(
     Ok(())
 }
 
-fn call_dispatch_to(tc: &mut v8::PinScope, scope: &str, url: &str, method: &str, body: &[u8],
-                    headers: &[(String, String)],
-                    rx: &std::sync::mpsc::Receiver<CellJob>,
-                    request_id: Option<RequestId>) -> Result<HttpResponse> {
+fn call_dispatch_to(
+    tc: &mut v8::PinScope,
+    scope: &str,
+    request: FetchRequest<'_>,
+    rx: &std::sync::mpsc::Receiver<CellJob>,
+) -> Result<HttpResponse> {
     let context = tc.get_current_context();
     let global = context.global(tc);
     let key = v8::String::new(tc, "__dispatchTo").unwrap();
     let f: v8::Local<v8::Function> = global.get(tc, key.into())
         .ok_or_else(|| anyhow!("no __dispatchTo"))?.try_into().map_err(|_| anyhow!("not fn"))?;
     let sc = v8::String::new(tc, scope).unwrap();
-    let u = v8::String::new(tc, url).unwrap();
-    let m = v8::String::new(tc, method).unwrap();
-    let b = bytes_value(tc, body.to_vec());
-    let h = v8::String::new(tc, &serde_json::to_string(headers)?).unwrap();
-    let request_id_value: v8::Local<v8::Value> = match request_id {
+    let u = v8::String::new(tc, request.url).unwrap();
+    let m = v8::String::new(tc, request.method).unwrap();
+    let b = bytes_value(tc, request.body.to_vec());
+    let h = v8::String::new(tc, &serde_json::to_string(request.headers)?).unwrap();
+    let request_id_value: v8::Local<v8::Value> = match request.request_id {
         Some(request_id) => v8::String::new(tc, &request_id_string(request_id)).unwrap().into(),
         None => v8::null(tc).into(),
     };
@@ -1093,7 +1101,7 @@ fn call_dispatch_to(tc: &mut v8::PinScope, scope: &str, url: &str, method: &str,
         let _ = end_event_context(tc);
         return Err(anyhow!("dispatchTo threw"));
     };
-    let ret = run_event_value(tc, ret, Some(rx), Some(scope), request_id);
+    let ret = run_event_value(tc, ret, Some(rx), Some(scope), request.request_id);
     if let Some(error) = storage::sql_critical_error(scope) {
         return Err(anyhow!(error));
     }
@@ -1268,19 +1276,33 @@ pub struct WorkerConfig {
     asset_binding: Option<String>,
 }
 
+pub struct WorkerConfigOptions {
+    pub src: String,
+    pub script_name: String,
+    pub do_classes: Vec<String>,
+    pub bindings: Vec<(String, String)>,
+    pub r2_bindings: Vec<String>,
+    pub ai_binding: Option<String>,
+    pub vars: Vec<(String, String)>,
+    pub node: String,
+    pub text: Vec<(String, String)>,
+    pub compat: Compat,
+}
+
 impl WorkerConfig {
-    pub fn new(
-        src: String,
-        script_name: String,
-        do_classes: Vec<String>,
-        bindings: Vec<(String, String)>,
-        r2_bindings: Vec<String>,
-        ai_binding: Option<String>,
-        vars: Vec<(String, String)>,
-        node: String,
-        text: Vec<(String, String)>,
-        compat: Compat,
-    ) -> Self {
+    pub fn new(options: WorkerConfigOptions) -> Self {
+        let WorkerConfigOptions {
+            src,
+            script_name,
+            do_classes,
+            bindings,
+            r2_bindings,
+            ai_binding,
+            vars,
+            node,
+            text,
+            compat,
+        } = options;
         Self {
             src,
             script_name,
@@ -1467,26 +1489,11 @@ impl Worker {
     /// `fetch`. `do_classes` come from the manifest; `bindings` maps a binding
     /// name to a DO class name (from wrangler metadata).
     ///
-    /// The runtime builds a `WorkerConfig` directly; this flat-argument form
-    /// exists for the conformance corpus.
+    /// The runtime builds a `WorkerConfig` directly; this helper exists for
+    /// the conformance corpus.
     #[cfg(test)]
-    pub fn load(src: &str, script_name: &str, do_classes: &[String],
-                bindings: &[(String, String)],
-                r2_bindings: &[String], ai_binding: Option<&str>,
-                vars: &[(String, String)], owned: &[String], node: &str,
-                text: &[(String, String)], compat: Compat) -> Result<Worker> {
-        let config = Arc::new(WorkerConfig::new(
-            src.to_string(),
-            script_name.to_string(),
-            do_classes.to_vec(),
-            bindings.to_vec(),
-            r2_bindings.to_vec(),
-            ai_binding.map(str::to_string),
-            vars.to_vec(),
-            node.to_string(),
-            text.to_vec(),
-            compat,
-        ));
+    pub fn load(options: WorkerConfigOptions, owned: &[String]) -> Result<Worker> {
+        let config = Arc::new(WorkerConfig::new(options));
         Self::load_config(config, owned)
     }
 
@@ -1501,10 +1508,6 @@ impl Worker {
         let src = config.src.as_str();
         let script_name = config.script_name.as_str();
         let do_classes = config.do_classes.as_slice();
-        let bindings = config.bindings.as_slice();
-        let r2_bindings = config.r2_bindings.as_slice();
-        let ai_binding = config.ai_binding.as_deref();
-        let vars = config.vars.as_slice();
         let node = config.node.as_str();
         let text = config.text.as_slice();
         let compat = config.compat;
@@ -1580,16 +1583,7 @@ impl Worker {
             populate_cf_exports(scope, ns, do_classes)?;
             register_entrypoints(scope, ns)?;
             // build env from bindings and stash it in the harness
-            build_env(
-                scope,
-                script_name,
-                bindings,
-                r2_bindings,
-                ai_binding,
-                vars,
-                &config.services,
-                config.asset_binding.as_deref(),
-            )?;
+            build_env(scope, &config)?;
             // tell the harness which cells are local (route the rest cross-node)
             inject_routing(scope, owned.as_ref(), node)?;
 
@@ -1698,12 +1692,8 @@ impl Worker {
     pub fn dispatch_to_and_reply(
         &mut self,
         scope: &str,
-        url: &str,
-        method: &str,
-        body: &[u8],
-        headers: &[(String, String)],
+        request: FetchRequest<'_>,
         rx: &std::sync::mpsc::Receiver<CellJob>,
-        request_id: Option<RequestId>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     ) {
         touch(scope); // host guarantees residency before dispatching here
@@ -1726,17 +1716,17 @@ impl Worker {
             }
         };
         let sc = v8::String::new(tc, scope).unwrap();
-        let u = v8::String::new(tc, url).unwrap();
-        let m = v8::String::new(tc, method).unwrap();
-        let b = bytes_value(tc, body.to_vec());
-        let headers = match serde_json::to_string(headers) {
+        let u = v8::String::new(tc, request.url).unwrap();
+        let m = v8::String::new(tc, request.method).unwrap();
+        let b = bytes_value(tc, request.body.to_vec());
+        let headers = match serde_json::to_string(request.headers) {
             Ok(headers) => v8::String::new(tc, &headers).unwrap(),
             Err(error) => {
                 let _ = reply.send(Err(error.into()));
                 return;
             }
         };
-        let request_id_value: v8::Local<v8::Value> = match request_id {
+        let request_id_value: v8::Local<v8::Value> = match request.request_id {
             Some(request_id) => v8::String::new(tc, &request_id_string(request_id)).unwrap().into(),
             None => v8::null(tc).into(),
         };
@@ -1761,7 +1751,7 @@ impl Worker {
             let _ = reply.send(Err(anyhow!("dispatchTo threw: {}", exc!(tc))));
             return;
         };
-        complete_fetch_event(tc, ret, Some(rx), Some(scope), request_id, reply);
+        complete_fetch_event(tc, ret, Some(rx), Some(scope), request.request_id, reply);
     }
 
     /// Invoke one public method on a DO instance (Cloudflare native RPC),
@@ -2111,26 +2101,18 @@ impl Worker {
     /// driven with `Some(rx)`.
     pub fn worker_fetch_and_reply(
         &mut self,
-        url: &str,
-        method: &str,
-        body: &[u8],
-        headers: &[(String, String)],
+        request: FetchRequest<'_>,
         rx: &std::sync::mpsc::Receiver<CellJob>,
-        request_id: Option<RequestId>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     ) -> Result<()> {
-        self.worker_fetch_and_reply_inner(url, method, body, headers, rx, request_id, reply);
+        self.worker_fetch_and_reply_inner(request, rx, reply);
         self.reload_after_process_exit()
     }
 
     fn worker_fetch_and_reply_inner(
         &mut self,
-        url: &str,
-        method: &str,
-        body: &[u8],
-        headers: &[(String, String)],
+        request: FetchRequest<'_>,
         rx: &std::sync::mpsc::Receiver<CellJob>,
-        request_id: Option<RequestId>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     ) {
         let context_g = self.context.clone();
@@ -2140,9 +2122,13 @@ impl Worker {
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
-        let built = match request_id {
-            Some(_) => make_incoming_request(tc, url, method, body, headers),
-            None => make_request(tc, url, method, body, headers),
+        let built = match request.request_id {
+            Some(_) => make_incoming_request(
+                tc, request.url, request.method, request.body, request.headers,
+            ),
+            None => make_request(
+                tc, request.url, request.method, request.body, request.headers,
+            ),
         };
         let req = match built {
             Ok(req) => req,
@@ -2171,7 +2157,7 @@ impl Worker {
             let _ = reply.send(Err(error));
             return;
         };
-        let active_request_id = match request_id {
+        let active_request_id = match request.request_id {
             Some(request_id)
                 if ret
                     .try_cast::<v8::Promise>()
@@ -4815,7 +4801,7 @@ fn op_url_parse(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, m
 
 // URLPattern host seam, split like Deno's: pattern parsing and match-input
 // canonicalization run in Rust via the `urlpattern` crate; per-match regex
-// execution stays in JS `RegExp` (prelude/url_pattern.js). JSON is the
+// execution stays in JS `RegExp` (src/js/url_pattern.js). JSON is the
 // boundary — both ops run at construct/match-canonicalize time only.
 
 /// `$$urlPatternParse(inputJson, baseURL?, ignoreCase)` -> json. Input is a
@@ -4950,7 +4936,7 @@ fn op_als_set(
 
 // node:util prelude calls these; registration is the sole per-isolate cost.
 
-/// Type-check bitmask. Bit order must match `T` in prelude/node_util.js.
+/// Type-check bitmask. Bit order must match `T` in src/js/node_util.js.
 fn op_util_type_flags(
     _scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -5094,7 +5080,7 @@ fn op_btoa(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
 // ---- WHATWG legacy text decoders (encoding_rs) ----
 //
 // TextDecoder's utf-8/utf-16 hot path stays pure JS in
-// prelude/text_encoding.js; these ops back every other WHATWG label
+// src/js/text_encoding.js; these ops back every other WHATWG label
 // (windows-1252, Big5, GBK/GB18030, ISO-2022-JP, x-user-defined, …).
 // Streaming decoders live in a thread-local table keyed by id; JS frees
 // one on the final decode (last=true), on a fatal error (encoding_rs
@@ -5211,16 +5197,16 @@ fn op_text_decoder_free(scope: &mut v8::PinScope,
 /// Headers. Run once per isolate before the Cells/Cloudflare-specific harness.
 fn install_prelude(scope: &mut v8::PinScope) -> Result<()> {
     const PRELUDE: &[(&str, &str)] = &[
-        ("text_encoding.js", include_str!("../prelude/text_encoding.js")),
-        ("url_search_params.js", include_str!("../prelude/url_search_params.js")),
-        ("url.js", include_str!("../prelude/url.js")),
-        ("atob_btoa.js", include_str!("../prelude/atob_btoa.js")),
-        ("headers.js", include_str!("../prelude/headers.js")),
-        ("streams.js", include_str!("../prelude/streams.js")),
-        ("writable_stream.js", include_str!("../prelude/writable_stream.js")),
+        ("text_encoding.js", include_str!("js/text_encoding.js")),
+        ("url_search_params.js", include_str!("js/url_search_params.js")),
+        ("url.js", include_str!("js/url.js")),
+        ("atob_btoa.js", include_str!("js/atob_btoa.js")),
+        ("headers.js", include_str!("js/headers.js")),
+        ("streams.js", include_str!("js/streams.js")),
+        ("writable_stream.js", include_str!("js/writable_stream.js")),
         (
             "text_encoding_streams.js",
-            include_str!("../prelude/text_encoding_streams.js"),
+            include_str!("js/text_encoding_streams.js"),
         ),
     ];
     for (name, src) in PRELUDE {
@@ -5233,11 +5219,11 @@ fn install_prelude(scope: &mut v8::PinScope) -> Result<()> {
 }
 
 fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
-    let boot = include_str!("../prelude/harness.js");
+    let boot = include_str!("js/harness.js");
     let code = v8::String::new(scope, boot).unwrap();
     let s = v8::Script::compile(scope, code, None).ok_or_else(|| anyhow!("boot compile"))?;
     s.run(scope).ok_or_else(|| anyhow!("boot run"))?;
-    let crypto = v8::String::new(scope, include_str!("../prelude/crypto.js")).unwrap();
+    let crypto = v8::String::new(scope, include_str!("js/crypto.js")).unwrap();
     let script = v8::Script::compile(scope, crypto, None)
         .ok_or_else(|| anyhow!("crypto prelude compile"))?;
     script.run(scope).ok_or_else(|| anyhow!("crypto prelude run"))?;
@@ -5260,6 +5246,26 @@ mod smoke_tests {
 
     static NEXT_DATABASE: AtomicU64 = AtomicU64::new(1);
 
+    fn test_worker_options(
+        src: &str,
+        script_name: &str,
+        do_classes: &[String],
+        bindings: &[(String, String)],
+    ) -> WorkerConfigOptions {
+        WorkerConfigOptions {
+            src: src.to_string(),
+            script_name: script_name.to_string(),
+            do_classes: do_classes.to_vec(),
+            bindings: bindings.to_vec(),
+            r2_bindings: Vec::new(),
+            ai_binding: None,
+            vars: Vec::new(),
+            node: "test-node".to_string(),
+            text: Vec::new(),
+            compat: Compat::default(),
+        }
+    }
+
     /// What one isolate costs to stand up — the number every addition to
     /// the prelude, the harness or the op table has to answer to. Ignored
     /// by default; run it as a controlled A/B (the same tree with and
@@ -5278,8 +5284,7 @@ mod smoke_tests {
         for _ in 0..5 {
             let start = std::time::Instant::now();
             for _ in 0..60 {
-                Worker::load(script, "bench", &[], &[], &[], None, &[], &[],
-                             "test-node", &[], Compat::default())
+                Worker::load(test_worker_options(script, "bench", &[], &[]), &[])
                     .expect("load");
             }
             rounds.push(start.elapsed().as_micros() / 60);
@@ -5319,17 +5324,13 @@ mod smoke_tests {
           export default { fetch() { return new Response("ok"); } };
         "#;
         let mut worker = Worker::load(
-            script,
-            "public-smoke-script",
-            &["PublicSmokeDO".to_string()],
-            &[("NS".to_string(), "PublicSmokeDO".to_string())],
-            &[],
-            None,
-            &[],
+            test_worker_options(
+                script,
+                "public-smoke-script",
+                &["PublicSmokeDO".to_string()],
+                &[("NS".to_string(), "PublicSmokeDO".to_string())],
+            ),
             std::slice::from_ref(&scope),
-            "test-node",
-            &[],
-            Compat::default(),
         )
         .expect("load smoke worker");
         let (_sender, receiver) = std::sync::mpsc::channel();
@@ -5385,17 +5386,13 @@ mod smoke_tests {
           export default { fetch() { return new Response("ok"); } };
         "#;
         let mut worker = Worker::load(
-            script,
-            "routing-error-script",
-            &["RoutingErrorDO".to_string()],
-            &[("NS".to_string(), "RoutingErrorDO".to_string())],
-            &[],
-            None,
-            &[],
+            test_worker_options(
+                script,
+                "routing-error-script",
+                &["RoutingErrorDO".to_string()],
+                &[("NS".to_string(), "RoutingErrorDO".to_string())],
+            ),
             std::slice::from_ref(&scope),
-            "test-node",
-            &[],
-            Compat::default(),
         )
         .expect("load routing-error worker");
         let (_sender, receiver) = std::sync::mpsc::channel();
@@ -5448,8 +5445,8 @@ mod smoke_tests {
           };
         "#;
         let mut worker = Worker::load(
-            script, "abort-script", &[], &[], &[], None, &[], &[], "test-node",
-            &[], Compat::default(),
+            test_worker_options(script, "abort-script", &[], &[]),
+            &[],
         )
         .expect("load abort worker");
 
@@ -5545,18 +5542,12 @@ mod smoke_tests {
           export default { fetch() { return new Response("ok"); } };
         "#;
         let config = std::sync::Arc::new(
-            WorkerConfig::new(
-                script.to_string(),
-                "entry-script".to_string(),
-                vec!["EntryDO".to_string()],
-                vec![("NS".to_string(), "EntryDO".to_string())],
-                Vec::new(),
-                None,
-                Vec::new(),
-                "test-node".to_string(),
-                Vec::new(),
-                Compat::default(),
-            )
+            WorkerConfig::new(test_worker_options(
+                script,
+                "entry-script",
+                &["EntryDO".to_string()],
+                &[("NS".to_string(), "EntryDO".to_string())],
+            ))
             .with_services(vec![(
                 "AUTH".to_string(),
                 "entry-script".to_string(),
@@ -5651,10 +5642,13 @@ mod smoke_tests {
           export default { fetch() { return new Response("ok"); } };
         "#;
         let mut worker = Worker::load(
-            script, "lazy-script", &["LazyDO".to_string()],
-            &[("NS".to_string(), "LazyDO".to_string())], &[], None, &[],
-            std::slice::from_ref(&scope), "test-node", &[],
-            Compat::default(),
+            test_worker_options(
+                script,
+                "lazy-script",
+                &["LazyDO".to_string()],
+                &[("NS".to_string(), "LazyDO".to_string())],
+            ),
+            std::slice::from_ref(&scope),
         )
         .expect("load lazy-global worker");
         let (_sender, receiver) = std::sync::mpsc::channel();
@@ -5732,18 +5726,12 @@ mod smoke_tests {
           };
         "#;
         let config = std::sync::Arc::new(
-            WorkerConfig::new(
-                script.to_string(),
-                "self-svc-script".to_string(),
-                vec!["SelfSvcDO".to_string()],
-                vec![("NS".to_string(), "SelfSvcDO".to_string())],
-                Vec::new(),
-                None,
-                Vec::new(),
-                "test-node".to_string(),
-                Vec::new(),
-                Compat::default(),
-            )
+            WorkerConfig::new(test_worker_options(
+                script,
+                "self-svc-script",
+                &["SelfSvcDO".to_string()],
+                &[("NS".to_string(), "SelfSvcDO".to_string())],
+            ))
             .with_services(vec![(
                 "SELF".to_string(),
                 "self-svc-script".to_string(),
@@ -5834,18 +5822,12 @@ mod smoke_tests {
           export default { fetch() { return new Response("ok"); } };
         "#;
         let config = std::sync::Arc::new(
-            WorkerConfig::new(
-                script.to_string(),
-                "svc-script".to_string(),
-                vec!["SvcDO".to_string()],
-                vec![("NS".to_string(), "SvcDO".to_string())],
-                Vec::new(),
-                None,
-                Vec::new(),
-                "test-node".to_string(),
-                Vec::new(),
-                Compat::default(),
-            )
+            WorkerConfig::new(test_worker_options(
+                script,
+                "svc-script",
+                &["SvcDO".to_string()],
+                &[("NS".to_string(), "SvcDO".to_string())],
+            ))
             .with_services(vec![(
                 "AUTH".to_string(),
                 "auth-worker".to_string(),
@@ -5969,17 +5951,13 @@ mod smoke_tests {
           export default { fetch() { return new Response("ok"); } };
         "#;
         let mut worker = Worker::load(
-            script,
-            "assert-script",
-            &["AssertDO".to_string()],
-            &[("NS".to_string(), "AssertDO".to_string())],
-            &[],
-            None,
-            &[],
+            test_worker_options(
+                script,
+                "assert-script",
+                &["AssertDO".to_string()],
+                &[("NS".to_string(), "AssertDO".to_string())],
+            ),
             std::slice::from_ref(&scope),
-            "test-node",
-            &[],
-            Compat::default(),
         )
         .expect("load assert worker");
         let (_sender, receiver) = std::sync::mpsc::channel();
@@ -6173,16 +6151,14 @@ fn inject_compatibility_flags(
     Ok(())
 }
 
-fn build_env(
-    scope: &mut v8::PinScope,
-    script_name: &str,
-    bindings: &[(String, String)],
-    r2_bindings: &[String],
-    ai_binding: Option<&str>,
-    vars: &[(String, String)],
-    services: &[(String, String, Option<String>)],
-    asset_binding: Option<&str>,
-) -> Result<()> {
+fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Result<()> {
+    let script_name = config.script_name.as_str();
+    let bindings = config.bindings.as_slice();
+    let r2_bindings = config.r2_bindings.as_slice();
+    let ai_binding = config.ai_binding.as_deref();
+    let vars = config.vars.as_slice();
+    let services = config.services.as_slice();
+    let asset_binding = config.asset_binding.as_deref();
     // call the harness: for each binding, env[bindingName] = makeNamespace(className)
     let src = {
         let mut lines = String::from("(() => { const e = __cell.env;\n");
@@ -6462,27 +6438,27 @@ const LAZY_MODULES: &[LazyModule] = &[
     LazyModule {
         specs: &["assert", "node:assert"],
         global: "__assertModule",
-        source: include_str!("../prelude/node_assert.js"),
+        source: include_str!("js/node_assert.js"),
     },
     LazyModule {
         specs: &["assert/strict", "node:assert/strict"],
         global: "__assertStrictModule",
-        source: include_str!("../prelude/node_assert.js"),
+        source: include_str!("js/node_assert.js"),
     },
     LazyModule {
         specs: &["timers/promises", "node:timers/promises"],
         global: "__timersPromises",
-        source: include_str!("../prelude/node_timers.js"),
+        source: include_str!("js/node_timers.js"),
     },
     LazyModule {
         specs: &["test", "node:test", "node:test/reporters"],
         global: "__nodeTest",
-        source: include_str!("../prelude/node_test.js"),
+        source: include_str!("js/node_test.js"),
     },
     LazyModule {
         specs: &["util", "node:util"],
         global: "__utilModule",
-        source: include_str!("../prelude/node_util.js"),
+        source: include_str!("js/node_util.js"),
     },
     // Same source, different namespace: node:util/types has the type
     // predicates as its named exports. The shared source defines both
@@ -6490,23 +6466,23 @@ const LAZY_MODULES: &[LazyModule] = &[
     LazyModule {
         specs: &["util/types", "node:util/types"],
         global: "__utilTypesModule",
-        source: include_str!("../prelude/node_util.js"),
+        source: include_str!("js/node_util.js"),
     },
     LazyModule {
         specs: &["events", "node:events"],
         global: "__eventsModule",
-        source: include_str!("../prelude/node_events.js"),
+        source: include_str!("js/node_events.js"),
     },
     LazyModule {
         specs: &["path", "node:path", "path/posix", "node:path/posix"],
         global: "__pathModule",
-        source: include_str!("../prelude/node_path.js"),
+        source: include_str!("js/node_path.js"),
     },
     // Same source; either entry's guard covers the other.
     LazyModule {
         specs: &["path/win32", "node:path/win32"],
         global: "__pathWin32Module",
-        source: include_str!("../prelude/node_path.js"),
+        source: include_str!("js/node_path.js"),
     },
     // Shares its source with the `Buffer` LAZY_GLOBALS entry; the script
     // is self-guarded, so whichever seam runs first wins and the other
@@ -6514,39 +6490,39 @@ const LAZY_MODULES: &[LazyModule] = &[
     LazyModule {
         specs: &["buffer", "node:buffer"],
         global: "__buffer",
-        source: include_str!("../prelude/node_buffer.js"),
+        source: include_str!("js/node_buffer.js"),
     },
     LazyModule {
         specs: &["crypto", "node:crypto"],
         global: "__cryptoModule",
-        source: include_str!("../prelude/node_crypto.js"),
+        source: include_str!("js/node_crypto.js"),
     },
     LazyModule {
         specs: &["async_hooks", "node:async_hooks"],
         global: "__asyncHooksModule",
-        source: include_str!("../prelude/node_async_hooks.js"),
+        source: include_str!("js/node_async_hooks.js"),
     },
     // One source defines the whole stream family; whichever entry runs
     // first, its guard covers the others.
     LazyModule {
         specs: &["stream", "node:stream"],
         global: "__streamModule",
-        source: include_str!("../prelude/node_stream.js"),
+        source: include_str!("js/node_stream.js"),
     },
     LazyModule {
         specs: &["stream/promises", "node:stream/promises"],
         global: "__streamPromises",
-        source: include_str!("../prelude/node_stream.js"),
+        source: include_str!("js/node_stream.js"),
     },
     LazyModule {
         specs: &["stream/web", "node:stream/web"],
         global: "__streamWeb",
-        source: include_str!("../prelude/node_stream.js"),
+        source: include_str!("js/node_stream.js"),
     },
     LazyModule {
         specs: &["stream/consumers", "node:stream/consumers"],
         global: "__streamConsumers",
-        source: include_str!("../prelude/node_stream.js"),
+        source: include_str!("js/node_stream.js"),
     },
 ];
 
@@ -6563,11 +6539,11 @@ struct LazyGlobal {
 const LAZY_GLOBALS: &[LazyGlobal] = &[
     LazyGlobal {
         names: &["IdentityTransformStream", "FixedLengthStream"],
-        source: include_str!("../prelude/identity_transform_stream.js"),
+        source: include_str!("js/identity_transform_stream.js"),
     },
     LazyGlobal {
         names: &["CompressionStream", "DecompressionStream"],
-        source: include_str!("../prelude/compression_streams.js"),
+        source: include_str!("js/compression_streams.js"),
     },
     LazyGlobal {
         names: &[
@@ -6575,19 +6551,19 @@ const LAZY_GLOBALS: &[LazyGlobal] = &[
             "ReadableStreamBYOBReader",
             "ReadableStreamBYOBRequest",
         ],
-        source: include_str!("../prelude/byte_streams.js"),
+        source: include_str!("js/byte_streams.js"),
     },
     LazyGlobal {
         names: &["Buffer"],
-        source: include_str!("../prelude/node_buffer.js"),
+        source: include_str!("js/node_buffer.js"),
     },
     LazyGlobal {
         names: &["setImmediate", "clearImmediate"],
-        source: include_str!("../prelude/set_immediate.js"),
+        source: include_str!("js/set_immediate.js"),
     },
     LazyGlobal {
         names: &["URLPattern"],
-        source: include_str!("../prelude/url_pattern.js"),
+        source: include_str!("js/url_pattern.js"),
     },
 ];
 
@@ -6639,7 +6615,7 @@ fn install_lazy_globals(scope: &mut v8::PinScope) -> Result<()> {
     Ok(())
 }
 
-/// Globals already installed by the prelude/harness for partially supported
+/// Globals already installed by the src/js/harness for partially supported
 /// builtins. These cost every isolate, so new modules belong in
 /// `LAZY_MODULES` instead.
 fn eager_module_global(spec: &str) -> Option<&'static str> {

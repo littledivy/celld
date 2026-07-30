@@ -52,10 +52,10 @@ done
 for document in \
   LICENSE \
   LITESTREAM_LICENSE \
-  THIRD_PARTY_NOTICES.md \
+  third-party-notices.md \
   SECURITY.md \
-  SUPPORT.md \
-  LIMITATIONS.md; do
+  support.md \
+  limitations.md; do
   printf '%s\n' "$document" > "$fixture_root/$release_id/$document"
   printf '%s  %s\n' \
     "$(sha256 "$fixture_root/$release_id/$document")" \
@@ -128,8 +128,8 @@ run_case() {
   test "$(readlink "$install_root/bin/celld")" = "../lib/celld/launch-celld"
   test "$(readlink "$install_root/bin/litestream")" = "../lib/celld/launch-litestream"
   cmp \
-    "$fixture_root/$release_id/THIRD_PARTY_NOTICES.md" \
-    "$install_root/lib/celld/releases/$release_id/THIRD_PARTY_NOTICES.md"
+    "$fixture_root/$release_id/third-party-notices.md" \
+    "$install_root/lib/celld/releases/$release_id/third-party-notices.md"
   if [ -e "$test_root/executed-$target" ]; then
     echo "installer executed the installed binary for $target" >&2
     exit 1

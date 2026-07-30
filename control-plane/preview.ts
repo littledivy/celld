@@ -9,13 +9,7 @@ import type { BrowserClaim, FleetSummary } from "./activation.ts";
 import type { SessionUser } from "./auth.ts";
 import type { ManagedStorageExportCredential } from "./storage_export.ts";
 import type { CellSummary } from "./html.ts";
-import {
-  connectPage,
-  consolePage,
-  consoleView,
-  docsPage,
-  managedStorageExportPage,
-} from "./html.ts";
+import { connectPage, consolePage, consoleView, managedStorageExportPage } from "./html.ts";
 
 const HOUR = 3_600_000;
 const NOW = Date.UTC(2026, 6, 27, 17, 4);
@@ -385,7 +379,6 @@ interface Sample {
 }
 
 const SAMPLES: Sample[] = [
-  { path: "/docs", label: "Quickstart / docs", render: () => docsPage() },
   {
     path: "/control",
     label: "Console — fleet (use ?view= to switch)",

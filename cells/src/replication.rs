@@ -67,6 +67,17 @@ pub struct StorageCredentials {
     pub session_token: Option<String>,
 }
 
+pub struct ActivationOptions<'a> {
+    pub client: &'a Client,
+    pub litestream: &'a str,
+    pub bucket: &'a str,
+    pub cell: &'a str,
+    pub epoch: u64,
+    pub endpoint: Option<&'a str>,
+    pub region: &'a str,
+    pub credentials: Option<&'a StorageCredentials>,
+}
+
 fn ep_host(endpoint: &str) -> &str {
     endpoint
         .trim_start_matches("http://")
@@ -383,21 +394,21 @@ dbs:
     /// the db path for the caller to open. The restore lands on a temp file
     /// and is renamed in atomically, so the watcher only ever sees a complete
     /// db.
-    pub async fn activate(
-        &self,
-        c: &Client,
-        litestream: &str,
-        bucket: &str,
-        cell: &str,
-        epoch: u64,
-        endpoint: Option<&str>,
-        region: &str,
-        credentials: Option<&StorageCredentials>,
-    ) -> anyhow::Result<PathBuf> {
+    pub async fn activate(&self, options: ActivationOptions<'_>) -> anyhow::Result<PathBuf> {
+        let ActivationOptions {
+            client,
+            litestream,
+            bucket,
+            cell,
+            epoch,
+            endpoint,
+            region,
+            credentials,
+        } = options;
         let dst = self.db_path(cell, epoch);
         std::fs::create_dir_all(dst.parent().unwrap())?;
         let tmp = dst.with_extension("restoring");
-        let remote = highest_nonempty_epoch(c, bucket, cell).await?;
+        let remote = highest_nonempty_epoch(client, bucket, cell).await?;
         let local = self.local_recovery(cell, epoch);
         if let Some(local) = local
             .as_ref()

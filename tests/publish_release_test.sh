@@ -22,10 +22,10 @@ done
 for document in \
   LICENSE \
   LITESTREAM_LICENSE \
-  THIRD_PARTY_NOTICES.md \
+  third-party-notices.md \
   SECURITY.md \
-  SUPPORT.md \
-  LIMITATIONS.md; do
+  support.md \
+  limitations.md; do
   printf '%s\n' "$document" > "$artifact_root/$document"
 done
 printf 'checksums\n' > "$artifact_root/SHA256SUMS"
@@ -96,7 +96,7 @@ publish() {
 publish upload "$commit" "$artifact_root" edge >/dev/null
 release_root="$object_root/public/releases/$commit"
 test -f "$release_root/release.json"
-test -f "$release_root/THIRD_PARTY_NOTICES.md"
+test -f "$release_root/third-party-notices.md"
 test "$(cat "$object_root/public/releases/channels/edge")" = "$commit"
 test "$(tail -1 "$log")" = "$object_root/public/releases/channels/edge"
 

@@ -6,7 +6,6 @@ import {
   connectPage,
   consolePage,
   consoleView,
-  docsPage,
   durableCellSummaries,
   managedStorageExportPage,
 } from "../control-plane/html.ts";
@@ -19,17 +18,6 @@ const user: SessionUser = {
   pictureUrl: null,
   expiresAt: Date.now() + 60_000,
 };
-
-Deno.test("public quickstart is standalone and names its deployment boundaries", () => {
-  const page = docsPage();
-  assert.match(page, /celld deploy \. --bucket/);
-  assert.match(page, /celld --bucket/);
-  assert.match(page, /ACCOUNT_ID\.r2\.cloudflarestorage\.com/);
-  assert.match(page, /github\.com\/denoland\/cells/);
-  assert.match(page, /Static-asset directories/);
-  assert.match(page, /WireGuard, or Tailscale/);
-  assert.doesNotMatch(page, /celld token|wrangler@4 deploy|managed control plane|CMCP/i);
-});
 
 function claim(status: BrowserClaim["status"]): BrowserClaim {
   return {

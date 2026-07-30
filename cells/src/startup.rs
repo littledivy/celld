@@ -569,24 +569,76 @@ fn validate_peer_id(value: &str) -> anyhow::Result<()> {
 
 pub fn print_help() {
     println!(
-        "celld — self-hosted Durable Objects\n\n\
-USAGE:\n  celld --bucket s3://NAME [OPTIONS]\n  celld deploy [PROJECT] --bucket s3://NAME [OPTIONS]\n  celld diagnose --bucket s3://NAME [OPTIONS] [--peer NODE_ID]...\n\n\
-OPTIONS:\n  --bucket s3://NAME     Fleet bucket; uses the standard AWS credential chain\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region (default: AWS_REGION or us-east-1)\n  --listen IP:PORT       Listener; explicit conflicts fail (default: 127.0.0.1:8080)\n  --advertise ADDR:PORT  Address peers can reach: IP:PORT or HOST:PORT\n                         (required when --listen is 0.0.0.0 or ::)\n  --unsafe-public-advertise\n                         Permit a public peer IP without built-in TLS\n  -h, --help             Show this help\n  -V, --version          Show runtime and source versions\n\n\
-Deploy an application to the bucket first, then start every node with the\n\
-same bucket settings. Nodes discover one another through bucket leases; there\n\
-is no join command."
+        r#"celld — self-hosted Durable Objects
+
+USAGE:
+  celld --bucket s3://NAME [OPTIONS]
+  celld deploy [PROJECT] --bucket s3://NAME [OPTIONS]
+  celld diagnose --bucket s3://NAME [OPTIONS] [--peer NODE_ID]...
+
+OPTIONS:
+  --bucket s3://NAME     Fleet bucket; uses the standard AWS credential chain
+  --endpoint URL         Optional S3-compatible endpoint
+  --region REGION        Storage region (default: AWS_REGION or us-east-1)
+  --listen IP:PORT       Listener; explicit conflicts fail (default: 127.0.0.1:8080)
+  --advertise ADDR:PORT  Address peers can reach: IP:PORT or HOST:PORT
+                         (required when --listen is 0.0.0.0 or ::)
+  --unsafe-public-advertise
+                         Permit a public peer IP without built-in TLS
+  -h, --help             Show this help
+  -V, --version          Show the celld version
+
+ENVIRONMENT:
+  CELLS_BUCKET                    Fleet bucket; same as --bucket
+  S3_ENDPOINT                     S3-compatible endpoint; same as --endpoint
+  AWS_REGION, AWS_DEFAULT_REGION  Storage region (default: us-east-1)
+  AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN
+                                  Explicit credentials in the standard AWS chain
+  CELLD_ADDR                      Listener; same as --listen
+  CELLS_ADVERTISE                 Peer-reachable address; same as --advertise
+  CELLS_UNSAFE_PUBLIC_ADVERTISE   `on` permits a literal public peer IP
+  CELLS_NODE                      Node-session ID (default: generated)
+  CELLS_WATCH                     Local SQLite/Litestream working directory
+  LITESTREAM_BIN, CELLS_ESBUILD   Override helper executable paths
+  CELLS_WORKERS                   Stateless Worker pool size (default: 2)
+  CELLS_MAX_COHOSTED              Service-binding isolate limit (default: 8)
+  CELLS_IDLE_EVICT_S              Idle-cell eviction age (default: 300)
+  CELLS_TTL_MS                    Node lease lifetime (default: 10000)
+  CELLS_LEASE_LINGER_MS           Empty-node lease linger (default: lease TTL)
+  CELLS_MAX_RESIDENT_CELLS        Enable resident-cell pressure shedding
+  CELLS_RESIDENT_LOW_WATER        Resident recovery target (default: 80%)
+  CELLS_MAX_RSS_MB                Linux RSS pressure threshold
+  CELLS_MAX_CPU_PERCENT           Linux CPU pressure threshold
+  CELLS_ALARM_WAKE                Alarm wake mode: on, shadow, or off
+  CELLS_ALARM_RESIDENT_MS         Near-alarm residency window (default: 3600000)
+  CELLS_WAKER_TICK_MS             Orphan-alarm scan interval (default: 60000)
+  CELLS_V8_HEAP_LIMIT_MB          Per-isolate V8 heap limit
+  CELLS_FETCH_TIMEOUT_S           Outbound fetch timeout (default: 120)
+  CELLS_HANDLER_BUDGET_S          JavaScript handler budget (default: 300)
+  CELLS_ASSET_CACHE_DIR           Downloaded static-asset cache directory
+  CELLS_ASSET_CACHE_BYTES         Asset cache limit (default: 536870912)
+  CELLS_VARS_FILE, CELLS_VAR_*    Worker variable overrides
+  CELLS_TOKIO_THREADS             Tokio runtime worker threads
+  RUST_LOG                        Runtime log filter (default: info)
+
+EXPERIMENTAL ENVIRONMENT:
+  CELLS_CELLS                     Comma-separated cells to pre-activate
+  CELLS_LAZY_NODE_LEASE           Node lease experiment: on or shadow
+  CELLS_NO_INLINE, CELLS_INPROC, CELLS_COOP, CELLS_POOL
+                                  Runtime scheduling experiments
+  CELLS_ASSETS_DIR                Legacy local asset source
+  CELLS_AI_BINDING, CELLS_AI_URL  Experimental AI binding and endpoint
+
+Deploy an application to the bucket first, then start every node with the
+same bucket settings. Nodes discover one another through bucket leases; there
+is no join command.
+
+Documentation: https://celld.dev/docs"#
     );
 }
 
 pub fn print_version() {
-    println!(
-        "celld {} source={} peer-protocol={} litestream={}+{}",
-        env!("CARGO_PKG_VERSION"),
-        env!("CELLD_BUILD_COMMIT"),
-        crate::peer_auth::PROTOCOL_VERSION,
-        env!("CELLD_LITESTREAM_VERSION"),
-        env!("CELLD_LITESTREAM_COMMIT"),
-    );
+    println!("celld {}", env!("CARGO_PKG_VERSION"));
 }
 
 pub fn print_diagnose_help() {

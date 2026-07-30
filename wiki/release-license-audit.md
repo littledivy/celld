@@ -3,12 +3,12 @@
 **Result, 2026-07-29.** The runtime pair and installer payload have a
 permissive distribution path. The release now ships the Cells MIT license, the
 license copied from the exact pinned Litestream commit, and
-`THIRD_PARTY_NOTICES.md` containing the rusty_v8, V8, and Unicode notices.
+`third-party-notices.md` containing the rusty_v8, V8, and Unicode notices.
 esbuild is an operator-installed deploy-time dependency and is not in the
 release payload.
 
 This is an engineering inventory, not legal advice. Repeat it whenever
-`cells/Cargo.lock`, `cells/litestream-release.env`, the V8 crate, or the
+`cells/Cargo.lock`, `cells/release/litestream.env`, the V8 crate, or the
 release payload changes.
 
 ## celld
@@ -79,8 +79,8 @@ runtime dependencies. The immutable release contains:
 - eight native gzip artifacts: celld and Litestream for four targets;
 - Cells `LICENSE`;
 - exact pinned `LITESTREAM_LICENSE`;
-- `THIRD_PARTY_NOTICES.md`;
-- `SECURITY.md`, `SUPPORT.md`, and `LIMITATIONS.md`;
+- `third-party-notices.md`;
+- `SECURITY.md`, `support.md`, and `limitations.md`;
 - `SHA256SUMS` covering every artifact and document; and
 - schema-3 `release.json` with byte length, SHA-256, and immutable URL for
   every artifact and document.

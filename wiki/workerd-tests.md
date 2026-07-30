@@ -526,7 +526,7 @@ activates `RuntimeStorageDO`; here we just want a module Worker and its
 `test()`).
 
 Surface Cells implements today (globals in `src/js.rs` plus the
-`prelude/*.js` modules):
+`src/js/*.js` modules):
 
 | Area | Cells surface | Workerd tests to port |
 | --- | --- | --- |
@@ -978,12 +978,12 @@ Cells state (`src/js.rs`):
   `node-internal:util` builtin mapped onto `__util_*` host ops and a
   per-class inspect registry standing in for JSG's generated inspect data),
   `node:timers/promises`, `node:test` (mock surface), `node:crypto`
-  (`prelude/node_crypto.js` — hash/hmac/KDFs/random/primes/secret keys; the
+  (`src/js/node_crypto.js` — hash/hmac/KDFs/random/primes/secret keys; the
   asymmetric surface validates then throws, see the priority list),
   `node:stream` (+`/promises`, `/web`, `/consumers`;
-  `prelude/node_stream.js`, the readable-stream@4.2.0 bundle Deno ships,
+  `src/js/node_stream.js`, the readable-stream@4.2.0 bundle Deno ships,
   which is the same Node port Workerd's `streams_*.js` carries),
-  `node:async_hooks` (`prelude/node_async_hooks.js` —
+  `node:async_hooks` (`src/js/node_async_hooks.js` —
   `AsyncLocalStorage`/`AsyncResource` over V8 continuation-preserved
   embedder data, the primitive Workerd's `AsyncContextFrame` uses; no
   promise hooks).
@@ -1012,14 +1012,14 @@ Priority for Wrangler compat (what real bundles actually import):
   upgrading `Buffer` to Node's encoding/validation/error-code semantics
   (argument dances adapted from Deno's `internal/buffer.mjs`, MIT). The
   grown script moved out of the eager boot path behind the lazy seam
-  (`prelude/node_buffer.js`, shared by a `LAZY_GLOBALS` entry and the
+  (`src/js/node_buffer.js`, shared by a `LAZY_GLOBALS` entry and the
   `node:buffer` `LAZY_MODULES` entry) after an A/B showed the eager form
   cost ~10% of isolate load. `buffer-base64-large-test.js` is
   deliberately not vendored — it asserts Workerd's C++ `js.str()` guard
   and its exact error message over 403 MB allocations. See
   [`../tests/workerd/js/node-buffer-cases.md`](../tests/workerd/js/node-buffer-cases.md).
 - [~] `node:crypto` — the partial impl was replaced by a real lazy module
-  (`prelude/node_crypto.js`, port of Workerd's `crypto_{hash,keys,pbkdf2,
+  (`src/js/node_crypto.js`, port of Workerd's `crypto_{hash,keys,pbkdf2,
   hkdf,random,util}.ts` + `crypto.ts`, LAZY_MODULES seam; the old eager
   `__cryptoModule` block left the boot script). Six of the twelve upstream
   suites are vendored: `crypto_hash` (6/6 — `hash_pipe_test` cleared when
@@ -1051,7 +1051,7 @@ Priority for Wrangler compat (what real bundles actually import):
   25 groups, all passing) is ported from Node's own
   `test/parallel/test-event-emitter-*` corpus instead. See
   [`../tests/workerd/js/node-events-cases.md`](../tests/workerd/js/node-events-cases.md).
-- [x] `node:stream` — real lazy module (`prelude/node_stream.js`): the
+- [x] `node:stream` — real lazy module (`src/js/node_stream.js`): the
   readable-stream@4.2.0 esbuild bundle Deno ships as `_stream.mjs` (MIT;
   the same Node Readable/Writable/Duplex/Transform/PassThrough port
   Workerd carries as `streams_*.js`), vendored verbatim with its external
@@ -1088,7 +1088,7 @@ Priority for Wrangler compat (what real bundles actually import):
   message path. See
   [`../tests/workerd/js/node-util-cases.md`](../tests/workerd/js/node-util-cases.md).
 - [x] `node:async_hooks` — real `AsyncLocalStorage`/`AsyncResource`
-  (`prelude/node_async_hooks.js`, replacing the `__asyncHooks` shim
+  (`src/js/node_async_hooks.js`, replacing the `__asyncHooks` shim
   Cloudflare Agents leaned on) over V8 continuation-preserved embedder
   data via two ops (`__als_get`/`__als_set`) — Workerd's own mechanism,
   so context flows through `await`, `.then`, and custom thenables with

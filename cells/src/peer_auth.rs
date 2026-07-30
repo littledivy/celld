@@ -40,6 +40,16 @@ struct ReplayCache {
     checks: u64,
 }
 
+struct CanonicalRequest<'a> {
+    method: &'a str,
+    path_and_query: &'a str,
+    body_hash: &'a str,
+    source: &'a str,
+    target: &'a str,
+    timestamp: u64,
+    nonce: &'a str,
+}
+
 pub struct PeerAuth {
     key: [u8; 32],
     source: String,
@@ -112,15 +122,16 @@ impl PeerAuth {
         rand::rngs::OsRng.fill_bytes(&mut nonce);
         let nonce = encode_hex(&nonce);
         let body_hash = sha256_hex(body);
-        let signature = self.signature(
+        let canonical = CanonicalRequest {
             method,
             path_and_query,
-            &body_hash,
-            &self.source,
+            body_hash: &body_hash,
+            source: &self.source,
             target,
             timestamp,
-            &nonce,
-        );
+            nonce: &nonce,
+        };
+        let signature = self.signature(&canonical);
         let mut headers = axum::http::HeaderMap::new();
         for (name, value) in [
             (RESPONSE_VERSION_HEADER, PROTOCOL_VERSION_TEXT.to_string()),
@@ -179,15 +190,16 @@ impl PeerAuth {
         let signature = header(headers, HEADER_SIGNATURE)
             .and_then(|value| decode_hex::<32>(value).ok())
             .ok_or(VerifyError::Unauthorized)?;
-        let mac = self.mac(
-            method.as_str(),
+        let canonical = CanonicalRequest {
+            method: method.as_str(),
             path_and_query,
-            &body_hash,
+            body_hash: &body_hash,
             source,
             target,
             timestamp,
-            nonce_text,
-        );
+            nonce: nonce_text,
+        };
+        let mac = self.mac(&canonical);
         mac.verify_slice(&signature)
             .map_err(|_| VerifyError::Unauthorized)?;
 
@@ -208,42 +220,25 @@ impl PeerAuth {
         Ok(())
     }
 
-    fn signature(
-        &self,
-        method: &str,
-        path_and_query: &str,
-        body_hash: &str,
-        source: &str,
-        target: &str,
-        timestamp: u64,
-        nonce: &str,
-    ) -> String {
+    fn signature(&self, request: &CanonicalRequest<'_>) -> String {
         encode_hex(
             &self
-                .mac(
-                    method,
-                    path_and_query,
-                    body_hash,
-                    source,
-                    target,
-                    timestamp,
-                    nonce,
-                )
+                .mac(request)
                 .finalize()
                 .into_bytes(),
         )
     }
 
-    fn mac(
-        &self,
-        method: &str,
-        path_and_query: &str,
-        body_hash: &str,
-        source: &str,
-        target: &str,
-        timestamp: u64,
-        nonce: &str,
-    ) -> Hmac<Sha256> {
+    fn mac(&self, request: &CanonicalRequest<'_>) -> Hmac<Sha256> {
+        let CanonicalRequest {
+            method,
+            path_and_query,
+            body_hash,
+            source,
+            target,
+            timestamp,
+            nonce,
+        } = request;
         let canonical = format!(
             "{DOMAIN}\n{PROTOCOL_VERSION}\n{method}\n{path_and_query}\n{body_hash}\n\
              {source}\n{target}\n{timestamp}\n{nonce}"

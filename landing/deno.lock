@@ -2,6 +2,7 @@
   "version": "5",
   "specifiers": {
     "npm:@cloudflare/vite-plugin@1.46.0": "1.46.0_vite@7.3.3_wrangler@4.113.0",
+    "npm:marked@18.0.7": "18.0.7",
     "npm:react-dom@19": "19.2.7_react@19.2.7",
     "npm:react@19": "19.2.7",
     "npm:vite@*": "7.3.3",
@@ -745,6 +746,10 @@
     },
     "kleur@4.1.5": {
       "integrity": "sha512-o+NO+8WrRiQEE4/7nwRJhN1HWpVmJm511pBHUxPLtp0BUISzlBplORYSmTclCnJvQq2tKu/sgl3xVpkc7ZWuQQ=="
+    },
+    "marked@18.0.7": {
+      "integrity": "sha512-iDVQ5ldaiKXn6b2JroX5kgRfmwgqolW7NpaEzTl1k/2Zh1njIEN9yniyLV/mOvWwtsE8OGgkjsCYvijuPk1dtA==",
+      "bin": true
     },
     "miniflare@4.20260721.0": {
       "integrity": "sha512-fBLaCxZ2i/nPH8iyLzvza0C8/sSF4sjD1ma1Skf+pkZVK0TlaW5ujHJlUHwcwR66v2JZt+Q28d4DCX/oaLG0cA==",

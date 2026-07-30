@@ -21,10 +21,10 @@ Deno.test("release manifests cover every supported platform with verified hashes
     const documents = [
       "LICENSE",
       "LITESTREAM_LICENSE",
-      "THIRD_PARTY_NOTICES.md",
+      "third-party-notices.md",
       "SECURITY.md",
-      "SUPPORT.md",
-      "LIMITATIONS.md",
+      "support.md",
+      "limitations.md",
     ];
     for (const document of documents) {
       await Deno.writeTextFile(`${directory}/${document}`, document);

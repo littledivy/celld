@@ -6,7 +6,7 @@ Upstream `util-nodejs-test.js` at commit
 extra bindings (the upstream `.wd-test` declares none).
 
 The module under test is the real `node:util` port in
-`cells/prelude/node_util.js`: Workerd's `util.ts` +
+`cells/src/js/node_util.js`: Workerd's `util.ts` +
 `internal_inspect.ts` (itself Workerd's port of Node's
 `lib/internal/util/inspect.js`) + `internal_comparisons.ts` +
 `internal_utils.ts` + the validators/errors subsets they need, types
@@ -60,6 +60,6 @@ result in a second RPC (`groupResult`).
 - [x] `makeSureUtilTypesIsExported` — cleared when dynamic `import()` of
   builtin specifiers landed.
 - [x] `testTypes` — cleared when `node:crypto` grew a real
-  `createSecretKey`/`KeyObject` (`prelude/node_crypto.js`);
+  `createSecretKey`/`KeyObject` (`src/js/node_crypto.js`);
   `types.isKeyObject` now checks that class through the
   `__nodeKeyObjectClass` hidden global.

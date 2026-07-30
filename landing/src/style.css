@@ -1253,3 +1253,172 @@ footer a:hover {
     opacity: 1;
   }
 }
+
+/* ---- source-backed documentation ------------------------------- */
+.docs-body {
+  min-height: 100vh;
+}
+.docs-header {
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+.docs-header-inner {
+  min-height: 64px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+}
+.docs-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--acc);
+  font-size: 19px;
+  font-weight: 700;
+  text-decoration: none;
+}
+.docs-mark {
+  width: 32px;
+  height: 24px;
+}
+.docs-header nav {
+  display: flex;
+  gap: 20px;
+  font-size: 14px;
+}
+.docs-header nav a {
+  color: var(--ink-soft);
+  text-decoration: none;
+}
+.docs-header nav a:hover {
+  color: var(--ink);
+}
+.docs-layout {
+  display: grid;
+  grid-template-columns: 210px minmax(0, 720px);
+  gap: 56px;
+  justify-content: center;
+  padding-top: 52px;
+  padding-bottom: 72px;
+}
+.docs-nav {
+  position: sticky;
+  top: 24px;
+  align-self: start;
+  display: grid;
+  gap: 5px;
+}
+.docs-nav a {
+  padding: 6px 10px;
+  border-left: 2px solid transparent;
+  color: var(--ink-soft);
+  font-size: 14px;
+  line-height: 1.35;
+  text-decoration: none;
+}
+.docs-nav a:hover,
+.docs-nav a[aria-current="page"] {
+  border-color: var(--acc);
+  color: var(--ink);
+  background: var(--acc-bg);
+}
+.docs-content {
+  min-width: 0;
+}
+.docs-content h1,
+.docs-content h2,
+.docs-content h3 {
+  line-height: 1.2;
+  scroll-margin-top: 20px;
+}
+.docs-content h1 {
+  margin: 0 0 28px;
+  font-family: ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+  font-size: clamp(34px,6vw,54px);
+  letter-spacing: -.045em;
+}
+.docs-content h2 {
+  margin: 52px 0 16px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+  font-size: 25px;
+}
+.docs-content h3 {
+  margin: 32px 0 12px;
+  font-size: 19px;
+}
+.docs-content p,
+.docs-content ul,
+.docs-content ol,
+.docs-content table {
+  margin: 0 0 18px;
+}
+.docs-content a {
+  color: var(--acc);
+  text-underline-offset: 3px;
+}
+.docs-content pre {
+  margin: 20px 0 26px;
+  padding: 18px 20px;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--ink);
+  color: #e7f3e8;
+  box-shadow: var(--shadow);
+}
+.docs-content code {
+  font-family: ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+  font-size: .9em;
+}
+.docs-content :not(pre) > code {
+  padding: 2px 5px;
+  border: 1px solid var(--line-soft);
+  border-radius: 3px;
+  background: var(--sunk);
+}
+.docs-content table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+.docs-content th,
+.docs-content td {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+.docs-content th {
+  background: var(--sunk);
+}
+.docs-source {
+  margin-top: 56px !important;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+  color: var(--ink-faint);
+  font-size: 13px;
+}
+.docs-footer {
+  padding: 28px 0 48px;
+  border-top: 1px solid var(--line);
+  color: var(--ink-faint);
+  font-size: 13px;
+}
+@media (max-width:760px) {
+  .docs-layout {
+    grid-template-columns: 1fr;
+    gap: 30px;
+    padding-top: 30px;
+  }
+  .docs-nav {
+    position: static;
+    grid-template-columns: repeat(2,minmax(0,1fr));
+    padding-bottom: 24px;
+    border-bottom: 1px solid var(--line);
+  }
+  .docs-content h2 {
+    margin-top: 42px;
+  }
+}

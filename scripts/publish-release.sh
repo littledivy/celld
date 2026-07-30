@@ -95,10 +95,10 @@ case "$action" in
       litestream-x86_64-unknown-linux-gnu.gz \
       LICENSE \
       LITESTREAM_LICENSE \
-      THIRD_PARTY_NOTICES.md \
+      third-party-notices.md \
       SECURITY.md \
-      SUPPORT.md \
-      LIMITATIONS.md \
+      support.md \
+      limitations.md \
       SHA256SUMS \
       release.json; do
       [[ -f "$artifact_directory/$name" ]] || {
@@ -131,10 +131,10 @@ case "$action" in
         litestream-x86_64-unknown-linux-gnu.gz \
         LICENSE \
         LITESTREAM_LICENSE \
-        THIRD_PARTY_NOTICES.md \
+        third-party-notices.md \
         SECURITY.md \
-        SUPPORT.md \
-        LIMITATIONS.md; do
+        support.md \
+        limitations.md; do
         if ! aws_r2 s3api head-object \
           --bucket "$R2_BUCKET" \
           --key "$release_prefix/$name" >/dev/null 2>&1; then
@@ -154,10 +154,10 @@ case "$action" in
       for document in \
         LICENSE \
         LITESTREAM_LICENSE \
-        THIRD_PARTY_NOTICES.md \
+        third-party-notices.md \
         SECURITY.md \
-        SUPPORT.md \
-        LIMITATIONS.md; do
+        support.md \
+        limitations.md; do
         aws_r2 s3 cp "$artifact_directory/$document" \
           "s3://$R2_BUCKET/$release_prefix/$document" \
           --content-type "text/plain; charset=utf-8" \

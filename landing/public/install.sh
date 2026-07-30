@@ -115,10 +115,10 @@ fi
 for document in \
   LICENSE \
   LITESTREAM_LICENSE \
-  THIRD_PARTY_NOTICES.md \
+  third-party-notices.md \
   SECURITY.md \
-  SUPPORT.md \
-  LIMITATIONS.md; do
+  support.md \
+  limitations.md; do
   if awk -v name="$document" '$2 == name { found = 1 } END { exit !found }' "$checksums"
   then
     download_and_verify "$document" "$temporary_dir/$document"

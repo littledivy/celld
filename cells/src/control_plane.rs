@@ -709,22 +709,24 @@ pub fn installation_storage() -> anyhow::Result<InstallationStorageConfig> {
     }
 }
 
-pub fn start_presence_agent(
-    s3: S3Client,
-    repl: Arc<crate::replication::NodeRepl>,
-    bucket: String,
-    litestream: String,
-    endpoint: Option<String>,
-    region: String,
-    storage_credentials: Option<crate::replication::StorageCredentials>,
-    node_session_id: String,
-    advertise: String,
-    listen: String,
-    runtime_ready: Arc<AtomicBool>,
-    owned_cells: Arc<AtomicUsize>,
-    owned_cell_inventory: Arc<Mutex<HashMap<String, u64>>>,
-    lease_manager: Arc<crate::ownership::NodeLeaseManager>,
-) -> bool {
+pub struct PresenceRuntime {
+    pub s3: S3Client,
+    pub repl: Arc<crate::replication::NodeRepl>,
+    pub bucket: String,
+    pub litestream: String,
+    pub endpoint: Option<String>,
+    pub region: String,
+    pub storage_credentials: Option<crate::replication::StorageCredentials>,
+    pub node_session_id: String,
+    pub advertise: String,
+    pub listen: String,
+    pub runtime_ready: Arc<AtomicBool>,
+    pub owned_cells: Arc<AtomicUsize>,
+    pub owned_cell_inventory: Arc<Mutex<HashMap<String, u64>>>,
+    pub lease_manager: Arc<crate::ownership::NodeLeaseManager>,
+}
+
+pub fn start_presence_agent(runtime: PresenceRuntime) -> bool {
     let config = match connected_config() {
         Ok(Some(config)) => config,
         Ok(None) => return false,
@@ -738,25 +740,7 @@ pub fn start_presence_agent(
         let mut consecutive_failures = 0_u32;
         loop {
             let started = Instant::now();
-            let result = presence_session(
-                &config,
-                &s3,
-                &repl,
-                &bucket,
-                &litestream,
-                endpoint.as_deref(),
-                &region,
-                storage_credentials.as_ref(),
-                &node_session_id,
-                &advertise,
-                &listen,
-                &hostname,
-                &runtime_ready,
-                &owned_cells,
-                &owned_cell_inventory,
-                &lease_manager,
-            )
-            .await;
+            let result = presence_session(&config, &runtime, &hostname).await;
             if started.elapsed() >= Duration::from_secs(30) {
                 consecutive_failures = 0;
             }
@@ -790,22 +774,21 @@ pub fn start_presence_agent(
 
 async fn presence_session(
     config: &CloudConfig,
-    s3: &S3Client,
-    repl: &Arc<crate::replication::NodeRepl>,
-    bucket: &str,
-    litestream: &str,
-    endpoint: Option<&str>,
-    region: &str,
-    storage_credentials: Option<&crate::replication::StorageCredentials>,
-    node_session_id: &str,
-    advertise: &str,
-    listen: &str,
+    runtime: &PresenceRuntime,
     hostname: &str,
-    runtime_ready: &AtomicBool,
-    owned_cells: &AtomicUsize,
-    owned_cell_inventory: &Mutex<HashMap<String, u64>>,
-    lease_manager: &crate::ownership::NodeLeaseManager,
 ) -> anyhow::Result<()> {
+    let PresenceRuntime {
+        s3,
+        bucket,
+        node_session_id,
+        advertise,
+        listen,
+        runtime_ready,
+        owned_cells,
+        owned_cell_inventory,
+        lease_manager,
+        ..
+    } = runtime;
     let request = presence_request(
         config,
         node_session_id,
@@ -918,14 +901,7 @@ async fn presence_session(
                             Some("explorer_request") => {
                                 let response = handle_explorer_request(
                                     message.as_ref().unwrap(),
-                                    s3,
-                                    repl,
-                                    bucket,
-                                    litestream,
-                                    endpoint,
-                                    region,
-                                    storage_credentials,
-                                    owned_cell_inventory,
+                                    runtime,
                                 ).await;
                                 socket
                                     .send(tokio_tungstenite::tungstenite::Message::Text(
@@ -966,15 +942,19 @@ async fn presence_session(
 
 async fn handle_explorer_request(
     message: &serde_json::Value,
-    s3: &S3Client,
-    repl: &Arc<crate::replication::NodeRepl>,
-    bucket: &str,
-    litestream: &str,
-    endpoint: Option<&str>,
-    region: &str,
-    storage_credentials: Option<&crate::replication::StorageCredentials>,
-    owned_cell_inventory: &Mutex<HashMap<String, u64>>,
+    runtime: &PresenceRuntime,
 ) -> serde_json::Value {
+    let PresenceRuntime {
+        s3,
+        repl,
+        bucket,
+        litestream,
+        endpoint,
+        region,
+        storage_credentials,
+        owned_cell_inventory,
+        ..
+    } = runtime;
     let request_id = message
         .get("request_id")
         .and_then(|value| value.as_str())
@@ -1040,9 +1020,9 @@ async fn handle_explorer_request(
                     litestream,
                     bucket,
                     cell,
-                    endpoint,
+                    endpoint.as_deref(),
                     region,
-                    storage_credentials,
+                    storage_credentials.as_ref(),
                 )
                 .await
                 {

@@ -113,13 +113,10 @@ reaches it. Cells with active work or live host WebSockets are not shed.
 
 ## Build from source
 
-Use the pinned Rust toolchain:
-
 ```sh
 cargo build --locked
 cargo test --locked
-cargo clippy --all-targets --locked -- \
-  -D warnings -A dead-code -A clippy::too_many_arguments
+cargo clippy --all-targets --locked -- -D warnings
 ```
 
 The root package builds the `celld` runtime. Its versioned object-storage
@@ -151,6 +148,7 @@ it, use only parts of it, or attribute it differently.
 
 [MIT](LICENSE)
 
-See the [support matrix](SUPPORT.md), [v0.0.1 limitations](LIMITATIONS.md),
-[security policy](SECURITY.md), and [third-party notices](THIRD_PARTY_NOTICES.md)
-before operating a public fleet.
+See the [support matrix](docs/support.md), [v0.0.1 limitations](docs/limitations.md),
+[security policy](SECURITY.md), and
+[third-party notices](docs/third-party-notices.md) before operating a public
+fleet.

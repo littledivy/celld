@@ -57,7 +57,7 @@ jobs:
             echo "requested SHA must be the current main ($main_sha)" >&2
             exit 1
           fi
-          source cells/litestream-release.env
+          source cells/release/litestream.env
           if [[ ! "$LITESTREAM_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
              [[ ! "$LITESTREAM_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "invalid public Litestream release pin" >&2
@@ -193,7 +193,6 @@ jobs:
     timeout-minutes: 60
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
-      CELLD_BUILD_COMMIT: ${{ needs.prepare.outputs.sha }}
       LITESTREAM_VERSION: ${{ needs.prepare.outputs.litestream_version }}
       LITESTREAM_SHA: ${{ needs.prepare.outputs.litestream_sha }}
     steps:
@@ -239,8 +238,7 @@ jobs:
           binary="target/${{ matrix.target }}/release/celld"
           test -x "$binary"
           version=$("$binary" --version)
-          [[ "$version" == \
-            "celld 0.0.1 source=$CELLD_BUILD_COMMIT peer-protocol=1 litestream=$LITESTREAM_VERSION+$LITESTREAM_SHA" ]]
+          [[ "$version" == "celld 0.0.1" ]]
           file "$binary"
           case "${{ matrix.target }}" in
             *-linux-gnu) ldd "$binary" >/dev/null ;;
@@ -316,10 +314,10 @@ jobs:
       - name: Finalize checksums and manifest
         run: |
           cp cells/LICENSE release-out/LICENSE
-          cp cells/THIRD_PARTY_NOTICES.md release-out/THIRD_PARTY_NOTICES.md
+          cp cells/docs/third-party-notices.md release-out/third-party-notices.md
           cp cells/SECURITY.md release-out/SECURITY.md
-          cp cells/SUPPORT.md release-out/SUPPORT.md
-          cp cells/LIMITATIONS.md release-out/LIMITATIONS.md
+          cp cells/docs/support.md release-out/support.md
+          cp cells/docs/limitations.md release-out/limitations.md
           cp litestream-license/LICENSE release-out/LITESTREAM_LICENSE
           deno run --allow-read --allow-write \
             scripts/release_manifest.ts release-out "${{ needs.prepare.outputs.sha }}"

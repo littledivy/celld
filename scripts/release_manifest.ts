@@ -10,10 +10,10 @@ export type ReleaseComponent = "celld" | "litestream";
 const releaseDocuments = [
   "LICENSE",
   "LITESTREAM_LICENSE",
-  "THIRD_PARTY_NOTICES.md",
+  "third-party-notices.md",
   "SECURITY.md",
-  "SUPPORT.md",
-  "LIMITATIONS.md",
+  "support.md",
+  "limitations.md",
 ] as const;
 
 interface ReleaseArtifact {

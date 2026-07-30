@@ -55,6 +55,36 @@ function origin(server: Deno.HttpServer): string {
   return `http://${address.hostname}:${address.port}`;
 }
 
+async function publicHelpListsConfigurationSurface(): Promise<void> {
+  const output = await new Deno.Command(binary, {
+    args: ["-h"],
+    env: { RUST_LOG: "error" },
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  const help = new TextDecoder().decode(output.stdout);
+  assert.equal(output.success, true, new TextDecoder().decode(output.stderr));
+  assert.match(help, /Documentation: https:\/\/celld\.dev\/docs/);
+  assert.match(help, /^ENVIRONMENT:$/m);
+  for (
+    const name of [
+      "CELLS_BUCKET",
+      "S3_ENDPOINT",
+      "AWS_ACCESS_KEY_ID",
+      "CELLS_ADVERTISE",
+      "LITESTREAM_BIN",
+      "CELLS_ESBUILD",
+      "CELLS_MAX_RESIDENT_CELLS",
+      "CELLS_ALARM_WAKE",
+      "CELLS_VARS_FILE",
+      "RUST_LOG",
+    ]
+  ) {
+    assert.match(help, new RegExp(`\\b${name}\\b`));
+  }
+  assert.doesNotMatch(help, /managed control plane|CMCP/i);
+}
+
 function bytesFromHex(value: string): Uint8Array {
   assert.equal(value.length % 2, 0);
   const bytes = new Uint8Array(value.length / 2);
@@ -5676,6 +5706,7 @@ if (selectedSuite === "capacity") {
 } else if (selectedSuite === "byo") {
   await byoEnrollmentColdStartsWithoutControlPlane();
 } else if (selectedSuite === "all") {
+  await publicHelpListsConfigurationSurface();
   await standaloneNeverContactsControlPlane();
   await litestreamDiesAfterSigkill();
   await invalidLitestreamBinaryFailsBeforeServing();

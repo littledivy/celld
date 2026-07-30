@@ -1,7 +1,7 @@
 // The DO object model and the Cloudflare-compatible runtime surface, run
 // once per isolate by `js.rs::install_harness` after the Web-API prelude.
 // Lived as a 4,000-line raw string inside js.rs until 2026-07-29; it is a
-// JavaScript program and belongs in a .js file, like the rest of prelude/.
+// JavaScript program and belongs in a .js file, like the rest of src/js/.
 function __bodyBytes(body) {
   if (body == null) return new Uint8Array();
   if (body && body.__celldBodyBytes instanceof Uint8Array)
@@ -3682,7 +3682,7 @@ globalThis.__parseFormData = (text, contentType) => {
     }
   };
 }
-// Node's Buffer lives in prelude/node_buffer.js, compiled
+// Node's Buffer lives in src/js/node_buffer.js, compiled
 // lazily (LAZY_GLOBALS / LAZY_MODULES) on first use.
 // Web API globals a real bundle references at module scope but that the
 // prelude doesn't provide. Stub as empty classes (guarded so we never

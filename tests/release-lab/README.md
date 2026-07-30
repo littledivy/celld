@@ -16,7 +16,7 @@ exposed the substrate boundary.
 - spare VM: `<prefix>-n5`
 - VM tag: `cells-release-lab`
 - candidate: exact successful `release-edge.yml` artifact for the checked-out commit
-- Litestream: version and commit from `cells/litestream-release.env`
+- Litestream: version and commit from `cells/release/litestream.env`
 
 The default exe.dev Individual Small plan has 2 vCPU and 8 GB RAM shared across all VMs, and exe.dev
 enforces a 2 GB minimum allocation per VM. This harness therefore allocates five 2 GB guests, keeps

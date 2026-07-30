@@ -416,18 +416,18 @@ fn run_suite_with(
         let mut routes = svc_routes().lock().unwrap();
         for worker in &extra.workers {
             let config = std::sync::Arc::new(
-                crate::js::WorkerConfig::new(
-                    worker.source.clone(),
-                    worker.script.clone(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                    Vec::new(),
-                    "test-node".to_string(),
-                    Vec::new(),
-                    crate::js::Compat::default(),
-                )
+                crate::js::WorkerConfig::new(crate::js::WorkerConfigOptions {
+                    src: worker.source.clone(),
+                    script_name: worker.script.clone(),
+                    do_classes: Vec::new(),
+                    bindings: Vec::new(),
+                    r2_bindings: Vec::new(),
+                    ai_binding: None,
+                    vars: Vec::new(),
+                    node: "test-node".to_string(),
+                    text: Vec::new(),
+                    compat: crate::js::Compat::default(),
+                })
                 .with_services(worker.services.clone()),
             );
             routes.insert(worker.script.clone(), spawn_extra_worker(config));
@@ -447,18 +447,18 @@ fn run_suite_with(
     let services = extra.services.clone();
     let load = || {
         let config = std::sync::Arc::new(
-            crate::js::WorkerConfig::new(
-                script.clone(),
-                SUITE_SCRIPT.to_string(),
-                do_classes.clone(),
-                bindings.clone(),
-                Vec::new(),
-                None,
-                Vec::new(),
-                "test-node".to_string(),
-                Vec::new(),
-                extra.compat,
-            )
+            crate::js::WorkerConfig::new(crate::js::WorkerConfigOptions {
+                src: script.clone(),
+                script_name: SUITE_SCRIPT.to_string(),
+                do_classes: do_classes.clone(),
+                bindings: bindings.clone(),
+                r2_bindings: Vec::new(),
+                ai_binding: None,
+                vars: Vec::new(),
+                node: "test-node".to_string(),
+                text: Vec::new(),
+                compat: extra.compat,
+            })
             .with_services(services.clone()),
         );
         Worker::load_config(config, std::slice::from_ref(&scope))
@@ -524,12 +524,14 @@ fn run_suite_with(
                 tokio::sync::oneshot::channel();
             worker.dispatch_to_and_reply(
                 &scope,
-                &format!("http://suite/{phase}/{name}"),
-                "GET",
-                b"",
-                &[],
+                crate::js::FetchRequest {
+                    url: &format!("http://suite/{phase}/{name}"),
+                    method: "GET",
+                    body: b"",
+                    headers: &[],
+                    request_id: None,
+                },
                 &receiver,
-                None,
                 reply_sender,
             );
             let response = reply_receiver

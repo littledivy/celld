@@ -79,8 +79,6 @@ Cloudflare binding, or a hosted compute service.
 - A Docker-first distribution. A container image may be useful for server
   installs, but the native runtime pair remains primary because deployment,
   diagnostics, and local operation are CLI workflows.
-- Renaming `prelude/` to `src/js/` or otherwise polishing the public tree
-  without a user-visible or security consequence.
 - Global placement, a traffic relay, managed ingress, and built-in peer TLS.
 
 CMCP development can continue privately, but it does not share the v0.0.1
@@ -592,7 +590,7 @@ The native distribution remains the primary path:
 - immutable `celld` and pinned Litestream artifacts for supported Linux and
   macOS targets;
 - channel pointers updated only after private tests and artifact verification;
-- checksums, byte lengths, build/source identifiers, and `celld --version`;
+- the release commit, checksums, byte lengths, and package version;
 - atomic install of the runtime pair and exact-SHA rollback;
 - a third-party license/notice audit covering the binary, pinned Litestream,
   V8/ICU, and installer payloads;
@@ -609,19 +607,28 @@ Docker is optional after the native release is proven. If published, the image
 contains the exact already-tested `celld`/Litestream pair and does not become a
 second build authority.
 
-Release hygiene completed locally 2026-07-29: the public tree now has a
-security policy and private vulnerability contact, a four-target support
-matrix, and a concise alpha limitations page. The installer retains complete
-SHA-addressed runtime pairs and switches a single atomic pointer, so an exact
-previous SHA rolls back celld and Litestream together; a guarded uninstaller
-refuses unrelated entrypoints. Schema-3 release manifests and `SHA256SUMS`
-cover the licenses, third-party notices, security policy, support matrix, and
-limitations alongside all eight binaries. The dependency audit is recorded in
-[[release-license-audit]]. `celld --version` reports the package version, exact
-source commit, peer protocol, and pinned Litestream version/commit, and every
-native build validates that string before packaging. This gate remains open
-until the final tested snapshot/tag is exported to `denoland/cells` and its
-stable bytes are rehearsed.
+Release hygiene completed locally 2026-07-29 and simplified 2026-07-30. The
+public tree has a security policy and private vulnerability contact; lowercase
+support, limitations, and audited third-party notices live under `docs/`.
+Runtime JavaScript lives under `src/js/`, while the Litestream pin lives under
+`release/`. Cargo.toml declares the minimum Rust version; no repository
+toolchain override, build script, or Clippy threshold override is present.
+`celld --version` reports the package version only. The immutable release
+manifest and checksums identify the exact tested commit and runtime pair.
+`cells/docs/README.md` is the GitHub-browsable documentation entry point and
+table of contents. The landing build renders every Markdown file in
+`cells/docs/` to a static page under `celld.dev/docs`; the control-plane Worker
+contains no second copy. `celld -h` links that documentation and enumerates the
+standalone runtime's supported and experimental environment variables.
+
+The installer retains complete SHA-addressed runtime pairs and switches a
+single atomic pointer, so an exact previous SHA rolls back celld and
+Litestream together; a guarded uninstaller refuses unrelated entrypoints.
+Schema-3 release manifests and `SHA256SUMS` cover the licenses, lowercase
+documentation, and all eight binaries. The dependency audit is recorded in
+[[release-license-audit]]. This gate remains open until the final tested
+snapshot/tag is exported to `denoland/cells` and its stable bytes are
+rehearsed.
 
 ## Gate 5: release rehearsal
 
