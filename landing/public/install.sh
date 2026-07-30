@@ -31,8 +31,12 @@ else
   # GitHub redirects latest/download/<asset> to the newest release's tag.
   # Resolve the tag once, then fetch every asset from that exact release so
   # a release published mid-install cannot mix versions.
-  effective="$(curl --proto '=https' --tlsv1.2 -fsSLI -o /dev/null \
-    -w '%{url_effective}' "$release_base/latest/download/SHA256SUMS")"
+  if ! effective="$(curl --proto '=https' --tlsv1.2 -fsSLI -o /dev/null \
+    -w '%{url_effective}' "$release_base/latest/download/SHA256SUMS")"; then
+    echo "celld: could not resolve the latest release from $release_base" >&2
+    echo "celld: check your network, or pin one with CELLD_VERSION=vX.Y.Z" >&2
+    exit 1
+  fi
   release_id="${effective%/SHA256SUMS}"
   release_id="${release_id##*/}"
 fi
@@ -62,8 +66,12 @@ checksums="$temporary_dir/SHA256SUMS"
 
 release_url="$release_base/download/$release_id"
 echo "Downloading celld $release_id for $target"
-curl --proto '=https' --tlsv1.2 -fsSL \
-  "$release_url/SHA256SUMS" -o "$checksums"
+if ! curl --proto '=https' --tlsv1.2 -fsSL \
+  "$release_url/SHA256SUMS" -o "$checksums"; then
+  echo "celld: failed to download $release_url/SHA256SUMS" >&2
+  echo "celld: does release $release_id exist and is it public?" >&2
+  exit 1
+fi
 
 download_and_verify() {
   release_name=$1
@@ -84,8 +92,11 @@ download_and_verify() {
     exit 1
   fi
 
-  curl --proto '=https' --tlsv1.2 -fsSL \
-    "$release_url/$release_name" -o "$archive"
+  if ! curl --proto '=https' --tlsv1.2 -fsSL \
+    "$release_url/$release_name" -o "$archive"; then
+    echo "celld: failed to download $release_url/$release_name" >&2
+    exit 1
+  fi
   if command -v sha256sum >/dev/null 2>&1; then
     actual_sha256="$(sha256sum "$archive" | awk '{print $1}')"
   else
