@@ -815,25 +815,46 @@ pub async fn resolve_owner(
     bucket: &str,
     cell: &str,
 ) -> anyhow::Result<Option<ResolvedOwner>> {
-    let own = match read::<Own>(c, bucket, &format!("cells/{cell}/own.json")).await? {
-        Some((o, _)) => o,
-        None => return Ok(None),
+    let Some(own) = read_owner(c, bucket, cell).await? else {
+        return Ok(None);
     };
     if own.node.is_empty() {
         return Ok(None);
     }
-    match read::<NodeRec>(c, bucket, &format!("nodes/{}.json", own.node)).await? {
-        Some((rec, _)) if rec.expires_ms > now_ms() && !rec.addr.is_empty() => {
-            Ok(Some(ResolvedOwner {
-                node: rec.node,
-                addr: rec.addr,
-                expires_ms: rec.expires_ms,
-                epoch: own.epoch,
-                peer_protocol: rec.peer_protocol,
-            }))
-        }
-        _ => Ok(None),
-    }
+    Ok(resolve_node(c, bucket, &own.node)
+        .await?
+        .map(|rec| ResolvedOwner {
+            node: rec.node,
+            addr: rec.addr,
+            expires_ms: rec.expires_ms,
+            epoch: own.epoch,
+            peer_protocol: rec.peer_protocol,
+        }))
+}
+
+/// Read the stable cell-to-node ownership mapping without resolving the
+/// referenced node lease.
+pub async fn read_owner(c: &Client, bucket: &str, cell: &str) -> anyhow::Result<Option<Own>> {
+    Ok(
+        read::<Own>(c, bucket, &format!("cells/{cell}/own.json"))
+            .await?
+            .map(|(own, _)| own),
+    )
+}
+
+/// Resolve one fresh node lease. Callers may cache this once per node until
+/// `expires_ms`; all cells owned by that node share the same record.
+pub async fn resolve_node(
+    c: &Client,
+    bucket: &str,
+    node: &str,
+) -> anyhow::Result<Option<NodeRec>> {
+    Ok(
+        match read::<NodeRec>(c, bucket, &format!("nodes/{node}.json")).await? {
+            Some((rec, _)) if rec.expires_ms > now_ms() && !rec.addr.is_empty() => Some(rec),
+            _ => None,
+        },
+    )
 }
 
 /// Pick a live, non-pressured peer for an unowned cell this node cannot admit.

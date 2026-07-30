@@ -280,6 +280,12 @@ struct Ctx {
     registry: Mutex<HashMap<String, Cell>>,
     epochs: Mutex<HashMap<String, u64>>,
     owner_cache: Mutex<HashMap<String, ownership::ResolvedOwner>>,
+    // Cell ownership changes only through a fenced epoch transition, while a
+    // node lease is renewed frequently and is shared by every cell on that
+    // node. Cache and coalesce the lease separately so route refresh costs one
+    // bucket read per node, not one read per cell.
+    node_cache: Mutex<HashMap<String, ownership::NodeRec>>,
+    node_resolving: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     // A remote abort can race ahead of the original proxy request. Keep a
     // short-lived tombstone and serialize the target-cell enqueue with abort
     // delivery so the owner cannot lose that cancellation.
@@ -1039,23 +1045,85 @@ async fn resolve_owner_cached(
     cx: &Ctx,
     scope: &str,
 ) -> anyhow::Result<Option<ownership::ResolvedOwner>> {
-    {
-        let mut cache = cx.owner_cache.lock().unwrap();
+    let cached = {
+        let cache = cx.owner_cache.lock().unwrap();
         if let Some(owner) = cache.get(scope).cloned() {
             if owner.expires_ms > now_ms().max(0) as u64 {
                 return Ok(Some(owner));
             }
-            cache.remove(scope);
+            Some(owner)
+        } else {
+            None
+        }
+    };
+    let (node, epoch) = match cached {
+        Some(owner) => (owner.node, owner.epoch),
+        None => {
+            let Some(owner) = ownership::read_owner(&cx.c, &cx.bucket, scope).await? else {
+                return Ok(None);
+            };
+            if owner.node.is_empty() {
+                return Ok(None);
+            }
+            (owner.node, owner.epoch)
+        }
+    };
+    let Some(record) = resolve_node_cached(cx, &node).await? else {
+        return Ok(None);
+    };
+    let owner = ownership::ResolvedOwner {
+        node: record.node,
+        addr: record.addr,
+        expires_ms: record.expires_ms,
+        epoch,
+        peer_protocol: record.peer_protocol,
+    };
+    cx.owner_cache
+        .lock()
+        .unwrap()
+        .insert(scope.into(), owner.clone());
+    Ok(Some(owner))
+}
+
+async fn resolve_node_cached(
+    cx: &Ctx,
+    node: &str,
+) -> anyhow::Result<Option<ownership::NodeRec>> {
+    {
+        let cache = cx.node_cache.lock().unwrap();
+        if let Some(record) = cache.get(node).cloned() {
+            if record.expires_ms > now_ms().max(0) as u64 {
+                return Ok(Some(record));
+            }
         }
     }
-    let owner = ownership::resolve_owner(&cx.c, &cx.bucket, scope).await?;
-    if let Some(owner) = &owner {
-        cx.owner_cache
-            .lock()
-            .unwrap()
-            .insert(scope.into(), owner.clone());
+    let latch = cx
+        .node_resolving
+        .lock()
+        .unwrap()
+        .entry(node.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
+    let _guard = latch.lock_owned().await;
+    {
+        let cache = cx.node_cache.lock().unwrap();
+        if let Some(record) = cache.get(node).cloned() {
+            if record.expires_ms > now_ms().max(0) as u64 {
+                return Ok(Some(record));
+            }
+        }
     }
-    Ok(owner)
+    let record = ownership::resolve_node(&cx.c, &cx.bucket, node).await?;
+    let mut cache = cx.node_cache.lock().unwrap();
+    match &record {
+        Some(record) => {
+            cache.insert(node.to_string(), record.clone());
+        }
+        None => {
+            cache.remove(node);
+        }
+    }
+    Ok(record)
 }
 
 fn remote_route(owner: ownership::ResolvedOwner) -> anyhow::Result<CellRoute> {
@@ -2954,7 +3022,10 @@ async fn async_main() -> anyhow::Result<()> {
             .build()
             .context("build peer HTTP client")?,
         registry: Mutex::new(HashMap::new()), epochs: Mutex::new(HashMap::new()),
-        owner_cache: Mutex::new(HashMap::new()), remote_aborts: Mutex::new(HashMap::new()),
+        owner_cache: Mutex::new(HashMap::new()),
+        node_cache: Mutex::new(HashMap::new()),
+        node_resolving: Mutex::new(HashMap::new()),
+        remote_aborts: Mutex::new(HashMap::new()),
         activating: Mutex::new(HashMap::new()),
         owed_activations: Mutex::new(std::collections::HashSet::new()),
         bucket: bucket.clone(), endpoint: endpoint.clone(), region: region.clone(),

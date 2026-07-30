@@ -3970,15 +3970,18 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     }
     export default {
       async fetch(request, env) {
-        const id = env.OBJECT.idFromName("routing-contract");
+        const url = new URL(request.url);
+        const id = env.OBJECT.idFromName(
+          url.searchParams.get("cell") ?? "routing-contract",
+        );
         const scope = "TestObject:" + id.toString();
-        if (new URL(request.url).pathname === "/scope") {
+        if (url.pathname === "/scope") {
           return new Response(scope);
         }
-        if (new URL(request.url).pathname === "/ws") {
+        if (url.pathname === "/ws") {
           return env.OBJECT.get(id).fetch(request);
         }
-        if (new URL(request.url).pathname === "/binary") {
+        if (url.pathname === "/binary") {
           return env.OBJECT.get(id).fetch("http://object/binary", {
             method: "POST",
             body: await request.arrayBuffer(),
@@ -4024,7 +4027,7 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
   const commonEnvironment = {
     LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
     CELLD_WORKERS: "1",
-    CELLD_TTL_MS: "60000",
+    CELLD_TTL_MS: "10000",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
     AWS_ACCESS_KEY_ID: "standalone-access",
     AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -4170,6 +4173,56 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       { ok: true, body: objectBody },
       "a routable peer must proxy to the live owner",
     );
+
+    const cachedNames = ["route-cache-a", "route-cache-b"];
+    const cachedScopes: string[] = [];
+    for (const name of cachedNames) {
+      assert.deepEqual(
+        await waitForJson(portA, `/?cell=${name}`),
+        { ok: true, body: objectBody },
+      );
+      cachedScopes.push(
+        await (await fetch(`http://127.0.0.1:${portA}/scope?cell=${name}`)).text(),
+      );
+    }
+    const cachedOwnerLease = JSON.parse(
+      bucket.readText(`nodes/${ownerNode}.json`) ?? "{}",
+    ) as { expires_ms?: number };
+    assert.ok(cachedOwnerLease.expires_ms);
+    await new Promise((resolve) =>
+      setTimeout(
+        resolve,
+        Math.max(0, cachedOwnerLease.expires_ms! - Date.now() + 100),
+      )
+    );
+    const routeRefreshStart = bucket.requests.length;
+    for (const name of cachedNames) {
+      assert.deepEqual(
+        await waitForJson(portB, `/?cell=${name}`),
+        { ok: true, body: objectBody },
+      );
+    }
+    const routeRefreshes = bucket.requests.slice(routeRefreshStart);
+    const ownerLeasePath = `/managed-test/nodes/${ownerNode}.json`;
+    assert.equal(
+      routeRefreshes.filter((request) =>
+        request.method === "GET" && request.pathname === ownerLeasePath
+      ).length,
+      1,
+      "an expired route must refresh the shared owner lease once for all cells",
+    );
+    for (const cachedScope of cachedScopes) {
+      assert.equal(
+        routeRefreshes.filter((request) =>
+          request.method === "GET" &&
+          decodeURIComponent(request.pathname) ===
+            `/managed-test/cells/${cachedScope}/own.json`
+        ).length,
+        1,
+        "a newly routed cell must read its stable ownership mapping once",
+      );
+    }
+
     const peerNodeKey = bucket.keys().find((key) =>
       key.startsWith("nodes/") && key !== `nodes/${ownerNode}.json`
     );
