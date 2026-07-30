@@ -836,6 +836,63 @@ pub async fn resolve_owner(
     }
 }
 
+/// Pick a live, non-pressured peer for an unowned cell this node cannot admit.
+///
+/// This is the standalone scale-out path: node leases are already the
+/// authoritative membership records and carry the latest advisory load
+/// sample, so no control plane is required. Epoch zero marks a routing
+/// candidate rather than an existing owner; the peer acquires the real epoch
+/// through the ordinary signed internal request.
+pub async fn capacity_peer(
+    c: &Client,
+    bucket: &str,
+    local_node: &str,
+) -> anyhow::Result<Option<ResolvedOwner>> {
+    let mut best: Option<NodeRec> = None;
+    for node in diagnostic_node_ids(c, bucket).await? {
+        if node == local_node {
+            continue;
+        }
+        let Some((record, _)) =
+            read::<NodeRec>(c, bucket, &format!("nodes/{node}.json")).await?
+        else {
+            continue;
+        };
+        if record.expires_ms <= now_ms()
+            || record.addr.is_empty()
+            || record.load.sampled_ms == 0
+            || record.load.pressured
+        {
+            continue;
+        }
+        let rank = (
+            record.load.resident_cells,
+            record.load.host_websockets,
+            record.load.rss_bytes,
+            record.node.as_str(),
+        );
+        let replace = best.as_ref().is_none_or(|current| {
+            rank
+                < (
+                    current.load.resident_cells,
+                    current.load.host_websockets,
+                    current.load.rss_bytes,
+                    current.node.as_str(),
+                )
+        });
+        if replace {
+            best = Some(record);
+        }
+    }
+    Ok(best.map(|record| ResolvedOwner {
+        node: record.node,
+        addr: record.addr,
+        expires_ms: record.expires_ms,
+        epoch: 0,
+        peer_protocol: record.peer_protocol,
+    }))
+}
+
 /// Read one live node lease for a non-mutating direct reachability diagnostic.
 pub async fn diagnostic_node(c: &Client, bucket: &str, node: &str) -> anyhow::Result<NodeRec> {
     let key = format!("nodes/{node}.json");

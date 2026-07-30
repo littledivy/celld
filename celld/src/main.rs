@@ -1341,8 +1341,11 @@ async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
             .resident_high
             .is_some_and(|high| cx.owned_cells.load(Ordering::Relaxed) >= high)
     {
+        if let Some(peer) = ownership::capacity_peer(&cx.c, &cx.bucket, &cx.node).await? {
+            return remote_route(peer);
+        }
         anyhow::bail!(
-            "node is at capacity; retry this unowned cell through another fleet node"
+            "node is at capacity and no healthy fleet peer can admit this unowned cell"
         );
     }
     // Ours (or unowned): every activation, including a same-node process
@@ -1422,6 +1425,8 @@ struct DoRequest<'a> {
 struct PeerClient<'a> {
     http: &'a reqwest::Client,
     auth: &'a peer_auth::PeerAuth,
+    storage: &'a aws_sdk_s3::Client,
+    bucket: &'a str,
 }
 
 async fn run_do_cancellable(
@@ -1440,6 +1445,8 @@ async fn run_do_cancellable(
                         let proxied = proxy(PeerClient {
                             http: &cx.http,
                             auth: &cx.peer_auth,
+                            storage: &cx.c,
+                            bucket: &cx.bucket,
                         }, &owner, request);
                         tokio::pin!(proxied);
                         tokio::select! {
@@ -1459,6 +1466,8 @@ async fn run_do_cancellable(
                     _ => proxy(PeerClient {
                         http: &cx.http,
                         auth: &cx.peer_auth,
+                        storage: &cx.c,
+                        bucket: &cx.bucket,
                     }, &owner, request).await,
                 };
                 if result.is_err() {
@@ -1601,9 +1610,17 @@ async fn proxy(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| serde_json::from_str(value).ok());
     if let Some(target) = ws.as_mut() {
-        target.peer_node = Some(owner.node.clone());
-        target.peer_addr = Some(owner.addr.clone());
-        target.peer_epoch = Some(owner.epoch);
+        let websocket_owner = if owner.epoch == 0 {
+            ownership::resolve_owner(peer.storage, peer.bucket, request.scope)
+                .await?
+                .filter(|resolved| resolved.node == owner.node)
+                .context("capacity peer returned a WebSocket before ownership became visible")?
+        } else {
+            owner.clone()
+        };
+        target.peer_node = Some(websocket_owner.node);
+        target.peer_addr = Some(websocket_owner.addr);
+        target.peer_epoch = Some(websocket_owner.epoch);
     }
     let (body, stream) = if streamed {
         (Vec::new(), Some(js::reqwest_response_stream(r)))
