@@ -19,7 +19,9 @@ for the current flow is [[github-releases-plan]].
 - Source is releasable only after the private battery passes on the exact
   monorepo commit: `.github/workflows/ci.yml` (fast tier, every push and
   PR) and `.github/workflows/full-tests.yml` (hidden conformance corpus,
-  deep simulation, real minio+litestream alarm e2e, every `main` push).
+  deep simulation, real minio+litestream alarm e2e — runs on `main`
+  pushes touching `celld/`, `tests/`, or the Deno task wiring; docs-only
+  commits skip it, and it can be dispatched manually before staging).
 - The candidate public commit passes the deterministic leak gate BEFORE any
   public ref exists. Draft verification may only reject bytes that do not
   work, never bytes that should not be public.
