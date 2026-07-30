@@ -17,6 +17,11 @@ for the entire Cloudflare Workers platform.
   storage, alarms, service bindings, fetch, and hibernatable WebSockets. It
   does not promise every Web API, Node API, Cloudflare binding, compatibility
   flag, or arbitrary untrusted tenant program.
+- WebSocket upgrades and messages route across nodes through the signed
+  peer tunnel, so any node can serve as ingress for any cell. Close-code
+  propagation and reconnect edge cases across nodes have thinner coverage
+  than same-node WebSockets; latency-sensitive deployments still benefit
+  from owner-sticky ingress.
 - R2 Worker bindings are not implemented. The S3-compatible fleet bucket is
   celld infrastructure, not an application R2 binding.
 - Linux is the production target. See [support](support.md) for the macOS

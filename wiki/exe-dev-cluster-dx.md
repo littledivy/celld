@@ -78,3 +78,29 @@ The mesh nginx trusts exe.dev's public proxy, so each node's peer port is
 public HTTPS — acceptable here because peer requests are signed,
 clock-bounded, and replay-protected, but it is exactly the topology the
 README warns about; a production fleet should still prefer a real overlay.
+
+## Addendum: fixes verified on the same cluster (later that day)
+
+All six findings were acted on; the engine fixes were rolled onto the same
+fleet from a source-exact build of `main` and re-verified in place.
+
+- **Cross-node WebSockets fixed.** Root cause was not the suspected
+  routing gap: the owner signaled WS acceptance by answering the internal
+  `/__do` POST with a literal HTTP 101, which standards-compliant
+  intermediaries cannot carry (nginx dropped the custom headers). The
+  acceptance now travels as 200 + `x-celld-ws-target` and the peer
+  protocol bumped to 2. Verified: WS opens through all three ingresses,
+  and one vote broadcast reached listeners connected via every node
+  through the signed tunnels.
+- **Write path 4.6–7.4x faster.** The single-cell write budget was the
+  per-commit WAL fsync (SQLite's silent `synchronous=FULL` default;
+  measured 1,397µs vs 19µs under `NORMAL` on the same disk). celld now
+  sets `NORMAL`, which Litestream's own docs recommend under replication.
+  Same node, same DO: puts c=1 856 → 3,928/s; puts c=16 1,526 → 6,591/s;
+  full votes (get+put+broadcast) 581 → 4,292/s. The remainder is
+  bridge/dispatch, not disk.
+- `celld diagnose` is fully green fleet-wide at protocol 2 (the
+  self-probe failure was a proxied-502-mislabeled-as-rejection plus a
+  cluster nginx hairpin misconfig; both fixed).
+- The daemon now verifies Litestream at boot and logs its version; the
+  fleet nodes log `version=v0.5.15` on startup.

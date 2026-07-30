@@ -6607,3 +6607,29 @@
   `20260730T205509Z-worker64-checkpoint-policy-repeat-green`. This clears the
   two-node 2,000-cell boundary. The next step is four representative nodes
   and 4,000 fresh cells at the same 1,000-cell-per-node density.
+- 2026-07-30 (Cluster DX findings became engine fixes, verified in place)
+  The exe.dev fleet's findings were fixed and re-verified on the same
+  three nodes with a source-exact `main` build. Cross-node WebSockets:
+  the owner answered the internal `/__do` POST with a bare HTTP 101 to
+  signal acceptance — unrepresentable through standards-compliant
+  intermediaries (nginx dropped the headers, hence "peer response has no
+  protocol version") — and now signals 200 + `x-celld-ws-target` with the
+  client restoring the 101; peer protocol is 2, and WS upgrade plus
+  broadcast were verified through all three proxied ingresses. Write
+  path: SQLite's silent `synchronous=FULL` default charged every put a
+  WAL fsync (1,397µs vs 19µs NORMAL on the same disk); with NORMAL —
+  Litestream's own recommendation under replication — the same cell went
+  from 856 to 3,928 puts/s single-stream (6,591/s at c=16; full votes
+  581 → 4,292/s), all remaining cost in dispatch, not disk. Litestream
+  became an ordinary external PATH dependency (Unix convention): never
+  embedded or shipped by installer or release assets, verified at daemon
+  boot with a fail-fast error naming the remedy; subcommands skip the
+  check. The installer collapsed from 236 to 112 lines (single binary =
+  one atomically swapped symlink, no launcher/pointer machinery). The
+  public repo is down to one workflow: container publication folded into
+  Release (candidate pushes smoke-build the image test stage; publishing
+  fires build/push/manifest), the anonymous-pull and attestation steps
+  gate on public visibility so nothing is red by design, and the heavy
+  private tier is path-filtered to engine/tests changes. All 42 legacy
+  issues on the public repo were deleted. Full validation on both
+  configurations; conformance corpus updated for protocol 2.
