@@ -316,16 +316,20 @@ These are lab observations, not yet the website cost denominator.
   requested-step exposure, the ten-loaded-node hourly/monthly website
   denominator, and the eleven-node maximum separately in
   `provider-quote.json`.
-- A stopped Vultr instance remains billable, so end-of-session cleanup means
-  destruction. Every paid instance has an exact four-tag, three-hour lease. A
+- A stopped Vultr instance remains billable, so an explicitly finished lab is
+  destroyed rather than powered off. A brief operator absence or pending
+  authorization is not a finished lab: at about $0.33/hour for six workload
+  nodes, preserving a warm fleet for six hours is cheaper than repeatedly
+  paying its cold-start time. Every paid instance has an exact four-tag,
+  six-hour lease. A
   dedicated 1-vCPU/1-GB Vultr reaper sits outside the workload and cost-model
   denominator, uses a separate seven-day token stored root-only, and checks
   every five minutes; the operator token never leaves the operator machine. It
   deletes only expired instances whose ownership, run-prefix, reaper, and
-  expiry tags all agree with the instance label. Its own lease is four hours,
+  expiry tags all agree with the instance label. Its own lease is seven hours,
   and deletion ordering keeps it alive until expired workload VMs are gone,
   then revokes the token after scheduling its own deletion. Normal cleanup
-  still uses the stricter interactive
+  still uses the stricter interactive, explicitly requested
   `destroy --confirm PREFIX` path and deletes the reaper last. Provisioning
   fails closed until the remote dry run succeeds and the reaper is explicitly
   armed locally. The remaining manual prerequisite is temporary object

@@ -113,8 +113,8 @@ LAB_VULTR_REGION=ewr
 LAB_VULTR_PLAN=vc2-4c-8gb
 LAB_VULTR_OS_ID=2284
 LAB_VULTR_SSH_KEY='an existing account SSH-key ID'
-LAB_VULTR_LEASE_HOURS=3
-LAB_VULTR_REAPER_LEASE_HOURS=4
+LAB_VULTR_LEASE_HOURS=6
+LAB_VULTR_REAPER_LEASE_HOURS=7
 LAB_VULTR_REAPER_PLAN=vc2-1c-1gb
 LAB_VULTR_REAPER_PREFIX=yourname-celld-reaper-YYYYMMDD
 LAB_VULTR_REAPER_ARMED=0
@@ -133,15 +133,18 @@ The file contains only:
 VULTR_API_KEY='a token able to read account metadata and manage instances'
 ```
 
-Vultr bills stopped instances until they are destroyed. The normal end-of-session action is
-therefore `./fleet.sh destroy --confirm "$LAB_PREFIX"`, not a power-off. The crash/disconnect
-fallback is a dedicated 1-vCPU/1-GB Vultr reaper outside the workload and website-cost denominator.
-It creates a separate seven-day Vultr token, stores it root-only, and checks every five minutes; the
-operator token is never copied to a VM. Vultr applies API source-IP restrictions per user rather
-than per token, so provisioning discovers the dedicated token's exact owner, adopts or creates only
-the reaper VM's `/32`, and waits for that authorization to become effective before arming the fleet.
-It deletes only expired instances with an exact four-tag lease: the release-lab owner, run prefix,
-auto-reaper marker, and Unix expiry. Its own lease is one hour longer than the fleet lease.
+Vultr bills stopped instances until they are destroyed. Explicitly ending a lab still uses
+`./fleet.sh destroy --confirm "$LAB_PREFIX"`, not a power-off. Do not manually destroy a useful
+fleet merely because an operator stepped away or an authorization is briefly pending: six
+`vc2-4c-8gb` nodes cost about $0.33/hour, while recreating and preparing them costs substantial
+iteration time. The crash/disconnect fallback is a dedicated 1-vCPU/1-GB Vultr reaper outside the
+workload and website-cost denominator. It creates a separate seven-day Vultr token, stores it
+root-only, and checks every five minutes; the operator token is never copied to a VM. Vultr applies
+API source-IP restrictions per user rather than per token, so provisioning discovers the dedicated
+token's exact owner, adopts or creates only the reaper VM's `/32`, and waits for that authorization
+to become effective before arming the fleet. It deletes only expired instances with an exact
+four-tag lease: the release-lab owner, run prefix, auto-reaper marker, and Unix expiry. Its own
+lease is one hour longer than the fleet lease.
 
 On a dead-man expiry the reaper deletes itself last and removes its exact source `/32`; its token is
 then unusable from the former VM address and expires after seven days. One credential cannot both
@@ -161,9 +164,10 @@ Inspect the successful remote dry run, then arm the local provisioner:
 LAB_VULTR_REAPER_ARMED=1
 ```
 
-Paid provisioning refuses to start while the value is zero. The fleet lease defaults to three hours,
+Paid provisioning refuses to start while the value is zero. The fleet lease defaults to six hours,
 is renewed after every provisioning step, and can be extended during active work with
-`./fleet.sh renew-lease`; every fleet renewal extends the reaper to four hours. Normal `destroy`
+`./fleet.sh renew-lease`; every fleet renewal extends the reaper to seven hours. The dead-man lease,
+not a few unanswered status checks, is the normal unattended cleanup boundary. An explicit `destroy`
 removes the workload fleet first and the dedicated reaper last.
 
 The paid proof uses a fresh R2 bucket so retained development objects, expired leases, and their

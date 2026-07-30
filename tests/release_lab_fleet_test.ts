@@ -383,6 +383,7 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
       await Deno.readTextFile(`${state}/provider-quote.json`),
     );
     assert.equal(quote.provider, "vultr");
+    assert.equal(quote.lease_hours, 6);
     assert.equal(quote.per_node_monthly_usd, 40);
     assert.equal(quote.requested_hourly_usd, 0.22);
     assert.equal(quote.loaded_monthly_cap_usd, 400);
