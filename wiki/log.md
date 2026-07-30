@@ -6088,3 +6088,15 @@
   evidence produced the intended $480/month ten-loaded-node denominator and
   $528/month eleven-node experiment cap; an over-quota projection failed
   before emitting a quote.
+- 2026-07-30 (The final cost run now fails closed on historical R2 state) The
+  engineering bucket contains 251,037 retained objects totaling 188,323,016
+  bytes, so it cannot serve as an uncontaminated paid-run denominator.
+  `storage-check --require-empty` now validates the configured R2
+  account/bucket against the scoped credential file, uses a bounded one-key
+  probe, records a non-secret clean-start manifest, and is mandatory before
+  DigitalOcean provisioning. The real bucket was rejected; a mocked empty
+  bucket passed. The check also exposed and fixed a shell boundary where
+  sourced temporary credentials were not reliably exported to the AWS CLI,
+  allowing ambient AWS authority to be selected. The existing Cloudflare
+  token is object-scoped and cannot create a bucket via the REST API, leaving
+  a fresh bucket plus its scoped credentials as a manual prerequisite.

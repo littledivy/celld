@@ -284,7 +284,20 @@ These are lab observations, not yet the website cost denominator.
   existing/new/projected counts, and the ten-loaded-node hourly/monthly
   website denominator separately from the eleven-node experiment exposure;
   all are bound into later evidence as `provider-quote.json`. The remaining
-  manual prerequisite is a scoped DigitalOcean token in ignored lab state.
+  manual prerequisites are a scoped DigitalOcean token and a fresh R2 bucket
+  with temporary object credentials in ignored lab state.
+- The original engineering bucket is not a valid clean cost denominator. A
+  read-only inventory found 251,037 retained objects totaling 188,323,016
+  bytes from the hill-climb runs. `storage-check --require-empty` now verifies
+  that credentials match the configured account and bucket, performs a
+  one-key existence/emptiness probe, records credential timing and the
+  non-secret storage target, and refuses paid provisioning against historical
+  state. The collector binds that preflight into every later snapshot.
+  Credential loading explicitly exports the scoped temporary session, so an
+  ambient AWS profile or key cannot silently select different authority. The
+  stored bucket-scoped Cloudflare token cannot create a new bucket through the
+  REST API; a fresh bucket and credentials must be supplied before
+  provisioning.
 - The driver side is also bounded before the paid run. `run-chat.ts` generates
   one trace, starts eight local Deno shards at a shared future timestamp,
   treats more than one second of start skew as an error, assigns one durable
