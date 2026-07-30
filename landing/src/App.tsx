@@ -7,6 +7,7 @@
 import type { ReactNode } from "react";
 
 const DOCS = "/docs";
+const GITHUB = "https://github.com/denoland/celld";
 
 function Section(
   { id, title, children }: { id?: string; title: string; children: ReactNode },
@@ -1073,7 +1074,7 @@ export default function App() {
               <h1 className="partno mono">celld</h1>
             </div>
             <h2 className="tagline">
-              self-hosted, decentralized, MIT licensed <b>Durable Objects</b>
+              self-hosted <b>Durable Objects</b>
             </h2>
           </div>
           <div className="hero-claims">
@@ -1081,7 +1082,10 @@ export default function App() {
               <ul className="points">
                 {points.map((p, i) => <li key={i}>{p}</li>)}
               </ul>
-              <a className="hero-docs" href={DOCS}>Read the docs →</a>
+              <div className="hero-links">
+                <a className="hero-docs" href={DOCS}>Read the docs →</a>
+                <a className="hero-docs" href={GITHUB}>GitHub →</a>
+              </div>
             </div>
             <div className="hero-actions">
               <QuickStart />

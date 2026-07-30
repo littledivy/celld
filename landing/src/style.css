@@ -122,9 +122,13 @@ a {
 .hero-claims .points {
   margin: 0;
 }
-.hero-docs {
-  display: inline-block;
+.hero-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 20px;
   margin-top: 18px;
+}
+.hero-docs {
   color: var(--ink-soft);
   font-size: 14px;
   font-weight: 650;
@@ -651,16 +655,11 @@ section {
 }
 
 /* ---- functional block diagram (datasheet schematic) ------------- */
-/* A white drafting surface ties the schematic to the datasheets above while
-   its green component fills preserve the system-boundary story. */
+/* No outer panel — the drawing sits on the page and the system boundary is
+   the only drafting surface, so the one white box is the one that means
+   something. */
 .sch {
   margin-top: 18px;
-  padding: 18px 20px 20px;
-  border: 1px solid #e2e1d8;
-  border-radius: 4px;
-  background: #fff;
-  box-shadow: 0 1px 2px rgba(20,30,20,.08);
-  overflow: hidden;
 }
 .sch .dscroll {
   padding: 0;
@@ -698,9 +697,9 @@ section {
   stroke: var(--acc);
   stroke-width: 1.6;
 }
-/* the boundary around everything that's yours */
+/* the boundary around everything that's yours — the drawing's only panel */
 .sch-yours {
-  fill: color-mix(in srgb,var(--acc-bg) 20%,transparent);
+  fill: var(--panel);
   stroke: var(--ink-soft);
   stroke-width: 1.5;
 }
@@ -1201,9 +1200,6 @@ footer a:hover {
   }
   .sch .sch-note {
     font-size: 13px;
-  }
-  .sch {
-    padding: 12px 10px 14px;
   }
 }
 
