@@ -5948,3 +5948,42 @@
   ten-node calculation: $48/node/month, $480/month fleet cap, and $0.7143/hour
   while the experiment exists. Actual provisioning is waiting only on a
   scoped DigitalOcean token and SSH-key selection in ignored lab state.
+- 2026-07-30 (The 10,000-cell stimulus is now a supervised workload, not an
+  operator gesture) The prior swarm could be invoked as independent shards,
+  but each invocation generated its own manifest and began its open-loop clock
+  whenever that process happened to finish initialization. `run-chat.ts` now
+  writes one checksummed trace, launches eight driver processes behind one
+  future timestamp, fails more than one second of start skew, assigns only
+  shard zero to verify all durable ledgers, and joins every per-shard event
+  into a collector-ready JSONL with process exits, global attach latency,
+  event lateness, hashes, and aggregate errors. `swarm.ts` can execute a
+  prewritten trace, validates its structure and checksum before opening a
+  socket, and schedules offsets against the shared absolute epoch. An
+  intentionally unreachable two-shard smoke run exited 3, retained both
+  process failures and all driver/network errors, and measured 4 ms maximum
+  shard-start skew. The preregistered final shape is 10,000 fresh chatrooms,
+  20,000 WebSockets, 2,500 messages/second for five minutes, eight local
+  shards, and one full durable verifier, approached through
+  1,000/2,500/5,000/7,500-room steps without changing the 0.25
+  message/room/second rate.
+- 2026-07-30 (Trace seed and durable namespace are now separate) A real
+  two-shard controller check used a numeric seed that had appeared in an older
+  retained R2 run. All 20 current ledgers were readable, but the verifier found
+  531 messages outside the new trace, correctly making the run red. A seed is
+  an input-distribution control, not a globally unique experiment ID.
+  `run-chat.ts` now assigns every invocation a unique timestamped room prefix
+  while leaving the fixed seed unchanged, and records the prefix in both the
+  trace shape and aggregate summary. Direct `swarm.ts` use retains the old
+  seed-derived namespace unless `--run-prefix` is supplied explicitly.
+- 2026-07-30 (The synchronized controller is green against real standalone
+  celld) Two local shards started within 4 ms of their shared epoch and drove
+  40 WebSockets across all five exe.dev ingress nodes. All 20 uniquely
+  prefixed chatroom ledgers verified with 45 durable messages including the
+  alarm, 44 transported client IDs, no process failure, and no driver,
+  runtime, socket, sequencing, checksum, or verification error. Global attach
+  p50/p95/p99/max was 662/942/1,111/1,111 ms and maximum event lateness was
+  4 ms. The trace checksum is `972842810b104840`; the exact manifest, joined
+  results, runtime policy, process state, and scoped journals are bound in
+  snapshot `20260730T094428Z-controller-sharded-green`. The five services were
+  stopped after collection; this proves the sharded stimulus/evidence path,
+  not the final density denominator.

@@ -43,6 +43,7 @@ export interface SwarmOptions {
   slowPauseMs: number;
   alarmRoomFraction: number;
   seed: number;
+  runPrefix: string;
   requestTimeoutMs: number;
   verifyConcurrency: number;
   shardIndex: number;
@@ -50,8 +51,11 @@ export interface SwarmOptions {
   skipVerify: boolean;
   verificationDelayMs: number;
   manifestPath: string;
+  manifestInputPath: string | null;
   resultsPath: string;
   generateOnly: boolean;
+  startAtMs: number | null;
+  startToleranceMs: number;
 }
 
 export interface TraceClient {
@@ -138,6 +142,7 @@ export interface TraceManifest {
     slow_client_fraction: number;
     slow_pause_ms: number;
     alarm_room_fraction: number;
+    run_prefix: string;
   };
   ingresses: string[];
   clients: TraceClient[];
@@ -174,8 +179,12 @@ interface VerifyPayload {
 
 if (import.meta.main) {
   const options = parseOptions(Deno.args);
-  const manifest = generateManifest(options);
-  await writeJson(options.manifestPath, manifest);
+  const manifest = options.manifestInputPath === null
+    ? generateManifest(options)
+    : await readManifest(options.manifestInputPath, options.ingresses);
+  if (options.manifestInputPath === null) {
+    await writeJson(options.manifestPath, manifest);
+  }
   if (options.generateOnly) {
     console.log(JSON.stringify({
       type: "generated",
@@ -202,7 +211,7 @@ export function generateManifest(
       clients.push({
         index,
         id: `client-${index}`,
-        room: `run-${options.seed}-room-${room}`,
+        room: `${options.runPrefix}-room-${room}`,
         slow: random() < options.slowClientFraction,
       });
     }
@@ -294,7 +303,7 @@ export function generateManifest(
     events.push({
       offset_ms: alarmAt,
       kind: "alarm",
-      room: `run-${options.seed}-room-${room}`,
+      room: `${options.runPrefix}-room-${room}`,
       ingress: Math.floor(random() * options.ingresses.length),
       message_id: messageId,
       body: `${messageId}:system`,
@@ -380,6 +389,7 @@ export function generateManifest(
       slow_client_fraction: options.slowClientFraction,
       slow_pause_ms: options.slowPauseMs,
       alarm_room_fraction: options.alarmRoomFraction,
+      run_prefix: options.runPrefix,
     },
     ingresses: options.ingresses,
     clients,
@@ -416,8 +426,8 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
   let interrupted = false;
   const onSignal = () => interrupted = true;
   Deno.addSignalListener("SIGINT", onSignal);
-  const startedWall = Date.now();
-  const started = performance.now();
+  let startedWall = 0;
+  let started = 0;
 
   const recordError = (name: string, detail: Record<string, unknown> = {}) => {
     errors[name] = (errors[name] ?? 0) + 1;
@@ -455,7 +465,12 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
         const socket = state.socket;
         if (socket === null || socket.readyState !== WebSocketClient.OPEN) {
           recordError("send_without_open_socket", { event: event.index, client: event.client });
-          emit({ ...base, ok: false, outcome: "socket_not_open", waited_for_open_ms: waitedForOpenMs });
+          emit({
+            ...base,
+            ok: false,
+            outcome: "socket_not_open",
+            waited_for_open_ms: waitedForOpenMs,
+          });
           return;
         }
         socket.send(JSON.stringify({
@@ -646,19 +661,42 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
     else socket.close(1000, "trace");
   };
 
+  const shardEvents = manifest.events.filter((event) =>
+    eventShard(event, options.shardCount) === options.shardIndex
+  );
+  emit({
+    type: "shard_ready",
+    events: shardEvents.length,
+    start_at: options.startAtMs === null ? null : new Date(options.startAtMs).toISOString(),
+  });
+  if (options.startAtMs !== null) {
+    const wait = options.startAtMs - Date.now();
+    if (wait > 0) await delay(wait);
+  }
+  const clockNow = Date.now();
+  startedWall = options.startAtMs ?? clockNow;
+  started = performance.now() - (clockNow - startedWall);
+  const startLatenessMs = Math.max(0, clockNow - startedWall);
   emit({
     type: "run_start",
     at: new Date(startedWall).toISOString(),
+    actual_start_at: new Date(clockNow).toISOString(),
+    start_lateness_ms: startLatenessMs,
     trace_checksum: manifest.trace_checksum,
     clients: manifest.clients.length,
     total_events: manifest.events.length,
     shard_index: options.shardIndex,
     shard_count: options.shardCount,
   });
-  const shardEvents = manifest.events.filter((event) =>
-    eventShard(event, options.shardCount) === options.shardIndex
-  );
-  emit({ type: "shard_ready", events: shardEvents.length });
+  if (
+    options.startAtMs !== null &&
+    startLatenessMs > options.startToleranceMs
+  ) {
+    recordError("late_shard_start", {
+      start_lateness_ms: startLatenessMs,
+      tolerance_ms: options.startToleranceMs,
+    });
+  }
   for (const event of shardEvents) {
     if (interrupted) break;
     const wait = started + event.offset_ms - performance.now();
@@ -831,6 +869,7 @@ export function parseOptions(args: string[]): SwarmOptions {
     slowPauseMs: 2_000,
     alarmRoomFraction: 0.01,
     seed: 1,
+    runPrefix: "run-1",
     requestTimeoutMs: 10_000,
     verifyConcurrency: 16,
     shardIndex: 0,
@@ -838,9 +877,13 @@ export function parseOptions(args: string[]): SwarmOptions {
     skipVerify: false,
     verificationDelayMs: 2_000,
     manifestPath: ".state/swarm-manifest.json",
+    manifestInputPath: null,
     resultsPath: ".state/swarm-results.jsonl",
     generateOnly: false,
+    startAtMs: null,
+    startToleranceMs: 1_000,
   };
+  let runPrefixExplicit = false;
   for (let index = 0; index < args.length; index++) {
     const flag = args[index];
     const value = () => {
@@ -897,6 +940,10 @@ export function parseOptions(args: string[]): SwarmOptions {
       case "--seed":
         options.seed = positiveInteger(value(), flag);
         break;
+      case "--run-prefix":
+        options.runPrefix = value();
+        runPrefixExplicit = true;
+        break;
       case "--request-timeout-ms":
         options.requestTimeoutMs = positiveInteger(value(), flag);
         break;
@@ -918,17 +965,37 @@ export function parseOptions(args: string[]): SwarmOptions {
       case "--manifest":
         options.manifestPath = value();
         break;
+      case "--manifest-input":
+        options.manifestInputPath = value();
+        break;
       case "--results":
         options.resultsPath = value();
         break;
       case "--generate-only":
         options.generateOnly = true;
         break;
+      case "--start-at": {
+        const raw = value();
+        const parsed = Date.parse(raw);
+        if (!Number.isFinite(parsed)) {
+          throw new Error("--start-at must be an ISO-8601 timestamp");
+        }
+        options.startAtMs = parsed;
+        break;
+      }
+      case "--start-tolerance-ms":
+        options.startToleranceMs = nonnegativeInteger(value(), flag);
+        break;
       default:
         throw new Error(`unknown option: ${flag}`);
     }
   }
-  if (options.ingresses.length === 0) throw new Error("at least one --ingress is required");
+  if (options.ingresses.length === 0 && options.manifestInputPath === null) {
+    throw new Error("at least one --ingress is required");
+  }
+  if (options.generateOnly && options.manifestInputPath !== null) {
+    throw new Error("--generate-only cannot be used with --manifest-input");
+  }
   if (options.connectRampMs >= options.durationMs) {
     throw new Error("--connect-ramp-seconds must be less than --duration-seconds");
   }
@@ -941,6 +1008,12 @@ export function parseOptions(args: string[]): SwarmOptions {
   if (options.payloadBytes > 16 * 1024) throw new Error("--payload-bytes must be <= 16384");
   if (options.shardIndex >= options.shardCount) {
     throw new Error("--shard-index must be less than --shard-count");
+  }
+  if (!runPrefixExplicit) options.runPrefix = `run-${options.seed}`;
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/.test(options.runPrefix)) {
+    throw new Error(
+      "--run-prefix must be 1-96 alphanumeric, underscore, or hyphen characters",
+    );
   }
   return options;
 }
@@ -1077,6 +1150,88 @@ function withTrailingSlash(value: string) {
 
 function delay(milliseconds: number) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+export async function readManifest(
+  path: string,
+  requestedIngresses: string[],
+): Promise<TraceManifest> {
+  const value = JSON.parse(await Deno.readTextFile(path)) as unknown;
+  if (
+    typeof value !== "object" || value === null ||
+    (value as { schema?: unknown }).schema !== 1
+  ) {
+    throw new Error(`invalid trace manifest schema: ${path}`);
+  }
+  const manifest = value as TraceManifest;
+  if (
+    !Array.isArray(manifest.clients) ||
+    !Array.isArray(manifest.events) ||
+    !Array.isArray(manifest.ingresses) ||
+    manifest.ingresses.length === 0 ||
+    !manifest.ingresses.every((ingress) => typeof ingress === "string") ||
+    typeof manifest.shape !== "object" ||
+    manifest.shape === null ||
+    !Number.isSafeInteger(manifest.shape.duration_ms) ||
+    manifest.shape.duration_ms <= 0
+  ) {
+    throw new Error(`invalid trace manifest shape: ${path}`);
+  }
+  if (
+    requestedIngresses.length > 0 &&
+    JSON.stringify(requestedIngresses) !== JSON.stringify(manifest.ingresses)
+  ) {
+    throw new Error("--ingress values do not match --manifest-input");
+  }
+  for (let index = 0; index < manifest.clients.length; index++) {
+    const client = manifest.clients[index];
+    if (
+      client.index !== index ||
+      typeof client.id !== "string" ||
+      typeof client.room !== "string" ||
+      typeof client.slow !== "boolean"
+    ) {
+      throw new Error(`invalid trace client ${index}: ${path}`);
+    }
+  }
+  for (let index = 0; index < manifest.events.length; index++) {
+    const event = manifest.events[index];
+    if (
+      event.index !== index ||
+      !Number.isSafeInteger(event.offset_ms) ||
+      event.offset_ms < 0 ||
+      event.offset_ms >= manifest.shape.duration_ms ||
+      (index > 0 && manifest.events[index - 1].offset_ms > event.offset_ms)
+    ) {
+      throw new Error(`invalid trace event ${index}: ${path}`);
+    }
+    if (
+      "client" in event &&
+      (!Number.isSafeInteger(event.client) ||
+        event.client < 0 ||
+        event.client >= manifest.clients.length)
+    ) {
+      throw new Error(`invalid trace event client ${index}: ${path}`);
+    }
+    if (
+      "ingress" in event &&
+      (!Number.isSafeInteger(event.ingress) ||
+        event.ingress < 0 ||
+        event.ingress >= manifest.ingresses.length)
+    ) {
+      throw new Error(`invalid trace event ingress ${index}: ${path}`);
+    }
+  }
+  const checksum = fnv64(JSON.stringify({
+    clients: manifest.clients,
+    events: manifest.events,
+  }));
+  if (manifest.trace_checksum !== checksum) {
+    throw new Error(
+      `trace manifest checksum mismatch: expected ${manifest.trace_checksum}, got ${checksum}`,
+    );
+  }
+  return manifest;
 }
 
 async function writeJson(path: string, value: unknown) {

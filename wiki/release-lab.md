@@ -279,3 +279,23 @@ These are lab observations, not yet the website cost denominator.
   key before provisioning; the derived per-node/hourly/monthly denominator is
   bound into later evidence as `provider-quote.json`. The remaining manual
   prerequisite is a scoped DigitalOcean token in ignored lab state.
+- The driver side is also bounded before the paid run. `run-chat.ts` generates
+  one trace, starts eight local Deno shards at a shared future timestamp,
+  treats more than one second of start skew as an error, assigns one durable
+  verifier, and produces both per-shard raw files and one joined evidence
+  stream. Every controller invocation also chooses a unique recorded room
+  prefix, separating durable namespaces from the fixed seed that holds the
+  stimulus distribution constant. The 10,000-room shape is 20,000 WebSockets
+  and 0.25 messages per room-second for five minutes, with the existing churn,
+  idempotency, idle, slow-reader, and alarm stimulus. The staircase is
+  1,000→2,500→5,000→7,500→10,000 fresh rooms at fixed per-room rate and
+  1,250/1,000 high/low watermarks.
+- The controller's real positive-path check used two synchronized shards
+  against all five standalone exe.dev nodes. It opened 40 WebSockets for 20
+  uniquely prefixed rooms, transported 44 client message IDs, verified 45
+  durable messages including the alarm across every ledger, and reported zero
+  error. Global attach p50/p95/p99/max was 662/942/1,111/1,111 ms; shard-start
+  and event-scheduling maxima were both 4 ms. The trace checksum is
+  `972842810b104840`; bound snapshot:
+  `20260730T094428Z-controller-sharded-green`. This validates the driver and
+  evidence path, not the shared fleet's density.

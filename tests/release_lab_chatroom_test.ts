@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { ChatRoom, rollingChecksum } from "./release-lab/chatroom/index.js";
 import { createLocalCredentials } from "./release-lab/r2-local-credentials.ts";
-import { generateManifest, parseOptions } from "./release-lab/swarm.ts";
+import { generateManifest, parseOptions, readManifest } from "./release-lab/swarm.ts";
 
 Deno.test("release chatroom commits, replays, deduplicates, and verifies its ledger", async () => {
   const state = new FakeState();
@@ -180,6 +180,7 @@ Deno.test("release swarm trace is seeded, open-loop, and records failure stimulu
   const second = generateManifest(options, generatedAt);
   assert.deepEqual(first, second);
   assert.equal(first.clients.length, 8);
+  assert.equal(first.shape.run_prefix, "run-42");
   assert.equal(first.events.filter((event) => event.kind === "connect").length, 8);
   assert.ok(first.events.some((event) => event.kind === "close"));
   assert.ok(first.events.some((event) => event.kind === "drop"));
@@ -205,6 +206,50 @@ Deno.test("release swarm trace is seeded, open-loop, and records failure stimulu
     ),
   );
   assert.equal(first.trace_checksum, "0fa925aff02cf31d");
+});
+
+Deno.test("release swarm executes only an intact, ingress-bound trace", async () => {
+  const options = parseOptions([
+    "--ingress",
+    "http://node-1.test:8080",
+    "--rooms",
+    "2",
+    "--clients-per-room",
+    "1",
+    "--duration-seconds",
+    "2",
+    "--connect-ramp-seconds",
+    "0.5",
+    "--message-rate",
+    "0",
+    "--idle-seconds",
+    "0",
+    "--slow-pause-ms",
+    "100",
+    "--run-prefix",
+    "isolated-run",
+  ]);
+  const manifest = generateManifest(options, "2026-07-30T00:00:00.000Z");
+  const path = await Deno.makeTempFile({ suffix: ".json" });
+  try {
+    await Deno.writeTextFile(path, JSON.stringify(manifest));
+    assert.deepEqual(
+      await readManifest(path, ["http://node-1.test:8080"]),
+      manifest,
+    );
+    await assert.rejects(
+      () => readManifest(path, ["http://different.test:8080"]),
+      /ingress values do not match/,
+    );
+    manifest.clients[0].room = "tampered";
+    await Deno.writeTextFile(path, JSON.stringify(manifest));
+    await assert.rejects(
+      () => readManifest(path, ["http://node-1.test:8080"]),
+      /checksum mismatch/,
+    );
+  } finally {
+    await Deno.remove(path);
+  }
 });
 
 Deno.test("release lab derives a scoped expiring R2 session without storing the parent secret", async () => {

@@ -374,14 +374,80 @@ deno run -A swarm.ts \
   --generate-only
 ```
 
-Remove `--generate-only` with every other argument unchanged to execute that exact trace. The room
-names include the seed, so a new seed produces a clean durable namespace while rerunning the same
-seed deliberately exercises idempotency against the same rooms.
+Remove `--generate-only` with every other argument unchanged to execute that
+exact trace. Direct `swarm.ts` runs default their room prefix from the seed, so
+rerunning the same seed deliberately exercises idempotency against the same
+rooms. Pass an explicit `--run-prefix` for a fresh namespace.
 
-For a larger swarm, run the identical command on separate load-generator machines with a common
-`--shard-count N` and a unique zero-based `--shard-index` on each. Pass `--skip-verify` on every
-shard except one; the verifying shard should use a sufficient `--verification-delay-seconds` for the
-other generators to drain. The manifest checksum must match on every shard.
+For a larger swarm, use `run-chat.ts`. It writes one immutable manifest, starts
+all local driver processes against a common future wall-clock instant, fails a
+late shard, assigns exactly one verifier, preserves each shard's stdout,
+stderr, and raw JSONL, and joins every record into one collector-ready
+`results.jsonl`. A nonzero shard, checksum disagreement, driver error, or
+verification error makes the controller nonzero. A controller deadline
+terminates stuck shards and still emits their partial or missing-output
+records; the final command sets the explicit 15-minute bound.
+
+The controller supplies a unique timestamped `--run-prefix` unless one is
+explicitly provided. The seed can therefore remain fixed to preserve the same
+stimulus distribution without accidentally attaching a new experiment to
+durable rooms retained from an older run. The chosen prefix is part of the
+manifest and aggregate summary.
+
+Build ingress arguments from every configured loaded node:
+
+```sh
+source .state/config.env
+ingresses=()
+while IFS= read -r ip; do
+  ingresses+=(--ingress "http://$ip:8080")
+done < <(
+  jq -r --argjson count "${LAB_LOADED_NODE_COUNT:-4}" \
+    '.[0:$count][].ip' .state/overlay.json
+)
+```
+
+The final workload keeps the shape already proven by the smaller hill-climb
+runs: two clients per SQLite-backed room, 0.25 messages per room-second,
+churn, reconnects, duplicate IDs, idle cohorts, paused readers, and alarms.
+Eight driver processes split the 20,000 WebSockets while the controller
+records global connection and scheduling distributions:
+
+```sh
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+deno run -A run-chat.ts \
+  --shards 8 \
+  --lead-seconds 15 \
+  --start-tolerance-ms 1000 \
+  --verification-delay-seconds 60 \
+  --timeout-seconds 900 \
+  --messages-per-room-second 0.25 \
+  --output-dir ".state/results/chat-10000-$stamp" \
+  "${ingresses[@]}" \
+  --rooms 10000 \
+  --clients-per-room 2 \
+  --duration-seconds 300 \
+  --connect-ramp-seconds 120 \
+  --payload-bytes 128 \
+  --churn-fraction 0.10 \
+  --abrupt-fraction 0.25 \
+  --duplicate-fraction 0.05 \
+  --idle-room-fraction 0.10 \
+  --idle-seconds 60 \
+  --slow-client-fraction 0.02 \
+  --slow-pause-ms 2000 \
+  --alarm-room-fraction 0.01 \
+  --request-timeout-ms 10000 \
+  --verify-concurrency 64 \
+  --seed 20260730
+```
+
+Use fresh seeds and the same per-room rate at 1,000, 2,500, 5,000, 7,500,
+and 10,000 rooms. Preserve a bound snapshot after every healthy step and the
+first failed step; do not tune through several variables at once. For ten
+loaded nodes, set resident high/low watermarks to 1,250/1,000 before the
+staircase so the website's 1,000 residents/node target retains 25% admission
+headroom.
 
 ## Evidence and cleanup
 
