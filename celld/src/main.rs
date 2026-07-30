@@ -3449,7 +3449,7 @@ async fn async_main() -> anyhow::Result<()> {
     let sweep_flusher = flusher.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
-        let hibernation_slots = Arc::new(tokio::sync::Semaphore::new(16));
+        let hibernation_slots = Arc::new(tokio::sync::Semaphore::new(4));
         let hibernations_in_flight = Arc::new(AtomicUsize::new(0));
         let mut unreplicated_epochs = std::collections::HashMap::<String, u64>::new();
         let mut process_load = ProcessLoadSampler::default();
@@ -3636,6 +3636,11 @@ async fn async_main() -> anyhow::Result<()> {
                     .entry(scope.clone())
                     .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
                     .clone();
+                let cleanup_slot = hibernation_slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("hibernation semaphore closed");
                 let activation_guard = latch.lock_owned().await;
                 if !scx.registry.lock().unwrap().contains_key(&scope) {
                     continue;
@@ -3703,13 +3708,9 @@ async fn async_main() -> anyhow::Result<()> {
                 let _ = cell.tx.send(CellJob::Shutdown);
                 drop(cell);
                 let cleanup_cx = scx.clone();
-                let cleanup_slots = hibernation_slots.clone();
                 let cleanup_in_flight = hibernations_in_flight.clone();
                 tokio::spawn(async move {
-                    let _slot = cleanup_slots
-                        .acquire_owned()
-                        .await
-                        .expect("hibernation semaphore closed");
+                    let _slot = cleanup_slot;
                     let _activation_guard = activation_guard;
                     cleanup_cx.repl.hibernate(&scope, epoch).await;
                     let released = if pressure_evict {
