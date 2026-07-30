@@ -44,7 +44,8 @@ pub fn print_help() {
 USAGE:\n  celld deploy [PROJECT] --bucket s3://NAME [OPTIONS]\n\n\
 PROJECT is a directory or a Wrangler config; it defaults to the working\n\
 directory, where celld looks for wrangler.jsonc or wrangler.json.\n\n\
-OPTIONS:\n  --config PATH          Same as passing PROJECT positionally\n  --bucket s3://NAME     Fleet bucket; uses the standard AWS credential chain\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region\n  --dry-run              Bundle and print the version without writing\n  -h, --help             Show this help\n\n\
+OPTIONS:\n  --config PATH          Same as passing PROJECT positionally\n  --bucket s3://NAME     Fleet bucket; defaults to CELLD_BUCKET\n  --endpoint URL         S3-compatible endpoint; defaults to S3_ENDPOINT\n  --region REGION        Storage region; defaults to AWS_REGION\n  --dry-run              Bundle and print the version without writing\n  -h, --help             Show this help\n\n\
+Credentials come from the standard AWS credential chain.\n\n\
 Requires `esbuild` on PATH. Assets, routes, and vars are not supported here;\n\
 deploy those with Wrangler. Nodes load a deployment at startup, so an existing\n\
 node keeps serving the old version until it restarts."

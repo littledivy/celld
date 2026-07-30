@@ -19,7 +19,7 @@ mod control_plane;
 mod deploy;
 mod startup;
 mod wake;
-#[cfg(all(test, feature = "conformance-tests"))]
+#[cfg(all(test, celld_internal_tests))]
 mod fault;
 
 use anyhow::Context;
@@ -1619,12 +1619,26 @@ async fn validate_bucket_once(c: &Client, bucket: &str, report: bool) -> anyhow:
 }
 
 async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
-    let Some(options) = deploy::options_from_arguments(arguments)? else {
+    let Some(mut options) = deploy::options_from_arguments(arguments)? else {
         deploy::print_help();
         return Ok(());
     };
+    // The runtime honors CELLD_BUCKET and S3_ENDPOINT; deploy must match, or
+    // an operator who exported them per the docs writes to the wrong cloud.
+    let env = |name: &str| {
+        std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+    };
+    if options.bucket.is_none() {
+        options.bucket = env("CELLD_BUCKET")
+            .map(|v| v.trim_start_matches("s3://").to_string());
+    }
+    if options.endpoint.is_none() {
+        options.endpoint = env("S3_ENDPOINT");
+    }
     if !options.dry_run && options.bucket.is_none() {
-        anyhow::bail!("celld deploy requires --bucket s3://NAME");
+        anyhow::bail!(
+            "celld deploy requires --bucket s3://NAME (or CELLD_BUCKET)"
+        );
     }
     let built = deploy::build(&options)?;
     built.report();
@@ -1640,6 +1654,7 @@ async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
     let region = options
         .region
         .or_else(|| std::env::var("AWS_REGION").ok())
+        .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
         .unwrap_or_else(|| "us-east-1".to_string());
     let client = s3(endpoint.as_deref(), &region, None).await;
     validate_bucket(&client, &bucket, false).await?;
