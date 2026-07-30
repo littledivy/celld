@@ -66,7 +66,7 @@ kill "$SAMPLER" 2>/dev/null || true
 SAMPLER=
 
 jq -cn \
-  --arg label "$LABEL" \
+  --arg benchmark_label "$LABEL" \
   --arg rps "$(awk '/Reqs\/sec/{print $2}' bombardier.txt)" \
   --arg p50 "$(awk '$1 == "50%" {print $2}' bombardier.txt)" \
   --arg p99 "$(awk '$1 == "99%" {print $2}' bombardier.txt)" \
@@ -74,7 +74,7 @@ jq -cn \
   --argjson idle_rss_kb "$IDLE_RSS_KB" \
   --argjson peak_rss_kb "$(sort -n rss | tail -1)" \
   '{
-    label: $label,
+    label: $benchmark_label,
     rps: ($rps | tonumber),
     p50: $p50,
     p99: $p99,

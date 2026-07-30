@@ -494,11 +494,11 @@ REMOTE
     --arg candidate_commit "$(cd "$REPO" && git rev-parse HEAD)" \
     --arg bucket "$LAB_BUCKET" \
     --arg endpoint "$LAB_ENDPOINT" \
-    --arg label "$label" \
+    --arg snapshot_label "$label" \
     '{
       schema:1,
       captured_at:$captured_at,
-      label:$label,
+      label:$snapshot_label,
       candidate_commit:$candidate_commit,
       storage:{bucket:$bucket,endpoint:$endpoint}
     }' >"$out/manifest.json"

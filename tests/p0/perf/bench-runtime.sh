@@ -135,7 +135,7 @@ BUCKET_OPS=$(jq -cn \
     | from_entries')
 
 jq -cn \
-  --arg label "$LABEL" \
+  --arg benchmark_label "$LABEL" \
   --arg script "$SCRIPT" \
   --arg path "$URL_PATH" \
   --arg rps "$RPS" \
@@ -147,7 +147,7 @@ jq -cn \
   --argjson peak_rss_kb "$PEAK_RSS_KB" \
   --argjson bucket_ops "$BUCKET_OPS" \
   '{
-    label: $label,
+    label: $benchmark_label,
     script: $script,
     path: $path,
     rps: ($rps | tonumber),
