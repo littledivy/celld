@@ -616,6 +616,9 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
             ...context,
             status: value.status,
             message: value.error,
+            phase: value.phase,
+            error_name: value.error_name,
+            detail: value.detail,
           });
         }
       } catch (error) {

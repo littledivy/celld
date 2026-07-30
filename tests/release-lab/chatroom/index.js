@@ -57,21 +57,28 @@ export class ChatRoom {
   }
 
   webSocketMessage(socket, rawMessage) {
+    let phase = "decode_message";
     try {
       if (typeof rawMessage !== "string") {
         throw new ClientError("binary messages are not supported", 400);
       }
       const input = parseClientMessage(rawMessage);
+      phase = "deserialize_attachment";
       const attachment = socket.deserializeAttachment();
       const clientId = requiredIdentifier(attachment?.clientId, "client_id");
+      phase = "append";
       const result = this.append(input.message_id, clientId, input.body);
 
       if (result.inserted) {
+        phase = "encode_broadcast";
         const payload = JSON.stringify({ type: "message", ...result.message, replay: false });
+        phase = "list_websockets";
         for (const peer of this.state.getWebSockets()) {
+          phase = "send_broadcast";
           peer.send(payload);
         }
       } else {
+        phase = "send_duplicate_ack";
         socket.send(JSON.stringify({
           type: "ack",
           duplicate: true,
@@ -79,7 +86,7 @@ export class ChatRoom {
         }));
       }
     } catch (error) {
-      socket.send(JSON.stringify(clientErrorBody(error)));
+      socket.send(JSON.stringify(clientErrorBody(error, phase)));
     }
   }
 
@@ -177,12 +184,13 @@ export class ChatRoom {
   }
 
   append(messageId, clientId, body) {
-    const existing = this.sql.exec(
-      `SELECT sequence, message_id, client_id, body, checksum
-         FROM messages
-        WHERE message_id = ?`,
-      messageId,
-    ).toArray()[0];
+    const existing = internalPhase("append_lookup", () =>
+      this.sql.exec(
+        `SELECT sequence, message_id, client_id, body, checksum
+           FROM messages
+          WHERE message_id = ?`,
+        messageId,
+      ).toArray()[0]);
     if (existing !== undefined) {
       if (existing.client_id !== clientId || existing.body !== body) {
         throw new ClientError("message_id was already used with different content", 409);
@@ -190,12 +198,13 @@ export class ChatRoom {
       return { inserted: false, message: normalizeRow(existing) };
     }
 
-    const previous = this.sql.exec(
-      `SELECT sequence, checksum
-         FROM messages
-        ORDER BY sequence DESC
-        LIMIT 1`,
-    ).toArray()[0];
+    const previous = internalPhase("append_tail", () =>
+      this.sql.exec(
+        `SELECT sequence, checksum
+           FROM messages
+          ORDER BY sequence DESC
+          LIMIT 1`,
+      ).toArray()[0]);
     const sequence = previous === undefined ? 1 : Number(previous.sequence) + 1;
     const checksum = rollingChecksum(
       previous?.checksum ?? INITIAL_CHECKSUM,
@@ -204,14 +213,18 @@ export class ChatRoom {
       clientId,
       body,
     );
-    this.sql.exec(
-      `INSERT INTO messages (sequence, message_id, client_id, body, checksum)
-       VALUES (?, ?, ?, ?, ?)`,
-      sequence,
-      messageId,
-      clientId,
-      body,
-      checksum,
+    internalPhase(
+      "append_insert",
+      () =>
+        this.sql.exec(
+          `INSERT INTO messages (sequence, message_id, client_id, body, checksum)
+           VALUES (?, ?, ?, ?, ?)`,
+          sequence,
+          messageId,
+          clientId,
+          body,
+          checksum,
+        ),
     );
     return {
       inserted: true,
@@ -333,11 +346,30 @@ function normalizeRow(row) {
   };
 }
 
-function clientErrorBody(error) {
+function clientErrorBody(error, fallbackPhase = "request") {
   if (error instanceof ClientError) {
     return { type: "error", error: error.message, status: error.status };
   }
-  return { type: "error", error: "internal_error", status: 500 };
+  const failure = error instanceof InternalFailure
+    ? error
+    : new InternalFailure(fallbackPhase, error);
+  return {
+    type: "error",
+    error: "internal_error",
+    status: 500,
+    phase: failure.phase,
+    error_name: failure.errorName,
+    detail: failure.detail,
+  };
+}
+
+function internalPhase(phase, operation) {
+  try {
+    return operation();
+  } catch (error) {
+    if (error instanceof ClientError || error instanceof InternalFailure) throw error;
+    throw new InternalFailure(phase, error);
+  }
 }
 
 class ClientError extends Error {
@@ -345,6 +377,19 @@ class ClientError extends Error {
     super(message);
     this.status = status;
   }
+}
+
+class InternalFailure {
+  constructor(phase, error) {
+    this.phase = phase;
+    this.errorName = error instanceof Error ? error.name : typeof error;
+    this.detail = boundedErrorDetail(error);
+  }
+}
+
+function boundedErrorDetail(error) {
+  const detail = error instanceof Error ? error.message : String(error);
+  return detail.replaceAll(/\s+/g, " ").slice(0, 256);
 }
 
 function htmlHeaders() {
