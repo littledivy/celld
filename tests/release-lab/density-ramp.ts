@@ -243,9 +243,14 @@ async function boundedResponseBody(response: Response, maximumBytes: number): Pr
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder()
-    .decode(bytes)
-    .replaceAll(/[\u0000-\u001f\u007f]+/g, " ")
+  return Array.from(
+    new TextDecoder().decode(bytes),
+    (character) => {
+      const codePoint = character.codePointAt(0)!;
+      return codePoint <= 0x1f || codePoint === 0x7f ? " " : character;
+    },
+  )
+    .join("")
     .replaceAll(/\s+/g, " ")
     .trim();
 }
