@@ -379,16 +379,20 @@ revision=$(sudo docker image inspect \
 test "$revision" = "$commit"
 container=$(sudo docker create "$image")
 trap 'sudo docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
-sudo rm -f "/tmp/celld-$commit" "/tmp/litestream-$commit"
+sudo rm -f "/tmp/celld-$commit" "/tmp/litestream-$commit" "/tmp/esbuild-$commit"
 sudo docker cp "$container:/usr/local/bin/celld" "/tmp/celld-$commit"
 sudo docker cp "$container:/usr/local/bin/litestream" "/tmp/litestream-$commit"
+sudo docker cp "$container:/usr/local/bin/esbuild" "/tmp/esbuild-$commit"
 remote_dir="/opt/cells-lab/dev/$commit"
 sudo install -d -o root -g root -m 755 "$remote_dir"
 sudo install -o root -g root -m 755 "/tmp/celld-$commit" "$remote_dir/celld"
 sudo install -o root -g root -m 755 "/tmp/litestream-$commit" "$remote_dir/litestream"
+sudo install -o root -g root -m 755 "/tmp/esbuild-$commit" "$remote_dir/esbuild"
+sudo install -d -o root -g root -m 755 /opt/cells-lab/bin
 sudo ln -sfn "$remote_dir/celld" /usr/local/bin/celld
 sudo ln -sfn "$remote_dir/litestream" /usr/local/bin/litestream
-sudo rm -f "/tmp/celld-$commit" "/tmp/litestream-$commit"
+sudo ln -sfn "$remote_dir/esbuild" /opt/cells-lab/bin/esbuild
+sudo rm -f "/tmp/celld-$commit" "/tmp/litestream-$commit" "/tmp/esbuild-$commit"
 REMOTE
     ) &
     pids+=("$!")
@@ -402,6 +406,12 @@ REMOTE
     echo "one or more image uploads failed" >&2
     exit 1
   fi
+  echo "uploading exact fixture sources to ${LOADED_NODES[0]}"
+  git -C "$REPO" archive --format=tar "$commit" \
+    tests/p0/perf/density tests/release-lab/chatroom |
+    ssh "${SSH_OPTS[@]}" "$(target "${LOADED_NODES[0]}")" \
+      "sudo install -d -o root -g root -m 755 '/opt/cells-lab/source/$commit' &&
+       sudo tar -xf - -C '/opt/cells-lab/source/$commit'"
   printf 'LAB_RUNTIME_IMAGE=%q\n' "$image" >"$STATE/runtime-image.env"
   echo "installed ungated image $image ($expected); run configure before starting"
 }
@@ -548,8 +558,17 @@ UNIT
 deploy_fixture() {
   local fixture=$1
   local node=${LOADED_NODES[0]}
-  local commit
-  commit=$(cd "$REPO" && git rev-parse HEAD)
+  local commit runtime_image=
+  if [[ -f "$STATE/runtime-image.env" ]]; then
+    # shellcheck disable=SC1090
+    source "$STATE/runtime-image.env"
+    runtime_image=${LAB_RUNTIME_IMAGE:-}
+  fi
+  if [[ "$runtime_image" =~ ^celld-release-lab:([0-9a-f]{40})$ ]]; then
+    commit=${BASH_REMATCH[1]}
+  else
+    commit=$(cd "$REPO" && git rev-parse HEAD)
+  fi
   run_as_celld "$node" \
     env "PATH=/opt/cells-lab/bin:/usr/local/bin:/usr/bin:/bin" \
     "CELLD_ESBUILD=/opt/cells-lab/bin/esbuild" \
