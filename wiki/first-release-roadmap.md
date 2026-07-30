@@ -1,6 +1,6 @@
 # Roadmap to the first release
 
-**Status: in progress, 2026-07-29.**
+**Status: in progress, 2026-07-30.**
 
 The first release is **Cells v0.0.1: a standalone, open-source alpha**. It does
 not launch, advertise, or require CMCP. The managed product gets its own
@@ -27,6 +27,8 @@ operability, and the cost model published on the website.
 - [x] Build the durable chatroom and seeded WebSocket client swarm.
 - [x] Add a cached multi-architecture GHCR build and digest-pinned fleet pull.
 - [x] Clear the 1,000-room intermediate step with 2,000 active clients.
+- [x] Gate and publish the exact four-platform runtime for the paid proof.
+- [x] Freeze the 10+1-node paid-run shape and numerical stop conditions.
 - [ ] Run and publish the 10,000-room cost, capacity, and failure report.
 - [ ] Reconcile the website and support claims with measured results.
 - [ ] Complete release hygiene, rehearsal, immutable publication, and rollback.

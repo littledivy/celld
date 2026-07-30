@@ -6105,3 +6105,30 @@
   to it. The preflight now fails specifically because the retained temporary
   credentials name the old bucket, leaving only new bucket-scoped Object Read
   & Write credentials on the R2 side.
+- 2026-07-30 (The paid proof now has an exact gated runtime and a frozen
+  contract) Workflow run `30539394695` passed the complete hidden release gate
+  for `aed047ca16326f191c3b98b3505837bb2495d3ac`: the 261-test private runtime
+  corpus, strict release Clippy, real Litestream integrations, 40,000-seed deep
+  simulation plus sabotage, MinIO-backed alarm wake E2E, and deterministic
+  celld/Litestream packages for both macOS architectures and Linux x86-64/ARM64.
+  The immutable R2 release is complete and
+  `https://celld.dev/releases/channels/edge` resolves to that exact commit. The
+  older forwarded-response cancellation hang did not reproduce in ten complete
+  local corpus repetitions, 500 concurrent targeted process invocations, or
+  this Linux gate; it remains an unconfirmed flake rather than a production
+  fix. The x86-64 Linux pair is downloaded into ignored lab state and its
+  hashes match the workflow inventory.
+
+  Before provisioning or inspecting any paid-run result, ignored
+  `.state/preregister.json` was replaced with the final schema-2 contract:
+  ten loaded DigitalOcean `s-4vcpu-8gb` nodes plus one spare, a
+  1,000→2,500→5,000→7,500→10,000 fresh-room staircase, two clients per room,
+  0.25 messages/room/second, the fixed churn/duplicate/idle/slow-reader/alarm
+  cohorts, 100 KiB retained heap per room, zero integrity/runtime failures,
+  connection p99 at most five seconds, at least 1 GiB free memory per node, and
+  a five-minute failure/shedding deadline. The exact price must come from the
+  provider preflight rather than a remembered rate. The lab now also accepts
+  the Cloudflare dashboard's normal R2 Access Key ID plus Secret Access Key,
+  while retaining the raw-token derivation path (`73e075e`). The only remaining
+  pre-provision inputs are fresh-bucket-scoped R2 credentials and a
+  DigitalOcean API token/SSH-key selection; no paid droplet exists yet.
