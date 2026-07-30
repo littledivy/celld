@@ -69,15 +69,15 @@ RUN npm install --global "esbuild@${ESBUILD_VERSION}" && \
     test "$(/out/esbuild --version)" = "${ESBUILD_VERSION}"
 
 FROM debian:bookworm-slim
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
 ARG CELLD_COMMIT
 ARG ESBUILD_VERSION
 LABEL org.opencontainers.image.title="celld" \
       org.opencontainers.image.source="https://github.com/denoland/celld" \
       org.opencontainers.image.revision="${CELLD_COMMIT}" \
       dev.celld.esbuild.version="${ESBUILD_VERSION}"
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates && \
-    rm -rf /var/lib/apt/lists/*
 COPY --from=celld-build /out/celld /usr/local/bin/celld
 COPY --from=litestream-build /out/litestream /usr/local/bin/litestream
 COPY --from=esbuild /out/esbuild /usr/local/bin/esbuild

@@ -214,8 +214,8 @@ Pass `--resume-existing` to run the hold phase against the existing namespace st
 `--start-per-node`, without reseeding those cells through their original owners. This is useful
 after a stopped boundary or while observing pressure-triggered ownership transfer.
 
-To repeat the empty-disk condition after a sacrificial boundary, stop the fleet and preserve each
-loaded node's local state under a unique label before restarting. This moves rather than deletes the
+To repeat the empty-disk condition after a sacrificial boundary, stop the fleet and preserve every
+node's local state under a unique label before restarting. This moves rather than deletes the
 old directories and refuses to operate while a service is active:
 
 ```sh

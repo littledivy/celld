@@ -831,6 +831,21 @@ fn owner_unreachable(
     owner: &str,
     source: reqwest::Error,
 ) -> anyhow::Error {
+    let cause = std::error::Error::source(&source)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| source.to_string());
+    warn!(
+        %scope,
+        %owner,
+        error = %source,
+        %cause,
+        connect = source.is_connect(),
+        timeout = source.is_timeout(),
+        request = source.is_request(),
+        body = source.is_body(),
+        decode = source.is_decode(),
+        "peer owner unreachable"
+    );
     let detail = serde_json::json!({
         "scope": scope,
         "owner": owner,

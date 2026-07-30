@@ -19,6 +19,7 @@ interface Result {
   latencyMs: number;
   status?: number;
   error?: string;
+  detail?: string;
 }
 
 const options = parseOptions(Deno.args);
@@ -112,12 +113,14 @@ async function requestCell(
     const response = await fetch(url, {
       signal: AbortSignal.timeout(options.requestTimeoutMs),
     });
-    await response.body?.cancel();
+    const detail = response.ok ? undefined : await boundedResponseBody(response, 512);
+    if (response.ok) await response.body?.cancel();
     return {
       ok: response.ok,
       latencyMs: performance.now() - started,
       status: response.status,
       error: response.ok ? undefined : `http_${response.status}`,
+      detail,
     };
   } catch (error) {
     return {
@@ -155,10 +158,14 @@ function sample(
 ): Record<string, unknown> {
   const latencies = results.map((result) => result.latencyMs).sort((a, b) => a - b);
   const errors: Record<string, number> = {};
+  const errorDetails: Record<string, number> = {};
   for (const result of results) {
     if (!result.ok) {
       const key = result.error ?? "unknown";
       errors[key] = (errors[key] ?? 0) + 1;
+      if (result.detail) {
+        errorDetails[result.detail] = (errorDetails[result.detail] ?? 0) + 1;
+      }
     }
   }
   return {
@@ -172,6 +179,11 @@ function sample(
     successes: results.filter((result) => result.ok).length,
     error_rate: errorRate(results),
     errors,
+    error_details: Object.fromEntries(
+      Object.entries(errorDetails)
+        .sort((left, right) => right[1] - left[1])
+        .slice(0, 8),
+    ),
     latency_ms: {
       p50: percentile(latencies, 0.50),
       p95: percentile(latencies, 0.95),
@@ -201,6 +213,37 @@ function range(start: number, end: number): number[] {
 
 function withTrailingSlash(value: string): string {
   return value.endsWith("/") ? value : `${value}/`;
+}
+
+async function boundedResponseBody(response: Response, maximumBytes: number): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  try {
+    while (length < maximumBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const remaining = maximumBytes - length;
+      const chunk = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      chunks.push(chunk);
+      length += chunk.byteLength;
+      if (chunk.byteLength < value.byteLength) break;
+    }
+  } finally {
+    await reader.cancel();
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder()
+    .decode(bytes)
+    .replaceAll(/[\u0000-\u001f\u007f]+/g, " ")
+    .replaceAll(/\s+/g, " ")
+    .trim();
 }
 
 function emit(value: unknown): void {

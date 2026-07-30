@@ -612,7 +612,7 @@ fresh_local_state() {
     exit 2
   fi
   backup="/var/lib/celld-preserved-$label"
-  for node in "${LOADED_NODES[@]}"; do
+  for node in "${ALL_NODES[@]}"; do
     active=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       'systemctl is-active celld 2>/dev/null || true')
     if [[ "$active" != inactive && "$active" != failed ]]; then
@@ -624,7 +624,7 @@ fresh_local_state() {
       exit 1
     fi
   done
-  for node in "${LOADED_NODES[@]}"; do
+  for node in "${ALL_NODES[@]}"; do
     echo "preserving $node:/var/lib/celld as $backup"
     ssh "${SSH_OPTS[@]}" "$(target "$node")" "
       set -e
@@ -642,6 +642,10 @@ status() {
     ssh "${SSH_OPTS[@]}" "$(target "$node")" '
       systemctl is-active celld 2>/dev/null || true
       pid=$(systemctl show celld -p MainPID --value 2>/dev/null || true)
+      container_pid=$(docker inspect -f "{{.State.Pid}}" celld 2>/dev/null || true)
+      if [[ -n "$container_pid" && "$container_pid" != 0 ]]; then
+        pid=$container_pid
+      fi
       if [[ -n "$pid" && "$pid" != 0 && -r "/proc/$pid/status" ]]; then
         grep -E "^(VmRSS|VmSize|Threads):" "/proc/$pid/status"
         printf "fds: "; sudo find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 | wc -l
@@ -685,6 +689,10 @@ collect() {
 set -euo pipefail
 candidate_commit=$1
 pid=$(systemctl show celld -p MainPID --value 2>/dev/null || true)
+container_pid=$(docker inspect -f '{{.State.Pid}}' celld 2>/dev/null || true)
+if [[ -n "$container_pid" && "$container_pid" != 0 ]]; then
+  pid=$container_pid
+fi
 active=$(systemctl is-active celld 2>/dev/null || true)
 rss_kb=0
 threads=0
