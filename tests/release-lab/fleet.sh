@@ -421,7 +421,7 @@ status() {
       pid=$(systemctl show celld -p MainPID --value 2>/dev/null || true)
       if [[ -n "$pid" && "$pid" != 0 && -r "/proc/$pid/status" ]]; then
         grep -E "^(VmRSS|VmSize|Threads):" "/proc/$pid/status"
-        printf "fds: "; ls "/proc/$pid/fd" | wc -l
+        printf "fds: "; sudo find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 | wc -l
       fi
     '
   done
@@ -430,6 +430,7 @@ status() {
 diagnose() {
   run_as_celld "${LOADED_NODES[0]}" \
     /usr/local/bin/celld diagnose \
+    --listen 127.0.0.1:0 \
     --bucket "s3://$LAB_BUCKET" \
     --endpoint "$LAB_ENDPOINT" \
     --region "$LAB_R2_REGION"
@@ -455,7 +456,7 @@ fds=0
 if [[ -n "$pid" && "$pid" != 0 && -r "/proc/$pid/status" ]]; then
   rss_kb=$(awk '/^VmRSS:/{print $2}' "/proc/$pid/status")
   threads=$(awk '/^Threads:/{print $2}' "/proc/$pid/status")
-  fds=$(find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
+  fds=$(sudo find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
 fi
 jq -n \
   --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
