@@ -29,7 +29,10 @@ for the current flow is [[github-releases-plan]].
 - Public `main` only ever fast-forwards, to the verified release commit.
   Force-push is break-glass retraction only, and the leak gate — not
   force-push — is the real protection, because GitHub caches unreachable
-  objects.
+  objects. **Pre-launch exception:** until the public launch, refreshes of
+  v0.0.1 continue to force-push a single synthetic root commit over `main`
+  (and move the tag), keeping the repository at exactly one commit; the
+  append-only chain begins at launch.
 - Release identity is the public tag (`v0.0.1`); `celld/Cargo.toml` is the
   version's source of truth. The tag→private-SHA mapping is recorded in
   [[log]] after a successful publication only.

@@ -6464,3 +6464,18 @@
   fleet/workload step once the residual is a measured external floor, an
   unlocalized sparse tail, or would require disproportionate protocol
   complexity.
+- 2026-07-30 (v0.0.1 shipped as the first attested GitHub Release) The new
+  flow ran end to end for real: candidate staged from private `e686f87`
+  (tree `91206cf4`), the public `Build release` workflow built the three
+  native targets (Apple x86 dropped mid-run: slowest runner, no users) and
+  drafted; promote verified checksums, ran the cmcp black-box suites
+  against the exact downloaded aarch64-apple-darwin bytes, attached the
+  private third-party notices, published
+  <https://github.com/denoland/celld/releases/tag/v0.0.1> (12 assets), and
+  cleaned up the candidate ref. Per the pre-launch exception recorded in
+  [[releases]], public `main` was then rewritten to the single synthetic
+  root commit `aa3806f8aead3aae81f526810f40f7df1d859969` with the annotated
+  tag moved to match; the release stays attached to the tag. Mapping:
+  public v0.0.1 / `aa3806f8` ← private `e686f87`. Attestations and
+  anonymous downloads activate at the visibility flip; the celld.dev worker
+  was redeployed so `install.sh` now fetches from GitHub Releases.
