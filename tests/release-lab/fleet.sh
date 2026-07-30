@@ -1124,7 +1124,8 @@ collect() {
   local workload_results=${3:-}
   local stamp out node candidate_commit artifact_inventory runtime_image candidate_mode
   local workload_manifest_sha256="" workload_results_sha256="" workload_trace_checksum=""
-  local workload_started_at=""
+  local workload_started_at="" workload_result_trace_checksums=""
+  local workload_result_manifest_sha256=""
   if [[ -n "$workload_manifest" || -n "$workload_results" ]]; then
     if [[ -z "$workload_manifest" || -z "$workload_results" ]]; then
       echo "collect requires both TRACE and RESULTS" >&2
@@ -1132,6 +1133,35 @@ collect() {
     fi
     if [[ ! -f "$workload_manifest" || ! -f "$workload_results" ]]; then
       echo "collect trace or results file does not exist" >&2
+      exit 2
+    fi
+    workload_manifest_sha256=$(shasum -a 256 "$workload_manifest" | awk '{print $1}')
+    workload_results_sha256=$(shasum -a 256 "$workload_results" | awk '{print $1}')
+    workload_trace_checksum=$(jq -er '.trace_checksum' "$workload_manifest")
+    workload_started_at=$(jq -er '.generated_at' "$workload_manifest")
+    if [[ ! "$workload_started_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$ ]]; then
+      echo "trace generated_at is not an ISO-8601 UTC timestamp" >&2
+      exit 2
+    fi
+    workload_result_trace_checksums=$(
+      jq -r '
+        select(.type == "summary" or .type == "aggregate_summary")
+        | .trace_checksum // empty
+      ' "$workload_results" | sort -u
+    )
+    if [[ "$workload_result_trace_checksums" != "$workload_trace_checksum" ]]; then
+      echo "results do not contain exactly one terminal trace checksum matching the manifest" >&2
+      exit 2
+    fi
+    workload_result_manifest_sha256=$(
+      jq -r '
+        select(.type == "aggregate_summary")
+        | .manifest.sha256 // empty
+      ' "$workload_results" | sort -u
+    )
+    if [[ -n "$workload_result_manifest_sha256" &&
+          "$workload_result_manifest_sha256" != "$workload_manifest_sha256" ]]; then
+      echo "aggregate result manifest hash does not match the collected manifest" >&2
       exit 2
     fi
   fi
@@ -1180,14 +1210,6 @@ collect() {
   if [[ -n "$workload_manifest" ]]; then
     cp "$workload_manifest" "$out/workload-manifest.json"
     cp "$workload_results" "$out/workload-results.jsonl"
-    workload_manifest_sha256=$(shasum -a 256 "$workload_manifest" | awk '{print $1}')
-    workload_results_sha256=$(shasum -a 256 "$workload_results" | awk '{print $1}')
-    workload_trace_checksum=$(jq -er '.trace_checksum' "$workload_manifest")
-    workload_started_at=$(jq -er '.generated_at' "$workload_manifest")
-    if [[ ! "$workload_started_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$ ]]; then
-      echo "trace generated_at is not an ISO-8601 UTC timestamp" >&2
-      exit 2
-    fi
   fi
   for node in "${ALL_NODES[@]}"; do
     ssh "${SSH_OPTS[@]}" "$(target "$node")" \
@@ -1346,11 +1368,13 @@ REMOTE
         resident_low_water:$resident_low_water
       },
       workload:{
+        preregistration:"immutable workload manifest generated before driver launch",
         started_at:$workload_started_at,
         manifest_sha256:$workload_manifest_sha256,
         results_sha256:$workload_results_sha256,
         trace_checksum:$workload_trace_checksum
       },
+      fleet_preregistration:"preregister.json",
       fleet:{
         provider:$provider,
         node_count:$node_count,
