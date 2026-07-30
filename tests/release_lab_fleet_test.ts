@@ -495,3 +495,103 @@ Deno.test("release lab operations target only incrementally provisioned nodes", 
     await Deno.remove(state, { recursive: true });
   }
 });
+
+Deno.test("release lab upload selects the preregistered gated candidate", async () => {
+  const state = await Deno.makeTempDir({ prefix: "celld-gated-upload-" });
+  const config = `${state}/config.env`;
+  const fleet = fileURLToPath(
+    new URL("./release-lab/fleet.sh", import.meta.url),
+  );
+  const repo = fileURLToPath(new URL("../", import.meta.url));
+  const candidate = new TextDecoder().decode(
+    (await new Deno.Command("git", {
+      args: ["rev-parse", "HEAD"],
+      cwd: repo,
+      stdout: "piped",
+    }).output()).stdout,
+  ).trim();
+  const artifactDir = `${state}/artifacts/${candidate}`;
+
+  try {
+    await Deno.writeTextFile(
+      config,
+      [
+        "LAB_PREFIX=celld-lab-upload",
+        "LAB_BUCKET=fresh-release-bucket",
+        "LAB_R2_ACCOUNT_ID=account",
+        "LAB_PROVIDER=vultr",
+        "LAB_NODE_COUNT=11",
+        "LAB_LOADED_NODE_COUNT=10",
+        "LAB_VM_CPU=4",
+        "LAB_VM_MEMORY=8GB",
+        "LAB_VM_DISK=160GB",
+        "LAB_VM_IMAGE=default",
+        "",
+      ].join("\n"),
+    );
+    await Deno.writeTextFile(
+      `${state}/fleet-vms.json`,
+      JSON.stringify([{
+        provider: "vultr",
+        vm_name: "celld-lab-upload-n1",
+        vm_id: "instance-1",
+        ipv4: "192.0.2.1",
+      }]),
+    );
+    await Deno.writeTextFile(
+      `${state}/preregister.json`,
+      JSON.stringify({ candidate_commit: candidate }),
+    );
+    await Deno.mkdir(artifactDir, { recursive: true });
+    await Deno.writeTextFile(
+      `${artifactDir}/inventory.json`,
+      JSON.stringify({
+        candidate_commit: candidate,
+        celld: { binary_sha256: "celld-hash" },
+        litestream: { binary_sha256: "litestream-hash" },
+      }),
+    );
+    await Deno.writeTextFile(
+      `${state}/ssh`,
+      [
+        "#!/bin/sh",
+        'case "$*" in',
+        "  *sha256sum*litestream*) printf 'litestream-hash\\n' ;;",
+        "  *sha256sum*celld*) printf 'celld-hash\\n' ;;",
+        "esac",
+        "",
+      ].join("\n"),
+    );
+    await Deno.writeTextFile(`${state}/scp`, "#!/bin/sh\nexit 0\n");
+    await Deno.chmod(`${state}/ssh`, 0o700);
+    await Deno.chmod(`${state}/scp`, 0o700);
+    await Deno.writeTextFile(
+      `${state}/runtime-image.env`,
+      "LAB_RUNTIME_MODE=ungated-fast-loop\n",
+    );
+
+    const result = await new Deno.Command(fleet, {
+      args: ["upload"],
+      env: {
+        LAB_STATE_DIR: state,
+        LAB_CONFIG: config,
+        PATH: `${state}:${Deno.env.get("PATH")!}`,
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(result.code, 0, new TextDecoder().decode(result.stderr));
+    assert.match(
+      new TextDecoder().decode(result.stdout),
+      new RegExp(`installed gated runtime pair for ${candidate}`),
+    );
+    const runtimeState = await Deno.readTextFile(
+      `${state}/runtime-image.env`,
+    );
+    assert.match(runtimeState, /LAB_RUNTIME_MODE=gated-binaries/);
+    assert.match(runtimeState, new RegExp(candidate));
+    assert.doesNotMatch(runtimeState, /ungated-fast-loop/);
+  } finally {
+    await Deno.remove(state, { recursive: true });
+  }
+});

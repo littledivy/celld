@@ -36,7 +36,7 @@ Commands:
   setup                        install node prerequisites and start tailscaled
   overlay                      print a login URL for each unauthenticated node
   overlay-status               verify all nodes and print their MagicDNS names
-  upload [ARTIFACT_DIR]        install the exact gated runtime pair and fixtures
+  upload [ARTIFACT_DIR]        install the preregistered gated pair and fixtures
   upload-celld FILE COMMIT     fast-loop install one ungated celld build
   upload-image FILE IMAGE SHA  load one ungated OCI image on every node
   pull-image IMAGE REVISION SOURCE_COMMIT
@@ -1457,19 +1457,31 @@ upload() {
   local artifact_dir=${1:-}
   local commit component node remote_dir expected actual
   cd "$REPO"
-  if [[ -n "$(git status --porcelain)" ]]; then
-    echo "refusing to upload from a dirty checkout" >&2
-    exit 1
+  if [[ -z "$artifact_dir" ]]; then
+    if [[ ! -f "$STATE/preregister.json" ]]; then
+      echo "missing $STATE/preregister.json" >&2
+      exit 1
+    fi
+    commit=$(jq -er '.candidate_commit' "$STATE/preregister.json")
+    artifact_dir="$STATE/artifacts/$commit"
   fi
-  commit=$(git rev-parse HEAD)
-  artifact_dir=${artifact_dir:-"$STATE/artifacts/$commit"}
   if [[ ! -f "$artifact_dir/inventory.json" ]]; then
     echo "missing artifact inventory: $artifact_dir/inventory.json" >&2
     exit 1
   fi
-  if [[ "$(jq -r '.candidate_commit' "$artifact_dir/inventory.json")" != "$commit" ]]; then
-    echo "artifact does not match current commit $commit" >&2
+  commit=$(jq -er '.candidate_commit' "$artifact_dir/inventory.json")
+  if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]] ||
+     ! git cat-file -e "$commit:celld/Cargo.toml"; then
+    echo "artifact candidate is not a local celld source commit: $commit" >&2
     exit 1
+  fi
+  if [[ -f "$STATE/preregister.json" ]]; then
+    local preregistered_commit
+    preregistered_commit=$(jq -er '.candidate_commit' "$STATE/preregister.json")
+    if [[ "$preregistered_commit" != "$commit" ]]; then
+      echo "artifact candidate $commit does not match preregistered candidate $preregistered_commit" >&2
+      exit 1
+    fi
   fi
 
   for node in "${ALL_NODES[@]}"; do
@@ -1505,7 +1517,8 @@ upload() {
   done
 
   echo "uploading exact fixture sources and esbuild to ${LOADED_NODES[0]}"
-  git archive --format=tar HEAD tests/p0/perf/density tests/release-lab/chatroom |
+  git archive --format=tar "$commit" \
+    tests/p0/perf/density tests/release-lab/chatroom |
     ssh "${SSH_OPTS[@]}" "$(target "${LOADED_NODES[0]}")" \
       "if ! command -v npm >/dev/null 2>&1; then
          sudo apt-get update -qq &&
@@ -1514,6 +1527,11 @@ upload() {
        sudo install -d -o root -g root -m 755 '/opt/cells-lab/source/$commit' &&
        sudo tar -xf - -C '/opt/cells-lab/source/$commit' &&
        sudo npm install --global --prefix /opt/cells-lab 'esbuild@$LAB_ESBUILD_VERSION' >/dev/null"
+  {
+    printf 'LAB_RUNTIME_CANDIDATE_COMMIT=%q\n' "$commit"
+    printf 'LAB_RUNTIME_MODE=%q\n' gated-binaries
+  } >"$STATE/runtime-image.env"
+  echo "installed gated runtime pair for $commit; run configure before starting"
 }
 
 upload_celld() {
@@ -1955,7 +1973,7 @@ UNIT
 deploy_fixture() {
   local fixture=$1
   local node=${LOADED_NODES[0]}
-  local commit runtime_image=
+  local commit= runtime_image=
   if [[ -f "$STATE/runtime-image.env" ]]; then
     # shellcheck disable=SC1090
     source "$STATE/runtime-image.env"

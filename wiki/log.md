@@ -6204,3 +6204,28 @@
   tree eagerly. The gated GHCR path already includes esbuild; the legacy
   binary-upload path installs Node/npm lazily on its fixture node if needed.
   Node 1 is bootstrapped and awaiting one-time Tailscale authorization.
+- 2026-07-30 (The one-node chat shakedown passed) Tailscale authorization,
+  native gated-runtime installation, R2 deployment, startup, lease
+  enumeration, and the signed direct probe all succeeded on
+  `ry-celld-lab-20260730-n1`. The installed celld and Litestream pair is the
+  fully gated `aed047ca16326f191c3b98b3505837bb2495d3ac` candidate. The
+  installer now selects that preregistered artifact and archives fixtures from
+  that exact commit, rather than requiring later private harness commits to
+  leave the monorepo HEAD unchanged. It also records native gated-binary mode
+  explicitly so stale fast-loop container metadata cannot affect systemd or
+  deployment.
+
+  A 60-second chat shakedown created 100 fresh SQLite-backed rooms and attached
+  200 clients. Its immutable 1,487-event trace included churn, abrupt
+  disconnects, duplicate IDs, idle rooms, paused readers, and an alarm. All
+  100 ledgers verified with zero driver or integrity errors; 243 connection
+  opens had 182 ms p50, 1,713 ms p95, and 1,954 ms p99 latency. After client
+  disconnect, the node retained 100 cells with about 468 MiB RSS, 125 threads,
+  and 795 file descriptors. The raw run and bound host snapshot are preserved
+  under ignored lab results.
+
+  Anonymous inspection of
+  `ghcr.io/denoland/celld:sha-73a0bb3d19e35ae40612de18d19b766aba79ecd4`
+  returned HTTP 403. GHCR is therefore not yet valid public distribution
+  evidence; the lab used the already gated binary pair without weakening the
+  candidate boundary.
