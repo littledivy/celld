@@ -74,9 +74,11 @@ for the current flow is [[github-releases-plan]].
    unpacks the host target's binary, runs `tests/cmcp/assets_runtime.ts`,
    `runtime_modes.ts`, and `native_deploy.ts` against the exact release
    binary, publishes the release, fast-forwards public `main` to the
-   candidate commit, and deletes the candidate ref. Publishing creates the
-   tag, which triggers the public container workflow: GHCR images with the
-   same provenance attestation. Release assets are deliberately minimal —
+   candidate commit, and deletes the candidate ref. Publishing fires the
+   same Release workflow's container phase: GHCR images built from the
+   tagged commit, with the same provenance attestation. Candidate pushes
+   already smoke-build the container's test stage, so a Dockerfile break
+   cannot first appear after publication. Release assets are deliberately minimal —
    binaries plus `SHA256SUMS`; licensing text lives in the repository, and
    the release body is the release commit's message. (Accepted risk,
    decided 2026-07-30: no license or third-party-notice files ship in the
