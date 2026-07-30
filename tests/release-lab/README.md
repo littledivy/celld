@@ -158,6 +158,7 @@ subsequent sweeps deliberately choose ingress independently of ownership.
 ```sh
 deno run --allow-net density-ramp.ts \
   "${ingresses[@]}" \
+  --run-prefix first \
   --owner-nodes 4 \
   --start-per-node 25 \
   --target-per-node 250 \
@@ -180,7 +181,9 @@ At each healthy step, collect host and fleet state:
 Raise the target until the first repeatable boundary appears in memory, CPU, threads, descriptors,
 replication health, latency, or errors. A final sacrificial step may fail. Record both the failed
 step and the last healthy step. Operational capacity is at most 80% of that first repeatable
-boundary.
+boundary. Use a new `--run-prefix` for each independent repetition so the staircase creates a fresh
+cell namespace without deleting prior bucket evidence; omitting it retains the original `c0`,
+`c1`, … names for compatibility.
 
 After the small run, fill and commit these fields in `.state/preregister.json` before the scale-out
 proof:

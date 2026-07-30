@@ -1,5 +1,6 @@
 interface Options {
   ingresses: string[];
+  runPrefix: string;
   ownerNodes: number;
   startPerNode: number;
   targetPerNode: number;
@@ -43,6 +44,7 @@ for (
     if (errorRate(activation) > options.stopErrorRate) {
       emit({
         type: "boundary",
+        run_prefix: options.runPrefix || "default",
         reason: "activation_error_rate",
         per_node: perNode,
         total_cells: targetCells,
@@ -72,6 +74,7 @@ for (
   if (errorRate(held) > options.stopErrorRate) {
     emit({
       type: "boundary",
+      run_prefix: options.runPrefix || "default",
       reason: "hold_error_rate",
       per_node: perNode,
       total_cells: targetCells,
@@ -83,6 +86,7 @@ for (
 
 emit({
   type: "complete",
+  run_prefix: options.runPrefix || "default",
   stopped: stopping,
   total_cells: activeCells,
   cycles: cycle,
@@ -94,7 +98,8 @@ async function requestCell(
   heapKb: number,
   writeId: string | null,
 ): Promise<Result> {
-  const url = new URL(`/c${cell}`, withTrailingSlash(ingress));
+  const name = options.runPrefix === "" ? `c${cell}` : `${options.runPrefix}-c${cell}`;
+  const url = new URL(`/${name}`, withTrailingSlash(ingress));
   url.searchParams.set("heap_kb", String(heapKb));
   if (writeId !== null) url.searchParams.set("write_id", writeId);
   const started = performance.now();
@@ -154,6 +159,7 @@ function sample(
   return {
     type: "sample",
     at: new Date().toISOString(),
+    run_prefix: options.runPrefix || "default",
     phase,
     per_node: perNode,
     total_cells: totalCells,
@@ -199,6 +205,7 @@ function emit(value: unknown): void {
 function parseOptions(args: string[]): Options {
   const options: Options = {
     ingresses: [],
+    runPrefix: "",
     ownerNodes: 0,
     startPerNode: 25,
     targetPerNode: 250,
@@ -220,6 +227,9 @@ function parseOptions(args: string[]): Options {
     switch (flag) {
       case "--ingress":
         options.ingresses.push(value());
+        break;
+      case "--run-prefix":
+        options.runPrefix = runPrefix(flag, value());
         break;
       case "--owner-nodes":
         options.ownerNodes = integer(flag, value(), 1);
@@ -255,6 +265,7 @@ function parseOptions(args: string[]): Options {
       case "-h":
         console.log(
           "usage: deno run --allow-net density-ramp.ts --ingress URL... " +
+            "[--run-prefix SLUG] " +
             "[--owner-nodes 4] [--start-per-node 25] " +
             "[--target-per-node 250] [--step-per-node 25] " +
             "[--hold-seconds 60] [--heap-kb 100] " +
@@ -299,4 +310,13 @@ function decimal(
     throw new Error(`${flag} must be between ${minimum} and ${maximum}`);
   }
   return parsed;
+}
+
+function runPrefix(flag: string, value: string): string {
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,62})$/.test(value)) {
+    throw new Error(
+      `${flag} must be a lowercase alphanumeric slug of at most 63 characters`,
+    );
+  }
+  return value;
 }

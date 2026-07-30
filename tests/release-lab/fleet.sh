@@ -438,16 +438,23 @@ diagnose() {
 
 collect() {
   local label=${1:-snapshot}
-  local stamp out node
+  local stamp out node candidate_commit artifact_inventory
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   out="$STATE/results/$stamp-$label"
+  candidate_commit=$(jq -er '.candidate_commit' "$STATE/preregister.json")
+  artifact_inventory="$STATE/artifacts/$candidate_commit/inventory.json"
   mkdir -p "$out"
   cp "$STATE/fleet-vms.json" "$out/exe-vms.json"
   cp "$STATE/overlay.json" "$out/overlay.json"
   cp "$STATE/preregister.json" "$out/preregister.json"
+  if [[ -f "$artifact_inventory" ]]; then
+    cp "$artifact_inventory" "$out/artifact-inventory.json"
+  fi
   for node in "${ALL_NODES[@]}"; do
-    ssh "${SSH_OPTS[@]}" "$(target "$node")" 'bash -s' >"$out/$node.json" <<'REMOTE'
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+      "bash -s -- '$candidate_commit'" >"$out/$node.json" <<'REMOTE'
 set -euo pipefail
+candidate_commit=$1
 pid=$(systemctl show celld -p MainPID --value 2>/dev/null || true)
 active=$(systemctl is-active celld 2>/dev/null || true)
 rss_kb=0
@@ -458,6 +465,14 @@ if [[ -n "$pid" && "$pid" != 0 && -r "/proc/$pid/status" ]]; then
   threads=$(awk '/^Threads:/{print $2}' "/proc/$pid/status")
   fds=$(sudo find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
 fi
+release_dir="/opt/cells-lab/releases/$candidate_commit"
+celld_sha256=$(sha256sum "$release_dir/celld" 2>/dev/null | awk '{print $1}')
+litestream_sha256=$(sha256sum "$release_dir/litestream" 2>/dev/null | awk '{print $1}')
+installed_celld=$(readlink -f /usr/local/bin/celld 2>/dev/null || true)
+installed_litestream=$(readlink -f /usr/local/bin/litestream 2>/dev/null || true)
+systemd_state=$(systemctl show celld \
+  -p NRestarts -p ExecMainCode -p ExecMainStatus -p Result \
+  -p ActiveEnterTimestamp -p InactiveEnterTimestamp 2>/dev/null || true)
 jq -n \
   --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --arg hostname "$(hostname)" \
@@ -472,6 +487,12 @@ jq -n \
   --arg disk "$(df -B1 --output=size,used,avail /var/lib/celld | tail -1 | xargs)" \
   --arg tailscale_ip "$(tailscale ip -4 2>/dev/null || true)" \
   --arg tailscale_dns "$(tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // "" | rtrimstr(".")')" \
+  --arg candidate_commit "$candidate_commit" \
+  --arg celld_sha256 "$celld_sha256" \
+  --arg litestream_sha256 "$litestream_sha256" \
+  --arg installed_celld "$installed_celld" \
+  --arg installed_litestream "$installed_litestream" \
+  --arg systemd_state "$systemd_state" \
   '{
     captured_at:$captured_at,
     hostname:$hostname,
@@ -479,12 +500,22 @@ jq -n \
     service:$active,
     pid:$pid,
     celld:{rss_kb:$rss_kb,threads:$threads,fds:$fds},
+    runtime:{
+      candidate_commit:$candidate_commit,
+      celld_sha256:$celld_sha256,
+      litestream_sha256:$litestream_sha256,
+      installed_celld:$installed_celld,
+      installed_litestream:$installed_litestream
+    },
+    systemd:$systemd_state,
     host:{load:$load,memory_total_used_available_bytes:$memory,disk_total_used_available_bytes:$disk},
     overlay:{ip:$tailscale_ip,dns:$tailscale_dns}
   }'
 REMOTE
     ssh "${SSH_OPTS[@]}" "$(target "$node")" \
-      'sudo journalctl -u celld --no-pager -n 500' >"$out/$node-journal.txt" 2>&1 || true
+      'sudo journalctl -u celld --no-pager -n 2000' >"$out/$node-journal.txt" 2>&1 || true
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+      'sudo journalctl -k --no-pager -n 500' >"$out/$node-kernel.txt" 2>&1 || true
     ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       'sudo iptables -nvL OUTPUT; sudo ip6tables -nvL OUTPUT' \
       >"$out/$node-egress-deny.txt" 2>&1 || true
@@ -492,7 +523,7 @@ REMOTE
   diagnose >"$out/diagnose.txt" 2>&1 || true
   jq -n \
     --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    --arg candidate_commit "$(cd "$REPO" && git rev-parse HEAD)" \
+    --arg candidate_commit "$candidate_commit" \
     --arg bucket "$LAB_BUCKET" \
     --arg endpoint "$LAB_ENDPOINT" \
     --arg snapshot_label "$label" \
