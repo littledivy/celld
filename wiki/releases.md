@@ -6,8 +6,8 @@ private `celld.dev` monorepo is the release authority: releases build from
 its `cells/` subdirectory in a single checkout, so release SHAs are
 celld.dev `main` commits (opaque — nothing leaks through the channel
 file). The gate tests an exact commit with the hidden Workerd-derived
-corpus and deterministic simulator, builds four native runtime pairs
-(eight artifacts), and publishes them to R2. GitHub Releases are not
+corpus and deterministic simulator, builds four native runtime pairs, attaches
+the public support/security/license documents, and publishes them to R2. GitHub Releases are not
 required. The public-repo export creates one synthetic root commit per release
 in `denoland/cells`, with leak gates and human-approved force pushes; see
 `raw/cells-monorepo-design.md`.
@@ -46,6 +46,12 @@ public/releases/<commit>/litestream-aarch64-apple-darwin.gz
 public/releases/<commit>/litestream-x86_64-apple-darwin.gz
 public/releases/<commit>/litestream-aarch64-unknown-linux-gnu.gz
 public/releases/<commit>/litestream-x86_64-unknown-linux-gnu.gz
+public/releases/<commit>/LICENSE
+public/releases/<commit>/LITESTREAM_LICENSE
+public/releases/<commit>/THIRD_PARTY_NOTICES.md
+public/releases/<commit>/SECURITY.md
+public/releases/<commit>/SUPPORT.md
+public/releases/<commit>/LIMITATIONS.md
 public/releases/<commit>/SHA256SUMS
 public/releases/<commit>/release.json
 public/releases/channels/edge
@@ -59,8 +65,8 @@ and acts as its completeness marker; the channel pointer is advanced only
 afterward.
 
 `release.json` records schema version, commit, publication time, URL, SHA-256,
-and byte length for every target. `SHA256SUMS` is what the dependency-free POSIX
-installer verifies.
+and byte length for every runtime artifact and document. `SHA256SUMS` is what
+the dependency-free POSIX installer verifies.
 
 ## Workflows
 
@@ -79,8 +85,9 @@ also be dispatched manually. It:
 5. builds `celld` and the pinned Litestream on each native Linux
    x86-64, Linux ARM64, macOS Apple Silicon, or macOS Intel runner and validates
    their executable formats without starting either daemon;
-6. packages deterministic gzip envelopes, recomputes all checksums centrally,
-   and writes `release.json`;
+6. packages deterministic gzip envelopes, copies the exact Cells and pinned
+   Litestream licenses plus the public support/security boundary, recomputes
+   all checksums centrally, and writes `release.json`;
 7. uploads the immutable release to R2 and advances `edge`.
 
 Only commits already on trusted `main` enter this workflow. Do not run the
@@ -174,16 +181,16 @@ curl -fsSL https://celld.dev/install.sh | CELLD_CHANNEL=edge sh
 curl -fsSL https://celld.dev/install.sh | CELLD_VERSION=<full-commit-sha> sh
 ```
 
-The installer downloads `SHA256SUMS` and the selected `celld` and Litestream
-gzips into a temporary directory, verifies both before decompression, then
-atomically replaces the pinned Litestream first and `~/.local/bin/celld` last.
-The runtime prefers that sibling over an unrelated `litestream` earlier in
-`PATH`. It never executes either installed binary. Older immutable releases
-without a Litestream artifact remain installable for rollback compatibility;
-the installer preserves any existing sidecar and says that the selected
-release predates bundled Litestream. See
-[[installation-and-updates]] for startup, control-plane authentication,
-standalone mode, and the maintainer update procedure.
+The installer downloads `SHA256SUMS`, the selected `celld` and Litestream
+gzips, licenses, notices, security policy, support matrix, and limitations. It
+verifies every file, builds a complete immutable directory under
+`~/.local/lib/celld/releases/<sha>`, and atomically changes the single
+`~/.local/lib/celld/current` pointer through which both entrypoints resolve.
+It never executes either installed binary. Reinstalling an exact retained SHA
+is a runtime-pair rollback, and a guarded uninstaller refuses to remove
+unrelated entrypoints. Older immutable releases without a Litestream artifact
+remain installable for compatibility. See [[installation-and-updates]] for
+standalone startup and the maintainer update procedure.
 
 ## Failure semantics
 
@@ -211,10 +218,12 @@ unattended automatic runtime upgrades become the default.
 deno task check
 deno task test
 bash -n scripts/package-release.sh scripts/publish-release.sh
-sh -n landing/public/install.sh tests/install_test.sh tests/publish_release_test.sh
+sh -n landing/public/install.sh landing/public/uninstall.sh \
+  tests/install_test.sh tests/publish_release_test.sh
 ```
 
 `deno task test` includes all four installer target selections, runtime-pair
-checksum verification, no-execution assertions, failed-upgrade atomicity,
-legacy-release compatibility, release-path validation, manifest construction,
-immutable R2 re-upload checks, and channel-update ordering.
+and document checksum verification, no-execution assertions, failed-upgrade
+atomicity, exact-SHA rollback, guarded uninstall, legacy-release
+compatibility, release-path validation, manifest construction, immutable R2
+re-upload checks, and channel-update ordering.

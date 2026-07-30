@@ -15,6 +15,12 @@ Deno.test("release routes distinguish immutable artifacts from mutable channels"
     contentType: "application/gzip",
     downloadName: "litestream-aarch64-apple-darwin.gz",
   });
+  assert.deepEqual(releaseRoute(`/releases/${sha}/THIRD_PARTY_NOTICES.md`), {
+    key: `public/releases/${sha}/THIRD_PARTY_NOTICES.md`,
+    cacheControl: "public, max-age=31536000, immutable",
+    contentType: "text/markdown; charset=utf-8",
+    downloadName: undefined,
+  });
   assert.deepEqual(releaseRoute("/releases/channels/stable"), {
     key: "public/releases/channels/stable",
     cacheControl: "no-store",

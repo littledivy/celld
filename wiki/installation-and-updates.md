@@ -1,13 +1,11 @@
 # Installing, starting, and updating celld
 
-**Summary.** Installation, control-plane authentication, and runtime startup
-are three separate operations. The installer verifies and atomically replaces
-the `celld` executable and its pinned Litestream sidecar. Running `celld` with
-no arguments naturally offers the hosted **Managed Control Plane**, called
-Cells Managed Control Plane (CMCP) in internal design documents, which can
-provision managed storage after browser approval for allowlisted alpha users.
-`celld --no-control-plane --bucket ...` is the explicit standalone path. The
-full target contract and current gaps are in [[cmcp]].
+**Summary.** v0.0.1 installs and starts as a standalone engine. The installer
+verifies a celld/Litestream pair, retains it by exact release SHA, and
+atomically changes one `current` pointer. It never executes either binary.
+Bare `celld` prints bucket-first help and makes no network request; a usable
+runtime always names its bucket. Managed enrollment remains private
+development code and is not part of the first public release.
 
 ## Target user flow
 
@@ -17,30 +15,26 @@ Install or update the current stable binary:
 curl -fsSL https://celld.dev/install.sh | sh
 ```
 
-For the managed two-node local demo, start the installed binary in two
-terminals:
+Deploy and run against an S3-compatible bucket:
 
 ```sh
-# terminal 1
-celld
-
-# terminal 2
-celld
+celld deploy . --bucket s3://your-bucket
+celld --bucket s3://your-bucket \
+  --listen 0.0.0.0:8080 \
+  --advertise node-a.internal:8080
 ```
-
-The first process prints the browser approval URL. After that one approval,
-both processes use the saved managed enrollment, bind distinct loopback ports,
-and join the same bucket-backed fleet. No bucket or peer flags are needed.
 
 The installer:
 
 1. detects macOS/Linux and x86-64/ARM64;
 2. resolves the `stable` release pointer;
-3. downloads the matching `celld` and Litestream gzips plus `SHA256SUMS`;
-4. verifies both archives before replacing either executable;
-5. atomically replaces `~/.local/bin/litestream` first and
-   `~/.local/bin/celld` last; and
-6. prints the command to start it.
+3. downloads `SHA256SUMS`, the matching celld/Litestream gzips, licenses,
+   support matrix, limitations, and security policy;
+4. verifies every file before making it reachable;
+5. retains the complete pair under
+   `~/.local/lib/celld/releases/<commit-sha>`;
+6. atomically switches `~/.local/lib/celld/current`; and
+7. exposes both binaries through `~/.local/bin`.
 
 It does **not** execute either downloaded binary. `celld` prefers its sibling
 Litestream over an unrelated binary elsewhere in `PATH`, while
@@ -49,66 +43,32 @@ must not accidentally start a partially configured service, turn a package
 update into an enrollment attempt, or leave a daemon attached to the
 installer's terminal.
 
-Start normally:
+Bare startup is inert:
 
 ```sh
 celld
 ```
 
-If this machine is not connected, `celld` creates a short-lived device claim
-and prints both paths:
-
-```text
-To connect this celld instance to a managed fleet, open:
-
-  https://celld.dev/control/auth/<one-time-code>
-
-Or run without the Managed Control Plane:
-
-  celld --no-control-plane --bucket s3://your-bucket
-```
-
-The process waits for approval. The browser authenticates the operator, selects
-or creates a fleet and environment (`prod` by default), provisions one R2
-bucket for a new managed fleet, and returns bucket configuration plus an
-installation credential. An already-enrolled machine starts from its cached
-managed installation record without waiting for CMCP.
-
-Enrollment is a client/server compatibility boundary. CMCP must only display
-**connected** after the client has acknowledged that it consumed and persisted
-every required handoff. New required handoff formats need an explicit client
-capability and the compatible stable binary must be published before the
-server enables them. Authentication success alone does not prove that the
-runtime has usable storage.
-
-Running `celld` again in another terminal starts another node in the same fleet
-without another browser approval. Zero-argument local mode binds the first free
-loopback port beginning at 8080, creates a fresh node-session identity and
-local runtime directory, and prints the selected address.
-
-CMCP remains optional and off the serving/data path. Run standalone with:
-
-```sh
-celld --no-control-plane --bucket s3://your-bucket
-```
+It prints the standalone setup path without contacting celld.dev, an object
+store, or a peer. The old `--no-control-plane` spelling remains only as a
+compatibility alias and does not appear in public instructions.
 
 An alternate S3-compatible service also needs its endpoint:
 
 ```sh
-celld --no-control-plane \
-  --bucket s3://your-bucket \
+celld --bucket s3://your-bucket \
   --endpoint https://objects.example.com
 ```
-
-`CELLD_CLOUD=off` is the current legacy environment equivalent for service
-managers. New user-facing material should use the product-neutral
-`--no-control-plane` flag.
 
 Standalone flags are not automatically written to a general celld
 configuration file. A service manager should keep the invocation and
 credentials in its ordinary service definition/credential mechanism.
 
-## Runtime configuration
+## Private managed-development appendix
+
+The remaining managed installation record and enrollment design below is
+internal CMCP development context. It is not advertised, supported, or enabled
+by the v0.0.1 public flow.
 
 In CMCP mode, browser approval supplies a managed bucket, endpoint, CMCP
 installation credential, and long-lived bucket-scoped credential for this
@@ -185,8 +145,7 @@ AWS/S3 credential chain. The bucket's fleet-wide pointer selects the
 application:
 
 ```sh
-celld --no-control-plane \
-  --bucket s3://your-bucket \
+celld --bucket s3://your-bucket \
   --endpoint https://objects.example.com
 ```
 
@@ -207,7 +166,7 @@ The target ordering is deliberate:
 7. only then start replication, the authoritative lease lifecycle, advisory
    CMCP agents, and the serving loop.
 
-The `--no-control-plane` flag skips enrollment and presence, never bucket
+The public bucket-first path skips enrollment and presence, never bucket
 validation.
 
 ## Current implementation state

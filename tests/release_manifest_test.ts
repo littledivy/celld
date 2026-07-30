@@ -18,6 +18,17 @@ Deno.test("release manifests cover every supported platform with verified hashes
         );
       }
     }
+    const documents = [
+      "LICENSE",
+      "LITESTREAM_LICENSE",
+      "THIRD_PARTY_NOTICES.md",
+      "SECURITY.md",
+      "SUPPORT.md",
+      "LIMITATIONS.md",
+    ];
+    for (const document of documents) {
+      await Deno.writeTextFile(`${directory}/${document}`, document);
+    }
 
     const commit = "c".repeat(40);
     const manifest = await createReleaseFiles(
@@ -26,15 +37,17 @@ Deno.test("release manifests cover every supported platform with verified hashes
       "2026-07-24T00:00:00.000Z",
     );
     assert.equal(manifest.commit, commit);
-    assert.equal(manifest.schema, 2);
+    assert.equal(manifest.schema, 3);
     assert.deepEqual(
       manifest.artifacts.map((artifact) => [artifact.component, artifact.target]),
       ["celld", "litestream"].flatMap((component) => targets.map((target) => [component, target])),
     );
     assert.ok(manifest.artifacts.every((artifact) => /^[0-9a-f]{64}$/.test(artifact.sha256)));
+    assert.deepEqual(manifest.documents.map((document) => document.name), documents);
+    assert.ok(manifest.documents.every((document) => /^[0-9a-f]{64}$/.test(document.sha256)));
 
     const checksums = await Deno.readTextFile(`${directory}/SHA256SUMS`);
-    assert.equal(checksums.trim().split("\n").length, 8);
+    assert.equal(checksums.trim().split("\n").length, 14);
     assert.deepEqual(
       JSON.parse(await Deno.readTextFile(`${directory}/release.json`)),
       manifest,

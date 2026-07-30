@@ -2908,6 +2908,10 @@ async fn async_main() -> anyhow::Result<()> {
             startup::print_help();
             return Ok(());
         }
+        startup::Action::Version => {
+            startup::print_version();
+            return Ok(());
+        }
         startup::Action::DiagnoseHelp => {
             startup::print_diagnose_help();
             return Ok(());

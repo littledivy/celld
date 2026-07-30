@@ -193,6 +193,7 @@ jobs:
     timeout-minutes: 60
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
+      CELLD_BUILD_COMMIT: ${{ needs.prepare.outputs.sha }}
       LITESTREAM_VERSION: ${{ needs.prepare.outputs.litestream_version }}
       LITESTREAM_SHA: ${{ needs.prepare.outputs.litestream_sha }}
     steps:
@@ -237,6 +238,9 @@ jobs:
           cargo build -p celld --release --locked --target "${{ matrix.target }}"
           binary="target/${{ matrix.target }}/release/celld"
           test -x "$binary"
+          version=$("$binary" --version)
+          [[ "$version" == \
+            "celld 0.0.1 source=$CELLD_BUILD_COMMIT peer-protocol=1 litestream=$LITESTREAM_VERSION+$LITESTREAM_SHA" ]]
           file "$binary"
           case "${{ matrix.target }}" in
             *-linux-gnu) ldd "$binary" >/dev/null ;;
@@ -290,6 +294,14 @@ jobs:
       - name: Check out release tooling
         uses: actions/checkout@v6
 
+      - name: Check out pinned Litestream license
+        uses: actions/checkout@v6
+        with:
+          repository: benbjohnson/litestream
+          ref: ${{ needs.prepare.outputs.litestream_sha }}
+          path: litestream-license
+          persist-credentials: false
+
       - name: Download platform binaries
         uses: actions/download-artifact@v5
         with:
@@ -302,7 +314,15 @@ jobs:
           deno-version: ${{ env.DENO_VERSION }}
 
       - name: Finalize checksums and manifest
-        run: deno run --allow-read --allow-write scripts/release_manifest.ts release-out "${{ needs.prepare.outputs.sha }}"
+        run: |
+          cp cells/LICENSE release-out/LICENSE
+          cp cells/THIRD_PARTY_NOTICES.md release-out/THIRD_PARTY_NOTICES.md
+          cp cells/SECURITY.md release-out/SECURITY.md
+          cp cells/SUPPORT.md release-out/SUPPORT.md
+          cp cells/LIMITATIONS.md release-out/LIMITATIONS.md
+          cp litestream-license/LICENSE release-out/LITESTREAM_LICENSE
+          deno run --allow-read --allow-write \
+            scripts/release_manifest.ts release-out "${{ needs.prepare.outputs.sha }}"
 
       - name: Confirm the tested commit is still main
         env:

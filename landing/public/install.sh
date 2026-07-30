@@ -53,11 +53,13 @@ if [ "${#release_id}" -ne 40 ] && [ "${#release_id}" -ne 64 ]; then
   exit 1
 fi
 
-mkdir -p "$install_root/bin"
-celld_bin="$install_root/bin/celld"
-litestream_bin="$install_root/bin/litestream"
-temporary_dir="$(mktemp -d)"
-trap 'rm -rf "$temporary_dir"' EXIT HUP INT TERM
+bin_dir="$install_root/bin"
+library_root="$install_root/lib/celld"
+releases_dir="$library_root/releases"
+release_dir="$releases_dir/$release_id"
+mkdir -p "$bin_dir" "$releases_dir"
+temporary_dir="$(mktemp -d "$library_root/.install.XXXXXX")"
+trap '[ -z "$temporary_dir" ] || rm -rf "$temporary_dir"' EXIT HUP INT TERM
 checksums="$temporary_dir/SHA256SUMS"
 
 echo "Downloading celld $release_id for $target"
@@ -65,8 +67,8 @@ curl --proto '=https' --tlsv1.2 -fsSL \
   "$release_base/$release_id/SHA256SUMS" -o "$checksums"
 
 download_and_verify() {
-  component=$1
-  release_name="$component-$target.gz"
+  release_name=$1
+  destination=$2
   archive="$temporary_dir/$release_name"
   expected_sha256="$(awk -v name="$release_name" '$2 == name { print $1 }' "$checksums")"
   case "$expected_sha256" in
@@ -91,26 +93,111 @@ download_and_verify() {
     echo "celld: release checksum mismatch for $release_name" >&2
     exit 1
   fi
-  gzip -dc "$archive" > "$temporary_dir/$component"
-  chmod 755 "$temporary_dir/$component"
+  mv "$archive" "$destination"
 }
 
-download_and_verify celld
+download_and_verify "celld-$target.gz" "$temporary_dir/celld.gz"
+gzip -dc "$temporary_dir/celld.gz" > "$temporary_dir/celld"
+chmod 755 "$temporary_dir/celld"
 if awk -v name="litestream-$target.gz" '$2 == name { found = 1 } END { exit !found }' "$checksums"
 then
-  download_and_verify litestream
+  download_and_verify "litestream-$target.gz" "$temporary_dir/litestream.gz"
+  gzip -dc "$temporary_dir/litestream.gz" > "$temporary_dir/litestream"
+  chmod 755 "$temporary_dir/litestream"
   has_pinned_litestream=true
 else
   has_pinned_litestream=false
 fi
 
-# Install the dependency first and celld last. Each rename is atomic; a process
-# that observes the new celld therefore also observes its pinned sibling.
-if [ "$has_pinned_litestream" = true ]; then
-  mv "$temporary_dir/litestream" "$litestream_bin"
-fi
-mv "$temporary_dir/celld" "$celld_bin"
+for document in \
+  LICENSE \
+  LITESTREAM_LICENSE \
+  THIRD_PARTY_NOTICES.md \
+  SECURITY.md \
+  SUPPORT.md \
+  LIMITATIONS.md; do
+  if awk -v name="$document" '$2 == name { found = 1 } END { exit !found }' "$checksums"
+  then
+    download_and_verify "$document" "$temporary_dir/$document"
+  fi
+done
 
+# A version directory is complete before it becomes reachable. Reusing an
+# immutable SHA is allowed only when every retained byte matches a fresh,
+# checksum-verified download.
+rm -f "$temporary_dir/celld.gz" "$temporary_dir/litestream.gz" "$checksums"
+if [ -e "$release_dir" ]; then
+  for installed_file in "$temporary_dir"/*; do
+    retained_file="$release_dir/$(basename "$installed_file")"
+    if [ ! -f "$retained_file" ] || ! cmp -s "$installed_file" "$retained_file"; then
+      echo "celld: retained release $release_id does not match published bytes" >&2
+      exit 1
+    fi
+  done
+else
+  mv "$temporary_dir" "$release_dir"
+  temporary_dir=""
+fi
+
+# Both entrypoints resolve through this one regular-file pointer. Every update
+# and rollback is one atomic rename and therefore switches the celld/Litestream
+# pair together on POSIX systems without relying on platform-specific symlink
+# replacement behavior.
+pointer="$library_root/.current.$$"
+printf '%s\n' "$release_id" > "$pointer"
+mv -f "$pointer" "$library_root/current"
+
+launcher_celld="$library_root/.launch-celld.$$"
+launcher_litestream="$library_root/.launch-litestream.$$"
+cat > "$launcher_celld" <<'EOF'
+#!/bin/sh
+set -eu
+release_root=$(CDPATH= cd -- "$(dirname "$0")/../lib/celld" && pwd)
+release_id=$(cat "$release_root/current")
+case "$release_id" in
+  *[!0-9a-f]*) exit 126 ;;
+esac
+if [ "${#release_id}" -ne 40 ] && [ "${#release_id}" -ne 64 ]; then
+  exit 126
+fi
+selected="$release_root/releases/$release_id"
+if [ -z "${LITESTREAM_BIN+x}" ] && [ -x "$selected/litestream" ]; then
+  LITESTREAM_BIN="$selected/litestream"
+  export LITESTREAM_BIN
+fi
+exec "$selected/celld" "$@"
+EOF
+cat > "$launcher_litestream" <<'EOF'
+#!/bin/sh
+set -eu
+release_root=$(CDPATH= cd -- "$(dirname "$0")/../lib/celld" && pwd)
+release_id=$(cat "$release_root/current")
+case "$release_id" in
+  *[!0-9a-f]*) exit 126 ;;
+esac
+if [ "${#release_id}" -ne 40 ] && [ "${#release_id}" -ne 64 ]; then
+  exit 126
+fi
+exec "$release_root/releases/$release_id/litestream" "$@"
+EOF
+chmod 755 "$launcher_celld" "$launcher_litestream"
+mv -f "$launcher_celld" "$library_root/launch-celld"
+mv -f "$launcher_litestream" "$library_root/launch-litestream"
+
+install_entrypoint() {
+  name=$1
+  temporary_link="$bin_dir/.$name.$$"
+  ln -s "../lib/celld/launch-$name" "$temporary_link"
+  mv -f "$temporary_link" "$bin_dir/$name"
+}
+
+install_entrypoint celld
+if [ "$has_pinned_litestream" = true ]; then
+  install_entrypoint litestream
+fi
+
+celld_bin="$bin_dir/celld"
+litestream_bin="$bin_dir/litestream"
 if [ ! -x "$celld_bin" ]; then
   echo "celld: install completed but $celld_bin was not found" >&2
   exit 1
@@ -122,6 +209,7 @@ fi
 
 echo
 echo "Installed celld at $celld_bin"
+echo "Selected immutable release $release_id"
 if [ "$has_pinned_litestream" = true ]; then
   echo "Installed its pinned Litestream at $litestream_bin"
 else

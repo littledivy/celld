@@ -71,6 +71,7 @@ pub enum Action {
     },
     DiagnoseHelp,
     Help,
+    Version,
     Connect(Vec<String>),
     Credentials(Vec<String>),
     Token(Vec<String>),
@@ -186,6 +187,18 @@ fn parse_action(
             return Err(anyhow!("unexpected argument after help: {}", arguments[1]));
         }
         return Ok(Action::Help);
+    }
+    if matches!(
+        arguments.first().map(String::as_str),
+        Some("--version" | "-V" | "version")
+    ) {
+        if arguments.len() != 1 {
+            return Err(anyhow!(
+                "unexpected argument after version: {}",
+                arguments[1]
+            ));
+        }
+        return Ok(Action::Version);
     }
 
     let runtime_arguments_present = !arguments.is_empty();
@@ -558,10 +571,21 @@ pub fn print_help() {
     println!(
         "celld — self-hosted Durable Objects\n\n\
 USAGE:\n  celld --bucket s3://NAME [OPTIONS]\n  celld deploy [PROJECT] --bucket s3://NAME [OPTIONS]\n  celld diagnose --bucket s3://NAME [OPTIONS] [--peer NODE_ID]...\n\n\
-OPTIONS:\n  --bucket s3://NAME     Fleet bucket; uses the standard AWS credential chain\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region (default: AWS_REGION or us-east-1)\n  --listen IP:PORT       Listener; explicit conflicts fail (default: 127.0.0.1:8080)\n  --advertise ADDR:PORT  Address peers can reach: IP:PORT or HOST:PORT\n                         (required when --listen is 0.0.0.0 or ::)\n  --unsafe-public-advertise\n                         Permit a public peer IP without built-in TLS\n  -h, --help             Show this help\n\n\
+OPTIONS:\n  --bucket s3://NAME     Fleet bucket; uses the standard AWS credential chain\n  --endpoint URL         Optional S3-compatible endpoint\n  --region REGION        Storage region (default: AWS_REGION or us-east-1)\n  --listen IP:PORT       Listener; explicit conflicts fail (default: 127.0.0.1:8080)\n  --advertise ADDR:PORT  Address peers can reach: IP:PORT or HOST:PORT\n                         (required when --listen is 0.0.0.0 or ::)\n  --unsafe-public-advertise\n                         Permit a public peer IP without built-in TLS\n  -h, --help             Show this help\n  -V, --version          Show runtime and source versions\n\n\
 Deploy an application to the bucket first, then start every node with the\n\
 same bucket settings. Nodes discover one another through bucket leases; there\n\
 is no join command."
+    );
+}
+
+pub fn print_version() {
+    println!(
+        "celld {} source={} peer-protocol={} litestream={}+{}",
+        env!("CARGO_PKG_VERSION"),
+        env!("CELLD_BUILD_COMMIT"),
+        crate::peer_auth::PROTOCOL_VERSION,
+        env!("CELLD_LITESTREAM_VERSION"),
+        env!("CELLD_LITESTREAM_COMMIT"),
     );
 }
 

@@ -5674,6 +5674,34 @@
   esbuild in future recreations. celld remains stopped and no storage
   credential or peer listener is present while the bounded R2 token and five
   tailnet device approvals wait for explicit authorization.
+- 2026-07-29 (Release distribution is rollbackable and carries its boundary)
+  Replaced the flat two-file installer update with immutable SHA-addressed
+  runtime-pair directories and one atomic `current` pointer. Exact-SHA
+  reinstall now rolls both celld and Litestream back together, retained bytes
+  are compared against fresh verified downloads, and the guarded uninstaller
+  refuses entrypoints it does not own. Schema-3 manifests and checksums cover
+  the Cells and exact pinned Litestream licenses, third-party notices,
+  security policy, four-target support matrix, and alpha limitations in
+  addition to all eight native archives. Audited the conservative 390-entry
+  Cargo graph and the 104 linked Litestream package rows; all have a
+  permissive distribution choice, with the one scanner miss manually verified
+  as BSD-3-Clause. Updated the stale installation memory to the standalone
+  bucket-first v0.0.1 contract. The distribution gate still requires the final
+  clean-machine rehearsal and public snapshot/tag.
+- 2026-07-29 (The artifact identifies its source) The first live release-lab
+  upload verified the exact expected celld and Litestream hashes on all five
+  stopped VMs, but an operator audit found that `celld --version` was rejected
+  even though Gate 4 requires it. Added a build-time source identifier with an
+  explicit release-workflow SHA, embedded the pinned Litestream version and
+  commit, and made `--version` report those plus the peer protocol. Every
+  native release build now executes the binary and matches the complete string
+  before packaging. The already-staged b8 artifact remains substrate evidence,
+  not the eventual v0.0.1 release. Evidence: `deno task check`, `deno task
+  test`, `cargo test --locked`, and the full private suite passed. The first
+  parallel private run exhausted the intentionally small V8 heap while several
+  conformance suites overlapped; the serialized rerun passed 260 tests plus
+  strict checks, the complete runtime matrix, native deploy, 300,000 simulator
+  schedules with zero violations, and every mutation tooth.
 - 2026-07-29 (Durable chatroom and reproducible external swarm) Completed the
   workload implementation in Gate 2 of [[first-release-roadmap]]. One
   hibernatable Durable Object per room owns a SQLite sequence ledger, stable

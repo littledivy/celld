@@ -29,6 +29,22 @@ curl -fsSL https://celld.dev/install.sh | sh
 
 Put `~/.local/bin` on your `PATH` if the installer asks you to.
 
+Install an exact immutable release by commit SHA:
+
+```sh
+curl -fsSL https://celld.dev/install.sh |
+  CELLD_VERSION=0123456789abcdef0123456789abcdef01234567 sh
+```
+
+The installer keeps verified releases under `~/.local/lib/celld/releases` and
+atomically switches one `current` pointer. Rerun it with the previous exact SHA
+to roll back both celld and Litestream. To remove Cells, use the guarded
+uninstaller:
+
+```sh
+curl -fsSL https://celld.dev/uninstall.sh | sh
+```
+
 ## Run it
 
 Cells uses the standard AWS credential chain. Deploy to an S3-compatible
@@ -134,3 +150,7 @@ it, use only parts of it, or attribute it differently.
 ## License
 
 [MIT](LICENSE)
+
+See the [support matrix](SUPPORT.md), [v0.0.1 limitations](LIMITATIONS.md),
+[security policy](SECURITY.md), and [third-party notices](THIRD_PARTY_NOTICES.md)
+before operating a public fleet.

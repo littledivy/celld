@@ -1,0 +1,32 @@
+# v0.0.1 limitations
+
+Cells v0.0.1 is an alpha of the standalone engine, not a drop-in replacement
+for the entire Cloudflare Workers platform.
+
+- A fleet runs one application deployment. There is no public multi-tenant
+  scheduler, account service, managed ingress, or global placement layer.
+- celld's peer HTTP does not terminate TLS. Use a private network or encrypted
+  overlay and terminate public TLS in a separate ingress proxy.
+- The fleet bucket is administrative authority. Cells does not make shared or
+  broadly scoped object-store credentials safe.
+- `celld deploy` requires `esbuild` on `PATH`, accepts `wrangler.json` or
+  `wrangler.jsonc`, and deliberately rejects unsupported configuration instead
+  of silently ignoring it. `wrangler.toml`, routes, vars, and asset-bearing
+  projects are outside the first native deploy path.
+- The implemented Worker surface focuses on modules, Durable Objects, SQLite
+  storage, alarms, service bindings, fetch, and hibernatable WebSockets. It
+  does not promise every Web API, Node API, Cloudflare binding, compatibility
+  flag, or arbitrary untrusted tenant program.
+- R2 Worker bindings are not implemented. The S3-compatible fleet bucket is
+  celld infrastructure, not an application R2 binding.
+- Linux is the production target. See [SUPPORT.md](SUPPORT.md) for the macOS
+  replication limitation and exact prebuilt targets.
+- Pressure shedding is opt-in until release measurements establish safe
+  defaults. A new node receives released cells through ordinary traffic; there
+  is no central placement controller.
+- Updates are explicit. There is no unattended update agent. The installer
+  retains immutable releases and switches one `current` pointer, so installing
+  an exact previous SHA performs a runtime-pair rollback.
+
+If an unsupported deployment key or runtime API is encountered, celld should
+fail loudly. Silent compatibility gaps are bugs.

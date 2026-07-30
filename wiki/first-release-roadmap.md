@@ -609,6 +609,20 @@ Docker is optional after the native release is proven. If published, the image
 contains the exact already-tested `celld`/Litestream pair and does not become a
 second build authority.
 
+Release hygiene completed locally 2026-07-29: the public tree now has a
+security policy and private vulnerability contact, a four-target support
+matrix, and a concise alpha limitations page. The installer retains complete
+SHA-addressed runtime pairs and switches a single atomic pointer, so an exact
+previous SHA rolls back celld and Litestream together; a guarded uninstaller
+refuses unrelated entrypoints. Schema-3 release manifests and `SHA256SUMS`
+cover the licenses, third-party notices, security policy, support matrix, and
+limitations alongside all eight binaries. The dependency audit is recorded in
+[[release-license-audit]]. `celld --version` reports the package version, exact
+source commit, peer protocol, and pinned Litestream version/commit, and every
+native build validates that string before packaging. This gate remains open
+until the final tested snapshot/tag is exported to `denoland/cells` and its
+stable bytes are rehearsed.
+
 ## Gate 5: release rehearsal
 
 On clean machines, repeat the public instructions exactly:
