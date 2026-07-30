@@ -1073,7 +1073,8 @@ wait_reaper_status() {
       printf '%s\n' "$output"
       return
     fi
-    if [[ "$output" != *"Unauthorized IP address"* ]] ||
+    if [[ "$output" != *"Unauthorized IP address"* &&
+          "$output" != *"requested URL returned error: 401"* ]] ||
       ((SECONDS >= deadline)); then
       printf '%s\n' "$output" >&2
       return 1

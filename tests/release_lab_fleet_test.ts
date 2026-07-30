@@ -480,7 +480,7 @@ case "$*" in
     if [ "$failures" -lt "\${SSH_REAPER_FAIL_COUNT:-0}" ]; then
       failures=$((failures + 1))
       printf '%s\\n' "$failures" > ${JSON.stringify(reaperFailureCount)}
-      printf 'curl: (22) Unauthorized IP address\\n' >&2
+      printf 'curl: (22) The requested URL returned error: 401\\n' >&2
       exit 22
     fi
     printf 'enabled\\nactive\\nno expired Vultr release-lab instances\\n'
