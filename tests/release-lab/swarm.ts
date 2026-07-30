@@ -22,6 +22,7 @@ interface LoadSocket {
 
 interface LoadSocketConstructor {
   new (url: string, options: { handshakeTimeout: number }): LoadSocket;
+  CONNECTING: number;
   OPEN: number;
 }
 
@@ -145,6 +146,7 @@ export interface TraceManifest {
 
 interface ClientState {
   socket: LoadSocket | null;
+  opening: Promise<void> | null;
   generation: number;
   cursor: number;
   checksum: string;
@@ -399,6 +401,7 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
   const emit = (value: unknown) => output.writeSync(encoder.encode(`${JSON.stringify(value)}\n`));
   const states: ClientState[] = manifest.clients.map(() => ({
     socket: null,
+    opening: null,
     generation: 0,
     cursor: 0,
     checksum: INITIAL_CHECKSUM,
@@ -407,6 +410,8 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
   const errors: Record<string, number> = {};
   const durableObserved = new Set<string>();
   const transportSent = new Set<string>();
+  const connectionLatenciesMs: number[] = [];
+  let sendsWaitedForOpen = 0;
   const inFlight = new Set<Promise<void>>();
   let interrupted = false;
   const onSignal = () => interrupted = true;
@@ -438,10 +443,19 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
         emit({ ...base, ok: true });
       } else if (event.kind === "send" || event.kind === "duplicate") {
         const state = states[event.client];
+        const waitStarted = performance.now();
+        if (
+          state.socket?.readyState === WebSocketClient.CONNECTING &&
+          state.opening !== null
+        ) {
+          sendsWaitedForOpen++;
+          await state.opening.catch(() => {});
+        }
+        const waitedForOpenMs = Math.round(performance.now() - waitStarted);
         const socket = state.socket;
         if (socket === null || socket.readyState !== WebSocketClient.OPEN) {
           recordError("send_without_open_socket", { event: event.index, client: event.client });
-          emit({ ...base, ok: false, outcome: "socket_not_open" });
+          emit({ ...base, ok: false, outcome: "socket_not_open", waited_for_open_ms: waitedForOpenMs });
           return;
         }
         socket.send(JSON.stringify({
@@ -450,7 +464,12 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
           body: event.body,
         }));
         transportSent.add(event.message_id);
-        emit({ ...base, ok: true, message_id: event.message_id });
+        emit({
+          ...base,
+          ok: true,
+          message_id: event.message_id,
+          ...(waitedForOpenMs > 0 ? { waited_for_open_ms: waitedForOpenMs } : {}),
+        });
       } else if (event.kind === "alarm") {
         const url = new URL(
           `/rooms/${encodeURIComponent(event.room)}/alarm`,
@@ -506,6 +525,7 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
     );
     const socket = new WebSocketClient(url, { handshakeTimeout: options.requestTimeoutMs });
     state.socket = socket;
+    const connectStarted = performance.now();
 
     socket.on("message", (data: { toString(): string }) => {
       if (generation !== state.generation) return;
@@ -574,7 +594,7 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
         recordError("socket_error", { client: clientIndex, message: error.message });
       }
     });
-    await new Promise<void>((resolve, reject) => {
+    const opening = new Promise<void>((resolve, reject) => {
       const timeout = setTimeout(
         () => reject(new Error("websocket open timeout")),
         options.requestTimeoutMs,
@@ -582,13 +602,15 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
       socket.once("open", () => {
         clearTimeout(timeout);
         state.connectedAt = Date.now();
+        const connectMs = Math.round(performance.now() - connectStarted);
+        connectionLatenciesMs.push(connectMs);
         if (client.slow) {
           socket.pause();
           setTimeout(() => {
             if (generation === state.generation && state.socket === socket) socket.resume();
           }, options.slowPauseMs);
         }
-        emit({ ...base, ok: true, ingress: ingressIndex });
+        emit({ ...base, ok: true, ingress: ingressIndex, connect_ms: connectMs });
         resolve();
       });
       socket.once("error", (error: Error) => {
@@ -596,12 +618,27 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
         reject(error);
       });
     });
+    state.opening = opening;
+    try {
+      await opening;
+    } catch (error) {
+      if (generation !== state.generation) {
+        emit({ ...base, ok: true, outcome: "superseded" });
+        return;
+      }
+      if (state.socket === socket) state.socket = null;
+      socket.terminate();
+      throw error;
+    } finally {
+      if (state.opening === opening) state.opening = null;
+    }
   };
 
   const disconnectClient = (clientIndex: number, abrupt: boolean) => {
     const state = states[clientIndex];
     const socket = state.socket;
     state.socket = null;
+    state.opening = null;
     state.connectedAt = null;
     state.generation++;
     if (socket === null) return;
@@ -646,6 +683,9 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
     shard_count: options.shardCount,
     transport_sent_message_ids: transportSent.size,
     observed_durable_message_ids: durableObserved.size,
+    connection_opens: connectionLatenciesMs.length,
+    connection_latency_ms: distribution(connectionLatenciesMs),
+    sends_waited_for_open: sendsWaitedForOpen,
     rooms_verified: verification.rooms,
     durable_messages: verification.messages,
     errors,
@@ -757,6 +797,19 @@ async function verifyRooms(
     ok: verified === roomNames.length,
     rooms: verified,
     messages: messageCount,
+  };
+}
+
+function distribution(values: number[]) {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((left, right) => left - right);
+  const percentile = (fraction: number) =>
+    sorted[Math.max(0, Math.ceil(sorted.length * fraction) - 1)];
+  return {
+    p50: percentile(0.50),
+    p95: percentile(0.95),
+    p99: percentile(0.99),
+    max: sorted[sorted.length - 1],
   };
 }
 
