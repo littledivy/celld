@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 
-Deno.test("paid release lab rejects preregistration drift before provisioning", async () => {
+Deno.test("paid release lab validates frozen intent and current R2 bucket credentials", async () => {
   const state = await Deno.makeTempDir({ prefix: "celld-paid-preregister-" });
   const candidate = "a".repeat(40);
   const config = `${state}/config.env`;
@@ -37,12 +37,13 @@ Deno.test("paid release lab rejects preregistration drift before provisioning", 
   const fleet = fileURLToPath(
     new URL("./release-lab/fleet.sh", import.meta.url),
   );
-  const run = (command: string) =>
+  const run = (...args: string[]) =>
     new Deno.Command(fleet, {
-      args: [command],
+      args,
       env: {
         LAB_STATE_DIR: state,
         LAB_CONFIG: config,
+        PATH: `${state}:${Deno.env.get("PATH")}`,
       },
       stdout: "piped",
       stderr: "piped",
@@ -112,6 +113,32 @@ Deno.test("paid release lab rejects preregistration drift before provisioning", 
     await assert.rejects(
       () => Deno.stat(`${state}/provider-quote.json`),
       Deno.errors.NotFound,
+    );
+
+    await Deno.writeTextFile(
+      `${state}/r2-credentials.env`,
+      [
+        "AWS_ACCESS_KEY_ID=test-access-key",
+        "AWS_SECRET_ACCESS_KEY=test-secret-key",
+        "AWS_SESSION_TOKEN=test-session",
+        "AWS_REGION=auto",
+        "AWS_EC2_METADATA_DISABLED=true",
+        "S3_ENDPOINT=https://account.r2.cloudflarestorage.com",
+        "CELLD_BUCKET=fresh-release-bucket",
+        "",
+      ].join("\n"),
+    );
+    await Deno.writeTextFile(`${state}/aws`, "#!/bin/sh\nprintf '0\\n'\n");
+    await Deno.chmod(`${state}/aws`, 0o700);
+    const currentBucketName = await run("storage-check", "--require-empty");
+    assert.equal(
+      currentBucketName.code,
+      0,
+      new TextDecoder().decode(currentBucketName.stderr),
+    );
+    assert.match(
+      new TextDecoder().decode(currentBucketName.stdout),
+      /bucket=fresh-release-bucket empty=true/,
     );
   } finally {
     await Deno.remove(state, { recursive: true });

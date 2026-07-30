@@ -151,8 +151,14 @@ load_r2_credentials() {
     echo "R2 credentials endpoint does not match LAB_R2_ACCOUNT_ID" >&2
     return 1
   fi
-  if [[ "${CELLS_BUCKET:-}" != "$LAB_BUCKET" ]]; then
-    echo "R2 credentials are scoped to ${CELLS_BUCKET:-<unset>}, not $LAB_BUCKET" >&2
+  if [[ -n "${CELLD_BUCKET:-}" && -n "${CELLS_BUCKET:-}" &&
+    "$CELLD_BUCKET" != "$CELLS_BUCKET" ]]; then
+    echo "R2 credentials contain conflicting CELLD_BUCKET and CELLS_BUCKET values" >&2
+    return 1
+  fi
+  local credential_bucket="${CELLD_BUCKET:-${CELLS_BUCKET:-}}"
+  if [[ "$credential_bucket" != "$LAB_BUCKET" ]]; then
+    echo "R2 credentials are scoped to ${credential_bucket:-<unset>}, not $LAB_BUCKET" >&2
     return 1
   fi
 }
