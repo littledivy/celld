@@ -6,6 +6,7 @@
   "fmt": {
     "exclude": [
       ".claude",
+      ".release-assets",
       "celld",
       "litestream",
       "landing",
@@ -22,6 +23,7 @@
   "lint": {
     "exclude": [
       ".claude",
+      ".release-assets",
       "celld",
       "litestream",
       "landing",
