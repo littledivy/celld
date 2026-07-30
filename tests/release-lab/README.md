@@ -96,37 +96,59 @@ mint the VM credential:
 
 ## Ten-node cost-model fleet
 
-The website prices self-hosting as whole $48/month DigitalOcean Basic nodes with 4 shared vCPUs, 8
-GB RAM, and 1,000 resident cells per node. The final 10,000-cell experiment therefore uses ten
-loaded `s-4vcpu-8gb` droplets in one region, not the pooled exe.dev account, plus an eleventh spare
-for takeover and shedding. DigitalOcean reports the current monthly and hourly prices before any
-droplet is created. The quote records the ten-loaded-node website denominator separately from the
-eleven-droplet experiment bill.
+The final 10,000-cell experiment uses ten loaded Vultr `vc2-4c-8gb` instances in one region, not the
+pooled exe.dev account, plus an eleventh instance only for the takeover and shedding phase. At the
+current API price this is $40/month or $0.055/hour per instance: $400/month for the ten-node website
+denominator and $440/month while the spare exists. `provider-check` reads those numbers from Vultr
+again before any instance is created; the remembered numbers in this paragraph are not experiment
+evidence.
 
 Set these fields in the ignored `.state/config.env`:
 
 ```sh
-LAB_PROVIDER=digitalocean
+LAB_PROVIDER=vultr
 LAB_NODE_COUNT=11
 LAB_LOADED_NODE_COUNT=10
-LAB_DO_REGION=nyc3
-LAB_DO_SIZE=s-4vcpu-8gb
-LAB_DO_IMAGE=ubuntu-24-04-x64
-LAB_DO_SSH_KEY='an existing account SSH-key ID or fingerprint'
+LAB_VULTR_REGION=ewr
+LAB_VULTR_PLAN=vc2-4c-8gb
+LAB_VULTR_OS_ID=2284
+LAB_VULTR_SSH_KEY='an existing account SSH-key ID'
+LAB_VULTR_LEASE_HOURS=3
+LAB_VULTR_REAPER_ARMED=0
 ```
 
 Store the provider token separately:
 
 ```sh
-install -m 600 /dev/null .state/digitalocean.env
-$EDITOR .state/digitalocean.env
+install -m 600 /dev/null .state/vultr.env
+$EDITOR .state/vultr.env
 ```
 
 The file contains only:
 
 ```sh
-DIGITALOCEAN_ACCESS_TOKEN='a token able to read account metadata and manage droplets and tags'
+VULTR_API_KEY='a token able to read account metadata and manage instances'
 ```
+
+Vultr bills stopped instances until they are destroyed. The normal end-of-session action is
+therefore `./fleet.sh destroy --confirm "$LAB_PREFIX"`, not a power-off. The crash/disconnect
+fallback is `.github/workflows/reap-release-lab.yml`, which runs every 15 minutes and deletes only
+expired instances with an exact four-tag lease: the release-lab owner, run prefix, auto-reaper
+marker, and Unix expiry. Put the same token in the private repository secret and exercise the
+non-mutating path:
+
+```sh
+set -a
+source .state/vultr.env
+set +a
+gh secret set VULTR_API_KEY --body "$VULTR_API_KEY"
+unset VULTR_API_KEY
+gh workflow run reap-release-lab.yml -f dry_run=true
+```
+
+Inspect the completed dry run, then set `LAB_VULTR_REAPER_ARMED=1`. Paid provisioning refuses to
+start while it is zero. The lease defaults to three hours, is renewed after every provisioning step,
+and can be extended during active work with `./fleet.sh renew-lease`.
 
 The paid proof uses a fresh R2 bucket so retained development objects, expired leases, and their
 boot/list traffic cannot contaminate the cost denominator. Mint credentials for that bucket, then
@@ -137,26 +159,37 @@ validate that it exists and is empty:
 ./fleet.sh storage-check --require-empty
 ```
 
-Validate the account status, capacity for every new droplet, region, SKU, SSH key, and exact price
-before the paid mutation:
+Validate the region, current plan availability, OS, SSH key, complete account inventory, and exact
+price before the paid mutation:
 
 ```sh
 ./fleet.sh provider-check
-./fleet.sh provision
+./fleet.sh provision-step 1
 ```
 
 `provider-check` saves the API response-derived price denominator as `.state/provider-quote.json`;
 every later evidence snapshot copies it alongside the normalized fleet inventory. Its `loaded_*_usd`
 fields are the ten-node website denominator; its `fleet_*_usd` fields include the eleventh spare and
-describe the actual experiment exposure. The same quote records the account droplet limit, existing
-count, number still to create, and projected count, so provisioning cannot discover a quota
-shortfall halfway through the fleet.
+describe the maximum experiment exposure. `requested_*_usd` records the current staircase step.
 
-Provisioning and destruction are name- and tag-scoped. `destroy` resolves every droplet ID from the
+Provisioning and destruction are name- and tag-scoped. `destroy` resolves every instance ID from the
 captured provider inventory, refuses an untagged collision, and still requires the exact run prefix
-as a confirmation argument. DigitalOcean provisioning repeats the empty-bucket check immediately
-before the provider preflight, so bypassing the documented command cannot start a paid run against
-historical storage.
+as a confirmation argument. The first paid provisioning step repeats the empty-bucket check. Later
+steps require that original clean-start manifest rather than incorrectly requiring a now-used bucket
+to remain empty.
+
+Do not jump straight to the complete fleet. Run, measure, and collect at each paid hardware step:
+
+```sh
+./fleet.sh provision-step 1
+./fleet.sh provision-step 2
+./fleet.sh provision-step 4
+./fleet.sh provision-step 6
+./fleet.sh provision-step 8
+./fleet.sh provision-step 10
+# Only for the failure/takeover phase:
+./fleet.sh provision-step 11
+```
 
 ## Provision and authenticate the overlay
 

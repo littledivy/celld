@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproducible standalone Cells fleet on exe.dev or DigitalOcean.
+# Reproducible standalone Cells fleet on exe.dev, DigitalOcean, or Vultr.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")" && pwd)
@@ -8,7 +8,9 @@ STATE=${LAB_STATE_DIR:-"$ROOT/.state"}
 CONFIG=${LAB_CONFIG:-"$STATE/config.env"}
 CREDENTIALS=${LAB_R2_CREDENTIAL_ENV:-"$STATE/r2-credentials.env"}
 TAG=cells-release-lab
+REAPER_TAG=cells-release-lab-auto-reap
 DO_CREDENTIALS=${LAB_DO_CREDENTIAL_ENV:-"$STATE/digitalocean.env"}
+VULTR_CREDENTIALS=${LAB_VULTR_CREDENTIAL_ENV:-"$STATE/vultr.env"}
 SSH_OPTS=(
   -o StrictHostKeyChecking=accept-new
   -o ConnectTimeout=10
@@ -26,7 +28,9 @@ Commands:
   storage-check [--require-empty]
                                validate R2 credentials and capture bucket state
   provider-check               validate provider access, SKU, and SSH key
-  provision                    create the configured tagged fleet
+  provision                    create the complete configured tagged fleet
+  provision-step COUNT         grow only to COUNT nodes (for the paid staircase)
+  renew-lease [HOURS]          extend the Vultr dead-man lease (default: config)
   setup                        install node prerequisites and start tailscaled
   overlay                      print a login URL for each unauthenticated node
   overlay-status               verify all nodes and print their MagicDNS names
@@ -80,14 +84,21 @@ need_config() {
   : "${LAB_WORKERS:=16}"
   : "${LAB_LITESTREAM_GOMEMLIMIT:=runtime-default}"
   : "${LAB_ESBUILD_VERSION:=0.28.1}"
-  if [[ "$LAB_PROVIDER" != exe && "$LAB_PROVIDER" != digitalocean ]]; then
-    echo "LAB_PROVIDER must be exe or digitalocean" >&2
+  : "${LAB_VULTR_LEASE_HOURS:=3}"
+  if [[ "$LAB_PROVIDER" != exe && "$LAB_PROVIDER" != digitalocean &&
+        "$LAB_PROVIDER" != vultr ]]; then
+    echo "LAB_PROVIDER must be exe, digitalocean, or vultr" >&2
     exit 2
   fi
   if [[ ! "$LAB_NODE_COUNT" =~ ^[1-9][0-9]*$ ||
         ! "$LAB_LOADED_NODE_COUNT" =~ ^[1-9][0-9]*$ ||
         "$LAB_LOADED_NODE_COUNT" -gt "$LAB_NODE_COUNT" ]]; then
     echo "node counts must be positive integers with loaded <= total" >&2
+    exit 2
+  fi
+  if [[ ! "$LAB_VULTR_LEASE_HOURS" =~ ^[1-9][0-9]*$ ||
+        "$LAB_VULTR_LEASE_HOURS" -gt 24 ]]; then
+    echo "LAB_VULTR_LEASE_HOURS must be an integer from 1 through 24" >&2
     exit 2
   fi
   LAB_ENDPOINT="https://$LAB_R2_ACCOUNT_ID.r2.cloudflarestorage.com"
@@ -112,7 +123,7 @@ target() {
     exe)
       printf '%s.exe.xyz' "$node"
       ;;
-    digitalocean)
+    digitalocean|vultr)
       if [[ ! -f "$STATE/fleet-vms.json" ]]; then
         echo "missing provider inventory; run ./fleet.sh provision" >&2
         return 1
@@ -120,6 +131,22 @@ target() {
       ip=$(jq -er --arg name "$node" \
         '.[] | select(.vm_name == $name) | .ipv4' "$STATE/fleet-vms.json")
       printf 'root@%s' "$ip"
+      ;;
+  esac
+}
+
+paid_provider_shape() {
+  case "$LAB_PROVIDER" in
+    digitalocean)
+      printf '%s\t%s\t%s\n' \
+        "${LAB_DO_REGION:-}" "${LAB_DO_SIZE:-}" "${LAB_DO_IMAGE:-}"
+      ;;
+    vultr)
+      printf '%s\t%s\t%s\n' \
+        "${LAB_VULTR_REGION:-}" "${LAB_VULTR_PLAN:-}" "${LAB_VULTR_OS_ID:-}"
+      ;;
+    *)
+      printf '\t\t\n'
       ;;
   esac
 }
@@ -133,6 +160,24 @@ load_do_credentials() {
   # shellcheck disable=SC1090
   source "$DO_CREDENTIALS"
   : "${DIGITALOCEAN_ACCESS_TOKEN:?DIGITALOCEAN_ACCESS_TOKEN is required}"
+}
+
+load_vultr_credentials() {
+  if [[ ! -f "$VULTR_CREDENTIALS" ]]; then
+    echo "missing $VULTR_CREDENTIALS" >&2
+    echo "create it mode 600 with VULTR_API_KEY='...'" >&2
+    return 1
+  fi
+  # shellcheck disable=SC1090
+  source "$VULTR_CREDENTIALS"
+  : "${VULTR_API_KEY:?VULTR_API_KEY is required}"
+}
+
+format_epoch_utc() {
+  if date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null; then
+    return
+  fi
+  date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ
 }
 
 load_r2_credentials() {
@@ -209,14 +254,17 @@ preregister_check() {
   if ((schema >= 2)) && [[ "$status" == paid-* ]]; then
     : "${LAB_MAX_RESIDENT_CELLS:?LAB_MAX_RESIDENT_CELLS is required for a paid proof}"
     : "${LAB_RESIDENT_LOW_WATER:?LAB_RESIDENT_LOW_WATER is required for a paid proof}"
-    if [[ "$LAB_PROVIDER" != digitalocean ]]; then
-      echo "paid proof preregistration requires LAB_PROVIDER=digitalocean" >&2
+    if [[ "$LAB_PROVIDER" != digitalocean && "$LAB_PROVIDER" != vultr ]]; then
+      echo "paid proof preregistration requires a supported paid provider" >&2
       return 1
     fi
+    local paid_shape region size image
+    paid_shape=$(paid_provider_shape)
+    IFS=$'\t' read -r region size image <<<"$paid_shape"
     if ! jq -e \
-      --arg region "${LAB_DO_REGION:-}" \
-      --arg size "${LAB_DO_SIZE:-}" \
-      --arg image "${LAB_DO_IMAGE:-}" \
+      --arg region "$region" \
+      --arg size "$size" \
+      --arg image "$image" \
       --argjson workers "$LAB_WORKERS" \
       --argjson max_resident "$LAB_MAX_RESIDENT_CELLS" \
       --argjson low_water "$LAB_RESIDENT_LOW_WATER" \
@@ -313,6 +361,20 @@ do_api() {
   curl "${args[@]}" "https://api.digitalocean.com/v2$path"
 }
 
+vultr_api() {
+  local method=$1 path=$2 body=${3:-}
+  local -a args=(
+    --fail-with-body --silent --show-error
+    --request "$method"
+    --header "Authorization: Bearer $VULTR_API_KEY"
+    --header "Content-Type: application/json"
+  )
+  if [[ -n "$body" ]]; then
+    args+=(--data "$body")
+  fi
+  curl "${args[@]}" "${LAB_VULTR_API_BASE_URL:-https://api.vultr.com/v2}$path"
+}
+
 ensure_do_tag() {
   local tag=$1
   if ! do_api GET "/tags/$tag" >/dev/null 2>&1; then
@@ -350,6 +412,34 @@ refresh_inventory() {
         }]' \
         "$STATE/provider-vms.json" >"$STATE/fleet-vms.json"
       ;;
+    vultr)
+      load_vultr_credentials
+      vultr_api GET "/instances?per_page=500" >"$STATE/provider-vms.json"
+      if ! jq -e \
+        '(.meta.total // (.instances | length)) <= (.instances | length)' \
+        "$STATE/provider-vms.json" >/dev/null; then
+        echo "Vultr inventory exceeds one 500-instance page; refusing partial inventory" >&2
+        return 1
+      fi
+      jq \
+        --arg prefix "$LAB_PREFIX-" \
+        '[.instances[] |
+          select(.label | startswith($prefix)) | {
+          provider:"vultr",
+          vm_name:.label,
+          vm_id:.id,
+          ipv4:.main_ip,
+          private_ipv4:.internal_ip,
+          status,
+          server_status,
+          power_status,
+          region,
+          size:.plan,
+          image:(.os_id | tostring),
+          tags
+        }]' \
+        "$STATE/provider-vms.json" >"$STATE/fleet-vms.json"
+      ;;
   esac
 }
 
@@ -359,6 +449,12 @@ vm_record() {
 
 provider_check() {
   mkdir -p "$STATE"
+  local requested_nodes=${1:-$LAB_NODE_COUNT}
+  if [[ ! "$requested_nodes" =~ ^[1-9][0-9]*$ ||
+        "$requested_nodes" -gt "$LAB_NODE_COUNT" ]]; then
+    echo "provider target must be from 1 through LAB_NODE_COUNT" >&2
+    return 2
+  fi
   case "$LAB_PROVIDER" in
     exe)
       refresh_inventory
@@ -486,6 +582,185 @@ provider_check() {
         "fleet_hourly_usd=\(.fleet_hourly_usd)"' \
         "$STATE/provider-quote.json"
       ;;
+    vultr)
+      : "${LAB_VULTR_REGION:?LAB_VULTR_REGION is required for Vultr}"
+      : "${LAB_VULTR_PLAN:?LAB_VULTR_PLAN is required for Vultr}"
+      : "${LAB_VULTR_OS_ID:?LAB_VULTR_OS_ID is required for Vultr}"
+      if [[ ! "$LAB_VULTR_OS_ID" =~ ^[1-9][0-9]*$ ]]; then
+        echo "LAB_VULTR_OS_ID must be a numeric OS ID" >&2
+        return 2
+      fi
+      load_vultr_credentials
+      local account plans regions availability operating_systems keys instances
+      local existing_instances existing_fleet_instances new_instances key_count
+      local collisions duplicates
+      account=$(vultr_api GET /account)
+      plans=$(vultr_api GET "/plans?per_page=500")
+      regions=$(vultr_api GET "/regions?per_page=500")
+      availability=$(vultr_api GET "/regions/$LAB_VULTR_REGION/availability")
+      operating_systems=$(vultr_api GET "/os?per_page=500")
+      keys=$(vultr_api GET "/ssh-keys?per_page=500")
+      instances=$(vultr_api GET "/instances?per_page=500")
+      if ! jq -e '.account and (.account.email | type == "string")' \
+        <<<"$account" >/dev/null; then
+        echo "Vultr account response is incomplete" >&2
+        return 1
+      fi
+      if ! jq -e --arg region "$LAB_VULTR_REGION" \
+        '.regions[] | select(.id == $region)' <<<"$regions" >/dev/null; then
+        echo "unknown Vultr region: $LAB_VULTR_REGION" >&2
+        return 1
+      fi
+      if ! jq -e --arg plan "$LAB_VULTR_PLAN" \
+        '.available_plans | index($plan) != null' <<<"$availability" >/dev/null; then
+        echo "$LAB_VULTR_PLAN is not currently available in $LAB_VULTR_REGION" >&2
+        return 1
+      fi
+      if ! jq -e \
+        --arg plan "$LAB_VULTR_PLAN" \
+        --arg region "$LAB_VULTR_REGION" \
+        '.plans[] | select(.id == $plan and
+          (.locations | index($region) != null) and .deploy_ondemand)' \
+        <<<"$plans" >/dev/null; then
+        echo "$LAB_VULTR_PLAN cannot be deployed on demand in $LAB_VULTR_REGION" >&2
+        return 1
+      fi
+      if ! jq -e --argjson os "$LAB_VULTR_OS_ID" \
+        '.os[] | select(.id == $os and .arch == "x64")' \
+        <<<"$operating_systems" >/dev/null; then
+        echo "LAB_VULTR_OS_ID does not identify an x64 operating system" >&2
+        return 1
+      fi
+      key_count=$(jq -er '.ssh_keys | length' <<<"$keys")
+      if [[ -z "${LAB_VULTR_SSH_KEY:-}" && "$key_count" -eq 1 ]]; then
+        LAB_VULTR_SSH_KEY=$(jq -er '.ssh_keys[0].id' <<<"$keys")
+      fi
+      if [[ -z "${LAB_VULTR_SSH_KEY:-}" ]]; then
+        echo "LAB_VULTR_SSH_KEY is required when the account has $key_count SSH keys" >&2
+        echo "available key IDs and names:" >&2
+        jq -r '.ssh_keys[] | [.id, .name] | @tsv' <<<"$keys" >&2
+        return 1
+      fi
+      if ! jq -e --arg key "$LAB_VULTR_SSH_KEY" \
+        '.ssh_keys[] | select(.id == $key)' <<<"$keys" >/dev/null; then
+        echo "LAB_VULTR_SSH_KEY does not match an account SSH key ID" >&2
+        echo "available key IDs and names:" >&2
+        jq -r '.ssh_keys[] | [.id, .name] | @tsv' <<<"$keys" >&2
+        return 1
+      fi
+      if ! jq -e \
+        '(.meta.total // (.instances | length)) <= (.instances | length)' \
+        <<<"$instances" >/dev/null; then
+        echo "Vultr inventory exceeds one 500-instance page; refusing partial preflight" >&2
+        return 1
+      fi
+      existing_instances=$(jq -er \
+        '.meta.total // (.instances | length)' <<<"$instances")
+      collisions=$(jq -er \
+        --arg prefix "$LAB_PREFIX-" \
+        --arg owner "$TAG" \
+        --arg run "$LAB_PREFIX" \
+        --arg reaper "$REAPER_TAG" \
+        '[.instances[] | select(
+          (.label | startswith($prefix)) and (
+            ((.tags // []) | index($owner) == null) or
+            ((.tags // []) | index($run) == null) or
+            ((.tags // []) | index($reaper) == null)
+          )
+        )] | length' <<<"$instances")
+      duplicates=$(jq -er \
+        --arg prefix "$LAB_PREFIX-" \
+        '[.instances[] | select(.label | startswith($prefix)) | .label] |
+        group_by(.) | map(select(length > 1)) | length' <<<"$instances")
+      if ((collisions > 0 || duplicates > 0)); then
+        echo "Vultr account contains colliding or duplicate run-prefix labels" >&2
+        return 1
+      fi
+      existing_fleet_instances=$(jq -er \
+        --arg prefix "$LAB_PREFIX-" \
+        --arg owner "$TAG" \
+        --arg run "$LAB_PREFIX" \
+        --arg reaper "$REAPER_TAG" \
+        '[.instances[] | select(
+          (.label | startswith($prefix)) and
+          ((.tags // []) | index($owner) != null) and
+          ((.tags // []) | index($run) != null) and
+          ((.tags // []) | index($reaper) != null)
+        )] | length' <<<"$instances")
+      if ((existing_fleet_instances > requested_nodes)); then
+        echo "existing tagged fleet is larger than the requested staircase step" >&2
+        return 1
+      fi
+      new_instances=$((requested_nodes - existing_fleet_instances))
+      jq -n \
+        --arg region "$LAB_VULTR_REGION" \
+        --arg plan_id "$LAB_VULTR_PLAN" \
+        --argjson os_id "$LAB_VULTR_OS_ID" \
+        --arg ssh_key_id "$LAB_VULTR_SSH_KEY" \
+        --argjson max_nodes "$LAB_NODE_COUNT" \
+        --argjson requested_nodes "$requested_nodes" \
+        --argjson loaded "$LAB_LOADED_NODE_COUNT" \
+        --argjson existing_instances "$existing_instances" \
+        --argjson existing_fleet_instances "$existing_fleet_instances" \
+        --argjson new_instances "$new_instances" \
+        --argjson lease_hours "$LAB_VULTR_LEASE_HOURS" \
+        --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --argjson plan "$(jq \
+          --arg plan "$LAB_VULTR_PLAN" \
+          --arg region "$LAB_VULTR_REGION" \
+          '.plans[] | select(.id == $plan) |
+          . + {
+            selected_monthly_cost:
+              (.location_cost[$region].monthly_cost // .monthly_cost),
+            selected_hourly_cost:
+              (.location_cost[$region].hourly_cost // .hourly_cost)
+          }' <<<"$plans")" \
+        '{
+          captured_at:$captured_at,
+          provider:"vultr",
+          region:$region,
+          plan:$plan_id,
+          os_id:$os_id,
+          ssh_key_id:$ssh_key_id,
+          max_nodes:$max_nodes,
+          requested_nodes:$requested_nodes,
+          loaded_nodes:$loaded,
+          spare_nodes:($max_nodes - $loaded),
+          existing_account_instances:$existing_instances,
+          existing_fleet_instances:$existing_fleet_instances,
+          new_instances:$new_instances,
+          lease_hours:$lease_hours,
+          per_node_monthly_usd:$plan.selected_monthly_cost,
+          per_node_hourly_usd:$plan.selected_hourly_cost,
+          requested_monthly_cap_usd:
+            ($plan.selected_monthly_cost * $requested_nodes),
+          requested_hourly_usd:
+            (($plan.selected_hourly_cost * $requested_nodes * 100000 | round) / 100000),
+          loaded_monthly_cap_usd:($plan.selected_monthly_cost * $loaded),
+          loaded_hourly_usd:
+            (($plan.selected_hourly_cost * $loaded * 100000 | round) / 100000),
+          fleet_monthly_cap_usd:($plan.selected_monthly_cost * $max_nodes),
+          fleet_hourly_usd:
+            (($plan.selected_hourly_cost * $max_nodes * 100000 | round) / 100000),
+          shape:{
+            vcpus:$plan.vcpu_count,
+            ram_mb:$plan.ram,
+            disk_gb:$plan.disk,
+            bandwidth_gb:$plan.bandwidth
+          }
+        }' >"$STATE/provider-quote.json"
+      jq -r \
+        '"provider=\(.provider) region=\(.region) plan=\(.plan) " +
+        "requested=\(.requested_nodes)/\(.max_nodes) " +
+        "existing=\(.existing_fleet_instances) new=\(.new_instances) " +
+        "lease_hours=\(.lease_hours) " +
+        "per_node_monthly_usd=\(.per_node_monthly_usd) " +
+        "requested_monthly_cap_usd=\(.requested_monthly_cap_usd) " +
+        "requested_hourly_usd=\(.requested_hourly_usd) " +
+        "loaded_monthly_cap_usd=\(.loaded_monthly_cap_usd) " +
+        "fleet_monthly_cap_usd=\(.fleet_monthly_cap_usd)"' \
+        "$STATE/provider-quote.json"
+      ;;
   esac
 }
 
@@ -512,20 +787,96 @@ init() {
   echo "review it before provisioning"
 }
 
-provision() {
-  preregister_check
-  if [[ "$LAB_PROVIDER" == digitalocean ]]; then
+ensure_paid_storage_preflight() {
+  local existing
+  existing=$(jq -er \
+    '.existing_fleet_instances // .existing_fleet_droplets // 0' \
+    "$STATE/provider-quote.json")
+  if ((existing == 0)); then
     storage_check --require-empty
+    return
   fi
-  provider_check
+  load_r2_credentials
+  if [[ ! -f "$STATE/storage-preflight.json" ]] ||
+    ! jq -e \
+      --arg bucket "$LAB_BUCKET" \
+      --arg endpoint "$LAB_ENDPOINT" \
+      '.empty == true and .bucket == $bucket and .endpoint == $endpoint' \
+      "$STATE/storage-preflight.json" >/dev/null; then
+    echo "missing the original clean-bucket preflight for this existing fleet" >&2
+    return 1
+  fi
+}
+
+renew_lease() {
+  local hours=${1:-$LAB_VULTR_LEASE_HOURS}
+  if [[ "$LAB_PROVIDER" != vultr ]]; then
+    echo "renew-lease is only supported for Vultr" >&2
+    return 2
+  fi
+  if [[ ! "$hours" =~ ^[1-9][0-9]*$ || "$hours" -gt 24 ]]; then
+    echo "lease hours must be an integer from 1 through 24" >&2
+    return 2
+  fi
+  load_vultr_credentials
+  refresh_inventory
+  local expires_at expires_tag record vm_id tags
+  expires_at=$(($(date +%s) + hours * 3600))
+  expires_tag="cells-release-lab-expires-$expires_at"
+  while IFS= read -r record; do
+    if ! jq -e \
+      --arg owner "$TAG" \
+      --arg run "$LAB_PREFIX" \
+      --arg reaper "$REAPER_TAG" \
+      '(.tags | index($owner) != null) and
+       (.tags | index($run) != null) and
+       (.tags | index($reaper) != null)' <<<"$record" >/dev/null; then
+      echo "refusing to renew a VM without all lab ownership tags" >&2
+      return 1
+    fi
+    vm_id=$(jq -er '.vm_id' <<<"$record")
+    tags=$(jq -cn \
+      --arg owner "$TAG" \
+      --arg run "$LAB_PREFIX" \
+      --arg reaper "$REAPER_TAG" \
+      --arg expires "$expires_tag" \
+      '[$owner, $run, $reaper, $expires]')
+    vultr_api PATCH "/instances/$vm_id" "$(jq -cn --argjson tags "$tags" \
+      '{tags:$tags}')" >/dev/null
+  done < <(jq -c '.[]' "$STATE/fleet-vms.json")
+  echo "renewed Vultr fleet lease through $(format_epoch_utc "$expires_at")"
+}
+
+provision_to() {
+  local desired_nodes=$1
+  if [[ ! "$desired_nodes" =~ ^[1-9][0-9]*$ ||
+        "$desired_nodes" -gt "$LAB_NODE_COUNT" ]]; then
+    echo "provision target must be from 1 through LAB_NODE_COUNT" >&2
+    return 2
+  fi
+  preregister_check
+  if [[ "$LAB_PROVIDER" == vultr &&
+        "${LAB_VULTR_REAPER_ARMED:-0}" != 1 ]]; then
+    echo "refusing paid Vultr provisioning without LAB_VULTR_REAPER_ARMED=1" >&2
+    echo "install the VULTR_API_KEY GitHub secret and test the reaper first" >&2
+    return 1
+  fi
+  provider_check "$desired_nodes"
+  if [[ "$LAB_PROVIDER" == digitalocean || "$LAB_PROVIDER" == vultr ]]; then
+    ensure_paid_storage_preflight
+  fi
   refresh_inventory
   if [[ "$LAB_PROVIDER" == digitalocean ]]; then
     ensure_do_tag "$TAG"
     ensure_do_tag "$LAB_PREFIX"
   fi
-  local node record
+  local node record ready
   local -a create_args
-  for node in "${ALL_NODES[@]}"; do
+  local -a target_nodes=("${ALL_NODES[@]:0:desired_nodes}")
+  local expires_at expires_tag
+  expires_at=$(($(date +%s) + LAB_VULTR_LEASE_HOURS * 3600))
+  expires_tag="cells-release-lab-expires-$expires_at"
+  for node in "${target_nodes[@]}"; do
     record=$(vm_record "$node")
     if [[ -n "$record" ]]; then
       if [[ "$(wc -l <<<"$record" | tr -d ' ')" -ne 1 ]]; then
@@ -582,15 +933,49 @@ provision() {
           }')
         do_api POST /droplets "$body" >/dev/null
         ;;
+      vultr)
+        local vultr_body
+        vultr_body=$(jq -cn \
+          --arg name "$node" \
+          --arg region "$LAB_VULTR_REGION" \
+          --arg plan "$LAB_VULTR_PLAN" \
+          --argjson os_id "$LAB_VULTR_OS_ID" \
+          --arg key "$LAB_VULTR_SSH_KEY" \
+          --arg tag "$TAG" \
+          --arg run "$LAB_PREFIX" \
+          --arg reaper "$REAPER_TAG" \
+          --arg expires "$expires_tag" \
+          '{
+            region:$region,
+            plan:$plan,
+            os_id:$os_id,
+            label:$name,
+            hostname:$name,
+            sshkey_id:[$key],
+            backups:"disabled",
+            enable_ipv6:false,
+            activation_email:false,
+            tags:[$tag, $run, $reaper, $expires]
+          }')
+        vultr_api POST /instances "$vultr_body" >/dev/null
+        ;;
     esac
   done
-  if [[ "$LAB_PROVIDER" == digitalocean ]]; then
+  if [[ "$LAB_PROVIDER" == digitalocean || "$LAB_PROVIDER" == vultr ]]; then
     local deadline=$((SECONDS + 600))
     while ((SECONDS < deadline)); do
       refresh_inventory
-      if [[ "$(jq '[.[] | select(
-        .status == "active" and (.ipv4 // "") != "")] | length' \
-        "$STATE/fleet-vms.json")" -eq "$LAB_NODE_COUNT" ]]; then
+      if [[ "$LAB_PROVIDER" == digitalocean ]]; then
+        ready=$(jq '[.[] | select(
+          .status == "active" and (.ipv4 // "") != "")] | length' \
+          "$STATE/fleet-vms.json")
+      else
+        ready=$(jq '[.[] | select(
+          .status == "active" and .server_status == "ok" and
+          (.ipv4 // "") != "" and .ipv4 != "0.0.0.0")] | length' \
+          "$STATE/fleet-vms.json")
+      fi
+      if [[ "$ready" -eq "$desired_nodes" ]]; then
         break
       fi
       sleep 5
@@ -598,8 +983,8 @@ provision() {
   else
     refresh_inventory
   fi
-  if [[ "$(jq 'length' "$STATE/fleet-vms.json")" -ne "$LAB_NODE_COUNT" ]]; then
-    echo "expected $LAB_NODE_COUNT fleet VMs" >&2
+  if [[ "$(jq 'length' "$STATE/fleet-vms.json")" -ne "$desired_nodes" ]]; then
+    echo "expected $desired_nodes fleet VMs" >&2
     exit 1
   fi
   if [[ "$LAB_PROVIDER" == digitalocean ]] &&
@@ -608,7 +993,29 @@ provision() {
     echo "DigitalOcean fleet did not become active within 600 seconds" >&2
     exit 1
   fi
+  if [[ "$LAB_PROVIDER" == vultr ]] &&
+     ! jq -e 'all(.[]; .status == "active" and .server_status == "ok" and
+       (.ipv4 // "") != "" and .ipv4 != "0.0.0.0")' \
+       "$STATE/fleet-vms.json" >/dev/null; then
+    echo "Vultr fleet did not become active within 600 seconds" >&2
+    exit 1
+  fi
+  if [[ "$LAB_PROVIDER" == vultr ]]; then
+    renew_lease
+  fi
   echo "inventory=$STATE/fleet-vms.json"
+}
+
+provision() {
+  provision_to "$LAB_NODE_COUNT"
+}
+
+provision_step() {
+  if (($# != 1)); then
+    echo "usage: ./fleet.sh provision-step COUNT" >&2
+    return 2
+  fi
+  provision_to "$1"
 }
 
 setup_nodes() {
@@ -1639,6 +2046,16 @@ destroy() {
         fi
       done
       ;;
+    vultr)
+      load_vultr_credentials
+      for node in "${ALL_NODES[@]}"; do
+        record=$(vm_record "$node")
+        if [[ -n "$record" ]]; then
+          vultr_api DELETE "/instances/$(jq -er '.vm_id' <<<"$record")"
+          echo "deleted $node"
+        fi
+      done
+      ;;
   esac
   echo "deleted tagged fleet ${ALL_NODES[*]}"
 }
@@ -1660,6 +2077,8 @@ case "$command" in
       provider-check) provider_check "$@" ;;
       storage-check) storage_check "$@" ;;
       provision) provision "$@" ;;
+      provision-step) provision_step "$@" ;;
+      renew-lease) renew_lease "$@" ;;
       setup) setup_nodes "$@" ;;
       overlay) overlay "$@" ;;
       overlay-status) overlay_status "$@" ;;

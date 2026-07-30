@@ -6144,3 +6144,25 @@
   candidate's legacy `CELLS_BUCKET` alias, and fails closed if both disagree;
   this prevents the in-flight environment rename from breaking newly minted
   credentials (`46618b5`).
+- 2026-07-30 (The paid fleet moved to Vultr with a billing dead-man switch)
+  DigitalOcean was only a proposed comparable provider; the operator's native
+  account is Vultr. The representative shape is now Vultr
+  `vc2-4c-8gb` in `ewr` with Ubuntu 24.04 x64: ten loaded nodes and one spare
+  remain the frozen final experiment, but paid provisioning grows only through
+  explicit 1→2→4→6→8→10 steps and adds node 11 only for failure testing.
+  The preflight resolves live region availability, OS and SSH key, complete
+  account inventory, and API pricing; at the observed rate, each step exposes
+  $40/month or $0.055/hour per live instance, ten nodes are $400/month, and
+  the eleven-node maximum is $440/month.
+
+  Power-off is not a spend control on Vultr: stopped instances remain billable
+  until destroyed. Each created instance therefore carries exactly four
+  mutually checked tags (owner, run prefix, auto-reaper marker, and a
+  three-hour Unix expiry). A new GitHub Actions job runs every 15 minutes and
+  destroys only expired instances whose four tags and label agree. A mock API
+  regression proves dry-run behavior and proves that unexpired, mislabeled,
+  or extra-tagged instances are not touched. Normal session completion still
+  explicitly destroys the fleet; the scheduled reaper is the crash or
+  disconnect fallback. Provisioning refuses to start until the repository
+  secret has been installed, the dry run has been exercised, and
+  `LAB_VULTR_REAPER_ARMED=1` records that fact.

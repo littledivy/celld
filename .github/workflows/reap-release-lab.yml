@@ -1,0 +1,38 @@
+name: Reap expired release-lab VMs
+
+on:
+  schedule:
+    - cron: "11,26,41,56 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Report expired instances without deleting them
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reap-release-lab-vms
+  cancel-in-progress: false
+
+jobs:
+  reap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Reap expired Vultr lab instances
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: |
+          if [[ "${{ github.event_name }}" == workflow_dispatch &&
+                "${{ inputs.dry_run }}" == true ]]; then
+            mode=--dry-run
+          else
+            mode=--confirm-expired
+          fi
+          tests/release-lab/reap-vultr.sh "$mode"

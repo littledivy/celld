@@ -275,17 +275,27 @@ These are lab observations, not yet the website cost denominator.
   machines. The current exe.dev account pools two vCPUs and 8 GB across all
   five guests and cannot validate either 10,000 resident cells or the website's
   per-machine cost model.
-- The harness now supports that run directly: `LAB_PROVIDER=digitalocean`,
-  ten loaded `s-4vcpu-8gb` nodes plus an eleventh failure-test spare, provider
-  inventory captured with every snapshot, and guarded tag-scoped destruction.
-  `provider-check` reads the current SKU price from the DigitalOcean API and
-  validates account status, the region, SSH key, and capacity for every
-  remaining droplet before provisioning. It records the account limit,
-  existing/new/projected counts, and the ten-loaded-node hourly/monthly
-  website denominator separately from the eleven-node experiment exposure;
-  all are bound into later evidence as `provider-quote.json`. The remaining
-  manual prerequisites are a scoped DigitalOcean token and temporary object
-  credentials for the fresh R2 bucket in ignored lab state.
+- The harness now supports that run directly on the operator's native Vultr
+  account: `LAB_PROVIDER=vultr`, ten loaded `vc2-4c-8gb` nodes plus an
+  eleventh failure-test spare, provider inventory captured with every
+  snapshot, and guarded tag-scoped destruction. The paid staircase grows
+  explicitly through 1→2→4→6→8→10 nodes; node 11 exists only for the
+  failure/takeover phase. `provider-check` reads the current SKU price from the
+  Vultr API and validates the region, live availability, OS, SSH key, and
+  complete instance inventory before provisioning. It records the current
+  requested-step exposure, the ten-loaded-node hourly/monthly website
+  denominator, and the eleven-node maximum separately in
+  `provider-quote.json`.
+- A stopped Vultr instance remains billable, so end-of-session cleanup means
+  destruction. Every paid instance has an exact four-tag, three-hour lease.
+  A repository-scheduled reaper checks every 15 minutes and deletes only
+  expired instances whose ownership, run-prefix, reaper, and expiry tags all
+  agree with the instance label; normal cleanup still uses the stricter
+  interactive `destroy --confirm PREFIX` path. Provisioning fails closed until
+  the reaper is explicitly armed. The remaining manual prerequisites are the
+  Vultr API token in both the ignored operator file and repository secret, a
+  successful dry-run reaper dispatch, and temporary object credentials for
+  the fresh R2 bucket.
 - The original engineering bucket is not a valid clean cost denominator. A
   read-only inventory found 251,037 retained objects totaling 188,323,016
   bytes from the hill-climb runs. `storage-check --require-empty` now verifies

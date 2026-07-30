@@ -144,3 +144,277 @@ Deno.test("paid release lab validates frozen intent and current R2 bucket creden
     await Deno.remove(state, { recursive: true });
   }
 });
+
+Deno.test("Vultr preflight quotes the staircase and reaps only exact expired leases", async () => {
+  const state = await Deno.makeTempDir({ prefix: "celld-vultr-provider-" });
+  const config = `${state}/config.env`;
+  const fleet = fileURLToPath(
+    new URL("./release-lab/fleet.sh", import.meta.url),
+  );
+  const reaper = fileURLToPath(
+    new URL("./release-lab/reap-vultr.sh", import.meta.url),
+  );
+  const deleted: string[] = [];
+  const created: Record<string, unknown>[] = [];
+  let instances: Record<string, unknown>[] = [];
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen: () => {} },
+    async (request) => {
+      const url = new URL(request.url);
+      const json = (value: unknown) => Response.json(value);
+      if (request.method === "DELETE" && url.pathname.startsWith("/v2/instances/")) {
+        deleted.push(url.pathname.split("/").at(-1)!);
+        return new Response(null, { status: 204 });
+      }
+      if (request.method === "POST" && url.pathname === "/v2/instances") {
+        const body = await request.json() as Record<string, unknown>;
+        created.push(body);
+        const instance: Record<string, unknown> = {
+          id: `instance-${created.length}`,
+          label: body.label,
+          main_ip: `192.0.2.${created.length}`,
+          internal_ip: `10.0.0.${created.length}`,
+          status: "active",
+          server_status: "ok",
+          power_status: "running",
+          region: body.region,
+          plan: body.plan,
+          os_id: body.os_id,
+          tags: body.tags,
+        };
+        instances.push(instance);
+        return json({ instance });
+      }
+      if (request.method === "PATCH" && url.pathname.startsWith("/v2/instances/")) {
+        const id = url.pathname.split("/").at(-1)!;
+        const body = await request.json() as { tags: string[] };
+        const instance = instances.find((candidate) => candidate.id === id);
+        assert(instance);
+        instance.tags = body.tags;
+        return json({ instance });
+      }
+      switch (url.pathname) {
+        case "/v2/account":
+          return json({ account: { email: "lab@example.com" } });
+        case "/v2/plans":
+          return json({
+            plans: [{
+              id: "vc2-4c-8gb",
+              vcpu_count: 4,
+              ram: 8192,
+              disk: 160,
+              bandwidth: 4096,
+              monthly_cost: 40,
+              hourly_cost: 0.055,
+              locations: ["ewr"],
+              deploy_ondemand: true,
+              location_cost: {},
+            }],
+          });
+        case "/v2/regions":
+          return json({ regions: [{ id: "ewr" }] });
+        case "/v2/regions/ewr/availability":
+          return json({ available_plans: ["vc2-4c-8gb"] });
+        case "/v2/os":
+          return json({
+            os: [{
+              id: 2284,
+              name: "Ubuntu 24.04 LTS x64",
+              arch: "x64",
+              family: "ubuntu",
+            }],
+          });
+        case "/v2/ssh-keys":
+          return json({ ssh_keys: [{ id: "key-1", name: "release-lab" }] });
+        case "/v2/instances":
+          return json({
+            instances,
+            meta: { total: instances.length },
+          });
+        default:
+          return new Response("not found", { status: 404 });
+      }
+    },
+  );
+  const apiBase = `http://127.0.0.1:${(server.addr as Deno.NetAddr).port}/v2`;
+  const run = (command: string, args: string[], env: Record<string, string>) =>
+    new Deno.Command(command, {
+      args,
+      env: {
+        PATH: `${state}:${Deno.env.get("PATH")!}`,
+        LAB_VULTR_API_BASE_URL: apiBase,
+        ...env,
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+
+  try {
+    await Deno.writeTextFile(
+      config,
+      [
+        "LAB_PREFIX=celld-lab-20260730",
+        "LAB_BUCKET=fresh-release-bucket",
+        "LAB_R2_ACCOUNT_ID=account",
+        "LAB_PROVIDER=vultr",
+        "LAB_NODE_COUNT=11",
+        "LAB_LOADED_NODE_COUNT=10",
+        "LAB_VULTR_REGION=ewr",
+        "LAB_VULTR_PLAN=vc2-4c-8gb",
+        "LAB_VULTR_OS_ID=2284",
+        "LAB_VULTR_REAPER_ARMED=1",
+        "LAB_VM_CPU=1",
+        "LAB_VM_MEMORY=8GB",
+        "LAB_VM_DISK=160GB",
+        "LAB_VM_IMAGE=default",
+        "",
+      ].join("\n"),
+    );
+    await Deno.writeTextFile(
+      `${state}/vultr.env`,
+      "VULTR_API_KEY=test-token\n",
+    );
+    await Deno.chmod(`${state}/vultr.env`, 0o600);
+
+    const preflight = await run(fleet, ["provider-check", "4"], {
+      LAB_STATE_DIR: state,
+      LAB_CONFIG: config,
+    });
+    assert.equal(
+      preflight.code,
+      0,
+      new TextDecoder().decode(preflight.stderr),
+    );
+    assert.match(
+      new TextDecoder().decode(preflight.stdout),
+      /requested=4\/11.*new=4.*requested_monthly_cap_usd=160/,
+    );
+    const quote = JSON.parse(
+      await Deno.readTextFile(`${state}/provider-quote.json`),
+    );
+    assert.equal(quote.provider, "vultr");
+    assert.equal(quote.per_node_monthly_usd, 40);
+    assert.equal(quote.requested_hourly_usd, 0.22);
+    assert.equal(quote.loaded_monthly_cap_usd, 400);
+    assert.equal(quote.fleet_monthly_cap_usd, 440);
+    assert.deepEqual(quote.shape, {
+      vcpus: 4,
+      ram_mb: 8192,
+      disk_gb: 160,
+      bandwidth_gb: 4096,
+    });
+
+    await Deno.writeTextFile(
+      `${state}/preregister.json`,
+      JSON.stringify({
+        schema: 1,
+        status: "mock",
+        candidate_commit: "b".repeat(40),
+        fleet: {
+          provider: "vultr",
+          loaded_nodes: 10,
+          spare_nodes: 1,
+        },
+        storage: {
+          bucket: "fresh-release-bucket",
+          endpoint: "https://account.r2.cloudflarestorage.com",
+        },
+        runtime: { retained_heap_bytes_per_room: 102400 },
+      }),
+    );
+    await Deno.writeTextFile(
+      `${state}/r2-credentials.env`,
+      [
+        "AWS_ACCESS_KEY_ID=test-access-key",
+        "AWS_SECRET_ACCESS_KEY=test-secret-key",
+        "AWS_SESSION_TOKEN=test-session",
+        "AWS_REGION=auto",
+        "AWS_EC2_METADATA_DISABLED=true",
+        "S3_ENDPOINT=https://account.r2.cloudflarestorage.com",
+        "CELLD_BUCKET=fresh-release-bucket",
+        "",
+      ].join("\n"),
+    );
+    await Deno.writeTextFile(`${state}/aws`, "#!/bin/sh\nprintf '0\\n'\n");
+    await Deno.chmod(`${state}/aws`, 0o700);
+    const provisioned = await run(fleet, ["provision-step", "1"], {
+      LAB_STATE_DIR: state,
+      LAB_CONFIG: config,
+    });
+    assert.equal(
+      provisioned.code,
+      0,
+      new TextDecoder().decode(provisioned.stderr),
+    );
+    assert.equal(created.length, 1);
+    assert.deepEqual(created[0].sshkey_id, ["key-1"]);
+    assert.deepEqual(
+      (created[0].tags as string[]).slice(0, 3),
+      [
+        "cells-release-lab",
+        "celld-lab-20260730",
+        "cells-release-lab-auto-reap",
+      ],
+    );
+    assert.match(
+      (created[0].tags as string[])[3],
+      /^cells-release-lab-expires-\d+$/,
+    );
+    assert.equal(
+      JSON.parse(await Deno.readTextFile(`${state}/fleet-vms.json`)).length,
+      1,
+    );
+
+    const now = 2_000_000_000;
+    const leaseTags = (runTag: string, expires: number) => [
+      "cells-release-lab",
+      runTag,
+      "cells-release-lab-auto-reap",
+      `cells-release-lab-expires-${expires}`,
+    ];
+    instances = [
+      {
+        id: "expired",
+        label: "celld-lab-20260730-n1",
+        tags: leaseTags("celld-lab-20260730", now - 1),
+      },
+      {
+        id: "live",
+        label: "celld-lab-20260730-n2",
+        tags: leaseTags("celld-lab-20260730", now + 1),
+      },
+      {
+        id: "wrong-run",
+        label: "somebody-elses-vm",
+        tags: leaseTags("celld-lab-20260730", now - 1),
+      },
+      {
+        id: "extra-tag",
+        label: "celld-lab-20260730-n3",
+        tags: [...leaseTags("celld-lab-20260730", now - 1), "keep"],
+      },
+    ];
+    const reaperEnv = {
+      VULTR_API_KEY: "test-token",
+      LAB_REAPER_NOW: String(now),
+    };
+    const dryRun = await run(reaper, ["--dry-run"], reaperEnv);
+    assert.equal(dryRun.code, 0, new TextDecoder().decode(dryRun.stderr));
+    assert.match(
+      new TextDecoder().decode(dryRun.stdout),
+      /would delete expired instance label=celld-lab-20260730-n1 id=expired/,
+    );
+    assert.deepEqual(deleted, []);
+
+    const confirmed = await run(reaper, ["--confirm-expired"], reaperEnv);
+    assert.equal(
+      confirmed.code,
+      0,
+      new TextDecoder().decode(confirmed.stderr),
+    );
+    assert.deepEqual(deleted, ["expired"]);
+  } finally {
+    await server.shutdown();
+    await Deno.remove(state, { recursive: true });
+  }
+});
