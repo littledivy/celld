@@ -12,7 +12,8 @@ required. The public-repo export creates one synthetic root commit per release
 in `denoland/celld`, with leak gates and human-approved force pushes; see
 `raw/cells-monorepo-design.md`. The export commit's `Co-authored-by:` trailers
 are ordered by contribution value, largest first (currently Yusuke Tanaka,
-then William Perron).
+then William Perron). Stable distribution is planned to move to attested
+GitHub Releases; see [[github-releases-plan]].
 
 ## Contract
 
