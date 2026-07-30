@@ -146,9 +146,17 @@ unset VULTR_API_KEY
 gh workflow run reap-release-lab.yml -f dry_run=true
 ```
 
-Inspect the completed dry run, then set `LAB_VULTR_REAPER_ARMED=1`. Paid provisioning refuses to
-start while it is zero. The lease defaults to three hours, is renewed after every provisioning step,
-and can be extended during active work with `./fleet.sh renew-lease`.
+Inspect the completed dry run, then arm both the scheduled workflow and the local provisioner:
+
+```sh
+gh variable set VULTR_REAPER_ARMED --body 1
+# In .state/config.env:
+LAB_VULTR_REAPER_ARMED=1
+```
+
+The scheduled job is skipped until the repository variable is set, and paid provisioning refuses to
+start while the local value is zero. The lease defaults to three hours, is renewed after every
+provisioning step, and can be extended during active work with `./fleet.sh renew-lease`.
 
 The paid proof uses a fresh R2 bucket so retained development objects, expired leases, and their
 boot/list traffic cannot contaminate the cost denominator. Mint credentials for that bucket, then

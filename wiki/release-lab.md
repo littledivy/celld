@@ -292,10 +292,11 @@ These are lab observations, not yet the website cost denominator.
   expired instances whose ownership, run-prefix, reaper, and expiry tags all
   agree with the instance label; normal cleanup still uses the stricter
   interactive `destroy --confirm PREFIX` path. Provisioning fails closed until
-  the reaper is explicitly armed. The remaining manual prerequisites are the
-  Vultr API token in both the ignored operator file and repository secret, a
-  successful dry-run reaper dispatch, and temporary object credentials for
-  the fresh R2 bucket.
+  the reaper is explicitly armed locally, and the scheduled job stays skipped
+  until its repository variable is armed. The remaining manual prerequisites
+  are the Vultr API token in both the ignored operator file and repository
+  secret, a successful dry-run reaper dispatch, and temporary object
+  credentials for the fresh R2 bucket.
 - The original engineering bucket is not a valid clean cost denominator. A
   read-only inventory found 251,037 retained objects totaling 188,323,016
   bytes from the hill-climb runs. `storage-check --require-empty` now verifies

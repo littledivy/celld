@@ -6163,6 +6163,7 @@
   regression proves dry-run behavior and proves that unexpired, mislabeled,
   or extra-tagged instances are not touched. Normal session completion still
   explicitly destroys the fleet; the scheduled reaper is the crash or
-  disconnect fallback. Provisioning refuses to start until the repository
-  secret has been installed, the dry run has been exercised, and
-  `LAB_VULTR_REAPER_ARMED=1` records that fact.
+  disconnect fallback. The scheduled job stays skipped until its repository
+  variable is armed. Provisioning refuses to start until the repository secret
+  has been installed, the dry run has been exercised, and both the repository
+  and local `VULTR_REAPER_ARMED` switches record that fact.
