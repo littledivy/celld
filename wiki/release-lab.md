@@ -128,6 +128,18 @@ The 2026-07-30 pressure runs proved why the loop matters:
   full trace then passed with 2,562 transported message IDs, 2,563 durable IDs
   including the alarm, no errors, and connect p50/p95/p99/max of
   158/3,083/3,793/4,496 ms on the shared DERP-relayed fleet.
+- The first 400-room/800-client step appeared to hit a replication wall: four
+  kernels killed Litestream near 1.48–1.50 GiB RSS, after which celld correctly
+  self-fenced and the socket/verification errors cascaded. That was not an
+  80-room/node capacity result. The lab had pinned every restart to the same
+  `/var/lib/celld` watch, so Litestream registered SQLite files from every
+  earlier experiment while celld's live inventory correctly began at zero.
+  The harness now follows the production lifecycle: a fresh random node
+  session and fresh persistent watch directory per process, with dead
+  directories retained outside the active watch for local crash recovery.
+  Readiness enumerates current leases, and snapshots record celld RSS,
+  Litestream RSS, whole-container memory/processes, and local SQLite file
+  count separately.
 
 That is one focused green run, not release evidence. It still exposed bursty
 placement: the fifth node admitted the expansion, reached its high watermark,
@@ -139,10 +151,11 @@ despite zero errors.
 
 The density driver now fails on any individual hold sweep above the error
 bound, retains a bounded sanitized body for non-2xx responses, and reports the
-real container PID's memory, threads, and descriptors. A Dockerized celld at 50
-resident cells used about 221 MB RSS per node; at 75 cells it used about
-374 MB in the earlier candidate. These are lab observations, not yet the
-website cost denominator.
+real container PID's memory, threads, and descriptors. Fleet snapshots also
+separate the Litestream child and whole container so a sidecar boundary cannot
+hide behind the main PID. A Dockerized celld at 50 resident cells used about
+221 MB RSS per node; at 75 cells it used about 374 MB in the earlier candidate.
+These are lab observations, not yet the website cost denominator.
 
 ## Optimization backlog
 

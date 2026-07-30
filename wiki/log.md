@@ -5812,3 +5812,20 @@
   3.2–3.7 GB per node; future uploads retain the installed rollback point and
   incoming candidate, require 1 GiB free before transfer, and leave evidence
   and preserved cell state untouched.
+- 2026-07-30 (The first 400-room chat attempt found a false replication
+  boundary) Preregistered and ran 400 rooms, 800 clients, 100 messages/second,
+  churn, reconnects, duplicates, paused readers, idle rooms, and alarms across
+  five standalone nodes. Attach p50/p95/p99/max was
+  443/1,318/2,684/8,245 ms, but four 2 GiB kernels killed Litestream near
+  1.48–1.50 GiB RSS. celld then self-fenced as designed, yielding 14 failed
+  sockets and a downstream durability-verification cascade. This did not
+  measure 80 active rooms/node: the harness reused `/var/lib/celld` as the
+  watched database directory on every process restart, so Litestream
+  re-registered files from every prior density and chat namespace while the
+  live celld inventory correctly began at zero. The harness now leaves node
+  session and watch identity unset, places the default per-process directory
+  below persistent `/var/lib/celld/sessions`, discovers current random sessions
+  through live leases, and records main-process, Litestream, whole-container,
+  and local-database counts separately. Dead session directories remain
+  outside the active watch for same-host crash recovery; no durable data or
+  evidence was deleted.

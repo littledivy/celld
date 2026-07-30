@@ -127,6 +127,12 @@ once, loads it on all five exe.dev nodes in parallel, and records the image iden
 reproduction passes, run the complete release workflow below and reinstall its celld/Litestream
 pair before collecting release evidence or publishing.
 
+Every process start generates its own node-session ID and uses a distinct directory below
+`/var/lib/celld/sessions`. Dead session directories stay mounted for same-host crash recovery, but
+they are outside the new process's Litestream watch until a cell is actually activated. Never pin
+restarts to one watched directory: that silently re-registers every database left by prior runs and
+makes Litestream memory describe experiment history instead of current residency.
+
 Before each upload, the stopped nodes retain only the currently installed rollback commit and the
 incoming candidate in Docker, `/opt/cells-lab/dev`, and `/opt/cells-lab/source`. The upload fails
 before transfer if that bounded cleanup leaves less than 1 GiB free. Collected evidence and
@@ -170,6 +176,9 @@ standalone path before load is introduced.
 `configure` writes both the current `CELLD_*` names and the legacy `CELLS_*` aliases. That keeps the
 exact gated candidate reproducible while the environment-variable rename is in flight; remove the
 aliases only after gating a replacement candidate.
+
+`wait-ready` enumerates live bucket leases rather than assuming stable session IDs. It expects four
+peers by default. After `start-all`, use `./fleet.sh wait-ready 120 5`.
 
 ## Density staircase
 

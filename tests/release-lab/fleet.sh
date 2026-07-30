@@ -30,9 +30,9 @@ Commands:
   start-loaded                 start n1..n4; leave the spare stopped
   start-spare                  start n5
   start-all                    start all nodes
-  wait-ready [SECONDS]         wait for fresh load metrics from every loaded node
+  wait-ready [SECONDS] [PEERS] wait for fresh load metrics from the active fleet
   stop-all                     stop celld on all nodes
-  fresh-local-state LABEL      preserve and replace stopped loaded-node state
+  fresh-local-state LABEL      preserve and replace stopped fleet state
   status                       show service and load state on every node
   diagnose                     enumerate and probe the fleet from n1
   collect [LABEL]              collect a timestamped, non-secret snapshot
@@ -517,10 +517,7 @@ configure() {
       )
       printf '%s\n' \
         "CELLD_CLOUD=off" \
-        "CELLD_NODE=$node" \
-        "CELLS_NODE=$node" \
-        "CELLD_WATCH=/var/lib/celld" \
-        "CELLS_WATCH=/var/lib/celld" \
+        "TMPDIR=/var/lib/celld/sessions" \
         "CELLD_TTL_MS=$LAB_TTL_MS" \
         "CELLS_TTL_MS=$LAB_TTL_MS" \
         "CELLD_IDLE_EVICT_S=$LAB_IDLE_EVICT_S" \
@@ -630,20 +627,25 @@ start_nodes() {
 
 wait_ready() {
   local timeout=${1:-120}
+  local expected=${2:-${#LOADED_NODES[@]}}
   local deadline output peer_count diagnose_ok
   if [[ ! "$timeout" =~ ^[1-9][0-9]*$ ]]; then
     echo "wait-ready timeout must be a positive integer" >&2
     exit 2
   fi
+  if [[ ! "$expected" =~ ^[1-9][0-9]*$ ]]; then
+    echo "wait-ready peer count must be a positive integer" >&2
+    exit 2
+  fi
   deadline=$((SECONDS + timeout))
   while ((SECONDS < deadline)); do
     diagnose_ok=0
-    if output=$(diagnose "${LOADED_NODES[@]}" 2>&1); then
+    if output=$(diagnose 2>&1); then
       diagnose_ok=1
     fi
     peer_count=$(grep -c '^ok peer ' <<<"$output" || true)
     if [[ "$diagnose_ok" -eq 1 ]] &&
-       [[ "$peer_count" -eq "${#LOADED_NODES[@]}" ]] &&
+       [[ "$peer_count" -eq "$expected" ]] &&
        ! grep -Eq 'load_age_ms=unknown|rss_bytes=0' <<<"$output"; then
       printf '%s\n' "$output"
       return
@@ -709,6 +711,10 @@ status() {
         grep -E "^(VmRSS|VmSize|Threads):" "/proc/$pid/status"
         printf "fds: "; sudo find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 | wc -l
       fi
+      docker stats --no-stream \
+        --format "container: memory={{.MemUsage}} memory_percent={{.MemPerc}} pids={{.PIDs}}" \
+        celld 2>/dev/null || true
+      docker top celld -eo pid,ppid,rss,comm 2>/dev/null || true
     '
   done
 }
@@ -756,11 +762,20 @@ active=$(systemctl is-active celld 2>/dev/null || true)
 rss_kb=0
 threads=0
 fds=0
+litestream_rss_kb=0
+local_sqlite_files=0
 if [[ -n "$pid" && "$pid" != 0 && -r "/proc/$pid/status" ]]; then
   rss_kb=$(awk '/^VmRSS:/{print $2}' "/proc/$pid/status")
   threads=$(awk '/^Threads:/{print $2}' "/proc/$pid/status")
   fds=$(sudo find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
 fi
+container_stats=$(docker stats --no-stream --format '{{json .}}' celld 2>/dev/null || true)
+container_processes=$(docker top celld -eo pid,ppid,rss,comm 2>/dev/null || true)
+if [[ -n "$container_processes" ]]; then
+  litestream_rss_kb=$(awk 'NR > 1 && $4 == "litestream" { total += $3 } END { print total + 0 }' \
+    <<<"$container_processes")
+fi
+local_sqlite_files=$(sudo find /var/lib/celld -type f -name db.sqlite 2>/dev/null | wc -l)
 installed_celld=$(readlink -f /usr/local/bin/celld 2>/dev/null || true)
 installed_litestream=$(readlink -f /usr/local/bin/litestream 2>/dev/null || true)
 celld_sha256=$(sha256sum "$installed_celld" 2>/dev/null | awk '{print $1}')
@@ -775,8 +790,12 @@ jq -n \
   --arg active "$active" \
   --argjson pid "${pid:-0}" \
   --argjson rss_kb "$rss_kb" \
+  --argjson litestream_rss_kb "$litestream_rss_kb" \
   --argjson threads "$threads" \
   --argjson fds "$fds" \
+  --argjson local_sqlite_files "$local_sqlite_files" \
+  --arg container_stats "$container_stats" \
+  --arg container_processes "$container_processes" \
   --arg load "$(cut -d' ' -f1-3 /proc/loadavg)" \
   --arg memory "$(free -b | awk '/^Mem:/{print $2, $3, $7}')" \
   --arg disk "$(df -B1 --output=size,used,avail /var/lib/celld | tail -1 | xargs)" \
@@ -795,6 +814,9 @@ jq -n \
     service:$active,
     pid:$pid,
     celld:{rss_kb:$rss_kb,threads:$threads,fds:$fds},
+    litestream:{rss_kb:$litestream_rss_kb},
+    container:{stats:$container_stats,processes:$container_processes},
+    local_sqlite_files:$local_sqlite_files,
     runtime:{
       candidate_commit:$candidate_commit,
       celld_sha256:$celld_sha256,
