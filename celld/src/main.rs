@@ -35,7 +35,6 @@ use crate::protocol::{DeployPointer, Manifest};
 use js::CellJob;
 use rand::RngCore;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -969,7 +968,7 @@ fn spawn_cell(
         asyncrt::init();
         #[cfg(debug_assertions)]
         if let Ok(barrier) = std::env::var("CELLD_TEST_CELL_STARTUP_BARRIER") {
-            while !Path::new(&barrier).exists() {
+            while !std::path::Path::new(&barrier).exists() {
                 thread::sleep(Duration::from_millis(10));
             }
         }
