@@ -1,8 +1,8 @@
 # GitHub Releases with build attestations (plan)
 
-Status: agreed, not started. Sequenced for just before launch so its first
-real release is the launch release. See [[releases]] for the current R2
-pipeline this augments.
+Status: implemented 2026-07-30 — this page is the design record; the
+operating documentation is [[releases]]. The R2 channel pipeline it
+replaced is retired.
 
 ## Goal
 

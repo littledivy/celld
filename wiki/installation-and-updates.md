@@ -27,12 +27,13 @@ celld --bucket s3://your-bucket \
 The installer:
 
 1. detects macOS/Linux and x86-64/ARM64;
-2. resolves the `stable` release pointer;
+2. resolves the newest GitHub release tag from the
+   `releases/latest/download` redirect;
 3. downloads `SHA256SUMS`, the matching celld/Litestream gzips, licenses,
-   support matrix, limitations, and security policy;
+   support matrix, limitations, and security policy from that exact release;
 4. verifies every file before making it reachable;
 5. retains the complete pair under
-   `~/.local/lib/celld/releases/<commit-sha>`;
+   `~/.local/lib/celld/releases/<tag>`;
 6. atomically switches `~/.local/lib/celld/current`; and
 7. exposes both binaries through `~/.local/bin`.
 
@@ -225,55 +226,24 @@ release gates before the private-beta path is promoted as stable.
 
 ## Selecting a release
 
-Stable is the default. Operators can install the tested tip or an exact
-immutable release:
+The newest published release is the default. Operators can pin an exact
+immutable release by tag:
 
 ```sh
-curl -fsSL https://celld.dev/install.sh | CELLD_CHANNEL=edge sh
-curl -fsSL https://celld.dev/install.sh | CELLD_VERSION=<full-commit-sha> sh
+curl -fsSL https://celld.dev/install.sh | CELLD_VERSION=v0.0.1 sh
 ```
 
 Rerunning the installer is the update operation. There is no separate
-self-update path in the binary yet.
+self-update path in the binary yet. There are no channels; anything sharper
+than the newest release is built from source.
 
 ## Publishing a new version
 
-Pushing a runtime change to this repository's `main` — the runtime lives
-in the `celld/` subdirectory — is the source event. The private release
-gate polls every fifteen minutes, or it can be started immediately:
-
-```sh
-gh workflow run release-edge.yml -R denoland/celld.dev
-```
-
-The gate checks out the exact current `main` SHA in a single checkout,
-runs the workspace tests plus the hidden Workerd-derived corpus and
-deterministic simulator, builds and validates four native
-`celld`/Litestream pairs, uploads the eight immutable artifacts to R2, and
-advances `edge`. Release SHAs are celld.dev commits.
-
-To re-run the hidden gate for a SHA that is already on `edge`, without
-rebuilding or republishing the unchanged binaries:
-
-```sh
-sha=$(git rev-parse origin/main)
-gh workflow run release-edge.yml -R denoland/celld.dev \
-  -f sha="$sha" -f force_gate=true
-```
-
-The workflow runs hidden conformance and simulation from the exact commit
-that received the dispatch. Platform builds remain conditional on that SHA
-not already being on `edge`.
-
-After inspecting the green run, promote those already-tested bytes:
-
-```sh
-sha=$(curl -fsSL https://celld.dev/releases/channels/edge)
-gh workflow run promote-release.yml -R denoland/celld.dev -f sha="$sha"
-```
-
-Promotion changes only the `stable` pointer; it does not rebuild. Users receive
-that version the next time they run the normal install command.
+See [[releases]]. In short: green CI on the exact monorepo commit, then
+`scripts/release.sh stage` pushes a leak-gated candidate to the public
+repository, its `Build release` workflow builds and attests a draft
+release, and `scripts/release.sh promote` verifies the exact bytes with
+the black-box suites before publishing and fast-forwarding public `main`.
 
 ## 2026-07-24 bootstrap failure
 

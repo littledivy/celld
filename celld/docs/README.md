@@ -26,8 +26,11 @@ curl -fsSL https://celld.dev/install.sh | sh
 ```
 
 Put `~/.local/bin` on `PATH` if the installer asks you to. Install an exact
-immutable release by setting `CELLD_VERSION` to its 40-character commit SHA.
-Rerun the installer with a previous SHA to roll back both binaries.
+immutable release by setting `CELLD_VERSION` to its tag, such as `v0.0.1`.
+Rerun the installer with a previous tag to roll back both binaries. Releases
+are published on [GitHub](https://github.com/denoland/celld/releases) with
+GitHub Actions build attestations; verify any downloaded asset with
+`gh attestation verify <asset> --repo denoland/celld`.
 
 ## Configure object storage
 

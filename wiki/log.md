@@ -6392,3 +6392,30 @@
   rooms times two clients intentionally disconnects 400 of the 4,000 modeled
   clients, making approximately 3,600 live connections the expected
   denominator. The two-connection difference was ordinary short churn.
+- 2026-07-30 (Distribution moved to attested GitHub Releases; the R2 channel
+  pipeline was retired) The public repo gained `Build release`: on a push to
+  the scratch `candidate` ref it builds all four native `celld` targets and
+  the pinned Litestream on GitHub-hosted runners, writes `SHA256SUMS`, runs
+  `actions/attest-build-provenance` (auto-skipped while the repo is
+  internal), and uploads a draft release; the container workflow now attests
+  its multi-arch manifest the same way. `scripts/release.sh` drives
+  stage/promote/abandon: stage leak-gates and pushes a candidate commit
+  parented on the public `main` tip (public history is now an append-only
+  one-commit-per-release chain — force-push retired as standard practice);
+  promote downloads the draft's exact bytes, runs the cmcp black-box suites
+  against them, attaches `ops/third-party-notices.md`, publishes, and
+  fast-forwards public `main`. `install.sh` now resolves the newest GitHub
+  release tag via the `latest/download` redirect and pins with
+  `CELLD_VERSION=vX.Y.Z`; channels are gone — edge users are us, and we
+  build from source. Torn down: `release-edge.yml` (its test battery
+  survives as `full-tests.yml` on every main push — corpus, deep sim, alarm
+  e2e), `promote-release.yml`, the packaging/publish scripts, the release
+  manifest, the worker's `/releases/*` proxy, and their tests; existing R2
+  objects remain for the release lab's frozen contracts. The installer test
+  suite was rewritten for the GitHub URL shapes (version matrix, pinning,
+  invalid-version rejection, rollback, legacy hex releases still launch).
+  Also fixed a load-dependent SIGPIPE flake: the release-lab upload test's
+  mock ssh never drained the piped `git archive` fixture stream. Full suite
+  green twice; end-to-end draft/promote exercised against the internal repo
+  (anonymous download and public attestation verification remain untestable
+  until the visibility flip).
