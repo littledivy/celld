@@ -337,3 +337,20 @@ These are lab observations, not yet the website cost denominator.
   intermediate 1,000-room staircase step. The final cost claim still requires
   1,000 rooms on each representative 8 GiB node, not five pooled exe.dev
   guests.
+- An exploratory 1,250-room/2,500-client step on those same five pooled
+  2 GiB guests confirmed that the Litestream fix continues to hold. All
+  1,250 ledgers verified, with 23,485 transported IDs and 23,497 durable
+  messages; Litestream stayed at 151–160 MiB and each whole container at
+  roughly 1.01–1.06 GiB, with no OOM or runtime restart. The workload was red
+  because 13 initial WebSocket opens crossed the fixed ten-second deadline,
+  causing 144 later sends to find no open socket. The misses clustered in six
+  rooms and primarily on two ingress guests. Successful attach
+  p50/p95/p99/max was 707/1,680/2,387/9,792 ms; checksum
+  `dc546662e0f36876`; bound snapshot
+  `20260730T105354Z-chat-1250x2-connect-timeout-red`. This is evidence of a
+  shared-exe.dev attach-throughput boundary, not a replication or durability
+  failure and not the preregistered 2,500-room step. Do not tune the runtime
+  default or relax the SLO from this pool; repeat on the representative
+  dedicated fleet. Subsequent driver errors record client, room, ingress
+  index, and ingress URL directly so another failure no longer requires a
+  manual manifest join.
