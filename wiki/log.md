@@ -6029,3 +6029,23 @@
   diagnostics, and scoped journals. The shared services were stopped after
   collection. This checks off the four-loaded-plus-spare rehearsal, not the
   dedicated 10,000-room proof.
+- 2026-07-30 (The 1,000-room step removed Litestream's 5 MiB-per-database
+  upload buffer) The tagged v0.5.15 Litestream commit OOMed on every 2 GiB
+  node during the 1,000-room/2,000-client step. A repeat with
+  `GOMEMLIMIT=256MiB` failed the same way, proving that the retained AWS
+  multipart uploader buffers—not the collectable Go heap—were the boundary.
+  Those failures are bound in snapshots
+  `20260730T103037Z-chat-1000x2-gomem512-oom-red` and
+  `20260730T103742Z-chat-1000x2-gomem256-oom-red`. Upstream Litestream PR
+  1328 already replaces the small-LTX multipart path with a single
+  `PutObject` and test-enforces an allocation reduction from 5.08 MiB to less
+  than 0.1 MiB. celld now pins its clean, upstream-green commit
+  `5a2624418478f358cf85ed7d4606eb55029194ec`. The controlled repeat restored
+  the normal 512 MiB child default and kept Litestream at 118–143 MiB during
+  load instead of 456–1,005 MiB. Four synchronized shards opened/reopened
+  2,375 sockets, transported 20,046 unique client IDs, and verified 20,056
+  durable messages across all 1,000 ledgers with no errors, OOM, or restart.
+  Attach p50/p95/p99/max was 750/1,690/2,238/2,663 ms; checksum
+  `19651dbbcb2367c1`; snapshot
+  `20260730T104508Z-chat-1000x2-litestream-pr1328-green`. The 1,000-room
+  intermediate staircase step is now complete.

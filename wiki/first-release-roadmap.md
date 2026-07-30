@@ -26,6 +26,7 @@ operability, and the cost model published on the website.
 - [x] Fill four exe.dev nodes and a spare against a dedicated R2 bucket.
 - [x] Build the durable chatroom and seeded WebSocket client swarm.
 - [x] Add a cached multi-architecture GHCR build and digest-pinned fleet pull.
+- [x] Clear the 1,000-room intermediate step with 2,000 active clients.
 - [ ] Run and publish the 10,000-room cost, capacity, and failure report.
 - [ ] Reconcile the website and support claims with measured results.
 - [ ] Complete release hygiene, rehearsal, immutable publication, and rollback.

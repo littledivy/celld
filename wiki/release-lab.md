@@ -313,3 +313,27 @@ These are lab observations, not yet the website cost denominator.
   `20260730T100715Z-controller-500x2-sharded-green`. This closes the
   four-loaded-plus-spare and realistic-driver rehearsal checkboxes. It does
   not replace the dedicated 10,000-room denominator.
+- The first 1,000-room/2,000-client step found a dependency-level memory
+  boundary rather than a celld capacity limit. With the tagged Litestream
+  v0.5.15 commit, every small LTX object passed through its own AWS multipart
+  uploader. Each database retained a 5 MiB part buffer, so all five 2 GiB
+  nodes OOM-killed Litestream and celld correctly self-fenced. Reducing
+  `GOMEMLIMIT` from 512 MiB to 256 MiB did not help because the per-uploader
+  buffers remained live. The two bound red snapshots are
+  `20260730T103037Z-chat-1000x2-gomem512-oom-red` and
+  `20260730T103742Z-chat-1000x2-gomem256-oom-red`.
+- Upstream Litestream PR 1328 fixes that exact allocation pattern by sending
+  small seekable LTX files with one `PutObject`; its tests enforce less than
+  0.1 MiB of allocation per small upload instead of 5.08 MiB. celld pins the
+  clean, upstream-green commit `5a2624418478f358cf85ed7d4606eb55029194ec`
+  while the PR is open. Repeating the same workload shape with the normal
+  512 MiB child limit kept Litestream at 118–143 MiB during the synchronized
+  load instead of 456–1,005 MiB and whole-container memory below 1.04 GiB.
+  All four shards passed: 2,375 opens/reconnects, 20,046 transported IDs,
+  20,056 durable messages, all 1,000 ledgers, and zero errors, OOMs, or
+  restarts. Attach p50/p95/p99/max was 750/1,690/2,238/2,663 ms; checksum
+  `19651dbbcb2367c1`; bound snapshot
+  `20260730T104508Z-chat-1000x2-litestream-pr1328-green`. This clears the
+  intermediate 1,000-room staircase step. The final cost claim still requires
+  1,000 rooms on each representative 8 GiB node, not five pooled exe.dev
+  guests.
