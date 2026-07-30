@@ -53,7 +53,7 @@ Requirements on the operator machine:
   existing account SSH key for the cost-model fleet;
 - authenticated `gh`;
 - authenticated Tailscale client with access to the intended tailnet;
-- Deno, `jq`, `curl`, `gzip`, and `shasum`;
+- Deno, the AWS CLI, `jq`, `curl`, `gzip`, and `shasum`;
 - a clean checkout on the exact candidate commit.
 
 Initialize ignored state and inspect the defaults:
@@ -126,6 +126,14 @@ The file contains only:
 DIGITALOCEAN_ACCESS_TOKEN='a token able to read account metadata and manage droplets and tags'
 ```
 
+The paid proof uses a fresh R2 bucket so retained development objects, expired leases, and their
+boot/list traffic cannot contaminate the cost denominator. Mint credentials for that bucket, then
+validate that it exists and is empty:
+
+```sh
+./fleet.sh storage-check --require-empty
+```
+
 Validate the account status, capacity for every new droplet, region, SKU, SSH key, and exact price
 before the paid mutation:
 
@@ -143,7 +151,9 @@ discover a quota shortfall halfway through the fleet.
 
 Provisioning and destruction are name- and tag-scoped. `destroy` resolves every droplet ID from the
 captured provider inventory, refuses an untagged collision, and still requires the exact run prefix
-as a confirmation argument.
+as a confirmation argument. DigitalOcean provisioning repeats the empty-bucket check immediately
+before the provider preflight, so bypassing the documented command cannot start a paid run against
+historical storage.
 
 ## Provision and authenticate the overlay
 

@@ -22,6 +22,8 @@ usage: ./fleet.sh COMMAND [ARGS]
 
 Commands:
   init                         create ignored state/config from the example
+  storage-check [--require-empty]
+                               validate R2 credentials and capture bucket state
   provider-check               validate provider access, SKU, and SSH key
   provision                    create the configured tagged fleet
   setup                        install node prerequisites and start tailscaled
@@ -130,6 +132,81 @@ load_do_credentials() {
   # shellcheck disable=SC1090
   source "$DO_CREDENTIALS"
   : "${DIGITALOCEAN_ACCESS_TOKEN:?DIGITALOCEAN_ACCESS_TOKEN is required}"
+}
+
+load_r2_credentials() {
+  if [[ ! -f "$CREDENTIALS" ]]; then
+    echo "missing $CREDENTIALS; run ./mint-r2-credentials.sh" >&2
+    return 1
+  fi
+  # shellcheck disable=SC1090
+  source "$CREDENTIALS"
+  : "${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}"
+  : "${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}"
+  : "${AWS_SESSION_TOKEN:?AWS_SESSION_TOKEN is required}"
+  export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+  export AWS_REGION AWS_EC2_METADATA_DISABLED
+  if [[ "${S3_ENDPOINT:-}" != "$LAB_ENDPOINT" ]]; then
+    echo "R2 credentials endpoint does not match LAB_R2_ACCOUNT_ID" >&2
+    return 1
+  fi
+  if [[ "${CELLS_BUCKET:-}" != "$LAB_BUCKET" ]]; then
+    echo "R2 credentials are scoped to ${CELLS_BUCKET:-<unset>}, not $LAB_BUCKET" >&2
+    return 1
+  fi
+}
+
+storage_check() {
+  mkdir -p "$STATE"
+  local require_empty=0
+  if [[ "${1:-}" == --require-empty ]]; then
+    require_empty=1
+    shift
+  fi
+  if (($# != 0)); then
+    echo "usage: ./fleet.sh storage-check [--require-empty]" >&2
+    return 2
+  fi
+  if ! command -v aws >/dev/null 2>&1; then
+    echo "aws CLI is required for storage-check" >&2
+    return 1
+  fi
+  load_r2_credentials
+  local key_count empty
+  key_count=$(aws \
+    --endpoint-url "$LAB_ENDPOINT" \
+    --region "$LAB_R2_REGION" \
+    s3api list-objects-v2 \
+    --bucket "$LAB_BUCKET" \
+    --max-keys 1 \
+    --query KeyCount \
+    --output text)
+  if [[ "$key_count" == 0 ]]; then
+    empty=true
+  else
+    empty=false
+  fi
+  jq -n \
+    --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --arg bucket "$LAB_BUCKET" \
+    --arg endpoint "$LAB_ENDPOINT" \
+    --arg minted_at "${LAB_R2_MINTED_AT:-}" \
+    --arg ttl_seconds "${LAB_R2_TTL_SECONDS:-}" \
+    --argjson empty "$empty" \
+    '{
+      schema:1,
+      captured_at:$captured_at,
+      bucket:$bucket,
+      endpoint:$endpoint,
+      empty:$empty,
+      credential_minted_at:$minted_at,
+      credential_ttl_seconds:$ttl_seconds
+    }' >"$STATE/storage-preflight.json"
+  if ((require_empty)) && [[ "$empty" != true ]]; then
+    echo "$LAB_BUCKET is not empty; use a fresh bucket for the paid release proof" >&2
+    return 1
+  fi
+  echo "storage bucket=$LAB_BUCKET empty=$empty"
 }
 
 do_api() {
@@ -346,6 +423,9 @@ init() {
 }
 
 provision() {
+  if [[ "$LAB_PROVIDER" == digitalocean ]]; then
+    storage_check --require-empty
+  fi
   provider_check
   refresh_inventory
   if [[ "$LAB_PROVIDER" == digitalocean ]]; then
@@ -1251,6 +1331,9 @@ collect() {
   if [[ -f "$STATE/provider-quote.json" ]]; then
     cp "$STATE/provider-quote.json" "$out/provider-quote.json"
   fi
+  if [[ -f "$STATE/storage-preflight.json" ]]; then
+    cp "$STATE/storage-preflight.json" "$out/storage-preflight.json"
+  fi
   cp "$STATE/overlay.json" "$out/overlay.json"
   cp "$STATE/preregister.json" "$out/preregister.json"
   cp "$CONFIG" "$out/lab-config.env"
@@ -1483,6 +1566,7 @@ case "$command" in
     need_config
     case "$command" in
       provider-check) provider_check "$@" ;;
+      storage-check) storage_check "$@" ;;
       provision) provision "$@" ;;
       setup) setup_nodes "$@" ;;
       overlay) overlay "$@" ;;
