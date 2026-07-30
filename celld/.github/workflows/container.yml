@@ -133,7 +133,11 @@ jobs:
           subject-digest: ${{ steps.digest.outputs.digest }}
           push-to-registry: true
 
+      # Meaningful only once the package is public; while the repository is
+      # internal an anonymous pull can only 401, and a red-by-design run
+      # teaches people to ignore red. Enforced automatically at launch.
       - name: Verify anonymous manifest access
+        if: github.event.repository.visibility == 'public'
         run: |
           set -euo pipefail
           docker logout ghcr.io
