@@ -175,12 +175,20 @@ REMOTE
 }
 
 overlay() {
-  local node
+  local node status backend auth_url
   for node in "${ALL_NODES[@]}"; do
     echo "=== $node ==="
     ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       "sudo tailscale up --reset --hostname '$node' --accept-dns=true --timeout=2s" \
       2>&1 || true
+    status=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" 'tailscale status --json')
+    backend=$(jq -r '.BackendState' <<<"$status")
+    if [[ "$backend" == NeedsLogin ]]; then
+      auth_url=$(jq -er '.AuthURL' <<<"$status")
+      echo "authenticate $node: $auth_url"
+    else
+      echo "$node: $backend"
+    fi
   done
   echo "Open each printed login URL, then run: ./fleet.sh overlay-status"
 }
@@ -191,12 +199,12 @@ overlay_status() {
   : >"$STATE/overlay.jsonl"
   for node in "${ALL_NODES[@]}"; do
     status=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" 'tailscale status --json')
-    dns=$(jq -er '.Self.DNSName | rtrimstr(".")' <<<"$status")
-    ip=$(jq -er '.Self.TailscaleIPs[0]' <<<"$status")
     if [[ "$(jq -r '.BackendState' <<<"$status")" != Running ]]; then
       echo "$node is not connected to Tailscale" >&2
       exit 1
     fi
+    dns=$(jq -er '.Self.DNSName | rtrimstr(".")' <<<"$status")
+    ip=$(jq -er '.Self.TailscaleIPs[0]' <<<"$status")
     jq -cn --arg node "$node" --arg dns "$dns" --arg ip "$ip" \
       '{node:$node,dns:$dns,ip:$ip}' | tee -a "$STATE/overlay.jsonl"
   done
