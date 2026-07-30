@@ -7,7 +7,8 @@
     "npm:miniflare@*": "4.20260721.0",
     "npm:miniflare@4.20260721.0": "4.20260721.0",
     "npm:puppeteer-core@23": "23.11.1",
-    "npm:wrangler@4.113.0": "4.113.0"
+    "npm:wrangler@4.113.0": "4.113.0",
+    "npm:ws@8.18.3": "8.18.3"
   },
   "jsr": {
     "@std/assert@1.0.19": {
@@ -707,7 +708,7 @@
         "sharp",
         "undici",
         "workerd",
-        "ws",
+        "ws@8.21.0",
         "youch"
       ],
       "bin": true
@@ -790,7 +791,7 @@
         "debug",
         "devtools-protocol",
         "typed-query-selector",
-        "ws"
+        "ws@8.21.0"
       ]
     },
     "require-directory@2.1.1": {
@@ -980,6 +981,9 @@
     },
     "wrappy@1.0.2": {
       "integrity": "sha512-l4Sp/DRseor9wL6EvV2+TuQn63dMkPjZ/sp9XkghTEbV9KlPS1xUsZ3u7/IQO4wxtcFB4bgpQPRcR3QCvezPcQ=="
+    },
+    "ws@8.18.3": {
+      "integrity": "sha512-PEIGCY5tSlUt50cqyMXfCzX+oOPqN0vuGqWzbcJ2xvnkzkq46oOpz7dQaTDBdfICb4N14+GARUDw2XV2N4tvzg=="
     },
     "ws@8.21.0": {
       "integrity": "sha512-Vsp28b7DRcimFQvrqu2Wek3z1iYxDCWqHYB8Qsnk/S4RfaCQzPGPyBNuVjJV3cd6UiKtUtp6sNM77gWvzcCH+g=="

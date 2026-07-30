@@ -1,0 +1,377 @@
+import assert from "node:assert/strict";
+import { ChatRoom, rollingChecksum } from "./release-lab/chatroom/index.js";
+import { createLocalCredentials } from "./release-lab/r2-local-credentials.ts";
+import { generateManifest, parseOptions } from "./release-lab/swarm.ts";
+
+Deno.test("release chatroom commits, replays, deduplicates, and verifies its ledger", async () => {
+  const state = new FakeState();
+  const room = new ChatRoom(state);
+  const alice = new FakeSocket("alice");
+  const bob = new FakeSocket("bob");
+  state.sockets.push(alice, bob);
+
+  room.webSocketMessage(
+    alice,
+    JSON.stringify({
+      type: "message",
+      message_id: "m-1",
+      body: "hello",
+    }),
+  );
+  assert.deepEqual(messages(alice), [{
+    type: "message",
+    sequence: 1,
+    message_id: "m-1",
+    client_id: "alice",
+    body: "hello",
+    checksum: "7f0d8564aa7b663b",
+    replay: false,
+  }]);
+  assert.deepEqual(messages(bob), messages(alice));
+
+  room.webSocketMessage(
+    alice,
+    JSON.stringify({
+      type: "message",
+      message_id: "m-1",
+      body: "hello",
+    }),
+  );
+  assert.equal(messages(alice).at(-1)?.type, "ack");
+  assert.equal(messages(alice).at(-1)?.duplicate, true);
+  assert.equal(messages(bob).length, 1, "an idempotent retry must not be broadcast again");
+
+  room.webSocketMessage(
+    alice,
+    JSON.stringify({
+      type: "message",
+      message_id: "m-1",
+      body: "different",
+    }),
+  );
+  assert.deepEqual(messages(alice).at(-1), {
+    type: "error",
+    error: "message_id was already used with different content",
+    status: 409,
+  });
+
+  room.webSocketMessage(
+    bob,
+    JSON.stringify({
+      type: "message",
+      message_id: "m-2",
+      body: "world",
+    }),
+  );
+
+  const history = await room.fetch(
+    new Request("http://room/messages?after=0&limit=1"),
+  );
+  assert.equal(history.status, 200);
+  assert.deepEqual(await history.json(), {
+    messages: [{
+      sequence: 1,
+      message_id: "m-1",
+      client_id: "alice",
+      body: "hello",
+      checksum: "7f0d8564aa7b663b",
+    }],
+    after: 0,
+    next_after: 1,
+    final_sequence: 2,
+    has_more: true,
+  });
+
+  const verify = await room.fetch(new Request("http://room/verify"));
+  assert.deepEqual(await verify.json(), {
+    count: 2,
+    final_sequence: 2,
+    rolling_checksum: rollingChecksum(
+      "7f0d8564aa7b663b",
+      2,
+      "m-2",
+      "bob",
+      "world",
+    ),
+  });
+});
+
+Deno.test("release chatroom alarm appends one idempotent system message", async () => {
+  const state = new FakeState();
+  const room = new ChatRoom(state);
+  const peer = new FakeSocket("observer");
+  state.sockets.push(peer);
+  const scheduledAt = Date.now() + 60_000;
+
+  const response = await room.fetch(
+    new Request("http://room/alarm", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        message_id: "alarm-1",
+        body: "scheduled",
+        scheduled_at_ms: scheduledAt,
+      }),
+    }),
+  );
+  assert.equal(response.status, 202);
+  assert.equal(state.storage.alarm, scheduledAt);
+
+  await room.alarm();
+  await room.alarm();
+  assert.equal(messages(peer).length, 1);
+  assert.deepEqual(messages(peer)[0], {
+    type: "message",
+    sequence: 1,
+    message_id: "alarm-1",
+    client_id: "system",
+    body: "scheduled",
+    checksum: rollingChecksum(
+      "cbf29ce484222325",
+      1,
+      "alarm-1",
+      "system",
+      "scheduled",
+    ),
+    replay: false,
+    alarm: true,
+  });
+});
+
+Deno.test("release swarm trace is seeded, open-loop, and records failure stimulus", () => {
+  const options = parseOptions([
+    "--ingress",
+    "http://node-1.test:8080",
+    "--ingress",
+    "http://node-2.test:8080",
+    "--rooms",
+    "4",
+    "--clients-per-room",
+    "2",
+    "--duration-seconds",
+    "10",
+    "--connect-ramp-seconds",
+    "1",
+    "--message-rate",
+    "5",
+    "--payload-bytes",
+    "64",
+    "--churn-fraction",
+    "1",
+    "--abrupt-fraction",
+    "1",
+    "--duplicate-fraction",
+    "1",
+    "--idle-room-fraction",
+    "0.5",
+    "--idle-seconds",
+    "2",
+    "--slow-client-fraction",
+    "0.5",
+    "--slow-pause-ms",
+    "500",
+    "--alarm-room-fraction",
+    "0.25",
+    "--seed",
+    "42",
+  ]);
+  const generatedAt = "2026-07-29T00:00:00.000Z";
+  const first = generateManifest(options, generatedAt);
+  const second = generateManifest(options, generatedAt);
+  assert.deepEqual(first, second);
+  assert.equal(first.clients.length, 8);
+  assert.equal(first.events.filter((event) => event.kind === "connect").length, 8);
+  assert.ok(first.events.some((event) => event.kind === "close"));
+  assert.ok(first.events.some((event) => event.kind === "drop"));
+  assert.ok(first.events.some((event) => event.kind === "reconnect"));
+  assert.equal(first.events.filter((event) => event.kind === "alarm").length, 1);
+  assert.equal(first.clients.filter((client) => client.slow).length, 3);
+
+  const sends = first.events.filter((event) => event.kind === "send");
+  const duplicates = first.events.filter((event) => event.kind === "duplicate");
+  assert.ok(sends.length > 0);
+  assert.ok(duplicates.length >= sends.length * 0.9);
+  const sendIds = new Set(sends.map((event) => event.message_id));
+  assert.ok(
+    duplicates.every((event) => sendIds.has(event.message_id)),
+  );
+  assert.ok(sends.every((event) => event.body.length === 64));
+  assert.ok(
+    first.events.every((event, index) =>
+      event.index === index &&
+      event.offset_ms >= 0 &&
+      event.offset_ms < first.shape.duration_ms &&
+      (index === 0 || first.events[index - 1].offset_ms <= event.offset_ms)
+    ),
+  );
+  assert.equal(first.trace_checksum, "0fa925aff02cf31d");
+});
+
+Deno.test("release lab derives a scoped expiring R2 session without storing the parent secret", async () => {
+  const credentials = await createLocalCredentials({
+    accountId: "a".repeat(32),
+    bucket: "release-bucket",
+    accessKeyId: "b".repeat(32),
+    apiToken: "test-api-token",
+    ttlSeconds: 900,
+    nowSeconds: 1_800_000_000,
+  });
+  assert.equal(credentials.accessKeyId, "b".repeat(32));
+  assert.equal(credentials.secretAccessKey.length, 64);
+  const decoded = atob(credentials.sessionToken);
+  assert.match(decoded, /^jwt\//);
+  const jwt = decoded.slice(4);
+  const [header, payload, signature] = jwt.split(".");
+  assert.deepEqual(JSON.parse(decodeBase64Url(header)), {
+    alg: "HS256",
+    typ: "JWT",
+  });
+  assert.deepEqual(JSON.parse(decodeBase64Url(payload)), {
+    bucket: "release-bucket",
+    scope: "object-read-write",
+    sub: "a".repeat(32),
+    iss: "b".repeat(32),
+    aud: `${"a".repeat(32)}.r2.cloudflarestorage.com`,
+    iat: 1_800_000_000,
+    exp: 1_800_000_900,
+  });
+  assert.ok(signature.length > 32);
+  assert.equal(
+    credentials.secretAccessKey,
+    "875c6c99dad521e35b1d9dca8c6ad5126570922cc60369c513e4bfccc676bbcb",
+  );
+});
+
+function decodeBase64Url(value: string) {
+  const padded = value.replaceAll("-", "+").replaceAll("_", "/").padEnd(
+    Math.ceil(value.length / 4) * 4,
+    "=",
+  );
+  return atob(padded);
+}
+
+function messages(socket: FakeSocket): Record<string, unknown>[] {
+  return socket.sent.map((value) => JSON.parse(value));
+}
+
+class FakeSocket {
+  sent: string[] = [];
+  #attachment: { clientId: string };
+
+  constructor(clientId: string) {
+    this.#attachment = { clientId };
+  }
+
+  deserializeAttachment() {
+    return this.#attachment;
+  }
+
+  send(value: string) {
+    this.sent.push(value);
+  }
+}
+
+class FakeState {
+  storage = new FakeStorage();
+  sockets: FakeSocket[] = [];
+
+  getWebSockets() {
+    return this.sockets;
+  }
+}
+
+class FakeStorage {
+  sql = new FakeSql();
+  alarm: number | null = null;
+  values = new Map<string, unknown>();
+
+  get(key: string) {
+    return Promise.resolve(this.values.get(key));
+  }
+
+  put(key: string, value: unknown) {
+    this.values.set(key, value);
+    return Promise.resolve();
+  }
+
+  delete(key: string) {
+    this.values.delete(key);
+    return Promise.resolve();
+  }
+
+  setAlarm(value: number) {
+    this.alarm = value;
+    return Promise.resolve();
+  }
+}
+
+interface Row extends Record<string, unknown> {
+  sequence: number;
+  message_id: string;
+  client_id: string;
+  body: string;
+  checksum: string;
+}
+
+class FakeSql {
+  rows: Row[] = [];
+
+  exec(statement: string, ...bindings: unknown[]) {
+    const sql = statement.replaceAll(/\s+/g, " ").trim();
+    if (sql.startsWith("CREATE TABLE")) return new FakeCursor([]);
+    if (sql.startsWith("INSERT INTO messages")) {
+      const [sequence, message_id, client_id, body, checksum] = bindings;
+      this.rows.push({
+        sequence: Number(sequence),
+        message_id: String(message_id),
+        client_id: String(client_id),
+        body: String(body),
+        checksum: String(checksum),
+      });
+      return new FakeCursor([]);
+    }
+    if (sql.includes("WHERE message_id = ?")) {
+      return new FakeCursor(this.rows.filter((row) => row.message_id === bindings[0]));
+    }
+    if (sql.includes("WHERE sequence > ?")) {
+      const after = Number(bindings[0]);
+      const limit = Number(bindings[1]);
+      return new FakeCursor(this.rows.filter((row) => row.sequence > after).slice(0, limit));
+    }
+    if (sql.includes("COUNT(*) AS count")) {
+      return new FakeCursor([{
+        count: this.rows.length,
+        final_sequence: this.rows.at(-1)?.sequence ?? 0,
+      }]);
+    }
+    if (sql === "SELECT COALESCE(MAX(sequence), 0) AS value FROM messages") {
+      return new FakeCursor([{ value: this.rows.at(-1)?.sequence ?? 0 }]);
+    }
+    if (sql.startsWith("SELECT checksum")) {
+      const row = this.rows.at(-1);
+      return new FakeCursor(row === undefined ? [] : [{ checksum: row.checksum }]);
+    }
+    if (sql.startsWith("SELECT sequence, checksum")) {
+      const row = this.rows.at(-1);
+      return new FakeCursor(row === undefined ? [] : [row]);
+    }
+    throw new Error(`unexpected SQL: ${sql}`);
+  }
+}
+
+class FakeCursor {
+  #rows: Record<string, unknown>[];
+
+  constructor(rows: Record<string, unknown>[]) {
+    this.#rows = rows.map((row) => ({ ...row }));
+  }
+
+  one() {
+    if (this.#rows.length !== 1) throw new Error(`expected one row, got ${this.#rows.length}`);
+    return this.#rows[0];
+  }
+
+  toArray() {
+    return this.#rows.map((row) => ({ ...row }));
+  }
+}

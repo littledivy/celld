@@ -5674,3 +5674,22 @@
   esbuild in future recreations. celld remains stopped and no storage
   credential or peer listener is present while the bounded R2 token and five
   tailnet device approvals wait for explicit authorization.
+- 2026-07-29 (Durable chatroom and reproducible external swarm) Completed the
+  workload implementation in Gate 2 of [[first-release-roadmap]]. One
+  hibernatable Durable Object per room owns a SQLite sequence ledger, stable
+  message-ID deduplication, bounded cursor replay, a rolling checksum,
+  independent verification, and an optional alarm-authored system message. A
+  minimal browser page uses the same protocol. The Deno swarm materializes its
+  seeded trace before connecting and dispatches absolute open-loop events
+  across independent ingress choices. It records clean and abrupt disconnects,
+  different-ingress reconnects, exact duplicate retries, whole-room idle
+  windows, paused readers, and alarm cohorts; deterministic shards let
+  separate generator machines share a trace without sharing clients. Its
+  verifier pages every room ledger and checks contiguous sequences,
+  message-ID uniqueness, checksum chains, and summary endpoints. Focused tests
+  pass. One local Workerd smoke run used six clients across three isolated
+  rooms and verified 17 durable messages. A second used two simultaneous
+  generator shards for eight clients and an alarm; both shards emitted the
+  same trace checksum and the coordinator verified all 34 durable messages.
+  Neither run had a trace, shard, duplicate, sequence, or checksum error. The
+  live 100-room and fleet-scale gates remain outstanding.

@@ -33,7 +33,10 @@ advertised.
 
 The operator machine holds a 30-day R2 user token restricted to object read/write on the lab bucket.
 `mint-r2-credentials.sh` derives seven-day temporary S3 credentials restricted to the same bucket.
-Only those temporary credentials are copied to the VMs. See Cloudflare's
+It tries Cloudflare's Temporary Credentials API first and falls back to Cloudflare's documented
+local JWT-signing flow if the API does not authorize a bucket-scoped token. The parent S3 secret is
+derived in memory and never stored. Only the temporary credentials are copied to the VMs. See
+Cloudflare's
 [temporary credential documentation](https://developers.cloudflare.com/r2/api/s3/temporary-credentials/).
 
 Every `celld` service runs as an unprivileged `celld` user. On each VM, `celld.dev` resolves to a
@@ -79,8 +82,8 @@ R2_PARENT_API_TOKEN='the token value'
 R2_PARENT_ACCESS_KEY_ID='the access key ID'
 ```
 
-Do not put the parent secret-access key in this file; the Temporary Credentials API does not need
-it. Then mint the VM credential:
+Do not put the parent secret-access key in this file. Cloudflare defines it as the SHA-256 digest of
+the API token, so both supported minting paths can derive it in memory. Then mint the VM credential:
 
 ```sh
 ./mint-r2-credentials.sh
@@ -199,6 +202,62 @@ their operational capacity, then:
 
 The gate passes when n5 acquires a meaningful share through normal requests after pressure-triggered
 releases, all values remain readable, epochs advance, and no ownership record is edited manually.
+
+## Durable chatroom and swarm
+
+After the density boundary and shedding proof have been preserved, replace the density deployment
+with the chatroom from the same exact commit:
+
+```sh
+./fleet.sh deploy-chat
+```
+
+One SQLite-backed Durable Object is one room. Its WebSocket path is
+`/rooms/<room>?client_id=<stable-id>&after=<sequence>`. The browser UI at `/` uses the same path.
+`/rooms/<room>/messages` provides bounded cursor history, `/verify` returns the count, final
+sequence, and rolling checksum, and `/alarm` schedules an idempotent system message.
+
+The swarm is an external Deno process. It writes the complete seeded trace before connecting, uses
+absolute open-loop event offsets, chooses ingress independently of ownership, repeats ambiguous
+message IDs, performs clean and abrupt disconnects, reconnects through a different ingress, leaves
+whole rooms idle, pauses selected socket readers, and schedules an alarm cohort. At the end it reads
+every room ledger and independently checks sequence continuity, message uniqueness, rolling
+checksums, and the `/verify` result.
+
+Build the ingress list as in the density section, then preregister a two-node/100-room dry trace:
+
+```sh
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+deno run -A swarm.ts \
+  "${ingresses[@]:0:2}" \
+  --rooms 100 \
+  --clients-per-room 2 \
+  --duration-seconds 300 \
+  --connect-ramp-seconds 30 \
+  --message-rate 50 \
+  --payload-bytes 128 \
+  --churn-fraction 0.10 \
+  --abrupt-fraction 0.25 \
+  --duplicate-fraction 0.05 \
+  --idle-room-fraction 0.10 \
+  --idle-seconds 60 \
+  --slow-client-fraction 0.02 \
+  --slow-pause-ms 2000 \
+  --alarm-room-fraction 0.01 \
+  --seed 20260729 \
+  --manifest ".state/results/chat-$stamp-manifest.json" \
+  --results ".state/results/chat-$stamp.jsonl" \
+  --generate-only
+```
+
+Remove `--generate-only` with every other argument unchanged to execute that exact trace. The room
+names include the seed, so a new seed produces a clean durable namespace while rerunning the same
+seed deliberately exercises idempotency against the same rooms.
+
+For a larger swarm, run the identical command on separate load-generator machines with a common
+`--shard-count N` and a unique zero-based `--shard-index` on each. Pass `--skip-verify` on every
+shard except one; the verifying shard should use a sufficient `--verification-delay-seconds` for the
+other generators to drain. The manifest checksum must match on every shard.
 
 ## Evidence and cleanup
 

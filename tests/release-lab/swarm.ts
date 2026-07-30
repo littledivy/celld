@@ -1,0 +1,1032 @@
+import { dirname } from "node:path";
+import { rollingChecksum } from "./chatroom/index.js";
+
+const INITIAL_CHECKSUM = "cbf29ce484222325";
+
+interface LoadSocket {
+  readyState: number;
+  send(value: string): void;
+  close(code?: number, reason?: string): void;
+  terminate(): void;
+  pause(): void;
+  resume(): void;
+  on(event: "message", listener: (data: { toString(): string }) => void): void;
+  on(
+    event: "close",
+    listener: (code: number, reason: { toString(): string }) => void,
+  ): void;
+  on(event: "error", listener: (error: Error) => void): void;
+  once(event: "open", listener: () => void): void;
+  once(event: "error", listener: (error: Error) => void): void;
+}
+
+interface LoadSocketConstructor {
+  new (url: string, options: { handshakeTimeout: number }): LoadSocket;
+  OPEN: number;
+}
+
+export interface SwarmOptions {
+  ingresses: string[];
+  rooms: number;
+  clientsPerRoom: number;
+  durationMs: number;
+  connectRampMs: number;
+  messageRate: number;
+  payloadBytes: number;
+  churnFraction: number;
+  abruptFraction: number;
+  duplicateFraction: number;
+  idleRoomFraction: number;
+  idleMs: number;
+  slowClientFraction: number;
+  slowPauseMs: number;
+  alarmRoomFraction: number;
+  seed: number;
+  requestTimeoutMs: number;
+  verifyConcurrency: number;
+  shardIndex: number;
+  shardCount: number;
+  skipVerify: boolean;
+  verificationDelayMs: number;
+  manifestPath: string;
+  resultsPath: string;
+  generateOnly: boolean;
+}
+
+export interface TraceClient {
+  index: number;
+  id: string;
+  room: string;
+  slow: boolean;
+}
+
+export type TraceEvent =
+  | {
+    index: number;
+    offset_ms: number;
+    kind: "connect";
+    client: number;
+    ingress: number;
+  }
+  | {
+    index: number;
+    offset_ms: number;
+    kind: "reconnect";
+    client: number;
+    ingress: number;
+  }
+  | {
+    index: number;
+    offset_ms: number;
+    kind: "close";
+    client: number;
+  }
+  | {
+    index: number;
+    offset_ms: number;
+    kind: "drop";
+    client: number;
+  }
+  | {
+    index: number;
+    offset_ms: number;
+    kind: "send";
+    client: number;
+    message_id: string;
+    body: string;
+  }
+  | {
+    index: number;
+    offset_ms: number;
+    kind: "duplicate";
+    client: number;
+    message_id: string;
+    body: string;
+  }
+  | {
+    index: number;
+    offset_ms: number;
+    kind: "alarm";
+    room: string;
+    ingress: number;
+    message_id: string;
+    body: string;
+    due_offset_ms: number;
+  };
+
+type DraftTraceEvent<T = TraceEvent> = T extends TraceEvent ? Omit<T, "index"> : never;
+
+export interface TraceManifest {
+  schema: 1;
+  seed: number;
+  generated_at: string;
+  trace_checksum: string;
+  shape: {
+    rooms: number;
+    clients_per_room: number;
+    clients: number;
+    duration_ms: number;
+    connect_ramp_ms: number;
+    message_rate_per_second: number;
+    payload_bytes: number;
+    churn_fraction: number;
+    abrupt_fraction: number;
+    duplicate_fraction: number;
+    idle_room_fraction: number;
+    idle_ms: number;
+    slow_client_fraction: number;
+    slow_pause_ms: number;
+    alarm_room_fraction: number;
+  };
+  ingresses: string[];
+  clients: TraceClient[];
+  events: TraceEvent[];
+}
+
+interface ClientState {
+  socket: LoadSocket | null;
+  generation: number;
+  cursor: number;
+  checksum: string;
+  connectedAt: number | null;
+}
+
+interface LedgerMessage {
+  sequence: number;
+  message_id: string;
+  client_id: string;
+  body: string;
+  checksum: string;
+}
+
+interface HistoryPage {
+  messages: LedgerMessage[];
+  has_more: boolean;
+}
+
+interface VerifyPayload {
+  count: number;
+  final_sequence: number;
+  rolling_checksum: string;
+}
+
+if (import.meta.main) {
+  const options = parseOptions(Deno.args);
+  const manifest = generateManifest(options);
+  await writeJson(options.manifestPath, manifest);
+  if (options.generateOnly) {
+    console.log(JSON.stringify({
+      type: "generated",
+      manifest: options.manifestPath,
+      clients: manifest.clients.length,
+      events: manifest.events.length,
+      trace_checksum: manifest.trace_checksum,
+    }));
+  } else {
+    const result = await runSwarm(manifest, options);
+    if (!result.ok) Deno.exitCode = 3;
+  }
+}
+
+export function generateManifest(
+  options: SwarmOptions,
+  generatedAt = new Date().toISOString(),
+): TraceManifest {
+  const random = xorshift32(options.seed);
+  const clients: TraceClient[] = [];
+  for (let room = 0; room < options.rooms; room++) {
+    for (let position = 0; position < options.clientsPerRoom; position++) {
+      const index = clients.length;
+      clients.push({
+        index,
+        id: `client-${index}`,
+        room: `run-${options.seed}-room-${room}`,
+        slow: random() < options.slowClientFraction,
+      });
+    }
+  }
+
+  const events: DraftTraceEvent[] = [];
+  const initialIngress: number[] = [];
+  for (const client of clients) {
+    const ingress = Math.floor(random() * options.ingresses.length);
+    initialIngress[client.index] = ingress;
+    events.push({
+      offset_ms: Math.floor(random() * options.connectRampMs),
+      kind: "connect",
+      client: client.index,
+      ingress,
+    });
+  }
+
+  const idleRooms = new Set<number>();
+  const roomOrder = Array.from({ length: options.rooms }, (_, index) => index);
+  shuffle(roomOrder, random);
+  for (
+    let index = 0;
+    index < Math.floor(options.rooms * options.idleRoomFraction);
+    index++
+  ) {
+    idleRooms.add(roomOrder[index]);
+  }
+  const idleStart = Math.max(
+    options.connectRampMs + 100,
+    Math.floor((options.durationMs - options.idleMs) / 2),
+  );
+  const idleEnd = Math.min(options.durationMs - 100, idleStart + options.idleMs);
+  for (const client of clients) {
+    const roomIndex = Math.floor(client.index / options.clientsPerRoom);
+    if (idleRooms.has(roomIndex)) {
+      events.push({ offset_ms: idleStart, kind: "close", client: client.index });
+      events.push({
+        offset_ms: idleEnd,
+        kind: "reconnect",
+        client: client.index,
+        ingress: differentIngress(
+          initialIngress[client.index],
+          options.ingresses.length,
+          random,
+        ),
+      });
+      continue;
+    }
+    if (random() >= options.churnFraction) continue;
+    const earliest = Math.min(options.durationMs - 200, options.connectRampMs + 100);
+    const available = Math.max(1, options.durationMs - earliest - 200);
+    const disconnectAt = earliest + Math.floor(random() * available * 0.7);
+    const reconnectAt = Math.min(
+      options.durationMs - 100,
+      disconnectAt + 100 + Math.floor(random() * Math.min(5000, available * 0.3)),
+    );
+    events.push({
+      offset_ms: disconnectAt,
+      kind: random() < options.abruptFraction ? "drop" : "close",
+      client: client.index,
+    });
+    events.push({
+      offset_ms: reconnectAt,
+      kind: "reconnect",
+      client: client.index,
+      ingress: differentIngress(
+        initialIngress[client.index],
+        options.ingresses.length,
+        random,
+      ),
+    });
+  }
+
+  const alarmRooms = Array.from({ length: options.rooms }, (_, index) => index);
+  shuffle(alarmRooms, random);
+  const alarmAt = Math.max(options.connectRampMs, Math.floor(options.durationMs * 0.4));
+  const alarmDue = Math.min(
+    options.durationMs - 250,
+    Math.max(alarmAt + 100, Math.floor(options.durationMs * 0.65)),
+  );
+  for (
+    let index = 0;
+    index < Math.floor(options.rooms * options.alarmRoomFraction);
+    index++
+  ) {
+    const room = alarmRooms[index];
+    const messageId = `s${options.seed}-alarm-r${room}`;
+    events.push({
+      offset_ms: alarmAt,
+      kind: "alarm",
+      room: `run-${options.seed}-room-${room}`,
+      ingress: Math.floor(random() * options.ingresses.length),
+      message_id: messageId,
+      body: `${messageId}:system`,
+      due_offset_ms: alarmDue,
+    });
+  }
+
+  const transitions = clients.map(() => [] as Array<{ offset: number; connected: boolean }>);
+  for (const event of events) {
+    if (event.kind === "connect" || event.kind === "reconnect") {
+      transitions[event.client].push({ offset: event.offset_ms, connected: true });
+    } else if (event.kind === "close" || event.kind === "drop") {
+      transitions[event.client].push({ offset: event.offset_ms, connected: false });
+    }
+  }
+  for (const clientTransitions of transitions) {
+    clientTransitions.sort((a, b) => a.offset - b.offset);
+  }
+
+  let message = 0;
+  let offset = options.connectRampMs;
+  while (options.messageRate > 0) {
+    offset += Math.max(1, Math.floor(exponential(random, options.messageRate) * 1000));
+    if (offset >= options.durationMs) break;
+    let client = -1;
+    for (let attempt = 0; attempt < 64; attempt++) {
+      const candidate = Math.floor(random() * clients.length);
+      if (scheduledConnected(transitions[candidate], offset)) {
+        client = candidate;
+        break;
+      }
+    }
+    if (client < 0) continue;
+    const messageId = `s${options.seed}-c${client}-m${message}`;
+    const body = fixedPayload(messageId, options.payloadBytes);
+    events.push({
+      offset_ms: offset,
+      kind: "send",
+      client,
+      message_id: messageId,
+      body,
+    });
+    if (random() < options.duplicateFraction) {
+      const duplicateAt = Math.min(
+        options.durationMs - 1,
+        offset + 25 + Math.floor(random() * 225),
+      );
+      if (scheduledConnected(transitions[client], duplicateAt)) {
+        events.push({
+          offset_ms: duplicateAt,
+          kind: "duplicate",
+          client,
+          message_id: messageId,
+          body,
+        });
+      }
+    }
+    message++;
+  }
+
+  const ordered = events
+    .sort((a, b) => a.offset_ms - b.offset_ms || eventOrder(a.kind) - eventOrder(b.kind))
+    .map((event, index) => ({ ...event, index } as TraceEvent));
+  const traceChecksum = fnv64(JSON.stringify({ clients, events: ordered }));
+  return {
+    schema: 1,
+    seed: options.seed,
+    generated_at: generatedAt,
+    trace_checksum: traceChecksum,
+    shape: {
+      rooms: options.rooms,
+      clients_per_room: options.clientsPerRoom,
+      clients: clients.length,
+      duration_ms: options.durationMs,
+      connect_ramp_ms: options.connectRampMs,
+      message_rate_per_second: options.messageRate,
+      payload_bytes: options.payloadBytes,
+      churn_fraction: options.churnFraction,
+      abrupt_fraction: options.abruptFraction,
+      duplicate_fraction: options.duplicateFraction,
+      idle_room_fraction: options.idleRoomFraction,
+      idle_ms: options.idleMs,
+      slow_client_fraction: options.slowClientFraction,
+      slow_pause_ms: options.slowPauseMs,
+      alarm_room_fraction: options.alarmRoomFraction,
+    },
+    ingresses: options.ingresses,
+    clients,
+    events: ordered,
+  };
+}
+
+async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
+  const { default: webSocketPackage } = await import("npm:ws@8.18.3");
+  const WebSocketClient = webSocketPackage as unknown as LoadSocketConstructor;
+  await Deno.mkdir(dirname(options.resultsPath), { recursive: true });
+  const output = await Deno.open(options.resultsPath, {
+    create: true,
+    write: true,
+    truncate: true,
+    mode: 0o600,
+  });
+  const encoder = new TextEncoder();
+  const emit = (value: unknown) => output.writeSync(encoder.encode(`${JSON.stringify(value)}\n`));
+  const states: ClientState[] = manifest.clients.map(() => ({
+    socket: null,
+    generation: 0,
+    cursor: 0,
+    checksum: INITIAL_CHECKSUM,
+    connectedAt: null,
+  }));
+  const errors: Record<string, number> = {};
+  const durableObserved = new Set<string>();
+  const transportSent = new Set<string>();
+  const inFlight = new Set<Promise<void>>();
+  let interrupted = false;
+  const onSignal = () => interrupted = true;
+  Deno.addSignalListener("SIGINT", onSignal);
+  const startedWall = Date.now();
+  const started = performance.now();
+
+  const recordError = (name: string, detail: Record<string, unknown> = {}) => {
+    errors[name] = (errors[name] ?? 0) + 1;
+    emit({ type: "error", at_ms: Date.now() - startedWall, name, ...detail });
+  };
+
+  const execute = async (event: TraceEvent) => {
+    const launched = performance.now() - started;
+    const base = {
+      type: "event",
+      event: event.index,
+      kind: event.kind,
+      ...("client" in event ? { client: event.client } : { room: event.room }),
+      scheduled_ms: event.offset_ms,
+      launched_ms: Math.round(launched),
+      lateness_ms: Math.max(0, Math.round(launched - event.offset_ms)),
+    };
+    try {
+      if (event.kind === "connect" || event.kind === "reconnect") {
+        await connectClient(event.client, event.ingress, base);
+      } else if (event.kind === "close" || event.kind === "drop") {
+        disconnectClient(event.client, event.kind === "drop");
+        emit({ ...base, ok: true });
+      } else if (event.kind === "send" || event.kind === "duplicate") {
+        const state = states[event.client];
+        const socket = state.socket;
+        if (socket === null || socket.readyState !== WebSocketClient.OPEN) {
+          recordError("send_without_open_socket", { event: event.index, client: event.client });
+          emit({ ...base, ok: false, outcome: "socket_not_open" });
+          return;
+        }
+        socket.send(JSON.stringify({
+          type: "message",
+          message_id: event.message_id,
+          body: event.body,
+        }));
+        transportSent.add(event.message_id);
+        emit({ ...base, ok: true, message_id: event.message_id });
+      } else if (event.kind === "alarm") {
+        const url = new URL(
+          `/rooms/${encodeURIComponent(event.room)}/alarm`,
+          withTrailingSlash(manifest.ingresses[event.ingress]),
+        );
+        const response = await fetch(url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            message_id: event.message_id,
+            body: event.body,
+            scheduled_at_ms: startedWall + event.due_offset_ms,
+          }),
+          signal: AbortSignal.timeout(options.requestTimeoutMs),
+        });
+        if (!response.ok) {
+          recordError("alarm_http_error", {
+            room: event.room,
+            status: response.status,
+          });
+        }
+        emit({
+          ...base,
+          ok: response.ok,
+          status: response.status,
+          message_id: event.message_id,
+          due_offset_ms: event.due_offset_ms,
+        });
+      }
+    } catch (error) {
+      recordError("event_exception", {
+        event: event.index,
+        message: error instanceof Error ? error.message : String(error),
+      });
+      emit({ ...base, ok: false, outcome: "exception" });
+    }
+  };
+
+  const connectClient = async (
+    clientIndex: number,
+    ingressIndex: number,
+    base: Record<string, unknown>,
+  ) => {
+    const client = manifest.clients[clientIndex];
+    const state = states[clientIndex];
+    disconnectClient(clientIndex, true);
+    const generation = ++state.generation;
+    const url = roomUrl(
+      manifest.ingresses[ingressIndex],
+      client.room,
+      client.id,
+      state.cursor,
+    );
+    const socket = new WebSocketClient(url, { handshakeTimeout: options.requestTimeoutMs });
+    state.socket = socket;
+
+    socket.on("message", (data: { toString(): string }) => {
+      if (generation !== state.generation) return;
+      try {
+        const value = JSON.parse(data.toString());
+        if (value.type === "message") {
+          const sequence = Number(value.sequence);
+          if (sequence !== state.cursor + 1) {
+            recordError("sequence_gap", {
+              client: clientIndex,
+              expected: state.cursor + 1,
+              received: sequence,
+            });
+            return;
+          }
+          const expected = rollingChecksum(
+            state.checksum,
+            sequence,
+            String(value.message_id),
+            String(value.client_id),
+            String(value.body),
+          );
+          if (expected !== value.checksum) {
+            recordError("message_checksum_mismatch", {
+              client: clientIndex,
+              sequence,
+            });
+            return;
+          }
+          state.cursor = sequence;
+          state.checksum = expected;
+          durableObserved.add(String(value.message_id));
+        } else if (value.type === "ready" && value.has_more) {
+          recordError("replay_truncated", {
+            client: clientIndex,
+            cursor: state.cursor,
+            final_sequence: value.final_sequence,
+          });
+        } else if (value.type === "error") {
+          recordError("server_error", {
+            client: clientIndex,
+            status: value.status,
+            message: value.error,
+          });
+        }
+      } catch (error) {
+        recordError("invalid_server_message", {
+          client: clientIndex,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    });
+    socket.on("close", (code: number, reason: { toString(): string }) => {
+      if (generation !== state.generation) return;
+      state.connectedAt = null;
+      if (code !== 1000 && code !== 1005) {
+        recordError("socket_closed", {
+          client: clientIndex,
+          code,
+          reason: reason.toString(),
+        });
+      }
+    });
+    socket.on("error", (error: Error) => {
+      if (generation === state.generation) {
+        recordError("socket_error", { client: clientIndex, message: error.message });
+      }
+    });
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error("websocket open timeout")),
+        options.requestTimeoutMs,
+      );
+      socket.once("open", () => {
+        clearTimeout(timeout);
+        state.connectedAt = Date.now();
+        if (client.slow) {
+          socket.pause();
+          setTimeout(() => {
+            if (generation === state.generation && state.socket === socket) socket.resume();
+          }, options.slowPauseMs);
+        }
+        emit({ ...base, ok: true, ingress: ingressIndex });
+        resolve();
+      });
+      socket.once("error", (error: Error) => {
+        clearTimeout(timeout);
+        reject(error);
+      });
+    });
+  };
+
+  const disconnectClient = (clientIndex: number, abrupt: boolean) => {
+    const state = states[clientIndex];
+    const socket = state.socket;
+    state.socket = null;
+    state.connectedAt = null;
+    state.generation++;
+    if (socket === null) return;
+    if (abrupt) socket.terminate();
+    else socket.close(1000, "trace");
+  };
+
+  emit({
+    type: "run_start",
+    at: new Date(startedWall).toISOString(),
+    trace_checksum: manifest.trace_checksum,
+    clients: manifest.clients.length,
+    total_events: manifest.events.length,
+    shard_index: options.shardIndex,
+    shard_count: options.shardCount,
+  });
+  const shardEvents = manifest.events.filter((event) =>
+    eventShard(event, options.shardCount) === options.shardIndex
+  );
+  emit({ type: "shard_ready", events: shardEvents.length });
+  for (const event of shardEvents) {
+    if (interrupted) break;
+    const wait = started + event.offset_ms - performance.now();
+    if (wait > 0) await delay(wait);
+    const task = execute(event).finally(() => inFlight.delete(task));
+    inFlight.add(task);
+  }
+  await Promise.allSettled(inFlight);
+  await delay(options.verificationDelayMs);
+  for (let index = 0; index < states.length; index++) disconnectClient(index, true);
+
+  const verification = options.skipVerify
+    ? { ok: true, rooms: 0, messages: 0 }
+    : await verifyRooms(manifest, options, durableObserved, recordError);
+  const summary = {
+    type: "summary",
+    ok: !interrupted && Object.keys(errors).length === 0 && verification.ok,
+    interrupted,
+    duration_ms: Date.now() - startedWall,
+    trace_checksum: manifest.trace_checksum,
+    shard_index: options.shardIndex,
+    shard_count: options.shardCount,
+    transport_sent_message_ids: transportSent.size,
+    observed_durable_message_ids: durableObserved.size,
+    rooms_verified: verification.rooms,
+    durable_messages: verification.messages,
+    errors,
+  };
+  emit(summary);
+  output.close();
+  Deno.removeSignalListener("SIGINT", onSignal);
+  console.log(JSON.stringify(summary));
+  return summary;
+}
+
+async function verifyRooms(
+  manifest: TraceManifest,
+  options: SwarmOptions,
+  durableObserved: Set<string>,
+  recordError: (name: string, detail?: Record<string, unknown>) => void,
+) {
+  const manifestIds = new Set(
+    manifest.events.flatMap((event) =>
+      event.kind === "send" || event.kind === "duplicate" || event.kind === "alarm"
+        ? [event.message_id]
+        : []
+    ),
+  );
+  const verifiedIds = new Set<string>();
+  const roomNames = [...new Set(manifest.clients.map((client) => client.room))];
+  let messageCount = 0;
+  let verified = 0;
+  await mapLimit(roomNames, options.verifyConcurrency, async (room, index) => {
+    let cursor = 0;
+    let checksum = INITIAL_CHECKSUM;
+    let count = 0;
+    const ingress = manifest.ingresses[index % manifest.ingresses.length];
+    while (true) {
+      const url = new URL(
+        `/rooms/${encodeURIComponent(room)}/messages`,
+        withTrailingSlash(ingress),
+      );
+      url.searchParams.set("after", String(cursor));
+      url.searchParams.set("limit", "1000");
+      const response = await fetch(url, {
+        signal: AbortSignal.timeout(options.requestTimeoutMs),
+      });
+      if (!response.ok) throw new Error(`history ${room}: HTTP ${response.status}`);
+      const page = await response.json() as HistoryPage;
+      for (const raw of page.messages) {
+        if (raw.sequence !== cursor + 1) {
+          recordError("verify_sequence_gap", { room, expected: cursor + 1, got: raw.sequence });
+        }
+        const expected = rollingChecksum(
+          checksum,
+          raw.sequence,
+          raw.message_id,
+          raw.client_id,
+          raw.body,
+        );
+        if (expected !== raw.checksum) {
+          recordError("verify_checksum_mismatch", { room, sequence: raw.sequence });
+        }
+        if (!manifestIds.has(raw.message_id)) {
+          recordError("untraced_durable_message", { room, message_id: raw.message_id });
+        }
+        if (verifiedIds.has(raw.message_id)) {
+          recordError("duplicate_durable_message_id", { room, message_id: raw.message_id });
+        }
+        verifiedIds.add(raw.message_id);
+        cursor = raw.sequence;
+        checksum = raw.checksum;
+        count++;
+      }
+      if (!page.has_more) break;
+      if (page.messages.length === 0) {
+        recordError("empty_history_page", { room, cursor });
+        break;
+      }
+    }
+    const verifyUrl = new URL(
+      `/rooms/${encodeURIComponent(room)}/verify`,
+      withTrailingSlash(ingress),
+    );
+    const response = await fetch(verifyUrl, {
+      signal: AbortSignal.timeout(options.requestTimeoutMs),
+    });
+    if (!response.ok) throw new Error(`verify ${room}: HTTP ${response.status}`);
+    const endpoint = await response.json() as VerifyPayload;
+    if (
+      endpoint.count !== count ||
+      endpoint.final_sequence !== cursor ||
+      endpoint.rolling_checksum !== checksum
+    ) {
+      recordError("verify_endpoint_mismatch", { room, cursor, count, checksum, endpoint });
+    }
+    messageCount += count;
+    verified++;
+  }).catch((error) => {
+    recordError("verification_exception", {
+      message: error instanceof Error ? error.message : String(error),
+    });
+  });
+  for (const messageId of durableObserved) {
+    if (!manifestIds.has(messageId)) {
+      recordError("observed_untraced_message", { message_id: messageId });
+    }
+    if (!verifiedIds.has(messageId)) {
+      recordError("observed_not_durable", { message_id: messageId });
+    }
+  }
+  return {
+    ok: verified === roomNames.length,
+    rooms: verified,
+    messages: messageCount,
+  };
+}
+
+export function parseOptions(args: string[]): SwarmOptions {
+  const options: SwarmOptions = {
+    ingresses: [],
+    rooms: 100,
+    clientsPerRoom: 2,
+    durationMs: 60_000,
+    connectRampMs: 10_000,
+    messageRate: 20,
+    payloadBytes: 128,
+    churnFraction: 0.1,
+    abruptFraction: 0.25,
+    duplicateFraction: 0.05,
+    idleRoomFraction: 0.1,
+    idleMs: 10_000,
+    slowClientFraction: 0.02,
+    slowPauseMs: 2_000,
+    alarmRoomFraction: 0.01,
+    seed: 1,
+    requestTimeoutMs: 10_000,
+    verifyConcurrency: 16,
+    shardIndex: 0,
+    shardCount: 1,
+    skipVerify: false,
+    verificationDelayMs: 2_000,
+    manifestPath: ".state/swarm-manifest.json",
+    resultsPath: ".state/swarm-results.jsonl",
+    generateOnly: false,
+  };
+  for (let index = 0; index < args.length; index++) {
+    const flag = args[index];
+    const value = () => {
+      const result = args[++index];
+      if (result === undefined) throw new Error(`${flag} requires a value`);
+      return result;
+    };
+    switch (flag) {
+      case "--ingress":
+        options.ingresses.push(value());
+        break;
+      case "--rooms":
+        options.rooms = positiveInteger(value(), flag);
+        break;
+      case "--clients-per-room":
+        options.clientsPerRoom = positiveInteger(value(), flag);
+        break;
+      case "--duration-seconds":
+        options.durationMs = positiveNumber(value(), flag) * 1000;
+        break;
+      case "--connect-ramp-seconds":
+        options.connectRampMs = nonnegativeNumber(value(), flag) * 1000;
+        break;
+      case "--message-rate":
+        options.messageRate = nonnegativeNumber(value(), flag);
+        break;
+      case "--payload-bytes":
+        options.payloadBytes = positiveInteger(value(), flag);
+        break;
+      case "--churn-fraction":
+        options.churnFraction = fraction(value(), flag);
+        break;
+      case "--abrupt-fraction":
+        options.abruptFraction = fraction(value(), flag);
+        break;
+      case "--duplicate-fraction":
+        options.duplicateFraction = fraction(value(), flag);
+        break;
+      case "--idle-room-fraction":
+        options.idleRoomFraction = fraction(value(), flag);
+        break;
+      case "--idle-seconds":
+        options.idleMs = nonnegativeNumber(value(), flag) * 1000;
+        break;
+      case "--slow-client-fraction":
+        options.slowClientFraction = fraction(value(), flag);
+        break;
+      case "--slow-pause-ms":
+        options.slowPauseMs = positiveInteger(value(), flag);
+        break;
+      case "--alarm-room-fraction":
+        options.alarmRoomFraction = fraction(value(), flag);
+        break;
+      case "--seed":
+        options.seed = positiveInteger(value(), flag);
+        break;
+      case "--request-timeout-ms":
+        options.requestTimeoutMs = positiveInteger(value(), flag);
+        break;
+      case "--verify-concurrency":
+        options.verifyConcurrency = positiveInteger(value(), flag);
+        break;
+      case "--shard-index":
+        options.shardIndex = nonnegativeInteger(value(), flag);
+        break;
+      case "--shard-count":
+        options.shardCount = positiveInteger(value(), flag);
+        break;
+      case "--skip-verify":
+        options.skipVerify = true;
+        break;
+      case "--verification-delay-seconds":
+        options.verificationDelayMs = nonnegativeNumber(value(), flag) * 1000;
+        break;
+      case "--manifest":
+        options.manifestPath = value();
+        break;
+      case "--results":
+        options.resultsPath = value();
+        break;
+      case "--generate-only":
+        options.generateOnly = true;
+        break;
+      default:
+        throw new Error(`unknown option: ${flag}`);
+    }
+  }
+  if (options.ingresses.length === 0) throw new Error("at least one --ingress is required");
+  if (options.connectRampMs >= options.durationMs) {
+    throw new Error("--connect-ramp-seconds must be less than --duration-seconds");
+  }
+  if (options.idleMs >= options.durationMs - options.connectRampMs) {
+    throw new Error("--idle-seconds leaves no connected measurement interval");
+  }
+  if (options.slowPauseMs >= options.durationMs) {
+    throw new Error("--slow-pause-ms must be less than --duration-seconds");
+  }
+  if (options.payloadBytes > 16 * 1024) throw new Error("--payload-bytes must be <= 16384");
+  if (options.shardIndex >= options.shardCount) {
+    throw new Error("--shard-index must be less than --shard-count");
+  }
+  return options;
+}
+
+async function mapLimit<T>(
+  values: T[],
+  concurrency: number,
+  operation: (value: T, index: number) => Promise<void>,
+) {
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, values.length) }, async () => {
+      while (true) {
+        const index = next++;
+        if (index >= values.length) return;
+        await operation(values[index], index);
+      }
+    }),
+  );
+}
+
+function roomUrl(ingress: string, room: string, client: string, after: number) {
+  const url = new URL(`/rooms/${encodeURIComponent(room)}`, withTrailingSlash(ingress));
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.searchParams.set("client_id", client);
+  url.searchParams.set("after", String(after));
+  return url.href;
+}
+
+function differentIngress(
+  current: number,
+  count: number,
+  random: () => number,
+) {
+  if (count < 2) return current;
+  return (current + 1 + Math.floor(random() * (count - 1))) % count;
+}
+
+function scheduledConnected(
+  transitions: Array<{ offset: number; connected: boolean }>,
+  offset: number,
+) {
+  let connected = false;
+  for (const transition of transitions) {
+    if (transition.offset > offset) break;
+    connected = transition.connected;
+  }
+  return connected;
+}
+
+function eventOrder(kind: TraceEvent["kind"]) {
+  if (kind === "close" || kind === "drop") return 0;
+  if (kind === "connect" || kind === "reconnect") return 1;
+  if (kind === "send") return 2;
+  if (kind === "alarm") return 3;
+  return 4;
+}
+
+function eventShard(event: TraceEvent, count: number) {
+  if ("client" in event) return event.client % count;
+  return Number(BigInt(`0x${fnv64(event.room)}`) % BigInt(count));
+}
+
+function xorshift32(seed: number) {
+  let state = seed >>> 0;
+  return () => {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    return (state >>> 0) / 0x1_0000_0000;
+  };
+}
+
+function shuffle<T>(values: T[], random: () => number) {
+  for (let index = values.length - 1; index > 0; index--) {
+    const other = Math.floor(random() * (index + 1));
+    [values[index], values[other]] = [values[other], values[index]];
+  }
+}
+
+function exponential(random: () => number, rate: number) {
+  return -Math.log(1 - random()) / rate;
+}
+
+function fixedPayload(seed: string, bytes: number) {
+  const chunk = `${seed}|`;
+  return chunk.repeat(Math.ceil(bytes / chunk.length)).slice(0, bytes);
+}
+
+function fnv64(value: string) {
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of new TextEncoder().encode(value)) {
+    hash ^= BigInt(byte);
+    hash = BigInt.asUintN(64, hash * 0x100000001b3n);
+  }
+  return hash.toString(16).padStart(16, "0");
+}
+
+function positiveInteger(value: string, flag: string) {
+  const result = Number(value);
+  if (!Number.isSafeInteger(result) || result <= 0) throw new Error(`${flag} must be > 0`);
+  return result;
+}
+
+function nonnegativeInteger(value: string, flag: string) {
+  const result = Number(value);
+  if (!Number.isSafeInteger(result) || result < 0) throw new Error(`${flag} must be >= 0`);
+  return result;
+}
+
+function positiveNumber(value: string, flag: string) {
+  const result = Number(value);
+  if (!Number.isFinite(result) || result <= 0) throw new Error(`${flag} must be > 0`);
+  return result;
+}
+
+function nonnegativeNumber(value: string, flag: string) {
+  const result = Number(value);
+  if (!Number.isFinite(result) || result < 0) throw new Error(`${flag} must be >= 0`);
+  return result;
+}
+
+function fraction(value: string, flag: string) {
+  const result = Number(value);
+  if (!Number.isFinite(result) || result < 0 || result > 1) {
+    throw new Error(`${flag} must be between 0 and 1`);
+  }
+  return result;
+}
+
+function withTrailingSlash(value: string) {
+  return value.endsWith("/") ? value : `${value}/`;
+}
+
+function delay(milliseconds: number) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+async function writeJson(path: string, value: unknown) {
+  await Deno.mkdir(dirname(path), { recursive: true });
+  await Deno.writeTextFile(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+}

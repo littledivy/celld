@@ -1,7 +1,7 @@
 {
   "name": "density",
   "main": "./index.js",
-  "compatibility_date": "2026-07-29",
+  "compatibility_date": "2026-07-27",
   "durable_objects": {
     "bindings": [
       {

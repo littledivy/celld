@@ -24,7 +24,7 @@ operability, and the cost model published on the website.
 - [x] Bound stale routing and complete cross-node WebSockets.
 - [x] Add fleet-wide diagnostics, load publication, and pressure shedding.
 - [ ] Fill four exe.dev nodes and a spare against a dedicated R2 bucket.
-- [ ] Build the durable chatroom and seeded WebSocket client swarm.
+- [x] Build the durable chatroom and seeded WebSocket client swarm.
 - [ ] Run and publish the 10,000-room cost, capacity, and failure report.
 - [ ] Reconcile the website and support claims with measured results.
 - [ ] Complete release hygiene, rehearsal, immutable publication, and rollback.
@@ -310,6 +310,32 @@ Its purpose is to find the engine limits before a chat application, browser UI,
 and sophisticated driver can obscure them.
 
 ## Gate 2: the durable chatroom workload
+
+Completed locally 2026-07-29. `tests/release-lab/chatroom` is a directly
+deployable, one-Durable-Object-per-room application with a SQLite sequence
+ledger, stable message-ID deduplication, cursor history, independent rolling
+checksums, hibernatable WebSockets, a human browser page, and scheduled system
+messages through alarms. Reusing an ID with different content is a conflict;
+an exact retry returns the original committed row without rebroadcasting it.
+
+`tests/release-lab/swarm.ts` writes its complete seeded trace before load
+starts and dispatches it against absolute open-loop offsets. It covers
+independent ingress selection, clean and transport-level abrupt disconnects,
+different-ingress reconnects, ambiguous duplicate sends, whole-room idle
+windows, paused slow readers, and an alarm cohort. Room names include the seed,
+and multiple external generators can execute deterministic disjoint shards of
+the same manifest. One coordinator pages through every durable ledger and
+checks sequence continuity, message uniqueness, the checksum chain, and the
+summary endpoint.
+
+The focused contract tests pass. A local Workerd smoke run exercised six
+clients across three rooms with churn, duplicate sends, slow readers, and an
+alarm, verifying all 17 durable messages. A second run split eight clients and
+one alarm across two simultaneous generator processes; both produced the same
+trace checksum and the coordinator verified all 34 messages. Neither run had a
+sequence, checksum, duplicate, shard, or trace-integrity error. The checklist
+below remains an experiment gate: the workload is implemented, but its
+100-room and fleet-scale runs have not yet been performed.
 
 The workload is a straightforward chat application plus a repeatable client
 swarm. One Durable Object is one chatroom. It has only two independently

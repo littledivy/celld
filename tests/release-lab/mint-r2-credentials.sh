@@ -55,6 +55,7 @@ body=$(jq -cn \
     ttlSeconds: $ttl
   }')
 
+status=000
 status=$(curl -sS \
   -o "$response" \
   -w '%{http_code}' \
@@ -62,12 +63,14 @@ status=$(curl -sS \
   "https://api.cloudflare.com/client/v4/accounts/$LAB_R2_ACCOUNT_ID/r2/temp-access-credentials" \
   -H "Authorization: Bearer $R2_PARENT_API_TOKEN" \
   -H "Content-Type: application/json" \
-  --data "$body")
+  --data "$body") || status=000
 
 if [[ "$status" != 200 ]] || ! jq -e '.success == true' "$response" >/dev/null; then
-  jq '{success, errors, messages}' "$response" >&2 || true
-  echo "R2 temporary-credential request failed with HTTP $status" >&2
-  exit 1
+  echo "Temporary Credentials API returned HTTP $status; using local signing" >&2
+  export LAB_BUCKET LAB_R2_ACCOUNT_ID R2_PARENT_API_TOKEN R2_PARENT_ACCESS_KEY_ID
+  export LAB_R2_TTL_SECONDS="$TTL_SECONDS"
+  deno run --allow-env "$ROOT/r2-local-credentials.ts" >"$response"
+  jq -e '.success == true' "$response" >/dev/null
 fi
 
 jq -er \

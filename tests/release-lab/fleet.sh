@@ -20,9 +20,11 @@ Commands:
   setup                        install node prerequisites and start tailscaled
   overlay                      print a login URL for each unauthenticated node
   overlay-status               verify all nodes and print their MagicDNS names
-  upload [ARTIFACT_DIR]        install the exact gated runtime pair and fixture
+  upload [ARTIFACT_DIR]        install the exact gated runtime pair and fixtures
   configure                    install credentials and systemd units
   deploy                       deploy the density fixture directly to R2
+  deploy-density               deploy the density fixture directly to R2
+  deploy-chat                  deploy the durable chatroom directly to R2
   start-loaded                 start n1..n4; leave the spare stopped
   start-spare                  start n5
   start-all                    start all nodes
@@ -263,8 +265,8 @@ upload() {
        sudo ln -sfn '$remote_dir/litestream' /usr/local/bin/litestream"
   done
 
-  echo "uploading exact fixture source and esbuild to ${LOADED_NODES[0]}"
-  git archive --format=tar HEAD tests/p0/perf/density |
+  echo "uploading exact fixture sources and esbuild to ${LOADED_NODES[0]}"
+  git archive --format=tar HEAD tests/p0/perf/density tests/release-lab/chatroom |
     ssh "${SSH_OPTS[@]}" "$(target "${LOADED_NODES[0]}")" \
       "sudo install -d -o root -g root -m 755 '/opt/cells-lab/source/$commit' &&
        sudo tar -xf - -C '/opt/cells-lab/source/$commit' &&
@@ -364,7 +366,8 @@ UNIT
   done
 }
 
-deploy() {
+deploy_fixture() {
+  local fixture=$1
   local node=${LOADED_NODES[0]}
   local commit
   commit=$(cd "$REPO" && git rev-parse HEAD)
@@ -372,7 +375,7 @@ deploy() {
     env "PATH=/opt/cells-lab/bin:/usr/local/bin:/usr/bin:/bin" \
     "CELLS_ESBUILD=/opt/cells-lab/bin/esbuild" \
     /usr/local/bin/celld deploy \
-    "/opt/cells-lab/source/$commit/tests/p0/perf/density" \
+    "/opt/cells-lab/source/$commit/$fixture" \
     --bucket "s3://$LAB_BUCKET" \
     --endpoint "$LAB_ENDPOINT" \
     --region "$LAB_R2_REGION"
@@ -527,7 +530,9 @@ case "$command" in
       overlay-status) overlay_status "$@" ;;
       upload) upload "$@" ;;
       configure) configure "$@" ;;
-      deploy) deploy "$@" ;;
+      deploy) deploy_fixture tests/p0/perf/density ;;
+      deploy-density) deploy_fixture tests/p0/perf/density ;;
+      deploy-chat) deploy_fixture tests/release-lab/chatroom ;;
       start-loaded) start_nodes "${LOADED_NODES[@]}" ;;
       start-spare) start_nodes "$SPARE_NODE" ;;
       start-all) start_nodes "${ALL_NODES[@]}" ;;
