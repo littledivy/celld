@@ -6419,3 +6419,32 @@
   green twice; end-to-end draft/promote exercised against the internal repo
   (anonymous download and public attestation verification remain untestable
   until the visibility flip).
+- 2026-07-30 (Fresh admission shed two impossible R2 operations and gained
+  about 125 ms) Candidate `fa8c584a0ba0721608c51a080b5e362b67156a9d`
+  carries two guarded cold-path reductions. After the authoritative routing
+  GET observes no `own.json`, activation uses that observation directly for
+  the conditional epoch-one create instead of GETting the same missing key
+  again. A successful epoch-one create proves there is no older ownership
+  epoch, so replication creates the fresh SQLite database without LISTing for
+  an impossible prior LTX replica.
+
+  The private black-box routing suite now enforces the protocol as storage
+  operation budgets: exactly one ownership GET and one conditional ownership
+  PUT for a fresh cell, zero replica-prefix LISTs for proven epoch one, and one
+  shared node-lease GET across two separately routed cells after cache expiry.
+  Existing stale-owner, failover, peer-authentication, binary-body, WebSocket,
+  and owner-loss checks remained green. This is the general lab ratchet:
+  latency thresholds remain empirical gates, while discovered causal
+  invariants become the cheapest deterministic test that can preserve them.
+
+  Two exact 2,000-room repetitions passed with zero errors, all 2,000 ledgers,
+  and the same 93,155 durable messages. The first repetition improved initial
+  connection p50/p95 from 664/877 ms to 540/803 ms but contained a transient
+  1,693 ms p99 and 3,965 ms max. After preserving and replacing local node
+  state, the independent repetition confirmed 536/736/1,078 ms
+  p50/p95/p99—improvements of 128/141/121 ms—with a 2,872 ms max. Aggregate
+  p50 stayed near 534 ms because reconnect tails varied upward despite no
+  reconnect-path code change. Before another optimization, add phase timing
+  for ownership lookup, conditional acquisition, replica discovery/restore,
+  isolate startup, peer routing, and WebSocket upgrade so a lab outlier names
+  its expensive phase rather than inviting speculation.
