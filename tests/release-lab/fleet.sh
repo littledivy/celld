@@ -203,7 +203,8 @@ provider_check() {
           captured_at:$captured_at,
           provider:"exe",
           nodes:$nodes,
-          loaded_nodes:$loaded
+          loaded_nodes:$loaded,
+          spare_nodes:($nodes - $loaded)
         }' >"$STATE/provider-quote.json"
       jq -r \
         '"provider=\(.provider) nodes=\(.nodes) loaded=\(.loaded_nodes)"' \
@@ -254,8 +255,12 @@ provider_check() {
           size:$slug,
           nodes:$count,
           loaded_nodes:$loaded,
+          spare_nodes:($count - $loaded),
           per_node_monthly_usd:$size.price_monthly,
           per_node_hourly_usd:$size.price_hourly,
+          loaded_monthly_cap_usd:($size.price_monthly * $loaded),
+          loaded_hourly_usd:
+            (($size.price_hourly * $loaded * 100000 | round) / 100000),
           fleet_monthly_cap_usd:($size.price_monthly * $count),
           fleet_hourly_usd:
             (($size.price_hourly * $count * 100000 | round) / 100000)
@@ -263,8 +268,10 @@ provider_check() {
       jq -r \
         '"provider=\(.provider) account_status=\(.account_status) " +
         "region=\(.region) size=\(.size) nodes=\(.nodes) " +
-        "loaded=\(.loaded_nodes) " +
+        "loaded=\(.loaded_nodes) spare=\(.spare_nodes) " +
         "per_node_monthly_usd=\(.per_node_monthly_usd) " +
+        "loaded_monthly_cap_usd=\(.loaded_monthly_cap_usd) " +
+        "loaded_hourly_usd=\(.loaded_hourly_usd) " +
         "fleet_monthly_cap_usd=\(.fleet_monthly_cap_usd) " +
         "fleet_hourly_usd=\(.fleet_hourly_usd)"' \
         "$STATE/provider-quote.json"

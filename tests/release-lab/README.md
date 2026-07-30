@@ -2,8 +2,9 @@
 
 This directory operates the standalone release gate: a configurable `celld` fleet, Tailscale peer
 networking, and one dedicated R2 bucket. The default is four loaded exe.dev nodes plus a spare; the
-website cost-model run is ten loaded DigitalOcean nodes. There is no CMCP enrollment, installation
-record, presence socket, or managed storage provisioning anywhere in the path.
+website cost-model run is ten loaded DigitalOcean nodes plus an eleventh failure-test spare. There
+is no CMCP enrollment, installation record, presence socket, or managed storage provisioning
+anywhere in the path.
 
 The lab deliberately reuses the small density fixture in `tests/p0/perf`. It retains a controlled
 amount of heap per cell, rotates requests across all ingress nodes, and performs an idempotent
@@ -95,14 +96,16 @@ the API token, so both supported minting paths can derive it in memory. Then min
 
 The website prices self-hosting as whole $48/month DigitalOcean Basic nodes with 4 shared vCPUs, 8
 GB RAM, and 1,000 resident cells per node. The final 10,000-cell experiment therefore uses ten
-`s-4vcpu-8gb` droplets in one region, not the pooled exe.dev account. DigitalOcean reports the
-current monthly and hourly fleet prices from its API before any droplet is created.
+loaded `s-4vcpu-8gb` droplets in one region, not the pooled exe.dev account, plus an eleventh spare
+for takeover and shedding. DigitalOcean reports the current monthly and hourly prices before any
+droplet is created. The quote records the ten-loaded-node website denominator separately from the
+eleven-droplet experiment bill.
 
 Set these fields in the ignored `.state/config.env`:
 
 ```sh
 LAB_PROVIDER=digitalocean
-LAB_NODE_COUNT=10
+LAB_NODE_COUNT=11
 LAB_LOADED_NODE_COUNT=10
 LAB_DO_REGION=nyc3
 LAB_DO_SIZE=s-4vcpu-8gb
@@ -131,7 +134,9 @@ Validate the account, region, SKU, SSH key, and exact price before the paid muta
 ```
 
 `provider-check` saves the API response-derived price denominator as `.state/provider-quote.json`;
-every later evidence snapshot copies it alongside the normalized fleet inventory.
+every later evidence snapshot copies it alongside the normalized fleet inventory. Its
+`loaded_*_usd` fields are the ten-node website denominator; its `fleet_*_usd` fields include the
+eleventh spare and describe the actual experiment exposure.
 
 Provisioning and destruction are name- and tag-scoped. `destroy` resolves every droplet ID from the
 captured provider inventory, refuses an untagged collision, and still requires the exact run prefix
