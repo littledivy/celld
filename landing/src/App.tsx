@@ -1070,7 +1070,7 @@ export default function App() {
           <div className="hero-head">
             <div className="brand-row">
               <span className="mark hero" aria-hidden="true" />
-              <h1 className="partno mono">CELLS</h1>
+              <h1 className="partno mono">celld</h1>
             </div>
             <h2 className="tagline">
               self-hosted, decentralized, MIT licensed <b>Durable Objects</b>
@@ -1248,7 +1248,7 @@ export default function App() {
 
       <footer>
         <div className="wrap">
-          <span className="mono">CELLS · open source · MIT</span>
+          <span className="mono">celld · open source · MIT</span>
           <span className="mono">
             Figures measured 2026-07 on 2 vCPU / 8 GB, single tenant
           </span>
