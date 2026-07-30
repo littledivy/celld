@@ -19,9 +19,6 @@ case "$(uname -s)-$(uname -m)" in
   Darwin-arm64|Darwin-aarch64)
     target="aarch64-apple-darwin"
     ;;
-  Darwin-x86_64)
-    target="x86_64-apple-darwin"
-    ;;
   *)
     echo "celld: no prebuilt release exists for $(uname -s) $(uname -m) yet" >&2
     exit 1

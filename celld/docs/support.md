@@ -10,8 +10,7 @@ fixes are not backported to older alpha commits.
 | --- | --- | --- |
 | `x86_64-unknown-linux-gnu` | primary | Ubuntu 22.04 / glibc 2.35 |
 | `aarch64-unknown-linux-gnu` | primary | Ubuntu 22.04 / glibc 2.35 |
-| `aarch64-apple-darwin` | development | macOS 13 |
-| `x86_64-apple-darwin` | development | macOS 13 |
+| `aarch64-apple-darwin` | development | macOS 14 |
 
 Linux is the production target for v0.0.1. macOS binaries are useful for local
 development, but Litestream live replication on macOS does not yet provide the
@@ -19,8 +18,8 @@ replica confirmation required for reliable hibernation and failover. celld
 therefore keeps affected cells resident rather than claiming durability it
 cannot verify.
 
-Other operating systems, musl Linux, 32-bit systems, and Windows do not have
-prebuilt artifacts. Building from source on them is experimental.
+Other operating systems, Intel macOS, musl Linux, 32-bit systems, and Windows
+do not have prebuilt artifacts. Building from source on them is experimental.
 
 ## Supported topology
 

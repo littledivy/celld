@@ -39,7 +39,7 @@ cryptographic answer to "who built this, from what source."
    (`refs/heads/candidate`). Leak gates run BEFORE any public ref exists: a
    candidate must already be publication-clean; draft verification may only
    reject bytes that do not work, never bytes that should not be public.
-3. Public workflow (trigger: candidate ref) builds the four native targets
+3. Public workflow (trigger: candidate ref) builds the native targets
    plus the pinned Litestream (pins already live in `celld/Cargo.toml`; the
    public Dockerfile already builds Litestream from them), runs
    `actions/attest-build-provenance`, and uploads binaries + `SHA256SUMS` to

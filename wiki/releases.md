@@ -44,7 +44,9 @@ for the current flow is [[github-releases-plan]].
    by contribution value, largest first), and force-pushes the scratch
    `candidate` ref. Force here is fine: the ref is invisible staging.
 2. The public repository's `Build release` workflow (trigger: `candidate`
-   push) builds `celld` for all four native targets on GitHub-hosted
+   push) builds `celld` for the three native targets (Linux x86-64/ARM64,
+   macOS Apple Silicon — Apple x86 was dropped 2026-07-30: slowest runner,
+   no users) on GitHub-hosted
    runners, builds the pinned Litestream from the commit in
    `celld/Cargo.toml`, writes `SHA256SUMS`, runs
    `actions/attest-build-provenance` (skipped automatically while the

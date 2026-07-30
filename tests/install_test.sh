@@ -44,7 +44,6 @@ populate_release() {
   : > "$release_checksums"
   for target in \
     aarch64-apple-darwin \
-    x86_64-apple-darwin \
     aarch64-unknown-linux-gnu \
     x86_64-unknown-linux-gnu; do
     components="celld"
@@ -181,9 +180,15 @@ run_case() {
 }
 
 run_case Darwin arm64 aarch64-apple-darwin
-run_case Darwin x86_64 x86_64-apple-darwin
 run_case Linux aarch64 aarch64-unknown-linux-gnu
 run_case Linux x86_64 x86_64-unknown-linux-gnu
+
+# An Intel Mac has no prebuilt release and must be told so.
+if TEST_UNAME_SYSTEM=Darwin TEST_UNAME_MACHINE=x86_64 \
+  run_installer CELLD_INSTALL_ROOT="$test_root/intel-mac" >/dev/null 2>&1; then
+  echo "installer accepted an unsupported host" >&2
+  exit 1
+fi
 
 # A release without a pinned Litestream installs celld alone and does not
 # shadow an operator's own litestream entrypoint.

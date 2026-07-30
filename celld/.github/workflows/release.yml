@@ -33,8 +33,6 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - runner: macos-14
             target: aarch64-apple-darwin
-          - runner: macos-13
-            target: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
@@ -86,8 +84,7 @@ jobs:
           for pair in \
             linux/amd64/x86_64-unknown-linux-gnu \
             linux/arm64/aarch64-unknown-linux-gnu \
-            darwin/arm64/aarch64-apple-darwin \
-            darwin/amd64/x86_64-apple-darwin; do
+            darwin/arm64/aarch64-apple-darwin; do
             goos=${pair%%/*}
             rest=${pair#*/}
             goarch=${rest%%/*}
@@ -140,8 +137,7 @@ jobs:
           for target in \
             x86_64-unknown-linux-gnu \
             aarch64-unknown-linux-gnu \
-            aarch64-apple-darwin \
-            x86_64-apple-darwin; do
+            aarch64-apple-darwin; do
             test -f "celld-$target.gz"
             test -f "litestream-$target.gz"
           done
