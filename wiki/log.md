@@ -5859,3 +5859,17 @@
   includes the exact artifact inventory, copies and hashes the supplied trace
   manifest and JSONL results, and reports the active Litestream watch/count
   separately from all retained local crash-history databases.
+- 2026-07-30 (The 500-room edge separated attach and capacity pressure)
+  Candidate `491e5c0fb9985224b028fbe2cbd2290fa1388890` ran 500 rooms and
+  1,000 clients at the same 0.25 messages/room/second. No process restarted or
+  OOMed, but 126 opens crossed the fixed ten-second deadline; connect
+  p50/p95/p99/max was 1,330/9,023/9,798/9,883 ms and verification stopped
+  after 125 rooms. The first timeout was at 41 seconds, before any pressure
+  release. Near the end every node reached the configured high watermark of
+  100, all peers refused admission, and each node shed 27–30 rooms toward the
+  low watermark of 75. Residency finished at 73/73/73/75/77: 371 cells with
+  142 cumulative sheds. The trace checksum is `ce708baf64574fb5`; its bound
+  snapshot is `20260730T082807Z-chat-500x2-red-491e5c0`. The follow-up changes
+  one variable at a time: workers 2→8 under the same 100/75 policy, then
+  capacity headroom if attach clears. Evidence manifests now include the
+  copied non-secret lab configuration and parsed runtime policy.

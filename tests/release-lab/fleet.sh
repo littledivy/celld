@@ -771,6 +771,7 @@ collect() {
   cp "$STATE/fleet-vms.json" "$out/exe-vms.json"
   cp "$STATE/overlay.json" "$out/overlay.json"
   cp "$STATE/preregister.json" "$out/preregister.json"
+  cp "$CONFIG" "$out/lab-config.env"
   if [[ -f "$artifact_inventory" ]]; then
     cp "$artifact_inventory" "$out/artifact-inventory.json"
   fi
@@ -895,6 +896,11 @@ REMOTE
     --arg candidate_commit "$candidate_commit" \
     --arg candidate_mode "$candidate_mode" \
     --arg runtime_image "$runtime_image" \
+    --argjson workers "$LAB_WORKERS" \
+    --argjson ttl_ms "$LAB_TTL_MS" \
+    --argjson idle_evict_s "$LAB_IDLE_EVICT_S" \
+    --arg max_resident_cells "${LAB_MAX_RESIDENT_CELLS:-}" \
+    --arg resident_low_water "${LAB_RESIDENT_LOW_WATER:-}" \
     --arg bucket "$LAB_BUCKET" \
     --arg endpoint "$LAB_ENDPOINT" \
     --arg snapshot_label "$label" \
@@ -908,6 +914,13 @@ REMOTE
       candidate_commit:$candidate_commit,
       candidate_mode:$candidate_mode,
       runtime_image:$runtime_image,
+      runtime_policy:{
+        workers:$workers,
+        ttl_ms:$ttl_ms,
+        idle_evict_s:$idle_evict_s,
+        max_resident_cells:$max_resident_cells,
+        resident_low_water:$resident_low_water
+      },
       workload:{
         manifest_sha256:$workload_manifest_sha256,
         results_sha256:$workload_results_sha256,

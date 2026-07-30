@@ -163,6 +163,18 @@ The 2026-07-30 pressure runs proved why the loop matters:
   image selector, copies its artifact inventory and exact workload
   manifest/results, hashes them, and separates active-watch SQLite files from
   retained crash history.
+- The next 500-room/1,000-client boundary was red with no OOM or restart.
+  Under the same per-room message rate, 126 opens crossed the ten-second
+  deadline; connect p50/p95/p99/max was 1,330/9,023/9,798/9,883 ms and
+  verification timed out after 125 rooms. The first open timeout occurred at
+  41 seconds, before pressure shedding. Late in the run all five nodes reached
+  the configured 100-cell high watermark, found no peer below it, and
+  independently shed 27–30 cells toward the 75-cell low watermark. The fleet
+  finished with 371 resident rooms and 142 cumulative sheds. This separates
+  two variables for the next identical runs: stateless attach throughput at
+  two workers/node, then 20% capacity headroom instead of placing the target
+  exactly at the high watermark. Runtime policy is now embedded in each
+  evidence manifest rather than inferred from mutable lab state.
 
 That is one focused green run, not release evidence. It still exposed bursty
 placement: the fifth node admitted the expansion, reached its high watermark,

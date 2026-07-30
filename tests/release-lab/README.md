@@ -230,7 +230,8 @@ Collection derives the candidate commit and image identity from the installed
 runtime selector rather than the older preregistration. It copies the
 ungated/gated artifact inventory when present, hashes both workload files, and
 records celld RSS, Litestream RSS, whole-container state, the active watch's
-SQLite count, and retained local crash-history files separately.
+SQLite count, retained local crash-history files, and the exact non-secret
+runtime policy separately.
 
 Raise the target until the first repeatable boundary appears in memory, CPU, threads, descriptors,
 replication health, latency, or errors. A final sacrificial step may fail. Record both the failed
