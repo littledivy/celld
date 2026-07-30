@@ -237,15 +237,29 @@ impl Cell {
     }
 }
 
-/// Round-robin pool of stateless Worker isolates (scale via `CELLS_WORKERS`).
+/// Shared-queue pool of stateless Worker isolates (scale via `CELLS_WORKERS`).
+///
+/// A queue per isolate creates head-of-line blocking: one slow remote request
+/// strands every later request round-robined to that isolate even while another
+/// isolate is idle. A single receiver lets the next available isolate take the
+/// oldest request.
 struct WorkerPool {
-    txs: Vec<mpsc::Sender<WorkerJob>>,
-    next: AtomicUsize,
+    tx: mpsc::Sender<WorkerJob>,
 }
 
 impl WorkerPool {
-    fn pick(&self) -> &mpsc::Sender<WorkerJob> {
-        &self.txs[self.next.fetch_add(1, Ordering::Relaxed) % self.txs.len()]
+    fn new(config: Arc<js::WorkerConfig>, workers: usize) -> Self {
+        debug_assert!(workers > 0);
+        let (tx, rx) = mpsc::channel();
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..workers {
+            spawn_worker_with(config.clone(), rx.clone());
+        }
+        Self { tx }
+    }
+
+    fn send(&self, job: WorkerJob) -> Result<(), mpsc::SendError<WorkerJob>> {
+        self.tx.send(job)
     }
 }
 
@@ -1040,22 +1054,23 @@ fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
     }
 }
 
-/// Spawn a stateless Worker isolate on its own thread (holds no cells).
-fn spawn_worker(cx: &Arc<Ctx>) -> mpsc::Sender<WorkerJob> {
-    spawn_worker_with(cx.worker_config.clone())
-}
-
 /// A stateless Worker isolate for `config`. Used for the primary Worker and
 /// for each co-hosted service-binding target.
-fn spawn_worker_with(config: Arc<js::WorkerConfig>) -> mpsc::Sender<WorkerJob> {
-    let (tx, rx) = mpsc::channel::<WorkerJob>();
+fn spawn_worker_with(
+    config: Arc<js::WorkerConfig>,
+    rx: Arc<Mutex<mpsc::Receiver<WorkerJob>>>,
+) {
     thread::spawn(move || {
         asyncrt::init();
         let mut w = match js::Worker::load_config(config, &[]) {
             Ok(w) => w,
             Err(e) => { warn!(%e, "worker isolate load failed"); return; }
         };
-        for job in rx {
+        loop {
+            let job = match rx.lock().unwrap().recv() {
+                Ok(job) => job,
+                Err(_) => return,
+            };
             match job {
                 WorkerJob::Fetch {
                     url, method, body, headers, request_id, reply,
@@ -1074,7 +1089,6 @@ fn spawn_worker_with(config: Arc<js::WorkerConfig>) -> mpsc::Sender<WorkerJob> {
             }
         }
     });
-    tx
 }
 
 /// Spawn a cell's DO isolate on its own thread. It serves `dispatch_to` for its
@@ -2314,7 +2328,7 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
                 reply,
             })
             .map_err(|_| ()),
-        None => st.workers.pick().send(WorkerJob::Fetch {
+        None => st.workers.send(WorkerJob::Fetch {
             url, method, body, headers, request_id: Some(request_id), reply,
         })
             .map_err(|_| ()),
@@ -3199,10 +3213,7 @@ async fn async_main() -> anyhow::Result<()> {
     // Worker pool (stateless tier — scale with CELLS_WORKERS).
     let n_workers: usize = std::env::var("CELLS_WORKERS").ok()
         .and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(2);
-    let workers = Arc::new(WorkerPool {
-        txs: (0..n_workers).map(|_| spawn_worker(&cx)).collect(),
-        next: AtomicUsize::new(0),
-    });
+    let workers = Arc::new(WorkerPool::new(cx.worker_config.clone(), n_workers));
     debug!(n_workers, "worker pool up");
 
     // Pre-activate the configured cell set (CELLS_CELLS; empty ⇒ pure on-demand).
@@ -3316,10 +3327,7 @@ async fn async_main() -> anyhow::Result<()> {
                     .map(str::to_string),
             ),
         );
-        let pool = Arc::new(WorkerPool {
-            txs: (0..2).map(|_| spawn_worker_with(target_config.clone())).collect(),
-            next: AtomicUsize::new(0),
-        });
+        let pool = Arc::new(WorkerPool::new(target_config, 2));
         info!(script = %target, "co-hosted service binding target");
         if let Some(resolver) = target_assets {
             asset_resolvers.insert(target.clone(), resolver);
@@ -3359,7 +3367,7 @@ async fn async_main() -> anyhow::Result<()> {
                 continue;
             };
             let (reply, result) = tokio::sync::oneshot::channel();
-            if pool.pick().send(WorkerJob::Rpc {
+            if pool.send(WorkerJob::Rpc {
                 entrypoint: req.entrypoint, method: req.method,
                 args: req.args, reply,
             }).is_err() {
@@ -3387,7 +3395,7 @@ async fn async_main() -> anyhow::Result<()> {
             let (reply, result) = tokio::sync::oneshot::channel();
             // An id makes the target's request abortable from this thread.
             let request_id = js::next_request_id();
-            if pool.pick().send(WorkerJob::Fetch {
+            if pool.send(WorkerJob::Fetch {
                 url: req.url, method: req.method, body: req.body,
                 headers: req.headers, request_id: Some(request_id), reply,
             }).is_err() {
