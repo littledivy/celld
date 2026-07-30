@@ -10,7 +10,9 @@ corpus and deterministic simulator, builds four native runtime pairs, attaches
 the public support/security/license documents, and publishes them to R2. GitHub Releases are not
 required. The public-repo export creates one synthetic root commit per release
 in `denoland/celld`, with leak gates and human-approved force pushes; see
-`raw/cells-monorepo-design.md`.
+`raw/cells-monorepo-design.md`. The export commit's `Co-authored-by:` trailers
+are ordered by contribution value, largest first (currently Yusuke Tanaka,
+then William Perron).
 
 ## Contract
 

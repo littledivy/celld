@@ -6302,3 +6302,16 @@
   1,005 ms p99, and 1,138 ms max. A live sample showed 202 resident cells on
   each node, with approximately 0.8 GiB RSS and 14% CPU apiece. Standalone
   capacity-aware placement therefore balanced this step without CMCP.
+- 2026-07-30 (The v0.0.1 public snapshot was refreshed with the release-lab
+  fixes) Exported private commit `b40a7951` from `celld/` as the synthetic
+  public root commit `73a0bb3d19e35ae40612de18d19b766aba79ecd4` and atomically
+  force-updated `denoland/celld` `main` and annotated tag `v0.0.1`. The tree
+  `122ef30d` matches the private subtree exactly and carries the main.rs
+  restructure, ownership/replication changes, the Dockerfile, and the GHCR
+  container workflow that landed since the previous export of `79d96d44`.
+  Validation from an isolated copy of exactly the exported tree: 58 standalone
+  Cargo tests passed and strict Clippy was clean; leak greps found only the
+  already-published benign matches. `Co-authored-by:` trailers are now ordered
+  by contribution value, largest first (Yusuke Tanaka, then William Perron) —
+  recorded as policy in [[releases]]. Repository visibility remains as it was;
+  no repo settings were changed.
