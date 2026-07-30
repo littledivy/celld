@@ -31,7 +31,8 @@ Commands:
   provision-reaper             create and arm the dedicated Vultr reaper
   reaper-status                verify the dedicated Vultr reaper
   provision                    create the complete configured tagged fleet
-  provision-step COUNT         grow only to COUNT nodes (for the paid staircase)
+  provision-step COUNT [--reuse-storage]
+                               grow only to COUNT nodes (for the paid staircase)
   renew-lease [HOURS]          extend the Vultr dead-man lease (default: config)
   setup                        install node prerequisites and start tailscaled
   overlay                      print a login URL for each unauthenticated node
@@ -1281,11 +1282,23 @@ init() {
 }
 
 ensure_paid_storage_preflight() {
-  local existing
+  local reuse_storage=${1:-0} existing
   existing=$(jq -er \
     '.existing_fleet_instances // .existing_fleet_droplets // 0' \
     "$STATE/provider-quote.json")
   if ((existing == 0)); then
+    if ((reuse_storage)); then
+      storage_check
+      local preflight_tmp
+      preflight_tmp=$(mktemp "$STATE/storage-preflight.json.XXXXXX")
+      jq '. + {
+        reuse_approved:true,
+        evidence_class:"development-only-used-storage"
+      }' "$STATE/storage-preflight.json" >"$preflight_tmp"
+      mv "$preflight_tmp" "$STATE/storage-preflight.json"
+      echo "warning: used storage is development-only and cannot support release evidence" >&2
+      return
+    fi
     storage_check --require-empty
     return
   fi
@@ -1294,9 +1307,10 @@ ensure_paid_storage_preflight() {
     ! jq -e \
       --arg bucket "$LAB_BUCKET" \
       --arg endpoint "$LAB_ENDPOINT" \
-      '.empty == true and .bucket == $bucket and .endpoint == $endpoint' \
+      '(.empty == true or .reuse_approved == true) and
+       .bucket == $bucket and .endpoint == $endpoint' \
       "$STATE/storage-preflight.json" >/dev/null; then
-    echo "missing the original clean-bucket preflight for this existing fleet" >&2
+    echo "missing the original storage preflight for this existing fleet" >&2
     return 1
   fi
 }
@@ -1346,6 +1360,7 @@ renew_lease() {
 
 provision_to() {
   local desired_nodes=$1
+  local reuse_storage=${2:-0}
   if [[ ! "$desired_nodes" =~ ^[1-9][0-9]*$ ||
         "$desired_nodes" -gt "$LAB_NODE_COUNT" ]]; then
     echo "provision target must be from 1 through LAB_NODE_COUNT" >&2
@@ -1360,7 +1375,7 @@ provision_to() {
   fi
   provider_check "$desired_nodes"
   if [[ "$LAB_PROVIDER" == digitalocean || "$LAB_PROVIDER" == vultr ]]; then
-    ensure_paid_storage_preflight
+    ensure_paid_storage_preflight "$reuse_storage"
   fi
   refresh_inventory
   if [[ "$LAB_PROVIDER" == digitalocean ]]; then
@@ -1508,11 +1523,16 @@ provision() {
 }
 
 provision_step() {
-  if (($# != 1)); then
-    echo "usage: ./fleet.sh provision-step COUNT" >&2
+  local reuse_storage=0
+  if (($# < 1 || $# > 2)) ||
+    [[ "${2:-}" != "" && "${2:-}" != --reuse-storage ]]; then
+    echo "usage: ./fleet.sh provision-step COUNT [--reuse-storage]" >&2
     return 2
   fi
-  provision_to "$1"
+  if [[ "${2:-}" == --reuse-storage ]]; then
+    reuse_storage=1
+  fi
+  provision_to "$1" "$reuse_storage"
 }
 
 setup_nodes() {

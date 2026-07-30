@@ -6492,4 +6492,18 @@
   key then expires at its existing seven-day deadline. Mock-provider coverage
   ratchets single-owner discovery, exact allowlist creation, idempotent
   reprovisioning, normal cleanup, and dead-man cleanup. Paid workload nodes
-  remain at zero until the live remote dry run is green.
+  remained at zero until the live remote dry run was green. Vultr took roughly
+  twenty-two minutes to apply the new `/32`. That wait exposed a second
+  fail-open reporting bug: `reaper_status` printed inventory after failed SSH
+  and returned the later `jq` status. It now preserves remote failure, retries
+  both Vultr's detailed rejection and curl's generic HTTP 401 form, and has a
+  regression for fail-then-succeed propagation. A fresh live invocation and
+  an explicit systemd service run both completed with no expired targets.
+- 2026-07-30 (Used storage became an explicit development-only lab mode) The
+  release proof still requires a fresh bucket and fails closed before its
+  first paid VM. Recreating a destroyed development fleet against the existing
+  lab bucket now requires `provision-step COUNT --reuse-storage`; the captured
+  preflight is marked `development-only-used-storage`, is preserved by
+  collection, and cannot support clean release or cost-model evidence. Mock
+  provider coverage proves the same non-empty bucket fails without the flag
+  and provisions only after the explicit downgrade.

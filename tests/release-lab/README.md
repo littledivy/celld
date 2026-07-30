@@ -194,6 +194,12 @@ as a confirmation argument. The first paid provisioning step repeats the empty-b
 steps require that original clean-start manifest rather than incorrectly requiring a now-used bucket
 to remain empty.
 
+For a development-only repetition after the fleet has been destroyed, an existing lab bucket may be
+reused explicitly with `provision-step COUNT --reuse-storage`. The resulting storage preflight is
+marked `development-only-used-storage`; collection preserves that mark, and the run cannot serve as
+clean release or cost-model evidence. Omitting the flag remains fail-closed. Use a fresh bucket and
+the normal command for the final staircase.
+
 Do not jump straight to the complete fleet. Run, measure, and collect at each paid hardware step:
 
 ```sh

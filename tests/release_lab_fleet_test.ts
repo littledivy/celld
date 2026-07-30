@@ -423,17 +423,50 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
         "",
       ].join("\n"),
     );
-    await Deno.writeTextFile(`${state}/aws`, "#!/bin/sh\nprintf '0\\n'\n");
+    await Deno.writeTextFile(`${state}/aws`, "#!/bin/sh\nprintf '1\\n'\n");
     await Deno.chmod(`${state}/aws`, 0o700);
-    const provisioned = await run(fleet, ["provision-step", "1"], {
+    const cleanStorageRequired = await run(fleet, ["provision-step", "1"], {
       LAB_STATE_DIR: state,
       LAB_CONFIG: config,
     });
+    assert.notEqual(cleanStorageRequired.code, 0);
+    assert.match(
+      new TextDecoder().decode(cleanStorageRequired.stderr),
+      /is not empty/,
+    );
+    assert.equal(created.length, 0);
+
+    const provisioned = await run(
+      fleet,
+      ["provision-step", "1", "--reuse-storage"],
+      {
+        LAB_STATE_DIR: state,
+        LAB_CONFIG: config,
+      },
+    );
     assert.equal(
       provisioned.code,
       0,
       new TextDecoder().decode(provisioned.stderr),
     );
+    assert.match(
+      new TextDecoder().decode(provisioned.stderr),
+      /development-only and cannot support release evidence/,
+    );
+    const reusedStorage = JSON.parse(
+      await Deno.readTextFile(`${state}/storage-preflight.json`),
+    );
+    assert.deepEqual(reusedStorage, {
+      schema: 1,
+      captured_at: reusedStorage.captured_at,
+      bucket: "fresh-release-bucket",
+      endpoint: "https://account.r2.cloudflarestorage.com",
+      empty: false,
+      credential_minted_at: "",
+      credential_ttl_seconds: "",
+      reuse_approved: true,
+      evidence_class: "development-only-used-storage",
+    });
     assert.equal(created.length, 1);
     assert.deepEqual(created[0].sshkey_id, ["key-1"]);
     assert.deepEqual(
