@@ -6,7 +6,7 @@
   "fmt": {
     "exclude": [
       ".claude",
-      "cells",
+      "celld",
       "litestream",
       "landing",
       "raw",
@@ -22,7 +22,7 @@
   "lint": {
     "exclude": [
       ".claude",
-      "cells",
+      "celld",
       "litestream",
       "landing",
       "raw",

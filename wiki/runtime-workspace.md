@@ -1,7 +1,7 @@
 # Runtime workspace snapshot — 2026-07-23
 
 This is the 2026-07-23 workspace handoff retained as project memory. The live
-code is in the sibling [`cells`](../../cells/) checkout. Current status belongs
+code is now in this monorepo's [`celld`](../celld/) directory. Current status belongs
 in [`dev-environment.md`](dev-environment.md); the design and plan are
 [`DESIGN.md`](DESIGN.md) and [`PLAN.md`](PLAN.md).
 

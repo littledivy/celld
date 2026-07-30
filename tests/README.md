@@ -12,7 +12,7 @@ The Cells engine remains independently buildable and testable. Its `conformance-
 contains no private test source; it only allows this repository to inject test modules at compile
 time through explicit environment variables.
 
-Run against the sibling `~/src/cells` checkout:
+Run against the in-repo `celld/` engine by default:
 
 ```console
 deno task test:runtime
@@ -20,7 +20,7 @@ deno task test:sim
 deno task test:private
 ```
 
-Set `CELLS_REPO` to test another checkout. Private CI should check out the desired public Cells
+Set `CELLD_REPO` to test another checkout. Private CI should check out the desired public celld
 revision beside this repository and set that variable.
 
 The Workerd-derived files retain Apache-2.0 SPDX headers and upstream provenance. They are not

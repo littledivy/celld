@@ -163,8 +163,8 @@ held as principles to test candidate designs against. These are OURS
     request ([[async-op-layer]], [[workerd-tests]]).
 
 15. **Public engine, private falsification corpus.** The engine lives at
-    `cells/` inside this monorepo and is the independently buildable
-    open-source (MIT) runtime; `denoland/cells` is frozen, its name reserved
+    `celld/` inside this monorepo and is the independently buildable
+    open-source (MIT) runtime; `denoland/celld` is frozen, its name reserved
     for the eventual snapshot-export public repo (export design in
     raw/cells-monorepo-design.md). Workerd-derived conformance tests, the
     deterministic simulator, internal research, raw sources, and authored

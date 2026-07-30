@@ -112,9 +112,9 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            cells/target/
-          key: engine-${{ runner.os }}-${{ hashFiles('cells/Cargo.lock') }}
+            celld/target/
+          key: engine-${{ runner.os }}-${{ hashFiles('celld/Cargo.lock') }}
           restore-keys: engine-${{ runner.os }}-
       # Public tree only: the private corpus needs the conformance harness
       # and runs in the release gate.
-      - run: cargo test --locked --manifest-path cells/Cargo.toml
+      - run: cargo test --locked --manifest-path celld/Cargo.toml

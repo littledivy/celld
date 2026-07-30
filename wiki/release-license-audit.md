@@ -8,7 +8,7 @@ esbuild is an operator-installed deploy-time dependency and is not in the
 release payload.
 
 This is an engineering inventory, not legal advice. Repeat it whenever
-`cells/Cargo.lock`, `cells/release/litestream.env`, the V8 crate, or the
+`celld/Cargo.lock`, `celld/release/litestream.env`, the V8 crate, or the
 release payload changes.
 
 ## celld
@@ -17,7 +17,7 @@ Command:
 
 ```sh
 cargo metadata --locked --format-version 1 \
-  --manifest-path cells/Cargo.toml
+  --manifest-path celld/Cargo.toml
 ```
 
 The conservative full lock graph contains 390 name/version entries, including
@@ -80,7 +80,7 @@ runtime dependencies. The immutable release contains:
 - Cells `LICENSE`;
 - exact pinned `LITESTREAM_LICENSE`;
 - `third-party-notices.md`;
-- `SECURITY.md`, `support.md`, and `limitations.md`;
+- `security.md`, `support.md`, and `limitations.md`;
 - `SHA256SUMS` covering every artifact and document; and
 - schema-3 `release.json` with byte length, SHA-256, and immutable URL for
   every artifact and document.

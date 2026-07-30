@@ -1,8 +1,8 @@
 # Dev environment + handoff (the road-crib box, build loop, where to pick up)
 
-**Summary.** The engine lives at `cells/` in this monorepo
+**Summary.** The engine lives at `celld/` in this monorepo
 (`raw/cells-monorepo-design.md`): `deno task test:private` and the release
-gate build the in-repo engine, and `CELLS_REPO` exists only for out-of-tree
+gate build the in-repo engine, and `CELLD_REPO` exists only for out-of-tree
 tests. celld is edited here but **built and run on `road-crib.exe.xyz`** —
 local rustc 1.94 can't build the aws crates (needs 1.94.1+); the box has
 1.97.1. This page records the box, the edit→build→test loop, what's deployed,
@@ -20,14 +20,14 @@ the runtime.
 
 ## Working contract
 
-The public `cells/AGENTS.md` is intentionally only a pointer here. Keeping
+The public `celld/AGENTS.md` is intentionally only a pointer here. Keeping
 implementation detail in this private wiki avoids duplicating facts that will
 bitrot and avoids publishing the private testing and research layout.
 
 - **Orient before broad changes:** read [[index]], then the relevant topic
   pages, then the most recent entries in [[log]]. The log records the latest
   measurements, regressions, and decisions that may supersede older prose.
-- **Preserve the repository boundary:** `cells/` is the public engine tree
+- **Preserve the repository boundary:** `celld/` is the public engine tree
   (exported at release). Workerd-derived conformance tests, the deterministic
   simulator, internal research, raw sources, and authored project writing live
   outside it in this repo — tests for cells live in `tests/` and never move
@@ -61,7 +61,7 @@ bitrot and avoids publishing the private testing and research layout.
 
 ## Edit → build → test loop
 
-1. Edit locally in `cells/src/`.
+1. Edit locally in `celld/src/`.
 2. Sync the changed paths to `road-crib.exe.xyz:~/cells-v2/` (include the
    root `Cargo.toml` and `Cargo.lock` when dependencies change).
 3. Build on box: `ssh road-crib.exe.xyz 'cd ~/cells-v2 && ~/.cargo/bin/cargo

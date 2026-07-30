@@ -6,7 +6,7 @@ Upstream `util-nodejs-test.js` at commit
 extra bindings (the upstream `.wd-test` declares none).
 
 The module under test is the real `node:util` port in
-`cells/src/js/node_util.js`: Workerd's `util.ts` +
+`celld/src/js/node_util.js`: Workerd's `util.ts` +
 `internal_inspect.ts` (itself Workerd's port of Node's
 `lib/internal/util/inspect.js`) + `internal_comparisons.ts` +
 `internal_utils.ts` + the validators/errors subsets they need, types

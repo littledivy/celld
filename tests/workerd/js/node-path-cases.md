@@ -6,7 +6,7 @@ Upstream `path-test.js` (`src/workerd/api/node/tests/`) at commit
 12 groups, all passing.
 
 Unblocked by implementing `node:path`
-(`cells/src/js/node_path.js`): a port of Workerd's
+(`celld/src/js/node_path.js`): a port of Workerd's
 `src/node/internal/internal_path.ts` — itself Node's `lib/path.js` — with
 types stripped and the `node-internal:constants` / `node-internal:validators`
 imports inlined. Both `path.posix` and `path.win32` are included (the suite

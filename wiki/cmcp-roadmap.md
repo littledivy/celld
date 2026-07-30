@@ -779,7 +779,7 @@ Turn the architectural boundary into an executable contract.
   RNG and compares the complete authority fingerprint.
 - [x] Make these tests required in the private trusted-main release gate.
   `.github/workflows/release-edge.yml` checks out the exact `main` SHA —
-  one checkout carrying `cells/` and the private corpus — and runs
+  one checkout carrying `celld/` and the private corpus — and runs
   `deno task test:private`; that task includes private conformance, strict
   private Clippy, the process-level mode matrix, and the deterministic
   simulator before any platform build can run. A manual `force_gate`

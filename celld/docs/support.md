@@ -36,4 +36,4 @@ prebuilt artifacts. Building from source on them is experimental.
 For bugs and operational questions, include `celld --version`, the target
 triple, object-store implementation, topology, and a redacted `celld diagnose`
 report in an email to [ry@deno.com](mailto:ry@deno.com). Security reports use
-the private process in [SECURITY.md](../SECURITY.md).
+the private process in the [security policy](security.md).

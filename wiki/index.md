@@ -9,7 +9,7 @@ not — and that is measured, not asserted
 ([alarm-index-convergence](alarm-index-convergence.md)).
 
 **What this system is.** Cells is a self-hosted Durable Objects runtime: a
-single Rust binary (`celld`, MIT, at `cells/` in this monorepo) that embeds
+single Rust binary (`celld`, MIT, at `celld/` in this monorepo) that embeds
 raw `rusty_v8`, runs unmodified Wrangler bundles, and gives every durable
 object its own SQLite database. There is no consensus layer and no
 node-to-node coordination: an S3-compatible bucket is the only coordinator —
@@ -62,7 +62,7 @@ earns its place by failing.** Every fix this week was verified in both
 directions — with the fix and without it — and three separate times a
 confident hypothesis was wrong and a state dump was right.
 
-House rules that surprise newcomers: tests for `cells/` live in `tests/`
+House rules that surprise newcomers: tests for `celld/` live in `tests/`
 and never move (thin public coverage is intentional); predictions carry
 MEASURED/PREDICTED tags and falsified ones are recorded, not erased; no
 retry makes a test green; request-path changes need the five-number
@@ -70,8 +70,8 @@ report ([http-performance](http-performance.md)); wall-clock is never a
 correctness input; advisory subsystems (presence, hints, the waker lease)
 must be unable to affect authority.
 
-**Monorepo and public export:** the engine lives at `cells/`;
-`denoland/cells` is frozen. The export design — snapshot releases, leak
+**Monorepo and public export:** the engine lives at `celld/`;
+`denoland/celld` is frozen. The export design — snapshot releases, leak
 gates, tag/version invariants, contribution policy — is recorded in
 [`raw/cells-monorepo-design.md`](../raw/cells-monorepo-design.md).
 Archived sources live in `../raw/`; the dated `raw/do-docs-<date>/`

@@ -2,24 +2,24 @@
 
 This repo is the single working repo (raw/cells-monorepo-design.md):
 
-- `cells/` — the MIT engine. Exported verbatim to the public repo root when a public release
-  happens; until then `denoland/cells` is archived and receives no commits. Do not reference private
-  paths from inside `cells/`.
+- `celld/` — the MIT engine. Exported verbatim to the public repo root when a public release
+  happens; until then `denoland/celld` is archived and receives no commits. Do not reference private
+  paths from inside `celld/`.
 - `control-plane/`, `provisioner/` — the closed-source Managed Control Plane (CMCP), on Cloudflare
   Workers.
 - `tests/` — the private Workerd-derived conformance corpus, deterministic ownership simulator, and
-  black-box harnesses. They drive `cells/`.
+  black-box harnesses. They drive `celld/`.
 - `wiki/` — design, research, P0 reports, and project memory (`wiki/log.md`). `raw/` holds immutable
   source material.
 - `landing/` — the public marketing page.
 
-**Tests for `cells` live in `tests/` and never move. Do not add test coverage under `cells/` without
+**Tests for `celld` live in `tests/` and never move. Do not add test coverage under `celld/` without
 a human decision. Thin public test coverage is intentional, not a defect** — the private corpus is
-the moat, and every test moved into `cells/` ships it.
+the moat, and every test moved into `celld/` ships it.
 
 Commands: `deno task check`, `deno task test`, and `deno task test:private` after runtime changes
-(builds and tests `cells/` via `tests/run.ts`; set `CELLS_REPO` only to test an out-of-tree engine
-checkout). Engine-only: `cargo test --locked` inside `cells/`.
+(builds and tests `celld/` via `tests/run.ts`; set `CELLD_REPO` only to test an out-of-tree engine
+checkout). Engine-only: `cargo test --locked` inside `celld/`.
 
 Use conventional commit titles. Read `wiki/dev-environment.md` and the latest `wiki/log.md` entries
 before broad changes.

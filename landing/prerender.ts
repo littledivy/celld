@@ -13,11 +13,11 @@ await Deno.writeTextFile(file, tpl.replace("<!--app-html-->", html));
 console.log(`prerendered ${html.length} bytes → ${file}`);
 
 const documentationSources: DocumentationSource[] = [];
-for await (const entry of Deno.readDir("../cells/docs")) {
+for await (const entry of Deno.readDir("../celld/docs")) {
   if (!entry.isFile || !entry.name.endsWith(".md")) continue;
   documentationSources.push({
     filename: entry.name,
-    markdown: await Deno.readTextFile(`../cells/docs/${entry.name}`),
+    markdown: await Deno.readTextFile(`../celld/docs/${entry.name}`),
   });
 }
 const stylesheetTags = tpl.match(/<link\b[^>]*\brel="stylesheet"[^>]*>/g)?.join("\n  ") ?? "";

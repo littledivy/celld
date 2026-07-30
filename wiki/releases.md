@@ -3,13 +3,13 @@
 **Summary.** Users install a prebuilt `celld` plus its pinned Litestream
 sidecar; the installer never asks them to compile Rust, V8, or Go. This
 private `celld.dev` monorepo is the release authority: releases build from
-its `cells/` subdirectory in a single checkout, so release SHAs are
+its `celld/` subdirectory in a single checkout, so release SHAs are
 celld.dev `main` commits (opaque — nothing leaks through the channel
 file). The gate tests an exact commit with the hidden Workerd-derived
 corpus and deterministic simulator, builds four native runtime pairs, attaches
 the public support/security/license documents, and publishes them to R2. GitHub Releases are not
 required. The public-repo export creates one synthetic root commit per release
-in `denoland/cells`, with leak gates and human-approved force pushes; see
+in `denoland/celld`, with leak gates and human-approved force pushes; see
 `raw/cells-monorepo-design.md`.
 
 ## Contract
@@ -23,15 +23,15 @@ in `denoland/cells`, with leak gates and human-approved force pushes; see
   commit SHA plus a newline and are updated last.
 - Stable promotion reuses the already-tested bytes. It never rebuilds.
 - The release commit pins the exact Litestream version and source SHA in
-  `cells/release/litestream.env`; the release identifier
+  `celld/release/litestream.env`; the release identifier
   therefore determines both executables.
-- The `cells/` tree remains independently buildable and testable; releases
+- The `celld/` tree remains independently buildable and testable; releases
   add a private compatibility gate rather than a private runtime
   dependency.
 
 History: until 2026-07-25 the gate tested a separate public
-`denoland/cells` checkout beside this repo. The monorepo import moved that
-tree to `cells/`; public history is now generated from the committed subtree.
+`denoland/celld` checkout beside this repo. The monorepo import moved that
+tree to `celld/`; public history is now generated from the committed subtree.
 
 ## R2 layout
 
@@ -49,7 +49,7 @@ public/releases/<commit>/litestream-x86_64-unknown-linux-gnu.gz
 public/releases/<commit>/LICENSE
 public/releases/<commit>/LITESTREAM_LICENSE
 public/releases/<commit>/third-party-notices.md
-public/releases/<commit>/SECURITY.md
+public/releases/<commit>/security.md
 public/releases/<commit>/support.md
 public/releases/<commit>/limitations.md
 public/releases/<commit>/SHA256SUMS
@@ -77,9 +77,9 @@ also be dispatched manually. It:
 
 1. resolves the exact current `main` SHA of this repository;
 2. stops immediately if `edge` already names that SHA;
-3. checks out that one commit — the `cells/` runtime and the private
+3. checks out that one commit — the `celld/` runtime and the private
    corpus arrive together;
-4. runs `deno task check`, `deno task test`, the `cells/` Rust workspace
+4. runs `deno task check`, `deno task test`, the `celld/` Rust workspace
    tests, the private conformance corpus, strict private Clippy, and the
    deterministic simulator;
 5. builds `celld` and the pinned Litestream on each native Linux

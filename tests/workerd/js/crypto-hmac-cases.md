@@ -5,7 +5,7 @@ Upstream `crypto_hmac-test.js` at commit
 [`web_platform.rs`](web_platform.rs) with no extra bindings.
 
 The module under test is `node:crypto` in
-`cells/src/js/node_crypto.js`: Workerd's `crypto_hash.ts` Hmac
+`celld/src/js/node_crypto.js`: Workerd's `crypto_hash.ts` Hmac
 with the C++ `HmacHandle` mapped onto the `$$hmacSign` host op (key material
 buffered, one HMAC at digest time). Keys may be strings, buffers,
 `KeyObject`s (`createSecretKey`), or WebCrypto `CryptoKey`s.

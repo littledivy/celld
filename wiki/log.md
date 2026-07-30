@@ -5745,3 +5745,17 @@
   `deno task test:private` passed (260 conformance cases, real Wrangler assets,
   full runtime matrix, native deploy, 300,000 simulator schedules with zero
   violations, and all mutation teeth).
+- 2026-07-30 (The daemon tree and public repository are named celld) Renamed
+  the monorepo's independently exported engine directory from `cells/` to
+  `celld/` and changed the out-of-tree private-test override from
+  `CELLS_REPO` to `CELLD_REPO`. CI, release packaging, the landing docs build,
+  private test orchestration, current wiki references, and public links now
+  target `celld/` and `github.com/denoland/celld`. The Cells product name,
+  `CELLS_*` runtime variables, and `cells/<cell>/...` bucket protocol remain
+  unchanged. Moved the public security policy into
+  `celld/docs/security.md`; both the static docs navigation and release
+  payload now use lowercase `security.md`. Evidence: landing build,
+  `deno task check`, `deno task test`, Cargo test and strict Clippy, and
+  `deno task test:private` passed (260 conformance cases, full runtime matrix,
+  native deploy, 300,000 simulator schedules with zero violations, and all
+  mutation teeth).

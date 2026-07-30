@@ -11,7 +11,7 @@
 > status or silently approve a standalone deploy command.
 >
 > 2026-07-28: the punt is **reopened and option D is built**. `celld deploy`
-> (`cells/src/deploy.rs`) bundles with an esbuild subprocess and writes the
+> (`celld/src/deploy.rs`) bundles with an esbuild subprocess and writes the
 > four objects; `tests/cmcp/native_deploy.ts` proves a real project through
 > real esbuild to a real celld serving the result. Both reasons option C was
 > rejected (Node dependency, coupling to wrangler's private API) are gone.
@@ -20,21 +20,21 @@
 
 ## The question
 
-`cells/` is MIT and claimed to be "complete on its own"
+`celld/` is MIT and claimed to be "complete on its own"
 ([product-shape](../product-shape.md)). If you self-host it with no
 managed control plane, how do you deploy code?
 
 ## What exists today (verified in the code)
 
 **The engine only ever loads code from the bucket.** `load_deploy()`
-(`cells/src/main.rs:1421-1439`) does three reads:
+(`celld/src/main.rs:1421-1439`) does three reads:
 
 1. `deploy/current.json` → `DeployPointer`
 2. `<prefix>/manifest.json` → `Manifest`
 3. `<prefix>/<main_module>`, plus every other module listed
 
 No control plane is on that path. The contract is defined in MIT Rust in
-`cells/src/protocol.rs`, whose header says it outright:
+`celld/src/protocol.rs`, whose header says it outright:
 *"These objects are the interface; nothing else is exchanged."*
 
 So **a deploy is four object writes**: the modules under
@@ -51,7 +51,7 @@ Three facts that shape everything below:
 - **`DeployPointer.rollout.percent` is dead.** Nothing in celld reads it,
   and `control-plane/wrangler.ts:200` hardcodes it to 100. Canary by cell
   population is unbuilt on both sides.
-- **Nothing in `cells/` can receive a `wrangler deploy`.** The only two
+- **Nothing in `celld/` can receive a `wrangler deploy`.** The only two
   implementations are the closed `control-plane/wrangler.ts` and the unwired
   research prototype at `tests/p0/p0h`, which still has the P0H bug of
   hashing the raw upload rather than module contents.

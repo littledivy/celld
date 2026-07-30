@@ -23,7 +23,7 @@ for document in \
   LICENSE \
   LITESTREAM_LICENSE \
   third-party-notices.md \
-  SECURITY.md \
+  security.md \
   support.md \
   limitations.md; do
   printf '%s\n' "$document" > "$artifact_root/$document"

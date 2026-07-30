@@ -6,7 +6,7 @@
 and an S3-compatible bucket.**
 
 > **Status: active prototype, not yet publicly released.** The engine lives
-> at `cells/` in this monorepo (MIT; `denoland/cells` is frozen — export
+> at `celld/` in this monorepo (MIT; `denoland/celld` is frozen — export
 > design in `raw/cells-monorepo-design.md`). It executes real Wrangler
 > bundles and implements a substantial Durable Objects surface; remaining
 > gates are tracked in [`PLAN.md`](PLAN.md) and
@@ -68,7 +68,7 @@ with state in a bucket you own and can read with your own tools.
 | [`../raw/`](../raw/) | immutable archived source documents |
 | [`../tests/p0/`](../tests/p0/) | executable Stage 0 harnesses |
 | [`../tests/workerd/`](../tests/workerd/) | attributed ports of upstream Durable Objects tests |
-| [`../cells/`](../cells/) | the MIT engine (exported verbatim on public release) |
+| [`../celld/`](../celld/) | the MIT engine (exported verbatim on public release) |
 
 ## How this is being built
 

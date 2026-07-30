@@ -34,7 +34,7 @@ export function renderDocumentation(
   });
 
   if (!pages.some((page) => page.filename === "README.md")) {
-    throw new Error("cells/docs/README.md is required");
+    throw new Error("celld/docs/README.md is required");
   }
 
   return pages.map((page) => {
@@ -85,7 +85,7 @@ function pageTemplate(
     return `<a href="${href}"${current}>${escapeHtml(candidate.title)}</a>`;
   }).join("");
   const sourceHref =
-    `https://github.com/denoland/cells/blob/main/docs/${encodeURIComponent(page.filename)}`;
+    `https://github.com/denoland/celld/blob/main/docs/${encodeURIComponent(page.filename)}`;
 
   return `<!doctype html>
 <html lang="en" data-theme="light">
@@ -103,7 +103,7 @@ function pageTemplate(
     <div class="wrap docs-header-inner">
       <a class="docs-brand mono" href="/"><span class="mark docs-mark"></span>cells</a>
       <nav aria-label="Documentation links">
-        <a href="https://github.com/denoland/cells">source</a>
+        <a href="https://github.com/denoland/celld">source</a>
         <a href="/">celld.dev</a>
       </nav>
     </div>
@@ -116,7 +116,7 @@ function pageTemplate(
   </main>
   <footer class="docs-footer">
     <div class="wrap">Cells is MIT licensed. Documentation is generated from
-      <code>cells/docs/</code>.</div>
+      <code>celld/docs/</code>.</div>
   </footer>
 </body>
 </html>
@@ -152,7 +152,7 @@ function documentationHref(href: string): string {
   const normalized = path.replace(/^\.\//, "");
   if (normalized === "README.md") return `/docs${suffix}`;
   if (normalized.startsWith("../")) {
-    return `https://github.com/denoland/cells/blob/main/${
+    return `https://github.com/denoland/celld/blob/main/${
       normalized.slice(3)
     }${suffix}`;
   }

@@ -109,7 +109,7 @@ does not change. This is headroom work, not a re-pricing.
 
 ## If someone picks this up
 
-1. Measure the harness (`p0i prelude` against `cells/src/js/harness.js`, ops
+1. Measure the harness (`p0i prelude` against `celld/src/js/harness.js`, ops
    stubbed). It is an hour and it removes a third of the guesswork.
 2. Only then decide between deferring harness JS and attacking litestream.
 3. Re-run `tests/p0/perf/density.sh` against a **real** bundle, not the trivial

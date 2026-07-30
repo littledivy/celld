@@ -1,6 +1,6 @@
 const runtimeRoot = decodeURIComponent(new URL(".", import.meta.url).pathname).replace(/\/$/, "");
-const cellsRepo = Deno.env.get("CELLS_REPO") ??
-  decodeURIComponent(new URL("../cells/", import.meta.url).pathname).replace(/\/$/, "");
+const celldRepo = Deno.env.get("CELLD_REPO") ??
+  decodeURIComponent(new URL("../celld/", import.meta.url).pathname).replace(/\/$/, "");
 
 const privateTestEnv = {
   ...Deno.env.toObject(),
@@ -32,7 +32,7 @@ async function conformance() {
   await run(
     "cargo",
     ["test", "-p", "celld", "--features", "conformance-tests", "--locked"],
-    { cwd: cellsRepo, env: privateTestEnv },
+    { cwd: celldRepo, env: privateTestEnv },
   );
   await run(
     "cargo",
@@ -49,10 +49,10 @@ async function conformance() {
       "-D",
       "warnings",
     ],
-    { cwd: cellsRepo, env: privateTestEnv },
+    { cwd: celldRepo, env: privateTestEnv },
   );
   await run("cargo", ["build", "-p", "celld", "--locked"], {
-    cwd: cellsRepo,
+    cwd: celldRepo,
     env: privateTestEnv,
   });
   const fakeLitestreamManifest = `${runtimeRoot}/cmcp/fake_litestream/Cargo.toml`;
@@ -77,10 +77,10 @@ async function conformance() {
       "run",
       "-A",
       `${runtimeRoot}/cmcp/assets_runtime.ts`,
-      `${cellsRepo}/target/debug/celld`,
+      `${celldRepo}/target/debug/celld`,
     ],
     {
-      cwd: cellsRepo,
+      cwd: celldRepo,
       env: {
         ...privateTestEnv,
         CELLS_TEST_LITESTREAM_BIN:
@@ -94,10 +94,10 @@ async function conformance() {
       "run",
       "-A",
       `${runtimeRoot}/cmcp/runtime_modes.ts`,
-      `${cellsRepo}/target/debug/celld`,
+      `${celldRepo}/target/debug/celld`,
     ],
     {
-      cwd: cellsRepo,
+      cwd: celldRepo,
       env: {
         ...privateTestEnv,
         CELLS_TEST_LITESTREAM_BIN:
@@ -111,10 +111,10 @@ async function conformance() {
       "run",
       "-A",
       `${runtimeRoot}/cmcp/native_deploy.ts`,
-      `${cellsRepo}/target/debug/celld`,
+      `${celldRepo}/target/debug/celld`,
     ],
     {
-      cwd: cellsRepo,
+      cwd: celldRepo,
       env: {
         ...privateTestEnv,
         CELLS_TEST_LITESTREAM_BIN:
@@ -130,10 +130,10 @@ async function conformance() {
         "run",
         "-A",
         `${runtimeRoot}/cmcp/real_litestream.ts`,
-        `${cellsRepo}/target/debug/celld`,
+        `${celldRepo}/target/debug/celld`,
         realLitestream,
       ],
-      { cwd: cellsRepo, env: privateTestEnv },
+      { cwd: celldRepo, env: privateTestEnv },
     );
   } else if (Deno.env.get("CELLS_REQUIRE_REAL_LITESTREAM") === "1") {
     throw new Error("CELLS_REAL_LITESTREAM_BIN is required by this release gate");

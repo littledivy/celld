@@ -15,7 +15,7 @@ not require a control plane or join service.
 - [Environment variables](#environment-variables)
 - [Support matrix](support.md)
 - [v0.0.1 limitations](limitations.md)
-- [Security policy](../SECURITY.md)
+- [Security policy](security.md)
 - [Third-party notices](third-party-notices.md)
 
 ## Install
@@ -53,8 +53,8 @@ Install `esbuild` on `PATH`, then run `celld deploy` from a supported Wrangler
 project:
 
 ```sh
-git clone https://github.com/denoland/cells
-cd cells/examples/counter
+git clone https://github.com/denoland/celld
+cd celld/examples/counter
 celld deploy . \
   --bucket "$CELLS_BUCKET" \
   --endpoint "$S3_ENDPOINT" \

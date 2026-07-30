@@ -214,7 +214,7 @@ the released bytes, not the private falsification machinery.
 - **No retry logic anywhere.**
 - **No testing archived v1 or the throwaway p0 harness as part of the ordinary
   engine gate.** The public root is the single `celld` package; archived code
-  lives outside `cells/`, so `cargo test --locked` covers the daemon only.
+  lives outside `celld/`, so `cargo test --locked` covers the daemon only.
 
 ---
 

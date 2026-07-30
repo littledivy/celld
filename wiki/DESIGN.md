@@ -3,7 +3,7 @@
 2026-07-16; rewritten 2026-07-25 to fold that week's amendments into present
 truth. Grounded in `wiki/` (sourced facts); candidates and scoring in
 `designs/`. This is the recommendation — and it is now partly built. The
-engine (`celld`, MIT) lives at `cells/` in this monorepo, embeds raw
+engine (`celld`, MIT) lives at `celld/` in this monorepo, embeds raw
 `rusty_v8`, and runs real Wrangler bundles, Cloudflare Agents, and the full
 Dactyl Worker ([[runtime-choice]], [[running-real-workers]]). Hibernation
 with wake-on-alarm is shipped and on by default ([[alarms]]).
@@ -640,4 +640,3 @@ cheapest possible probe of the two real bets — that the coordination core is n
 small enough to hold in your head, and that agents can build it to a standard v1
 never reached. Everything after M0 is optional; M0 itself is two crates, one
 simulator, and a claim nobody else in the market can make.
-

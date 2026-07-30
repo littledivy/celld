@@ -53,7 +53,7 @@ for document in \
   LICENSE \
   LITESTREAM_LICENSE \
   third-party-notices.md \
-  SECURITY.md \
+  security.md \
   support.md \
   limitations.md; do
   printf '%s\n' "$document" > "$fixture_root/$release_id/$document"

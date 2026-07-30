@@ -11,7 +11,7 @@ Deno.test("public documentation renders from GitHub-browsable Markdown", () => {
 
 - [Install](#install)
 - [Support](support.md)
-- [Security](../SECURITY.md)
+- [Security](security.md)
 
 ## Install
 
@@ -35,7 +35,7 @@ celld --bucket s3://fleet
   assert.match(index, /href="\/docs\/support"/);
   assert.match(
     index,
-    /href="https:\/\/github\.com\/denoland\/cells\/blob\/main\/SECURITY\.md"/,
+    /href="\/docs\/security"/,
   );
   assert.match(index, /href="\/assets\/index\.css"/);
   assert.match(index, /aria-current="page"/);
@@ -43,7 +43,7 @@ celld --bucket s3://fleet
 
 Deno.test("checked-in docs provide a table of contents and standalone multinode path", async () => {
   const docs = await Deno.readTextFile(
-    new URL("../cells/docs/README.md", import.meta.url),
+    new URL("../celld/docs/README.md", import.meta.url),
   );
   assert.match(docs, /^## Contents$/m);
   assert.match(docs, /\[Add nodes\]\(#add-nodes\)/);

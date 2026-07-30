@@ -96,7 +96,7 @@ case "$action" in
       LICENSE \
       LITESTREAM_LICENSE \
       third-party-notices.md \
-      SECURITY.md \
+      security.md \
       support.md \
       limitations.md \
       SHA256SUMS \
@@ -132,7 +132,7 @@ case "$action" in
         LICENSE \
         LITESTREAM_LICENSE \
         third-party-notices.md \
-        SECURITY.md \
+        security.md \
         support.md \
         limitations.md; do
         if ! aws_r2 s3api head-object \
@@ -155,7 +155,7 @@ case "$action" in
         LICENSE \
         LITESTREAM_LICENSE \
         third-party-notices.md \
-        SECURITY.md \
+        security.md \
         support.md \
         limitations.md; do
         aws_r2 s3 cp "$artifact_directory/$document" \

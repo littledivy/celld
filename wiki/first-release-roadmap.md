@@ -413,7 +413,7 @@ This application becomes the common fixture for:
 - operation-attributed infrastructure cost.
 
 The workload, swarm, integrity checker, and collector live under `tests/`, not
-`cells/`. Load generators run on separate machines so their CPU, memory, and
+`celld/`. Load generators run on separate machines so their CPU, memory, and
 socket tables do not contaminate celld measurements. The public engine keeps
 intentionally thin test coverage.
 
@@ -594,9 +594,9 @@ The native distribution remains the primary path:
 - atomic install of the runtime pair and exact-SHA rollback;
 - a third-party license/notice audit covering the binary, pinned Litestream,
   V8/ICU, and installer payloads;
-- `SECURITY.md`, vulnerability contact, supported versions/platforms, and a
+- `docs/security.md`, vulnerability contact, supported versions/platforms, and a
   concise limitations page; and
-- a public `denoland/cells` snapshot and tag whose version matches the tested
+- a public `denoland/celld` snapshot and tag whose version matches the tested
   private release.
 
 GitHub Releases may mirror artifacts for discoverability later. R2 can remain
@@ -615,9 +615,9 @@ Runtime JavaScript lives under `src/js/`, while the Litestream pin lives under
 toolchain override, build script, or Clippy threshold override is present.
 `celld --version` reports the package version only. The immutable release
 manifest and checksums identify the exact tested commit and runtime pair.
-`cells/docs/README.md` is the GitHub-browsable documentation entry point and
+`celld/docs/README.md` is the GitHub-browsable documentation entry point and
 table of contents. The landing build renders every Markdown file in
-`cells/docs/` to a static page under `celld.dev/docs`; the control-plane Worker
+`celld/docs/` to a static page under `celld.dev/docs`; the control-plane Worker
 contains no second copy. `celld -h` links that documentation and enumerates the
 standalone runtime's supported and experimental environment variables.
 
@@ -627,7 +627,7 @@ Litestream together; a guarded uninstaller refuses unrelated entrypoints.
 Schema-3 release manifests and `SHA256SUMS` cover the licenses, lowercase
 documentation, and all eight binaries. The dependency audit is recorded in
 [[release-license-audit]]. This gate remains open until the final tested
-snapshot/tag is exported to `denoland/cells` and its stable bytes are
+snapshot/tag is exported to `denoland/celld` and its stable bytes are
 rehearsed.
 
 ## Gate 5: release rehearsal

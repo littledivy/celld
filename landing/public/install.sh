@@ -116,7 +116,7 @@ for document in \
   LICENSE \
   LITESTREAM_LICENSE \
   third-party-notices.md \
-  SECURITY.md \
+  security.md \
   support.md \
   limitations.md; do
   if awk -v name="$document" '$2 == name { found = 1 } END { exit !found }' "$checksums"

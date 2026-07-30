@@ -15,7 +15,7 @@ verbatim and run through [`web_platform.rs`](web_platform.rs):
   options), passing.
 
 Unblocked by implementing `node:async_hooks`
-(`cells/src/js/node_async_hooks.js`, replacing the old
+(`celld/src/js/node_async_hooks.js`, replacing the old
 eager `__asyncHooks` boot-script shim): `AsyncLocalStorage` and
 `AsyncResource` over V8 continuation-preserved embedder data — the same
 primitive Workerd's `jsg::AsyncContextFrame`

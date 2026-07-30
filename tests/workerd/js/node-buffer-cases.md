@@ -10,7 +10,7 @@ bindings (the upstream `.wd-test`s declare none; the compat flags they set —
 behavior Cells implements unconditionally).
 
 The module under test is `Buffer`/`__buffer` in
-`cells/src/js/node_buffer.js`: the pre-existing
+`celld/src/js/node_buffer.js`: the pre-existing
 Uint8Array-backed class, upgraded to Node's semantics and moved out of the
 eager boot script behind the lazy seam — a `LAZY_GLOBALS` entry (first
 read of `Buffer`) and the `LAZY_MODULES` source for `node:buffer` share

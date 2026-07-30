@@ -239,7 +239,7 @@ self-update path in the binary yet.
 ## Publishing a new version
 
 Pushing a runtime change to this repository's `main` — the runtime lives
-in the `cells/` subdirectory — is the source event. The private release
+in the `celld/` subdirectory — is the source event. The private release
 gate polls every fifteen minutes, or it can be started immediately:
 
 ```sh

@@ -6,7 +6,7 @@ Upstream `streams-nodejs-test.js` at commit
 `.wd-test` declares none beyond `nodejs_compat`).
 
 The module under test is `node:stream` in
-`cells/src/js/node_stream.js`: the readable-stream@4.2.0
+`celld/src/js/node_stream.js`: the readable-stream@4.2.0
 esbuild bundle Deno ships as `ext/node/polyfills/_stream.mjs` (MIT), which
 is the same Node Readable/Writable/Duplex/Transform/PassThrough port
 Workerd carries as `src/node/internal/streams_*.js`. The bundle is vendored

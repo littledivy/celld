@@ -22,7 +22,7 @@ Deno.test("release manifests cover every supported platform with verified hashes
       "LICENSE",
       "LITESTREAM_LICENSE",
       "third-party-notices.md",
-      "SECURITY.md",
+      "security.md",
       "support.md",
       "limitations.md",
     ];

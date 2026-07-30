@@ -5,7 +5,7 @@ Upstream `crypto_random-test.js` at commit
 [`web_platform.rs`](web_platform.rs) with no extra bindings.
 
 The module under test is `node:crypto` in
-`cells/src/js/node_crypto.js`: Workerd's `crypto_random.ts`
+`celld/src/js/node_crypto.js`: Workerd's `crypto_random.ts`
 (randomBytes/randomFill/randomInt/randomUUID over the `$$randomValues` host
 op, so no WebCrypto 65,536-byte quota), with the C++
 `randomPrime`/`checkPrimeSync` backend replaced by pure-JS BigInt

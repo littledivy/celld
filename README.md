@@ -1,6 +1,6 @@
 # Cells Managed Control Plane (CMCP)
 
-The Managed Control Plane for [Cells](https://github.com/denoland/cells), running on Cloudflare.
+The Managed Control Plane for [Cells](https://github.com/denoland/celld), running on Cloudflare.
 Cells compute and customer traffic remain on the user's machines; this service handles enrollment,
 managed storage setup, deployments, and fleet operations. This repository is separate from the MIT
 engine because CMCP is the closed-source convenience layer; `celld` remains complete without it.
@@ -25,7 +25,7 @@ Current foundation:
 ## Private runtime verification
 
 `tests/` contains the Workerd-derived compatibility corpus, deterministic simulator, and
-falsification harnesses. They drive the engine at `cells/` — the MIT runtime lives in this monorepo
+falsification harnesses. They drive the engine at `celld/` — the MIT runtime lives in this monorepo
 (`raw/cells-monorepo-design.md`) and is exported to a public repo per release; tests never ship with
 it. The rationale, coverage index, and results live in `wiki/`.
 

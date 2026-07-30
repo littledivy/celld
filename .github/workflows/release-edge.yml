@@ -57,7 +57,7 @@ jobs:
             echo "requested SHA must be the current main ($main_sha)" >&2
             exit 1
           fi
-          source cells/release/litestream.env
+          source celld/release/litestream.env
           if [[ ! "$LITESTREAM_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
              [[ ! "$LITESTREAM_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "invalid public Litestream release pin" >&2
@@ -118,7 +118,7 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-          key: private-gate-${{ runner.os }}-${{ hashFiles('cells/Cargo.lock', 'tests/**/Cargo.lock') }}
+          key: private-gate-${{ runner.os }}-${{ hashFiles('celld/Cargo.lock', 'tests/**/Cargo.lock') }}
           restore-keys: private-gate-${{ runner.os }}-
 
       - name: Build pinned Litestream
@@ -139,7 +139,7 @@ jobs:
         run: |
           deno task check
           deno task test
-          cargo test --locked --manifest-path cells/Cargo.toml
+          cargo test --locked --manifest-path celld/Cargo.toml
           deno task test:private
 
       # 100k seeds. The push tier runs 1k; the long tail of adversarial
@@ -170,8 +170,8 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$RUNNER_TEMP:$PATH"
-          cargo build -p celld --locked --manifest-path cells/Cargo.toml
-          bash tests/p0/alarm/wake-e2e.sh cells/target/debug/celld
+          cargo build -p celld --locked --manifest-path celld/Cargo.toml
+          bash tests/p0/alarm/wake-e2e.sh celld/target/debug/celld
 
   build:
     name: Build ${{ matrix.target }}
@@ -227,11 +227,11 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-          key: release-${{ matrix.target }}-${{ hashFiles('cells/Cargo.lock') }}
+          key: release-${{ matrix.target }}-${{ hashFiles('celld/Cargo.lock') }}
           restore-keys: release-${{ matrix.target }}-
 
       - name: Build and validate celld
-        working-directory: cells
+        working-directory: celld
         run: |
           set -euo pipefail
           cargo build -p celld --release --locked --target "${{ matrix.target }}"
@@ -260,7 +260,7 @@ jobs:
       - name: Package deterministic runtime pair
         run: |
           scripts/package-release.sh \
-            "cells/target/${{ matrix.target }}/release/celld" \
+            "celld/target/${{ matrix.target }}/release/celld" \
             "${{ matrix.target }}" \
             release-out
           scripts/package-release.sh \
@@ -313,11 +313,11 @@ jobs:
 
       - name: Finalize checksums and manifest
         run: |
-          cp cells/LICENSE release-out/LICENSE
-          cp cells/docs/third-party-notices.md release-out/third-party-notices.md
-          cp cells/SECURITY.md release-out/SECURITY.md
-          cp cells/docs/support.md release-out/support.md
-          cp cells/docs/limitations.md release-out/limitations.md
+          cp celld/LICENSE release-out/LICENSE
+          cp celld/docs/third-party-notices.md release-out/third-party-notices.md
+          cp celld/docs/security.md release-out/security.md
+          cp celld/docs/support.md release-out/support.md
+          cp celld/docs/limitations.md release-out/limitations.md
           cp litestream-license/LICENSE release-out/LITESTREAM_LICENSE
           deno run --allow-read --allow-write \
             scripts/release_manifest.ts release-out "${{ needs.prepare.outputs.sha }}"

@@ -5,7 +5,7 @@ Upstream `crypto_hkdf-test.js` at commit
 [`web_platform.rs`](web_platform.rs) with no extra bindings.
 
 The module under test is `node:crypto` in
-`cells/src/js/node_crypto.js`: Workerd's `crypto_hkdf.ts`
+`celld/src/js/node_crypto.js`: Workerd's `crypto_hkdf.ts`
 validation over a new `$$hkdf` host op — a manual RFC 5869 extract+expand in
 `js.rs` built from the `hmac` crate. Results are `ArrayBuffer`s (the suite
 asserts `instanceof ArrayBuffer`); the 1024-byte info cap and 255×hashLen

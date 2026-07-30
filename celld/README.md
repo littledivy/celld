@@ -149,6 +149,6 @@ it, use only parts of it, or attribute it differently.
 [MIT](LICENSE)
 
 See the [support matrix](docs/support.md), [v0.0.1 limitations](docs/limitations.md),
-[security policy](SECURITY.md), and
+[security policy](docs/security.md), and
 [third-party notices](docs/third-party-notices.md) before operating a public
 fleet.

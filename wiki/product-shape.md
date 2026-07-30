@@ -49,7 +49,7 @@ unaffected; only the sandboxing tier evaporates.
 
 > **Implementation note.** CMCP is closed source and lives in this repo
 > (celld.dev — since the 2026-07-25 monorepo merge also home of the MIT
-> engine at `cells/`; denoland/cells is frozen). It runs on Cloudflare
+> engine at `celld/`; denoland/celld is frozen). It runs on Cloudflare
 > Workers + D1, uses Google OAuth, and serves `console.celld.dev`. The
 > existing Rust `crates/control-plane` component is the open,
 > Wrangler-compatible local deploy shim.
@@ -164,7 +164,7 @@ resident cells rather than any capability of ours.
 ry decided 2026-07-23: **keep the control plane closed source, and document
 how to deploy and operate by hand instead.** Two layers, drawn deliberately:
 
-- **The engine (`cells/`) is open, MIT, and complete on its own** — serving,
+- **The engine (`celld/`) is open, MIT, and complete on its own** — serving,
   ownership, fencing, hibernation, and alarms including wake-from-hibernation
   and the per-fleet waker ([[alarms]]). State is LTX + SQLite in the
   customer's bucket. A DO user can run a full production fleet with the

@@ -102,7 +102,7 @@ manifest, main module, and every additional module into memory. Managed apply
 downloads each module from CMCP, verifies its SHA-256, writes it to the fleet
 bucket, writes the manifest, and writes the pointer last.
 
-The `Manifest` in `cells/src/protocol.rs` has no asset set. Its
+The `Manifest` in `celld/src/protocol.rs` has no asset set. Its
 `main_module` is required, so it also cannot represent Wrangler's asset-only
 deployment.
 
@@ -278,7 +278,7 @@ does not match the key is corruption and fails closed.
 
 ## Public protocol changes
 
-The durable schema belongs in `cells/src/protocol.rs`, not closed CMCP code.
+The durable schema belongs in `celld/src/protocol.rs`, not closed CMCP code.
 The precise Rust types can be settled during implementation, but the wire
 shape should express:
 
@@ -352,7 +352,7 @@ retaining metadata; otherwise unchanged input gets a new version whenever its
 completion token changes.
 
 Shared version vectors belong in the private `tests/` corpus. Tests do not move
-under `cells/`.
+under `celld/`.
 
 ## Managed / CMCP path
 
