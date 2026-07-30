@@ -86,6 +86,7 @@ Deno.test("release chatroom commits, replays, deduplicates, and verifies its led
   assert.deepEqual(await verify.json(), {
     count: 2,
     final_sequence: 2,
+    retained_heap_bytes: 102_400,
     rolling_checksum: rollingChecksum(
       "7f0d8564aa7b663b",
       2,
