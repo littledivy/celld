@@ -427,3 +427,22 @@ These are lab observations, not yet the website cost denominator.
   together. This exploratory run predates the explicit 100 KiB retained-heap
   fixture, so it proves the replication fix and pooled attach boundary but is
   not evidence for the final heap-inclusive capacity claim.
+- On the two-node dedicated Vultr fleet, raising the stateless ingress pool to
+  64 Worker isolates per node cleared the connection-throughput boundary and
+  exposed periodic SQLite write locks instead. “Worker” in this measurement
+  is one stateless JavaScript ingress isolate, not a process, VM, or cell.
+  Structured workload errors localized 26 failures in one repetition and 24
+  in the next to the message-insert phase. Suppressing a Linux Litestream
+  journal flood did not remove them. Their narrow cohorts aligned with
+  Litestream's default one-minute checkpoint timer across databases activated
+  together.
+- Candidate `c44b5b08812811dec916ae8f455f76ca1e65d2e8` disables the time-based
+  checkpoint and retains the 1,000-page size checkpoint. The exact generated
+  configuration is covered deterministically and was verified inside both
+  live containers. Two independent fresh-state 2,000-room/4,000-client runs
+  passed: all 2,000 ledgers and 93,155 durable messages verified in each,
+  with zero workload errors or process failures. Connection p50/p95/p99/max
+  was 537/1,302/3,432/4,544 ms and 561/1,673/2,664/4,612 ms. Checksums:
+  `bbbbc1739613c70d`, `676f9db2e810aa99`; bound snapshots:
+  `20260730T204703Z-worker64-checkpoint-policy-green`,
+  `20260730T205509Z-worker64-checkpoint-policy-repeat-green`.

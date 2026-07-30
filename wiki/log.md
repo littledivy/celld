@@ -6568,3 +6568,42 @@
   Worker execution. The next bounded experiment increases that I/O
   concurrency only after capturing the queue distribution; it does not
   reinterpret the no-fence run as green.
+- 2026-07-30 (Sixty-four stateless isolates exposed checkpoint cohorts)
+  Raising the per-node stateless Worker pool to 64 let the two dedicated
+  Vultr nodes complete the 2,000-room connection ramp and verify every durable
+  ledger. Here “Worker” means one stateless JavaScript ingress isolate, not a
+  process, VM, or cell; there were 64 per node and 128 across the fleet. The
+  first run was nearly green, but structured workload errors in the next exact
+  repetition localized every server failure to the SQLite insert phase:
+  26 `database is locked` errors clustered around 262–265 seconds. The
+  diagnostic contract now records a bounded error name, detail, and operation
+  phase, with deterministic coverage for insert and stale peer-send failures.
+
+  Linux Litestream output was also flooding journald with per-object sync
+  messages. Piping and draining that output at debug level removed the flood,
+  but the next identical workload still produced 24 insert lock errors,
+  primarily at 128–131 seconds, plus one transient peer timeout. This retained
+  the log-containment fix while falsifying log backpressure as the lock cause.
+  The red snapshots are `20260730T201936Z-worker64-sql-lock-red` and
+  `20260730T203414Z-worker64-checkpoint-cohort-red`.
+- 2026-07-30 (Removing time checkpoint cohorts made the 2,000-cell step
+  repeatably green) Litestream v0.5.15 starts a passive checkpoint every
+  minute for every watched database. A checkpoint opens a write transaction
+  through `_litestream_lock` and can retain it while sealing/copying WAL;
+  thousands of databases activated in cohorts therefore attempted this work
+  in the same few seconds. Candidate
+  `c44b5b08812811dec916ae8f455f76ca1e65d2e8` disables only the time trigger
+  (`checkpoint-interval: 0s`) and explicitly retains the 1,000-page size
+  trigger. The runtime regression captures the exact generated config, and
+  the live configs on both nodes were checked before load.
+
+  Two independent fresh-state repetitions then passed. Both verified all
+  2,000 ledgers and the same 93,155 durable messages with no workload error,
+  process failure, or restart. They opened 4,748 and 4,747 connections;
+  p50/p95/p99/max was 537/1,302/3,432/4,544 ms and
+  561/1,673/2,664/4,612 ms. Checksums were `bbbbc1739613c70d` and
+  `676f9db2e810aa99`; bound snapshots:
+  `20260730T204703Z-worker64-checkpoint-policy-green` and
+  `20260730T205509Z-worker64-checkpoint-policy-repeat-green`. This clears the
+  two-node 2,000-cell boundary. The next step is four representative nodes
+  and 4,000 fresh cells at the same 1,000-cell-per-node density.
