@@ -38,6 +38,7 @@ function installationStorageConfig(
 interface RecordedRequest {
   method: string;
   pathname: string;
+  search?: string;
 }
 
 function localServer(
@@ -1330,7 +1331,11 @@ function managedBucket(
   const accessKeys = new Set<string>();
   const server = localServer(async (request) => {
     const url = new URL(request.url);
-    requests.push({ method: request.method, pathname: url.pathname });
+    requests.push({
+      method: request.method,
+      pathname: url.pathname,
+      search: url.search,
+    });
     const accessKey = /Credential=([^/,\s]+)/.exec(
       request.headers.get("Authorization") ?? "",
     )?.[1];
@@ -4061,6 +4066,44 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     const activated = await waitForJson(portA);
     const scope = await (await fetch(`http://127.0.0.1:${portA}/scope`)).text();
     assert.deepEqual(activated, { ok: true, body: objectBody });
+
+    const freshName = "fresh-operation-budget";
+    const freshScope = await (
+      await fetch(`http://127.0.0.1:${portA}/scope?cell=${freshName}`)
+    ).text();
+    const freshStart = bucket.requests.length;
+    assert.deepEqual(
+      await waitForJson(portA, `/?cell=${freshName}`),
+      { ok: true, body: objectBody },
+    );
+    const freshRequests = bucket.requests.slice(freshStart);
+    const freshOwnershipPath = `/managed-test/cells/${freshScope}/own.json`;
+    assert.equal(
+      freshRequests.filter((request) =>
+        request.method === "GET" &&
+        decodeURIComponent(request.pathname) === freshOwnershipPath
+      ).length,
+      1,
+      "fresh activation must not reread a missing ownership record",
+    );
+    assert.equal(
+      freshRequests.filter((request) =>
+        request.method === "PUT" &&
+        decodeURIComponent(request.pathname) === freshOwnershipPath
+      ).length,
+      1,
+      "fresh activation must conditionally create ownership exactly once",
+    );
+    assert.equal(
+      freshRequests.filter((request) =>
+        request.method === "GET" &&
+        request.pathname === "/managed-test/" &&
+        new URLSearchParams(request.search).get("prefix") ===
+          `cells/${freshScope}/ltx/`
+      ).length,
+      0,
+      "proven epoch-one activation must not scan for an impossible prior replica",
+    );
 
     const ownershipKey = `cells/${scope}/own.json`;
     const ownershipBefore = bucket.readText(ownershipKey);

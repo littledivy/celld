@@ -74,6 +74,9 @@ pub struct ActivationOptions<'a> {
     pub bucket: &'a str,
     pub cell: &'a str,
     pub epoch: u64,
+    /// The epoch-one ownership record was created conditionally by this
+    /// activation. No earlier replica can exist for this cell.
+    pub fresh: bool,
     pub endpoint: Option<&'a str>,
     pub region: &'a str,
     pub credentials: Option<&'a StorageCredentials>,
@@ -402,13 +405,18 @@ dbs:
             bucket,
             cell,
             epoch,
+            fresh,
             endpoint,
             region,
             credentials,
         } = options;
         let dst = self.db_path(cell, epoch);
         let tmp = dst.with_extension("restoring");
-        let remote = highest_nonempty_epoch(client, bucket, cell).await?;
+        let remote = if fresh {
+            None
+        } else {
+            highest_nonempty_epoch(client, bucket, cell).await?
+        };
         let local = self.local_recovery(cell, epoch);
         let litestream = litestream.to_owned();
         let bucket = bucket.to_owned();

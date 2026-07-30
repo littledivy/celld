@@ -1045,11 +1045,31 @@ async fn resolve_owner_cached(
     cx: &Ctx,
     scope: &str,
 ) -> anyhow::Result<Option<ownership::ResolvedOwner>> {
+    Ok(match resolve_owner_cached_lookup(cx, scope).await? {
+        OwnerLookup::Live(owner) => Some(owner),
+        OwnerLookup::Missing | OwnerLookup::Unavailable => None,
+    })
+}
+
+enum OwnerLookup {
+    Live(ownership::ResolvedOwner),
+    /// The authoritative ownership GET returned 404. A conditional epoch-one
+    /// create can use that observation without repeating the missing GET.
+    Missing,
+    /// An ownership record exists but does not currently resolve to a live
+    /// node. Acquisition must reread it for its ETag and fencing epoch.
+    Unavailable,
+}
+
+async fn resolve_owner_cached_lookup(
+    cx: &Ctx,
+    scope: &str,
+) -> anyhow::Result<OwnerLookup> {
     let cached = {
         let cache = cx.owner_cache.lock().unwrap();
         if let Some(owner) = cache.get(scope).cloned() {
             if owner.expires_ms > now_ms().max(0) as u64 {
-                return Ok(Some(owner));
+                return Ok(OwnerLookup::Live(owner));
             }
             Some(owner)
         } else {
@@ -1060,16 +1080,16 @@ async fn resolve_owner_cached(
         Some(owner) => (owner.node, owner.epoch),
         None => {
             let Some(owner) = ownership::read_owner(&cx.c, &cx.bucket, scope).await? else {
-                return Ok(None);
+                return Ok(OwnerLookup::Missing);
             };
             if owner.node.is_empty() {
-                return Ok(None);
+                return Ok(OwnerLookup::Unavailable);
             }
             (owner.node, owner.epoch)
         }
     };
     let Some(record) = resolve_node_cached(cx, &node).await? else {
-        return Ok(None);
+        return Ok(OwnerLookup::Unavailable);
     };
     let owner = ownership::ResolvedOwner {
         node: record.node,
@@ -1082,7 +1102,7 @@ async fn resolve_owner_cached(
         .lock()
         .unwrap()
         .insert(scope.into(), owner.clone());
-    Ok(Some(owner))
+    Ok(OwnerLookup::Live(owner))
 }
 
 async fn resolve_node_cached(
@@ -1151,6 +1171,7 @@ async fn finish_activation(
     cx: Arc<Ctx>,
     scope: String,
     epoch: u64,
+    fresh: bool,
     lease_permit: ownership::ActivationPermit,
     _activation_guard: tokio::sync::OwnedMutexGuard<()>,
 ) -> anyhow::Result<CellRoute> {
@@ -1162,6 +1183,7 @@ async fn finish_activation(
             bucket: &cx.bucket,
             cell: &scope,
             epoch,
+            fresh,
             endpoint: cx.endpoint.as_deref(),
             region: &cx.region,
             credentials: cx.storage_credentials.as_ref(),
@@ -1229,9 +1251,10 @@ async fn ensure_cell_with_admission(
     {
         return Ok(route);
     }
-    if let Some(owner) = resolve_owner_cached(cx, scope).await? {
+    let owner_lookup = resolve_owner_cached_lookup(cx, scope).await?;
+    if let OwnerLookup::Live(owner) = &owner_lookup {
         if owner.node != cx.node {
-            return remote_route(owner);
+            return remote_route(owner.clone());
         }
     }
     let local_resident_cells = cx.owned_cells.load(Ordering::Relaxed);
@@ -1263,10 +1286,14 @@ async fn ensure_cell_with_admission(
     // Ours (or unowned): every activation, including a same-node process
     // restart, atomically claims a fresh epoch before creating its db file.
     let lease_permit = cx.lease_manager.begin_activation().await?;
-    let epoch = match ownership::acquire_cell(
-        &cx.c, &cx.bucket, scope, &cx.node,
-    ).await? {
-        Some(e) => e,
+    let fresh = matches!(owner_lookup, OwnerLookup::Missing);
+    let acquired = if fresh {
+        ownership::create_cell(&cx.c, &cx.bucket, scope, &cx.node).await?
+    } else {
+        ownership::acquire_cell(&cx.c, &cx.bucket, scope, &cx.node).await?
+    };
+    let epoch = match acquired {
+        Some(epoch) => epoch,
         None => { // lost the create race; whoever won owns it (maybe us)
             cx.owner_cache.lock().unwrap().remove(scope);
             let owner = resolve_owner_cached(cx, scope)
@@ -1286,6 +1313,7 @@ async fn ensure_cell_with_admission(
         cx.clone(),
         scope.to_string(),
         epoch,
+        fresh,
         lease_permit,
         activation_guard,
     ));

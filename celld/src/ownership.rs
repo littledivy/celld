@@ -670,13 +670,45 @@ impl Drop for ActivationPermit {
     }
 }
 
-/// Acquire a cell for a NEW activation on `node`. Writes `own.json` once on
-/// first acquisition and advances its epoch on every subsequent activation,
-/// including process restarts that reuse the same node ID. Litestream must
-/// never open a new db file under an epoch prefix used by an earlier
-/// activation.
+/// Conditionally create the epoch-one ownership record after an authoritative
+/// lookup observed that it was absent.
 ///
-/// Returns the fresh epoch if acquired, or None if a live peer owns the cell.
+/// Returns epoch one if created or `None` if another node won the race.
+pub async fn create_cell(
+    c: &Client,
+    bucket: &str,
+    cell: &str,
+    node: &str,
+) -> anyhow::Result<Option<u64>> {
+    let own = Own {
+        node: node.into(),
+        epoch: 1,
+    };
+    match c
+        .put_object()
+        .bucket(bucket)
+        .key(format!("cells/{cell}/own.json"))
+        .if_none_match("*")
+        .body(ByteStream::from(serde_json::to_vec(&own)?))
+        .send()
+        .await
+    {
+        Ok(_) => {
+            crate::advisory_activity().record_acquisition(1, false);
+            Ok(Some(1))
+        }
+        Err(SdkError::ServiceError(error)) if error.raw().status().as_u16() == 412 => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Acquire a cell whose ownership record is known to exist.
+///
+/// Brand-new cells use `create_cell` after the routing lookup observed a
+/// missing record. Keeping that result avoids a second GET of the same missing
+/// key on the latency-critical first activation. Existing records always
+/// advance their fencing epoch before activation, including process restarts
+/// that reuse a node ID.
 pub async fn acquire_cell(
     c: &Client,
     bucket: &str,
@@ -685,33 +717,7 @@ pub async fn acquire_cell(
 ) -> anyhow::Result<Option<u64>> {
     let key = format!("cells/{cell}/own.json");
     match read::<Own>(c, bucket, &key).await? {
-        None => {
-            let own = Own {
-                node: node.into(),
-                epoch: 1,
-            };
-            match c
-                .put_object()
-                .bucket(bucket)
-                .key(&key)
-                .if_none_match("*")
-                .body(ByteStream::from(serde_json::to_vec(&own)?))
-                .send()
-                .await
-            {
-                Ok(_) => {
-                    crate::advisory_activity().record_acquisition(1, false);
-                    Ok(Some(1))
-                }
-                // Only a precondition failure means someone else won. Mapping
-                // every error here to "lost the race" sent ensure_cell to
-                // resolve_owner, which answers with our own address — an HTTP
-                // POST to self, back into acquire_cell, forever.
-                Err(SdkError::ServiceError(e))
-                    if e.raw().status().as_u16() == 412 => Ok(None),
-                Err(e) => Err(e.into()),
-            }
-        }
+        None => Ok(None),
         Some((cur, etag)) => {
             if cur.node == node {
                 let next = Own {
