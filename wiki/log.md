@@ -6693,7 +6693,10 @@
   the second begins, while retaining the apt-lock assertions from the prior
   incident. The full release-lab harness and repository check pass.
 
-  The candidate is installed on all six hosts, but the workload remains
-  intentionally stopped until all fresh Tailscale identities are authorized.
-  Public-IP peer traffic is not an acceptable shortcut. The independent
-  reaper is active and the workload lease remains three hours.
+  The candidate was installed on all six hosts, but the workload remained
+  intentionally stopped because none of the fresh Tailscale identities was
+  authorized. Public-IP peer traffic was not an acceptable shortcut. After
+  three continuation turns on the same manual gate, all six workload hosts
+  and the independent reaper were deleted. Vultr's authoritative inventories
+  were empty afterward; the reaper API key was revoked and its source `/32`
+  allowlist entry removed.
