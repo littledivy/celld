@@ -6082,4 +6082,9 @@
   mismatch. A focused Deno test proves the allocation is initialized and
   retained. The earlier 1,000/1,250-room results remain valid for replication
   and routing findings but do not substantiate the final heap-inclusive
-  capacity claim.
+  capacity claim. The provider preflight now also rejects an inactive account
+  or insufficient droplet quota before creating anything and binds
+  limit/existing/new/projected counts into the quote. Mocked active-account
+  evidence produced the intended $480/month ten-loaded-node denominator and
+  $528/month eleven-node experiment cap; an over-quota projection failed
+  before emitting a quote.

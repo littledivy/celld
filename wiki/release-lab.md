@@ -279,11 +279,12 @@ These are lab observations, not yet the website cost denominator.
   ten loaded `s-4vcpu-8gb` nodes plus an eleventh failure-test spare, provider
   inventory captured with every snapshot, and guarded tag-scoped destruction.
   `provider-check` reads the current SKU price from the DigitalOcean API and
-  validates the region and SSH key before provisioning. It records the
-  ten-loaded-node hourly/monthly website denominator separately from the
-  eleven-node experiment exposure; both are bound into later evidence as
-  `provider-quote.json`. The remaining manual prerequisite is a scoped
-  DigitalOcean token in ignored lab state.
+  validates account status, the region, SSH key, and capacity for every
+  remaining droplet before provisioning. It records the account limit,
+  existing/new/projected counts, and the ten-loaded-node hourly/monthly
+  website denominator separately from the eleven-node experiment exposure;
+  all are bound into later evidence as `provider-quote.json`. The remaining
+  manual prerequisite is a scoped DigitalOcean token in ignored lab state.
 - The driver side is also bounded before the paid run. `run-chat.ts` generates
   one trace, starts eight local Deno shards at a shared future timestamp,
   treats more than one second of start skew as an error, assigns one durable
