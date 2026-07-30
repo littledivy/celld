@@ -35,16 +35,16 @@ tag="v$version"
 author_name="Ryan Dahl"
 author_email="ry@tinyclouds.org"
 
-# SSH-sign the release commit so GitHub marks it Verified. Point
-# CELLD_RELEASE_SIGNING_KEY at a private key whose public half is
-# registered as a *signing* key on the account owning $author_email (and
-# that email must be verified). Without it the commit is still published,
-# just Unverified.
+# SSH-sign the release commit so GitHub marks it Verified. Defaults to
+# ~/.ssh/id_rsa.pub, whose public half must be registered as a *signing*
+# key on the account owning $author_email (and that email must be
+# verified). Override with CELLD_RELEASE_SIGNING_KEY; set it empty to skip
+# signing (the commit still publishes, just Unverified).
+signing_key="${CELLD_RELEASE_SIGNING_KEY-$HOME/.ssh/id_rsa.pub}"
 config_args=()
 sign_flag=()
-if [ -n "${CELLD_RELEASE_SIGNING_KEY:-}" ]; then
-  config_args=(-c "gpg.format=ssh"
-               -c "user.signingkey=$CELLD_RELEASE_SIGNING_KEY")
+if [ -n "$signing_key" ] && [ -f "$signing_key" ]; then
+  config_args=(-c "gpg.format=ssh" -c "user.signingkey=$signing_key")
   sign_flag=(-S)
 fi
 
@@ -106,7 +106,7 @@ EOF
   "${EDITOR:-vi}" "$message"
 
   test ${#sign_flag[@]} -gt 0 ||
-    echo "release: CELLD_RELEASE_SIGNING_KEY unset — commit will be Unverified" >&2
+    echo "release: no signing key at $signing_key — commit will be Unverified" >&2
   local candidate
   candidate=$(GIT_AUTHOR_NAME="$author_name" GIT_AUTHOR_EMAIL="$author_email" \
     GIT_COMMITTER_NAME="$author_name" GIT_COMMITTER_EMAIL="$author_email" \

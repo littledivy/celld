@@ -40,13 +40,14 @@ for the current flow is [[github-releases-plan]].
   version's source of truth. The tag→private-SHA mapping is recorded in
   [[log]] after a successful publication only.
 - The release commit is SSH-signed so GitHub shows it **Verified**. This
-  is separate from the binary attestations (the stronger guarantee) and
-  needs a one-time account setup: register the public half of
-  `CELLD_RELEASE_SIGNING_KEY` as a **signing** key (Settings → SSH and GPG
-  keys → New SSH key → key type *Signing*) on the account owning the
-  committer email `ry@tinyclouds.org`, and that email must be verified on
-  the account. `release.sh stage` reads `CELLD_RELEASE_SIGNING_KEY` (path
-  to the private key) and warns, rather than fails, when it is unset.
+  is separate from the binary attestations (the stronger guarantee).
+  `release.sh stage` signs with `~/.ssh/id_rsa.pub` by default (override
+  with `CELLD_RELEASE_SIGNING_KEY`, or set it empty to skip). One-time
+  account setup: that key's public half is registered as a **signing** key
+  (Settings → SSH and GPG keys → New SSH key → key type *Signing*) on the
+  account owning committer email `ry@tinyclouds.org`, and that email is
+  verified on the account. When the key is absent, staging warns rather
+  than fails.
 
 ## Launch sequence
 
