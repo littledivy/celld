@@ -177,9 +177,10 @@ jobs:
             awk '
               /^$/  { if (buf != "") print buf; buf = ""; print; next }
               /^- / { if (buf != "") print buf; buf = $0; next }
-                    { buf = (buf == "" ? $0 : buf " " $0) }
+                    { sub(/^[ \t]+/, "")
+                      buf = (buf == "" ? $0 : buf " " $0) }
               END   { if (buf != "") print buf }
-            ' > /tmp/notes.md
+            ' | cat -s > /tmp/notes.md
           gh release create "$tag" \
             --draft \
             --target "$GITHUB_SHA" \
