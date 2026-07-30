@@ -143,11 +143,11 @@ before the paid mutation:
 ```
 
 `provider-check` saves the API response-derived price denominator as `.state/provider-quote.json`;
-every later evidence snapshot copies it alongside the normalized fleet inventory. Its
-`loaded_*_usd` fields are the ten-node website denominator; its `fleet_*_usd` fields include the
-eleventh spare and describe the actual experiment exposure. The same quote records the account
-droplet limit, existing count, number still to create, and projected count, so provisioning cannot
-discover a quota shortfall halfway through the fleet.
+every later evidence snapshot copies it alongside the normalized fleet inventory. Its `loaded_*_usd`
+fields are the ten-node website denominator; its `fleet_*_usd` fields include the eleventh spare and
+describe the actual experiment exposure. The same quote records the account droplet limit, existing
+count, number still to create, and projected count, so provisioning cannot discover a quota
+shortfall halfway through the fleet.
 
 Provisioning and destruction are name- and tag-scoped. `destroy` resolves every droplet ID from the
 captured provider inventory, refuses an untagged collision, and still requires the exact run prefix
@@ -434,9 +434,9 @@ the manifest and aggregate summary.
 
 `.state/preregister.json` records the fleet, density gates, and candidate intent. The immutable
 workload manifest is the chat run's preregistration: it is generated before driver launch and bound
-by SHA-256 in the aggregate result and collected snapshot. `fleet.sh collect` rejects a result stream
-whose terminal trace checksum or aggregate manifest hash does not match the supplied manifest, so
-two different runs cannot be accidentally packaged together.
+by SHA-256 in the aggregate result and collected snapshot. `fleet.sh collect` rejects a result
+stream whose terminal trace checksum or aggregate manifest hash does not match the supplied
+manifest, so two different runs cannot be accidentally packaged together.
 
 Build ingress arguments from every configured loaded node:
 
