@@ -6055,12 +6055,18 @@
   IDs matched 23,497 durable messages, Litestream used 151–160 MiB/node, and
   there was no OOM or runtime restart. Thirteen initial WebSocket opens missed
   the fixed ten-second deadline, however, and 144 dependent sends consequently
-  found no open socket. The misses clustered in six rooms and mostly on two
-  ingress guests; successful attach p50/p95/p99/max was
+  found no open socket. The misses clustered in seven rooms and mostly on two
+  ingress guests; all seven rooms were owned by node 2, whose last activation
+  landed 12 seconds after the other four nodes' tail. The failed requests had
+  waited up to 21 seconds from their scheduled start. Successful attach
+  p50/p95/p99/max was
   707/1,680/2,387/9,792 ms. Checksum `dc546662e0f36876`; snapshot
   `20260730T105354Z-chat-1250x2-connect-timeout-red`. This pooled exe.dev
   result does not justify changing the 16-worker default or the ten-second
   SLO: the preregistered 2,500-room step moves to representative dedicated
   hardware. The workload now includes client, room, ingress index, and ingress
   URL on connection and event errors, eliminating the manual manifest join
-  used to analyze this run.
+  used to analyze this run. Collection now also refuses mismatched terminal
+  trace checksums or aggregate manifest hashes before touching the fleet; the
+  workload manifest is explicitly the chat run's preregistration, distinct
+  from the fleet/density `preregister.json`.

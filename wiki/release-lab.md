@@ -343,8 +343,11 @@ These are lab observations, not yet the website cost denominator.
   messages; Litestream stayed at 151–160 MiB and each whole container at
   roughly 1.01–1.06 GiB, with no OOM or runtime restart. The workload was red
   because 13 initial WebSocket opens crossed the fixed ten-second deadline,
-  causing 144 later sends to find no open socket. The misses clustered in six
-  rooms and primarily on two ingress guests. Successful attach
+  causing 144 later sends to find no open socket. The misses clustered in
+  seven rooms and primarily on two ingress guests. Every affected room
+  resolved to the same owner: node 2 finished its activation tail 12 seconds
+  after the other four nodes, and the failed requests had waited as long as
+  21 seconds from their scheduled start by then. Successful attach
   p50/p95/p99/max was 707/1,680/2,387/9,792 ms; checksum
   `dc546662e0f36876`; bound snapshot
   `20260730T105354Z-chat-1250x2-connect-timeout-red`. This is evidence of a
@@ -353,4 +356,7 @@ These are lab observations, not yet the website cost denominator.
   default or relax the SLO from this pool; repeat on the representative
   dedicated fleet. Subsequent driver errors record client, room, ingress
   index, and ingress URL directly so another failure no longer requires a
-  manual manifest join.
+  manual manifest join. The collector also verifies the terminal trace
+  checksum and the controller's manifest SHA-256 before binding a result,
+  preventing an unrelated trace and result stream from being packaged
+  together.
