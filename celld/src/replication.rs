@@ -406,72 +406,82 @@ dbs:
             credentials,
         } = options;
         let dst = self.db_path(cell, epoch);
-        std::fs::create_dir_all(dst.parent().unwrap())?;
         let tmp = dst.with_extension("restoring");
         let remote = highest_nonempty_epoch(client, bucket, cell).await?;
         let local = self.local_recovery(cell, epoch);
-        if let Some(local) = local
-            .as_ref()
-            .filter(|local| remote.is_none_or(|remote| local.epoch >= remote))
-        {
-            let _ = std::fs::remove_file(&tmp);
-            match sqlite_snapshot(&local.path, &tmp) {
-                Ok(()) => {
+        let litestream = litestream.to_owned();
+        let bucket = bucket.to_owned();
+        let cell = cell.to_owned();
+        let endpoint = endpoint.map(str::to_owned);
+        let region = region.to_owned();
+        let credentials = credentials.cloned();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+            std::fs::create_dir_all(dst.parent().unwrap())?;
+            if let Some(local) = local
+                .as_ref()
+                .filter(|local| remote.is_none_or(|remote| local.epoch >= remote))
+            {
+                let _ = std::fs::remove_file(&tmp);
+                match sqlite_snapshot(&local.path, &tmp) {
+                    Ok(()) => {
+                        std::fs::rename(&tmp, &dst)?;
+                        crate::advisory_activity().record_restore();
+                        info!(
+                            cell,
+                            from = local.epoch,
+                            to = epoch,
+                            source = %local.path.display(),
+                            "restored local crash epoch + activated"
+                        );
+                        return Ok(dst);
+                    }
+                    Err(error) if remote.is_some() => {
+                        let _ = std::fs::remove_file(&tmp);
+                        warn!(
+                            cell,
+                            from = local.epoch,
+                            %error,
+                            "local crash recovery failed; falling back to replicated epoch"
+                        );
+                    }
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        anyhow::bail!(
+                            "local crash recovery failed for cell {cell} epoch {}: {error}",
+                            local.epoch
+                        );
+                    }
+                }
+            }
+            if let Some(src) = remote {
+                let url = restore_url(&bucket, &cell, src, endpoint.as_deref(), &region);
+                let mut command = Command::new(litestream);
+                command
+                    .args(["restore", "-o"])
+                    .arg(&tmp)
+                    .arg(&url)
+                    .env("AWS_REGION", &region);
+                apply_credentials(&mut command, credentials.as_ref());
+                let out = command.output()?;
+                if out.status.success() {
                     std::fs::rename(&tmp, &dst)?;
                     crate::advisory_activity().record_restore();
-                    info!(
-                        cell,
-                        from = local.epoch,
-                        to = epoch,
-                        source = %local.path.display(),
-                        "restored local crash epoch + activated"
-                    );
-                    return Ok(dst);
-                }
-                Err(error) if remote.is_some() => {
-                    let _ = std::fs::remove_file(&tmp);
-                    warn!(
-                        cell,
-                        from = local.epoch,
-                        %error,
-                        "local crash recovery failed; falling back to replicated epoch"
-                    );
-                }
-                Err(error) => {
+                    info!(cell, from = src, to = epoch, "restored + activated");
+                } else {
                     let _ = std::fs::remove_file(&tmp);
                     anyhow::bail!(
-                        "local crash recovery failed for cell {cell} epoch {}: {error}",
-                        local.epoch
+                        "restore failed for cell {cell} epoch {src}: {}",
+                        String::from_utf8_lossy(&out.stderr).trim(),
                     );
                 }
-            }
-        }
-        if let Some(src) = remote {
-            let url = restore_url(bucket, cell, src, endpoint, region);
-            let mut command = Command::new(litestream);
-            command
-                .args(["restore", "-o"])
-                .arg(&tmp)
-                .arg(&url)
-                .env("AWS_REGION", region);
-            apply_credentials(&mut command, credentials);
-            let out = command.output()?;
-            if out.status.success() {
-                std::fs::rename(&tmp, &dst)?;
-                crate::advisory_activity().record_restore();
-                info!(cell, from = src, to = epoch, "restored + activated");
             } else {
-                let _ = std::fs::remove_file(&tmp);
-                anyhow::bail!(
-                    "restore failed for cell {cell} epoch {src}: {}",
-                    String::from_utf8_lossy(&out.stderr).trim(),
-                );
+                Connection::open(&dst)?; // no prior LTX: fresh db in place
+                info!(cell, epoch, "fresh cell activated");
             }
-        } else {
-            Connection::open(&dst)?; // no prior LTX: fresh db in place
-            info!(cell, epoch, "fresh cell activated");
-        }
-        Ok(dst)
+            Ok(dst)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("activation restore task failed: {error}"))?
     }
 
     /// Hibernate a cell: let litestream copy the final WAL frames, then remove

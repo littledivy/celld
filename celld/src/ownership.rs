@@ -421,7 +421,20 @@ impl NodeLeaseManager {
         if options.mode != LeaseLifecycleMode::Lazy {
             manager.ensure_lease().await?;
         }
-        tokio::spawn(manager.clone().renewal_loop());
+        let renewal_manager = manager.clone();
+        std::thread::Builder::new()
+            .name("celld-node-lease".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap_or_else(|error| {
+                        warn!(%error, "SELF-FENCE: node lease runtime could not start");
+                        std::process::exit(3);
+                    });
+                runtime.block_on(renewal_manager.renewal_loop());
+            })
+            .map_err(|error| anyhow::anyhow!("start node lease runtime: {error}"))?;
         Ok(manager)
     }
 
