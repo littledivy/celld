@@ -114,6 +114,9 @@ LAB_VULTR_PLAN=vc2-4c-8gb
 LAB_VULTR_OS_ID=2284
 LAB_VULTR_SSH_KEY='an existing account SSH-key ID'
 LAB_VULTR_LEASE_HOURS=3
+LAB_VULTR_REAPER_LEASE_HOURS=4
+LAB_VULTR_REAPER_PLAN=vc2-1c-1gb
+LAB_VULTR_REAPER_PREFIX=yourname-celld-reaper-YYYYMMDD
 LAB_VULTR_REAPER_ARMED=0
 ```
 
@@ -132,31 +135,27 @@ VULTR_API_KEY='a token able to read account metadata and manage instances'
 
 Vultr bills stopped instances until they are destroyed. The normal end-of-session action is
 therefore `./fleet.sh destroy --confirm "$LAB_PREFIX"`, not a power-off. The crash/disconnect
-fallback is `.github/workflows/reap-release-lab.yml`, which runs every 15 minutes and deletes only
-expired instances with an exact four-tag lease: the release-lab owner, run prefix, auto-reaper
-marker, and Unix expiry. Put the same token in the private repository secret and exercise the
-non-mutating path:
+fallback is a dedicated 1-vCPU/1-GB Vultr reaper outside the workload and website-cost denominator.
+It stores the Vultr credential root-only and checks every five minutes. It deletes only expired
+instances with an exact four-tag lease: the release-lab owner, run prefix, auto-reaper marker, and
+Unix expiry. Its own lease is one hour longer than the fleet lease, and it deletes itself last.
 
 ```sh
-set -a
-source .state/vultr.env
-set +a
-gh secret set VULTR_API_KEY --body "$VULTR_API_KEY"
-unset VULTR_API_KEY
-gh workflow run reap-release-lab.yml -f dry_run=true
+./fleet.sh provision-reaper
+./fleet.sh reaper-status
 ```
 
-Inspect the completed dry run, then arm both the scheduled workflow and the local provisioner:
+Inspect the successful remote dry run, then arm the local provisioner:
 
 ```sh
-gh variable set VULTR_REAPER_ARMED --body 1
 # In .state/config.env:
 LAB_VULTR_REAPER_ARMED=1
 ```
 
-The scheduled job is skipped until the repository variable is set, and paid provisioning refuses to
-start while the local value is zero. The lease defaults to three hours, is renewed after every
-provisioning step, and can be extended during active work with `./fleet.sh renew-lease`.
+Paid provisioning refuses to start while the value is zero. The fleet lease defaults to three hours,
+is renewed after every provisioning step, and can be extended during active work with
+`./fleet.sh renew-lease`; every fleet renewal extends the reaper to four hours. Normal `destroy`
+removes the workload fleet first and the dedicated reaper last.
 
 The paid proof uses a fresh R2 bucket so retained development objects, expired leases, and their
 boot/list traffic cannot contaminate the cost denominator. Mint credentials for that bucket, then

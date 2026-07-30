@@ -287,15 +287,16 @@ These are lab observations, not yet the website cost denominator.
   denominator, and the eleven-node maximum separately in
   `provider-quote.json`.
 - A stopped Vultr instance remains billable, so end-of-session cleanup means
-  destruction. Every paid instance has an exact four-tag, three-hour lease.
-  A repository-scheduled reaper checks every 15 minutes and deletes only
-  expired instances whose ownership, run-prefix, reaper, and expiry tags all
-  agree with the instance label; normal cleanup still uses the stricter
-  interactive `destroy --confirm PREFIX` path. Provisioning fails closed until
-  the reaper is explicitly armed locally, and the scheduled job stays skipped
-  until its repository variable is armed. The remaining manual prerequisites
-  are the Vultr API token in both the ignored operator file and repository
-  secret, a successful dry-run reaper dispatch, and temporary object
+  destruction. Every paid instance has an exact four-tag, three-hour lease. A
+  dedicated 1-vCPU/1-GB Vultr reaper sits outside the workload and cost-model
+  denominator, stores the account credential root-only, and checks every five
+  minutes. It deletes only expired instances whose ownership, run-prefix,
+  reaper, and expiry tags all agree with the instance label. Its own lease is
+  four hours, and deletion ordering keeps it alive until expired workload VMs
+  are gone. Normal cleanup still uses the stricter interactive
+  `destroy --confirm PREFIX` path and deletes the reaper last. Provisioning
+  fails closed until the remote dry run succeeds and the reaper is explicitly
+  armed locally. The remaining manual prerequisite is temporary object
   credentials for the fresh R2 bucket.
 - The original engineering bucket is not a valid clean cost denominator. A
   read-only inventory found 251,037 retained objects totaling 188,323,016

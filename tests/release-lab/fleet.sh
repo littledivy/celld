@@ -28,6 +28,8 @@ Commands:
   storage-check [--require-empty]
                                validate R2 credentials and capture bucket state
   provider-check               validate provider access, SKU, and SSH key
+  provision-reaper             create and arm the dedicated Vultr reaper
+  reaper-status                verify the dedicated Vultr reaper
   provision                    create the complete configured tagged fleet
   provision-step COUNT         grow only to COUNT nodes (for the paid staircase)
   renew-lease [HOURS]          extend the Vultr dead-man lease (default: config)
@@ -85,6 +87,10 @@ need_config() {
   : "${LAB_LITESTREAM_GOMEMLIMIT:=runtime-default}"
   : "${LAB_ESBUILD_VERSION:=0.28.1}"
   : "${LAB_VULTR_LEASE_HOURS:=3}"
+  : "${LAB_VULTR_REAPER_LEASE_HOURS:=4}"
+  : "${LAB_VULTR_REAPER_PLAN:=vc2-1c-1gb}"
+  : "${LAB_VULTR_REAPER_PREFIX:=cells-release-lab-reaper}"
+  LAB_VULTR_REAPER_NAME="$LAB_VULTR_REAPER_PREFIX-n1"
   if [[ "$LAB_PROVIDER" != exe && "$LAB_PROVIDER" != digitalocean &&
         "$LAB_PROVIDER" != vultr ]]; then
     echo "LAB_PROVIDER must be exe, digitalocean, or vultr" >&2
@@ -99,6 +105,12 @@ need_config() {
   if [[ ! "$LAB_VULTR_LEASE_HOURS" =~ ^[1-9][0-9]*$ ||
         "$LAB_VULTR_LEASE_HOURS" -gt 24 ]]; then
     echo "LAB_VULTR_LEASE_HOURS must be an integer from 1 through 24" >&2
+    exit 2
+  fi
+  if [[ ! "$LAB_VULTR_REAPER_LEASE_HOURS" =~ ^[1-9][0-9]*$ ||
+        "$LAB_VULTR_REAPER_LEASE_HOURS" -gt 24 ||
+        "$LAB_VULTR_REAPER_LEASE_HOURS" -le "$LAB_VULTR_LEASE_HOURS" ]]; then
+    echo "LAB_VULTR_REAPER_LEASE_HOURS must exceed the fleet lease and be at most 24" >&2
     exit 2
   fi
   LAB_ENDPOINT="https://$LAB_R2_ACCOUNT_ID.r2.cloudflarestorage.com"
@@ -765,6 +777,265 @@ provider_check() {
   esac
 }
 
+refresh_reaper_inventory() {
+  if [[ "$LAB_PROVIDER" != vultr ]]; then
+    echo "the dedicated reaper is only supported for Vultr" >&2
+    return 2
+  fi
+  load_vultr_credentials
+  local instances count
+  instances=$(vultr_api GET "/instances?per_page=500")
+  count=$(jq -er --arg name "$LAB_VULTR_REAPER_NAME" \
+    '[.instances[] | select(.label == $name)] | length' <<<"$instances")
+  if ((count > 1)); then
+    echo "duplicate Vultr reaper labels: $LAB_VULTR_REAPER_NAME" >&2
+    return 1
+  fi
+  jq \
+    --arg name "$LAB_VULTR_REAPER_NAME" \
+    '[.instances[] | select(.label == $name) | {
+      provider:"vultr",
+      vm_name:.label,
+      vm_id:.id,
+      ipv4:.main_ip,
+      status,
+      server_status,
+      power_status,
+      region,
+      size:.plan,
+      image:(.os_id | tostring),
+      tags
+    }] | .[0] // null' <<<"$instances" >"$STATE/reaper-vm.json"
+}
+
+validate_reaper_record() {
+  local record=$1
+  jq -e \
+    --arg owner "$TAG" \
+    --arg run "$LAB_VULTR_REAPER_PREFIX" \
+    --arg reaper "$REAPER_TAG" \
+    --arg name "$LAB_VULTR_REAPER_NAME" \
+    '
+      .vm_name == $name and
+      (.tags | length) == 4 and
+      (.tags | index($owner) != null) and
+      (.tags | index($run) != null) and
+      (.tags | index($reaper) != null) and
+      ([.tags[] | select(test("^cells-release-lab-expires-[0-9]+$"))] |
+        length) == 1
+    ' <<<"$record" >/dev/null
+}
+
+renew_reaper_lease() {
+  refresh_reaper_inventory
+  local record expires_at expires_tag tags vm_id
+  record=$(cat "$STATE/reaper-vm.json")
+  if [[ "$record" == null ]]; then
+    echo "dedicated Vultr reaper does not exist" >&2
+    return 1
+  fi
+  if ! validate_reaper_record "$record"; then
+    echo "refusing to renew a malformed dedicated reaper record" >&2
+    return 1
+  fi
+  expires_at=$(($(date +%s) + LAB_VULTR_REAPER_LEASE_HOURS * 3600))
+  expires_tag="cells-release-lab-expires-$expires_at"
+  tags=$(jq -cn \
+    --arg owner "$TAG" \
+    --arg run "$LAB_VULTR_REAPER_PREFIX" \
+    --arg reaper "$REAPER_TAG" \
+    --arg expires "$expires_tag" \
+    '[$owner, $run, $reaper, $expires]')
+  vm_id=$(jq -er '.vm_id' <<<"$record")
+  vultr_api PATCH "/instances/$vm_id" "$(jq -cn --argjson tags "$tags" \
+    '{tags:$tags}')" >/dev/null
+  echo "renewed dedicated reaper through $(format_epoch_utc "$expires_at")"
+}
+
+reaper_status() {
+  refresh_reaper_inventory
+  local record target
+  record=$(cat "$STATE/reaper-vm.json")
+  if [[ "$record" == null ]]; then
+    echo "dedicated Vultr reaper does not exist" >&2
+    return 1
+  fi
+  if ! validate_reaper_record "$record"; then
+    echo "dedicated Vultr reaper has an invalid ownership lease" >&2
+    return 1
+  fi
+  if ! jq -e '.status == "active" and .server_status == "ok" and
+    (.ipv4 // "") != "" and .ipv4 != "0.0.0.0"' <<<"$record" >/dev/null; then
+    echo "dedicated Vultr reaper is not active" >&2
+    return 1
+  fi
+  target="root@$(jq -er '.ipv4' <<<"$record")"
+  ssh "${SSH_OPTS[@]}" "$target" \
+    'sudo systemctl is-enabled cells-release-lab-reaper.timer &&
+     sudo systemctl is-active cells-release-lab-reaper.timer &&
+     set -a &&
+     source /etc/cells-release-lab-reaper.env &&
+     set +a &&
+     /usr/local/sbin/cells-release-lab-reaper --dry-run'
+  jq -r \
+    '"reaper=\(.vm_name) id=\(.vm_id) ip=\(.ipv4) status=\(.status) " +
+    "server_status=\(.server_status) plan=\(.size)"' <<<"$record"
+}
+
+provision_reaper() {
+  if [[ "$LAB_PROVIDER" != vultr ]]; then
+    echo "provision-reaper is only supported for Vultr" >&2
+    return 2
+  fi
+  provider_check 1
+  load_vultr_credentials
+  local plans availability plan
+  plans=$(vultr_api GET "/plans?per_page=500")
+  availability=$(vultr_api GET "/regions/$LAB_VULTR_REGION/availability")
+  plan=$(jq -c \
+    --arg plan "$LAB_VULTR_REAPER_PLAN" \
+    --arg region "$LAB_VULTR_REGION" \
+    --argjson availability "$availability" \
+    '.plans[] | select(
+      .id == $plan and .deploy_ondemand and
+      (.locations | index($region) != null) and
+      ($availability.available_plans | index($plan) != null)
+    )' <<<"$plans")
+  if [[ -z "$plan" ]]; then
+    echo "$LAB_VULTR_REAPER_PLAN is not available in $LAB_VULTR_REGION" >&2
+    return 1
+  fi
+
+  refresh_reaper_inventory
+  local record expires_at expires_tag body vm_id deadline target
+  record=$(cat "$STATE/reaper-vm.json")
+  if [[ "$record" != null ]]; then
+    if ! validate_reaper_record "$record"; then
+      echo "refusing collision with malformed reaper VM: $LAB_VULTR_REAPER_NAME" >&2
+      return 1
+    fi
+    echo "exists $LAB_VULTR_REAPER_NAME"
+  else
+    expires_at=$(($(date +%s) + LAB_VULTR_REAPER_LEASE_HOURS * 3600))
+    expires_tag="cells-release-lab-expires-$expires_at"
+    body=$(jq -cn \
+      --arg name "$LAB_VULTR_REAPER_NAME" \
+      --arg region "$LAB_VULTR_REGION" \
+      --arg plan "$LAB_VULTR_REAPER_PLAN" \
+      --argjson os_id "$LAB_VULTR_OS_ID" \
+      --arg key "$LAB_VULTR_SSH_KEY" \
+      --arg owner "$TAG" \
+      --arg run "$LAB_VULTR_REAPER_PREFIX" \
+      --arg reaper "$REAPER_TAG" \
+      --arg expires "$expires_tag" \
+      '{
+        region:$region,
+        plan:$plan,
+        os_id:$os_id,
+        label:$name,
+        hostname:$name,
+        sshkey_id:[$key],
+        backups:"disabled",
+        enable_ipv6:false,
+        activation_email:false,
+        tags:[$owner, $run, $reaper, $expires]
+      }')
+    echo "creating $LAB_VULTR_REAPER_NAME"
+    vultr_api POST /instances "$body" >/dev/null
+  fi
+
+  deadline=$((SECONDS + 600))
+  while ((SECONDS < deadline)); do
+    refresh_reaper_inventory
+    record=$(cat "$STATE/reaper-vm.json")
+    if [[ "$record" != null ]] &&
+      jq -e '.status == "active" and .server_status == "ok" and
+        (.ipv4 // "") != "" and .ipv4 != "0.0.0.0"' \
+        <<<"$record" >/dev/null; then
+      break
+    fi
+    sleep 5
+  done
+  if [[ "$record" == null ]] ||
+    ! jq -e '.status == "active" and .server_status == "ok" and
+      (.ipv4 // "") != "" and .ipv4 != "0.0.0.0"' \
+      <<<"$record" >/dev/null; then
+    echo "dedicated Vultr reaper did not become active within 600 seconds" >&2
+    return 1
+  fi
+  if ! validate_reaper_record "$record"; then
+    echo "dedicated Vultr reaper ownership tags are invalid" >&2
+    return 1
+  fi
+  vm_id=$(jq -er '.vm_id' <<<"$record")
+  target="root@$(jq -er '.ipv4' <<<"$record")"
+  deadline=$((SECONDS + 300))
+  until ssh "${SSH_OPTS[@]}" "$target" true 2>/dev/null; do
+    if ((SECONDS >= deadline)); then
+      echo "dedicated Vultr reaper SSH did not become ready" >&2
+      return 1
+    fi
+    sleep 5
+  done
+
+  scp "${SSH_OPTS[@]}" -q "$ROOT/reap-vultr.sh" "$target:/tmp/reap-vultr.sh"
+  {
+    printf 'VULTR_API_KEY=%q\n' "$VULTR_API_KEY"
+    printf 'LAB_REAPER_INSTANCE_ID=%q\n' "$vm_id"
+  } | ssh "${SSH_OPTS[@]}" "$target" \
+    'sudo install -o root -g root -m 600 /dev/stdin /etc/cells-release-lab-reaper.env'
+  ssh "${SSH_OPTS[@]}" "$target" 'bash -s' <<'REMOTE'
+set -euo pipefail
+sudo apt-get update -qq
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates curl jq
+sudo install -o root -g root -m 755 \
+  /tmp/reap-vultr.sh /usr/local/sbin/cells-release-lab-reaper
+rm -f /tmp/reap-vultr.sh
+sudo tee /etc/systemd/system/cells-release-lab-reaper.service >/dev/null <<'UNIT'
+[Unit]
+Description=Delete expired tagged celld release-lab VMs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/cells-release-lab-reaper.env
+ExecStart=/usr/local/sbin/cells-release-lab-reaper --confirm-expired
+UNIT
+sudo tee /etc/systemd/system/cells-release-lab-reaper.timer >/dev/null <<'UNIT'
+[Unit]
+Description=Check celld release-lab leases every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+sudo systemctl daemon-reload
+sudo systemctl enable --now cells-release-lab-reaper.timer
+REMOTE
+  reaper_status
+  jq -n \
+    --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --argjson plan "$plan" \
+    '{
+      captured_at:$captured_at,
+      provider:"vultr",
+      role:"dedicated-release-lab-reaper",
+      per_node_monthly_usd:$plan.monthly_cost,
+      per_node_hourly_usd:$plan.hourly_cost,
+      shape:{
+        vcpus:$plan.vcpu_count,
+        ram_mb:$plan.ram,
+        disk_gb:$plan.disk
+      }
+    }' >"$STATE/reaper-quote.json"
+  echo "reaper_quote=$STATE/reaper-quote.json"
+}
+
 run_as_celld() {
   local node=$1
   shift
@@ -846,6 +1117,10 @@ renew_lease() {
       '{tags:$tags}')" >/dev/null
   done < <(jq -c '.[]' "$STATE/fleet-vms.json")
   echo "renewed Vultr fleet lease through $(format_epoch_utc "$expires_at")"
+  if [[ -f "$STATE/reaper-vm.json" ]] &&
+    [[ "$(cat "$STATE/reaper-vm.json")" != null ]]; then
+    renew_reaper_lease
+  fi
 }
 
 provision_to() {
@@ -2017,6 +2292,21 @@ REMOTE
   echo "$out"
 }
 
+destroy_reaper() {
+  refresh_reaper_inventory
+  local record
+  record=$(cat "$STATE/reaper-vm.json")
+  if [[ "$record" == null ]]; then
+    return
+  fi
+  if ! validate_reaper_record "$record"; then
+    echo "refusing to delete malformed dedicated reaper" >&2
+    return 1
+  fi
+  vultr_api DELETE "/instances/$(jq -er '.vm_id' <<<"$record")"
+  echo "deleted $LAB_VULTR_REAPER_NAME"
+}
+
 destroy() {
   if [[ "${1:-}" != --confirm || "${2:-}" != "$LAB_PREFIX" ]]; then
     echo "refusing: pass --confirm $LAB_PREFIX" >&2
@@ -2056,6 +2346,7 @@ destroy() {
           echo "deleted $node"
         fi
       done
+      destroy_reaper
       ;;
   esac
   echo "deleted tagged fleet ${ALL_NODES[*]}"
@@ -2076,6 +2367,8 @@ case "$command" in
     case "$command" in
       preregister-check) preregister_check "$@" ;;
       provider-check) provider_check "$@" ;;
+      provision-reaper) provision_reaper "$@" ;;
+      reaper-status) reaper_status "$@" ;;
       storage-check) storage_check "$@" ;;
       provision) provision "$@" ;;
       provision-step) provision_step "$@" ;;

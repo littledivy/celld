@@ -48,6 +48,7 @@ fi
 candidates=$(jq -c \
   --arg owner "$OWNER_TAG" \
   --arg reaper "$REAPER_TAG" \
+  --arg self "${LAB_REAPER_INSTANCE_ID:-}" \
   --argjson now "$NOW" \
   '
     [.instances[] |
@@ -75,7 +76,7 @@ candidates=$(jq -c \
         expires_at:($expiry_tags[0] |
           sub("^cells-release-lab-expires-"; "") | tonumber)
       }
-    ]
+    ] | sort_by(.id == $self)
   ' <<<"$inventory")
 
 count=$(jq 'length' <<<"$candidates")

@@ -6158,12 +6158,14 @@
   Power-off is not a spend control on Vultr: stopped instances remain billable
   until destroyed. Each created instance therefore carries exactly four
   mutually checked tags (owner, run prefix, auto-reaper marker, and a
-  three-hour Unix expiry). A new GitHub Actions job runs every 15 minutes and
-  destroys only expired instances whose four tags and label agree. A mock API
-  regression proves dry-run behavior and proves that unexpired, mislabeled,
-  or extra-tagged instances are not touched. Normal session completion still
-  explicitly destroys the fleet; the scheduled reaper is the crash or
-  disconnect fallback. The scheduled job stays skipped until its repository
-  variable is armed. Provisioning refuses to start until the repository secret
-  has been installed, the dry run has been exercised, and both the repository
-  and local `VULTR_REAPER_ARMED` switches record that fact.
+  three-hour Unix expiry). The initial GitHub-hosted reaper design could not
+  provide fixed API egress, and putting the account-wide credential on an
+  existing operator VM was rejected. The replacement is a dedicated
+  1-vCPU/1-GB Vultr reaper outside the workload denominator. It stores the
+  token root-only, checks every five minutes, holds a four-hour lease, and
+  deletes itself last. A mock API regression proves deletion ordering and
+  proves that unexpired, mislabeled, or extra-tagged instances are not touched.
+  Normal session completion still explicitly destroys the workload fleet and
+  then the reaper; the timer is the crash or disconnect fallback. Paid
+  provisioning remains disabled until the remote dry run is green and the
+  local reaper switch records that fact.

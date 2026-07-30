@@ -384,6 +384,11 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
         tags: leaseTags("celld-lab-20260730", now + 1),
       },
       {
+        id: "sentinel",
+        label: "celld-reaper-20260730-n1",
+        tags: leaseTags("celld-reaper-20260730", now - 1),
+      },
+      {
         id: "wrong-run",
         label: "somebody-elses-vm",
         tags: leaseTags("celld-lab-20260730", now - 1),
@@ -397,6 +402,7 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
     const reaperEnv = {
       VULTR_API_KEY: "test-token",
       LAB_REAPER_NOW: String(now),
+      LAB_REAPER_INSTANCE_ID: "sentinel",
     };
     const dryRun = await run(reaper, ["--dry-run"], reaperEnv);
     assert.equal(dryRun.code, 0, new TextDecoder().decode(dryRun.stderr));
@@ -412,7 +418,7 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
       0,
       new TextDecoder().decode(confirmed.stderr),
     );
-    assert.deepEqual(deleted, ["expired"]);
+    assert.deepEqual(deleted, ["expired", "sentinel"]);
   } finally {
     await server.shutdown();
     await Deno.remove(state, { recursive: true });
