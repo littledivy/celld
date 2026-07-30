@@ -22,15 +22,17 @@ esac
 if [ -n "${CELLD_VERSION:-}" ]; then
   version="$CELLD_VERSION"
 else
-  # GitHub redirects latest/download/<asset> to the newest release's tag.
-  if ! effective="$(curl --proto '=https' --tlsv1.2 -fsSLI -o /dev/null \
-    -w '%{url_effective}' \
+  # GitHub redirects latest/download/<asset> to the tagged asset URL; the
+  # first Location header carries the tag (the final hop is a storage URL
+  # that does not).
+  if ! redirect="$(curl --proto '=https' --tlsv1.2 -fsSI -o /dev/null \
+    -w '%{redirect_url}' \
     "$release_base/latest/download/celld-$target.gz")"; then
     echo "celld: could not resolve the latest release from $release_base" >&2
     echo "celld: check your network, or pin one with CELLD_VERSION=vX.Y.Z" >&2
     exit 1
   fi
-  version="${effective%/celld-*}"
+  version="${redirect%/celld-*}"
   version="${version##*/}"
 fi
 

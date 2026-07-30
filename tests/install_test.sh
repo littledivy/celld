@@ -56,7 +56,7 @@ while [ "$#" -gt 0 ]; do
     -o) output="$2"; shift 2 ;;
     -w)
       case "$2" in
-        *url_effective*) resolve_effective=true ;;
+        *redirect_url*) resolve_effective=true ;;
       esac
       shift 2
       ;;

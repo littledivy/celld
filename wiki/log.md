@@ -6700,3 +6700,20 @@
   and the independent reaper were deleted. Vultr's authoritative inventories
   were empty afterward; the reaper API key was revoked and its source `/32`
   allowlist entry removed.
+- 2026-07-30 (Public flip verified end to end; v0.0.1 is attested) The
+  repository and GHCR package went public (unannounced — discovery starts
+  at the announcement). The final cycle published v0.0.1 with exactly
+  three binary assets, and all three verify with `gh attestation verify`:
+  SLSA v1 provenance bound to `denoland/celld`'s release.yml at public
+  commit `d5834394` (= the single main commit; mapping <- private
+  `a1688b2` era, celld tree unchanged since `41520fa`). The first genuine
+  anonymous `curl celld.dev/install.sh | sh` caught a real installer bug
+  the mock never could: `%{url_effective}` follows redirects to the final
+  storage URL, which lacks the tag — the probe now reads the first
+  Location via `%{redirect_url}`. After the fix and worker redeploy, the
+  full battery passed on a fresh VM: anonymous install (v0.0.1 symlink,
+  correct version), fail-fast boot without litestream ("litestream not
+  found ... install litestream or set LITESTREAM_BIN") before any cell
+  request, and anonymous `docker pull ghcr.io/denoland/celld:0.0.1`
+  running `celld 0.0.1`. Remaining before the announcement: enable
+  release immutability (repo settings; after any final v0.0.1 refresh).
