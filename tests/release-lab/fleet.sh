@@ -62,7 +62,7 @@ need_config() {
   : "${LAB_HEAP_KB:=100}"
   : "${LAB_IDLE_EVICT_S:=86400}"
   : "${LAB_TTL_MS:=10000}"
-  : "${LAB_WORKERS:=2}"
+  : "${LAB_WORKERS:=16}"
   : "${LAB_ESBUILD_VERSION:=0.28.1}"
   LAB_ENDPOINT="https://$LAB_R2_ACCOUNT_ID.r2.cloudflarestorage.com"
   LOADED_NODES=(
@@ -741,6 +741,7 @@ collect() {
   local workload_results=${3:-}
   local stamp out node candidate_commit artifact_inventory runtime_image candidate_mode
   local workload_manifest_sha256= workload_results_sha256= workload_trace_checksum=
+  local workload_started_at=
   if [[ -n "$workload_manifest" || -n "$workload_results" ]]; then
     if [[ -z "$workload_manifest" || -z "$workload_results" ]]; then
       echo "collect requires both TRACE and RESULTS" >&2
@@ -781,6 +782,11 @@ collect() {
     workload_manifest_sha256=$(shasum -a 256 "$workload_manifest" | awk '{print $1}')
     workload_results_sha256=$(shasum -a 256 "$workload_results" | awk '{print $1}')
     workload_trace_checksum=$(jq -er '.trace_checksum' "$workload_manifest")
+    workload_started_at=$(jq -er '.generated_at' "$workload_manifest")
+    if [[ ! "$workload_started_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$ ]]; then
+      echo "trace generated_at is not an ISO-8601 UTC timestamp" >&2
+      exit 2
+    fi
   fi
   for node in "${ALL_NODES[@]}"; do
     ssh "${SSH_OPTS[@]}" "$(target "$node")" \
@@ -882,10 +888,19 @@ jq -n \
     overlay:{ip:$tailscale_ip,dns:$tailscale_dns}
   }'
 REMOTE
-    ssh "${SSH_OPTS[@]}" "$(target "$node")" \
-      'sudo journalctl -u celld --no-pager -n 2000' >"$out/$node-journal.txt" 2>&1 || true
-    ssh "${SSH_OPTS[@]}" "$(target "$node")" \
-      'sudo journalctl -k --no-pager -n 500' >"$out/$node-kernel.txt" 2>&1 || true
+    if [[ -n "$workload_started_at" ]]; then
+      ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+        "sudo journalctl -u celld --no-pager --since '$workload_started_at'" \
+        >"$out/$node-journal.txt" 2>&1 || true
+      ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+        "sudo journalctl -k --no-pager --since '$workload_started_at'" \
+        >"$out/$node-kernel.txt" 2>&1 || true
+    else
+      ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+        'sudo journalctl -u celld --no-pager -n 2000' >"$out/$node-journal.txt" 2>&1 || true
+      ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+        'sudo journalctl -k --no-pager -n 500' >"$out/$node-kernel.txt" 2>&1 || true
+    fi
     ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       'sudo iptables -nvL OUTPUT; sudo ip6tables -nvL OUTPUT' \
       >"$out/$node-egress-deny.txt" 2>&1 || true
@@ -907,6 +922,7 @@ REMOTE
     --arg workload_manifest_sha256 "$workload_manifest_sha256" \
     --arg workload_results_sha256 "$workload_results_sha256" \
     --arg workload_trace_checksum "$workload_trace_checksum" \
+    --arg workload_started_at "$workload_started_at" \
     '{
       schema:1,
       captured_at:$captured_at,
@@ -922,6 +938,7 @@ REMOTE
         resident_low_water:$resident_low_water
       },
       workload:{
+        started_at:$workload_started_at,
         manifest_sha256:$workload_manifest_sha256,
         results_sha256:$workload_results_sha256,
         trace_checksum:$workload_trace_checksum

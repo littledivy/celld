@@ -5873,3 +5873,26 @@
   one variable at a time: workers 2→8 under the same 100/75 policy, then
   capacity headroom if attach clears. Evidence manifests now include the
   copied non-secret lab configuration and parsed runtime policy.
+- 2026-07-30 (Sixteen stateless workers made the 500-room trace repeatably
+  green) Raising only the pool from two to eight first reduced the 126
+  ten-second open timeouts to 61 explicit capacity responses by driving all
+  nodes to the 100-cell watermark sooner. Keeping eight workers but moving the
+  high/low watermarks to 125/100 eliminated pressure and verified all 500
+  ledgers, yet four WebSocket opens through one ingress still timed out; their
+  owners activated the same rooms 11–32 seconds later, confirming
+  cancellation-safe activation and identifying the stateless ingress pool as
+  the remaining queue. With sixteen workers and unchanged headroom, two fresh
+  runs completed 500 rooms, 1,000 clients, churn, reconnects, duplicates,
+  paused readers, idle rooms, and alarms with zero error and every durable
+  ledger verified. The first had attach p50/p95/p99/max
+  371/671/2,509/7,649 ms. The independent repeat had
+  328/543/2,420/3,012 ms, transported 7,877 client IDs, durably verified 7,882
+  messages, and converged to 99/100/100/100/101 residents without pressure,
+  restart, or OOM during the run. Its checksum is `200edea3fa31f7bd` and bound
+  snapshot is
+  `20260730T085224Z-chat-500x2-workers16-repeat-green-scoped`. Bound service
+  and kernel journals now begin at the trace's recorded start, preventing
+  historical host OOMs from contaminating a later run's evidence. Because
+  remote cold activation occupies an ingress isolate, this pool is I/O
+  concurrency rather than a CPU-count pool; v0.0.1 now defaults it to 16 while
+  retaining the environment override.

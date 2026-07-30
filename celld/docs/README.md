@@ -133,7 +133,7 @@ unreachable peers, authentication failures, and protocol incompatibility.
 | `CELLS_WATCH` | Local SQLite/Litestream working directory |
 | `LITESTREAM_BIN` | Litestream executable path |
 | `CELLS_ESBUILD` | esbuild executable path |
-| `CELLS_WORKERS` | Stateless Worker pool size |
+| `CELLS_WORKERS` | Stateless Worker pool size (default: 16) |
 | `CELLS_MAX_RESIDENT_CELLS`, `CELLS_RESIDENT_LOW_WATER` | Resident-cell pressure thresholds |
 | `CELLS_MAX_RSS_MB`, `CELLS_MAX_CPU_PERCENT` | Linux process-pressure thresholds |
 | `CELLS_VAR_*`, `CELLS_VARS_FILE` | Worker variable overrides |

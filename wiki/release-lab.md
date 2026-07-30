@@ -175,14 +175,41 @@ The 2026-07-30 pressure runs proved why the loop matters:
   two workers/node, then 20% capacity headroom instead of placing the target
   exactly at the high watermark. Runtime policy is now embedded in each
   evidence manifest rather than inferred from mutable lab state.
+- Raising only the stateless pool from two to eight workers cut failures from
+  126 timeouts to 61 explicit capacity responses, but made the 100-cell
+  watermark arrive sooner. Holding eight workers and adding 25% headroom
+  removed pressure and shedding; 500/500 ledgers verified, but four opens
+  through one ingress still crossed ten seconds while their owners completed
+  activation 11–32 seconds later. This showed that cancellation safety was
+  working and isolated the remaining bottleneck to ingress isolates occupied
+  by remote cold activation.
+- Sixteen stateless workers with the same 125/100 headroom then passed twice
+  from fresh node sessions. The first trace transported 7,838 client IDs,
+  durably verified 7,843 messages, opened/reopened 1,170 connections, verified
+  all 500 ledgers, and reported zero errors; attach p50/p95/p99/max was
+  371/671/2,509/7,649 ms. The independent trace transported 7,877 client IDs,
+  durably verified 7,882 messages, opened/reopened 1,210 connections, verified
+  every ledger, and again reported zero errors; attach p50/p95/p99/max was
+  328/543/2,420/3,012 ms. Both runs kept all five services on their original
+  process with no pressure shedding or OOM during the experiment. The repeat
+  converged to 99/100/100/100/101 resident cells and its checksum is
+  `200edea3fa31f7bd`. Its bound snapshot is
+  `20260730T085224Z-chat-500x2-workers16-repeat-green-scoped`; service and
+  kernel journals are scoped from the trace's recorded start so historical
+  host incidents cannot be mistaken for failures in the measured run.
+- The stateless pool is therefore I/O concurrency rather than a CPU-sized
+  execution pool: an isolate remains occupied while a remote owner restores a
+  cold cell. v0.0.1 defaults it to 16. The environment override remains for
+  unusually small or large hosts, and future work should make remote
+  activation non-occupying rather than indefinitely increasing the pool.
 
-That is one focused green run, not release evidence. It still exposed bursty
-placement: the fifth node admitted the expansion, reached its high watermark,
-and shed 25 cells before convergence. Deterministic multi-node placement or
-activation reservations should remove that avoidable burst before the 10,000
-cell experiment. The same run also retained the preregistered latency miss:
-exe.dev's shared, DERP-relayed fleet had post-expansion p99 above one second
-despite zero errors.
+The earlier 300-to-400 focused green was not release evidence and exposed
+bursty placement: the fifth node admitted the expansion, reached its high
+watermark, and shed 25 cells before convergence. The later 500-room runs show
+that capacity headroom avoids the burst, but deterministic multi-node
+placement or activation reservations are still preferable before the 10,000
+cell experiment. exe.dev's shared, DERP-relayed fleet also remains a latency
+probe rather than a website-cost denominator.
 
 The density driver now fails on any individual hold sweep above the error
 bound, retains a bounded sanitized body for non-2xx responses, and reports the

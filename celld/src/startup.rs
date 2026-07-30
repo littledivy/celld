@@ -600,7 +600,7 @@ ENVIRONMENT:
   CELLS_NODE                      Node-session ID (default: generated)
   CELLS_WATCH                     Local SQLite/Litestream working directory
   LITESTREAM_BIN, CELLS_ESBUILD   Override helper executable paths
-  CELLS_WORKERS                   Stateless Worker pool size (default: 2)
+  CELLS_WORKERS                   Stateless Worker pool size (default: 16)
   CELLS_MAX_COHOSTED              Service-binding isolate limit (default: 8)
   CELLS_IDLE_EVICT_S              Idle-cell eviction age (default: 300)
   CELLS_TTL_MS                    Node lease lifetime (default: 10000)

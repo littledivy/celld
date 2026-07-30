@@ -237,6 +237,10 @@ impl Cell {
     }
 }
 
+// Remote cell activation holds a stateless isolate while ownership and restore
+// complete. This is I/O concurrency, not a CPU-sized execution pool.
+const DEFAULT_STATELESS_WORKERS: usize = 16;
+
 /// Shared-queue pool of stateless Worker isolates (scale via `CELLS_WORKERS`).
 ///
 /// A queue per isolate creates head-of-line blocking: one slow remote request
@@ -3229,8 +3233,11 @@ async fn async_main() -> anyhow::Result<()> {
     });
 
     // Worker pool (stateless tier — scale with CELLS_WORKERS).
-    let n_workers: usize = std::env::var("CELLS_WORKERS").ok()
-        .and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(2);
+    let n_workers: usize = std::env::var("CELLS_WORKERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_STATELESS_WORKERS);
     let workers = Arc::new(WorkerPool::new(cx.worker_config.clone(), n_workers));
     debug!(n_workers, "worker pool up");
 
@@ -3993,8 +4000,11 @@ async fn async_main() -> anyhow::Result<()> {
         // startup reservation only after every other initialization step has
         // succeeded and immediately before creating those listeners.
         drop(listener);
-        let n: usize = std::env::var("CELLS_WORKERS").ok()
-            .and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(2);
+        let n: usize = std::env::var("CELLS_WORKERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(DEFAULT_STATELESS_WORKERS);
         let addr: std::net::SocketAddr = listen.parse()
             .map_err(|e| anyhow::anyhow!("CELLD_ADDR {listen}: {e}"))?;
         for _ in 0..n {
