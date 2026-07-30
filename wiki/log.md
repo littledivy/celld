@@ -6507,3 +6507,14 @@
   collection, and cannot support clean release or cost-model evidence. Mock
   provider coverage proves the same non-empty bucket fails without the flag
   and provisions only after the explicit downgrade.
+- 2026-07-30 (Fresh two-node bootstrap ratcheted the paid-loop boundaries) Two
+  new `vc2-4c-8gb` workload VMs were created only after the live reaper dry run
+  passed; they cost $0.11/hour together and carry three-hour leases, while the
+  reaper was renewed through the fourth hour. Vultr reported the first node
+  active before port 22 accepted connections. `setup` now waits up to five
+  minutes for each exact inventory target, with a deterministic first-failure
+  regression, instead of turning provider readiness lag into a manual retry.
+  The exact phase-timing candidate was built and packed before provisioning:
+  a commit-only relabel reused every BuildKit layer in four seconds, and the
+  existing 86 MiB archive loaded on both nodes in parallel. The fleet is
+  explicitly development-only because it reuses the prior R2 bucket.
