@@ -98,6 +98,10 @@ export function summarizeTimingLines(lines: Iterable<string>) {
   const events = Array.from(lines, parseTimingLine).filter(
     (event): event is TimingFields => event !== undefined,
   );
+  return summarizeTimingEvents(events);
+}
+
+function summarizeTimingEvents(events: TimingFields[]) {
   const cellRoutes = events.filter((event) => event.event === "cell_route_timing");
   const websocketConnections = events.filter(
     (event) => event.event === "websocket_connection_timing",
@@ -125,10 +129,43 @@ export function summarizeTimingLines(lines: Iterable<string>) {
   };
 }
 
-if (import.meta.main) {
-  const lines: string[] = [];
-  for (const path of Deno.args) {
-    lines.push(...(await Deno.readTextFile(path)).split(/\r?\n/));
+async function* readTextLines(path: string): AsyncGenerator<string> {
+  const file = await Deno.open(path, { read: true });
+  const decoder = new TextDecoder();
+  const buffer = new Uint8Array(64 * 1024);
+  let pending = "";
+  try {
+    while (true) {
+      const read = await file.read(buffer);
+      if (read === null) break;
+      pending += decoder.decode(buffer.subarray(0, read), { stream: true });
+      let newline;
+      while ((newline = pending.indexOf("\n")) !== -1) {
+        const line = pending.slice(0, newline);
+        yield line.endsWith("\r") ? line.slice(0, -1) : line;
+        pending = pending.slice(newline + 1);
+      }
+    }
+    pending += decoder.decode();
+    if (pending.length > 0) {
+      yield pending.endsWith("\r") ? pending.slice(0, -1) : pending;
+    }
+  } finally {
+    file.close();
   }
-  console.log(JSON.stringify(summarizeTimingLines(lines), null, 2));
+}
+
+export async function summarizeTimingFiles(paths: Iterable<string>) {
+  const events: TimingFields[] = [];
+  for (const path of paths) {
+    for await (const line of readTextLines(path)) {
+      const event = parseTimingLine(line);
+      if (event) events.push(event);
+    }
+  }
+  return summarizeTimingEvents(events);
+}
+
+if (import.meta.main) {
+  console.log(JSON.stringify(await summarizeTimingFiles(Deno.args), null, 2));
 }

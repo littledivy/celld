@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { parseTimingLine, summarizeTimingLines } from "./release-lab/summarize-timings.ts";
+import {
+  parseTimingLine,
+  summarizeTimingFiles,
+  summarizeTimingLines,
+} from "./release-lab/summarize-timings.ts";
 
 const cell = (total: number, outcome = "activated") =>
   `Jul 30 12:00:00 n1 celld[10]: INFO celld: cell route resolved ` +
@@ -96,4 +100,23 @@ Deno.test("phase timing summary reports distributions and route outcomes", () =>
   assert.deepEqual(summary.websocket_route.groups.route, { remote: 1 });
   assert.equal(summary.websocket_route.phases.route_resolution_us.p50_us, 100);
   assert.equal(summary.websocket_route.phases.dispatch_us.p50_us, 150);
+});
+
+Deno.test("phase timing file summary streams journals beyond the spread argument limit", async () => {
+  const directory = await Deno.makeTempDir({ prefix: "celld-phase-journal-" });
+  const path = `${directory}/journal.log`;
+  try {
+    const unrelated = "INFO unrelated\n".repeat(150_000);
+    await Deno.writeTextFile(
+      path,
+      `${unrelated}${cell(123)}\r\n${websocket(456, "remote")}\n`,
+    );
+    const summary = await summarizeTimingFiles([path]);
+    assert.equal(summary.cell_route.count, 1);
+    assert.equal(summary.cell_route.phases.total_us.p50_us, 123);
+    assert.equal(summary.websocket_connection.count, 1);
+    assert.equal(summary.websocket_connection.phases.total_us.p50_us, 456);
+  } finally {
+    await Deno.remove(directory, { recursive: true });
+  }
 });
