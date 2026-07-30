@@ -687,6 +687,7 @@ Deno.test("release lab operations target only incrementally provisioned nodes", 
     new URL("./release-lab/fleet.sh", import.meta.url),
   );
   const sshLog = `${state}/ssh.log`;
+  const sshReadyAttempts = `${state}/ssh-ready-attempts`;
 
   try {
     await Deno.writeTextFile(
@@ -716,7 +717,21 @@ Deno.test("release lab operations target only incrementally provisioned nodes", 
     );
     await Deno.writeTextFile(
       `${state}/ssh`,
-      `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(sshLog)}\n`,
+      `#!/bin/sh
+case "$*" in
+  *" true")
+    attempts=0
+    if [ -f ${JSON.stringify(sshReadyAttempts)} ]; then
+      attempts=$(cat ${JSON.stringify(sshReadyAttempts)})
+    fi
+    attempts=$((attempts + 1))
+    printf '%s\\n' "$attempts" > ${JSON.stringify(sshReadyAttempts)}
+    [ "$attempts" -gt 1 ]
+    exit
+    ;;
+esac
+printf '%s\\n' "$*" >> ${JSON.stringify(sshLog)}
+`,
     );
     await Deno.chmod(`${state}/ssh`, 0o700);
 
@@ -725,6 +740,8 @@ Deno.test("release lab operations target only incrementally provisioned nodes", 
       env: {
         LAB_STATE_DIR: state,
         LAB_CONFIG: config,
+        LAB_SSH_READY_SECONDS: "5",
+        LAB_SSH_READY_RETRY_SECONDS: "0",
         PATH: `${state}:${Deno.env.get("PATH")!}`,
       },
       stdout: "piped",
@@ -739,6 +756,7 @@ Deno.test("release lab operations target only incrementally provisioned nodes", 
     assert.equal(targets.length, 1);
     assert.match(targets[0], /root@192\.0\.2\.1/);
     assert.doesNotMatch(targets[0], /incremental-n2/);
+    assert.equal(await Deno.readTextFile(sshReadyAttempts), "2\n");
   } finally {
     await Deno.remove(state, { recursive: true });
   }

@@ -1535,10 +1535,24 @@ provision_step() {
   provision_to "$1" "$reuse_storage"
 }
 
+wait_node_ssh() {
+  local node=$1 deadline
+  deadline=$((SECONDS + ${LAB_SSH_READY_SECONDS:-300}))
+  until ssh "${SSH_OPTS[@]}" "$(target "$node")" true 2>/dev/null; do
+    if ((SECONDS >= deadline)); then
+      echo "$node SSH did not become ready" >&2
+      return 1
+    fi
+    echo "waiting for $node SSH" >&2
+    sleep "${LAB_SSH_READY_RETRY_SECONDS:-5}"
+  done
+}
+
 setup_nodes() {
   local node
   for node in "${ALL_NODES[@]}"; do
     echo "setting up $node"
+    wait_node_ssh "$node"
     ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       "bash -s" <<'REMOTE'
 set -euo pipefail
