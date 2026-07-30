@@ -14,8 +14,7 @@ Ported by the `RuntimeStorageDO.exerciseDeleteAll` fixture in
 `actor-sqlite-runtime.js`, driven by
 `workerd_delete_all_preserves_alarm_by_default_through_raw_v8` (flag off) and
 `workerd_delete_all_deletes_alarm_in_modern_compatibility_mode` (flag on) in
-`actor_sqlite_runtime.rs`. Run by `cargo test -p celld --features
-conformance-tests`.
+`actor_sqlite_runtime.rs`. Run by `tests/run.ts` (`deno task test:private`).
 
 ## Functional contract
 

@@ -10,8 +10,9 @@ litestream-version = "v0.5.15"
 litestream-commit = "5a2624418478f358cf85ed7d4606eb55029194ec"
 litestream-upstream-pr = 1328
 
-[features]
-conformance-tests = []
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ["cfg(celld_internal_tests)"]
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }

@@ -11,6 +11,16 @@ const privateTestEnv = {
   CELLD_CONFORMANCE_WEB_PLATFORM_TESTS: `${runtimeRoot}/workerd/js/web_platform.rs`,
 };
 
+// The corpus gate is a private --cfg, not a Cargo feature, so the public
+// tree advertises no feature and `--all-features` cannot reach the
+// include!(env!(…)) sites. RUSTFLAGS changes the flag fingerprint, so these
+// builds cache separately from plain `cargo build` in the same target dir.
+const conformanceBuildEnv = {
+  ...privateTestEnv,
+  RUSTFLAGS: `${Deno.env.get("RUSTFLAGS") ?? ""} --cfg celld_internal_tests`
+    .trim(),
+};
+
 async function run(
   command: string,
   args: string[],
@@ -31,8 +41,8 @@ async function run(
 async function conformance() {
   await run(
     "cargo",
-    ["test", "-p", "celld", "--features", "conformance-tests", "--locked"],
-    { cwd: celldRepo, env: privateTestEnv },
+    ["test", "-p", "celld", "--locked"],
+    { cwd: celldRepo, env: conformanceBuildEnv },
   );
   await run(
     "cargo",
@@ -41,15 +51,13 @@ async function conformance() {
       "-p",
       "celld",
       "--all-targets",
-      "--features",
-      "conformance-tests",
       "--locked",
       // No -A: the crate is clippy-clean and uses Clippy's standard thresholds.
       "--",
       "-D",
       "warnings",
     ],
-    { cwd: celldRepo, env: privateTestEnv },
+    { cwd: celldRepo, env: conformanceBuildEnv },
   );
   await run("cargo", ["build", "-p", "celld", "--locked"], {
     cwd: celldRepo,

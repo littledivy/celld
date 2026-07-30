@@ -8,9 +8,10 @@ This directory owns CMCP's executable private runtime verification assets.
 - `../wiki/` contains their design, coverage, and results writing.
 - `../raw/` contains the wiki's immutable source material.
 
-The Cells engine remains independently buildable and testable. Its `conformance-tests` Cargo feature
-contains no private test source; it only allows this repository to inject test modules at compile
-time through explicit environment variables.
+The Cells engine remains independently buildable and testable. Its `celld_internal_tests` cfg
+(enabled by this repository's runner via `RUSTFLAGS="--cfg celld_internal_tests"`, never by a public
+Cargo feature) contains no private test source; it only allows this repository to inject test
+modules at compile time through explicit environment variables.
 
 Run against the in-repo `celld/` engine by default:
 

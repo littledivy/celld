@@ -1459,8 +1459,8 @@ impl Worker {
     /// `fetch`. `do_classes` come from the manifest; `bindings` maps a binding
     /// name to a DO class name (from wrangler metadata).
     ///
-    /// The runtime builds a `WorkerConfig` directly; this helper exists for
-    /// the conformance corpus.
+    /// The runtime builds a `WorkerConfig` directly; this helper is
+    /// test-only.
     #[cfg(test)]
     pub fn load(options: WorkerConfigOptions, owned: &[String]) -> Result<Worker> {
         let config = Arc::new(WorkerConfig::new(options));
@@ -1887,10 +1887,10 @@ impl Worker {
         Ok(())
     }
 
-    /// Run the worker `fetch` and reply on the oneshot. Only the conformance
-    /// corpus uses this — it drives one request at a time and registers no
-    /// signal, so the shipped binary never needs it.
-    #[cfg(all(test, feature = "conformance-tests"))]
+    /// Run the worker `fetch` and reply on the oneshot. Test-only: it drives
+    /// one request at a time and registers no signal, so the shipped binary
+    /// never needs it.
+    #[cfg(all(test, celld_internal_tests))]
     pub fn fetch_and_reply(
         &mut self,
         url: &str,
@@ -2197,7 +2197,7 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__zlib_stream_end" => op_zlib_stream_end,
         "__zlib_stream_drop" => op_zlib_stream_drop,
     }
-    #[cfg(all(test, feature = "conformance-tests"))]
+    #[cfg(all(test, celld_internal_tests))]
     ops! { scope, global,
         "__test_gc" => op_test_gc,
         "__test_set_heap_limit_excessively_exceeded" =>
@@ -4102,7 +4102,7 @@ fn op_heap_limit_excessively_exceeded(
         .is_some_and(|state| state.excessively_exceeded.load(Ordering::Relaxed));
     rv.set(v8::Boolean::new(scope, exceeded).into());
 }
-#[cfg(all(test, feature = "conformance-tests"))]
+#[cfg(all(test, celld_internal_tests))]
 fn op_test_set_heap_limit_excessively_exceeded(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -4114,7 +4114,7 @@ fn op_test_set_heap_limit_excessively_exceeded(
             .store(args.get(0).boolean_value(scope), Ordering::Relaxed);
     }
 }
-#[cfg(all(test, feature = "conformance-tests"))]
+#[cfg(all(test, celld_internal_tests))]
 fn op_test_gc(
     scope: &mut v8::PinScope,
     _args: v8::FunctionCallbackArguments,
@@ -4214,7 +4214,7 @@ fn op_sql_database_size(
         Err(error) => throw_storage_error(scope, "sql.databaseSize", error),
     }
 }
-#[cfg(all(test, feature = "conformance-tests"))]
+#[cfg(all(test, celld_internal_tests))]
 fn op_sql_set_max_page_count_for_test(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -4227,7 +4227,7 @@ fn op_sql_set_max_page_count_for_test(
         throw_storage_error(scope, "sql.setMaxPageCountForTest", error);
     }
 }
-#[cfg(all(test, feature = "conformance-tests"))]
+#[cfg(all(test, celld_internal_tests))]
 fn op_sql_set_write_fault_for_test(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -4235,7 +4235,7 @@ fn op_sql_set_write_fault_for_test(
 ) {
     storage::set_write_fault_for_test(args.get(0).boolean_value(scope));
 }
-#[cfg(all(test, feature = "conformance-tests"))]
+#[cfg(all(test, celld_internal_tests))]
 fn op_sql_set_cache_size_for_test(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -4248,7 +4248,7 @@ fn op_sql_set_cache_size_for_test(
         throw_storage_error(scope, "sql.setCacheSizeForTest", error);
     }
 }
-#[cfg(all(test, feature = "conformance-tests"))]
+#[cfg(all(test, celld_internal_tests))]
 fn op_sql_set_interrupt_fault_for_test(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -4261,7 +4261,7 @@ fn op_sql_set_interrupt_fault_for_test(
         throw_storage_error(scope, "sql.setInterruptFaultForTest", error);
     }
 }
-#[cfg(all(test, feature = "conformance-tests"))]
+#[cfg(all(test, celld_internal_tests))]
 fn op_sql_register_nomem_function_for_test(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -5704,10 +5704,9 @@ mod smoke_tests {
         let _ = std::fs::remove_file(format!("{path}-shm"));
     }
 
-    /// `node:assert` must actually throw. Before it was implemented, the
-    /// module resolved to the `__nodeStub` pass-through proxy, so every
-    /// assertion silently succeeded — any conformance suite importing it
-    /// (all of Workerd's Web-platform tests do) would have passed vacuously.
+    /// `node:assert` must actually throw. A pass-through proxy would make
+    /// every assertion succeed silently, and a test suite importing it would
+    /// pass vacuously.
     /// Each case records "pass" (no throw), "assert" (AssertionError), or
     /// "error" (some other throw).
     #[test]
@@ -5843,12 +5842,12 @@ mod smoke_tests {
     }
 }
 
-#[cfg(all(test, feature = "conformance-tests"))]
+#[cfg(all(test, celld_internal_tests))]
 mod conformance_runtime_tests {
     include!(env!("CELLD_CONFORMANCE_JS_RUNTIME_TESTS"));
 }
 
-#[cfg(all(test, feature = "conformance-tests"))]
+#[cfg(all(test, celld_internal_tests))]
 mod conformance_web_platform_tests {
     include!(env!("CELLD_CONFORMANCE_WEB_PLATFORM_TESTS"));
 }

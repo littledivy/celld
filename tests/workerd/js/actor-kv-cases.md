@@ -13,8 +13,8 @@ Upstream:
 
 Ported by `RuntimeStorageDO.exerciseActorKv` in `actor-sqlite-runtime.js`,
 driven by `workerd_actor_kv_full_surface_runs_through_raw_v8` in
-`actor_sqlite_runtime.rs`. Run by `cargo test -p celld --features
-conformance-tests`. The upstream `testKvOperations` only smoke-checks that each call
+`actor_sqlite_runtime.rs`. Run by `tests/run.ts` (`deno task test:private`).
+The upstream `testKvOperations` only smoke-checks that each call
 succeeds; the Cells port additionally asserts every result.
 
 ## Functional contract
