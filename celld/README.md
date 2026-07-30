@@ -1,4 +1,4 @@
-# Cells
+# celld
 
 Self-hosted, decentralized, MIT licensed Durable Objects.
 
