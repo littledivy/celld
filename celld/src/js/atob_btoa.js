@@ -1,10 +1,9 @@
 // atob / btoa.
-// Extracted module from the bootstrap.js IIFE.
-// Demonstrates the pattern: own IIFE, captures the host ops it
-// needs, attaches to globalThis, exits. Runs after
-// bootstrap.js (which sets up DOMException at the
-// language level) and before _finalize.js (which
-// strips the $$-prefixed host ops from globalThis).
+// Own IIFE: captures the host ops it needs, attaches to
+// globalThis, exits. The $$-prefixed host ops stay defined
+// for the life of the isolate — non-enumerable (see the ops
+// macro in js.rs), not removed. DOMException is installed
+// later, by harness.js, and is only referenced at call time.
 (function () {
     const _atob = $$atob;
     const _btoa = $$btoa;

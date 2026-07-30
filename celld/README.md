@@ -1,8 +1,8 @@
 # celld
 
-Self-hosted, decentralized, MIT licensed Durable Objects.
+Self-hosted **Durable Objects**.
 
-Cells is an open-source daemon that runs Cloudflare Workers and Durable Objects
+celld is an open-source daemon that runs Cloudflare Workers and Durable Objects
 on your own machines. Each cell is one SQLite database, and idle cells hibernate
 to nearly nothing. Learn more at [celld.dev](https://celld.dev) or read the
 [documentation](https://celld.dev/docs).
@@ -68,7 +68,7 @@ docker run --rm --network host \
 
 ## Run it
 
-Cells uses the standard AWS credential chain. Deploy to an S3-compatible
+celld uses the standard AWS credential chain. Deploy to an S3-compatible
 bucket, then start celld against the same bucket:
 
 ```sh
@@ -170,6 +170,4 @@ it, use only parts of it, or attribute it differently.
 [MIT](LICENSE)
 
 See the [support matrix](docs/support.md), [v0.0.1 limitations](docs/limitations.md),
-[security policy](docs/security.md), and
-[third-party notices](docs/third-party-notices.md) before operating a public
-fleet.
+and [security policy](docs/security.md) before operating a public fleet.

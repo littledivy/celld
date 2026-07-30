@@ -42,6 +42,10 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           test "$GITHUB_REF_NAME" = "v$version"
 
+      # Registry cache export (--cache-to type=registry) needs the
+      # docker-container driver; the default docker driver cannot export.
+      - uses: docker/setup-buildx-action@v3
+
       - name: Log in to GHCR
         env:
           GHCR_TOKEN: ${{ github.token }}

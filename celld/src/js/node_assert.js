@@ -1,9 +1,8 @@
-// node:assert for Cells.
+// node:assert for celld.
 //
-// A real implementation matters more than most shims: the previous
-// `__nodeStub` pass-through returned a proxy from every assertion, so any
-// ported conformance test that imported `node:assert` passed vacuously.
-// Workerd's Web-platform suites all import this module.
+// A real implementation matters more than most shims: a pass-through
+// proxy would return truthy from every assertion, so any test that
+// imported `node:assert` would pass vacuously.
 (() => {
   const toStr = Object.prototype.toString;
   const isObj = (v) => v !== null && typeof v === "object";
