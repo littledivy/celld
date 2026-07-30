@@ -63,7 +63,8 @@ fresh agents with no repo or wiki access and only public product surfaces.
 | scaffold a Vite chat app | **public one-command starter works from an empty directory** |
 | find the docs | **public `/docs` and `/quickstart` work** |
 | publish on exe.dev | **public HTTP and two-client WSS proven** |
-| multi-node fleet | `--advertise` now takes a hostname; needs a network that permits peer traffic |
+| multi-node fleet | **proven, cross-node, with failover** (round 7): a context-free agent built an SSH-tunnel overlay across two networkless VMs; cross-node WebSocket and 563 ms failover worked. The overlay was undocumented — the agent invented it |
+| enrol headlessly / in CI | **blocked**: `celld connect` requires a browser Google login, so an autonomous agent can only run standalone (round 7) |
 
 ### Round 3: the first real Wrangler deployment
 
@@ -202,6 +203,32 @@ to map to VMs, shared environments require an explicit `--script`, and the
 Wrangler URL remains a compatibility placeholder. The complete
 credential-scrubbed evidence is in
 [north-star-round-6-friction-log](north-star-round-6-friction-log.md).
+
+### Round 7: two networkless VMs, cross-node, with failover
+
+The sentence gained "using 2 VMs". A fresh context-free agent, on the
+public v0.0.1 release, reached a live two-node fleet at
+<https://coldchat-n2.exe.xyz/> — and cleared the two things that were
+open going in. It solved multi-VM peering unaided (exe.dev VMs have no
+private network and the HTTPS proxy can't carry celld's plain-HTTP peer
+protocol, so it built a systemd SSH-tunnel overlay with per-VM keys and
+`-nX-peer` aliases, and signed probes passed both ways), and cross-node
+WebSockets worked — two clients in one room via different nodes exchanged
+messages (`route="remote"`), and killing the owning node let a client
+recover in 563 ms with full history as the cell failed over n1→n2.
+Independently found today's fixes were live: the daemon fail-fast on
+missing Litestream, and the in-band WebSocket routing.
+
+The class-defect this run names — the one worth fixing — is **CMCP is
+reachable only through a browser**. `celld connect` hands back a one-time
+Google-login URL, so an autonomous agent (the actual first user of an
+agent-deploy product) cannot enrol and is forced to standalone. This is
+round 2's deploy-token shape again — *built, but only for humans* — one
+layer up: an enrolment-token flag on `celld connect` would close it. The
+run also re-touched three known frictions: the multi-VM overlay is
+undocumented (the agent had to invent it), and the local dev-build vs
+the released binary disagree on `deploy`/`--version`/control-plane
+surface, which is confusing to reconcile from outside.
 
 ## Continuing this work
 
