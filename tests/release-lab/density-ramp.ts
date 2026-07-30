@@ -57,6 +57,7 @@ for (
 
   const deadline = Date.now() + options.holdSeconds * 1000;
   const held: Result[] = [];
+  let sweepExceededErrorRate = false;
   while (Date.now() < deadline && !stopping) {
     const currentCycle = cycle++;
     const writeId = writeIdAt(Date.now(), options.writeEverySeconds);
@@ -73,15 +74,18 @@ for (
       ...sample("hold_sweep", perNode, targetCells, sweep),
       cycle: currentCycle,
     });
-    if (errorRate(sweep) > options.stopErrorRate) break;
+    if (errorRate(sweep) > options.stopErrorRate) {
+      sweepExceededErrorRate = true;
+      break;
+    }
   }
   const heldSample = sample("hold", perNode, targetCells, held);
   emit(heldSample);
-  if (errorRate(held) > options.stopErrorRate) {
+  if (sweepExceededErrorRate || errorRate(held) > options.stopErrorRate) {
     emit({
       type: "boundary",
       run_prefix: options.runPrefix || "default",
-      reason: "hold_error_rate",
+      reason: sweepExceededErrorRate ? "hold_sweep_error_rate" : "hold_error_rate",
       per_node: perNode,
       total_cells: targetCells,
       error_rate: errorRate(held),

@@ -3449,6 +3449,8 @@ async fn async_main() -> anyhow::Result<()> {
     let sweep_flusher = flusher.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
+        let hibernation_slots = Arc::new(tokio::sync::Semaphore::new(16));
+        let hibernations_in_flight = Arc::new(AtomicUsize::new(0));
         let mut unreplicated_epochs = std::collections::HashMap::<String, u64>::new();
         let mut process_load = ProcessLoadSampler::default();
         // Routes of cells this task woke last tick. Holding them one tick
@@ -3460,7 +3462,10 @@ async fn async_main() -> anyhow::Result<()> {
         loop {
             tick.tick().await;
             wake_guards.clear();
-            let resident_cells = scx.owned_cells.load(Ordering::Relaxed);
+            let resident_cells = scx
+                .owned_cells
+                .load(Ordering::Relaxed)
+                .saturating_sub(hibernations_in_flight.load(Ordering::Relaxed));
             let host_websockets = scx
                 .websocket_counts
                 .lock()
@@ -3599,10 +3604,11 @@ async fn async_main() -> anyhow::Result<()> {
                 .map(|scope| (scope.clone(), js::idle_secs(scope).unwrap_or(0)))
                 .collect();
             scopes.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+            let mut pressure_evictions_remaining = pressure_target
+                .map(|target| resident_cells.saturating_sub(target));
             for (scope, idle) in scopes {
-                let pressure_evict = pressure_target.is_some_and(|target| {
-                    scx.owned_cells.load(Ordering::Relaxed) > target
-                });
+                let pressure_evict =
+                    pressure_evictions_remaining.is_some_and(|remaining| remaining > 0);
                 if idle < idle_evict_s && !pressure_evict {
                     continue;
                 }
@@ -3630,7 +3636,7 @@ async fn async_main() -> anyhow::Result<()> {
                     .entry(scope.clone())
                     .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
                     .clone();
-                let _activation_guard = latch.lock().await;
+                let activation_guard = latch.lock_owned().await;
                 if !scx.registry.lock().unwrap().contains_key(&scope) {
                     continue;
                 }
@@ -3689,59 +3695,80 @@ async fn async_main() -> anyhow::Result<()> {
                         .remove(&scope)
                         .expect("cell inspected under the same registry lock")
                 };
+                if let Some(remaining) = pressure_evictions_remaining.as_mut() {
+                    *remaining = remaining.saturating_sub(1);
+                }
+                hibernations_in_flight.fetch_add(1, Ordering::Relaxed);
                 scx.owner_cache.lock().unwrap().remove(&scope);
                 let _ = cell.tx.send(CellJob::Shutdown);
-                scx.repl.hibernate(&scope, epoch).await;
-                let released = if pressure_evict {
-                    match ownership::relinquish_cell(
-                        &scx.c,
-                        &scx.bucket,
-                        &scope,
-                        &scx.node,
-                        epoch,
-                    )
-                    .await
-                    {
-                        Ok(true) => {
-                            scx.node_load.record_shed();
-                            true
+                drop(cell);
+                let cleanup_cx = scx.clone();
+                let cleanup_slots = hibernation_slots.clone();
+                let cleanup_in_flight = hibernations_in_flight.clone();
+                tokio::spawn(async move {
+                    let _slot = cleanup_slots
+                        .acquire_owned()
+                        .await
+                        .expect("hibernation semaphore closed");
+                    let _activation_guard = activation_guard;
+                    cleanup_cx.repl.hibernate(&scope, epoch).await;
+                    let released = if pressure_evict {
+                        match ownership::relinquish_cell(
+                            &cleanup_cx.c,
+                            &cleanup_cx.bucket,
+                            &scope,
+                            &cleanup_cx.node,
+                            epoch,
+                        )
+                        .await
+                        {
+                            Ok(true) => {
+                                cleanup_cx.node_load.record_shed();
+                                true
+                            }
+                            Ok(false) => {
+                                warn!(
+                                    %scope,
+                                    epoch,
+                                    "pressure shed lost ownership CAS after hibernation"
+                                );
+                                false
+                            }
+                            Err(error) => {
+                                warn!(
+                                    %error,
+                                    %scope,
+                                    epoch,
+                                    "pressure shed could not release ownership after hibernation"
+                                );
+                                false
+                            }
                         }
-                        Ok(false) => {
-                            warn!(
-                                %scope,
-                                epoch,
-                                "pressure shed lost ownership CAS after hibernation"
-                            );
-                            false
-                        }
-                        Err(error) => {
-                            warn!(
-                                %error,
-                                %scope,
-                                epoch,
-                                "pressure shed could not release ownership after hibernation"
-                            );
-                            false
-                        }
+                    } else {
+                        false
+                    };
+                    cleanup_cx.lease_manager.release_cell();
+                    cleanup_cx.owned_cell_inventory.lock().unwrap().remove(&scope);
+                    cleanup_cx.owned_cells.fetch_sub(1, Ordering::Relaxed);
+                    cleanup_in_flight.fetch_sub(1, Ordering::Relaxed);
+                    if released {
+                        info!(
+                            %scope,
+                            epoch,
+                            idle_s = idle,
+                            "hibernated and released under pressure"
+                        );
+                    } else if pressure_evict {
+                        info!(
+                            %scope,
+                            epoch,
+                            idle_s = idle,
+                            "hibernated under pressure; ownership remains sticky"
+                        );
+                    } else {
+                        info!(%scope, idle_s = idle, "hibernated (idle)");
                     }
-                } else {
-                    false
-                };
-                scx.lease_manager.release_cell();
-                scx.owned_cell_inventory.lock().unwrap().remove(&scope);
-                scx.owned_cells.fetch_sub(1, Ordering::Relaxed);
-                if released {
-                    info!(%scope, epoch, idle_s = idle, "hibernated and released under pressure");
-                } else if pressure_evict {
-                    info!(
-                        %scope,
-                        epoch,
-                        idle_s = idle,
-                        "hibernated under pressure; ownership remains sticky"
-                    );
-                } else {
-                    info!(%scope, idle_s = idle, "hibernated (idle)");
-                }
+                });
             }
         }
     });
