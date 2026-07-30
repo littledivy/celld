@@ -5759,3 +5759,13 @@
   `deno task test:private` passed (260 conformance cases, full runtime matrix,
   native deploy, 300,000 simulator schedules with zero violations, and all
   mutation teeth).
+- 2026-07-30 (The v0.0.1 source snapshot was refreshed after the repository
+  rename) Exported private commit `79d96d44717045bdd28e5941ad1b84453a614e78`
+  from `celld/` as the synthetic public root commit
+  `5580f6fea25fa44e379747693f2ed02eec5c4a20`, then atomically force-updated
+  `denoland/celld` `main` and annotated tag `v0.0.1`. The exported tree
+  `f8921cb29bad8e3b82e68432ba01a6c098a1e846` exactly matches the private
+  subtree, contains the `# celld` README heading, and passes standalone Cargo
+  tests and strict Clippy. A fresh tag clone has one commit and the expected
+  tree. GitHub still reports the repository visibility as `INTERNAL`; changing
+  it to public remains a separate human-authorized repository-setting action.
