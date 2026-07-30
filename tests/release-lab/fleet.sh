@@ -214,12 +214,36 @@ provider_check() {
       : "${LAB_DO_REGION:?LAB_DO_REGION is required for DigitalOcean}"
       : "${LAB_DO_SIZE:?LAB_DO_SIZE is required for DigitalOcean}"
       : "${LAB_DO_IMAGE:?LAB_DO_IMAGE is required for DigitalOcean}"
-      : "${LAB_DO_SSH_KEY:?LAB_DO_SSH_KEY is required for DigitalOcean}"
       load_do_credentials
-      local account sizes keys
+      local account sizes keys droplets fleet_droplets account_status droplet_limit
+      local existing_droplets existing_fleet_droplets new_droplets projected_droplets
       account=$(do_api GET /account)
       sizes=$(do_api GET "/sizes?per_page=200")
       keys=$(do_api GET "/account/keys?per_page=200")
+      droplets=$(do_api GET "/droplets?per_page=200")
+      fleet_droplets=$(do_api GET "/droplets?tag_name=$TAG&per_page=200")
+      account_status=$(jq -er '.account.status' <<<"$account")
+      if [[ "$account_status" != active ]]; then
+        echo "DigitalOcean account is not active: $account_status" >&2
+        return 1
+      fi
+      droplet_limit=$(jq -er '.account.droplet_limit' <<<"$account")
+      existing_droplets=$(jq -er '.meta.total // (.droplets | length)' <<<"$droplets")
+      existing_fleet_droplets=$(jq -er \
+        --arg prefix "$LAB_PREFIX-" \
+        '[.droplets[] | select(.name | startswith($prefix))] | length' \
+        <<<"$fleet_droplets")
+      if ((existing_fleet_droplets > LAB_NODE_COUNT)); then
+        echo "existing tagged fleet has more nodes than LAB_NODE_COUNT" >&2
+        return 1
+      fi
+      new_droplets=$((LAB_NODE_COUNT - existing_fleet_droplets))
+      projected_droplets=$((existing_droplets + new_droplets))
+      if ((projected_droplets > droplet_limit)); then
+        echo "DigitalOcean droplet limit is too small for this run" >&2
+        echo "limit=$droplet_limit existing=$existing_droplets new=$new_droplets projected=$projected_droplets" >&2
+        return 1
+      fi
       jq -e \
         --arg slug "$LAB_DO_SIZE" \
         --arg region "$LAB_DO_REGION" \
@@ -229,6 +253,12 @@ provider_check() {
           echo "$LAB_DO_SIZE is not available in $LAB_DO_REGION" >&2
           return 1
         }
+      if [[ -z "${LAB_DO_SSH_KEY:-}" ]]; then
+        echo "LAB_DO_SSH_KEY is required for DigitalOcean" >&2
+        echo "available key IDs, names, and fingerprints:" >&2
+        jq -r '.ssh_keys[] | [.id, .name, .fingerprint] | @tsv' <<<"$keys" >&2
+        return 1
+      fi
       jq -e \
         --arg key "$LAB_DO_SSH_KEY" \
         '.ssh_keys[] | select((.id | tostring) == $key or .fingerprint == $key)' \
@@ -243,7 +273,12 @@ provider_check() {
         --arg region "$LAB_DO_REGION" \
         --argjson count "$LAB_NODE_COUNT" \
         --argjson loaded "$LAB_LOADED_NODE_COUNT" \
-        --arg status "$(jq -r '.account.status' <<<"$account")" \
+        --arg status "$account_status" \
+        --argjson droplet_limit "$droplet_limit" \
+        --argjson existing_droplets "$existing_droplets" \
+        --argjson existing_fleet_droplets "$existing_fleet_droplets" \
+        --argjson new_droplets "$new_droplets" \
+        --argjson projected_droplets "$projected_droplets" \
         --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         --argjson size "$(jq --arg slug "$LAB_DO_SIZE" \
           '.sizes[] | select(.slug == $slug)' <<<"$sizes")" \
@@ -251,6 +286,11 @@ provider_check() {
           captured_at:$captured_at,
           provider:"digitalocean",
           account_status:$status,
+          account_droplet_limit:$droplet_limit,
+          existing_account_droplets:$existing_droplets,
+          existing_fleet_droplets:$existing_fleet_droplets,
+          new_droplets:$new_droplets,
+          projected_account_droplets:$projected_droplets,
           region:$region,
           size:$slug,
           nodes:$count,
@@ -267,6 +307,9 @@ provider_check() {
         }' >"$STATE/provider-quote.json"
       jq -r \
         '"provider=\(.provider) account_status=\(.account_status) " +
+        "droplet_limit=\(.account_droplet_limit) " +
+        "existing=\(.existing_account_droplets) new=\(.new_droplets) " +
+        "projected=\(.projected_account_droplets) " +
         "region=\(.region) size=\(.size) nodes=\(.nodes) " +
         "loaded=\(.loaded_nodes) spare=\(.spare_nodes) " +
         "per_node_monthly_usd=\(.per_node_monthly_usd) " +

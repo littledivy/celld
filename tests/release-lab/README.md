@@ -126,7 +126,8 @@ The file contains only:
 DIGITALOCEAN_ACCESS_TOKEN='a token able to read account metadata and manage droplets and tags'
 ```
 
-Validate the account, region, SKU, SSH key, and exact price before the paid mutation:
+Validate the account status, capacity for every new droplet, region, SKU, SSH key, and exact price
+before the paid mutation:
 
 ```sh
 ./fleet.sh provider-check
@@ -136,7 +137,9 @@ Validate the account, region, SKU, SSH key, and exact price before the paid muta
 `provider-check` saves the API response-derived price denominator as `.state/provider-quote.json`;
 every later evidence snapshot copies it alongside the normalized fleet inventory. Its
 `loaded_*_usd` fields are the ten-node website denominator; its `fleet_*_usd` fields include the
-eleventh spare and describe the actual experiment exposure.
+eleventh spare and describe the actual experiment exposure. The same quote records the account
+droplet limit, existing count, number still to create, and projected count, so provisioning cannot
+discover a quota shortfall halfway through the fleet.
 
 Provisioning and destruction are name- and tag-scoped. `destroy` resolves every droplet ID from the
 captured provider inventory, refuses an untagged collision, and still requires the exact run prefix
