@@ -478,9 +478,8 @@ const SPEC = {
   p50ms: 0.21,
   p99ms: 0.5,
   // MEASURED, p0/RESULTS.md — G0.6 wake (isolate+context+script, excludes SQLite
-  // open and LTX restore); G0.1 dispatch floor.
+  // open and LTX restore).
   wakeMs: 1.28,
-  dispatchUs: 0.14,
   binaryMB: 21, //      single static celld binary
   restoreS: 1.0,
   casMs: 6,
@@ -1012,17 +1011,16 @@ const KEYCHAR: { g: string; rows: [string, string, string][] }[] = [
         "cells",
       ],
       ["Binary size of celld", String(SPEC.binaryMB), "MB"],
-      ["Dispatch floor, Rust→V8→Rust", String(SPEC.dispatchUs), "µs"],
       ["Wake a hibernated cell", String(SPEC.wakeMs), "ms"],
     ],
   },
   {
     // §4 fencing harness: one-writer holds at 500-way (5,500 attempts, 0
     // violations); RPO 0 to 1,387 rows/s; restore 62 MB / 11 LTX objs in 1.35s.
-    g: "Durability under fault injection",
+    g: "Durability",
     rows: [
-      ["Writers per cell, guaranteed", "1", ""],
-      ["Committed writes lost, hard kill", "0", "rows"],
+      ["Nodes that can write one cell at once", "1", ""],
+      ["Committed rows lost when a node is killed", "0", ""],
       ["Restore a 62 MB cell from bucket", "1.35", "s"],
     ],
   },
