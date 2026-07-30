@@ -5769,3 +5769,25 @@
   tests and strict Clippy. A fresh tag clone has one commit and the expected
   tree. GitHub still reports the repository visibility as `INTERNAL`; changing
   it to public remains a separate human-authorized repository-setting action.
+- 2026-07-30 (The release lab found a clean 400-cell admission path) Replayed
+  the fresh four-loaded-plus-one-empty-node transition through exact local
+  Docker candidates. Moving restore work off Tokio, making activation
+  cancellation-safe, and forwarding capacity misses eliminated the original
+  self-fencing and admission failures. The lab then falsified both serial
+  pressure shedding (10/1,200 timeouts across the first hold) and unbounded
+  parallel shedding (56/400 timeouts); a four-per-node migration bound still
+  timed out 19/400 because active handoff necessarily paid replication settle
+  plus restore. Candidate `aa075cc1ff627bf845022ab0f87dc76de57fd816`
+  instead forwards new cells to a lower-load peer before acquiring ownership,
+  with a signed single-hop admission marker that prevents forwarding loops.
+  From fresh local state it activated 300/300 baseline cells, served 600/600
+  baseline checks, expanded 100/100, and served 1,200/1,200 post-expansion
+  checks with no restart or request error; all 400 cells remained resident and
+  converged to 76–81 per node. The fifth node still absorbed the burst and shed
+  25 before convergence, so deterministic capacity-aware placement and
+  in-flight activation reservations remain before the 10,000-cell run.
+  Container-aware collection now reads celld's actual PID, non-2xx bodies are
+  bounded in driver evidence, and any individual over-bound sweep fails the
+  run. Exact Docker release tests passed 58 tests (1 ignored) plus strict
+  release Clippy. The shared 8 GB/two-vCPU, DERP-relayed exe.dev fleet remains
+  unsuitable for the final 10,000-cell website-cost proof.

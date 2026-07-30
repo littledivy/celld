@@ -75,22 +75,53 @@ tags as immutable; digest pins are always immutable.
 
 The first local arm64-to-linux/amd64 cold build on 2026-07-30 compiled celld in
 4 minutes 7 seconds. The resulting image archive was 256 MiB before and 86 MiB
-after zstd compression. It loaded onto all five exe.dev nodes in parallel.
-The warm-build time still needs to be measured after the public Dockerfile
-lands.
+after zstd compression. Warm source-only rebuilds now compile in 23–27 seconds;
+build, pack, stop, parallel transfer, and load complete in 56–62 seconds. The
+runtime image installs CA certificates before the commit-dependent label, so
+changing only the candidate commit no longer invalidates that layer.
 
 The superseded remote builder had accumulated a 13 GB Cargo target tree:
 8.7 GB debug and 3.9 GB release. The rebuildable debug cache was removed.
 That incident is why cache ownership and bounded disk use are part of this
 playbook rather than an implementation detail.
 
-The 2026-07-30 pressure run also proved why the loop matters. A 400-cell sweep
-starved a 10-second node lease because synchronous Litestream restore work
-blocked the only Tokio runtime thread. Moving restore work off that thread
-stopped the self-fencing/restart collapse. The next focused run exposed a
-second, narrower problem: a pressured ingress told the client to retry instead
-of forwarding to a healthy spare. The current candidate adds server-side
-capacity forwarding and is being tested against the same transition.
+The 2026-07-30 pressure runs proved why the loop matters:
+
+- A 400-cell sweep starved a 10-second node lease because synchronous
+  Litestream restore work blocked the only Tokio runtime thread. Moving restore
+  work off that thread stopped the self-fencing/restart collapse.
+- A pressured ingress then told the client to retry instead of forwarding to a
+  healthy spare. Server-side capacity forwarding removed that client-visible
+  admission failure.
+- A client timeout could cancel the request-owned activation future after its
+  blocking restore had already begun. Activation now finishes in an independent
+  lifecycle task while retaining the per-cell serialization guard.
+- Serial pressure shedding imposed a 1.5-second replication-settle wait per
+  cell: at least 37.5 seconds for a 25-cell shed. Unbounded parallel shedding
+  made the opposite mistake and caused a 100-cell restore burst (56/400
+  timeouts). A four-cell-per-node bound reduced but did not eliminate active
+  migration timeouts (19/400).
+- The successful path is admission before migration. Candidate
+  `aa075cc1ff627bf845022ab0f87dc76de57fd816` routed new unowned cells to a
+  lower-load peer with a signed, single-hop admission marker. Its fresh
+  300-to-400 expansion completed 100/100 activations and 1,200/1,200
+  post-expansion requests with no restart or request error. The fleet converged
+  to 76–81 residents per node.
+
+That is one focused green run, not release evidence. It still exposed bursty
+placement: the fifth node admitted the expansion, reached its high watermark,
+and shed 25 cells before convergence. Deterministic multi-node placement or
+activation reservations should remove that avoidable burst before the 10,000
+cell experiment. The same run also retained the preregistered latency miss:
+exe.dev's shared, DERP-relayed fleet had post-expansion p99 above one second
+despite zero errors.
+
+The density driver now fails on any individual hold sweep above the error
+bound, retains a bounded sanitized body for non-2xx responses, and reports the
+real container PID's memory, threads, and descriptors. A Dockerized celld at 50
+resident cells used about 221 MB RSS per node; at 75 cells it used about
+374 MB in the earlier candidate. These are lab observations, not yet the
+website cost denominator.
 
 ## Optimization backlog
 
@@ -98,10 +129,17 @@ capacity forwarding and is being tested against the same transition.
   experiment durations separately on every substantial harness change.
 - Prefer GHCR pull over archive upload once a candidate has passed the private
   gate.
-- Add automatic response-body capture for bounded non-2xx failures.
+- Replace lowest-load burst placement with deterministic, capacity-aware
+  placement and enforce the high watermark across in-flight activations.
 - Add a verifier that reads every seeded value and confirms fencing epochs
   advance, rather than treating HTTP success alone as correctness.
 - Emit one machine-readable run manifest joining Git commit, image digest,
   workload parameters, preregistration, fleet inventory, and evidence paths.
 - Add automatic disk accounting and conservative BuildKit cache pruning.
 - Keep the focused reproduction below five minutes once caches are warm.
+- Repeat the clean 300-to-400 transition from empty local state before
+  promotion.
+- Move the final 10,000-cell chatroom/cost proof to independent fixed-price
+  machines. The current exe.dev account pools two vCPUs and 8 GB across all
+  five guests and cannot validate either 10,000 resident cells or the website's
+  per-machine cost model.
