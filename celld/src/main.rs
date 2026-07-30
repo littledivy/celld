@@ -1956,7 +1956,8 @@ async fn run_diagnostics(
     validate_bucket(&client, &bucket, managed_storage.is_some()).await?;
     println!("ok bucket s3://{bucket}");
 
-    let peers = if peers.is_empty() {
+    let enumerated = peers.is_empty();
+    let peers = if enumerated {
         let peers = ownership::diagnostic_node_ids(&client, &bucket).await?;
         println!("ok fleet {} node lease(s) enumerated", peers.len());
         peers
@@ -1977,9 +1978,20 @@ async fn run_diagnostics(
         "diagnostic",
     )?;
     let mut failures = 0_usize;
+    let mut expired = 0_usize;
     for peer in peers {
         let node = match ownership::diagnostic_node(&client, &bucket, &peer).await {
-            Ok(node) => node,
+            Ok(Some(node)) => node,
+            Ok(None) if enumerated => {
+                expired += 1;
+                println!("skip peer {peer}: lease is expired");
+                continue;
+            }
+            Ok(None) => {
+                failures += 1;
+                eprintln!("fail peer {peer}: node {peer} lease is expired");
+                continue;
+            }
             Err(error) => {
                 failures += 1;
                 eprintln!("fail peer {peer}: {error}");
@@ -2035,6 +2047,9 @@ async fn run_diagnostics(
             node.load.shed_cells,
             load_age_ms,
         );
+    }
+    if expired > 0 {
+        println!("ok fleet skipped {expired} expired node lease(s)");
     }
     if failures > 0 {
         anyhow::bail!("fleet diagnostics failed for {failures} peer(s)");

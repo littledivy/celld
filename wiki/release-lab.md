@@ -140,6 +140,12 @@ The 2026-07-30 pressure runs proved why the loop matters:
   Readiness enumerates current leases, and snapshots record celld RSS,
   Litestream RSS, whole-container memory/processes, and local SQLite file
   count separately.
+- Fresh session IDs then exposed that automatic fleet diagnostics treated
+  every expired session object as a permanent failure. Lease objects are
+  intentionally retained, so one restart made unfiltered discovery red
+  forever. Automatic enumeration now reports and skips expired sessions while
+  continuing to fail malformed or unhealthy live peers. An explicit
+  `--peer <expired-session>` still fails, preserving the targeted diagnostic.
 
 That is one focused green run, not release evidence. It still exposed bursty
 placement: the fifth node admitted the expansion, reached its high watermark,

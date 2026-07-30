@@ -138,13 +138,15 @@ the advertised address directly, and distinguish:
 - protocol-incompatible.
 
 Completed 2026-07-29. With no `--peer` filter, `celld diagnose` enumerates all
-node leases and continues after individual failures. It validates lease
-identity, expiry, advertise syntax and public-IP safety, protocol version,
-authenticated direct reachability, and signed probe identity. The report also
-shows each node's lease-published resident cells, host WebSockets, RSS, CPU,
-file descriptors, pressure state, cumulative sheds, and sample age. Literal
-public peer IPs fail at startup and in diagnostics unless the operator passes
-`--unsafe-public-advertise`; hostnames remain valid for private overlay DNS.
+node-lease objects, skips expired sessions, and continues after individual
+live-peer failures. An explicitly named expired `--peer` remains an
+operator-visible failure. It validates lease identity, advertise syntax and
+public-IP safety, protocol version, authenticated direct reachability, and
+signed probe identity. The report also shows each node's lease-published
+resident cells, host WebSockets, RSS, CPU, file descriptors, pressure state,
+cumulative sheds, and sample age. Literal public peer IPs fail at startup and
+in diagnostics unless the operator passes `--unsafe-public-advertise`;
+hostnames remain valid for private overlay DNS.
 
 The release run uses hostnames on an encrypted private overlay, proving both DNS
 advertise and a topology that does not rely on public peer ports.

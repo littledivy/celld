@@ -896,8 +896,16 @@ pub async fn capacity_peer(
     }))
 }
 
-/// Read one live node lease for a non-mutating direct reachability diagnostic.
-pub async fn diagnostic_node(c: &Client, bucket: &str, node: &str) -> anyhow::Result<NodeRec> {
+/// Read one node lease for a non-mutating direct reachability diagnostic.
+///
+/// An expired lease is a normal result so fleet enumeration can omit dead
+/// sessions while an explicitly requested peer can still report that expiry
+/// as an operator-visible failure.
+pub async fn diagnostic_node(
+    c: &Client,
+    bucket: &str,
+    node: &str,
+) -> anyhow::Result<Option<NodeRec>> {
     let key = format!("nodes/{node}.json");
     let Some((record, _)) = read::<NodeRec>(c, bucket, &key).await? else {
         return Err(anyhow::anyhow!("node {node} has no lease in s3://{bucket}"));
@@ -909,12 +917,12 @@ pub async fn diagnostic_node(c: &Client, bucket: &str, node: &str) -> anyhow::Re
         ));
     }
     if record.expires_ms <= now_ms() {
-        return Err(anyhow::anyhow!("node {node} lease is expired"));
+        return Ok(None);
     }
     if record.addr.is_empty() {
         return Err(anyhow::anyhow!("node {node} lease has no advertised address"));
     }
-    Ok(record)
+    Ok(Some(record))
 }
 
 /// Enumerate every node-session ID represented in the fleet bucket. Callers

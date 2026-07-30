@@ -5829,3 +5829,13 @@
   and local-database counts separately. Dead session directories remain
   outside the active watch for same-host crash recovery; no durable data or
   evidence was deleted.
+- 2026-07-30 (Fleet discovery now distinguishes history from membership) The
+  first fresh-session restart created five live random node IDs beside five
+  intentionally retained expired lease objects. `celld diagnose` enumerated
+  all ten and failed on the expired five, which meant unfiltered standalone
+  discovery could never become healthy after the first process restart.
+  Automatic enumeration now reports and skips expired sessions while still
+  failing malformed records, unsafe addresses, unreachable live peers, and
+  protocol incompatibility. Explicitly diagnosing an expired `--peer` remains
+  a failure. The private process matrix asserts both paths; Cargo's 58 active
+  tests pass.

@@ -4638,7 +4638,7 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
       new TextDecoder().decode(unhealthyFleet.stderr),
     ].join("\n");
     assert.equal(unhealthyFleet.success, false);
-    assert.match(unhealthyOutput, /fail peer expired-diagnostic: .*lease is expired/);
+    assert.match(unhealthyOutput, /skip peer expired-diagnostic: lease is expired/);
     assert.match(unhealthyOutput, /fail peer malformed-diagnostic:/);
     assert.match(
       unhealthyOutput,
@@ -4654,7 +4654,34 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
     );
     assert.match(unhealthyOutput, /ok peer pressure-loaded /);
     assert.match(unhealthyOutput, /ok peer pressure-spare /);
-    assert.match(unhealthyOutput, /fleet diagnostics failed for 5 peer\(s\)/);
+    assert.match(unhealthyOutput, /ok fleet skipped 1 expired node lease\(s\)/);
+    assert.match(unhealthyOutput, /fleet diagnostics failed for 4 peer\(s\)/);
+
+    const explicitExpired = await new Deno.Command(binary, {
+      args: [
+        "diagnose",
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        "127.0.0.1:0",
+        "--peer",
+        "expired-diagnostic",
+      ],
+      env: commonEnvironment,
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    const explicitExpiredOutput = [
+      new TextDecoder().decode(explicitExpired.stdout),
+      new TextDecoder().decode(explicitExpired.stderr),
+    ].join("\n");
+    assert.equal(explicitExpired.success, false);
+    assert.match(
+      explicitExpiredOutput,
+      /fail peer expired-diagnostic: .*lease is expired/,
+    );
   } finally {
     await stop(children, [bucket.server], [loadedRuntime, spareRuntime]);
   }
