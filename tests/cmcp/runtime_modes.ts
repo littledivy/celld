@@ -4029,6 +4029,7 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
   let portB = availableLoopbackPort();
   while (portB === portA) portB = availableLoopbackPort();
   const children: Deno.ChildProcess[] = [];
+  const childLogs: Promise<string>[] = [];
   const commonEnvironment = {
     LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
     CELLD_WORKERS: "1",
@@ -4038,10 +4039,10 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     AWS_SECRET_ACCESS_KEY: "standalone-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    RUST_LOG: "error",
+    RUST_LOG: "celld=info",
   };
-  const startNode = (port: number, runtime: string) =>
-    new Deno.Command(binary, {
+  const startNode = (port: number, runtime: string) => {
+    const child = new Deno.Command(binary, {
       args: [
         "--bucket",
         "s3://managed-test",
@@ -4056,9 +4057,13 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
         ...commonEnvironment,
         TMPDIR: runtime,
       },
-      stdout: "null",
-      stderr: "inherit",
+      stdout: "piped",
+      stderr: "piped",
     }).spawn();
+    childLogs.push(new Response(child.stdout).text());
+    childLogs.push(new Response(child.stderr).text());
+    return child;
+  };
 
   try {
     const owner = startNode(portA, runtimeA);
@@ -4416,6 +4421,81 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
         ownershipBefore,
         "an unreachable but live owner must never trigger acquisition or takeover",
       );
+    }
+    peer.kill("SIGTERM");
+    await peer.status;
+    const logs = (await Promise.all(childLogs)).join("\n");
+    const routeTiming = logs.split("\n").find((line) =>
+      line.includes('event="cell_route_timing"') &&
+      line.includes('outcome="activated"')
+    );
+    assert.ok(
+      routeTiming,
+      `cold activation must emit its canonical timing event:\n${logs}`,
+    );
+    for (
+      const field of [
+        "scope",
+        "node",
+        "region",
+        "runtime_version",
+        "total_us",
+        "latch_wait_us",
+        "ownership_read_us",
+        "node_lease_lookup_us",
+        "capacity_lookup_us",
+        "lease_permit_us",
+        "ownership_acquire_us",
+        "replica_discovery_us",
+        "restore_us",
+        "isolate_startup_us",
+        "registry_insert_us",
+      ]
+    ) {
+      assert.match(routeTiming, new RegExp(`\\b${field}=`));
+    }
+    const websocketTiming = logs.split("\n").find((line) =>
+      line.includes('event="websocket_connection_timing"') &&
+      line.includes('outcome="accepted"')
+    );
+    assert.ok(websocketTiming, "WebSocket ingress must emit its canonical timing event");
+    for (
+      const field of [
+        "route",
+        "scope",
+        "request_id",
+        "node",
+        "region",
+        "runtime_version",
+        "status",
+        "total_us",
+        "body_read_us",
+        "worker_dispatch_us",
+      ]
+    ) {
+      assert.match(websocketTiming, new RegExp(`\\b${field}=`));
+    }
+    const websocketRouteTiming = logs.split("\n").find((line) =>
+      line.includes('event="websocket_route_timing"') &&
+      line.includes('outcome="ok"')
+    );
+    assert.ok(
+      websocketRouteTiming,
+      "a WebSocket DO call must emit its route and dispatch phases",
+    );
+    for (
+      const field of [
+        "route",
+        "peer_node",
+        "scope",
+        "request_id",
+        "attempts",
+        "total_us",
+        "route_resolution_us",
+        "dispatch_us",
+      ]
+    ) {
+      assert.match(websocketRouteTiming, new RegExp(`\\b${field}=`));
     }
   } finally {
     await stop(children, [bucket.server], [runtimeA, runtimeB]);

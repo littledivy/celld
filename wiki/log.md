@@ -6448,3 +6448,19 @@
   for ownership lookup, conditional acquisition, replica discovery/restore,
   isolate startup, peer routing, and WebSocket upgrade so a lab outlier names
   its expensive phase rather than inviting speculation.
+- 2026-07-30 (The lab gained phase-level connection evidence) Cold cell
+  routing now emits one canonical event covering latch wait, ownership and
+  node-lease reads, capacity lookup, activation permit, conditional ownership
+  acquisition, replica discovery, restore, isolate startup, and registry
+  insertion. WebSocket routing separately measures ownership resolution and
+  local dispatch or peer proxy, while ingress measures the whole Worker
+  dispatch through preparation of the HTTP 101. Both share the request and
+  scope correlation, and explicitly exclude the tunnel that connects
+  afterward. Collection turns these events into
+  `phase-timings.json` distributions, and private black-box coverage protects
+  both the emitted field contract and the existing storage-operation budgets.
+  The release-lab playbook now states the stopping rule: continue while a
+  repeatable, substantial phase is avoidably serial; move to the next
+  fleet/workload step once the residual is a measured external floor, an
+  unlocalized sparse tail, or would require disproportionate protocol
+  complexity.

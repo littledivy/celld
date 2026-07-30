@@ -39,7 +39,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::debug;
 use tracing::info;
 use tracing::warn;
@@ -875,8 +875,16 @@ fn fire_due_alarm(sc: &str, w: &mut js::Worker, rx: &mpsc::Receiver<CellJob>) {
     }
 }
 
-fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
+fn spawn_cell(
+    scope: &str,
+    db_path: &str,
+    cx: &Arc<Ctx>,
+) -> (
+    Cell,
+    tokio::sync::oneshot::Receiver<anyhow::Result<()>>,
+) {
     let (tx, rx) = mpsc::channel::<CellJob>();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let activity = CellActivity::new();
     let thread_activity = activity.clone();
     let next_alarm_ms = Arc::new(std::sync::atomic::AtomicI64::new(-1));
@@ -890,22 +898,32 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
     );
     thread::spawn(move || {
         asyncrt::init();
-        if let Err(e) = storage::open(&sc, &db) { warn!(%e, cell = %sc, "storage open"); return; }
+        if let Err(e) = storage::open(&sc, &db) {
+            warn!(%e, cell = %sc, "storage open");
+            let _ = ready_tx.send(Err(e));
+            return;
+        }
         js::touch(&sc);
         let mut w = match js::Worker::load_config(config, std::slice::from_ref(&sc)) {
             Ok(w) => w,
-            Err(e) => { warn!(%e, cell = %sc, "cell isolate load failed"); return; }
+            Err(e) => {
+                warn!(%e, cell = %sc, "cell isolate load failed");
+                let _ = ready_tx.send(Err(e));
+                return;
+            }
         };
         match storage::get_actor_name(&sc) {
             Ok(Some(name)) => {
                 if let Err(e) = w.set_id_name(&sc, &name) {
                     warn!(%e, cell = %sc, "restore actor name");
+                    let _ = ready_tx.send(Err(e));
                     return;
                 }
             }
             Ok(None) => {}
             Err(e) => {
                 warn!(%e, cell = %sc, "read actor name");
+                let _ = ready_tx.send(Err(e));
                 return;
             }
         }
@@ -913,6 +931,7 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
         storage::watch_alarm(&sc, thread_next_alarm_ms);
         thread_activation_alarm_ms
             .store(alarm_mirror.load(Ordering::Acquire), Ordering::Release);
+        let _ = ready_tx.send(Ok(()));
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(CellJob::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1033,19 +1052,22 @@ fn spawn_cell(scope: &str, db_path: &str, cx: &Arc<Ctx>) -> Cell {
         storage::unwatch_alarm(&sc);
         storage::close(&sc);
     });
-    Cell {
-        tx,
-        activity,
-        next_alarm_ms,
-        activation_alarm_ms,
-    }
+    (
+        Cell {
+            tx,
+            activity,
+            next_alarm_ms,
+            activation_alarm_ms,
+        },
+        ready_rx,
+    )
 }
 
 async fn resolve_owner_cached(
     cx: &Ctx,
     scope: &str,
 ) -> anyhow::Result<Option<ownership::ResolvedOwner>> {
-    Ok(match resolve_owner_cached_lookup(cx, scope).await? {
+    Ok(match resolve_owner_cached_lookup(cx, scope).await?.lookup {
         OwnerLookup::Live(owner) => Some(owner),
         OwnerLookup::Missing | OwnerLookup::Unavailable => None,
     })
@@ -1061,35 +1083,156 @@ enum OwnerLookup {
     Unavailable,
 }
 
+struct OwnerLookupResult {
+    lookup: OwnerLookup,
+    owner_cache_hit: bool,
+    node_cache_hit: bool,
+    node_lease_consulted: bool,
+    ownership_read_us: u64,
+    node_lease_lookup_us: u64,
+}
+
+struct CellRouteTiming {
+    started: Instant,
+    latch_wait_us: u64,
+    ownership_read_us: u64,
+    node_lease_lookup_us: u64,
+    capacity_lookup_us: u64,
+    lease_permit_us: u64,
+    ownership_acquire_us: u64,
+    replica_discovery_us: u64,
+    restore_us: u64,
+    isolate_startup_us: u64,
+    registry_insert_us: u64,
+    owner_cache_hit: bool,
+    node_cache_hit: bool,
+    node_lease_consulted: bool,
+}
+
+impl CellRouteTiming {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            latch_wait_us: 0,
+            ownership_read_us: 0,
+            node_lease_lookup_us: 0,
+            capacity_lookup_us: 0,
+            lease_permit_us: 0,
+            ownership_acquire_us: 0,
+            replica_discovery_us: 0,
+            restore_us: 0,
+            isolate_startup_us: 0,
+            registry_insert_us: 0,
+            owner_cache_hit: false,
+            node_cache_hit: false,
+            node_lease_consulted: false,
+        }
+    }
+
+    fn emit(
+        &self,
+        cx: &Ctx,
+        scope: &str,
+        outcome: &str,
+        failure_phase: &str,
+        owner: Option<(&str, u64)>,
+        fresh: bool,
+    ) {
+        let (owner_node, epoch) = owner.unwrap_or(("", 0));
+        info!(
+            event = "cell_route_timing",
+            outcome,
+            failure_phase,
+            scope,
+            node = %cx.node,
+            region = %cx.region,
+            runtime_version = env!("CARGO_PKG_VERSION"),
+            owner_node,
+            epoch,
+            fresh,
+            owner_cache_hit = self.owner_cache_hit,
+            node_cache_hit = self.node_cache_hit,
+            node_lease_consulted = self.node_lease_consulted,
+            total_us = self.started.elapsed().as_micros() as u64,
+            latch_wait_us = self.latch_wait_us,
+            ownership_read_us = self.ownership_read_us,
+            node_lease_lookup_us = self.node_lease_lookup_us,
+            capacity_lookup_us = self.capacity_lookup_us,
+            lease_permit_us = self.lease_permit_us,
+            ownership_acquire_us = self.ownership_acquire_us,
+            replica_discovery_us = self.replica_discovery_us,
+            restore_us = self.restore_us,
+            isolate_startup_us = self.isolate_startup_us,
+            registry_insert_us = self.registry_insert_us,
+            "cell route resolved"
+        );
+    }
+}
+
 async fn resolve_owner_cached_lookup(
     cx: &Ctx,
     scope: &str,
-) -> anyhow::Result<OwnerLookup> {
+) -> anyhow::Result<OwnerLookupResult> {
     let cached = {
         let cache = cx.owner_cache.lock().unwrap();
         if let Some(owner) = cache.get(scope).cloned() {
             if owner.expires_ms > now_ms().max(0) as u64 {
-                return Ok(OwnerLookup::Live(owner));
+                return Ok(OwnerLookupResult {
+                    lookup: OwnerLookup::Live(owner),
+                    owner_cache_hit: true,
+                    node_cache_hit: false,
+                    node_lease_consulted: false,
+                    ownership_read_us: 0,
+                    node_lease_lookup_us: 0,
+                });
             }
             Some(owner)
         } else {
             None
         }
     };
+    let mut ownership_read_us = 0;
     let (node, epoch) = match cached {
         Some(owner) => (owner.node, owner.epoch),
         None => {
-            let Some(owner) = ownership::read_owner(&cx.c, &cx.bucket, scope).await? else {
-                return Ok(OwnerLookup::Missing);
+            let started = Instant::now();
+            let owner = ownership::read_owner(&cx.c, &cx.bucket, scope).await?;
+            ownership_read_us = started.elapsed().as_micros() as u64;
+            let Some(owner) = owner else {
+                return Ok(OwnerLookupResult {
+                    lookup: OwnerLookup::Missing,
+                    owner_cache_hit: false,
+                    node_cache_hit: false,
+                    node_lease_consulted: false,
+                    ownership_read_us,
+                    node_lease_lookup_us: 0,
+                });
             };
             if owner.node.is_empty() {
-                return Ok(OwnerLookup::Unavailable);
+                return Ok(OwnerLookupResult {
+                    lookup: OwnerLookup::Unavailable,
+                    owner_cache_hit: false,
+                    node_cache_hit: false,
+                    node_lease_consulted: false,
+                    ownership_read_us,
+                    node_lease_lookup_us: 0,
+                });
             }
             (owner.node, owner.epoch)
         }
     };
-    let Some(record) = resolve_node_cached(cx, &node).await? else {
-        return Ok(OwnerLookup::Unavailable);
+    let node_started = Instant::now();
+    let (record, node_cache_hit) = resolve_node_cached(cx, &node).await?;
+    let node_lease_lookup_us = node_started.elapsed().as_micros() as u64;
+    let Some(record) = record else {
+        return Ok(OwnerLookupResult {
+            lookup: OwnerLookup::Unavailable,
+            owner_cache_hit: false,
+            node_cache_hit,
+            node_lease_consulted: true,
+            ownership_read_us,
+            node_lease_lookup_us,
+        });
     };
     let owner = ownership::ResolvedOwner {
         node: record.node,
@@ -1102,18 +1245,25 @@ async fn resolve_owner_cached_lookup(
         .lock()
         .unwrap()
         .insert(scope.into(), owner.clone());
-    Ok(OwnerLookup::Live(owner))
+    Ok(OwnerLookupResult {
+        lookup: OwnerLookup::Live(owner),
+        owner_cache_hit: false,
+        node_cache_hit,
+        node_lease_consulted: true,
+        ownership_read_us,
+        node_lease_lookup_us,
+    })
 }
 
 async fn resolve_node_cached(
     cx: &Ctx,
     node: &str,
-) -> anyhow::Result<Option<ownership::NodeRec>> {
+) -> anyhow::Result<(Option<ownership::NodeRec>, bool)> {
     {
         let cache = cx.node_cache.lock().unwrap();
         if let Some(record) = cache.get(node).cloned() {
             if record.expires_ms > now_ms().max(0) as u64 {
-                return Ok(Some(record));
+                return Ok((Some(record), true));
             }
         }
     }
@@ -1129,7 +1279,7 @@ async fn resolve_node_cached(
         let cache = cx.node_cache.lock().unwrap();
         if let Some(record) = cache.get(node).cloned() {
             if record.expires_ms > now_ms().max(0) as u64 {
-                return Ok(Some(record));
+                return Ok((Some(record), true));
             }
         }
     }
@@ -1143,7 +1293,7 @@ async fn resolve_node_cached(
             cache.remove(node);
         }
     }
-    Ok(record)
+    Ok((record, false))
 }
 
 fn remote_route(owner: ownership::ResolvedOwner) -> anyhow::Result<CellRoute> {
@@ -1174,8 +1324,9 @@ async fn finish_activation(
     fresh: bool,
     lease_permit: ownership::ActivationPermit,
     _activation_guard: tokio::sync::OwnedMutexGuard<()>,
+    mut timing: CellRouteTiming,
 ) -> anyhow::Result<CellRoute> {
-    let db = cx
+    let activated = match cx
         .repl
         .activate(replication::ActivationOptions {
             client: &cx.c,
@@ -1188,22 +1339,81 @@ async fn finish_activation(
             region: &cx.region,
             credentials: cx.storage_credentials.as_ref(),
         })
-        .await?
-        .to_string_lossy()
-        .into_owned();
-    let cell = spawn_cell(&scope, &db, &cx);
+        .await
+    {
+        Ok(activated) => activated,
+        Err(error) => {
+            timing.emit(
+                &cx,
+                &scope,
+                "activation_error",
+                "replication",
+                Some((&cx.node, epoch)),
+                fresh,
+            );
+            return Err(error);
+        }
+    };
+    timing.replica_discovery_us = activated.replica_discovery_us;
+    timing.restore_us = activated.restore_us;
+    let db = activated.path.to_string_lossy().into_owned();
+    let isolate_started = Instant::now();
+    let (cell, ready) = spawn_cell(&scope, &db, &cx);
+    match ready.await {
+        Ok(Ok(())) => {
+            timing.isolate_startup_us = isolate_started.elapsed().as_micros() as u64;
+        }
+        Ok(Err(error)) => {
+            timing.isolate_startup_us = isolate_started.elapsed().as_micros() as u64;
+            timing.emit(
+                &cx,
+                &scope,
+                "activation_error",
+                "isolate_startup",
+                Some((&cx.node, epoch)),
+                fresh,
+            );
+            return Err(error);
+        }
+        Err(error) => {
+            timing.isolate_startup_us = isolate_started.elapsed().as_micros() as u64;
+            timing.emit(
+                &cx,
+                &scope,
+                "activation_error",
+                "isolate_startup",
+                Some((&cx.node, epoch)),
+                fresh,
+            );
+            return Err(anyhow::anyhow!(
+                "cell isolate exited before becoming ready: {error}"
+            ));
+        }
+    }
+    let registry_started = Instant::now();
     let mut reg = cx.registry.lock().unwrap();
     if let Some(existing) = reg.get(&scope) {
         let route = existing
             .route()
             .context("resident cell began closing during serialized activation")?;
         let _ = cell.tx.send(CellJob::Shutdown);
+        timing.registry_insert_us = registry_started.elapsed().as_micros() as u64;
+        timing.emit(
+            &cx,
+            &scope,
+            "resident_race",
+            "",
+            Some((&cx.node, epoch)),
+            fresh,
+        );
         return Ok(route);
     }
     let route = cell
         .route()
         .context("new cell began closing before registry insertion")?;
     reg.insert(scope.clone(), cell);
+    timing.registry_insert_us = registry_started.elapsed().as_micros() as u64;
+    drop(reg);
     cx.owed_activations.lock().unwrap().remove(&scope);
     cx.owned_cell_inventory
         .lock()
@@ -1211,7 +1421,14 @@ async fn finish_activation(
         .insert(scope.clone(), epoch);
     lease_permit.commit();
     cx.owned_cells.fetch_add(1, Ordering::Relaxed);
-    info!(%scope, epoch, "activated cell isolate");
+    timing.emit(
+        &cx,
+        &scope,
+        "activated",
+        "",
+        Some((&cx.node, epoch)),
+        fresh,
+    );
     Ok(route)
 }
 
@@ -1236,11 +1453,14 @@ async fn ensure_cell_with_admission(
     {
         return Ok(route);
     }
+    let mut timing = CellRouteTiming::new();
     // serialize activation of THIS scope (no thundering herd of self-proxies)
     let latch = cx.activating.lock().unwrap()
         .entry(scope.to_string())
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone();
+    let latch_started = Instant::now();
     let activation_guard = latch.lock_owned().await;
+    timing.latch_wait_us = latch_started.elapsed().as_micros() as u64;
     // recheck: a prior holder of the latch may have activated it already
     if let Some(route) = cx
         .registry
@@ -1249,12 +1469,62 @@ async fn ensure_cell_with_admission(
         .get(scope)
         .and_then(Cell::route)
     {
+        timing.emit(
+            cx,
+            scope,
+            "resident_after_wait",
+            "",
+            None,
+            false,
+        );
         return Ok(route);
     }
-    let owner_lookup = resolve_owner_cached_lookup(cx, scope).await?;
-    if let OwnerLookup::Live(owner) = &owner_lookup {
+    let owner_lookup = match resolve_owner_cached_lookup(cx, scope).await {
+        Ok(owner) => owner,
+        Err(error) => {
+            timing.emit(
+                cx,
+                scope,
+                "route_error",
+                "ownership_lookup",
+                None,
+                false,
+            );
+            return Err(error);
+        }
+    };
+    timing.owner_cache_hit = owner_lookup.owner_cache_hit;
+    timing.node_cache_hit = owner_lookup.node_cache_hit;
+    timing.node_lease_consulted = owner_lookup.node_lease_consulted;
+    timing.ownership_read_us = owner_lookup.ownership_read_us;
+    timing.node_lease_lookup_us = owner_lookup.node_lease_lookup_us;
+    if let OwnerLookup::Live(owner) = &owner_lookup.lookup {
         if owner.node != cx.node {
-            return remote_route(owner.clone());
+            let route = match remote_route(owner.clone()) {
+                Ok(route) => route,
+                Err(error) => {
+                    timing.emit(
+                        cx,
+                        scope,
+                        "route_error",
+                        "remote_route",
+                        Some((&owner.node, owner.epoch)),
+                        false,
+                    );
+                    return Err(error);
+                }
+            };
+            if !timing.owner_cache_hit {
+                timing.emit(
+                    cx,
+                    scope,
+                    "remote_owner",
+                    "",
+                    Some((&owner.node, owner.epoch)),
+                    false,
+                );
+            }
+            return Ok(route);
         }
     }
     let local_resident_cells = cx.owned_cells.load(Ordering::Relaxed);
@@ -1267,31 +1537,112 @@ async fn ensure_cell_with_admission(
         && local_resident_cells >= cx.pressure_config.resident_low;
     if !force_admit && (hard_capacity || balance_new_cell) {
         let below_resident_cells = (!hard_capacity).then_some(local_resident_cells);
-        if let Some(peer) = ownership::capacity_peer(
+        let capacity_started = Instant::now();
+        let peer = match ownership::capacity_peer(
             &cx.c,
             &cx.bucket,
             &cx.node,
             below_resident_cells,
         )
-        .await?
+        .await
         {
-            return remote_route(peer);
+            Ok(peer) => peer,
+            Err(error) => {
+                timing.capacity_lookup_us = capacity_started.elapsed().as_micros() as u64;
+                timing.emit(
+                    cx,
+                    scope,
+                    "route_error",
+                    "capacity_lookup",
+                    None,
+                    false,
+                );
+                return Err(error);
+            }
+        };
+        if let Some(peer) = peer {
+            timing.capacity_lookup_us = capacity_started.elapsed().as_micros() as u64;
+            let route = match remote_route(peer.clone()) {
+                Ok(route) => route,
+                Err(error) => {
+                    timing.emit(
+                        cx,
+                        scope,
+                        "route_error",
+                        "remote_route",
+                        Some((&peer.node, peer.epoch)),
+                        false,
+                    );
+                    return Err(error);
+                }
+            };
+            timing.emit(
+                cx,
+                scope,
+                "capacity_peer",
+                "",
+                Some((&peer.node, peer.epoch)),
+                false,
+            );
+            return Ok(route);
         }
+        timing.capacity_lookup_us = capacity_started.elapsed().as_micros() as u64;
     }
     if hard_capacity {
+        timing.emit(
+            cx,
+            scope,
+            "capacity_exhausted",
+            "",
+            None,
+            false,
+        );
         anyhow::bail!(
             "node is at capacity and no healthy fleet peer can admit this unowned cell"
         );
     }
     // Ours (or unowned): every activation, including a same-node process
     // restart, atomically claims a fresh epoch before creating its db file.
-    let lease_permit = cx.lease_manager.begin_activation().await?;
-    let fresh = matches!(owner_lookup, OwnerLookup::Missing);
-    let acquired = if fresh {
-        ownership::create_cell(&cx.c, &cx.bucket, scope, &cx.node).await?
-    } else {
-        ownership::acquire_cell(&cx.c, &cx.bucket, scope, &cx.node).await?
+    let lease_started = Instant::now();
+    let lease_permit = match cx.lease_manager.begin_activation().await {
+        Ok(permit) => permit,
+        Err(error) => {
+            timing.lease_permit_us = lease_started.elapsed().as_micros() as u64;
+            timing.emit(
+                cx,
+                scope,
+                "activation_error",
+                "lease_permit",
+                None,
+                false,
+            );
+            return Err(error);
+        }
     };
+    timing.lease_permit_us = lease_started.elapsed().as_micros() as u64;
+    let fresh = matches!(owner_lookup.lookup, OwnerLookup::Missing);
+    let acquire_started = Instant::now();
+    let acquired_result = if fresh {
+        ownership::create_cell(&cx.c, &cx.bucket, scope, &cx.node).await
+    } else {
+        ownership::acquire_cell(&cx.c, &cx.bucket, scope, &cx.node).await
+    };
+    let acquired = match acquired_result {
+        Ok(acquired) => acquired,
+        Err(error) => {
+            timing.ownership_acquire_us = acquire_started.elapsed().as_micros() as u64;
+            timing.emit(
+                cx,
+                scope,
+                "activation_error",
+                "ownership_acquire",
+                None,
+                fresh,
+            );
+            return Err(error);
+        }
+    };
+    timing.ownership_acquire_us = acquire_started.elapsed().as_micros() as u64;
     let epoch = match acquired {
         Some(epoch) => epoch,
         None => { // lost the create race; whoever won owns it (maybe us)
@@ -1302,7 +1653,16 @@ async fn ensure_cell_with_admission(
             if owner.node == cx.node {
                 anyhow::bail!("ownership points to this node before the cell is resident");
             }
-            return remote_route(owner);
+            let route = remote_route(owner.clone())?;
+            timing.emit(
+                cx,
+                scope,
+                "race_winner",
+                "",
+                Some((&owner.node, owner.epoch)),
+                fresh,
+            );
+            return Ok(route);
         }
     };
     cx.epochs.lock().unwrap().insert(scope.to_string(), epoch);
@@ -1316,6 +1676,7 @@ async fn ensure_cell_with_admission(
         fresh,
         lease_permit,
         activation_guard,
+        timing,
     ));
     activation
         .await
@@ -1342,17 +1703,95 @@ struct PeerClient<'a> {
     bucket: &'a str,
 }
 
+struct WebsocketRouteTiming {
+    started: Instant,
+    route_resolution_us: u64,
+    dispatch_us: u64,
+    attempts: u8,
+}
+
+impl WebsocketRouteTiming {
+    fn emit(
+        &self,
+        cx: &Ctx,
+        request: DoRequest<'_>,
+        outcome: &str,
+        route: &str,
+        peer_node: &str,
+    ) {
+        let request_id = request
+            .request_id
+            .map(js::request_id_string)
+            .unwrap_or_default();
+        info!(
+            event = "websocket_route_timing",
+            outcome,
+            route,
+            peer_node,
+            scope = request.scope,
+            request_id,
+            node = %cx.node,
+            region = %cx.region,
+            runtime_version = env!("CARGO_PKG_VERSION"),
+            attempts = self.attempts,
+            total_us = self.started.elapsed().as_micros() as u64,
+            route_resolution_us = self.route_resolution_us,
+            dispatch_us = self.dispatch_us,
+            "WebSocket cell request resolved"
+        );
+    }
+}
+
 async fn run_do_cancellable(
     cx: &Arc<Ctx>,
     request: DoRequest<'_>,
     mut cancel: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> anyhow::Result<js::HttpResponse> {
+    let mut websocket_timing = request.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket")
+    }).then(|| WebsocketRouteTiming {
+        started: Instant::now(),
+        route_resolution_us: 0,
+        dispatch_us: 0,
+        attempts: 0,
+    });
     for attempt in 0..2 {
-        match ensure_cell(cx, request.scope).await? {
+        if let Some(timing) = websocket_timing.as_mut() {
+            timing.attempts += 1;
+        }
+        let route_started = Instant::now();
+        let route = match ensure_cell(cx, request.scope).await {
+            Ok(route) => route,
+            Err(error) => {
+                if let Some(timing) = websocket_timing.as_mut() {
+                    timing.route_resolution_us +=
+                        route_started.elapsed().as_micros() as u64;
+                    timing.emit(cx, request, "route_error", "", "");
+                }
+                return Err(error);
+            }
+        };
+        if let Some(timing) = websocket_timing.as_mut() {
+            timing.route_resolution_us += route_started.elapsed().as_micros() as u64;
+        }
+        match route {
             CellRoute::Local { tx, _activity } => {
-                return run_do_local(cx, tx, _activity, request, cancel).await;
+                let dispatch_started = Instant::now();
+                let result = run_do_local(cx, tx, _activity, request, cancel).await;
+                if let Some(timing) = websocket_timing.as_mut() {
+                    timing.dispatch_us += dispatch_started.elapsed().as_micros() as u64;
+                    timing.emit(
+                        cx,
+                        request,
+                        if result.is_ok() { "ok" } else { "error" },
+                        "local",
+                        &cx.node,
+                    );
+                }
+                return result;
             }
             CellRoute::Remote(owner) => {
+                let dispatch_started = Instant::now();
                 let result = match (request.request_id, cancel.as_mut()) {
                     (Some(request_id), Some(cancel)) => {
                         let proxied = proxy(PeerClient {
@@ -1383,6 +1822,9 @@ async fn run_do_cancellable(
                         bucket: &cx.bucket,
                     }, &owner, request).await,
                 };
+                if let Some(timing) = websocket_timing.as_mut() {
+                    timing.dispatch_us += dispatch_started.elapsed().as_micros() as u64;
+                }
                 if result.is_err() {
                     cx.owner_cache.lock().unwrap().remove(request.scope);
                 }
@@ -1393,6 +1835,15 @@ async fn run_do_cancellable(
                         .is_some_and(|error| error.downcast_ref::<StaleRoute>().is_some())
                 {
                     continue;
+                }
+                if let Some(timing) = websocket_timing.as_ref() {
+                    timing.emit(
+                        cx,
+                        request,
+                        if result.is_ok() { "ok" } else { "error" },
+                        "remote",
+                        &owner.node,
+                    );
                 }
                 return result;
             }
@@ -2095,10 +2546,50 @@ fn http_response(response: js::HttpResponse) -> Response {
 
 /// Ingress: hand the request to any Worker isolate (round-robin). The Worker's
 /// `env.DO.get(id).fetch()` routes to a cell via `__do_call`/`run_do`.
+struct WebsocketConnectionOutcome<'a> {
+    outcome: &'a str,
+    route: &'a str,
+    scope: &'a str,
+    status: u16,
+}
+
+fn emit_websocket_connection_timing(
+    cx: &Ctx,
+    request_id: js::RequestId,
+    started: Instant,
+    body_read_us: u64,
+    worker_dispatch_us: u64,
+    event_outcome: WebsocketConnectionOutcome<'_>,
+) {
+    let WebsocketConnectionOutcome {
+        outcome,
+        route,
+        scope,
+        status,
+    } = event_outcome;
+    info!(
+        event = "websocket_connection_timing",
+        outcome,
+        route,
+        scope,
+        request_id = %js::request_id_string(request_id),
+        node = %cx.node,
+        region = %cx.region,
+        runtime_version = env!("CARGO_PKG_VERSION"),
+        status,
+        total_us = started.elapsed().as_micros() as u64,
+        body_read_us,
+        worker_dispatch_us,
+        "WebSocket connection resolved"
+    );
+}
+
 async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> Response {
+    let is_websocket = fastwebsockets::upgrade::is_upgrade_request(&req);
+    let websocket_started = is_websocket.then(Instant::now);
     if (req.method() == axum::http::Method::GET ||
         req.method() == axum::http::Method::HEAD)
-        && !fastwebsockets::upgrade::is_upgrade_request(&req)
+        && !is_websocket
     {
         let path = req.uri().path();
         let head = req.method() == axum::http::Method::HEAD;
@@ -2136,7 +2627,7 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
         name.as_str().to_string(),
         value.to_str().unwrap_or_default().to_string(),
     )).collect::<Vec<_>>();
-    let upgrade = if fastwebsockets::upgrade::is_upgrade_request(&req) {
+    let upgrade = if is_websocket {
         match fastwebsockets::upgrade::upgrade(&mut req) {
             Ok(upgrade) => Some(upgrade),
             Err(e) => return (StatusCode::BAD_REQUEST, format!("ws upgrade: {e}")).into_response(),
@@ -2144,8 +2635,10 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
     } else {
         None
     };
+    let body_started = Instant::now();
     let body = axum::body::to_bytes(req.into_body(), usize::MAX).await
         .map(|b| b.to_vec()).unwrap_or_default();
+    let body_read_us = body_started.elapsed().as_micros() as u64;
     let (reply, rx) = tokio::sync::oneshot::channel();
     let request_id = js::next_request_id();
     // Run the worker `fetch` inside a resident cell isolate, so
@@ -2171,6 +2664,7 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
                 })
         }
     } else { None };
+    let worker_started = Instant::now();
     let sent = match cell_route {
         Some((tx, inline_activity)) => tx
             .send(CellJob::WorkerFetch {
@@ -2189,16 +2683,51 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
             .map_err(|_| ()),
     };
     if sent.is_err() {
+        if let Some(started) = websocket_started {
+            emit_websocket_connection_timing(
+                &st.cx,
+                request_id,
+                started,
+                body_read_us,
+                worker_started.elapsed().as_micros() as u64,
+                WebsocketConnectionOutcome {
+                    outcome: "worker_gone",
+                    route: "",
+                    scope: "",
+                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                },
+            );
+        }
         return (StatusCode::INTERNAL_SERVER_ERROR, "worker gone").into_response();
     }
     let mut abort_guard = IngressAbortGuard::new(request_id);
     let result = rx.await;
+    let worker_dispatch_us = worker_started.elapsed().as_micros() as u64;
     abort_guard.disarm();
     match result {
         Ok(Ok(result)) => {
             if let (101, Some(target), Some((response, fut))) =
                 (result.status, result.ws.clone(), upgrade)
             {
+                if let Some(started) = websocket_started {
+                    emit_websocket_connection_timing(
+                        &st.cx,
+                        request_id,
+                        started,
+                        body_read_us,
+                        worker_dispatch_us,
+                        WebsocketConnectionOutcome {
+                            outcome: "accepted",
+                            route: if target.peer_node.is_some() {
+                                "remote"
+                            } else {
+                                "local"
+                            },
+                            scope: &target.scope,
+                            status: 101,
+                        },
+                    );
+                }
                 let cx = st.cx.clone();
                 tokio::spawn(async move {
                     let ws = match fut.await {
@@ -2218,11 +2747,65 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
                 });
                 response.map(axum::body::Body::new)
             } else {
+                if let Some(started) = websocket_started {
+                    emit_websocket_connection_timing(
+                        &st.cx,
+                        request_id,
+                        started,
+                        body_read_us,
+                        worker_dispatch_us,
+                        WebsocketConnectionOutcome {
+                            outcome: "rejected",
+                            route: "",
+                            scope: "",
+                            status: result.status,
+                        },
+                    );
+                }
                 http_response(result)
             }
         }
-        Ok(Err(e)) => { warn!(%e, "worker error"); (StatusCode::INTERNAL_SERVER_ERROR, format!("worker error: {e}")).into_response() }
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "no reply").into_response(),
+        Ok(Err(e)) => {
+            if let Some(started) = websocket_started {
+                emit_websocket_connection_timing(
+                    &st.cx,
+                    request_id,
+                    started,
+                    body_read_us,
+                    worker_dispatch_us,
+                    WebsocketConnectionOutcome {
+                        outcome: "worker_error",
+                        route: "",
+                        scope: "",
+                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                    },
+                );
+            }
+            warn!(%e, "worker error");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("worker error: {e}"),
+            )
+                .into_response()
+        }
+        Err(_) => {
+            if let Some(started) = websocket_started {
+                emit_websocket_connection_timing(
+                    &st.cx,
+                    request_id,
+                    started,
+                    body_read_us,
+                    worker_dispatch_us,
+                    WebsocketConnectionOutcome {
+                        outcome: "no_reply",
+                        route: "",
+                        scope: "",
+                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                    },
+                );
+            }
+            (StatusCode::INTERNAL_SERVER_ERROR, "no reply").into_response()
+        }
     }
 }
 

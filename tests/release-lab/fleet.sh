@@ -2328,6 +2328,8 @@ REMOTE
       'sudo iptables -nvL OUTPUT; sudo ip6tables -nvL OUTPUT' \
       >"$out/$node-egress-deny.txt" 2>&1 || true
   done
+  deno run --quiet --allow-read "$ROOT/summarize-timings.ts" \
+    "$out"/*-journal.txt >"$out/phase-timings.json"
   diagnose >"$out/diagnose.txt" 2>&1 || true
   jq -n \
     --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
@@ -2374,6 +2376,7 @@ REMOTE
         results_sha256:$workload_results_sha256,
         trace_checksum:$workload_trace_checksum
       },
+      phase_timings:{schema:1,summary:"phase-timings.json"},
       fleet_preregistration:"preregister.json",
       fleet:{
         provider:$provider,

@@ -48,6 +48,33 @@ Conversely, do not turn a green fast-lane result into a release claim.
 9. If green, run a fresh independent repetition, then the full private gate,
    then reinstall the exact gated runtime before collecting release evidence.
 
+## When to stop optimizing one hill
+
+Connection latency remains an active hill while a captured phase is both
+substantial at p50 or p99 and avoidably serialized, and the correction
+preserves the ownership protocol's simplicity. A lab outlier without
+phase-level evidence is a reason to improve measurement before changing the
+runtime. Every causal invariant the lab discovers should be preserved by the
+cheapest deterministic test that can express it—not necessarily a unit test.
+
+Move on to the next fleet-size or workload step when the remaining time is a
+measured network or object-store floor, the tail is sparse and does not
+localize to a repeatable phase, or the proposed correction adds
+disproportionate state or protocol complexity. Record the residual, keep its
+regression coverage, and expand the lab. The purpose of the hill climb is
+release confidence across successively more realistic conditions, not a local
+minimum on a single latency chart.
+
+Each collected snapshot includes `phase-timings.json`. It summarizes the
+canonical `cell_route_timing` event (latch, ownership and node lookup,
+capacity lookup, lease permit, conditional ownership acquisition, replica
+discovery, restore, isolate startup, and registry insertion) and the
+`websocket_route_timing` event (route resolution and local dispatch or peer
+proxy), plus the outer `websocket_connection_timing` event (body read and
+Worker dispatch), at p50, p95, p99, max, and mean. The outer event ends when
+celld has prepared the HTTP 101; the remote tunnel connects afterward and is
+not mislabeled as handshake time.
+
 ## Cache and distribution boundaries
 
 The public `celld/Dockerfile` deliberately gives independent cache identities

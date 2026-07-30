@@ -19,9 +19,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{mpsc, Mutex};
 use std::thread;
-use std::time::Duration;
-#[cfg(not(target_os = "linux"))]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::debug;
 use tracing::info;
 use tracing::warn;
@@ -80,6 +78,12 @@ pub struct ActivationOptions<'a> {
     pub endpoint: Option<&'a str>,
     pub region: &'a str,
     pub credentials: Option<&'a StorageCredentials>,
+}
+
+pub struct ActivationResult {
+    pub path: PathBuf,
+    pub replica_discovery_us: u64,
+    pub restore_us: u64,
 }
 
 fn ep_host(endpoint: &str) -> &str {
@@ -398,7 +402,7 @@ dbs:
     /// the db path for the caller to open. The restore lands on a temp file
     /// and is renamed in atomically, so the watcher only ever sees a complete
     /// db.
-    pub async fn activate(&self, options: ActivationOptions<'_>) -> anyhow::Result<PathBuf> {
+    pub async fn activate(&self, options: ActivationOptions<'_>) -> anyhow::Result<ActivationResult> {
         let ActivationOptions {
             client,
             litestream,
@@ -412,19 +416,22 @@ dbs:
         } = options;
         let dst = self.db_path(cell, epoch);
         let tmp = dst.with_extension("restoring");
+        let discovery_started = Instant::now();
         let remote = if fresh {
             None
         } else {
             highest_nonempty_epoch(client, bucket, cell).await?
         };
         let local = self.local_recovery(cell, epoch);
+        let replica_discovery_us = discovery_started.elapsed().as_micros() as u64;
         let litestream = litestream.to_owned();
         let bucket = bucket.to_owned();
         let cell = cell.to_owned();
         let endpoint = endpoint.map(str::to_owned);
         let region = region.to_owned();
         let credentials = credentials.cloned();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+        let restore_started = Instant::now();
+        let path = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
             std::fs::create_dir_all(dst.parent().unwrap())?;
             if let Some(local) = local
                 .as_ref()
@@ -490,7 +497,12 @@ dbs:
             Ok(dst)
         })
         .await
-        .map_err(|error| anyhow::anyhow!("activation restore task failed: {error}"))?
+        .map_err(|error| anyhow::anyhow!("activation restore task failed: {error}"))??;
+        Ok(ActivationResult {
+            path,
+            replica_discovery_us,
+            restore_us: restore_started.elapsed().as_micros() as u64,
+        })
     }
 
     /// Hibernate a cell: let litestream copy the final WAL frames, then remove

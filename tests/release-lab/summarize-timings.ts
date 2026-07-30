@@ -1,0 +1,134 @@
+const CELL_PHASES = [
+  "total_us",
+  "latch_wait_us",
+  "ownership_read_us",
+  "node_lease_lookup_us",
+  "capacity_lookup_us",
+  "lease_permit_us",
+  "ownership_acquire_us",
+  "replica_discovery_us",
+  "restore_us",
+  "isolate_startup_us",
+  "registry_insert_us",
+] as const;
+
+const WEBSOCKET_PHASES = [
+  "total_us",
+  "body_read_us",
+  "worker_dispatch_us",
+] as const;
+
+const WEBSOCKET_ROUTE_PHASES = [
+  "total_us",
+  "route_resolution_us",
+  "dispatch_us",
+] as const;
+
+type TimingFields = Record<string, string>;
+
+export function parseTimingLine(line: string): TimingFields | undefined {
+  if (
+    !line.includes('event="cell_route_timing"') &&
+    !line.includes('event="websocket_connection_timing"') &&
+    !line.includes('event="websocket_route_timing"')
+  ) {
+    return undefined;
+  }
+  const fields: TimingFields = {};
+  for (
+    const match of line.matchAll(
+      /\b([a-z][a-z0-9_]*)=(?:"([^"]*)"|([^\s]+))/g,
+    )
+  ) {
+    fields[match[1]] = match[2] ?? match[3];
+  }
+  return fields.event ? fields : undefined;
+}
+
+function percentile(sorted: number[], quantile: number): number {
+  return sorted[Math.max(0, Math.ceil(sorted.length * quantile) - 1)];
+}
+
+function distribution(values: number[]) {
+  values.sort((a, b) => a - b);
+  const sum = values.reduce((total, value) => total + value, 0);
+  return {
+    count: values.length,
+    p50_us: percentile(values, 0.50),
+    p95_us: percentile(values, 0.95),
+    p99_us: percentile(values, 0.99),
+    max_us: values.at(-1)!,
+    mean_us: Math.round(sum / values.length),
+  };
+}
+
+function countBy(events: TimingFields[], field: string): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const event of events) {
+    const value = event[field] ?? "";
+    counts[value] = (counts[value] ?? 0) + 1;
+  }
+  return Object.fromEntries(
+    Object.entries(counts).sort(([left], [right]) => left.localeCompare(right)),
+  );
+}
+
+function summarizeEvent(
+  events: TimingFields[],
+  phases: readonly string[],
+  groups: readonly string[],
+) {
+  const phaseSummary: Record<string, ReturnType<typeof distribution>> = {};
+  for (const phase of phases) {
+    const values = events
+      .map((event) => Number(event[phase]))
+      .filter((value) => Number.isSafeInteger(value) && value >= 0);
+    if (values.length > 0) {
+      phaseSummary[phase] = distribution(values);
+    }
+  }
+  return {
+    count: events.length,
+    groups: Object.fromEntries(groups.map((group) => [group, countBy(events, group)])),
+    phases: phaseSummary,
+  };
+}
+
+export function summarizeTimingLines(lines: Iterable<string>) {
+  const events = Array.from(lines, parseTimingLine).filter(
+    (event): event is TimingFields => event !== undefined,
+  );
+  const cellRoutes = events.filter((event) => event.event === "cell_route_timing");
+  const websocketConnections = events.filter(
+    (event) => event.event === "websocket_connection_timing",
+  );
+  const websocketRoutes = events.filter(
+    (event) => event.event === "websocket_route_timing",
+  );
+  return {
+    schema: 1,
+    cell_route: summarizeEvent(
+      cellRoutes,
+      CELL_PHASES,
+      ["outcome", "failure_phase", "fresh"],
+    ),
+    websocket_connection: summarizeEvent(
+      websocketConnections,
+      WEBSOCKET_PHASES,
+      ["outcome", "route"],
+    ),
+    websocket_route: summarizeEvent(
+      websocketRoutes,
+      WEBSOCKET_ROUTE_PHASES,
+      ["outcome", "route", "attempts"],
+    ),
+  };
+}
+
+if (import.meta.main) {
+  const lines: string[] = [];
+  for (const path of Deno.args) {
+    lines.push(...(await Deno.readTextFile(path)).split(/\r?\n/));
+  }
+  console.log(JSON.stringify(summarizeTimingLines(lines), null, 2));
+}
