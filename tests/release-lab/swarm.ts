@@ -434,13 +434,37 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
     emit({ type: "error", at_ms: Date.now() - startedWall, name, ...detail });
   };
 
+  const clientContext = (clientIndex: number, ingressIndex?: number) => {
+    const client = manifest.clients[clientIndex];
+    return {
+      client: clientIndex,
+      room: client.room,
+      ...(ingressIndex === undefined ? {} : {
+        ingress: ingressIndex,
+        ingress_url: manifest.ingresses[ingressIndex],
+      }),
+    };
+  };
+
+  const eventContext = (event: TraceEvent) =>
+    "client" in event
+      ? clientContext(
+        event.client,
+        "ingress" in event ? event.ingress : undefined,
+      )
+      : {
+        room: event.room,
+        ingress: event.ingress,
+        ingress_url: manifest.ingresses[event.ingress],
+      };
+
   const execute = async (event: TraceEvent) => {
     const launched = performance.now() - started;
     const base = {
       type: "event",
       event: event.index,
       kind: event.kind,
-      ...("client" in event ? { client: event.client } : { room: event.room }),
+      ...eventContext(event),
       scheduled_ms: event.offset_ms,
       launched_ms: Math.round(launched),
       lateness_ms: Math.max(0, Math.round(launched - event.offset_ms)),
@@ -464,7 +488,10 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
         const waitedForOpenMs = Math.round(performance.now() - waitStarted);
         const socket = state.socket;
         if (socket === null || socket.readyState !== WebSocketClient.OPEN) {
-          recordError("send_without_open_socket", { event: event.index, client: event.client });
+          recordError("send_without_open_socket", {
+            event: event.index,
+            ...eventContext(event),
+          });
           emit({
             ...base,
             ok: false,
@@ -517,6 +544,7 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
     } catch (error) {
       recordError("event_exception", {
         event: event.index,
+        ...eventContext(event),
         message: error instanceof Error ? error.message : String(error),
       });
       emit({ ...base, ok: false, outcome: "exception" });
@@ -530,6 +558,7 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
   ) => {
     const client = manifest.clients[clientIndex];
     const state = states[clientIndex];
+    const context = clientContext(clientIndex, ingressIndex);
     disconnectClient(clientIndex, true);
     const generation = ++state.generation;
     const url = roomUrl(
@@ -550,7 +579,7 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
           const sequence = Number(value.sequence);
           if (sequence !== state.cursor + 1) {
             recordError("sequence_gap", {
-              client: clientIndex,
+              ...context,
               expected: state.cursor + 1,
               received: sequence,
             });
@@ -565,7 +594,7 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
           );
           if (expected !== value.checksum) {
             recordError("message_checksum_mismatch", {
-              client: clientIndex,
+              ...context,
               sequence,
             });
             return;
@@ -575,20 +604,20 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
           durableObserved.add(String(value.message_id));
         } else if (value.type === "ready" && value.has_more) {
           recordError("replay_truncated", {
-            client: clientIndex,
+            ...context,
             cursor: state.cursor,
             final_sequence: value.final_sequence,
           });
         } else if (value.type === "error") {
           recordError("server_error", {
-            client: clientIndex,
+            ...context,
             status: value.status,
             message: value.error,
           });
         }
       } catch (error) {
         recordError("invalid_server_message", {
-          client: clientIndex,
+          ...context,
           message: error instanceof Error ? error.message : String(error),
         });
       }
@@ -598,7 +627,7 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
       state.connectedAt = null;
       if (code !== 1000 && code !== 1005) {
         recordError("socket_closed", {
-          client: clientIndex,
+          ...context,
           code,
           reason: reason.toString(),
         });
@@ -606,7 +635,7 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
     });
     socket.on("error", (error: Error) => {
       if (generation === state.generation) {
-        recordError("socket_error", { client: clientIndex, message: error.message });
+        recordError("socket_error", { ...context, message: error.message });
       }
     });
     const opening = new Promise<void>((resolve, reject) => {
