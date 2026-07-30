@@ -127,9 +127,10 @@ jobs:
           path: assets
           merge-multiple: true
 
-      # Assets are minimal: the binaries and their checksums. Licensing and
-      # docs live in the repository itself.
-      - name: Assemble assets and checksums
+      # Assets are minimal: the binaries, nothing else. Integrity is the
+      # attestation plus GitHub's own immutable per-asset digests; gzip's
+      # CRC catches corruption in transit.
+      - name: Check assets
         run: |
           set -euo pipefail
           cd assets
@@ -139,8 +140,6 @@ jobs:
             aarch64-apple-darwin; do
             test -f "celld-$target.gz"
           done
-          sha256sum ./* | sed 's|\./||' > /tmp/SHA256SUMS
-          mv /tmp/SHA256SUMS SHA256SUMS
 
       # Attestations require a public repository; until the visibility flip
       # this step is skipped and drafts carry checksums only.

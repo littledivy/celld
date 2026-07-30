@@ -65,13 +65,13 @@ for the current flow is [[github-releases-plan]].
 2. The public repository's `Release` workflow (trigger: `candidate`
    push) builds `celld` for the three native targets (Linux x86-64/ARM64,
    macOS Apple Silicon — Apple x86 was dropped 2026-07-30: slowest runner,
-   no users) on GitHub-hosted runners, writes `SHA256SUMS`, runs
+   no users) on GitHub-hosted runners, runs
    `actions/attest-build-provenance` (skipped automatically while the
-   repository is not public), and uploads everything to a **draft**
+   repository is not public), and uploads the binaries to a **draft**
    release named from the Cargo version. Drafts are invisible without push
    access; a rerun replaces the draft.
-3. `release.sh promote` — downloads the draft assets, verifies checksums,
-   unpacks the host target's binary, runs `tests/cmcp/assets_runtime.ts`,
+3. `release.sh promote` — downloads the draft assets, unpacks the host
+   target's binary, runs `tests/cmcp/assets_runtime.ts`,
    `runtime_modes.ts`, and `native_deploy.ts` against the exact release
    binary, publishes the release, fast-forwards public `main` to the
    candidate commit, and deletes the candidate ref. Publishing fires the
@@ -79,12 +79,14 @@ for the current flow is [[github-releases-plan]].
    tagged commit, with the same provenance attestation. Candidate pushes
    already smoke-build the container's test stage, so a Dockerfile break
    cannot first appear after publication. Release assets are deliberately minimal —
-   binaries plus `SHA256SUMS`; licensing text lives in the repository, and
-   the release body is the release commit's message. (Accepted risk,
+   the three binaries alone; licensing text lives in the repository, and
+   the release body is the release commit's message. (Accepted risks,
    decided 2026-07-30: no license or third-party-notice files ship in the
-   release assets; the V8/ICU binary-notice obligation is covered only by
-   the repo's LICENSE being adjacent. `ops/third-party-notices.md` remains
-   the private inventory.)
+   release assets — the V8/ICU binary-notice obligation is covered only by
+   the repo's LICENSE being adjacent, with `ops/third-party-notices.md` as
+   the private inventory — and no SHA256SUMS: integrity is the attestation
+   plus GitHub's immutable per-asset digests, with gzip's CRC catching
+   corruption; a same-origin checksum file defended nothing.)
 4. `release.sh abandon` — deletes the draft and the candidate ref; public
    `main` and tags are untouched. Residue of an abandoned candidate is one
    public Actions run for an orphaned commit, acceptable under the
@@ -94,9 +96,9 @@ for the current flow is [[github-releases-plan]].
 
 `landing/public/install.sh` is POSIX shell, served at
 `https://celld.dev/install.sh`. It resolves the newest release tag from
-GitHub's `releases/latest/download` redirect, then fetches every asset from
+GitHub's `releases/latest/download` redirect, then fetches the binary from
 that exact release so a concurrent publication cannot mix versions. It
-verifies `SHA256SUMS`, stages a complete immutable directory under
+stages a complete immutable directory under
 `~/.local/lib/celld/releases/<tag>`, and atomically switches the single
 `current` pointer the entrypoint resolves through. It never executes the
 installed binary. Litestream and esbuild are ordinary external `PATH`
@@ -116,8 +118,8 @@ repository is public:
 gh attestation verify celld-aarch64-apple-darwin.gz --repo denoland/celld
 ```
 
-The installer itself verifies checksums only — it cannot require the `gh`
-CLI.
+The installer itself relies on TLS and gzip's CRC — it cannot require the
+`gh` CLI.
 
 ## Failure semantics
 

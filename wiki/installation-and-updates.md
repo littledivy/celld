@@ -31,12 +31,10 @@ The installer:
 1. detects macOS/Linux and x86-64/ARM64;
 2. resolves the newest GitHub release tag from the
    `releases/latest/download` redirect;
-3. downloads `SHA256SUMS` and the matching celld gzip from that exact
-   release;
-4. verifies every file before making it reachable;
-5. retains the release under `~/.local/lib/celld/releases/<tag>`;
-6. atomically switches `~/.local/lib/celld/current`; and
-7. exposes `celld` through `~/.local/bin`.
+3. downloads the matching celld gzip from that exact release (gzip's CRC
+   rejects corruption; provenance is the release attestation);
+4. retains the release under `~/.local/lib/celld/releases/<tag>`; and
+5. exposes `celld` through an atomically swapped `~/.local/bin` symlink.
 
 It does **not** execute the downloaded binary. Litestream comes from `PATH`,
 with `LITESTREAM_BIN` as an explicit developer/operator override. Installation

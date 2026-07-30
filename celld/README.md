@@ -21,7 +21,8 @@ execution. The bucket is the durable source of truth; nodes are replaceable.
 
 ## Install
 
-The installer downloads the checksum-verified `celld` binary:
+The installer downloads the `celld` binary (provenance is verifiable with
+`gh attestation verify`):
 
 ```sh
 curl -fsSL https://celld.dev/install.sh | sh

@@ -98,9 +98,6 @@ promote() {
   echo "release: downloading draft assets for $tag"
   gh release download "$tag" --repo "$PUBLIC_REPO" --dir "$assets"
 
-  (cd "$assets" && shasum -a 256 -c SHA256SUMS) ||
-    { echo "release: draft asset checksums do not match" >&2; exit 1; }
-
   local target
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) target="aarch64-apple-darwin" ;;

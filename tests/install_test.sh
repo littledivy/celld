@@ -19,27 +19,15 @@ exit 0
 EOF
 chmod 755 "$celld_payload"
 
-sha256() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
-  else
-    shasum -a 256 "$1" | awk '{print $1}'
-  fi
-}
-
 populate_release() {
   tag=$1
   release_root="$fixture_root/download/$tag"
   mkdir -p "$release_root"
-  : > "$release_root/SHA256SUMS"
   for target in \
     aarch64-apple-darwin \
     aarch64-unknown-linux-gnu \
     x86_64-unknown-linux-gnu; do
-    archive="$release_root/celld-$target.gz"
-    gzip -9 -n -c "$celld_payload" > "$archive"
-    printf '%s  %s\n' "$(sha256 "$archive")" "celld-$target.gz" \
-      >> "$release_root/SHA256SUMS"
+    gzip -9 -n -c "$celld_payload" > "$release_root/celld-$target.gz"
   done
 }
 
@@ -146,7 +134,7 @@ for bad_version in "../evil" "0.0.1" "v0.0.1/../x" "stable"; do
   fi
 done
 
-# A corrupt artifact is rejected and the previous entrypoint survives.
+# A corrupt artifact fails gzip's CRC and the previous entrypoint survives.
 corrupt_install="$test_root/corrupt-install"
 run_installer \
   TEST_UNAME_SYSTEM=Linux \
@@ -172,12 +160,6 @@ test ! -e "$corrupt_install/lib/celld/releases/$next_release_id"
 # retaining the new release directory.
 cp "$fixture_root/download/$release_id/celld-x86_64-unknown-linux-gnu.gz" \
   "$fixture_root/download/$next_release_id/celld-x86_64-unknown-linux-gnu.gz"
-awk -v sum="$(sha256 "$fixture_root/download/$next_release_id/celld-x86_64-unknown-linux-gnu.gz")" \
-  '$2 == "celld-x86_64-unknown-linux-gnu.gz" { $1 = sum } { print $1 "  " $2 }' \
-  "$fixture_root/download/$next_release_id/SHA256SUMS" \
-  > "$fixture_root/download/$next_release_id/SHA256SUMS.new"
-mv "$fixture_root/download/$next_release_id/SHA256SUMS.new" \
-  "$fixture_root/download/$next_release_id/SHA256SUMS"
 run_installer \
   TEST_UNAME_SYSTEM=Linux \
   TEST_UNAME_MACHINE=x86_64 \
