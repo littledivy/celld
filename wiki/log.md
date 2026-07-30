@@ -6099,4 +6099,9 @@
   sourced temporary credentials were not reliably exported to the AWS CLI,
   allowing ambient AWS authority to be selected. The existing Cloudflare
   token is object-scoped and cannot create a bucket via the REST API, leaving
-  a fresh bucket plus its scoped credentials as a manual prerequisite.
+  a fresh bucket plus its scoped credentials as a manual prerequisite. The
+  authenticated Wrangler OAuth session subsequently created the Standard
+  bucket `celld-v0-0-1-release-proof-20260730`; ignored final-run state points
+  to it. The preflight now fails specifically because the retained temporary
+  credentials name the old bucket, leaving only new bucket-scoped Object Read
+  & Write credentials on the R2 side.
