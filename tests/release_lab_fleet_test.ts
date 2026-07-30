@@ -168,7 +168,9 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
       const url = new URL(request.url);
       const json = (value: unknown) => Response.json(value);
       if (request.method === "DELETE" && url.pathname.startsWith("/v2/instances/")) {
-        deleted.push(url.pathname.split("/").at(-1)!);
+        const id = url.pathname.split("/").at(-1)!;
+        deleted.push(id);
+        instances = instances.filter((instance) => instance.id !== id);
         return new Response(null, { status: 204 });
       }
       if (request.method === "DELETE" && url.pathname.startsWith("/v2/apikeys/")) {
@@ -607,6 +609,16 @@ esac
       subnet: "192.0.2.2",
       subnet_size: 32,
     }]);
+    assert.deepEqual(
+      JSON.parse(await Deno.readTextFile(`${state}/fleet-vms.json`)),
+      [],
+      "destroy must refresh and verify the authoritative workload inventory",
+    );
+    assert.equal(
+      JSON.parse(await Deno.readTextFile(`${state}/reaper-vm.json`)),
+      null,
+      "destroy must refresh and verify the authoritative reaper inventory",
+    );
     deleted.length = 0;
     revokedKeys.length = 0;
     removedAllowlist.length = 0;

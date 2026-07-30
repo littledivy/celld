@@ -2602,6 +2602,28 @@ destroy_reaper() {
   remove_reaper_api_allowlist "$reaper_ip"
 }
 
+wait_for_vultr_destruction() {
+  local deadline remaining reaper_record
+  deadline=$((SECONDS + ${LAB_VULTR_DESTROY_WAIT_SECONDS:-120}))
+  while true; do
+    refresh_inventory
+    refresh_reaper_inventory
+    remaining=$(jq -er 'length' "$STATE/fleet-vms.json")
+    reaper_record=$(cat "$STATE/reaper-vm.json")
+    if ((remaining == 0)) && [[ "$reaper_record" == null ]]; then
+      echo "verified Vultr release-lab inventory is empty"
+      return
+    fi
+    if ((SECONDS >= deadline)); then
+      echo "Vultr still reports release-lab instances after deletion" >&2
+      jq . "$STATE/fleet-vms.json" >&2
+      jq . "$STATE/reaper-vm.json" >&2
+      return 1
+    fi
+    sleep "${LAB_VULTR_DESTROY_RETRY_SECONDS:-2}"
+  done
+}
+
 destroy() {
   if [[ "${1:-}" != --confirm || "${2:-}" != "$LAB_PREFIX" ]]; then
     echo "refusing: pass --confirm $LAB_PREFIX" >&2
@@ -2642,6 +2664,7 @@ destroy() {
         fi
       done
       destroy_reaper
+      wait_for_vultr_destruction
       ;;
   esac
   echo "deleted tagged fleet ${ALL_NODES[*]}"

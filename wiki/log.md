@@ -6660,3 +6660,16 @@
   staircase. The incremental-node harness captures the exact remote setup
   script and requires both lock waits, so this operational failure does not
   recur as manual babysitting.
+- 2026-07-30 (Blocked six-node growth ended with provider-verified teardown)
+  n5 and n6 were provisioned and loaded with the exact `c44b5b0` image, but
+  never joined the Tailscale overlay, so no six-node workload was started.
+  After three blocked continuations all six paid workload VMs and the
+  dedicated reaper were deleted; the reaper's Vultr-wide API key was revoked
+  and its source `/32` removed. A live Vultr inventory query returned no
+  `ry-celld-*` or release-lab-tagged instances.
+
+  That verification exposed stale local `fleet-vms.json`: deletion returned
+  success but the cache still described six running VMs. `destroy` now polls
+  the authoritative Vultr workload and reaper inventories until both are
+  empty, fails with the remaining records on timeout, and leaves the local
+  caches truthful. Mock-provider coverage requires both empty postconditions.

@@ -459,3 +459,8 @@ These are lab observations, not yet the website cost denominator.
   (23–49% of the four-core guest) after clients disconnected. Record this as
   an idle-density cost, not a failed gate; changing the one-second replication
   cadence requires a separate RPO and hibernation-drain experiment.
+- Six-node growth stopped before runtime configuration because n5/n6 never
+  joined the overlay. Teardown deleted all six workload VMs and the reaper,
+  revoked the reaper API key, removed its source allowlist entry, and confirmed
+  an empty live Vultr inventory. `destroy` now performs that authoritative
+  empty-inventory poll itself and refreshes both local caches before returning.
