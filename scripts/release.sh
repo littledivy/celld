@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# Stage and promote a public celld release through the candidate-ref flow
+# (wiki/github-releases-plan.md, wiki/releases.md).
+#
+#   release.sh stage             export HEAD:celld as a candidate commit and
+#                                push it to the public candidate ref; the
+#                                public "Build release" workflow then builds,
+#                                attests, and uploads a DRAFT release
+#   release.sh promote           download the draft's exact assets, verify
+#                                them against the black-box suites, attach
+#                                the third-party notices, publish the
+#                                release, fast-forward public main, and
+#                                delete the candidate ref
+#   release.sh abandon           delete the draft release and candidate ref
+#
+# Requires: gh authenticated with push access to the public repository.
+set -euo pipefail
+
+PUBLIC_REPO="denoland/celld"
+PUBLIC_URL="https://github.com/denoland/celld.git"
+CANDIDATE_REF="refs/heads/candidate"
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' celld/Cargo.toml | head -1)
+tag="v$version"
+
+author_name="Ryan Dahl"
+author_email="ry@tinyclouds.org"
+
+usage() {
+  sed -n '2,16p' "$0" >&2
+  exit 2
+}
+
+leak_gate() {
+  local tree_dir=$1
+  # Deterministic leak greps. These run BEFORE any public ref exists; a
+  # candidate must already be publication-clean, so draft verification can
+  # only ever reject bytes that do not work.
+  local pattern='private corpus|conformance corpus|release-lab|cmcp|vultr|reaper|wiki/log|celld\.dev-[a-z]'
+  if grep -rniE "$pattern" "$tree_dir" \
+    --exclude=Cargo.lock --exclude-dir=.git 2>/dev/null |
+    grep -viE 'wikipedia'; then
+    echo "release: leak gate matched; the candidate must not be pushed" >&2
+    exit 1
+  fi
+}
+
+stage() {
+  test -z "$(git status --porcelain)" ||
+    { echo "release: commit or stash local changes first" >&2; exit 1; }
+
+  local head tree tmp parent
+  head=$(git rev-parse HEAD)
+  tree=$(git rev-parse "HEAD:celld")
+
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  git archive "HEAD:celld" | tar -x -C "$tmp"
+  leak_gate "$tmp"
+
+  parent=$(git ls-remote "$PUBLIC_URL" refs/heads/main | cut -f1)
+  test -n "$parent" ||
+    { echo "release: cannot resolve public main" >&2; exit 1; }
+
+  local message="$tmp/message"
+  cat > "$message" <<EOF
+$tag
+
+Co-authored-by: Yusuke Tanaka <wing0920@gmail.com>
+Co-authored-by: William Perron <hey@wperron.io>
+EOF
+  echo "release: edit the commit message, then continue"
+  "${EDITOR:-vi}" "$message"
+
+  local candidate
+  candidate=$(GIT_AUTHOR_NAME="$author_name" GIT_AUTHOR_EMAIL="$author_email" \
+    GIT_COMMITTER_NAME="$author_name" GIT_COMMITTER_EMAIL="$author_email" \
+    git commit-tree "$tree" -p "$parent" < "$message")
+
+  git push --force "$PUBLIC_URL" "$candidate:$CANDIDATE_REF"
+  echo "release: staged candidate $candidate (tree $tree) from private $head"
+  echo "release: the public Build release workflow will draft $tag"
+}
+
+promote() {
+  local assets="$repo_root/.release-assets/$tag"
+  rm -rf "$assets"
+  mkdir -p "$assets"
+
+  local draft
+  draft=$(gh release view "$tag" --repo "$PUBLIC_REPO" \
+    --json isDraft --jq .isDraft)
+  test "$draft" = "true" ||
+    { echo "release: $tag is not a draft" >&2; exit 1; }
+
+  echo "release: downloading draft assets for $tag"
+  gh release download "$tag" --repo "$PUBLIC_REPO" --dir "$assets"
+
+  (cd "$assets" && shasum -a 256 -c SHA256SUMS) ||
+    { echo "release: draft asset checksums do not match" >&2; exit 1; }
+
+  local target
+  case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64) target="aarch64-apple-darwin" ;;
+    Darwin-x86_64) target="x86_64-apple-darwin" ;;
+    Linux-x86_64) target="x86_64-unknown-linux-gnu" ;;
+    Linux-aarch64 | Linux-arm64) target="aarch64-unknown-linux-gnu" ;;
+    *) echo "release: unsupported verification host" >&2; exit 1 ;;
+  esac
+  gzip -dc "$assets/celld-$target.gz" > "$assets/celld"
+  gzip -dc "$assets/litestream-$target.gz" > "$assets/litestream"
+  chmod 755 "$assets/celld" "$assets/litestream"
+
+  echo "release: running black-box verification against the exact bytes"
+  local fake="tests/cmcp/fake_litestream"
+  cargo build --quiet --locked --manifest-path "$fake/Cargo.toml"
+  CELLD_TEST_LITESTREAM_BIN="$fake/target/debug/cells-fake-litestream" \
+    deno run -A tests/cmcp/assets_runtime.ts "$assets/celld"
+  CELLD_TEST_LITESTREAM_BIN="$fake/target/debug/cells-fake-litestream" \
+    deno run -A tests/cmcp/runtime_modes.ts "$assets/celld"
+  CELLD_TEST_LITESTREAM_BIN="$fake/target/debug/cells-fake-litestream" \
+    deno run -A tests/cmcp/native_deploy.ts "$assets/celld"
+  "$assets/celld" --version | grep -F "$version"
+  "$assets/litestream" version >/dev/null
+
+  echo "release: attaching third-party notices"
+  gh release upload "$tag" ops/third-party-notices.md \
+    --repo "$PUBLIC_REPO" --clobber
+
+  local candidate
+  candidate=$(git ls-remote "$PUBLIC_URL" "$CANDIDATE_REF" | cut -f1)
+  test -n "$candidate" ||
+    { echo "release: no candidate ref on the public repo" >&2; exit 1; }
+
+  echo "release: publishing $tag and fast-forwarding public main"
+  gh release edit "$tag" --repo "$PUBLIC_REPO" --draft=false --latest
+  git push "$PUBLIC_URL" "$candidate:refs/heads/main"
+  git push "$PUBLIC_URL" ":$CANDIDATE_REF"
+  echo "release: $tag published from $candidate"
+  echo "release: record the version->private-SHA mapping in wiki/log.md"
+}
+
+abandon() {
+  gh release delete "$tag" --repo "$PUBLIC_REPO" --yes 2>/dev/null || true
+  git push "$PUBLIC_URL" ":$CANDIDATE_REF" 2>/dev/null || true
+  echo "release: abandoned candidate for $tag; public main is untouched"
+}
+
+case "${1:-}" in
+  stage) stage ;;
+  promote) promote ;;
+  abandon) abandon ;;
+  *) usage ;;
+esac

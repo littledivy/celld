@@ -1,0 +1,132 @@
+name: Full private tests
+
+# The heavy tier: the hidden conformance corpus, deep simulation, and the
+# real minio+litestream alarm e2e. Runs on every main push; the fast tier
+# (ci.yml) covers pushes and PRs in minutes. Distribution happens through
+# the public repository's attested GitHub Releases; see wiki/releases.md.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: full-private-tests
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: 1.97.1
+  DENO_VERSION: 2.9.4
+  GO_VERSION: 1.25.12
+
+jobs:
+  gate:
+    name: Hidden conformance and simulation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+
+      - id: litestream
+        name: Read the public Litestream pin
+        run: |
+          set -euo pipefail
+          version=$(sed -n \
+            's/^litestream-version = "\(.*\)"$/\1/p' celld/Cargo.toml)
+          sha=$(sed -n \
+            's/^litestream-commit = "\(.*\)"$/\1/p' celld/Cargo.toml)
+          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+             [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "invalid public Litestream release pin" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Check out pinned Litestream
+        uses: actions/checkout@v6
+        with:
+          repository: benbjohnson/litestream
+          ref: ${{ steps.litestream.outputs.sha }}
+          path: litestream
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+
+      - name: Install Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: ${{ env.DENO_VERSION }}
+
+      - name: Install Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: litestream/go.sum
+
+      - name: Cache Cargo downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: private-gate-${{ runner.os }}-${{ hashFiles('celld/Cargo.lock', 'tests/**/Cargo.lock') }}
+          restore-keys: private-gate-${{ runner.os }}-
+
+      - name: Build pinned Litestream
+        working-directory: litestream
+        env:
+          LITESTREAM_VERSION: ${{ steps.litestream.outputs.version }}
+          LITESTREAM_SHA: ${{ steps.litestream.outputs.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$LITESTREAM_SHA"
+          go build -trimpath \
+            -ldflags "-X main.Version=$LITESTREAM_VERSION" \
+            -o "$RUNNER_TEMP/litestream" \
+            ./cmd/litestream
+          test "$("$RUNNER_TEMP/litestream" version)" = "$LITESTREAM_VERSION"
+
+      - name: Verify control plane and private runtime corpus
+        env:
+          CELLD_REAL_LITESTREAM_BIN: ${{ runner.temp }}/litestream
+          CELLD_REQUIRE_REAL_LITESTREAM: "1"
+        run: |
+          deno task check
+          deno task test
+          cargo test --locked --manifest-path celld/Cargo.toml
+          deno task test:private
+
+      # 100k seeds. The push tier runs 1k; the long tail of adversarial
+      # schedules is where fencing and alarm-coverage bugs have actually
+      # been found.
+      - name: Deep simulation
+        run: deno task test:sim:deep
+
+      # The alarm wake cycle against real object storage and real
+      # replication — hibernate, tier-2 wake, kill/restart/boot scan, and
+      # entry cleanup after a revival by a process that never hibernated
+      # the cell. Cannot run on macOS (litestream does not live-sync
+      # there, so hibernation correctly fails closed), which is exactly
+      # why it has to run here.
+      - name: Install minio for the alarm e2e
+        run: |
+          set -euo pipefail
+          curl -fsSLo "$RUNNER_TEMP/minio" \
+            https://dl.min.io/server/minio/release/linux-amd64/minio
+          curl -fsSLo "$RUNNER_TEMP/mc" \
+            https://dl.min.io/client/mc/release/linux-amd64/mc
+          chmod +x "$RUNNER_TEMP/minio" "$RUNNER_TEMP/mc"
+
+      - name: Alarm wake end to end
+        env:
+          LITESTREAM_BIN: ${{ runner.temp }}/litestream
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP:$PATH"
+          cargo build -p celld --locked --manifest-path celld/Cargo.toml
+          bash tests/p0/alarm/wake-e2e.sh celld/target/debug/celld

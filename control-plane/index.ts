@@ -28,7 +28,6 @@ import {
 } from "./html.ts";
 import { html, json } from "./http.ts";
 import { ingestRecentR2Usage } from "./metering.ts";
-import { handleReleaseRequest } from "./releases.ts";
 import { acknowledgeManagedStorageExport, startManagedStorageExport } from "./storage_export.ts";
 import { handleWranglerRequest } from "./wrangler.ts";
 export { FleetPresence } from "./presence.ts";
@@ -62,8 +61,6 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (wranglerResponse) return wranglerResponse;
   const agentResponse = await handleAgentRequest(request, env);
   if (agentResponse) return agentResponse;
-  const releaseResponse = await handleReleaseRequest(request, env);
-  if (releaseResponse) return releaseResponse;
 
   if (request.method === "GET" && url.pathname === "/healthz") {
     return json({ ok: true });
