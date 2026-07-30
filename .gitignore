@@ -6,3 +6,4 @@
 landing/dist/
 node_modules/
 target/
+tests/release-lab/.state/

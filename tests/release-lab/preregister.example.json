@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "status": "template",
+  "candidate_commit": null,
+  "litestream": {
+    "version": "v0.5.15",
+    "commit": "4e3f0c0f98a8808788c721b3637b41e7f9ce4a9c"
+  },
+  "fleet": {
+    "provider": "exe.dev",
+    "loaded_nodes": 4,
+    "spare_nodes": 1,
+    "cpu_per_node": 1,
+    "memory_bytes_per_node": 1073741824,
+    "disk_bytes_per_node": 8589934592,
+    "shared_account_cpu": 2,
+    "shared_account_memory_bytes": 8589934592,
+    "overlay": "tailscale",
+    "peer_port": 8080
+  },
+  "storage": {
+    "provider": "Cloudflare R2",
+    "bucket": "cells-release-lab-20260729",
+    "location": "automatic",
+    "credential_scope": "object-read-write, bucket only, temporary, <= 7 days",
+    "endpoint": "https://895762025d37fc687ecd72d7cc80204a.r2.cloudflarestorage.com"
+  },
+  "density": {
+    "retained_heap_kb_per_cell": 100,
+    "write_interval_seconds": 10,
+    "step_cells_per_node": null,
+    "hold_seconds_per_step": null,
+    "stop_error_rate": null,
+    "stop_p99_ms": null,
+    "stop_available_memory_mb": null,
+    "stop_replication_lag_seconds": null
+  },
+  "observed_boundary": null,
+  "operational_capacity": null,
+  "pressure": {
+    "high_water_cells": null,
+    "low_water_cells": null,
+    "spare_absorption_deadline_seconds": null
+  },
+  "notes": [
+    "Do not fill numerical gates after inspecting the large-run outcome.",
+    "exe.dev validates correctness and density only; its pooled plan does not validate the website compute price."
+  ]
+}

@@ -5645,3 +5645,20 @@
   the isolated routing/capacity matrices, and `deno task test:private` passed
   (260 conformance tests, full runtime matrix, native deploy, 300,000 simulator
   schedules with zero violations, and all mutation teeth).
+- 2026-07-29 (Standalone 4+1 release-lab harness) Added the reproducible
+  pre-workload substrate under `tests/release-lab`: four loaded exe.dev VMs and
+  a stopped spare, Tailscale MagicDNS advertise addresses, exact Linux
+  `release-edge.yml` artifacts with per-node SHA verification, a dedicated
+  `cells-release-lab-20260729` R2 bucket, seven-day bucket-only temporary
+  credentials derived locally from a bounded parent token, unprivileged
+  systemd services, and owner-scoped iptables counters that reject
+  `celld.dev`. Extended the existing density fixture rather than creating an
+  application: each cell can retain a controlled touched heap and apply one
+  idempotent SQLite write per driver cadence. The driver seeds ownership across
+  four nodes, then rotates ingress independently; the collector records
+  resource, routing, overlay, journal, and deny-rule evidence without secrets.
+  Recorded the exe.dev limitation before measuring: the current plan pools two
+  vCPUs and 8 GB across every VM, so five 1 GB guests prove the small-machine
+  substrate but cannot validate an 8 GB fixed-price website denominator. The
+  roadmap gate remains unchecked until the live boundary and spare absorption
+  are measured.

@@ -1,0 +1,518 @@
+#!/usr/bin/env bash
+# Reproducible 4-loaded + 1-spare standalone Cells fleet on exe.dev.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "$ROOT/../.." && pwd)
+STATE=${LAB_STATE_DIR:-"$ROOT/.state"}
+CONFIG=${LAB_CONFIG:-"$STATE/config.env"}
+CREDENTIALS=${LAB_R2_CREDENTIAL_ENV:-"$STATE/r2-credentials.env"}
+TAG=cells-release-lab
+
+usage() {
+  cat <<'EOF'
+usage: ./fleet.sh COMMAND [ARGS]
+
+Commands:
+  init                         create ignored state/config from the example
+  provision                    create the five tagged exe.dev VMs
+  setup                        install node prerequisites and start tailscaled
+  overlay                      print a login URL for each unauthenticated node
+  overlay-status               verify all nodes and print their MagicDNS names
+  upload [ARTIFACT_DIR]        install the exact gated runtime pair and fixture
+  configure                    install credentials and systemd units
+  deploy                       deploy the density fixture directly to R2
+  start-loaded                 start n1..n4; leave the spare stopped
+  start-spare                  start n5
+  start-all                    start all nodes
+  stop-all                     stop celld on all nodes
+  status                       show service and load state on every node
+  diagnose                     enumerate and probe the fleet from n1
+  collect [LABEL]              collect a timestamped, non-secret snapshot
+  destroy --confirm PREFIX     permanently delete only this tagged fleet
+
+Order: init, provision, setup, overlay, upload, configure, deploy, start-loaded.
+EOF
+}
+
+need_config() {
+  if [[ ! -f "$CONFIG" ]]; then
+    echo "missing $CONFIG; run ./fleet.sh init" >&2
+    exit 1
+  fi
+  # shellcheck disable=SC1090
+  source "$CONFIG"
+  : "${LAB_PREFIX:?LAB_PREFIX is required}"
+  : "${LAB_BUCKET:?LAB_BUCKET is required}"
+  : "${LAB_R2_ACCOUNT_ID:?LAB_R2_ACCOUNT_ID is required}"
+  : "${LAB_R2_REGION:=auto}"
+  : "${LAB_VM_CPU:?LAB_VM_CPU is required}"
+  : "${LAB_VM_MEMORY:?LAB_VM_MEMORY is required}"
+  : "${LAB_VM_DISK:?LAB_VM_DISK is required}"
+  : "${LAB_VM_IMAGE:?LAB_VM_IMAGE is required}"
+  : "${LAB_PORT:=8080}"
+  : "${LAB_HEAP_KB:=100}"
+  : "${LAB_IDLE_EVICT_S:=86400}"
+  : "${LAB_TTL_MS:=10000}"
+  : "${LAB_WORKERS:=2}"
+  : "${LAB_ESBUILD_VERSION:=0.28.1}"
+  LAB_ENDPOINT="https://$LAB_R2_ACCOUNT_ID.r2.cloudflarestorage.com"
+  LOADED_NODES=(
+    "$LAB_PREFIX-n1"
+    "$LAB_PREFIX-n2"
+    "$LAB_PREFIX-n3"
+    "$LAB_PREFIX-n4"
+  )
+  SPARE_NODE="$LAB_PREFIX-n5"
+  ALL_NODES=("${LOADED_NODES[@]}" "$SPARE_NODE")
+}
+
+target() {
+  printf '%s.exe.xyz' "$1"
+}
+
+refresh_inventory() {
+  mkdir -p "$STATE"
+  ssh exe.dev ls --json >"$STATE/exe-vms.json"
+  jq \
+    --arg prefix "$LAB_PREFIX-" \
+    '[.vms[] | select(.vm_name | startswith($prefix))]' \
+    "$STATE/exe-vms.json" >"$STATE/fleet-vms.json"
+}
+
+vm_record() {
+  jq -c --arg name "$1" '.[] | select(.vm_name == $name)' "$STATE/fleet-vms.json"
+}
+
+run_as_celld() {
+  local node=$1
+  shift
+  ssh "$(target "$node")" \
+    "sudo -u celld bash -lc 'set -a; source /etc/cells-release-lab.env; set +a; exec \"\$@\"' bash" \
+    "$@"
+}
+
+init() {
+  if [[ -e "$CONFIG" ]]; then
+    echo "state config already exists: $CONFIG" >&2
+    exit 1
+  fi
+  mkdir -p "$STATE"
+  chmod 700 "$STATE"
+  cp "$ROOT/config.env.example" "$CONFIG"
+  chmod 600 "$CONFIG"
+  cp "$ROOT/preregister.example.json" "$STATE/preregister.json"
+  chmod 600 "$STATE/preregister.json"
+  echo "created $CONFIG"
+  echo "review it before provisioning"
+}
+
+provision() {
+  refresh_inventory
+  local node record
+  for node in "${ALL_NODES[@]}"; do
+    record=$(vm_record "$node")
+    if [[ -n "$record" ]]; then
+      if ! jq -e --arg tag "$TAG" '(.tags // []) | index($tag) != null' <<<"$record" >/dev/null; then
+        echo "refusing name collision with untagged VM: $node" >&2
+        exit 1
+      fi
+      echo "exists $node"
+      continue
+    fi
+    echo "creating $node"
+    ssh exe.dev new \
+      --name "$node" \
+      --cpu "$LAB_VM_CPU" \
+      --memory "$LAB_VM_MEMORY" \
+      --disk "$LAB_VM_DISK" \
+      --image "$LAB_VM_IMAGE" \
+      --tag "$TAG" \
+      --comment "Disposable standalone Cells v0.0.1 release-lab node" \
+      --no-email \
+      --json
+  done
+  refresh_inventory
+  if [[ "$(jq 'length' "$STATE/fleet-vms.json")" -ne 5 ]]; then
+    echo "expected five fleet VMs" >&2
+    exit 1
+  fi
+  echo "inventory=$STATE/fleet-vms.json"
+}
+
+setup_nodes() {
+  local node
+  for node in "${ALL_NODES[@]}"; do
+    echo "setting up $node"
+    ssh "$(target "$node")" 'bash -s' <<'REMOTE'
+set -euo pipefail
+sudo apt-get update -qq
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+  ca-certificates curl dnsutils iptables jq nodejs npm procps sysstat
+if ! id celld >/dev/null 2>&1; then
+  sudo useradd --system --home-dir /var/lib/celld --create-home \
+    --shell /usr/sbin/nologin celld
+fi
+sudo install -d -o root -g root -m 755 /opt/cells-lab /opt/cells-lab/releases
+sudo install -d -o celld -g celld -m 750 /var/lib/celld
+sudo systemctl enable --now tailscaled
+REMOTE
+  done
+}
+
+overlay() {
+  local node
+  for node in "${ALL_NODES[@]}"; do
+    echo "=== $node ==="
+    ssh "$(target "$node")" \
+      "sudo tailscale up --reset --hostname '$node' --accept-dns=true --timeout=2s" \
+      2>&1 || true
+  done
+  echo "Open each printed login URL, then run: ./fleet.sh overlay-status"
+}
+
+overlay_status() {
+  local node status dns ip
+  mkdir -p "$STATE"
+  : >"$STATE/overlay.jsonl"
+  for node in "${ALL_NODES[@]}"; do
+    status=$(ssh "$(target "$node")" 'tailscale status --json')
+    dns=$(jq -er '.Self.DNSName | rtrimstr(".")' <<<"$status")
+    ip=$(jq -er '.Self.TailscaleIPs[0]' <<<"$status")
+    if [[ "$(jq -r '.BackendState' <<<"$status")" != Running ]]; then
+      echo "$node is not connected to Tailscale" >&2
+      exit 1
+    fi
+    jq -cn --arg node "$node" --arg dns "$dns" --arg ip "$ip" \
+      '{node:$node,dns:$dns,ip:$ip}' | tee -a "$STATE/overlay.jsonl"
+  done
+  jq -s '.' "$STATE/overlay.jsonl" >"$STATE/overlay.json"
+  rm "$STATE/overlay.jsonl"
+}
+
+upload() {
+  local artifact_dir=${1:-}
+  local commit component node remote_dir expected actual
+  cd "$REPO"
+  if [[ -n "$(git status --porcelain)" ]]; then
+    echo "refusing to upload from a dirty checkout" >&2
+    exit 1
+  fi
+  commit=$(git rev-parse HEAD)
+  artifact_dir=${artifact_dir:-"$STATE/artifacts/$commit"}
+  if [[ ! -f "$artifact_dir/inventory.json" ]]; then
+    echo "missing artifact inventory: $artifact_dir/inventory.json" >&2
+    exit 1
+  fi
+  if [[ "$(jq -r '.candidate_commit' "$artifact_dir/inventory.json")" != "$commit" ]]; then
+    echo "artifact does not match current commit $commit" >&2
+    exit 1
+  fi
+
+  for node in "${ALL_NODES[@]}"; do
+    echo "uploading runtime pair to $node"
+    remote_dir="/opt/cells-lab/releases/$commit"
+    ssh "$(target "$node")" "sudo install -d -o root -g root -m 755 '$remote_dir'"
+    for component in celld litestream; do
+      expected=$(jq -r ".$component.binary_sha256" "$artifact_dir/inventory.json")
+      actual=$(ssh "$(target "$node")" \
+        "sha256sum '$remote_dir/$component' 2>/dev/null | cut -d' ' -f1" || true)
+      if [[ "$actual" != "$expected" ]]; then
+        scp -q "$artifact_dir/$component" "$(target "$node"):/tmp/$component-$commit"
+        ssh "$(target "$node")" \
+          "sudo install -o root -g root -m 755 '/tmp/$component-$commit' '$remote_dir/$component' &&
+           rm -f '/tmp/$component-$commit'"
+      fi
+      actual=$(ssh "$(target "$node")" "sha256sum '$remote_dir/$component' | cut -d' ' -f1")
+      if [[ "$actual" != "$expected" ]]; then
+        echo "$node $component checksum mismatch" >&2
+        exit 1
+      fi
+    done
+    scp -q "$artifact_dir/inventory.json" "$(target "$node"):/tmp/cells-inventory-$commit.json"
+    ssh "$(target "$node")" \
+      "sudo install -o root -g root -m 644 '/tmp/cells-inventory-$commit.json' '$remote_dir/inventory.json' &&
+       rm -f '/tmp/cells-inventory-$commit.json' &&
+       sudo ln -sfn '$remote_dir/celld' /usr/local/bin/celld &&
+       sudo ln -sfn '$remote_dir/litestream' /usr/local/bin/litestream"
+  done
+
+  echo "uploading exact fixture source and esbuild to ${LOADED_NODES[0]}"
+  git archive --format=tar HEAD tests/p0/perf/density |
+    ssh "$(target "${LOADED_NODES[0]}")" \
+      "sudo install -d -o root -g root -m 755 '/opt/cells-lab/source/$commit' &&
+       sudo tar -xf - -C '/opt/cells-lab/source/$commit' &&
+       sudo npm install --global --prefix /opt/cells-lab 'esbuild@$LAB_ESBUILD_VERSION' >/dev/null"
+}
+
+install_egress_deny() {
+  local node=$1
+  ssh "$(target "$node")" 'bash -s' <<'REMOTE'
+set -euo pipefail
+marker="# cells-release-lab celld.dev deny"
+if ! grep -Fq "$marker" /etc/hosts; then
+  printf '%s\n' "$marker" '127.0.0.2 celld.dev' '::2 celld.dev' |
+    sudo tee -a /etc/hosts >/dev/null
+fi
+uid=$(id -u celld)
+sudo iptables -C OUTPUT -m owner --uid-owner "$uid" -d 127.0.0.2 \
+  -m comment --comment cells-release-lab-celld-dev -j REJECT 2>/dev/null ||
+  sudo iptables -A OUTPUT -m owner --uid-owner "$uid" -d 127.0.0.2 \
+    -m comment --comment cells-release-lab-celld-dev -j REJECT
+sudo ip6tables -C OUTPUT -m owner --uid-owner "$uid" -d ::2 \
+  -m comment --comment cells-release-lab-celld-dev -j REJECT 2>/dev/null ||
+  sudo ip6tables -A OUTPUT -m owner --uid-owner "$uid" -d ::2 \
+    -m comment --comment cells-release-lab-celld-dev -j REJECT
+REMOTE
+}
+
+configure() {
+  if [[ ! -f "$CREDENTIALS" ]]; then
+    echo "missing $CREDENTIALS; run ./mint-r2-credentials.sh" >&2
+    exit 1
+  fi
+  if [[ ! -f "$STATE/overlay.json" ]]; then
+    echo "missing overlay inventory; run ./fleet.sh overlay-status" >&2
+    exit 1
+  fi
+  local node dns pressure
+  for node in "${ALL_NODES[@]}"; do
+    dns=$(jq -er --arg node "$node" '.[] | select(.node == $node) | .dns' \
+      "$STATE/overlay.json")
+    echo "configuring $node ($dns)"
+    {
+      grep -E '^(AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AWS_REGION|AWS_EC2_METADATA_DISABLED)=' \
+        "$CREDENTIALS"
+      printf '%s\n' \
+        "CELLD_CLOUD=off" \
+        "CELLS_NODE=$node" \
+        "CELLS_WATCH=/var/lib/celld" \
+        "CELLS_TTL_MS=$LAB_TTL_MS" \
+        "CELLS_IDLE_EVICT_S=$LAB_IDLE_EVICT_S" \
+        "CELLS_WORKERS=$LAB_WORKERS" \
+        "RUST_LOG=info" \
+        "LITESTREAM_BIN=/usr/local/bin/litestream"
+      if [[ -n "${LAB_MAX_RESIDENT_CELLS:-}" ]]; then
+        printf 'CELLS_MAX_RESIDENT_CELLS=%s\n' "$LAB_MAX_RESIDENT_CELLS"
+      fi
+      if [[ -n "${LAB_RESIDENT_LOW_WATER:-}" ]]; then
+        printf 'CELLS_RESIDENT_LOW_WATER=%s\n' "$LAB_RESIDENT_LOW_WATER"
+      fi
+    } | ssh "$(target "$node")" \
+      'sudo install -o celld -g celld -m 600 /dev/stdin /etc/cells-release-lab.env'
+
+    pressure=
+    if [[ -n "${LAB_MAX_RESIDENT_CELLS:-}" ]]; then
+      pressure=" high=$LAB_MAX_RESIDENT_CELLS low=${LAB_RESIDENT_LOW_WATER:-auto}"
+    fi
+    ssh "$(target "$node")" "sudo tee /etc/systemd/system/celld.service >/dev/null" <<UNIT
+[Unit]
+Description=Cells standalone release lab
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+User=celld
+Group=celld
+EnvironmentFile=/etc/cells-release-lab.env
+ExecStart=/usr/local/bin/celld --bucket s3://$LAB_BUCKET --endpoint $LAB_ENDPOINT --region $LAB_R2_REGION --listen 0.0.0.0:$LAB_PORT --advertise $dns:$LAB_PORT
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=30
+LimitNOFILE=1048576
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/celld
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    install_egress_deny "$node"
+    ssh "$(target "$node")" \
+      "sudo systemctl daemon-reload; sudo systemctl disable celld >/dev/null 2>&1 || true; sudo systemctl stop celld >/dev/null 2>&1 || true"
+    echo "configured $node$pressure"
+  done
+}
+
+deploy() {
+  local node=${LOADED_NODES[0]}
+  local commit
+  commit=$(cd "$REPO" && git rev-parse HEAD)
+  run_as_celld "$node" \
+    env "PATH=/opt/cells-lab/bin:/usr/local/bin:/usr/bin:/bin" \
+    "CELLS_ESBUILD=/opt/cells-lab/bin/esbuild" \
+    /usr/local/bin/celld deploy \
+    "/opt/cells-lab/source/$commit/tests/p0/perf/density" \
+    --bucket "s3://$LAB_BUCKET" \
+    --endpoint "$LAB_ENDPOINT" \
+    --region "$LAB_R2_REGION"
+}
+
+start_nodes() {
+  local node
+  for node in "$@"; do
+    echo "starting $node"
+    ssh "$(target "$node")" 'sudo systemctl start celld'
+  done
+}
+
+stop_all() {
+  local node
+  for node in "${ALL_NODES[@]}"; do
+    echo "stopping $node"
+    ssh "$(target "$node")" 'sudo systemctl stop celld' || true
+  done
+}
+
+status() {
+  local node
+  for node in "${ALL_NODES[@]}"; do
+    echo "=== $node ==="
+    ssh "$(target "$node")" '
+      systemctl is-active celld 2>/dev/null || true
+      pid=$(systemctl show celld -p MainPID --value 2>/dev/null || true)
+      if [[ -n "$pid" && "$pid" != 0 && -r "/proc/$pid/status" ]]; then
+        grep -E "^(VmRSS|VmSize|Threads):" "/proc/$pid/status"
+        printf "fds: "; ls "/proc/$pid/fd" | wc -l
+      fi
+    '
+  done
+}
+
+diagnose() {
+  run_as_celld "${LOADED_NODES[0]}" \
+    /usr/local/bin/celld diagnose \
+    --bucket "s3://$LAB_BUCKET" \
+    --endpoint "$LAB_ENDPOINT" \
+    --region "$LAB_R2_REGION"
+}
+
+collect() {
+  local label=${1:-snapshot}
+  local stamp out node
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  out="$STATE/results/$stamp-$label"
+  mkdir -p "$out"
+  cp "$STATE/fleet-vms.json" "$out/exe-vms.json"
+  cp "$STATE/overlay.json" "$out/overlay.json"
+  cp "$STATE/preregister.json" "$out/preregister.json"
+  for node in "${ALL_NODES[@]}"; do
+    ssh "$(target "$node")" 'bash -s' >"$out/$node.json" <<'REMOTE'
+set -euo pipefail
+pid=$(systemctl show celld -p MainPID --value 2>/dev/null || true)
+active=$(systemctl is-active celld 2>/dev/null || true)
+rss_kb=0
+threads=0
+fds=0
+if [[ -n "$pid" && "$pid" != 0 && -r "/proc/$pid/status" ]]; then
+  rss_kb=$(awk '/^VmRSS:/{print $2}' "/proc/$pid/status")
+  threads=$(awk '/^Threads:/{print $2}' "/proc/$pid/status")
+  fds=$(find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
+fi
+jq -n \
+  --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --arg hostname "$(hostname)" \
+  --arg kernel "$(uname -srmo)" \
+  --arg active "$active" \
+  --argjson pid "${pid:-0}" \
+  --argjson rss_kb "$rss_kb" \
+  --argjson threads "$threads" \
+  --argjson fds "$fds" \
+  --arg load "$(cut -d' ' -f1-3 /proc/loadavg)" \
+  --arg memory "$(free -b | awk '/^Mem:/{print $2, $3, $7}')" \
+  --arg disk "$(df -B1 --output=size,used,avail /var/lib/celld | tail -1 | xargs)" \
+  --arg tailscale_ip "$(tailscale ip -4 2>/dev/null || true)" \
+  --arg tailscale_dns "$(tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // "" | rtrimstr(".")')" \
+  '{
+    captured_at:$captured_at,
+    hostname:$hostname,
+    kernel:$kernel,
+    service:$active,
+    pid:$pid,
+    celld:{rss_kb:$rss_kb,threads:$threads,fds:$fds},
+    host:{load:$load,memory_total_used_available_bytes:$memory,disk_total_used_available_bytes:$disk},
+    overlay:{ip:$tailscale_ip,dns:$tailscale_dns}
+  }'
+REMOTE
+    ssh "$(target "$node")" \
+      'sudo journalctl -u celld --no-pager -n 500' >"$out/$node-journal.txt" 2>&1 || true
+    ssh "$(target "$node")" \
+      'sudo iptables -nvL OUTPUT; sudo ip6tables -nvL OUTPUT' \
+      >"$out/$node-egress-deny.txt" 2>&1 || true
+  done
+  diagnose >"$out/diagnose.txt" 2>&1 || true
+  jq -n \
+    --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --arg candidate_commit "$(cd "$REPO" && git rev-parse HEAD)" \
+    --arg bucket "$LAB_BUCKET" \
+    --arg endpoint "$LAB_ENDPOINT" \
+    --arg label "$label" \
+    '{
+      schema:1,
+      captured_at:$captured_at,
+      label:$label,
+      candidate_commit:$candidate_commit,
+      storage:{bucket:$bucket,endpoint:$endpoint}
+    }' >"$out/manifest.json"
+  echo "$out"
+}
+
+destroy() {
+  if [[ "${1:-}" != --confirm || "${2:-}" != "$LAB_PREFIX" ]]; then
+    echo "refusing: pass --confirm $LAB_PREFIX" >&2
+    exit 2
+  fi
+  refresh_inventory
+  local node record
+  for node in "${ALL_NODES[@]}"; do
+    record=$(vm_record "$node")
+    if [[ -z "$record" ]]; then
+      continue
+    fi
+    if ! jq -e --arg tag "$TAG" '(.tags // []) | index($tag) != null' <<<"$record" >/dev/null; then
+      echo "refusing to delete untagged VM: $node" >&2
+      exit 1
+    fi
+  done
+  ssh exe.dev rm "${ALL_NODES[@]}"
+  echo "deleted tagged fleet ${ALL_NODES[*]}"
+}
+
+command=${1:-}
+shift || true
+case "$command" in
+  init)
+    init
+    ;;
+  "")
+    usage
+    exit 2
+    ;;
+  *)
+    need_config
+    case "$command" in
+      provision) provision "$@" ;;
+      setup) setup_nodes "$@" ;;
+      overlay) overlay "$@" ;;
+      overlay-status) overlay_status "$@" ;;
+      upload) upload "$@" ;;
+      configure) configure "$@" ;;
+      deploy) deploy "$@" ;;
+      start-loaded) start_nodes "${LOADED_NODES[@]}" ;;
+      start-spare) start_nodes "$SPARE_NODE" ;;
+      start-all) start_nodes "${ALL_NODES[@]}" ;;
+      stop-all) stop_all ;;
+      status) status ;;
+      diagnose) diagnose ;;
+      collect) collect "$@" ;;
+      destroy) destroy "$@" ;;
+      *)
+        usage
+        exit 2
+        ;;
+    esac
+    ;;
+esac

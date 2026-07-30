@@ -256,6 +256,26 @@ exe.dev:
 - the exact candidate binary and Litestream SHAs recorded in an inventory; and
 - a minimal existing counter/density fixture, not a new application project.
 
+Harness completed 2026-07-29. `tests/release-lab` now creates four loaded
+exe.dev nodes plus a stopped spare, authenticates them through Tailscale,
+downloads the exact x86-64 Linux runtime pair from a successful private release
+gate, verifies both binaries on every node, derives seven-day bucket-only R2
+credentials without copying the parent token, and runs each node as an
+unprivileged systemd service. The existing density fixture gained controlled
+retained heap and idempotent fixed-cadence SQLite writes; its driver seeds
+ownership evenly, then rotates ingress independently and reports latency and
+error boundaries. A collector preserves per-node process resources,
+diagnostics, journals, overlay identity, and owner-scoped celld.dev deny
+counters without copying credentials.
+
+The dedicated bucket `cells-release-lab-20260729` exists. The engineering
+cluster uses five 1 GB guests because the current exe.dev plan's 8 GB memory
+and two vCPUs are pooled across all VMs. That is a valid small-machine
+correctness and density run, not evidence for the website's fixed-price 8 GB
+compute denominator. The checklist remains open until the machines are
+actually filled, the first repeatable boundary is recorded, and the spare
+absorbs pressure-released cells.
+
 `ssh exe.dev new` makes this cluster cheap to recreate, so provisioning and
 teardown should be scripted and the machines treated as disposable. Do not
 expose the currently unauthenticated peer endpoints while building toward this
