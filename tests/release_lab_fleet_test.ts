@@ -688,6 +688,7 @@ Deno.test("release lab operations target only incrementally provisioned nodes", 
   );
   const sshLog = `${state}/ssh.log`;
   const sshReadyAttempts = `${state}/ssh-ready-attempts`;
+  const setupScript = `${state}/setup-script.sh`;
 
   try {
     await Deno.writeTextFile(
@@ -731,6 +732,9 @@ case "$*" in
     ;;
 esac
 printf '%s\\n' "$*" >> ${JSON.stringify(sshLog)}
+case "$*" in
+  *"bash -s") cat > ${JSON.stringify(setupScript)} ;;
+esac
 `,
     );
     await Deno.chmod(`${state}/ssh`, 0o700);
@@ -757,6 +761,12 @@ printf '%s\\n' "$*" >> ${JSON.stringify(sshLog)}
     assert.match(targets[0], /root@192\.0\.2\.1/);
     assert.doesNotMatch(targets[0], /incremental-n2/);
     assert.equal(await Deno.readTextFile(sshReadyAttempts), "2\n");
+    const setup = await Deno.readTextFile(setupScript);
+    assert.equal(
+      setup.match(/DPkg::Lock::Timeout=300/g)?.length,
+      2,
+      "setup must wait for both apt locks instead of failing during unattended upgrades",
+    );
   } finally {
     await Deno.remove(state, { recursive: true });
   }

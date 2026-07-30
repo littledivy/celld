@@ -1556,12 +1556,13 @@ setup_nodes() {
     ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       "bash -s" <<'REMOTE'
 set -euo pipefail
-sudo apt-get update -qq
+sudo apt-get -o DPkg::Lock::Timeout=300 update -qq
 packages=(ca-certificates curl dnsutils iptables jq procps sysstat zstd)
 if ! command -v docker >/dev/null 2>&1; then
   packages+=(docker.io)
 fi
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${packages[@]}"
+sudo DEBIAN_FRONTEND=noninteractive \
+  apt-get -o DPkg::Lock::Timeout=300 install -y -qq "${packages[@]}"
 if ! id celld >/dev/null 2>&1; then
   sudo useradd --system --home-dir /var/lib/celld --create-home \
     --shell /usr/sbin/nologin celld

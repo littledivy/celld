@@ -6633,3 +6633,30 @@
   private tier is path-filtered to engine/tests changes. All 42 legacy
   issues on the public repo were deleted. Full validation on both
   configurations; conformance corpus updated for protocol 2.
+- 2026-07-30 (Four dedicated nodes carried 4,000 resident cells) The same
+  `c44b5b0` image and workload shape scaled to four `vc2-4c-8gb` Vultr nodes
+  without increasing per-node density. Eight driver shards attached 8,000
+  clients, made 9,504 opens/reconnects, transported 148,082 client message
+  IDs, and verified 148,122 durable messages across all 4,000 ledgers. There
+  were zero workload errors, process failures, restarts, or OOMs. Connection
+  p50/p95/p99/max was 533/1,492/4,072/5,959 ms; event lateness p99/max was
+  4/36 ms. Checksum `6d366522aa9f9fe5`; bound snapshot
+  `20260730T211818Z-four-node-4000-green`.
+
+  The snapshot also made the resident cost concrete. Each node held
+  998–1,001 active SQLite databases, 4.88–5.07 GiB celld RSS, 398–441 MiB
+  Litestream RSS, about 1,075 celld threads, and 1.6–1.9 GiB available host
+  memory. A post-run sample series remained at 92–196% Docker CPU, i.e.
+  roughly 23–49% of four cores, after clients disconnected. The likely
+  components are one runtime thread per resident cell and Litestream's
+  one-second replica health/sync loop across 1,000 databases. This is not the
+  current capacity boundary, but it is a measured idle-density cost. Do not
+  casually lengthen the sync interval: hibernation's final-drain wait and the
+  RPO envelope currently depend on the one-second policy.
+- 2026-07-30 (Package-manager contention became a lab harness retry)
+  Six-node setup encountered Ubuntu `unattended-upgr` holding
+  `/var/lib/dpkg/lock-frontend` on an existing VM. Both setup apt invocations
+  now use apt's bounded 300-second lock timeout instead of failing the paid
+  staircase. The incremental-node harness captures the exact remote setup
+  script and requires both lock waits, so this operational failure does not
+  recur as manual babysitting.

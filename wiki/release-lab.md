@@ -446,3 +446,16 @@ These are lab observations, not yet the website cost denominator.
   `bbbbc1739613c70d`, `676f9db2e810aa99`; bound snapshots:
   `20260730T204703Z-worker64-checkpoint-policy-green`,
   `20260730T205509Z-worker64-checkpoint-policy-repeat-green`.
+- The same candidate then passed at four nodes and 4,000 rooms, preserving the
+  1,000-room-per-node density. It attached 8,000 clients, completed 9,504
+  opens/reconnects, and verified 148,122 durable messages across every ledger
+  with no workload or process failure. Connection p50/p95/p99/max was
+  533/1,492/4,072/5,959 ms and event lateness p99/max was 4/36 ms. Checksum
+  `6d366522aa9f9fe5`; snapshot
+  `20260730T211818Z-four-node-4000-green`.
+- At that boundary each node retained 998–1,001 cells, 4.88–5.07 GiB celld
+  RSS, 398–441 MiB Litestream RSS, about 1,075 celld threads, and 1.6–1.9 GiB
+  available host memory. Post-run container CPU remained 92–196% of one core
+  (23–49% of the four-core guest) after clients disconnected. Record this as
+  an idle-density cost, not a failed gate; changing the one-second replication
+  cadence requires a separate RPO and hibernation-drain experiment.
