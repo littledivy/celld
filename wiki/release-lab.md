@@ -302,3 +302,14 @@ These are lab observations, not yet the website cost denominator.
   `972842810b104840`; bound snapshot:
   `20260730T094428Z-controller-sharded-green`. This validates the driver and
   evidence path, not the shared fleet's density.
+- The complete known-green boundary then passed through the same controller:
+  four synchronized shards drove 500 fresh rooms, 1,000 clients, churn,
+  reconnects, duplicates, idle cohorts, paused readers, and alarms for two
+  minutes across all five standalone nodes. It opened/reopened 1,193 sockets,
+  transported 11,936 client IDs, durably verified 11,941 messages across all
+  500 ledgers, and reported zero error. Global attach p50/p95/p99/max was
+  312/609/3,867/5,735 ms; maximum shard-start skew was 5 ms and maximum event
+  lateness 11 ms. The trace checksum is `070e4216ce0ed021`; bound snapshot:
+  `20260730T100715Z-controller-500x2-sharded-green`. This closes the
+  four-loaded-plus-spare and realistic-driver rehearsal checkboxes. It does
+  not replace the dedicated 10,000-room denominator.

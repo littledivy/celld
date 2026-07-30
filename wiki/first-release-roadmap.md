@@ -23,7 +23,7 @@ operability, and the cost model published on the website.
 - [x] Authenticate and version all peer traffic.
 - [x] Bound stale routing and complete cross-node WebSockets.
 - [x] Add fleet-wide diagnostics, load publication, and pressure shedding.
-- [ ] Fill four exe.dev nodes and a spare against a dedicated R2 bucket.
+- [x] Fill four exe.dev nodes and a spare against a dedicated R2 bucket.
 - [x] Build the durable chatroom and seeded WebSocket client swarm.
 - [x] Add a cached multi-architecture GHCR build and digest-pinned fleet pull.
 - [ ] Run and publish the 10,000-room cost, capacity, and failure report.

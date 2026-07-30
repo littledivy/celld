@@ -6014,3 +6014,18 @@
   staged tree then passed 58 tests (1 ignored), strict release Clippy, the
   complete amd64 image, executable version checks for celld 0.0.1, Litestream
   v0.5.15, and esbuild 0.28.1, and OCI revision/version label checks.
+- 2026-07-30 (The sharded driver repeated the full 500-room boundary green)
+  Four synchronized local shards drove 500 uniquely prefixed chatrooms, 1,000
+  clients, 125 messages/second, churn, clean and abrupt reconnects, duplicate
+  IDs, idle rooms, paused readers, and alarms for two minutes through all five
+  standalone ingress nodes. All four processes passed; start skew maxed at
+  5 ms and open-loop event lateness at 11 ms. The run opened/reopened 1,193
+  sockets, transported 11,936 unique client IDs, and independently verified
+  11,941 durable messages across every ledger with no driver, socket, runtime,
+  sequencing, checksum, or verification error. Global attach p50/p95/p99/max
+  was 312/609/3,867/5,735 ms. The checksum is `070e4216ce0ed021`; snapshot
+  `20260730T100715Z-controller-500x2-sharded-green` binds the exact trace,
+  joined results, runtime policy, installed hashes, process/resource state,
+  diagnostics, and scoped journals. The shared services were stopped after
+  collection. This checks off the four-loaded-plus-spare rehearsal, not the
+  dedicated 10,000-room proof.
