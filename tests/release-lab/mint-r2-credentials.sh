@@ -16,7 +16,7 @@ if [[ ! -f "$CONFIG" ]]; then
 fi
 if [[ ! -f "$PARENT" ]]; then
   echo "missing $PARENT" >&2
-  echo "it must contain R2_PARENT_API_TOKEN and R2_PARENT_ACCESS_KEY_ID" >&2
+  echo "it must contain R2_PARENT_ACCESS_KEY_ID and either its S3 secret or API token" >&2
   exit 1
 fi
 
@@ -28,8 +28,12 @@ source "$PARENT"
 : "${LAB_BUCKET:?LAB_BUCKET is required}"
 : "${LAB_R2_ACCOUNT_ID:?LAB_R2_ACCOUNT_ID is required}"
 : "${LAB_R2_REGION:=auto}"
-: "${R2_PARENT_API_TOKEN:?R2_PARENT_API_TOKEN is required}"
 : "${R2_PARENT_ACCESS_KEY_ID:?R2_PARENT_ACCESS_KEY_ID is required}"
+if [[ -z "${R2_PARENT_SECRET_ACCESS_KEY:-}" &&
+  -z "${R2_PARENT_API_TOKEN:-}" ]]; then
+  echo "R2_PARENT_SECRET_ACCESS_KEY or R2_PARENT_API_TOKEN is required" >&2
+  exit 1
+fi
 
 if ! [[ "$TTL_SECONDS" =~ ^[0-9]+$ ]] ||
   ((TTL_SECONDS < 900 || TTL_SECONDS > 604800)); then
@@ -56,18 +60,26 @@ body=$(jq -cn \
   }')
 
 status=000
-status=$(curl -sS \
-  -o "$response" \
-  -w '%{http_code}' \
-  -X POST \
-  "https://api.cloudflare.com/client/v4/accounts/$LAB_R2_ACCOUNT_ID/r2/temp-access-credentials" \
-  -H "Authorization: Bearer $R2_PARENT_API_TOKEN" \
-  -H "Content-Type: application/json" \
-  --data "$body") || status=000
+if [[ -n "${R2_PARENT_API_TOKEN:-}" ]]; then
+  status=$(curl -sS \
+    -o "$response" \
+    -w '%{http_code}' \
+    -X POST \
+    "https://api.cloudflare.com/client/v4/accounts/$LAB_R2_ACCOUNT_ID/r2/temp-access-credentials" \
+    -H "Authorization: Bearer $R2_PARENT_API_TOKEN" \
+    -H "Content-Type: application/json" \
+    --data "$body") || status=000
+fi
 
 if [[ "$status" != 200 ]] || ! jq -e '.success == true' "$response" >/dev/null; then
-  echo "Temporary Credentials API returned HTTP $status; using local signing" >&2
-  export LAB_BUCKET LAB_R2_ACCOUNT_ID R2_PARENT_API_TOKEN R2_PARENT_ACCESS_KEY_ID
+  if [[ -n "${R2_PARENT_API_TOKEN:-}" ]]; then
+    echo "Temporary Credentials API returned HTTP $status; using local signing" >&2
+  else
+    echo "parent API token not provided; using local signing" >&2
+  fi
+  export LAB_BUCKET LAB_R2_ACCOUNT_ID R2_PARENT_ACCESS_KEY_ID
+  export R2_PARENT_API_TOKEN="${R2_PARENT_API_TOKEN:-}"
+  export R2_PARENT_SECRET_ACCESS_KEY="${R2_PARENT_SECRET_ACCESS_KEY:-}"
   export LAB_R2_TTL_SECONDS="$TTL_SECONDS"
   deno run --allow-env "$ROOT/r2-local-credentials.ts" >"$response"
   jq -e '.success == true' "$response" >/dev/null

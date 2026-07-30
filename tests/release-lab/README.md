@@ -13,7 +13,7 @@ exposed the substrate boundary.
 
 ## Fixed resources
 
-- R2 bucket: `cells-release-lab-20260729`
+- R2 bucket: one fresh bucket per paid proof (current run: `celld-v0-0-1-release-proof-20260730`)
 - default loaded VMs: `<prefix>-n1` through `<prefix>-n4`
 - default spare VM: `<prefix>-n5`
 - VM tag: `cells-release-lab`
@@ -33,12 +33,12 @@ Peer HTTP has a fleet HMAC but no built-in TLS. Each node advertises its Tailsca
 application data travels over the encrypted overlay. The public exe.dev hostname is never
 advertised.
 
-The operator machine holds a 30-day R2 user token restricted to object read/write on the lab bucket.
-`mint-r2-credentials.sh` derives seven-day temporary S3 credentials restricted to the same bucket.
-It tries Cloudflare's Temporary Credentials API first and falls back to Cloudflare's documented
-local JWT-signing flow if the API does not authorize a bucket-scoped token. The parent S3 secret is
-derived in memory and never stored. Only the temporary credentials are copied to the VMs. See
-Cloudflare's
+The operator machine holds parent R2 S3 credentials restricted to object read/write on the lab
+bucket in an ignored, mode-600 file. `mint-r2-credentials.sh` derives seven-day temporary S3
+credentials restricted to the same bucket. It tries Cloudflare's Temporary Credentials API when a
+raw API token is available and otherwise uses Cloudflare's documented local JWT-signing flow. The
+parent credential never leaves the operator machine; only the temporary credentials are copied to
+the VMs. See Cloudflare's
 [temporary credential documentation](https://developers.cloudflare.com/r2/api/s3/temporary-credentials/).
 
 Every `celld` service runs as an unprivileged `celld` user. On each VM, `celld.dev` resolves to a
@@ -65,13 +65,13 @@ $EDITOR .state/config.env
 $EDITOR .state/preregister.json
 ```
 
-Create a Cloudflare R2 user token named for the run with:
+Create a Cloudflare R2 token named for the run with:
 
 - Object Read & Write;
-- the `cells-release-lab-20260729` bucket only; and
+- the configured fresh release-lab bucket only; and
 - a bounded parent TTL.
 
-Store the two values needed to derive temporary credentials:
+Store the parent S3 credentials needed to derive temporary credentials:
 
 ```sh
 install -m 600 /dev/null .state/r2-parent.env
@@ -81,12 +81,14 @@ $EDITOR .state/r2-parent.env
 The file format is:
 
 ```sh
-R2_PARENT_API_TOKEN='the token value'
 R2_PARENT_ACCESS_KEY_ID='the access key ID'
+R2_PARENT_SECRET_ACCESS_KEY='the secret access key'
 ```
 
-Do not put the parent secret-access key in this file. Cloudflare defines it as the SHA-256 digest of
-the API token, so both supported minting paths can derive it in memory. Then mint the VM credential:
+The ignored, mode-600 parent file stays on the operator machine and is never copied to a VM. If the
+dashboard gives you the raw API-token value instead of the S3 secret, use
+`R2_PARENT_API_TOKEN='the token value'`; the lab derives the corresponding secret in memory. Then
+mint the VM credential:
 
 ```sh
 ./mint-r2-credentials.sh

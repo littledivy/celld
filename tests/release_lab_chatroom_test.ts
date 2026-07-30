@@ -286,6 +286,29 @@ Deno.test("release lab derives a scoped expiring R2 session without storing the 
     credentials.secretAccessKey,
     "875c6c99dad521e35b1d9dca8c6ad5126570922cc60369c513e4bfccc676bbcb",
   );
+
+  assert.deepEqual(
+    await createLocalCredentials({
+      accountId: "a".repeat(32),
+      bucket: "release-bucket",
+      accessKeyId: "b".repeat(32),
+      parentSecretAccessKey: "3f98e3ad578064e710ba3876cb369f9c9c29331875673bebb80efe369c17adbd",
+      ttlSeconds: 900,
+      nowSeconds: 1_800_000_000,
+    }),
+    credentials,
+  );
+
+  await assert.rejects(
+    () =>
+      createLocalCredentials({
+        accountId: "a".repeat(32),
+        bucket: "release-bucket",
+        accessKeyId: "b".repeat(32),
+        ttlSeconds: 900,
+      }),
+    /R2_PARENT_SECRET_ACCESS_KEY or R2_PARENT_API_TOKEN is required/,
+  );
 });
 
 function decodeBase64Url(value: string) {

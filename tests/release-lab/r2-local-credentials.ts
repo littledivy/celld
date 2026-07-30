@@ -1,12 +1,13 @@
 // Cloudflare documents this local signing flow as an alternative to its
-// Temporary Credentials API. Keep the parent token in the process environment;
-// only the derived, expiring credential is written by the caller.
+// Temporary Credentials API. Keep the parent credential in the process
+// environment; only the derived, expiring credential is written by the caller.
 if (import.meta.main) {
   const result = await createLocalCredentials({
     accountId: requiredEnv("LAB_R2_ACCOUNT_ID"),
     bucket: requiredEnv("LAB_BUCKET"),
     accessKeyId: requiredEnv("R2_PARENT_ACCESS_KEY_ID"),
-    apiToken: requiredEnv("R2_PARENT_API_TOKEN"),
+    apiToken: optionalEnv("R2_PARENT_API_TOKEN"),
+    parentSecretAccessKey: optionalEnv("R2_PARENT_SECRET_ACCESS_KEY"),
     ttlSeconds: Number(requiredEnv("LAB_R2_TTL_SECONDS")),
   });
   console.log(JSON.stringify({
@@ -21,7 +22,8 @@ export async function createLocalCredentials(options: {
   accountId: string;
   bucket: string;
   accessKeyId: string;
-  apiToken: string;
+  apiToken?: string;
+  parentSecretAccessKey?: string;
   ttlSeconds: number;
   nowSeconds?: number;
 }) {
@@ -32,8 +34,14 @@ export async function createLocalCredentials(options: {
   ) {
     throw new Error("ttlSeconds must be between 900 and 604800");
   }
+  const parentSecret = options.parentSecretAccessKey ??
+    (options.apiToken === undefined ? undefined : await sha256Hex(options.apiToken));
+  if (parentSecret === undefined || parentSecret.length === 0) {
+    throw new Error(
+      "R2_PARENT_SECRET_ACCESS_KEY or R2_PARENT_API_TOKEN is required",
+    );
+  }
   const endpointHost = `${options.accountId}.r2.cloudflarestorage.com`;
-  const parentSecret = await sha256Hex(options.apiToken);
   const issuedAt = options.nowSeconds ?? Math.floor(Date.now() / 1000);
   const header = base64Url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
   const claims = base64Url(JSON.stringify({
@@ -59,6 +67,11 @@ function requiredEnv(name: string) {
   const value = Deno.env.get(name);
   if (value === undefined || value.length === 0) throw new Error(`${name} is required`);
   return value;
+}
+
+function optionalEnv(name: string) {
+  const value = Deno.env.get(name);
+  return value === undefined || value.length === 0 ? undefined : value;
 }
 
 async function sha256Hex(value: string) {
