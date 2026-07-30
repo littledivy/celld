@@ -18,10 +18,12 @@ exposed the substrate boundary.
 - candidate: exact successful `release-edge.yml` artifact for the checked-out commit
 - Litestream: version and commit from `cells/litestream-release.env`
 
-The default exe.dev Individual Small plan has 2 vCPU and 8 GB RAM shared across all VMs. This
-harness therefore uses five 1 GB guests. It establishes real multi-process correctness and a
-small-machine density boundary, but it cannot validate the website's 8 GB fixed-price compute claim.
-That claim needs a later run on dedicated Vultr, DigitalOcean, or equivalent instances.
+The default exe.dev Individual Small plan has 2 vCPU and 8 GB RAM shared across all VMs, and exe.dev
+enforces a 2 GB minimum allocation per VM. This harness therefore allocates five 2 GB guests, keeps
+the spare stopped during the boundary run, and treats the first limit as an account-wide aggregate
+boundary. It establishes real multi-process correctness and density, but it cannot validate an
+independent per-node denominator or the website's 8 GB fixed-price compute claim. Those need a later
+run on dedicated Vultr, DigitalOcean, or equivalent instances.
 
 ## Security boundary
 

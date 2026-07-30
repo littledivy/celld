@@ -5658,7 +5658,19 @@
   four nodes, then rotates ingress independently; the collector records
   resource, routing, overlay, journal, and deny-rule evidence without secrets.
   Recorded the exe.dev limitation before measuring: the current plan pools two
-  vCPUs and 8 GB across every VM, so five 1 GB guests prove the small-machine
-  substrate but cannot validate an 8 GB fixed-price website denominator. The
-  roadmap gate remains unchecked until the live boundary and spare absorption
-  are measured.
+  vCPUs and 8 GB across every VM, while exe.dev enforces a 2 GB minimum
+  allocation. Five 2 GB guests with the spare stopped during the boundary run
+  prove the aggregate substrate but cannot validate an independent node or
+  fixed-price 8 GB website denominator. The roadmap gate remains unchecked
+  until the live boundary and spare absorption are measured.
+- 2026-07-29 (Release-lab VMs provisioned) Created the five explicitly named,
+  `cells-release-lab`-tagged exe.dev guests after making the harness reflect
+  provider reality: `ssh exe.dev new` requires `--option=value`, the minimum is
+  2 GB memory and 10 GB disk, and the provider-maintained exeuntu image must be
+  selected by omitting `--image` rather than naming its internal registry
+  reference. The three rejected create attempts made no VM. Fresh direct SSH
+  now accepts a new key only for the exact target names. Installed base
+  diagnostics and started Tailscale on all five; only n1 needs Node/npm for
+  esbuild in future recreations. celld remains stopped and no storage
+  credential or peer listener is present while the bounded R2 token and five
+  tailnet device approvals wait for explicit authorization.

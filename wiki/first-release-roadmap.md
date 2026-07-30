@@ -268,13 +268,22 @@ error boundaries. A collector preserves per-node process resources,
 diagnostics, journals, overlay identity, and owner-scoped celld.dev deny
 counters without copying credentials.
 
-The dedicated bucket `cells-release-lab-20260729` exists. The engineering
-cluster uses five 1 GB guests because the current exe.dev plan's 8 GB memory
-and two vCPUs are pooled across all VMs. That is a valid small-machine
-correctness and density run, not evidence for the website's fixed-price 8 GB
-compute denominator. The checklist remains open until the machines are
-actually filled, the first repeatable boundary is recorded, and the spare
-absorbs pressure-released cells.
+The dedicated bucket `cells-release-lab-20260729` exists. exe.dev enforces a
+2 GB minimum VM allocation, so the engineering cluster uses five 2 GB guests
+while the current plan still pools only 8 GB and two vCPUs across all VMs. The
+spare remains stopped during the boundary run. This is a valid aggregate
+correctness and density run, not evidence for an independent node boundary or
+the website's fixed-price 8 GB compute denominator. The checklist remains open
+until the machines are actually filled, the first repeatable boundary is
+recorded, and the spare absorbs pressure-released cells.
+
+The five tagged VMs were provisioned on 2026-07-29 and their base packages and
+stopped Tailscale agents were installed. The provider rejected 1 GB memory,
+8 GB disk, an explicit spelling of its internal default image, and split
+option/value SSH arguments before accepting the recorded 2 GB/10 GB/default
+image shape. No rejected request created a VM. These constraints are now
+encoded in the harness rather than left as operator lore. Runtime installation
+and the burn-in wait on the scoped R2 token and overlay device approvals.
 
 `ssh exe.dev new` makes this cluster cheap to recreate, so provisioning and
 teardown should be scripted and the machines treated as disposable. Do not

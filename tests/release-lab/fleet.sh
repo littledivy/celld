@@ -8,6 +8,7 @@ STATE=${LAB_STATE_DIR:-"$ROOT/.state"}
 CONFIG=${LAB_CONFIG:-"$STATE/config.env"}
 CREDENTIALS=${LAB_R2_CREDENTIAL_ENV:-"$STATE/r2-credentials.env"}
 TAG=cells-release-lab
+SSH_OPTS=(-o StrictHostKeyChecking=accept-new)
 
 usage() {
   cat <<'EOF'
@@ -87,7 +88,7 @@ vm_record() {
 run_as_celld() {
   local node=$1
   shift
-  ssh "$(target "$node")" \
+  ssh "${SSH_OPTS[@]}" "$(target "$node")" \
     "sudo -u celld bash -lc 'set -a; source /etc/cells-release-lab.env; set +a; exec \"\$@\"' bash" \
     "$@"
 }
@@ -110,6 +111,7 @@ init() {
 provision() {
   refresh_inventory
   local node record
+  local -a create_args
   for node in "${ALL_NODES[@]}"; do
     record=$(vm_record "$node")
     if [[ -n "$record" ]]; then
@@ -121,16 +123,20 @@ provision() {
       continue
     fi
     echo "creating $node"
-    ssh exe.dev new \
-      --name "$node" \
-      --cpu "$LAB_VM_CPU" \
-      --memory "$LAB_VM_MEMORY" \
-      --disk "$LAB_VM_DISK" \
-      --image "$LAB_VM_IMAGE" \
-      --tag "$TAG" \
-      --comment "Disposable standalone Cells v0.0.1 release-lab node" \
-      --no-email \
+    create_args=(
+      "--name=$node"
+      "--cpu=$LAB_VM_CPU"
+      "--memory=$LAB_VM_MEMORY"
+      "--disk=$LAB_VM_DISK"
+      "--tag=$TAG"
+      "--comment=standalone-cells-v0.0.1-release-lab-node"
+      --no-email
       --json
+    )
+    if [[ "$LAB_VM_IMAGE" != default ]]; then
+      create_args+=("--image=$LAB_VM_IMAGE")
+    fi
+    ssh exe.dev new "${create_args[@]}"
   done
   refresh_inventory
   if [[ "$(jq 'length' "$STATE/fleet-vms.json")" -ne 5 ]]; then
@@ -141,14 +147,22 @@ provision() {
 }
 
 setup_nodes() {
-  local node
+  local node build_tools
   for node in "${ALL_NODES[@]}"; do
     echo "setting up $node"
-    ssh "$(target "$node")" 'bash -s' <<'REMOTE'
+    build_tools=0
+    if [[ "$node" == "${LOADED_NODES[0]}" ]]; then
+      build_tools=1
+    fi
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+      "INSTALL_BUILD_TOOLS=$build_tools bash -s" <<'REMOTE'
 set -euo pipefail
 sudo apt-get update -qq
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-  ca-certificates curl dnsutils iptables jq nodejs npm procps sysstat
+packages=(ca-certificates curl dnsutils iptables jq procps sysstat)
+if [[ "$INSTALL_BUILD_TOOLS" == 1 ]]; then
+  packages+=(nodejs npm)
+fi
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${packages[@]}"
 if ! id celld >/dev/null 2>&1; then
   sudo useradd --system --home-dir /var/lib/celld --create-home \
     --shell /usr/sbin/nologin celld
@@ -164,7 +178,7 @@ overlay() {
   local node
   for node in "${ALL_NODES[@]}"; do
     echo "=== $node ==="
-    ssh "$(target "$node")" \
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       "sudo tailscale up --reset --hostname '$node' --accept-dns=true --timeout=2s" \
       2>&1 || true
   done
@@ -176,7 +190,7 @@ overlay_status() {
   mkdir -p "$STATE"
   : >"$STATE/overlay.jsonl"
   for node in "${ALL_NODES[@]}"; do
-    status=$(ssh "$(target "$node")" 'tailscale status --json')
+    status=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" 'tailscale status --json')
     dns=$(jq -er '.Self.DNSName | rtrimstr(".")' <<<"$status")
     ip=$(jq -er '.Self.TailscaleIPs[0]' <<<"$status")
     if [[ "$(jq -r '.BackendState' <<<"$status")" != Running ]]; then
@@ -212,25 +226,29 @@ upload() {
   for node in "${ALL_NODES[@]}"; do
     echo "uploading runtime pair to $node"
     remote_dir="/opt/cells-lab/releases/$commit"
-    ssh "$(target "$node")" "sudo install -d -o root -g root -m 755 '$remote_dir'"
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+      "sudo install -d -o root -g root -m 755 '$remote_dir'"
     for component in celld litestream; do
       expected=$(jq -r ".$component.binary_sha256" "$artifact_dir/inventory.json")
-      actual=$(ssh "$(target "$node")" \
+      actual=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" \
         "sha256sum '$remote_dir/$component' 2>/dev/null | cut -d' ' -f1" || true)
       if [[ "$actual" != "$expected" ]]; then
-        scp -q "$artifact_dir/$component" "$(target "$node"):/tmp/$component-$commit"
-        ssh "$(target "$node")" \
+        scp "${SSH_OPTS[@]}" -q "$artifact_dir/$component" \
+          "$(target "$node"):/tmp/$component-$commit"
+        ssh "${SSH_OPTS[@]}" "$(target "$node")" \
           "sudo install -o root -g root -m 755 '/tmp/$component-$commit' '$remote_dir/$component' &&
            rm -f '/tmp/$component-$commit'"
       fi
-      actual=$(ssh "$(target "$node")" "sha256sum '$remote_dir/$component' | cut -d' ' -f1")
+      actual=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+        "sha256sum '$remote_dir/$component' | cut -d' ' -f1")
       if [[ "$actual" != "$expected" ]]; then
         echo "$node $component checksum mismatch" >&2
         exit 1
       fi
     done
-    scp -q "$artifact_dir/inventory.json" "$(target "$node"):/tmp/cells-inventory-$commit.json"
-    ssh "$(target "$node")" \
+    scp "${SSH_OPTS[@]}" -q "$artifact_dir/inventory.json" \
+      "$(target "$node"):/tmp/cells-inventory-$commit.json"
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       "sudo install -o root -g root -m 644 '/tmp/cells-inventory-$commit.json' '$remote_dir/inventory.json' &&
        rm -f '/tmp/cells-inventory-$commit.json' &&
        sudo ln -sfn '$remote_dir/celld' /usr/local/bin/celld &&
@@ -239,7 +257,7 @@ upload() {
 
   echo "uploading exact fixture source and esbuild to ${LOADED_NODES[0]}"
   git archive --format=tar HEAD tests/p0/perf/density |
-    ssh "$(target "${LOADED_NODES[0]}")" \
+    ssh "${SSH_OPTS[@]}" "$(target "${LOADED_NODES[0]}")" \
       "sudo install -d -o root -g root -m 755 '/opt/cells-lab/source/$commit' &&
        sudo tar -xf - -C '/opt/cells-lab/source/$commit' &&
        sudo npm install --global --prefix /opt/cells-lab 'esbuild@$LAB_ESBUILD_VERSION' >/dev/null"
@@ -247,7 +265,7 @@ upload() {
 
 install_egress_deny() {
   local node=$1
-  ssh "$(target "$node")" 'bash -s' <<'REMOTE'
+  ssh "${SSH_OPTS[@]}" "$(target "$node")" 'bash -s' <<'REMOTE'
 set -euo pipefail
 marker="# cells-release-lab celld.dev deny"
 if ! grep -Fq "$marker" /etc/hosts; then
@@ -298,14 +316,15 @@ configure() {
       if [[ -n "${LAB_RESIDENT_LOW_WATER:-}" ]]; then
         printf 'CELLS_RESIDENT_LOW_WATER=%s\n' "$LAB_RESIDENT_LOW_WATER"
       fi
-    } | ssh "$(target "$node")" \
+    } | ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       'sudo install -o celld -g celld -m 600 /dev/stdin /etc/cells-release-lab.env'
 
     pressure=
     if [[ -n "${LAB_MAX_RESIDENT_CELLS:-}" ]]; then
       pressure=" high=$LAB_MAX_RESIDENT_CELLS low=${LAB_RESIDENT_LOW_WATER:-auto}"
     fi
-    ssh "$(target "$node")" "sudo tee /etc/systemd/system/celld.service >/dev/null" <<UNIT
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+      "sudo tee /etc/systemd/system/celld.service >/dev/null" <<UNIT
 [Unit]
 Description=Cells standalone release lab
 After=network-online.target tailscaled.service
@@ -331,7 +350,7 @@ ReadWritePaths=/var/lib/celld
 WantedBy=multi-user.target
 UNIT
     install_egress_deny "$node"
-    ssh "$(target "$node")" \
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       "sudo systemctl daemon-reload; sudo systemctl disable celld >/dev/null 2>&1 || true; sudo systemctl stop celld >/dev/null 2>&1 || true"
     echo "configured $node$pressure"
   done
@@ -355,7 +374,7 @@ start_nodes() {
   local node
   for node in "$@"; do
     echo "starting $node"
-    ssh "$(target "$node")" 'sudo systemctl start celld'
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" 'sudo systemctl start celld'
   done
 }
 
@@ -363,7 +382,7 @@ stop_all() {
   local node
   for node in "${ALL_NODES[@]}"; do
     echo "stopping $node"
-    ssh "$(target "$node")" 'sudo systemctl stop celld' || true
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" 'sudo systemctl stop celld' || true
   done
 }
 
@@ -371,7 +390,7 @@ status() {
   local node
   for node in "${ALL_NODES[@]}"; do
     echo "=== $node ==="
-    ssh "$(target "$node")" '
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" '
       systemctl is-active celld 2>/dev/null || true
       pid=$(systemctl show celld -p MainPID --value 2>/dev/null || true)
       if [[ -n "$pid" && "$pid" != 0 && -r "/proc/$pid/status" ]]; then
@@ -400,7 +419,7 @@ collect() {
   cp "$STATE/overlay.json" "$out/overlay.json"
   cp "$STATE/preregister.json" "$out/preregister.json"
   for node in "${ALL_NODES[@]}"; do
-    ssh "$(target "$node")" 'bash -s' >"$out/$node.json" <<'REMOTE'
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" 'bash -s' >"$out/$node.json" <<'REMOTE'
 set -euo pipefail
 pid=$(systemctl show celld -p MainPID --value 2>/dev/null || true)
 active=$(systemctl is-active celld 2>/dev/null || true)
@@ -437,9 +456,9 @@ jq -n \
     overlay:{ip:$tailscale_ip,dns:$tailscale_dns}
   }'
 REMOTE
-    ssh "$(target "$node")" \
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       'sudo journalctl -u celld --no-pager -n 500' >"$out/$node-journal.txt" 2>&1 || true
-    ssh "$(target "$node")" \
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       'sudo iptables -nvL OUTPUT; sudo ip6tables -nvL OUTPUT' \
       >"$out/$node-egress-deny.txt" 2>&1 || true
   done
