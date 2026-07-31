@@ -6781,3 +6781,27 @@
   primary + octocat), the portrait how-it-works schematic reproportioned
   (taller, arrows tailing outside the boundary, larger Litestream arrow),
   and the tech-stack logos tried then removed.
+- 2026-07-30 (Cached capacity discovery passed live and a reconnect found an
+  atomicity gap) Candidate `eb40e999` ran the same six-node, 6,000-room
+  workload against a bucket that had accumulated 66 node-session records, 60
+  expired. The 72 balancing decisions completed with a 424 ms maximum instead
+  of the prior candidate's roughly five-second cohort, confirming that ancient
+  lease pruning, bounded parallel reads, refresh coalescing, and local
+  reservations work under paid load.
+
+  The run remained red for a newly observed transport invariant. Every durable
+  ledger verified and all 169,255 expected messages were present, with no
+  socket error or process failure, but one client missed live sequence 1 after
+  the synchronized reconnect and then reported sequences 2–21 as gaps. The
+  aggregate therefore counted 20 gaps even though exactly one frame was
+  missing. Snapshot: `20260731T002003Z-six-node-6000-capacity-cache-red`.
+
+  WebSocket registration used two independently locked global maps. It drained
+  the pre-upgrade pending queue, released that lock, then published the live
+  sender in the second map. A broadcast in between found no live sender,
+  appended to the already-drained queue, and was never revisited. Registration
+  metadata and live senders now share one mutex-protected registry, making
+  pending-drain plus sender publication one atomic transition. A private
+  concurrency regression races registration against emission 1,000 times and
+  requires both the pre-upgrade frame and concurrent first sequence to arrive
+  with no stranded pending output. Repeat the exact workload before scaling.

@@ -320,8 +320,6 @@ pub enum CellJob {
 /// the socket in a task decoupled from the isolate (so the cell can hibernate
 /// while the socket lives); `ws.send` routes here by wsId.
 pub enum WsOut { Text(String), Close(u16, String) }
-static WS_OUT: OnceLock<std::sync::Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<WsOut>>>> =
-    OnceLock::new();
 struct WsMeta {
     scope: String,
     hibernatable: bool,
@@ -329,14 +327,41 @@ struct WsMeta {
     attachment: Option<String>,
     pending: Vec<WsOut>,
 }
-static WS_META: OnceLock<std::sync::Mutex<HashMap<u64, WsMeta>>> = OnceLock::new();
+#[derive(Default)]
+struct WsRegistry {
+    outputs: HashMap<u64, tokio::sync::mpsc::UnboundedSender<WsOut>>,
+    metadata: HashMap<u64, WsMeta>,
+}
+impl WsRegistry {
+    fn register(&mut self, id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
+        if let Some(meta) = self.metadata.get_mut(&id) {
+            for pending in meta.pending.drain(..) {
+                let _ = tx.send(pending);
+            }
+        }
+        self.outputs.insert(id, tx);
+    }
+
+    fn unregister(&mut self, id: u64) -> Option<WsMeta> {
+        self.outputs.remove(&id);
+        self.metadata.remove(&id)
+    }
+
+    fn emit(&mut self, id: u64, out: WsOut) {
+        if let Some(tx) = self.outputs.get(&id) {
+            tracing::debug!(ws_id = id, "queued outbound WebSocket frame");
+            let _ = tx.send(out);
+        } else if let Some(meta) = self.metadata.get_mut(&id) {
+            tracing::debug!(ws_id = id, "buffered pre-upgrade WebSocket frame");
+            meta.pending.push(out);
+        }
+    }
+}
+static WS_REGISTRY: OnceLock<std::sync::Mutex<WsRegistry>> = OnceLock::new();
 static REGULAR_WS_COUNTS: OnceLock<std::sync::Mutex<HashMap<String, usize>>> = OnceLock::new();
 static NEXT_WS_ID: AtomicU64 = AtomicU64::new(1);
-fn ws_out() -> &'static std::sync::Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<WsOut>>> {
-    WS_OUT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-fn ws_meta() -> &'static std::sync::Mutex<HashMap<u64, WsMeta>> {
-    WS_META.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+fn ws_registry() -> &'static std::sync::Mutex<WsRegistry> {
+    WS_REGISTRY.get_or_init(|| std::sync::Mutex::new(WsRegistry::default()))
 }
 fn regular_ws_counts() -> &'static std::sync::Mutex<HashMap<String, usize>> {
     REGULAR_WS_COUNTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
@@ -365,26 +390,16 @@ pub fn has_regular_websocket(scope: &str) -> bool {
 }
 pub fn ws_next_id() -> u64 { NEXT_WS_ID.fetch_add(1, Ordering::Relaxed) }
 pub fn ws_register(id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
-    if let Some(meta) = ws_meta().lock().unwrap().get_mut(&id) {
-        for pending in meta.pending.drain(..) { let _ = tx.send(pending); }
-    }
-    ws_out().lock().unwrap().insert(id, tx);
+    ws_registry().lock().unwrap().register(id, tx);
 }
 pub fn ws_unregister(id: u64) {
-    ws_out().lock().unwrap().remove(&id);
-    let meta = ws_meta().lock().unwrap().remove(&id);
+    let meta = ws_registry().lock().unwrap().unregister(id);
     if let Some(meta) = meta.filter(|meta| !meta.hibernatable) {
         decrement_regular_ws(&meta.scope);
     }
 }
 fn ws_emit(id: u64, out: WsOut) {
-    if let Some(tx) = ws_out().lock().unwrap().get(&id) {
-        tracing::debug!(ws_id = id, "queued outbound WebSocket frame");
-        let _ = tx.send(out);
-    } else if let Some(meta) = ws_meta().lock().unwrap().get_mut(&id) {
-        tracing::debug!(ws_id = id, "buffered pre-upgrade WebSocket frame");
-        meta.pending.push(out);
-    }
+    ws_registry().lock().unwrap().emit(id, out);
 }
 
 /// Last-touch per cell (any storage op or dispatch), read by the eviction
@@ -3725,7 +3740,8 @@ fn op_ws_accept(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
     let tags: Vec<String> = serde_json::from_str(&args.get(2).to_rust_string_lossy(scope))
         .unwrap_or_default();
     let replaced_regular_scope = {
-        let mut sockets = ws_meta().lock().unwrap();
+        let mut registry = ws_registry().lock().unwrap();
+        let sockets = &mut registry.metadata;
         let replaced_regular_scope = sockets
             .get(&id)
             .filter(|meta| !meta.hibernatable)
@@ -3753,7 +3769,8 @@ fn op_ws_accept_regular(scope: &mut v8::PinScope, args: v8::FunctionCallbackArgu
     let id = args.get(0).to_integer(scope).map(|n| n.value() as u64).unwrap_or(0);
     let cell = args.get(1).to_rust_string_lossy(scope);
     let inserted = {
-        let mut sockets = ws_meta().lock().unwrap();
+        let mut registry = ws_registry().lock().unwrap();
+        let sockets = &mut registry.metadata;
         if let std::collections::hash_map::Entry::Vacant(entry) = sockets.entry(id) {
             entry.insert(WsMeta {
                 scope: cell.clone(),
@@ -3781,7 +3798,7 @@ fn op_ws_list(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
     } else {
         Some(tag.to_rust_string_lossy(scope))
     };
-    let rows = ws_meta().lock().unwrap().iter()
+    let rows = ws_registry().lock().unwrap().metadata.iter()
         .filter(|(_, meta)| meta.hibernatable && meta.scope == cell &&
             tag.as_ref().is_none_or(|tag| meta.tags.contains(tag)))
         .map(|(id, meta)| serde_json::json!({
@@ -3797,9 +3814,14 @@ fn op_ws_attachment_set(scope: &mut v8::PinScope, args: v8::FunctionCallbackArgu
                         _rv: v8::ReturnValue<v8::Value>) {
     let id = args.get(0).to_integer(scope).map(|n| n.value() as u64).unwrap_or(0);
     let attachment = args.get(1).to_rust_string_lossy(scope);
-    if let Some(meta) = ws_meta().lock().unwrap().get_mut(&id) {
+    if let Some(meta) = ws_registry().lock().unwrap().metadata.get_mut(&id) {
         meta.attachment = Some(attachment);
     }
+}
+
+#[cfg(all(test, celld_internal_tests))]
+mod websocket_registry_private {
+    include!(env!("CELLD_CONFORMANCE_WEBSOCKET_REGISTRY_TESTS"));
 }
 fn op_storage_get(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     let scope_s = args.get(0).to_rust_string_lossy(scope);
