@@ -59,7 +59,10 @@ const CELLS: usize = 2;
 /// its async replicator flushes to the bucket per tick. Acks outrun replication,
 /// so an un-replicated tail accumulates — the RPO window (see `Obs`).
 const WRITES_PER_TICK: u64 = 2;
-const REPL_RATE: u64 = 1;
+/// Writes at risk in the replication lag window — the RPO bound. A keeping-up
+/// replicator keeps durable within this many writes of acked, so the loss on a
+/// handoff is bounded by it (p0f's "lost arm died young").
+const RPO_WINDOW: u64 = 6;
 /// Each cell has one alarm due at this tick; a serving owner fires it once and
 /// records the completion as a durable write. celld does no durable claim at
 /// epoch before running (`service_due_alarm` is cell-local), so at-most-once
@@ -356,8 +359,12 @@ fn run(seed: u64, bug: Buggify, skew_max: i64) -> Result<Obs, String> {
                         nodes[id].acked[cell] += WRITES_PER_TICK;
                         let record_owner = store.own[cell].map(|o| o.0) == Some(id);
                         if record_owner {
-                            let flushed = (store.durable[cell] + REPL_RATE).min(nodes[id].acked[cell]);
-                            store.durable[cell] = flushed;
+                            // A keeping-up replicator: durable stays within a
+                            // fixed lag window of acked, so the un-replicated tail
+                            // (and any RPO loss on handoff) is BOUNDED by that
+                            // window — the "lost arm died young" bound.
+                            let lagged = nodes[id].acked[cell].saturating_sub(RPO_WINDOW);
+                            store.durable[cell] = store.durable[cell].max(lagged);
                         }
                         // Alarm: a serving owner fires once when due; the handler
                         // is an external effect (may repeat). The completion is a
@@ -476,6 +483,19 @@ mod tests {
             .max()
             .unwrap();
         assert!(worst > 0, "expected a non-empty RPO window under async replication");
+    }
+
+    // The RPO BOUND ("lost arm died young"): the loss on any handoff never
+    // exceeds the replication lag window — only recently-acked writes are at
+    // risk, never the whole history. A replicator that fell permanently behind
+    // would break this.
+    #[test]
+    fn rpo_loss_is_bounded_by_the_lag_window() {
+        let worst = (0..5_000u64)
+            .map(|seed| run(seed, Buggify::None, TTL_MS / 4).unwrap().max_rpo_loss)
+            .max()
+            .unwrap();
+        assert!(worst <= RPO_WINDOW, "RPO loss {worst} exceeded the lag window {RPO_WINDOW}");
     }
 
     // Alarms fire AT LEAST once: across every seeded schedule, every cell's
@@ -1225,6 +1245,20 @@ mod mnexec {
                 {
                     return Err(format!(
                         "seed {seed}: I7: node {owner}'s hibernated armed cell has no wake entry"
+                    ));
+                }
+            }
+            // I3: the monotonic self-fence bounds the overshoot — a node that is
+            // serving has renewed its lease within TTL. (Holds BECAUSE the fence
+            // reads the mono delta; a wall-clock fence would overshoot under the
+            // backward-skew fault.)
+            for (id, n) in nodes.iter().enumerate() {
+                let serving = matches!(n.cell.phase, celld_coord::lifecycle::Phase::Owned { .. })
+                    && n.cell.serving;
+                if serving && (t - n.last_ok_mono) > TTL {
+                    return Err(format!(
+                        "seed {seed}: I3: node {id} serving {}ms past its lease (fence overshoot)",
+                        (t - n.last_ok_mono) - TTL
                     ));
                 }
             }

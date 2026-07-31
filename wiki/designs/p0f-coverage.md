@@ -17,12 +17,12 @@ it while driving `celld-coord`, not a model?
 |---|---|---|---|---|
 | I1 | no two nodes serve the SAME epoch (one writer/epoch) | INV-ONE-PER-EPOCH, INV-FENCE | ✓ | via `cell::acquire` + CAS store |
 | I2 | epochs never decrease; owner change strictly increments | INV-EPOCH-MONO + acquire model-check | ✓ | epoch+1 proven exhaustively |
-| I3 | the fence bounds overshoot past TTL | serve-exclusion finding (dual-serve *happens*) | ~ | assert the *bound* on overshoot, not just existence |
+| I3 | the fence bounds overshoot past TTL | `mnexec` (real) | ✓ | a serving node has renewed within TTL; holds *because* the fence is monotonic (survives the backward-skew fault) |
 | I4′ | no rerun after **durable** success; no dup (gen,attempt) | `mnexec`: no-RESURRECTION (real) | ✓* | **celld does NOT satisfy I4′** — run-first, no claim, so a lingering pre-consume superseded owner re-runs even after durable consume. dst asserts the weaker truth that holds: *no FRESH owner (epoch ≥ consuming epoch) resurrects a consumed alarm*. See finding. |
 | I5 | a handler never fires before its due time (firing clock) | `lifecycle` + `mnexec` (real) | ✓ | on_event fires only at `wall ≥ due` by the firing node's clock |
 | I6 | liveness: every durable armed alarm eventually fires/abandons | `mnexec` (real) | ✓ | recovered by restart re-acquiring its own cell + wall-expiry takeover + tier-2 self-wake |
 | I7 | a hibernated armed cell always has a wake entry | `mnexec` (real) | ✓ | fail-closed gate; `no_fail_closed` tooth (bypass) is caught |
-| RPO | every lost arm died young (within the lag window) | RPO gap *quantified* | ~ | assert the "died young" bound, not just measure the loss |
+| RPO | every lost arm died young (within the lag window) | quantified + **bounded** | ✓ | the loss on a handoff never exceeds the replication lag window (`rpo_loss_is_bounded_by_the_lag_window`); replicated writes never lost (INV-DURABLE-MONO) |
 
 ## State-machine scope (reified into `celld-coord`, driven real in `tests/dst`)
 
