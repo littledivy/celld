@@ -637,6 +637,17 @@ fn owner_unreachable(
     ))
 }
 
+fn stale_owner_unavailable(scope: &str, owner: &str) -> anyhow::Error {
+    let detail = serde_json::json!({
+        "scope": scope,
+        "owner": owner,
+    });
+    anyhow::Error::new(StaleRoute {
+        scope: scope.to_string(),
+    })
+    .context(format!("{DURABLE_OBJECT_ROUTING_ERROR_MARKER}{detail}"))
+}
+
 struct HostWebSocketGuard {
     cx: Arc<Ctx>,
     scope: String,
@@ -1880,6 +1891,13 @@ async fn run_do_cancellable(
                 {
                     continue;
                 }
+                let result = result.map_err(|error| {
+                    if error.downcast_ref::<StaleRoute>().is_some() {
+                        stale_owner_unavailable(request.scope, &owner.addr)
+                    } else {
+                        error
+                    }
+                });
                 if let Some(timing) = websocket_timing.as_ref() {
                     timing.emit(
                         cx,
@@ -2115,9 +2133,7 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
                     if attempt == 0 {
                         continue;
                     }
-                    return Err(anyhow::Error::new(StaleRoute {
-                        scope: scope.to_string(),
-                    }));
+                    return Err(stale_owner_unavailable(scope, &owner.addr));
                 }
                 if !r.status().is_success() {
                     cx.owner_cache.lock().unwrap().remove(scope);
@@ -2920,6 +2936,12 @@ async fn require_peer_auth(
             axum::http::HeaderName::from_static(peer_auth::RESPONSE_VERSION_HEADER),
             axum::http::HeaderValue::from_static(peer_auth::PROTOCOL_VERSION_TEXT),
         );
+        if matches!(error, peer_auth::VerifyError::WrongTarget) {
+            response.headers_mut().insert(
+                axum::http::HeaderName::from_static(STALE_ROUTE_HEADER),
+                axum::http::HeaderValue::from_static(STALE_ROUTE_VALUE),
+            );
+        }
         return response;
     }
     let request = axum::extract::Request::from_parts(parts, Body::from(body));

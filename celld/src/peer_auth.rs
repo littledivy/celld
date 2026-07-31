@@ -59,6 +59,7 @@ pub struct PeerAuth {
 #[derive(Debug)]
 pub enum VerifyError {
     Unauthorized,
+    WrongTarget,
     IncompatibleVersion,
     Replay,
     ReplayCapacity,
@@ -68,6 +69,7 @@ impl VerifyError {
     pub fn status(&self) -> axum::http::StatusCode {
         match self {
             Self::Unauthorized => axum::http::StatusCode::UNAUTHORIZED,
+            Self::WrongTarget => axum::http::StatusCode::CONFLICT,
             Self::IncompatibleVersion => axum::http::StatusCode::UPGRADE_REQUIRED,
             Self::Replay => axum::http::StatusCode::CONFLICT,
             Self::ReplayCapacity => axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -77,6 +79,7 @@ impl VerifyError {
     pub fn message(&self) -> &'static str {
         match self {
             Self::Unauthorized => "peer authentication failed",
+            Self::WrongTarget => "peer request targets a different node session",
             Self::IncompatibleVersion => "peer protocol version is incompatible",
             Self::Replay => "peer request replay rejected",
             Self::ReplayCapacity => "peer replay cache is full",
@@ -166,10 +169,7 @@ impl PeerAuth {
         }
         let source = header(headers, HEADER_SOURCE).ok_or(VerifyError::Unauthorized)?;
         let target = header(headers, HEADER_TARGET).ok_or(VerifyError::Unauthorized)?;
-        if validate_identity(source).is_err()
-            || validate_identity(target).is_err()
-            || target != expected_target
-        {
+        if validate_identity(source).is_err() || validate_identity(target).is_err() {
             return Err(VerifyError::Unauthorized);
         }
         let timestamp = header(headers, HEADER_TIMESTAMP)
@@ -202,6 +202,9 @@ impl PeerAuth {
         let mac = self.mac(&canonical);
         mac.verify_slice(&signature)
             .map_err(|_| VerifyError::Unauthorized)?;
+        if target != expected_target {
+            return Err(VerifyError::WrongTarget);
+        }
 
         let mut replay = self.replay.lock().unwrap();
         replay.checks = replay.checks.saturating_add(1);

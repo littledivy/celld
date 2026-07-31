@@ -4368,12 +4368,33 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       method: "POST",
       path: abortPath,
     });
-    assert.equal(
-      (await fetch(`http://127.0.0.1:${portA}${abortPath}`, {
+    const wrongTargetResponse = await fetch(
+      `http://127.0.0.1:${portA}${abortPath}`,
+      {
         method: "POST",
         headers: wrongTarget,
-      })).status,
-      401,
+      },
+    );
+    assert.equal(wrongTargetResponse.status, 409);
+    assert.equal(
+      wrongTargetResponse.headers.get("x-cells-route-error"),
+      "stale-owner",
+      "an authenticated request for the prior node session must refresh routing",
+    );
+    const forgedWrongTarget = new Headers(wrongTarget);
+    forgedWrongTarget.set("x-cells-peer-signature", "00".repeat(32));
+    const forgedWrongTargetResponse = await fetch(
+      `http://127.0.0.1:${portA}${abortPath}`,
+      {
+        method: "POST",
+        headers: forgedWrongTarget,
+      },
+    );
+    assert.equal(forgedWrongTargetResponse.status, 401);
+    assert.equal(
+      forgedWrongTargetResponse.headers.get("x-cells-route-error"),
+      null,
+      "an unauthenticated target mismatch must not become a routing hint",
     );
 
     const expired = await signedPeerHeaders({

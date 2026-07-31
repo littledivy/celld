@@ -6920,3 +6920,33 @@
   `LAB_SSH_VIA_OVERLAY=1`; provisioning and initial overlay enrollment retain
   public-IP SSH by default. The green snapshot must be collected over that
   path before the deployment and fault-injection phases.
+- 2026-07-30 (A native standalone deploy exposed stale node-session
+  authentication during rolling restart) Exact candidate `c5af775d` ran
+  `celld deploy` from its Docker image against the committed chatroom project,
+  without CMCP or a Wrangler upload API. The R2 pointer advanced from
+  `6ac42d3d747eafd5` to `26704bcbe5efb625`. All ten already-running nodes
+  continued serving the prior bundle, proving that standalone deployments are
+  loaded only at process startup. Restarting n1 loaded the new marker and
+  recovered an n1-owned 25-message ledger from epoch 1 to epoch 2 with an
+  identical checksum through both new- and old-version ingresses.
+
+  The rollout stopped on n2 before touching n3. Its listener and new deployment
+  were ready in roughly two seconds, but a request for a cell owned by n2's
+  prior process was proxied to the same address using the old node-session
+  target. The new process rejected that authenticated target mismatch with
+  `401`; after the old 10-second lease expired, the cell recovered at epoch 2
+  and returned its unchanged 21-message ledger about 15 seconds after restart.
+  Lease-bounded unavailability under a fresh process identity is the intended
+  fencing contract. Passing an internal peer-authentication `401` through the
+  Worker is not.
+
+  Peer authentication now verifies the HMAC before distinguishing a valid
+  request for a prior node session. An authenticated target mismatch returns
+  the existing `stale-owner` route signal, while a forged mismatch remains an
+  uninformative `401`. The proxy invalidates and rereads the route once, then
+  surfaces the existing retryable `DurableObjectRoutingError` if the
+  authoritative old lease is still live. The private routing matrix ratchets
+  both cases. Cached Linux Docker tests passed 57 public runtime tests plus
+  clippy, and the containerized private routing matrix passed with the
+  repository's fake Litestream. Build and install this corrected candidate,
+  reproduce the n2 timing, then resume the node-by-node deployment.
