@@ -2386,6 +2386,8 @@ collect() {
   local workload_manifest_sha256="" workload_results_sha256="" workload_trace_checksum=""
   local workload_started_at="" workload_result_trace_checksums=""
   local workload_result_manifest_sha256="" workload_driver="" workload_driver_sha256=""
+  local collection_failed=0
+  local -a collection_pids=()
   if [[ -n "$workload_manifest" || -n "$workload_results" ]]; then
     if [[ -z "$workload_manifest" || -z "$workload_results" ]]; then
       echo "collect requires both TRACE and RESULTS" >&2
@@ -2484,6 +2486,7 @@ collect() {
     fi
   fi
   for node in "${ALL_NODES[@]}"; do
+    (
     ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       "bash -s -- '$candidate_commit'" >"$out/$node.json" <<'REMOTE'
 set -euo pipefail
@@ -2609,7 +2612,18 @@ REMOTE
     ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       'sudo iptables -nvL OUTPUT; sudo ip6tables -nvL OUTPUT' \
       >"$out/$node-egress-deny.txt" 2>&1 || true
+    ) &
+    collection_pids+=("$!")
   done
+  for pid in "${collection_pids[@]}"; do
+    if ! wait "$pid"; then
+      collection_failed=1
+    fi
+  done
+  if ((collection_failed)); then
+    echo "one or more node evidence captures failed" >&2
+    return 1
+  fi
   deno run --quiet --allow-read "$ROOT/summarize-timings.ts" \
     "$out"/*-journal.txt >"$out/phase-timings.json"
   diagnose >"$out/diagnose.txt" 2>&1 || true
