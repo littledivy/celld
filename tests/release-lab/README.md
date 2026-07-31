@@ -615,7 +615,10 @@ deno run -A run-chat.ts \
 Use fresh seeds and the same per-room rate at 1,000, 2,500, 5,000, 7,500, and 10,000 rooms. Preserve
 a bound snapshot after every healthy step and the first failed step; do not tune through several
 variables at once. For ten loaded nodes, set resident high/low watermarks to 1,250/1,000 before the
-staircase so the website's 1,000 residents/node target retains 25% admission headroom.
+staircase so the website's 1,000 residents/node target retains 25% admission headroom. That is not
+sufficient for an N-2 availability claim: after losing two nodes, 10,000 / 8 lands exactly on the
+1,250 hard ceiling. The measured N-2 policy is high/low 1,563/1,250, which leaves the 1,250-cell
+survivor equilibrium at 80% of the hard limit. Record the active pair in every fault result.
 
 ## Evidence and cleanup
 

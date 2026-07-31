@@ -497,3 +497,25 @@ These are lab observations, not yet the website cost denominator.
   eviction and faults, and a mostly-idle hibernatable-WebSocket density
   staircase that finds both the actual connection ceiling and a
   headroom-adjusted operating point.
+- The exact N-2 repeat on corrected runtime `0f58469` showed that the runtime
+  fix was necessary but not sufficient at a 1,250/1,000 high/low policy.
+  Early recovery improved to roughly 5–13 seconds, but the eight survivors
+  eventually reached exactly 10,000 / 8 = 1,250 cells per node. With no hard
+  capacity reserve, distributed skew again induced shedding and admission
+  churn: 1,509 HTTP 500s, 34,131 failed recovery attempts, 2,409 rooms still
+  unavailable at the shared deadline, and recovery p99 121.9 seconds. The new
+  availability gate correctly exited red while ledger integrity remained
+  exact. Evidence: `fault-vm-n1-n2-admission-fix-20260731T0445Z`.
+- Holding the same runtime, workload, ingress withdrawal, and provider fault
+  while changing only high/low to 1,563/1,250 passed. The eight survivors held
+  all 10,000 cells at 1,237–1,262 residents each, advertised no pressure, and
+  performed no shedding. Across 60,001 requests, 185 transient takeover
+  failures recovered with 293 attempts; recovery p50/p95/p99/max was
+  4.9/10.9/11.2/11.2 seconds. All 10,000 ledgers matched, none were
+  unrecovered, and the 30-second p99 gate passed. Evidence:
+  `fault-vm-n1-n2-headroom-20260731T0502Z`; post-rejoin snapshot:
+  `20260731T051106Z-two-node-halt-headroom-green`.
+- The release policy is therefore explicit: ordinary 1,000-cell/node density
+  uses 1,250/1,000 admission headroom, but claiming N-2 at that workload
+  requires high/low 1,563/1,250 or equivalent spare capacity. A hard ceiling
+  is not an operating target.

@@ -7098,3 +7098,30 @@
   with a durable generation oracle across eviction and node faults, and a
   separate mostly-idle hibernatable-WebSocket density staircase to find the
   sustainable connection ceiling and its limiting resource.
+- 2026-07-30 (N-2 passed after separating the runtime bug from fault-capacity
+  policy) Corrected runtime `0f58469` first repeated the exact two-VM halt at
+  the original 1,250/1,000 high/low watermarks. The admission/shedding split
+  improved early takeover to roughly 5–13 seconds, proving the fix affected
+  the intended path. It did not make 100% hard-cap occupancy stable: all eight
+  survivors eventually approached 1,250 residents, produced 1,509 HTTP 500s
+  and 34,131 failed recovery attempts, and left 2,409 rooms unavailable at the
+  shared deadline. Recovery p99 was 121.9 seconds. The probe exited red on both
+  availability budget and unrecovered rooms, with zero ledger mismatch.
+
+  A controlled repeat changed only the capacity reserve to high/low
+  1,563/1,250. This places the N-2 equilibrium of 1,250 cells per survivor at
+  80% of the hard limit. The eight live nodes held exactly all 10,000 cells at
+  1,237–1,262 residents each, remained unpressured, and shed nothing. The
+  five-minute probe completed 60,001 requests; all 185 takeover failures
+  recovered through 293 attempts, and recovery p50/p95/p99/max was
+  4.9/10.9/11.2/11.2 seconds. Every exact ledger matched and the 30-second p99
+  gate passed. Evidence:
+  `fault-vm-n1-n2-admission-fix-20260731T0445Z` (zero-reserve red) and
+  `fault-vm-n1-n2-headroom-20260731T0502Z` (reserved green); post-rejoin
+  snapshot: `20260731T051106Z-two-node-halt-headroom-green`.
+
+  Release guidance must distinguish nominal density from fault reserve.
+  A configured hard ceiling is not a steady-state target. Ten nodes at 1,000
+  cells each have 25% ordinary admission headroom at a 1,250 ceiling, but an
+  N-2 claim needs a 1,563 ceiling (or equivalent spare nodes) to retain 20%
+  headroom after the failure.
