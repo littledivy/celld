@@ -540,3 +540,33 @@ These are lab observations, not yet the website cost denominator.
   per-room firing evidence and an arming-overlap failure, then isolate one
   generation from recurring re-arm before changing the runtime. Evidence:
   `alarm-hibernate-1000-20260731T0532Z`.
+- The valid 1,000-room/single-generation isolation proved the bottleneck was
+  the tier-2 wake scheduler itself. All 1,000 schedules armed before their
+  due time and all cells hibernated, but the owner processed due restores
+  serially. With each R2/Litestream restore taking about 3.4–3.8 seconds, only
+  486/1,000 effects were visible at the final boundary; p50/p95/p99/max
+  lateness was 70.1/155.3/174.2/178.3 seconds. The audit then activated the
+  overdue cells and journals reached exactly 1,000 fires, proving backlog
+  rather than durable loss. Evidence:
+  `alarm-hibernate-1000-single-20260731T0540Z`.
+- Runtime `c5546ef` wakes each owner's due heap with bounded concurrency 16,
+  matching the already-concurrent request activation path. A private timing
+  regression requires concurrent progress and enforces the bound; the batch
+  completion event records candidates, outcomes, concurrency, and elapsed
+  time. The exact live repeat passed 1,000/1,000 with no early, missing,
+  duplicate, pending, arm, room, or ledger errors. Lateness
+  p50/p95/p99/max fell to 8.6/15.7/19.2/21.7 seconds. The largest observed
+  24-cell batch finished in 8.5 seconds instead of roughly 90 seconds
+  serially. Evidence:
+  `alarm-hibernate-1000-single-concurrent-c5546ef-20260731T0610Z`; fleet
+  snapshot:
+  `20260731T061341Z-alarm-hibernate-1000-single-concurrent-green-c5546ef`.
+- The corrected 1,000-room/three-generation recurring comparison also passed:
+  3,000/3,000 durable effects and matching ledger messages, with zero early,
+  missing, duplicate, pending, arm, room, or message errors. Lateness
+  p50/p95/p99/max was 10.1/42.7/55.7/61.2 seconds, inside the 90-second gate.
+  Roughly three quarters of repeated firings required a hibernated-cell
+  activation; the remainder fired while still resident. A longer-interval
+  every-generation-hibernates control remains useful, but is not a reason to
+  delay the independent static-asset hill. Evidence:
+  `alarm-hibernate-1000-recurring3-concurrent-c5546ef-20260731T061558Z`.

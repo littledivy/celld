@@ -7125,3 +7125,52 @@
   cells each have 25% ordinary admission headroom at a 1,250 ceiling, but an
   N-2 claim needs a 1,563 ceiling (or equivalent spare nodes) to retain 20%
   headroom after the failure.
+- 2026-07-30 (Alarm wake throughput fixed; exact live handoff) A valid
+  1,000-room/single-generation run isolated alarm-driven activation from
+  recurring re-arm and request traffic. All schedules armed before the
+  earliest due time and every cell hibernated. The owner sweep then restored
+  due cells serially. Each tiny R2/Litestream restore took about 3.4–3.8
+  seconds, limiting a node to roughly 14–15 wakes/minute against the required
+  100/minute. Only 486/1,000 effects were visible at the final boundary and
+  lateness p50/p95/p99/max was 70.1/155.3/174.2/178.3 seconds. Audit requests
+  activated the remaining overdue cells and every node eventually journaled
+  exactly 100 fires, so this was scheduler backlog rather than durable loss.
+  Evidence: `alarm-hibernate-1000-single-20260731T0540Z`.
+
+  Runtime `c5546ef` runs the tier-2 due heap with bounded concurrency 16, the
+  same independence already available to request-driven activations. A
+  private timing test fails if the batch becomes serial or exceeds its bound,
+  and one structured completion event records candidate/outcome counts,
+  concurrency, runtime context, and elapsed time. All 265 private runtime
+  tests passed, as did Clippy, the standalone/managed runtime-mode matrix,
+  native deploy, and the real Wrangler-to-celld asset smoke test.
+
+  The exact live A/B repeat passed 1,000/1,000 with no early, missing,
+  duplicate, pending, arm, room, or ledger errors. Lateness
+  p50/p95/p99/max fell to 8.6/15.7/19.2/21.7 seconds; the largest observed
+  24-candidate batch completed in 8.5 seconds rather than approximately 90
+  seconds serially. The valid three-generation repeat then passed all
+  3,000 effects and messages with the same zero-error oracle;
+  p50/p95/p99/max was 10.1/42.7/55.7/61.2 seconds, inside the 90-second
+  bound. Evidence:
+  `alarm-hibernate-1000-single-concurrent-c5546ef-20260731T0610Z`,
+  `alarm-hibernate-1000-recurring3-concurrent-c5546ef-20260731T061558Z`,
+  and fleet snapshot
+  `20260731T061341Z-alarm-hibernate-1000-single-concurrent-green-c5546ef`.
+
+  Live handoff after the repeat: `main` and `origin/main` contain candidate
+  `c5546ef`; n1–n10 are active on immutable image
+  `celld-release-lab:c5546ef3386144ecbb20fd451dbb40ffe8a4c440`; n11 is the
+  disabled, credentialless driver. The exact non-secret node/IP/DNS mapping is
+  in `tests/release-lab/.state/overlay.json`; MagicDNS names are
+  `ry-celld-lab-20260730-n1-2`, `n2-2`, `n3-1`, `n4-1`, `n5-1`, `n6-1`,
+  `n7`, `n8`, `n9`, `n10`, and `n11`, all under
+  `tail9a48e.ts.net`. The bucket remains
+  `celld-v0-0-1-release-proof-20260730`; scoped credentials remain only in
+  ignored mode-600 state. Dedicated reaper
+  `ry-celld-reaper-20260730-n1` is active at `64.176.194.194`; the workload
+  dead-man lease runs through `2026-07-31T12:03:08Z` and the reaper through
+  `13:04:22Z`. `./fleet.sh renew-lease 6` safely extends both. Next work is
+  the static-asset throughput plus A-to-B deploy-consistency probe; a
+  longer-interval every-generation-hibernates alarm control is useful but not
+  the next blocking hill.
