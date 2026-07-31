@@ -109,7 +109,7 @@ nofile=$(
 )
 
 args=(
-  run --allow-env --allow-net --allow-read --allow-run --allow-write
+  run -A
   tests/release-lab/run-chat.ts
   --shards 8
   --lead-seconds 15

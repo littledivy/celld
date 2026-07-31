@@ -6874,3 +6874,9 @@
   output. Fleet collection was also made tolerant of a provisioned
   driver-only spare; the failed run had exposed an assumption that every VM
   owns `/var/lib/celld`.
+
+  The first container startup then failed before opening a socket because Deno
+  protects `/proc/sys` even under a general `--allow-read`; the controller's
+  port-range preflight therefore requires `-A`, as the documented local
+  command already did. The wrapper retains that failed startup and driver
+  metadata under its immutable label rather than overwriting it.
