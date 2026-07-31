@@ -208,36 +208,22 @@ function SchDefs({ v }: { v: string }) {
   );
 }
 
-// The nodes are one card with more cards stacked behind it: the fleet is
-// however many you run, so every wire in the drawing lands on the stack
-// rather than singling one node out.
-function SchNodes({ v, x, y, w, cols, rows, dx, dy }: {
+// One node: celld on its own VM, dense with live cells. A fleet is however
+// many you run; the bucket below is what ties them together.
+function SchNodes({ v, x, y, w, cols, rows }: {
   v: string;
   x: number;
   y: number;
   w: number;
   cols: number;
   rows: number;
-  dx: number;
-  dy: number;
 }) {
   const gx = x + 20, gy = y + 40; // gx, gy multiples of 8
   const h = rows * CELL + 64;
   return (
     <g>
-      {[2, 1].map((i) => (
-        <rect
-          key={i}
-          className={`sch-box b${i}`}
-          x={x + dx * i}
-          y={y + dy * i}
-          width={w}
-          height={h}
-          rx="6"
-        />
-      ))}
       <rect className="sch-box" x={x} y={y} width={w} height={h} rx="6" />
-      <text className="sch-lbl" x={gx} y={y + 24}>celld — node</text>
+      <text className="sch-lbl" x={gx} y={y + 24}>celld on its own VM</text>
       <Grid v={v} x={gx} y={gy} cols={cols} rows={rows} />
       <text className="sch-sub" x={gx} y={gy + rows * CELL + 14}>
         each cell is one sqlite database
@@ -337,8 +323,6 @@ function SchLandscape() {
         w={252}
         cols={27}
         rows={5}
-        dx={-11}
-        dy={11}
       />
       <line
         className="sch-wire"
@@ -412,8 +396,6 @@ function SchPortrait() {
         w={360}
         cols={40}
         rows={3}
-        dx={8}
-        dy={8}
       />
       <line
         className="sch-wire"

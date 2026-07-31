@@ -709,13 +709,6 @@ section {
   stroke: var(--line);
   stroke-width: 1.4;
 }
-/* the nodes behind the front one — depth, not detail */
-.sch-box.b1 {
-  opacity: .8;
-}
-.sch-box.b2 {
-  opacity: .58;
-}
 .sch-bucket {
   fill: var(--acc-bg);
   stroke: var(--acc);
