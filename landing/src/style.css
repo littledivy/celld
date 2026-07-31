@@ -815,58 +815,78 @@ section {
   margin-top: 14px;
 }
 .chalkboard {
-  width: min(680px,100%);
-  transform: rotate(-1.6deg);
-  border: 14px solid #6b4a2e;
+  width: 100%;
+  border: 16px solid #6b4a2e;
   border-radius: 10px;
   background: #2b3a31 radial-gradient(120% 90% at 30% 22%,#37473c,#243029 82%);
   box-shadow:
     0 18px 40px rgba(20,30,22,.26),
-    inset 0 0 60px rgba(0,0,0,.34),
+    inset 0 0 70px rgba(0,0,0,.34),
     inset 0 0 0 2px rgba(0,0,0,.22);
-  padding: 46px 26px 40px;
+  padding: 84px 40px 78px;
+  overflow: hidden;
   text-align: center;
   font-family: "Chalkboard SE","Comic Sans MS","Comic Neue","Segoe Print",cursive;
   color: #eef3ea;
 }
+/* the board hangs level; each word is scrawled at its own slight angle so the
+   equation reads hand-written. The note below stays straight. */
 .chalk-eq {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: center;
-  gap: .12em .34em;
-  font-size: clamp(25px,5.2vw,46px);
-  line-height: 1.3;
+  display: block;
+  white-space: nowrap;
+  font-size: clamp(16px,4vw,38px);
+  line-height: 1.25;
   text-shadow: 0 0 1.4px rgba(255,255,255,.35);
 }
+.chalk-eq > span,
 .chalk-term {
-  display: inline-flex;
-  align-items: baseline;
-  gap: .34em;
+  margin: 0 .12em;
+}
+.chalk-term {
+  white-space: nowrap;
+}
+.chalk-term .c-op {
+  margin-right: .28em;
+}
+/* each term is its own inline-block so it can rotate independently */
+.chalk-eq .c-brand,
+.chalk-eq .c-op,
+.chalk-term > span:last-child {
+  display: inline-block;
 }
 .c-brand {
   color: #dff3e4;
+  transform: rotate(-3deg) translateY(-1px);
 }
 .c-op {
   color: #9fb2a5;
+  transform: rotate(1.5deg);
 }
 .c-rust {
   color: #f2c48c;
+  transform: rotate(2.5deg) translateY(2px);
 }
 .c-v8 {
   color: #f0a0a0;
+  transform: rotate(-2.5deg) translateY(-2px);
 }
 .c-sqlite {
   color: #a9cef2;
+  transform: rotate(3deg) translateY(1px);
 }
 .c-lite {
   color: #bfe8c9;
+  transform: rotate(-1.5deg) translateY(-1px);
 }
 .chalk-note {
   margin-top: 24px;
-  font-size: clamp(15px,2.6vw,21px);
+  font-size: clamp(14px,2.5vw,20px);
   color: #cfdbd2;
   text-shadow: 0 0 1.2px rgba(255,255,255,.26);
+}
+/* the chalkboard block floats — no divider rule beneath it */
+.constructed {
+  border-bottom: 0;
 }
 
 /* spec-sheet caveats sit below the table in the hero's left column — plain text,

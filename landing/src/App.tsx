@@ -76,7 +76,6 @@ function Copy() {
 function QuickStart() {
   return (
     <div className="quickstart">
-      <div className="quickstart-kicker mono">INSTALL CELLD</div>
       <div className="install">
         <code>
           <span className="p">$</span> curl <span className="a">-fsSL</span>
@@ -85,7 +84,6 @@ function QuickStart() {
         </code>
         <Copy />
       </div>
-      <div className="install-or mono">or run the container</div>
       <div className="install">
         <code>
           <span className="p">$</span> docker run{" "}
@@ -989,18 +987,20 @@ function Chalkboard() {
         role="img"
         aria-label="celld equals Rust plus V8 plus SQLite plus Litestream — a distributed system that rests entirely on S3"
       >
-        <div className="chalk-eq" aria-hidden="true">
-          <span className="c-brand">celld</span>
-          <span className="c-op">=</span>
-          {CHALK_PARTS.map((p, i) => (
-            <span key={p.n} className="chalk-term">
-              {i > 0 && <span className="c-op">+</span>}
-              <span className={p.c}>{p.n}</span>
-            </span>
-          ))}
-        </div>
-        <div className="chalk-note" aria-hidden="true">
-          a distributed system that rests entirely on S3
+        <div className="chalk-body" aria-hidden="true">
+          <div className="chalk-eq">
+            <span className="c-brand">celld</span>
+            <span className="c-op">=</span>
+            {CHALK_PARTS.map((p, i) => (
+              <span key={p.n} className="chalk-term">
+                {i > 0 && <span className="c-op">+</span>}
+                <span className={p.c}>{p.n}</span>
+              </span>
+            ))}
+          </div>
+          <div className="chalk-note">
+            a distributed system that rests entirely on S3
+          </div>
         </div>
       </div>
     </div>
@@ -1226,14 +1226,11 @@ export default function App() {
         </div>
       </section>
 
-      <Section title="Open by construction">
-        <p className="lead mb24">
-          No proprietary parts on the data path. Every load-bearing piece is
-          open infrastructure the industry already runs, and the whole system
-          rests on object storage you own.
-        </p>
-        <Chalkboard />
-      </Section>
+      <section className="constructed">
+        <div className="wrap">
+          <Chalkboard />
+        </div>
+      </section>
 
       <section id="pricing">
         <div className="wrap">
