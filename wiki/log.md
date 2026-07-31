@@ -7575,3 +7575,18 @@
   node at epoch one. Next lab comparison: eight concurrent hibernations with
   sticky ownership, then expand the durable corpus toward 100,000 if the mixed
   workload improves without weakening the residency oracle.
+
+- 2026-07-31 (The full private gate hang was shared test routing, not pressure
+  shedding) Actions run 30641567428 never reached the runtime-mode pressure
+  tests. Its first private Rust stage left
+  `workerd_aborted_parent_request_does_not_abort_its_wait_until_subrequest`
+  blocked indefinitely and exhausted the five-minute handler budget in
+  `workerd_canceling_response_reader_aborts_the_producing_request`. These tests
+  and seven peers installed and removed routes concurrently in one
+  process-global fixture map, so another case could shadow or tear down the
+  route on which a cancellation assertion was waiting. Serialize only that
+  nine-test fixture family; production routing is unchanged. Also preserve the
+  pre-refactor `finish_activation` RAII release order by dropping the global
+  activation permit before the per-cell latch. The complete private gate with
+  pinned Litestream, the normal public checks, and the deep simulator pass
+  locally; dispatch the full Linux tier before releasing v0.0.1.

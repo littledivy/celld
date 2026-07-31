@@ -20,6 +20,17 @@ static NEXT_DATABASE: AtomicU64 = AtomicU64::new(1);
 static TEST_ROUTES: OnceLock<Mutex<HashMap<String, std::sync::mpsc::Sender<CellJob>>>> =
     OnceLock::new();
 static INSTALL_TEST_ROUTES: Once = Once::new();
+// These process-global routes model the production router, but individual
+// cases install and remove entries from the same map. Running those cases in
+// parallel lets one teardown remove or shadow another case's route, turning a
+// one-second cancellation assertion into the five-minute handler budget (or a
+// permanently waiting subrequest). Production requests do not mutate a test
+// route registry, so serialize only this fixture family.
+static TEST_ROUTE_CASE: Mutex<()> = Mutex::new(());
+
+fn lock_test_route_case() -> std::sync::MutexGuard<'static, ()> {
+    TEST_ROUTE_CASE.lock().unwrap()
+}
 
 pub(super) fn test_routes(
 ) -> &'static Mutex<HashMap<String, std::sync::mpsc::Sender<CellJob>>> {
@@ -396,6 +407,7 @@ fn workerd_ctx_id_name_recovery_runs_through_raw_v8() {
     // production, which "preserve[s] the name on the id, but only if it's
     // <= 1024 bytes" (server.c++). The full name still seeds the routing
     // hash, so the caller-side id keeps it and dispatch stays deterministic.
+    let _route_case = lock_test_route_case();
     install_test_routes();
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);
@@ -1855,6 +1867,7 @@ fn durable_object_ids_are_stable_per_script_and_isolated_between_scripts() {
 
 #[test]
 fn workerd_durable_object_stub_dispatch_matches_remote_contract() {
+    let _route_case = lock_test_route_case();
     install_test_routes();
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);
@@ -1917,6 +1930,7 @@ fn rpc_clone_ok(fn_crossing: &str) -> serde_json::Value {
 /// rides `__rpc_call` and the host channel's clone bytes.
 #[test]
 fn structured_clone_do_rpc_survives_the_host_channel() {
+    let _route_case = lock_test_route_case();
     install_test_routes();
     let database = TestDatabase::new();
     let mut worker = test_worker(&database.scope, false);
@@ -2011,6 +2025,7 @@ fn workerd_stored_stubs_survive_isolate_restart() {
 
 #[test]
 fn workerd_broken_stub_stays_broken_until_replaced() {
+    let _route_case = lock_test_route_case();
     install_test_routes();
     let source_database = TestDatabase::new();
     let mut source_worker = test_worker(&source_database.scope, false);
@@ -2076,6 +2091,7 @@ fn workerd_broken_stub_stays_broken_until_replaced() {
 
 #[test]
 fn workerd_process_exit_breaks_only_the_observing_stub_until_replaced() {
+    let _route_case = lock_test_route_case();
     install_test_routes();
     let source_database = TestDatabase::new();
     let mut source_worker = test_worker(&source_database.scope, false);
@@ -2145,6 +2161,7 @@ fn workerd_process_exit_breaks_only_the_observing_stub_until_replaced() {
 
 #[test]
 fn workerd_abort_signal_cancels_a_routed_durable_object_fetch() {
+    let _route_case = lock_test_route_case();
     install_test_routes();
     let source_database = TestDatabase::new();
     let mut source_worker = test_worker(&source_database.scope, false);
@@ -2294,6 +2311,7 @@ fn workerd_abort_signal_cancels_an_owned_inline_durable_object_fetch() {
 
 #[test]
 fn workerd_aborted_parent_request_does_not_abort_its_wait_until_subrequest() {
+    let _route_case = lock_test_route_case();
     install_test_routes();
     let source_database = TestDatabase::new();
     let mut source_worker = test_worker(&source_database.scope, false);
@@ -2401,6 +2419,7 @@ fn workerd_aborted_parent_request_does_not_abort_its_wait_until_subrequest() {
 
 #[test]
 fn workerd_canceling_response_reader_aborts_the_producing_request() {
+    let _route_case = lock_test_route_case();
     install_test_routes();
     let source_database = TestDatabase::new();
     let mut source_worker = test_worker(&source_database.scope, false);
@@ -2490,6 +2509,7 @@ fn workerd_canceling_response_reader_aborts_the_producing_request() {
 
 #[test]
 fn workerd_canceling_forwarded_response_reader_aborts_each_producing_request() {
+    let _route_case = lock_test_route_case();
     install_test_routes();
     let source_database = TestDatabase::new();
     let mut source_worker = test_worker(&source_database.scope, false);

@@ -1547,8 +1547,10 @@ fn remote_route(owner: ownership::ResolvedOwner) -> anyhow::Result<CellRoute> {
 /// serialization guard and the global activation-concurrency slot. Both exist
 /// only to be dropped when the activation finishes.
 struct ActivationHold {
-    _guard: tokio::sync::OwnedMutexGuard<()>,
+    // Preserve the original parameter drop order: release the fleet-wide
+    // concurrency slot before the per-cell serialization latch.
     _slot: tokio::sync::OwnedSemaphorePermit,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
 async fn finish_activation(

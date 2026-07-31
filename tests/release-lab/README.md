@@ -705,8 +705,8 @@ LAB_PRESSURE_OWNERSHIP=release
 runtime and conditionally publishes an unowned record so later demand can move to spare or newly
 added capacity. `sticky` makes it a local residency-cache eviction instead: the continuously leased
 owner retains its fenced epoch and can restore without an ownership GET/CAS. Use `release` for
-rebalance and drain experiments; use `sticky` when measuring an oversubscribed durable population
-on a fixed, already balanced fleet. Sticky mode is deliberately rejected with lazy node leases.
+rebalance and drain experiments; use `sticky` when measuring an oversubscribed durable population on
+a fixed, already balanced fleet. Sticky mode is deliberately rejected with lazy node leases.
 
 Validate the driver and the pressure path with a short 20,000-cell pilot first:
 
