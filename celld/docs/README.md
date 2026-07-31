@@ -1,8 +1,16 @@
 # celld documentation
 
-celld is a standalone runtime for running Cloudflare Workers and Durable
-Objects on your own machines. A fleet shares one S3-compatible bucket and does
-not require a control plane or join service.
+celld is a self-hosted distributed system that you program like a database.
+Each Durable Object is its own SQLite database with a single writer, addressed
+by name and continuously replicated to an S3-compatible bucket you own. A fleet
+of celld nodes coordinates through that bucket alone — no control plane, no
+membership service, no consensus — running Cloudflare Workers and Durable
+Objects on your own machines.
+
+Because state is partitioned into one small database per object from the first
+line of code, applications shard by construction. The contention, hot spots,
+and blast-radius failures of a single shared database are designed out rather
+than managed: a runaway object can only affect its own cell.
 
 ## Contents
 

@@ -971,59 +971,41 @@ const receipts = [
   },
 ];
 
-// The stack is the lock-in argument: every load-bearing piece is something that
-// already outlived us and that someone else maintains.
-const stack = [
-  { n: "Rust", p: "the engine" },
-  { n: "V8", p: "the isolates" },
-  { n: "SQLite", p: "per-cell storage" },
-  { n: "Litestream", p: "bucket replication" },
+// The lock-in argument as one equation on a chalkboard: every load-bearing
+// piece is open infrastructure someone else already maintains, and the whole
+// thing rests on S3. Tilted, hand-lettered — the one deliberately playful beat.
+const CHALK_PARTS = [
+  { n: "Rust", c: "c-rust" },
+  { n: "V8", c: "c-v8" },
+  { n: "SQLite", c: "c-sqlite" },
+  { n: "Litestream", c: "c-lite" },
 ];
 
-const lockin = [
-  {
-    n: "OPEN",
-    h: "MIT engine",
-    p: (
-      <>
-        <span className="mono">celld</span>{" "}
-        runs your whole fleet on its own — serving, coordinating, firing its own
-        alarms. Nothing proprietary sits on the data path.
-      </>
-    ),
-  },
-  {
-    n: "YOURS",
-    h: "Your data, open format",
-    p: (
-      <>
-        State is SQLite + LTX in a bucket on your account, readable with{" "}
-        <span className="mono">sqlite3</span> or DuckDB while the fleet runs.
-      </>
-    ),
-  },
-  {
-    n: "COMPATIBLE",
-    h: "Familiar object model",
-    p: (
-      <>
-        The same named, single-threaded object model with per-object storage,
-        alarms, WebSockets, and Worker bindings.
-      </>
-    ),
-  },
-  {
-    n: "ESCAPE",
-    h: "No hosted dependency",
-    p: (
-      <>
-        The deployment protocol is a versioned bucket format. Run with{" "}
-        <span className="mono">celld --bucket</span>; no celld.dev account
-        participates in serving or ownership.
-      </>
-    ),
-  },
-];
+function Chalkboard() {
+  return (
+    <div className="chalkboard-wrap">
+      <div
+        className="chalkboard"
+        role="img"
+        aria-label="celld equals Rust plus V8 plus SQLite plus Litestream — a distributed system that rests entirely on S3"
+      >
+        <div className="chalk-eq" aria-hidden="true">
+          <span className="c-brand">celld</span>
+          <span className="c-op">=</span>
+          {CHALK_PARTS.map((p, i) => (
+            <span key={p.n} className="chalk-term">
+              {i > 0 && <span className="c-op">+</span>}
+              <span className={p.c}>{p.n}</span>
+            </span>
+          ))}
+        </div>
+        <div className="chalk-note" aria-hidden="true">
+          a distributed system that rests entirely on S3
+        </div>
+      </div>
+    </div>
+  );
+}
 
 const tiers: {
   badge: string;
@@ -1137,7 +1119,7 @@ export default function App() {
               <h1 className="partno mono">celld</h1>
             </div>
             <h2 className="tagline">
-              self-hosted <b>Durable Objects</b>
+              self-hosted, distributed <b>Durable Objects</b>
             </h2>
           </div>
           <div className="hero-claims">
@@ -1245,41 +1227,12 @@ export default function App() {
       </section>
 
       <Section title="Open by construction">
-        <div className="install mb24">
-          <code id="cmd2">
-            <span className="p">$</span> celld{" "}
-            <span className="a">--bucket</span> s3://YOUR-BUCKET
-          </code>
-          <Copy />
-        </div>
-        <p className="lead mb8">
-          That process is the runtime. It talks directly to your bucket,
-          coordinates directly with its peers, and serves requests without a
-          celld.dev account.
-        </p>
         <p className="lead mb24">
-          State is SQLite in a bucket{" "}
-          <b>on your account</b>, and the deployment is a documented, versioned
-          bucket format. The load-bearing pieces are infrastructure the industry
-          already runs, none of them under our control.
+          No proprietary parts on the data path. Every load-bearing piece is
+          open infrastructure the industry already runs, and the whole system
+          rests on object storage you own.
         </p>
-        <div className="stack mb24">
-          {stack.map((s) => (
-            <div className="stack-item" key={s.n}>
-              <span className="stack-n mono">{s.n}</span>
-              <span className="stack-p">{s.p}</span>
-            </div>
-          ))}
-        </div>
-        <div className="cards two">
-          {lockin.map((c) => (
-            <div className="card" key={c.n}>
-              <div className="n mono">{c.n}</div>
-              <h4>{c.h}</h4>
-              <p>{c.p}</p>
-            </div>
-          ))}
-        </div>
+        <Chalkboard />
       </Section>
 
       <section id="pricing">
