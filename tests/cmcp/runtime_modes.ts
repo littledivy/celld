@@ -5144,6 +5144,56 @@ async function unavailableNodeLookupIsNegativeCached(): Promise<void> {
       `an unavailable shared node must be read once for routing plus once per authoritative ` +
         `takeover, not once per serialized routing waiter: ${staleLeaseReads} reads`,
     );
+
+    // A takeover is not one instantaneous cohort in production: requests for
+    // cells owned by the same dead node arrive throughout the connection
+    // ramp. Keep that shared negative observation across successive waves,
+    // while still requiring each authoritative takeover to reread the lease.
+    const waveNode = "expired-multi-wave-owner";
+    const waveLeasePath = `/managed-test/nodes/${waveNode}.json`;
+    const waveNames = ["negative-wave-a", "negative-wave-b", "negative-wave-c"];
+    const waveScopes = await Promise.all(waveNames.map(async (name) =>
+      await (await fetch(
+        `http://127.0.0.1:${port}/scope?name=${encodeURIComponent(name)}`,
+      )).text()
+    ));
+    bucket.writeText(
+      `nodes/${waveNode}.json`,
+      JSON.stringify({
+        node: waveNode,
+        expires_ms: Date.now() - 1_000,
+        addr: "127.0.0.1:1",
+        peer_protocol: PEER_PROTOCOL_VERSION,
+      }),
+    );
+    for (const scope of waveScopes) {
+      bucket.writeText(
+        `cells/${scope}/own.json`,
+        JSON.stringify({ node: waveNode, epoch: 1 }),
+      );
+    }
+    const waveStart = bucket.requests.length;
+    for (const [index, name] of waveNames.entries()) {
+      const response = await fetch(
+        `http://127.0.0.1:${port}/cell?name=${encodeURIComponent(name)}`,
+        { signal: AbortSignal.timeout(10_000) },
+      );
+      assert.equal(response.status, 200);
+      assert.equal(await response.text(), "served");
+      if (index + 1 < waveNames.length) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, 275)
+        );
+      }
+    }
+    const waveLeaseReads = bucket.requests.slice(waveStart).filter((request) =>
+      request.method === "GET" && request.pathname === waveLeasePath
+    ).length;
+    assert.ok(
+      waveLeaseReads <= waveNames.length + 1,
+      `successive takeover waves must share one routing observation while each ` +
+        `authoritative acquisition rereads the lease: ${waveLeaseReads} reads`,
+    );
   } finally {
     await stop([child], [bucket.server], [runtime]);
   }

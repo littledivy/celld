@@ -1186,16 +1186,6 @@ fn spawn_cell(
     }
 }
 
-async fn resolve_owner_cached(
-    cx: &Ctx,
-    scope: &str,
-) -> anyhow::Result<Option<ownership::ResolvedOwner>> {
-    Ok(match resolve_owner_cached_lookup(cx, scope).await?.lookup {
-        OwnerLookup::Live(owner) => Some(owner),
-        OwnerLookup::Missing | OwnerLookup::Unavailable => None,
-    })
-}
-
 enum OwnerLookup {
     Live(ownership::ResolvedOwner),
     /// The authoritative ownership GET returned 404. A conditional epoch-one
@@ -1215,7 +1205,15 @@ struct OwnerLookupResult {
     node_lease_lookup_us: u64,
 }
 
-const NODE_UNAVAILABLE_CACHE_MS: u64 = 250;
+const NODE_UNAVAILABLE_CACHE_MIN_MS: u64 = 250;
+const NODE_UNAVAILABLE_CACHE_MAX_MS: u64 = 2_000;
+
+fn node_unavailable_cache_ms(node_ttl_ms: u64) -> u64 {
+    (node_ttl_ms / 5).clamp(
+        NODE_UNAVAILABLE_CACHE_MIN_MS,
+        NODE_UNAVAILABLE_CACHE_MAX_MS,
+    )
+}
 
 struct CellRouteTiming {
     started: Instant,
@@ -1461,7 +1459,8 @@ async fn resolve_node_cached(
             cache.remove(node);
             cx.node_unavailable_cache.lock().unwrap().insert(
                 node.to_string(),
-                Instant::now() + Duration::from_millis(NODE_UNAVAILABLE_CACHE_MS),
+                Instant::now()
+                    + Duration::from_millis(node_unavailable_cache_ms(cx.node_ttl_ms)),
             );
         }
     }
@@ -1807,9 +1806,22 @@ async fn ensure_cell_with_admission(
         Some(epoch) => epoch,
         None => { // lost the create race; whoever won owns it (maybe us)
             cx.owner_cache.lock().unwrap().remove(scope);
-            let owner = resolve_owner_cached(cx, scope)
+            // A previously unavailable node may have renewed while its
+            // negative routing observation was cached. The authoritative
+            // acquisition just proved we did not win, so bypass routing
+            // caches once rather than returning a transient no-owner error
+            // for the rest of the coalescing window.
+            let owner = ownership::resolve_owner(&cx.c, &cx.bucket, scope)
                 .await?
                 .context("ownership race winner has no live route")?;
+            cx.node_unavailable_cache
+                .lock()
+                .unwrap()
+                .remove(&owner.node);
+            cx.owner_cache
+                .lock()
+                .unwrap()
+                .insert(scope.to_string(), owner.clone());
             if owner.node == cx.node {
                 anyhow::bail!("ownership points to this node before the cell is resident");
             }
