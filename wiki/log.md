@@ -7628,3 +7628,22 @@
   stage opens $EDITOR for the commit message (hangs headless — use EDITOR=true)
   and its EXIT trap references a now-out-of-scope $tmp under set -u (harmless
   "unbound variable" after a successful push).
+
+- 2026-07-31 (Wrote designs/true-dst.md scoping real DST + the Yusuke
+  convergence) Researched what it takes to go from "deterministic sim of a
+  model" (tests/p0/p0f, a standalone crate that doesn't import celld) to true
+  FoundationDB-style DST (the real coordination + durability code run under
+  simulation). Findings: p0f/core.rs is a proper sans-IO seeded fault-injecting
+  state machine with teeth, but it models per-cell CAS ownership while
+  production is per-node lease + write-once own.json; celld/src has no
+  Store/Clock/Rand trait and the lifecycle is emergent tokio side effects in
+  the Ctx god-struct; Litestream is a subprocess black box so the durability
+  path is untestable under DST. Plan: one shared sans-IO core (reuse p0f's
+  event/action vocab + invariants + teeth + the lazy-lease corpus, fix the
+  topology to node-level), run it under BOTH stateright (model-check, Yusuke's
+  bottom-up) and the p0f-descended deep-sim driver; keep Litestream but move
+  WAL capture in-process (Turso/libSQL virtual-WAL, Yusuke's experiment) behind
+  a Replicator trait -> synchronous durability + simulatable storage faults.
+  Model checking and simulation are complements at different layers; don't
+  adopt madsim/turmoil as the foundation (sans-IO is portable); don't run V8 in
+  the sim.
