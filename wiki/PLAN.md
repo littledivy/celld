@@ -212,6 +212,16 @@ agent, HN/Discourse post led by the spec sheet and the migration tool.
 
 ---
 
+## Repository maintenance debt
+
+- [ ] Rename `tests/cmcp/` to a runtime-oriented name. It contains the private
+  standalone, managed, deploy, replication, and runtime-mode integration
+  corpus; the current path incorrectly suggests that standalone `celld`
+  behavior depends on CMCP. Preserve the private/public test boundary and
+  update release scripts and CI references atomically when doing the rename.
+
+---
+
 ## Timeline
 
 | stage                | weeks | cumulative                |
