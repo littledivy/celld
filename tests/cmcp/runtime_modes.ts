@@ -5834,7 +5834,11 @@ async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
     }
     export default {
       fetch(request, env) {
-        const name = new URL(request.url).searchParams.get("name") ?? "default";
+        const url = new URL(request.url);
+        const name = url.searchParams.get("name") ?? "default";
+        if (url.pathname === "/scope") {
+          return new Response("TestObject:" + env.OBJECT.idFromName(name).toString());
+        }
         return env.OBJECT.getByName(name).fetch(request);
       }
     };`;
@@ -5899,23 +5903,29 @@ async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
     return count;
   };
 
-  const hibernationCacheCount = async (): Promise<number> => {
-    let count = 0;
+  const hibernationCacheScopes = async (): Promise<Set<string>> => {
+    const scopes = new Set<string>();
     const visit = async (directory: string): Promise<void> => {
       for await (const entry of Deno.readDir(directory)) {
         const path = `${directory}/${entry.name}`;
         if (entry.isDirectory) await visit(path);
-        else if (entry.name === "db.hibernated") count++;
+        else if (entry.name === "db.hibernated") {
+          const scope = path.split("/").find((part) => part.startsWith("TestObject:"));
+          assert.ok(scope, `hibernation snapshot has no cell scope: ${path}`);
+          scopes.add(scope);
+        }
       }
     };
     await visit(runtime);
-    return count;
+    return scopes;
   };
-  const replicaReadCount = (): number =>
+  const replicaReadCount = (scope: string): number =>
     bucket.requests.filter((request) => {
       if (request.method !== "GET") return false;
       const prefix = new URLSearchParams(request.search ?? "").get("prefix") ?? "";
-      return request.pathname.includes("/ltx/") || prefix.includes("/ltx/");
+      const pathname = decodeURIComponent(request.pathname);
+      const replicaPrefix = `cells/${scope}/ltx/`;
+      return pathname.includes(`/${replicaPrefix}`) || prefix.includes(replicaPrefix);
     }).length;
 
   try {
@@ -5950,8 +5960,9 @@ async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
       4,
       "sticky pressure must evict residency down to the low watermark",
     );
+    const cachedScopes = await hibernationCacheScopes();
     assert.equal(
-      await hibernationCacheCount(),
+      cachedScopes.size,
       8,
       "sticky pressure must retain evicted state in the node-local disk cache",
     );
@@ -5973,36 +5984,33 @@ async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
       "residency eviction must not become distributed ownership churn",
     );
 
-    // Wake one known cache miss while the node has capacity. Probe rooms
-    // until the cache count falls: resident hits leave it unchanged, while a
-    // sticky disk-cache hit atomically moves one snapshot back into the
-    // watched tree. That wake must not consult the replica prefix at all.
-    let cacheCount = await hibernationCacheCount();
-    let wokeFromLocalCache = false;
-    for (let index = 0; index < 12 && !wokeFromLocalCache; index++) {
-      const replicaRequestsBefore = replicaReadCount();
-      const response = await fetch(
-        `http://127.0.0.1:${port}/?name=room-${index}`,
-        { signal: AbortSignal.timeout(5_000) },
-      );
-      assert.equal(response.status, 200);
-      assert.equal(await response.text(), `sticky-value-${index}`);
-      const nextCacheCount = await hibernationCacheCount();
-      if (nextCacheCount < cacheCount) {
-        const replicaRequestsAfter = replicaReadCount();
-        assert.equal(
-          replicaRequestsAfter,
-          replicaRequestsBefore,
-          "same-node sticky cache wake must not touch the replica store",
-        );
-        wokeFromLocalCache = true;
-      }
-      cacheCount = nextCacheCount;
+    // Resolve names without dispatching to an actor, then wake an exact cache
+    // miss. Background replica verification for other resident cells can run
+    // concurrently, so the assertion is scoped to this hibernated cell.
+    let cachedRoom: { index: number; scope: string } | undefined;
+    for (let index = 0; index < 12 && !cachedRoom; index++) {
+      const scope = await (await fetch(
+        `http://127.0.0.1:${port}/scope?name=room-${index}`,
+      )).text();
+      if (cachedScopes.has(scope)) cachedRoom = { index, scope };
     }
+    assert.ok(cachedRoom, "fixture must identify a sticky disk-cache miss");
+    const replicaRequestsBefore = replicaReadCount(cachedRoom.scope);
+    const response = await fetch(
+      `http://127.0.0.1:${port}/?name=room-${cachedRoom.index}`,
+      { signal: AbortSignal.timeout(5_000) },
+    );
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), `sticky-value-${cachedRoom.index}`);
     assert.equal(
-      wokeFromLocalCache,
-      true,
-      "fixture must exercise a sticky disk-cache wake",
+      (await hibernationCacheScopes()).size,
+      7,
+      "a sticky disk-cache wake must consume its local snapshot",
+    );
+    assert.equal(
+      replicaReadCount(cachedRoom.scope),
+      replicaRequestsBefore,
+      "same-node sticky cache wake must not touch the replica store",
     );
 
     // Five residents plus the remaining sticky cache misses exceed the
