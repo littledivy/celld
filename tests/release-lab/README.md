@@ -566,6 +566,19 @@ failure. Its final pass must recover and match every room before the command can
 remains credentialless, and `driver.json` binds the committed probe, image digest, duration, request
 rate, concurrency, and request/recovery timeouts.
 
+For a machine-loss run behind a health-checked ingress layer, exclude the fault targets from the
+probe's direct ingress rotation while leaving every cell in the oracle:
+
+```sh
+FAULT_PROBE_EXCLUDE_INGRESSES=0,1 \
+  ./run-fault-probe-remote.sh "fault-vm-n1-n2-$stamp" \
+  ".state/results/<green-snapshot>/workload-manifest.json"
+```
+
+Indices are zero-based positions in the preserved manifest. This models endpoint withdrawal and
+isolates ownership/R2 recovery. Run and preserve the unfiltered static-ingress case separately; it
+measures dead-endpoint behavior and reports achieved versus target request rate.
+
 For smaller steps that fit the operator machine's port range, the equivalent direct command is:
 
 ```sh

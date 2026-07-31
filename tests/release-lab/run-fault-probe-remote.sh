@@ -48,6 +48,12 @@ request_rate=${FAULT_PROBE_REQUEST_RATE:-200}
 concurrency=${FAULT_PROBE_CONCURRENCY:-64}
 request_timeout=${FAULT_PROBE_REQUEST_TIMEOUT_MS:-20000}
 recovery_timeout=${FAULT_PROBE_RECOVERY_TIMEOUT_SECONDS:-120}
+excluded_ingresses=${FAULT_PROBE_EXCLUDE_INGRESSES:-}
+if [[ -n "$excluded_ingresses" &&
+      ! "$excluded_ingresses" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+  echo "FAULT_PROBE_EXCLUDE_INGRESSES must be comma-separated zero-based indices" >&2
+  exit 2
+fi
 driver_name="${LAB_PREFIX}-n$((LAB_LOADED_NODE_COUNT + 1))"
 driver_public_ip=$(
   jq -er --arg name "$driver_name" \
@@ -104,11 +110,18 @@ args=(
   --request-timeout-ms "$request_timeout"
   --recovery-timeout-seconds "$recovery_timeout"
 )
+if [[ -n "$excluded_ingresses" ]]; then
+  IFS=, read -r -a excluded_ingress_array <<<"$excluded_ingresses"
+  for excluded_ingress in "${excluded_ingress_array[@]}"; do
+    args+=(--exclude-ingress "$excluded_ingress")
+  done
+fi
 printf -v command '%q ' "${args[@]}"
 
 echo "driver=$driver_name public=$driver_public_ip overlay=$driver_overlay_ip"
 echo "image=$DENO_IMAGE id=$image_id commit=$commit"
 echo "duration_s=$duration request_rate=$request_rate concurrency=$concurrency"
+echo "excluded_ingresses=${excluded_ingresses:-none}"
 set +e
 ssh "${ssh_opts[@]}" "$target" \
   "docker run --rm --user root --network host \
@@ -135,6 +148,7 @@ jq -n \
   --argjson concurrency "$concurrency" \
   --argjson request_timeout_ms "$request_timeout" \
   --argjson recovery_timeout_seconds "$recovery_timeout" \
+  --arg excluded_ingresses "$excluded_ingresses" \
   --argjson exit_code "$run_status" \
   '{
     schema:1,
@@ -147,6 +161,10 @@ jq -n \
     concurrency:$concurrency,
     request_timeout_ms:$request_timeout_ms,
     recovery_timeout_seconds:$recovery_timeout_seconds,
+    excluded_ingresses:
+      (if $excluded_ingresses == "" then [] else
+        ($excluded_ingresses | split(",") | map(tonumber))
+      end),
     exit_code:$exit_code
   }' >"$local_output/driver.json"
 

@@ -84,6 +84,8 @@ Deno.test("release fault probe preserves exact ledgers and reports recovery tail
       "2000",
       "--recovery-timeout-seconds",
       "30",
+      "--exclude-ingress",
+      "2",
     ]),
     {
       manifest: "manifest.json",
@@ -93,6 +95,7 @@ Deno.test("release fault probe preserves exact ledgers and reports recovery tail
       concurrency: 8,
       requestTimeoutMs: 2_000,
       recoveryTimeoutMs: 30_000,
+      excludedIngresses: [2],
     },
   );
 });
@@ -167,6 +170,8 @@ Deno.test("release fault probe retries activation and verifies its final baselin
       rooms: 2,
       requests: 2,
       successes: 0,
+      target_request_rate: 10,
+      achieved_request_rate: 20,
       recovery_requests: 2,
       recovery_failures: 0,
       transient_failures: { http_503: 2 },

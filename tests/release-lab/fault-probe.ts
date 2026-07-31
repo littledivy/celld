@@ -15,6 +15,7 @@ interface ProbeOptions {
   concurrency: number;
   requestTimeoutMs: number;
   recoveryTimeoutMs: number;
+  excludedIngresses: number[];
 }
 
 interface Manifest {
@@ -35,6 +36,15 @@ if (import.meta.main) {
 
 async function run(options: ProbeOptions) {
   const manifest = JSON.parse(await Deno.readTextFile(options.manifest)) as Manifest;
+  for (const index of options.excludedIngresses) {
+    if (index >= manifest.ingresses.length) {
+      throw new Error(
+        `--exclude-ingress ${index} is outside the ${manifest.ingresses.length} manifest ingresses`,
+      );
+    }
+  }
+  const excludedIngresses = new Set(options.excludedIngresses);
+  manifest.ingresses = manifest.ingresses.filter((_, index) => !excludedIngresses.has(index));
   const rooms = [...new Set(manifest.clients.map((client) => client.room))];
   if (rooms.length === 0 || manifest.ingresses.length === 0) {
     throw new Error("manifest must contain rooms and ingresses");
@@ -258,6 +268,10 @@ async function run(options: ProbeOptions) {
     rooms: rooms.length,
     requests,
     successes,
+    target_request_rate: options.requestRate,
+    achieved_request_rate: Math.round(
+      requests / (options.durationMs / 1_000) * 100,
+    ) / 100,
     recovery_requests: recoveryRequests,
     recovery_failures: recoveryFailures,
     transient_failures: failures,
@@ -350,6 +364,7 @@ export function parseOptions(args: string[]): ProbeOptions {
     concurrency: 64,
     requestTimeoutMs: 20_000,
     recoveryTimeoutMs: 120_000,
+    excludedIngresses: [],
   };
   for (let index = 0; index < args.length; index++) {
     const flag = args[index];
@@ -380,12 +395,18 @@ export function parseOptions(args: string[]): ProbeOptions {
       case "--recovery-timeout-seconds":
         options.recoveryTimeoutMs = positiveNumber(value(), flag) * 1000;
         break;
+      case "--exclude-ingress":
+        options.excludedIngresses.push(nonNegativeInteger(value(), flag));
+        break;
       default:
         throw new Error(`unknown option: ${flag}`);
     }
   }
   if (options.manifest === "") throw new Error("--manifest is required");
   if (options.concurrency > 512) throw new Error("--concurrency must be <= 512");
+  if (new Set(options.excludedIngresses).size !== options.excludedIngresses.length) {
+    throw new Error("--exclude-ingress values must be unique");
+  }
   return options;
 }
 
@@ -435,6 +456,14 @@ function positiveNumber(value: string, flag: string): number {
   const parsed = Number(value);
   if (!Number.isFinite(parsed) || parsed <= 0) {
     throw new Error(`${flag} must be positive`);
+  }
+  return parsed;
+}
+
+function nonNegativeInteger(value: string, flag: string): number {
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new Error(`${flag} must be a non-negative integer`);
   }
   return parsed;
 }
