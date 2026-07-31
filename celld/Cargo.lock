@@ -782,6 +782,7 @@ dependencies = [
  "aws-smithy-http-client",
  "axum",
  "base64 0.22.1",
+ "celld-coord",
  "deno_core_icudata",
  "ed25519-dalek",
  "encoding_rs",
@@ -819,6 +820,10 @@ dependencies = [
  "urlpattern",
  "v8",
 ]
+
+[[package]]
+name = "celld-coord"
+version = "0.0.1"
 
 [[package]]
 name = "cexpr"

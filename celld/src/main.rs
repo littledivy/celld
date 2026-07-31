@@ -32,6 +32,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
 use crate::protocol::{DeployPointer, Manifest};
+use celld_coord::pressure::Load;
+use celld_coord::pressure::PressureConfig;
 use js::CellJob;
 use rand::RngCore;
 use std::collections::HashMap;
@@ -355,14 +357,6 @@ struct Ctx {
     websocket_counts: Mutex<HashMap<String, usize>>,
 }
 
-#[derive(Clone, Copy)]
-struct PressureConfig {
-    resident_high: Option<usize>,
-    resident_low: usize,
-    rss_high_bytes: Option<u64>,
-    cpu_high_x100: Option<u64>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PressureOwnership {
     /// Releasing ownership lets demand rebalance onto newly added capacity.
@@ -386,116 +380,39 @@ impl PressureOwnership {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PressureState {
-    admission_blocked: bool,
-    shedding: bool,
-    trigger: Option<&'static str>,
-}
-
-impl PressureConfig {
-    fn from_environment() -> anyhow::Result<Self> {
-        let resident_high = parse_positive_environment::<usize>(
-            "CELLD_MAX_RESIDENT_CELLS",
-        )?;
-        let resident_low = match (
-            resident_high,
-            parse_positive_environment::<usize>("CELLD_RESIDENT_LOW_WATER")?,
-        ) {
-            (Some(high), Some(low)) if low < high => low,
-            (Some(high), Some(low)) => anyhow::bail!(
-                "CELLD_RESIDENT_LOW_WATER ({low}) must be below \
-                 CELLD_MAX_RESIDENT_CELLS ({high})"
-            ),
-            (Some(high), None) => high.saturating_mul(4) / 5,
-            (None, Some(_)) => anyhow::bail!(
-                "CELLD_RESIDENT_LOW_WATER requires CELLD_MAX_RESIDENT_CELLS"
-            ),
-            (None, None) => 0,
-        };
-        let rss_high_bytes = parse_positive_environment::<u64>("CELLD_MAX_RSS_MB")?
-            .map(|megabytes| megabytes.saturating_mul(1024 * 1024));
-        let cpu_high_x100 = parse_positive_environment::<u64>("CELLD_MAX_CPU_PERCENT")?
-            .map(|percent| percent.saturating_mul(100));
-        Ok(Self {
-            resident_high,
-            resident_low,
-            rss_high_bytes,
-            cpu_high_x100,
-        })
-    }
-
-    fn trigger(
-        self,
-        resident_cells: usize,
-        rss_bytes: u64,
-        cpu_percent_x100: u64,
-    ) -> Option<&'static str> {
-        if self
-            .resident_high
-            .is_some_and(|high| resident_cells >= high)
-        {
-            return Some("resident_cells");
-        }
-        if self
-            .rss_high_bytes
-            .is_some_and(|high| rss_bytes >= high)
-        {
-            return Some("rss");
-        }
-        if self
-            .cpu_high_x100
-            .is_some_and(|high| cpu_percent_x100 >= high)
-        {
-            return Some("cpu");
-        }
-        None
-    }
-
-    fn relieved(
-        self,
-        resident_cells: usize,
-        rss_bytes: u64,
-        cpu_percent_x100: u64,
-    ) -> bool {
-        let resident_ok = self
-            .resident_high
-            .is_none_or(|_| resident_cells <= self.resident_low);
-        let rss_ok = self
-            .rss_high_bytes
-            .is_none_or(|high| rss_bytes <= high.saturating_mul(4) / 5);
-        let cpu_ok = self
-            .cpu_high_x100
-            .is_none_or(|high| cpu_percent_x100 <= high.saturating_mul(4) / 5);
-        resident_ok && rss_ok && cpu_ok
-    }
-
-    fn release_target(self, resident_cells: usize, reason: &str) -> usize {
-        if reason == "resident_cells" {
-            self.resident_low
-        } else {
-            resident_cells.saturating_sub((resident_cells / 10).max(1))
-        }
-    }
-
-    fn state(
-        self,
-        resident_cells: usize,
-        rss_bytes: u64,
-        cpu_percent_x100: u64,
-        was_shedding: bool,
-    ) -> PressureState {
-        let trigger = self.trigger(resident_cells, rss_bytes, cpu_percent_x100);
-        let admission_blocked = trigger.is_some();
-        let shedding = admission_blocked
-            || (was_shedding
-                && !self.relieved(resident_cells, rss_bytes, cpu_percent_x100));
-        PressureState {
-            admission_blocked,
-            shedding,
-            trigger,
-        }
-    }
+/// The sans-IO `PressureConfig` classifier lives in `celld_coord::pressure`;
+/// only its construction reads the environment, so that adapter stays here at
+/// the I/O edge as a free function (it cannot be an inherent method on a type
+/// from another crate).
+fn pressure_config_from_environment() -> anyhow::Result<PressureConfig> {
+    let resident_high = parse_positive_environment::<usize>(
+        "CELLD_MAX_RESIDENT_CELLS",
+    )?;
+    let resident_low = match (
+        resident_high,
+        parse_positive_environment::<usize>("CELLD_RESIDENT_LOW_WATER")?,
+    ) {
+        (Some(high), Some(low)) if low < high => low,
+        (Some(high), Some(low)) => anyhow::bail!(
+            "CELLD_RESIDENT_LOW_WATER ({low}) must be below \
+             CELLD_MAX_RESIDENT_CELLS ({high})"
+        ),
+        (Some(high), None) => high.saturating_mul(4) / 5,
+        (None, Some(_)) => anyhow::bail!(
+            "CELLD_RESIDENT_LOW_WATER requires CELLD_MAX_RESIDENT_CELLS"
+        ),
+        (None, None) => 0,
+    };
+    let rss_high_bytes = parse_positive_environment::<u64>("CELLD_MAX_RSS_MB")?
+        .map(|megabytes| megabytes.saturating_mul(1024 * 1024));
+    let cpu_high_x100 = parse_positive_environment::<u64>("CELLD_MAX_CPU_PERCENT")?
+        .map(|percent| percent.saturating_mul(100));
+    Ok(PressureConfig {
+        resident_high,
+        resident_low,
+        rss_high_bytes,
+        cpu_high_x100,
+    })
 }
 
 fn parse_positive_environment<T>(name: &str) -> anyhow::Result<Option<T>>
@@ -3986,7 +3903,7 @@ async fn async_main() -> anyhow::Result<()> {
     })
     .await?;
     let node_load = lease_manager.load_state();
-    let pressure_config = PressureConfig::from_environment()?;
+    let pressure_config = pressure_config_from_environment()?;
     let pressure_ownership = PressureOwnership::from_environment()?;
     if pressure_ownership == PressureOwnership::Sticky
         && lease_mode == ownership::LeaseLifecycleMode::Lazy
@@ -4408,9 +4325,7 @@ async fn async_main() -> anyhow::Result<()> {
             let fd_limit = file_descriptor_limit();
             let was_shedding = load_cx.shedding.load(Ordering::Acquire);
             let pressure = load_cx.pressure_config.state(
-                resident_cells,
-                rss_bytes,
-                cpu_percent_x100,
+                Load { resident_cells, rss_bytes, cpu_percent_x100 },
                 was_shedding,
             );
             load_cx.admission_pressure
@@ -4462,11 +4377,11 @@ async fn async_main() -> anyhow::Result<()> {
             tick.tick().await;
             wake_guards.clear();
             let load = scx.node_load.snapshot();
-            let pressure_reason = scx.pressure_config.trigger(
-                load.resident_cells,
-                load.rss_bytes,
-                load.cpu_percent_x100,
-            );
+            let pressure_reason = scx.pressure_config.trigger(Load {
+                resident_cells: load.resident_cells,
+                rss_bytes: load.rss_bytes,
+                cpu_percent_x100: load.cpu_percent_x100,
+            });
             let pressure_target = scx.shedding.load(Ordering::Acquire).then(|| {
                 scx.pressure_config.release_target(
                     load.resident_cells,

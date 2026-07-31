@@ -15,6 +15,7 @@ level = "warn"
 check-cfg = ["cfg(celld_internal_tests)"]
 
 [dependencies]
+celld-coord = { path = "core" }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 serde = { version = "1", features = ["derive"] }

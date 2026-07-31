@@ -174,15 +174,50 @@ is already prototyping this; fold it in when the core lands.
 
 ## Migration order (incremental; each subsystem lands behind a trait alone)
 
-From the coordination-internals survey, easiest → hardest:
+From the coordination-internals survey, easiest → hardest. Progress lives on the
+`dst-sansio` branch; the core is `celld/src/sansio/` (ports in `mod.rs`).
 
-1. **Prove the pattern on the pure bits** already sans-IO: `wake.rs` alarm-truth
-   core (`ops`/`covered`/`due_cells`, already `now_ms`-injected) and
-   `PressureConfig::state` (a pure function of a sample).
+1. ✅ **Prove the pattern on the pure bits** already sans-IO: `wake.rs`
+   alarm-truth core and `PressureConfig::state`. **Done** — both extracted to
+   `sansio::{wake,pressure}` and *wired into production* (`WakeFlusher`
+   delegates to `WakeCore`; `main.rs` uses `sansio::pressure`), so the shipping
+   code runs the extracted core, not a copy. A deterministic in-memory
+   `ObjectStore` + seeded schedule prove the wake durability invariant.
 2. **`ObjectStore` + `Clock` + `Rand` traits threaded through `ownership.rs`;**
    lease/takeover/death become deterministic directly (their decisions are tiny;
-   the work is the trait + unifying the 5 near-duplicate list loops). Turn the
-   renewal loop into a step-function; `Fence` becomes an Effect.
+   the work is the trait + unifying the 5 near-duplicate list loops).
+   - ✅ **Renewal loop is a step-function; `Fence` is an Effect.** Done —
+     `sansio::lease::decide(LeaseTick) -> LeaseAction`; the loop is its executor
+     (`Fence` → `process::exit(3)`, `Renew` → CAS). Monotonic-by-construction,
+     unit-tested, at the node-lease topology.
+   - ✅ **Per-cell acquisition decision extracted.** `sansio::cell::acquire`
+     (Probing→Claiming: `GiveUp`/`NeedLiveness`/`Defer`/`Take{epoch,takeover}`)
+     and `relinquish`; `acquire_cell`/`relinquish_cell` are the executors.
+   - ⬜ Full `ObjectStore` port through the async CAS + list-loop unification
+     entangles with the port's return shape (etag vs. last-modified); deferred
+     with the executor-model decision.
+
+**First DST result (`dst-sansio`, `celld/src/sansio/sim.rs`).** A deterministic
+multi-node sim drives the *real* `cell::acquire` + `lease::decide` against a
+modeled epoch-prefix store, with clock-skew and partition faults. Over thousands
+of seeded schedules the real code upholds epoch-fenced durability (epoch
+monotonic; one winner and one writer per epoch prefix); a BUGGIFY that breaks the
+CAS/epoch discipline is caught (teeth). **Finding:** *serve-exclusion is not a
+celld invariant* — a wall-skewed node can take over a briefly-partitioned peer
+before that peer's monotonic self-fence fires, so two nodes transiently serve.
+celld does not prevent this; it makes it safe by fencing durability at the epoch
+prefix (and claim-then-run for alarms). The per-cell liveness gate is efficiency,
+not safety. **Second result:** with a modeled replication lag, the sim proves
+`INV-DURABLE-MONO` (replicated writes never regress — a superseded lineage never
+becomes the restore target) *and* quantifies the RPO gap: writes acked to clients
+but not yet replicated when ownership moves ARE lost. That tail — and only that
+tail — is precisely what the deferred in-process WAL capture closes. **Third
+result (alarms):** `service_due_alarm` is cell-local — celld runs no durable
+claim-then-run at epoch — so alarm at-most-once rests on the same epoch-prefix
+replication. The sim proves alarms are *at-least-once, not exactly-once* (like
+Cloudflare DO): every due alarm fires and the surviving lineage consumes each
+generation once (`INV-ALARM-CONSUME-MONO`), but a handoff that loses the
+completion in the RPO tail re-fires the handler. Handlers must be idempotent.
 3. **Reify `Ctx` → `State`; rewrite `ensure_cell` and the maintenance sweep as
    `decide -> Vec<Effect>`.** The 370-line sweep (alarm reconcile + owed-retry +
    tier-2 wake + replica verify + idle/pressure eviction, with close-CAS races)
@@ -219,3 +254,116 @@ trait.
   scripted event sources, as every serious DST practitioner excludes.
 - **Don't let p0f's per-cell topology leak into the shared core** — authority is
   a node concern; fixing this is a precondition, not an afterthought.
+
+## Negating p0f: the reification design pass
+
+### The realization (why the sim so far is not enough)
+
+The `dst-sansio` branch drives exactly two pieces of real code — `cell::acquire`
+and `lease::decide` — and re-models everything else (ownership lifecycle, the
+epoch-prefix store, replication lag, alarm firing) inside `tests/dst/sansio_sim.rs`.
+That sim is therefore **p0f's driver plus two real leaf functions plus a fresh
+model of the rest** — not p0f negated. Its findings are real, but they came
+mostly from the sim's model, not celld's code.
+
+To *negate* p0f the real code must **be** what p0f hand-writes. p0f's `core.rs` is
+a ~420-line `on_event(&mut State, Event) -> Vec<Action>` state machine
+(Idle→Probing→Claiming→Owned→Fenced, alarm claim-then-run, tier-1/2/3 wake,
+fail-closed hibernate). All of that must become the sans-IO footprint in celld;
+then p0f's *driver* (fault injection, invariants, BUGGIFY, the deep schedule
+engine) drives the real core and p0f's `core.rs` is **deleted**. The leaf
+extractions were the foundation; the remaining work is the lifecycle.
+
+### Where the core lives (resolving the tidiness tension)
+
+Neither current bridge is right: `include!(env!(…))` is untidy (env-driven source
+injection into celld's test binary), and making the celld *binary* also a lib
+"just for tests" inverts the reason. **Recommendation: a third option — factor
+the sans-IO core into its own library crate, `celld/core/` (`celld-coord`).**
+
+- It is a *real* library, not a test artifact: the celld binary depends on it in
+  production (`celld = { …, dependencies: celld-coord = { path = "core" } }`),
+  because the pure coordination state machine is its natural boundary — no I/O,
+  no tokio, no V8. Tests merely *also* depend on it.
+- `tests/dst/` (the sim) and a repointed p0f driver depend on `celld-coord` by
+  path — ordinary crate deps, no `include!`. The moat stays private (the driver
+  lives in `tests/`, never exported); the core is public (it is real MIT code and
+  ships under `celld/` verbatim, `core/` included).
+- It satisfies the invariants of this repo: `celld-coord` references no private
+  path; `tests/` may reference `celld-coord`. No workspace is required (path deps
+  work standalone), though `celld/Cargo.toml` may gain a `[workspace]` listing
+  `core` for one-command builds.
+
+Migration cost: move `celld/src/sansio/` → `celld/core/src/`, repoint `celld/src`
+imports, delete the sim's `include!` mount for a normal path-dep test. Bounded and
+mechanical; do it first so every later slice lands in the crate the driver reads.
+
+### State / Event / Effect for the full lifecycle
+
+Reify the coordination fields of `Ctx` (~15 `Mutex<HashMap>`s) into one owned
+`State`, and the async orchestration (`ensure_cell`, the sweep, the renewal loop,
+alarm firing) into `on_event(&mut State, Event) -> Vec<Effect>` — p0f's shape, at
+the **node-lease** topology celld ships. Sketch (refined against `p0f/core.rs`):
+
+- **Event** (what the executor feeds back): `Tick{now_mono,wall}`, `WakeHint`,
+  `GetOwner{…}` / `GetMissing` / `GetFailed`, `CasOk{epoch,etag}` / `CasRejected`
+  / `CasFailed`, `RestoreOk{alarm}` / `RestoreFailed`, `ArmAlarm{gen,due}`,
+  `WakeEntryOk` / `WakeEntryFailed`, `AlarmOutcome{gen,ok}`, `BeginHibernate`,
+  `LeaseLapsed`.
+- **Effect** (what the executor performs — tokio in prod, deterministic in sim):
+  `Get`, `CasCreate/Takeover/Renew`, `RestoreTruth`, `StartServing/StopServing`
+  (StopServing IS the fence — `process::exit` in prod, a transition in sim),
+  `ArmDurable`, `PutWakeEntry/DeleteWakeEntries`, `RunAlarm{gen,epoch}`,
+  `ConsumeAlarm`, `Proxy{node}`, `Hibernate`.
+- **State**: per-cell `{ phase: Idle|Probing|Claiming|Owned|Fenced, epoch, etag,
+  resident, alarm, hibernating, … }` plus the node lease (`last_ok_mono`, ttl,
+  mode). The renewal step-function (`lease::decide`, done) and the acquisition
+  decision (`cell::acquire`, done) fold in as the Owned/Probing transitions.
+
+Production wiring: `ensure_cell` becomes *build the Event, call `on_event`, run
+the Effects through the existing tokio/S3/Litestream executor*; the registry,
+latch, and semaphore stay in the executor, not the core.
+
+### Repointing p0f's driver
+
+p0f keeps its value — the fault model (REPL_LAG, torn write, brownout, partition,
+skew), the invariant suite, BUGGIFY, and the deep seeded engine. It stops owning
+a *model*: delete `p0f/core.rs`, add `celld-coord` as a path dep, and drive
+`celld_coord::on_event` from the same driver. The `tests/dst/` sim and p0f
+converge on one harness over the real core (fold the sim's epoch-prefix store and
+RPO/alarm models into p0f's, now checking real transitions).
+
+### Invariant reconciliation (real ≠ p0f's idealized)
+
+p0f's I1–I7 assume the *idealized* mechanism it models (notably alarm
+claim-then-run at epoch). The real core is weaker, and the driver must assert what
+the code upholds, not the model's wish:
+
+- **Survive unchanged:** epoch monotonicity, one-writer-per-epoch-prefix
+  (INV-FENCE), durable-write non-regression (INV-DURABLE-MONO), no-lost-lease
+  fence liveness.
+- **Weaken (and must be restated):** alarm at-most-once → **at-least-once**
+  (surviving lineage consumes once; external effect may repeat — celld does no
+  epoch claim; handlers must be idempotent). Serve-exclusion is **not** an
+  invariant (tolerated dual-serve window; safety is epoch-fenced durability).
+- **Add:** the RPO bound (acked-but-unreplicated tail lost on handoff) as an
+  explicit, quantified property — the exact gap deferred in-process capture
+  closes.
+
+These three are already established on `dst-sansio` (against the two real leaf
+decisions); reification extends them to the whole lifecycle.
+
+### Migration order (incremental, production-wired each step)
+
+0. Extract `celld/core/` crate (mechanical move of `sansio/`).
+1. Reify the **cell lifecycle** (Probing→Claiming→Owned→Fenced) as `on_event`;
+   wire `ensure_cell`'s acquire path onto it. (Builds directly on `cell::acquire`.)
+2. Reify **alarm** arm/fire/consume + **wake** tiers + **fail-closed hibernate**
+   into the same core (this is where the sim's alarm/RPO models become real code).
+3. Reify the **maintenance sweep** (the worst entanglement) — owed-retry, replica
+   verify, idle/pressure eviction — as sweep Effects.
+4. Repoint p0f's driver; delete `p0f/core.rs`.
+5. `Replicator` + `CellRuntime` traits for the residual I/O the core still names.
+
+Each step keeps production green and is drivable by the deterministic harness the
+moment it lands — the same discipline the leaf extractions already proved.

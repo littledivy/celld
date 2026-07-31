@@ -7,3 +7,4 @@ landing/dist/
 node_modules/
 target/
 tests/release-lab/.state/
+celld/core/Cargo.lock

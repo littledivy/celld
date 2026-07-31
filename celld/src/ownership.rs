@@ -11,6 +11,8 @@
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client;
+use celld_coord::lease::LeaseAction;
+use celld_coord::lease::LeaseTick;
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -369,11 +371,6 @@ impl NodeLease {
             Err(e) => Err(e.into()),
         }
     }
-
-    /// Monotonic self-fence: too long since our own last successful renewal.
-    pub fn should_fence(&self) -> bool {
-        self.last_ok.elapsed().as_millis() as u64 > self.ttl_ms
-    }
 }
 
 impl ShadowDecisionBuffer {
@@ -624,39 +621,50 @@ impl NodeLeaseManager {
             let Some(current) = lease.as_mut() else {
                 continue;
             };
-            if self.mode == LeaseLifecycleMode::Lazy && idle_long_enough {
-                info!(
-                    event = "node_lease_released",
-                    node = %self.node,
-                    "no locally owned cells; stopping node lease renewal"
-                );
-                lease.take();
-                self.record_lease_end();
-                continue;
-            }
-            if current.should_fence() {
-                if active > 0 || self.mode != LeaseLifecycleMode::Lazy {
+            let lazy = self.mode == LeaseLifecycleMode::Lazy;
+            // The decision is sans-IO; this loop is its executor — turning
+            // Fence into the real halt and Renew into the CAS write.
+            let decision = celld_coord::lease::decide(&LeaseTick {
+                lease_held: true,
+                active_cells: active,
+                idle_long_enough,
+                elapsed_since_ok_ms: current.last_ok.elapsed().as_millis() as u64,
+                elapsed_since_renew_ms: since_renew.elapsed().as_millis() as u64,
+                ttl_ms: self.ttl_ms,
+                lazy,
+            });
+            match decision {
+                LeaseAction::NoLease | LeaseAction::Hold => {}
+                LeaseAction::Release => {
+                    info!(
+                        event = "node_lease_released",
+                        node = %self.node,
+                        "no locally owned cells; stopping node lease renewal"
+                    );
+                    lease.take();
+                    self.record_lease_end();
+                }
+                LeaseAction::Fence => {
                     warn!("SELF-FENCE: node lease not renewed within TTL — halting");
                     std::process::exit(3);
                 }
-                lease.take();
-                self.record_lease_end();
-                continue;
-            }
-            if since_renew.elapsed().as_millis() as u64 >= self.ttl_ms / 3 {
-                since_renew = Instant::now();
-                match current.renew(&self.class_a_writes).await {
-                    Ok(true) => {}
-                    Ok(false) if active > 0 || self.mode != LeaseLifecycleMode::Lazy => {
-                        warn!("node id taken by another process — halting");
-                        std::process::exit(3);
-                    }
-                    Ok(false) => {
-                        lease.take();
-                        self.record_lease_end();
-                    }
-                    Err(error) => {
-                        warn!(%error, "node-lease renew failed; fence fires if it persists")
+                LeaseAction::Renew => {
+                    since_renew = Instant::now();
+                    match current.renew(&self.class_a_writes).await {
+                        Ok(true) => {}
+                        Ok(false) => match celld_coord::lease::on_renew_rejected(active, lazy) {
+                            LeaseAction::Fence => {
+                                warn!("node id taken by another process — halting");
+                                std::process::exit(3);
+                            }
+                            _ => {
+                                lease.take();
+                                self.record_lease_end();
+                            }
+                        },
+                        Err(error) => {
+                            warn!(%error, "node-lease renew failed; fence fires if it persists")
+                        }
                     }
                 }
             }
@@ -760,79 +768,46 @@ pub async fn acquire_cell(
     node: &str,
     ownership_index_generation: &str,
 ) -> anyhow::Result<Option<u64>> {
+    use celld_coord::cell::{acquire, Acquire, Owner};
     let key = format!("cells/{cell}/own.json");
-    match read::<Own>(c, bucket, &key).await? {
-        None => Ok(None),
-        Some((cur, etag)) => {
-            if cur.node == node {
-                ensure_node_cell_marker(
-                    c,
-                    bucket,
-                    node,
-                    ownership_index_generation,
-                    cell,
-                ).await?;
-                let next = Own {
-                    node: node.into(),
-                    epoch: cur.epoch + 1,
-                };
-                return match c
-                    .put_object()
-                    .bucket(bucket)
-                    .key(&key)
-                    .if_match(&etag)
-                    .body(ByteStream::from(serde_json::to_vec(&next)?))
-                    .send()
-                    .await
-                {
-                    Ok(_) => {
-                        crate::advisory_activity().record_acquisition(next.epoch, false);
-                        Ok(Some(next.epoch))
-                    }
-                    Err(SdkError::ServiceError(e))
-                        if e.raw().status().as_u16() == 412 => Ok(None),
-                    Err(e) => Err(e.into()),
-                };
-            }
-            // owned by another node — is that node still alive?
-            let owner_live =
-                match read::<NodeRec>(c, bucket, &format!("nodes/{}.json", cur.node)).await? {
-                    Some((rec, _)) => rec.expires_ms > now_ms(),
-                    None => false,
-                };
-            if owner_live {
-                return Ok(None); // live owner; back off
-            }
-            ensure_node_cell_marker(
-                c,
-                bucket,
-                node,
-                ownership_index_generation,
-                cell,
-            ).await?;
-            // stale owner — take over, epoch++
-            let next = Own {
-                node: node.into(),
-                epoch: cur.epoch + 1,
+    let Some((cur, etag)) = read::<Own>(c, bucket, &key).await? else {
+        return Ok(None);
+    };
+    let owner = Owner { node: cur.node.clone(), epoch: cur.epoch };
+    // The decision is sans-IO; this fn is its executor, performing the owner
+    // liveness GET the `NeedLiveness` step asks for and then the CAS write.
+    let decision = match acquire(Some(&owner), node, None) {
+        Acquire::NeedLiveness => {
+            let live = match read::<NodeRec>(c, bucket, &format!("nodes/{}.json", cur.node)).await? {
+                Some((rec, _)) => rec.expires_ms > now_ms(),
+                None => false,
             };
-            match c
-                .put_object()
-                .bucket(bucket)
-                .key(&key)
-                .if_match(&etag)
-                .body(ByteStream::from(serde_json::to_vec(&next)?))
-                .send()
-                .await
-            {
-                Ok(_) => {
-                    crate::advisory_activity().record_acquisition(next.epoch, true);
-                    Ok(Some(next.epoch))
-                }
-                Err(SdkError::ServiceError(e))
-                    if e.raw().status().as_u16() == 412 => Ok(None), // fenced
-                Err(e) => Err(e.into()),
-            }
+            acquire(Some(&owner), node, Some(live))
         }
+        other => other,
+    };
+    let Acquire::Take { epoch, takeover } = decision else {
+        return Ok(None); // GiveUp or Defer
+    };
+    // Index this cell under the node's ownership generation before the CAS
+    // (origin/main: cells are indexed by node generation).
+    ensure_node_cell_marker(c, bucket, node, ownership_index_generation, cell).await?;
+    let next = Own { node: node.into(), epoch };
+    match c
+        .put_object()
+        .bucket(bucket)
+        .key(&key)
+        .if_match(&etag)
+        .body(ByteStream::from(serde_json::to_vec(&next)?))
+        .send()
+        .await
+    {
+        Ok(_) => {
+            crate::advisory_activity().record_acquisition(epoch, takeover);
+            Ok(Some(epoch))
+        }
+        Err(SdkError::ServiceError(e)) if e.raw().status().as_u16() == 412 => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -846,17 +821,16 @@ pub async fn relinquish_cell(
     node: &str,
     epoch: u64,
 ) -> anyhow::Result<bool> {
+    use celld_coord::cell::{relinquish, Owner};
     let key = format!("cells/{cell}/own.json");
     let Some((current, etag)) = read::<Own>(c, bucket, &key).await? else {
         return Ok(false);
     };
-    if current.node != node || current.epoch != epoch {
+    let owner = Owner { node: current.node.clone(), epoch: current.epoch };
+    let Some(released) = relinquish(Some(&owner), node, epoch) else {
         return Ok(false);
-    }
-    let released = Own {
-        node: String::new(),
-        epoch,
     };
+    let released = Own { node: released.node, epoch: released.epoch };
     match c
         .put_object()
         .bucket(bucket)
@@ -999,8 +973,8 @@ fn select_capacity_peer(
     cache: &mut CapacityPeerCache,
     local_node: &str,
     below_resident_cells: Option<usize>,
+    current_ms: u64,
 ) -> Option<ResolvedOwner> {
-    let current_ms = now_ms();
     let record = cache
         .peers
         .iter()
@@ -1074,6 +1048,7 @@ pub async fn capacity_peer(
         cache,
         local_node,
         below_resident_cells,
+        now_ms(),
     ))
 }
 
@@ -1438,6 +1413,50 @@ mod tests {
             encoded["decisions"][0]["expected"]["authority_action"],
             "hold"
         );
+    }
+
+    fn peer(node: &str, expires_ms: u64, resident: usize, pressured: bool) -> NodeRec {
+        NodeRec {
+            node: node.into(),
+            expires_ms,
+            addr: format!("{node}:8080"),
+            probe_public_key: String::new(),
+            peer_protocol: crate::peer_auth::PROTOCOL_VERSION,
+            ownership_index_generation: String::new(),
+            load: NodeLoad {
+                sampled_ms: 1,
+                resident_cells: resident,
+                pressured,
+                ..Default::default()
+            },
+        }
+    }
+
+    // The routing choice is now a deterministic function of the sample and an
+    // injected clock: pick the least-loaded live, non-pressured peer strictly
+    // below our own residency, skipping self, the expired, and the pressured.
+    #[test]
+    fn capacity_peer_picks_the_least_loaded_admissible_peer() {
+        let now = 1_000;
+        let mut cache = CapacityPeerCache {
+            refreshed_at: None,
+            peers: vec![
+                peer("me", 9_000, 0, false),  // self — excluded
+                peer("a", 9_000, 50, false),  // live, roomy
+                peer("b", 9_000, 30, false),  // live, roomier — the winner
+                peer("c", 9_000, 10, true),   // pressured — excluded
+                peer("d", 500, 5, false),     // lease expired — excluded
+            ],
+            reservations: HashMap::new(),
+        };
+
+        let chosen = select_capacity_peer(&mut cache, "me", Some(100), now).unwrap();
+        assert_eq!(chosen.node, "b");
+        assert_eq!(chosen.epoch, 0, "a routing candidate, not an owner");
+        assert_eq!(cache.reservations.get("b"), Some(&1), "the pick is reserved");
+
+        // Below-residency gate: nothing is roomier than a caller at 25.
+        assert!(select_capacity_peer(&mut cache, "me", Some(25), now).is_none());
     }
 }
 

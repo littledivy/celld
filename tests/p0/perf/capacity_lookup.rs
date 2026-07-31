@@ -65,7 +65,7 @@ fn capacity_reservations_spread_a_burst_across_equal_peers() {
 
     let selected: Vec<_> = (0..6)
         .map(|_| {
-            select_capacity_peer(&mut cache, "local", None)
+            select_capacity_peer(&mut cache, "local", None, now_ms())
                 .unwrap()
                 .node
         })

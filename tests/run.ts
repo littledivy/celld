@@ -48,6 +48,20 @@ async function conformance() {
     ["test", "-p", "celld", "--locked"],
     { cwd: celldRepo, env: conformanceBuildEnv },
   );
+  // The DST harness drives the real sans-IO core (`celld-coord`) as an ordinary
+  // crate dependency — no corpus cfg, private to tests/.
+  const dstManifest = `${runtimeRoot}/dst/Cargo.toml`;
+  await run("cargo", ["test", "--manifest-path", dstManifest, "--locked"]);
+  await run("cargo", [
+    "clippy",
+    "--manifest-path",
+    dstManifest,
+    "--all-targets",
+    "--locked",
+    "--",
+    "-D",
+    "warnings",
+  ]);
   await run(
     "cargo",
     [

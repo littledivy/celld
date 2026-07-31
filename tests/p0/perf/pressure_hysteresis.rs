@@ -9,12 +9,14 @@ fn shedding_hysteresis_does_not_hide_admission_capacity() {
         cpu_high_x100: None,
     };
 
-    let full = config.state(1_250, 0, 0, false);
+    let sample = |resident_cells| Load { resident_cells, rss_bytes: 0, cpu_percent_x100: 0 };
+
+    let full = config.state(sample(1_250), false);
     assert!(full.admission_blocked);
     assert!(full.shedding);
     assert_eq!(full.trigger, Some("resident_cells"));
 
-    let recovering = config.state(1_100, 0, 0, true);
+    let recovering = config.state(sample(1_100), true);
     assert!(
         !recovering.admission_blocked,
         "a node below its high watermark must remain an admission candidate"
@@ -25,7 +27,7 @@ fn shedding_hysteresis_does_not_hide_admission_capacity() {
     );
     assert_eq!(recovering.trigger, None);
 
-    let relieved = config.state(1_000, 0, 0, true);
+    let relieved = config.state(sample(1_000), true);
     assert!(!relieved.admission_blocked);
     assert!(!relieved.shedding);
 }
