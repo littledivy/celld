@@ -693,12 +693,20 @@ LAB_HIBERNATIONS=4
 LAB_IDLE_EVICT_S=86400
 LAB_MAX_RESIDENT_CELLS=1000
 LAB_RESIDENT_LOW_WATER=900
+LAB_PRESSURE_OWNERSHIP=release
 
 ./fleet.sh configure
 ./fleet.sh fresh-local-state working-set-1
 ./fleet.sh start-loaded
 ./fleet.sh wait-ready 180 10
 ```
+
+`LAB_PRESSURE_OWNERSHIP=release` makes pressure eviction a fleet handoff: celld hibernates the
+runtime and conditionally publishes an unowned record so later demand can move to spare or newly
+added capacity. `sticky` makes it a local residency-cache eviction instead: the continuously leased
+owner retains its fenced epoch and can restore without an ownership GET/CAS. Use `release` for
+rebalance and drain experiments; use `sticky` when measuring an oversubscribed durable population
+on a fixed, already balanced fleet. Sticky mode is deliberately rejected with lazy node leases.
 
 Validate the driver and the pressure path with a short 20,000-cell pilot first:
 

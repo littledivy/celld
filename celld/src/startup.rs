@@ -631,6 +631,7 @@ TUNING:
   CELLD_IDLE_EVICT_S              Idle-cell eviction age (default: 300)
   CELLD_MAX_RESIDENT_CELLS        Enable resident-cell pressure shedding
   CELLD_RESIDENT_LOW_WATER        Resident recovery target (default: 80%)
+  CELLD_PRESSURE_OWNERSHIP         release to rebalance, sticky to cache locally
   CELLD_MAX_RSS_MB                Linux RSS pressure threshold
   CELLD_MAX_CPU_PERCENT           Linux CPU pressure threshold
   CELLD_ALARM_RESIDENT_MS         Near-alarm residency window (default: 3600000)

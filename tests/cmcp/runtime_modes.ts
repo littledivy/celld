@@ -18,13 +18,14 @@ if (
     "routing",
     "sampling",
     "capacity",
+    "pressure-sticky",
     "replication",
   ].includes(
     selectedSuite,
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|sampling|capacity|replication]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|sampling|capacity|pressure-sticky|replication]",
   );
 }
 
@@ -90,6 +91,7 @@ async function publicHelpListsConfigurationSurface(): Promise<void> {
       "LITESTREAM_BIN",
       "CELLD_ESBUILD",
       "CELLD_MAX_RESIDENT_CELLS",
+      "CELLD_PRESSURE_OWNERSHIP",
       "CELLD_VARS_FILE",
       "RUST_LOG",
     ]
@@ -5773,6 +5775,163 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
   }
 }
 
+async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
+  const source = `
+    export class TestObject {
+      constructor(state) { this.state = state; }
+      async fetch(request) {
+        if (request.method === "POST") {
+          await this.state.storage.put("value", await request.text());
+        }
+        return new Response(await this.state.storage.get("value") ?? "missing");
+      }
+    }
+    export default {
+      fetch(request, env) {
+        const name = new URL(request.url).searchParams.get("name") ?? "default";
+        return env.OBJECT.getByName(name).fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+    replicaListDelayMs: 250,
+  });
+  const runtime = await Deno.makeTempDir({ prefix: "cells-pressure-sticky-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+      "--advertise",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      TMPDIR: runtime,
+      CELLD_NODE: "pressure-sticky",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "3000",
+      CELLD_IDLE_EVICT_S: "3600",
+      CELLD_MAX_RESIDENT_CELLS: "8",
+      CELLD_RESIDENT_LOW_WATER: "4",
+      CELLD_HIBERNATIONS: "4",
+      CELLD_PRESSURE_OWNERSHIP: "sticky",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+
+  const databaseCount = async (): Promise<number> => {
+    let count = 0;
+    const visit = async (directory: string): Promise<void> => {
+      for await (const entry of Deno.readDir(directory)) {
+        const path = `${directory}/${entry.name}`;
+        if (entry.isDirectory) await visit(path);
+        else if (entry.name === "db.sqlite") count++;
+      }
+    };
+    await visit(runtime);
+    return count;
+  };
+
+  try {
+    for (let index = 0; index < 8; index++) {
+      const value = `sticky-value-${index}`;
+      const deadline = Date.now() + 20_000;
+      for (;;) {
+        try {
+          const response = await fetch(
+            `http://127.0.0.1:${port}/?name=room-${index}`,
+            { method: "POST", body: value, signal: AbortSignal.timeout(2_000) },
+          );
+          assert.equal(response.status, 200);
+          assert.equal(await response.text(), value);
+          break;
+        } catch (error) {
+          if (Date.now() >= deadline) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      }
+    }
+
+    const hibernationDeadline = Date.now() + 30_000;
+    while (Date.now() < hibernationDeadline && await databaseCount() > 4) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    assert.equal(
+      await databaseCount(),
+      4,
+      "sticky pressure must evict residency down to the low watermark",
+    );
+    assert.equal(
+      bucket.maxConcurrentReplicaLists(),
+      4,
+      "sticky pressure must retain the replica-safety gate",
+    );
+
+    const ownershipBeforeRestore = bucket.keys()
+      .filter((key) => key.startsWith("cells/") && key.endsWith("/own.json"))
+      .map((key) => JSON.parse(bucket.readText(key) ?? "{}"));
+    assert.equal(ownershipBeforeRestore.length, 8);
+    assert.equal(
+      ownershipBeforeRestore.every((record) =>
+        record.node === "pressure-sticky" && record.epoch === 1
+      ),
+      true,
+      "residency eviction must not become distributed ownership churn",
+    );
+
+    for (let index = 0; index < 8; index++) {
+      const deadline = Date.now() + 20_000;
+      for (;;) {
+        const response = await fetch(
+          `http://127.0.0.1:${port}/?name=room-${index}`,
+          { signal: AbortSignal.timeout(5_000) },
+        );
+        const body = await response.text();
+        if (response.status === 200) {
+          assert.equal(body, `sticky-value-${index}`);
+          break;
+        }
+        if (Date.now() >= deadline) {
+          assert.equal(response.status, 200, body);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
+    const ownershipAfterRestore = bucket.keys()
+      .filter((key) => key.startsWith("cells/") && key.endsWith("/own.json"))
+      .map((key) => JSON.parse(bucket.readText(key) ?? "{}"));
+    assert.equal(
+      ownershipAfterRestore.every((record) =>
+        record.node === "pressure-sticky" && record.epoch === 1
+      ),
+      true,
+      "sticky restores must keep the same fenced owner epoch",
+    );
+  } finally {
+    await stop([child], [bucket.server], [runtime]);
+  }
+}
+
 async function lazyShadowOnlyObservesRelease(): Promise<void> {
   const responseBody = `lazy-shadow-${crypto.randomUUID()}`;
   const source = `
@@ -6815,10 +6974,13 @@ if (selectedSuite === "replication") {
   await litestreamDiesAfterSigkill();
   await invalidLitestreamBinaryFailsBeforeServing();
   await replicationProcessExitSelfFences();
+} else if (selectedSuite === "pressure-sticky") {
+  await pressureSheddingCanRemainOwnerSticky();
 } else if (selectedSuite === "capacity") {
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
   await pressureSheddingMovesCellsToSpare();
+  await pressureSheddingCanRemainOwnerSticky();
 } else if (selectedSuite === "sampling") {
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
@@ -6855,6 +7017,7 @@ if (
   selectedSuite !== "routing" &&
   selectedSuite !== "sampling" &&
   selectedSuite !== "capacity" &&
+  selectedSuite !== "pressure-sticky" &&
   selectedSuite !== "replication"
 ) {
   await workerdCompatibilityRunsAcrossRuntimeModes("managed_r2");
@@ -6874,6 +7037,7 @@ if (selectedSuite === "all") {
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
   await pressureSheddingMovesCellsToSpare();
+  await pressureSheddingCanRemainOwnerSticky();
   await sqliteExplorerReadsHibernatedReplica();
   await lazyShadowOnlyObservesRelease();
   await lazyIdleNodeStopsAuthoritativeLeaseWrites();

@@ -297,6 +297,10 @@ struct Ctx {
     http: reqwest::Client,
     registry: Mutex<HashMap<String, Cell>>,
     epochs: Mutex<HashMap<String, u64>>,
+    // Pressure-sticky hibernation keeps this process's fenced ownership and
+    // can restore the same epoch without another bucket CAS while the
+    // continuously renewed node lease remains authoritative.
+    hibernated_owned: Mutex<HashMap<String, u64>>,
     owner_cache: Mutex<HashMap<String, ownership::ResolvedOwner>>,
     // Cell ownership changes only through a fenced epoch transition, while a
     // node lease is renewed frequently and is shared by every cell on that
@@ -343,6 +347,7 @@ struct Ctx {
     admission_pressure: AtomicBool,
     shedding: AtomicBool,
     pressure_config: PressureConfig,
+    pressure_ownership: PressureOwnership,
     lazy_leases: bool,
     websocket_counts: Mutex<HashMap<String, usize>>,
 }
@@ -353,6 +358,29 @@ struct PressureConfig {
     resident_low: usize,
     rss_high_bytes: Option<u64>,
     cpu_high_x100: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PressureOwnership {
+    /// Releasing ownership lets demand rebalance onto newly added capacity.
+    Release,
+    /// Retaining ownership makes pressure eviction a local residency-cache
+    /// operation and avoids distributed coordination on every cache miss.
+    Sticky,
+}
+
+impl PressureOwnership {
+    fn from_environment() -> anyhow::Result<Self> {
+        match std::env::var("CELLD_PRESSURE_OWNERSHIP") {
+            Ok(value) if value == "release" => Ok(Self::Release),
+            Ok(value) if value == "sticky" => Ok(Self::Sticky),
+            Ok(value) => anyhow::bail!(
+                "CELLD_PRESSURE_OWNERSHIP must be `release` or `sticky`, got {value:?}"
+            ),
+            Err(std::env::VarError::NotPresent) => Ok(Self::Release),
+            Err(error) => Err(error.into()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1670,6 +1698,81 @@ async fn ensure_cell_with_admission(
         .await
         .expect("activation semaphore closed");
     timing.activation_slot_wait_us = activation_slot_started.elapsed().as_micros() as u64;
+    // A pressure-sticky hibernation is a residency-cache miss, not a new
+    // ownership event. This process still holds the continuously renewed node
+    // lease and the exact fenced epoch, so restore locally without asking the
+    // bucket to release and reacquire the same owner.
+    let retained_epoch = cx.hibernated_owned.lock().unwrap().remove(scope);
+    if let Some(epoch) = retained_epoch {
+        let local_resident_cells = cx.owned_cells.load(Ordering::Relaxed);
+        let hard_capacity = cx.admission_pressure.load(Ordering::Acquire)
+            || cx
+                .pressure_config
+                .resident_high
+                .is_some_and(|high| local_resident_cells >= high);
+        if !force_admit && hard_capacity {
+            cx.hibernated_owned
+                .lock()
+                .unwrap()
+                .insert(scope.to_string(), epoch);
+            timing.emit(
+                cx,
+                scope,
+                "capacity_exhausted",
+                "",
+                Some((&cx.node, epoch)),
+                false,
+            );
+            anyhow::bail!("node is at capacity while restoring a sticky resident cell");
+        }
+        let lease_started = Instant::now();
+        let lease_permit = match cx.lease_manager.begin_activation().await {
+            Ok(permit) => permit,
+            Err(error) => {
+                cx.hibernated_owned
+                    .lock()
+                    .unwrap()
+                    .insert(scope.to_string(), epoch);
+                timing.lease_permit_us = lease_started.elapsed().as_micros() as u64;
+                timing.emit(
+                    cx,
+                    scope,
+                    "activation_error",
+                    "lease_permit",
+                    Some((&cx.node, epoch)),
+                    false,
+                );
+                return Err(error);
+            }
+        };
+        timing.lease_permit_us = lease_started.elapsed().as_micros() as u64;
+        cx.owed_activations
+            .lock()
+            .unwrap()
+            .insert(scope.to_string());
+        let activation = tokio::spawn(finish_activation(
+            cx.clone(),
+            scope.to_string(),
+            epoch,
+            false,
+            lease_permit,
+            ActivationHold {
+                _guard: activation_guard,
+                _slot: activation_slot,
+            },
+            timing,
+        ));
+        let result = activation
+            .await
+            .map_err(|error| anyhow::anyhow!("cell activation task failed: {error}"))?;
+        if result.is_err() {
+            cx.hibernated_owned
+                .lock()
+                .unwrap()
+                .insert(scope.to_string(), epoch);
+        }
+        return result;
+    }
     let owner_lookup = match resolve_owner_cached_lookup(cx, scope).await {
         Ok(owner) => owner,
         Err(error) => {
@@ -3802,6 +3905,14 @@ async fn async_main() -> anyhow::Result<()> {
     .await?;
     let node_load = lease_manager.load_state();
     let pressure_config = PressureConfig::from_environment()?;
+    let pressure_ownership = PressureOwnership::from_environment()?;
+    if pressure_ownership == PressureOwnership::Sticky
+        && lease_mode == ownership::LeaseLifecycleMode::Lazy
+    {
+        anyhow::bail!(
+            "CELLD_PRESSURE_OWNERSHIP=sticky requires a continuously renewed node lease"
+        );
+    }
 
     let litestream = litestream_binary()?;
     let watch = std::env::var("CELLD_WATCH").unwrap_or_else(|_| {
@@ -3907,6 +4018,7 @@ async fn async_main() -> anyhow::Result<()> {
             .build()
             .context("build peer HTTP client")?,
         registry: Mutex::new(HashMap::new()), epochs: Mutex::new(HashMap::new()),
+        hibernated_owned: Mutex::new(HashMap::new()),
         owner_cache: Mutex::new(HashMap::new()),
         node_cache: Mutex::new(HashMap::new()),
         node_unavailable_cache: Mutex::new(HashMap::new()),
@@ -3933,6 +4045,7 @@ async fn async_main() -> anyhow::Result<()> {
         admission_pressure: AtomicBool::new(false),
         shedding: AtomicBool::new(false),
         pressure_config,
+        pressure_ownership,
         lazy_leases: lease_mode == ownership::LeaseLifecycleMode::Lazy,
         websocket_counts: Mutex::new(HashMap::new()),
     });
@@ -4402,7 +4515,9 @@ async fn async_main() -> anyhow::Result<()> {
                     continue;
                 }
                 if js::has_regular_websocket(scope) { continue; }
-                if (scx.lazy_leases || pressure_evict)
+                let pressure_handoff =
+                    pressure_evict && scx.pressure_ownership == PressureOwnership::Release;
+                if (scx.lazy_leases || pressure_handoff)
                     && scx.websocket_counts.lock().unwrap().get(scope)
                         .is_some_and(|count| *count > 0)
                 {
@@ -4438,9 +4553,13 @@ async fn async_main() -> anyhow::Result<()> {
                 // and allow isolate eviction.
                 if js::has_regular_websocket(&scope) { continue; }
                 // A live host transport cannot move with ownership. Ordinary
-                // idle hibernation may retain it on a continuously leased node,
-                // but pressure shedding must choose another cell.
-                if (scx.lazy_leases || pressure_evict)
+                // idle hibernation may retain it on a continuously leased node.
+                // Pressure can do the same in sticky-cache mode; a release
+                // policy must instead choose another cell whose transport can
+                // move with ownership.
+                let pressure_handoff =
+                    pressure_evict && scx.pressure_ownership == PressureOwnership::Release;
+                if (scx.lazy_leases || pressure_handoff)
                     && scx
                         .websocket_counts
                         .lock()
@@ -4545,7 +4664,9 @@ async fn async_main() -> anyhow::Result<()> {
                     let _slot = cleanup_slot;
                     let _activation_guard = activation_guard;
                     cleanup_cx.repl.hibernate(&scope, epoch).await;
-                    let released = if pressure_evict {
+                    let released = if pressure_evict
+                        && cleanup_cx.pressure_ownership == PressureOwnership::Release
+                    {
                         match ownership::relinquish_cell(
                             &cleanup_cx.c,
                             &cleanup_cx.bucket,
@@ -4555,10 +4676,7 @@ async fn async_main() -> anyhow::Result<()> {
                         )
                         .await
                         {
-                            Ok(true) => {
-                                cleanup_cx.node_load.record_shed();
-                                true
-                            }
+                            Ok(true) => true,
                             Ok(false) => {
                                 warn!(
                                     %scope,
@@ -4580,6 +4698,18 @@ async fn async_main() -> anyhow::Result<()> {
                     } else {
                         false
                     };
+                    if pressure_evict {
+                        cleanup_cx.node_load.record_shed();
+                    }
+                    if pressure_evict
+                        && cleanup_cx.pressure_ownership == PressureOwnership::Sticky
+                    {
+                        cleanup_cx
+                            .hibernated_owned
+                            .lock()
+                            .unwrap()
+                            .insert(scope.clone(), epoch);
+                    }
                     cleanup_cx.lease_manager.release_cell();
                     cleanup_cx.owned_cell_inventory.lock().unwrap().remove(&scope);
                     cleanup_cx.owned_cells.fetch_sub(1, Ordering::Relaxed);

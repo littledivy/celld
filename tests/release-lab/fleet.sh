@@ -89,6 +89,7 @@ need_config() {
   : "${LAB_WORKERS:=16}"
   : "${LAB_ACTIVATIONS:=}"
   : "${LAB_HIBERNATIONS:=4}"
+  : "${LAB_PRESSURE_OWNERSHIP:=release}"
   : "${LAB_LITESTREAM_GOMEMLIMIT:=runtime-default}"
   : "${LAB_ESBUILD_VERSION:=0.28.1}"
   : "${LAB_VULTR_LEASE_HOURS:=6}"
@@ -119,6 +120,11 @@ need_config() {
   fi
   if [[ ! "$LAB_HIBERNATIONS" =~ ^[1-9][0-9]*$ ]]; then
     echo "LAB_HIBERNATIONS must be a positive integer" >&2
+    exit 2
+  fi
+  if [[ "$LAB_PRESSURE_OWNERSHIP" != release &&
+        "$LAB_PRESSURE_OWNERSHIP" != sticky ]]; then
+    echo "LAB_PRESSURE_OWNERSHIP must be release or sticky" >&2
     exit 2
   fi
   if [[ ! "$LAB_VULTR_LEASE_HOURS" =~ ^[1-9][0-9]*$ ||
@@ -2151,6 +2157,7 @@ configure() {
         "CELLS_WORKERS=$LAB_WORKERS" \
         "CELLD_ACTIVATIONS=$LAB_ACTIVATIONS" \
         "CELLD_HIBERNATIONS=$LAB_HIBERNATIONS" \
+        "CELLD_PRESSURE_OWNERSHIP=$LAB_PRESSURE_OWNERSHIP" \
         "RUST_LOG=info" \
         "LITESTREAM_BIN=/usr/local/bin/litestream"
       if [[ "$LAB_LITESTREAM_GOMEMLIMIT" != runtime-default ]]; then
@@ -2642,6 +2649,7 @@ REMOTE
     --argjson workers "$LAB_WORKERS" \
     --argjson activations "$LAB_ACTIVATIONS" \
     --argjson hibernations "$LAB_HIBERNATIONS" \
+    --arg pressure_ownership "$LAB_PRESSURE_OWNERSHIP" \
     --arg litestream_gomemlimit "$LAB_LITESTREAM_GOMEMLIMIT" \
     --argjson ttl_ms "$LAB_TTL_MS" \
     --argjson idle_evict_s "$LAB_IDLE_EVICT_S" \
@@ -2670,6 +2678,7 @@ REMOTE
         workers:$workers,
         activations:$activations,
         hibernations:$hibernations,
+        pressure_ownership:$pressure_ownership,
         litestream_gomemlimit:$litestream_gomemlimit,
         ttl_ms:$ttl_ms,
         idle_evict_s:$idle_evict_s,

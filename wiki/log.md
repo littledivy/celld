@@ -7543,3 +7543,35 @@
   ships `deno.lock`, keeps its source mount immutable, and retries expected
   capacity admission for ten minutes. Build an immutable candidate and repeat
   the same pilot before raising hibernation concurrency or corpus size.
+
+- 2026-07-31 (Pressure turnover hit R2 saturation; residency eviction and
+  ownership handoff are now separate experiment axes) Repeated the 20,000-cell
+  pilot behind a 10,000-resident ceiling on the ten-node fleet. Four concurrent
+  hibernations seeded 20,000/20,000 cells in 572.1 s; eight cut that to 322.0 s
+  and roughly doubled post-ceiling turnover from ~20 to ~38 cells/s. Sixteen
+  improved the post-ceiling segment to 181 s but regressed total seed time to
+  360.8 s because the first pressure/rebalance boundary developed multi-second
+  ownership writes and capacity lookups. Mixed-phase throughput likewise fell
+  from 34.6/72.5/46.2 rps at eight to 33.1/31.6/35.7 at sixteen. The useful
+  concurrency point is therefore eight, not sixteen.
+
+  All three runs retained good replacement quality: recent-window retention
+  was 99.25/93.15/97.0% at four, 99.84/97.81/99.35% at eight, and
+  99.86/99.64/99.46% at sixteen, with zero ordinary idle evictions,
+  self-fences, or activation failures. The remaining bottleneck is not the LRU
+  choice. Pressure eviction currently performs replica LIST, ownership GET,
+  conditional release PUT, then a later ownership GET/PUT to reacquire. That
+  uses R2 as a high-concurrency small-object coordination database precisely
+  where its tail latency degrades under bucket load.
+
+  Added an explicit `release|sticky` pressure-ownership policy, retaining
+  `release` as the default for scale-out and drain behavior. `sticky` treats
+  pressure hibernation as a local cache miss: under a continuously renewed
+  node lease the process remembers its fenced epoch, retains the ownership
+  record, and restores locally at that same epoch without ownership-store
+  round trips. It is rejected with lazy leases. A private process test sheds
+  eight residents to four with bounded parallel replica verification, restores
+  all eight values, and requires all ownership records to remain on the same
+  node at epoch one. Next lab comparison: eight concurrent hibernations with
+  sticky ownership, then expand the durable corpus toward 100,000 if the mixed
+  workload improves without weakening the residency oracle.
