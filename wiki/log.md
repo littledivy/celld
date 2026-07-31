@@ -7779,3 +7779,12 @@
   over 300,000 schedules with zero violations, and every mutation tooth. Next:
   deploy the exact candidate, allow the one-time migration to converge, then
   resume the 100,000-cell/10,000-resident working-set hill.
+
+- 2026-07-31 (The first post-DST container build caught a missing workspace
+  input) The sans-IO landing made public `celld` depend on `celld/core`, but the
+  release Dockerfile still copied only the root Cargo files and `src/` into its
+  build stage. The exact `8a3e418` image therefore failed immediately with a
+  missing `/src/core/Cargo.toml`; nothing reached the fleet. The Docker build
+  context now includes `core/` while retaining the existing BuildKit registry,
+  Git, target, Litestream, and Go caches. Rebuild and install a new exact commit
+  before restarting any node.
