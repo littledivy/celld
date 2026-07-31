@@ -45,6 +45,7 @@ Commands:
   configure                    install credentials and systemd units
   deploy                       deploy the density fixture directly to R2
   deploy-density               deploy the density fixture directly to R2
+  deploy-assets A|B            generate and deploy one static-asset version
   deploy-chat                  deploy the durable chatroom directly to R2
   start-loaded                 start the configured loaded nodes
   start-spare                  start any configured spare nodes
@@ -2210,6 +2211,7 @@ UNIT
 
 deploy_fixture() {
   local fixture=$1
+  local prepare=${2:-}
   local node=${LOADED_NODES[0]}
   local commit remote_source
   commit=$(git -C "$REPO" rev-parse HEAD)
@@ -2222,6 +2224,14 @@ deploy_fixture() {
   ssh "${SSH_OPTS[@]}" "$(target "$node")" "mkdir -p '$remote_source'"
   git -C "$REPO" archive "$commit:$fixture" |
     ssh "${SSH_OPTS[@]}" "$(target "$node")" "tar -xf - -C '$remote_source'"
+  if [[ -n "$prepare" ]]; then
+    if [[ ! "$prepare" =~ ^[A-Z0-9][A-Z0-9._-]*$ ]]; then
+      echo "invalid fixture preparation argument: $prepare" >&2
+      exit 2
+    fi
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+      "bash '$remote_source/prepare.sh' '$prepare'"
+  fi
   run_as_celld "$node" \
     env "PATH=/opt/cells-lab/bin:/usr/local/bin:/usr/bin:/bin" \
     "CELLD_ESBUILD=/opt/cells-lab/bin/esbuild" \
@@ -2794,6 +2804,13 @@ case "$command" in
       deploy) deploy_fixture tests/p0/perf/density ;;
       deploy-density) deploy_fixture tests/p0/perf/density ;;
       deploy-chat) deploy_fixture tests/release-lab/chatroom ;;
+      deploy-assets)
+        if [[ $# -ne 1 || ! "$1" =~ ^(A|B)$ ]]; then
+          echo "usage: ./fleet.sh deploy-assets A|B" >&2
+          exit 2
+        fi
+        deploy_fixture tests/release-lab/static-assets "$1"
+        ;;
       start-loaded) start_nodes "${LOADED_NODES[@]}" ;;
       start-spare)
         if [[ "${#SPARE_NODES[@]}" -eq 0 ]]; then
