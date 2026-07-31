@@ -884,18 +884,11 @@ function CostChart() {
 
 // Hero claims, one line each — the whole pitch, scannable, no paragraph.
 const points = [
-  <>
-    A <b>programmable database</b>
-  </>,
-  <>
-    The <b>Workers and Durable Objects model</b> on your machines
-  </>,
-  <>MIT-licensed Rust engine, shipped as one binary</>,
-  <>
-    SQLite state in <b>your own S3-compatible bucket</b>
-  </>,
-  <>No account or hosted service required</>,
-  <>Orders of magnitude cheaper at scale</>,
+  "A programmable database",
+  "Your Workers and Durable Objects code runs unchanged",
+  "Your data lives in a bucket you own",
+  "One MIT-licensed binary, no account or hosted service required",
+  "Orders of magnitude cheaper at scale",
 ];
 
 const exhibits = [
@@ -1002,14 +995,15 @@ const compat = [
 // piece is open infrastructure someone else already maintains, and the whole
 // thing rests on S3. Tilted, hand-lettered — the one deliberately playful beat.
 const CHALK_PARTS = [
-  { n: "Rust", c: "c-rust", href: "https://www.rust-lang.org" },
   { n: "V8", c: "c-v8", href: "https://v8.dev" },
   { n: "SQLite", c: "c-sqlite", href: "https://www.sqlite.org" },
   { n: "Litestream", c: "c-lite", href: "https://litestream.io" },
 ];
 
-// The supporting cast, a size down on the next line.
+// The supporting cast, a size down on the next line. Rust is the
+// implementation language, not a load-bearing component, so it sits here.
 const CHALK_MORE = [
+  { n: "Rust", c: "c-rust", href: "https://www.rust-lang.org" },
   { n: "tokio", c: "c-tokio", href: "https://tokio.rs" },
   { n: "esbuild", c: "c-esbuild", href: "https://esbuild.github.io" },
 ];
@@ -1333,10 +1327,10 @@ export default function App() {
               Self-hosting is not automatically more reliable. It makes the
               failure domain explicit and inspectable: your nodes, your bucket
               provider, and your operational choices. The single-writer and
-              failover claims are checked before every release — the Workers and
-              Durable Objects surface against a conformance corpus, the ownership
-              protocol against a deterministic simulation under injected faults —
-              not inferred from a status page.
+              failover claims are checked, not inferred from a status page: the
+              Workers and Durable Objects surface against a conformance corpus,
+              and the ownership protocol against a deterministic simulation under
+              injected faults.
             </div>
             <div className="note">
               <b>And to be clear about the tone:</b>{" "}

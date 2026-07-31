@@ -827,7 +827,7 @@ section {
   font-family: "Chalkboard SE","Comic Sans MS","Comic Neue","Segoe Print",cursive;
   color: #eef3ea;
 }
-/* dusty chalkboard: faint eraser smudges and a fine grain over the slate */
+/* dusty chalkboard: faint eraser smudges over the slate */
 .chalkboard::after {
   content: "";
   position: absolute;
@@ -836,9 +836,7 @@ section {
   background:
     radial-gradient(58% 42% at 24% 30%,rgba(255,255,255,.06),transparent 70%),
     radial-gradient(48% 44% at 80% 66%,rgba(255,255,255,.05),transparent 72%),
-    radial-gradient(40% 60% at 55% 90%,rgba(255,255,255,.035),transparent 70%),
-    repeating-linear-gradient(97deg,rgba(255,255,255,.02) 0 2px,transparent 2px
-    9px);
+    radial-gradient(40% 60% at 55% 90%,rgba(255,255,255,.035),transparent 70%);
   mix-blend-mode: screen;
   opacity: .7;
 }
