@@ -60,6 +60,35 @@ pub fn idle(pressure_evict: bool, idle_s: u64, idle_evict_s: u64) -> Verdict {
     }
 }
 
+/// The durability gate before hibernating a cell: never evict local state the
+/// bucket cannot restore at the current epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplicaGate {
+    /// The current epoch is verified durable in the bucket; hibernation may
+    /// proceed.
+    Durable,
+    /// The epoch advanced since the replica check was sampled — the check is
+    /// stale; retry next sweep, quietly.
+    StaleCheck,
+    /// The checked epoch has no bucket replica — replication is wedged; hold
+    /// resident (the executor warns, deduplicated per epoch) rather than let the
+    /// cell become unrestorable.
+    Unreplicated,
+}
+
+/// `checked_epoch`/`replicated` come from a replica LIST taken earlier in the
+/// sweep; `epoch` is the cell's epoch now. The epoch-staleness check wins first
+/// — a moved epoch means the durability verdict is about the wrong lineage.
+pub fn replica_gate(epoch: u64, checked_epoch: u64, replicated: bool) -> ReplicaGate {
+    if epoch != checked_epoch {
+        ReplicaGate::StaleCheck
+    } else if !replicated {
+        ReplicaGate::Unreplicated
+    } else {
+        ReplicaGate::Durable
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,5 +145,23 @@ mod tests {
     #[test]
     fn pressure_evicts_regardless_of_recency() {
         assert_eq!(idle(true, 0, 60), Verdict::Evict);
+    }
+
+    #[test]
+    fn a_replicated_current_epoch_is_hibernatable() {
+        assert_eq!(replica_gate(5, 5, true), ReplicaGate::Durable);
+    }
+
+    #[test]
+    fn an_unreplicated_epoch_holds() {
+        assert_eq!(replica_gate(5, 5, false), ReplicaGate::Unreplicated);
+    }
+
+    // A moved epoch is stale regardless of the (now irrelevant) replica bit —
+    // the check described a different lineage.
+    #[test]
+    fn a_moved_epoch_is_stale_first() {
+        assert_eq!(replica_gate(6, 5, true), ReplicaGate::StaleCheck);
+        assert_eq!(replica_gate(6, 5, false), ReplicaGate::StaleCheck);
     }
 }

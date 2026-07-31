@@ -4688,19 +4688,23 @@ async fn async_main() -> anyhow::Result<()> {
                 // healthy node this LIST always passes; when replication is
                 // broken (wedged litestream, credentials, mac sync defect)
                 // the cell stays resident instead of becoming unrestorable.
-                if epoch != checked_epoch {
-                    continue;
-                }
-                if !replicated {
-                    if unreplicated_epochs.get(&scope) != Some(&epoch) {
-                        warn!(
-                            %scope,
-                            epoch,
-                            "hibernate blocked: no bucket replica for epoch; repeated retries suppressed"
-                        );
-                        unreplicated_epochs.insert(scope.clone(), epoch);
+                // The decision is sans-IO (`celld_coord::evict::replica_gate`);
+                // this sweep is its executor, holding the per-epoch warn dedup.
+                use celld_coord::evict::ReplicaGate;
+                match celld_coord::evict::replica_gate(epoch, checked_epoch, replicated) {
+                    ReplicaGate::StaleCheck => continue,
+                    ReplicaGate::Unreplicated => {
+                        if unreplicated_epochs.get(&scope) != Some(&epoch) {
+                            warn!(
+                                %scope,
+                                epoch,
+                                "hibernate blocked: no bucket replica for epoch; repeated retries suppressed"
+                            );
+                            unreplicated_epochs.insert(scope.clone(), epoch);
+                        }
+                        continue;
                     }
-                    continue;
+                    ReplicaGate::Durable => {}
                 }
                 unreplicated_epochs.remove(&scope);
                 let (cell, current_idle) = {

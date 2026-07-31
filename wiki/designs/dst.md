@@ -83,8 +83,8 @@ the executor):
 - ✅ `evict::alarm_pin` — fail-closed hibernation gate for an armed cell.
 - ⬜ `evict::idle` — idle/pressure eviction: `(pressure_evict, idle_s,
   idle_evict_s) -> Evict|Keep`.
-- ⬜ `evict::replica_gate` — "no durable replica for this epoch, do not
-  hibernate."
+- ✅ `evict::replica_gate` — durability gate: stale-check vs unreplicated vs
+  durable, so an epoch the bucket can't restore never hibernates.
 - ⬜ `evict::owed_retry` — the owed-alarm reconcile/backoff schedule.
 - ⬜ death/orphan detection — owner-lease lapse → sweep its cells.
 
