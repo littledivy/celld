@@ -7685,6 +7685,16 @@
   suspension point where two `If-None-Match` claims can both win. The focused
   test passed five repeats and the complete private gate passed before deploy.
 
+  The exact `ec68ad9` candidate then held and renewed one waker lease on n1 for
+  more than 14 minutes with no competing scan, proving the live lease fix. But
+  discovery still had not reached its first dead-node sweep log. The scan was
+  stopped: it was listing every replica object below `cells/`, even though it
+  needed only each cell's `own.json`. The next ratchet uses S3 delimiter `/` to
+  enumerate one common prefix per cell, then reads that ownership record
+  directly. The private fixture puts 100 irrelevant replica objects below one
+  cell and requires a delimited LIST plus exactly one ownership GET. The
+  complete private gate passed before the optimized candidate was deployed.
+
 - 2026-07-31 (Released v0.0.1 refresh from private 1660d5e) Force-refreshed the
   public v0.0.1 on denoland/celld from private main 1660d5e (fix(runtime):
   stabilize private cancellation tests), gated on a green Full private tier on

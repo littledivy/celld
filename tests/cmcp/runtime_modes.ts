@@ -7012,6 +7012,16 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
       addr: "127.0.0.1:1",
     }),
   );
+  bucket.writeText(
+    "cells/live-waker-gc-cell/own.json",
+    JSON.stringify({ node: "live-waker-gc", epoch: 1 }),
+  );
+  for (let generation = 0; generation < 100; generation++) {
+    bucket.writeText(
+      `cells/live-waker-gc-cell/ltx/e1/${generation}.ltx`,
+      "replica-fixture",
+    );
+  }
   const children = runtimeDirectories.map((runtimeDirectory, index) =>
     new Deno.Command(binary, {
       args: [
@@ -7082,6 +7092,24 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
       ).length,
       1,
       "one dead-node batch must scan the cell corpus only once",
+    );
+    const cellScan = bucket.requests.find((request) =>
+      request.method === "GET" &&
+      request.pathname === "/managed-test/" &&
+      new URLSearchParams(request.search).get("prefix") === "cells/"
+    );
+    assert.equal(
+      new URLSearchParams(cellScan?.search).get("delimiter"),
+      "/",
+      "death-sweep discovery must enumerate one common prefix per cell",
+    );
+    assert.equal(
+      bucket.requests.filter((request) =>
+        request.method === "GET" &&
+        request.pathname === "/managed-test/cells/live-waker-gc-cell/own.json"
+      ).length,
+      1,
+      "replica objects under one cell must require only one ownership read",
     );
   } finally {
     await stop(children, [bucket.server], runtimeDirectories);

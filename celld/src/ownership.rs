@@ -1171,20 +1171,27 @@ pub async fn cells_owned_by_nodes(
         nodes.iter().cloned().map(|node| (node, Vec::new())).collect();
     let mut token: Option<String> = None;
     loop {
-        let mut req = c.list_objects_v2().bucket(bucket).prefix("cells/");
+        // Ask S3 for one common prefix per cell instead of walking every
+        // replica object below it. A large cell can have many LTX generations;
+        // discovery only needs the cell name so it can read own.json directly.
+        let mut req = c
+            .list_objects_v2()
+            .bucket(bucket)
+            .prefix("cells/")
+            .delimiter("/");
         if let Some(t) = &token {
             req = req.continuation_token(t);
         }
         let page = req.send().await?;
         let keys: Vec<(String, String)> = page
-            .contents()
+            .common_prefixes()
             .iter()
-            .filter_map(|object| {
-                let key = object.key()?;
-                let cell = key
+            .filter_map(|common| {
+                let cell = common
+                    .prefix()?
                     .strip_prefix("cells/")?
-                    .strip_suffix("/own.json")?;
-                Some((key.to_string(), cell.to_string()))
+                    .strip_suffix('/')?;
+                Some((format!("cells/{cell}/own.json"), cell.to_string()))
             })
             .collect();
         let mut reads = stream::iter(keys.into_iter().map(|(key, cell)| async move {
