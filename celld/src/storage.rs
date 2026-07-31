@@ -502,16 +502,18 @@ fn stored_value(value: rusqlite::types::ValueRef<'_>) -> StoredValue {
     }
 }
 
+/// (column names, result rows, rows written) from a cell SQL exec.
+type SqlExec = (Vec<String>, Vec<Vec<serde_json::Value>>, u64);
+
 /// Run SQL on the cell's own SQLite (the DO `ctx.storage.sql` API). Cloudflare
 /// accepts schema batches in one `exec()` call, so execute multi-statement,
 /// parameter-free input as a batch. Queries and parameterized statements still
 /// use a prepared statement so their cursor rows are returned.
-#[allow(clippy::type_complexity)]
 pub fn sql_exec(
     scope: &str,
     query: &str,
     binds: &[serde_json::Value],
-) -> Result<(Vec<String>, Vec<Vec<serde_json::Value>>, u64), String> {
+) -> Result<SqlExec, String> {
     require_sql_healthy(scope)?;
     let run = with(scope, |c| {
         let changes_before = total_changes(c);
@@ -871,14 +873,18 @@ fn discard_in_use_sql_statement(
     }
 }
 
+/// (cursor id, column names, first row, rows written, reused-cached-query)
+/// from starting a SQL cursor.
+type SqlCursorStart =
+    (u64, Vec<String>, Option<Vec<serde_json::Value>>, u64, bool);
+
 /// Prepare and step a SQL statement once. The returned cursor owns the native
 /// statement and yields at most one copied row per subsequent call.
-#[allow(clippy::type_complexity)]
 pub fn sql_cursor_start(
     scope: &str,
     query: &str,
     binds: &[serde_json::Value],
-) -> Result<(u64, Vec<String>, Option<Vec<serde_json::Value>>, u64, bool), String> {
+) -> Result<SqlCursorStart, String> {
     require_sql_healthy(scope)?;
     let (cached_statement, cached_query, cache_busy, reused_cached_query) =
         match take_cached_sql_statement(scope, query) {

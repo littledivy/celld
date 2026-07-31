@@ -1489,15 +1489,21 @@ fn remote_route(owner: ownership::ResolvedOwner) -> anyhow::Result<CellRoute> {
     Ok(CellRoute::Remote(owner))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// RAII tokens held for a cold activation's duration: the per-cell
+/// serialization guard and the global activation-concurrency slot. Both exist
+/// only to be dropped when the activation finishes.
+struct ActivationHold {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
+
 async fn finish_activation(
     cx: Arc<Ctx>,
     scope: String,
     epoch: u64,
     fresh: bool,
     lease_permit: ownership::ActivationPermit,
-    _activation_guard: tokio::sync::OwnedMutexGuard<()>,
-    _activation_slot: tokio::sync::OwnedSemaphorePermit,
+    _hold: ActivationHold,
     mut timing: CellRouteTiming,
 ) -> anyhow::Result<CellRoute> {
     let activated = match cx
@@ -1836,8 +1842,7 @@ async fn ensure_cell_with_admission(
         epoch,
         fresh,
         lease_permit,
-        activation_guard,
-        activation_slot,
+        ActivationHold { _guard: activation_guard, _slot: activation_slot },
         timing,
     ));
     activation
