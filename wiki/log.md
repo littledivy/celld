@@ -7808,3 +7808,41 @@
   global fallback merely to unblock a capacity run; before resuming that soak,
   add durable migration progress so another process restart cannot discard a
   completed prefix.
+
+- 2026-07-31 (Began negating p0f: the DST reification) Extracted the sans-IO
+  coordination core into `celld-coord`, a zero-dependency library crate the
+  `celld` binary depends on in production and a private deterministic simulator
+  (`tests/dst`) drives as an ordinary dependency — no `include!`, no
+  lib-for-tests inversion. The goal is concrete and auditable: delete
+  `tests/p0/p0f/` and lose nothing because `tests/dst` covers everything it does
+  and more, driving the REAL code instead of a model. `wiki/designs/
+  p0f-coverage.md` is the scorecard (every p0f invariant I1-I7+RPO, fault, and
+  tooth mapped against dst); we `git rm -r tests/p0/p0f` when every row is ✓ or
+  weakened-and-accepted.
+
+  Reified into `celld_coord::lifecycle` as `on_event(&mut Cell, now_mono,
+  wall_ms, Event) -> Vec<Effect>`, at the node-lease topology p0f idealizes
+  away (no per-cell renewal; fence via NodeFenced/CasRejected): the ownership
+  phases (Probing->Claiming->Owned->Fenced, on `cell::acquire`), the RUN-FIRST
+  alarm (arm/fire/retry-ceiling/consume), and fail-closed hibernation + tier-2
+  self-wake. A multi-node, fault-injecting executor drives it against a shared
+  epoch-prefix bucket under skew, partition, and replication lag.
+
+  Two reconciliation findings, each surfaced by driving the real decisions:
+  (1) serve-exclusion is NOT a celld invariant — a wall-skewed node can take
+  over a briefly-partitioned peer before that peer's monotonic self-fence fires,
+  so two nodes transiently serve; safety rests on epoch-fenced durability, not
+  serve-exclusion. (2) celld does NOT satisfy p0f's I4' ("no rerun after durable
+  success"). Because `service_due_alarm` is cell-local (run-first, no
+  claim-then-run at epoch), a lingering superseded owner can re-run the handler
+  even after the new owner durably consumed the alarm — alarms are at-least-once,
+  handlers must be idempotent. The real, checkable guarantee is NO RESURRECTION:
+  once epoch E consumes durably, no owner at epoch >= E re-fires. p0f's I1-I7
+  are treated as aspirational; the harness asserts what the code actually holds.
+
+  Landed on main incrementally (foundation, ownership+alarm+scorecard,
+  effect-executor, multi-node executor, hibernation). Remaining to delete p0f:
+  drive hibernation in the sim (I6 liveness, I7, the no_fail_closed/
+  eager_entry_delete teeth, tier-3 orphan recovery / death-sweep), the residual
+  faults (backward skew, brownout, entry-drop, crash-restart), and the I3/RPO
+  bounds.
