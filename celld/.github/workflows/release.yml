@@ -186,7 +186,10 @@ jobs:
             assets/*
 
   build-container:
-    name: Build container ${{ matrix.platform }}
+    # Static name so a skipped run shows "Build container" instead of the
+    # unexpanded matrix expression; GitHub still appends the platform when
+    # the job actually runs.
+    name: Build container
     if: github.event_name == 'release'
     strategy:
       fail-fast: false
