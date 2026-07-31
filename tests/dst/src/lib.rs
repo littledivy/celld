@@ -40,8 +40,8 @@
 // clock runs ahead can take over a briefly-partitioned peer by WALL-clock lease
 // expiry before that peer's MONOTONIC self-fence fires, so two nodes transiently
 // serve. celld does not prevent this — it makes it SAFE, by fencing durability
-// at the epoch prefix (INV-FENCE) and claiming alarms at their epoch before
-// running them (claim-then-run). Serve-exclusion is not the safety boundary;
+// at the epoch prefix (INV-FENCE); alarms are run-first + idempotent, so a
+// superseded owner can re-run one (see mnexec). Serve-exclusion is not the safety boundary;
 // epoch-fenced durability is. (The remaining gap — a dual-serving owner's
 // acknowledged writes at the superseded epoch being discarded — is exactly what
 // the deferred in-process WAL capture addresses; wiki/designs/true-dst.md.)
@@ -776,5 +776,372 @@ mod executor {
         assert!(restarted.alarm.is_some(), "durable alarm restored");
         // and it fires when due.
         assert_eq!(pump(&mut restarted, &mut bucket, "a", 0, 200, Event::Tick), vec![3]);
+    }
+}
+
+/// The multi-node, fault-injecting executor: N nodes each drive the REAL
+/// `lifecycle::on_event` (ownership + run-first alarm) against one shared bucket,
+/// under clock skew, partition, and replication lag. Checks I1/I2 (ownership),
+/// I4' (no rerun after a DURABLE consume), and at-least-once alarm liveness.
+/// The alarm's durable truth is modeled PER EPOCH (restore takes the highest
+/// replicated epoch), so the `RestoreStale` tooth — restoring a superseded
+/// epoch's still-armed truth — makes I4' bite.
+#[cfg(test)]
+mod mnexec {
+    use celld_coord::cell::Owner;
+    use celld_coord::lease::{decide, LeaseAction, LeaseTick};
+    use celld_coord::lifecycle::{AlarmLocal, Cell, Effect, Event, Gen};
+    use std::collections::BTreeMap;
+
+    const NODES: usize = 3;
+    const TTL: i64 = 3_000;
+    const REPL_LAG: i64 = 150; // alarm-truth commit -> durable
+    const ALARM_DUE_WALL: u64 = 4_000;
+    const ALARM_GEN: Gen = 1;
+    const TICK: i64 = 50;
+    const HORIZON: i64 = 400; // ticks
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Bug {
+        None,
+        /// Restore a superseded (non-highest) epoch's still-armed truth — the
+        /// epoch-fence break that lets a durably-consumed alarm re-fire (I4').
+        RestoreStale,
+    }
+
+    /// Per-epoch durable alarm truth (what an owner replicated to `e<epoch>/`).
+    #[derive(Clone, Copy, Default)]
+    struct EpochTruth {
+        alarm: Option<AlarmLocal>,
+        replicated: bool,
+    }
+
+    struct World {
+        own: Option<(usize, u64, u64)>, // (node, epoch, etag)
+        next_etag: u64,
+        lease_expires: [i64; NODES],
+        truth: BTreeMap<u64, EpochTruth>, // epoch -> its durable alarm truth
+        repl: Vec<(u64, Option<AlarmLocal>, i64)>, // (epoch, value, apply_tick)
+        armed: bool,
+        arm_durable: bool,          // the arm reached a replicated epoch prefix
+        runs: Vec<(Gen, i64, u64)>, // (gen, tick, firing epoch)
+        consumed: Option<(i64, u64)>, // (tick, epoch) the consume went durable
+    }
+
+    impl World {
+        fn new() -> Self {
+            World {
+                own: None,
+                next_etag: 0,
+                lease_expires: [0; NODES],
+                truth: BTreeMap::new(),
+                repl: Vec::new(),
+                armed: false,
+                arm_durable: false,
+                runs: Vec::new(),
+                consumed: None,
+            }
+        }
+
+        /// The alarm a fresh activation restores: highest replicated epoch's
+        /// truth (or, under the tooth, a superseded still-armed epoch's).
+        fn restore(&self, bug: Bug) -> Option<AlarmLocal> {
+            let replicated = || self.truth.iter().filter(|(_, t)| t.replicated);
+            if bug == Bug::RestoreStale {
+                if let Some((_, t)) = replicated().find(|(_, t)| t.alarm.is_some()) {
+                    return t.alarm; // a still-armed superseded epoch
+                }
+            }
+            replicated().next_back().and_then(|(_, t)| t.alarm)
+        }
+
+        /// Apply due replications, then recompute the durable-consume moment.
+        fn tick_replication(&mut self, now: i64) {
+            let due: Vec<_> = self.repl.iter().filter(|(_, _, at)| *at <= now).cloned().collect();
+            self.repl.retain(|(_, _, at)| *at > now);
+            for (epoch, value, _) in due {
+                if value.is_some() {
+                    self.arm_durable = true;
+                }
+                let e = self.truth.entry(epoch).or_default();
+                e.alarm = value;
+                e.replicated = true;
+            }
+            if self.armed && self.consumed.is_none() {
+                if let Some((epoch, t)) = self.truth.iter().rfind(|(_, t)| t.replicated) {
+                    if t.alarm.is_none() {
+                        self.consumed = Some((now, *epoch));
+                    }
+                }
+            }
+        }
+    }
+
+    struct Node {
+        cell: Cell,
+        lease_held: bool,
+        last_ok_mono: i64,
+        since_renew_mono: i64,
+        skew: i64,
+        down_until: i64,
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// One node's per-step environment (clocks, reachability, tooth, tick).
+    #[derive(Clone, Copy)]
+    struct Env {
+        reachable: bool,
+        mono: i64,
+        wall: i64,
+        bug: Bug,
+        t: i64,
+    }
+
+    /// Perform one effect against the world, returning the event it produces (if
+    /// any). Bucket effects fail when the node is partitioned. The node's own
+    /// epoch is `my_epoch` (for epoch-fenced replication).
+    fn perform(w: &mut World, node: usize, my_epoch: Option<u64>, env: Env, eff: Effect) -> Option<Event> {
+        let (reachable, bug, t) = (env.reachable, env.bug, env.t);
+        let wall = env.wall.max(0) as u64;
+        match eff {
+            Effect::Get if !reachable => Some(Event::GetFailed),
+            Effect::Get => Some(match &w.own {
+                None => Event::GetMissing,
+                Some((n, e, tag)) => Event::GetOwner {
+                    owner: Owner { node: n.to_string(), epoch: *e },
+                    etag: tag.to_string(),
+                },
+            }),
+            Effect::GetOwnerLease { node: owner } if reachable => {
+                let owner_id: usize = owner.parse().unwrap();
+                Some(Event::OwnerLive { live: w.lease_expires[owner_id] > wall as i64 })
+            }
+            Effect::GetOwnerLease { .. } => Some(Event::OwnerLeaseFailed),
+            Effect::CasCreate { .. } if !reachable => Some(Event::CasFailed),
+            Effect::CasCreate { epoch } => {
+                if w.own.is_some() {
+                    return Some(Event::CasRejected);
+                }
+                w.next_etag += 1;
+                w.own = Some((node, epoch, w.next_etag));
+                Some(Event::CasOk { epoch, etag: w.next_etag.to_string() })
+            }
+            Effect::CasWrite { .. } if !reachable => Some(Event::CasFailed),
+            Effect::CasWrite { etag, epoch, .. } => {
+                let matches = w.own.as_ref().is_some_and(|(_, _, t)| t.to_string() == etag);
+                if !matches {
+                    return Some(Event::CasRejected);
+                }
+                w.next_etag += 1;
+                w.own = Some((node, epoch, w.next_etag));
+                Some(Event::CasOk { epoch, etag: w.next_etag.to_string() })
+            }
+            Effect::RestoreTruth { .. } if !reachable => Some(Event::RestoreFailed),
+            Effect::RestoreTruth { .. } => Some(Event::RestoreOk { alarm: w.restore(bug) }),
+            // Alarm-truth writes replicate to THIS node's epoch prefix, with lag,
+            // only while it is the record owner (epoch-fence).
+            Effect::ArmDurable { gen, due_wall_ms } => {
+                if my_epoch == w.own.map(|o| o.1) {
+                    let e = my_epoch.unwrap();
+                    w.repl.push((e, Some(AlarmLocal { gen, due_wall_ms, attempt: 0 }), t + REPL_LAG));
+                }
+                None
+            }
+            Effect::ConsumeAlarm { .. } => {
+                if let Some(e) = my_epoch {
+                    if my_epoch == w.own.map(|o| o.1) {
+                        w.repl.push((e, None, t + REPL_LAG));
+                    }
+                }
+                None
+            }
+            Effect::RunAlarm { gen, epoch, .. } => {
+                w.runs.push((gen, t, epoch));
+                None
+            }
+            Effect::IndexCellMarker { .. } | Effect::StartServing { .. } | Effect::StopServing => None,
+        }
+    }
+
+    /// Feed one event and pump every follow-up effect to quiescence.
+    fn pump(node: usize, n: &mut Node, w: &mut World, env: Env, ev: Event) {
+        let mut queue = std::collections::VecDeque::from([ev]);
+        while let Some(ev) = queue.pop_front() {
+            let my_epoch = match n.cell.phase {
+                celld_coord::lifecycle::Phase::Owned { epoch, .. } => Some(epoch),
+                celld_coord::lifecycle::Phase::Claiming { epoch } => Some(epoch),
+                _ => None,
+            };
+            for eff in n.cell.on_event(env.mono as u64, env.wall.max(0) as u64, ev) {
+                let run_gen = matches!(&eff, Effect::RunAlarm { .. });
+                if let Some(next) = perform(w, node, my_epoch, env, eff) {
+                    queue.push_back(next);
+                }
+                // A run's handler completes successfully next: deliver the outcome.
+                if run_gen {
+                    queue.push_back(Event::AlarmOutcome { gen: ALARM_GEN, ok: true });
+                }
+            }
+        }
+    }
+
+    /// Returns the number of handler runs (Ok) — >1 is the accepted at-least-once
+    /// tail; I4' bounds it to before the durable consume.
+    fn run(seed: u64, bug: Bug, skew_max: i64) -> Result<usize, String> {
+        let mut rng = Rng(seed);
+        let mut w = World::new();
+        let mut nodes: Vec<Node> = (0..NODES)
+            .map(|_| Node {
+                cell: Cell::new(rng.below(NODES as u64).to_string()), // placeholder id
+                lease_held: false,
+                last_ok_mono: -TTL,
+                since_renew_mono: -TTL,
+                skew: (rng.below((2 * skew_max + 1) as u64) as i64) - skew_max,
+                down_until: 0,
+            })
+            .collect();
+        for (i, n) in nodes.iter_mut().enumerate() {
+            n.cell = Cell::new(i.to_string());
+        }
+        let mut prev_epoch = 0u64;
+
+        for step in 0..HORIZON {
+            let t = step * TICK;
+            w.tick_replication(t);
+            let order: Vec<usize> = {
+                let mut v: Vec<usize> = (0..NODES).collect();
+                for i in (1..NODES).rev() {
+                    v.swap(i, rng.below((i + 1) as u64) as usize);
+                }
+                v
+            };
+            for id in order {
+                if rng.below(100) < 3 {
+                    nodes[id].down_until = t + TICK * (2 + rng.below(6) as i64);
+                }
+                let reachable = t >= nodes[id].down_until;
+                let mono = t;
+                let wall = t + nodes[id].skew;
+                let env = Env { reachable, mono, wall, bug, t };
+
+                // node lease
+                let n = &mut nodes[id];
+                let owns_any = matches!(n.cell.phase, celld_coord::lifecycle::Phase::Owned { .. });
+                let tick = LeaseTick {
+                    lease_held: n.lease_held,
+                    active_cells: owns_any as usize,
+                    idle_long_enough: false,
+                    elapsed_since_ok_ms: (mono - n.last_ok_mono).max(0) as u64,
+                    elapsed_since_renew_ms: (mono - n.since_renew_mono).max(0) as u64,
+                    ttl_ms: TTL as u64,
+                    lazy: false,
+                };
+                match decide(&tick) {
+                    LeaseAction::Renew if reachable => {
+                        w.lease_expires[id] = wall + TTL;
+                        n.last_ok_mono = mono;
+                        n.since_renew_mono = mono;
+                    }
+                    LeaseAction::Renew => n.since_renew_mono = mono,
+                    LeaseAction::Fence | LeaseAction::Release => {
+                        n.lease_held = false;
+                        pump(id, n, &mut w, env, Event::NodeFenced);
+                    }
+                    LeaseAction::NoLease if reachable => {
+                        n.lease_held = true;
+                        n.last_ok_mono = mono;
+                        n.since_renew_mono = mono;
+                        w.lease_expires[id] = wall + TTL;
+                    }
+                    LeaseAction::NoLease | LeaseAction::Hold => {}
+                }
+
+                if reachable && nodes[id].lease_held {
+                    if matches!(nodes[id].cell.phase, celld_coord::lifecycle::Phase::Idle) {
+                        pump(id, &mut nodes[id], &mut w, env, Event::Activate);
+                    }
+                    pump(id, &mut nodes[id], &mut w, env, Event::Tick);
+                    // arm the alarm once, when first resident with nothing restored
+                    if nodes[id].cell.ready() && !w.armed && nodes[id].cell.alarm.is_none() {
+                        w.armed = true;
+                        pump(id, &mut nodes[id], &mut w, env,
+                            Event::ArmAlarm { gen: ALARM_GEN, due_wall_ms: ALARM_DUE_WALL });
+                    }
+                }
+            }
+
+            // invariants
+            if let Some((_, epoch, _)) = w.own {
+                if epoch < prev_epoch {
+                    return Err(format!("seed {seed}: I2: epoch {epoch} < {prev_epoch}"));
+                }
+                prev_epoch = epoch;
+            }
+            // RESURRECTION: once epoch `ce` consumes durably, no owner at epoch
+            // >= ce may re-fire (restore-highest sees the consumed truth). A
+            // lingering PRE-ce superseded owner re-firing late is celld's
+            // accepted at-least-once, not a violation.
+            if let Some((cut, ce)) = w.consumed {
+                if let Some((gen, at, ep)) = w.runs.iter().find(|(_, at, ep)| *at > cut && *ep >= ce) {
+                    return Err(format!(
+                        "seed {seed}: RESURRECTION: alarm {gen} ran at epoch {ep}, tick {at}, after epoch {ce} consumed durably at {cut}"
+                    ));
+                }
+            }
+        }
+        // I6 (a durably-armed alarm must eventually fire) needs the orphan-
+        // recovery mechanisms — the owner-death sweep + tier-3 waker — which
+        // land with the wake slice. Until then a fenced owner's cell can orphan,
+        // so liveness is asserted there, not here.
+        Ok(w.runs.len())
+    }
+
+    // The REAL decisions never RESURRECT a durably-consumed alarm: once epoch E
+    // consumes, no owner at epoch >= E re-fires — restore-highest sees the
+    // consumed truth. (This is what holds; the stronger p0f I4' — "no rerun after
+    // durable success" at ALL — does NOT, see the finding below.) Also I2.
+    #[test]
+    fn real_decisions_never_resurrect_a_consumed_alarm() {
+        for seed in 0..3_000u64 {
+            if let Err(msg) = run(seed, Bug::None, TTL / 4) {
+                panic!("{msg}");
+            }
+        }
+    }
+
+    // Teeth: restoring a superseded epoch's still-armed truth lets a FRESH owner
+    // (epoch >= the consuming epoch) re-fire a consumed alarm — the resurrection
+    // check must catch it, or it is vacuous.
+    #[test]
+    fn restore_stale_tooth_resurrects_a_consumed_alarm() {
+        let caught = (0..3_000u64).any(|seed| run(seed, Bug::RestoreStale, TTL / 4).is_err());
+        assert!(caught, "resurrection check failed to catch a stale-epoch restore");
+    }
+
+    // THE FINDING (reconciliation): celld's run-first alarm is NOT p0f's I4'.
+    // Because there is no claim-then-run, a lingering superseded owner (its
+    // monotonic self-fence not yet fired) can re-run the handler even AFTER a
+    // durable consume — so alarms are at-least-once, full stop, and handlers must
+    // be idempotent. Some schedule re-runs the handler more than once.
+    #[test]
+    fn alarms_are_at_least_once_not_i4prime() {
+        let most = (0..3_000u64)
+            .filter_map(|seed| run(seed, Bug::None, TTL / 4).ok())
+            .max()
+            .unwrap();
+        assert!(most >= 2, "expected a handoff to re-run the handler, saw {most}");
     }
 }

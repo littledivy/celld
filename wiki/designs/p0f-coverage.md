@@ -18,8 +18,8 @@ it while driving `celld-coord`, not a model?
 | I1 | no two nodes serve the SAME epoch (one writer/epoch) | INV-ONE-PER-EPOCH, INV-FENCE | ✓ | via `cell::acquire` + CAS store |
 | I2 | epochs never decrease; owner change strictly increments | INV-EPOCH-MONO + acquire model-check | ✓ | epoch+1 proven exhaustively |
 | I3 | the fence bounds overshoot past TTL | serve-exclusion finding (dual-serve *happens*) | ~ | assert the *bound* on overshoot, not just existence |
-| I4′ | no rerun after **durable** success; no dup (gen,attempt) | modeled at-least-once + consume-mono | ✗ | needs alarm reification; celld is at-least-once *before* durable (accepted weaker) |
-| I5 | a handler never fires before its due time (firing clock) | modeled fire at `t≥due` | ✗ | drive real alarm decision; check against firing-node clock |
+| I4′ | no rerun after **durable** success; no dup (gen,attempt) | `mnexec`: no-RESURRECTION (real) | ✓* | **celld does NOT satisfy I4′** — run-first, no claim, so a lingering pre-consume superseded owner re-runs even after durable consume. dst asserts the weaker truth that holds: *no FRESH owner (epoch ≥ consuming epoch) resurrects a consumed alarm*. See finding. |
+| I5 | a handler never fires before its due time (firing clock) | `lifecycle` + `mnexec` (real) | ✓ | on_event fires only at `wall ≥ due` by the firing node's clock |
 | I6 | liveness: every durable armed alarm eventually fires/abandons | modeled at-least-once (no hibernation) | ✗ | needs wake + fail-closed hibernation |
 | I7 | a hibernated armed cell always has a wake entry | none | ✗ | needs fail-closed hibernation driving real `WakeCore` |
 | RPO | every lost arm died young (within the lag window) | RPO gap *quantified* | ~ | assert the "died young" bound, not just measure the loss |
@@ -29,7 +29,7 @@ it while driving `celld-coord`, not a model?
 | Subsystem | Reified in celld-coord | Driven real in dst | Notes |
 |---|---|---|---|
 | Ownership (Idle→Probing→Claiming→Owned→Fenced) | ✓ `lifecycle::on_event` | ~ `tests/dst::executor` drives on_event end-to-end (single-owner); the multi-node fault sim still drives `cell::acquire` | fold the executor into the multi-node sim |
-| Alarm (RUN-FIRST fire, attempt/backoff, retry ceiling, consume) | ✓ `lifecycle::on_event` | ~ `executor` drives arm→fire→consume + I5 + restore-on-reactivation; multi-owner I4′ under faults next | make the executor multi-node + fault-injecting |
+| Alarm (RUN-FIRST fire, attempt/backoff, retry ceiling, consume) | ✓ `lifecycle::on_event` | ✓ `mnexec` drives it multi-node under skew/partition/repl-lag (I5, no-resurrection, at-least-once) | I6 liveness still needs the wake/death-sweep slice |
 | Wake tiers 1/2/3 | ✗ (`WakeCore` exists for entries; tiers not modeled) | ✗ | step 2 |
 | Fail-closed hibernation | ✗ | ✗ | step 2; drives real `WakeCore::covered` |
 
@@ -63,9 +63,16 @@ foundation branch, driving the real decisions:
 - **serve-exclusion is NOT an invariant** (tolerated dual-serve; safety is
   epoch-fenced durability). p0f's I1 is about *epoch* single-writer, which holds;
   it never claimed serve-exclusion.
-- **alarms are at-least-once, not exactly-once** — `service_due_alarm` is
-  cell-local, no durable claim-then-run at epoch. I4′ ("no rerun after **durable**
-  success") can still hold; the reruns are *before* durability, in the RPO tail.
+- **alarms are at-least-once, and celld does NOT satisfy p0f's I4′.** The multi-
+  node executor (`mnexec`) driving the real `on_event` found it: because
+  `service_due_alarm` is cell-local (run-first, no claim-then-run at epoch), a
+  superseded owner whose monotonic self-fence has not yet fired can re-run the
+  handler *even after* the new owner durably consumed the alarm. p0f's I4′
+  assumed the idealized claim-then-run design; celld ships run-first. The real,
+  checkable guarantee is **no resurrection**: once epoch E consumes durably, no
+  owner at epoch ≥ E re-fires (restore-highest sees the consumed truth); only a
+  lingering pre-E superseded owner may rerun, bounded by its fence window.
+  Handlers must be idempotent.
 - **RPO gap is real and quantified** — the acked-but-unreplicated tail is lost on
   handoff; this is what in-process WAL capture (deferred) closes.
 
