@@ -1219,6 +1219,28 @@ struct CellRouteTiming {
     node_lease_consulted: bool,
 }
 
+const ALARM_WAKE_ACTIVATION_CONCURRENCY: usize = 16;
+
+/// Run one tier-2 alarm wake batch concurrently. Restoring a hibernated cell
+/// is dominated by object-store round trips and the Litestream restore
+/// subprocess; processing the owner's due heap serially makes alarm lateness
+/// grow by one full restore per cell. The same activations already run
+/// concurrently when they are request-driven, so bound the scheduler path to
+/// make progress without an unbounded restore burst.
+async fn run_alarm_wake_batch<T, R, F, Fut>(items: Vec<T>, activate: F) -> Vec<R>
+where
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future<Output = R>,
+{
+    use futures_util::stream::{self, StreamExt};
+
+    stream::iter(items)
+        .map(activate)
+        .buffer_unordered(ALARM_WAKE_ACTIVATION_CONCURRENCY)
+        .collect()
+        .await
+}
+
 impl CellRouteTiming {
     fn new() -> Self {
         Self {
@@ -4132,19 +4154,62 @@ async fn async_main() -> anyhow::Result<()> {
             // fires the alarm, and the flusher's next pass deletes the entry
             // once the alarm is consumed.
             let now = now_ms();
-            for scope in sweep_flusher.due_cells(now) {
-                if scx.registry.lock().unwrap().contains_key(&scope) {
-                    continue; // resident again; its own scheduler owns it
-                }
-                match ensure_cell(&scx, &scope).await {
-                    Ok(route @ CellRoute::Local { .. }) => {
-                        js::touch(&scope);
-                        wake_guards.push(route);
-                        info!(%scope, "alarm wake activated hibernated cell");
+            let due = sweep_flusher.due_cells(now);
+            if !due.is_empty() {
+                let batch_started = Instant::now();
+                let candidates = due.len();
+                let results = run_alarm_wake_batch(due, {
+                    let scx = scx.clone();
+                    move |scope| {
+                        let scx = scx.clone();
+                        async move {
+                            if scx.registry.lock().unwrap().contains_key(&scope) {
+                                // Resident again; its own scheduler owns it.
+                                return (scope, None);
+                            }
+                            let result = ensure_cell(&scx, &scope).await;
+                            (scope, Some(result))
+                        }
                     }
-                    Ok(CellRoute::Remote(_)) => sweep_flusher.forget(&scope),
-                    Err(e) => warn!(%scope, error = %e, "alarm wake failed"),
+                })
+                .await;
+                let mut local = 0usize;
+                let mut remote = 0usize;
+                let mut resident = 0usize;
+                let mut errors = 0usize;
+                for (scope, result) in results {
+                    match result {
+                        None => resident += 1,
+                        Some(Ok(route @ CellRoute::Local { .. })) => {
+                            js::touch(&scope);
+                            wake_guards.push(route);
+                            local += 1;
+                            info!(%scope, "alarm wake activated hibernated cell");
+                        }
+                        Some(Ok(CellRoute::Remote(_))) => {
+                            sweep_flusher.forget(&scope);
+                            remote += 1;
+                        }
+                        Some(Err(e)) => {
+                            errors += 1;
+                            warn!(%scope, error = %e, "alarm wake failed");
+                        }
+                    }
                 }
+                info!(
+                    event = "alarm_wake_batch",
+                    node = %scx.node,
+                    region = %scx.region,
+                    runtime_version = env!("CARGO_PKG_VERSION"),
+                    candidates,
+                    local,
+                    remote,
+                    resident,
+                    errors,
+                    concurrency = ALARM_WAKE_ACTIVATION_CONCURRENCY,
+                    elapsed_ms = batch_started.elapsed().as_millis() as u64,
+                    "alarm wake batch completed"
+                );
             }
             let mut scopes: Vec<(String, u64)> = scx
                 .registry

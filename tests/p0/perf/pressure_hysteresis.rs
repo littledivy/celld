@@ -29,3 +29,37 @@ fn shedding_hysteresis_does_not_hide_admission_capacity() {
     assert!(!relieved.admission_blocked);
     assert!(!relieved.shedding);
 }
+
+#[tokio::test]
+async fn alarm_wake_batch_is_bounded_and_concurrent() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let started = Instant::now();
+    let results = run_alarm_wake_batch((0..32).collect(), {
+        let active = active.clone();
+        let peak = peak.clone();
+        move |item| {
+            let active = active.clone();
+            let peak = peak.clone();
+            async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                item
+            }
+        }
+    })
+    .await;
+
+    assert_eq!(results.len(), 32);
+    assert_eq!(peak.load(Ordering::SeqCst), ALARM_WAKE_ACTIVATION_CONCURRENCY);
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "the wake batch regressed toward serial execution"
+    );
+}
