@@ -1065,7 +1065,7 @@ function Chalkboard() {
             ))}
           </div>
           <div className="chalk-note">
-            a distributed system that rests entirely on S3
+            a stateful distributed system that rests entirely on S3
           </div>
         </div>
       </div>
