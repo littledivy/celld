@@ -9,10 +9,12 @@ for the entire Cloudflare Workers platform.
   overlay and terminate public TLS in a separate ingress proxy.
 - The fleet bucket is administrative authority. celld does not make shared or
   broadly scoped object-store credentials safe.
-- `celld deploy` requires `esbuild` on `PATH`, accepts `wrangler.json` or
-  `wrangler.jsonc`, and deliberately rejects unsupported configuration instead
-  of silently ignoring it. `wrangler.toml`, routes, vars, and asset-bearing
-  projects are outside the first native deploy path.
+- `celld deploy` requires `esbuild` on `PATH` for Worker code, accepts
+  `wrangler.json` or `wrangler.jsonc`, and deliberately rejects unsupported
+  configuration instead of silently ignoring it. Static assets are supported,
+  including asset-only projects; symlinks and special files are refused, and
+  `.assetsignore` still requires Wrangler. `wrangler.toml`, routes, and vars
+  remain outside the native deploy path.
 - The implemented Worker surface focuses on modules, Durable Objects, SQLite
   storage, alarms, service bindings, fetch, and hibernatable WebSockets. It
   does not promise every Web API, Node API, Cloudflare binding, compatibility

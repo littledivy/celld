@@ -11,6 +11,7 @@ interface StoredObject {
   body: Uint8Array;
   etag: string;
   modified: Date;
+  metadata: Record<string, string>;
 }
 
 class S3Fixture {
@@ -18,6 +19,7 @@ class S3Fixture {
   readonly preconditions: Array<
     { key: string; ifMatch: string | null; ifNoneMatch: string | null }
   > = [];
+  readonly writes: string[] = [];
   readonly server: Deno.HttpServer;
   #etag = 0;
 
@@ -83,17 +85,31 @@ class S3Fixture {
           status: 412,
         });
       }
+      const metadata = Object.fromEntries(
+        [...request.headers.entries()]
+          .filter(([name]) => name.startsWith("x-amz-meta-"))
+          .map(([name, value]) => [name.slice("x-amz-meta-".length), value]),
+      );
       this.objects.set(key, {
         body: new Uint8Array(await request.arrayBuffer()),
         etag: `"fixture-${++this.#etag}"`,
         modified: new Date(),
+        metadata,
       });
+      this.writes.push(key);
       return new Response(null, { status: 200, headers: { ETag: this.objects.get(key)!.etag } });
     }
     const object = this.objects.get(key);
     if (!object) return new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 404 });
     if (request.method === "HEAD") {
-      return new Response(null, { headers: { ETag: object.etag } });
+      const headers = new Headers({
+        ETag: object.etag,
+        "Content-Length": String(object.body.byteLength),
+      });
+      for (const [name, value] of Object.entries(object.metadata)) {
+        headers.set(`x-amz-meta-${name}`, value);
+      }
+      return new Response(null, { headers });
     }
     return new Response(object.body.slice().buffer as ArrayBuffer, {
       headers: { ETag: object.etag },
@@ -300,7 +316,6 @@ await Deno.writeTextFile(
 const refused = await deploy(project, esbuild, s3.origin());
 assert.equal(refused.code, 1);
 assert.match(refused.output, /does not support these config keys/);
-assert.match(refused.output, /assets/);
 assert.match(refused.output, /vars/);
 
 // --dry-run bundles and reports without touching the bucket.
@@ -321,14 +336,176 @@ assert.match(dry.output, /Bundled counter \(/);
 assert.match(dry.output, /dry run; nothing written/);
 assert.equal(s3.objects.size, before, "--dry-run must not write");
 
-// The engine must actually run what was written. Restore the original source
-// so the pointer names a deployment whose behaviour we know.
+// Asset-only projects do not invoke esbuild. Their manifest uses the same
+// schema and content-addressed body layout as a Wrangler/CMCP deployment.
+const assetOnly = `${workspace}/asset-only`;
+await Deno.mkdir(`${assetOnly}/dist`, { recursive: true });
+const page = "<!doctype html><main>native celld assets</main>";
+await Deno.writeTextFile(`${assetOnly}/dist/index.html`, page);
+await Deno.writeTextFile(
+  `${assetOnly}/wrangler.jsonc`,
+  JSON.stringify({
+    name: "asset-only",
+    compatibility_date: "2026-07-30",
+    assets: {
+      directory: "./dist",
+      not_found_handling: "single-page-application",
+    },
+  }),
+);
+const assetOnlyDeploy = await deploy(assetOnly, null, s3.origin());
+assert.equal(assetOnlyDeploy.code, 0, assetOnlyDeploy.output);
+assert.match(assetOnlyDeploy.output, /Static Assets: 1 files/);
+const assetOnlyVersion = assetOnlyDeploy.output.match(
+  /Current Version ID: ([0-9a-f]{16})/,
+)?.[1];
+assert.ok(assetOnlyVersion, assetOnlyDeploy.output);
+const assetOnlyManifest = JSON.parse(
+  s3.text(`deploy/asset-only/${assetOnlyVersion}/manifest.json`),
+);
+assert.equal(assetOnlyManifest.schema_version, 2);
+assert.equal(assetOnlyManifest.main_module, null);
+assert.deepEqual(assetOnlyManifest.modules, []);
+assert.deepEqual(assetOnlyManifest.required_features, ["assets-v1"]);
+
+// The engine must actually run a combined Worker+assets deployment. Restore
+// the original counter source and add worker-first and assets-binding routes.
 await Deno.writeTextFile(
   `${project}/src/counter.ts`,
   (await Deno.readTextFile(`${project}/src/counter.ts`)).replace("total:", "count:"),
 );
+await Deno.writeTextFile(
+  `${project}/src/index.ts`,
+  `import { Counter } from "./counter.ts";
+   export { Counter };
+   export default {
+     async fetch(request, env) {
+       const url = new URL(request.url);
+       if (url.pathname === "/bound") return env.STATIC.fetch(new URL("/", request.url));
+       return env.COUNTER.get(env.COUNTER.idFromName("only")).fetch(request);
+     },
+   };`,
+);
+await Deno.mkdir(`${project}/dist/assets`, { recursive: true });
+const app = "document.querySelector('main').dataset.ready='yes';";
+await Deno.writeTextFile(`${project}/dist/index.html`, page);
+await Deno.writeTextFile(`${project}/dist/assets/app.js`, app);
+await Deno.writeTextFile(
+  `${project}/dist/_headers`,
+  `/*
+  X-Native-Deploy: celld
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+`,
+);
+await Deno.writeTextFile(`${project}/dist/_redirects`, `/old /assets/app.js 302\n`);
+await Deno.writeTextFile(
+  `${project}/wrangler.jsonc`,
+  JSON.stringify({
+    name: "counter",
+    main: "./src/index.ts",
+    compatibility_date: "2026-07-30",
+    durable_objects: {
+      bindings: [{ name: "COUNTER", class_name: "Counter" }],
+    },
+    migrations: [{ tag: "v1", new_sqlite_classes: ["Counter"] }],
+    assets: {
+      directory: "./dist",
+      binding: "STATIC",
+      not_found_handling: "single-page-application",
+      run_worker_first: ["/api/*", "/bound"],
+    },
+  }),
+);
+const writesBeforeAssets = s3.writes.length;
 const final = await deploy(project, esbuild, s3.origin());
 assert.equal(final.code, 0, final.output);
+assert.match(final.output, /Static Assets: 2 files/);
+assert.match(final.output, /env\.STATIC \(Assets\)\s+Static Assets/);
+const finalVersion = final.output.match(/Current Version ID: ([0-9a-f]{16})/)?.[1];
+assert.ok(finalVersion, final.output);
+const finalPrefix = `deploy/counter/${finalVersion}`;
+const finalManifest = JSON.parse(s3.text(`${finalPrefix}/manifest.json`));
+assert.equal(finalManifest.schema_version, 2);
+assert.equal(finalManifest.main_module, "index.js");
+assert.deepEqual(finalManifest.required_features, ["assets-v1"]);
+assert.deepEqual(finalManifest.raw_metadata.bindings, [
+  { type: "durable_object_namespace", name: "COUNTER", class_name: "Counter" },
+  { type: "assets", name: "STATIC" },
+]);
+assert.deepEqual(finalManifest.raw_metadata.assets, {
+  config: {
+    not_found_handling: "single-page-application",
+    run_worker_first: ["/api/*", "/bound"],
+    _headers: await Deno.readTextFile(`${project}/dist/_headers`),
+    _redirects: "/old /assets/app.js 302\n",
+  },
+});
+const assetIndex = JSON.parse(s3.text(`${finalPrefix}/assets.json`));
+assert.deepEqual(Object.keys(assetIndex.entries), ["/assets/app.js", "/index.html"]);
+assert.equal(assetIndex.entries["/index.html"].content_type, "text/html; charset=utf-8");
+assert.equal(
+  assetIndex.entries["/assets/app.js"].content_type,
+  "text/javascript; charset=utf-8",
+);
+assert.equal(assetIndex.config.binding, "STATIC");
+assert.equal(assetIndex.config.html_handling, "auto-trailing-slash");
+assert.equal(assetIndex.config.not_found_handling, "single-page-application");
+assert.deepEqual(assetIndex.config.run_worker_first, ["/api/*", "/bound"]);
+assert.match(assetIndex.config.headers, /X-Native-Deploy: celld/);
+assert.equal(assetIndex.config.redirects, "/old /assets/app.js 302\n");
+assert.equal(assetIndex.config.compatibility_date, "2026-07-30");
+
+const appDigest = assetIndex.entries["/assets/app.js"].sha256;
+const appBlob = `deploy-blobs/assets/sha256/${appDigest.slice(0, 2)}/${appDigest}`;
+assert.deepEqual(s3.objects.get(appBlob)?.metadata, { sha256: appDigest });
+const deploymentWrites = s3.writes.slice(writesBeforeAssets);
+assert.ok(
+  deploymentWrites.indexOf(appBlob) < deploymentWrites.indexOf(`${finalPrefix}/assets.json`),
+  "new asset bodies must be written before the asset index",
+);
+assert.ok(
+  deploymentWrites.indexOf(`${finalPrefix}/assets.json`) <
+    deploymentWrites.indexOf(`${finalPrefix}/manifest.json`),
+  "the asset index must be written before the deployment manifest",
+);
+assert.ok(
+  deploymentWrites.indexOf(`${finalPrefix}/manifest.json`) <
+    deploymentWrites.indexOf("deploy/current.json"),
+  "the deployment manifest must be written before the fleet pointer",
+);
+
+// An unchanged redeploy reuses verified global asset blobs.
+const assetBlobWrites = () =>
+  s3.writes.filter((key) => key.startsWith("deploy-blobs/assets/")).length;
+const bodyWritesBefore = assetBlobWrites();
+const finalAgain = await deploy(project, esbuild, s3.origin());
+assert.equal(finalAgain.code, 0, finalAgain.output);
+assert.match(finalAgain.output, new RegExp(`Current Version ID: ${finalVersion}`));
+assert.equal(assetBlobWrites(), bodyWritesBefore, "valid asset blobs must be reused");
+
+// Asset bytes participate in deployment identity even when the Worker bundle
+// and metadata are unchanged.
+await Deno.writeTextFile(`${project}/dist/assets/app.js`, `${app}\n`);
+const changedAsset = await deploy(project, esbuild, s3.origin(), ["--dry-run"]);
+assert.equal(changedAsset.code, 0, changedAsset.output);
+assert.doesNotMatch(changedAsset.output, new RegExp(`Current Version ID: ${finalVersion}`));
+await Deno.writeTextFile(`${project}/dist/assets/app.js`, app);
+
+// A blob with invalid checksum metadata is repaired before any deployment
+// object is published.
+const validAppBlob = s3.objects.get(appBlob)!;
+validAppBlob.metadata.sha256 = "0".repeat(64);
+const writesBeforeRepair = s3.writes.length;
+const repaired = await deploy(project, esbuild, s3.origin());
+assert.equal(repaired.code, 0, repaired.output);
+assert.deepEqual(s3.objects.get(appBlob)?.metadata, { sha256: appDigest });
+const repairWrites = s3.writes.slice(writesBeforeRepair);
+assert.equal(repairWrites[0], appBlob, "the invalid body must be repaired first");
+assert.ok(
+  repairWrites.indexOf(appBlob) < repairWrites.indexOf(`${finalPrefix}/assets.json`),
+  "the repaired body must land before the asset index",
+);
 
 const runtime = await Deno.makeTempDir();
 const child = new Deno.Command(celld, {
@@ -373,21 +550,43 @@ assert.ok(port, `celld never reported a listener:\n${log}`);
 
 const errors = new Response(child.stderr).text();
 let served = "";
-for (let attempt = 0; attempt < 60 && !served.startsWith("count:"); attempt++) {
+for (let attempt = 0; attempt < 60 && served !== page; attempt++) {
   try {
     served = await (await fetch(`http://127.0.0.1:${port}/`)).text();
   } catch { /* not listening yet */ }
-  if (!served.startsWith("count:")) {
+  if (served !== page) {
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
 }
-if (!served.startsWith("count:")) {
+if (served !== page) {
   try {
     child.kill();
   } catch { /* already exited */ }
   log += `\n--- stderr ---\n${await errors}`;
 }
-assert.equal(served, "count:1", `celld did not serve the native deployment:\n${log}`);
+assert.equal(served, page, `celld did not serve the native asset deployment:\n${log}`);
+
+const staticScript = await fetch(`http://127.0.0.1:${port}/assets/app.js`);
+assert.equal(staticScript.status, 200);
+assert.equal(await staticScript.text(), app);
+assert.equal(
+  staticScript.headers.get("cache-control"),
+  "public, max-age=31536000, immutable",
+);
+assert.match(staticScript.headers.get("etag") ?? "", /^"[0-9a-f]{64}"$/);
+const redirect = await fetch(`http://127.0.0.1:${port}/old`, { redirect: "manual" });
+assert.equal(redirect.status, 302);
+assert.equal(redirect.headers.get("location"), "/assets/app.js");
+assert.equal(
+  await fetch(`http://127.0.0.1:${port}/bound`).then((response) => response.text()),
+  page,
+  "the native assets binding must resolve against the same immutable index",
+);
+assert.equal(
+  await fetch(`http://127.0.0.1:${port}/api/count`).then((response) => response.text()),
+  "count:1",
+  "worker-first routing must still activate the Durable Object",
+);
 
 child.kill();
 await child.status;

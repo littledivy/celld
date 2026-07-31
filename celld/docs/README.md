@@ -29,7 +29,8 @@ than managed: a runaway object can only affect its own cell.
 
 The installer downloads the `celld` binary. Running a node also needs
 [Litestream](https://litestream.io) on `PATH` (or `LITESTREAM_BIN`), and
-`celld deploy` needs esbuild:
+Worker projects deployed with `celld deploy` need esbuild. Asset-only
+projects do not:
 
 ```sh
 curl -fsSL https://celld.dev/install.sh | sh
@@ -61,8 +62,8 @@ node leases, and the peer-authentication secret.
 
 ## Deploy an application
 
-Install `esbuild` on `PATH`, then run `celld deploy` from a supported Wrangler
-project:
+Install `esbuild` on `PATH` when the project includes Worker code, then run
+`celld deploy` from a supported Wrangler project:
 
 ```sh
 git clone https://github.com/denoland/celld
@@ -73,9 +74,12 @@ celld deploy . \
   --region "$AWS_REGION"
 ```
 
-`celld deploy` supports module Workers and Durable Object bindings. It refuses
-unknown Wrangler configuration rather than silently dropping it. See the
-[v0.0.1 limitations](limitations.md) for the current deployment boundary.
+`celld deploy` supports module Workers, Durable Object bindings, and
+co-deployed or asset-only static assets. The asset subset includes the assets
+binding, HTML and not-found handling, worker-first routes, `_headers`, and
+`_redirects`. It refuses unknown Wrangler configuration rather than silently
+dropping it. See the [v0.0.1 limitations](limitations.md) for the current
+deployment boundary.
 
 ## Start a node
 

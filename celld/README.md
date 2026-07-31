@@ -37,9 +37,9 @@ Put `~/.local/bin` on your `PATH` if the installer asks you to.
 
 celld follows the Unix convention of using ordinary external tools from
 `PATH`: running a node needs [Litestream](https://litestream.io) (or set
-`LITESTREAM_BIN`), and `celld deploy` needs
-[esbuild](https://esbuild.github.io). The daemon verifies Litestream at
-startup and exits immediately if it is missing.
+`LITESTREAM_BIN`), and Worker projects deployed with `celld deploy` need
+[esbuild](https://esbuild.github.io). Asset-only projects do not. The daemon
+verifies Litestream at startup and exits immediately if it is missing.
 
 The installer keeps verified releases under `~/.local/lib/celld/releases` and
 atomically switches one `current` pointer. To remove celld, use the guarded
@@ -103,8 +103,9 @@ cannot be inferred. A fleet runs one application, and every node loads its
 latest successfully committed deployment from `deploy/current.json`. Run
 `celld --help` for the complete command line.
 Deployment objects use the documented types in `src/protocol.rs`. `celld
-deploy` invokes `esbuild` from `PATH`, accepts the supported Wrangler config
-subset, and writes those objects directly. Every node discovers owners and
+deploy` invokes `esbuild` from `PATH` for Worker code, accepts the supported
+Wrangler config subset—including co-deployed or asset-only static
+assets—and writes those objects directly. Every node discovers owners and
 peers from bucket leases; there is no account or join service.
 
 Peer HTTP does not terminate TLS. Put every advertised address on a trusted
