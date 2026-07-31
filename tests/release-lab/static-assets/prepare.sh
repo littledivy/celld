@@ -51,7 +51,7 @@ awk -v line="$fill" 'BEGIN { for (i = 0; i < 16384; i++) printf "%s", line }' \
   >"$dist/assets/large.bin"
 
 cat >"$dist/_headers" <<EOF
-/*
+/
   X-Celld-Asset-Version: $variant
   Cache-Control: no-cache
 /assets/*

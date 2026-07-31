@@ -173,7 +173,7 @@ rolling_restart() {
     ssh "${ssh_opts[@]}" "root@$public_ip" 'systemctl restart celld'
     ready=0
     for _ in $(seq 1 90); do
-      headers=$(curl --max-time 3 -sSI "http://$overlay_ip:$LAB_PORT/" || true)
+      headers=$(curl --max-time 3 -sSI "http://$overlay_ip:$LAB_PORT/" 2>/dev/null || true)
       if grep -Eiq "^x-celld-asset-version: ${expected}\r?$" <<<"$headers"; then
         ready=1
         break

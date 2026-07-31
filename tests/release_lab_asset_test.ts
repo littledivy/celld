@@ -25,10 +25,13 @@ Deno.test("static asset generator stays synchronized with the probe oracle", asy
           `${version}${file} diverged from the probe oracle`,
         );
       }
-      assert.match(
-        await Deno.readTextFile(`${generated}/_headers`),
-        new RegExp(`X-Celld-Asset-Version: ${version}`),
+      const headers = await Deno.readTextFile(`${generated}/_headers`);
+      assert.equal(
+        headers.match(new RegExp(`X-Celld-Asset-Version: ${version}`, "g"))?.length,
+        2,
       );
+      assert.match(headers, /^\/\n/);
+      assert.doesNotMatch(headers, /^\/\*\n/);
       assert.equal(
         await Deno.readTextFile(`${generated}/_redirects`),
         "/legacy-app /assets/app.js 302\n",

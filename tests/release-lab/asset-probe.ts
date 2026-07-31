@@ -134,7 +134,24 @@ async function requestAsset(
     };
   }
 
-  const body = new Uint8Array(await response.arrayBuffer());
+  let body: Uint8Array;
+  try {
+    body = new Uint8Array(await response.arrayBuffer());
+  } catch (error) {
+    return {
+      node,
+      path,
+      elapsedMs: performance.now() - started,
+      bytes: 0,
+      status: response.status,
+      outcome: "transport",
+      version: null,
+      detail: `response body interrupted: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+      atMs,
+    };
+  }
   const digest = await sha256(body);
   const matches = acceptedVersions.filter((version) =>
     expected[version].get(path)?.sha256 === digest
@@ -395,16 +412,20 @@ async function cutover(
       ingress,
       summary: summarize(nodeResults, run.elapsedMs),
       first_a_at: a.length
-        ? new Date(Math.min(...a.map((result) => result.atMs))).toISOString()
+        ? new Date(a.reduce((value, result) => Math.min(value, result.atMs), Infinity))
+          .toISOString()
         : null,
       last_a_at: a.length
-        ? new Date(Math.max(...a.map((result) => result.atMs))).toISOString()
+        ? new Date(a.reduce((value, result) => Math.max(value, result.atMs), -Infinity))
+          .toISOString()
         : null,
       first_b_at: b.length
-        ? new Date(Math.min(...b.map((result) => result.atMs))).toISOString()
+        ? new Date(b.reduce((value, result) => Math.min(value, result.atMs), Infinity))
+          .toISOString()
         : null,
       last_b_at: b.length
-        ? new Date(Math.max(...b.map((result) => result.atMs))).toISOString()
+        ? new Date(b.reduce((value, result) => Math.max(value, result.atMs), -Infinity))
+          .toISOString()
         : null,
     };
   });
@@ -423,7 +444,11 @@ async function cutover(
 
 function hasGateFailure(result: Record<string, unknown>): boolean {
   const summaries = result.mode === "steady"
-    ? Object.values(result.throughput as Record<string, Record<string, unknown>>)
+    ? [
+      result.cold as Record<string, unknown>,
+      result.warmup as Record<string, unknown>,
+      ...Object.values(result.throughput as Record<string, Record<string, unknown>>),
+    ]
     : [result.summary as Record<string, unknown>];
   const summaryFailure = summaries.some((summary) => {
     const outcomes = summary.outcomes as Record<string, number>;
