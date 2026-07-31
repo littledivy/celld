@@ -1227,6 +1227,10 @@ export default function App() {
             <h2 className="tagline">
               self-hosted, distributed <b>Durable Objects</b>
             </h2>
+            <p className="hero-deck">
+              A distributed database you program, not query — each object is
+              its own SQLite on your S3.
+            </p>
           </div>
           <div className="hero-claims">
             <div className="hero-copy">

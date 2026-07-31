@@ -240,6 +240,19 @@ a {
   font-weight: 700;
   color: var(--ink);
 }
+/* Deck: the database mental model under the Durable Objects tagline. The
+   noun stays precise up top; this makes the model legible above the fold. */
+.hero-deck {
+  margin: 14px 0 0;
+  max-width: 40ch;
+  font-size: clamp(14px,1.7vw,17px);
+  line-height: 1.45;
+  color: var(--ink-soft);
+}
+.hero-deck b {
+  color: var(--ink);
+  font-weight: 600;
+}
 /* hero claim list — datasheet checklist, accent tick in the gutter */
 .points {
   margin: 44px 0 0;
