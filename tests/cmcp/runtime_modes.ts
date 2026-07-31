@@ -18,6 +18,7 @@ if (
     "routing",
     "sampling",
     "capacity",
+    "pressure-floor",
     "pressure-sticky",
     "replication",
     "waker-gc",
@@ -26,7 +27,7 @@ if (
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|sampling|capacity|pressure-sticky|replication|waker-gc]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|sampling|capacity|pressure-floor|pressure-sticky|replication|waker-gc]",
   );
 }
 
@@ -6042,6 +6043,125 @@ async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
   }
 }
 
+async function pressureHysteresisDoesNotOvershootLowWatermark(): Promise<void> {
+  const source = `
+    export class TestObject {
+      constructor(state) { this.state = state; }
+      async fetch(request) {
+        const url = new URL(request.url);
+        if (url.searchParams.has("pin")) {
+          await this.state.storage.setAlarm(Date.now() + 600_000);
+        }
+        await this.state.storage.put("value", await request.text());
+        return new Response("seeded");
+      }
+    }
+    export default {
+      fetch(request, env) {
+        const url = new URL(request.url);
+        return env.OBJECT.getByName(url.searchParams.get("name")).fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+    replicaListDelayMs: 250,
+  });
+  const runtime = await Deno.makeTempDir({ prefix: "cells-pressure-floor-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+      "--advertise",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      TMPDIR: runtime,
+      CELLD_NODE: "pressure-floor",
+      CELLD_WORKERS: "30",
+      CELLD_ACTIVATIONS: "8",
+      CELLD_TTL_MS: "3000",
+      CELLD_IDLE_EVICT_S: "3600",
+      CELLD_MAX_RESIDENT_CELLS: "30",
+      CELLD_RESIDENT_LOW_WATER: "27",
+      CELLD_HIBERNATIONS: "4",
+      CELLD_PRESSURE_OWNERSHIP: "sticky",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+
+  const databaseCount = async (): Promise<number> => {
+    let count = 0;
+    const visit = async (directory: string): Promise<void> => {
+      for await (const entry of Deno.readDir(directory)) {
+        const path = `${directory}/${entry.name}`;
+        if (entry.isDirectory) await visit(path);
+        else if (entry.name === "db.sqlite") count++;
+      }
+    };
+    await visit(runtime);
+    return count;
+  };
+
+  try {
+    await waitForBody(port, "seeded", "?name=pinned&pin=1");
+    // Give the pinned cell a strictly older idle timestamp so it is selected
+    // among the first three pressure candidates, then rejected by the alarm
+    // residency gate. The first pass can therefore shed only two cells and
+    // leaves the controller latched inside the 30/27 hysteresis band.
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    const seeded = await Promise.all(
+      Array.from(
+        { length: 29 },
+        (_, index) =>
+          fetch(`http://127.0.0.1:${port}/?name=cell-${index}`, {
+            method: "POST",
+            body: "seeded",
+            signal: AbortSignal.timeout(20_000),
+          }),
+      ),
+    );
+    assert.equal(seeded.every((response) => response.status === 200), true);
+
+    const deadline = Date.now() + 30_000;
+    let residents = await databaseCount();
+    while (Date.now() < deadline && residents > 27) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      residents = await databaseCount();
+    }
+    // A latched resident-cell trigger must continue targeting the configured
+    // low watermark. Treating the latch as generic pressure instead applies a
+    // fresh 10% cut at 28 residents and incorrectly settles at 26.
+    assert.equal(
+      residents,
+      27,
+      `resident pressure overshot its low watermark: ${residents}`,
+    );
+  } finally {
+    await stop([child], [bucket.server], [runtime]);
+  }
+}
+
 async function lazyShadowOnlyObservesRelease(): Promise<void> {
   const responseBody = `lazy-shadow-${crypto.randomUUID()}`;
   const source = `
@@ -7376,11 +7496,15 @@ if (selectedSuite === "replication") {
   await replicationProcessExitSelfFences();
 } else if (selectedSuite === "pressure-sticky") {
   await pressureSheddingCanRemainOwnerSticky();
+  await pressureHysteresisDoesNotOvershootLowWatermark();
+} else if (selectedSuite === "pressure-floor") {
+  await pressureHysteresisDoesNotOvershootLowWatermark();
 } else if (selectedSuite === "capacity") {
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
   await pressureSheddingMovesCellsToSpare();
   await pressureSheddingCanRemainOwnerSticky();
+  await pressureHysteresisDoesNotOvershootLowWatermark();
 } else if (selectedSuite === "sampling") {
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();

@@ -4474,16 +4474,25 @@ async fn async_main() -> anyhow::Result<()> {
             tick.tick().await;
             wake_guards.clear();
             let load = scx.node_load.snapshot();
-            let pressure_reason = scx.pressure_config.trigger(Load {
-                resident_cells: load.resident_cells,
+            // The sampler is intentionally independent of this potentially
+            // slow R2 sweep, so its resident count can be one tick old. Use
+            // the live counters for eviction budgeting and retain only its
+            // host resource samples.
+            let resident_cells = scx
+                .owned_cells
+                .load(Ordering::Relaxed)
+                .saturating_sub(hibernations_in_flight.load(Ordering::Relaxed));
+            let pressure_load = Load {
+                resident_cells,
                 rss_bytes: load.rss_bytes,
                 cpu_percent_x100: load.cpu_percent_x100,
-            });
-            let pressure_target = scx.shedding.load(Ordering::Acquire).then(|| {
-                scx.pressure_config.release_target(
-                    load.resident_cells,
-                    pressure_reason.unwrap_or("hysteresis"),
-                )
+            };
+            let was_shedding = scx.shedding.load(Ordering::Acquire);
+            let pressure_reason = was_shedding
+                .then(|| scx.pressure_config.shedding_trigger(pressure_load, true))
+                .flatten();
+            let pressure_target = pressure_reason.map(|reason| {
+                scx.pressure_config.release_target(resident_cells, reason)
             });
             // Every committed alarm change reaches the bucket within one tick,
             // so a wake hint survives fence, crash, and deploy. This reads only
@@ -4602,13 +4611,19 @@ async fn async_main() -> anyhow::Result<()> {
                 .map(|scope| (scope.clone(), js::idle_secs(scope).unwrap_or(0)))
                 .collect();
             scopes.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-            let mut pressure_checks_remaining = pressure_target
-                .map(|target| load.resident_cells.saturating_sub(target));
+            let mut pressure_checks_remaining =
+                pressure_target.map(|target| resident_cells.saturating_sub(target));
+            // Verify a small reserve beyond the actual eviction budget so a
+            // pinned, busy, or stale candidate cannot consume the whole pass.
+            // Bounding the reserve by hibernation concurrency avoids turning
+            // a 100-cell pressure cut into replica LISTs for every resident.
+            let mut pressure_candidate_checks_remaining = pressure_checks_remaining
+                .map(|remaining| remaining.saturating_add(max_concurrent_hibernations));
             let mut pressure_candidates = std::collections::HashSet::new();
             let mut replica_candidates = Vec::new();
             for (scope, idle) in &scopes {
-                let pressure_evict =
-                    pressure_checks_remaining.is_some_and(|remaining| remaining > 0);
+                let pressure_evict = pressure_candidate_checks_remaining
+                    .is_some_and(|remaining| remaining > 0);
                 if *idle < idle_evict_s && !pressure_evict {
                     continue;
                 }
@@ -4625,7 +4640,7 @@ async fn async_main() -> anyhow::Result<()> {
                 replica_candidates.push((scope.clone(), epoch));
                 if pressure_evict {
                     pressure_candidates.insert(scope.clone());
-                    if let Some(remaining) = pressure_checks_remaining.as_mut() {
+                    if let Some(remaining) = pressure_candidate_checks_remaining.as_mut() {
                         *remaining = remaining.saturating_sub(1);
                     }
                 }
@@ -4645,7 +4660,8 @@ async fn async_main() -> anyhow::Result<()> {
                 let Some((checked_epoch, replicated)) = replica_checks.remove(&scope) else {
                     continue;
                 };
-                let pressure_evict = pressure_candidates.contains(&scope);
+                let pressure_evict = pressure_candidates.contains(&scope)
+                    && pressure_checks_remaining.is_some_and(|remaining| remaining > 0);
                 // Regular WebSockets retain JS listener closures and pin the
                 // actor. Hibernatable sockets normally live in host metadata
                 // and allow isolate eviction.
@@ -4765,6 +4781,11 @@ async fn async_main() -> anyhow::Result<()> {
                         current_idle,
                     )
                 };
+                if pressure_evict {
+                    if let Some(remaining) = pressure_checks_remaining.as_mut() {
+                        *remaining = remaining.saturating_sub(1);
+                    }
+                }
                 hibernations_in_flight.fetch_add(1, Ordering::Relaxed);
                 scx.owner_cache.lock().unwrap().remove(&scope);
                 let _ = cell.tx.send(CellJob::Shutdown);

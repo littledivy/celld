@@ -7901,3 +7901,35 @@
 
   Green: 259 conformance + 24 sim tests, workspace clippy `-D warnings` clean,
   sim still builds in ~1s off the zero-dep crate.
+
+- 2026-07-31 (The local hibernation cache moved the working-set median; the
+  pressure controller then overshot its own floor) Exact candidate `786b3f0`
+  ran a fresh 20,000-durable/10,000-target sticky working-set pilot on ten
+  loaded nodes. Same-process hibernation now snapshots committed SQLite state
+  outside Litestream's watched path and restores it without an R2 discovery or
+  download; R2 remains authoritative after process or node loss. The fleet
+  recorded 7,981 local-cache restores. Mixed-traffic medians fell from roughly
+  nine seconds in the remote-restore baseline to 76-247 ms, and the final
+  deterministic 1,000-cell sample was 1,000/1,000 with p50 76 ms, p95 1.079 s,
+  and p99 1.26 s.
+
+  The run remained red for a separate controller failure: 18,826 pressure
+  evictions, 164 phase failures, and only about 7,200 residents after settle,
+  despite a configured fleet low watermark of 9,000. The maintenance sweep
+  used a possibly five-second-old sampled resident count and forgot the
+  resident-cell trigger once the count entered the hysteresis band, applying a
+  second generic 10% cut below the configured floor. It also spent an eviction
+  candidate before replica, alarm, activity, and close gates had actually
+  removed a cell.
+
+  A private process regression makes the failure deterministic: with a 30/27
+  high/low pair, one deliberately alarm-pinned oldest candidate leaves the
+  first pass at 28; the old controller settles at 26. The sweep now budgets
+  against live resident/in-flight counters, carries the resource-specific
+  trigger through hysteresis, decrements the budget only after registry
+  removal, and replica-checks only one hibernation-concurrency-sized reserve
+  beyond the requested cut. The regression settles at exactly 27 in three
+  consecutive focused runs; the broader sticky-pressure suite, engine tests,
+  Clippy on the changed crates, and `deno task check` pass. Next: roll the exact
+  commit to the fleet and repeat the same pilot before increasing the durable
+  population.

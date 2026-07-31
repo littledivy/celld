@@ -67,12 +67,44 @@ impl PressureConfig {
         }
     }
 
+    /// The resource whose low watermark still holds the shedding latch. An
+    /// instantaneous trigger wins; inside a hysteresis band, preserve the
+    /// resource-specific reason until every configured low watermark clears.
+    pub fn shedding_trigger(
+        self,
+        s: Load,
+        was_shedding: bool,
+    ) -> Option<&'static str> {
+        if let Some(trigger) = self.trigger(s) {
+            return Some(trigger);
+        }
+        if !was_shedding || self.relieved(s) {
+            return None;
+        }
+        if self.resident_high.is_some() && s.resident_cells > self.resident_low {
+            return Some("resident_cells");
+        }
+        if self
+            .rss_high_bytes
+            .is_some_and(|h| s.rss_bytes > h.saturating_mul(4) / 5)
+        {
+            return Some("rss");
+        }
+        if self
+            .cpu_high_x100
+            .is_some_and(|h| s.cpu_percent_x100 > h.saturating_mul(4) / 5)
+        {
+            return Some("cpu");
+        }
+        None
+    }
+
     /// The transition: `was_shedding` is the only carried state — the latch
     /// that keeps shedding between the high crossing and the low release.
     pub fn state(self, s: Load, was_shedding: bool) -> PressureState {
         let trigger = self.trigger(s);
         let admission_blocked = trigger.is_some();
-        let shedding = admission_blocked || (was_shedding && !self.relieved(s));
+        let shedding = self.shedding_trigger(s, was_shedding).is_some();
         PressureState { admission_blocked, shedding, trigger }
     }
 }
