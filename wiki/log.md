@@ -7695,6 +7695,25 @@
   cell and requires a delimited LIST plus exactly one ownership GET. The
   complete private gate passed before the optimized candidate was deployed.
 
+  The exact `639c7d5` delimited candidate produced the same negative result:
+  n1 renewed exclusively for more than 14 minutes but discovery never reached
+  a sweep. Replica-object LIST volume was not the dominant cost; reading every
+  cell's owner was. Services were stopped. The architectural ratchet is a
+  crash-safe `node-cells/<node>/<generation>/<cell>` index. A process publishes
+  its probe-key generation in the node lease and writes the marker before the
+  ownership CAS, so a crash after winning cannot leave an indexed ownership
+  invisible. CAS losers may leave harmless hints; recovery revalidates them.
+  One global marker LIST covers a dead-node batch, markers are deleted only
+  after successful cell recovery, and legacy node records retain the bounded
+  global-scan fallback for migration. The regressions require marker-before-CAS
+  ordering, zero fleet-wide cell scans for indexed deaths, one marker LIST for
+  two competing runtimes, marker cleanup before node retirement, and five
+  repeated clean waker runs. Legacy discovery now emits one structured event
+  every ten pages with pages, ownership records, matches, dead-node count,
+  elapsed time, and completion state so the one-time migration is measurable.
+  Routing passed three repeats, indexed/legacy waker recovery passed five, and
+  the complete private gate passed before deployment.
+
 - 2026-07-31 (Released v0.0.1 refresh from private 1660d5e) Force-refreshed the
   public v0.0.1 on denoland/celld from private main 1660d5e (fix(runtime):
   stabilize private cancellation tests), gated on a green Full private tier on

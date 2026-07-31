@@ -4532,6 +4532,30 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     );
     const freshRequests = bucket.requests.slice(freshStart);
     const freshOwnershipPath = `/managed-test/cells/${freshScope}/own.json`;
+    const freshNodeLease = JSON.parse(
+      bucket.readText("nodes/routing-owner.json") ?? "null",
+    ) as { ownership_index_generation?: string } | null;
+    assert.match(
+      freshNodeLease?.ownership_index_generation ?? "",
+      /^[0-9a-f]{64}$/,
+      "new node leases must advertise a per-process ownership-index generation",
+    );
+    const freshMarkerPath = `/managed-test/node-cells/routing-owner/${
+      freshNodeLease!.ownership_index_generation
+    }/${freshScope}`;
+    const markerPut = freshRequests.findIndex((request) =>
+      request.method === "PUT" &&
+      decodeURIComponent(request.pathname) === freshMarkerPath
+    );
+    const ownershipPut = freshRequests.findIndex((request) =>
+      request.method === "PUT" &&
+      decodeURIComponent(request.pathname) === freshOwnershipPath
+    );
+    assert.ok(markerPut >= 0, "fresh activation must publish its node-cell marker");
+    assert.ok(
+      markerPut < ownershipPut,
+      "the recovery marker must commit before the ownership CAS",
+    );
     assert.equal(
       freshRequests.filter((request) =>
         request.method === "GET" &&
@@ -5106,6 +5130,13 @@ async function unavailableNodeLookupIsNegativeCached(): Promise<void> {
       }],
     },
   });
+  // Keep the routing read budget independent from the concurrently scheduled
+  // dead-node recovery path, which legitimately re-reads an expired lease
+  // before conditional retirement.
+  bucket.writeText(
+    "wake/waker.json",
+    JSON.stringify({ node: "routing-budget-holder", expires_ms: Date.now() + 60_000 }),
+  );
   const runtime = await Deno.makeTempDir({ prefix: "cells-negative-node-cache-" });
   const port = availableLoopbackPort();
   const child = new Deno.Command(binary, {
@@ -6987,8 +7018,8 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
     `export default { fetch() { return new Response("waker-gc-ready"); } };`,
     {
       // Longer than the three-tick role TTL. A second runtime will start a
-      // duplicate corpus scan unless the first holder renews while blocked.
-      listDelay: { prefixIncludes: "cells/", milliseconds: 600 },
+      // duplicate index scan unless the first holder renews while blocked.
+      listDelay: { prefixIncludes: "node-cells/", milliseconds: 600 },
     },
   );
   const runtimeDirectories = await Promise.all([
@@ -6998,11 +7029,19 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
   const ports = [availableLoopbackPort(), availableLoopbackPort()];
   bucket.writeText(
     "nodes/expired-waker-gc.json",
-    JSON.stringify({ node: "expired-waker-gc", expires_ms: 0 }),
+    JSON.stringify({
+      node: "expired-waker-gc",
+      expires_ms: 0,
+      ownership_index_generation: "generation-a",
+    }),
   );
   bucket.writeText(
     "nodes/expired-waker-gc-2.json",
-    JSON.stringify({ node: "expired-waker-gc-2", expires_ms: 0 }),
+    JSON.stringify({
+      node: "expired-waker-gc-2",
+      expires_ms: 0,
+      ownership_index_generation: "generation-b",
+    }),
   );
   bucket.writeText(
     "nodes/live-waker-gc.json",
@@ -7010,12 +7049,15 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
       node: "live-waker-gc",
       expires_ms: Date.now() + 60_000,
       addr: "127.0.0.1:1",
+      peer_protocol: PEER_PROTOCOL_VERSION,
     }),
   );
   bucket.writeText(
     "cells/live-waker-gc-cell/own.json",
     JSON.stringify({ node: "live-waker-gc", epoch: 1 }),
   );
+  const staleMarker = "node-cells/expired-waker-gc/generation-a/live-waker-gc-cell";
+  bucket.writeText(staleMarker, "");
   for (let generation = 0; generation < 100; generation++) {
     bucket.writeText(
       `cells/live-waker-gc-cell/ltx/e1/${generation}.ltx`,
@@ -7090,18 +7132,17 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
         request.pathname === "/managed-test/" &&
         new URLSearchParams(request.search).get("prefix") === "cells/"
       ).length,
-      1,
-      "one dead-node batch must scan the cell corpus only once",
-    );
-    const cellScan = bucket.requests.find((request) =>
-      request.method === "GET" &&
-      request.pathname === "/managed-test/" &&
-      new URLSearchParams(request.search).get("prefix") === "cells/"
+      0,
+      "indexed dead nodes must not scan the fleet-wide cell corpus",
     );
     assert.equal(
-      new URLSearchParams(cellScan?.search).get("delimiter"),
-      "/",
-      "death-sweep discovery must enumerate one common prefix per cell",
+      bucket.requests.filter((request) =>
+        request.method === "GET" &&
+        request.pathname === "/managed-test/" &&
+        new URLSearchParams(request.search).get("prefix") === "node-cells/"
+      ).length,
+      1,
+      "one node-index LIST must cover the complete dead-node batch",
     );
     assert.equal(
       bucket.requests.filter((request) =>
@@ -7109,7 +7150,61 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
         request.pathname === "/managed-test/cells/live-waker-gc-cell/own.json"
       ).length,
       1,
-      "replica objects under one cell must require only one ownership read",
+      "one stale marker must require only one ownership revalidation",
+    );
+    assert.equal(
+      bucket.readText(staleMarker),
+      undefined,
+      "retiring an indexed node must delete its generation's markers",
+    );
+    assert.ok(
+      bucket.requests.some((request) =>
+        request.method === "DELETE" &&
+        request.pathname.endsWith(`/${staleMarker}`)
+      ),
+      "node-index cleanup must issue a marker delete before retirement",
+    );
+
+    const legacyStart = bucket.requests.length;
+    bucket.writeText(
+      "nodes/legacy-waker-gc.json",
+      JSON.stringify({ node: "legacy-waker-gc", expires_ms: 0 }),
+    );
+    const legacyDeadline = Date.now() + 5_000;
+    while (
+      bucket.readText("nodes/legacy-waker-gc.json") !== undefined &&
+      Date.now() < legacyDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(
+      bucket.readText("nodes/legacy-waker-gc.json"),
+      undefined,
+      "a pre-index node must retain the bounded legacy recovery path",
+    );
+    const legacyRequests = bucket.requests.slice(legacyStart);
+    const legacyCellScans = legacyRequests.filter((request) =>
+      request.method === "GET" &&
+      request.pathname === "/managed-test/" &&
+      new URLSearchParams(request.search).get("prefix") === "cells/"
+    );
+    assert.equal(
+      legacyCellScans.length,
+      1,
+      "one legacy dead-node batch must scan cell prefixes exactly once",
+    );
+    assert.equal(
+      new URLSearchParams(legacyCellScans[0].search).get("delimiter"),
+      "/",
+      "legacy recovery must enumerate cells rather than replica objects",
+    );
+    assert.equal(
+      legacyRequests.filter((request) =>
+        request.method === "GET" &&
+        request.pathname === "/managed-test/cells/live-waker-gc-cell/own.json"
+      ).length,
+      1,
+      "legacy recovery must read each cell owner once",
     );
   } finally {
     await stop(children, [bucket.server], runtimeDirectories);

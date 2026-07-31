@@ -339,6 +339,7 @@ struct Ctx {
     storage_credentials: Option<replication::StorageCredentials>,
     litestream: String,
     node: String,
+    ownership_index_generation: String,
     advertise: String,
     peer_auth: Arc<peer_auth::PeerAuth>,
     worker_config: Arc<js::WorkerConfig>,
@@ -1984,9 +1985,21 @@ async fn ensure_cell_with_admission(
     let fresh = matches!(owner_lookup.lookup, OwnerLookup::Missing);
     let acquire_started = Instant::now();
     let acquired_result = if fresh {
-        ownership::create_cell(&cx.c, &cx.bucket, scope, &cx.node).await
+        ownership::create_cell(
+            &cx.c,
+            &cx.bucket,
+            scope,
+            &cx.node,
+            &cx.ownership_index_generation,
+        ).await
     } else {
-        ownership::acquire_cell(&cx.c, &cx.bucket, scope, &cx.node).await
+        ownership::acquire_cell(
+            &cx.c,
+            &cx.bucket,
+            scope,
+            &cx.node,
+            &cx.ownership_index_generation,
+        ).await
     };
     let acquired = match acquired_result {
         Ok(acquired) => acquired,
@@ -4106,7 +4119,8 @@ async fn async_main() -> anyhow::Result<()> {
         owed_activations: Mutex::new(std::collections::HashSet::new()),
         bucket: bucket.clone(), endpoint: endpoint.clone(), region: region.clone(),
         storage_credentials: storage_credentials.clone(), litestream: litestream.clone(),
-        node: node.clone(), advertise: advertise.clone(),
+        node: node.clone(), ownership_index_generation: probe_public_key.clone(),
+        advertise: advertise.clone(),
         peer_auth,
         worker_config,
         owned_cells: owned_cells.clone(),
@@ -4886,9 +4900,10 @@ async fn async_main() -> anyhow::Result<()> {
             // Activating the dead node's cells restores their truth,
             // which is the only way to learn an alarm is armed.
             //
-            // Paid per death batch (one LIST of nodes/, then one LIST of
-            // cells/ plus a GET per ownership record) rather than per arm.
-            // Arms are frequent and deaths are rare, so
+            // Indexed process generations need one node-cells/ LIST for the
+            // whole batch. Pre-index records fall back to one legacy cells/
+            // scan plus a GET per ownership record. Arms are frequent and
+            // deaths are rare, so
             // insuring the rare event at per-arm cost is backwards —
             // a synchronous entry PUT on every setAlarm costs ~$2,160/mo
             // at 10k cells arming once a minute, against ~$0.04 per death
@@ -4899,27 +4914,48 @@ async fn async_main() -> anyhow::Result<()> {
             // acquire_cell re-reads the owner's lease and refuses the
             // takeover. Being wrong costs one wasted activation attempt.
             let dead_nodes = ownership::dead_nodes(&wcx.c, &wcx.bucket, now_ms() as u64).await;
-            let unswept: std::collections::HashSet<String> = dead_nodes
+            let indexed: HashMap<String, String> = dead_nodes
                 .iter()
-                .filter(|node| !swept.contains(*node))
-                .cloned()
+                .filter(|node| {
+                    !swept.contains(&node.node) && !node.ownership_index_generation.is_empty()
+                })
+                .map(|node| (node.node.clone(), node.ownership_index_generation.clone()))
                 .collect();
-            let mut owned_by_dead = if unswept.is_empty() {
-                Some(HashMap::new())
-            } else {
-                match ownership::cells_owned_by_nodes(&wcx.c, &wcx.bucket, &unswept).await {
-                    Ok(owned) => Some(owned),
+            let legacy: std::collections::HashSet<String> = dead_nodes
+                .iter()
+                .filter(|node| {
+                    !swept.contains(&node.node) && node.ownership_index_generation.is_empty()
+                })
+                .map(|node| node.node.clone())
+                .collect();
+            let mut owned_by_dead: HashMap<String, Vec<String>> = HashMap::new();
+            let mut markers_by_dead: HashMap<String, Vec<String>> = HashMap::new();
+            if !indexed.is_empty() {
+                match ownership::cells_indexed_by_nodes(&wcx.c, &wcx.bucket, &indexed).await {
+                    Ok(owned) => {
+                        for (node, indexed) in owned {
+                            owned_by_dead.insert(node.clone(), indexed.cells);
+                            markers_by_dead.insert(node, indexed.markers);
+                        }
+                    }
                     Err(error) => {
-                        warn!(%error, nodes = unswept.len(), "dead-node ownership scan failed");
-                        None
+                        warn!(%error, nodes = indexed.len(), "indexed dead-node scan failed");
                     }
                 }
-            };
-            for node in dead_nodes {
+            }
+            if !legacy.is_empty() {
+                match ownership::cells_owned_by_nodes(&wcx.c, &wcx.bucket, &legacy).await {
+                    Ok(owned) => owned_by_dead.extend(owned),
+                    Err(error) => {
+                        warn!(%error, nodes = legacy.len(), "legacy dead-node scan failed");
+                    }
+                }
+            }
+            for dead_node in dead_nodes {
+                let node = dead_node.node;
                 if !swept.contains(&node) {
                     let Some(cells) = owned_by_dead
-                        .as_mut()
-                        .and_then(|owned| owned.remove(&node))
+                        .remove(&node)
                     else {
                         continue;
                     };
@@ -4935,6 +4971,13 @@ async fn async_main() -> anyhow::Result<()> {
                                 guards.push(route);
                                 info!(%scope, %node, "death sweep activated orphaned cell");
                             }
+                            Ok(CellRoute::Remote(owner)) if owner.node == node => {
+                                // The supposedly dead process renewed while
+                                // this sweep was in flight. Keep its markers;
+                                // deleting them would make its next genuine
+                                // death invisible to indexed recovery.
+                                complete = false;
+                            }
                             Ok(CellRoute::Remote(_)) => {}
                             Err(e) => {
                                 complete = false;
@@ -4946,6 +4989,17 @@ async fn async_main() -> anyhow::Result<()> {
                     // node's cells may need alarm recovery after a partial
                     // sweep. A later waker must retry the missing cells.
                     if !complete { continue; }
+                    if !dead_node.ownership_index_generation.is_empty() {
+                        let markers = markers_by_dead.remove(&node).unwrap_or_default();
+                        if let Err(error) = ownership::delete_node_cell_markers(
+                            &wcx.c,
+                            &wcx.bucket,
+                            markers,
+                        ).await {
+                            warn!(%node, %error, "dead-node index cleanup failed");
+                            continue;
+                        }
+                    }
                     swept.insert(node.clone());
                 }
                 match ownership::retire_dead_node(

@@ -215,6 +215,7 @@ mod tests {
             addr: "127.0.0.1:8080".to_string(),
             probe_public_key: signer.public_key_hex(),
             peer_protocol: crate::peer_auth::PROTOCOL_VERSION,
+            ownership_index_generation: String::new(),
             load: crate::ownership::NodeLoad::default(),
         };
         let mut response = signer

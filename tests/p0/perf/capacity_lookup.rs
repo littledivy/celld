@@ -52,6 +52,7 @@ fn capacity_reservations_spread_a_burst_across_equal_peers() {
                 addr: format!("{node}:8080"),
                 probe_public_key: String::new(),
                 peer_protocol: 2,
+                ownership_index_generation: String::new(),
                 load: NodeLoad {
                     sampled_ms: now_ms(),
                     resident_cells: 100,

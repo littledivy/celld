@@ -42,6 +42,10 @@ pub struct NodeRec {
     /// Cross-node request protocol spoken by this process.
     #[serde(default)]
     pub peer_protocol: u16,
+    /// Per-process generation for the crash-safe node-to-cell recovery index.
+    /// Empty records predate the index and require one legacy fleet scan.
+    #[serde(default)]
+    pub ownership_index_generation: String,
     /// Advisory capacity sample, refreshed with the authoritative node lease.
     /// Routing and fencing never depend on it.
     #[serde(default)]
@@ -290,6 +294,7 @@ impl NodeLease {
             addr: addr.into(),
             probe_public_key: probe_public_key.into(),
             peer_protocol: crate::peer_auth::PROTOCOL_VERSION,
+            ownership_index_generation: probe_public_key.into(),
             load: load.snapshot(),
         };
         let body = || ByteStream::from(serde_json::to_vec(&rec).unwrap());
@@ -341,6 +346,7 @@ impl NodeLease {
             addr: self.addr.clone(),
             probe_public_key: self.probe_public_key.clone(),
             peer_protocol: crate::peer_auth::PROTOCOL_VERSION,
+            ownership_index_generation: self.probe_public_key.clone(),
             load: self.load.snapshot(),
         };
         class_a_writes.fetch_add(1, Ordering::Relaxed);
@@ -672,6 +678,30 @@ impl Drop for ActivationPermit {
     }
 }
 
+async fn ensure_node_cell_marker(
+    c: &Client,
+    bucket: &str,
+    node: &str,
+    generation: &str,
+    cell: &str,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(!generation.is_empty(), "ownership index generation is empty");
+    let key = format!("node-cells/{node}/{generation}/{cell}");
+    match c
+        .put_object()
+        .bucket(bucket)
+        .key(key)
+        .if_none_match("*")
+        .body(ByteStream::from(Vec::new()))
+        .send()
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(SdkError::ServiceError(error)) if error.raw().status().as_u16() == 412 => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Conditionally create the epoch-one ownership record after an authoritative
 /// lookup observed that it was absent.
 ///
@@ -681,7 +711,19 @@ pub async fn create_cell(
     bucket: &str,
     cell: &str,
     node: &str,
+    ownership_index_generation: &str,
 ) -> anyhow::Result<Option<u64>> {
+    // The marker is intentionally written before the ownership CAS. A crash
+    // after winning the CAS can therefore never create an indexed node lease
+    // whose owned cell is absent from recovery. Losing the CAS only leaves a
+    // harmless hint that recovery revalidates through own.json.
+    ensure_node_cell_marker(
+        c,
+        bucket,
+        node,
+        ownership_index_generation,
+        cell,
+    ).await?;
     let own = Own {
         node: node.into(),
         epoch: 1,
@@ -716,12 +758,20 @@ pub async fn acquire_cell(
     bucket: &str,
     cell: &str,
     node: &str,
+    ownership_index_generation: &str,
 ) -> anyhow::Result<Option<u64>> {
     let key = format!("cells/{cell}/own.json");
     match read::<Own>(c, bucket, &key).await? {
         None => Ok(None),
         Some((cur, etag)) => {
             if cur.node == node {
+                ensure_node_cell_marker(
+                    c,
+                    bucket,
+                    node,
+                    ownership_index_generation,
+                    cell,
+                ).await?;
                 let next = Own {
                     node: node.into(),
                     epoch: cur.epoch + 1,
@@ -753,6 +803,13 @@ pub async fn acquire_cell(
             if owner_live {
                 return Ok(None); // live owner; back off
             }
+            ensure_node_cell_marker(
+                c,
+                bucket,
+                node,
+                ownership_index_generation,
+                cell,
+            ).await?;
             // stale owner — take over, epoch++
             let next = Own {
                 node: node.into(),
@@ -1083,13 +1140,19 @@ pub async fn diagnostic_node_ids(c: &Client, bucket: &str) -> anyhow::Result<Vec
     Ok(nodes)
 }
 
-/// Node ids whose lease has lapsed or vanished, from one LIST of `nodes/`.
+#[derive(Clone, Debug)]
+pub struct DeadNode {
+    pub node: String,
+    pub ownership_index_generation: String,
+}
+
+/// Node sessions whose lease has lapsed or vanished, from one LIST of `nodes/`.
 ///
 /// The signal that some of that node's cells may hold an armed alarm with no
 /// wake entry: entries are written by the owner's own reconcile pass, so an
 /// owner that died between arming and its next sweep left nothing for any
 /// entry-driven path (waker, boot scan) to find.
-pub async fn dead_nodes(c: &Client, bucket: &str, now_ms: u64) -> Vec<String> {
+pub async fn dead_nodes(c: &Client, bucket: &str, now_ms: u64) -> Vec<DeadNode> {
     let mut dead = Vec::new();
     let mut token: Option<String> = None;
     loop {
@@ -1114,7 +1177,18 @@ pub async fn dead_nodes(c: &Client, bucket: &str, now_ms: u64) -> Vec<String> {
             };
             match read::<NodeRec>(c, bucket, key).await {
                 Ok(Some((rec, _))) if rec.expires_ms > now_ms => {}
-                Ok(_) => dead.push(node.to_string()),
+                Ok(Some((rec, _))) => dead.push(DeadNode {
+                    node: node.to_string(),
+                    ownership_index_generation: if rec.node == node {
+                        rec.ownership_index_generation
+                    } else {
+                        String::new()
+                    },
+                }),
+                Ok(None) => dead.push(DeadNode {
+                    node: node.to_string(),
+                    ownership_index_generation: String::new(),
+                }),
                 Err(e) => warn!(%node, error = %e, "dead-node scan read failed"),
             }
         }
@@ -1158,6 +1232,90 @@ pub async fn retire_dead_node(
 
 const DEATH_SWEEP_OWNERSHIP_CONCURRENCY: usize = 16;
 
+#[derive(Default)]
+pub struct IndexedOwnership {
+    pub cells: Vec<String>,
+    pub markers: Vec<String>,
+}
+
+/// Discover cells associated with indexed dead-node generations. Markers are
+/// crash-safe hints written before the ownership CAS, so stale entries are
+/// expected and the caller must still resolve each cell through own.json.
+/// One global LIST covers an arbitrary dead-node batch.
+pub async fn cells_indexed_by_nodes(
+    c: &Client,
+    bucket: &str,
+    nodes: &HashMap<String, String>,
+) -> anyhow::Result<HashMap<String, IndexedOwnership>> {
+    let started = Instant::now();
+    let mut pages = 0_u64;
+    let mut markers_scanned = 0_u64;
+    let mut markers_matched = 0_u64;
+    let mut owned: HashMap<String, IndexedOwnership> = nodes
+        .keys()
+        .cloned()
+        .map(|node| (node, IndexedOwnership::default()))
+        .collect();
+    let mut token: Option<String> = None;
+    loop {
+        let mut request = c.list_objects_v2().bucket(bucket).prefix("node-cells/");
+        if let Some(token) = &token {
+            request = request.continuation_token(token);
+        }
+        let page = request.send().await?;
+        for object in page.contents() {
+            markers_scanned += 1;
+            let Some(key) = object.key() else { continue };
+            let Some(rest) = key.strip_prefix("node-cells/") else { continue };
+            let mut parts = rest.splitn(3, '/');
+            let (Some(node), Some(generation), Some(cell)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if cell.is_empty() || nodes.get(node).map(String::as_str) != Some(generation) {
+                continue;
+            }
+            if let Some(entry) = owned.get_mut(node) {
+                entry.cells.push(cell.to_string());
+                entry.markers.push(key.to_string());
+                markers_matched += 1;
+            }
+        }
+        pages += 1;
+        match page.next_continuation_token() {
+            Some(next) => token = Some(next.to_string()),
+            None => break,
+        }
+    }
+    info!(
+        phase = "indexed_ownership_discovery",
+        pages,
+        markers_scanned,
+        markers_matched,
+        dead_nodes = nodes.len(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "dead-node ownership discovery complete"
+    );
+    Ok(owned)
+}
+
+pub async fn delete_node_cell_markers(
+    c: &Client,
+    bucket: &str,
+    markers: Vec<String>,
+) -> anyhow::Result<()> {
+    let mut deletes = stream::iter(markers.into_iter().map(|key| async move {
+        c.delete_object().bucket(bucket).key(key).send().await?;
+        Ok::<_, anyhow::Error>(())
+    }))
+    .buffer_unordered(DEATH_SWEEP_OWNERSHIP_CONCURRENCY);
+    while let Some(result) = deletes.next().await {
+        result?;
+    }
+    Ok(())
+}
+
 /// Cells recorded as owned by any dead node in this sweep. Discovering a
 /// batch together is essential: process restarts can expose many expired
 /// sessions at once, and scanning the complete cell corpus once per session
@@ -1167,6 +1325,10 @@ pub async fn cells_owned_by_nodes(
     bucket: &str,
     nodes: &std::collections::HashSet<String>,
 ) -> anyhow::Result<HashMap<String, Vec<String>>> {
+    let started = Instant::now();
+    let mut pages = 0_u64;
+    let mut ownership_records = 0_u64;
+    let mut matched_cells = 0_u64;
     let mut owned: HashMap<String, Vec<String>> =
         nodes.iter().cloned().map(|node| (node, Vec::new())).collect();
     let mut token: Option<String> = None;
@@ -1194,6 +1356,7 @@ pub async fn cells_owned_by_nodes(
                 Some((format!("cells/{cell}/own.json"), cell.to_string()))
             })
             .collect();
+        ownership_records += keys.len() as u64;
         let mut reads = stream::iter(keys.into_iter().map(|(key, cell)| async move {
             Ok::<_, anyhow::Error>((cell, read::<Own>(c, bucket, &key).await?))
         }))
@@ -1203,11 +1366,26 @@ pub async fn cells_owned_by_nodes(
             if let Some((owner, _)) = record {
                 if let Some(cells) = owned.get_mut(&owner.node) {
                     cells.push(cell);
+                    matched_cells += 1;
                 }
             }
         }
-        match page.next_continuation_token() {
-            Some(t) => token = Some(t.to_string()),
+        pages += 1;
+        let next = page.next_continuation_token().map(str::to_string);
+        if pages.is_multiple_of(10) || next.is_none() {
+            info!(
+                phase = "legacy_ownership_discovery",
+                pages,
+                ownership_records,
+                matched_cells,
+                dead_nodes = nodes.len(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                complete = next.is_none(),
+                "dead-node ownership discovery progress"
+            );
+        }
+        match next {
+            Some(t) => token = Some(t),
             None => break,
         }
     }
