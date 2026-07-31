@@ -122,7 +122,7 @@ mkdir -p "$local_output/fleet-samples" "$local_output/journals"
 ssh "${ssh_opts[@]}" "$target" \
   "test ! -e '$remote_output' && mkdir -p '$remote_source' '$remote_output' '$remote_cache'"
 git -C "$REPO" archive --format=tar "$commit" \
-  deno.json tests/release-lab/working-set.ts tests/release-lab/chatroom/index.js |
+  deno.json deno.lock tests/release-lab/working-set.ts tests/release-lab/chatroom/index.js |
   ssh "${ssh_opts[@]}" "$target" "tar -xf - -C '$remote_source'"
 
 jq -n --argjson port "$LAB_PORT" --argjson ips "$(printf '%s\n' "${ingress_ips[@]}" | jq -R . | jq -s .)" \
@@ -135,7 +135,7 @@ image_id=$(
     "docker pull '$DENO_IMAGE' >/dev/null && docker image inspect --format '{{.Id}}' '$DENO_IMAGE'"
 )
 args=(
-  run -A tests/release-lab/working-set.ts
+  run --frozen -A tests/release-lab/working-set.ts
   --manifest /results/manifest.json
   --results /results/working-set.jsonl
   --corpus /results/corpus.json
@@ -271,16 +271,21 @@ jq -n \
     exit_code:$exit_code
   }' >"$local_output/driver.json"
 
-set +e
-deno run -A "$ROOT/summarize-working-set.ts" \
-  --results "$local_output/working-set.jsonl" \
-  --journals "$local_output/journals" \
-  --output "$local_output/working-set-summary.json" \
-  --max-residents "$max_residents" \
-  --min-recent-retention "$min_recent_retention" \
-  --max-idle-evictions 0
-summary_status=$?
-set -e
+if [[ -f "$local_output/working-set.jsonl" ]]; then
+  set +e
+  deno run -A "$ROOT/summarize-working-set.ts" \
+    --results "$local_output/working-set.jsonl" \
+    --journals "$local_output/journals" \
+    --output "$local_output/working-set-summary.json" \
+    --max-residents "$max_residents" \
+    --min-recent-retention "$min_recent_retention" \
+    --max-idle-evictions 0
+  summary_status=$?
+  set -e
+else
+  echo "driver did not produce working-set.jsonl" >&2
+  summary_status=1
+fi
 if ((run_status != 0)); then
   final_status=$run_status
 else
