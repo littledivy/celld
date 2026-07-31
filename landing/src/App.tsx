@@ -1230,10 +1230,10 @@ export default function App() {
                 {points.map((p, i) => <li key={i}>{p}</li>)}
               </ul>
               <div className="hero-links">
-                <a className="btn primary" href={DOCS}>Read the docs →</a>
                 <a className="btn" href={GITHUB}>
                   <GithubMark /> GitHub
                 </a>
+                <a className="btn primary" href={DOCS}>Read the docs →</a>
               </div>
             </div>
             <div className="hero-actions">
