@@ -885,7 +885,7 @@ function CostChart() {
 // Hero claims, one line each — the whole pitch, scannable, no paragraph.
 const points = [
   <>
-    A <b>distributed database</b> you program, not query
+    A <b>programmable database</b>
   </>,
   <>
     The <b>Workers and Durable Objects model</b> on your machines
