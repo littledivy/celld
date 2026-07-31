@@ -39,12 +39,12 @@ it while driving `celld-coord`, not a model?
 | Fault | p0f | tests/dst | Plan |
 |---|---|---|---|
 | REPL_LAG (commit→durable lag) | ✓ (150ms) | ✓ | — |
-| clock skew | ✓ incl. **backward steps** | ~ bounded, no backward step | add backward steps |
+| clock skew incl. **backward steps** | ✓ | ✓ (`mnexec` re-randomizes skew) | — |
 | partition | ✓ | ✓ | — |
-| brownout / repl-stall | ✓ | ✗ | add |
-| wake-entry drop (~6%) | ✓ | ✗ | needs wake modeling |
-| crash / clean-shutdown / restart + boot scan | ✓ | ✗ | add lifecycle events |
-| SWEEP_LAG (entry written by sweep, not atomic) | ✓ | ✗ | needs wake modeling |
+| brownout / repl-stall | ✓ | ✓ (`mnexec` stall window) | — |
+| wake-entry drop | ✓ | ✓ (`mnexec` drop + sweep reconcile) | — |
+| crash + restart (loses un-replicated writes) | ✓ | ✓ (`mnexec`) | boot-scan modeled as demand re-acquire |
+| SWEEP_LAG (entry re-asserted by the sweep) | ✓ | ~ | modeled as the per-tick reconcile; not a separate lag |
 
 ## Teeth (anti-vacuity sabotage — each must produce a violation)
 

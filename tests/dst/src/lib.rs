@@ -780,12 +780,13 @@ mod executor {
 }
 
 /// The multi-node, fault-injecting executor: N nodes each drive the REAL
-/// `lifecycle::on_event` (ownership + run-first alarm) against one shared bucket,
-/// under clock skew, partition, and replication lag. Checks I1/I2 (ownership),
-/// I4' (no rerun after a DURABLE consume), and at-least-once alarm liveness.
+/// `lifecycle::on_event` (ownership + run-first alarm + fail-closed hibernation)
+/// against one shared bucket, under clock skew (incl. BACKWARD steps), partition,
+/// crash (losing un-replicated writes), replication brownout, and wake-entry
+/// drop. Checks I2, I6 (liveness), I7 (fail-closed entry), and no-resurrection.
 /// The alarm's durable truth is modeled PER EPOCH (restore takes the highest
 /// replicated epoch), so the `RestoreStale` tooth — restoring a superseded
-/// epoch's still-armed truth — makes I4' bite.
+/// epoch's still-armed truth — makes the resurrection check bite.
 #[cfg(test)]
 mod mnexec {
     use celld_coord::cell::Owner;
@@ -830,6 +831,7 @@ mod mnexec {
         runs: Vec<(Gen, i64, u64)>, // (gen, tick, firing epoch)
         consumed: Option<(i64, u64)>, // (tick, epoch) the consume went durable
         wake_entry: bool,           // a durable wake entry exists for the cell
+        stall_until: i64,           // replication brownout: no truth flushes until then
     }
 
     impl World {
@@ -845,6 +847,7 @@ mod mnexec {
                 runs: Vec::new(),
                 consumed: None,
                 wake_entry: false,
+                stall_until: 0,
             }
         }
 
@@ -862,6 +865,9 @@ mod mnexec {
 
         /// Apply due replications, then recompute the durable-consume moment.
         fn tick_replication(&mut self, now: i64) {
+            if now < self.stall_until {
+                return; // brownout: the replicator is stalled, nothing flushes
+            }
             let due: Vec<_> = self.repl.iter().filter(|(_, _, at)| *at <= now).cloned().collect();
             self.repl.retain(|(_, _, at)| *at > now);
             for (epoch, value, _) in due {
@@ -982,13 +988,18 @@ mod mnexec {
             // fail-closed-gate bypass that I7 must catch.
             Effect::PutWakeEntry { .. } if !reachable => Some(Event::WakeEntryFailed),
             Effect::PutWakeEntry { .. } => {
-                if bug != Bug::NoFailClosed {
+                // Only the current record owner's entry ops touch the bucket
+                // entry (epoch-fence — real celld's WakeCore uses adopt/verified
+                // for this; here we gate on ownership).
+                if bug != Bug::NoFailClosed && w.own.map(|o| o.0) == Some(node) {
                     w.wake_entry = true;
                 }
                 Some(Event::WakeEntryOk)
             }
             Effect::DeleteWakeEntries => {
-                w.wake_entry = false;
+                if w.own.map(|o| o.0) == Some(node) {
+                    w.wake_entry = false;
+                }
                 None
             }
             Effect::IndexCellMarker { .. } | Effect::StartServing { .. } | Effect::StopServing => None,
@@ -1039,6 +1050,15 @@ mod mnexec {
 
         for step in 0..HORIZON {
             let t = step * TICK;
+            // brownout: the replicator (litestream) stalls for a spell.
+            if rng.below(1000) < 6 {
+                w.stall_until = t + REPL_LAG * 5;
+            }
+            // a durable wake entry is dropped (~torn PUT / bucket brownout); the
+            // owner's sweep re-asserts it (below).
+            if w.wake_entry && rng.below(1000) < 10 {
+                w.wake_entry = false;
+            }
             w.tick_replication(t);
             let order: Vec<usize> = {
                 let mut v: Vec<usize> = (0..NODES).collect();
@@ -1050,6 +1070,23 @@ mod mnexec {
             for id in order {
                 if rng.below(100) < 3 {
                     nodes[id].down_until = t + TICK * (2 + rng.below(6) as i64);
+                }
+                // NTP correction: the wall clock steps (including BACKWARD). The
+                // fence is monotonic, so this must not break liveness or fencing.
+                if rng.below(100) < 4 {
+                    nodes[id].skew = (rng.below((2 * skew_max + 1) as u64) as i64) - skew_max;
+                }
+                // Crash: lose in-memory state AND un-replicated writes at this
+                // epoch (the crash window). The bucket records persist; the
+                // restarted node re-acquires on demand.
+                if rng.below(1000) < 4 {
+                    if let celld_coord::lifecycle::Phase::Owned { epoch, .. } = nodes[id].cell.phase {
+                        w.repl.retain(|(e, _, _)| *e != epoch);
+                    }
+                    nodes[id].cell = Cell::new(id.to_string());
+                    nodes[id].lease_held = false;
+                    nodes[id].last_ok_mono = t - TTL;
+                    nodes[id].since_renew_mono = t - TTL;
                 }
                 let reachable = t >= nodes[id].down_until;
                 let mono = t;
@@ -1108,6 +1145,17 @@ mod mnexec {
                     if nodes[id].cell.resident && rng.below(100) < 6 {
                         pump(id, &mut nodes[id], &mut w, env, Event::BeginHibernate);
                     }
+                    // ...and re-asserts the wake entry for a hibernated armed cell
+                    // it owns (WakeFlusher::reconcile — recovers a dropped entry).
+                    if w.own.map(|o| o.0) == Some(id) && bug != Bug::NoFailClosed {
+                        let c = &nodes[id].cell;
+                        if matches!(c.phase, celld_coord::lifecycle::Phase::Owned { .. })
+                            && !c.resident
+                            && c.alarm.is_some()
+                        {
+                            w.wake_entry = true;
+                        }
+                    }
                 }
             }
 
@@ -1133,8 +1181,12 @@ mod mnexec {
             // wake entry — the fail-closed gate. (A superseded owner's stale
             // hibernated cell is not the record's concern.)
             if let Some((owner, _, _)) = w.own {
+                // A partitioned/crashed owner cannot re-assert its entry (p0f's
+                // "unless orphaned by crash-before-flush") — exempt it.
+                let owner_reachable = t >= nodes[owner].down_until;
                 let c = &nodes[owner].cell;
-                if matches!(c.phase, celld_coord::lifecycle::Phase::Owned { .. })
+                if owner_reachable
+                    && matches!(c.phase, celld_coord::lifecycle::Phase::Owned { .. })
                     && !c.resident
                     && c.alarm.is_some()
                     && !w.wake_entry
