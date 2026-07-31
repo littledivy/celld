@@ -90,6 +90,30 @@ function summarizeEvent(
   phases: readonly string[],
   groups: readonly string[],
 ) {
+  const nodes: Record<string, {
+    count: number;
+    phases: Record<string, ReturnType<typeof distribution>>;
+  }> = {};
+  for (const node of [...new Set(events.map((event) => event.node ?? ""))].sort()) {
+    if (node === "") continue;
+    const nodeEvents = events.filter((event) => event.node === node);
+    nodes[node] = {
+      count: nodeEvents.length,
+      phases: summarizePhases(nodeEvents, phases),
+    };
+  }
+  return {
+    count: events.length,
+    groups: Object.fromEntries(groups.map((group) => [group, countBy(events, group)])),
+    phases: summarizePhases(events, phases),
+    nodes,
+  };
+}
+
+function summarizePhases(
+  events: TimingFields[],
+  phases: readonly string[],
+) {
   const phaseSummary: Record<string, ReturnType<typeof distribution>> = {};
   for (const phase of phases) {
     const values = events
@@ -99,11 +123,7 @@ function summarizeEvent(
       phaseSummary[phase] = distribution(values);
     }
   }
-  return {
-    count: events.length,
-    groups: Object.fromEntries(groups.map((group) => [group, countBy(events, group)])),
-    phases: phaseSummary,
-  };
+  return phaseSummary;
 }
 
 export function summarizeTimingLines(lines: Iterable<string>) {

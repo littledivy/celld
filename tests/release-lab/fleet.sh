@@ -2285,6 +2285,12 @@ status() {
       if [[ -n "$pid" && "$pid" != 0 && -r "/proc/$pid/status" ]]; then
         grep -E "^(VmRSS|VmSize|Threads):" "/proc/$pid/status"
         printf "fds: "; sudo find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 | wc -l
+        litestream_pid=$(pgrep -P "$pid" -x litestream 2>/dev/null | head -1 || true)
+        if [[ "$litestream_pid" =~ ^[1-9][0-9]*$ &&
+              -r "/proc/$litestream_pid/status" ]]; then
+          printf "litestream_threads: "
+          awk "/^Threads:/{print \$2}" "/proc/$litestream_pid/status"
+        fi
       fi
       docker stats --no-stream \
         --format "container: memory={{.MemUsage}} memory_percent={{.MemPerc}} pids={{.PIDs}}" \
@@ -2420,6 +2426,7 @@ rss_kb=0
 threads=0
 fds=0
 litestream_rss_kb=0
+litestream_threads=0
 local_sqlite_files=0
 active_sqlite_files=0
 active_watch=
@@ -2441,6 +2448,7 @@ if [[ -z "$litestream_pid" && "$pid" =~ ^[1-9][0-9]*$ ]]; then
   litestream_pid=$(pgrep -P "$pid" -x litestream 2>/dev/null | head -1 || true)
 fi
 if [[ "$litestream_pid" =~ ^[1-9][0-9]*$ ]]; then
+  litestream_threads=$(awk '/^Threads:/{print $2}' "/proc/$litestream_pid/status")
   litestream_config=$(sudo sh -c "tr '\\000' '\\n' < /proc/$litestream_pid/cmdline" \
     2>/dev/null | awk 'previous == "-config" { print; exit } { previous = $0 }')
   if [[ "$litestream_config" == /*/node.litestream.yml ]]; then
@@ -2464,6 +2472,7 @@ jq -n \
   --argjson pid "${pid:-0}" \
   --argjson rss_kb "$rss_kb" \
   --argjson litestream_rss_kb "$litestream_rss_kb" \
+  --argjson litestream_threads "$litestream_threads" \
   --argjson threads "$threads" \
   --argjson fds "$fds" \
   --argjson local_sqlite_files "$local_sqlite_files" \
@@ -2489,7 +2498,7 @@ jq -n \
     service:$active,
     pid:$pid,
     celld:{rss_kb:$rss_kb,threads:$threads,fds:$fds},
-    litestream:{rss_kb:$litestream_rss_kb},
+    litestream:{rss_kb:$litestream_rss_kb,threads:$litestream_threads},
     container:{stats:$container_stats,processes:$container_processes},
     local_sqlite_files:$local_sqlite_files,
     active_watch:{path:$active_watch,sqlite_files:$active_sqlite_files},

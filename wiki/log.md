@@ -6826,3 +6826,31 @@
   4 ms p99 lateness. The next harness refinement should split those external
   phases. This is not a reason to hold the paid staircase: preserve the frozen
   burst as a regression boundary and advance to eight nodes.
+- 2026-07-30 (Eight nodes and 8,000 cells passed; the extreme tail tracks
+  Litestream thread growth) The same `c5af775d` image and frozen workload
+  advanced to eight Vultr EWR nodes at the same density: 8,000 rooms, 16,000
+  clients, 19,051 connection opens, and 176,322 durable messages. Every ledger
+  verified with zero sequence gaps, socket errors, process failures, workload
+  errors, OOMs, or kernel SYN-flood warnings. The nodes ended evenly at roughly
+  1,000 cells and 5.27–5.32 GiB container memory (68% of the 8 GiB hosts).
+  Snapshot: `20260731T013025Z-eight-node-8000-green`.
+
+  Connection p50/p95/p99 was 573/1,013/1,577 ms, so the broad reconnect tail
+  did not worsen. The maximum rose to 5.357 seconds. Phase evidence rules out
+  the old capacity scan (`capacity_lookup_us` maximum 445 ms): the slow
+  requests had near-zero Worker queue time but 3–5 second execution, fresh
+  isolate startup, and occasionally ownership I/O. The events clustered on n5
+  and n6 in the first activation ramp. Both nodes finished with one celld
+  thread per resident cell like their peers, but their Litestream processes
+  had expanded to 331 and 354 OS threads versus 18–29 on n1–n4/n8 (n7 had
+  82). Those extra Go threads were parked on futexes at inspection time, so
+  thread count is a historical correlate of blocking work, not proof that
+  parked threads caused the stall. It is nevertheless the strongest current
+  host-level signal and should be tracked through 10,000 cells.
+
+  The lab summarizer now retains phase distributions per node instead of only
+  a fleet aggregate, and fleet snapshots record Litestream thread counts
+  explicitly. Regression coverage proves that a slow node remains visible in
+  the summary; the fleet harness and repository check pass. The 8,000-cell
+  correctness gate is strong enough to continue the staircase while keeping
+  this extreme-tail hypothesis open.

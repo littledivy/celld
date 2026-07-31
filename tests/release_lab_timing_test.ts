@@ -114,6 +114,11 @@ Deno.test("phase timing summary reports distributions and route outcomes", () =>
   assert.deepEqual(summary.cell_isolate_startup.groups.outcome, { ready: 2 });
   assert.equal(summary.cell_isolate_startup.phases.total_us.p50_us, 300);
   assert.equal(summary.cell_isolate_startup.phases.total_us.p99_us, 500);
+  assert.equal(summary.cell_isolate_startup.nodes.n1.count, 2);
+  assert.equal(
+    summary.cell_isolate_startup.nodes.n1.phases.total_us.p99_us,
+    500,
+  );
   assert.equal(summary.worker_fetch.count, 2);
   assert.equal(summary.worker_fetch.phases.queue_wait_us.p50_us, 100);
   assert.equal(summary.worker_fetch.phases.queue_wait_us.p99_us, 300);
@@ -129,6 +134,33 @@ Deno.test("phase timing summary reports distributions and route outcomes", () =>
   assert.deepEqual(summary.websocket_route.groups.route, { remote: 1 });
   assert.equal(summary.websocket_route.phases.route_resolution_us.p50_us, 100);
   assert.equal(summary.websocket_route.phases.dispatch_us.p50_us, 150);
+});
+
+Deno.test("phase timing summary preserves per-node latency skew", () => {
+  const summary = summarizeTimingLines([
+    isolate(20),
+    isolate(40),
+    isolate(2_000).replace("node=n1", "node=n2"),
+    isolate(4_000).replace("node=n1", "node=n2"),
+  ]);
+
+  assert.deepEqual(Object.keys(summary.cell_isolate_startup.nodes), ["n1", "n2"]);
+  assert.deepEqual(summary.cell_isolate_startup.nodes.n1.phases.total_us, {
+    count: 2,
+    p50_us: 20,
+    p95_us: 40,
+    p99_us: 40,
+    max_us: 40,
+    mean_us: 30,
+  });
+  assert.deepEqual(summary.cell_isolate_startup.nodes.n2.phases.total_us, {
+    count: 2,
+    p50_us: 2_000,
+    p95_us: 4_000,
+    p99_us: 4_000,
+    max_us: 4_000,
+    mean_us: 3_000,
+  });
 });
 
 Deno.test("phase timing file summary streams journals beyond the spread argument limit", async () => {
