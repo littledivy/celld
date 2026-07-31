@@ -931,6 +931,23 @@ section {
 .constructed {
   border-bottom: 0;
 }
+/* mobile: the board runs to the screen edges, like the reliability folder —
+   reclaim the wrap gutters, drop the side frame, radius, and heavy padding */
+@media (max-width:640px) {
+  .chalkboard-wrap {
+    margin-left: -24px;
+    margin-right: -24px;
+  }
+  .chalkboard {
+    border-left-width: 0;
+    border-right-width: 0;
+    border-radius: 0;
+    padding: 62px 14px 56px;
+  }
+  .chalk-eq {
+    font-size: clamp(14px,4.4vw,30px);
+  }
+}
 
 /* spec-sheet caveats sit below the table in the hero's left column — plain text,
    no boxed border, same type as the cost note under the chart */
