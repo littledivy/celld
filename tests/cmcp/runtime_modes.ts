@@ -1310,6 +1310,7 @@ function managedBucket(
       prefixIncludes: string;
       milliseconds: number;
     };
+    cellOwnershipDelayMs?: number;
   } = {},
 ): {
   server: Deno.HttpServer;
@@ -1318,6 +1319,7 @@ function managedBucket(
   writeText(key: string, value: string): void;
   keys(): string[];
   accessKeys(): string[];
+  maxConcurrentCellOwnershipRequests(): number;
   setNodeLeaseWritesAvailable(available: boolean): void;
 } {
   const encoder = new TextEncoder();
@@ -1325,6 +1327,29 @@ function managedBucket(
   const objects = new Map<string, StoredObject>();
   let etagSequence = 1;
   let nodeLeaseWritesAvailable = true;
+  let concurrentCellOwnershipRequests = 0;
+  let maxConcurrentCellOwnershipRequests = 0;
+  async function withCellOwnershipTracking<T>(
+    key: string,
+    operation: () => T | Promise<T>,
+  ): Promise<T> {
+    if (!key.startsWith("cells/") || !key.endsWith("/own.json")) {
+      return await operation();
+    }
+    concurrentCellOwnershipRequests++;
+    maxConcurrentCellOwnershipRequests = Math.max(
+      maxConcurrentCellOwnershipRequests,
+      concurrentCellOwnershipRequests,
+    );
+    try {
+      if (options.cellOwnershipDelayMs) {
+        await new Promise((resolve) => setTimeout(resolve, options.cellOwnershipDelayMs));
+      }
+      return await operation();
+    } finally {
+      concurrentCellOwnershipRequests--;
+    }
+  }
   const put = (key: string, body: string) => {
     objects.set(key, {
       body: encoder.encode(body).buffer as ArrayBuffer,
@@ -1441,21 +1466,23 @@ function managedBucket(
     }
     const key = decodeURIComponent(url.pathname.slice(prefix.length));
     if (request.method === "GET") {
-      const object = objects.get(key);
-      if (!object) {
-        return new Response(
-          "<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>",
-          {
-            status: 404,
-            headers: { "Content-Type": "application/xml" },
+      return await withCellOwnershipTracking(key, () => {
+        const object = objects.get(key);
+        if (!object) {
+          return new Response(
+            "<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>",
+            {
+              status: 404,
+              headers: { "Content-Type": "application/xml" },
+            },
+          );
+        }
+        return new Response(object.body, {
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "ETag": object.etag,
           },
-        );
-      }
-      return new Response(object.body, {
-        headers: {
-          "Content-Type": "application/octet-stream",
-          "ETag": object.etag,
-        },
+        });
       });
     }
     if (request.method === "PUT") {
@@ -1468,18 +1495,20 @@ function managedBucket(
           },
         );
       }
-      const current = objects.get(key);
-      const ifNoneMatch = request.headers.get("If-None-Match");
-      const ifMatch = request.headers.get("If-Match");
-      if ((ifNoneMatch === "*" && current) || (ifMatch && current?.etag !== ifMatch)) {
-        return new Response(null, { status: 412 });
-      }
-      const object = {
-        body: await request.arrayBuffer(),
-        etag: `"test-${etagSequence++}"`,
-      };
-      objects.set(key, object);
-      return new Response(null, { status: 200, headers: { "ETag": object.etag } });
+      return await withCellOwnershipTracking(key, async () => {
+        const current = objects.get(key);
+        const ifNoneMatch = request.headers.get("If-None-Match");
+        const ifMatch = request.headers.get("If-Match");
+        if ((ifNoneMatch === "*" && current) || (ifMatch && current?.etag !== ifMatch)) {
+          return new Response(null, { status: 412 });
+        }
+        const object = {
+          body: await request.arrayBuffer(),
+          etag: `"test-${etagSequence++}"`,
+        };
+        objects.set(key, object);
+        return new Response(null, { status: 200, headers: { "ETag": object.etag } });
+      });
     }
     if (request.method === "DELETE") {
       objects.delete(key);
@@ -1502,6 +1531,9 @@ function managedBucket(
     },
     accessKeys(): string[] {
       return [...accessKeys].sort();
+    },
+    maxConcurrentCellOwnershipRequests(): number {
+      return maxConcurrentCellOwnershipRequests;
     },
     setNodeLeaseWritesAvailable(available: boolean): void {
       nodeLeaseWritesAvailable = available;
@@ -1592,6 +1624,76 @@ async function nodeLeaseUsesDedicatedStorageTransport(): Promise<void> {
     assert.ok(
       cellRequests.every((request) => !request.leaseLane),
       "the isolated lease lane must not leak into bulk cell traffic",
+    );
+  } finally {
+    await stop([child], [bucket.server], [runtimeDirectory]);
+  }
+}
+
+async function coldActivationsRespectDedicatedBudget(): Promise<void> {
+  const source = `
+    export class TestObject {
+      fetch() { return new Response("ok"); }
+    }
+    export default {
+      fetch(request, env) {
+        const name = new URL(request.url).searchParams.get("name") ?? "one";
+        return env.OBJECT.getByName(name).fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    cellOwnershipDelayMs: 100,
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const runtimeDirectory = await Deno.makeTempDir({
+    prefix: "celld-activation-budget-",
+  });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_NODE: "activation-budget",
+      CELLD_WORKERS: "32",
+      CELLD_ACTIVATIONS: "2",
+      CELLD_TTL_MS: "10000",
+      CELLD_IDLE_EVICT_S: "60",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+  try {
+    await Promise.all(
+      Array.from(
+        { length: 16 },
+        (_, index) => waitForBody(port, "ok", `/?name=cell-${index}`),
+      ),
+    );
+    assert.equal(
+      bucket.maxConcurrentCellOwnershipRequests(),
+      2,
+      "all cold ownership work must honor CELLD_ACTIVATIONS independently of CELLD_WORKERS",
     );
   } finally {
     await stop([child], [bucket.server], [runtimeDirectory]);
@@ -4829,6 +4931,7 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
         "ownership_read_us",
         "node_lease_lookup_us",
         "capacity_lookup_us",
+        "activation_slot_wait_us",
         "lease_permit_us",
         "ownership_acquire_us",
         "replica_discovery_us",
@@ -6690,6 +6793,7 @@ if (selectedSuite === "replication") {
   await idleEvictionRechecksAfterSlowReplicaVerification();
 } else if (selectedSuite === "routing") {
   await activationTimingDoesNotWaitForIsolateStartup();
+  await coldActivationsRespectDedicatedBudget();
   await nodeLeaseUsesDedicatedStorageTransport();
   await unavailableNodeLookupIsNegativeCached();
   await liveOwnerRoutingDoesNotCauseTakeover();
@@ -6732,6 +6836,7 @@ if (selectedSuite === "all") {
   await warmManagedRestartUsesSavedEnrollment();
   await twoBareManagedNodesProxyAndFailOver();
   await activationTimingDoesNotWaitForIsolateStartup();
+  await coldActivationsRespectDedicatedBudget();
   await nodeLeaseUsesDedicatedStorageTransport();
   await unavailableNodeLookupIsNegativeCached();
   await liveOwnerRoutingDoesNotCauseTakeover();

@@ -87,6 +87,7 @@ need_config() {
   : "${LAB_ALARM_RESIDENT_MS:=3600000}"
   : "${LAB_TTL_MS:=10000}"
   : "${LAB_WORKERS:=16}"
+  : "${LAB_ACTIVATIONS:=}"
   : "${LAB_LITESTREAM_GOMEMLIMIT:=runtime-default}"
   : "${LAB_ESBUILD_VERSION:=0.28.1}"
   : "${LAB_VULTR_LEASE_HOURS:=6}"
@@ -103,6 +104,16 @@ need_config() {
         ! "$LAB_LOADED_NODE_COUNT" =~ ^[1-9][0-9]*$ ||
         "$LAB_LOADED_NODE_COUNT" -gt "$LAB_NODE_COUNT" ]]; then
     echo "node counts must be positive integers with loaded <= total" >&2
+    exit 2
+  fi
+  if [[ ! "$LAB_WORKERS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "LAB_WORKERS must be a positive integer" >&2
+    exit 2
+  fi
+  if [[ -z "$LAB_ACTIVATIONS" ]]; then
+    LAB_ACTIVATIONS=$((LAB_WORKERS < 128 ? LAB_WORKERS : 128))
+  elif [[ ! "$LAB_ACTIVATIONS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "LAB_ACTIVATIONS must be a positive integer" >&2
     exit 2
   fi
   if [[ ! "$LAB_VULTR_LEASE_HOURS" =~ ^[1-9][0-9]*$ ||
@@ -2133,6 +2144,7 @@ configure() {
         "CELLD_ALARM_RESIDENT_MS=$LAB_ALARM_RESIDENT_MS" \
         "CELLD_WORKERS=$LAB_WORKERS" \
         "CELLS_WORKERS=$LAB_WORKERS" \
+        "CELLD_ACTIVATIONS=$LAB_ACTIVATIONS" \
         "RUST_LOG=info" \
         "LITESTREAM_BIN=/usr/local/bin/litestream"
       if [[ "$LAB_LITESTREAM_GOMEMLIMIT" != runtime-default ]]; then
@@ -2608,6 +2620,7 @@ REMOTE
     --arg runtime_image "$runtime_image" \
     --arg runtime_image_revision "$runtime_image_revision" \
     --argjson workers "$LAB_WORKERS" \
+    --argjson activations "$LAB_ACTIVATIONS" \
     --arg litestream_gomemlimit "$LAB_LITESTREAM_GOMEMLIMIT" \
     --argjson ttl_ms "$LAB_TTL_MS" \
     --argjson idle_evict_s "$LAB_IDLE_EVICT_S" \
@@ -2634,6 +2647,7 @@ REMOTE
       runtime_image_revision:$runtime_image_revision,
       runtime_policy:{
         workers:$workers,
+        activations:$activations,
         litestream_gomemlimit:$litestream_gomemlimit,
         ttl_ms:$ttl_ms,
         idle_evict_s:$idle_evict_s,

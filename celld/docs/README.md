@@ -150,6 +150,7 @@ unreachable peers, authentication failures, and protocol incompatibility.
 | `LITESTREAM_BIN` | Litestream executable path |
 | `CELLD_ESBUILD` | esbuild executable path |
 | `CELLD_WORKERS` | Stateless Worker pool size (default: 16) |
+| `CELLD_ACTIVATIONS` | Concurrent cold-cell activation limit (default: the smaller of Worker count and 128) |
 | `CELLD_MAX_RESIDENT_CELLS`, `CELLD_RESIDENT_LOW_WATER` | Resident-cell pressure thresholds |
 | `CELLD_MAX_RSS_MB`, `CELLD_MAX_CPU_PERCENT` | Linux process-pressure thresholds |
 | `CELLD_VAR_*`, `CELLD_VARS_FILE` | Worker variable overrides |

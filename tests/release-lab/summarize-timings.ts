@@ -4,6 +4,7 @@ const CELL_PHASES = [
   "ownership_read_us",
   "node_lease_lookup_us",
   "capacity_lookup_us",
+  "activation_slot_wait_us",
   "lease_permit_us",
   "ownership_acquire_us",
   "replica_discovery_us",

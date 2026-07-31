@@ -618,6 +618,7 @@ ENVIRONMENT:
   CELLD_WATCH                     Local SQLite/Litestream working directory
   LITESTREAM_BIN, CELLD_ESBUILD   Override helper executable paths
   CELLD_WORKERS                   Stateless Worker pool size (default: 16)
+  CELLD_ACTIVATIONS               Concurrent cold activations (default: min(workers, 128))
   CELLD_MAX_COHOSTED              Service-binding isolate limit (default: 8)
   CELLD_VARS_FILE, CELLD_VAR_*    Worker variable overrides
   CELLD_ASSET_CACHE_DIR           Downloaded static-asset cache directory

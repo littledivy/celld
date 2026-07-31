@@ -240,6 +240,11 @@ impl Cell {
 // Remote cell activation holds a stateless isolate while ownership and restore
 // complete. This is I/O concurrency, not a CPU-sized execution pool.
 const DEFAULT_STATELESS_WORKERS: usize = 16;
+// Keep bulk ownership/restore work below the point where it can starve the
+// node's authoritative bucket heartbeat. This is intentionally independent
+// of the stateless Worker pool: operators can add warm-request concurrency
+// without multiplying cold R2/Litestream concurrency without bound.
+const DEFAULT_MAX_CONCURRENT_ACTIVATIONS: usize = 128;
 
 /// Shared-queue pool of stateless Worker isolates (scale via `CELLD_WORKERS`).
 ///
@@ -314,6 +319,7 @@ struct Ctx {
     // serialize on it (one activates, the rest wait then find it resident);
     // different cells activate concurrently.
     activating: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    activation_slots: Arc<tokio::sync::Semaphore>,
     // Cells whose ownership CAS won but whose activation then failed. Holding
     // ownership without running the cell strands its alarm: the waker cannot
     // see it (no wake entry yet) and the owner-death sweep cannot see it
@@ -1217,6 +1223,7 @@ struct CellRouteTiming {
     ownership_read_us: u64,
     node_lease_lookup_us: u64,
     capacity_lookup_us: u64,
+    activation_slot_wait_us: u64,
     lease_permit_us: u64,
     ownership_acquire_us: u64,
     replica_discovery_us: u64,
@@ -1257,6 +1264,7 @@ impl CellRouteTiming {
             ownership_read_us: 0,
             node_lease_lookup_us: 0,
             capacity_lookup_us: 0,
+            activation_slot_wait_us: 0,
             lease_permit_us: 0,
             ownership_acquire_us: 0,
             replica_discovery_us: 0,
@@ -1297,6 +1305,7 @@ impl CellRouteTiming {
             ownership_read_us = self.ownership_read_us,
             node_lease_lookup_us = self.node_lease_lookup_us,
             capacity_lookup_us = self.capacity_lookup_us,
+            activation_slot_wait_us = self.activation_slot_wait_us,
             lease_permit_us = self.lease_permit_us,
             ownership_acquire_us = self.ownership_acquire_us,
             replica_discovery_us = self.replica_discovery_us,
@@ -1487,6 +1496,7 @@ async fn finish_activation(
     fresh: bool,
     lease_permit: ownership::ActivationPermit,
     _activation_guard: tokio::sync::OwnedMutexGuard<()>,
+    _activation_slot: tokio::sync::OwnedSemaphorePermit,
     mut timing: CellRouteTiming,
 ) -> anyhow::Result<CellRoute> {
     let activated = match cx
@@ -1614,6 +1624,19 @@ async fn ensure_cell_with_admission(
         );
         return Ok(route);
     }
+    // Bound the complete nonresident route, not just Litestream restore. A
+    // cold request may perform ownership, node-lease, capacity, and replica
+    // bucket I/O before it knows whether this process will activate or proxy
+    // the cell. Acquiring later would still allow a large Worker pool to
+    // saturate the authority store ahead of the node heartbeat.
+    let activation_slot_started = Instant::now();
+    let activation_slot = cx
+        .activation_slots
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("activation semaphore closed");
+    timing.activation_slot_wait_us = activation_slot_started.elapsed().as_micros() as u64;
     let owner_lookup = match resolve_owner_cached_lookup(cx, scope).await {
         Ok(owner) => owner,
         Err(error) => {
@@ -1813,6 +1836,7 @@ async fn ensure_cell_with_admission(
         fresh,
         lease_permit,
         activation_guard,
+        activation_slot,
         timing,
     ));
     activation
@@ -3826,6 +3850,16 @@ async fn async_main() -> anyhow::Result<()> {
                 .map(str::to_string),
         ),
     );
+    let n_workers: usize = std::env::var("CELLD_WORKERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_STATELESS_WORKERS);
+    let max_concurrent_activations: usize = std::env::var("CELLD_ACTIVATIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| n_workers.min(DEFAULT_MAX_CONCURRENT_ACTIVATIONS));
     let cx = Arc::new(Ctx {
         c: c.clone(),
         repl: repl.clone(),
@@ -3844,6 +3878,9 @@ async fn async_main() -> anyhow::Result<()> {
         node_ttl_ms: ttl_ms,
         remote_aborts: Mutex::new(HashMap::new()),
         activating: Mutex::new(HashMap::new()),
+        activation_slots: Arc::new(tokio::sync::Semaphore::new(
+            max_concurrent_activations,
+        )),
         owed_activations: Mutex::new(std::collections::HashSet::new()),
         bucket: bucket.clone(), endpoint: endpoint.clone(), region: region.clone(),
         storage_credentials: storage_credentials.clone(), litestream: litestream.clone(),
@@ -3862,18 +3899,13 @@ async fn async_main() -> anyhow::Result<()> {
     });
 
     // Worker pool (stateless tier — scale with CELLD_WORKERS).
-    let n_workers: usize = std::env::var("CELLD_WORKERS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(DEFAULT_STATELESS_WORKERS);
     let workers = Arc::new(WorkerPool::new(
         cx.worker_config.clone(),
         n_workers,
         &node,
         &region,
     ));
-    debug!(n_workers, "worker pool up");
+    debug!(n_workers, max_concurrent_activations, "worker pool up");
 
     // Service-binding co-hosting. Every script reachable through [[services]]
     // is loaded from the same bucket and gets its own pool in this process, so
