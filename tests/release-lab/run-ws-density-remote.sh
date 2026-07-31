@@ -191,7 +191,7 @@ ssh "${ssh_opts[@]}" "$target" \
   "docker run --rm --name '$container' --user root --network host \
     --ulimit nofile=1000000:1000000 \
     -e DENO_DIR=/deno-dir \
-    -v '$remote_source:/workspace:ro' \
+    -v '$remote_source:/workspace' \
     -v '$remote_output:/results' \
     -v '$remote_cache:/deno-dir' \
     -w /workspace '$DENO_IMAGE' $command"
