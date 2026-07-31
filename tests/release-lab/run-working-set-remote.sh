@@ -32,6 +32,7 @@ cells=${WORKING_SET_CELLS:-100000}
 resident_target=${WORKING_SET_RESIDENT_TARGET:-10000}
 hot_cells=${WORKING_SET_HOT_CELLS:-8000}
 seed_concurrency=${WORKING_SET_SEED_CONCURRENCY:-96}
+seed_retry=${WORKING_SET_SEED_RETRY_SECONDS:-600}
 request_concurrency=${WORKING_SET_REQUEST_CONCURRENCY:-256}
 request_rate=${WORKING_SET_REQUEST_RATE:-200}
 phase_duration=${WORKING_SET_PHASE_DURATION_SECONDS:-300}
@@ -49,7 +50,7 @@ if [[ ! "$namespace" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ ]]; then
   exit 2
 fi
 for value_name in cells resident_target hot_cells seed_concurrency request_concurrency \
-  phase_duration request_timeout sample_interval max_residents; do
+  seed_retry phase_duration request_timeout sample_interval max_residents; do
   value=${!value_name}
   if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
     echo "$value_name must be a positive integer" >&2
@@ -144,6 +145,7 @@ args=(
   --resident-target "$resident_target"
   --hot-cells "$hot_cells"
   --seed-concurrency "$seed_concurrency"
+  --seed-retry-seconds "$seed_retry"
   --request-concurrency "$request_concurrency"
   --request-rate "$request_rate"
   --phase-duration-seconds "$phase_duration"
@@ -235,6 +237,7 @@ jq -n \
   --argjson resident_target "$resident_target" \
   --argjson hot_cells "$hot_cells" \
   --argjson seed_concurrency "$seed_concurrency" \
+  --argjson seed_retry_seconds "$seed_retry" \
   --argjson request_concurrency "$request_concurrency" \
   --argjson request_rate "$request_rate" \
   --argjson phase_duration_seconds "$phase_duration" \
@@ -258,6 +261,7 @@ jq -n \
     resident_target:$resident_target,
     hot_cells:$hot_cells,
     seed_concurrency:$seed_concurrency,
+    seed_retry_seconds:$seed_retry_seconds,
     request_concurrency:$request_concurrency,
     request_rate:$request_rate,
     phase_duration_seconds:$phase_duration_seconds,

@@ -88,6 +88,7 @@ need_config() {
   : "${LAB_TTL_MS:=10000}"
   : "${LAB_WORKERS:=16}"
   : "${LAB_ACTIVATIONS:=}"
+  : "${LAB_HIBERNATIONS:=4}"
   : "${LAB_LITESTREAM_GOMEMLIMIT:=runtime-default}"
   : "${LAB_ESBUILD_VERSION:=0.28.1}"
   : "${LAB_VULTR_LEASE_HOURS:=6}"
@@ -114,6 +115,10 @@ need_config() {
     LAB_ACTIVATIONS=$((LAB_WORKERS < 128 ? LAB_WORKERS : 128))
   elif [[ ! "$LAB_ACTIVATIONS" =~ ^[1-9][0-9]*$ ]]; then
     echo "LAB_ACTIVATIONS must be a positive integer" >&2
+    exit 2
+  fi
+  if [[ ! "$LAB_HIBERNATIONS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "LAB_HIBERNATIONS must be a positive integer" >&2
     exit 2
   fi
   if [[ ! "$LAB_VULTR_LEASE_HOURS" =~ ^[1-9][0-9]*$ ||
@@ -2145,6 +2150,7 @@ configure() {
         "CELLD_WORKERS=$LAB_WORKERS" \
         "CELLS_WORKERS=$LAB_WORKERS" \
         "CELLD_ACTIVATIONS=$LAB_ACTIVATIONS" \
+        "CELLD_HIBERNATIONS=$LAB_HIBERNATIONS" \
         "RUST_LOG=info" \
         "LITESTREAM_BIN=/usr/local/bin/litestream"
       if [[ "$LAB_LITESTREAM_GOMEMLIMIT" != runtime-default ]]; then
@@ -2635,6 +2641,7 @@ REMOTE
     --arg runtime_image_revision "$runtime_image_revision" \
     --argjson workers "$LAB_WORKERS" \
     --argjson activations "$LAB_ACTIVATIONS" \
+    --argjson hibernations "$LAB_HIBERNATIONS" \
     --arg litestream_gomemlimit "$LAB_LITESTREAM_GOMEMLIMIT" \
     --argjson ttl_ms "$LAB_TTL_MS" \
     --argjson idle_evict_s "$LAB_IDLE_EVICT_S" \
@@ -2662,6 +2669,7 @@ REMOTE
       runtime_policy:{
         workers:$workers,
         activations:$activations,
+        hibernations:$hibernations,
         litestream_gomemlimit:$litestream_gomemlimit,
         ttl_ms:$ttl_ms,
         idle_evict_s:$idle_evict_s,

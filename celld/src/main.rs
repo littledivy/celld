@@ -245,6 +245,7 @@ const DEFAULT_STATELESS_WORKERS: usize = 16;
 // of the stateless Worker pool: operators can add warm-request concurrency
 // without multiplying cold R2/Litestream concurrency without bound.
 const DEFAULT_MAX_CONCURRENT_ACTIVATIONS: usize = 128;
+const DEFAULT_MAX_CONCURRENT_HIBERNATIONS: usize = 4;
 
 /// Shared-queue pool of stateless Worker isolates (scale via `CELLD_WORKERS`).
 ///
@@ -1252,6 +1253,31 @@ where
     stream::iter(items)
         .map(activate)
         .buffer_unordered(ALARM_WAKE_ACTIVATION_CONCURRENCY)
+        .collect()
+        .await
+}
+
+async fn check_hibernation_replicas(
+    cx: &Arc<Ctx>,
+    candidates: Vec<(String, u64)>,
+    concurrency: usize,
+) -> Vec<(String, u64, bool)> {
+    use futures_util::stream::{self, StreamExt};
+
+    stream::iter(candidates)
+        .map(|(scope, epoch)| {
+            let cx = cx.clone();
+            async move {
+                let replicated = replication::epoch_replicated(
+                    &cx.c,
+                    &cx.bucket,
+                    &scope,
+                    epoch,
+                ).await;
+                (scope, epoch, replicated)
+            }
+        })
+        .buffered(concurrency)
         .collect()
         .await
 }
@@ -4146,7 +4172,12 @@ async fn async_main() -> anyhow::Result<()> {
     // thread, release replication. A later request re-activates (fresh epoch).
     let idle_evict_s: u64 = std::env::var("CELLD_IDLE_EVICT_S")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(300);
-    let hibernation_slots = Arc::new(tokio::sync::Semaphore::new(4));
+    let max_concurrent_hibernations: usize = std::env::var("CELLD_HIBERNATIONS")
+        .ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_HIBERNATIONS);
+    let hibernation_slots = Arc::new(tokio::sync::Semaphore::new(
+        max_concurrent_hibernations,
+    ));
     let hibernations_in_flight = Arc::new(AtomicUsize::new(0));
 
     // Capacity sampling is a control loop, not eviction bookkeeping. Keep it
@@ -4360,14 +4391,48 @@ async fn async_main() -> anyhow::Result<()> {
                 .map(|scope| (scope.clone(), js::idle_secs(scope).unwrap_or(0)))
                 .collect();
             scopes.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-            let mut pressure_evictions_remaining = pressure_target
+            let mut pressure_checks_remaining = pressure_target
                 .map(|target| load.resident_cells.saturating_sub(target));
-            for (scope, idle) in scopes {
+            let mut pressure_candidates = std::collections::HashSet::new();
+            let mut replica_candidates = Vec::new();
+            for (scope, idle) in &scopes {
                 let pressure_evict =
-                    pressure_evictions_remaining.is_some_and(|remaining| remaining > 0);
-                if idle < idle_evict_s && !pressure_evict {
+                    pressure_checks_remaining.is_some_and(|remaining| remaining > 0);
+                if *idle < idle_evict_s && !pressure_evict {
                     continue;
                 }
+                if js::has_regular_websocket(scope) { continue; }
+                if (scx.lazy_leases || pressure_evict)
+                    && scx.websocket_counts.lock().unwrap().get(scope)
+                        .is_some_and(|count| *count > 0)
+                {
+                    continue;
+                }
+                let epoch = scx.epochs.lock().unwrap().get(scope).copied().unwrap_or(1);
+                replica_candidates.push((scope.clone(), epoch));
+                if pressure_evict {
+                    pressure_candidates.insert(scope.clone());
+                    if let Some(remaining) = pressure_checks_remaining.as_mut() {
+                        *remaining = remaining.saturating_sub(1);
+                    }
+                }
+            }
+            // Replica verification is remote I/O. Running it inline made the
+            // semaphore below ineffective and serialized an entire pressure
+            // sweep to one R2 LIST at a time.
+            let mut replica_checks: HashMap<String, (u64, bool)> =
+                check_hibernation_replicas(
+                    &scx,
+                    replica_candidates,
+                    max_concurrent_hibernations,
+                ).await.into_iter()
+                    .map(|(scope, epoch, replicated)| (scope, (epoch, replicated)))
+                    .collect();
+            for (scope, idle) in scopes {
+                let Some((checked_epoch, replicated)) = replica_checks.remove(&scope) else {
+                    continue;
+                };
+                let pressure_evict = pressure_candidates.contains(&scope);
                 // Regular WebSockets retain JS listener closures and pin the
                 // actor. Hibernatable sockets normally live in host metadata
                 // and allow isolate eviction.
@@ -4406,7 +4471,10 @@ async fn async_main() -> anyhow::Result<()> {
                 // healthy node this LIST always passes; when replication is
                 // broken (wedged litestream, credentials, mac sync defect)
                 // the cell stays resident instead of becoming unrestorable.
-                if !replication::epoch_replicated(&scx.c, &scx.bucket, &scope, epoch).await {
+                if epoch != checked_epoch {
+                    continue;
+                }
+                if !replicated {
                     if unreplicated_epochs.get(&scope) != Some(&epoch) {
                         warn!(
                             %scope,
@@ -4467,9 +4535,6 @@ async fn async_main() -> anyhow::Result<()> {
                         current_idle,
                     )
                 };
-                if let Some(remaining) = pressure_evictions_remaining.as_mut() {
-                    *remaining = remaining.saturating_sub(1);
-                }
                 hibernations_in_flight.fetch_add(1, Ordering::Relaxed);
                 scx.owner_cache.lock().unwrap().remove(&scope);
                 let _ = cell.tx.send(CellJob::Shutdown);

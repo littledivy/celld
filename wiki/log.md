@@ -7514,3 +7514,32 @@
   failure, self-fence, or any ledger mismatch. Local evidence: 17 focused
   release-chat tests and `deno task check` are green. Run the 20,000-cell short
   pilot before the complete 100,000-cell experiment.
+- 2026-07-31 (The first working-set pilot separated good LRU choices from a
+  serialized turnover bottleneck) Preserved
+  `working-set-pilot-20260731c`, a 20,000-cell run behind a 10,000-resident
+  hard fleet ceiling and 9,000 low-water target. The seed reached all 20,000
+  attempted cells, but 245 exhausted the driver's original 20 retries. The
+  stable, shifted, and uniform phases achieved only 49.9, 86.0, and 71.3
+  requests/second against a declared 200; they recorded 1,106, 429, and 1,076
+  request failures. This is a useful red result, not a connection or scheduler
+  reprise: there were zero activation failures, self-fences, or ordinary idle
+  evictions.
+
+  The journal-derived residency oracle found 14,497 pressure evictions and
+  recent-window retention of 99.13%, 93.65%, and 96.72% at the three quiet
+  boundaries. The replacement choice is therefore substantially better than
+  random and the LRU policy is working. The throughput ceiling was about 20
+  evictions/second across ten nodes. Code inspection found the direct cause:
+  the maintenance loop awaited each R2 replica-safety LIST before advancing,
+  so its four-slot hibernation semaphore never made those checks concurrent.
+
+  Candidate runtime code now preflights replica checks at bounded
+  `CELLD_HIBERNATIONS` concurrency while retaining epoch validation, activity
+  exclusion, alarm safety, and the existing post-hibernation bound. The private
+  capacity regression delays replica LIST and requires exactly four concurrent
+  checks, then proves all released cells restore on a spare at the next fencing
+  epoch. The complete capacity suite, 57 public Rust tests, strict Clippy,
+  `deno task check`, and 17 focused lab tests pass. The remote driver also now
+  ships `deno.lock`, keeps its source mount immutable, and retries expected
+  capacity admission for ten minutes. Build an immutable candidate and repeat
+  the same pilot before raising hibernation concurrency or corpus size.

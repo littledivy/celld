@@ -689,6 +689,7 @@ idle eviction:
 # Set these in .state/config.env before reconfiguring.
 LAB_WORKERS=128
 LAB_ACTIVATIONS=96
+LAB_HIBERNATIONS=4
 LAB_IDLE_EVICT_S=86400
 LAB_MAX_RESIDENT_CELLS=1000
 LAB_RESIDENT_LOW_WATER=900
@@ -726,7 +727,9 @@ WORKING_SET_NAMESPACE="lru-$stamp" \
 Each traffic phase defaults to five minutes at 200 exact reads/second followed by 30 seconds with no
 traffic so pressure shedding can settle. Every read verifies the cell's sequence, checksum, retained
 heap, and durable message. The final deterministic 10,000-cell sample checks the complete corpus
-rather than only the hot cohorts.
+rather than only the hot cohorts. Seeding retries one cell for up to ten minutes by default because
+a correctly enforced resident ceiling temporarily rejects cold admission while the node sheds to its
+low watermark; `WORKING_SET_SEED_RETRY_SECONDS` changes that budget.
 
 The wrapper reconstructs residency from committed activation and hibernation events using each
 room's deterministic Durable Object ID. A green run requires zero request or durability failures,

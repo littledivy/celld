@@ -31,6 +31,7 @@ export interface WorkingSetOptions {
   residentTarget: number;
   hotCells: number;
   seedConcurrency: number;
+  seedRetryMs: number;
   requestConcurrency: number;
   requestRate: number;
   phaseDurationMs: number;
@@ -70,6 +71,7 @@ export function parseOptions(args: string[]): WorkingSetOptions {
     residentTarget: 10_000,
     hotCells: 8_000,
     seedConcurrency: 96,
+    seedRetryMs: 600_000,
     requestConcurrency: 256,
     requestRate: 200,
     phaseDurationMs: 300_000,
@@ -110,6 +112,9 @@ export function parseOptions(args: string[]): WorkingSetOptions {
         break;
       case "--seed-concurrency":
         options.seedConcurrency = positiveInteger(value(), flag);
+        break;
+      case "--seed-retry-seconds":
+        options.seedRetryMs = positiveNumber(value(), flag) * 1_000;
         break;
       case "--request-concurrency":
         options.requestConcurrency = positiveInteger(value(), flag);
@@ -276,8 +281,8 @@ async function run(options: WorkingSetOptions) {
     let completed = 0;
     await mapLimit(range(options.cells), options.seedConcurrency, async (cell) => {
       try {
-        await retry(
-          20,
+        await retryFor(
+          options.seedRetryMs,
           async (attempt) =>
             await seedCell(
               WebSocketClient,
@@ -615,18 +620,19 @@ function gcd(a: number, b: number): number {
   return a;
 }
 
-async function retry(attempts: number, operation: (attempt: number) => Promise<void>) {
+async function retryFor(durationMs: number, operation: (attempt: number) => Promise<void>) {
   let last: unknown;
-  for (let attempt = 0; attempt < attempts; attempt++) {
+  const deadline = performance.now() + durationMs;
+  for (let attempt = 0;; attempt++) {
     try {
       await operation(attempt);
       return;
     } catch (error) {
       last = error;
+      if (performance.now() >= deadline) throw last;
       await delay(Math.min(2_000, 100 + attempt * 100));
     }
   }
-  throw last;
 }
 
 async function mapLimit<T>(

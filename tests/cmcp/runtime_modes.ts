@@ -1311,6 +1311,7 @@ function managedBucket(
       milliseconds: number;
     };
     cellOwnershipDelayMs?: number;
+    replicaListDelayMs?: number;
   } = {},
 ): {
   server: Deno.HttpServer;
@@ -1320,6 +1321,7 @@ function managedBucket(
   keys(): string[];
   accessKeys(): string[];
   maxConcurrentCellOwnershipRequests(): number;
+  maxConcurrentReplicaLists(): number;
   setNodeLeaseWritesAvailable(available: boolean): void;
 } {
   const encoder = new TextEncoder();
@@ -1329,6 +1331,8 @@ function managedBucket(
   let nodeLeaseWritesAvailable = true;
   let concurrentCellOwnershipRequests = 0;
   let maxConcurrentCellOwnershipRequests = 0;
+  let concurrentReplicaLists = 0;
+  let maxConcurrentReplicaLists = 0;
   async function withCellOwnershipTracking<T>(
     key: string,
     operation: () => T | Promise<T>,
@@ -1413,6 +1417,17 @@ function managedBucket(
       url.searchParams.get("list-type") === "2"
     ) {
       const prefix = url.searchParams.get("prefix") ?? "";
+      const replicaList = prefix.includes("/ltx/e");
+      if (replicaList) {
+        concurrentReplicaLists++;
+        maxConcurrentReplicaLists = Math.max(
+          maxConcurrentReplicaLists,
+          concurrentReplicaLists,
+        );
+        if (options.replicaListDelayMs) {
+          await new Promise((resolve) => setTimeout(resolve, options.replicaListDelayMs));
+        }
+      }
       if (
         options.listDelay &&
         prefix.includes(options.listDelay.prefixIncludes)
@@ -1439,7 +1454,7 @@ function managedBucket(
       const maxKeys = Number(url.searchParams.get("max-keys") ?? 1_000);
       const entries = contents.slice(0, maxKeys);
       const keyCount = entries.length + commonPrefixes.length;
-      return new Response(
+      const response = new Response(
         `<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <Name>managed-test</Name><Prefix>${prefix}</Prefix><KeyCount>${keyCount}</KeyCount>
@@ -1459,6 +1474,8 @@ function managedBucket(
 </ListBucketResult>`,
         { headers: { "Content-Type": "application/xml" } },
       );
+      if (replicaList) concurrentReplicaLists--;
+      return response;
     }
     const prefix = "/managed-test/";
     if (!url.pathname.startsWith(prefix)) {
@@ -1534,6 +1551,9 @@ function managedBucket(
     },
     maxConcurrentCellOwnershipRequests(): number {
       return maxConcurrentCellOwnershipRequests;
+    },
+    maxConcurrentReplicaLists(): number {
+      return maxConcurrentReplicaLists;
     },
     setNodeLeaseWritesAvailable(available: boolean): void {
       nodeLeaseWritesAvailable = available;
@@ -5409,6 +5429,7 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
         class_name: "TestObject",
       }],
     },
+    replicaListDelayMs: 250,
   });
   const loadedRuntime = await Deno.makeTempDir({ prefix: "cells-pressure-loaded-" });
   const spareRuntime = await Deno.makeTempDir({ prefix: "cells-pressure-spare-" });
@@ -5451,8 +5472,9 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
         CELLD_NODE: node,
         ...(pressure
           ? {
-            CELLD_MAX_RESIDENT_CELLS: "4",
-            CELLD_RESIDENT_LOW_WATER: "2",
+            CELLD_MAX_RESIDENT_CELLS: "8",
+            CELLD_RESIDENT_LOW_WATER: "4",
+            CELLD_HIBERNATIONS: "4",
           }
           : {}),
       },
@@ -5492,7 +5514,7 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
         }
       }
     };
-    for (let index = 0; index < 4; index++) {
+    for (let index = 0; index < 8; index++) {
       await writeRoom(index);
     }
 
@@ -5503,16 +5525,25 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
         .filter((key) => key.startsWith("cells/") && key.endsWith("/own.json"))
         .map((key) => JSON.parse(bucket.readText(key) ?? "{}"))
         .filter((record) => record.node === "").length;
-      if (released >= 2) break;
+      if (released >= 4) break;
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
     assert.equal(
       released,
-      2,
-      "the loaded node must release its LRU cells down to the low watermark",
+      4,
+      `the loaded node must release its LRU cells down to the low watermark ` +
+        `(replica concurrency ${bucket.maxConcurrentReplicaLists()}, ` +
+        `replica keys ${bucket.keys().filter((key) => key.includes("/ltx/")).length}, ` +
+        `keys ${bucket.keys().join(",")})`,
     );
 
-    for (let index = 0; index < 4; index++) {
+    assert.equal(
+      bucket.maxConcurrentReplicaLists(),
+      4,
+      "replica safety checks must use the configured hibernation concurrency",
+    );
+
+    for (let index = 0; index < 8; index++) {
       const response = await fetch(
         `http://127.0.0.1:${portSpare}/?name=room-${index}`,
       );
@@ -5528,11 +5559,11 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
       .map((key) => JSON.parse(bucket.readText(key) ?? "{}"));
     assert.equal(
       ownership.filter((record) => record.node === "pressure-loaded").length,
-      2,
+      4,
     );
     assert.equal(
       ownership.filter((record) => record.node === "pressure-spare").length,
-      2,
+      4,
       "the spare must acquire a meaningful share without ownership edits",
     );
     assert.equal(
@@ -5573,8 +5604,8 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
       if (
         diagnosed.success &&
         /ok fleet 2 node lease\(s\) enumerated/.test(diagnosticOutput) &&
-        /shed_cells=2/.test(diagnosticOutput) &&
-        diagnosticOutput.match(/resident_cells=2/g)?.length === 2
+        /shed_cells=4/.test(diagnosticOutput) &&
+        diagnosticOutput.match(/resident_cells=4/g)?.length === 2
       ) {
         break;
       }
@@ -5585,7 +5616,7 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
     }
     assert.match(diagnosticOutput, /ok peer pressure-loaded /);
     assert.match(diagnosticOutput, /ok peer pressure-spare /);
-    assert.match(diagnosticOutput, /resident_cells=2/);
+    assert.match(diagnosticOutput, /resident_cells=4/);
 
     const publicAdvertise = await new Deno.Command(binary, {
       args: [
