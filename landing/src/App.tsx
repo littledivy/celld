@@ -24,6 +24,23 @@ function Section(
   );
 }
 
+function GithubMark() {
+  return (
+    <svg
+      className="btn-mark"
+      viewBox="0 0 16 16"
+      width="16"
+      height="16"
+      aria-hidden="true"
+    >
+      <path
+        fill="currentColor"
+        d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0016 8c0-4.42-3.58-8-8-8z"
+      />
+    </svg>
+  );
+}
+
 function Copy() {
   return (
     <button className="copy mono" type="button" data-done="0">
@@ -44,6 +61,14 @@ function QuickStart() {
         </code>
         <Copy />
       </div>
+      <div className="install-or mono">or pull the container</div>
+      <div className="install">
+        <code>
+          <span className="p">$</span> docker pull{" "}
+          <span className="a">ghcr.io/denoland/celld</span>
+        </code>
+        <Copy />
+      </div>
     </div>
   );
 }
@@ -53,9 +78,9 @@ const burst = (n: number, outer: number, inner: number) =>
   Array.from({ length: n * 2 }, (_, i) => {
     const angle = i / (n * 2) * Math.PI * 2 - Math.PI / 2;
     const radius = i % 2 ? inner : outer;
-    return `${
-      (50 + radius * Math.cos(angle)).toFixed(1)
-    },${(50 + radius * Math.sin(angle)).toFixed(1)}`;
+    return `${(50 + radius * Math.cos(angle)).toFixed(1)},${
+      (50 + radius * Math.sin(angle)).toFixed(1)
+    }`;
   }).join(" ");
 
 function Sticker() {
@@ -329,25 +354,33 @@ function SchPortrait() {
       <text className="sch-lbl" x="24" y="58">
         YOUR INFRASTRUCTURE
       </text>
-      {/* Traffic lands directly on the fleet; state flows to the bucket below. */}
+      {
+        /* Traffic lands directly on the fleet; state flows to the bucket
+          below. Both wires sit in the right half so neither crosses the
+          left-aligned boundary label. */
+      }
       <line
         className="sch-wire hot"
-        x1="102"
-        y1="4"
-        x2="102"
+        x1="230"
+        y1="26"
+        x2="230"
         y2="84"
         markerEnd="url(#ahg-p)"
       />
       <line
         className="sch-wire hot"
-        x1="318"
+        x1="340"
         y1="86"
-        x2="318"
-        y2="6"
+        x2="340"
+        y2="32"
         markerEnd="url(#ahg-p)"
       />
-      <text className="sch-wlbl" x="116" y="20">requests</text>
-      <text className="sch-wlbl" x="250" y="20">responses</text>
+      <text className="sch-wlbl" x="230" y="14" textAnchor="middle">
+        requests
+      </text>
+      <text className="sch-wlbl" x="340" y="14" textAnchor="middle">
+        responses
+      </text>
       {/* A short stack reads as a fleet without introducing another flow. */}
       <SchNodes
         v="p"
@@ -544,7 +577,11 @@ const sampleLine = (f: (n: number) => number): [number, number][] => {
 // 1,000-cell boundaries into a misleading smooth diagonal.
 const sampleNodeSteps = (f: (n: number) => number): [number, number][] => {
   const pts = sampleLine(f);
-  for (let boundary = cellsPerBox; boundary < 100_000; boundary += cellsPerBox) {
+  for (
+    let boundary = cellsPerBox;
+    boundary < 100_000;
+    boundary += cellsPerBox
+  ) {
     pts.push([boundary, f(boundary)]);
     const after = boundary * (1 + 1e-6);
     pts.push([after, f(after)]);
@@ -571,9 +608,7 @@ for (let n = 0.1; n <= 1e5; n *= 1.02) {
 // the same terms boxCost() sums, itemized — rows add up to the plotted total
 const cellsInvFor = (n: number) => {
   const nodes = nodeCount(n);
-  const boxLabel = `${
-    commas(nodes)
-  } × ${SPEC.boxRamGB} GB node`;
+  const boxLabel = `${commas(nodes)} × ${SPEC.boxRamGB} GB node`;
   return ([
     [boxLabel, nodes * SPEC.boxUSD],
     ["S3 state storage", n * SPEC.cellStateMB / 1024 * SPEC.s3StorageGBmo],
@@ -737,9 +772,7 @@ function CostChart() {
               data-inv={cellsInvFor(n)}
             >
               <title>
-                {`${commas(n)} resident Cells — ${
-                  money(CEm(n))
-                }/mo`}
+                {`${commas(n)} resident Cells — ${money(CEm(n))}/mo`}
               </title>
             </circle>
           ))}
@@ -826,8 +859,9 @@ function CostChart() {
         </li>
         <li>
           Cells: whole {money(SPEC.boxUSD)} / {SPEC.boxRamGB}{" "}
-          GB nodes (DigitalOcean us-east list), capped at{" "}
-          {commas(cellsPerBox)} resident cells each; capacity is added in steps.
+          GB nodes (DigitalOcean us-east list), capped at {commas(cellsPerBox)}
+          {" "}
+          resident cells each; capacity is added in steps.
         </li>
         <li>
           Base cost before workload: application traffic and writes add compute
@@ -912,6 +946,52 @@ const receipts = [
   },
 ];
 
+// Brand marks for the load-bearing stack. Rust/V8/SQLite are the official
+// single-path marks (simple-icons, CC0); Litestream ships only a wordmark,
+// so its square glyph is a matching in-house stream mark. All render in
+// currentColor so the row reads as one set.
+const LOGO_PATHS: Record<string, string> = {
+  Rust:
+    "M23.8346 11.7033l-1.0073-.6236a13.7268 13.7268 0 00-.0283-.2936l.8656-.8069a.3483.3483 0 00-.1154-.578l-1.1066-.414a8.4958 8.4958 0 00-.087-.2856l.6904-.9587a.3462.3462 0 00-.2257-.5446l-1.1663-.1894a9.3574 9.3574 0 00-.1407-.2622l.49-1.0761a.3437.3437 0 00-.0274-.3361.3486.3486 0 00-.3006-.154l-1.1845.0416a6.7444 6.7444 0 00-.1873-.2268l.2723-1.153a.3472.3472 0 00-.417-.4172l-1.1532.2724a14.0183 14.0183 0 00-.2278-.1873l.0415-1.1845a.3442.3442 0 00-.49-.328l-1.076.491c-.0872-.0476-.1742-.0952-.2623-.1407l-.1903-1.1673A.3483.3483 0 0016.256.955l-.9597.6905a8.4867 8.4867 0 00-.2855-.086l-.414-1.1066a.3483.3483 0 00-.5781-.1154l-.8069.8666a9.2936 9.2936 0 00-.2936-.0284L12.2946.1683a.3462.3462 0 00-.5892 0l-.6236 1.0073a13.7383 13.7383 0 00-.2936.0284L9.9803.3374a.3462.3462 0 00-.578.1154l-.4141 1.1065c-.0962.0274-.1903.0567-.2855.086L7.744.955a.3483.3483 0 00-.5447.2258L7.009 2.348a9.3574 9.3574 0 00-.2622.1407l-1.0762-.491a.3462.3462 0 00-.49.328l.0416 1.1845a7.9826 7.9826 0 00-.2278.1873L3.8413 3.425a.3472.3472 0 00-.4171.4171l.2713 1.1531c-.0628.075-.1255.1509-.1863.2268l-1.1845-.0415a.3462.3462 0 00-.328.49l.491 1.0761a9.167 9.167 0 00-.1407.2622l-1.1662.1894a.3483.3483 0 00-.2258.5446l.6904.9587a13.303 13.303 0 00-.087.2855l-1.1065.414a.3483.3483 0 00-.1155.5781l.8656.807a9.2936 9.2936 0 00-.0283.2935l-1.0073.6236a.3442.3442 0 000 .5892l1.0073.6236c.008.0982.0182.1964.0283.2936l-.8656.8079a.3462.3462 0 00.1155.578l1.1065.4141c.0273.0962.0567.1914.087.2855l-.6904.9587a.3452.3452 0 00.2268.5447l1.1662.1893c.0456.088.0922.1751.1408.2622l-.491 1.0762a.3462.3462 0 00.328.49l1.1834-.0415c.0618.0769.1235.1528.1873.2277l-.2713 1.1541a.3462.3462 0 00.4171.4161l1.153-.2713c.075.0638.151.1255.2279.1863l-.0415 1.1845a.3442.3442 0 00.49.327l1.0761-.49c.087.0486.1741.0951.2622.1407l.1903 1.1662a.3483.3483 0 00.5447.2268l.9587-.6904a9.299 9.299 0 00.2855.087l.414 1.1066a.3452.3452 0 00.5781.1154l.8079-.8656c.0972.0111.1954.0203.2936.0294l.6236 1.0073a.3472.3472 0 00.5892 0l.6236-1.0073c.0982-.0091.1964-.0183.2936-.0294l.8069.8656a.3483.3483 0 00.578-.1154l.4141-1.1066a8.4626 8.4626 0 00.2855-.087l.9587.6904a.3452.3452 0 00.5447-.2268l.1903-1.1662c.088-.0456.1751-.0931.2622-.1407l1.0762.49a.3472.3472 0 00.49-.327l-.0415-1.1845a6.7267 6.7267 0 00.2267-.1863l1.1531.2713a.3472.3472 0 00.4171-.416l-.2713-1.1542c.0628-.0749.1255-.1508.1863-.2278l1.1845.0415a.3442.3442 0 00.328-.49l-.49-1.076c.0475-.0872.0951-.1742.1407-.2623l1.1662-.1893a.3483.3483 0 00.2258-.5447l-.6904-.9587.087-.2855 1.1066-.414a.3462.3462 0 00.1154-.5781l-.8656-.8079c.0101-.0972.0202-.1954.0283-.2936l1.0073-.6236a.3442.3442 0 000-.5892zm-6.7413 8.3551a.7138.7138 0 01.2986-1.396.714.714 0 11-.2997 1.396zm-.3422-2.3142a.649.649 0 00-.7715.5l-.3573 1.6685c-1.1035.501-2.3285.7795-3.6193.7795a8.7368 8.7368 0 01-3.6951-.814l-.3574-1.6684a.648.648 0 00-.7714-.499l-1.473.3158a8.7216 8.7216 0 01-.7613-.898h7.1676c.081 0 .1356-.0141.1356-.088v-2.536c0-.074-.0536-.0881-.1356-.0881h-2.0966v-1.6077h2.2677c.2065 0 1.1065.0587 1.394 1.2088.0901.3533.2875 1.5044.4232 1.8729.1346.413.6833 1.2381 1.2685 1.2381h3.5716a.7492.7492 0 00.1296-.0131 8.7874 8.7874 0 01-.8119.9526zM6.8369 20.024a.714.714 0 11-.2997-1.396.714.714 0 01.2997 1.396zM4.1177 8.9972a.7137.7137 0 11-1.304.5791.7137.7137 0 011.304-.579zm-.8352 1.9813l1.5347-.6824a.65.65 0 00.33-.8585l-.3158-.7147h1.2432v5.6025H3.5669a8.7753 8.7753 0 01-.2834-3.348zm6.7343-.5437V8.7836h2.9601c.153 0 1.0792.1772 1.0792.8697 0 .575-.7107.7815-1.2948.7815zm10.7574 1.4862c0 .2187-.008.4363-.0243.651h-.9c-.09 0-.1265.0586-.1265.1477v.413c0 .973-.5487 1.1846-1.0296 1.2382-.4576.0517-.9648-.1913-1.0275-.4717-.2704-1.5186-.7198-1.8436-1.4305-2.4034.8817-.5599 1.799-1.386 1.799-2.4915 0-1.1936-.819-1.9458-1.3769-2.3153-.7825-.5163-1.6491-.6195-1.883-.6195H5.4682a8.7651 8.7651 0 014.907-2.7699l1.0974 1.151a.648.648 0 00.9182.0213l1.227-1.1743a8.7753 8.7753 0 016.0044 4.2762l-.8403 1.8982a.652.652 0 00.33.8585l1.6178.7188c.0283.2875.0425.577.0425.8717zm-9.3006-9.5993a.7128.7128 0 11.984 1.0316.7137.7137 0 01-.984-1.0316zm8.3389 6.71a.7107.7107 0 01.9395-.3625.7137.7137 0 11-.9405.3635z",
+  V8:
+    "M6.832 6c0-.161.008-.322.023-.479.019-.207.07-.401.112-.599l-.694-1.377H0l2.182 3.818h1.527l2.097 3.98a6.534 6.534 0 0 1 1.727-2.745A5.123 5.123 0 0 1 6.832 6zM10.365 19.663L12 22.637l1.637-2.975c-.535.138-1.079.234-1.637.234s-1.101-.096-1.635-.233zM17.728 3.545l-.717 1.258c.056.238.112.476.134.726a5.148 5.148 0 0 1-.677 3.07 6.565 6.565 0 0 1 1.727 2.746l2.097-3.981h1.527L24 3.545h-6.272zM17.846 12.007a6 6 0 0 0-2.073-3.31A4.64 4.64 0 0 0 12 1.363 4.635 4.635 0 0 0 7.363 6a4.62 4.62 0 0 0 .865 2.697A5.988 5.988 0 0 0 6 13.363a6.01 6.01 0 0 0 3.814 5.592 6.02 6.02 0 0 0 4.375-.003 6.006 6.006 0 0 0 3.657-6.945zM12 4.227c1.129 0 2.046.917 2.046 2.045a2.046 2.046 0 0 1-4.092 0c0-1.128.918-2.045 2.046-2.045zm0 11.456a2.32 2.32 0 0 1 0-4.637c1.282 0 2.318 1.037 2.318 2.318S13.282 15.683 12 15.683z",
+  SQLite:
+    "M21.678.521c-1.032-.92-2.28-.55-3.513.544a8.71 8.71 0 0 0-.547.535c-2.109 2.237-4.066 6.38-4.674 9.544.237.48.422 1.093.544 1.561a13.044 13.044 0 0 1 .164.703s-.019-.071-.096-.296l-.05-.146a1.689 1.689 0 0 0-.033-.08c-.138-.32-.518-.995-.686-1.289-.143.423-.27.818-.376 1.176.484.884.778 2.4.778 2.4s-.025-.099-.147-.442c-.107-.303-.644-1.244-.772-1.464-.217.804-.304 1.346-.226 1.478.152.256.296.698.422 1.186.286 1.1.485 2.44.485 2.44l.017.224a22.41 22.41 0 0 0 .056 2.748c.095 1.146.273 2.13.5 2.657l.155-.084c-.334-1.038-.47-2.399-.41-3.967.09-2.398.642-5.29 1.661-8.304 1.723-4.55 4.113-8.201 6.3-9.945-1.993 1.8-4.692 7.63-5.5 9.788-.904 2.416-1.545 4.684-1.931 6.857.666-2.037 2.821-2.912 2.821-2.912s1.057-1.304 2.292-3.166c-.74.169-1.955.458-2.362.629-.6.251-.762.337-.762.337s1.945-1.184 3.613-1.72C21.695 7.9 24.195 2.767 21.678.521m-18.573.543A1.842 1.842 0 0 0 1.27 2.9v16.608a1.84 1.84 0 0 0 1.835 1.834h9.418a22.953 22.953 0 0 1-.052-2.707c-.006-.062-.011-.141-.016-.2a27.01 27.01 0 0 0-.473-2.378c-.121-.47-.275-.898-.369-1.057-.116-.197-.098-.31-.097-.432 0-.12.015-.245.037-.386a9.98 9.98 0 0 1 .234-1.045l.217-.028c-.017-.035-.014-.065-.031-.097l-.041-.381a32.8 32.8 0 0 1 .382-1.194l.2-.019c-.008-.016-.01-.038-.018-.053l-.043-.316c.63-3.28 2.587-7.443 4.8-9.791.066-.069.133-.128.198-.194Z",
+};
+
+function StackLogo({ n }: { n: string }) {
+  if (n === "Litestream") {
+    // In-house stream mark: three replicating flows into the bucket line.
+    return (
+      <svg className="stack-logo" viewBox="0 0 24 24" aria-hidden="true">
+        <g
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.7"
+          strokeLinecap="round"
+        >
+          <path d="M3 6.5c3-2 5 2 8 0s5-2 8 0" />
+          <path d="M3 11c3-2 5 2 8 0s5-2 8 0" />
+          <path d="M3 15.5c3-2 5 2 8 0s5-2 8 0" />
+        </g>
+        <rect
+          x="4"
+          y="19"
+          width="16"
+          height="2.2"
+          rx="1.1"
+          fill="currentColor"
+        />
+      </svg>
+    );
+  }
+  return (
+    <svg className="stack-logo" viewBox="0 0 24 24" aria-hidden="true">
+      <path fill="currentColor" d={LOGO_PATHS[n]} />
+    </svg>
+  );
+}
+
 // The stack is the lock-in argument: every load-bearing piece is something that
 // already outlived us and that someone else maintains.
 const stack = [
@@ -978,10 +1058,16 @@ const tiers: {
   {
     badge: "Open source",
     name: "Engine",
-    price: <>$0<small> / forever</small></>,
+    price: (
+      <>
+        $0<small>/ forever</small>
+      </>
+    ),
     label: "The complete runtime, self-hosted on your machines.",
     items: [
-      <>The <span className="mono">celld</span> engine, MIT licensed</>,
+      <>
+        The <span className="mono">celld</span> engine, MIT licensed
+      </>,
       <>Unlimited nodes and cells</>,
       <>Serving, ownership, hibernation, alarms, and WebSockets</>,
       <>SQLite + LTX state in your own S3-compatible bucket</>,
@@ -1081,8 +1167,10 @@ export default function App() {
                 {points.map((p, i) => <li key={i}>{p}</li>)}
               </ul>
               <div className="hero-links">
-                <a className="hero-docs" href={DOCS}>Read the docs →</a>
-                <a className="hero-docs" href={GITHUB}>GitHub →</a>
+                <a className="btn primary" href={DOCS}>Read the docs →</a>
+                <a className="btn" href={GITHUB}>
+                  <GithubMark /> GitHub
+                </a>
               </div>
             </div>
             <div className="hero-actions">
@@ -1199,6 +1287,7 @@ export default function App() {
         <div className="stack mb24">
           {stack.map((s) => (
             <div className="stack-item" key={s.n}>
+              <StackLogo n={s.n} />
               <span className="stack-n mono">{s.n}</span>
               <span className="stack-p">{s.p}</span>
             </div>

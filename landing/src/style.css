@@ -125,19 +125,8 @@ a {
 .hero-links {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 20px;
-  margin-top: 18px;
-}
-.hero-docs {
-  color: var(--ink-soft);
-  font-size: 14px;
-  font-weight: 650;
-  text-decoration: none;
-  border-bottom: 1px solid var(--line);
-}
-.hero-docs:hover {
-  color: var(--ink);
-  border-color: var(--ink);
+  gap: 12px;
+  margin-top: 26px;
 }
 .hero-actions {
   flex: 0 0 auto;
@@ -163,6 +152,15 @@ a {
 }
 .quickstart .install {
   box-shadow: none;
+  width: 100%;
+}
+.install-or {
+  color: var(--ink-faint);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  margin: 10px 0;
 }
 
 .hero-grid {
@@ -341,7 +339,7 @@ a {
 .btn.primary {
   background: var(--acc);
   border-color: var(--acc);
-  color: #04140b;
+  color: #fff;
 }
 .btn.primary:hover {
   filter: brightness(1.08);
@@ -349,6 +347,9 @@ a {
 .btn .mono {
   font-size: 13px;
   letter-spacing: .02em;
+}
+.btn-mark {
+  flex: 0 0 auto;
 }
 
 /* ---- sections ---------------------------------------------------- */
@@ -764,6 +765,13 @@ section {
   padding: 14px 16px;
   box-shadow: var(--shadow);
 }
+.stack-logo {
+  display: block;
+  width: 22px;
+  height: 22px;
+  color: var(--acc);
+  margin-bottom: 10px;
+}
 .stack-n {
   display: block;
   font-size: 17px;
@@ -1175,13 +1183,14 @@ footer a:hover {
   }
 }
 
-/* mobile: commands wrap rather than hide; the schematic swaps to its portrait
-   variant, fonts bumped in viewBox units to offset the ~0.77 scale-down */
+/* mobile: install commands stay on one line and scroll rather than wrap;
+   the schematic swaps to its portrait variant, fonts bumped in viewBox
+   units to offset the ~0.77 scale-down */
 @media (max-width:640px) {
   .install code {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    font-size: 13px;
+    white-space: pre;
+    overflow-x: auto;
+    font-size: 12.5px;
   }
   .sch .sch-l {
     display: none;
