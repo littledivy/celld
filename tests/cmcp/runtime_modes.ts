@@ -5899,6 +5899,25 @@ async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
     return count;
   };
 
+  const hibernationCacheCount = async (): Promise<number> => {
+    let count = 0;
+    const visit = async (directory: string): Promise<void> => {
+      for await (const entry of Deno.readDir(directory)) {
+        const path = `${directory}/${entry.name}`;
+        if (entry.isDirectory) await visit(path);
+        else if (entry.name === "db.hibernated") count++;
+      }
+    };
+    await visit(runtime);
+    return count;
+  };
+  const replicaReadCount = (): number =>
+    bucket.requests.filter((request) => {
+      if (request.method !== "GET") return false;
+      const prefix = new URLSearchParams(request.search ?? "").get("prefix") ?? "";
+      return request.pathname.includes("/ltx/") || prefix.includes("/ltx/");
+    }).length;
+
   try {
     for (let index = 0; index < 12; index++) {
       const value = `sticky-value-${index}`;
@@ -5909,8 +5928,11 @@ async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
             `http://127.0.0.1:${port}/?name=room-${index}`,
             { method: "POST", body: value, signal: AbortSignal.timeout(2_000) },
           );
-          assert.equal(response.status, 200);
-          assert.equal(await response.text(), value);
+          const body = await response.text();
+          if (response.status !== 200) {
+            throw new Error(`seed room-${index} returned ${response.status}: ${body}`);
+          }
+          assert.equal(body, value);
           break;
         } catch (error) {
           if (Date.now() >= deadline) throw error;
@@ -5927,6 +5949,11 @@ async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
       await databaseCount(),
       4,
       "sticky pressure must evict residency down to the low watermark",
+    );
+    assert.equal(
+      await hibernationCacheCount(),
+      8,
+      "sticky pressure must retain evicted state in the node-local disk cache",
     );
     assert.equal(
       bucket.maxConcurrentReplicaLists(),
@@ -5946,9 +5973,41 @@ async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
       "residency eviction must not become distributed ownership churn",
     );
 
-    // Four residents plus eight sticky cache misses exceed the four-cell
-    // high/low gap. The second activation batch must wait for pressure
-    // shedding instead of leaking a transient capacity state as HTTP 500.
+    // Wake one known cache miss while the node has capacity. Probe rooms
+    // until the cache count falls: resident hits leave it unchanged, while a
+    // sticky disk-cache hit atomically moves one snapshot back into the
+    // watched tree. That wake must not consult the replica prefix at all.
+    let cacheCount = await hibernationCacheCount();
+    let wokeFromLocalCache = false;
+    for (let index = 0; index < 12 && !wokeFromLocalCache; index++) {
+      const replicaRequestsBefore = replicaReadCount();
+      const response = await fetch(
+        `http://127.0.0.1:${port}/?name=room-${index}`,
+        { signal: AbortSignal.timeout(5_000) },
+      );
+      assert.equal(response.status, 200);
+      assert.equal(await response.text(), `sticky-value-${index}`);
+      const nextCacheCount = await hibernationCacheCount();
+      if (nextCacheCount < cacheCount) {
+        const replicaRequestsAfter = replicaReadCount();
+        assert.equal(
+          replicaRequestsAfter,
+          replicaRequestsBefore,
+          "same-node sticky cache wake must not touch the replica store",
+        );
+        wokeFromLocalCache = true;
+      }
+      cacheCount = nextCacheCount;
+    }
+    assert.equal(
+      wokeFromLocalCache,
+      true,
+      "fixture must exercise a sticky disk-cache wake",
+    );
+
+    // Five residents plus the remaining sticky cache misses exceed the
+    // four-cell high/low gap. The second activation batch must wait for
+    // pressure shedding instead of leaking transient capacity as HTTP 500.
     await Promise.all(
       Array.from({ length: 12 }, async (_, index) => {
         const response = await fetch(

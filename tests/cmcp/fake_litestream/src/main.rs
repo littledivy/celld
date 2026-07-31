@@ -29,6 +29,17 @@ fn run() -> Result<(), String> {
 }
 
 fn replicate(config_path: &Path) -> Result<(), String> {
+    let curl = Command::new("curl")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|error| format!("curl is required by the fake replicator: {error}"))?;
+    if !curl.success() {
+        return Err(format!(
+            "curl is required by the fake replicator but exited with {curl}"
+        ));
+    }
     let config = fs::read_to_string(config_path).map_err(|error| error.to_string())?;
     if let Some(path) = std::env::var_os("CELLD_FAKE_LITESTREAM_CONFIG_FILE") {
         fs::write(path, &config).map_err(|error| error.to_string())?;

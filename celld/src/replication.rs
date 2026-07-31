@@ -422,13 +422,22 @@ dbs:
         } = options;
         let dst = self.db_path(cell, epoch);
         let tmp = dst.with_extension("restoring");
+        let hibernated = dst.with_extension("hibernated");
+        let local_hibernated = (!fresh && hibernated.symlink_metadata()
+            .map(|metadata| metadata.file_type().is_file())
+            .unwrap_or(false))
+            .then_some(hibernated);
         let discovery_started = Instant::now();
-        let remote = if fresh {
+        let remote = if fresh || local_hibernated.is_some() {
             None
         } else {
             highest_nonempty_epoch(client, bucket, cell).await?
         };
-        let local = self.local_recovery(cell, epoch);
+        let local = if local_hibernated.is_some() {
+            None
+        } else {
+            self.local_recovery(cell, epoch)
+        };
         let replica_discovery_us = discovery_started.elapsed().as_micros() as u64;
         let litestream = litestream.to_owned();
         let bucket = bucket.to_owned();
@@ -439,6 +448,17 @@ dbs:
         let restore_started = Instant::now();
         let path = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
             std::fs::create_dir_all(dst.parent().unwrap())?;
+            if let Some(hibernated) = local_hibernated {
+                std::fs::rename(&hibernated, &dst)?;
+                crate::advisory_activity().record_restore();
+                info!(
+                    cell,
+                    epoch,
+                    source = %hibernated.display(),
+                    "restored local hibernation snapshot + activated"
+                );
+                return Ok(dst);
+            }
             if let Some(local) = local
                 .as_ref()
                 .filter(|local| remote.is_none_or(|remote| local.epoch >= remote))
@@ -520,13 +540,43 @@ dbs:
     /// classic footgun that loses the last writes. Cells hibernate only after
     /// idle_evict seconds, so the periodic sync (1s) has long since captured
     /// them; the wait below is belt-and-suspenders for a fresh write.
-    pub async fn hibernate(&self, cell: &str, epoch: u64) {
+    pub async fn hibernate(&self, cell: &str, epoch: u64, preserve_local: bool) {
         let db = self.db_path(cell, epoch);
         tokio::time::sleep(Duration::from_millis(1500)).await; // > sync-interval
+        let mut local_cache = false;
+        if preserve_local {
+            // Sticky pressure eviction is a local residency-cache operation.
+            // Preserve committed WAL state in a standalone SQLite snapshot
+            // whose extension does not match Litestream's watched *.sqlite
+            // pattern. A same-process wake can atomically move it back into
+            // the watched tree without consulting R2; node loss still falls
+            // back to the replica authority.
+            let snapshot_db = db.clone();
+            match tokio::task::spawn_blocking(move || {
+                let cache = snapshot_db.with_extension("hibernated");
+                let cache_tmp = snapshot_db.with_extension("hibernating");
+                let _ = std::fs::remove_file(&cache_tmp);
+                let _ = std::fs::remove_file(&cache);
+                sqlite_snapshot(&snapshot_db, &cache_tmp).and_then(|()| {
+                    std::fs::rename(&cache_tmp, &cache)?;
+                    Ok(())
+                }).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&cache_tmp);
+                })
+            }).await {
+                Ok(Ok(())) => local_cache = true,
+                Ok(Err(error)) => {
+                    warn!(%error, cell, epoch, "could not preserve local hibernation snapshot");
+                }
+                Err(error) => {
+                    warn!(%error, cell, epoch, "local hibernation snapshot task failed");
+                }
+            }
+        }
         for suf in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suf}", db.display()));
         }
-        info!(cell, epoch, "hibernated (replication released)");
+        info!(cell, epoch, local_cache, "hibernated (replication released)");
     }
 }
 

@@ -4774,7 +4774,9 @@ async fn async_main() -> anyhow::Result<()> {
                 tokio::spawn(async move {
                     let _slot = cleanup_slot;
                     let _activation_guard = activation_guard;
-                    cleanup_cx.repl.hibernate(&scope, epoch).await;
+                    let preserve_local = pressure_evict
+                        && cleanup_cx.pressure_ownership == PressureOwnership::Sticky;
+                    cleanup_cx.repl.hibernate(&scope, epoch, preserve_local).await;
                     let released = if pressure_evict
                         && cleanup_cx.pressure_ownership == PressureOwnership::Release
                     {
