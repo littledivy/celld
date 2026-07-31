@@ -602,3 +602,43 @@ These are lab observations, not yet the website cost denominator.
   latency. Do not claim a celld throughput ceiling until independent driver
   VMs or a more efficient native generator saturate the servers. Evidence:
   `static-assets-saturation-b-b722cc4-20260731T0718Z`.
+- The first 20,000-socket density run opened every handshake but lost 5,277
+  sockets with code 1006. An ingress could cache owner epoch N, the owner could
+  restore at epoch N+1, and the ingress then overwrote the authoritative
+  WebSocket target epoch with its stale route. Runtime `208405d` preserves the
+  owner response epoch and refreshes ownership only for compatibility with an
+  older peer that omits it. The exact repeat held 20,000/20,000 sockets with
+  zero unsolicited close, protocol error, or checksum error. A private
+  same-identity owner-restart test reproduces the stale-cache transition.
+- The same run exposed an application maintenance-scheduler bottleneck. One
+  five-second task coupled load sampling to serial alarm reconciliation,
+  activation retry, wake, replica verification, and eviction work. At density,
+  published load was 63–309 seconds old. Runtime `208405d` gives load/pressure
+  sampling an independent five-second task with skipped missed ticks. Live
+  samples remained at 1.4–8.8 seconds during subsequent cold restore storms;
+  a private test blocks maintenance R2 LIST for 15 seconds and requires a
+  fresh sample.
+- Hibernatable sockets and resident cells are separate density axes. A host
+  transport intentionally survives isolate hibernation; its next frame
+  reactivates the cell. Therefore an idle-socket run with an eviction window
+  shorter than its duration may keep every socket while resident count falls.
+  The 300-second resident control reached exactly 10,000 resident cells and
+  20,000 host sockets across ten nodes. The remote wrapper now synchronizes on
+  the driver's actual start, captures `diagnose-hold.txt` and
+  `fleet-hold.json`, and can fail independently on resident count, socket
+  count, peer completeness, or stale load.
+- That new fleet gate found another scale-only race on the old runtime: all
+  20,000 clients passed while the hold snapshot had only 8,314 residents. The
+  long eviction sweep had selected cells from an old idle snapshot, performed
+  slow replica checks, then evicted cells touched by the new run after their
+  request guards drained. Runtime `cb021d9` re-reads idle time after atomically
+  excluding new work and aborts ordinary eviction when the cell was refreshed.
+  The private regression advances the old binary from epoch 1 to 2 and keeps
+  the fixed binary at epoch 1. Exact live evidence
+  `ws-density-20000-resident-gate-2239f35-20260731T0858Z` is red at 8,314
+  residents; `ws-density-20000-resident-eviction-green-cb021d9-20260731T0915Z`
+  is green at 10,000 residents, 20,000 sockets, 33.9 GiB RSS, zero pressured
+  nodes, and 7.35-second maximum load age. Its cold connection latency was
+  4.17/12.04/16.06 seconds p50/p95/p99, still dominated by R2/Litestream
+  restore. The next connection step should add low-rate chat frames, then
+  raise clients per room while keeping resident and load-freshness gates.

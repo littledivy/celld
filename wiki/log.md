@@ -7214,3 +7214,57 @@
   `2026-07-31T13:20:37Z` and the dedicated reaper through `14:20:49Z`.
   Next restore the chat deployment, verify the retained 10,000-ledger corpus,
   and run the separate mostly-idle WebSocket connection-density staircase.
+- 2026-07-31 (20,000 sockets and 10,000 residents passed; two scale races
+  fixed) The first density run opened all 20,000 handshakes but retained only
+  14,723 sockets; 5,277 closed with code 1006. An ingress cached owner epoch N,
+  the owner restored the cell at N+1, and the ingress overwrote the
+  authoritative WebSocket target epoch with N. Runtime `208405d` stamps the
+  actual serving epoch on the owner response and preserves it through the
+  proxy. A same-node-identity restart regression was red before the fix and
+  green after it. The exact live repeat held 20,000/20,000 with zero
+  unsolicited closes or protocol/checksum errors.
+
+  The run also showed node-load ages of 63–309 seconds. Load sampling shared
+  one five-second maintenance task with serial alarm reconciliation, owed
+  activation retry, wake work, replica verification, and eviction. Runtime
+  `208405d` moved sampling and admission-pressure publication to an independent
+  controller. A private test blocks maintenance LIST for 15 seconds while
+  requiring load age below eight seconds. Live samples subsequently stayed
+  within roughly 1.4–8.8 seconds through cold restore storms.
+
+  Phase events localized remaining cold connection cost. A representative
+  12,773-activation run measured route p50/p95/p99
+  4.69/12.75/15.36 seconds and restore alone
+  3.41/7.70/10.23 seconds. Short idle windows also caused repeat activations,
+  because a hibernatable host socket intentionally does not pin an isolate.
+  A 300-second resident control produced exactly one activation for each of
+  10,000 scopes and reached exactly 10,000 residents plus 20,000 sockets.
+
+  Harness `2239f35` made that state a first-class hold gate instead of a manual
+  observation. Its first exact run was correctly red even though every client
+  passed: only 8,314 cells remained resident. A maintenance sweep had selected
+  cells before slow replica verification, then evicted them from a stale idle
+  snapshot after the next run touched them. Runtime `cb021d9` atomically
+  excludes new work, re-reads idle time, and aborts ordinary eviction when the
+  cell became active. The private regression advances the previous binary from
+  epoch 1 to 2 and leaves the fixed binary at epoch 1. Public Rust tests were
+  57 passed/one ignored, the private corpus 266 passed/one ignored, both
+  Clippy passes were clean, and the complete runtime-mode matrix passed.
+
+  Exact live green evidence:
+  `ws-density-20000-resident-eviction-green-cb021d9-20260731T0915Z`.
+  It held 20,000/20,000 sockets and exactly 10,000 residents on ten nodes,
+  with zero errors, 33.9 GiB aggregate RSS, zero pressured nodes, and 7.35
+  seconds maximum published-load age. Cold connection
+  p50/p95/p99/max was 4.17/12.04/16.06/18.79 seconds. The red comparison is
+  `ws-density-20000-resident-gate-2239f35-20260731T0858Z`.
+
+  Live handoff: n1–n10 run immutable image
+  `celld-release-lab:cb021d92ce0d79d3b4aa3130c1d3f5815bedbb06` with
+  high/low resident watermarks 1,563/1,250, 64 workers, and a 300-second idle
+  window. n11 remains the disabled credentialless driver. The workload lease
+  runs through `2026-07-31T15:32:36Z`; the dedicated reaper through
+  `16:32:48Z`. Next add low-rate chat frames to exercise
+  hibernation/reactivation under connection density, then raise clients per
+  room above two while preserving the socket, resident, and load-freshness
+  gates.
