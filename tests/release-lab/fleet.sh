@@ -1722,7 +1722,7 @@ upload() {
   fi
   commit=$(jq -er '.candidate_commit' "$artifact_dir/inventory.json")
   if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]] ||
-     ! git cat-file -e "$commit:celld/Cargo.toml"; then
+     ! git cat-file -e "$commit:celld/crates/celld/Cargo.toml"; then
     echo "artifact candidate is not a local celld source commit: $commit" >&2
     exit 1
   fi
@@ -1966,11 +1966,11 @@ pull_image() {
     exit 2
   fi
   if [[ ! "$source_commit" =~ ^[0-9a-f]{40}$ ]] ||
-     ! git -C "$REPO" cat-file -e "$source_commit:celld/Cargo.toml"; then
+     ! git -C "$REPO" cat-file -e "$source_commit:celld/crates/celld/Cargo.toml"; then
     echo "pull-image SOURCE_COMMIT must be a local monorepo commit" >&2
     exit 2
   fi
-  version=$(git -C "$REPO" show "$source_commit:celld/Cargo.toml" |
+  version=$(git -C "$REPO" show "$source_commit:celld/crates/celld/Cargo.toml" |
     sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)
   : "${version:?could not resolve source package version}"
   for node in "${ALL_NODES[@]}"; do

@@ -19,7 +19,7 @@ COMMITISH=${1:-HEAD}
 
 cd "$REPO"
 commit=$(git rev-parse "$COMMITISH^{commit}")
-git cat-file -e "$commit:celld/Cargo.toml"
+git cat-file -e "$commit:celld/crates/celld/Cargo.toml"
 artifact_dir="$STATE/dev-artifacts/$commit"
 mkdir -p "$artifact_dir"
 image="celld-release-lab:$commit"
@@ -34,7 +34,7 @@ command -v zstd >/dev/null || {
   exit 1
 }
 
-cargo_toml=$(git show "$commit:celld/Cargo.toml")
+cargo_toml=$(git show "$commit:celld/crates/celld/Cargo.toml")
 LITESTREAM_VERSION=$(sed -n \
   's/^litestream-version = "\(.*\)"$/\1/p' <<<"$cargo_toml")
 LITESTREAM_SHA=$(sed -n \
