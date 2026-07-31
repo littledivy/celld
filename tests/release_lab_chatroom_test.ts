@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import worker, {
   ChatRoom,
   DEPLOYMENT_MARKER,
   rollingChecksum,
 } from "./release-lab/chatroom/index.js";
+import {
+  distribution as faultDistribution,
+  parseOptions as parseFaultOptions,
+  sameLedger,
+} from "./release-lab/fault-probe.ts";
 import { createLocalCredentials } from "./release-lab/r2-local-credentials.ts";
 import { assessDriverPortCapacity } from "./release-lab/run-chat.ts";
 import { generateManifest, parseOptions, readManifest } from "./release-lab/swarm.ts";
@@ -47,6 +53,122 @@ Deno.test("release chatroom exposes its deployment marker without creating a cel
   assert.deepEqual(await response.json(), {
     deployment: DEPLOYMENT_MARKER,
   });
+});
+
+Deno.test("release fault probe preserves exact ledgers and reports recovery tails", () => {
+  const ledger = {
+    count: 2,
+    final_sequence: 2,
+    rolling_checksum: "0123456789abcdef",
+    retained_heap_bytes: 102_400,
+  };
+  assert.equal(sameLedger(ledger, { ...ledger }), true);
+  assert.equal(sameLedger(ledger, { ...ledger, final_sequence: 3 }), false);
+  assert.deepEqual(faultDistribution([100, 400, 200, 300]), {
+    p50: 200,
+    p95: 400,
+    p99: 400,
+    max: 400,
+  });
+  assert.deepEqual(
+    parseFaultOptions([
+      "--manifest",
+      "manifest.json",
+      "--duration-seconds",
+      "60",
+      "--request-rate",
+      "25",
+      "--concurrency",
+      "8",
+      "--request-timeout-ms",
+      "2000",
+      "--recovery-timeout-seconds",
+      "30",
+    ]),
+    {
+      manifest: "manifest.json",
+      results: ".state/fault-probe.jsonl",
+      durationMs: 60_000,
+      requestRate: 25,
+      concurrency: 8,
+      requestTimeoutMs: 2_000,
+      recoveryTimeoutMs: 30_000,
+    },
+  );
+});
+
+Deno.test("release fault probe retries activation and verifies its final baseline", async () => {
+  const requests = new Map<string, number>();
+  const ledger = {
+    count: 3,
+    final_sequence: 3,
+    rolling_checksum: "fedcba9876543210",
+    retained_heap_bytes: 102_400,
+  };
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    (request) => {
+      const room = new URL(request.url).pathname.split("/")[2];
+      const count = (requests.get(room) ?? 0) + 1;
+      requests.set(room, count);
+      return count === 1 ? new Response("activating", { status: 503 }) : Response.json(ledger);
+    },
+  );
+  const directory = await Deno.makeTempDir({ prefix: "celld-fault-probe-" });
+  const manifest = `${directory}/manifest.json`;
+  const results = `${directory}/probe.jsonl`;
+  const address = server.addr as Deno.NetAddr;
+  try {
+    await Deno.writeTextFile(
+      manifest,
+      JSON.stringify({
+        clients: [{ room: "room-a" }, { room: "room-b" }],
+        ingresses: [`http://127.0.0.1:${address.port}`],
+      }),
+    );
+    const output = await new Deno.Command(Deno.execPath(), {
+      args: [
+        "run",
+        "-A",
+        fileURLToPath(new URL("./release-lab/fault-probe.ts", import.meta.url)),
+        "--manifest",
+        manifest,
+        "--results",
+        results,
+        "--duration-seconds",
+        "0.1",
+        "--request-rate",
+        "10",
+        "--concurrency",
+        "2",
+        "--request-timeout-ms",
+        "1000",
+        "--recovery-timeout-seconds",
+        "2",
+      ],
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(output.code, 0, new TextDecoder().decode(output.stderr));
+    const records = (await Deno.readTextFile(results)).trim().split("\n").map(
+      (line) => JSON.parse(line),
+    );
+    assert.deepEqual(records.at(-1), {
+      type: "fault_probe_summary",
+      ok: true,
+      rooms: 2,
+      requests: 2,
+      successes: 2,
+      transient_failures: {},
+      integrity_errors: 0,
+      unrecovered_rooms: 0,
+      recovery_ms: null,
+    });
+    assert.ok([...requests.values()].every((count) => count >= 3));
+  } finally {
+    await server.shutdown();
+    await Deno.remove(directory, { recursive: true });
+  }
 });
 
 Deno.test("release chatroom commits, replays, deduplicates, and verifies its ledger", async () => {

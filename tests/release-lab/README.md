@@ -543,6 +543,23 @@ the entire result directory back. `driver.json` binds the harness commit, Deno i
 identity, overlay address, ephemeral port range, file limit, and exit status. The driver receives no
 R2 credential and runs no `celld`.
 
+After preserving a green chat run, use its manifest as the durability oracle for process and machine
+faults:
+
+```sh
+./run-fault-probe-remote.sh \
+  "fault-process-$stamp" \
+  ".state/results/<green-snapshot>/workload-manifest.json"
+```
+
+The remote probe first reads all 10,000 `/verify` endpoints, retrying activation until it has an
+exact count, sequence, checksum, and retained-heap baseline for every room. It then prints
+`fault_probe_ready` and sustains rotating-ingress reads at a fixed request rate. Inject the
+preregistered fault only after that line appears. Transient transport and HTTP failures are measured
+as outage evidence; any changed ledger is an immediate integrity failure. Its final pass must
+recover and match every room before the command can succeed. The driver remains credentialless, and
+`driver.json` binds the committed probe, image digest, duration, request rate, and concurrency.
+
 For smaller steps that fit the operator machine's port range, the equivalent direct command is:
 
 ```sh

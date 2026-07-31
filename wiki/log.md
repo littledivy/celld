@@ -6967,3 +6967,26 @@
   Explicit node-by-node restarts are the only activation step. A harness
   regression runs `configure` against a fake live node and rejects any
   reintroduction of `systemctl stop celld`.
+- 2026-07-30 (The stale-session routing fix reproduced on the live fleet)
+  Exact corrected runtime commit `3956030` was installed on ten nodes. An
+  n2-owned room was first recovered from epoch 2 to epoch 3 with its original
+  21-message checksum, then n2 was restarted again and probed as soon as its
+  stateless deployment became ready. The listener was ready after three
+  seconds. Requests during the remaining lease-fencing window returned
+  `DurableObjectRoutingError: owner is currently unreachable`, never the
+  internal peer `401`. The fourth one-second retry recovered epoch 4 and
+  returned the exact original ledger. This validates both halves of the
+  contract: a fresh node-session cannot steal authority before lease expiry,
+  and the temporary failure exposed to an application is explicitly
+  retryable.
+
+  The all-node staging mistake left the processes at low residency while
+  preserving the completed 10,000-room data set. A committed fault probe now
+  turns that retained state into the next gate. From the credentialless n11
+  driver it captures count, final sequence, rolling checksum, and heap marker
+  for every room, announces a precise injection boundary, sustains
+  rotating-ingress reads, records transient outages and recovery tails, and
+  finally requires all 10,000 ledgers to match their baseline. This becomes the
+  first stimulus for process kill, VM loss, and multi-node loss; WebSocket
+  reconnect behavior remains a later layer rather than weakening the ledger
+  oracle.

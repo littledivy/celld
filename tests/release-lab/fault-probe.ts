@@ -1,0 +1,348 @@
+import { dirname } from "node:path";
+
+interface VerifyPayload {
+  count: number;
+  final_sequence: number;
+  rolling_checksum: string;
+  retained_heap_bytes: number;
+}
+
+interface ProbeOptions {
+  manifest: string;
+  results: string;
+  durationMs: number;
+  requestRate: number;
+  concurrency: number;
+  requestTimeoutMs: number;
+  recoveryTimeoutMs: number;
+}
+
+interface Manifest {
+  clients: Array<{ room: string }>;
+  ingresses: string[];
+}
+
+interface Distribution {
+  p50: number;
+  p95: number;
+  p99: number;
+  max: number;
+}
+
+if (import.meta.main) {
+  await run(parseOptions(Deno.args));
+}
+
+async function run(options: ProbeOptions) {
+  const manifest = JSON.parse(await Deno.readTextFile(options.manifest)) as Manifest;
+  const rooms = [...new Set(manifest.clients.map((client) => client.room))];
+  if (rooms.length === 0 || manifest.ingresses.length === 0) {
+    throw new Error("manifest must contain rooms and ingresses");
+  }
+  await Deno.mkdir(dirname(options.results), { recursive: true });
+  const output = await Deno.open(options.results, {
+    create: true,
+    write: true,
+    truncate: true,
+    mode: 0o600,
+  });
+  const encoder = new TextEncoder();
+  const emit = (value: unknown) => output.writeSync(encoder.encode(`${JSON.stringify(value)}\n`));
+
+  const baseline = new Map<string, VerifyPayload>();
+  const baselineStarted = Date.now();
+  let baselineRequests = 0;
+  await mapLimit(rooms, options.concurrency, async (room, index) => {
+    const payload = await retryVerify(
+      manifest.ingresses,
+      room,
+      index,
+      options.requestTimeoutMs,
+      options.recoveryTimeoutMs,
+      (attempt) => {
+        baselineRequests++;
+        emit({ type: "baseline_attempt", room, attempt });
+      },
+    );
+    baseline.set(room, payload);
+  });
+  const baselineMs = Date.now() - baselineStarted;
+  emit({
+    type: "baseline",
+    rooms: baseline.size,
+    requests: baselineRequests,
+    duration_ms: baselineMs,
+  });
+  console.log(JSON.stringify({
+    type: "fault_probe_ready",
+    rooms: baseline.size,
+    baseline_ms: baselineMs,
+  }));
+
+  const started = performance.now();
+  const deadline = started + options.durationMs;
+  const intervalMs = 1000 / options.requestRate;
+  const inFlight = new Set<Promise<void>>();
+  const failures: Record<string, number> = {};
+  const outageStarted = new Map<string, number>();
+  const recoveryMs: number[] = [];
+  let requests = 0;
+  let successes = 0;
+  let integrityErrors = 0;
+
+  const launch = (index: number) => {
+    const room = rooms[index % rooms.length];
+    const ingressIndex = index % manifest.ingresses.length;
+    const task = verify(
+      manifest.ingresses[ingressIndex],
+      room,
+      options.requestTimeoutMs,
+    ).then((payload) => {
+      successes++;
+      const expected = baseline.get(room)!;
+      if (!sameLedger(payload, expected)) {
+        integrityErrors++;
+        emit({ type: "integrity_error", room, expected, received: payload });
+      }
+      const outage = outageStarted.get(room);
+      if (outage !== undefined) {
+        const elapsed = Date.now() - outage;
+        outageStarted.delete(room);
+        recoveryMs.push(elapsed);
+        emit({ type: "recovery", room, recovery_ms: elapsed });
+      }
+    }).catch((error) => {
+      const name = failureName(error);
+      failures[name] = (failures[name] ?? 0) + 1;
+      if (!outageStarted.has(room)) outageStarted.set(room, Date.now());
+      emit({
+        type: "transient_failure",
+        room,
+        ingress: ingressIndex,
+        name,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }).finally(() => inFlight.delete(task));
+    inFlight.add(task);
+  };
+
+  while (performance.now() < deadline) {
+    while (inFlight.size >= options.concurrency) {
+      await Promise.race(inFlight);
+    }
+    const due = started + requests * intervalMs;
+    const wait = due - performance.now();
+    if (wait > 0) await delay(wait);
+    launch(requests++);
+  }
+  await Promise.allSettled(inFlight);
+
+  let unrecovered = 0;
+  await mapLimit(rooms, options.concurrency, async (room, index) => {
+    try {
+      const payload = await retryVerify(
+        manifest.ingresses,
+        room,
+        index,
+        options.requestTimeoutMs,
+        options.recoveryTimeoutMs,
+      );
+      const expected = baseline.get(room)!;
+      if (!sameLedger(payload, expected)) {
+        integrityErrors++;
+        emit({ type: "final_integrity_error", room, expected, received: payload });
+      }
+      const outage = outageStarted.get(room);
+      if (outage !== undefined) {
+        const elapsed = Date.now() - outage;
+        outageStarted.delete(room);
+        recoveryMs.push(elapsed);
+        emit({ type: "final_recovery", room, recovery_ms: elapsed });
+      }
+    } catch (error) {
+      unrecovered++;
+      emit({
+        type: "unrecovered",
+        room,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  const summary = {
+    type: "fault_probe_summary",
+    ok: integrityErrors === 0 && unrecovered === 0,
+    rooms: rooms.length,
+    requests,
+    successes,
+    transient_failures: failures,
+    integrity_errors: integrityErrors,
+    unrecovered_rooms: unrecovered,
+    recovery_ms: distribution(recoveryMs),
+  };
+  emit(summary);
+  output.close();
+  console.log(JSON.stringify(summary));
+  if (!summary.ok) Deno.exitCode = 3;
+}
+
+async function retryVerify(
+  ingresses: string[],
+  room: string,
+  offset: number,
+  requestTimeoutMs: number,
+  recoveryTimeoutMs: number,
+  onAttempt?: (attempt: number) => void,
+): Promise<VerifyPayload> {
+  const deadline = Date.now() + recoveryTimeoutMs;
+  let attempt = 0;
+  let lastError: unknown;
+  while (Date.now() < deadline) {
+    onAttempt?.(attempt);
+    try {
+      return await verify(
+        ingresses[(offset + attempt) % ingresses.length],
+        room,
+        requestTimeoutMs,
+      );
+    } catch (error) {
+      lastError = error;
+      attempt++;
+      await delay(Math.min(1000, 100 + attempt * 100));
+    }
+  }
+  throw lastError ?? new Error(`verification recovery timed out for ${room}`);
+}
+
+async function verify(
+  ingress: string,
+  room: string,
+  timeoutMs: number,
+): Promise<VerifyPayload> {
+  const url = new URL(
+    `/rooms/${encodeURIComponent(room)}/verify`,
+    withTrailingSlash(ingress),
+  );
+  const response = await fetch(url, {
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  return await response.json() as VerifyPayload;
+}
+
+export function sameLedger(left: VerifyPayload, right: VerifyPayload): boolean {
+  return left.count === right.count &&
+    left.final_sequence === right.final_sequence &&
+    left.rolling_checksum === right.rolling_checksum &&
+    left.retained_heap_bytes === right.retained_heap_bytes;
+}
+
+export function distribution(values: number[]): Distribution | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((left, right) => left - right);
+  const percentile = (fraction: number) =>
+    sorted[Math.max(0, Math.ceil(sorted.length * fraction) - 1)];
+  return {
+    p50: percentile(0.50),
+    p95: percentile(0.95),
+    p99: percentile(0.99),
+    max: sorted[sorted.length - 1],
+  };
+}
+
+export function parseOptions(args: string[]): ProbeOptions {
+  const options: ProbeOptions = {
+    manifest: "",
+    results: ".state/fault-probe.jsonl",
+    durationMs: 300_000,
+    requestRate: 200,
+    concurrency: 64,
+    requestTimeoutMs: 5_000,
+    recoveryTimeoutMs: 120_000,
+  };
+  for (let index = 0; index < args.length; index++) {
+    const flag = args[index];
+    const value = () => {
+      const result = args[++index];
+      if (result === undefined) throw new Error(`${flag} requires a value`);
+      return result;
+    };
+    switch (flag) {
+      case "--manifest":
+        options.manifest = value();
+        break;
+      case "--results":
+        options.results = value();
+        break;
+      case "--duration-seconds":
+        options.durationMs = positiveNumber(value(), flag) * 1000;
+        break;
+      case "--request-rate":
+        options.requestRate = positiveNumber(value(), flag);
+        break;
+      case "--concurrency":
+        options.concurrency = positiveInteger(value(), flag);
+        break;
+      case "--request-timeout-ms":
+        options.requestTimeoutMs = positiveInteger(value(), flag);
+        break;
+      case "--recovery-timeout-seconds":
+        options.recoveryTimeoutMs = positiveNumber(value(), flag) * 1000;
+        break;
+      default:
+        throw new Error(`unknown option: ${flag}`);
+    }
+  }
+  if (options.manifest === "") throw new Error("--manifest is required");
+  if (options.concurrency > 512) throw new Error("--concurrency must be <= 512");
+  return options;
+}
+
+async function mapLimit<T>(
+  values: T[],
+  concurrency: number,
+  operation: (value: T, index: number) => Promise<void>,
+) {
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, values.length) }, async () => {
+      while (true) {
+        const index = next++;
+        if (index >= values.length) return;
+        await operation(values[index], index);
+      }
+    }),
+  );
+}
+
+function failureName(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const status = /^HTTP (\d+)$/.exec(message)?.[1];
+  return status === undefined ? "transport" : `http_${status}`;
+}
+
+function withTrailingSlash(value: string): string {
+  return value.endsWith("/") ? value : `${value}/`;
+}
+
+function positiveInteger(value: string, flag: string): number {
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(`${flag} must be a positive integer`);
+  }
+  return parsed;
+}
+
+function positiveNumber(value: string, flag: string): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`${flag} must be positive`);
+  }
+  return parsed;
+}
+
+function delay(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
