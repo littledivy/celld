@@ -7788,3 +7788,23 @@
   context now includes `core/` while retaining the existing BuildKit registry,
   Git, target, Litestream, and Go caches. Rebuild and install a new exact commit
   before restarting any node.
+
+- 2026-07-31 (Split migration soak from the capacity hill) Exact Docker
+  candidate `dcbd6aa` passed startup on all ten loaded nodes and resumed the
+  pre-index legacy fallback under one continuously renewed waker lease. The
+  scan reached 250,000 distinct cell ownership records, of which 205,551 still
+  named 596 expired sessions, in 1,969.5 seconds. R2 was initially steady at
+  roughly 150 records/s, then individual 10,000-record windows stretched as
+  high as 178 seconds before recovering. Services were stopped before the
+  activation phase; the historical bucket and local disks remain intact.
+
+  This is valuable upgrade/migration evidence, but it is not the controlled
+  100,000-durable/10,000-resident experiment. Reusing years of generated
+  namespaces conflates migration cost, old unindexed ownership, alarm recovery,
+  and working-set turnover. The main density, alarm, and working-set hills now
+  require a fresh R2 bucket, so every cell is causally attributable to its
+  immutable workload manifest and carries a generation index from creation.
+  The old bucket is a separate migration-soak fixture. Do not restart its
+  global fallback merely to unblock a capacity run; before resuming that soak,
+  add durable migration progress so another process restart cannot discard a
+  completed prefix.

@@ -642,3 +642,10 @@ These are lab observations, not yet the website cost denominator.
   4.17/12.04/16.06 seconds p50/p95/p99, still dominated by R2/Litestream
   restore. The next connection step should add low-rate chat frames, then
   raise clients per room while keeping resident and load-freshness gates.
+- Keep migration soak and capacity hills on different buckets. The historical
+  release-proof bucket contains at least 250,000 generated cell namespaces and
+  596 pre-index process sessions; it is an upgrade/recovery fixture, not a
+  controlled workload population. New density, alarm, and working-set runs use
+  a fresh empty bucket and create every cell under the generation index. A
+  migration run may continue independently, but it never gates a clean capacity
+  step and must persist prefix progress before another from-zero legacy scan.
