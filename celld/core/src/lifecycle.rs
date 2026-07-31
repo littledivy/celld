@@ -1,0 +1,476 @@
+//! The per-cell coordination lifecycle, reified sans-IO:
+//! `on_event(&mut Cell, now_mono, wall_ms, Event) -> Vec<Effect>`. This is the
+//! target production state machine that `ownership.rs` / the alarm scheduler
+//! execute, and that the simulator and a repointed p0f driver drive — negating
+//! `tests/p0/p0f/src/core.rs`.
+//!
+//! Topology correction vs. p0f: authority is a NODE concern. There is no
+//! per-cell renewal here — the node lease (`crate::lease`) is the single
+//! heartbeat, and a cell's cell/own.json record is write-once-then-CAS. The
+//! monotonic self-fence lives at the node level; a cell learns it lost
+//! authority two ways: `NodeFenced` (the node lease lapsed) or `CasRejected`
+//! (a competitor advanced this one cell's epoch).
+//!
+//! Alarms are celld's REAL mechanism, not p0f's idealization: RUN-FIRST, not
+//! claim-then-run (`service_due_alarm` is cell-local — `begin_alarm_handler` is
+//! in-memory, the handler runs, then `finish_alarm_handler` deletes the row).
+//! At-most-once across owners is NOT a durable claim; it is the epoch-prefix
+//! restore (a superseded owner's writes land in a stale prefix, and restore
+//! takes the highest epoch). So alarms are at-least-once — a rerun is possible
+//! before the consume is durable — and I4' ("no rerun after DURABLE success")
+//! holds through the store, not the decision.
+//!
+//! Wake tiers + fail-closed hibernation (I6/I7) fold in next.
+use crate::cell::acquire;
+use crate::cell::Acquire;
+use crate::cell::Owner;
+use crate::Etag;
+
+pub type Epoch = u64;
+pub type Gen = u64;
+pub type Ms = u64;
+
+/// DO's retry ceiling: a counted failure at this attempt abandons the alarm.
+const RETRY_CEILING: u32 = 6;
+
+/// The node's view of the cell's alarm row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlarmLocal {
+    pub gen: Gen,
+    pub due_wall_ms: Ms,
+    pub attempt: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Idle,
+    Probing,
+    Claiming { epoch: Epoch },
+    Owned { epoch: Epoch, etag: Etag },
+    Fenced,
+}
+
+/// What the executor feeds back after performing an `Effect`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// Demand: a request needs this cell resident on this node.
+    Activate,
+    /// Periodic tick (the clocks ride in `on_event`'s params).
+    Tick,
+    GetOwner { owner: Owner, etag: Etag },
+    GetMissing,
+    GetFailed,
+    OwnerLive { live: bool },
+    OwnerLeaseFailed,
+    CasOk { epoch: Epoch, etag: Etag },
+    CasRejected,
+    CasFailed,
+    /// Activation restore completed — the durable alarm truth at restore time
+    /// (None = no alarm, or not yet durable).
+    RestoreOk { alarm: Option<AlarmLocal> },
+    RestoreFailed,
+    /// User code on a resident cell called `setAlarm` (gen durably unique).
+    ArmAlarm { gen: Gen, due_wall_ms: Ms },
+    /// The handler finished (the executor sampled its outcome).
+    AlarmOutcome { gen: Gen, ok: bool },
+    /// The node lease lapsed: drop this cell.
+    NodeFenced,
+}
+
+/// What the executor performs. No `CasRenew`: the node lease renews, not cells.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Get,
+    GetOwnerLease { node: String },
+    CasCreate { epoch: Epoch },
+    CasWrite { etag: Etag, epoch: Epoch, takeover: bool },
+    IndexCellMarker { epoch: Epoch },
+    RestoreTruth { epoch: Epoch },
+    StartServing { epoch: Epoch },
+    StopServing,
+    /// Write the alarm into the cell's replicated storage (lagged).
+    ArmDurable { gen: Gen, due_wall_ms: Ms },
+    /// Run the handler — the external effect. RUN-FIRST: no durable claim
+    /// precedes it; the epoch prefix is what makes it safe across owners.
+    RunAlarm { gen: Gen, attempt: u32, epoch: Epoch },
+    /// Durable delete of a completed/abandoned alarm.
+    ConsumeAlarm { gen: Gen },
+}
+
+pub struct Cell {
+    pub node: String,
+    pub phase: Phase,
+    pub serving: bool,
+    pub resident: bool,
+    pub alarm: Option<AlarmLocal>,
+    inflight: bool,
+    wake_pending: bool,
+    restore_inflight: bool,
+    /// Handler in flight: no re-fire until the outcome lands.
+    running: Option<Gen>,
+    backoff_until_mono: Ms,
+    pending_owner: Option<(Owner, Etag)>,
+}
+
+impl Cell {
+    pub fn new(node: impl Into<String>) -> Self {
+        Cell {
+            node: node.into(),
+            phase: Phase::Idle,
+            serving: false,
+            resident: false,
+            alarm: None,
+            inflight: false,
+            wake_pending: false,
+            restore_inflight: false,
+            running: None,
+            backoff_until_mono: 0,
+            pending_owner: None,
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        matches!(self.phase, Phase::Owned { .. }) && self.resident
+    }
+
+    fn backoff_for(attempt: u32) -> Ms {
+        100u64 << attempt.min(4)
+    }
+
+    fn epoch(&self) -> Option<Epoch> {
+        match self.phase {
+            Phase::Owned { epoch, .. } => Some(epoch),
+            _ => None,
+        }
+    }
+
+    /// The whole per-cell protocol — pure: no I/O, no awaits, no clock reads
+    /// (the clocks are injected).
+    pub fn on_event(&mut self, now_mono: Ms, wall_ms: Ms, ev: Event) -> Vec<Effect> {
+        let mut out = Vec::new();
+
+        if ev == Event::NodeFenced {
+            return self.fence();
+        }
+
+        match (&self.phase, ev) {
+            (Phase::Idle, Event::Activate) => {
+                self.wake_pending = true;
+                if !self.inflight {
+                    self.phase = Phase::Probing;
+                    self.inflight = true;
+                    out.push(Effect::Get);
+                }
+            }
+            (Phase::Probing, Event::GetMissing) => {
+                self.inflight = true;
+                self.phase = Phase::Claiming { epoch: 1 };
+                out.push(Effect::IndexCellMarker { epoch: 1 });
+                out.push(Effect::CasCreate { epoch: 1 });
+            }
+            (Phase::Probing, Event::GetOwner { owner, etag }) => {
+                self.inflight = false;
+                match acquire(Some(&owner), &self.node, None) {
+                    Acquire::Take { epoch, takeover } => {
+                        self.begin_claim(epoch, etag, takeover, &mut out);
+                    }
+                    Acquire::NeedLiveness => {
+                        self.inflight = true;
+                        let node = owner.node.clone();
+                        self.pending_owner = Some((owner, etag));
+                        out.push(Effect::GetOwnerLease { node });
+                    }
+                    Acquire::GiveUp | Acquire::Defer => self.give_up(),
+                }
+            }
+            (Phase::Probing, Event::OwnerLive { live }) => {
+                self.inflight = false;
+                if let Some((owner, etag)) = self.pending_owner.take() {
+                    match acquire(Some(&owner), &self.node, Some(live)) {
+                        Acquire::Take { epoch, takeover } => {
+                            self.begin_claim(epoch, etag, takeover, &mut out);
+                        }
+                        Acquire::Defer | Acquire::GiveUp | Acquire::NeedLiveness => {
+                            self.give_up();
+                        }
+                    }
+                }
+            }
+            (Phase::Probing, Event::GetFailed | Event::OwnerLeaseFailed) => {
+                self.pending_owner = None;
+                self.give_up();
+            }
+            (Phase::Claiming { epoch }, Event::CasOk { epoch: got, etag }) if *epoch == got => {
+                self.inflight = false;
+                self.phase = Phase::Owned { epoch: got, etag };
+                self.serving = true;
+                self.restore_inflight = true;
+                out.push(Effect::StartServing { epoch: got });
+                out.push(Effect::RestoreTruth { epoch: got });
+            }
+            (Phase::Claiming { .. }, Event::CasRejected | Event::CasFailed) => {
+                self.give_up();
+            }
+            (Phase::Owned { .. }, Event::RestoreOk { alarm }) if self.restore_inflight => {
+                self.restore_inflight = false;
+                self.resident = true;
+                self.alarm = alarm; // durable truth wins over any heap value
+            }
+            (Phase::Owned { .. }, Event::RestoreFailed) => {
+                self.restore_inflight = false;
+            }
+            (Phase::Owned { .. }, Event::CasRejected) => {
+                out = self.fence();
+            }
+            // ---- alarm: arm / run-first fire / consume ----
+            (Phase::Owned { .. }, Event::ArmAlarm { gen, due_wall_ms }) if self.resident => {
+                self.alarm = Some(AlarmLocal { gen, due_wall_ms, attempt: 0 });
+                out.push(Effect::ArmDurable { gen, due_wall_ms });
+            }
+            (Phase::Owned { epoch, .. }, Event::Tick) => {
+                let epoch = *epoch;
+                // tier-1 resident scheduler: RUN-FIRST when due (celld's real
+                // cell-local fire — no durable claim precedes the handler).
+                if self.resident
+                    && self.serving
+                    && self.running.is_none()
+                    && now_mono >= self.backoff_until_mono
+                {
+                    if let Some(a) = self.alarm {
+                        if wall_ms >= a.due_wall_ms {
+                            self.running = Some(a.gen);
+                            out.push(Effect::RunAlarm { gen: a.gen, attempt: a.attempt, epoch });
+                        }
+                    }
+                }
+            }
+            (Phase::Owned { .. }, Event::AlarmOutcome { gen, ok }) => {
+                if self.running == Some(gen) {
+                    self.running = None;
+                }
+                if let Some(mut a) = self.alarm {
+                    if a.gen == gen {
+                        if ok || a.attempt + 1 >= RETRY_CEILING {
+                            // success, or the retry ceiling: abandon durably.
+                            self.alarm = None;
+                            out.push(Effect::ConsumeAlarm { gen });
+                        } else {
+                            a.attempt += 1;
+                            self.backoff_until_mono = now_mono + Self::backoff_for(a.attempt);
+                            self.alarm = Some(a);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn begin_claim(&mut self, epoch: Epoch, etag: Etag, takeover: bool, out: &mut Vec<Effect>) {
+        self.phase = Phase::Claiming { epoch };
+        self.inflight = true;
+        out.push(Effect::IndexCellMarker { epoch });
+        out.push(Effect::CasWrite { etag, epoch, takeover });
+    }
+
+    fn give_up(&mut self) {
+        self.phase = Phase::Idle;
+        self.inflight = false;
+        self.wake_pending = false;
+    }
+
+    fn fence(&mut self) -> Vec<Effect> {
+        let was_serving = self.serving;
+        self.phase = Phase::Fenced;
+        self.serving = false;
+        self.resident = false;
+        self.restore_inflight = false;
+        self.inflight = false;
+        self.alarm = None;
+        self.running = None;
+        self.pending_owner = None;
+        if was_serving {
+            vec![Effect::StopServing]
+        } else {
+            vec![]
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owner(node: &str, epoch: Epoch) -> Owner {
+        Owner { node: node.into(), epoch }
+    }
+
+    /// A cell driven to resident-and-serving, for the alarm tests.
+    fn resident_cell() -> Cell {
+        let mut c = Cell::new("a");
+        c.on_event(0, 0, Event::Activate);
+        c.on_event(0, 0, Event::GetMissing);
+        c.on_event(0, 0, Event::CasOk { epoch: 1, etag: "e".into() });
+        c.on_event(0, 0, Event::RestoreOk { alarm: None });
+        assert!(c.ready());
+        c
+    }
+
+    #[test]
+    fn new_cell_creates_and_becomes_resident() {
+        let mut c = Cell::new("a");
+        assert_eq!(c.on_event(0, 0, Event::Activate), vec![Effect::Get]);
+        assert_eq!(
+            c.on_event(0, 0, Event::GetMissing),
+            vec![Effect::IndexCellMarker { epoch: 1 }, Effect::CasCreate { epoch: 1 }]
+        );
+        assert_eq!(
+            c.on_event(0, 0, Event::CasOk { epoch: 1, etag: "e1".into() }),
+            vec![Effect::StartServing { epoch: 1 }, Effect::RestoreTruth { epoch: 1 }]
+        );
+        assert!(!c.ready());
+        assert!(c.on_event(0, 0, Event::RestoreOk { alarm: None }).is_empty());
+        assert!(c.ready());
+    }
+
+    #[test]
+    fn own_record_advances_epoch() {
+        let mut c = Cell::new("a");
+        c.on_event(0, 0, Event::Activate);
+        let ops = c.on_event(0, 0, Event::GetOwner { owner: owner("a", 7), etag: "e".into() });
+        assert_eq!(
+            ops,
+            vec![
+                Effect::IndexCellMarker { epoch: 8 },
+                Effect::CasWrite { etag: "e".into(), epoch: 8, takeover: false },
+            ]
+        );
+    }
+
+    #[test]
+    fn foreign_dead_owner_is_taken_over() {
+        let mut c = Cell::new("a");
+        c.on_event(0, 0, Event::Activate);
+        let ops = c.on_event(0, 0, Event::GetOwner { owner: owner("b", 4), etag: "e".into() });
+        assert_eq!(ops, vec![Effect::GetOwnerLease { node: "b".into() }]);
+        let ops = c.on_event(0, 0, Event::OwnerLive { live: false });
+        assert_eq!(
+            ops,
+            vec![
+                Effect::IndexCellMarker { epoch: 5 },
+                Effect::CasWrite { etag: "e".into(), epoch: 5, takeover: true },
+            ]
+        );
+    }
+
+    #[test]
+    fn live_foreign_owner_is_deferred() {
+        let mut c = Cell::new("a");
+        c.on_event(0, 0, Event::Activate);
+        c.on_event(0, 0, Event::GetOwner { owner: owner("b", 4), etag: "e".into() });
+        assert!(c.on_event(0, 0, Event::OwnerLive { live: true }).is_empty());
+        assert_eq!(c.phase, Phase::Idle);
+    }
+
+    #[test]
+    fn rejected_claim_returns_to_idle() {
+        let mut c = Cell::new("a");
+        c.on_event(0, 0, Event::Activate);
+        c.on_event(0, 0, Event::GetMissing);
+        assert!(c.on_event(0, 0, Event::CasRejected).is_empty());
+        assert_eq!(c.phase, Phase::Idle);
+    }
+
+    #[test]
+    fn node_fence_stops_a_serving_cell() {
+        let mut c = resident_cell();
+        assert_eq!(c.on_event(0, 0, Event::NodeFenced), vec![Effect::StopServing]);
+        assert_eq!(c.phase, Phase::Fenced);
+        assert!(!c.serving && !c.resident);
+    }
+
+    #[test]
+    fn cas_rejection_while_owned_fences() {
+        let mut c = Cell::new("a");
+        c.on_event(0, 0, Event::Activate);
+        c.on_event(0, 0, Event::GetMissing);
+        c.on_event(0, 0, Event::CasOk { epoch: 1, etag: "e".into() });
+        assert_eq!(c.on_event(0, 0, Event::CasRejected), vec![Effect::StopServing]);
+        assert_eq!(c.phase, Phase::Fenced);
+    }
+
+    // ---- alarm ----
+
+    // Arm -> the due tick runs the handler (run-first) -> success consumes it.
+    #[test]
+    fn alarm_arms_fires_and_consumes_on_success() {
+        let mut c = resident_cell();
+        assert_eq!(
+            c.on_event(0, 0, Event::ArmAlarm { gen: 3, due_wall_ms: 500 }),
+            vec![Effect::ArmDurable { gen: 3, due_wall_ms: 500 }]
+        );
+        // not due yet
+        assert!(c.on_event(0, 400, Event::Tick).is_empty());
+        // due: run-first
+        assert_eq!(
+            c.on_event(0, 500, Event::Tick),
+            vec![Effect::RunAlarm { gen: 3, attempt: 0, epoch: 1 }]
+        );
+        // running: no double-fire on the next tick
+        assert!(c.on_event(0, 600, Event::Tick).is_empty());
+        // success consumes durably
+        assert_eq!(
+            c.on_event(0, 600, Event::AlarmOutcome { gen: 3, ok: true }),
+            vec![Effect::ConsumeAlarm { gen: 3 }]
+        );
+        assert!(c.alarm.is_none());
+    }
+
+    // Failures retry with backoff, and the retry ceiling abandons the alarm.
+    #[test]
+    fn alarm_retries_then_abandons_at_the_ceiling() {
+        let mut c = resident_cell();
+        c.on_event(0, 0, Event::ArmAlarm { gen: 9, due_wall_ms: 0 });
+        let mut mono = 0;
+        for attempt in 0..RETRY_CEILING - 1 {
+            let run = c.on_event(mono, 10, Event::Tick);
+            assert_eq!(run, vec![Effect::RunAlarm { gen: 9, attempt, epoch: 1 }]);
+            let out = c.on_event(mono, 10, Event::AlarmOutcome { gen: 9, ok: false });
+            assert!(out.is_empty(), "a retry does not consume");
+            // advance past the backoff for the next fire
+            mono += 10_000;
+        }
+        // the final failure hits the ceiling and abandons durably
+        c.on_event(mono, 10, Event::Tick);
+        assert_eq!(
+            c.on_event(mono, 10, Event::AlarmOutcome { gen: 9, ok: false }),
+            vec![Effect::ConsumeAlarm { gen: 9 }]
+        );
+        assert!(c.alarm.is_none());
+    }
+
+    // An alarm never fires before its due time (I5), by the firing node's clock.
+    #[test]
+    fn alarm_never_fires_before_due() {
+        let mut c = resident_cell();
+        c.on_event(0, 0, Event::ArmAlarm { gen: 1, due_wall_ms: 1_000 });
+        for wall in [0, 100, 500, 999] {
+            assert!(c.on_event(0, wall, Event::Tick).is_empty(), "fired early at {wall}");
+        }
+        assert!(!c.on_event(0, 1_000, Event::Tick).is_empty(), "should fire at due");
+    }
+
+    // A non-resident owner (restoring) does not fire.
+    #[test]
+    fn alarm_does_not_fire_before_resident() {
+        let mut c = Cell::new("a");
+        c.on_event(0, 0, Event::Activate);
+        c.on_event(0, 0, Event::GetMissing);
+        c.on_event(0, 0, Event::CasOk { epoch: 1, etag: "e".into() });
+        // Owned + serving but NOT resident (restore not done); a heap alarm...
+        assert!(!c.resident);
+        // ...even if due, no fire until resident.
+        assert!(c.on_event(0, 9_999, Event::Tick).is_empty());
+    }
+}

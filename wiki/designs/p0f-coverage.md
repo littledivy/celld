@@ -1,0 +1,78 @@
+# p0f → tests/dst coverage scorecard
+
+The goal of the DST reification is a single, auditable outcome: **delete
+`tests/p0/p0f/` and lose nothing, because `tests/dst/` covers everything it does
+and more — driving the real code instead of a model.** This file is the
+scorecard. When every row below is ✓ (or explicitly weakened-and-accepted), we
+`git rm -r tests/p0/p0f`.
+
+Legend: ✓ covered (real code) · ~ partial / modeled-not-real · ✗ gap.
+
+## Invariants
+
+p0f asserts these (`tests/p0/p0f/src/main.rs`). "Real?" = does `tests/dst` check
+it while driving `celld-coord`, not a model?
+
+| Inv | p0f asserts | tests/dst | Real? | Notes / plan |
+|---|---|---|---|---|
+| I1 | no two nodes serve the SAME epoch (one writer/epoch) | INV-ONE-PER-EPOCH, INV-FENCE | ✓ | via `cell::acquire` + CAS store |
+| I2 | epochs never decrease; owner change strictly increments | INV-EPOCH-MONO + acquire model-check | ✓ | epoch+1 proven exhaustively |
+| I3 | the fence bounds overshoot past TTL | serve-exclusion finding (dual-serve *happens*) | ~ | assert the *bound* on overshoot, not just existence |
+| I4′ | no rerun after **durable** success; no dup (gen,attempt) | modeled at-least-once + consume-mono | ✗ | needs alarm reification; celld is at-least-once *before* durable (accepted weaker) |
+| I5 | a handler never fires before its due time (firing clock) | modeled fire at `t≥due` | ✗ | drive real alarm decision; check against firing-node clock |
+| I6 | liveness: every durable armed alarm eventually fires/abandons | modeled at-least-once (no hibernation) | ✗ | needs wake + fail-closed hibernation |
+| I7 | a hibernated armed cell always has a wake entry | none | ✗ | needs fail-closed hibernation driving real `WakeCore` |
+| RPO | every lost arm died young (within the lag window) | RPO gap *quantified* | ~ | assert the "died young" bound, not just measure the loss |
+
+## State-machine scope (reified into `celld-coord`, driven real in `tests/dst`)
+
+| Subsystem | Reified in celld-coord | Driven real in dst | Notes |
+|---|---|---|---|
+| Ownership (Idle→Probing→Claiming→Owned→Fenced) | ✓ `lifecycle::on_event` | ~ dst drives `cell::acquire`; on_event not yet the dst executor | fold on_event into the dst executor |
+| Alarm (RUN-FIRST fire, attempt/backoff, retry ceiling, consume) | ✓ `lifecycle::on_event` | ✗ (dst still models) | reified as celld's REAL run-first (NOT p0f's claim-then-run); next: drive it in dst for I4′/I5 |
+| Wake tiers 1/2/3 | ✗ (`WakeCore` exists for entries; tiers not modeled) | ✗ | step 2 |
+| Fail-closed hibernation | ✗ | ✗ | step 2; drives real `WakeCore::covered` |
+
+## Fault model
+
+| Fault | p0f | tests/dst | Plan |
+|---|---|---|---|
+| REPL_LAG (commit→durable lag) | ✓ (150ms) | ✓ | — |
+| clock skew | ✓ incl. **backward steps** | ~ bounded, no backward step | add backward steps |
+| partition | ✓ | ✓ | — |
+| brownout / repl-stall | ✓ | ✗ | add |
+| wake-entry drop (~6%) | ✓ | ✗ | needs wake modeling |
+| crash / clean-shutdown / restart + boot scan | ✓ | ✗ | add lifecycle events |
+| SWEEP_LAG (entry written by sweep, not atomic) | ✓ | ✗ | needs wake modeling |
+
+## Teeth (anti-vacuity sabotage — each must produce a violation)
+
+| Tooth | Breaks | p0f | tests/dst |
+|---|---|---|---|
+| `v1_alarm` (run-then-reconcile) | I4′ | ✓ | ✗ |
+| `no_fail_closed` | I6 / I7 | ✓ | ✗ |
+| `no_death_sweep` | liveness | ✓ | ✗ |
+| `eager_entry_delete` | wake correctness | ✓ | ✗ |
+| `NoEpochAdvance` | INV-FENCE (ownership) | ✗ | ✓ (dst "and more") |
+
+## Reconciliation: real guarantees vs p0f's idealized invariants
+
+Negating p0f means asserting what the code *actually* upholds. Established on the
+foundation branch, driving the real decisions:
+
+- **serve-exclusion is NOT an invariant** (tolerated dual-serve; safety is
+  epoch-fenced durability). p0f's I1 is about *epoch* single-writer, which holds;
+  it never claimed serve-exclusion.
+- **alarms are at-least-once, not exactly-once** — `service_due_alarm` is
+  cell-local, no durable claim-then-run at epoch. I4′ ("no rerun after **durable**
+  success") can still hold; the reruns are *before* durability, in the RPO tail.
+- **RPO gap is real and quantified** — the acked-but-unreplicated tail is lost on
+  handoff; this is what in-process WAL capture (deferred) closes.
+
+## Definition of done
+
+`git rm -r tests/p0/p0f` is justified when: every Invariant row is ✓ or
+weakened-and-accepted with the weaker form asserted in dst; the alarm/wake/
+hibernation state machine is reified and driven real; the fault model and all
+four teeth are reproduced in dst; and a final review confirms no p0f seed class
+is unrepresented. Track progress by editing this file as rows flip.

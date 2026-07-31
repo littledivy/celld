@@ -17,6 +17,7 @@
 
 pub mod cell;
 pub mod lease;
+pub mod lifecycle;
 pub mod pressure;
 pub mod wake;
 
