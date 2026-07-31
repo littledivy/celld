@@ -7,7 +7,7 @@
 //! still alive, then either take over at `epoch+1` or defer. Only the GETs and
 //! the CAS are I/O; the branching (epoch math, take-over-vs-advance-vs-defer)
 //! is a pure function extracted here, so production's async `acquire_cell` and
-//! the simulator drive the identical decision.
+//! a deterministic executor drive the identical decision.
 
 /// The core's view of an ownership record. The serde wire type
 /// (`ownership::Own`) maps to this at the I/O edge; the core carries no

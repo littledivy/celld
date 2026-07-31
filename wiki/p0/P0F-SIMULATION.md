@@ -1,7 +1,7 @@
 # P0-F: sans-IO core + deterministic simulation
 
 > **Retired 2026-07-31.** `tests/p0/p0f` is deleted. The sans-IO core it
-> prototyped now ships as the `celld-coord` crate (`celld/core/`), driven for
+> prototyped now ships as the `celld-coord` crate (`celld/crates/coord/`), driven for
 > real by the DST harness in `tests/dst` — which subsumed every p0f invariant,
 > fault, and anti-vacuity tooth, and holds the migrated lazy-lease-shadow
 > oracle (`tests/dst/src/lazy_shadow.rs`). The coverage proof lives in

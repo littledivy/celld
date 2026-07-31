@@ -3,9 +3,9 @@
 //! number of limit-counting failures accrue. That schedule is a pure function
 //! of the row's retry counters; storage is its executor.
 //!
-//! NOTE: `lifecycle::on_event` models a SEPARATE in-memory attempt backoff for
-//! the sim. The two converge when `on_event` is wired into production (the
-//! `ensure_cell → on_event` slice, wiki/designs/dst.md bucket B).
+//! NOTE: `lifecycle::on_event` models a SEPARATE in-memory attempt backoff. The
+//! two converge when `on_event` is wired into production (the
+//! `ensure_cell → on_event` slice).
 
 use crate::Ms;
 

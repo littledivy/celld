@@ -2,9 +2,9 @@
 //!
 //! `WakeCore`'s `decide` is a pure transition; `reconcile` drives it against an
 //! `ObjectStore` port, so the identical logic runs against real S3 in production
-//! (`crate::wake::WakeFlusher` wraps it) and a deterministic store in the sim.
-//! The key scheme (`entry_key` / `parse_entry_key`) lives here so both sides
-//! share one definition.
+//! (`crate::wake::WakeFlusher` wraps it) or any other `ObjectStore`. The key
+//! scheme (`entry_key` / `parse_entry_key`) lives here so both sides share one
+//! definition.
 use super::Ms;
 use super::ObjectStore;
 use super::StoreError;
@@ -140,8 +140,8 @@ impl WakeCore {
     }
 
     /// Entries whose cells this node hibernated and whose due time has arrived.
-    /// Sorted, unlike production's `HashMap` walk, so the simulator's schedule
-    /// is reproducible — determinism the sans-IO core owes its driver.
+    /// Sorted, unlike production's `HashMap` walk, so the schedule is
+    /// reproducible — determinism the sans-IO core owes its executor.
     pub fn due_cells(&self, now_ms: Ms) -> Vec<String> {
         let mut due: Vec<String> = self
             .flushed
@@ -210,8 +210,8 @@ mod tests {
 
     /// Deterministic in-memory object store. `BTreeMap` gives S3's
     /// lexicographic list order for free; `fail_next` scripts transient errors
-    /// on the next N mutating ops. The private simulator will supply the richer
-    /// fault-injecting version; this is the PoC oracle.
+    /// on the next N mutating ops. A richer fault-injecting store can replace
+    /// it; this is the PoC oracle.
     #[derive(Default)]
     struct MemStore {
         objects: BTreeMap<String, (Vec<u8>, u64)>,

@@ -1,13 +1,13 @@
-//! `celld-coord`: the sans-IO coordination core — a pure library shared by the
-//! celld binary (in production) and the deterministic simulator (in `tests/`).
+//! `celld-coord`: the sans-IO coordination core — a pure library the celld
+//! binary drives in production.
 //!
 //! Coordination logic is a pure function of `(state, event) -> effects`: no
-//! async, no I/O, no clock reads, no rng, no locks. The nondeterminism a
-//! deterministic simulation must control is confined to the PORTS below —
-//! `Clock`, `Rand`, `ObjectStore`, `Replicator`, `CellRuntime`. Production
-//! supplies tokio + real S3 + a Litestream subprocess; the private simulator
-//! supplies seeded, fault-injecting models. The SAME core runs against both —
-//! that is the whole point.
+//! async, no I/O, no clock reads, no rng, no locks. All nondeterminism is
+//! confined to the PORTS below — `Clock`, `Rand`, `ObjectStore`, `Replicator`,
+//! `CellRuntime`. Production supplies tokio + real S3 + a Litestream subprocess
+//! behind them; because the core reads only the ports, an executor that
+//! supplies seeded, deterministic models can replay it exactly. That
+//! replayability is the whole point.
 //!
 //! Grown one subsystem at a time. Landed: the pure `wake`/`pressure` transitions,
 //! the node-lease `lease` decision, and the per-cell `cell` acquisition. The
@@ -45,8 +45,8 @@ pub enum StoreError {
 pub type StoreResult<T> = Result<T, StoreError>;
 
 /// Compare-and-swap object store — the widest port. Every `aws_sdk_s3` call in
-/// `ownership.rs` / `wake.rs` is one of these, with etag/412 semantics the
-/// simulator must reproduce exactly. Sync because the core is single-threaded;
+/// `ownership.rs` / `wake.rs` is one of these, with etag/412 semantics any
+/// executor must reproduce exactly. Sync because the core is single-threaded;
 /// production's async executor performs the same operations off-core.
 pub trait ObjectStore {
     /// Body + etag, or `None` if absent.
@@ -79,15 +79,15 @@ pub trait Clock {
 
 /// Seeded randomness. The load-bearing draw is the node-session id
 /// (`main.rs`, `OsRng` in production); alarm-generation ids route here too so a
-/// simulation can replay them.
+/// seeded executor can replay them.
 pub trait Rand {
     fn next_u64(&mut self) -> u64;
 }
 
-/// Durability, kept a subprocess in production (Litestream), modeled in the
-/// sim. Pinned here; wired in step 4. The sim impl applies the REPL_LAG /
-/// torn-write / stale-restore faults the private simulator injects —
-/// proving coordination correctness given a durability oracle.
+/// Durability, kept a subprocess in production (Litestream). Pinned here; wired
+/// in step 4. Behind this port an executor can apply replication lag, torn-write,
+/// and stale-restore faults — proving coordination correctness given a
+/// durability oracle.
 pub trait Replicator {
     /// Begin replicating this cell at `epoch` (a new owner restores then serves).
     fn activate(&mut self, cell: &str, epoch: u64);
@@ -98,7 +98,7 @@ pub trait Replicator {
     fn epoch_replicated(&self, cell: &str) -> Option<u64>;
 }
 
-/// The V8 isolate, kept OUTSIDE the sim (cells become scripted event sources).
+/// The V8 isolate, kept OUTSIDE the core (cells become scripted event sources).
 /// The boundary already exists as the `CellJob` channel plus the
 /// `next_alarm_ms` atomic, so this is minimal surgery; wired in step 5.
 pub trait CellRuntime {

@@ -7876,3 +7876,28 @@
   violation) and updated the wiki (ci, deterministic-sim-testing, the p0f page's
   retirement banner, true-dst, the closed scorecard). p0f is in git history if
   ever needed; nothing live was lost.
+
+- 2026-07-31 (Restructured celld into a workspace; engine is now lib+bin) Turned
+  `celld/` into a cargo workspace: `crates/celld` is the engine, `crates/coord`
+  is the pure zero-dependency `celld-coord` core (was the awkward `celld/core/`
+  sibling). Kept `coord` a separate crate deliberately — it is what lets the
+  deterministic sim build without the v8/tokio engine (~1s vs minutes) and
+  enforces the sans-IO contract at the crate boundary (a stray I/O dependency
+  fails to compile). Collapsing it into the engine would have cost both.
+
+  The engine is now a lib + a thin bin: `crates/celld/src/lib.rs` holds all the
+  logic behind `pub fn run`, `main.rs` just calls it. This unblocks private
+  integration tests in `tests/` driving the real `storage`/`ownership` code as
+  an ordinary dependency (no `include!`, no test shipped inside `celld/`) — the
+  path to DST expressing more of the engine than the pure core alone.
+
+  Public export becomes a workspace (root `Cargo.toml` + `crates/`), approved.
+  Updated Dockerfile (COPY `crates`, read version + litestream metadata from
+  `crates/celld/Cargo.toml`), the `tests/dst` path dep, and repointed the
+  `celld/core/` references. Also scrubbed the private test suite out of the
+  shipping doc comments in `crates/coord` (simulator/teeth names/wiki paths) —
+  it all ships; describe the code, not the moat. B1's now-unread `_now_mono` in
+  `on_event` retained for clock-pair symmetry (alarm backoff went wall-only).
+
+  Green: 259 conformance + 24 sim tests, workspace clippy `-D warnings` clean,
+  sim still builds in ~1s off the zero-dep crate.

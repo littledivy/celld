@@ -5,8 +5,8 @@
 //! when the lease lapses. The DECISION buried in it — hold / renew / fence /
 //! release — is a pure function of a few scalars; only the clock read and the
 //! effects are I/O. Here that decision is extracted so it runs identically in
-//! production (executor: tokio renew, real `process::exit`) and in the
-//! simulator (executor: a state transition, no process dies).
+//! production (executor: tokio renew, real `process::exit`) and under a
+//! deterministic executor (a state transition, no process dies).
 //!
 //! Authority is modeled at the NODE level, as production ships it: one lease
 //! per node, and a lapse fences every cell the node owns at once. This is the

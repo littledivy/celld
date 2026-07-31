@@ -8,4 +8,4 @@ publish = false
 # deterministic, fault-injected schedules. Lives in tests/ (the moat), never
 # exported with celld/, never a dependency of the celld binary.
 [dependencies]
-celld-coord = { path = "../../celld/core" }
+celld-coord = { path = "../../celld/crates/coord" }

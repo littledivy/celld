@@ -1,7 +1,7 @@
 # DST: the real coordination core under simulation
 
 > **Status: LANDED, 2026-07-31.** The plan below is built. The sans-IO
-> coordination core ships as `celld-coord` (`celld/core/`); `tests/dst` drives
+> coordination core ships as `celld-coord` (`celld/crates/coord/`); `tests/dst` drives
 > it for real under the full fault model; `tests/p0/p0f` is deleted and its
 > coverage — every invariant, fault, tooth, and the lazy-lease-shadow oracle —
 > lives in `tests/dst` ([[p0f-coverage]]). The durability-path punt (in-process

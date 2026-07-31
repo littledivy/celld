@@ -3825,7 +3825,7 @@ async fn run_ws_closed(
     }
 }
 
-fn main() -> anyhow::Result<()> {
+pub fn run() -> anyhow::Result<()> {
     if replication::is_litestream_supervisor_invocation() {
         return replication::run_litestream_supervisor();
     }

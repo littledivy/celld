@@ -10,15 +10,14 @@ FROM rust:${RUST_VERSION}-bookworm AS celld-build
 ARG TARGETARCH
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
-COPY core ./core
-COPY src ./src
+COPY crates ./crates
 RUN --mount=type=cache,id=celld-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=celld-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=celld-target-${TARGETARCH},target=/src/target,sharing=locked \
     mkdir -p /out && \
     cargo build --release --locked && \
     install -m 755 target/release/celld /out/celld && \
-    PACKAGE_VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1) && \
+    PACKAGE_VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/celld/Cargo.toml | head -1) && \
     test "$(/out/celld --version)" = "celld ${PACKAGE_VERSION}"
 
 FROM celld-build AS test
@@ -35,7 +34,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates git && \
     rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY Cargo.toml /tmp/celld-Cargo.toml
+COPY crates/celld/Cargo.toml /tmp/celld-Cargo.toml
 RUN --mount=type=cache,id=litestream-source,target=/var/cache/litestream,sharing=locked \
     LITESTREAM_SHA=$(sed -n \
       's/^litestream-commit = "\(.*\)"$/\1/p' /tmp/celld-Cargo.toml) && \

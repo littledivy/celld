@@ -1,7 +1,7 @@
 //! The per-cell coordination lifecycle, reified sans-IO:
 //! `on_event(&mut Cell, now_mono, wall_ms, Event) -> Vec<Effect>`. This is the
 //! target production state machine that `ownership.rs` / the alarm scheduler
-//! execute, and that the private deterministic simulator drives.
+//! execute, and that a deterministic executor drives.
 //!
 //! Topology: authority is a NODE concern. There is no
 //! per-cell renewal here — the node lease (`crate::lease`) is the single
@@ -157,8 +157,10 @@ impl Cell {
     }
 
     /// The whole per-cell protocol — pure: no I/O, no awaits, no clock reads
-    /// (the clocks are injected).
-    pub fn on_event(&mut self, now_mono: Ms, wall_ms: Ms, ev: Event) -> Vec<Effect> {
+    /// (the clocks are injected). Both clocks are supplied for symmetry with the
+    /// executor's `Clock` port; `_now_mono` is currently unread (alarm backoff
+    /// is wall-scheduled since B1) and returns when the fence folds in.
+    pub fn on_event(&mut self, _now_mono: Ms, wall_ms: Ms, ev: Event) -> Vec<Effect> {
         let mut out = Vec::new();
 
         if ev == Event::NodeFenced {
@@ -253,7 +255,7 @@ impl Cell {
             }
             (Phase::Owned { .. }, Event::WakeEntryFailed) if self.hibernating => {
                 // The entry PUT failed: stay resident (the pin is the fallback).
-                // A `no_fail_closed` executor would evict anyway and lose the wake.
+                // An executor that skipped this gate would evict and lose the wake.
                 self.hibernating = false;
             }
             (Phase::Owned { .. }, Event::RestoreFailed) => {

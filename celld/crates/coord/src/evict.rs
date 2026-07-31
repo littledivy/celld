@@ -3,7 +3,7 @@
 //! eviction, the alarm-pin residency gate, owed-alarm retry, death detection.
 //! Each is a pure predicate over scalars the executor samples; the executor
 //! keeps the locks, the registry, and the interleaving. This module grows one
-//! decision at a time as the sweep is lifted (wiki/designs/dst.md, roadmap #1).
+//! decision at a time as the sweep is lifted.
 
 use crate::Ms;
 
@@ -20,8 +20,7 @@ pub enum AlarmPin {
 /// The fail-closed hibernation gate for an armed cell. A cell hibernates only
 /// when its alarm is far enough out to beat the stay-resident break-even AND
 /// its wake entry is DURABLE in the bucket — no durable entry, no eviction, so
-/// a lost index can never strand an armed alarm. This is the gate the sim's
-/// `no_fail_closed` tooth breaks.
+/// a lost index can never strand an armed alarm.
 ///
 /// `next_alarm_ms < 0` means no alarm is armed: nothing pins the cell.
 pub fn alarm_pin(
@@ -109,7 +108,7 @@ mod tests {
     }
 
     // The load-bearing case: a far alarm with NO durable wake entry must hold.
-    // Lifting here is exactly the `no_fail_closed` sabotage.
+    // Lifting here would strand the alarm — the fail-closed boundary.
     #[test]
     fn a_far_alarm_without_coverage_fails_closed() {
         let due = NOW + 60_000;
