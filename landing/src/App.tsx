@@ -338,7 +338,7 @@ function SchPortrait() {
   return (
     <svg
       className="sch-p"
-      viewBox="0 0 420 330"
+      viewBox="0 0 420 384"
       role="img"
       aria-label={SCH_ALT}
     >
@@ -346,46 +346,47 @@ function SchPortrait() {
       <rect
         className="sch-yours"
         x="10"
-        y="34"
+        y="62"
         width="400"
-        height="288"
+        height="316"
         rx="10"
       />
-      <text className="sch-lbl" x="24" y="58">
+      <text className="sch-lbl" x="24" y="86">
         YOUR INFRASTRUCTURE
       </text>
       {
         /* Traffic lands directly on the fleet; state flows to the bucket
           below. Both wires sit in the right half so neither crosses the
-          left-aligned boundary label. */
+          left-aligned boundary label, and each keeps a visible tail
+          outside the boundary it crosses. */
       }
       <line
         className="sch-wire hot"
         x1="230"
-        y1="26"
+        y1="30"
         x2="230"
-        y2="84"
+        y2="118"
         markerEnd="url(#ahg-p)"
       />
       <line
         className="sch-wire hot"
         x1="340"
-        y1="86"
+        y1="120"
         x2="340"
-        y2="32"
+        y2="30"
         markerEnd="url(#ahg-p)"
       />
-      <text className="sch-wlbl" x="230" y="14" textAnchor="middle">
+      <text className="sch-wlbl" x="230" y="16" textAnchor="middle">
         requests
       </text>
-      <text className="sch-wlbl" x="340" y="14" textAnchor="middle">
+      <text className="sch-wlbl" x="340" y="16" textAnchor="middle">
         responses
       </text>
       {/* A short stack reads as a fleet without introducing another flow. */}
       <SchNodes
         v="p"
         x={30}
-        y={86}
+        y={120}
         w={360}
         cols={40}
         rows={3}
@@ -395,31 +396,31 @@ function SchPortrait() {
       <line
         className="sch-wire"
         x1="210"
-        y1="180"
+        y1="214"
         x2="210"
-        y2="204"
+        y2="250"
         markerStart="url(#ah-p)"
         markerEnd="url(#ah-p)"
       />
-      <text className="sch-wlbl" x="222" y="196">
+      <text className="sch-wlbl" x="222" y="236">
         Litestream
       </text>
       <rect
         className="sch-bucket"
         x="30"
-        y="208"
+        y="256"
         width="360"
-        height="102"
+        height="112"
         rx="8"
       />
-      <text className="sch-lbl" x="210" y="232" textAnchor="middle">
+      <text className="sch-lbl" x="210" y="282" textAnchor="middle">
         YOUR S3 BUCKET
       </text>
-      <text className="sch-sub" x="210" y="252" textAnchor="middle">
+      <text className="sch-sub" x="210" y="302" textAnchor="middle">
         ownership lease · SQLite + LTX
       </text>
-      <Grid v="p" x={50} y={264} cols={40} rows={3} idle />
-      <text className="sch-sub" x="210" y="304" textAnchor="middle">
+      <Grid v="p" x={50} y={312} cols={40} rows={3} idle />
+      <text className="sch-sub" x="210" y="356" textAnchor="middle">
         10,000s of hibernated cells
       </text>
     </svg>
