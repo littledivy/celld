@@ -1555,6 +1555,24 @@ setup_node() {
   ssh "${SSH_OPTS[@]}" "$(target "$node")" \
     "bash -s" <<'REMOTE'
 set -euo pipefail
+# A package upgrade may otherwise restart celld in the middle of a paid run.
+# Mask future timers first, then let any upgrade already in flight finish
+# normally before taking apt's lock.
+sudo systemctl mask --now apt-daily.timer apt-daily-upgrade.timer >/dev/null
+printf '%s\n' \
+  'APT::Periodic::Enable "0";' \
+  'APT::Periodic::Update-Package-Lists "0";' \
+  'APT::Periodic::Unattended-Upgrade "0";' \
+  | sudo tee /etc/apt/apt.conf.d/20auto-upgrades >/dev/null
+deadline=$((SECONDS + 300))
+while sudo systemctl is-active --quiet apt-daily.service ||
+  sudo systemctl is-active --quiet apt-daily-upgrade.service; do
+  if ((SECONDS >= deadline)); then
+    echo "timed out waiting for automatic apt work to finish" >&2
+    exit 1
+  fi
+  sleep 1
+done
 sudo apt-get -o DPkg::Lock::Timeout=300 update -qq
 packages=(ca-certificates curl dnsutils iptables jq procps sysstat zstd)
 if ! command -v docker >/dev/null 2>&1; then

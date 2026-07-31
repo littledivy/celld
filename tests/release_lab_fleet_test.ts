@@ -780,6 +780,21 @@ esac
       2,
       "setup must wait for both apt locks instead of failing during unattended upgrades",
     );
+    assert.match(
+      setup,
+      /systemctl mask --now apt-daily\.timer apt-daily-upgrade\.timer/,
+      "setup must prevent automatic upgrades from restarting celld during a lab run",
+    );
+    assert.match(
+      setup,
+      /APT::Periodic::Unattended-Upgrade "0"/,
+      "setup must disable periodic unattended upgrades even if a timer is re-enabled",
+    );
+    assert.match(
+      setup,
+      /systemctl is-active --quiet apt-daily-upgrade\.service/,
+      "setup must wait for already-running automatic upgrades to finish",
+    );
   } finally {
     await Deno.remove(state, { recursive: true });
   }

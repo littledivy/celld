@@ -6880,3 +6880,27 @@
   port-range preflight therefore requires `-A`, as the documented local
   command already did. The wrapper retains that failed startup and driver
   metadata under its immutable label rather than overwriting it.
+- 2026-07-30 (The in-region 10,000-cell run exposed host upgrade interference)
+  The dedicated n11 driver passed its capacity preflight and opened 23,567
+  initial and reconnect sockets against ten nodes. Before the failure,
+  in-region connection p50/p99 was 368 ms/1.390 s. At 02:17:01 UTC, n10's
+  Ubuntu unattended upgrade replaced libc and `needrestart` deliberately
+  stopped celld, SSH, and other services. This was not a kernel crash, OOM,
+  Vultr reboot, or celld self-restart: the VM boot time remained 01:41 UTC,
+  systemd logged an explicit clean stop/start, and apt history binds it to the
+  libc upgrade.
+
+  The new celld process had a new node identity while ownership records still
+  named the cleanly stopped process. Peer authentication correctly rejected
+  stale-target tunnels with 401 until local crash recovery advanced affected
+  epochs; existing remote tunnels also closed. The final workload had 204
+  failed upgrades, 2,796 closed sockets, and verified only 6,144 of 10,000
+  ledgers. Bound snapshot:
+  `20260731T022204Z-ten-node-10000-unattended-upgrade-red`.
+
+  Lab setup now masks both apt periodic timers before package work, disables
+  periodic upgrades in apt configuration, and waits up to five minutes for
+  any already-running automatic upgrade to finish naturally. The setup
+  regression requires all three controls. Repeat the exact `c5af775d`
+  candidate and workload after applying only this host-policy change; do not
+  attribute the interrupted run's 401 cascade to the runtime.
