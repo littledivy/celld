@@ -295,6 +295,20 @@ Deno.test("release working-set summary gates recent residency and pressure evict
   }
 });
 
+Deno.test("release working-set wrapper analyzes a red driver's ledger", async () => {
+  const wrapper = await Deno.readTextFile(
+    fileURLToPath(new URL("./release-lab/run-working-set-remote.sh", import.meta.url)),
+  );
+  assert.match(
+    wrapper,
+    /if \[\[ -s "\$local_output\/working-set\.jsonl" \]\]; then\s+set \+e\s+deno run/,
+  );
+  assert.doesNotMatch(
+    wrapper,
+    /if \(\(run_status == 0\)\).*working-set\.jsonl/,
+  );
+});
+
 Deno.test("release chatroom exposes its deployment marker without creating a cell", async () => {
   const response = await worker.fetch(
     new Request("http://release-lab.test/__version"),

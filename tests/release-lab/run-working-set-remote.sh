@@ -275,7 +275,10 @@ jq -n \
     exit_code:$exit_code
   }' >"$local_output/driver.json"
 
-if ((run_status == 0)) && [[ -s "$local_output/working-set.jsonl" ]]; then
+# A red driver deliberately exits non-zero after writing its complete ledger.
+# Always run the residency oracle when that ledger exists so failed hills keep
+# the same evidence quality as green ones.
+if [[ -s "$local_output/working-set.jsonl" ]]; then
   set +e
   deno run -A "$ROOT/summarize-working-set.ts" \
     --results "$local_output/working-set.jsonl" \
