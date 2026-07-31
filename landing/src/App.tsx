@@ -143,11 +143,16 @@ function Grid({ v, x, y, cols, rows, idle }: {
   idle?: boolean;
 }) {
   const pad = idle ? 1 : 0; // room for the hollow cell's stroke
+  // The shared cell <pattern> tiles from the SVG origin on the CELL pitch, so
+  // the grid's own origin must land on that pitch too — otherwise the first
+  // and last columns are sliced mid-cell and the edge looks clipped.
+  const ax = Math.round(x / CELL) * CELL;
+  const ay = Math.round(y / CELL) * CELL;
   return (
     <rect
       fill={`url(#${idle ? "hib" : "live"}-${v})`}
-      x={x}
-      y={y}
+      x={ax}
+      y={ay}
       width={cols * CELL - 2.5 + pad}
       height={rows * CELL - 2.5 + pad}
     />
@@ -423,7 +428,7 @@ function SchPortrait() {
       <text className="sch-sub" x="210" y="302" textAnchor="middle">
         ownership lease · SQLite + LTX
       </text>
-      <Grid v="p" x={50} y={312} cols={40} rows={3} idle />
+      <Grid v="p" x={50} y={310} cols={40} rows={4} idle />
       <text className="sch-sub" x="210" y="356" textAnchor="middle">
         10,000s of hibernated cells
       </text>
