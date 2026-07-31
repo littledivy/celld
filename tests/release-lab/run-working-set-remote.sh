@@ -135,7 +135,7 @@ image_id=$(
     "docker pull '$DENO_IMAGE' >/dev/null && docker image inspect --format '{{.Id}}' '$DENO_IMAGE'"
 )
 args=(
-  run --frozen -A tests/release-lab/working-set.ts
+  run --frozen --node-modules-dir=none -A tests/release-lab/working-set.ts
   --manifest /results/manifest.json
   --results /results/working-set.jsonl
   --corpus /results/corpus.json
@@ -271,7 +271,7 @@ jq -n \
     exit_code:$exit_code
   }' >"$local_output/driver.json"
 
-if [[ -f "$local_output/working-set.jsonl" ]]; then
+if ((run_status == 0)) && [[ -s "$local_output/working-set.jsonl" ]]; then
   set +e
   deno run -A "$ROOT/summarize-working-set.ts" \
     --results "$local_output/working-set.jsonl" \
