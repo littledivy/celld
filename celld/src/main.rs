@@ -2086,17 +2086,23 @@ async fn proxy(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| serde_json::from_str(value).ok());
     if let Some(target) = ws.as_mut() {
-        let websocket_owner = if owner.epoch == 0 {
+        // The peer may have activated a hibernated cell while serving this
+        // request, advancing its epoch beyond the route we used to reach it.
+        // New peers stamp that post-activation epoch into the target. Older
+        // peers leave it absent, in which case refresh ownership rather than
+        // opening the host tunnel with a stale epoch.
+        let response_epoch = target.peer_epoch.filter(|epoch| *epoch > 0);
+        let websocket_owner = if owner.epoch == 0 || response_epoch.is_none() {
             ownership::resolve_owner(peer.storage, peer.bucket, request.scope)
                 .await?
                 .filter(|resolved| resolved.node == owner.node)
-                .context("capacity peer returned a WebSocket before ownership became visible")?
+                .context("peer returned a WebSocket before ownership became visible")?
         } else {
             owner.clone()
         };
         target.peer_node = Some(websocket_owner.node);
         target.peer_addr = Some(websocket_owner.addr);
-        target.peer_epoch = Some(websocket_owner.epoch);
+        target.peer_epoch = Some(response_epoch.unwrap_or(websocket_owner.epoch));
     }
     let (body, stream) = if streamed {
         (Vec::new(), Some(js::reqwest_response_stream(r)))
@@ -3034,7 +3040,9 @@ async fn do_handle(
     ).unwrap_or_default();
     let result = match ensure_cell_with_admission(&st.cx, &scope, force_admit).await {
         Ok(CellRoute::Local { tx, _activity }) => {
-            run_do_local(
+            let epoch = st.cx.epochs.lock().unwrap().get(&scope).copied()
+                .context("locally routed cell has no fencing epoch");
+            let result = run_do_local(
                 &st.cx,
                 tx,
                 _activity,
@@ -3049,7 +3057,19 @@ async fn do_handle(
                 },
                 None,
             )
-            .await
+            .await;
+            match (result, epoch) {
+                (Ok(mut response), Ok(epoch)) => {
+                    if let Some(target) = response.ws.as_mut() {
+                        // A remote ingress uses this exact epoch for /__ws.
+                        // Capture it after activation; its cached route may
+                        // describe the preceding hibernated epoch.
+                        target.peer_epoch = Some(epoch);
+                    }
+                    Ok(response)
+                }
+                (Err(error), _) | (_, Err(error)) => Err(error),
+            }
         }
         Ok(CellRoute::Remote(_)) => return stale_route_response(&scope),
         Err(error) => Err(error),
@@ -4028,29 +4048,27 @@ async fn async_main() -> anyhow::Result<()> {
     // thread, release replication. A later request re-activates (fresh epoch).
     let idle_evict_s: u64 = std::env::var("CELLD_IDLE_EVICT_S")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(300);
-    let scx = cx.clone();
-    let flusher = std::sync::Arc::new(wake::WakeFlusher::new());
-    let sweep_flusher = flusher.clone();
+    let hibernation_slots = Arc::new(tokio::sync::Semaphore::new(4));
+    let hibernations_in_flight = Arc::new(AtomicUsize::new(0));
+
+    // Capacity sampling is a control loop, not eviction bookkeeping. Keep it
+    // independent of the per-cell maintenance sweep below: alarm
+    // reconciliation and replica checks perform remote I/O and can take
+    // minutes at fleet density, while admission and lease advertisements need
+    // a fresh host sample every five seconds.
+    let load_cx = cx.clone();
+    let load_hibernations_in_flight = hibernations_in_flight.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
-        let hibernation_slots = Arc::new(tokio::sync::Semaphore::new(4));
-        let hibernations_in_flight = Arc::new(AtomicUsize::new(0));
-        let mut unreplicated_epochs = std::collections::HashMap::<String, u64>::new();
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut process_load = ProcessLoadSampler::default();
-        // Routes of cells this task woke last tick. Holding them one tick
-        // keeps the activity pin alive until the woken cell's thread has
-        // seeded next_alarm_ms and touched its idle clock — otherwise the
-        // eviction pass below can reap a cell in the same tick that woke it,
-        // before its first alarm poll ever runs.
-        let mut wake_guards: Vec<CellRoute> = Vec::new();
         loop {
             tick.tick().await;
-            wake_guards.clear();
-            let resident_cells = scx
+            let resident_cells = load_cx
                 .owned_cells
                 .load(Ordering::Relaxed)
-                .saturating_sub(hibernations_in_flight.load(Ordering::Relaxed));
-            let host_websockets = scx
+                .saturating_sub(load_hibernations_in_flight.load(Ordering::Relaxed));
+            let host_websockets = load_cx
                 .websocket_counts
                 .lock()
                 .unwrap()
@@ -4061,17 +4079,17 @@ async fn async_main() -> anyhow::Result<()> {
             let cpu_percent_x100 = process_load.sample_cpu_percent_x100();
             let open_fds = open_file_descriptors();
             let fd_limit = file_descriptor_limit();
-            let was_shedding = scx.shedding.load(Ordering::Acquire);
-            let pressure = scx.pressure_config.state(
+            let was_shedding = load_cx.shedding.load(Ordering::Acquire);
+            let pressure = load_cx.pressure_config.state(
                 resident_cells,
                 rss_bytes,
                 cpu_percent_x100,
                 was_shedding,
             );
-            scx.admission_pressure
+            load_cx.admission_pressure
                 .store(pressure.admission_blocked, Ordering::Release);
-            scx.shedding.store(pressure.shedding, Ordering::Release);
-            scx.node_load.update(ownership::NodeLoadSample {
+            load_cx.shedding.store(pressure.shedding, Ordering::Release);
+            load_cx.node_load.update(ownership::NodeLoadSample {
                 resident_cells,
                 host_websockets,
                 rss_bytes,
@@ -4096,10 +4114,35 @@ async fn async_main() -> anyhow::Result<()> {
                     "node capacity pressure relieved"
                 );
             }
-            let pressure_target = pressure.shedding.then(|| {
+        }
+    });
+
+    let scx = cx.clone();
+    let flusher = std::sync::Arc::new(wake::WakeFlusher::new());
+    let sweep_flusher = flusher.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut unreplicated_epochs = std::collections::HashMap::<String, u64>::new();
+        // Routes of cells this task woke last tick. Holding them one tick
+        // keeps the activity pin alive until the woken cell's thread has
+        // seeded next_alarm_ms and touched its idle clock — otherwise the
+        // eviction pass below can reap a cell in the same tick that woke it,
+        // before its first alarm poll ever runs.
+        let mut wake_guards: Vec<CellRoute> = Vec::new();
+        loop {
+            tick.tick().await;
+            wake_guards.clear();
+            let load = scx.node_load.snapshot();
+            let pressure_reason = scx.pressure_config.trigger(
+                load.resident_cells,
+                load.rss_bytes,
+                load.cpu_percent_x100,
+            );
+            let pressure_target = scx.shedding.load(Ordering::Acquire).then(|| {
                 scx.pressure_config.release_target(
-                    resident_cells,
-                    pressure.trigger.unwrap_or("hysteresis"),
+                    load.resident_cells,
+                    pressure_reason.unwrap_or("hysteresis"),
                 )
             });
             // Every committed alarm change reaches the bucket within one tick,
@@ -4220,7 +4263,7 @@ async fn async_main() -> anyhow::Result<()> {
                 .collect();
             scopes.sort_by_key(|entry| std::cmp::Reverse(entry.1));
             let mut pressure_evictions_remaining = pressure_target
-                .map(|target| resident_cells.saturating_sub(target));
+                .map(|target| load.resident_cells.saturating_sub(target));
             for (scope, idle) in scopes {
                 let pressure_evict =
                     pressure_evictions_remaining.is_some_and(|remaining| remaining > 0);

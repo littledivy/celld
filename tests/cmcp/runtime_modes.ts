@@ -16,6 +16,7 @@ if (
     "origins",
     "explorer",
     "routing",
+    "sampling",
     "capacity",
     "replication",
   ].includes(
@@ -23,7 +24,7 @@ if (
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|capacity]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|sampling|capacity|replication]",
   );
 }
 
@@ -1304,6 +1305,10 @@ function managedBucket(
     doClasses?: string[];
     sqliteClasses?: string[];
     rawMetadata?: Record<string, unknown>;
+    listDelay?: {
+      prefixIncludes: string;
+      milliseconds: number;
+    };
   } = {},
 ): {
   server: Deno.HttpServer;
@@ -1377,6 +1382,12 @@ function managedBucket(
       url.searchParams.get("list-type") === "2"
     ) {
       const prefix = url.searchParams.get("prefix") ?? "";
+      if (
+        options.listDelay &&
+        prefix.includes(options.listDelay.prefixIncludes)
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, options.listDelay!.milliseconds));
+      }
       const delimiter = url.searchParams.get("delimiter");
       const matching = [...objects.keys()].filter((key) => key.startsWith(prefix));
       const commonPrefixes = delimiter
@@ -1629,9 +1640,10 @@ async function assertWebSocketEcho(
   port: number,
   name: string,
   verifyClose = false,
+  queryParameter = "name",
 ): Promise<void> {
   const socket = new WebSocket(
-    `ws://127.0.0.1:${port}/ws?name=${encodeURIComponent(name)}`,
+    `ws://127.0.0.1:${port}/ws?${queryParameter}=${encodeURIComponent(name)}`,
   );
   await new Promise<void>((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error(`${name} WebSocket did not open`)), 5_000);
@@ -4151,7 +4163,7 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
   const source = `
     export class TestObject {
       constructor(state) { this.state = state; }
-      fetch(request) {
+      async fetch(request) {
         if (request.headers.get("Upgrade") === "websocket") {
           const pair = new WebSocketPair();
           this.state.acceptWebSocket(pair[0], ["routing-contract"]);
@@ -4160,6 +4172,7 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
         if (new URL(request.url).pathname === "/binary") {
           return new Response(request.body);
         }
+        await this.state.storage.put("replicated", true);
         return new Response(${JSON.stringify(objectBody)});
       }
       webSocketMessage(socket, message) {
@@ -4254,6 +4267,7 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       env: {
         ...commonEnvironment,
         TMPDIR: runtime,
+        CELLD_NODE: port === portA ? "routing-owner" : "routing-peer",
       },
       stdout: "piped",
       stderr: "piped",
@@ -4264,7 +4278,7 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
   };
 
   try {
-    const owner = startNode(portA, runtimeA);
+    let owner = startNode(portA, runtimeA);
     children.push(owner);
     const activated = await waitForJson(portA);
     const scope = await (await fetch(`http://127.0.0.1:${portA}/scope`)).text();
@@ -4555,6 +4569,50 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     await assertWebSocketEcho(portB, "cross-node-routing", true);
     await assertCrossNodeWebSocketBroadcast(portA, portB);
 
+    // A remote route can outlive the owner's resident isolate. Restarting the
+    // same node session preserves its advertised address and local state but
+    // correctly advances the cell's fencing epoch on activation. The first
+    // accepted WebSocket must tunnel with that new epoch, not the ingress's
+    // cached pre-restart epoch. This is the same transition as idle
+    // hibernation without pretending the in-memory S3 fixture is Litestream.
+    const coldName = "cross-node-websocket-after-owner-restart";
+    const coldScope = await (
+      await fetch(
+        `http://127.0.0.1:${portA}/scope?cell=${encodeURIComponent(coldName)}`,
+      )
+    ).text();
+    assert.deepEqual(
+      await waitForJson(portA, `/?cell=${encodeURIComponent(coldName)}`),
+      { ok: true, body: objectBody },
+    );
+    assert.deepEqual(
+      await waitForJson(portB, `/?cell=${encodeURIComponent(coldName)}`),
+      { ok: true, body: objectBody },
+      "the ingress must cache the live owner's pre-restart route",
+    );
+    const coldOwnershipKey = `cells/${coldScope}/own.json`;
+    const coldOwnershipBefore = JSON.parse(
+      bucket.readText(coldOwnershipKey) ?? "null",
+    ) as { epoch: number } | null;
+    assert.ok(coldOwnershipBefore);
+    owner.kill("SIGTERM");
+    await owner.status;
+    owner = startNode(portA, runtimeA);
+    children.push(owner);
+    assert.deepEqual(await waitForJson(portA), { ok: true, body: objectBody });
+    await assertWebSocketEcho(portB, coldName, true, "cell");
+    const coldOwnershipAfter = JSON.parse(
+      bucket.readText(coldOwnershipKey) ?? "null",
+    ) as { epoch: number } | null;
+    assert.ok(coldOwnershipAfter);
+    assert.equal(
+      coldOwnershipAfter.epoch,
+      coldOwnershipBefore.epoch + 1,
+      "the first post-restart WebSocket must activate a fresh epoch",
+    );
+    const ownershipAfterRestart = bucket.readText(ownershipKey);
+    assert.ok(ownershipAfterRestart);
+
     const diagnosed = await new Deno.Command(binary, {
       args: [
         "diagnose",
@@ -4583,7 +4641,7 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     );
     assert.equal(
       bucket.readText(ownershipKey),
-      ownershipBefore,
+      ownershipAfterRestart,
       "connectivity diagnostics must not change cell ownership",
     );
 
@@ -4646,7 +4704,7 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       });
       assert.equal(
         bucket.readText(ownershipKey),
-        ownershipBefore,
+        ownershipAfterRestart,
         "an unreachable but live owner must never trigger acquisition or takeover",
       );
     }
@@ -4775,6 +4833,125 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     throw error;
   } finally {
     await stop(children, [bucket.server], [runtimeA, runtimeB]);
+  }
+}
+
+async function capacitySamplingOutrunsSlowMaintenanceSweep(): Promise<void> {
+  const source = `
+    export class TestObject {
+      fetch() { return new Response("sampled"); }
+    }
+    export default {
+      fetch(request, env) {
+        return env.OBJECT.getByName("slow-maintenance").fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+    listDelay: {
+      prefixIncludes: "/ltx/e",
+      milliseconds: 15_000,
+    },
+  });
+  const runtime = await Deno.makeTempDir({
+    prefix: "cells-slow-maintenance-runtime-",
+  });
+  const port = availableLoopbackPort();
+  const environment = {
+    TMPDIR: runtime,
+    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+    CELLD_WORKERS: "1",
+    CELLD_TTL_MS: "3000",
+    CELLD_IDLE_EVICT_S: "1",
+    CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+    AWS_ACCESS_KEY_ID: "standalone-access",
+    AWS_SECRET_ACCESS_KEY: "standalone-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    RUST_LOG: "error",
+  };
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+      "--advertise",
+      `127.0.0.1:${port}`,
+    ],
+    env: environment,
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+
+  try {
+    await waitForBody(port, "sampled");
+    const response = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(await response.text(), "sampled");
+
+    const slowSweepStarted = () =>
+      bucket.requests.some((request) =>
+        request.method === "GET" &&
+        request.pathname === "/managed-test/" &&
+        (new URLSearchParams(request.search).get("prefix") ?? "").includes(
+          "/ltx/e",
+        )
+      );
+    const sweepDeadline = Date.now() + 15_000;
+    while (!slowSweepStarted() && Date.now() < sweepDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(
+      slowSweepStarted(),
+      "the fixture must block the maintenance sweep in a replica check",
+    );
+
+    // The maintenance LIST remains blocked for fifteen seconds. Diagnose
+    // after eleven: a sampler coupled to that sweep is necessarily >10 s
+    // stale, while the independent five-second controller remains fresh.
+    await new Promise((resolve) => setTimeout(resolve, 11_000));
+    const nodeKey = bucket.keys().find((key) => key.startsWith("nodes/") && key.endsWith(".json"));
+    assert.ok(nodeKey);
+    const node = nodeKey.slice("nodes/".length, -".json".length);
+    const diagnosed = await new Deno.Command(binary, {
+      args: [
+        "diagnose",
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        "127.0.0.1:0",
+        "--peer",
+        node,
+      ],
+      env: environment,
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    const diagnosticOutput = [
+      new TextDecoder().decode(diagnosed.stdout),
+      new TextDecoder().decode(diagnosed.stderr),
+    ].join("\n");
+    assert.equal(diagnosed.success, true, diagnosticOutput);
+    const loadAge = /\bload_age_ms=(\d+)/.exec(diagnosticOutput);
+    assert.ok(loadAge, diagnosticOutput);
+    assert.ok(
+      Number(loadAge[1]) < 8_000,
+      `capacity sample starved behind maintenance:\n${diagnosticOutput}`,
+    );
+  } finally {
+    await stop([child], [bucket.server], [runtime]);
   }
 }
 
@@ -6181,7 +6358,10 @@ if (selectedSuite === "replication") {
   await invalidLitestreamBinaryFailsBeforeServing();
   await replicationProcessExitSelfFences();
 } else if (selectedSuite === "capacity") {
+  await capacitySamplingOutrunsSlowMaintenanceSweep();
   await pressureSheddingMovesCellsToSpare();
+} else if (selectedSuite === "sampling") {
+  await capacitySamplingOutrunsSlowMaintenanceSweep();
 } else if (selectedSuite === "routing") {
   await activationTimingDoesNotWaitForIsolateStartup();
   await liveOwnerRoutingDoesNotCauseTakeover();
@@ -6210,6 +6390,7 @@ if (
   selectedSuite !== "byo" &&
   selectedSuite !== "explorer" &&
   selectedSuite !== "routing" &&
+  selectedSuite !== "sampling" &&
   selectedSuite !== "capacity" &&
   selectedSuite !== "replication"
 ) {
@@ -6224,6 +6405,7 @@ if (selectedSuite === "all") {
   await twoBareManagedNodesProxyAndFailOver();
   await activationTimingDoesNotWaitForIsolateStartup();
   await liveOwnerRoutingDoesNotCauseTakeover();
+  await capacitySamplingOutrunsSlowMaintenanceSweep();
   await pressureSheddingMovesCellsToSpare();
   await sqliteExplorerReadsHibernatedReplica();
   await lazyShadowOnlyObservesRelease();
