@@ -46,7 +46,7 @@ fi
 duration=${FAULT_PROBE_DURATION_SECONDS:-300}
 request_rate=${FAULT_PROBE_REQUEST_RATE:-200}
 concurrency=${FAULT_PROBE_CONCURRENCY:-64}
-request_timeout=${FAULT_PROBE_REQUEST_TIMEOUT_MS:-5000}
+request_timeout=${FAULT_PROBE_REQUEST_TIMEOUT_MS:-20000}
 recovery_timeout=${FAULT_PROBE_RECOVERY_TIMEOUT_SECONDS:-120}
 driver_name="${LAB_PREFIX}-n$((LAB_LOADED_NODE_COUNT + 1))"
 driver_public_ip=$(
@@ -133,6 +133,8 @@ jq -n \
   --argjson duration_seconds "$duration" \
   --argjson request_rate "$request_rate" \
   --argjson concurrency "$concurrency" \
+  --argjson request_timeout_ms "$request_timeout" \
+  --argjson recovery_timeout_seconds "$recovery_timeout" \
   --argjson exit_code "$run_status" \
   '{
     schema:1,
@@ -143,6 +145,8 @@ jq -n \
     duration_seconds:$duration_seconds,
     request_rate:$request_rate,
     concurrency:$concurrency,
+    request_timeout_ms:$request_timeout_ms,
+    recovery_timeout_seconds:$recovery_timeout_seconds,
     exit_code:$exit_code
   }' >"$local_output/driver.json"
 

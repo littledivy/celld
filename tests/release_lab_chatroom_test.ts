@@ -111,7 +111,9 @@ Deno.test("release fault probe retries activation and verifies its final baselin
       const room = new URL(request.url).pathname.split("/")[2];
       const count = (requests.get(room) ?? 0) + 1;
       requests.set(room, count);
-      return count === 1 ? new Response("activating", { status: 503 }) : Response.json(ledger);
+      return count === 1 || count === 3
+        ? new Response("activating", { status: 503 })
+        : Response.json(ledger);
     },
   );
   const directory = await Deno.makeTempDir({ prefix: "celld-fault-probe-" });
@@ -153,18 +155,26 @@ Deno.test("release fault probe retries activation and verifies its final baselin
     const records = (await Deno.readTextFile(results)).trim().split("\n").map(
       (line) => JSON.parse(line),
     );
-    assert.deepEqual(records.at(-1), {
+    const summary = records.at(-1);
+    assert.ok(records.every((record) => typeof record.at === "string"));
+    assert.ok(summary.recovery_ms.p50 >= 90);
+    assert.ok(summary.recovery_ms.max < 1_000);
+    delete summary.at;
+    delete summary.recovery_ms;
+    assert.deepEqual(summary, {
       type: "fault_probe_summary",
       ok: true,
       rooms: 2,
       requests: 2,
-      successes: 2,
-      transient_failures: {},
+      successes: 0,
+      recovery_requests: 2,
+      recovery_failures: 0,
+      transient_failures: { http_503: 2 },
       integrity_errors: 0,
       unrecovered_rooms: 0,
-      recovery_ms: null,
+      request_latency_ms: null,
     });
-    assert.ok([...requests.values()].every((count) => count >= 3));
+    assert.ok([...requests.values()].every((count) => count >= 5));
   } finally {
     await server.shutdown();
     await Deno.remove(directory, { recursive: true });

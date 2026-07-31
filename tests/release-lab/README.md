@@ -556,9 +556,12 @@ The remote probe first reads all 10,000 `/verify` endpoints, retrying activation
 exact count, sequence, checksum, and retained-heap baseline for every room. It then prints
 `fault_probe_ready` and sustains rotating-ingress reads at a fixed request rate. Inject the
 preregistered fault only after that line appears. Transient transport and HTTP failures are measured
-as outage evidence; any changed ledger is an immediate integrity failure. Its final pass must
-recover and match every room before the command can succeed. The driver remains credentialless, and
-`driver.json` binds the committed probe, image digest, duration, request rate, and concurrency.
+as timestamped outage evidence, and the first failure starts an immediate bounded recovery probe
+instead of waiting for the next full-room sweep. Successful request latency is retained separately
+so a slow restore is not confused with unavailability; any changed ledger is an immediate integrity
+failure. Its final pass must recover and match every room before the command can succeed. The driver
+remains credentialless, and `driver.json` binds the committed probe, image digest, duration, request
+rate, concurrency, and request/recovery timeouts.
 
 For smaller steps that fit the operator machine's port range, the equivalent direct command is:
 

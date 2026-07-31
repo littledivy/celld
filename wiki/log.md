@@ -6990,3 +6990,46 @@
   first stimulus for process kill, VM loss, and multi-node loss; WebSocket
   reconnect behavior remains a later layer rather than weakening the ledger
   oracle.
+- 2026-07-30 (The 10,000-ledger process-kill gate passed and separated lease
+  wait from restore cost) The credentialless n11 driver reactivated and
+  snapshotted all 10,000 ledgers, then sustained 200 rotating-ingress reads per
+  second while n2's Dockerized celld process received `SIGKILL`. systemd
+  replaced the container in about four seconds (`NRestarts=1`). Across 60,001
+  requests the first probe recorded 58,945 successes, 972 five-second client
+  timeouts, and 84 retryable HTTP 500s; all 10,000 final count/sequence/
+  checksum/heap-marker tuples matched, with zero integrity errors and zero
+  unrecovered rooms. Evidence:
+  `fault-process-20260731T0310Z` and fleet snapshot
+  `20260731T033919Z-process-sigkill-green`.
+
+  Recovery remained on demand. n2 reactivated 1,000 cells: 899 copied the
+  prior process's same-host SQLite database and 101 restored from R2. On the
+  new node session, route timing was p50/p95 6.87/10.85 seconds. The dominant
+  local-recovery phase was not SQLite copying (about 12 ms p50) but waiting for
+  the prior node-session lease to expire safely (node-lease lookup p50/p95
+  6.12/7.57 seconds). Reusing a node-session ID would remove that wait but is
+  not a safe local tweak: the current lease acquisition contract assumes each
+  ID is a singleton and can overwrite its existing record, so a cloned or
+  duplicated ID could briefly create two serving processes. Keep the
+  lease-bounded fresh-session fence for v0.0.1 unless an incarnation-aware
+  protocol is designed and tested.
+
+  The reactivation baseline independently exposed a machine-loss tail. After
+  the earlier all-fleet restart erased locality, remote restores of these tiny
+  databases took roughly 6–10 seconds, almost entirely in Litestream restore.
+  Epoch-one replicas commonly contained 16–25 small LTX objects because the
+  live daemon snapshots only weekly; replay therefore pays many R2 round
+  trips. Same-host restores were about 7–30 ms. This must be quantified under
+  the whole-VM fault before choosing between compaction, restore-path, and
+  placement changes: blindly shortening the snapshot interval across 10,000
+  mostly idle databases could trade latency for synchronized bucket cost.
+
+  The first probe's 5-second timeout mislabeled slow successful activations as
+  transport failures, and its recovery percentile was quantized by a
+  roughly-50-second full-room sweep (reported p95 about 100 seconds). The
+  ratchet timestamps every event, actively retries each failed room, records
+  successful request latency, raises the default request timeout to 20
+  seconds, and binds both timeouts in driver evidence. Focused private tests
+  require the immediate recovery path and exact final ledger match. The next
+  fault is a whole VM loss, followed by a two-node loss; do not advance density
+  until that remote-only recovery path is understood.

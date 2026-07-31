@@ -47,7 +47,13 @@ async function run(options: ProbeOptions) {
     mode: 0o600,
   });
   const encoder = new TextEncoder();
-  const emit = (value: unknown) => output.writeSync(encoder.encode(`${JSON.stringify(value)}\n`));
+  const emit = (value: Record<string, unknown>) =>
+    output.writeSync(encoder.encode(`${
+      JSON.stringify({
+        at: new Date().toISOString(),
+        ...value,
+      })
+    }\n`));
 
   const baseline = new Map<string, VerifyPayload>();
   const baselineStarted = Date.now();
@@ -59,9 +65,16 @@ async function run(options: ProbeOptions) {
       index,
       options.requestTimeoutMs,
       options.recoveryTimeoutMs,
-      (attempt) => {
+      (attempt, durationMs, error) => {
         baselineRequests++;
-        emit({ type: "baseline_attempt", room, attempt });
+        emit({
+          type: "baseline_attempt",
+          room,
+          attempt,
+          duration_ms: durationMs,
+          outcome: error === undefined ? "success" : "failure",
+          ...(error === undefined ? {} : failure(error)),
+        });
       },
     );
     baseline.set(room, payload);
@@ -85,42 +98,111 @@ async function run(options: ProbeOptions) {
   const inFlight = new Set<Promise<void>>();
   const failures: Record<string, number> = {};
   const outageStarted = new Map<string, number>();
+  const recoveryTasks = new Map<string, Promise<void>>();
   const recoveryMs: number[] = [];
+  const requestLatencyMs: number[] = [];
   let requests = 0;
   let successes = 0;
+  let recoveryRequests = 0;
+  let recoveryFailures = 0;
   let integrityErrors = 0;
+
+  const recordRecovery = (
+    room: string,
+    source: "traffic" | "active_retry",
+    attempt?: number,
+  ) => {
+    const outage = outageStarted.get(room);
+    if (outage === undefined) return;
+    const elapsed = Date.now() - outage;
+    outageStarted.delete(room);
+    recoveryMs.push(elapsed);
+    emit({ type: "recovery", room, recovery_ms: elapsed, source, attempt });
+  };
+
+  const startRecovery = (room: string, offset: number) => {
+    if (recoveryTasks.has(room)) return;
+    const task = (async () => {
+      const deadline = Date.now() + options.recoveryTimeoutMs;
+      let attempt = 0;
+      while (Date.now() < deadline && outageStarted.has(room)) {
+        await delay(Math.min(1_000, 100 + attempt * 100));
+        if (!outageStarted.has(room)) return;
+        const started = performance.now();
+        recoveryRequests++;
+        try {
+          const payload = await verify(
+            manifest.ingresses[(offset + attempt) % manifest.ingresses.length],
+            room,
+            options.requestTimeoutMs,
+          );
+          const durationMs = Math.round(performance.now() - started);
+          const expected = baseline.get(room)!;
+          if (!sameLedger(payload, expected)) {
+            integrityErrors++;
+            emit({
+              type: "recovery_integrity_error",
+              room,
+              expected,
+              received: payload,
+            });
+          }
+          emit({
+            type: "recovery_attempt",
+            room,
+            attempt,
+            duration_ms: durationMs,
+            outcome: "success",
+          });
+          recordRecovery(room, "active_retry", attempt);
+          return;
+        } catch (error) {
+          recoveryFailures++;
+          emit({
+            type: "recovery_attempt",
+            room,
+            attempt,
+            duration_ms: Math.round(performance.now() - started),
+            outcome: "failure",
+            ...failure(error),
+          });
+        }
+        attempt++;
+      }
+    })().finally(() => recoveryTasks.delete(room));
+    recoveryTasks.set(room, task);
+  };
 
   const launch = (index: number) => {
     const room = rooms[index % rooms.length];
     const ingressIndex = index % manifest.ingresses.length;
+    const requestStarted = performance.now();
     const task = verify(
       manifest.ingresses[ingressIndex],
       room,
       options.requestTimeoutMs,
     ).then((payload) => {
       successes++;
+      requestLatencyMs.push(Math.round(performance.now() - requestStarted));
       const expected = baseline.get(room)!;
       if (!sameLedger(payload, expected)) {
         integrityErrors++;
         emit({ type: "integrity_error", room, expected, received: payload });
       }
-      const outage = outageStarted.get(room);
-      if (outage !== undefined) {
-        const elapsed = Date.now() - outage;
-        outageStarted.delete(room);
-        recoveryMs.push(elapsed);
-        emit({ type: "recovery", room, recovery_ms: elapsed });
-      }
+      recordRecovery(room, "traffic");
     }).catch((error) => {
       const name = failureName(error);
       failures[name] = (failures[name] ?? 0) + 1;
-      if (!outageStarted.has(room)) outageStarted.set(room, Date.now());
+      if (!outageStarted.has(room)) {
+        outageStarted.set(room, Date.now());
+        startRecovery(room, index);
+      }
       emit({
         type: "transient_failure",
         room,
         ingress: ingressIndex,
-        name,
-        message: error instanceof Error ? error.message : String(error),
+        duration_ms: Math.round(performance.now() - requestStarted),
+        ...failure(error),
       });
     }).finally(() => inFlight.delete(task));
     inFlight.add(task);
@@ -136,6 +218,7 @@ async function run(options: ProbeOptions) {
     launch(requests++);
   }
   await Promise.allSettled(inFlight);
+  await Promise.allSettled([...recoveryTasks.values()]);
 
   let unrecovered = 0;
   await mapLimit(rooms, options.concurrency, async (room, index) => {
@@ -175,9 +258,12 @@ async function run(options: ProbeOptions) {
     rooms: rooms.length,
     requests,
     successes,
+    recovery_requests: recoveryRequests,
+    recovery_failures: recoveryFailures,
     transient_failures: failures,
     integrity_errors: integrityErrors,
     unrecovered_rooms: unrecovered,
+    request_latency_ms: distribution(requestLatencyMs),
     recovery_ms: distribution(recoveryMs),
   };
   emit(summary);
@@ -192,21 +278,24 @@ async function retryVerify(
   offset: number,
   requestTimeoutMs: number,
   recoveryTimeoutMs: number,
-  onAttempt?: (attempt: number) => void,
+  onAttempt?: (attempt: number, durationMs: number, error?: unknown) => void,
 ): Promise<VerifyPayload> {
   const deadline = Date.now() + recoveryTimeoutMs;
   let attempt = 0;
   let lastError: unknown;
   while (Date.now() < deadline) {
-    onAttempt?.(attempt);
+    const started = performance.now();
     try {
-      return await verify(
+      const payload = await verify(
         ingresses[(offset + attempt) % ingresses.length],
         room,
         requestTimeoutMs,
       );
+      onAttempt?.(attempt, Math.round(performance.now() - started));
+      return payload;
     } catch (error) {
       lastError = error;
+      onAttempt?.(attempt, Math.round(performance.now() - started), error);
       attempt++;
       await delay(Math.min(1000, 100 + attempt * 100));
     }
@@ -259,7 +348,7 @@ export function parseOptions(args: string[]): ProbeOptions {
     durationMs: 300_000,
     requestRate: 200,
     concurrency: 64,
-    requestTimeoutMs: 5_000,
+    requestTimeoutMs: 20_000,
     recoveryTimeoutMs: 120_000,
   };
   for (let index = 0; index < args.length; index++) {
@@ -321,6 +410,13 @@ function failureName(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   const status = /^HTTP (\d+)$/.exec(message)?.[1];
   return status === undefined ? "transport" : `http_${status}`;
+}
+
+function failure(error: unknown) {
+  return {
+    name: failureName(error),
+    message: error instanceof Error ? error.message : String(error),
+  };
 }
 
 function withTrailingSlash(value: string): string {
