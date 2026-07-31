@@ -7268,3 +7268,71 @@
   hibernation/reactivation under connection density, then raise clients per
   room above two while preserving the socket, resident, and load-freshness
   gates.
+- 2026-07-31 (The 40,000-connection takeover storm found two coupled
+  concurrency knees) Four clients attached to each of the retained 10,000
+  rooms after every loaded node received a fresh process identity and empty
+  local state. This is intentionally harsher than an ordinary restart: all
+  10,000 ownership records reference expired sessions, so the connection ramp
+  is also a whole-fleet ownership takeover and restore storm.
+
+  Increasing the stateless Worker pool to 256 without separately bounding
+  cold routing saturated R2 badly enough that all ten nodes self-fenced. A
+  dedicated lease HTTP transport did not make that safe: R2 service time,
+  rather than connection-pool contention alone, exceeded the 10-second node
+  TTL. Runtime `f14bfe2` therefore added `CELLD_ACTIVATIONS`, a complete
+  nonresident-route admission bound independent of `CELLD_WORKERS`, plus a
+  private black-box regression that delays ownership I/O and requires the
+  configured concurrency ceiling. The canonical timing event now includes
+  activation-slot wait.
+
+  The controlled exact-image curve was:
+
+  - 256 Workers / 128 activations: 26,080/40,000 opened and stayed open;
+    Worker queue/execution p50 was 16.76/6.51 seconds and activation-slot wait
+    p50/p95 was 1.98/17.32 seconds. All ten nodes stayed fenced-safe, but the
+    extra Worker isolates spent the ramp waiting behind cold admission.
+  - 128/128: 32,560 opened and stayed open, exactly 10,000 residents, zero
+    restarts; queue/execution p50 fell to 15.31/1.94 seconds and slot-wait p50
+    was zero. Evidence:
+    `20260731T122303Z-workers128-activations128-f14bfe2-stable-red`.
+  - 160/128: 32,734 opened and stayed open, exactly 10,000 residents, zero
+    restarts. The additional 32 Workers bought only 0.5%, while route p50 rose
+    from 0.85 to 1.34 seconds. Evidence:
+    `20260731T123502Z-workers160-activations128-f14bfe2-stable-red`.
+  - 128/96: the best safe point, but only narrowly: 32,919 opened and stayed
+    open, exactly 10,000 residents, zero restarts. Lower R2 concurrency reduced
+    node-lookup/lease-permit/acquisition/restore p95 from
+    0.90/0.16/1.89/6.79 seconds at 128 slots to
+    0.57/0.05/1.56/6.44 seconds, while slot-wait p95 rose from 5.76 to 8.43
+    seconds. Evidence:
+    `20260731T130319Z-workers128-activations96-f14bfe2-stable-red`.
+  - 256/160 self-fenced n7 and n9; it opened 20,905 and retained 19,209.
+    Evidence: `20260731T121139Z-workers256-activations160-self-fence-red`.
+    256/192 was worse: 17,133 opened, 10,708 remained, with self-fencing.
+
+  The scheduler finding is real but not yet an architectural correction. A
+  stateless isolate currently accepts one fetch, then remains occupied while
+  its `env.NS.get(...).fetch()` waits for cold admission and R2. Excess Worker
+  isolates therefore become expensive activation waiters rather than useful
+  warm-request capacity. Multiplexing suspended fetches in one V8 isolate, or
+  moving admission before an isolate is consumed without replaying user code,
+  requires a deliberate runtime change; tuning Workers above the cold bound
+  cannot solve it.
+
+  A plausible shorter fix was also falsified rather than promoted. Candidate
+  `0d64803` extended unavailable-node negative caching from 250 ms to one
+  renewal interval (capped at two seconds) and added a multi-wave regression.
+  Live uncached node lookups fell only 5,830 to 5,058; opens regressed to
+  31,057, n2 self-fenced, 724 established sockets closed, and hold residents
+  fell to 9,976. Removing routing reads had removed accidental backpressure
+  from authoritative takeover attempts. Snapshot:
+  `20260731T125243Z-takeover-cache-0d64803-self-fence-red`. Commit `5d16362`
+  reverted the candidate and its overfitted regression.
+
+  This hill is now at diminishing returns for configuration alone. The 30
+  second handshake gate remains red specifically for a simultaneous 10,000-cell
+  takeover, while the earlier 20,000-socket/10,000-resident ordinary density
+  gate remains green. Keep the takeover result as a separate recovery/SLO
+  workload. Next expand the steady-state lab with a fresh 10,000-room namespace,
+  low-rate durable chat frames, and exact post-hold verification; do not keep
+  binary-searching activation counts without a scheduler design change.
