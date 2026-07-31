@@ -25,9 +25,10 @@ input and expected decision:
 - proposed shadow release plus the continuous authority action (`hold`,
   `renew`, `fence`, or `no_lease`).
 
-The record shape intentionally matches
-`tests/p0/p0f/corpus/lazy-lease-shadow.json`. The runtime retains the latest
-eight decisions and repeats them over its authenticated presence socket.
+The record shape intentionally matches the golden corpus in
+`tests/dst/src/lazy_shadow.rs` (migrated out of the retired p0f driver; the
+corpus now validates the real `celld_coord::lease::decide`). The runtime retains
+the latest eight decisions and repeats them over its authenticated presence socket.
 CMCP deduplicates by fleet, node session, and sequence. This makes reconnects
 and Durable Object restarts replay-safe without adding an acknowledgement or
 another runtime task.

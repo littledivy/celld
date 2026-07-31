@@ -1,5 +1,13 @@
 # True DST: run the real coordination and durability under simulation
 
+> **Update 2026-07-31 — coordination reification LANDED.** The sans-IO core
+> below shipped as the `celld-coord` crate (`celld/core/`), and `tests/dst`
+> drives it for real under the full fault model. `tests/p0/p0f` is deleted; its
+> coverage (invariants, teeth, and the migrated lazy-lease-shadow oracle) now
+> lives in `tests/dst` — see [[p0f-coverage]]. The durability-path punt (WAL
+> capture in-process) still stands. The gap analysis below is the record of the
+> starting point.
+>
 > **Status: RESEARCH / direction-setting, 2026-07-31.** Extends
 > [[deterministic-sim-testing]] with a concrete plan grounded in how the shipped
 > code is actually structured. **Scope for this pass: get a proper sans-IO

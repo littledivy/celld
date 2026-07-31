@@ -11,8 +11,8 @@
 //!
 //! Grown one subsystem at a time. Landed: the pure `wake`/`pressure` transitions,
 //! the node-lease `lease` decision, and the per-cell `cell` acquisition. The
-//! full ownership lifecycle (`on_event`) reifies `ownership.rs` and negates
-//! `tests/p0/p0f/src/core.rs` — see the reification design pass in the doc.
+//! full ownership lifecycle (`on_event`) reifies `ownership.rs` as the single
+//! source of the coordination decision — see the design pass in the doc.
 #![allow(dead_code)] // interface module: ports and variants wire in per subsystem
 
 pub mod cell;
@@ -84,8 +84,8 @@ pub trait Rand {
 
 /// Durability, kept a subprocess in production (Litestream), modeled in the
 /// sim. Pinned here; wired in step 4. The sim impl applies the REPL_LAG /
-/// torn-write / stale-restore faults the p0f driver already knows how to
-/// inject — proving coordination correctness given a durability oracle.
+/// torn-write / stale-restore faults the private simulator injects —
+/// proving coordination correctness given a durability oracle.
 pub trait Replicator {
     /// Begin replicating this cell at `epoch` (a new owner restores then serves).
     fn activate(&mut self, cell: &str, epoch: u64);

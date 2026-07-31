@@ -17,7 +17,6 @@ Run against the in-repo `celld/` engine by default:
 
 ```console
 deno task test:runtime
-deno task test:sim
 deno task test:private
 ```
 

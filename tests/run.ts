@@ -166,122 +166,13 @@ async function conformance() {
   }
 }
 
-async function simulator(deep: boolean) {
-  // 40k, not 100k: the faithful entry model needs a cooldown long enough for
-  // recovery to complete (~2,050 steps per seed against the old ~850), so 40k
-  // seeds explore about the same number of total schedules as 100k did before
-  // — at 3.6 min instead of 8.7, which keeps the release gate under its cron
-  // interval. Depth per seed went up; the count came down to pay for it.
-  const parameters = deep ? ["40000", "5", "300"] : ["1000", "5", "300"];
-  const manifest = `${runtimeRoot}/p0/p0f/Cargo.toml`;
-  await run("cargo", [
-    "test",
-    "--manifest-path",
-    manifest,
-    "--locked",
-  ]);
-  await run("cargo", [
-    "clippy",
-    "--manifest-path",
-    manifest,
-    "--all-targets",
-    "--locked",
-    "--",
-    "-D",
-    "warnings",
-  ]);
-  await run("cargo", [
-    "run",
-    "--manifest-path",
-    manifest,
-    "--release",
-    "--locked",
-    "--",
-    ...parameters,
-  ]);
-  await teeth(manifest);
-}
-
-// Meta-test: sabotage the runtime model and require the simulator to notice.
-// An invariant that cannot fail is worse than no invariant, and the failure is
-// invisible — the suite stays green either way. Each feature below breaks a
-// specific rule, so a green run here means the checks still bite.
-//
-// no_fail_closed earns its place here as of 2026-07-26: the model now writes
-// the wake entry on the reconcile sweep rather than atomically with the arm,
-// so the gate is load-bearing and removing it loses wakes.
-//
-// no_entry_with_truth is deliberately ABSENT, and the reason is a result
-// rather than a gap: with the owner-death sweep in place, a fleet that never
-// writes an entry still fires every alarm. Cells fail closed and stay
-// resident, and an owner that dies is swept. Entries buy hibernation, not
-// correctness — so that sabotage no longer violates anything, and asserting
-// it would be asserting a property the system does not claim.
-const SABOTAGE_SEEDS = 2000;
-
-async function teeth(manifest: string) {
-  const SABOTAGE = [
-    "v1_alarm",
-    "no_fail_closed",
-    "no_death_sweep",
-    "eager_entry_delete",
-  ];
-  for (const feature of SABOTAGE) {
-    const child = new Deno.Command("cargo", {
-      args: [
-        "run",
-        "--manifest-path",
-        manifest,
-        "--release",
-        "--locked",
-        "--features",
-        feature,
-        "--",
-        String(SABOTAGE_SEEDS),
-        "5",
-        "300",
-      ],
-      stdin: "null",
-      stdout: "piped",
-      stderr: "piped",
-    });
-    const out = await child.output();
-    const stdout = new TextDecoder().decode(out.stdout);
-    const stderr = new TextDecoder().decode(out.stderr);
-    // A non-zero exit is NOT proof: a compile error, a renamed feature, or a
-    // cfg block that stopped building also exits non-zero, and would have
-    // printed "correctly violated" — the meta-test that exists to prove the
-    // invariants can fail must itself fail for the right reason only.
-    const violations = stdout.match(/"VIOLATION"/g)?.length ?? 0;
-    if (violations === 0) {
-      console.error(
-        `teeth: sabotage "${feature}" produced no VIOLATION line ` +
-          `(exit ${out.code}). Either the simulator's checks have gone ` +
-          `vacuous, or the sabotage build is broken:\n${stderr.slice(-2000)}`,
-      );
-      Deno.exit(1);
-    }
-    if (out.code === 0) {
-      console.error(
-        `teeth: sabotage "${feature}" printed ${violations} violation(s) ` +
-          `but exited 0 — the gate is not wired to the checks`,
-      );
-      Deno.exit(1);
-    }
-    console.log(`teeth: ${feature} correctly violated (${violations})`);
-  }
-}
-
 const mode = Deno.args[0] ?? "all";
-if (mode === "conformance") {
+if (mode === "conformance" || mode === "all") {
+  // The DST harness (run inside `conformance`) subsumed the p0f simulator: it
+  // drives the real `celld-coord` core under the same fault model, reproduces
+  // every anti-vacuity tooth (`mnexec`), and holds the lazy-lease-shadow oracle
+  // (`lazy_shadow`). `tests/p0/p0f` was deleted; nothing was lost.
   await conformance();
-} else if (mode === "sim") {
-  await simulator(false);
-} else if (mode === "sim:deep") {
-  await simulator(true);
-} else if (mode === "all") {
-  await conformance();
-  await simulator(false);
 } else {
   console.error(`unknown runtime-test mode: ${mode}`);
   Deno.exit(2);

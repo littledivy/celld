@@ -11,8 +11,9 @@ relocation, not a simplification.** It is a materially better relocation —
 five times tighter uncovered window, three times fewer orphans, no per-tick
 LIST — but the mechanism count is the test that was set, and it fails it.
 
-Run `--features per_node_index` in `tests/p0/p0f`; sabotage flags are listed
-in its `Cargo.toml`.
+(Retired: `tests/p0/p0f` was deleted 2026-07-31 after `tests/dst` subsumed it.
+This experiment's conclusion stands; the `--features per_node_index` build no
+longer exists. The numbers below are the record.)
 
 ## Numbers
 

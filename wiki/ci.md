@@ -149,13 +149,14 @@ A corpus entry should record the seed, the invariant violated, and one line on
 what was wrong — so it reads as documentation of a real failure mode, not an
 opaque number.
 
-The first explicit non-seed corpus now lives privately at
-`tests/p0/p0f/corpus/lazy-lease-shadow.json`. It is versioned, decoded during
-every simulator run, and contains named snapshots with the invariant and
-expected authority decision. The same gate runs unit tests and strict Clippy
-for the model, 300,000 seeded random decision snapshots, and 300,000 seeded
-stateful lazy-lifecycle transitions in addition to the 300,000-step multi-node
-ownership smoke schedule. New shadow-canary disagreements still need a
+The first explicit non-seed corpus now lives privately as the golden table in
+`tests/dst/src/lazy_shadow.rs` (migrated out of the retired p0f driver). It
+holds named snapshots with the invariant and expected authority decision, and
+validates the REAL `celld_coord::lease::decide` — not a model copy. The same
+`conformance` gate runs the DST crate's unit tests and strict Clippy, 200,000
+seeded random decision snapshots, and seeded stateful lazy-lifecycle
+transitions, alongside the multi-node ownership and alarm schedules (`mnexec`).
+New shadow-canary disagreements still need a
 required ingestion/triage path before lazy leases can become the default.
 
 ---

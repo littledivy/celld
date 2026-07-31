@@ -1,5 +1,15 @@
 # P0-F: sans-IO core + deterministic simulation
 
+> **Retired 2026-07-31.** `tests/p0/p0f` is deleted. The sans-IO core it
+> prototyped now ships as the `celld-coord` crate (`celld/core/`), driven for
+> real by the DST harness in `tests/dst` — which subsumed every p0f invariant,
+> fault, and anti-vacuity tooth, and holds the migrated lazy-lease-shadow
+> oracle (`tests/dst/src/lazy_shadow.rs`). The coverage proof lives in
+> [`../designs/p0f-coverage.md`](../designs/p0f-coverage.md); the reification
+> in [`../designs/true-dst.md`](../designs/true-dst.md). This page is kept as
+> the historical record of *why* the core is sans-IO; its `p0f/src/*` links no
+> longer resolve.
+
 Closes the two v1 failure classes that no amount of bucket semantics fixes
 ([`../v1-failure-modes.md`](../v1-failure-modes.md)):
 
@@ -185,8 +195,8 @@ production does.
 
 ### Lazy-lease supplement (2026-07-24)
 
-The private simulator now replays ten versioned decision cases from
-`tests/p0/p0f/corpus/lazy-lease-shadow.json`. They cover the real-process shadow
+The private simulator replays ten versioned decision cases (migrated to the
+golden table in `tests/dst/src/lazy_shadow.rs`). They cover the real-process shadow
 proposal/reset observations plus activation-before-authority, linger, renewal,
 inactive expiry, release, and fencing. Each trusted-main smoke gate then runs:
 

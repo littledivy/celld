@@ -1,17 +1,16 @@
 //! The per-cell coordination lifecycle, reified sans-IO:
 //! `on_event(&mut Cell, now_mono, wall_ms, Event) -> Vec<Effect>`. This is the
 //! target production state machine that `ownership.rs` / the alarm scheduler
-//! execute, and that the simulator and a repointed p0f driver drive — negating
-//! `tests/p0/p0f/src/core.rs`.
+//! execute, and that the private deterministic simulator drives.
 //!
-//! Topology correction vs. p0f: authority is a NODE concern. There is no
+//! Topology: authority is a NODE concern. There is no
 //! per-cell renewal here — the node lease (`crate::lease`) is the single
 //! heartbeat, and a cell's cell/own.json record is write-once-then-CAS. The
 //! monotonic self-fence lives at the node level; a cell learns it lost
 //! authority two ways: `NodeFenced` (the node lease lapsed) or `CasRejected`
 //! (a competitor advanced this one cell's epoch).
 //!
-//! Alarms are celld's REAL mechanism, not p0f's idealization: RUN-FIRST, not
+//! Alarms are celld's REAL mechanism, not an idealization: RUN-FIRST, not
 //! claim-then-run (`service_due_alarm` is cell-local — `begin_alarm_handler` is
 //! in-memory, the handler runs, then `finish_alarm_handler` deletes the row).
 //! At-most-once across owners is NOT a durable claim; it is the epoch-prefix

@@ -31,7 +31,6 @@ it. The rationale, coverage index, and results live in `wiki/`.
 
 ```sh
 deno task test:runtime
-deno task test:sim
 ```
 
 ## Web application

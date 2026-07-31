@@ -1,10 +1,16 @@
 # p0f → tests/dst coverage scorecard
 
-The goal of the DST reification is a single, auditable outcome: **delete
+> **CLOSED 2026-07-31 — `tests/p0/p0f` deleted.** Every row below reached ✓ (or
+> weakened-and-accepted with the weaker form asserted in dst), driving the real
+> `celld-coord` core. The final review found one live artifact p0f held that the
+> alarm/ownership sim did not cover — the **lazy-lease-shadow oracle** (a golden
+> decision table the in-progress rollout validates against). Rather than lose it,
+> it was migrated to `tests/dst/src/lazy_shadow.rs`, where it now validates the
+> real `celld_coord::lease::decide` instead of p0f's model copy. Then p0f went.
+
+The goal of the DST reification was a single, auditable outcome: **delete
 `tests/p0/p0f/` and lose nothing, because `tests/dst/` covers everything it does
-and more — driving the real code instead of a model.** This file is the
-scorecard. When every row below is ✓ (or explicitly weakened-and-accepted), we
-`git rm -r tests/p0/p0f`.
+and more — driving the real code instead of a model.**
 
 Legend: ✓ covered (real code) · ~ partial / modeled-not-real · ✗ gap.
 
@@ -82,10 +88,25 @@ foundation branch, driving the real decisions:
 - **RPO gap is real and quantified** — the acked-but-unreplicated tail is lost on
   handoff; this is what in-process WAL capture (deferred) closes.
 
-## Definition of done
+## Lazy-lease-shadow oracle (the final-review find)
 
-`git rm -r tests/p0/p0f` is justified when: every Invariant row is ✓ or
-weakened-and-accepted with the weaker form asserted in dst; the alarm/wake/
-hibernation state machine is reified and driven real; the fault model and all
-four teeth are reproduced in dst; and a final review confirms no p0f seed class
-is unrepresented. Track progress by editing this file as rows flip.
+p0f was two tools, not one. Beyond the ownership/alarm sim (`core.rs`) it held
+the **lazy-lease-shadow** validator (`lazy.rs` + `corpus/lazy-lease-shadow.json`)
+— the golden decision table the live rollout matches celld's shadow output
+against (wiki/lazy-lease-shadow-triage.md). The alarm/ownership reification did
+not touch it; deleting p0f wholesale would have lost it.
+
+| Piece | p0f | tests/dst | Real? |
+|---|---|---|---|
+| authority decision (hold/renew/fence/release/no-lease, lazy idle release) | `lazy::decide` (copy) | `lease::decide` | ✓ now drives real code |
+| shadow-release proposal (propose without acting) | `lazy.rs` | `lazy_shadow::decide` | ✓ |
+| golden corpus (10 named cases) | JSON | `lazy_shadow::corpus` (Rust literals) | ✓ validated vs `lease::decide` |
+| lifecycle bookkeeping invariants | `Machine` | `lazy_shadow::Machine` | ✓ |
+
+## Definition of done — MET
+
+Every Invariant row is ✓ or weakened-and-accepted with the weaker form asserted
+in dst; the alarm/wake/hibernation state machine is reified and driven real; the
+fault model and all four teeth are reproduced in dst; and the final review found
+the one unrepresented artifact (the lazy-shadow oracle) and migrated it rather
+than dropping it. `tests/p0/p0f` deleted 2026-07-31.

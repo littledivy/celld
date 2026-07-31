@@ -47,6 +47,11 @@
 // the deferred in-process WAL capture addresses; wiki/designs/true-dst.md.)
 
 #![allow(dead_code)] // a test-only crate: the harness is exercised via #[test]
+
+// The lazy-lease-shadow oracle, migrated out of the retired p0f driver — it
+// guards the live rollout's golden decision table against `lease::decide`.
+mod lazy_shadow;
+
 use celld_coord::cell::{acquire, Acquire, Owner};
 use celld_coord::lease::{decide, LeaseAction, LeaseTick};
 use std::collections::BTreeMap;

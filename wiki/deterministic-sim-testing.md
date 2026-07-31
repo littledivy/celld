@@ -46,8 +46,9 @@ credibility (the FoundationDB effect).
 - **Architecture requirement, day one**: coordination core = pure state machines
   (per-cell lifecycle: inactive → acquiring → restoring → active → draining,
   plus hibernation, alarm truth with replication lag, and wake entries;
-  per-node: lease renewal, takeover, and uncoordinated wakers — all modelled
-  in the p0f simulator, tests/p0/p0f, [[alarms]]) over traits for clock,
+  per-node: lease renewal, takeover, and uncoordinated wakers — all driven in
+  the DST harness, tests/dst, against the real `celld-coord` core, [[alarms]])
+  over traits for clock,
   CAS-store, cell-runtime events. Production impl = tokio + real S3. Sim
   impl = in-memory CAS store with injectable latency, 412/409 races, stale
   ETags, clock skew,

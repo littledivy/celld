@@ -2,7 +2,7 @@
 //!
 //! A cell's authority lives in one write-once-then-CAS record,
 //! `cells/<cell>/own.json` = `{ node, epoch }`. Acquiring it is the
-//! Probing→Claiming logic `p0f/core.rs` models: read the record, and — for a
+//! Probing→Claiming logic `ownership.rs` performs: read the record, and — for a
 //! record owned by someone else — read that owner's node lease to see if it is
 //! still alive, then either take over at `epoch+1` or defer. Only the GETs and
 //! the CAS are I/O; the branching (epoch math, take-over-vs-advance-vs-defer)

@@ -7846,3 +7846,33 @@
   eager_entry_delete teeth, tier-3 orphan recovery / death-sweep), the residual
   faults (backward skew, brownout, entry-drop, crash-restart), and the I3/RPO
   bounds.
+
+- 2026-07-31 (Negated and deleted p0f) Completed the reification and
+  `git rm -r tests/p0/p0f`. The scorecard (`wiki/designs/p0f-coverage.md`)
+  reached all ✓: I1-I7 + RPO assert their real bounds driving `celld-coord`
+  (I3 fence-overshoot holds because the fence is monotonic; RPO loss is bounded
+  by the replication lag window), every fault is reproduced, and all five teeth
+  bite in `mnexec` (v1_alarm, no_fail_closed, no_death_sweep, eager_entry_delete,
+  plus NoEpochAdvance — the "and more").
+
+  The final review caught what a blind delete would have lost: p0f was TWO
+  tools. Beyond the ownership/alarm sim (`core.rs`) it held the lazy-lease-shadow
+  oracle (`lazy.rs` + `corpus/lazy-lease-shadow.json`) — the golden decision
+  table the IN-PROGRESS lazy rollout validates celld's shadow output against
+  (`ownership.rs` still emits `LeaseLifecycleShadowDecision`s;
+  wiki/lazy-lease-shadow-triage.md). The alarm/ownership work never touched it.
+  Rather than drop it, migrated it to `tests/dst/src/lazy_shadow.rs`: the 10-case
+  corpus as Rust literals, now validating the REAL `celld_coord::lease::decide`
+  (line-for-line the same decision `lazy::decide` copied) plus the shadow-release
+  predicate and the `Machine` bookkeeping invariants. Strictly better than p0f —
+  a copy-drift between celld's shipped decision and the oracle now fails the
+  gate instead of passing silently.
+
+  Rewired the harness: `tests/run.ts` dropped `simulator()`/`teeth()` and the
+  `sim`/`sim:deep` modes (dst runs inside `conformance`, which every gate
+  already invokes); removed the `test:sim`/`test:sim:deep` deno tasks. Scrubbed
+  the private-path references to `tests/p0/p0f` from `celld/core/` doc comments
+  (it exports verbatim to public; naming a private path there was a latent
+  violation) and updated the wiki (ci, deterministic-sim-testing, the p0f page's
+  retirement banner, true-dst, the closed scorecard). p0f is in git history if
+  ever needed; nothing live was lost.
