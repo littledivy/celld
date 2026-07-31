@@ -7672,6 +7672,19 @@
   and requires both to retire after exactly one cell-corpus LIST. Re-run the
   full gate and deploy this batched candidate before resuming the fleet.
 
+  Live validation of `4836a00` found that the batched scan itself exceeded the
+  waker's three-minute advisory lease: the bucket has more than 200,000
+  `cells/` objects, and n3 acquired the role while n2's scan was still in
+  flight. Services were stopped before the duplicate scans could fan out.
+  Waker leadership must renew independently during long recovery work and
+  cancel that work if renewal loses its conditional-write race. The private
+  regression now holds one `cells/` LIST beyond a three-tick lease while two
+  runtimes compete and requires that only the original scan occurs. It also
+  exposed and fixed a false atomicity hole in the fake S3 server: request
+  bodies are now consumed before conditional PUT compare-and-swap, leaving no
+  suspension point where two `If-None-Match` claims can both win. The focused
+  test passed five repeats and the complete private gate passed before deploy.
+
 - 2026-07-31 (Released v0.0.1 refresh from private 1660d5e) Force-refreshed the
   public v0.0.1 on denoland/celld from private main 1660d5e (fix(runtime):
   stabilize private cancellation tests), gated on a green Full private tier on

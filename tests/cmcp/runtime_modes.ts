@@ -1516,6 +1516,11 @@ function managedBucket(
         );
       }
       return await withCellOwnershipTracking(key, async () => {
+        // Consume the body before the compare-and-swap. There must be no
+        // suspension point between observing the current ETag and replacing
+        // the object, or concurrent conditional writes can both succeed in
+        // this in-memory S3 model.
+        const body = await request.arrayBuffer();
         const current = objects.get(key);
         const ifNoneMatch = request.headers.get("If-None-Match");
         const ifMatch = request.headers.get("If-Match");
@@ -1523,7 +1528,7 @@ function managedBucket(
           return new Response(null, { status: 412 });
         }
         const object = {
-          body: await request.arrayBuffer(),
+          body,
           etag: `"test-${etagSequence++}"`,
         };
         objects.set(key, object);
@@ -6980,9 +6985,17 @@ async function wakeEntriesMirrorCommittedAlarms(): Promise<void> {
 async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> {
   const bucket = managedBucket(
     `export default { fetch() { return new Response("waker-gc-ready"); } };`,
+    {
+      // Longer than the three-tick role TTL. A second runtime will start a
+      // duplicate corpus scan unless the first holder renews while blocked.
+      listDelay: { prefixIncludes: "cells/", milliseconds: 600 },
+    },
   );
-  const runtimeDirectory = await Deno.makeTempDir({ prefix: "celld-waker-gc-" });
-  const port = availableLoopbackPort();
+  const runtimeDirectories = await Promise.all([
+    Deno.makeTempDir({ prefix: "celld-waker-gc-a-" }),
+    Deno.makeTempDir({ prefix: "celld-waker-gc-b-" }),
+  ]);
+  const ports = [availableLoopbackPort(), availableLoopbackPort()];
   bucket.writeText(
     "nodes/expired-waker-gc.json",
     JSON.stringify({ node: "expired-waker-gc", expires_ms: 0 }),
@@ -6999,33 +7012,35 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
       addr: "127.0.0.1:1",
     }),
   );
-  const child = new Deno.Command(binary, {
-    args: [
-      "--bucket",
-      "s3://managed-test",
-      "--endpoint",
-      origin(bucket.server),
-      "--listen",
-      `127.0.0.1:${port}`,
-    ],
-    env: {
-      TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_NODE: "waker-gc-current",
-      CELLD_WORKERS: "1",
-      CELLD_TTL_MS: "1000",
-      CELLD_WAKER_TICK_MS: "100",
-      AWS_ACCESS_KEY_ID: "standalone-access",
-      AWS_SECRET_ACCESS_KEY: "standalone-secret",
-      AWS_REGION: "auto",
-      AWS_EC2_METADATA_DISABLED: "true",
-      RUST_LOG: "error",
-    },
-    stdout: "null",
-    stderr: "inherit",
-  }).spawn();
+  const children = runtimeDirectories.map((runtimeDirectory, index) =>
+    new Deno.Command(binary, {
+      args: [
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        `127.0.0.1:${ports[index]}`,
+      ],
+      env: {
+        TMPDIR: runtimeDirectory,
+        LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+        CELLD_NODE: `waker-gc-current-${index}`,
+        CELLD_WORKERS: "1",
+        CELLD_TTL_MS: "1000",
+        CELLD_WAKER_TICK_MS: "100",
+        AWS_ACCESS_KEY_ID: "standalone-access",
+        AWS_SECRET_ACCESS_KEY: "standalone-secret",
+        AWS_REGION: "auto",
+        AWS_EC2_METADATA_DISABLED: "true",
+        RUST_LOG: "error",
+      },
+      stdout: "null",
+      stderr: "inherit",
+    }).spawn()
+  );
   try {
-    await waitForBody(port, "waker-gc-ready");
+    await Promise.all(ports.map((port) => waitForBody(port, "waker-gc-ready")));
     const deadline = Date.now() + 5_000;
     while (
       bucket.readText("nodes/expired-waker-gc.json") !== undefined &&
@@ -7048,8 +7063,9 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
       "the waker must not retire a live node lease",
     );
     assert.ok(
-      bucket.readText("nodes/waker-gc-current.json") !== undefined,
-      "the waker must preserve its own authoritative node lease",
+      bucket.readText("nodes/waker-gc-current-0.json") !== undefined &&
+        bucket.readText("nodes/waker-gc-current-1.json") !== undefined,
+      "the wakers must preserve their own authoritative node leases",
     );
     assert.ok(
       bucket.requests.some((request) =>
@@ -7068,7 +7084,7 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
       "one dead-node batch must scan the cell corpus only once",
     );
   } finally {
-    await stop([child], [bucket.server], [runtimeDirectory]);
+    await stop(children, [bucket.server], runtimeDirectories);
   }
 }
 

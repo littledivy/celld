@@ -4841,6 +4841,8 @@ async fn async_main() -> anyhow::Result<()> {
     tokio::spawn(async move {
         let tick_ms: u64 = std::env::var("CELLD_WAKER_TICK_MS").ok()
             .and_then(|v| v.parse().ok()).unwrap_or(60_000);
+        let lease_ttl_ms = tick_ms.saturating_mul(3).min(i64::MAX as u64);
+        let renew_ms = (lease_ttl_ms / 3).max(1);
         let mut tick = tokio::time::interval(Duration::from_millis(tick_ms));
         let mut guards: Vec<CellRoute> = Vec::new();
         // Nodes whose cells were swept but whose expired lease record could
@@ -4851,10 +4853,32 @@ async fn async_main() -> anyhow::Result<()> {
             tick.tick().await;
             guards.clear();
             if !wake::try_hold_waker(
-                &wcx.c, &wcx.bucket, &wcx.node, now_ms(), (tick_ms * 3) as i64,
+                &wcx.c, &wcx.bucket, &wcx.node, now_ms(), lease_ttl_ms as i64,
             ).await {
                 continue;
             }
+            // A death sweep can legitimately outlive the ordinary waker
+            // tick: a large bucket may require hundreds of LIST pages before
+            // ownership records can be grouped. Renew independently while
+            // the sweep is in flight, and cancel the work if renewal loses
+            // its conditional-write race. Otherwise another node can acquire
+            // the expired role and multiply an already expensive scan.
+            let renew_c = wcx.c.clone();
+            let renew_bucket = wcx.bucket.clone();
+            let renew_node = wcx.node.clone();
+            let (lease_lost_tx, mut lease_lost_rx) = tokio::sync::oneshot::channel();
+            let renewer = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(renew_ms)).await;
+                    if !wake::try_hold_waker(
+                        &renew_c, &renew_bucket, &renew_node, now_ms(), lease_ttl_ms as i64,
+                    ).await {
+                        let _ = lease_lost_tx.send(());
+                        break;
+                    }
+                }
+            });
+            let work = async {
             // A wake entry is written by the owner's own reconcile pass,
             // so an owner that died between arming an alarm and its next
             // sweep left no entry. Entry-driven discovery cannot see that
@@ -4862,9 +4886,9 @@ async fn async_main() -> anyhow::Result<()> {
             // Activating the dead node's cells restores their truth,
             // which is the only way to learn an alarm is armed.
             //
-            // Paid per death (one LIST of nodes/, then one LIST of cells/
-            // plus a GET per cell for each newly dead node) rather than
-            // per arm. Arms are frequent and deaths are rare, so
+            // Paid per death batch (one LIST of nodes/, then one LIST of
+            // cells/ plus a GET per ownership record) rather than per arm.
+            // Arms are frequent and deaths are rare, so
             // insuring the rare event at per-arm cost is backwards —
             // a synchronous entry PUT on every setAlarm costs ~$2,160/mo
             // at 10k cells arming once a minute, against ~$0.04 per death
@@ -4963,6 +4987,19 @@ async fn async_main() -> anyhow::Result<()> {
                     Err(e) => warn!(%scope, error = %e, "waker revival failed"),
                 }
             }
+            };
+            tokio::pin!(work);
+            tokio::select! {
+                biased;
+                result = &mut lease_lost_rx => {
+                    warn!(
+                        channel_closed = result.is_err(),
+                        "waker lease renewal failed; cancelling in-flight recovery"
+                    );
+                }
+                _ = &mut work => {}
+            }
+            renewer.abort();
         }
     });
 
