@@ -4741,7 +4741,9 @@ async fn async_main() -> anyhow::Result<()> {
                     // abort ordinary eviction if the cell became active.
                     // Pressure eviction intentionally ignores recency.
                     let current_idle = js::idle_secs(&scope).unwrap_or(0);
-                    if !pressure_evict && current_idle < idle_evict_s {
+                    if celld_coord::evict::idle(pressure_evict, current_idle, idle_evict_s)
+                        == celld_coord::evict::Verdict::Keep
+                    {
                         cell.activity.abort_close();
                         continue;
                     }

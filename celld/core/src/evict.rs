@@ -40,6 +40,26 @@ pub fn alarm_pin(
     }
 }
 
+/// Whether the sweep evicts a cell on this pass, or keeps it resident.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Evict,
+    Keep,
+}
+
+/// Ordinary recency eviction, with a pressure override. Under pressure the
+/// sweep evicts regardless of how recently the cell was touched — shedding load
+/// is the whole point; otherwise a cell is evicted only once it has been idle
+/// for at least `idle_evict_s`. The armed-alarm pin is a separate, earlier gate
+/// (`alarm_pin`); this decides an unpinned cell's fate.
+pub fn idle(pressure_evict: bool, idle_s: u64, idle_evict_s: u64) -> Verdict {
+    if pressure_evict || idle_s >= idle_evict_s {
+        Verdict::Evict
+    } else {
+        Verdict::Keep
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,5 +99,22 @@ mod tests {
     fn the_break_even_boundary_holds() {
         let due = NOW + RESIDENT;
         assert_eq!(alarm_pin(due, NOW, RESIDENT, true), AlarmPin::Hold);
+    }
+
+    #[test]
+    fn a_recently_touched_cell_is_kept() {
+        assert_eq!(idle(false, 10, 60), Verdict::Keep);
+    }
+
+    #[test]
+    fn an_idle_cell_past_the_threshold_is_evicted() {
+        assert_eq!(idle(false, 60, 60), Verdict::Evict); // boundary is inclusive
+        assert_eq!(idle(false, 120, 60), Verdict::Evict);
+    }
+
+    // Pressure ignores recency: a just-touched cell is still shed.
+    #[test]
+    fn pressure_evicts_regardless_of_recency() {
+        assert_eq!(idle(true, 0, 60), Verdict::Evict);
     }
 }

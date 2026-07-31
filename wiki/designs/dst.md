@@ -67,6 +67,39 @@ about widening the seam so more shipping code runs under the same lens.
    deep sim — the two-exercisers plan in the record below. Catches design bugs
    the random simulator's incompleteness can miss.
 
+### Closing the seam — slice tracker (roadmap #1)
+
+The seam state today: the *leaf* decisions run in production over the core
+(`lease::decide`, `cell::acquire`/`relinquish`, `wake::WakeCore`,
+`pressure::PressureConfig`, `evict::alarm_pin`). The *orchestration* —
+`ensure_cell`, the maintenance sweep, alarm firing — is still imperative in
+`celld/src`, and `lifecycle::on_event` (the unified state machine) runs only in
+the sim. Each slice below lifts one pure decision into `celld-coord` and makes
+production its executor; the pattern is `acquire_cell` (decision in core, I/O +
+interleaving in the caller). Easiest → highest-leverage:
+
+**A. The sweep** (one decision each, low risk — the interleaving guards stay in
+the executor):
+- ✅ `evict::alarm_pin` — fail-closed hibernation gate for an armed cell.
+- ⬜ `evict::idle` — idle/pressure eviction: `(pressure_evict, idle_s,
+  idle_evict_s) -> Evict|Keep`.
+- ⬜ `evict::replica_gate` — "no durable replica for this epoch, do not
+  hibernate."
+- ⬜ `evict::owed_retry` — the owed-alarm reconcile/backoff schedule.
+- ⬜ death/orphan detection — owner-lease lapse → sweep its cells.
+
+**B. Wire `ensure_cell` onto `on_event`** (highest leverage). Today production
+composes the lifecycle from leaf calls plus glue; `on_event` runs only in the
+sim. Make `ensure_cell` build an `Event`, call `on_event`, and run the `Effect`s
+through the existing tokio/S3 executor — the slice that makes production run the
+code dst actually tests. Large; the sweep slices are the on-ramp.
+
+**C. Adapter-faithfulness test** (orthogonal, cheap). A conformance test that
+the executor performs each `Effect` correctly: `Fence ⇒ process::exit`,
+`CasWrite ⇒ the conditional S3 call`, `ArmDurable ⇒ wake-entry write`,
+`ConsumeAlarm ⇒ delete`. Closes "the hands do what the brain says" without a
+refactor.
+
 ---
 
 ## Design record (how we got here)
