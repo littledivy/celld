@@ -723,7 +723,7 @@ mod executor {
                 }
                 Effect::RestoreTruth { .. } => Some(Event::RestoreOk { alarm: self.alarm }),
                 Effect::ArmDurable { gen, due_wall_ms } => {
-                    self.alarm = Some(AlarmLocal { gen, due_wall_ms, attempt: 0 });
+                    self.alarm = Some(AlarmLocal { gen, due_wall_ms, retry: 0, counted_retry: 0 });
                     None
                 }
                 Effect::ConsumeAlarm { .. } => {
@@ -778,7 +778,8 @@ mod executor {
         // still running -> no double fire.
         assert!(pump(&mut cell, &mut bucket, "a", 0, 600, Event::Tick).is_empty());
         // success consumes durably.
-        pump(&mut cell, &mut bucket, "a", 0, 600, Event::AlarmOutcome { gen: 7, ok: true });
+        pump(&mut cell, &mut bucket, "a", 0, 600,
+            Event::AlarmOutcome { gen: 7, ok: true, counts_against_limit: true });
         assert!(bucket.alarm.is_none() && cell.alarm.is_none());
         // no re-fire after the durable consume.
         assert!(pump(&mut cell, &mut bucket, "a", 0, 999, Event::Tick).is_empty());
@@ -1014,7 +1015,7 @@ mod mnexec {
             Effect::ArmDurable { gen, due_wall_ms } => {
                 if my_epoch == w.own.map(|o| o.1) {
                     let e = my_epoch.unwrap();
-                    w.repl.push((e, Some(AlarmLocal { gen, due_wall_ms, attempt: 0 }), t + REPL_LAG));
+                    w.repl.push((e, Some(AlarmLocal { gen, due_wall_ms, retry: 0, counted_retry: 0 }), t + REPL_LAG));
                 }
                 None
             }
@@ -1069,7 +1070,8 @@ mod mnexec {
                 }
                 // A run's handler completes successfully next: deliver the outcome.
                 if run_gen {
-                    queue.push_back(Event::AlarmOutcome { gen: ALARM_GEN, ok: true });
+                    queue.push_back(
+                        Event::AlarmOutcome { gen: ALARM_GEN, ok: true, counts_against_limit: true });
                 }
             }
         }

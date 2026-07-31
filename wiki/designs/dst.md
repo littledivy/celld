@@ -86,7 +86,8 @@ the executor):
 - ✅ `evict::replica_gate` — durability gate: stale-check vs unreplicated vs
   durable, so an epoch the bucket can't restore never hibernates.
 - ✅ `alarm::alarm_retry` — the persisted alarm backoff + ceiling (storage.rs
-  is its executor). *(NB: `on_event` models a separate backoff; converge in B.)*
+  is its executor). *(B1: `on_event` now calls this too — one policy, counted-
+  vs-uncounted modeled, due-time rescheduled forward as production does.)*
 - ✅ `lease::node_liveness` / `lease_live` — the death-sweep classifier (live vs
   dead, with the reused-session generation rule); wired into `dead_nodes` and
   `retire_dead_node`.

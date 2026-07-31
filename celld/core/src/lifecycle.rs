@@ -20,6 +20,8 @@
 //! holds through the store, not the decision.
 //!
 //! Wake tiers + fail-closed hibernation (I6/I7) fold in next.
+use crate::alarm::alarm_retry;
+use crate::alarm::AlarmRetry;
 use crate::cell::acquire;
 use crate::cell::Acquire;
 use crate::cell::Owner;
@@ -29,15 +31,16 @@ pub type Epoch = u64;
 pub type Gen = u64;
 pub type Ms = u64;
 
-/// DO's retry ceiling: a counted failure at this attempt abandons the alarm.
-const RETRY_CEILING: u32 = 6;
-
-/// The node's view of the cell's alarm row.
+/// The node's view of the cell's alarm row. `retry`/`counted_retry` mirror the
+/// persisted columns production keys its backoff and ceiling on
+/// (`storage.rs`): `retry` drives the exponential backoff, `counted_retry` is
+/// the subset counting toward abandonment. The policy itself is `alarm_retry`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AlarmLocal {
     pub gen: Gen,
     pub due_wall_ms: Ms,
-    pub attempt: u32,
+    pub retry: u32,
+    pub counted_retry: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,7 +74,9 @@ pub enum Event {
     /// User code on a resident cell called `setAlarm` (gen durably unique).
     ArmAlarm { gen: Gen, due_wall_ms: Ms },
     /// The handler finished (the executor sampled its outcome).
-    AlarmOutcome { gen: Gen, ok: bool },
+    /// `counts_against_limit` is false for failures the caller excuses (e.g. a
+    /// shed under pressure), matching `finish_alarm_handler_with_retry_policy`.
+    AlarmOutcome { gen: Gen, ok: bool, counts_against_limit: bool },
     /// The eviction sweep decided to hibernate this cell.
     BeginHibernate,
     /// The fail-closed hibernate hook's wake-entry PUT result.
@@ -96,7 +101,7 @@ pub enum Effect {
     ArmDurable { gen: Gen, due_wall_ms: Ms },
     /// Run the handler — the external effect. RUN-FIRST: no durable claim
     /// precedes it; the epoch prefix is what makes it safe across owners.
-    RunAlarm { gen: Gen, attempt: u32, epoch: Epoch },
+    RunAlarm { gen: Gen, retry: u32, epoch: Epoch },
     /// Durable delete of a completed/abandoned alarm.
     ConsumeAlarm { gen: Gen },
     /// The fail-closed hibernate hook: publish a durable wake entry so a
@@ -120,7 +125,6 @@ pub struct Cell {
     restore_inflight: bool,
     /// Handler in flight: no re-fire until the outcome lands.
     running: Option<Gen>,
-    backoff_until_mono: Ms,
     pending_owner: Option<(Owner, Etag)>,
 }
 
@@ -137,17 +141,12 @@ impl Cell {
             wake_pending: false,
             restore_inflight: false,
             running: None,
-            backoff_until_mono: 0,
             pending_owner: None,
         }
     }
 
     pub fn ready(&self) -> bool {
         matches!(self.phase, Phase::Owned { .. }) && self.resident
-    }
-
-    fn backoff_for(attempt: u32) -> Ms {
-        100u64 << attempt.min(4)
     }
 
     fn epoch(&self) -> Option<Epoch> {
@@ -265,22 +264,21 @@ impl Cell {
             }
             // ---- alarm: arm / run-first fire / consume ----
             (Phase::Owned { .. }, Event::ArmAlarm { gen, due_wall_ms }) if self.resident => {
-                self.alarm = Some(AlarmLocal { gen, due_wall_ms, attempt: 0 });
+                self.alarm = Some(AlarmLocal { gen, due_wall_ms, retry: 0, counted_retry: 0 });
                 out.push(Effect::ArmDurable { gen, due_wall_ms });
             }
             (Phase::Owned { epoch, .. }, Event::Tick) => {
                 let epoch = *epoch;
                 // tier-1 resident scheduler: RUN-FIRST when due (celld's real
                 // cell-local fire — no durable claim precedes the handler).
-                if self.resident
-                    && self.serving
-                    && self.running.is_none()
-                    && now_mono >= self.backoff_until_mono
-                {
+                // Backoff is encoded in `due_wall_ms` (rescheduled forward on
+                // failure, as production reschedules `at_ms`), so the due gate
+                // is the only gate — no separate monotonic timer.
+                if self.resident && self.serving && self.running.is_none() {
                     if let Some(a) = self.alarm {
                         if wall_ms >= a.due_wall_ms {
                             self.running = Some(a.gen);
-                            out.push(Effect::RunAlarm { gen: a.gen, attempt: a.attempt, epoch });
+                            out.push(Effect::RunAlarm { gen: a.gen, retry: a.retry, epoch });
                         }
                     }
                 }
@@ -296,20 +294,36 @@ impl Cell {
                     }
                 }
             }
-            (Phase::Owned { .. }, Event::AlarmOutcome { gen, ok }) => {
+            (Phase::Owned { .. }, Event::AlarmOutcome { gen, ok, counts_against_limit }) => {
                 if self.running == Some(gen) {
                     self.running = None;
                 }
                 if let Some(mut a) = self.alarm {
                     if a.gen == gen {
-                        if ok || a.attempt + 1 >= RETRY_CEILING {
+                        // A failure reschedules by `alarm::alarm_retry` — the
+                        // SAME schedule production persists (storage.rs) —
+                        // bumping the counters, or abandons at the ceiling.
+                        // Success consumes durably.
+                        let retry = (!ok).then(|| {
+                            alarm_retry(
+                                wall_ms as i64,
+                                a.retry as i64,
+                                a.counted_retry as i64,
+                                counts_against_limit,
+                            )
+                        });
+                        match retry {
+                            Some(AlarmRetry::Retry { at_ms }) => {
+                                a.due_wall_ms = at_ms as Ms;
+                                a.retry += 1;
+                                a.counted_retry += u32::from(counts_against_limit);
+                                self.alarm = Some(a);
+                            }
                             // success, or the retry ceiling: abandon durably.
-                            self.alarm = None;
-                            out.push(Effect::ConsumeAlarm { gen });
-                        } else {
-                            a.attempt += 1;
-                            self.backoff_until_mono = now_mono + Self::backoff_for(a.attempt);
-                            self.alarm = Some(a);
+                            None | Some(AlarmRetry::GiveUp) => {
+                                self.alarm = None;
+                                out.push(Effect::ConsumeAlarm { gen });
+                            }
                         }
                     }
                 }
@@ -439,7 +453,7 @@ mod tests {
         );
         assert!(c.resident);
         // now resident and due: fires
-        assert_eq!(c.on_event(0, 1_000, Event::Tick), vec![Effect::RunAlarm { gen: 8, attempt: 0, epoch: 1 }]);
+        assert_eq!(c.on_event(0, 1_000, Event::Tick), vec![Effect::RunAlarm { gen: 8, retry: 0, epoch: 1 }]);
     }
 
     #[test]
@@ -523,39 +537,60 @@ mod tests {
         // due: run-first
         assert_eq!(
             c.on_event(0, 500, Event::Tick),
-            vec![Effect::RunAlarm { gen: 3, attempt: 0, epoch: 1 }]
+            vec![Effect::RunAlarm { gen: 3, retry: 0, epoch: 1 }]
         );
         // running: no double-fire on the next tick
         assert!(c.on_event(0, 600, Event::Tick).is_empty());
         // success consumes durably
         assert_eq!(
-            c.on_event(0, 600, Event::AlarmOutcome { gen: 3, ok: true }),
+            c.on_event(0, 600, Event::AlarmOutcome { gen: 3, ok: true, counts_against_limit: true }),
             vec![Effect::ConsumeAlarm { gen: 3 }]
         );
         assert!(c.alarm.is_none());
     }
 
-    // Failures retry with backoff, and the retry ceiling abandons the alarm.
+    // Failures reschedule the due time forward (production's backoff), and the
+    // seventh COUNTED failure hits the ceiling and abandons — production's
+    // policy, driven through `on_event`.
     #[test]
     fn alarm_retries_then_abandons_at_the_ceiling() {
         let mut c = resident_cell();
         c.on_event(0, 0, Event::ArmAlarm { gen: 9, due_wall_ms: 0 });
-        let mut mono = 0;
-        for attempt in 0..RETRY_CEILING - 1 {
-            let run = c.on_event(mono, 10, Event::Tick);
-            assert_eq!(run, vec![Effect::RunAlarm { gen: 9, attempt, epoch: 1 }]);
-            let out = c.on_event(mono, 10, Event::AlarmOutcome { gen: 9, ok: false });
+        let mut wall = 0;
+        for retry in 0..6 {
+            let run = c.on_event(0, wall, Event::Tick);
+            assert_eq!(run, vec![Effect::RunAlarm { gen: 9, retry, epoch: 1 }]);
+            let out = c.on_event(0, wall, Event::AlarmOutcome { gen: 9, ok: false, counts_against_limit: true });
             assert!(out.is_empty(), "a retry does not consume");
-            // advance past the backoff for the next fire
-            mono += 10_000;
+            // advance past the max backoff (2000 * 2^6) for the next fire
+            wall += 200_000;
         }
-        // the final failure hits the ceiling and abandons durably
-        c.on_event(mono, 10, Event::Tick);
+        // the seventh counted failure hits the ceiling and abandons durably
         assert_eq!(
-            c.on_event(mono, 10, Event::AlarmOutcome { gen: 9, ok: false }),
+            c.on_event(0, wall, Event::Tick),
+            vec![Effect::RunAlarm { gen: 9, retry: 6, epoch: 1 }]
+        );
+        assert_eq!(
+            c.on_event(0, wall, Event::AlarmOutcome { gen: 9, ok: false, counts_against_limit: true }),
             vec![Effect::ConsumeAlarm { gen: 9 }]
         );
         assert!(c.alarm.is_none());
+    }
+
+    // An excused failure (counts_against_limit=false) reschedules but never
+    // reaches the ceiling — it retries indefinitely.
+    #[test]
+    fn an_uncounted_failure_never_abandons() {
+        let mut c = resident_cell();
+        c.on_event(0, 0, Event::ArmAlarm { gen: 4, due_wall_ms: 0 });
+        let mut wall = 0;
+        for _ in 0..20 {
+            c.on_event(0, wall, Event::Tick);
+            let out = c.on_event(0, wall, Event::AlarmOutcome { gen: 4, ok: false, counts_against_limit: false });
+            assert!(out.is_empty(), "excused failure never consumes");
+            wall += 200_000;
+        }
+        assert!(c.alarm.is_some());
     }
 
     // An alarm never fires before its due time (I5), by the firing node's clock.
