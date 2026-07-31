@@ -16,8 +16,13 @@ import {
   sameLedger,
 } from "./release-lab/fault-probe.ts";
 import { createLocalCredentials } from "./release-lab/r2-local-credentials.ts";
-import { assessDriverPortCapacity } from "./release-lab/run-chat.ts";
-import { generateManifest, parseOptions, readManifest } from "./release-lab/swarm.ts";
+import { assessDriverPortCapacity, peakConnectionsPerIngress } from "./release-lab/run-chat.ts";
+import {
+  generateManifest,
+  parseOptions,
+  readManifest,
+  remainingWorkloadMs,
+} from "./release-lab/swarm.ts";
 
 Deno.test("release chat controller rejects a driver with too few ephemeral ports", () => {
   assert.deepEqual(
@@ -46,6 +51,42 @@ Deno.test("release chat controller rejects a driver with too few ephemeral ports
       "linux-test",
     ).ok,
     true,
+  );
+});
+
+Deno.test("release chat controller budgets ephemeral ports per ingress", () => {
+  assert.deepEqual(
+    peakConnectionsPerIngress(
+      [
+        { kind: "connect", client: 0, ingress: 0 },
+        { kind: "connect", client: 1, ingress: 0 },
+        { kind: "connect", client: 2, ingress: 1 },
+        { kind: "reconnect", client: 1, ingress: 1 },
+        { kind: "close", client: 2 },
+        { kind: "connect", client: 3, ingress: 1 },
+      ],
+      4,
+      2,
+    ),
+    [2, 2],
+  );
+  assert.throws(
+    () =>
+      peakConnectionsPerIngress(
+        [{ kind: "connect", client: 0, ingress: 2 }],
+        1,
+        2,
+      ),
+    /invalid ingress/,
+  );
+});
+
+Deno.test("release swarm holds idle sockets for the declared duration", () => {
+  assert.equal(remainingWorkloadMs(1_000, 10_000, 4_500), 6_500);
+  assert.equal(remainingWorkloadMs(1_000, 10_000, 12_000), 0);
+  assert.throws(
+    () => remainingWorkloadMs(1_000, -1, 1_000),
+    /invalid workload timing/,
   );
 });
 

@@ -631,13 +631,11 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
     socket.on("close", (code: number, reason: { toString(): string }) => {
       if (generation !== state.generation) return;
       state.connectedAt = null;
-      if (code !== 1000 && code !== 1005) {
-        recordError("socket_closed", {
-          ...context,
-          code,
-          reason: reason.toString(),
-        });
-      }
+      recordError("socket_closed", {
+        ...context,
+        code,
+        reason: reason.toString(),
+      });
     });
     socket.on("error", (error: Error) => {
       if (generation === state.generation) {
@@ -740,6 +738,20 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
     inFlight.add(task);
   }
   await Promise.allSettled(inFlight);
+  const holdWait = remainingWorkloadMs(
+    started,
+    manifest.shape.duration_ms,
+    performance.now(),
+  );
+  if (!interrupted && holdWait > 0) await delay(holdWait);
+  const openSocketsAtHoldEnd =
+    states.filter((state) => state.socket?.readyState === WebSocketClient.OPEN).length;
+  emit({
+    type: "hold_complete",
+    at_ms: Date.now() - startedWall,
+    open_sockets: openSocketsAtHoldEnd,
+    expected_sockets: shardEvents.filter((event) => event.kind === "connect").length,
+  });
   await delay(options.verificationDelayMs);
   for (let index = 0; index < states.length; index++) disconnectClient(index, true);
 
@@ -757,6 +769,7 @@ async function runSwarm(manifest: TraceManifest, options: SwarmOptions) {
     transport_sent_message_ids: transportSent.size,
     observed_durable_message_ids: durableObserved.size,
     connection_opens: connectionLatenciesMs.length,
+    open_sockets_at_hold_end: openSocketsAtHoldEnd,
     connection_latency_ms: distribution(connectionLatenciesMs),
     sends_waited_for_open: sendsWaitedForOpen,
     rooms_verified: verification.rooms,
@@ -1053,6 +1066,22 @@ export function parseOptions(args: string[]): SwarmOptions {
     );
   }
   return options;
+}
+
+export function remainingWorkloadMs(
+  startedMs: number,
+  durationMs: number,
+  nowMs: number,
+): number {
+  if (
+    !Number.isFinite(startedMs) ||
+    !Number.isFinite(durationMs) ||
+    durationMs < 0 ||
+    !Number.isFinite(nowMs)
+  ) {
+    throw new Error("invalid workload timing");
+  }
+  return Math.max(0, startedMs + durationMs - nowMs);
 }
 
 async function mapLimit<T>(

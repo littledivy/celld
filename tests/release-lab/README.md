@@ -611,6 +611,24 @@ restart nodes one at a time before arming. Preserve a resident control run separ
 room status while the cadence is active: status requests themselves are valid wake sources and would
 mask a broken alarm waker.
 
+The mostly-idle WebSocket density hill reuses the exact room names from a preserved chat manifest
+without writing new messages:
+
+```sh
+./run-ws-density-remote.sh \
+  "ws-density-20000-$stamp" \
+  ".state/results/<green-snapshot>/workload-manifest.json" \
+  2
+```
+
+Raise `CLIENTS_PER_ROOM` through a preregistered staircase such as 2, 4, 8, and 16. Every socket
+replays and validates its room ledger, then remains open for the complete declared duration. The run
+fails on an open/protocol/checksum error or any unsolicited close and records how many sockets are
+still open at the hold boundary. Driver ephemeral-port capacity is assessed against the largest
+planned cohort to one ingress, because Linux source ports can be reused for different destination
+tuples. Collect `fleet.sh diagnose` and `fleet.sh collect` evidence during each hold; stop
+increasing at the first repeatable error, resource, or latency boundary.
+
 For smaller steps that fit the operator machine's port range, the equivalent direct command is:
 
 ```sh

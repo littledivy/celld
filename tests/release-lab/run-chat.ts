@@ -6,6 +6,7 @@ interface ControllerOptions {
   leadMs: number;
   startToleranceMs: number;
   verificationDelayMs: number;
+  skipVerification: boolean;
   messagesPerRoomSecond: number | null;
   timeoutMs: number;
   outputDir: string;
@@ -21,6 +22,7 @@ interface ShardSummary {
   transport_sent_message_ids: number;
   observed_durable_message_ids: number;
   connection_opens: number;
+  open_sockets_at_hold_end: number;
   rooms_verified: number;
   durable_messages: number;
   retained_heap_bytes: number;
@@ -57,18 +59,6 @@ async function run(options: ControllerOptions) {
     );
   }
   const swarmOptions = parseOptions(options.workloadArgs);
-  const driverPortCapacity = await detectDriverPortCapacity(
-    swarmOptions.rooms * swarmOptions.clientsPerRoom,
-  );
-  if (driverPortCapacity !== null && !driverPortCapacity.ok) {
-    throw new Error(
-      `driver ephemeral port capacity is too small: ${driverPortCapacity.available} ports ` +
-        `(${driverPortCapacity.first}-${driverPortCapacity.last}) for ` +
-        `${driverPortCapacity.clients} clients with ` +
-        `${driverPortCapacity.reserve_fraction * 100}% reserve; ` +
-        `need ${driverPortCapacity.required}. Use a dedicated driver or fewer clients.`,
-    );
-  }
   if (options.messagesPerRoomSecond !== null) {
     if (options.workloadArgs.includes("--message-rate")) {
       throw new Error(
@@ -78,6 +68,24 @@ async function run(options: ControllerOptions) {
     swarmOptions.messageRate = swarmOptions.rooms * options.messagesPerRoomSecond;
   }
   const manifest = generateManifest(swarmOptions);
+  const peakConnections = peakConnectionsPerIngress(
+    manifest.events,
+    manifest.clients.length,
+    manifest.ingresses.length,
+  );
+  const driverPortCapacity = await detectDriverPortCapacity(
+    Math.max(...peakConnections),
+  );
+  if (driverPortCapacity !== null && !driverPortCapacity.ok) {
+    throw new Error(
+      `driver ephemeral port capacity is too small: ${driverPortCapacity.available} ports ` +
+        `(${driverPortCapacity.first}-${driverPortCapacity.last}) for a planned peak of ` +
+        `${driverPortCapacity.clients} clients to one ingress with ` +
+        `${driverPortCapacity.reserve_fraction * 100}% reserve; ` +
+        `need ${driverPortCapacity.required}. Use more ingress destinations, a dedicated ` +
+        `driver, or fewer clients.`,
+    );
+  }
   await Deno.writeTextFile(manifestPath, `${JSON.stringify(manifest)}\n`, {
     mode: 0o600,
   });
@@ -133,7 +141,7 @@ async function run(options: ControllerOptions) {
       String(options.startToleranceMs),
       "--verification-delay-seconds",
       String(shard === 0 ? options.verificationDelayMs / 1000 : 0),
-      ...(shard === 0 ? [] : ["--skip-verify"]),
+      ...(options.skipVerification || shard !== 0 ? ["--skip-verify"] : []),
     ];
     const child = new Deno.Command(Deno.execPath(), {
       args,
@@ -276,11 +284,15 @@ async function run(options: ControllerOptions) {
       summaries.map((shard) => shard.observed_durable_message_ids),
     ),
     connection_opens: connectionLatencies.length,
+    open_sockets_at_hold_end: sum(
+      summaries.map((shard) => shard.open_sockets_at_hold_end),
+    ),
     connection_latency_ms: distribution(connectionLatencies),
     event_lateness_ms: distribution(eventLateness),
     shard_start_lateness_ms: distribution(startLateness),
     driver: {
       ephemeral_port_capacity: driverPortCapacity,
+      planned_peak_connections_per_ingress: peakConnections,
     },
     rooms_verified: summaries[0]?.rooms_verified ?? 0,
     durable_messages: summaries[0]?.durable_messages ?? 0,
@@ -329,8 +341,61 @@ export function assessDriverPortCapacity(
   };
 }
 
-async function detectDriverPortCapacity(
+export function peakConnectionsPerIngress(
+  events: Array<{
+    kind: string;
+    client?: number;
+    ingress?: number;
+  }>,
   clients: number,
+  ingresses: number,
+): number[] {
+  if (
+    !Number.isSafeInteger(clients) || clients <= 0 ||
+    !Number.isSafeInteger(ingresses) || ingresses <= 0
+  ) {
+    throw new Error("clients and ingresses must be positive integers");
+  }
+  const activeIngress = Array<number>(clients).fill(-1);
+  const current = Array<number>(ingresses).fill(0);
+  const peak = Array<number>(ingresses).fill(0);
+  for (const event of events) {
+    if (
+      event.kind !== "connect" && event.kind !== "reconnect" &&
+      event.kind !== "close" && event.kind !== "drop"
+    ) {
+      continue;
+    }
+    if (
+      event.client === undefined ||
+      !Number.isSafeInteger(event.client) ||
+      event.client < 0 ||
+      event.client >= clients
+    ) {
+      throw new Error("connection event has an invalid client");
+    }
+    const previous = activeIngress[event.client];
+    if (previous >= 0) current[previous]--;
+    activeIngress[event.client] = -1;
+    if (event.kind === "connect" || event.kind === "reconnect") {
+      if (
+        event.ingress === undefined ||
+        !Number.isSafeInteger(event.ingress) ||
+        event.ingress < 0 ||
+        event.ingress >= ingresses
+      ) {
+        throw new Error("connection event has an invalid ingress");
+      }
+      activeIngress[event.client] = event.ingress;
+      current[event.ingress]++;
+      peak[event.ingress] = Math.max(peak[event.ingress], current[event.ingress]);
+    }
+  }
+  return peak;
+}
+
+async function detectDriverPortCapacity(
+  peakConnectionsToOneIngress: number,
 ): Promise<DriverPortCapacity | null> {
   if (Deno.build.os === "linux") {
     const fields = (await Deno.readTextFile("/proc/sys/net/ipv4/ip_local_port_range"))
@@ -339,7 +404,7 @@ async function detectDriverPortCapacity(
       .map(Number);
     if (fields.length === 2) {
       return assessDriverPortCapacity(
-        clients,
+        peakConnectionsToOneIngress,
         fields[0],
         fields[1],
         "/proc/sys/net/ipv4/ip_local_port_range",
@@ -359,7 +424,7 @@ async function detectDriverPortCapacity(
       return Number(new TextDecoder().decode(output.stdout).trim());
     };
     return assessDriverPortCapacity(
-      clients,
+      peakConnectionsToOneIngress,
       await readSysctl("net.inet.ip.portrange.first"),
       await readSysctl("net.inet.ip.portrange.last"),
       "sysctl net.inet.ip.portrange.first/last",
@@ -375,6 +440,7 @@ function parseControllerOptions(args: string[]): ControllerOptions {
     leadMs: 10_000,
     startToleranceMs: 1_000,
     verificationDelayMs: 30_000,
+    skipVerification: false,
     messagesPerRoomSecond: null,
     timeoutMs: 15 * 60_000,
     outputDir: `.state/results/chat-${stamp}`,
@@ -409,6 +475,9 @@ function parseControllerOptions(args: string[]): ControllerOptions {
         break;
       case "--verification-delay-seconds":
         options.verificationDelayMs = nonnegativeNumber(value(), flag) * 1000;
+        break;
+      case "--skip-verification":
+        options.skipVerification = true;
         break;
       case "--messages-per-room-second":
         options.messagesPerRoomSecond = nonnegativeNumber(value(), flag);
