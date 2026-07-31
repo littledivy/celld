@@ -50,6 +50,13 @@ export interface PhasePlan {
   hotTrafficFraction: number;
 }
 
+export function achievedRequestsPerSecond(
+  requests: number,
+  requestDurationMs: number,
+): number {
+  return Math.round(requests / requestDurationMs * 1_000 * 100) / 100;
+}
+
 interface VerifyPayload {
   count: number;
   final_sequence: number;
@@ -537,7 +544,7 @@ async function runPhase(
     requests,
     successes,
     failures,
-    achieved_requests_per_second: Math.round(requests / durationMs * 1_000 * 100) / 100,
+    achieved_requests_per_second: achievedRequestsPerSecond(requests, requestDurationMs),
     max_event_lateness_ms: Math.round(maxLatenessMs),
     latency_ms: {
       hot: distribution(latencies.hot),

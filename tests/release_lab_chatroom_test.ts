@@ -26,6 +26,7 @@ import {
   remainingWorkloadMs,
 } from "./release-lab/swarm.ts";
 import {
+  achievedRequestsPerSecond,
   chooseRequest,
   finalSampleIndices,
   parseOptions as parseWorkingSetOptions,
@@ -208,6 +209,11 @@ Deno.test("release working-set traffic distinguishes hot, cold, and uniform cell
     index: 50,
     cohort: "uniform",
   });
+});
+
+Deno.test("release working-set throughput excludes the quiet settle period", () => {
+  assert.equal(achievedRequestsPerSecond(6_001, 30_000), 200.03);
+  assert.equal(achievedRequestsPerSecond(6_001, 42_471), 141.3);
 });
 
 Deno.test("release working-set summary gates recent residency and pressure eviction", async () => {
