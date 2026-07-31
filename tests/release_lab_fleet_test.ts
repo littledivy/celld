@@ -1147,6 +1147,16 @@ Deno.test("release lab stages runtime candidates without stopping live services"
         `${name} must stage without stopping the fleet`,
       );
     }
+    assert.match(
+      functionBody("deploy_fixture"),
+      /git -C "\$REPO" archive/,
+      "fixture deployment must upload the exact current fixture commit",
+    );
+    assert.doesNotMatch(
+      functionBody("deploy_fixture"),
+      /runtime-image\.env|LAB_RUNTIME_CANDIDATE_COMMIT/,
+      "fixture iteration must not be pinned to the installed runtime commit",
+    );
   } finally {
     await Deno.remove(state, { recursive: true });
   }

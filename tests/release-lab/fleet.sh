@@ -2211,26 +2211,23 @@ UNIT
 deploy_fixture() {
   local fixture=$1
   local node=${LOADED_NODES[0]}
-  local commit= runtime_image=
-  if [[ -f "$STATE/runtime-image.env" ]]; then
-    # shellcheck disable=SC1090
-    source "$STATE/runtime-image.env"
-    runtime_image=${LAB_RUNTIME_IMAGE:-}
-    commit=${LAB_RUNTIME_CANDIDATE_COMMIT:-}
+  local commit remote_source
+  commit=$(git -C "$REPO" rev-parse HEAD)
+  if [[ -n "$(git -C "$REPO" status --short --untracked-files=no)" ]]; then
+    echo "tracked files are dirty; commit the exact fixture before deployment" >&2
+    exit 2
   fi
-  if [[ -n "$commit" ]]; then
-    :
-  elif [[ "$runtime_image" =~ ^celld-release-lab:([0-9a-f]{40})$ ]]; then
-    commit=${BASH_REMATCH[1]}
-  else
-    commit=$(cd "$REPO" && git rev-parse HEAD)
-  fi
+  git -C "$REPO" cat-file -e "$commit:$fixture"
+  remote_source="/opt/cells-lab/source/$commit/$fixture"
+  ssh "${SSH_OPTS[@]}" "$(target "$node")" "mkdir -p '$remote_source'"
+  git -C "$REPO" archive "$commit:$fixture" |
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" "tar -xf - -C '$remote_source'"
   run_as_celld "$node" \
     env "PATH=/opt/cells-lab/bin:/usr/local/bin:/usr/bin:/bin" \
     "CELLD_ESBUILD=/opt/cells-lab/bin/esbuild" \
     "CELLS_ESBUILD=/opt/cells-lab/bin/esbuild" \
     /usr/local/bin/celld deploy \
-    "/opt/cells-lab/source/$commit/$fixture" \
+    "$remote_source" \
     --bucket "s3://$LAB_BUCKET" \
     --endpoint "$LAB_ENDPOINT" \
     --region "$LAB_R2_REGION"
