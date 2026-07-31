@@ -650,6 +650,34 @@ density. Use a shorter threshold plus low-rate messages in a separate experiment
 hibernation/reactivation behavior. Stop increasing at the first repeatable error, resource, or
 latency boundary.
 
+Keep message activity independent from socket count. `WS_DENSITY_MESSAGES_PER_ROOM_SECOND` adds a
+seeded fleet-wide Poisson stream while retaining the same connection shape. The driver records the
+expected durable IDs, transport sends, broadcast observations, and final ledger count. With
+`WS_DENSITY_VERIFY_DURABILITY=1`, it reads every ledger after the hold and fails if any traced
+message is absent, any untraced message is present, or any sequence/checksum/verify endpoint
+disagrees. Use a fresh run prefix when enabling exact verification so prior corpus messages cannot
+be mistaken for untraced writes:
+
+```sh
+WS_DENSITY_MESSAGES_PER_ROOM_SECOND=0.01 \
+WS_DENSITY_VERIFY_DURABILITY=1 \
+WS_DENSITY_VERIFY_CONCURRENCY=64 \
+WS_DENSITY_RUN_PREFIX="active-$stamp" \
+WS_DENSITY_SEED=20260731 \
+WS_DENSITY_MIN_SENT_MESSAGES=5000 \
+WS_DENSITY_MIN_RESIDENT_CELLS=10000 \
+WS_DENSITY_MIN_HOST_WEBSOCKETS=20000 \
+WS_DENSITY_MAX_LOAD_AGE_MS=15000 \
+./run-ws-density-remote.sh \
+  "ws-active-20000-$stamp" \
+  ".state/results/<green-snapshot>/workload-manifest.json" \
+  2
+```
+
+At 10,000 rooms, `0.01` means about 100 messages/second across the fleet, not 100 per room. Restart
+or otherwise clear the prior resident cohort before a fresh-prefix resident-density proof; leaving
+both generations resident intentionally turns the run into a capacity-shedding experiment.
+
 For smaller steps that fit the operator machine's port range, the equivalent direct command is:
 
 ```sh

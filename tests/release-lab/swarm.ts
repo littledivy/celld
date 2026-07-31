@@ -790,13 +790,7 @@ async function verifyRooms(
   durableObserved: Set<string>,
   recordError: (name: string, detail?: Record<string, unknown>) => void,
 ) {
-  const manifestIds = new Set(
-    manifest.events.flatMap((event) =>
-      event.kind === "send" || event.kind === "duplicate" || event.kind === "alarm"
-        ? [event.message_id]
-        : []
-    ),
-  );
+  const manifestIds = durableMessageIds(manifest);
   const verifiedIds = new Set<string>();
   const roomNames = [...new Set(manifest.clients.map((client) => client.room))];
   let messageCount = 0;
@@ -881,11 +875,31 @@ async function verifyRooms(
       recordError("observed_not_durable", { message_id: messageId });
     }
   }
+  for (const messageId of missingDurableMessageIds(manifestIds, verifiedIds)) {
+    recordError("traced_message_not_durable", { message_id: messageId });
+  }
   return {
     ok: verified === roomNames.length,
     rooms: verified,
     messages: messageCount,
   };
+}
+
+export function durableMessageIds(manifest: TraceManifest): Set<string> {
+  return new Set(
+    manifest.events.flatMap((event) =>
+      event.kind === "send" || event.kind === "duplicate" || event.kind === "alarm"
+        ? [event.message_id]
+        : []
+    ),
+  );
+}
+
+export function missingDurableMessageIds(
+  expected: ReadonlySet<string>,
+  verified: ReadonlySet<string>,
+): string[] {
+  return [...expected].filter((messageId) => !verified.has(messageId)).sort();
 }
 
 function distribution(values: number[]) {

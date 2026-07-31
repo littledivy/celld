@@ -21,6 +21,13 @@ Environment:
   WS_DENSITY_DURATION_SECONDS=180
   WS_DENSITY_CONNECT_RAMP_SECONDS=120
   WS_DENSITY_REQUEST_TIMEOUT_MS=30000
+  WS_DENSITY_MESSAGES_PER_ROOM_SECOND=0
+  WS_DENSITY_VERIFY_DURABILITY=0
+  WS_DENSITY_VERIFICATION_DELAY_SECONDS=0
+  WS_DENSITY_VERIFY_CONCURRENCY=64
+  WS_DENSITY_RUN_PREFIX=<corpus run prefix>
+  WS_DENSITY_SEED=<corpus seed>
+  WS_DENSITY_MIN_SENT_MESSAGES=0
   WS_DENSITY_HOLD_SAMPLE_DELAY_SECONDS=20
   WS_DENSITY_MIN_RESIDENT_CELLS=0
   WS_DENSITY_MIN_HOST_WEBSOCKETS=0
@@ -62,23 +69,40 @@ shards=${WS_DENSITY_SHARDS:-16}
 duration=${WS_DENSITY_DURATION_SECONDS:-180}
 connect_ramp=${WS_DENSITY_CONNECT_RAMP_SECONDS:-120}
 request_timeout=${WS_DENSITY_REQUEST_TIMEOUT_MS:-30000}
+messages_per_room_second=${WS_DENSITY_MESSAGES_PER_ROOM_SECOND:-0}
+verify_durability=${WS_DENSITY_VERIFY_DURABILITY:-0}
+verification_delay=${WS_DENSITY_VERIFICATION_DELAY_SECONDS:-0}
+verify_concurrency=${WS_DENSITY_VERIFY_CONCURRENCY:-64}
+min_sent_messages=${WS_DENSITY_MIN_SENT_MESSAGES:-0}
 hold_sample_delay=${WS_DENSITY_HOLD_SAMPLE_DELAY_SECONDS:-20}
 min_resident_cells=${WS_DENSITY_MIN_RESIDENT_CELLS:-0}
 min_host_websockets=${WS_DENSITY_MIN_HOST_WEBSOCKETS:-0}
 max_load_age_ms=${WS_DENSITY_MAX_LOAD_AGE_MS:-0}
-for value_name in shards duration connect_ramp request_timeout; do
+for value_name in shards duration connect_ramp request_timeout verify_concurrency; do
   value=${!value_name}
   if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
     echo "$value_name must be a positive integer" >&2
     exit 2
   fi
 done
+if [[ ! "$messages_per_room_second" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+  echo "messages_per_room_second must be a non-negative number" >&2
+  exit 2
+fi
+if [[ ! "$verify_durability" =~ ^[01]$ ]]; then
+  echo "verify_durability must be 0 or 1" >&2
+  exit 2
+fi
+if [[ ! "$verification_delay" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+  echo "verification_delay must be a non-negative number" >&2
+  exit 2
+fi
 if ((connect_ramp >= duration)); then
   echo "WS_DENSITY_CONNECT_RAMP_SECONDS must be shorter than the duration" >&2
   exit 2
 fi
-for value_name in hold_sample_delay min_resident_cells min_host_websockets \
-  max_load_age_ms; do
+for value_name in hold_sample_delay min_sent_messages min_resident_cells \
+  min_host_websockets max_load_age_ms; do
   value=${!value_name}
   if [[ ! "$value" =~ ^[0-9]+$ ]]; then
     echo "$value_name must be a non-negative integer" >&2
@@ -91,9 +115,28 @@ if ((hold_sample_delay >= duration - connect_ramp)); then
 fi
 
 rooms=$(jq -er '.shape.rooms | select(type == "number" and . > 0)' "$corpus_manifest")
-run_prefix=$(jq -er '.shape.run_prefix | select(type == "string" and length > 0)' \
+corpus_run_prefix=$(jq -er '.shape.run_prefix | select(type == "string" and length > 0)' \
   "$corpus_manifest")
-seed=$(jq -er '.seed | select(type == "number" and . >= 0)' "$corpus_manifest")
+corpus_seed=$(jq -er '.seed | select(type == "number" and . >= 0)' "$corpus_manifest")
+run_prefix=${WS_DENSITY_RUN_PREFIX:-$corpus_run_prefix}
+seed=${WS_DENSITY_SEED:-$corpus_seed}
+if [[ ! "$run_prefix" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$ ]]; then
+  echo "WS_DENSITY_RUN_PREFIX must be 1-96 alphanumeric, underscore, or hyphen characters" >&2
+  exit 2
+fi
+if [[ ! "$seed" =~ ^[0-9]+$ ]]; then
+  echo "WS_DENSITY_SEED must be a non-negative integer" >&2
+  exit 2
+fi
+if ((verify_durability)); then
+  timeout_seconds=${WS_DENSITY_TIMEOUT_SECONDS:-$((duration + 900))}
+else
+  timeout_seconds=${WS_DENSITY_TIMEOUT_SECONDS:-$((duration + 300))}
+fi
+if [[ ! "$timeout_seconds" =~ ^[1-9][0-9]*$ ]]; then
+  echo "WS_DENSITY_TIMEOUT_SECONDS must be a positive integer" >&2
+  exit 2
+fi
 driver_name="${LAB_PREFIX}-n$((LAB_LOADED_NODE_COUNT + 1))"
 driver_public_ip=$(
   jq -er --arg name "$driver_name" \
@@ -166,12 +209,14 @@ args=(
   --shards "$shards"
   --lead-seconds 15
   --start-tolerance-ms 1000
-  --verification-delay-seconds 0
-  --skip-verification
-  --timeout-seconds "$((duration + 300))"
-  --messages-per-room-second 0
+  --verification-delay-seconds "$verification_delay"
+  --timeout-seconds "$timeout_seconds"
+  --messages-per-room-second "$messages_per_room_second"
   --output-dir /results
 )
+if ((!verify_durability)); then
+  args+=(--skip-verification)
+fi
 for ip in "${ingress_ips[@]}"; do
   args+=(--ingress "http://$ip:$LAB_PORT")
 done
@@ -190,7 +235,7 @@ args+=(
   --slow-pause-ms 1
   --alarm-room-fraction 0
   --request-timeout-ms "$request_timeout"
-  --verify-concurrency 1
+  --verify-concurrency "$verify_concurrency"
   --seed "$seed"
   --run-prefix "$run_prefix"
 )
@@ -210,6 +255,7 @@ echo "driver=$driver_name public=$driver_public_ip overlay=$driver_overlay_ip"
 echo "image=$DENO_IMAGE id=$image_id commit=$commit"
 echo "rooms=$rooms clients_per_room=$clients_per_room clients=$((rooms * clients_per_room))"
 echo "duration_s=$duration ramp_s=$connect_ramp shards=$shards ports=$port_range nofile=$nofile"
+echo "messages_per_room_second=$messages_per_room_second verify_durability=$verify_durability run_prefix=$run_prefix seed=$seed"
 driver_log="$local_output/driver.stdout.log"
 ssh "${ssh_opts[@]}" "$target" \
   "docker run --rm --name '$container' --user root --network host \
@@ -305,6 +351,30 @@ if ((min_resident_cells > 0 || min_host_websockets > 0 || max_load_age_ms > 0));
   fi
 fi
 
+sent_messages=0
+expected_durable_messages=0
+durable_messages=0
+rooms_verified=0
+if [[ -f "$local_output/summary.json" ]]; then
+  read -r sent_messages expected_durable_messages durable_messages rooms_verified < <(
+    jq -r '[
+      (.transport_sent_message_ids // 0),
+      (.expected_durable_message_ids // 0),
+      (.durable_messages // 0),
+      (.rooms_verified // 0)
+    ] | @tsv' "$local_output/summary.json"
+  )
+fi
+message_gate_status=0
+if ((sent_messages < min_sent_messages)); then
+  echo "sent messages $sent_messages below required $min_sent_messages" >&2
+  message_gate_status=1
+fi
+if ((verify_durability && rooms_verified != rooms)); then
+  echo "verified rooms $rooms_verified did not match expected $rooms" >&2
+  message_gate_status=1
+fi
+
 jq -n \
   --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --argjson diagnose_exit_code "$hold_sample_status" \
@@ -344,6 +414,9 @@ final_status=$run_status
 if ((final_status == 0 && fleet_gate_status != 0)); then
   final_status=4
 fi
+if ((final_status == 0 && message_gate_status != 0)); then
+  final_status=5
+fi
 jq -n \
   --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --arg driver "$driver_name" \
@@ -362,8 +435,20 @@ jq -n \
   --argjson connect_ramp_seconds "$connect_ramp" \
   --argjson shards "$shards" \
   --argjson request_timeout_ms "$request_timeout" \
+  --argjson messages_per_room_second "$messages_per_room_second" \
+  --argjson verify_durability "$verify_durability" \
+  --argjson verification_delay_seconds "$verification_delay" \
+  --argjson verify_concurrency "$verify_concurrency" \
+  --arg run_prefix "$run_prefix" \
+  --argjson seed "$seed" \
+  --argjson sent_messages "$sent_messages" \
+  --argjson expected_durable_messages "$expected_durable_messages" \
+  --argjson durable_messages "$durable_messages" \
+  --argjson rooms_verified "$rooms_verified" \
+  --argjson required_min_sent_messages "$min_sent_messages" \
   --argjson driver_exit_code "$run_status" \
   --argjson fleet_gate_exit_code "$fleet_gate_status" \
+  --argjson message_gate_exit_code "$message_gate_status" \
   --argjson exit_code "$final_status" \
   '{
     schema:1,
@@ -381,8 +466,22 @@ jq -n \
     connect_ramp_seconds:$connect_ramp_seconds,
     shards:$shards,
     request_timeout_ms:$request_timeout_ms,
+    messages_per_room_second:$messages_per_room_second,
+    verify_durability:($verify_durability == 1),
+    verification_delay_seconds:$verification_delay_seconds,
+    verify_concurrency:$verify_concurrency,
+    run_prefix:$run_prefix,
+    seed:$seed,
+    message_results:{
+      sent:$sent_messages,
+      expected_durable:$expected_durable_messages,
+      durable:$durable_messages,
+      rooms_verified:$rooms_verified,
+      required_min_sent:$required_min_sent_messages
+    },
     driver_exit_code:$driver_exit_code,
     fleet_gate_exit_code:$fleet_gate_exit_code,
+    message_gate_exit_code:$message_gate_exit_code,
     exit_code:$exit_code
   }' >"$local_output/driver.json"
 

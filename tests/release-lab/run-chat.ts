@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { generateManifest, parseOptions } from "./swarm.ts";
+import { durableMessageIds, generateManifest, parseOptions } from "./swarm.ts";
 
 interface ControllerOptions {
   shards: number;
@@ -280,6 +280,7 @@ async function run(options: ControllerOptions) {
     transport_sent_message_ids: sum(
       summaries.map((shard) => shard.transport_sent_message_ids),
     ),
+    expected_durable_message_ids: durableMessageIds(manifest).size,
     durable_observations_across_clients: sum(
       summaries.map((shard) => shard.observed_durable_message_ids),
     ),

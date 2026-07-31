@@ -18,7 +18,9 @@ import {
 import { createLocalCredentials } from "./release-lab/r2-local-credentials.ts";
 import { assessDriverPortCapacity, peakConnectionsPerIngress } from "./release-lab/run-chat.ts";
 import {
+  durableMessageIds,
   generateManifest,
+  missingDurableMessageIds,
   parseOptions,
   readManifest,
   remainingWorkloadMs,
@@ -87,6 +89,18 @@ Deno.test("release swarm holds idle sockets for the declared duration", () => {
   assert.throws(
     () => remainingWorkloadMs(1_000, -1, 1_000),
     /invalid workload timing/,
+  );
+});
+
+Deno.test("release swarm durability oracle rejects a missing traced message", () => {
+  const expected = new Set(["message-1", "message-2", "message-3"]);
+  assert.deepEqual(
+    missingDurableMessageIds(expected, new Set(["message-1", "message-3"])),
+    ["message-2"],
+  );
+  assert.deepEqual(
+    missingDurableMessageIds(expected, expected),
+    [],
   );
 });
 
@@ -432,7 +446,9 @@ Deno.test("release chatroom alarm appends one idempotent system message", async 
 Deno.test("release chatroom recurring alarms persist exact generations and cadence", async () => {
   const state = new FakeState();
   const room = new ChatRoom(state);
-  const scheduledAt = Date.now();
+  // Keep validation independent of how long the test runner spends between
+  // constructing the request and parsing it inside the room.
+  const scheduledAt = Date.now() + 1_000;
 
   const response = await room.fetch(
     new Request("http://room/alarm", {
@@ -458,7 +474,10 @@ Deno.test("release chatroom recurring alarms persist exact generations and caden
     new Request("http://room/alarms?run_id=alarm-run-1"),
   );
   assert.equal(status.status, 200);
-  const value = await status.json();
+  const value = await status.json() as {
+    pending: unknown;
+    firings: Array<Record<string, unknown>>;
+  };
   assert.equal(value.pending, null);
   assert.deepEqual(
     value.firings.map((firing: Record<string, unknown>) => ({
@@ -541,6 +560,15 @@ Deno.test("release swarm trace is seeded, open-loop, and records failure stimulu
     duplicates.every((event) => sendIds.has(event.message_id)),
   );
   assert.ok(sends.every((event) => event.body.length === 64));
+  assert.equal(
+    durableMessageIds(first).size,
+    new Set([
+      ...sends.map((event) => event.message_id),
+      ...first.events
+        .filter((event) => event.kind === "alarm")
+        .map((event) => event.message_id),
+    ]).size,
+  );
   assert.ok(
     first.events.every((event, index) =>
       event.index === index &&
