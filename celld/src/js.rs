@@ -1259,6 +1259,17 @@ pub struct WorkerConfig {
     /// The target runs in this process; see [[service-bindings]].
     services: Vec<(String, String, Option<String>)>,
     asset_binding: Option<String>,
+    /// `env` name of the Worker Loader binding, if this Worker may spawn
+    /// dynamic isolates. See wiki/designs/worker-loader.md.
+    loader_binding: Option<String>,
+    /// Ambient outbound authority. Loaded workers may be denied.
+    egress: EgressPolicy,
+    /// Extra `env` values a loaded worker was handed, as a JSON object string
+    /// merged onto its `env`. Loader-only; empty for normal workers.
+    loader_env: Option<String>,
+    /// A loaded worker's non-main modules as (name, source), so the main module
+    /// can import siblings. Loader-only; empty for normal single-file bundles.
+    loader_modules: Vec<(String, String)>,
 }
 
 pub struct WorkerConfigOptions {
@@ -1301,7 +1312,35 @@ impl WorkerConfig {
             compat,
             services: Vec::new(),
             asset_binding: None,
+            loader_binding: None,
+            egress: EgressPolicy::Allow,
+            loader_env: None,
+            loader_modules: Vec::new(),
         }
+    }
+
+    /// Grant this Worker a Worker Loader binding at `env` name `binding`.
+    pub fn with_loader(mut self, binding: Option<String>) -> Self {
+        self.loader_binding = binding;
+        self
+    }
+
+    /// Set this Worker's ambient outbound authority (loaded workers only).
+    fn with_egress(mut self, egress: EgressPolicy) -> Self {
+        self.egress = egress;
+        self
+    }
+
+    /// Merge `env` (a JSON object string) onto a loaded worker's `env`.
+    fn with_loader_env(mut self, env: Option<String>) -> Self {
+        self.loader_env = env;
+        self
+    }
+
+    /// Non-main modules a loaded worker's main module may import.
+    fn with_loader_modules(mut self, modules: Vec<(String, String)>) -> Self {
+        self.loader_modules = modules;
+        self
     }
 
     /// Declare the service bindings this Worker may call.
@@ -1358,11 +1397,23 @@ struct HeapLimitState {
 type SerializedPut = (String, Vec<u8>);
 type PendingPuts = HashMap<String, Vec<SerializedPut>>;
 
+/// Ambient outbound authority for an isolate. Normal workers keep `Allow`; a
+/// Worker Loader can hand a loaded worker `Deny` (globalOutbound: null) so its
+/// global `fetch()` throws and it must reach the world through `env`
+/// capabilities. See wiki/designs/worker-loader.md.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum EgressPolicy {
+    #[default]
+    Allow,
+    Deny,
+}
+
 #[derive(Default)]
 struct ActorRuntimeState {
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
     pending_puts: std::sync::Mutex<PendingPuts>,
     worker_exit_requested: AtomicBool,
+    egress: EgressPolicy,
 }
 
 struct ExecutionTermination {
@@ -1503,7 +1554,10 @@ impl Worker {
             host_import_module_dynamically);
         let original_heap_limit = isolate.get_heap_statistics().heap_size_limit();
         let heap_limit_state = Arc::new(HeapLimitState::default());
-        let runtime_state = Arc::new(ActorRuntimeState::default());
+        let runtime_state = Arc::new(ActorRuntimeState {
+            egress: config.egress,
+            ..Default::default()
+        });
         let heap_limit_state_ptr =
             Arc::as_ptr(&heap_limit_state) as *mut HeapLimitState as *mut std::ffi::c_void;
         isolate.set_slot(heap_limit_state);
@@ -1530,6 +1584,9 @@ impl Worker {
                 None => return Err(anyhow!("compile: {}", exc!(scope))),
             };
             register_stubs(scope, src, text); // cloudflare:*/node:* + text modules
+            if !config.loader_modules.is_empty() {
+                register_loader_modules(scope, &config.loader_modules);
+            }
             module.instantiate_module(scope, resolve_external)
                 .ok_or_else(|| anyhow!("instantiate: {}", exc!(scope)))?;
             let ev = match module.evaluate(scope) {
@@ -2167,6 +2224,10 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__alarm_set" => op_alarm_set,
         "__alarm_get" => op_alarm_get,
         "__alarm_delete" => op_alarm_delete,
+        "__loader_load" => op_loader_load,
+        "__loader_fetch" => op_loader_fetch,
+        "__loader_rpc" => op_loader_rpc,
+        "__loader_drop" => op_loader_drop,
         "__do_call" => op_do_call,
         "__svc_call" => op_svc_call,
         "__svc_call_cancellable" => op_svc_call_cancellable,
@@ -2215,6 +2276,7 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     #[cfg(all(test, celld_internal_tests))]
     ops! { scope, global,
         "__test_gc" => op_test_gc,
+        "__loader_count" => op_loader_count,
         "__test_set_heap_limit_excessively_exceeded" =>
             op_test_set_heap_limit_excessively_exceeded,
         "__sql_set_max_page_count_for_test" =>
@@ -2363,6 +2425,329 @@ fn op_svc_call_impl(
     rv.set(promise);
 }
 
+// --- Worker Loader: dynamic isolates for Code Mode ---
+// A running Worker spawns a fresh isolate from code it supplies at runtime and
+// invokes it. Walking skeleton: `env.LOADER.load(code)` -> stub;
+// `stub.getEntrypoint().fetch(req)` runs the loaded worker's default fetch,
+// reusing the co-hosted-worker thread model and `__svc_call` response
+// marshalling. Capability-scoped env, controlled outbound, named-entrypoint
+// RPC, and memoized `get(name, getCode)` are not yet wired. See
+// wiki/designs/worker-loader.md.
+
+// Mirror the workerd dynamic-worker limits (worker-loader.c++): 64 MiB total
+// module bytes, 1 MiB env. Messages match so the conformance cases pass.
+const MAX_DYNAMIC_WORKER_CODE_SIZE: usize = 64 * 1024 * 1024;
+const MAX_DYNAMIC_WORKER_ENV_SIZE: usize = 1024 * 1024;
+
+enum LoaderJob {
+    Fetch {
+        url: String,
+        method: String,
+        body: Vec<u8>,
+        headers: Vec<(String, String)>,
+        reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
+    },
+    // Named-entrypoint RPC: args and result are V8 structured-clone bytes,
+    // like the service-binding `__svc_rpc` path.
+    Rpc {
+        entrypoint: String,
+        method: String,
+        args: Vec<u8>,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<u8>>>,
+    },
+}
+
+type LoaderRegistry =
+    HashMap<u64, std::sync::mpsc::Sender<LoaderJob>>;
+static LOADER_REGISTRY: OnceLock<std::sync::Mutex<LoaderRegistry>> =
+    OnceLock::new();
+static LOADER_NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn loader_registry() -> &'static std::sync::Mutex<LoaderRegistry> {
+    LOADER_REGISTRY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn loader_throw(scope: &mut v8::PinScope, message: &str) {
+    let message = v8::String::new(scope, message).unwrap();
+    let exception = v8::Exception::error(scope, message);
+    scope.throw_exception(exception);
+}
+
+/// `__loader_load(codeJson)` -> stub id. Builds a WorkerConfig from the
+/// supplied modules, spawns a fresh isolate on its own thread (isolates are
+/// pinned per thread), and registers its job channel. The isolate compiles
+/// asynchronously; jobs queue until it is ready, and a load failure drains
+/// queued jobs with the error rather than dropping their reply channels.
+fn op_loader_load(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let code_json = args.get(0).to_rust_string_lossy(scope);
+    let code: serde_json::Value = match serde_json::from_str(&code_json) {
+        Ok(code) => code,
+        Err(e) => return loader_throw(scope, &format!("worker loader: {e}")),
+    };
+    let Some(main) = code.get("mainModule").and_then(|v| v.as_str()) else {
+        return loader_throw(scope, "worker loader: missing mainModule");
+    };
+    let Some(src) = code
+        .get("modules")
+        .and_then(|m| m.get(main))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    else {
+        return loader_throw(
+            scope,
+            &format!("worker loader: module {main:?} missing or not a string"),
+        );
+    };
+    // Every module other than the main one is a sibling the main module may
+    // import.
+    let loader_modules: Vec<(String, String)> = code
+        .get("modules")
+        .and_then(|m| m.as_object())
+        .map(|m| {
+            m.iter()
+                .filter(|(name, _)| name.as_str() != main)
+                .filter_map(|(name, v)| {
+                    v.as_str().map(|s| (name.clone(), s.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // Total module bytes, checked before compiling anything (the oversized
+    // module is never parsed) — the extra modules are not yet loaded but do
+    // count against the ceiling, as upstream.
+    let code_size: usize = code
+        .get("modules")
+        .and_then(|m| m.as_object())
+        .map(|m| m.values().filter_map(|v| v.as_str()).map(str::len).sum())
+        .unwrap_or(0);
+    if code_size > MAX_DYNAMIC_WORKER_CODE_SIZE {
+        return loader_throw(
+            scope,
+            &format!(
+                "Dynamic Worker code size ({code_size} bytes) exceeds the \
+                 maximum allowed size of {MAX_DYNAMIC_WORKER_CODE_SIZE} bytes."
+            ),
+        );
+    }
+    // Plain JSON `env` values merge onto the loaded worker's env; capability
+    // stubs are not yet supported and would fail to serialize upstream in JS.
+    let loader_env = code.get("env").filter(|v| !v.is_null()).map(|v| v.to_string());
+    if let Some(env) = &loader_env {
+        if env.len() > MAX_DYNAMIC_WORKER_ENV_SIZE {
+            return loader_throw(
+                scope,
+                &format!(
+                    "Dynamic Worker env size ({} bytes) exceeds the maximum \
+                     allowed size of {MAX_DYNAMIC_WORKER_ENV_SIZE} bytes.",
+                    env.len()
+                ),
+            );
+        }
+    }
+    // globalOutbound: absent inherits the caller's authority, null denies
+    // ambient egress, a Fetcher (broker) is not implemented yet.
+    let egress = match code.get("globalOutbound") {
+        None => actor_runtime_state(scope).egress,
+        Some(v) if v.is_null() => EgressPolicy::Deny,
+        Some(_) => {
+            return loader_throw(
+                scope,
+                "worker loader: globalOutbound broker is not implemented yet",
+            );
+        }
+    };
+    // Bound live loaded workers so a runaway agent loop cannot exhaust
+    // threads and isolates. Evicted workers (dropped stubs) free their slot.
+    let max = std::env::var("CELLD_MAX_LOADED_WORKERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(256);
+    if loader_registry().lock().unwrap().len() >= max {
+        return loader_throw(
+            scope,
+            &format!("worker loader: too many loaded workers (limit {max})"),
+        );
+    }
+    // Honor the WorkerCode's declared compatibility (workerd worker_compat
+    // reads snake_case keys); Code Mode workers keep RPC on regardless.
+    let mut compat = crate::worker_compat(&serde_json::json!({
+        "compatibility_date": code.get("compatibilityDate"),
+        "compatibility_flags": code.get("compatibilityFlags"),
+    }));
+    compat.js_rpc = true;
+    let id = LOADER_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let config = Arc::new(
+        WorkerConfig::new(WorkerConfigOptions {
+            src,
+            script_name: format!("__loader:{id}"),
+            do_classes: Vec::new(),
+            bindings: Vec::new(),
+            r2_bindings: Vec::new(),
+            ai_binding: None,
+            vars: Vec::new(),
+            node: String::new(),
+            text: Vec::new(),
+            compat,
+        })
+        .with_egress(egress)
+        .with_loader_env(loader_env)
+        .with_loader_modules(loader_modules),
+    );
+    let (tx, rx) = std::sync::mpsc::channel::<LoaderJob>();
+    loader_registry().lock().unwrap().insert(id, tx);
+    std::thread::spawn(move || {
+        asyncrt::init();
+        let mut w = match Worker::load_config(config, &[]) {
+            Ok(w) => w,
+            Err(e) => return drain_loader_load_error(rx, &format!("{e}")),
+        };
+        for job in rx {
+            match job {
+                LoaderJob::Fetch { url, method, body, headers, reply } => {
+                    if w.fetch_and_reply_id(
+                        &url, &method, &body, &headers, None, reply,
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+                LoaderJob::Rpc { entrypoint, method, args, reply } => {
+                    let _ = reply.send(
+                        w.dispatch_entrypoint_rpc(&entrypoint, &method, args),
+                    );
+                }
+            }
+        }
+    });
+    rv.set(v8::Number::new(scope, id as f64).into());
+}
+
+/// Reply to every queued job with the load error, so a worker that failed to
+/// compile rejects its callers cleanly instead of dropping their channels.
+fn drain_loader_load_error(
+    rx: std::sync::mpsc::Receiver<LoaderJob>,
+    error: &str,
+) {
+    for job in rx {
+        match job {
+            LoaderJob::Fetch { reply, .. } => {
+                let _ = reply.send(Err(anyhow!("{error}")));
+            }
+            LoaderJob::Rpc { reply, .. } => {
+                let _ = reply.send(Err(anyhow!("{error}")));
+            }
+        }
+    }
+}
+
+/// `__loader_fetch(id, url, method, body, headersJson)` -> Promise<json>. The
+/// loaded-worker analog of `__svc_call`: encodes the response the same way.
+fn op_loader_fetch(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let url = args.get(1).to_rust_string_lossy(scope);
+    let method = args.get(2).to_rust_string_lossy(scope);
+    let body = view_bytes(args.get(3)).unwrap_or_default();
+    let headers = serde_json::from_str(
+        &args.get(4).to_rust_string_lossy(scope),
+    )
+    .unwrap_or_default();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sent = loader_registry()
+        .lock()
+        .unwrap()
+        .get(&id)
+        .map(|s| {
+            s.send(LoaderJob::Fetch { url, method, body, headers, reply: tx })
+                .is_ok()
+        })
+        .unwrap_or(false);
+    let async_id = asyncrt::enqueue(async move {
+        if !sent {
+            return Err("worker loader: unknown worker".into());
+        }
+        match rx.await {
+            Ok(Ok(response)) => Ok(encode_http_response(response, false)),
+            Ok(Err(error)) => Err(format!("{error}")),
+            Err(error) => Err(format!("loaded worker dropped: {error}")),
+        }
+    });
+    rv.set(promise_for(scope, async_id));
+}
+
+/// `__loader_rpc(id, entrypoint, method, argsSc)` -> Promise<Uint8Array>. The
+/// loaded-worker analog of `__svc_rpc`: a named-entrypoint method call whose
+/// args and result are V8 structured-clone bytes.
+fn op_loader_rpc(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let entrypoint = args.get(1).to_rust_string_lossy(scope);
+    let method = args.get(2).to_rust_string_lossy(scope);
+    let call_args = view_bytes(args.get(3)).unwrap_or_default();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sent = loader_registry()
+        .lock()
+        .unwrap()
+        .get(&id)
+        .map(|s| {
+            s.send(LoaderJob::Rpc {
+                entrypoint,
+                method,
+                args: call_args,
+                reply: tx,
+            })
+            .is_ok()
+        })
+        .unwrap_or(false);
+    let async_id = asyncrt::enqueue(async move {
+        if !sent {
+            return Err("worker loader: unknown worker".into());
+        }
+        match rx.await {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(error)) => Err(format!("{error}")),
+            Err(error) => Err(format!("loaded worker dropped: {error}")),
+        }
+    });
+    rv.set(promise_for(scope, async_id));
+}
+
+/// `__loader_drop(id)` — evict a loaded worker. Called from a
+/// FinalizationRegistry when its stub is GC'd: removing the registry entry
+/// drops the job-channel Sender, so the worker thread's receive loop ends and
+/// the isolate is dropped on that thread. Without this every load() would leak
+/// a thread and isolate (wiki/designs/worker-loader.md, Performance).
+fn op_loader_drop(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    loader_registry().lock().unwrap().remove(&id);
+}
+
+/// `__loader_count()` -> live loaded-worker count, for eviction tests.
+#[cfg(all(test, celld_internal_tests))]
+fn op_loader_count(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let n = loader_registry().lock().unwrap().len();
+    rv.set(v8::Number::new(scope, n as f64).into());
+}
+
 fn op_do_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     op_do_call_impl(scope, args, &mut rv, false);
 }
@@ -2487,6 +2872,16 @@ fn op_rpc_call(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mu
 /// Outbound `fetch` — the op behind the harness's `fetch()`. Resolves to a JSON
 /// `{status, body, headers}` string. Streaming is a later layer.
 fn op_fetch(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+    // A loaded worker with globalOutbound: null has no ambient egress: it must
+    // reach the world through `env` capabilities. Message matches workerd.
+    if actor_runtime_state(scope).egress == EgressPolicy::Deny {
+        return loader_throw(
+            scope,
+            "This worker is not permitted to access the internet via global \
+             functions like fetch(). It must use capabilities (such as \
+             bindings in 'env') to talk to the outside world.",
+        );
+    }
     let method = args.get(0).to_rust_string_lossy(scope);
     let url = args.get(1).to_rust_string_lossy(scope);
     let b = args.get(2);
@@ -6056,6 +6451,14 @@ fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Result<()> {
                 name, script_name
             ));
         }
+        if let Some(name) = config.loader_binding.as_deref() {
+            lines.push_str(&format!("e[{:?}] = __makeLoader();\n", name));
+        }
+        // A loaded worker's caller-supplied `env` (plain JSON values only in
+        // the walking skeleton) merges last, over the declared bindings.
+        if let Some(env) = config.loader_env.as_deref() {
+            lines.push_str(&format!("Object.assign(e, {});\n", env));
+        }
         lines.push_str("})();");
         lines
     };
@@ -6556,6 +6959,45 @@ fn register_stubs(scope: &mut v8::PinScope, src: &str, text: &[(String, String)]
         reg(spec.clone(), s, scope);
     }
     tracing::debug!(mods = MODREG.with(|r| r.borrow().len()), "registered import stubs + text modules");
+}
+
+/// Register a loaded worker's sibling JS modules (Worker Loader multi-module
+/// bundles), in addition to the builtins `register_stubs` already added for the
+/// main module. Each module is registered under its own name and `./name` so
+/// both bare and relative sibling imports resolve; the whole graph links when
+/// the main module instantiates. Any builtin a sibling imports (and the main
+/// module did not) is stubbed too. See wiki/designs/worker-loader.md.
+fn register_loader_modules(scope: &mut v8::PinScope, modules: &[(String, String)]) {
+    for (_name, source) in modules {
+        for (spec, names) in scan_external_imports(source) {
+            if MODREG.with(|r| r.borrow().contains_key(&spec)) {
+                continue;
+            }
+            let s = if names.contains("*") {
+                full_surface_source(scope, &spec, &names)
+                    .unwrap_or_else(|| stub_source(&spec, &names))
+            } else {
+                stub_source(&spec, &names)
+            };
+            if let Some(m) = compile_module(scope, &spec, &s) {
+                MODREG.with(|r| {
+                    r.borrow_mut().insert(spec, v8::Global::new(scope, m))
+                });
+            }
+        }
+    }
+    for (name, source) in modules {
+        let Some(m) = compile_module(scope, name, source) else {
+            tracing::warn!(%name, "loader module failed to compile");
+            continue;
+        };
+        let g = v8::Global::new(scope, m);
+        MODREG.with(|r| {
+            let mut reg = r.borrow_mut();
+            reg.insert(name.clone(), g.clone());
+            reg.insert(format!("./{name}"), g);
+        });
+    }
 }
 
 /// Module resolve callback: serve a registered stub for `cloudflare:*`/`node:*`.

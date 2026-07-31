@@ -832,7 +832,7 @@ fn worker_vars(manifest: &Manifest) -> Vec<(String, String)> {
 /// Compatibility switches from the manifest's flags and date. Each switch
 /// follows Workerd's compatibility-date.capnp: an explicit enable/disable
 /// flag wins, otherwise the compatibility date decides.
-fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
+pub(crate) fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
     let flags = metadata
         .get("compatibility_flags")
         .and_then(|value| value.as_array());
@@ -3849,6 +3849,13 @@ async fn async_main() -> anyhow::Result<()> {
                 .as_ref()
                 .and_then(|resolver| resolver.binding_name())
                 .map(str::to_string),
+        )
+        // Worker Loader (Code Mode) is off unless the fleet opts in by naming
+        // the binding. Experimental; see wiki/designs/worker-loader.md.
+        .with_loader(
+            std::env::var("CELLD_WORKER_LOADER")
+                .ok()
+                .filter(|name| !name.is_empty()),
         ),
     );
     let n_workers: usize = std::env::var("CELLD_WORKERS")

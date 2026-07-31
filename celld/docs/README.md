@@ -152,6 +152,8 @@ unreachable peers, authentication failures, and protocol incompatibility.
 | `CELLD_ESBUILD` | esbuild executable path |
 | `CELLD_WORKERS` | Stateless Worker pool size (default: 16) |
 | `CELLD_ACTIVATIONS` | Concurrent cold-cell activation limit (default: the smaller of Worker count and 128) |
+| `CELLD_WORKER_LOADER` | Bind a Worker Loader (Code Mode) at this `env` name so a Worker can spawn isolates at runtime; off unless set (experimental) |
+| `CELLD_MAX_LOADED_WORKERS` | Cap on concurrent dynamically-loaded workers (default: 256) |
 | `CELLD_MAX_RESIDENT_CELLS`, `CELLD_RESIDENT_LOW_WATER` | Resident-cell pressure thresholds |
 | `CELLD_MAX_RSS_MB`, `CELLD_MAX_CPU_PERCENT` | Linux process-pressure thresholds |
 | `CELLD_VAR_*`, `CELLD_VARS_FILE` | Worker variable overrides |

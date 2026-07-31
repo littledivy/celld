@@ -1222,6 +1222,98 @@ const __wrapServiceResponse = (res, url) => {
 };
 // `[[services]]` binding: a Fetcher pointed at another Worker in this
 // process. No identity to resolve, so it goes straight to __svc_call.
+// Worker Loader (Code Mode): spawn a fresh isolate from supplied code and
+// invoke it. Walking skeleton — only `load(code)` and a default-entrypoint
+// `fetch()` are wired, mirroring the cross-isolate service-binding path below.
+// See wiki/designs/worker-loader.md.
+globalThis.__makeLoader = () => {
+  // `get(name, …)` is memoized by name to one isolate; `load()` is anonymous.
+  // A stub holds a Promise<id> so `getCode` may be async and load lazily.
+  const byName = new Map();
+  const makeEntrypoint = (idPromise, entrypoint) => {
+    const target = {
+      async fetch(input, init) {
+        const id = await idPromise;
+        const req = new Request(input, init);
+        const headers = JSON.stringify(Array.from(req.headers));
+        const body_ = req._bodyBytes === null
+          ? await req._consume() : req._bodyBytes;
+        const r = JSON.parse(
+          await __loader_fetch(id, req.url, req.method, body_, headers));
+        const body = r.streamId !== undefined
+          ? new CelldHttpBodyStream(r.streamId)
+          : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
+        return __wrapServiceResponse(
+          new Response(body, { status: r.status, headers: r.headers }),
+          req.url);
+      },
+    };
+    // Both the default and named entrypoints expose RPC: property access is a
+    // callable pipeline node dispatched via __loader_rpc to that entrypoint in
+    // the loaded worker (default -> the "default" export, which
+    // register_entrypoints registers like any other). fetch stays on the
+    // target. Only single-method calls are supported for now.
+    const session = {
+      get: () => Promise.reject(new Error(
+        "Awaitable properties on loaded workers are not supported yet.")),
+      call: (path, args) => (async () => {
+        if (path.length !== 1)
+          throw new Error(
+            "Pipelined property paths on loaded workers are not supported " +
+            "yet.");
+        const id = await idPromise;
+        return __rpcDes(
+          await __loader_rpc(id, entrypoint, path[0], __rpcOut(args, false)));
+      })(),
+    };
+    return new Proxy(target, {
+      get: (base, prop) => {
+        if (prop === "then") return undefined;
+        if (Reflect.has(base, prop)) return Reflect.get(base, prop);
+        if (typeof prop !== "string") return undefined;
+        return __makeNode(session, [prop], null);
+      },
+    });
+  };
+  // Anonymous load() workers are evicted when their only stub is GC'd: the
+  // finalizer drops the worker's isolate so it does not leak. Named get()
+  // workers are retained by `byName` (memoized) and so are not registered.
+  const finalizer = typeof FinalizationRegistry === "function"
+    ? new FinalizationRegistry((id) => __loader_drop(id))
+    : null;
+  const makeStub = (idPromise, evictable) => {
+    // Explicit disposal evicts the worker deterministically; the finalizer is
+    // a GC backstop for anonymous stubs that are dropped without disposing.
+    // __loader_drop is idempotent, so the two paths cannot double-free.
+    const drop = () => { idPromise.then((id) => __loader_drop(id), () => {}); };
+    const stub = {
+      getEntrypoint(name = null, _options = {}) {
+        return makeEntrypoint(idPromise, name === null ? "default" : name);
+      },
+      dispose: drop,
+    };
+    if (typeof Symbol.dispose === "symbol") stub[Symbol.dispose] = drop;
+    if (evictable && finalizer)
+      idPromise.then((id) => finalizer.register(stub, id), () => {});
+    return stub;
+  };
+  // getCode is deferred into a microtask so a throw (or async getCode)
+  // surfaces as a rejection when the worker is first used, not at get()/load().
+  const loadFrom = (getCode) =>
+    Promise.resolve().then(getCode).then((c) => __loader_load(JSON.stringify(c)));
+  return {
+    load(code) { return makeStub(loadFrom(() => code), true); },
+    get(name, getCode) {
+      let idPromise = byName.get(name);
+      if (idPromise === undefined) {
+        idPromise = loadFrom(getCode);
+        byName.set(name, idPromise);
+      }
+      return makeStub(idPromise, false);
+    },
+  };
+};
+
 globalThis.__makeServiceBinding = (script, entrypoint = null) => {
   const target = {
   async fetch(input, init) {

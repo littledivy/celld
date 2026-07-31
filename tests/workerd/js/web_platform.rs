@@ -258,6 +258,8 @@ struct SuiteBindings {
     /// The suite worker's compatibility switches, mirroring the upstream
     /// `.wd-test` `compatibilityFlags`.
     compat: crate::js::Compat,
+    /// Grant the suite an `env.loader` Worker Loader binding.
+    loader: bool,
 }
 
 /// One co-hosted worker script, mirroring an additional `services` entry in
@@ -445,6 +447,8 @@ fn run_suite_with(
     let mut bindings = vec![("NS".to_string(), "SuiteDO".to_string())];
     bindings.extend(extra.do_bindings.iter().cloned());
     let services = extra.services.clone();
+    let loader =
+        if extra.loader { Some("loader".to_string()) } else { None };
     let load = || {
         let config = std::sync::Arc::new(
             crate::js::WorkerConfig::new(crate::js::WorkerConfigOptions {
@@ -459,7 +463,8 @@ fn run_suite_with(
                 text: Vec::new(),
                 compat: extra.compat,
             })
-            .with_services(services.clone()),
+            .with_services(services.clone())
+            .with_loader(loader.clone()),
         );
         Worker::load_config(config, std::slice::from_ref(&scope))
             .expect("load web-platform suite")
@@ -831,6 +836,21 @@ fn cross_script_service_binding_reaches_cohosted_worker() {
             }],
             ..Default::default()
         },
+    );
+    check_suite(&results, &[]);
+}
+
+/// worker-loader-test slice (Phase 1 walking skeleton): `env.loader.load()`
+/// spawns a fresh isolate from supplied code on its own thread, and the loaded
+/// worker's default `fetch` runs and marshals a response back through the same
+/// cross-isolate path as a service binding. Covers load+run, isolation with a
+/// request body, and a clean rejection on a load failure. See
+/// wiki/designs/worker-loader.md.
+#[test]
+fn workerd_worker_loader_basics_runs_through_raw_v8() {
+    let results = run_suite_with(
+        include_str!("worker-loader-test.js"),
+        SuiteBindings { loader: true, ..Default::default() },
     );
     check_suite(&results, &[]);
 }
@@ -1454,3 +1474,73 @@ const URL_KNOWN_FAILURES: &[&str] = &["urlConstructorTests"];
 /// (encoding_rs host ops behind the pure-JS utf-8/utf-16 fast path).
 /// See `encoding-cases.md`.
 const ENCODING_KNOWN_FAILURES: &[&str] = &[];
+
+/// Performance probe for the Worker Loader (wiki/designs/worker-loader.md).
+/// `#[ignore]`d — run explicitly:
+/// `cargo test -p celld worker_loader_perf_probe -- --ignored --nocapture`.
+/// Measures the dominant per-load cost (fresh isolate + harness install +
+/// module compile), a warm fetch on an already-loaded worker, and the full
+/// thread-per-load cold path that env.loader.load() + first fetch pays.
+#[test]
+#[ignore]
+fn worker_loader_perf_probe() {
+    use std::time::Instant;
+    init_engine_for_tests();
+    asyncrt::init();
+    let src = "export default { async fetch() { return new Response('x'); } };";
+    let make = || {
+        std::sync::Arc::new(crate::js::WorkerConfig::new(
+            crate::js::WorkerConfigOptions {
+                src: src.to_string(),
+                script_name: "probe".to_string(),
+                do_classes: Vec::new(),
+                bindings: Vec::new(),
+                r2_bindings: Vec::new(),
+                ai_binding: None,
+                vars: Vec::new(),
+                node: "probe-node".to_string(),
+                text: Vec::new(),
+                compat: crate::js::Compat::default(),
+            },
+        ))
+    };
+    drop(Worker::load_config(make(), &[]).expect("warm load"));
+
+    let n = 50;
+    let t = Instant::now();
+    for _ in 0..n {
+        drop(Worker::load_config(make(), &[]).expect("load"));
+    }
+    let cold_load = t.elapsed() / n;
+
+    let mut w = Worker::load_config(make(), &[]).expect("load");
+    let t = Instant::now();
+    for _ in 0..n {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        w.fetch_and_reply("http://x/", "GET", &[], &[], tx).expect("fetch");
+    }
+    let warm_fetch = t.elapsed() / n;
+    drop(w);
+
+    let m = 20;
+    let t = Instant::now();
+    for _ in 0..m {
+        let config = make();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            asyncrt::init();
+            let mut w = Worker::load_config(config, &[]).expect("load");
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            let _ = w.fetch_and_reply("http://x/", "GET", &[], &[], tx);
+            let _ = done_tx.send(());
+        });
+        done_rx.recv().unwrap();
+    }
+    let cold_path = t.elapsed() / m;
+
+    println!(
+        "LOADER PERF: cold load_config/isolate = {cold_load:?}, warm fetch = \
+         {warm_fetch:?}, thread-per-load cold path (spawn+load+fetch) = \
+         {cold_path:?}",
+    );
+}

@@ -7336,3 +7336,149 @@
   workload. Next expand the steady-state lab with a fresh 10,000-room namespace,
   low-rate durable chat frames, and exact post-hold verification; do not keep
   binary-searching activation counts without a scheduler design change.
+
+- 2026-07-30 (Wrote designs/worker-loader.md scoping Code Mode in the engine)
+  Researched what it would take to add a workerd-style Worker Loader primitive
+  to celld — running Worker code spawning a fresh isolate from code it supplies,
+  with a capability-scoped env and controlled outbound — the mechanism under
+  Cloudflare Code Mode. Engine survey: the isolate/context factory
+  (load_config_owned, js.rs:1489), module registry (MODREG, js.rs:6235), env
+  generation (build_env, js.rs:6021), and response marshalling (js.rs:6788) are
+  all reusable. Genuinely missing: a runtime isolate-spawn op respecting the
+  one-isolate-per-OS-thread pinning constraint, an in-memory multi-module
+  resolver, per-invocation capability-scoped env, and above all any outbound
+  egress control — op_fetch (js.rs:2489) is today an open, unpoliced reqwest
+  with nowhere to attach globalOutbound:null. Doc recommends a bounded
+  thread-per-load loader pool (Option A), default-deny egress as a separately
+  shippable subsystem that also retro-benefits ordinary workers, and matching
+  workerd's binding shape gated behind fleet opt-in. Status RESEARCH, not built.
+  Forces the strategic reversal question: this makes the engine BE a lightweight
+  JS sandbox, against the "orchestrate sandboxes, don't be one" stance — argued
+  reconcilable because that stance was about heavyweight native execution, not
+  in-isolate JS. workerd ships an 8-file worker-loader conformance suite
+  (worker-loader-test.js plus limits/rab/gc, three of them
+  AUTOVULN-CLOUDFLARE-WORKERD regressions) to port into tests/; already tracked
+  unbuilt at workerd-tests.md:472.
+
+- 2026-07-30 (Worker Loader Phase 1 walking skeleton landed, test-green)
+  Implemented the first slice of designs/worker-loader.md TDD-first. New ops
+  __loader_load / __loader_fetch (js.rs): load parses a WorkerCode JSON
+  (mainModule + modules), builds a WorkerConfig, and spawns a fresh isolate on
+  its own dedicated thread (respecting the one-isolate-per-thread pinning
+  constraint), reusing load_config and the co-hosted-worker thread loop; fetch
+  dispatches to it and marshals the response back through the same encoder as
+  __svc_call. Harness __makeLoader exposes env.LOADER.load(code) ->
+  stub.getEntrypoint().fetch(req), mirroring the cross-isolate service-binding
+  fetch. Config gains with_loader(); build_env emits the binding; production
+  opt-in is CELLD_WORKER_LOADER=<binding> (off by default, experimental). A
+  load failure drains queued jobs with the error so callers reject cleanly
+  instead of hanging. Test workerd_worker_loader_basics_runs_through_raw_v8
+  (tests/workerd/js/worker-loader-test.js) covers load+run, isolation via a
+  request-body echo, and clean rejection on a compile failure. All 42
+  web-platform conformance tests pass; clippy clean under -D warnings. Not yet
+  wired: capability-scoped env passthrough, globalOutbound egress control
+  (op_fetch is still open), named-entrypoint RPC, memoized get(name, getCode),
+  multi-module bundles. Those are the remaining Phase 1–6 boxes in
+  workerd-tests.md.
+
+- 2026-07-30 (Worker Loader Phase 1 complete: env passthrough + egress deny)
+  Second slice of designs/worker-loader.md. Capability-scoped env: a loaded
+  worker's caller-supplied env (plain JSON values) now merges onto its env via
+  WorkerConfig::with_loader_env + build_env Object.assign; capability stubs in
+  env stay deferred. Egress control — the design's load-bearing gap — now
+  exists as a real subsystem: an EgressPolicy (Allow/Deny) on every isolate's
+  ActorRuntimeState slot, threaded through WorkerConfig::with_egress and
+  enforced at the top of op_fetch with workerd's exact error message. In the
+  loader, globalOutbound:null -> Deny, absent -> inherit the caller's authority
+  (read from the caller isolate's ActorRuntimeState), a Fetcher broker ->
+  still unimplemented. op_loader_load now parses the WorkerCode as a JSON Value
+  so it can tell globalOutbound:null from absent. New test groups passEnv and
+  nullGlobalOutbound (the latter asserts the exact deny message crosses the
+  loader boundary, so a load failure can't pass it as a false positive). All
+  42 web-platform conformance tests pass; clippy clean under -D warnings. This
+  closes Phase 1. Next: named-entrypoint RPC (to pass upstream basics
+  verbatim), memoized get(name, getCode), and multi-module bundles.
+
+- 2026-07-30 (Worker Loader get(name, getCode): memoized, lazy, async)
+  Third slice, harness-only (no Rust). __makeLoader now memoizes a Promise<id>
+  per name so get(name) returns a stub to the same isolate on repeat, while
+  load() stays anonymous. getCode is deferred into a microtask, so it may be
+  async (returns a promise) and a throw surfaces as a rejection at first use
+  rather than at get()/load(). Three new test groups: getMemoizesByName (a
+  module-level counter proves same-name isolate reuse vs different-name
+  freshness), asyncGetCode (await scheduler.wait then load), getCodeThrows
+  (rejection carries the getCode error). Closes three Phase 3 boxes. All 42
+  web-platform conformance tests pass. Remaining: startup-exception messages,
+  named-entrypoint RPC (to pass upstream basics verbatim), limits, lifecycle/
+  UAF regressions, multi-module bundles.
+
+- 2026-07-30 (Worker Loader named-entrypoint RPC)
+  Fourth slice. getEntrypoint('Class').method(args) now dispatches over RPC to
+  a named WorkerEntrypoint class in the loaded worker. LoaderJob regained its
+  Rpc variant; new op __loader_rpc mirrors op_svc_rpc (structured-clone args
+  and result as Uint8Array), routing to the loaded worker's
+  dispatch_entrypoint_rpc. Harness getEntrypoint(name) now returns an RPC proxy
+  for named entrypoints (a __makeNode pipeline node over a loader session that
+  calls __loader_rpc), reusing __rpcOut/__rpcDes; the default entrypoint stays
+  fetch-only, matching celld's service-binding model (RPC on named entrypoints
+  only). Loaded workers get js_rpc compat on by default. Test group
+  namedEntrypointRpc (greet + add over structured clone). All 42 web-platform
+  conformance tests pass; clippy clean under -D warnings. Deferred: caller
+  props and default-export method RPC (need cross-isolate capability passing,
+  Phase 6), and deriving compat from the WorkerCode's compatibilityDate/flags.
+
+- 2026-07-30 (Worker Loader performance analysis + eviction/cap)
+  Added the performance analysis the design doc was missing, then fixed what it
+  surfaced. MEASURED (release, dev laptop, worker_loader_perf_probe, #[ignore]d
+  in web_platform.rs): cold load ~3.7ms/isolate, full thread-per-load cold path
+  (spawn+load+first fetch) ~4.4ms, warm fetch ~50us. For Code Mode (~one load
+  per agent turn) latency is negligible vs LLM turns; the real risk is
+  accumulation. The probe surfaced a genuine leak: the loader registry held
+  each worker's channel Sender forever while the JS stub held only an integer
+  id, so every load() leaked a thread + isolate permanently. Fixed with three
+  mechanisms: (1) explicit stub.dispose()/[Symbol.dispose] -> __loader_drop(id)
+  op removing the registry entry (deterministic, tested by disposeEvictsWorker
+  via a new cfg-test __loader_count op); (2) a FinalizationRegistry GC backstop
+  for undisposed anonymous stubs, mirroring the harness SQL-cursor finalizer
+  (GC timing is not deterministically testable, as in workerd's gc-test); (3) a
+  CELLD_MAX_LOADED_WORKERS cap (default 256) rejecting loads past the limit.
+  Wrote a Performance section into designs/worker-loader.md. All 42 web-platform
+  conformance tests pass; clippy clean under -D warnings.
+
+- 2026-07-30 (Worker Loader size limits + startup-exception messages)
+  Sixth slice. op_loader_load now enforces workerd's dynamic-worker ceilings
+  before spawning: 64 MiB summed module bytes and 1 MiB serialized env, each
+  throwing workerd's exact message (Dynamic Worker code/env size (N bytes)
+  exceeds ...) so the limits-test cases pass. A top-level throw in a loaded
+  module already surfaces its real message through the drained load error
+  (startupException). Also generalized getEntrypoint() so the default entrypoint
+  exposes RPC (rooted at the "default" export, which register_entrypoints
+  registers like any other), not just fetch. Five new groups: startupException,
+  codeSize{Within,Exceeds}Limit, envSize{Within,Exceeds}Limit. Known gap
+  surfaced: load_config requires a default fetch handler, so a fetch-less
+  default WorkerEntrypoint class (workerd's LIMIT_MAIN shape) is not yet
+  loadable — tests use a named class + a fetch-providing default object instead;
+  supporting RPC-only workers is a later slice. Also: celld object-entrypoint
+  RPC requires exactly one arg, so zero-arg RPC needs a class. 16 loader test
+  groups now; all 42 web-platform conformance tests pass; clippy clean.
+
+- 2026-07-30 (Worker Loader multi-module bundles)
+  Seventh slice. A loaded worker's main module can now import sibling modules
+  from the modules map, not just run mainModule alone. op_loader_load collects
+  every non-main module as (name, source) into a new WorkerConfig.loader_modules;
+  load_config_owned, after register_stubs for the main module, calls
+  register_loader_modules which compiles each sibling into MODREG under its name
+  and ./name (so bare and relative specifiers both resolve) and stubs any
+  builtin a sibling imports that the main module did not. V8 links the whole
+  graph when the main module instantiates. Test group multiModule imports one
+  sibling relatively (./helper.js) and one bare (util.js). 17 loader groups;
+  all 42 web-platform conformance tests pass; clippy clean under -D warnings.
+  Remaining Phase 2: non-string module types (text/data/json/wasm objects),
+  WASM, and compat-date/flags derivation.
+
+- 2026-07-30 (Worker Loader honors compatibilityDate/flags) Follow-up on the
+  landed code-mode commit. The loader was forcing a fixed compat and silently
+  ignoring the WorkerCode's compatibilityDate/compatibilityFlags; it now derives
+  compat via the shared worker_compat (made pub(crate)), synthesizing the
+  snake_case metadata it expects, while keeping js_rpc on for Code Mode. Test
+  group honorsCompat. All 42 web-platform conformance tests pass; clippy clean.

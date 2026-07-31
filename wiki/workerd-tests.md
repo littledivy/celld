@@ -469,12 +469,115 @@ small companion/tail modules used exclusively by that suite.
   `node:async_hooks`), but the exports-masking wiring does not, and it is not
   a core exports assertion. See
   [`../tests/workerd/js/importable-exports-cases.md`](../tests/workerd/js/importable-exports-cases.md).
-- [ ] Durable Object portions of
-  `src/workerd/api/tests/worker-loader-test.{wd-test,js}` — dynamic DO class
-  loading, class-channel numbering, facets and props, passing DO stubs into
-  dynamic workers, tail rendezvous, abort/teardown UAF regression, and storage
-  retained by helper DOs. Skip unrelated dynamic-worker cases when splitting
-  the upstream mixed suite.
+#### Worker Loader / Code Mode — TDD port order
+
+The Worker Loader (dynamic isolate spawn from runtime-supplied code, with a
+capability-scoped `env` and controlled outbound) is the mechanism under Code
+Mode. Design and gap analysis: [designs/worker-loader.md](designs/worker-loader.md).
+Port TDD-style, most basic first; each box is one portable increment mirroring
+a case (or sub-case) of the upstream mixed suite. The upstream `basics` case
+bundles many features — split it; do not port it whole. Name the asserting
+Cells test per box as it lands, as elsewhere in this file. Sources under
+`src/workerd/api/tests/`.
+
+Phase 1 — walking skeleton (proves the primitive exists):
+- [x] Minimal load+run: `env.loader.load(code)` → `getEntrypoint().fetch()`
+  runs the loaded worker's default `fetch` in a fresh per-load isolate on its
+  own thread and marshals the response back through the `__svc_call` path.
+  Asserted by `workerd_worker_loader_basics_runs_through_raw_v8`
+  (`tests/workerd/js/worker-loader-test.js`): load+run, isolation via a request
+  body echo, and clean rejection on a compile failure. Fleet opt-in is
+  `CELLD_WORKER_LOADER=<binding>`. Still to do for full parity with upstream
+  `basics` (:13): the `get(name, getCode)` memoized form and RPC-method
+  entrypoints (only default-entrypoint `fetch` is wired).
+- [x] `env` passthrough to the loaded worker (upstream `passEnv`, :191).
+  Plain JSON values merge onto the loaded worker's `env` via `with_loader_env`
+  + `build_env`. Capability stubs in `env` (upstream `passEnvCaps`) are
+  deferred to Phase 6. Asserted by the `passEnv` group.
+- [x] `globalOutbound: null` blocks `fetch`/`connect` (upstream
+  `nullGlobalOutbound`, :317). The egress-policy subsystem now exists: an
+  `EgressPolicy` on every isolate's `ActorRuntimeState`, threaded via
+  `WorkerConfig::with_egress`, enforced in `op_fetch` with workerd's exact
+  message. Absent `globalOutbound` inherits the caller's authority; a Fetcher
+  broker is still unimplemented. Asserted by the `nullGlobalOutbound` group.
+
+Phase 2 — module + config surface:
+- [~] In-memory multi-module resolve and non-string module types (text/data/
+  json) (`worker-loader-test.js`, :618). Multi-module JS is done:
+  `register_loader_modules` compiles each sibling into `MODREG` under its name
+  and `./name` (bare + relative imports both resolve) and stubs any builtins
+  they import; the graph links at instantiate. Asserted by the `multiModule`
+  group. `[~]`: non-string module types (text/data/json/wasm objects) not yet
+  accepted — the loader only reads string module bodies.
+- [ ] WASM module support (`worker-loader-test.js`, :686).
+- [x] compat date / flags honored (upstream :733). The WorkerCode's
+  `compatibilityDate`/`compatibilityFlags` now drive the loaded worker's compat
+  via the shared `worker_compat` (previously silently ignored); `js_rpc` stays
+  on for Code Mode. Asserted by the `honorsCompat` group.
+- [ ] `globalOutbound` inherit (:291) and Fetcher-broker override (:257).
+- [~] Named entrypoints + `props` (remainder of `basics`, :45). Named
+  `WorkerEntrypoint` RPC is done — `getEntrypoint('Class').method(args)`
+  dispatches via `__loader_rpc` to `dispatch_entrypoint_rpc` in the loaded
+  worker, args/result by structured clone (loaded workers get `js_rpc` on).
+  Asserted by the `namedEntrypointRpc` group. Still `[~]`: caller `props` and
+  default-export method RPC (celld exposes RPC only on named entrypoints, as
+  with service bindings); deriving compat from the WorkerCode's
+  compatibilityDate/flags is a later slice.
+
+Phase 3 — loader semantics:
+- [x] Isolate uniqueness / memoization by name (upstream :528). `get(name, …)`
+  memoizes a `Promise<id>` per name in `__makeLoader`; a module-level counter
+  proves same-name reuse and different-name freshness. Asserted by the
+  `getMemoizesByName` group.
+- [x] Async `getCode` callback (upstream :784). `getCode` is deferred into a
+  microtask and may return a promise; the load is lazy until first use.
+  Asserted by the `asyncGetCode` group.
+- [x] `getCode` throwing surfaces as a stub rejection at first use (upstream
+  :812). Asserted by the `getCodeThrows` group.
+- [x] Startup exception shows a proper error, not an internal one (upstream
+  :942). A top-level throw in the loaded module surfaces its real message
+  through the drained load error. Asserted by the `startupException` group.
+
+Phase 4 — limits (mirror the hard-coded ceilings verbatim):
+- [x] Module total-size 64 MiB, under and over (upstream :28/:45). Summed over
+  all modules in `op_loader_load` before compile; over-limit throws workerd's
+  exact `Dynamic Worker code size (N bytes) exceeds ... 67108864 bytes.`
+  Asserted by `codeSizeWithinLimit` / `codeSizeExceedsLimit`.
+- [x] `env` 1 MiB, under and over (upstream :70/:82). Serialized-env byte
+  length checked; over-limit throws `Dynamic Worker env size (N bytes) exceeds
+  ... 1048576 bytes.` Asserted by `envSizeWithinLimit` / `envSizeExceedsLimit`.
+
+Phase 5 — lifecycle & teardown safety (the `AUTOVULN-*` regressions; celld's
+thread-pinned loader hits these in its own shape):
+- [ ] `abortIsolate()` named (:1034) and anonymous (:1227) — terminate the
+  isolate only, reload by name from scratch.
+- [ ] IoContext-outlives-`getCode` clean-error path, not a UAF/crash
+  (`worker-loader-test.js`, :1095; celld analog: "the request that initiated
+  this load already completed").
+- [ ] Resizable-ArrayBuffer data/wasm body copied before going async
+  (`worker-loader-rab-test.js`).
+- [~] Eviction: a loaded worker frees its thread + isolate when released, so
+  loads do not leak (`worker-loader-gc-test.js`,
+  `worker-loader-unnamed-gc-test.js`). Done via explicit `stub.dispose()` /
+  `[Symbol.dispose]` → `__loader_drop(id)` (deterministic, asserted by
+  `disposeEvictsWorker`) plus a `FinalizationRegistry` GC backstop for
+  undisposed anonymous stubs and a `CELLD_MAX_LOADED_WORKERS` cap (default
+  256). `[~]`: GC-timing-based eviction is not deterministically testable (as
+  in workerd); the no-abort-on-GC regression proper is not separately asserted.
+  See designs/worker-loader.md Performance.
+
+Phase 6 — deferred to v2 (needs cross-isolate live-capability transport, which
+celld lacks today — [service-bindings.md](service-bindings.md):131):
+- [~] `ctx.exports` usable inside dynamic workers (`worker-loader-test.js`,
+  :829).
+- [~] Passing DO stubs into dynamic workers via RPC param / props / env
+  (`worker-loader-test.js`, :1271–:1378) and the `FancyProps` loopback-stub
+  props (remainder of `basics`, :62), including the non-transferability
+  `DataCloneError` (:74).
+- [~] Dynamic tail worker + tail rendezvous through a helper DO
+  (`worker-loader-test.js`, :373).
+- [~] Facet / DO-class loading and class-channel numbering from dynamic workers
+  (the original DO-portions scope of this entry).
 
 ## Python integration suites
 
