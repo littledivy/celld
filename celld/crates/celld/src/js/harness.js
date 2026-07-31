@@ -1225,7 +1225,6 @@ const __wrapServiceResponse = (res, url) => {
 // Worker Loader (Code Mode): spawn a fresh isolate from supplied code and
 // invoke it. Walking skeleton — only `load(code)` and a default-entrypoint
 // `fetch()` are wired, mirroring the cross-isolate service-binding path below.
-// See wiki/designs/worker-loader.md.
 globalThis.__makeLoader = () => {
   // `get(name, …)` is memoized by name to one isolate; `load()` is anonymous.
   // A stub holds a Promise<id> so `getCode` may be async and load lazily.

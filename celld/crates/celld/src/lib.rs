@@ -4089,7 +4089,7 @@ async fn async_main() -> anyhow::Result<()> {
                 .map(str::to_string),
         )
         // Worker Loader (Code Mode) is off unless the fleet opts in by naming
-        // the binding. Experimental; see wiki/designs/worker-loader.md.
+        // the binding. Experimental.
         .with_loader(
             std::env::var("CELLD_WORKER_LOADER")
                 .ok()

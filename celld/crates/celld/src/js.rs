@@ -1260,7 +1260,7 @@ pub struct WorkerConfig {
     services: Vec<(String, String, Option<String>)>,
     asset_binding: Option<String>,
     /// `env` name of the Worker Loader binding, if this Worker may spawn
-    /// dynamic isolates. See wiki/designs/worker-loader.md.
+    /// dynamic isolates.
     loader_binding: Option<String>,
     /// Ambient outbound authority. Loaded workers may be denied.
     egress: EgressPolicy,
@@ -1400,7 +1400,7 @@ type PendingPuts = HashMap<String, Vec<SerializedPut>>;
 /// Ambient outbound authority for an isolate. Normal workers keep `Allow`; a
 /// Worker Loader can hand a loaded worker `Deny` (globalOutbound: null) so its
 /// global `fetch()` throws and it must reach the world through `env`
-/// capabilities. See wiki/designs/worker-loader.md.
+/// capabilities.
 #[derive(Clone, Copy, Default, PartialEq)]
 enum EgressPolicy {
     #[default]
@@ -2431,8 +2431,7 @@ fn op_svc_call_impl(
 // `stub.getEntrypoint().fetch(req)` runs the loaded worker's default fetch,
 // reusing the co-hosted-worker thread model and `__svc_call` response
 // marshalling. Capability-scoped env, controlled outbound, named-entrypoint
-// RPC, and memoized `get(name, getCode)` are not yet wired. See
-// wiki/designs/worker-loader.md.
+// RPC, and memoized `get(name, getCode)` are not yet wired.
 
 // Mirror the workerd dynamic-worker limits (worker-loader.c++): 64 MiB total
 // module bytes, 1 MiB env. Messages match so the conformance cases pass.
@@ -2727,7 +2726,7 @@ fn op_loader_rpc(
 /// FinalizationRegistry when its stub is GC'd: removing the registry entry
 /// drops the job-channel Sender, so the worker thread's receive loop ends and
 /// the isolate is dropped on that thread. Without this every load() would leak
-/// a thread and isolate (wiki/designs/worker-loader.md, Performance).
+/// a thread and isolate.
 fn op_loader_drop(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -6966,7 +6965,7 @@ fn register_stubs(scope: &mut v8::PinScope, src: &str, text: &[(String, String)]
 /// main module. Each module is registered under its own name and `./name` so
 /// both bare and relative sibling imports resolve; the whole graph links when
 /// the main module instantiates. Any builtin a sibling imports (and the main
-/// module did not) is stubbed too. See wiki/designs/worker-loader.md.
+/// module did not) is stubbed too.
 fn register_loader_modules(scope: &mut v8::PinScope, modules: &[(String, String)]) {
     for (_name, source) in modules {
         for (spec, names) in scan_external_imports(source) {
