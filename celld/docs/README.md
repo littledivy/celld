@@ -24,7 +24,7 @@ than managed: a runaway object can only affect its own cell.
 - [Cloudflare service compatibility](cloudflare-compat.md)
 - [Support matrix](support.md)
 - [v0.0.1 limitations](limitations.md)
-- [Security policy](security.md)
+- [Security](security.md)
 
 ## Install
 

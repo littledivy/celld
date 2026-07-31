@@ -187,4 +187,4 @@ with or without attribution.
 [MIT](LICENSE)
 
 See the [support matrix](docs/support.md), [v0.0.1 limitations](docs/limitations.md),
-and [security policy](docs/security.md) before operating a public fleet.
+and [security](docs/security.md) before operating a public fleet.
