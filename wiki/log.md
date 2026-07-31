@@ -6767,3 +6767,17 @@
   placements spread across equally loaded peers. Private regressions cover
   parallelism bounds, ancient-object filtering, and burst distribution. The
   next paid run must prove this path live before the staircase advances.
+- 2026-07-30 (v0.0.1 commit is now Verified) The release commit is
+  SSH-signed with the maintainer's key (default `~/.ssh/id_rsa.pub`, wired
+  into `release.sh`), so GitHub shows the public `denoland/celld` commit as
+  Verified rather than Unverified — separate from and additional to the
+  binary attestations. Prior post-flip cycles (SHA256SUMS removal, the
+  public flip) had used unsigned `commit-tree`; this cycle re-signed from
+  current main. Mapping: public v0.0.1 / `090b9ee` <- private era after
+  `70912c5`; it also carries the README container fix (R2/MinIO
+  --endpoint/--region, CELLD_WATCH over the TMPDIR cargo-cult). Landing
+  page this session: install command no longer wraps on mobile, a docker
+  pull alternative, docs/GitHub promoted to buttons (white-on-green
+  primary + octocat), the portrait how-it-works schematic reproportioned
+  (taller, arrows tailing outside the boundary, larger Litestream arrow),
+  and the tech-stack logos tried then removed.
