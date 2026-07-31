@@ -765,13 +765,6 @@ section {
   padding: 14px 16px;
   box-shadow: var(--shadow);
 }
-.stack-logo {
-  display: block;
-  width: 22px;
-  height: 22px;
-  color: var(--acc);
-  margin-bottom: 10px;
-}
 .stack-n {
   display: block;
   font-size: 17px;
