@@ -1599,6 +1599,11 @@ sudo install -d -o celld -g celld -m 750 /var/lib/celld
 if ! command -v tailscale >/dev/null 2>&1; then
   curl -fsSL https://tailscale.com/install.sh | sh
 fi
+# Keep the OS resolver as Tailscale's upstream across reboot. If Tailscale
+# replaces /etc/resolv.conf directly, its next boot can discover only its own
+# 100.100.100.100 stub and return SERVFAIL for public names.
+sudo systemctl enable --now systemd-resolved
+sudo ln -sfn /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 sudo systemctl enable --now tailscaled
 sudo systemctl enable --now docker
 REMOTE
@@ -2086,12 +2091,20 @@ configure() {
     runtime_image=${LAB_RUNTIME_IMAGE:-}
   fi
   local node dns pressure exec_start exec_start_pre exec_stop service_user container_uid container_gid
+  local loaded loaded_node
   for node in "${ALL_NODES[@]}"; do
+    loaded=0
+    for loaded_node in "${LOADED_NODES[@]}"; do
+      if [[ "$node" == "$loaded_node" ]]; then
+        loaded=1
+        break
+      fi
+    done
     dns=$(jq -er --arg node "$node" '.[] | select(.node == $node) | .dns' \
       "$STATE/overlay.json")
     echo "configuring $node ($dns)"
     {
-      (
+      if ((loaded)); then (
         set -a
         # shellcheck disable=SC1090
         source "$CREDENTIALS"
@@ -2107,7 +2120,7 @@ configure() {
             printf '%s=%s\n' "$credential_name" "$credential_value"
           fi
         done
-      )
+      ); fi
       printf '%s\n' \
         "CELLD_CLOUD=off" \
         "TMPDIR=/var/lib/celld/sessions" \
@@ -2182,8 +2195,13 @@ ReadWritePaths=/var/lib/celld
 WantedBy=multi-user.target
 UNIT
     install_egress_deny "$node"
-    ssh "${SSH_OPTS[@]}" "$(target "$node")" \
-      "sudo systemctl daemon-reload; sudo systemctl disable celld >/dev/null 2>&1 || true"
+    if ((loaded)); then
+      ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+        "sudo systemctl daemon-reload; sudo systemctl enable celld >/dev/null"
+    else
+      ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+        "sudo systemctl daemon-reload; sudo systemctl disable celld >/dev/null 2>&1 || true"
+    fi
     echo "configured $node$pressure"
   done
 }

@@ -38,7 +38,8 @@ bucket in an ignored, mode-600 file. `mint-r2-credentials.sh` derives seven-day 
 credentials restricted to the same bucket. It tries Cloudflare's Temporary Credentials API when a
 raw API token is available and otherwise uses Cloudflare's documented local JWT-signing flow. The
 parent credential never leaves the operator machine; only the temporary credentials are copied to
-the VMs. See Cloudflare's
+loaded runtime VMs. The spare driver receives no storage credential and its celld unit remains
+disabled. See Cloudflare's
 [temporary credential documentation](https://developers.cloudflare.com/r2/api/s3/temporary-credentials/).
 
 Every `celld` service runs as an unprivileged `celld` user. On each VM, `celld.dev` resolves to a
@@ -257,9 +258,11 @@ exists; rerunning without it reuses the archive and performs only the upload/ins
 the VM. Candidate upload and `configure` only stage the next image and unit; they never stop or
 restart an already-running service. This keeps image transfer outside the measured rollout and
 prevents the fast loop from accidentally imposing a fleet-wide outage. Restart nodes explicitly, one
-at a time, after the candidate is present everywhere. The build is explicitly ungated: after the
-focused reproduction passes, run the complete release workflow below and reinstall its
-celld/Litestream pair before collecting release evidence or publishing.
+at a time, after the candidate is present everywhere. Loaded-node units are enabled so they return
+after a host reboot; the spare driver is disabled and credentialless. Setup keeps `/etc/resolv.conf`
+on systemd-resolved so Tailscale retains a public DNS upstream across that reboot. The build is
+explicitly ungated: after the focused reproduction passes, run the complete release workflow below
+and reinstall its celld/Litestream pair before collecting release evidence or publishing.
 
 Every process start generates its own node-session ID and uses a distinct directory below
 `/var/lib/celld/sessions`. Dead session directories stay mounted for same-host crash recovery, but

@@ -7033,3 +7033,40 @@
   require the immediate recovery path and exact final ledger match. The next
   fault is a whole VM loss, followed by a two-node loss; do not advance density
   until that remote-only recovery path is understood.
+- 2026-07-30 (A real provider VM halt preserved all 10,000 ledgers and exposed
+  the missing ingress-health layer) The ratcheted probe established its exact
+  10,000-ledger baseline in 1.883 seconds while all cells were resident. Vultr
+  then halted n2 (`60a2994a…`) at the provider layer for about four minutes.
+  Surviving ingresses took over requested n2 cells from R2, and n2 later
+  rejoined with its old disk after ownership had moved. The final oracle was
+  green: 10,000 exact ledger matches, zero integrity errors, and zero
+  unrecovered rooms. Probe evidence:
+  `fault-vm-n2-20260731T0345Z`; fleet snapshot:
+  `20260731T035841Z-vm-halt-rejoin-green`.
+
+  Static ingress rotation, not cell routing, dominated the outage. Ten percent
+  of requests continued to target n2's dead Tailscale address and consumed the
+  full 20-second client timeout. With only 64 global request slots, those
+  blackholed calls reduced the intended 60,000-request run to 19,913 requests:
+  19,145 successes and 768 transport timeouts. Immediate retries through a
+  surviving ingress recovered exact state at 25.50/26.47/26.94 seconds
+  p50/p95/p99. Successful request latency stayed 4 ms p50 and 14 ms p99.
+  Therefore bucket-based ownership failover works without CMCP, but plain
+  MagicDNS/static round-robin is not an ingress failover mechanism. A
+  control-plane-free deployment needs client endpoint retry/health selection
+  or an external health-checked load balancer that withdraws dead nodes. The
+  next harness revision should report achieved request rate and dead-ingress
+  slot pressure explicitly.
+
+  Host rejoin exposed two independent lab deployment defects before celld
+  could serve. The generated unit had deliberately been disabled during
+  non-disruptive staging, so it did not return on boot. Also, Tailscale had
+  replaced `/etc/resolv.conf` directly; after reboot it discovered only its
+  own resolver as an upstream and returned SERVFAIL for the R2 hostname even
+  though Vultr DHCP DNS was healthy. Setup now enables systemd-resolved and
+  preserves its stub symlink before starting Tailscale. Configure enables
+  loaded-node units without restarting them, leaves the spare driver disabled,
+  and omits AWS credentials from the spare's environment. Private regressions
+  cover all three properties. The live fleet was remediated: n1–n10 are
+  enabled/active with reboot-safe DNS, and n11 is disabled with zero AWS
+  credential entries.

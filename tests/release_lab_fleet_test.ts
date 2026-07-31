@@ -795,6 +795,16 @@ esac
       /systemctl is-active --quiet apt-daily-upgrade\.service/,
       "setup must wait for already-running automatic upgrades to finish",
     );
+    assert.match(
+      setup,
+      /systemctl enable --now systemd-resolved/,
+      "setup must retain a public DNS upstream after reboot",
+    );
+    assert.match(
+      setup,
+      /ln -sfn \/run\/systemd\/resolve\/stub-resolv\.conf \/etc\/resolv\.conf/,
+      "Tailscale must configure systemd-resolved instead of replacing resolv.conf",
+    );
   } finally {
     await Deno.remove(state, { recursive: true });
   }
@@ -995,7 +1005,10 @@ Deno.test("release lab stages runtime candidates without stopping live services"
     new URL("./release-lab/fleet.sh", import.meta.url),
   );
   const commandLog = `${state}/ssh-commands.log`;
-  const unit = `${state}/celld.service`;
+  const loadedEnv = `${state}/loaded.env`;
+  const spareEnv = `${state}/spare.env`;
+  const loadedUnit = `${state}/loaded-celld.service`;
+  const spareUnit = `${state}/spare-celld.service`;
 
   try {
     await Deno.writeTextFile(
@@ -1005,7 +1018,7 @@ Deno.test("release lab stages runtime candidates without stopping live services"
         "LAB_BUCKET=release-bucket",
         "LAB_R2_ACCOUNT_ID=account",
         "LAB_PROVIDER=vultr",
-        "LAB_NODE_COUNT=1",
+        "LAB_NODE_COUNT=2",
         "LAB_LOADED_NODE_COUNT=1",
         "LAB_VM_CPU=4",
         "LAB_VM_MEMORY=8GB",
@@ -1029,20 +1042,35 @@ Deno.test("release lab stages runtime candidates without stopping live services"
     );
     await Deno.writeTextFile(
       `${state}/fleet-vms.json`,
-      JSON.stringify([{
-        provider: "vultr",
-        vm_name: "celld-runtime-staging-n1",
-        vm_id: "instance-1",
-        ipv4: "192.0.2.1",
-      }]),
+      JSON.stringify([
+        {
+          provider: "vultr",
+          vm_name: "celld-runtime-staging-n1",
+          vm_id: "instance-1",
+          ipv4: "192.0.2.1",
+        },
+        {
+          provider: "vultr",
+          vm_name: "celld-runtime-staging-n2",
+          vm_id: "instance-2",
+          ipv4: "192.0.2.2",
+        },
+      ]),
     );
     await Deno.writeTextFile(
       `${state}/overlay.json`,
-      JSON.stringify([{
-        node: "celld-runtime-staging-n1",
-        dns: "celld-runtime-staging-n1.example.test",
-        ip: "100.64.0.1",
-      }]),
+      JSON.stringify([
+        {
+          node: "celld-runtime-staging-n1",
+          dns: "celld-runtime-staging-n1.example.test",
+          ip: "100.64.0.1",
+        },
+        {
+          node: "celld-runtime-staging-n2",
+          dns: "celld-runtime-staging-n2.example.test",
+          ip: "100.64.0.2",
+        },
+      ]),
     );
     await Deno.writeTextFile(
       `${state}/runtime-image.env`,
@@ -1060,7 +1088,18 @@ Deno.test("release lab stages runtime candidates without stopping live services"
         'case "$*" in',
         "  *'id -u celld'*) printf '1000\\n'; exit 0 ;;",
         "  *'id -g celld'*) printf '1000\\n'; exit 0 ;;",
-        `  *'tee /etc/systemd/system/celld.service'*) cat >${JSON.stringify(unit)}; exit 0 ;;`,
+        `  *'root@192.0.2.1'*/etc/cells-release-lab.env*) cat >${
+          JSON.stringify(loadedEnv)
+        }; exit 0 ;;`,
+        `  *'root@192.0.2.2'*/etc/cells-release-lab.env*) cat >${
+          JSON.stringify(spareEnv)
+        }; exit 0 ;;`,
+        `  *'root@192.0.2.1'*'tee /etc/systemd/system/celld.service'*) cat >${
+          JSON.stringify(loadedUnit)
+        }; exit 0 ;;`,
+        `  *'root@192.0.2.2'*'tee /etc/systemd/system/celld.service'*) cat >${
+          JSON.stringify(spareUnit)
+        }; exit 0 ;;`,
         "esac",
         "cat >/dev/null",
         "",
@@ -1082,10 +1121,15 @@ Deno.test("release lab stages runtime candidates without stopping live services"
     const commands = await Deno.readTextFile(commandLog);
     assert.match(commands, /systemctl daemon-reload/);
     assert.doesNotMatch(commands, /systemctl stop celld/);
+    assert.match(commands, /root@192\.0\.2\.1.*systemctl enable celld/);
+    assert.match(commands, /root@192\.0\.2\.2.*systemctl disable celld/);
     assert.match(
-      await Deno.readTextFile(unit),
+      await Deno.readTextFile(loadedUnit),
       new RegExp(`celld-release-lab:${"a".repeat(40)}`),
     );
+    assert.match(await Deno.readTextFile(spareUnit), /celld-release-lab:/);
+    assert.match(await Deno.readTextFile(loadedEnv), /AWS_ACCESS_KEY_ID=test-access/);
+    assert.doesNotMatch(await Deno.readTextFile(spareEnv), /AWS_ACCESS_KEY_ID/);
 
     const source = await Deno.readTextFile(fleet);
     const functionBody = (name: string) => {
