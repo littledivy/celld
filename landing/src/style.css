@@ -137,7 +137,7 @@ a {
   width: 100%;
 }
 .hero-actions .install code {
-  padding: 16px 18px;
+  padding: 16px 44px 16px 18px;
   flex: 1;
   font-size: 14px;
 }
@@ -225,7 +225,7 @@ a {
   font-family: ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
   font-size: clamp(19px,2.9vw,29px);
   line-height: 1.1;
-  margin: 16px 0 0;
+  margin: 34px 0 0;
   color: var(--ink-soft);
   font-weight: 500;
   letter-spacing: -.01em;
@@ -273,6 +273,7 @@ a {
 
 /* install + cta row */
 .install {
+  position: relative;
   margin-top: 30px;
   display: inline-flex;
   align-items: stretch;
@@ -285,9 +286,10 @@ a {
   vertical-align: middle;
 }
 .install code {
+  flex: 1;
   font-family: ui-monospace,"SF Mono",Menlo,Consolas,monospace;
   font-size: 14.5px;
-  padding: 13px 16px;
+  padding: 13px 44px 13px 16px;
   white-space: pre;
   overflow-x: auto;
   color: var(--ink);
@@ -298,22 +300,43 @@ a {
 .install code .a {
   color: var(--acc);
 }
+/* subtle copy affordance inside the white command region, not a button block.
+   Its panel-coloured background masks any text scrolled under it. */
 .copy {
+  position: absolute;
+  top: 50%;
+  right: 7px;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
   border: 0;
-  border-left: 1px solid var(--line);
-  background: var(--sunk);
-  color: var(--ink-soft);
-  font-family: ui-monospace,Menlo,monospace;
-  font-size: 12px;
-  letter-spacing: .04em;
-  padding: 0 15px;
+  border-radius: 5px;
+  background: var(--panel);
+  color: var(--ink-faint);
   cursor: pointer;
 }
 .copy:hover {
   color: var(--ink);
+  background: var(--sunk);
+}
+.copy svg {
+  width: 15px;
+  height: 15px;
+}
+.copy .ic-done {
+  display: none;
 }
 .copy[data-done="1"] {
   color: var(--pass);
+}
+.copy[data-done="1"] .ic-copy {
+  display: none;
+}
+.copy[data-done="1"] .ic-done {
+  display: block;
 }
 
 .btn {

@@ -5,10 +5,8 @@ for (const btn of document.querySelectorAll(".copy")) {
     const code = btn.previousElementSibling;
     const text = code.innerText.replace(/^\s*\$\s?/gm, "").trim();
     navigator.clipboard?.writeText(text);
-    btn.textContent = "COPIED";
     btn.dataset.done = "1";
     setTimeout(() => {
-      btn.textContent = "COPY";
       btn.dataset.done = "0";
     }, 1600);
   });
