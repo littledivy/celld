@@ -7617,6 +7617,50 @@
   20,000-cell pilot before changing hibernation concurrency; if waiting removes
   failures but throughput remains bounded, sticky ownership makes sixteen
   hibernations the next controlled experiment.
+  The exact-candidate repeat at eight hibernations reduced phase failures from
+  2,169 to five and the final 1,000-cell sample was clean, but it converted the
+  former rejection storm into visible queueing: capacity-wait p99 was 3.24 s,
+  restore p95/p99 was 3.22/3.96 s, and all five failures hit the bounded 20 s
+  wait. With 256 request tasks, cold latency itself limited offered throughput.
+  Reusing the corpus with 1,024 tasks scheduled the full 6,001-request stable
+  and shifted phases, but produced 203 failures under sustained churn;
+  capacity-wait p95 reached 8.12 s and 192 routes hit its bound. This is now a
+  measured storage/turnover ceiling rather than a load-generator ceiling.
+
+  A fresh 1,024-task run at sixteen hibernations seeded 20,000/20,000 in about
+  204 s versus 265 s at eight, but foreground service regressed: 175 phase
+  failures, restore p95/p99 4.60/6.06 s, and activation-slot p99 6.32 s. Recent
+  retention remained 98.57-98.98% with no durability, activation, fencing, or
+  idle-eviction failure. More concurrent replica/hibernate work therefore buys
+  faster bulk turnover by contending with foreground restores; eight remains
+  the best safe setting. The driver also incorrectly included its quiet settle
+  interval in achieved-throughput calculations. It now reports requests over
+  request/drain time only, with a focused regression test. Next work should
+  shape or prioritize background R2 work rather than add more concurrency.
+
+- 2026-07-31 (Node-session leases accumulated forever) Repeated lab restarts
+  exposed a control-plane-free metadata leak: the bucket held 556 node lease
+  records but only ten live sessions. `CELLD_NODE` defaults to a fresh session
+  id on every process start, so the waker comment claiming an expired record
+  would eventually be overwritten was false. Besides unbounded LIST and
+  diagnostic cost, every restarted waker forgot its in-memory swept set and
+  could reconsider the permanent dead-session corpus while looking for alarm
+  orphans.
+
+  The fleet waker now retires a dead node record only after every cell owned by
+  that session has completed the existing alarm-recovery sweep. Retirement
+  re-reads the record and uses a conditional ETag delete, so a configured node
+  id reused and renewed by another process cannot be removed by a stale
+  reader. A failed delete is retried without repeating the fleet-wide cell
+  scan; a partial cell sweep never deletes the persistent death signal. A
+  private process regression seeds one expired and one live foreign lease,
+  requires only the expired session to disappear, and makes node deletes fail
+  unless conditional. Strict Clippy, the monorepo check, focused lab tests,
+  and the complete private gate including real Litestream and deep simulation
+  pass. Deploy this candidate, verify the live record count converges from
+  556 toward ten, then repeat the eight-hibernation workload before attributing
+  the remaining R2 tail solely to foreground restore/hibernate contention.
+
 - 2026-07-31 (Released v0.0.1 refresh from private 1660d5e) Force-refreshed the
   public v0.0.1 on denoland/celld from private main 1660d5e (fix(runtime):
   stabilize private cancellation tests), gated on a green Full private tier on

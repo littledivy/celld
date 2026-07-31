@@ -20,12 +20,13 @@ if (
     "capacity",
     "pressure-sticky",
     "replication",
+    "waker-gc",
   ].includes(
     selectedSuite,
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|sampling|capacity|pressure-sticky|replication]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|sampling|capacity|pressure-sticky|replication|waker-gc]",
   );
 }
 
@@ -1530,6 +1531,14 @@ function managedBucket(
       });
     }
     if (request.method === "DELETE") {
+      const current = objects.get(key);
+      const ifMatch = request.headers.get("If-Match");
+      if (key.startsWith("nodes/") && !ifMatch) {
+        return new Response(null, { status: 428 });
+      }
+      if (ifMatch && current?.etag !== ifMatch) {
+        return new Response(null, { status: 412 });
+      }
       objects.delete(key);
       return new Response(null, { status: 204 });
     }
@@ -6968,6 +6977,83 @@ async function wakeEntriesMirrorCommittedAlarms(): Promise<void> {
   }
 }
 
+async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> {
+  const bucket = managedBucket(
+    `export default { fetch() { return new Response("waker-gc-ready"); } };`,
+  );
+  const runtimeDirectory = await Deno.makeTempDir({ prefix: "celld-waker-gc-" });
+  const port = availableLoopbackPort();
+  bucket.writeText(
+    "nodes/expired-waker-gc.json",
+    JSON.stringify({ node: "expired-waker-gc", expires_ms: 0 }),
+  );
+  bucket.writeText(
+    "nodes/live-waker-gc.json",
+    JSON.stringify({
+      node: "live-waker-gc",
+      expires_ms: Date.now() + 60_000,
+      addr: "127.0.0.1:1",
+    }),
+  );
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_NODE: "waker-gc-current",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "1000",
+      CELLD_WAKER_TICK_MS: "100",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+  try {
+    await waitForBody(port, "waker-gc-ready");
+    const deadline = Date.now() + 5_000;
+    while (
+      bucket.readText("nodes/expired-waker-gc.json") !== undefined &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(
+      bucket.readText("nodes/expired-waker-gc.json"),
+      undefined,
+      "a completed death sweep must retire its expired node-session record",
+    );
+    assert.ok(
+      bucket.readText("nodes/live-waker-gc.json") !== undefined,
+      "the waker must not retire a live node lease",
+    );
+    assert.ok(
+      bucket.readText("nodes/waker-gc-current.json") !== undefined,
+      "the waker must preserve its own authoritative node lease",
+    );
+    assert.ok(
+      bucket.requests.some((request) =>
+        request.method === "DELETE" &&
+        request.pathname.includes("/nodes/expired-waker-gc.json")
+      ),
+      "node-session retirement must issue a conditional bucket delete",
+    );
+  } finally {
+    await stop([child], [bucket.server], [runtimeDirectory]);
+  }
+}
+
 if (selectedSuite === "replication") {
   await litestreamDiesAfterSigkill();
   await invalidLitestreamBinaryFailsBeforeServing();
@@ -6990,6 +7076,8 @@ if (selectedSuite === "replication") {
   await liveOwnerRoutingDoesNotCauseTakeover();
 } else if (selectedSuite === "explorer") {
   await sqliteExplorerReadsHibernatedReplica();
+} else if (selectedSuite === "waker-gc") {
+  await completedDeathSweepRetiresOnlyExpiredNodeLeases();
 } else if (selectedSuite === "byo") {
   await byoEnrollmentColdStartsWithoutControlPlane();
 } else if (selectedSuite === "all") {
@@ -7016,7 +7104,8 @@ if (
   selectedSuite !== "sampling" &&
   selectedSuite !== "capacity" &&
   selectedSuite !== "pressure-sticky" &&
-  selectedSuite !== "replication"
+  selectedSuite !== "replication" &&
+  selectedSuite !== "waker-gc"
 ) {
   await workerdCompatibilityRunsAcrossRuntimeModes("managed_r2");
   await workerdCompatibilityRunsAcrossRuntimeModes("byo");
@@ -7039,6 +7128,7 @@ if (selectedSuite === "all") {
   await sqliteExplorerReadsHibernatedReplica();
   await lazyShadowOnlyObservesRelease();
   await lazyIdleNodeStopsAuthoritativeLeaseWrites();
+  await completedDeathSweepRetiresOnlyExpiredNodeLeases();
   await wakeEntriesMirrorCommittedAlarms();
 }
 if (selectedSuite === "all" || selectedSuite === "origins") {

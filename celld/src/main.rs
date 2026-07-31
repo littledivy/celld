@@ -4843,9 +4843,9 @@ async fn async_main() -> anyhow::Result<()> {
             .and_then(|v| v.parse().ok()).unwrap_or(60_000);
         let mut tick = tokio::time::interval(Duration::from_millis(tick_ms));
         let mut guards: Vec<CellRoute> = Vec::new();
-        // Nodes already swept. A dead node's record lingers until some
-        // process overwrites it, so without this the sweep would re-LIST
-        // every cell on every tick forever.
+        // Nodes whose cells were swept but whose expired lease record could
+        // not yet be retired. Retrying retirement must not repeat the
+        // fleet-wide cell scan.
         let mut swept: std::collections::HashSet<String> = std::collections::HashSet::new();
         loop {
             tick.tick().await;
@@ -4875,32 +4875,44 @@ async fn async_main() -> anyhow::Result<()> {
             // acquire_cell re-reads the owner's lease and refuses the
             // takeover. Being wrong costs one wasted activation attempt.
             for node in ownership::dead_nodes(&wcx.c, &wcx.bucket, now_ms() as u64).await {
-                if swept.contains(&node) { continue; }
-                let cells = ownership::cells_owned_by(&wcx.c, &wcx.bucket, &node).await;
-                if !cells.is_empty() {
-                    info!(%node, cells = cells.len(), "sweeping cells of a dead node");
-                }
-                let mut complete = true;
-                for scope in cells {
-                    if wcx.registry.lock().unwrap().contains_key(&scope) { continue; }
-                    match ensure_cell(&wcx, &scope).await {
-                        Ok(route @ CellRoute::Local { .. }) => {
-                            js::touch(&scope);
-                            guards.push(route);
-                            info!(%scope, %node, "death sweep activated orphaned cell");
-                        }
-                        Ok(CellRoute::Remote(_)) => {}
-                        Err(e) => {
-                            complete = false;
-                            warn!(%scope, error = %e, "death sweep failed");
+                if !swept.contains(&node) {
+                    let cells = ownership::cells_owned_by(&wcx.c, &wcx.bucket, &node).await;
+                    if !cells.is_empty() {
+                        info!(%node, cells = cells.len(), "sweeping cells of a dead node");
+                    }
+                    let mut complete = true;
+                    for scope in cells {
+                        if wcx.registry.lock().unwrap().contains_key(&scope) { continue; }
+                        match ensure_cell(&wcx, &scope).await {
+                            Ok(route @ CellRoute::Local { .. }) => {
+                                js::touch(&scope);
+                                guards.push(route);
+                                info!(%scope, %node, "death sweep activated orphaned cell");
+                            }
+                            Ok(CellRoute::Remote(_)) => {}
+                            Err(e) => {
+                                complete = false;
+                                warn!(%scope, error = %e, "death sweep failed");
+                            }
                         }
                     }
+                    // Never retire the only persistent signal that this
+                    // node's cells may need alarm recovery after a partial
+                    // sweep. A later waker must retry the missing cells.
+                    if !complete { continue; }
+                    swept.insert(node.clone());
                 }
-                // Mark swept only once every cell was reached. Marking on
-                // entry would retire a node after a partial sweep and
-                // strand whatever it did not get to — the failure this
-                // whole mechanism exists to prevent.
-                if complete { swept.insert(node); }
+                match ownership::retire_dead_node(
+                    &wcx.c,
+                    &wcx.bucket,
+                    &node,
+                    now_ms() as u64,
+                ).await {
+                    Ok(_) => { swept.remove(&node); }
+                    Err(error) => {
+                        warn!(%node, %error, "dead-node lease retirement failed");
+                    }
+                }
             }
 
             for (scope, entry_due) in

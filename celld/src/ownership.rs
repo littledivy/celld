@@ -1126,6 +1126,36 @@ pub async fn dead_nodes(c: &Client, bucket: &str, now_ms: u64) -> Vec<String> {
     dead
 }
 
+/// Delete one node-session record only if it is still the expired version we
+/// inspected. A configured node id can be reused by a restarted process, so an
+/// unconditional delete after the death sweep could remove a newly live lease.
+pub async fn retire_dead_node(
+    c: &Client,
+    bucket: &str,
+    node: &str,
+    now_ms: u64,
+) -> anyhow::Result<bool> {
+    let key = format!("nodes/{node}.json");
+    let Some((record, etag)) = read::<NodeRec>(c, bucket, &key).await? else {
+        return Ok(true);
+    };
+    if record.expires_ms > now_ms {
+        return Ok(false);
+    }
+    match c
+        .delete_object()
+        .bucket(bucket)
+        .key(&key)
+        .if_match(etag)
+        .send()
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err(SdkError::ServiceError(error)) if error.raw().status().as_u16() == 412 => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Cells recorded as owned by `node`. One LIST of `cells/` plus a GET per
 /// own.json — paid per node death, not per alarm arm, which is the right
 /// basis: arms are frequent and deaths are rare.
