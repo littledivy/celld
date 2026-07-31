@@ -28,8 +28,8 @@ it while driving `celld-coord`, not a model?
 
 | Subsystem | Reified in celld-coord | Driven real in dst | Notes |
 |---|---|---|---|
-| Ownership (Idle→Probing→Claiming→Owned→Fenced) | ✓ `lifecycle::on_event` | ~ dst drives `cell::acquire`; on_event not yet the dst executor | fold on_event into the dst executor |
-| Alarm (RUN-FIRST fire, attempt/backoff, retry ceiling, consume) | ✓ `lifecycle::on_event` | ✗ (dst still models) | reified as celld's REAL run-first (NOT p0f's claim-then-run); next: drive it in dst for I4′/I5 |
+| Ownership (Idle→Probing→Claiming→Owned→Fenced) | ✓ `lifecycle::on_event` | ~ `tests/dst::executor` drives on_event end-to-end (single-owner); the multi-node fault sim still drives `cell::acquire` | fold the executor into the multi-node sim |
+| Alarm (RUN-FIRST fire, attempt/backoff, retry ceiling, consume) | ✓ `lifecycle::on_event` | ~ `executor` drives arm→fire→consume + I5 + restore-on-reactivation; multi-owner I4′ under faults next | make the executor multi-node + fault-injecting |
 | Wake tiers 1/2/3 | ✗ (`WakeCore` exists for entries; tiers not modeled) | ✗ | step 2 |
 | Fail-closed hibernation | ✗ | ✗ | step 2; drives real `WakeCore::covered` |
 

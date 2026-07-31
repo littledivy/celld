@@ -642,3 +642,139 @@ mod tests {
         }
     }
 }
+
+/// An effect-executor over the REAL `celld_coord::lifecycle::on_event`: it
+/// performs each Effect against a modeled bucket and feeds the result back as
+/// an Event, pumping to quiescence. This is how `tests/dst` drives the shipping
+/// state machine (not a model) — the seed of the p0f-replacement driver.
+#[cfg(test)]
+mod executor {
+    use celld_coord::cell::Owner;
+    use celld_coord::lifecycle::{AlarmLocal, Cell, Effect, Event, Gen};
+
+    /// The single-owner bucket the executor performs effects against.
+    struct Bucket {
+        own: Option<(String, u64, u64)>, // (node, epoch, etag)
+        next_etag: u64,
+        owner_lease_fresh: bool,
+        alarm: Option<AlarmLocal>, // the cell's durable alarm truth
+    }
+
+    impl Bucket {
+        fn new() -> Self {
+            Bucket { own: None, next_etag: 0, owner_lease_fresh: false, alarm: None }
+        }
+
+        /// Perform one effect; return the event it produces, if any. `RunAlarm`
+        /// yields no event — the handler outcome arrives separately, as in prod.
+        fn perform(&mut self, node: &str, eff: Effect, runs: &mut Vec<Gen>) -> Option<Event> {
+            match eff {
+                Effect::Get => Some(match &self.own {
+                    None => Event::GetMissing,
+                    Some((n, e, tag)) => Event::GetOwner {
+                        owner: Owner { node: n.clone(), epoch: *e },
+                        etag: tag.to_string(),
+                    },
+                }),
+                Effect::GetOwnerLease { .. } => {
+                    Some(Event::OwnerLive { live: self.owner_lease_fresh })
+                }
+                Effect::CasCreate { epoch } => {
+                    if self.own.is_some() {
+                        return Some(Event::CasRejected);
+                    }
+                    self.next_etag += 1;
+                    self.own = Some((node.to_string(), epoch, self.next_etag));
+                    Some(Event::CasOk { epoch, etag: self.next_etag.to_string() })
+                }
+                Effect::CasWrite { etag, epoch, .. } => {
+                    let matches = self.own.as_ref().is_some_and(|(_, _, t)| t.to_string() == etag);
+                    if !matches {
+                        return Some(Event::CasRejected);
+                    }
+                    self.next_etag += 1;
+                    self.own = Some((node.to_string(), epoch, self.next_etag));
+                    Some(Event::CasOk { epoch, etag: self.next_etag.to_string() })
+                }
+                Effect::RestoreTruth { .. } => Some(Event::RestoreOk { alarm: self.alarm }),
+                Effect::ArmDurable { gen, due_wall_ms } => {
+                    self.alarm = Some(AlarmLocal { gen, due_wall_ms, attempt: 0 });
+                    None
+                }
+                Effect::ConsumeAlarm { .. } => {
+                    self.alarm = None;
+                    None
+                }
+                Effect::RunAlarm { gen, .. } => {
+                    runs.push(gen);
+                    None
+                }
+                Effect::IndexCellMarker { .. }
+                | Effect::StartServing { .. }
+                | Effect::StopServing => None,
+            }
+        }
+    }
+
+    /// Feed one event and process every follow-up effect to quiescence.
+    /// Returns the alarm gens whose handler was run during this pump.
+    fn pump(cell: &mut Cell, bucket: &mut Bucket, node: &str, mono: u64, wall: u64, ev: Event) -> Vec<Gen> {
+        let mut runs = Vec::new();
+        let mut queue = std::collections::VecDeque::from([ev]);
+        while let Some(ev) = queue.pop_front() {
+            for eff in cell.on_event(mono, wall, ev) {
+                if let Some(next) = bucket.perform(node, eff, &mut runs) {
+                    queue.push_back(next);
+                }
+            }
+        }
+        runs
+    }
+
+    // The executor drives the real state machine through the whole lifecycle:
+    // demand -> acquire -> resident, then arm -> run-first fire (only when due,
+    // I5) -> success consumes durably. No re-fire after the durable consume.
+    #[test]
+    fn executor_drives_acquire_and_alarm_end_to_end() {
+        let mut cell = Cell::new("a");
+        let mut bucket = Bucket::new();
+
+        pump(&mut cell, &mut bucket, "a", 0, 0, Event::Activate);
+        assert!(cell.ready(), "acquired and restored");
+        assert!(bucket.own.is_some());
+
+        pump(&mut cell, &mut bucket, "a", 0, 0, Event::ArmAlarm { gen: 7, due_wall_ms: 500 });
+        assert!(bucket.alarm.is_some(), "alarm is durable");
+
+        // I5: not due -> no run.
+        assert!(pump(&mut cell, &mut bucket, "a", 0, 400, Event::Tick).is_empty());
+        // due -> run-first.
+        assert_eq!(pump(&mut cell, &mut bucket, "a", 0, 500, Event::Tick), vec![7]);
+        // still running -> no double fire.
+        assert!(pump(&mut cell, &mut bucket, "a", 0, 600, Event::Tick).is_empty());
+        // success consumes durably.
+        pump(&mut cell, &mut bucket, "a", 0, 600, Event::AlarmOutcome { gen: 7, ok: true });
+        assert!(bucket.alarm.is_none() && cell.alarm.is_none());
+        // no re-fire after the durable consume.
+        assert!(pump(&mut cell, &mut bucket, "a", 0, 999, Event::Tick).is_empty());
+    }
+
+    // A restart re-activates from the bucket: the durable alarm is restored and
+    // fires — at-least-once liveness across a re-activation.
+    #[test]
+    fn executor_restores_a_durable_alarm_on_reactivation() {
+        let mut cell = Cell::new("a");
+        let mut bucket = Bucket::new();
+        pump(&mut cell, &mut bucket, "a", 0, 0, Event::Activate);
+        pump(&mut cell, &mut bucket, "a", 0, 0, Event::ArmAlarm { gen: 3, due_wall_ms: 200 });
+
+        // The node "restarts": a fresh Cell re-activates the same bucket (its
+        // own record shows node "a", so it advances the epoch and restores).
+        let mut restarted = Cell::new("a");
+        pump(&mut restarted, &mut bucket, "a", 0, 0, Event::Activate);
+        assert!(restarted.ready());
+        assert!(restarted.alarm.is_some(), "durable alarm restored");
+        // and it fires when due.
+        assert_eq!(pump(&mut restarted, &mut bucket, "a", 0, 200, Event::Tick), vec![3]);
+    }
+}
