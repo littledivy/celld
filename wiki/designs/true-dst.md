@@ -1,10 +1,14 @@
 # True DST: run the real coordination and durability under simulation
 
 > **Status: RESEARCH / direction-setting, 2026-07-31.** Extends
-> [[deterministic-sim-testing]] (the 2026-07-16 ecosystem survey and intended
-> architecture) with a concrete plan grounded in how the shipped code is
-> actually structured, and reconciles it with Yusuke's bottom-up
-> stateright + in-process-capture work. Not built yet.
+> [[deterministic-sim-testing]] with a concrete plan grounded in how the shipped
+> code is actually structured. **Scope for this pass: get a proper sans-IO
+> *coordination* core under deterministic simulation.** Two deliberate punts:
+> (1) the **durability path stays Litestream-as-subprocess in production and
+> *modeled* in the sim** (as p0f already does) — moving WAL capture in-process
+> for full storage-DST is a later upgrade, sketched at the end, not built here;
+> (2) a separate bottom-up effort (stateright model-check + in-process capture)
+> exists and can be folded in later — out of scope now. Not built yet.
 
 ## The gap today (why what we have is not true DST)
 
@@ -43,18 +47,26 @@ corpus with production `ownership.rs:573-621` — so half of it is already right
 
 ## Goal
 
-The same coordination **and durability** code runs:
+The same **coordination** code runs:
 
-- in **production** over tokio + real S3 + Litestream, and
+- in **production** over tokio + real S3, and
 - in a **deterministic simulator** over an in-memory CAS store, a virtual
-  clock, a seeded RNG, and a controllable durability path,
+  clock, and a seeded RNG,
 
 single-threaded, `(seed) -> exact replay`, with V8 kept **outside** the boundary
 (cells enter as scripted/adversarial event sources — the seam is already
 channel + atomic mediated: a cell isolate talks to coordination only through an
-`mpsc<CellJob>` and the `CellActivity`/`next_alarm_ms` atomics). **Litestream
-stays** — we keep its LTX format, S3 replication/compaction, and restore; we
-change only how changes are *captured* (below).
+`mpsc<CellJob>` and the `CellActivity`/`next_alarm_ms` atomics).
+
+**Durability stays behind a trait, not in the core.** Production keeps the
+Litestream subprocess unchanged; the sim gets a *modeled* replicator (the p0f
+`REPL_LAG` / torn-write / lost-window approach). So this pass delivers true DST
+of **coordination** — ownership, fencing, activation, alarms, the maintenance
+sweep — while the storage path remains a model, to be made real later (the
+durability punt, below). That is the deliberate 80/20: the coordination
+lifecycle is where v1's bugs lived (cancellation/lifecycle races) and where the
+current tests are weakest; the durability format is already battle-tested by
+Litestream.
 
 ## Two techniques, both, at different layers (tooling)
 
@@ -128,67 +140,37 @@ no async/IO/clock/rng/locks — the exact shape `p0f/core.rs` already proves. Th
   becomes `tick(now) -> Option<Renew|Fence|Release>`; production's executor
   turns `Fence` into the process exit, the sim into a state transition.
 
-## The durability path: keep Litestream, make it simulatable
+## The durability punt (Litestream stays a subprocess, behind a trait)
 
-This is the biggest change and the one that unlocks DST *of storage* — and it is
-exactly where Yusuke's work meets ours.
+Do **not** touch how durability works in production this pass. Litestream keeps
+tailing the WAL as a sidecar; we only put it behind a `Replicator` trait so the
+sim can substitute a model:
 
-**Problem.** Litestream tails the SQLite WAL as a **sidecar subprocess** — a
-black box the simulator cannot see or perturb, so the highest-stakes failure
-modes (a crash inside the replication window losing an acknowledged write, a
-torn LTX frame, restoring a superseded epoch) are untestable under DST. p0f
-models this abstractly (`REPL_LAG`, `rpo_lost`) but against a fake, not the real
-path.
+- `Replicator::activate(epoch)` / `hibernate()` / `epoch_replicated()` — the
+  operations `replication.rs` already exposes. Production impl = the current
+  Litestream subprocess, unchanged. Sim impl = an in-memory model applying
+  `REPL_LAG`, torn-write, brownout, and stale-restore faults the p0f driver
+  already knows how to inject.
 
-**Yusuke's idea (Turso/libSQL virtual WAL).** Capture SQLite changes
-**in-process** instead of tailing the WAL from outside. Two payoffs: (1) you know
-the **exact commit** to wait for, so you can block the response until it is
-durable — *success ⇒ recoverable even if the node dies* (a real RPO/product win,
-not just a testing one); (2) the capture is in-process, so the **simulator
-controls it** and storage/recovery faults become DST-testable.
+**Accepted limitation:** the sim exercises a *model* of durability, not the real
+capture code — it proves coordination correctness *given* a durability oracle,
+but does not catch a bug in the WAL-capture/restore implementation itself. That
+is the same coverage p0f has today (`REPL_LAG`, `rpo_lost`), except now driving
+the **real coordination code** instead of a modeled one — a strict improvement,
+and honest about what it does and doesn't verify.
 
-**Reconciliation with "keep Litestream."** Litestream is more than WAL-tailing:
-it is the LTX format, the S3 replication/compaction, and restore. Keep **all** of
-that. Change only the **capture**: replace the sidecar's async WAL-tail with an
-in-process hook (a VFS shim / WAL commit hook / virtual WAL) that produces the
-same LTX frames and hands them to a `Replicator`:
+### Later (not this pass): in-process capture for storage-DST
 
-- `Replicator::commit(frames) -> DurableWatermark` — production ships via
-  Litestream's format/S3 (as a library or a tightly-driven child, not an
-  independent tailer) and returns the watermark to await; the sim is an
-  in-memory replica applying `REPL_LAG`, torn-write, brownout, and
-  stale-restore faults the driver already knows how to inject.
-- `Replicator::restore(epoch)`, `snapshot()` — same trait, both impls.
-
-So Litestream stays for what it is good at (durable format, S3, compaction,
-restore); capture moves in-process for **synchronous durability** and
-**DST-visibility**. This is a product improvement independent of testing, which
-is why it is worth the cost.
-
-## Converging the two efforts
-
-- **Yusuke (bottom-up):** an executable stateright model of the core
-  ownership/fencing, several in-process SQLite-capture prototypes compared for
-  tradeoffs, designed for DST throughout — but no JS runtime yet.
-- **Cells (top-down):** a shipping engine (V8/DO/Litestream) and a deep p0f
-  simulation of the *protocol model* — but production isn't run under it, and
-  durability is a black box.
-
-They meet in the middle at the trait boundary:
-
-1. **One shared sans-IO core**, in Rust, designed to run under **both**
-   stateright (Yusuke's exhaustive checkers) and the p0f-descended deep-sim
-   driver (Cells' faults, teeth, corpus). Reuse p0f's `Event`/`Action` vocabulary
-   and invariants; adopt production's node-lease topology; keep the golden
-   `lazy-lease-shadow.json` corpus as the shared oracle.
-2. **Yusuke's in-process capture becomes the `Replicator`'s production capture**,
-   feeding Litestream (kept). Durability turns synchronous *and* simulatable.
-3. **Cells supplies the integration**: the real `ObjectStore` (S3) adapter, the
-   tokio executor, and V8-as-event-source; Yusuke supplies the model-checked
-   core and the capture. First deliverable is the **agreed interface** — the
-   `Event`/`Effect` enums and the `ObjectStore`/`Clock`/`Rand`/`Replicator`/
-   `CellRuntime` trait signatures — since two people converging on one core need
-   that pinned before parallel work.
+The way to close that last gap — and a product win independent of testing — is
+to move WAL *capture* in-process (Turso/libSQL virtual-WAL style) while keeping
+Litestream's LTX format, S3 replication/compaction, and restore. That yields the
+exact commit to await before returning success (success ⇒ recoverable) and a
+durability path the simulator can see and perturb (torn frames,
+lost-window-on-crash become DST-testable against real code). Deferred
+deliberately: it is the most invasive change and it is not where the
+coordination bugs live. It slots behind the **same** `Replicator` trait, so the
+sans-IO refactor is what makes it a later drop-in. A separate bottom-up effort
+is already prototyping this; fold it in when the core lands.
 
 ## Migration order (incremental; each subsystem lands behind a trait alone)
 
@@ -206,21 +188,25 @@ From the coordination-internals survey, easiest → hardest:
    tier-2 wake + replica verify + idle/pressure eviction, with close-CAS races)
    is the worst entanglement — its predicate is pure but current correctness
    leans on real interleavings.
-4. **`Replicator` + in-process capture** — largest, but the storage-DST unlock
-   and Yusuke's WIP.
+4. **`Replicator` trait** — production impl wraps the current Litestream
+   subprocess *unchanged*; sim impl is the modeled replicator. Small (it wraps
+   what `replication.rs` already exposes); needed so the sim can run. In-process
+   capture is deferred (the durability punt).
 5. **`CellRuntime` stub** via the existing `CellJob`/atomic boundary — can be
    done early and independently.
 
 ## What it buys, and what it costs
 
-Buys: the same code model-checked (stateright) **and** deep-simulated (p0f
-driver) with fault injection; a **simulatable durability path** (the failure
-modes that actually lose data); **synchronous durability** (a product win); and
-the honest "run 10⁹ handoffs of the *real engine*" trust story — turning
-"deterministic simulation of the protocol" from a claim about a model into a
-claim about the shipping code. Costs: a multi-month, invasive refactor of the
-coordination core and the durability path — but incremental, subsystem by
-subsystem behind traits.
+Buys: the same **coordination** code model-checked (stateright) **and**
+deep-simulated (p0f driver) with fault injection — true DST of ownership,
+fencing, activation, alarms, and the sweep, where v1's bugs actually lived — and
+the honest "run 10⁹ handoffs of the *real coordination code*" trust story,
+turning "deterministic simulation of the protocol" from a claim about a model
+into a claim about the shipping code. (Full storage-DST and synchronous
+durability wait for in-process capture, later.) Costs: a multi-month, invasive
+refactor of the coordination core — but incremental, subsystem by subsystem
+behind traits, and each subsystem is testable the moment it lands behind a
+trait.
 
 ## What NOT to do
 
