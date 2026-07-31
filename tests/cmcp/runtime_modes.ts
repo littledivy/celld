@@ -4836,6 +4836,117 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
   }
 }
 
+async function unavailableNodeLookupIsNegativeCached(): Promise<void> {
+  const source = `
+    export class TestObject {
+      fetch() { return new Response("served"); }
+    }
+    export default {
+      async fetch(request, env) {
+        const url = new URL(request.url);
+        if (url.pathname === "/") return new Response("ready");
+        const id = env.OBJECT.idFromName(url.searchParams.get("name"));
+        if (url.pathname === "/scope") {
+          return new Response("TestObject:" + id.toString());
+        }
+        try {
+          return await env.OBJECT.get(id).fetch("http://object/");
+        } catch (error) {
+          return new Response(String(error), { status: 503 });
+        }
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const runtime = await Deno.makeTempDir({ prefix: "cells-negative-node-cache-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+      "--advertise",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtime,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_WORKERS: "32",
+      CELLD_TTL_MS: "10000",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+
+  const staleNode = "expired-shared-owner";
+  const staleLeasePath = `/managed-test/nodes/${staleNode}.json`;
+  try {
+    await waitForBody(port, "ready");
+    const names = Array.from({ length: 32 }, (_, index) => `negative-cache-${index}`);
+    const scopes = await Promise.all(names.map(async (name) =>
+      await (await fetch(
+        `http://127.0.0.1:${port}/scope?name=${encodeURIComponent(name)}`,
+      )).text()
+    ));
+    bucket.writeText(
+      `nodes/${staleNode}.json`,
+      JSON.stringify({
+        node: staleNode,
+        expires_ms: Date.now() - 1_000,
+        addr: "127.0.0.1:1",
+        peer_protocol: PEER_PROTOCOL_VERSION,
+      }),
+    );
+    for (const scope of scopes) {
+      bucket.writeText(
+        `cells/${scope}/own.json`,
+        JSON.stringify({
+          node: staleNode,
+          epoch: 1,
+        }),
+      );
+    }
+
+    const requestStart = bucket.requests.length;
+    const responses = await Promise.all(
+      names.map((name) =>
+        fetch(`http://127.0.0.1:${port}/cell?name=${encodeURIComponent(name)}`, {
+          signal: AbortSignal.timeout(10_000),
+        })
+      ),
+    );
+    assert.equal(responses.length, names.length);
+    const staleLeaseReads = bucket.requests.slice(requestStart).filter((request) =>
+      request.method === "GET" && request.pathname === staleLeasePath
+    ).length;
+    assert.ok(
+      staleLeaseReads <= names.length + 2,
+      `an unavailable shared node must be read once for routing plus once per authoritative ` +
+        `takeover, not once per serialized routing waiter: ${staleLeaseReads} reads`,
+    );
+  } finally {
+    await stop([child], [bucket.server], [runtime]);
+  }
+}
+
 async function capacitySamplingOutrunsSlowMaintenanceSweep(): Promise<void> {
   const source = `
     export class TestObject {
@@ -6480,6 +6591,7 @@ if (selectedSuite === "replication") {
   await idleEvictionRechecksAfterSlowReplicaVerification();
 } else if (selectedSuite === "routing") {
   await activationTimingDoesNotWaitForIsolateStartup();
+  await unavailableNodeLookupIsNegativeCached();
   await liveOwnerRoutingDoesNotCauseTakeover();
 } else if (selectedSuite === "explorer") {
   await sqliteExplorerReadsHibernatedReplica();
@@ -6520,6 +6632,7 @@ if (selectedSuite === "all") {
   await warmManagedRestartUsesSavedEnrollment();
   await twoBareManagedNodesProxyAndFailOver();
   await activationTimingDoesNotWaitForIsolateStartup();
+  await unavailableNodeLookupIsNegativeCached();
   await liveOwnerRoutingDoesNotCauseTakeover();
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();

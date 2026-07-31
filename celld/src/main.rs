@@ -297,6 +297,12 @@ struct Ctx {
     // node. Cache and coalesce the lease separately so route refresh costs one
     // bucket read per node, not one read per cell.
     node_cache: Mutex<HashMap<String, ownership::NodeRec>>,
+    // A missing or expired node record is also a shared observation. Without
+    // a short negative cache, every waiter behind `node_resolving` repeats the
+    // same GET serially, turning an unavailable owner into a many-second
+    // convoy. Cell acquisition still re-reads the lease before takeover, so
+    // this only coalesces routing hints; it never weakens fencing.
+    node_unavailable_cache: Mutex<HashMap<String, Instant>>,
     node_resolving: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     capacity_peers: tokio::sync::Mutex<ownership::CapacityPeerCache>,
     node_ttl_ms: u64,
@@ -1203,6 +1209,8 @@ struct OwnerLookupResult {
     node_lease_lookup_us: u64,
 }
 
+const NODE_UNAVAILABLE_CACHE_MS: u64 = 250;
+
 struct CellRouteTiming {
     started: Instant,
     latch_wait_us: u64,
@@ -1397,6 +1405,16 @@ async fn resolve_node_cached(
             }
         }
     }
+    {
+        let mut unavailable = cx.node_unavailable_cache.lock().unwrap();
+        if unavailable
+            .get(node)
+            .is_some_and(|expires| *expires > Instant::now())
+        {
+            return Ok((None, true));
+        }
+        unavailable.remove(node);
+    }
     let latch = cx
         .node_resolving
         .lock()
@@ -1413,14 +1431,29 @@ async fn resolve_node_cached(
             }
         }
     }
+    {
+        let mut unavailable = cx.node_unavailable_cache.lock().unwrap();
+        if unavailable
+            .get(node)
+            .is_some_and(|expires| *expires > Instant::now())
+        {
+            return Ok((None, true));
+        }
+        unavailable.remove(node);
+    }
     let record = ownership::resolve_node(&cx.c, &cx.bucket, node).await?;
     let mut cache = cx.node_cache.lock().unwrap();
     match &record {
         Some(record) => {
             cache.insert(node.to_string(), record.clone());
+            cx.node_unavailable_cache.lock().unwrap().remove(node);
         }
         None => {
             cache.remove(node);
+            cx.node_unavailable_cache.lock().unwrap().insert(
+                node.to_string(),
+                Instant::now() + Duration::from_millis(NODE_UNAVAILABLE_CACHE_MS),
+            );
         }
     }
     Ok((record, false))
@@ -3784,6 +3817,7 @@ async fn async_main() -> anyhow::Result<()> {
         registry: Mutex::new(HashMap::new()), epochs: Mutex::new(HashMap::new()),
         owner_cache: Mutex::new(HashMap::new()),
         node_cache: Mutex::new(HashMap::new()),
+        node_unavailable_cache: Mutex::new(HashMap::new()),
         node_resolving: Mutex::new(HashMap::new()),
         capacity_peers: tokio::sync::Mutex::new(
             ownership::CapacityPeerCache::default(),
