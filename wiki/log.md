@@ -6820,8 +6820,9 @@
   connection tail to the synchronized reconnect cohort, not isolate startup:
   Worker queue wait was 45 us at p50 but 892 ms at p99 and 1.448 s maximum;
   total Worker fetch was 1.354 s at p99. Cell isolate startup was 106 ms at
-  p99. The externally observed metric includes local driver-worker queueing,
-  cross-country transport from California to EWR, and the complete upgrade
-  path, so the next harness refinement should split those phases. This is not
-  a reason to hold the paid staircase: preserve the frozen burst as a
-  regression boundary and advance to eight nodes.
+  p99. The externally observed metric includes socket setup from the local
+  California driver to EWR, node-side Worker queueing, routing, and the
+  complete upgrade path; the driver's own event scheduler remained healthy at
+  4 ms p99 lateness. The next harness refinement should split those external
+  phases. This is not a reason to hold the paid staircase: preserve the frozen
+  burst as a regression boundary and advance to eight nodes.
