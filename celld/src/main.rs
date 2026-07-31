@@ -2247,9 +2247,20 @@ async fn s3(
     endpoint: Option<&str>,
     region: &str,
     managed: Option<&control_plane::ManagedStorageConfig>,
+    isolated_transport: bool,
 ) -> Client {
     let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
         .region(aws_config::Region::new(region.to_string()));
+    if isolated_transport {
+        let http_client = aws_smithy_http_client::Builder::new()
+            .tls_provider(aws_smithy_http_client::tls::Provider::Rustls(
+                aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLc,
+            ))
+            .build_https();
+        loader = loader
+            .http_client(http_client)
+            .app_name(aws_config::AppName::new("celld-lease").expect("valid lease app name"));
+    }
     if let Some(endpoint) = endpoint {
         loader = loader.endpoint_url(endpoint);
     }
@@ -2356,7 +2367,7 @@ async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
         .or_else(|| std::env::var("AWS_REGION").ok())
         .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
         .unwrap_or_else(|| "us-east-1".to_string());
-    let client = s3(endpoint.as_deref(), &region, None).await;
+    let client = s3(endpoint.as_deref(), &region, None, false).await;
     validate_bucket(&client, &bucket, false).await?;
     let started = std::time::Instant::now();
     deploy::write(&client, &bucket, &built).await?;
@@ -2415,7 +2426,7 @@ async fn run_diagnostics(
         .map(|storage| storage.region.clone())
         .or_else(|| enrolled_byo.map(|storage| storage.region.clone()))
         .unwrap_or(settings.region);
-    let client = s3(endpoint.as_deref(), &region, managed_storage).await;
+    let client = s3(endpoint.as_deref(), &region, managed_storage, false).await;
     validate_bucket(&client, &bucket, managed_storage.is_some()).await?;
     println!("ok bucket s3://{bucket}");
 
@@ -3682,7 +3693,7 @@ async fn async_main() -> anyhow::Result<()> {
             session_token: storage.session_token.clone(),
         }
     });
-    let c = s3(endpoint.as_deref(), &region, managed_storage).await;
+    let c = s3(endpoint.as_deref(), &region, managed_storage, false).await;
     validate_bucket(&c, &bucket, managed_storage.is_some()).await?;
     if settings.control_plane {
         control_plane::wait_for_initial_deployment(&c, &bucket).await?;
@@ -3690,6 +3701,14 @@ async fn async_main() -> anyhow::Result<()> {
     let (manifest, src, text, asset_resolver) = load_current_deploy(&c, &bucket)
         .await
         .with_context(|| format!("load current deployment from s3://{bucket}"))?;
+
+    // Node-lease renewal is the authority heartbeat for every cell on this
+    // process. Give it a distinct HTTP client and connection pool so a cold
+    // activation storm cannot strand the renewal behind ordinary ownership,
+    // replica-discovery, and restore traffic. The lease runtime already has
+    // its own OS thread and Tokio runtime; sharing `c` here would reconnect
+    // that safety-critical lane at the transport pool.
+    let lease_client = s3(endpoint.as_deref(), &region, managed_storage, true).await;
 
     let runtime_ready = Arc::new(AtomicBool::new(false));
     let script = manifest.script_name.clone();
@@ -3715,7 +3734,7 @@ async fn async_main() -> anyhow::Result<()> {
         .and_then(|value| value.parse().ok())
         .unwrap_or(if settings.control_plane { 0 } else { ttl_ms });
     let lease_manager = ownership::NodeLeaseManager::start(ownership::NodeLeaseOptions {
-        client: &c,
+        client: &lease_client,
         bucket: &bucket,
         node: &node,
         addr: &advertise,

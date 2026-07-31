@@ -52,6 +52,7 @@ interface RecordedRequest {
   method: string;
   pathname: string;
   search?: string;
+  leaseLane?: boolean;
 }
 
 function localServer(
@@ -1361,10 +1362,15 @@ function managedBucket(
   const accessKeys = new Set<string>();
   const server = localServer(async (request) => {
     const url = new URL(request.url);
+    const storageUserAgent = [
+      request.headers.get("x-amz-user-agent"),
+      request.headers.get("user-agent"),
+    ].join(" ");
     requests.push({
       method: request.method,
       pathname: url.pathname,
       search: url.search,
+      leaseLane: storageUserAgent.includes("app/celld-lease"),
     });
     const accessKey = /Credential=([^/,\s]+)/.exec(
       request.headers.get("Authorization") ?? "",
@@ -1503,6 +1509,95 @@ function managedBucket(
   };
 }
 
+async function nodeLeaseUsesDedicatedStorageTransport(): Promise<void> {
+  const source = `
+    export class TestObject {
+      fetch() { return new Response("ok"); }
+    }
+    export default {
+      fetch(request, env) {
+        const name = new URL(request.url).searchParams.get("name") ?? "one";
+        return env.OBJECT.getByName(name).fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const runtimeDirectory = await Deno.makeTempDir({
+    prefix: "celld-lease-transport-",
+  });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_NODE: "dedicated-lease-transport",
+      CELLD_WORKERS: "32",
+      CELLD_TTL_MS: "1000",
+      CELLD_IDLE_EVICT_S: "60",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+  try {
+    await Promise.all(
+      Array.from(
+        { length: 32 },
+        (_, index) => waitForBody(port, "ok", `/?name=cell-${index}`),
+      ),
+    );
+    const renewDeadline = Date.now() + 4_000;
+    while (
+      bucket.requests.filter((request) =>
+          request.method === "PUT" && request.pathname.includes("/nodes/")
+        ).length < 2 && Date.now() < renewDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    const authorityWrites = bucket.requests.filter((request) =>
+      request.method === "PUT" &&
+      request.pathname.includes("/nodes/dedicated-lease-transport.json")
+    );
+    const cellRequests = bucket.requests.filter((request) => request.pathname.includes("/cells/"));
+    assert.ok(authorityWrites.length >= 2, "the node lease must acquire and renew");
+    assert.ok(
+      authorityWrites.every((request) => request.leaseLane),
+      "every node-lease authority write must use the isolated storage lane",
+    );
+    assert.ok(
+      cellRequests.length > 0,
+      "ordinary cell storage must be exercised",
+    );
+    assert.ok(
+      cellRequests.every((request) => !request.leaseLane),
+      "the isolated lease lane must not leak into bulk cell traffic",
+    );
+  } finally {
+    await stop([child], [bucket.server], [runtimeDirectory]);
+  }
+}
+
 async function waitForManagedNodes(expectedBody: string, count: number): Promise<number[]> {
   const deadline = Date.now() + 20_000;
   while (Date.now() < deadline) {
@@ -1558,11 +1653,15 @@ async function waitForNewDemoPort(existing: Set<number>): Promise<number> {
   throw new Error("managed node did not open a new demo port");
 }
 
-async function waitForBody(port: number, expectedBody: string): Promise<void> {
+async function waitForBody(
+  port: number,
+  expectedBody: string,
+  path = "/",
+): Promise<void> {
   const deadline = Date.now() + 20_000;
   while (Date.now() < deadline) {
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/`, {
+      const response = await fetch(`http://127.0.0.1:${port}${path}`, {
         signal: AbortSignal.timeout(200),
       });
       if (await response.text() === expectedBody) return;
@@ -6591,6 +6690,7 @@ if (selectedSuite === "replication") {
   await idleEvictionRechecksAfterSlowReplicaVerification();
 } else if (selectedSuite === "routing") {
   await activationTimingDoesNotWaitForIsolateStartup();
+  await nodeLeaseUsesDedicatedStorageTransport();
   await unavailableNodeLookupIsNegativeCached();
   await liveOwnerRoutingDoesNotCauseTakeover();
 } else if (selectedSuite === "explorer") {
@@ -6632,6 +6732,7 @@ if (selectedSuite === "all") {
   await warmManagedRestartUsesSavedEnrollment();
   await twoBareManagedNodesProxyAndFailOver();
   await activationTimingDoesNotWaitForIsolateStartup();
+  await nodeLeaseUsesDedicatedStorageTransport();
   await unavailableNodeLookupIsNegativeCached();
   await liveOwnerRoutingDoesNotCauseTakeover();
   await capacitySamplingOutrunsSlowMaintenanceSweep();

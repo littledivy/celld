@@ -779,6 +779,7 @@ dependencies = [
  "aws-config",
  "aws-credential-types",
  "aws-sdk-s3",
+ "aws-smithy-http-client",
  "axum",
  "base64 0.22.1",
  "deno_core_icudata",
