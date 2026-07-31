@@ -325,6 +325,8 @@ struct Ctx {
     // different cells activate concurrently.
     activating: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     activation_slots: Arc<tokio::sync::Semaphore>,
+    resident_reservations: Arc<AtomicUsize>,
+    resident_capacity_changed: Arc<tokio::sync::Notify>,
     // Cells whose ownership CAS won but whose activation then failed. Holding
     // ownership without running the cell strands its alarm: the waker cannot
     // see it (no wake entry yet) and the owner-death sweep cannot see it
@@ -1252,6 +1254,7 @@ struct CellRouteTiming {
     ownership_read_us: u64,
     node_lease_lookup_us: u64,
     capacity_lookup_us: u64,
+    capacity_wait_us: u64,
     activation_slot_wait_us: u64,
     lease_permit_us: u64,
     ownership_acquire_us: u64,
@@ -1264,6 +1267,7 @@ struct CellRouteTiming {
 }
 
 const ALARM_WAKE_ACTIVATION_CONCURRENCY: usize = 16;
+const STICKY_CAPACITY_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Run one tier-2 alarm wake batch concurrently. Restoring a hibernated cell
 /// is dominated by object-store round trips and the Litestream restore
@@ -1318,6 +1322,7 @@ impl CellRouteTiming {
             ownership_read_us: 0,
             node_lease_lookup_us: 0,
             capacity_lookup_us: 0,
+            capacity_wait_us: 0,
             activation_slot_wait_us: 0,
             lease_permit_us: 0,
             ownership_acquire_us: 0,
@@ -1359,6 +1364,7 @@ impl CellRouteTiming {
             ownership_read_us = self.ownership_read_us,
             node_lease_lookup_us = self.node_lease_lookup_us,
             capacity_lookup_us = self.capacity_lookup_us,
+            capacity_wait_us = self.capacity_wait_us,
             activation_slot_wait_us = self.activation_slot_wait_us,
             lease_permit_us = self.lease_permit_us,
             ownership_acquire_us = self.ownership_acquire_us,
@@ -1551,6 +1557,44 @@ struct ActivationHold {
     // concurrency slot before the per-cell serialization latch.
     _slot: tokio::sync::OwnedSemaphorePermit,
     _guard: tokio::sync::OwnedMutexGuard<()>,
+    _resident_reservation: Option<ResidentReservation>,
+}
+
+struct ResidentReservation {
+    pending: Arc<AtomicUsize>,
+    changed: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for ResidentReservation {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(1, Ordering::Relaxed);
+        self.changed.notify_waiters();
+    }
+}
+
+fn reserve_resident(cx: &Ctx, force: bool) -> Option<ResidentReservation> {
+    if !force && cx.admission_pressure.load(Ordering::Acquire) {
+        return None;
+    }
+    loop {
+        let pending = cx.resident_reservations.load(Ordering::Acquire);
+        if !force && cx.pressure_config.resident_high.is_some_and(|high| {
+            cx.owned_cells.load(Ordering::Acquire).saturating_add(pending) >= high
+        }) {
+            return None;
+        }
+        if cx.resident_reservations.compare_exchange_weak(
+            pending,
+            pending.saturating_add(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ).is_ok() {
+            return Some(ResidentReservation {
+                pending: cx.resident_reservations.clone(),
+                changed: cx.resident_capacity_changed.clone(),
+            });
+        }
+    }
 }
 
 async fn finish_activation(
@@ -1706,27 +1750,45 @@ async fn ensure_cell_with_admission(
     // bucket to release and reacquire the same owner.
     let retained_epoch = cx.hibernated_owned.lock().unwrap().remove(scope);
     if let Some(epoch) = retained_epoch {
-        let local_resident_cells = cx.owned_cells.load(Ordering::Relaxed);
-        let hard_capacity = cx.admission_pressure.load(Ordering::Acquire)
-            || cx
-                .pressure_config
-                .resident_high
-                .is_some_and(|high| local_resident_cells >= high);
-        if !force_admit && hard_capacity {
-            cx.hibernated_owned
-                .lock()
-                .unwrap()
-                .insert(scope.to_string(), epoch);
-            timing.emit(
-                cx,
-                scope,
-                "capacity_exhausted",
-                "",
-                Some((&cx.node, epoch)),
-                false,
-            );
-            anyhow::bail!("node is at capacity while restoring a sticky resident cell");
-        }
+        let capacity_wait_started = Instant::now();
+        let resident_reservation = loop {
+            let changed = cx.resident_capacity_changed.notified();
+            if let Some(reservation) = reserve_resident(cx, force_admit) {
+                break reservation;
+            }
+            // Demand has consumed the high/low gap before the five-second
+            // sampler observed it. Keep at most the activation budget queued
+            // here and ask the maintenance loop to free another cache batch;
+            // leaking this transient state as HTTP 500 makes a healthy cache
+            // look unavailable under churn.
+            cx.admission_pressure.store(true, Ordering::Release);
+            cx.shedding.store(true, Ordering::Release);
+            let elapsed = capacity_wait_started.elapsed();
+            if elapsed >= STICKY_CAPACITY_WAIT_TIMEOUT {
+                cx.hibernated_owned
+                    .lock()
+                    .unwrap()
+                    .insert(scope.to_string(), epoch);
+                timing.capacity_wait_us = elapsed.as_micros() as u64;
+                timing.emit(
+                    cx,
+                    scope,
+                    "capacity_exhausted",
+                    "capacity_wait",
+                    Some((&cx.node, epoch)),
+                    false,
+                );
+                anyhow::bail!(
+                    "timed out waiting for resident capacity to restore a sticky cell"
+                );
+            }
+            let remaining = STICKY_CAPACITY_WAIT_TIMEOUT.saturating_sub(elapsed);
+            let _ = tokio::time::timeout(
+                remaining.min(Duration::from_secs(5)),
+                changed,
+            ).await;
+        };
+        timing.capacity_wait_us = capacity_wait_started.elapsed().as_micros() as u64;
         let lease_started = Instant::now();
         let lease_permit = match cx.lease_manager.begin_activation().await {
             Ok(permit) => permit,
@@ -1761,6 +1823,7 @@ async fn ensure_cell_with_admission(
             ActivationHold {
                 _guard: activation_guard,
                 _slot: activation_slot,
+                _resident_reservation: Some(resident_reservation),
             },
             timing,
         ));
@@ -1973,7 +2036,11 @@ async fn ensure_cell_with_admission(
         epoch,
         fresh,
         lease_permit,
-        ActivationHold { _guard: activation_guard, _slot: activation_slot },
+        ActivationHold {
+            _guard: activation_guard,
+            _slot: activation_slot,
+            _resident_reservation: None,
+        },
         timing,
     ));
     activation
@@ -4034,6 +4101,8 @@ async fn async_main() -> anyhow::Result<()> {
         activation_slots: Arc::new(tokio::sync::Semaphore::new(
             max_concurrent_activations,
         )),
+        resident_reservations: Arc::new(AtomicUsize::new(0)),
+        resident_capacity_changed: Arc::new(tokio::sync::Notify::new()),
         owed_activations: Mutex::new(std::collections::HashSet::new()),
         bucket: bucket.clone(), endpoint: endpoint.clone(), region: region.clone(),
         storage_credentials: storage_credentials.clone(), litestream: litestream.clone(),
@@ -4351,6 +4420,7 @@ async fn async_main() -> anyhow::Result<()> {
                     "node entered capacity pressure"
                 );
             } else if !pressure.shedding && was_shedding {
+                load_cx.resident_capacity_changed.notify_waiters();
                 info!(
                     resident_cells,
                     rss_bytes,
@@ -4715,6 +4785,7 @@ async fn async_main() -> anyhow::Result<()> {
                     cleanup_cx.lease_manager.release_cell();
                     cleanup_cx.owned_cell_inventory.lock().unwrap().remove(&scope);
                     cleanup_cx.owned_cells.fetch_sub(1, Ordering::Relaxed);
+                    cleanup_cx.resident_capacity_changed.notify_waiters();
                     cleanup_in_flight.fetch_sub(1, Ordering::Relaxed);
                     if released {
                         info!(

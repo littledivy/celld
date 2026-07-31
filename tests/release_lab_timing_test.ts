@@ -12,7 +12,8 @@ const cell = (total: number, outcome = "activated") =>
   `owner_node=n1 epoch=1 fresh=true owner_cache_hit=false ` +
   `node_cache_hit=false node_lease_consulted=false total_us=${total} ` +
   `latch_wait_us=2 ownership_read_us=100 node_lease_lookup_us=0 ` +
-  `capacity_lookup_us=0 activation_slot_wait_us=10 lease_permit_us=20 ` +
+  `capacity_lookup_us=0 capacity_wait_us=7 activation_slot_wait_us=10 ` +
+  `lease_permit_us=20 ` +
   `ownership_acquire_us=200 ` +
   `replica_discovery_us=1 restore_us=30 registry_insert_us=4`;
 
@@ -63,6 +64,7 @@ Deno.test("phase timing parser ignores unrelated logs and preserves stable field
     ownership_read_us: "100",
     node_lease_lookup_us: "0",
     capacity_lookup_us: "0",
+    capacity_wait_us: "7",
     activation_slot_wait_us: "10",
     lease_permit_us: "20",
     ownership_acquire_us: "200",
@@ -113,6 +115,7 @@ Deno.test("phase timing summary reports distributions and route outcomes", () =>
     mean_us: 200,
   });
   assert.equal(summary.cell_route.phases.activation_slot_wait_us.p50_us, 10);
+  assert.equal(summary.cell_route.phases.capacity_wait_us.p50_us, 7);
   assert.equal(summary.cell_isolate_startup.count, 2);
   assert.deepEqual(summary.cell_isolate_startup.groups.outcome, { ready: 2 });
   assert.equal(summary.cell_isolate_startup.phases.total_us.p50_us, 300);

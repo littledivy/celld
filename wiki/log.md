@@ -7590,3 +7590,30 @@
   activation permit before the per-cell latch. The complete private gate with
   pinned Litestream, the normal public checks, and the deep simulator pass
   locally; dispatch the full Linux tier before releasing v0.0.1.
+
+- 2026-07-31 (Sticky pressure ownership exposed a burst-admission sawtooth)
+  Repeated the short 20,000-cell/10,000-resident working-set hill with sticky
+  ownership and eight concurrent hibernations. Seeding reached 20,000/20,000
+  in 267.5 s, down from 322.0 s in the best release-ownership run. Stable,
+  shifted, and uniform traffic reached 91.6, 111.1, and 89.5 requests/s, and
+  recent-window retention remained 98.70%, 97.43%, and 98.14%. The LRU choice,
+  durability, and fencing were healthy: 17,541 pressure evictions, no idle
+  evictions, activation failures, or self-fences. The run was nevertheless red
+  with 2,169 request failures. Every failure was a transient HTTP 500 while
+  restoring a sticky resident cell at the high watermark.
+
+  The high/low maintenance loop frees 100 residents per node every five
+  seconds, but a burst could consume that gap before the next sample. Further
+  sticky misses were rejected even though the node was actively and safely
+  shedding. Restores now reserve resident capacity before doing R2 work and
+  wait behind the existing activation budget for capacity to change, bounded
+  at 20 s. The reservation includes in-flight restores, preventing concurrent
+  waiters from overshooting the high watermark. The wait is exposed as
+  `capacity_wait_us` in route timings. A private process regression restores a
+  twelve-cell sticky corpus concurrently behind an eight-to-four resident
+  watermark, without retries, and fails on any leaked 500. Strict Clippy, 57
+  public Rust tests, the monorepo check, focused timing tests, and the complete
+  private gate including deep simulation pass locally. Repeat the identical
+  20,000-cell pilot before changing hibernation concurrency; if waiting removes
+  failures but throughput remains bounded, sticky ownership makes sixteen
+  hibernations the next controlled experiment.

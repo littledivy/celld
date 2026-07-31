@@ -4953,6 +4953,7 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
         "ownership_read_us",
         "node_lease_lookup_us",
         "capacity_lookup_us",
+        "capacity_wait_us",
         "activation_slot_wait_us",
         "lease_permit_us",
         "ownership_acquire_us",
@@ -5821,7 +5822,8 @@ async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
       TMPDIR: runtime,
       CELLD_NODE: "pressure-sticky",
-      CELLD_WORKERS: "1",
+      CELLD_WORKERS: "12",
+      CELLD_ACTIVATIONS: "4",
       CELLD_TTL_MS: "3000",
       CELLD_IDLE_EVICT_S: "3600",
       CELLD_MAX_RESIDENT_CELLS: "8",
@@ -5853,7 +5855,7 @@ async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
   };
 
   try {
-    for (let index = 0; index < 8; index++) {
+    for (let index = 0; index < 12; index++) {
       const value = `sticky-value-${index}`;
       const deadline = Date.now() + 20_000;
       for (;;) {
@@ -5890,7 +5892,7 @@ async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
     const ownershipBeforeRestore = bucket.keys()
       .filter((key) => key.startsWith("cells/") && key.endsWith("/own.json"))
       .map((key) => JSON.parse(bucket.readText(key) ?? "{}"));
-    assert.equal(ownershipBeforeRestore.length, 8);
+    assert.equal(ownershipBeforeRestore.length, 12);
     assert.equal(
       ownershipBeforeRestore.every((record) =>
         record.node === "pressure-sticky" && record.epoch === 1
@@ -5899,24 +5901,20 @@ async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
       "residency eviction must not become distributed ownership churn",
     );
 
-    for (let index = 0; index < 8; index++) {
-      const deadline = Date.now() + 20_000;
-      for (;;) {
+    // Four residents plus eight sticky cache misses exceed the four-cell
+    // high/low gap. The second activation batch must wait for pressure
+    // shedding instead of leaking a transient capacity state as HTTP 500.
+    await Promise.all(
+      Array.from({ length: 12 }, async (_, index) => {
         const response = await fetch(
           `http://127.0.0.1:${port}/?name=room-${index}`,
-          { signal: AbortSignal.timeout(5_000) },
+          { signal: AbortSignal.timeout(30_000) },
         );
         const body = await response.text();
-        if (response.status === 200) {
-          assert.equal(body, `sticky-value-${index}`);
-          break;
-        }
-        if (Date.now() >= deadline) {
-          assert.equal(response.status, 200, body);
-        }
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-    }
+        assert.equal(response.status, 200, body);
+        assert.equal(body, `sticky-value-${index}`);
+      }),
+    );
     const ownershipAfterRestore = bucket.keys()
       .filter((key) => key.startsWith("cells/") && key.endsWith("/own.json"))
       .map((key) => JSON.parse(bucket.readText(key) ?? "{}"));
