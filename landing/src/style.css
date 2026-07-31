@@ -240,19 +240,6 @@ a {
   font-weight: 700;
   color: var(--ink);
 }
-/* Deck: the database mental model under the Durable Objects tagline. The
-   noun stays precise up top; this makes the model legible above the fold. */
-.hero-deck {
-  margin: 14px 0 0;
-  max-width: 40ch;
-  font-size: clamp(14px,1.7vw,17px);
-  line-height: 1.45;
-  color: var(--ink-soft);
-}
-.hero-deck b {
-  color: var(--ink);
-  font-weight: 600;
-}
 /* hero claim list — datasheet checklist, accent tick in the gutter */
 .points {
   margin: 44px 0 0;
@@ -1032,17 +1019,6 @@ section {
   font-size: 10.5px;
   color: #9a9a8e;
   padding: 6px 16px 6px 0;
-}
-/* Datasheet footer: ties the measured figures to release verification without
-   a separate claim. Understated, matches the spec-sheet mono aesthetic. */
-.kc-foot {
-  border-top: 1px solid #edece5;
-  padding: 8px 16px;
-  font-family: ui-monospace,Menlo,monospace;
-  font-size: 10.5px;
-  color: #9a9a8e;
-  text-align: center;
-  letter-spacing: 0.02em;
 }
 /* same titled-band header as the spec sheet's .keychar-h, so the two datasheet
    cards read as one system. */
