@@ -2726,6 +2726,7 @@ fn cross_node_proxy_preserves_streaming_response_backpressure() {
             Some(&storage_config.endpoint),
             &storage_config.region,
             Some(&storage_config),
+            false,
         )
         .await;
         tokio::time::timeout(
