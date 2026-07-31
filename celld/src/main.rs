@@ -4714,13 +4714,20 @@ async fn async_main() -> anyhow::Result<()> {
                     // (fail closed: no entry, no eviction). Shadow mode
                     // records what the pin costs instead.
                     let next_alarm_ms = cell.next_alarm_ms.load(Ordering::Acquire);
-                    if next_alarm_ms >= 0 {
-                        let lift = next_alarm_ms - now_ms() > wake::resident_ms()
-                            && sweep_flusher.covered(&scope, next_alarm_ms);
-                        if !lift {
-                            sweep_flusher.log_pinned(&scope, next_alarm_ms, idle);
-                            continue;
-                        }
+                    // The decision is sans-IO (`celld_coord::evict::alarm_pin`);
+                    // this sweep is its executor, sampling the alarm clock and
+                    // performing the durable-coverage GET the gate reads.
+                    let covered =
+                        next_alarm_ms >= 0 && sweep_flusher.covered(&scope, next_alarm_ms);
+                    let pin = celld_coord::evict::alarm_pin(
+                        next_alarm_ms,
+                        now_ms(),
+                        wake::resident_ms(),
+                        covered,
+                    );
+                    if pin == celld_coord::evict::AlarmPin::Hold {
+                        sweep_flusher.log_pinned(&scope, next_alarm_ms, idle);
+                        continue;
                     }
                     // Atomically exclude queued, running, waitUntil, RPC, and
                     // WebSocket events before removing the routing entry.

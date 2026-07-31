@@ -16,6 +16,7 @@
 #![allow(dead_code)] // interface module: ports and variants wire in per subsystem
 
 pub mod cell;
+pub mod evict;
 pub mod lease;
 pub mod lifecycle;
 pub mod pressure;
