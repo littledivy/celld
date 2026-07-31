@@ -528,6 +528,21 @@ loss, ownership transfer, cold R2 restore, and rejoin. Scale alarm frequency
 separately from room count so the first waker, LIST, activation, restore, CPU,
 or replication boundary is attributable.
 
+**Static-asset throughput and deploy consistency.** Deploy one fixture with
+small HTML, hashed JS/CSS, and a larger binary. Measure warm and cold serving
+from a separate driver at fixed concurrency: requests/second, bytes/second,
+p50/p95/p99 latency, CPU, RSS, and connection reuse. Increase driver shards
+before attributing a ceiling to celld. Exercise supported conditional and range
+requests separately from the primary full-body throughput number.
+
+While continuously fetching all asset classes, deploy version A to B and roll
+the fleet through the new deployment. Every response must match the complete
+hash and metadata of A or B. Any 404, truncated body, mixed manifest/blob
+version, incorrect content type/cache header, or response outside the two
+declared versions fails the run. Record per-node cutover time and the period in
+which both valid versions coexist; do not hide that rolling window behind an
+aggregate success rate.
+
 A separate 1,000-room write-cadence sweep runs at no writes, hourly, minutely,
 every ten seconds, and ten writes per second. The expected shape matters more
 than one point: object PUTs per cell rise and then flatten at the replication

@@ -107,11 +107,10 @@ async function run(options: Options) {
     throw new Error(`${baselineFailures} room baselines failed`);
   }
 
-  const cadenceBaseMs = Date.now() + options.firstDelayMs;
   const schedule = new Map<string, number>();
   let armFailures = 0;
   await mapLimit(rooms, options.concurrency, async (room, index) => {
-    const scheduledAtMs = cadenceBaseMs +
+    const scheduledAtMs = Date.now() + options.firstDelayMs +
       deterministicJitter(room, options.jitterWindowMs);
     schedule.set(room, scheduledAtMs);
     const started = performance.now();
@@ -155,6 +154,7 @@ async function run(options: Options) {
   const earliestDueMs = Math.min(...schedule.values());
   const lastDueMs = Math.max(...schedule.values()) +
     (options.generations - 1) * options.intervalMs;
+  const armingOverlappedDue = armedAtMs >= earliestDueMs;
   emit({
     type: "alarm_probe_ready",
     rooms: rooms.length,
@@ -162,6 +162,7 @@ async function run(options: Options) {
     earliest_due_ms: earliestDueMs,
     last_due_ms: lastDueMs,
     arm_failures: armFailures,
+    arming_overlapped_due: armingOverlappedDue,
   });
   console.log(JSON.stringify({
     type: "alarm_probe_ready",
@@ -170,6 +171,7 @@ async function run(options: Options) {
     earliest_due_ms: earliestDueMs,
     last_due_ms: lastDueMs,
     arm_failures: armFailures,
+    arming_overlapped_due: armingOverlappedDue,
   }));
 
   await delay(Math.max(0, lastDueMs + options.completionGraceMs - Date.now()));
@@ -197,6 +199,7 @@ async function run(options: Options) {
         ),
       ]);
       const generations = new Set<number>();
+      const firingEvidence: Array<Record<string, unknown>> = [];
       for (const firing of status.firings) {
         if (generations.has(firing.generation)) duplicateFirings++;
         generations.add(firing.generation);
@@ -215,8 +218,19 @@ async function run(options: Options) {
         }
         if (lateness < 0) earlyFirings++;
         latenessMs.push(lateness);
+        firingEvidence.push({
+          generation: firing.generation,
+          scheduled_at_ms: firing.scheduled_at_ms,
+          fired_at_ms: firing.fired_at_ms,
+          lateness_ms: lateness,
+          message_id: firing.message_id,
+        });
       }
-      missingFirings += options.generations - generations.size;
+      const missingGenerations = Array.from(
+        { length: options.generations },
+        (_, generation) => generation + 1,
+      ).filter((generation) => !generations.has(generation));
+      missingFirings += missingGenerations.length;
       if (status.pending !== null) roomErrors++;
 
       const alarmMessages = history.messages.filter((message) =>
@@ -241,8 +255,12 @@ async function run(options: Options) {
         type: "verified",
         room,
         firings: status.firings.length,
+        firing_evidence: firingEvidence,
+        missing_generations: missingGenerations,
         messages: alarmMessages.length,
+        message_ids: alarmMessages.map((message) => message.message_id),
         pending: status.pending !== null,
+        verified_at_ms: Date.now(),
         outcome: "success",
       });
     } catch (error) {
@@ -258,6 +276,7 @@ async function run(options: Options) {
     type: "alarm_probe_summary",
     ok: baselineFailures === 0 &&
       armFailures === 0 &&
+      !armingOverlappedDue &&
       roomErrors === 0 &&
       earlyFirings === 0 &&
       missingFirings === 0 &&
@@ -270,6 +289,7 @@ async function run(options: Options) {
     observed_firings: latenessMs.length,
     baseline_failures: baselineFailures,
     arm_failures: armFailures,
+    arming_overlapped_due: armingOverlappedDue,
     room_errors: roomErrors,
     early_firings: earlyFirings,
     missing_firings: missingFirings,

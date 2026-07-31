@@ -519,3 +519,24 @@ These are lab observations, not yet the website cost denominator.
   uses 1,250/1,000 admission headroom, but claiming N-2 at that workload
   requires high/low 1,563/1,250 or equivalent spare capacity. A hard ceiling
   is not an operating target.
+- The next independent workload hills are recurring alarms, static assets, and
+  WebSocket connection density. The asset hill must measure both steady-state
+  throughput (small HTML, hashed JS/CSS, and a larger binary) and an A-to-B
+  deploy under continuous reads. During a rolling cutover every body and its
+  metadata must be exactly version A or B; 404s, truncation, or cross-version
+  manifest/blob mixtures are correctness failures, not latency samples.
+- The hibernated recurring-alarm canary passed at 100 rooms and two
+  generations: 200/200 durable effects and ledger messages, with no early,
+  duplicate, missing, or pending schedule. Lateness p50/p95/p99/max was
+  7.1/35.4/41.4/42.0 seconds under the one-minute waker cadence. Evidence:
+  `alarm-hibernate-100-20260731T0525Z`.
+- The first 1,000-room/three-generation step was red. Its 60-second lead was
+  shorter than the arming pass; six schedules were correctly rejected as
+  already past due. That explains only 18 of 335 generations missing at the
+  one-shot verification boundary. Observed lateness p99 was 216.8 seconds,
+  and final status reads were valid wake stimuli that caused later catch-up.
+  Journals eventually showed exactly 2,982 fires—the three generations for
+  all 994 successfully armed rooms—with no pressure or self-fence. Ratchet
+  per-room firing evidence and an arming-overlap failure, then isolate one
+  generation from recurring re-arm before changing the runtime. Evidence:
+  `alarm-hibernate-1000-20260731T0532Z`.

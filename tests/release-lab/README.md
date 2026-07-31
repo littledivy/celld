@@ -600,6 +600,11 @@ no duplicate or missing durable effect, matching chat ledger messages, no pendin
 bounded lateness p99. The default run spreads each generation over one minute so the waker sees a
 realistic continuous due set rather than one synchronized spike.
 
+The driver records every room's per-generation scheduled time, fired time, lateness, missing
+generation list, and matching ledger message IDs. It also fails a run whose arming phase overlaps
+the earliest due time. Increase `ALARM_PROBE_FIRST_DELAY_SECONDS` before scaling room count; do not
+reinterpret schedules rejected as already past due.
+
 To exercise wake rather than only resident scheduling, preregister an alarm phase with
 `LAB_IDLE_EVICT_S` shorter than the first delay and `LAB_ALARM_RESIDENT_MS=0`, run `configure`, and
 restart nodes one at a time before arming. Preserve a resident control run separately. Do not poll
