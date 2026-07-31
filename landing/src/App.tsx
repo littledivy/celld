@@ -973,28 +973,88 @@ const receipts = [
 // piece is open infrastructure someone else already maintains, and the whole
 // thing rests on S3. Tilted, hand-lettered — the one deliberately playful beat.
 const CHALK_PARTS = [
-  { n: "Rust", c: "c-rust" },
-  { n: "V8", c: "c-v8" },
-  { n: "SQLite", c: "c-sqlite" },
-  { n: "Litestream", c: "c-lite" },
+  { n: "Rust", c: "c-rust", href: "https://www.rust-lang.org" },
+  { n: "V8", c: "c-v8", href: "https://v8.dev" },
+  { n: "SQLite", c: "c-sqlite", href: "https://www.sqlite.org" },
+  { n: "Litestream", c: "c-lite", href: "https://litestream.io" },
 ];
+
+// The supporting cast, a size down on the next line.
+const CHALK_MORE = [
+  { n: "tokio", href: "https://tokio.rs" },
+  { n: "esbuild", href: "https://esbuild.github.io" },
+];
+
+// Deterministic per-glyph jitter: a stable hash keeps the prerendered HTML
+// reproducible while each letter gets its own slight angle, baseline drift,
+// and size — so the equation reads hand-lettered, not typeset or patterned.
+function hash(s: string) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) / 4294967295;
+}
+
+function Scrawl({ text, className }: { text: string; className: string }) {
+  return (
+    <span className={className}>
+      {[...text].map((ch, i) => {
+        const rot = (hash(`${text}:${i}:r`) * 4.4 - 2.2).toFixed(2);
+        const dy = (hash(`${text}:${i}:y`) * 3 - 1.5).toFixed(2);
+        const scale = (0.965 + hash(`${text}:${i}:s`) * 0.07).toFixed(3);
+        return (
+          <span
+            key={i}
+            className="gl"
+            style={{
+              transform:
+                `translateY(${dy}px) rotate(${rot}deg) scale(${scale})`,
+            }}
+          >
+            {ch}
+          </span>
+        );
+      })}
+    </span>
+  );
+}
 
 function Chalkboard() {
   return (
     <div className="chalkboard-wrap">
-      <div
-        className="chalkboard"
-        role="img"
-        aria-label="celld equals Rust plus V8 plus SQLite plus Litestream — a distributed system that rests entirely on S3"
-      >
-        <div className="chalk-body" aria-hidden="true">
+      <div className="chalkboard">
+        <div className="chalk-body">
           <div className="chalk-eq">
-            <span className="c-brand">celld</span>
+            <Scrawl text="celld" className="c-brand" />
             <span className="c-op">=</span>
             {CHALK_PARTS.map((p, i) => (
               <span key={p.n} className="chalk-term">
                 {i > 0 && <span className="c-op">+</span>}
-                <span className={p.c}>{p.n}</span>
+                <a
+                  className="chalk-link"
+                  href={p.href}
+                  target="_blank"
+                  rel="noopener"
+                >
+                  <Scrawl text={p.n} className={p.c} />
+                </a>
+              </span>
+            ))}
+          </div>
+          <div className="chalk-eq chalk-eq-more">
+            {CHALK_MORE.map((p) => (
+              <span key={p.n} className="chalk-term">
+                <span className="c-op">+</span>
+                <a
+                  className="chalk-link"
+                  href={p.href}
+                  target="_blank"
+                  rel="noopener"
+                >
+                  <Scrawl text={p.n} className="c-dim" />
+                </a>
               </span>
             ))}
           </div>

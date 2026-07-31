@@ -823,22 +823,23 @@ section {
     0 18px 40px rgba(20,30,22,.26),
     inset 0 0 70px rgba(0,0,0,.34),
     inset 0 0 0 2px rgba(0,0,0,.22);
-  padding: 84px 40px 78px;
+  padding: 116px 40px 108px;
   overflow: hidden;
   text-align: center;
   font-family: "Chalkboard SE","Comic Sans MS","Comic Neue","Segoe Print",cursive;
   color: #eef3ea;
 }
-/* the board hangs level; each word is scrawled at its own slight angle so the
-   equation reads hand-written. The note below stays straight. */
+/* the board hangs level; every glyph is scrawled at its own angle, baseline,
+   and size (see Scrawl in App.tsx) so it reads hand-written, not patterned. */
 .chalk-eq {
   display: block;
   white-space: nowrap;
   font-size: clamp(16px,4vw,38px);
-  line-height: 1.25;
+  line-height: 1.35;
   text-shadow: 0 0 1.4px rgba(255,255,255,.35);
 }
 .chalk-eq > span,
+.chalk-eq > a,
 .chalk-term {
   margin: 0 .12em;
 }
@@ -848,38 +849,50 @@ section {
 .chalk-term .c-op {
   margin-right: .28em;
 }
-/* each term is its own inline-block so it can rotate independently */
-.chalk-eq .c-brand,
-.chalk-eq .c-op,
-.chalk-term > span:last-child {
+.gl {
   display: inline-block;
 }
-.c-brand {
-  color: #dff3e4;
-  transform: rotate(-3deg) translateY(-1px);
-}
 .c-op {
+  display: inline-block;
   color: #9fb2a5;
   transform: rotate(1.5deg);
 }
+.c-brand {
+  color: #dff3e4;
+}
 .c-rust {
   color: #f2c48c;
-  transform: rotate(2.5deg) translateY(2px);
 }
 .c-v8 {
   color: #f0a0a0;
-  transform: rotate(-2.5deg) translateY(-2px);
 }
 .c-sqlite {
   color: #a9cef2;
-  transform: rotate(3deg) translateY(1px);
 }
 .c-lite {
   color: #bfe8c9;
-  transform: rotate(-1.5deg) translateY(-1px);
+}
+.c-dim {
+  color: #b7c6bb;
+}
+/* each part links to its project; on hover the chalk just brightens and
+   glows a touch — no underline, so it stays chalk on a board */
+.chalk-link {
+  text-decoration: none;
+  color: inherit;
+  transition: filter .12s, text-shadow .12s;
+}
+.chalk-link:hover {
+  filter: brightness(1.2);
+  text-shadow: 0 0 6px rgba(255,255,255,.4);
+}
+/* supporting cast, a size down on the next line */
+.chalk-eq-more {
+  margin-top: 14px;
+  font-size: clamp(13px,2.7vw,24px);
 }
 .chalk-note {
-  margin-top: 24px;
+  margin-top: 30px;
   font-size: clamp(14px,2.5vw,20px);
   color: #cfdbd2;
   text-shadow: 0 0 1.2px rgba(255,255,255,.26);
