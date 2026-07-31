@@ -1,21 +1,16 @@
 name: Full private tests
 
 # The heavy tier: the hidden conformance corpus, deep simulation, and the
-# real minio+litestream alarm e2e. Runs on main pushes that touch what it
-# tests; the fast tier (ci.yml) covers every push and PR in minutes.
+# real minio+litestream alarm e2e. It is ~20 minutes, so it runs nightly and
+# on demand rather than per-push — CI minutes are not free, and the fast tier
+# (ci.yml) already covers every push and PR in minutes. Dispatch it manually
+# (workflow_dispatch) before staging a release. Real distributed-systems
+# validation lives in the on-demand real-fleet tests/release-lab, not here.
 # Distribution happens through the public repository's attested GitHub
 # Releases; see wiki/releases.md.
-# Runs only when something it tests changes; docs and wiki commits skip
-# it. Dispatch it manually before staging a release if in doubt.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "celld/**"
-      - "tests/**"
-      - "deno.json"
-      - "deno.lock"
-      - ".github/workflows/full-tests.yml"
+  schedule:
+    - cron: "0 8 * * *" # nightly at 08:00 UTC
   workflow_dispatch:
 
 permissions:
@@ -23,7 +18,7 @@ permissions:
 
 concurrency:
   group: full-private-tests
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   RUSTUP_TOOLCHAIN: 1.97.1
