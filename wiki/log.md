@@ -7617,3 +7617,14 @@
   20,000-cell pilot before changing hibernation concurrency; if waiting removes
   failures but throughput remains bounded, sticky ownership makes sixteen
   hibernations the next controlled experiment.
+- 2026-07-31 (Released v0.0.1 refresh from private 1660d5e) Force-refreshed the
+  public v0.0.1 on denoland/celld from private main 1660d5e (fix(runtime):
+  stabilize private cancellation tests), gated on a green Full private tier on
+  that exact SHA. Candidate root commit 558419c (celld tree 2c22d391),
+  attested via the public Release workflow; promote verified the exact release
+  bytes (assets e2e + runtime-mode matrix + native deploy + --version) before
+  publishing and force-pushing public main. Ships: code mode (Worker Loader),
+  the clippy-allow refactor, and the security-model docs. Note: release.sh
+  stage opens $EDITOR for the commit message (hangs headless — use EDITOR=true)
+  and its EXIT trap references a now-out-of-scope $tmp under set -u (harmless
+  "unbound variable" after a successful push).
