@@ -1334,13 +1334,14 @@ footer a:hover {
   }
 }
 
-/* mobile: install commands stay on one line and scroll rather than wrap;
+/* mobile: install commands wrap instead of creating nested horizontal scroll;
    the schematic swaps to its portrait variant, fonts bumped in viewBox
    units to offset the ~0.77 scale-down */
 @media (max-width:640px) {
   .install code {
-    white-space: pre;
-    overflow-x: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overflow: visible;
     font-size: 12.5px;
   }
   .sch .sch-l {
