@@ -179,8 +179,7 @@ to Deno Land Inc. all rights in the patch that you can assign. Where a right
 cannot be assigned, you grant Deno Land Inc.  a perpetual, irrevocable,
 worldwide, royalty-free, transferable, sublicensable license to use, modify,
 combine, relicense, redistribute, or publish the patch, in whole or in part,
-with or without attribution. We may without notice accept it, reject it, rewrite
-it, use only parts of it, or attribute it differently.
+with or without attribution.
 
 ## License
 
