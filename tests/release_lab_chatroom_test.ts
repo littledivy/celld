@@ -84,6 +84,8 @@ Deno.test("release fault probe preserves exact ledgers and reports recovery tail
       "2000",
       "--recovery-timeout-seconds",
       "30",
+      "--max-recovery-p99-ms",
+      "5000",
       "--exclude-ingress",
       "2",
     ]),
@@ -95,12 +97,13 @@ Deno.test("release fault probe preserves exact ledgers and reports recovery tail
       concurrency: 8,
       requestTimeoutMs: 2_000,
       recoveryTimeoutMs: 30_000,
+      maxRecoveryP99Ms: 5_000,
       excludedIngresses: [2],
     },
   );
 });
 
-Deno.test("release fault probe retries activation and verifies its final baseline", async () => {
+Deno.test("release fault probe fails a slow recovery budget without losing its ledger", async () => {
   const requests = new Map<string, number>();
   const ledger = {
     count: 3,
@@ -150,11 +153,13 @@ Deno.test("release fault probe retries activation and verifies its final baselin
         "1000",
         "--recovery-timeout-seconds",
         "2",
+        "--max-recovery-p99-ms",
+        "50",
       ],
       stdout: "piped",
       stderr: "piped",
     }).output();
-    assert.equal(output.code, 0, new TextDecoder().decode(output.stderr));
+    assert.equal(output.code, 3, new TextDecoder().decode(output.stderr));
     const records = (await Deno.readTextFile(results)).trim().split("\n").map(
       (line) => JSON.parse(line),
     );
@@ -166,7 +171,7 @@ Deno.test("release fault probe retries activation and verifies its final baselin
     delete summary.recovery_ms;
     assert.deepEqual(summary, {
       type: "fault_probe_summary",
-      ok: true,
+      ok: false,
       rooms: 2,
       requests: 2,
       successes: 0,
@@ -178,6 +183,8 @@ Deno.test("release fault probe retries activation and verifies its final baselin
       integrity_errors: 0,
       unrecovered_rooms: 0,
       request_latency_ms: null,
+      max_recovery_p99_ms: 50,
+      recovery_within_budget: false,
     });
     assert.ok([...requests.values()].every((count) => count >= 5));
   } finally {

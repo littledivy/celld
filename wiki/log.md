@@ -7070,3 +7070,31 @@
   cover all three properties. The live fleet was remediated: n1–n10 are
   enabled/active with reboot-safe DNS, and n11 is disabled with zero AWS
   credential entries.
+- 2026-07-30 (The first N-2 run preserved state but failed the availability
+  bar) The fault probe established an exact 10,000-ledger baseline through
+  n3–n10, withdrew n1/n2 from ingress, and halted both VMs at the provider.
+  The eight survivors eventually returned all ledgers with zero integrity
+  errors and zero unrecovered rooms, but emitted 1,123 HTTP 500s and made
+  27,966 failed active-recovery attempts. Recovery p50/p95/p99/max was
+  66.2/128.0/212.0/345.4 seconds; successful request p99 was 4.917 seconds.
+  Evidence: `fault-vm-n1-n2-20260731T0408Z`; post-rejoin snapshot:
+  `20260731T042040Z-two-node-halt-admission-degraded`.
+
+  This was a capacity-state bug, not a network tail. Each survivor had a
+  1,250-cell high and 1,000-cell low watermark. The lease-published
+  `pressured` bit remained true throughout the shedding hysteresis band, so a
+  node with free slots was still excluded from admission until it reached
+  1,000 residents. Multiple nodes then cycled through shedding while no
+  eligible target existed. Admission pressure is now the current hard trigger
+  while shedding remains hysteretic; a private test requires a recovering
+  1,100-cell node to advertise admission capacity while it continues draining.
+  The fault probe now fails when recovery p99 exceeds 30 seconds and shares one
+  final-recovery deadline across every room. n1/n2 powered on with no manual
+  repair: systemd started celld, DNS used the resolved stub, Tailscale
+  recovered, and the exact runtime image returned.
+
+  The next release-lab axes are explicit. First repeat this exact N-2 transition
+  with the corrected runtime. Then run a 10,000-room recurring-alarm staircase
+  with a durable generation oracle across eviction and node faults, and a
+  separate mostly-idle hibernatable-WebSocket density staircase to find the
+  sustainable connection ceiling and its limiting resource.

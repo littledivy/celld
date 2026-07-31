@@ -468,3 +468,32 @@ These are lab observations, not yet the website cost denominator.
   revoked the reaper API key, removed its source allowlist entry, and confirmed
   an empty live Vultr inventory. `destroy` now performs that authoritative
   empty-inventory poll itself and refreshes both local caches before returning.
+- The ten-node Vultr run reached 10,000 resident rooms and 20,000 active
+  clients with exact ledger verification. A process `SIGKILL` and a one-VM
+  provider halt both preserved all 10,000 ledgers. The VM test also proved
+  that static ingress rotation is not health checking: dead endpoints consumed
+  the complete client timeout even while surviving nodes recovered ownership.
+- With n1 and n2 withdrawn from ingress and halted together, the eight
+  survivors eventually recovered every ledger without an integrity error, but
+  availability was unacceptable: 1,123 HTTP 500s, 27,966 failed recovery
+  attempts, and recovery p50/p95/p99/max of
+  66.2/128.0/212.0/345.4 seconds. All survivors shared a 1,250-cell high and
+  1,000-cell low watermark. The same hysteretic `pressured` bit controlled
+  shedding and advertised admission eligibility, so nodes below their high
+  watermark remained invisible until reaching the low watermark. This made
+  nominally available slots unusable and induced fleet-wide shedding cycles.
+  Evidence:
+  `fault-vm-n1-n2-20260731T0408Z` and
+  `20260731T042040Z-two-node-halt-admission-degraded`.
+- Eventual exact recovery no longer makes that result green. The fault probe
+  has a 30-second p99 recovery budget and a fleet-wide final-recovery deadline.
+  Runtime admission pressure is now separated from the longer-lived shedding
+  state: a node can keep draining toward its low watermark while advertising
+  capacity again as soon as it falls below the high trigger. A private
+  deterministic regression preserves that distinction. Repeat the identical
+  N-2 transition before advancing density.
+- After the N-2 repeat, add two independent hills rather than folding them into
+  one opaque workload: a deterministic recurring-alarm staircase across
+  eviction and faults, and a mostly-idle hibernatable-WebSocket density
+  staircase that finds both the actual connection ceiling and a
+  headroom-adjusted operating point.

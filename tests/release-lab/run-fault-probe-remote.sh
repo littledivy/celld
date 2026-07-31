@@ -48,6 +48,7 @@ request_rate=${FAULT_PROBE_REQUEST_RATE:-200}
 concurrency=${FAULT_PROBE_CONCURRENCY:-64}
 request_timeout=${FAULT_PROBE_REQUEST_TIMEOUT_MS:-20000}
 recovery_timeout=${FAULT_PROBE_RECOVERY_TIMEOUT_SECONDS:-120}
+max_recovery_p99=${FAULT_PROBE_MAX_RECOVERY_P99_MS:-30000}
 excluded_ingresses=${FAULT_PROBE_EXCLUDE_INGRESSES:-}
 if [[ -n "$excluded_ingresses" &&
       ! "$excluded_ingresses" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
@@ -109,6 +110,7 @@ args=(
   --concurrency "$concurrency"
   --request-timeout-ms "$request_timeout"
   --recovery-timeout-seconds "$recovery_timeout"
+  --max-recovery-p99-ms "$max_recovery_p99"
 )
 if [[ -n "$excluded_ingresses" ]]; then
   IFS=, read -r -a excluded_ingress_array <<<"$excluded_ingresses"
@@ -121,6 +123,7 @@ printf -v command '%q ' "${args[@]}"
 echo "driver=$driver_name public=$driver_public_ip overlay=$driver_overlay_ip"
 echo "image=$DENO_IMAGE id=$image_id commit=$commit"
 echo "duration_s=$duration request_rate=$request_rate concurrency=$concurrency"
+echo "max_recovery_p99_ms=$max_recovery_p99"
 echo "excluded_ingresses=${excluded_ingresses:-none}"
 set +e
 ssh "${ssh_opts[@]}" "$target" \
@@ -148,6 +151,7 @@ jq -n \
   --argjson concurrency "$concurrency" \
   --argjson request_timeout_ms "$request_timeout" \
   --argjson recovery_timeout_seconds "$recovery_timeout" \
+  --argjson max_recovery_p99_ms "$max_recovery_p99" \
   --arg excluded_ingresses "$excluded_ingresses" \
   --argjson exit_code "$run_status" \
   '{
@@ -161,6 +165,7 @@ jq -n \
     concurrency:$concurrency,
     request_timeout_ms:$request_timeout_ms,
     recovery_timeout_seconds:$recovery_timeout_seconds,
+    max_recovery_p99_ms:$max_recovery_p99_ms,
     excluded_ingresses:
       (if $excluded_ingresses == "" then [] else
         ($excluded_ingresses | split(",") | map(tonumber))

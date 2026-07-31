@@ -564,7 +564,10 @@ instead of waiting for the next full-room sweep. Successful request latency is r
 so a slow restore is not confused with unavailability; any changed ledger is an immediate integrity
 failure. Its final pass must recover and match every room before the command can succeed. The driver
 remains credentialless, and `driver.json` binds the committed probe, image digest, duration, request
-rate, concurrency, and request/recovery timeouts.
+rate, concurrency, request/recovery timeouts, and recovery availability budget. The remote wrapper
+defaults `FAULT_PROBE_MAX_RECOVERY_P99_MS` to 30,000. Exact eventual recovery is not sufficient for
+a green run when p99 exceeds that budget. All workers in the final verification share one recovery
+deadline, so a permanently unavailable fleet cannot multiply the timeout by the room count.
 
 For a machine-loss run behind a health-checked ingress layer, exclude the fault targets from the
 probe's direct ingress rotation while leaving every cell in the oracle:

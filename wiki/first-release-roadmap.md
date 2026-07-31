@@ -509,6 +509,25 @@ converting overload into unbounded queues. This determines the useful
 per-node socket and message envelope; 10,000 addressable rooms alone says
 nothing about how many clients the fleet can serve.
 
+Run a connection-density variant separately from the message-throughput
+staircase: keep room count and message rate fixed, pack progressively more
+mostly-idle hibernatable WebSockets into each room, and hold each level long
+enough to distinguish a sustainable ceiling from a transient successful open.
+Record host and process file descriptors, celld and whole-container RSS, CPU,
+open/reconnect latency, close causes, delivery integrity, and the first
+resource that saturates. Report both the observed failure boundary and a
+headroom-adjusted operating point.
+
+**Alarm staircase.** The small alarm cohort in the ordinary chat trace is a
+canary, not the alarm durability proof. Arm all 10,000 rooms on a deterministic
+jittered cadence; each handler appends an idempotent durable sequence marker
+and reschedules itself. The independent oracle requires no early fires, no
+missing committed generations, no duplicate durable effects, and bounded
+lateness. Repeat it across idle eviction, process kill, node halt, two-node
+loss, ownership transfer, cold R2 restore, and rejoin. Scale alarm frequency
+separately from room count so the first waker, LIST, activation, restore, CPU,
+or replication boundary is attributable.
+
 A separate 1,000-room write-cadence sweep runs at no writes, hourly, minutely,
 every ten seconds, and ten writes per second. The expected shape matters more
 than one point: object PUTs per cell rise and then flatten at the replication

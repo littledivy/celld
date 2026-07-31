@@ -15,6 +15,7 @@ interface ProbeOptions {
   concurrency: number;
   requestTimeoutMs: number;
   recoveryTimeoutMs: number;
+  maxRecoveryP99Ms: number | null;
   excludedIngresses: number[];
 }
 
@@ -231,6 +232,7 @@ async function run(options: ProbeOptions) {
   await Promise.allSettled([...recoveryTasks.values()]);
 
   let unrecovered = 0;
+  const finalRecoveryDeadline = Date.now() + options.recoveryTimeoutMs;
   await mapLimit(rooms, options.concurrency, async (room, index) => {
     try {
       const payload = await retryVerify(
@@ -239,6 +241,8 @@ async function run(options: ProbeOptions) {
         index,
         options.requestTimeoutMs,
         options.recoveryTimeoutMs,
+        undefined,
+        finalRecoveryDeadline,
       );
       const expected = baseline.get(room)!;
       if (!sameLedger(payload, expected)) {
@@ -262,9 +266,13 @@ async function run(options: ProbeOptions) {
     }
   });
 
+  const recoveryDistribution = distribution(recoveryMs);
+  const recoveryWithinBudget = options.maxRecoveryP99Ms === null ||
+    recoveryDistribution === null ||
+    recoveryDistribution.p99 <= options.maxRecoveryP99Ms;
   const summary = {
     type: "fault_probe_summary",
-    ok: integrityErrors === 0 && unrecovered === 0,
+    ok: integrityErrors === 0 && unrecovered === 0 && recoveryWithinBudget,
     rooms: rooms.length,
     requests,
     successes,
@@ -278,7 +286,9 @@ async function run(options: ProbeOptions) {
     integrity_errors: integrityErrors,
     unrecovered_rooms: unrecovered,
     request_latency_ms: distribution(requestLatencyMs),
-    recovery_ms: distribution(recoveryMs),
+    recovery_ms: recoveryDistribution,
+    max_recovery_p99_ms: options.maxRecoveryP99Ms,
+    recovery_within_budget: recoveryWithinBudget,
   };
   emit(summary);
   output.close();
@@ -293,8 +303,12 @@ async function retryVerify(
   requestTimeoutMs: number,
   recoveryTimeoutMs: number,
   onAttempt?: (attempt: number, durationMs: number, error?: unknown) => void,
+  absoluteDeadlineMs?: number,
 ): Promise<VerifyPayload> {
-  const deadline = Date.now() + recoveryTimeoutMs;
+  const deadline = Math.min(
+    Date.now() + recoveryTimeoutMs,
+    absoluteDeadlineMs ?? Number.POSITIVE_INFINITY,
+  );
   let attempt = 0;
   let lastError: unknown;
   while (Date.now() < deadline) {
@@ -364,6 +378,7 @@ export function parseOptions(args: string[]): ProbeOptions {
     concurrency: 64,
     requestTimeoutMs: 20_000,
     recoveryTimeoutMs: 120_000,
+    maxRecoveryP99Ms: null,
     excludedIngresses: [],
   };
   for (let index = 0; index < args.length; index++) {
@@ -394,6 +409,9 @@ export function parseOptions(args: string[]): ProbeOptions {
         break;
       case "--recovery-timeout-seconds":
         options.recoveryTimeoutMs = positiveNumber(value(), flag) * 1000;
+        break;
+      case "--max-recovery-p99-ms":
+        options.maxRecoveryP99Ms = positiveInteger(value(), flag);
         break;
       case "--exclude-ingress":
         options.excludedIngresses.push(nonNegativeInteger(value(), flag));

@@ -327,7 +327,8 @@ struct Ctx {
     owned_cell_inventory: Arc<Mutex<HashMap<String, u64>>>,
     lease_manager: Arc<ownership::NodeLeaseManager>,
     node_load: Arc<ownership::NodeLoadState>,
-    pressure: AtomicBool,
+    admission_pressure: AtomicBool,
+    shedding: AtomicBool,
     pressure_config: PressureConfig,
     lazy_leases: bool,
     websocket_counts: Mutex<HashMap<String, usize>>,
@@ -339,6 +340,13 @@ struct PressureConfig {
     resident_low: usize,
     rss_high_bytes: Option<u64>,
     cpu_high_x100: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PressureState {
+    admission_blocked: bool,
+    shedding: bool,
+    trigger: Option<&'static str>,
 }
 
 impl PressureConfig {
@@ -423,6 +431,25 @@ impl PressureConfig {
             self.resident_low
         } else {
             resident_cells.saturating_sub((resident_cells / 10).max(1))
+        }
+    }
+
+    fn state(
+        self,
+        resident_cells: usize,
+        rss_bytes: u64,
+        cpu_percent_x100: u64,
+        was_shedding: bool,
+    ) -> PressureState {
+        let trigger = self.trigger(resident_cells, rss_bytes, cpu_percent_x100);
+        let admission_blocked = trigger.is_some();
+        let shedding = admission_blocked
+            || (was_shedding
+                && !self.relieved(resident_cells, rss_bytes, cpu_percent_x100));
+        PressureState {
+            admission_blocked,
+            shedding,
+            trigger,
         }
     }
 }
@@ -1581,7 +1608,7 @@ async fn ensure_cell_with_admission(
         }
     }
     let local_resident_cells = cx.owned_cells.load(Ordering::Relaxed);
-    let hard_capacity = cx.pressure.load(Ordering::Acquire)
+    let hard_capacity = cx.admission_pressure.load(Ordering::Acquire)
         || cx
             .pressure_config
             .resident_high
@@ -3732,7 +3759,8 @@ async fn async_main() -> anyhow::Result<()> {
         owned_cell_inventory: owned_cell_inventory.clone(),
         lease_manager: lease_manager.clone(),
         node_load,
-        pressure: AtomicBool::new(false),
+        admission_pressure: AtomicBool::new(false),
+        shedding: AtomicBool::new(false),
         pressure_config,
         lazy_leases: lease_mode == ownership::LeaseLifecycleMode::Lazy,
         websocket_counts: Mutex::new(HashMap::new()),
@@ -4011,24 +4039,16 @@ async fn async_main() -> anyhow::Result<()> {
             let cpu_percent_x100 = process_load.sample_cpu_percent_x100();
             let open_fds = open_file_descriptors();
             let fd_limit = file_descriptor_limit();
-            let trigger = scx.pressure_config.trigger(
+            let was_shedding = scx.shedding.load(Ordering::Acquire);
+            let pressure = scx.pressure_config.state(
                 resident_cells,
                 rss_bytes,
                 cpu_percent_x100,
+                was_shedding,
             );
-            let was_pressured = scx.pressure.load(Ordering::Acquire);
-            let pressured = if trigger.is_some() {
-                true
-            } else if was_pressured {
-                !scx.pressure_config.relieved(
-                    resident_cells,
-                    rss_bytes,
-                    cpu_percent_x100,
-                )
-            } else {
-                false
-            };
-            scx.pressure.store(pressured, Ordering::Release);
+            scx.admission_pressure
+                .store(pressure.admission_blocked, Ordering::Release);
+            scx.shedding.store(pressure.shedding, Ordering::Release);
             scx.node_load.update(ownership::NodeLoadSample {
                 resident_cells,
                 host_websockets,
@@ -4036,17 +4056,17 @@ async fn async_main() -> anyhow::Result<()> {
                 cpu_percent_x100,
                 open_fds,
                 fd_limit,
-                pressured,
+                pressured: pressure.admission_blocked,
             });
-            if pressured && !was_pressured {
+            if pressure.shedding && !was_shedding {
                 warn!(
-                    reason = trigger.unwrap_or("hysteresis"),
+                    reason = pressure.trigger.unwrap_or("hysteresis"),
                     resident_cells,
                     rss_bytes,
                     cpu_percent_x100,
                     "node entered capacity pressure"
                 );
-            } else if !pressured && was_pressured {
+            } else if !pressure.shedding && was_shedding {
                 info!(
                     resident_cells,
                     rss_bytes,
@@ -4054,10 +4074,10 @@ async fn async_main() -> anyhow::Result<()> {
                     "node capacity pressure relieved"
                 );
             }
-            let pressure_target = pressured.then(|| {
+            let pressure_target = pressure.shedding.then(|| {
                 scx.pressure_config.release_target(
                     resident_cells,
-                    trigger.unwrap_or("hysteresis"),
+                    pressure.trigger.unwrap_or("hysteresis"),
                 )
             });
             // Every committed alarm change reaches the bucket within one tick,
@@ -4631,4 +4651,9 @@ mod compatibility_tests {
         assert!(activity.try_acquire_idle().is_none());
         assert!(!activity.begin_close());
     }
+}
+
+#[cfg(all(test, celld_internal_tests))]
+mod private_tests {
+    include!(env!("CELLD_CONFORMANCE_MAIN_TESTS"));
 }
