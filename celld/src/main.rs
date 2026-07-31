@@ -1489,6 +1489,7 @@ fn remote_route(owner: ownership::ResolvedOwner) -> anyhow::Result<CellRoute> {
     Ok(CellRoute::Remote(owner))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finish_activation(
     cx: Arc<Ctx>,
     scope: String,
