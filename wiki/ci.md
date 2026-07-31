@@ -21,9 +21,10 @@ nothing ran on a pull request at all. CI is now tiered by cost:
   simulator at 1,000 seeds *including the teeth meta-test*. Budget: five
   minutes. Anything slower belongs in the release gate — a slow quick
   tier gets ignored, and an ignored gate is the same as no gate.
-- **Full — `full-tests.yml`, on `main` pushes that touch `celld/`,
-  `tests/`, or the Deno task wiring (docs-only commits skip it; dispatch
-  manually before staging a release).** Everything
+- **Full — `full-tests.yml`, nightly (08:00 UTC) and on demand
+  (`workflow_dispatch`); dispatch before staging a release. (Was
+  per-`main`-push through 2026-07-30; see the 2026-07-31 note below.)**
+  Everything
   above plus the private conformance corpus, the deep simulation
   (40,000 seeds — the faithful entry model needs ~2,050 steps per seed
   against the old ~850, so this explores about as many total schedules as
@@ -32,6 +33,31 @@ nothing ran on a pull request at all. CI is now tiered by cost:
   litestream. The e2e cannot run on macOS — litestream does not live-sync
   there, so hibernation correctly fails closed — which is precisely why
   it has to run in CI; before today it ran nowhere.
+
+### Nightly cadence and watching it (2026-07-31)
+
+The full tier moved from per-`main`-push to **nightly (08:00 UTC) +
+`workflow_dispatch`**. It is ~20 minutes and was running on essentially
+every engine/test commit (and, with `cancel-in-progress: false`, queuing
+one full run per push) — CI minutes are not free. Determinism means a
+nightly cadence still catches regressions; the fast `ci.yml` tier still
+runs on every push and PR. Real distributed-systems validation lives in
+the on-demand real-fleet `tests/release-lab`, not here.
+
+**The tradeoff is that a nightly failure has no commit/PR to surface it,
+so it is easy to miss.** Two things close that gap, and future agents
+should rely on both:
+
+1. **Automated:** on a *scheduled* failure the workflow opens (or comments
+   on) a GitHub issue titled `Nightly full private tests failed`. Check the
+   repo's open issues; a fresh comment there means last night broke.
+2. **Manual — do this before trusting `main` or staging a release:**
+   `gh run list --workflow "Full private tests" --branch main --limit 5`
+   and confirm the latest scheduled run is green. To force a fresh run,
+   `gh workflow run "Full private tests" --ref main` and wait for it.
+
+Before cutting a public release, always dispatch the full tier on the
+release commit and wait for green — do not rely on the last nightly.
 
 The teeth meta-test deserves its place in the *quick* tier despite being
 a simulation of a simulation: it is what stands between the project and
@@ -44,8 +70,9 @@ merely a non-zero exit — a compile error must not read as a caught bug.
 Public and private CI have deliberately different jobs:
 
 - `celld.dev/.github/workflows/full-tests.yml` runs the private
-  Workerd-derived conformance corpus, deep simulation, and the alarm e2e on
-  engine-touching `main` pushes. Distribution is separate: the public
+  Workerd-derived conformance corpus, deep simulation, and the alarm e2e
+  nightly and on demand (was engine-touching `main` pushes through
+  2026-07-30; see the nightly-cadence note above). Distribution is separate: the public
   repository's own `Release` workflow builds, attests, and drafts from the
   candidate ref ([[releases]]); nothing publishes from private CI.
 
