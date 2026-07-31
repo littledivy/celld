@@ -20,8 +20,8 @@ it while driving `celld-coord`, not a model?
 | I3 | the fence bounds overshoot past TTL | serve-exclusion finding (dual-serve *happens*) | ~ | assert the *bound* on overshoot, not just existence |
 | I4′ | no rerun after **durable** success; no dup (gen,attempt) | `mnexec`: no-RESURRECTION (real) | ✓* | **celld does NOT satisfy I4′** — run-first, no claim, so a lingering pre-consume superseded owner re-runs even after durable consume. dst asserts the weaker truth that holds: *no FRESH owner (epoch ≥ consuming epoch) resurrects a consumed alarm*. See finding. |
 | I5 | a handler never fires before its due time (firing clock) | `lifecycle` + `mnexec` (real) | ✓ | on_event fires only at `wall ≥ due` by the firing node's clock |
-| I6 | liveness: every durable armed alarm eventually fires/abandons | modeled at-least-once (no hibernation) | ✗ | needs wake + fail-closed hibernation |
-| I7 | a hibernated armed cell always has a wake entry | none | ✗ | needs fail-closed hibernation driving real `WakeCore` |
+| I6 | liveness: every durable armed alarm eventually fires/abandons | `mnexec` (real) | ✓ | recovered by restart re-acquiring its own cell + wall-expiry takeover + tier-2 self-wake |
+| I7 | a hibernated armed cell always has a wake entry | `mnexec` (real) | ✓ | fail-closed gate; `no_fail_closed` tooth (bypass) is caught |
 | RPO | every lost arm died young (within the lag window) | RPO gap *quantified* | ~ | assert the "died young" bound, not just measure the loss |
 
 ## State-machine scope (reified into `celld-coord`, driven real in `tests/dst`)
@@ -30,9 +30,9 @@ it while driving `celld-coord`, not a model?
 |---|---|---|---|
 | Ownership (Idle→Probing→Claiming→Owned→Fenced) | ✓ `lifecycle::on_event` | ~ `tests/dst::executor` drives on_event end-to-end (single-owner); the multi-node fault sim still drives `cell::acquire` | fold the executor into the multi-node sim |
 | Alarm (RUN-FIRST fire, attempt/backoff, retry ceiling, consume) | ✓ `lifecycle::on_event` | ✓ `mnexec` drives it multi-node under skew/partition/repl-lag (I5, no-resurrection, at-least-once) | I6 liveness still needs the wake/death-sweep slice |
-| Wake tier-1 (resident scheduler) + tier-2 (hibernated self-wake) | ✓ `lifecycle::on_event` | ✗ | tier-2 reified (due alarm re-activates sticky); drive it + I6 next |
-| Wake tier-3 (orphan / death-sweep) | ✗ | ✗ | executor concern — WakeHint→Activate on a scanned due entry; the orphan-recovery seed 54 needs |
-| Fail-closed hibernation | ✓ `lifecycle::on_event` | ✗ | BeginHibernate→PutWakeEntry, WakeEntryOk/Failed (fail-closed); drive it + I7 + `no_fail_closed` tooth next |
+| Wake tier-1 (resident scheduler) + tier-2 (hibernated self-wake) | ✓ `lifecycle::on_event` | ✓ `mnexec` (I6 via tier-2) | — |
+| Wake tier-3 (orphan / death-sweep) | ✓ (via restart + wall-expiry takeover) | ~ | recovery proven (I6); a demand-gated wake-entry *waker* — the entry as the SOLE revival trigger — is a faithful refinement, not yet its own path |
+| Fail-closed hibernation | ✓ `lifecycle::on_event` | ✓ `mnexec` (I7 + `no_fail_closed` tooth) | — |
 
 ## Fault model
 
@@ -51,7 +51,7 @@ it while driving `celld-coord`, not a model?
 | Tooth | Breaks | p0f | tests/dst |
 |---|---|---|---|
 | `v1_alarm` (run-then-reconcile) | I4′ | ✓ | ✗ |
-| `no_fail_closed` | I6 / I7 | ✓ | ✗ |
+| `no_fail_closed` | I6 / I7 | ✓ | ✓ (`mnexec`) |
 | `no_death_sweep` | liveness | ✓ | ✗ |
 | `eager_entry_delete` | wake correctness | ✓ | ✗ |
 | `NoEpochAdvance` | INV-FENCE (ownership) | ✗ | ✓ (dst "and more") |

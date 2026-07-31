@@ -807,6 +807,9 @@ mod mnexec {
         /// Restore a superseded (non-highest) epoch's still-armed truth — the
         /// epoch-fence break that lets a durably-consumed alarm re-fire (I4').
         RestoreStale,
+        /// Hibernate without persisting the wake entry — the fail-closed break
+        /// (I7): a hibernated armed cell with no entry loses the wake.
+        NoFailClosed,
     }
 
     /// Per-epoch durable alarm truth (what an owner replicated to `e<epoch>/`).
@@ -826,6 +829,7 @@ mod mnexec {
         arm_durable: bool,          // the arm reached a replicated epoch prefix
         runs: Vec<(Gen, i64, u64)>, // (gen, tick, firing epoch)
         consumed: Option<(i64, u64)>, // (tick, epoch) the consume went durable
+        wake_entry: bool,           // a durable wake entry exists for the cell
     }
 
     impl World {
@@ -840,6 +844,7 @@ mod mnexec {
                 arm_durable: false,
                 runs: Vec::new(),
                 consumed: None,
+                wake_entry: false,
             }
         }
 
@@ -972,7 +977,21 @@ mod mnexec {
                 w.runs.push((gen, t, epoch));
                 None
             }
-            Effect::IndexCellMarker { .. } | Effect::StartServing { .. } | Effect::StopServing | Effect::PutWakeEntry { .. } | Effect::DeleteWakeEntries => None,
+            // The wake entry is a direct bucket PUT (durable on success). Under
+            // NoFailClosed the executor reports OK without persisting it — the
+            // fail-closed-gate bypass that I7 must catch.
+            Effect::PutWakeEntry { .. } if !reachable => Some(Event::WakeEntryFailed),
+            Effect::PutWakeEntry { .. } => {
+                if bug != Bug::NoFailClosed {
+                    w.wake_entry = true;
+                }
+                Some(Event::WakeEntryOk)
+            }
+            Effect::DeleteWakeEntries => {
+                w.wake_entry = false;
+                None
+            }
+            Effect::IndexCellMarker { .. } | Effect::StartServing { .. } | Effect::StopServing => None,
         }
     }
 
@@ -1061,6 +1080,11 @@ mod mnexec {
                         pump(id, n, &mut w, env, Event::NodeFenced);
                     }
                     LeaseAction::NoLease if reachable => {
+                        // A node-lease lapse is process::exit in celld — a
+                        // restart. A fresh process re-acquires its cells on
+                        // demand (advancing epoch), which recovers an orphaned
+                        // cell whose record still names this (now restarted) node.
+                        n.cell = Cell::new(id.to_string());
                         n.lease_held = true;
                         n.last_ok_mono = mono;
                         n.since_renew_mono = mono;
@@ -1079,6 +1103,10 @@ mod mnexec {
                         w.armed = true;
                         pump(id, &mut nodes[id], &mut w, env,
                             Event::ArmAlarm { gen: ALARM_GEN, due_wall_ms: ALARM_DUE_WALL });
+                    }
+                    // the eviction sweep occasionally hibernates a resident cell
+                    if nodes[id].cell.resident && rng.below(100) < 6 {
+                        pump(id, &mut nodes[id], &mut w, env, Event::BeginHibernate);
                     }
                 }
             }
@@ -1101,20 +1129,40 @@ mod mnexec {
                     ));
                 }
             }
+            // I7: the record owner's hibernated armed cell must have a durable
+            // wake entry — the fail-closed gate. (A superseded owner's stale
+            // hibernated cell is not the record's concern.)
+            if let Some((owner, _, _)) = w.own {
+                let c = &nodes[owner].cell;
+                if matches!(c.phase, celld_coord::lifecycle::Phase::Owned { .. })
+                    && !c.resident
+                    && c.alarm.is_some()
+                    && !w.wake_entry
+                {
+                    return Err(format!(
+                        "seed {seed}: I7: node {owner}'s hibernated armed cell has no wake entry"
+                    ));
+                }
+            }
         }
-        // I6 (a durably-armed alarm must eventually fire) needs the orphan-
-        // recovery mechanisms — the owner-death sweep + tier-3 waker — which
-        // land with the wake slice. Until then a fenced owner's cell can orphan,
-        // so liveness is asserted there, not here.
+        // I6 liveness: a DURABLY armed alarm must fire. Orphan recovery is the
+        // node restart re-acquiring its own cell on demand (a lease lapse is
+        // process::exit) plus tier-2 self-wake. An arm lost before it replicated
+        // is the accepted RPO gap, not a liveness failure.
+        if w.arm_durable && w.runs.is_empty() {
+            return Err(format!("seed {seed}: I6: durably-armed alarm never fired"));
+        }
         Ok(w.runs.len())
     }
 
-    // The REAL decisions never RESURRECT a durably-consumed alarm: once epoch E
-    // consumes, no owner at epoch >= E re-fires — restore-highest sees the
-    // consumed truth. (This is what holds; the stronger p0f I4' — "no rerun after
-    // durable success" at ALL — does NOT, see the finding below.) Also I2.
+    // The REAL decisions, driving on_event through ownership + alarm + fail-closed
+    // hibernation under skew/partition/repl-lag, uphold: I2 (epoch monotonic),
+    // I6 (a durably-armed alarm always fires — recovered by restart + tier-2),
+    // I7 (a hibernated armed cell has a durable wake entry), and NO RESURRECTION
+    // (once epoch E consumes, no owner at epoch >= E re-fires). The stronger p0f
+    // I4' — "no rerun after durable success" at ALL — does NOT hold (finding below).
     #[test]
-    fn real_decisions_never_resurrect_a_consumed_alarm() {
+    fn real_decisions_uphold_i2_i6_i7_and_no_resurrection() {
         for seed in 0..3_000u64 {
             if let Err(msg) = run(seed, Bug::None, TTL / 4) {
                 panic!("{msg}");
@@ -1129,6 +1177,14 @@ mod mnexec {
     fn restore_stale_tooth_resurrects_a_consumed_alarm() {
         let caught = (0..3_000u64).any(|seed| run(seed, Bug::RestoreStale, TTL / 4).is_err());
         assert!(caught, "resurrection check failed to catch a stale-epoch restore");
+    }
+
+    // Teeth: hibernating without persisting the wake entry drops a hibernated
+    // armed cell's only revival record — I7 (and thus I6) must catch it.
+    #[test]
+    fn no_fail_closed_tooth_loses_the_wake_entry() {
+        let caught = (0..3_000u64).any(|seed| run(seed, Bug::NoFailClosed, TTL / 4).is_err());
+        assert!(caught, "I7 failed to catch a fail-closed-gate bypass");
     }
 
     // THE FINDING (reconciliation): celld's run-first alarm is NOT p0f's I4'.
