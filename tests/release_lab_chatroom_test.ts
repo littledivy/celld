@@ -25,6 +25,16 @@ import {
   readManifest,
   remainingWorkloadMs,
 } from "./release-lab/swarm.ts";
+import {
+  chooseRequest,
+  finalSampleIndices,
+  parseOptions as parseWorkingSetOptions,
+  phasePlan,
+  roomName as workingSetRoomName,
+  roomScope,
+  seedMessage,
+} from "./release-lab/working-set.ts";
+import { summarizeWorkingSet } from "./release-lab/summarize-working-set.ts";
 
 Deno.test("release chat controller rejects a driver with too few ephemeral ports", () => {
   assert.deepEqual(
@@ -102,6 +112,187 @@ Deno.test("release swarm durability oracle rejects a missing traced message", ()
     missingDurableMessageIds(expected, expected),
     [],
   );
+});
+
+Deno.test("release working-set hill fixes disjoint cohorts and an exact corpus", () => {
+  const options = parseWorkingSetOptions([
+    "--manifest",
+    "manifest.json",
+    "--namespace",
+    "lru-run",
+    "--cells",
+    "100000",
+    "--resident-target",
+    "10000",
+    "--hot-cells",
+    "8000",
+    "--phase-duration-seconds",
+    "300",
+    "--request-rate",
+    "200",
+    "--final-sample",
+    "10000",
+  ]);
+  assert.deepEqual(
+    phasePlan(options).map(({ name, hotStart, hotCells, hotTrafficFraction }) => ({
+      name,
+      hotStart,
+      hotCells,
+      hotTrafficFraction,
+    })),
+    [
+      {
+        name: "stable_hotset",
+        hotStart: 0,
+        hotCells: 8_000,
+        hotTrafficFraction: 0.9,
+      },
+      {
+        name: "shifted_hotset",
+        hotStart: 10_000,
+        hotCells: 8_000,
+        hotTrafficFraction: 0.9,
+      },
+      {
+        name: "uniform_thrash",
+        hotStart: null,
+        hotCells: 0,
+        hotTrafficFraction: 0,
+      },
+    ],
+  );
+  assert.equal(workingSetRoomName("lru-run", 42), "lru-lru-run-cell-000042");
+  assert.equal(
+    roomScope("lru-run", 42),
+    "ChatRoom:331f47b76ab90a785b666104c4a03004e6effb5326aeb2668bb6b8c9fa376264",
+  );
+  assert.notEqual(seedMessage("lru-run", 42).checksum, seedMessage("lru-run", 43).checksum);
+  const sample = finalSampleIndices(100_000, 10_000, 20260731);
+  assert.equal(sample.length, 10_000);
+  assert.equal(new Set(sample).size, sample.length);
+  assert.ok(sample.every((index) => index >= 0 && index < 100_000));
+});
+
+Deno.test("release working-set traffic distinguishes hot, cold, and uniform cells", () => {
+  const options = parseWorkingSetOptions([
+    "--manifest",
+    "manifest.json",
+    "--namespace",
+    "selection",
+    "--cells",
+    "100",
+    "--resident-target",
+    "10",
+    "--hot-cells",
+    "8",
+    "--final-sample",
+    "10",
+  ]);
+  const [stable, shifted, uniform] = phasePlan(options);
+  let values = [0.5, 0.25];
+  assert.deepEqual(chooseRequest(stable, 100, () => values.shift()!), {
+    index: 0,
+    cohort: "hot",
+  });
+  values = [0.95, 0.5];
+  assert.deepEqual(chooseRequest(stable, 100, () => values.shift()!), {
+    index: 54,
+    cohort: "cold",
+  });
+  values = [0.5, 0.5];
+  assert.deepEqual(chooseRequest(shifted, 100, () => values.shift()!), {
+    index: 12,
+    cohort: "hot",
+  });
+  assert.deepEqual(chooseRequest(uniform, 100, () => 0.5), {
+    index: 50,
+    cohort: "uniform",
+  });
+});
+
+Deno.test("release working-set summary gates recent residency and pressure eviction", async () => {
+  const directory = await Deno.makeTempDir();
+  const journals = `${directory}/journals`;
+  await Deno.mkdir(journals);
+  try {
+    const namespace = "summary";
+    const driver = [
+      {
+        at: "2026-07-31T00:00:00.000Z",
+        type: "run_start",
+        namespace,
+        cells: 20,
+        resident_target: 10,
+        hot_cells: 4,
+      },
+      {
+        at: "2026-07-31T00:00:10.000Z",
+        type: "phase_start",
+        phase: "stable_hotset",
+        hotStart: 0,
+      },
+      ...Array.from({ length: 10 }, (_, cell) => ({
+        at: "2026-07-31T00:00:20.000Z",
+        type: "request",
+        phase: "stable_hotset",
+        request: cell,
+        cell,
+        outcome: "success",
+      })),
+      {
+        at: "2026-07-31T00:01:00.000Z",
+        type: "phase_summary",
+        phase: "stable_hotset",
+        failures: 0,
+      },
+      {
+        at: "2026-07-31T00:01:01.000Z",
+        type: "working_set_summary",
+        ok: true,
+      },
+    ];
+    await Deno.writeTextFile(
+      `${directory}/working-set.jsonl`,
+      driver.map((event) => JSON.stringify(event)).join("\n") + "\n",
+    );
+    const lines = Array.from(
+      { length: 11 },
+      (_, cell) =>
+        `2026-07-31T00:00:15.${String(cell).padStart(3, "0")}000Z INFO celld: ` +
+        `cell isolate startup completed event="cell_isolate_startup_timing" ` +
+        `outcome="ready" scope=${roomScope(namespace, cell)}`,
+    );
+    lines.push(
+      `2026-07-31T00:00:30.000000Z INFO celld: hibernated and released under pressure ` +
+        `scope=${roomScope(namespace, 10)} epoch=1 idle_s=1`,
+    );
+    await Deno.writeTextFile(`${journals}/n1.txt`, lines.join("\n") + "\n");
+    const report = await summarizeWorkingSet({
+      results: `${directory}/working-set.jsonl`,
+      journals,
+      output: `${directory}/summary.json`,
+      maxResidents: 10,
+      minRecentRetention: 0.8,
+      maxIdleEvictions: 0,
+    });
+    assert.equal(report.ok, true);
+    assert.equal(report.pressure_evictions, 1);
+    assert.deepEqual(report.phases, [{
+      phase: "stable_hotset",
+      ok: true,
+      requests: 10,
+      resident_cells: 10,
+      recent_window_cells: 10,
+      recent_window_residents: 10,
+      recent_retention: 1,
+      hot_residents: 4,
+      hot_retention: 1,
+      pressure_evictions: 1,
+      idle_evictions: 0,
+    }]);
+  } finally {
+    await Deno.remove(directory, { recursive: true });
+  }
 });
 
 Deno.test("release chatroom exposes its deployment marker without creating a cell", async () => {

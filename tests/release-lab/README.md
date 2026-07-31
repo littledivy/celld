@@ -678,6 +678,64 @@ At 10,000 rooms, `0.01` means about 100 messages/second across the fleet, not 10
 or otherwise clear the prior resident cohort before a fresh-prefix resident-density proof; leaving
 both generations resident intentionally turns the run into a capacity-shedding experiment.
 
+The working-set hill deliberately makes the durable population much larger than RAM capacity. For
+ten loaded nodes, the following settings impose a 10,000-resident hard ceiling and shed toward
+9,000. The one-day idle interval ensures the experiment measures pressure LRU rather than ordinary
+idle eviction:
+
+```sh
+./fleet.sh stop-all
+
+# Set these in .state/config.env before reconfiguring.
+LAB_WORKERS=128
+LAB_ACTIVATIONS=96
+LAB_IDLE_EVICT_S=86400
+LAB_MAX_RESIDENT_CELLS=1000
+LAB_RESIDENT_LOW_WATER=900
+
+./fleet.sh configure
+./fleet.sh fresh-local-state working-set-1
+./fleet.sh start-loaded
+./fleet.sh wait-ready 180 10
+```
+
+Validate the driver and the pressure path with a short 20,000-cell pilot first:
+
+```sh
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+WORKING_SET_NAMESPACE="lru-pilot-$stamp" \
+WORKING_SET_CELLS=20000 \
+WORKING_SET_RESIDENT_TARGET=10000 \
+WORKING_SET_HOT_CELLS=8000 \
+WORKING_SET_PHASE_DURATION_SECONDS=30 \
+WORKING_SET_SETTLE_SECONDS=15 \
+WORKING_SET_FINAL_SAMPLE=1000 \
+./run-working-set-remote.sh "working-set-pilot-$stamp"
+```
+
+The default full run seeds 100,000 named cells with one unique durable message each, while admitting
+at most 10,000 residents across the fleet. It then runs a stable 8,000-cell heavy-headed hot set,
+shifts to a disjoint 8,000-cell cohort, and finally addresses the complete corpus uniformly:
+
+```sh
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+WORKING_SET_NAMESPACE="lru-$stamp" \
+./run-working-set-remote.sh "working-set-100000-$stamp"
+```
+
+Each traffic phase defaults to five minutes at 200 exact reads/second followed by 30 seconds with no
+traffic so pressure shedding can settle. Every read verifies the cell's sequence, checksum, retained
+heap, and durable message. The final deterministic 10,000-cell sample checks the complete corpus
+rather than only the hot cohorts.
+
+The wrapper reconstructs residency from committed activation and hibernation events using each
+room's deterministic Durable Object ID. A green run requires zero request or durability failures,
+zero activation failures or self-fences, at least one pressure eviction, no ordinary idle eviction,
+no phase above the declared fleet capacity, and at least 80% retention among the most recently
+touched resident-sized window. The threshold is intentionally stronger than random replacement but
+leaves room for the 9,000-to-10,000 watermark sawtooth. Preserve the first red result before
+changing that threshold or any one workload axis.
+
 For smaller steps that fit the operator machine's port range, the equivalent direct command is:
 
 ```sh

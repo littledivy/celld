@@ -7336,7 +7336,6 @@
   workload. Next expand the steady-state lab with a fresh 10,000-room namespace,
   low-rate durable chat frames, and exact post-hold verification; do not keep
   binary-searching activation counts without a scheduler design change.
-
 - 2026-07-30 (Wrote designs/worker-loader.md scoping Code Mode in the engine)
   Researched what it would take to add a workerd-style Worker Loader primitive
   to celld — running Worker code spawning a fresh isolate from code it supplies,
@@ -7482,3 +7481,36 @@
   compat via the shared worker_compat (made pub(crate)), synthesizing the
   snake_case metadata it expects, while keeping js_rpc on for Code Mode. Test
   group honorsCompat. All 42 web-platform conformance tests pass; clippy clean.
+
+- 2026-07-31 (Fresh active traffic is green; the next hill is 100,000 durable
+  cells behind a 10,000-resident ceiling) The scheduler result is bounded more
+  narrowly than the takeover storm initially suggested. A fresh namespace at
+  128 Workers / 96 activations opened and retained 20,000/20,000 sockets across
+  10,000 rooms, verified every room, and durably retained all 12,939 messages
+  sent at a nominal 200 messages/second. Connection p50/p95/p99/max was
+  360/515/695/4,337 ms. Route p50/p95/p99/max was 202/409/565/4,304 ms;
+  activation-slot wait was effectively zero through p99. Ordinary creation is
+  therefore healthy under this load. The red scheduler case remains the
+  materially harsher simultaneous takeover of 10,000 stale ownership records,
+  not a general steady-state throughput result. Evidence:
+  `20260731T132434Z-active-20000-fresh-200rps-green`.
+
+  Audited the resident shedding path before expanding density. Pressure
+  eviction sorts a snapshot by descending idle age and excludes in-flight
+  work, but intentionally does not re-check recency after asynchronous replica
+  verification. That is safe for state but may evict a cell touched while the
+  sweep was waiting, making residency quality a live question rather than a
+  correctness-only question.
+
+  Added a deterministic working-set hill and its regression oracle. The remote
+  n11 driver seeds 100,000 uniquely checksummed chat cells, runs a stable
+  heavy-headed 8,000-cell cohort, shifts to a disjoint cohort, then runs uniform
+  churn. With ten per-node high/low watermarks of 1,000/900, aggregate residency
+  is bounded at roughly 10,000 and sheds toward 9,000. The summary derives room
+  scopes using the runtime's exact named-Durable-Object HMAC, merges activation
+  and eviction journals, and measures retention of the most recently touched
+  resident-sized window at every quiet phase boundary. It fails on random-like
+  replacement, capacity overshoot, idle eviction contamination, activation
+  failure, self-fence, or any ledger mismatch. Local evidence: 17 focused
+  release-chat tests and `deno task check` are green. Run the 20,000-cell short
+  pilot before the complete 100,000-cell experiment.
