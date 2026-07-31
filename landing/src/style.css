@@ -852,14 +852,16 @@ section {
 .gl {
   display: inline-block;
 }
+/* white default chalk: celld, the operators, and the note below */
 .c-op {
   display: inline-block;
-  color: #9fb2a5;
+  color: #eef3ea;
   transform: rotate(1.5deg);
 }
 .c-brand {
-  color: #dff3e4;
+  color: #eef3ea;
 }
+/* coloured chalk, one per technology */
 .c-rust {
   color: #f2c48c;
 }
@@ -872,8 +874,11 @@ section {
 .c-lite {
   color: #bfe8c9;
 }
-.c-dim {
-  color: #b7c6bb;
+.c-tokio {
+  color: #8fd2c9;
+}
+.c-esbuild {
+  color: #f0d886;
 }
 /* each part links to its project; on hover the chalk just brightens and
    glows a touch — no underline, so it stays chalk on a board */
@@ -894,7 +899,7 @@ section {
 .chalk-note {
   margin-top: 30px;
   font-size: clamp(14px,2.5vw,20px);
-  color: #cfdbd2;
+  color: #eef3ea;
   text-shadow: 0 0 1.2px rgba(255,255,255,.26);
 }
 /* the chalkboard block floats — no divider rule beneath it */

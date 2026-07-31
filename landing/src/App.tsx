@@ -981,8 +981,8 @@ const CHALK_PARTS = [
 
 // The supporting cast, a size down on the next line.
 const CHALK_MORE = [
-  { n: "tokio", href: "https://tokio.rs" },
-  { n: "esbuild", href: "https://esbuild.github.io" },
+  { n: "tokio", c: "c-tokio", href: "https://tokio.rs" },
+  { n: "esbuild", c: "c-esbuild", href: "https://esbuild.github.io" },
 ];
 
 // Deterministic per-glyph jitter: a stable hash keeps the prerendered HTML
@@ -1053,7 +1053,7 @@ function Chalkboard() {
                   target="_blank"
                   rel="noopener"
                 >
-                  <Scrawl text={p.n} className="c-dim" />
+                  <Scrawl text={p.n} className={p.c} />
                 </a>
               </span>
             ))}
