@@ -582,6 +582,30 @@ Indices are zero-based positions in the preserved manifest. This models endpoint
 isolates ownership/R2 recovery. Run and preserve the unfiltered static-ingress case separately; it
 measures dead-endpoint behavior and reports achieved versus target request rate.
 
+The recurring-alarm staircase uses the same room corpus but a separate oracle:
+
+```sh
+ALARM_PROBE_GENERATIONS=3 \
+ALARM_PROBE_FIRST_DELAY_SECONDS=120 \
+ALARM_PROBE_JITTER_WINDOW_SECONDS=60 \
+ALARM_PROBE_INTERVAL_SECONDS=60 \
+./run-alarm-probe-remote.sh "alarm-10000-$stamp" \
+  ".state/results/<green-snapshot>/workload-manifest.json"
+```
+
+Each room durably records an exact run ID, generation, scheduled time, firing time, and idempotent
+message. The driver arms every room, then deliberately sends no request until the last generation
+plus its grace period. Its final independent checks require consecutive generations, no early fire,
+no duplicate or missing durable effect, matching chat ledger messages, no pending schedule, and a
+bounded lateness p99. The default run spreads each generation over one minute so the waker sees a
+realistic continuous due set rather than one synchronized spike.
+
+To exercise wake rather than only resident scheduling, preregister an alarm phase with
+`LAB_IDLE_EVICT_S` shorter than the first delay and `LAB_ALARM_RESIDENT_MS=0`, run `configure`, and
+restart nodes one at a time before arming. Preserve a resident control run separately. Do not poll
+room status while the cadence is active: status requests themselves are valid wake sources and would
+mask a broken alarm waker.
+
 For smaller steps that fit the operator machine's port range, the equivalent direct command is:
 
 ```sh

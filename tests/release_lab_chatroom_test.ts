@@ -6,6 +6,11 @@ import worker, {
   rollingChecksum,
 } from "./release-lab/chatroom/index.js";
 import {
+  deterministicJitter as alarmJitter,
+  distribution as alarmDistribution,
+  parseOptions as parseAlarmOptions,
+} from "./release-lab/alarm-probe.ts";
+import {
   distribution as faultDistribution,
   parseOptions as parseFaultOptions,
   sameLedger,
@@ -99,6 +104,60 @@ Deno.test("release fault probe preserves exact ledgers and reports recovery tail
       recoveryTimeoutMs: 30_000,
       maxRecoveryP99Ms: 5_000,
       excludedIngresses: [2],
+    },
+  );
+});
+
+Deno.test("release alarm probe fixes a deterministic cadence and lateness budget", () => {
+  assert.equal(alarmJitter("room-a", 60_000), alarmJitter("room-a", 60_000));
+  assert.ok(alarmJitter("room-a", 60_000) < 60_000);
+  assert.equal(alarmJitter("room-a", 0), 0);
+  assert.deepEqual(alarmDistribution([10, 40, 20, 30]), {
+    p50: 20,
+    p95: 40,
+    p99: 40,
+    max: 40,
+  });
+  assert.deepEqual(
+    parseAlarmOptions([
+      "--manifest",
+      "manifest.json",
+      "--results",
+      "alarm.jsonl",
+      "--run-id",
+      "alarm-run",
+      "--rooms",
+      "100",
+      "--generations",
+      "4",
+      "--first-delay-seconds",
+      "10",
+      "--jitter-window-seconds",
+      "20",
+      "--interval-seconds",
+      "30",
+      "--completion-grace-seconds",
+      "40",
+      "--concurrency",
+      "8",
+      "--request-timeout-ms",
+      "2000",
+      "--max-lateness-p99-ms",
+      "5000",
+    ]),
+    {
+      manifest: "manifest.json",
+      results: "alarm.jsonl",
+      runId: "alarm-run",
+      rooms: 100,
+      generations: 4,
+      firstDelayMs: 10_000,
+      jitterWindowMs: 20_000,
+      intervalMs: 30_000,
+      completionGraceMs: 40_000,
+      concurrency: 8,
+      requestTimeoutMs: 2_000,
+      maxLatenessP99Ms: 5_000,
     },
   );
 });
@@ -327,6 +386,59 @@ Deno.test("release chatroom alarm appends one idempotent system message", async 
     replay: false,
     alarm: true,
   });
+});
+
+Deno.test("release chatroom recurring alarms persist exact generations and cadence", async () => {
+  const state = new FakeState();
+  const room = new ChatRoom(state);
+  const scheduledAt = Date.now();
+
+  const response = await room.fetch(
+    new Request("http://room/alarm", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        run_id: "alarm-run-1",
+        generations: 2,
+        interval_ms: 1_000,
+        scheduled_at_ms: scheduledAt,
+      }),
+    }),
+  );
+  assert.equal(response.status, 202);
+  assert.equal(state.storage.alarm, scheduledAt);
+
+  await room.alarm();
+  assert.equal(state.storage.alarm, scheduledAt + 1_000);
+  await room.alarm();
+  await room.alarm();
+
+  const status = await room.fetch(
+    new Request("http://room/alarms?run_id=alarm-run-1"),
+  );
+  assert.equal(status.status, 200);
+  const value = await status.json();
+  assert.equal(value.pending, null);
+  assert.deepEqual(
+    value.firings.map((firing: Record<string, unknown>) => ({
+      generation: firing.generation,
+      scheduled_at_ms: firing.scheduled_at_ms,
+      message_id: firing.message_id,
+    })),
+    [
+      {
+        generation: 1,
+        scheduled_at_ms: scheduledAt,
+        message_id: "alarm-run-1:alarm:1",
+      },
+      {
+        generation: 2,
+        scheduled_at_ms: scheduledAt + 1_000,
+        message_id: "alarm-run-1:alarm:2",
+      },
+    ],
+  );
+  assert.equal(state.storage.sql.rows.length, 2);
 });
 
 Deno.test("release swarm trace is seeded, open-loop, and records failure stimulus", () => {
@@ -572,8 +684,17 @@ interface Row extends Record<string, unknown> {
   checksum: string;
 }
 
+interface AlarmFiringRow extends Record<string, unknown> {
+  run_id: string;
+  generation: number;
+  scheduled_at_ms: number;
+  fired_at_ms: number;
+  message_id: string;
+}
+
 class FakeSql {
   rows: Row[] = [];
+  alarmFirings: AlarmFiringRow[] = [];
 
   exec(statement: string, ...bindings: unknown[]) {
     const sql = statement.replaceAll(/\s+/g, " ").trim();
@@ -588,6 +709,28 @@ class FakeSql {
         checksum: String(checksum),
       });
       return new FakeCursor([]);
+    }
+    if (sql.startsWith("INSERT OR IGNORE INTO alarm_firings")) {
+      const [run_id, generation, scheduled_at_ms, fired_at_ms, message_id] = bindings;
+      if (
+        !this.alarmFirings.some((row) =>
+          row.run_id === run_id && row.generation === Number(generation)
+        )
+      ) {
+        this.alarmFirings.push({
+          run_id: String(run_id),
+          generation: Number(generation),
+          scheduled_at_ms: Number(scheduled_at_ms),
+          fired_at_ms: Number(fired_at_ms),
+          message_id: String(message_id),
+        });
+      }
+      return new FakeCursor([]);
+    }
+    if (sql.includes("FROM alarm_firings")) {
+      return new FakeCursor(
+        this.alarmFirings.filter((row) => row.run_id === bindings[0]),
+      );
     }
     if (sql.includes("WHERE message_id = ?")) {
       return new FakeCursor(this.rows.filter((row) => row.message_id === bindings[0]));

@@ -2,7 +2,7 @@ const MAX_BODY_BYTES = 16 * 1024;
 const MAX_HISTORY_LIMIT = 1000;
 const INITIAL_CHECKSUM = "cbf29ce484222325";
 export const RETAINED_HEAP_BYTES = 100 * 1024;
-export const DEPLOYMENT_MARKER = "release-lab-v2";
+export const DEPLOYMENT_MARKER = "release-lab-v3";
 const textEncoder = new TextEncoder();
 
 export class ChatRoom {
@@ -22,6 +22,9 @@ export class ChatRoom {
       }
       if (url.pathname.endsWith("/verify")) {
         return Response.json(this.verify());
+      }
+      if (url.pathname.endsWith("/alarms")) {
+        return await this.alarmStatus(url);
       }
       if (url.pathname.endsWith("/alarm")) {
         return await this.scheduleAlarm(request);
@@ -94,6 +97,10 @@ export class ChatRoom {
   async alarm() {
     const pending = await this.state.storage.get("scheduled_message");
     if (pending === undefined) return;
+    if (pending.kind === "recurring") {
+      await this.fireRecurringAlarm(pending);
+      return;
+    }
     const result = this.append(pending.message_id, "system", pending.body);
     await this.state.storage.delete("scheduled_message");
     if (result.inserted) {
@@ -159,6 +166,9 @@ export class ChatRoom {
       const input = await request.json().catch(() => {
         throw new ClientError("request body must be valid JSON", 400);
       });
+      if (input.run_id !== undefined) {
+        return await this.scheduleRecurringAlarm(input);
+      }
       const messageId = requiredIdentifier(input.message_id, "message_id");
       const body = requiredBody(input.body);
       const now = Date.now();
@@ -182,6 +192,103 @@ export class ChatRoom {
       const body = clientErrorBody(error);
       return Response.json(body, { status: body.status });
     }
+  }
+
+  async scheduleRecurringAlarm(input) {
+    const runId = requiredIdentifier(input.run_id, "run_id");
+    const generations = boundedInteger(input.generations, 1, 10_000, 1);
+    const intervalMs = boundedInteger(input.interval_ms, 1_000, 86_400_000, 100);
+    const now = Date.now();
+    const scheduledAt = boundedInteger(
+      input.scheduled_at_ms,
+      now,
+      Number.MAX_SAFE_INTEGER,
+      now,
+    );
+    await this.state.storage.put("scheduled_message", {
+      kind: "recurring",
+      run_id: runId,
+      generation: 1,
+      generations,
+      interval_ms: intervalMs,
+      scheduled_at_ms: scheduledAt,
+    });
+    await this.state.storage.setAlarm(scheduledAt);
+    return Response.json({
+      scheduled: true,
+      run_id: runId,
+      generations,
+      interval_ms: intervalMs,
+      scheduled_at_ms: scheduledAt,
+    }, { status: 202 });
+  }
+
+  async fireRecurringAlarm(pending) {
+    const firedAt = Date.now();
+    const messageId = `${pending.run_id}:alarm:${pending.generation}`;
+    const body = `${pending.run_id}:${pending.generation}:${pending.scheduled_at_ms}`;
+    const result = this.append(messageId, "system", body);
+    this.sql.exec(
+      `INSERT OR IGNORE INTO alarm_firings
+         (run_id, generation, scheduled_at_ms, fired_at_ms, message_id)
+       VALUES (?, ?, ?, ?, ?)`,
+      pending.run_id,
+      pending.generation,
+      pending.scheduled_at_ms,
+      firedAt,
+      messageId,
+    );
+
+    if (pending.generation < pending.generations) {
+      const next = {
+        ...pending,
+        generation: pending.generation + 1,
+        scheduled_at_ms: pending.scheduled_at_ms + pending.interval_ms,
+      };
+      await this.state.storage.put("scheduled_message", next);
+      await this.state.storage.setAlarm(next.scheduled_at_ms);
+    } else {
+      await this.state.storage.delete("scheduled_message");
+    }
+
+    if (result.inserted) {
+      const payload = JSON.stringify({
+        type: "message",
+        ...result.message,
+        replay: false,
+        alarm: true,
+        alarm_run_id: pending.run_id,
+        alarm_generation: pending.generation,
+        alarm_scheduled_at_ms: pending.scheduled_at_ms,
+        alarm_fired_at_ms: firedAt,
+      });
+      for (const peer of this.state.getWebSockets()) {
+        peer.send(payload);
+      }
+    }
+  }
+
+  async alarmStatus(url) {
+    const runId = requiredIdentifier(url.searchParams.get("run_id"), "run_id");
+    const firings = this.sql.exec(
+      `SELECT run_id, generation, scheduled_at_ms, fired_at_ms, message_id
+         FROM alarm_firings
+        WHERE run_id = ?
+        ORDER BY generation`,
+      runId,
+    ).toArray().map((row) => ({
+      run_id: String(row.run_id),
+      generation: Number(row.generation),
+      scheduled_at_ms: Number(row.scheduled_at_ms),
+      fired_at_ms: Number(row.fired_at_ms),
+      message_id: String(row.message_id),
+    }));
+    const pending = await this.state.storage.get("scheduled_message");
+    return Response.json({
+      run_id: runId,
+      firings,
+      pending: pending?.kind === "recurring" && pending.run_id === runId ? pending : null,
+    });
   }
 
   append(messageId, clientId, body) {
@@ -261,6 +368,16 @@ export class ChatRoom {
          checksum TEXT NOT NULL
        )`,
     );
+    this.sql.exec(
+      `CREATE TABLE IF NOT EXISTS alarm_firings (
+         run_id TEXT NOT NULL,
+         generation INTEGER NOT NULL,
+         scheduled_at_ms INTEGER NOT NULL,
+         fired_at_ms INTEGER NOT NULL,
+         message_id TEXT NOT NULL,
+         PRIMARY KEY (run_id, generation)
+       )`,
+    );
   }
 }
 
@@ -271,7 +388,9 @@ export default {
       if (url.pathname === "/__version") {
         return Response.json({ deployment: DEPLOYMENT_MARKER });
       }
-      const match = /^\/rooms\/([^/]+)(?:\/(messages|verify|alarm))?$/.exec(url.pathname);
+      const match = /^\/rooms\/([^/]+)(?:\/(messages|verify|alarm|alarms))?$/.exec(
+        url.pathname,
+      );
       if (match === null) {
         if (url.pathname === "/") return new Response(chatPage(), htmlHeaders());
         return Response.json({ error: "not_found" }, { status: 404 });

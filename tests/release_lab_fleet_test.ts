@@ -1024,6 +1024,7 @@ Deno.test("release lab stages runtime candidates without stopping live services"
         "LAB_VM_MEMORY=8GB",
         "LAB_VM_DISK=160GB",
         "LAB_VM_IMAGE=default",
+        "LAB_ALARM_RESIDENT_MS=0",
         "",
       ].join("\n"),
     );
@@ -1129,6 +1130,7 @@ Deno.test("release lab stages runtime candidates without stopping live services"
     );
     assert.match(await Deno.readTextFile(spareUnit), /celld-release-lab:/);
     assert.match(await Deno.readTextFile(loadedEnv), /AWS_ACCESS_KEY_ID=test-access/);
+    assert.match(await Deno.readTextFile(loadedEnv), /CELLD_ALARM_RESIDENT_MS=0/);
     assert.doesNotMatch(await Deno.readTextFile(spareEnv), /AWS_ACCESS_KEY_ID/);
 
     const source = await Deno.readTextFile(fleet);

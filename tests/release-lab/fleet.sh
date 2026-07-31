@@ -83,6 +83,7 @@ need_config() {
   : "${LAB_PORT:=8080}"
   : "${LAB_HEAP_KB:=100}"
   : "${LAB_IDLE_EVICT_S:=86400}"
+  : "${LAB_ALARM_RESIDENT_MS:=3600000}"
   : "${LAB_TTL_MS:=10000}"
   : "${LAB_WORKERS:=16}"
   : "${LAB_LITESTREAM_GOMEMLIMIT:=runtime-default}"
@@ -2128,6 +2129,7 @@ configure() {
         "CELLS_TTL_MS=$LAB_TTL_MS" \
         "CELLD_IDLE_EVICT_S=$LAB_IDLE_EVICT_S" \
         "CELLS_IDLE_EVICT_S=$LAB_IDLE_EVICT_S" \
+        "CELLD_ALARM_RESIDENT_MS=$LAB_ALARM_RESIDENT_MS" \
         "CELLD_WORKERS=$LAB_WORKERS" \
         "CELLS_WORKERS=$LAB_WORKERS" \
         "RUST_LOG=info" \
