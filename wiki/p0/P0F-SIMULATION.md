@@ -6,7 +6,7 @@
 > fault, and anti-vacuity tooth, and holds the migrated lazy-lease-shadow
 > oracle (`tests/dst/src/lazy_shadow.rs`). The coverage proof lives in
 > [`../designs/p0f-coverage.md`](../designs/p0f-coverage.md); the reification
-> in [`../designs/true-dst.md`](../designs/true-dst.md). This page is kept as
+> in [`../designs/dst.md`](../designs/dst.md). This page is kept as
 > the historical record of *why* the core is sans-IO; its `p0f/src/*` links no
 > longer resolve.
 

@@ -10,7 +10,7 @@
 //!
 //! Authority is modeled at the NODE level, as production ships it: one lease
 //! per node, and a lapse fences every cell the node owns at once. This is the
-//! topology a per-cell CAS model idealizes away (wiki/designs/true-dst.md).
+//! topology a per-cell CAS model idealizes away.
 
 /// The monotonic, already-sampled inputs to one renewal tick. The clock reads
 /// (`Instant::elapsed`) happen at the edge; the core sees only deltas, so it is

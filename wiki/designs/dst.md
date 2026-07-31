@@ -1,24 +1,81 @@
-# True DST: run the real coordination and durability under simulation
+# DST: the real coordination core under simulation
 
-> **Update 2026-07-31 — coordination reification LANDED.** The sans-IO core
-> below shipped as the `celld-coord` crate (`celld/core/`), and `tests/dst`
-> drives it for real under the full fault model. `tests/p0/p0f` is deleted; its
-> coverage (invariants, teeth, and the migrated lazy-lease-shadow oracle) now
-> lives in `tests/dst` — see [[p0f-coverage]]. The durability-path punt (WAL
-> capture in-process) still stands. The gap analysis below is the record of the
-> starting point.
->
-> **Status: RESEARCH / direction-setting, 2026-07-31.** Extends
-> [[deterministic-sim-testing]] with a concrete plan grounded in how the shipped
-> code is actually structured. **Scope for this pass: get a proper sans-IO
-> *coordination* core under deterministic simulation.** Two deliberate punts:
-> (1) the **durability path stays Litestream-as-subprocess in production and
-> *modeled* in the sim** (as p0f already does) — moving WAL capture in-process
-> for full storage-DST is a later upgrade, sketched at the end, not built here;
-> (2) a separate bottom-up effort (stateright model-check + in-process capture)
-> exists and can be folded in later — out of scope now. Not built yet.
+> **Status: LANDED, 2026-07-31.** The plan below is built. The sans-IO
+> coordination core ships as `celld-coord` (`celld/core/`); `tests/dst` drives
+> it for real under the full fault model; `tests/p0/p0f` is deleted and its
+> coverage — every invariant, fault, tooth, and the lazy-lease-shadow oracle —
+> lives in `tests/dst` ([[p0f-coverage]]). The durability-path punt (in-process
+> WAL capture) still stands. The two sections here are the current state; the
+> design record that got us here follows.
 
-## The gap today (why what we have is not true DST)
+## Coverage & confidence (what DST does and does not buy)
+
+**High confidence, deliberately narrow.** `tests/dst` drives the coordination
+*brain* — the ownership decision (`cell::acquire`, `lease::decide`), the cell
+lifecycle (`lifecycle::on_event`: phases, run-first alarm, hibernation, wake
+tiers), the lazy-lease-shadow oracle, and the wake/pressure transitions — under
+a multi-node fault model (skew incl. backward steps, partition, replication lag,
+brownout, crash-restart, wake-entry drop) with anti-vacuity teeth that prove the
+checks bite. In *lines of celld* that is a few thousand out of a much larger
+binary; in *distributed-systems risk* it is the crown jewels — the exact class
+of bug that killed v1 (Class 5/6: the async lock that deadlocked, concurrency
+bugs found only by watching CI flake).
+
+The bounds on that confidence, honestly:
+
+- **The executor glue is not in the sim.** Sans-IO tests the *decision*; the
+  adapter that *performs* the Effects — the tokio tasks in `ownership.rs` /
+  `wake.rs`, the real `aws_sdk_s3` calls, the actual `process::exit(3)` on a
+  Fence, the Litestream wiring — is not driven by dst. dst proves the brain is
+  correct, not that the hands do what the brain says. **This is the largest gap.**
+- **The store model's fidelity.** The sim's `ObjectStore` is a hand-written
+  model of S3 CAS semantics. A consistency edge or error mode real S3/R2 has and
+  the model lacks is invisible. Confidence is capped by how well we understand S3.
+- **Durability is modeled, not driven.** Litestream is an oracle; real
+  replication/capture is not simulated. This is the deferred in-process-WAL punt.
+- **V8 is outside the boundary by design** — cells are scripted event sources.
+  All JS execution / SQLite-per-cell / streams / web-platform behavior is the
+  conformance corpus's job, a separate moat, not dst.
+- **The invariants are the ones we chose.** The teeth prove our checks *bite*;
+  they do not prove our checks are *complete*. A safety property nobody thought
+  to assert is invisible — the inherent limit of an invariant-based approach.
+
+The mental model: **DST confidence is proportional to how much of the real code
+path runs inside the sim.** The hardest kernel is in; the expansion program is
+about widening the seam so more shipping code runs under the same lens.
+
+## Expansion roadmap (ranked by leverage)
+
+1. **Close the sans-IO seam.** Push more of `celld/src` to be a thin executor
+   over `celld-coord`, and add a conformance check that the adapter faithfully
+   performs each `Effect` (Fence ⇒ exit, CasWrite ⇒ the right S3 call, …).
+   Highest leverage: it makes dst's confidence *transfer* to production by
+   shrinking the untested trust boundary. Step 3 of the design record (the
+   maintenance sweep) and the executor-model decision both live here.
+2. **In-process WAL capture → real storage-DST.** Move capture in-process
+   (Turso/libSQL virtual-WAL style) behind the same `Replicator` trait, keeping
+   Litestream's format/replication/restore. Turns the RPO gap from *modeled* to
+   *driven* and makes torn-frame / lost-window-on-crash DST-testable against real
+   code. Most invasive; a separate bottom-up effort already prototypes it.
+3. **A state-space coverage metric.** Today it is seed sweeps — we do not
+   *measure* which schedules we hit. Without that, "N seeds" is a number, not a
+   coverage claim. Add branch/liveness coverage over the FSM so the sweep's
+   blind spots are visible.
+4. **Differential-test the `ObjectStore` model** against real S3/R2/minio, so
+   the store-fidelity bound above is held by evidence rather than assumption.
+5. **stateright model-check the core FSM** (exhaustive, bounded) alongside the
+   deep sim — the two-exercisers plan in the record below. Catches design bugs
+   the random simulator's incompleteness can miss.
+
+---
+
+## Design record (how we got here)
+
+The sections below are the original plan (2026-07-31), now built. Kept for the
+rationale — why sans-IO, why the node-lease topology, why durability stays a
+trait — and as the map of what remains (the durability punt, stateright).
+
+## The gap then (why what we had was not true DST)
 
 We have a *proper deterministic simulation* — but of a **model**, not the
 production code. Two disconnected facts:
@@ -363,15 +420,20 @@ decisions); reification extends them to the whole lifecycle.
 
 ### Migration order (incremental, production-wired each step)
 
-0. Extract `celld/core/` crate (mechanical move of `sansio/`).
-1. Reify the **cell lifecycle** (Probing→Claiming→Owned→Fenced) as `on_event`;
-   wire `ensure_cell`'s acquire path onto it. (Builds directly on `cell::acquire`.)
-2. Reify **alarm** arm/fire/consume + **wake** tiers + **fail-closed hibernate**
-   into the same core (this is where the sim's alarm/RPO models become real code).
-3. Reify the **maintenance sweep** (the worst entanglement) — owed-retry, replica
-   verify, idle/pressure eviction — as sweep Effects.
-4. Repoint p0f's driver; delete `p0f/core.rs`.
-5. `Replicator` + `CellRuntime` traits for the residual I/O the core still names.
+0. ✅ Extract `celld/core/` crate (mechanical move of `sansio/`).
+1. ✅ Reify the **cell lifecycle** (Probing→Claiming→Owned→Fenced) as `on_event`;
+   wire `ensure_cell`'s acquire path onto it.
+2. ✅ Reify **alarm** arm/fire/consume + **wake** tiers + **fail-closed hibernate**
+   into the same core — the sim's alarm/RPO models are now real code (`mnexec`).
+3. ⬜ Reify the **maintenance sweep** (the worst entanglement) — owed-retry,
+   replica verify, idle/pressure eviction — as sweep Effects. *(Roadmap #1: this
+   is the largest remaining slice of the executor still outside the core.)*
+4. ✅ Delete p0f's model; its driver's lineage (faults, teeth, corpus) lives in
+   `tests/dst` (`mnexec`, `lazy_shadow`) over the real core.
+5. ⬜ `Replicator` + `CellRuntime` traits for the residual I/O the core still
+   names — pinned in `celld-coord::lib`, wired when the sweep and durability
+   slices land (roadmap #2).
 
-Each step keeps production green and is drivable by the deterministic harness the
-moment it lands — the same discipline the leaf extractions already proved.
+Steps 0–2 and 4 landed; each kept production green and became drivable by the
+deterministic harness the moment it landed. What remains (3, 5) is the executor
+seam and durability — the top of the expansion roadmap.

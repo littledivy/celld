@@ -44,7 +44,7 @@
 // superseded owner can re-run one (see mnexec). Serve-exclusion is not the safety boundary;
 // epoch-fenced durability is. (The remaining gap — a dual-serving owner's
 // acknowledged writes at the superseded epoch being discarded — is exactly what
-// the deferred in-process WAL capture addresses; wiki/designs/true-dst.md.)
+// the deferred in-process WAL capture addresses; wiki/designs/dst.md.)
 
 #![allow(dead_code)] // a test-only crate: the harness is exercised via #[test]
 

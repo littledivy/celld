@@ -7,7 +7,7 @@
 //! `Clock`, `Rand`, `ObjectStore`, `Replicator`, `CellRuntime`. Production
 //! supplies tokio + real S3 + a Litestream subprocess; the private simulator
 //! supplies seeded, fault-injecting models. The SAME core runs against both —
-//! that is the whole point (wiki/designs/true-dst.md).
+//! that is the whole point.
 //!
 //! Grown one subsystem at a time. Landed: the pure `wake`/`pressure` transitions,
 //! the node-lease `lease` decision, and the per-cell `cell` acquisition. The
