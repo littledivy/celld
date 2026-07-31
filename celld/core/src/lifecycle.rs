@@ -73,6 +73,11 @@ pub enum Event {
     ArmAlarm { gen: Gen, due_wall_ms: Ms },
     /// The handler finished (the executor sampled its outcome).
     AlarmOutcome { gen: Gen, ok: bool },
+    /// The eviction sweep decided to hibernate this cell.
+    BeginHibernate,
+    /// The fail-closed hibernate hook's wake-entry PUT result.
+    WakeEntryOk,
+    WakeEntryFailed,
     /// The node lease lapsed: drop this cell.
     NodeFenced,
 }
@@ -95,14 +100,22 @@ pub enum Effect {
     RunAlarm { gen: Gen, attempt: u32, epoch: Epoch },
     /// Durable delete of a completed/abandoned alarm.
     ConsumeAlarm { gen: Gen },
+    /// The fail-closed hibernate hook: publish a durable wake entry so a
+    /// hibernated alarm-bearing cell can be revived. Eviction waits on its OK.
+    PutWakeEntry { gen: Gen, due_wall_ms: Ms },
+    /// Activation consumed the hints — delete this cell's wake entries.
+    DeleteWakeEntries,
 }
 
 pub struct Cell {
     pub node: String,
     pub phase: Phase,
     pub serving: bool,
+    /// Isolate live + truth loaded. `Owned && !resident` == hibernated-owned.
     pub resident: bool,
     pub alarm: Option<AlarmLocal>,
+    /// A fail-closed wake-entry PUT is in flight (mid-hibernation).
+    pub hibernating: bool,
     inflight: bool,
     wake_pending: bool,
     restore_inflight: bool,
@@ -120,6 +133,7 @@ impl Cell {
             serving: false,
             resident: false,
             alarm: None,
+            hibernating: false,
             inflight: false,
             wake_pending: false,
             restore_inflight: false,
@@ -215,6 +229,34 @@ impl Cell {
                 self.restore_inflight = false;
                 self.resident = true;
                 self.alarm = alarm; // durable truth wins over any heap value
+                out.push(Effect::DeleteWakeEntries);
+            }
+            // ---- fail-closed hibernation ----
+            (Phase::Owned { .. }, Event::BeginHibernate)
+                if self.resident && !self.hibernating && self.running.is_none() =>
+            {
+                match self.alarm {
+                    // FAIL CLOSED: no eviction until the wake entry is durable.
+                    Some(a) => {
+                        self.hibernating = true;
+                        out.push(Effect::PutWakeEntry { gen: a.gen, due_wall_ms: a.due_wall_ms });
+                    }
+                    // No alarm to wake for: hibernate immediately.
+                    None => self.resident = false,
+                }
+            }
+            (Phase::Owned { .. }, Event::WakeEntryOk) if self.hibernating => {
+                self.hibernating = false;
+                // Re-check activity after the round trip; the alarm may have
+                // begun firing inside the window. The heap keeps `alarm` (tier-2).
+                if self.running.is_none() {
+                    self.resident = false;
+                }
+            }
+            (Phase::Owned { .. }, Event::WakeEntryFailed) if self.hibernating => {
+                // The entry PUT failed: stay resident (the pin is the fallback).
+                // A `no_fail_closed` executor would evict anyway and lose the wake.
+                self.hibernating = false;
             }
             (Phase::Owned { .. }, Event::RestoreFailed) => {
                 self.restore_inflight = false;
@@ -240,6 +282,17 @@ impl Cell {
                         if wall_ms >= a.due_wall_ms {
                             self.running = Some(a.gen);
                             out.push(Effect::RunAlarm { gen: a.gen, attempt: a.attempt, epoch });
+                        }
+                    }
+                }
+                // tier-2: hibernated-owned with a due alarm re-activates. Sticky
+                // (same epoch): the node kept its lease and fenced epoch, so this
+                // is a local restore, not a re-acquisition.
+                if !self.resident && !self.hibernating && !self.restore_inflight {
+                    if let Some(a) = self.alarm {
+                        if wall_ms >= a.due_wall_ms {
+                            self.restore_inflight = true;
+                            out.push(Effect::RestoreTruth { epoch });
                         }
                     }
                 }
@@ -285,6 +338,7 @@ impl Cell {
         self.phase = Phase::Fenced;
         self.serving = false;
         self.resident = false;
+        self.hibernating = false;
         self.restore_inflight = false;
         self.inflight = false;
         self.alarm = None;
@@ -330,8 +384,63 @@ mod tests {
             vec![Effect::StartServing { epoch: 1 }, Effect::RestoreTruth { epoch: 1 }]
         );
         assert!(!c.ready());
-        assert!(c.on_event(0, 0, Event::RestoreOk { alarm: None }).is_empty());
+        assert_eq!(
+            c.on_event(0, 0, Event::RestoreOk { alarm: None }),
+            vec![Effect::DeleteWakeEntries]
+        );
         assert!(c.ready());
+    }
+
+    // Hibernating an alarm-bearing cell is FAIL-CLOSED: it publishes a wake entry
+    // and only drops residency once the PUT is durable.
+    #[test]
+    fn hibernation_is_fail_closed() {
+        let mut c = resident_cell();
+        c.on_event(0, 0, Event::ArmAlarm { gen: 5, due_wall_ms: 9_000 });
+        // begin hibernate: publish the entry, stay resident until it lands
+        assert_eq!(
+            c.on_event(0, 0, Event::BeginHibernate),
+            vec![Effect::PutWakeEntry { gen: 5, due_wall_ms: 9_000 }]
+        );
+        assert!(c.resident && c.hibernating);
+        // entry failed: fail closed — stay resident.
+        assert!(c.on_event(0, 0, Event::WakeEntryFailed).is_empty());
+        assert!(c.resident && !c.hibernating);
+        // retry, entry OK: now evict.
+        c.on_event(0, 0, Event::BeginHibernate);
+        assert!(c.on_event(0, 0, Event::WakeEntryOk).is_empty());
+        assert!(!c.resident && !c.hibernating, "hibernated");
+        assert!(c.alarm.is_some(), "the heap keeps the alarm for tier-2");
+    }
+
+    // A cell with no alarm hibernates immediately (nothing to wake for).
+    #[test]
+    fn hibernation_without_an_alarm_is_immediate() {
+        let mut c = resident_cell();
+        assert!(c.on_event(0, 0, Event::BeginHibernate).is_empty());
+        assert!(!c.resident);
+    }
+
+    // Tier-2: a hibernated-owned cell re-activates when its alarm comes due, then
+    // fires (sticky — same epoch, a local restore).
+    #[test]
+    fn tier2_self_wake_reactivates_and_fires() {
+        let mut c = resident_cell();
+        c.on_event(0, 0, Event::ArmAlarm { gen: 8, due_wall_ms: 1_000 });
+        c.on_event(0, 0, Event::BeginHibernate);
+        c.on_event(0, 0, Event::WakeEntryOk);
+        assert!(!c.resident, "hibernated");
+        // not due: stays hibernated
+        assert!(c.on_event(0, 500, Event::Tick).is_empty());
+        // due: tier-2 restore
+        assert_eq!(c.on_event(0, 1_000, Event::Tick), vec![Effect::RestoreTruth { epoch: 1 }]);
+        assert_eq!(
+            c.on_event(0, 1_000, Event::RestoreOk { alarm: c.alarm }),
+            vec![Effect::DeleteWakeEntries]
+        );
+        assert!(c.resident);
+        // now resident and due: fires
+        assert_eq!(c.on_event(0, 1_000, Event::Tick), vec![Effect::RunAlarm { gen: 8, attempt: 0, epoch: 1 }]);
     }
 
     #[test]

@@ -711,7 +711,7 @@ mod executor {
                 }
                 Effect::IndexCellMarker { .. }
                 | Effect::StartServing { .. }
-                | Effect::StopServing => None,
+                | Effect::StopServing | Effect::PutWakeEntry { .. } | Effect::DeleteWakeEntries => None,
             }
         }
     }
@@ -972,7 +972,7 @@ mod mnexec {
                 w.runs.push((gen, t, epoch));
                 None
             }
-            Effect::IndexCellMarker { .. } | Effect::StartServing { .. } | Effect::StopServing => None,
+            Effect::IndexCellMarker { .. } | Effect::StartServing { .. } | Effect::StopServing | Effect::PutWakeEntry { .. } | Effect::DeleteWakeEntries => None,
         }
     }
 

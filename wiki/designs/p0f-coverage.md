@@ -30,8 +30,9 @@ it while driving `celld-coord`, not a model?
 |---|---|---|---|
 | Ownership (Idle→Probing→Claiming→Owned→Fenced) | ✓ `lifecycle::on_event` | ~ `tests/dst::executor` drives on_event end-to-end (single-owner); the multi-node fault sim still drives `cell::acquire` | fold the executor into the multi-node sim |
 | Alarm (RUN-FIRST fire, attempt/backoff, retry ceiling, consume) | ✓ `lifecycle::on_event` | ✓ `mnexec` drives it multi-node under skew/partition/repl-lag (I5, no-resurrection, at-least-once) | I6 liveness still needs the wake/death-sweep slice |
-| Wake tiers 1/2/3 | ✗ (`WakeCore` exists for entries; tiers not modeled) | ✗ | step 2 |
-| Fail-closed hibernation | ✗ | ✗ | step 2; drives real `WakeCore::covered` |
+| Wake tier-1 (resident scheduler) + tier-2 (hibernated self-wake) | ✓ `lifecycle::on_event` | ✗ | tier-2 reified (due alarm re-activates sticky); drive it + I6 next |
+| Wake tier-3 (orphan / death-sweep) | ✗ | ✗ | executor concern — WakeHint→Activate on a scanned due entry; the orphan-recovery seed 54 needs |
+| Fail-closed hibernation | ✓ `lifecycle::on_event` | ✗ | BeginHibernate→PutWakeEntry, WakeEntryOk/Failed (fail-closed); drive it + I7 + `no_fail_closed` tooth next |
 
 ## Fault model
 
