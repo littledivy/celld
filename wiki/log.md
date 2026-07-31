@@ -6805,3 +6805,23 @@
   concurrency regression races registration against emission 1,000 times and
   requires both the pre-upgrade frame and concurrent first sequence to arrive
   with no stranded pending output. Repeat the exact workload before scaling.
+- 2026-07-30 (Atomic WebSocket registration made the frozen 6,000-cell run
+  green) Exact candidate `c5af775d` repeated the same six-node workload from
+  fresh local state. All 6,000 durable ledgers and 169,255 messages verified;
+  12,000 clients made 14,188 connection opens with zero sequence gaps, socket
+  errors, process failures, or workload errors. This is the red/green
+  confirmation for the registration race. Bound snapshot:
+  `20260731T003835Z-six-node-6000-ws-atomic-green`.
+
+  Connection p50/p95/p99/max was 566/993/1,613/2,129 ms and event-lateness
+  p99/max was 4/36 ms. The old pathological capacity tail stayed gone:
+  75 capacity-peer decisions had a 418 ms maximum despite 66 expired node
+  sessions in the bucket. Node-side timing attributes the remaining broad
+  connection tail to the synchronized reconnect cohort, not isolate startup:
+  Worker queue wait was 45 us at p50 but 892 ms at p99 and 1.448 s maximum;
+  total Worker fetch was 1.354 s at p99. Cell isolate startup was 106 ms at
+  p99. The externally observed metric includes local driver-worker queueing,
+  cross-country transport from California to EWR, and the complete upgrade
+  path, so the next harness refinement should split those phases. This is not
+  a reason to hold the paid staircase: preserve the frozen burst as a
+  regression boundary and advance to eight nodes.
