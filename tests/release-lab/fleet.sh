@@ -2322,7 +2322,7 @@ collect() {
   local stamp out node candidate_commit artifact_inventory runtime_image candidate_mode
   local workload_manifest_sha256="" workload_results_sha256="" workload_trace_checksum=""
   local workload_started_at="" workload_result_trace_checksums=""
-  local workload_result_manifest_sha256=""
+  local workload_result_manifest_sha256="" workload_driver="" workload_driver_sha256=""
   if [[ -n "$workload_manifest" || -n "$workload_results" ]]; then
     if [[ -z "$workload_manifest" || -z "$workload_results" ]]; then
       echo "collect requires both TRACE and RESULTS" >&2
@@ -2360,6 +2360,12 @@ collect() {
           "$workload_result_manifest_sha256" != "$workload_manifest_sha256" ]]; then
       echo "aggregate result manifest hash does not match the collected manifest" >&2
       exit 2
+    fi
+    workload_driver="$(dirname "$workload_manifest")/driver.json"
+    if [[ -f "$workload_driver" ]]; then
+      workload_driver_sha256=$(shasum -a 256 "$workload_driver" | awk '{print $1}')
+    else
+      workload_driver=""
     fi
   fi
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
@@ -2410,6 +2416,9 @@ collect() {
   if [[ -n "$workload_manifest" ]]; then
     cp "$workload_manifest" "$out/workload-manifest.json"
     cp "$workload_results" "$out/workload-results.jsonl"
+    if [[ -n "$workload_driver" ]]; then
+      cp "$workload_driver" "$out/workload-driver.json"
+    fi
   fi
   for node in "${ALL_NODES[@]}"; do
     ssh "${SSH_OPTS[@]}" "$(target "$node")" \
@@ -2456,11 +2465,17 @@ if [[ "$litestream_pid" =~ ^[1-9][0-9]*$ ]]; then
     active_sqlite_files=$(sudo find "$active_watch" -type f -name db.sqlite 2>/dev/null | wc -l)
   fi
 fi
-local_sqlite_files=$(sudo find /var/lib/celld -type f -name db.sqlite 2>/dev/null | wc -l)
+local_sqlite_files=$(
+  sudo find /var/lib/celld -type f -name db.sqlite 2>/dev/null | wc -l || true
+)
 installed_celld=$(readlink -f /usr/local/bin/celld 2>/dev/null || true)
 installed_litestream=$(readlink -f /usr/local/bin/litestream 2>/dev/null || true)
-celld_sha256=$(sha256sum "$installed_celld" 2>/dev/null | awk '{print $1}')
-litestream_sha256=$(sha256sum "$installed_litestream" 2>/dev/null | awk '{print $1}')
+celld_sha256=$(
+  sha256sum "$installed_celld" 2>/dev/null | awk '{print $1}' || true
+)
+litestream_sha256=$(
+  sha256sum "$installed_litestream" 2>/dev/null | awk '{print $1}' || true
+)
 systemd_state=$(systemctl show celld \
   -p NRestarts -p ExecMainCode -p ExecMainStatus -p Result \
   -p ActiveEnterTimestamp -p InactiveEnterTimestamp 2>/dev/null || true)
@@ -2482,7 +2497,8 @@ jq -n \
   --arg container_processes "$container_processes" \
   --arg load "$(cut -d' ' -f1-3 /proc/loadavg)" \
   --arg memory "$(free -b | awk '/^Mem:/{print $2, $3, $7}')" \
-  --arg disk "$(df -B1 --output=size,used,avail /var/lib/celld | tail -1 | xargs)" \
+  --arg disk "$(df -B1 --output=size,used,avail /var/lib/celld 2>/dev/null \
+    | tail -1 | xargs || true)" \
   --arg tailscale_ip "$(tailscale ip -4 2>/dev/null || true)" \
   --arg tailscale_dns "$(tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // "" | rtrimstr(".")')" \
   --arg candidate_commit "$candidate_commit" \
@@ -2551,6 +2567,7 @@ REMOTE
     --arg snapshot_label "$label" \
     --arg workload_manifest_sha256 "$workload_manifest_sha256" \
     --arg workload_results_sha256 "$workload_results_sha256" \
+    --arg workload_driver_sha256 "$workload_driver_sha256" \
     --arg workload_trace_checksum "$workload_trace_checksum" \
     --arg workload_started_at "$workload_started_at" \
     --arg provider "$LAB_PROVIDER" \
@@ -2577,6 +2594,7 @@ REMOTE
         started_at:$workload_started_at,
         manifest_sha256:$workload_manifest_sha256,
         results_sha256:$workload_results_sha256,
+        driver_sha256:$workload_driver_sha256,
         trace_checksum:$workload_trace_checksum
       },
       phase_timings:{schema:1,summary:"phase-timings.json"},

@@ -484,13 +484,20 @@ Remove `--generate-only` with every other argument unchanged to execute that exa
 `swarm.ts` runs default their room prefix from the seed, so rerunning the same seed deliberately
 exercises idempotency against the same rooms. Pass an explicit `--run-prefix` for a fresh namespace.
 
-For a larger swarm, use `run-chat.ts`. It writes one immutable manifest, starts all local driver
-processes against a common future wall-clock instant, fails a late shard, assigns exactly one
-verifier, preserves each shard's stdout, stderr, and raw JSONL, and joins every record into one
+For a larger swarm, use `run-chat.ts`. It writes one immutable manifest, starts all driver processes
+against a common future wall-clock instant, fails a late shard, assigns exactly one verifier,
+preserves each shard's stdout, stderr, and raw JSONL, and joins every record into one
 collector-ready `results.jsonl`. A nonzero shard, checksum disagreement, driver error, or
 verification error makes the controller nonzero. A controller deadline terminates stuck shards and
 still emits their partial or missing-output records; the final command sets the explicit 15-minute
 bound.
+
+The controller checks the driver's ephemeral TCP port range before launch and reserves 10% for other
+traffic. A 20,000-client run therefore fails fast on the default macOS range of 16,384 ports instead
+of starting and producing thousands of misleading `connect EINVAL` errors. Linux's usual 28,232-port
+range has sufficient headroom. This is intentionally conservative even though TCP tuples can
+theoretically reuse local ports across different destinations: the real 10,000-room run exhausted
+the macOS range at exactly 16,384 simultaneous connections.
 
 The controller supplies a unique timestamped `--run-prefix` unless one is explicitly provided. The
 seed can therefore remain fixed to preserve the same stimulus distribution without accidentally
@@ -519,10 +526,23 @@ done < <(
 The final workload keeps the shape already proven by the smaller hill-climb runs: two clients per
 SQLite-backed room, 0.25 messages per room-second, churn, reconnects, duplicate IDs, idle cohorts,
 paused readers, and alarms. Eight driver processes split the 20,000 WebSockets while the controller
-records global connection and scheduling distributions:
+records global connection and scheduling distributions. For 10,000 rooms, execute it from the first
+spare VM rather than the operator workstation:
 
 ```sh
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
+./run-chat-remote.sh "chat-10000-$stamp" 10000 20260735
+```
+
+The wrapper uploads only the exact committed harness source, uses the first configured spare as a
+driver, runs Deno in a host-networked container with a one-million-file descriptor limit, and copies
+the entire result directory back. `driver.json` binds the harness commit, Deno image digest, driver
+identity, overlay address, ephemeral port range, file limit, and exit status. The driver receives no
+R2 credential and runs no `celld`.
+
+For smaller steps that fit the operator machine's port range, the equivalent direct command is:
+
+```sh
 deno run -A run-chat.ts \
   --shards 8 \
   --lead-seconds 15 \
@@ -530,7 +550,7 @@ deno run -A run-chat.ts \
   --verification-delay-seconds 60 \
   --timeout-seconds 900 \
   --messages-per-room-second 0.25 \
-  --output-dir ".state/results/chat-10000-$stamp" \
+  --output-dir ".state/results/chat-$stamp" \
   "${ingresses[@]}" \
   --rooms 10000 \
   --clients-per-room 2 \

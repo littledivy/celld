@@ -1,7 +1,38 @@
 import assert from "node:assert/strict";
 import { ChatRoom, rollingChecksum } from "./release-lab/chatroom/index.js";
 import { createLocalCredentials } from "./release-lab/r2-local-credentials.ts";
+import { assessDriverPortCapacity } from "./release-lab/run-chat.ts";
 import { generateManifest, parseOptions, readManifest } from "./release-lab/swarm.ts";
+
+Deno.test("release chat controller rejects a driver with too few ephemeral ports", () => {
+  assert.deepEqual(
+    assessDriverPortCapacity(
+      20_000,
+      49_152,
+      65_535,
+      "darwin-test",
+    ),
+    {
+      source: "darwin-test",
+      first: 49_152,
+      last: 65_535,
+      available: 16_384,
+      clients: 20_000,
+      reserve_fraction: 0.1,
+      required: 22_223,
+      ok: false,
+    },
+  );
+  assert.equal(
+    assessDriverPortCapacity(
+      20_000,
+      32_768,
+      60_999,
+      "linux-test",
+    ).ok,
+    true,
+  );
+});
 
 Deno.test("release chatroom commits, replays, deduplicates, and verifies its ledger", async () => {
   const state = new FakeState();

@@ -27,6 +27,17 @@ interface ShardSummary {
   errors: Record<string, number>;
 }
 
+export interface DriverPortCapacity {
+  source: string;
+  first: number;
+  last: number;
+  available: number;
+  clients: number;
+  reserve_fraction: number;
+  required: number;
+  ok: boolean;
+}
+
 if (import.meta.main) {
   const options = parseControllerOptions(Deno.args);
   await run(options);
@@ -46,6 +57,18 @@ async function run(options: ControllerOptions) {
     );
   }
   const swarmOptions = parseOptions(options.workloadArgs);
+  const driverPortCapacity = await detectDriverPortCapacity(
+    swarmOptions.rooms * swarmOptions.clientsPerRoom,
+  );
+  if (driverPortCapacity !== null && !driverPortCapacity.ok) {
+    throw new Error(
+      `driver ephemeral port capacity is too small: ${driverPortCapacity.available} ports ` +
+        `(${driverPortCapacity.first}-${driverPortCapacity.last}) for ` +
+        `${driverPortCapacity.clients} clients with ` +
+        `${driverPortCapacity.reserve_fraction * 100}% reserve; ` +
+        `need ${driverPortCapacity.required}. Use a dedicated driver or fewer clients.`,
+    );
+  }
   if (options.messagesPerRoomSecond !== null) {
     if (options.workloadArgs.includes("--message-rate")) {
       throw new Error(
@@ -256,6 +279,9 @@ async function run(options: ControllerOptions) {
     connection_latency_ms: distribution(connectionLatencies),
     event_lateness_ms: distribution(eventLateness),
     shard_start_lateness_ms: distribution(startLateness),
+    driver: {
+      ephemeral_port_capacity: driverPortCapacity,
+    },
     rooms_verified: summaries[0]?.rooms_verified ?? 0,
     durable_messages: summaries[0]?.durable_messages ?? 0,
     errors,
@@ -267,6 +293,79 @@ async function run(options: ControllerOptions) {
   });
   console.log(JSON.stringify(summary));
   if (!summary.ok) Deno.exitCode = 3;
+}
+
+export function assessDriverPortCapacity(
+  clients: number,
+  first: number,
+  last: number,
+  source: string,
+  reserveFraction = 0.10,
+): DriverPortCapacity {
+  if (!Number.isSafeInteger(clients) || clients <= 0) {
+    throw new Error("clients must be a positive integer");
+  }
+  if (
+    !Number.isSafeInteger(first) ||
+    !Number.isSafeInteger(last) ||
+    first < 1 ||
+    last < first ||
+    reserveFraction < 0 ||
+    reserveFraction >= 1
+  ) {
+    throw new Error("invalid ephemeral port range or reserve fraction");
+  }
+  const available = last - first + 1;
+  const required = Math.ceil(clients / (1 - reserveFraction));
+  return {
+    source,
+    first,
+    last,
+    available,
+    clients,
+    reserve_fraction: reserveFraction,
+    required,
+    ok: available >= required,
+  };
+}
+
+async function detectDriverPortCapacity(
+  clients: number,
+): Promise<DriverPortCapacity | null> {
+  if (Deno.build.os === "linux") {
+    const fields = (await Deno.readTextFile("/proc/sys/net/ipv4/ip_local_port_range"))
+      .trim()
+      .split(/\s+/)
+      .map(Number);
+    if (fields.length === 2) {
+      return assessDriverPortCapacity(
+        clients,
+        fields[0],
+        fields[1],
+        "/proc/sys/net/ipv4/ip_local_port_range",
+      );
+    }
+  }
+  if (Deno.build.os === "darwin") {
+    const readSysctl = async (name: string) => {
+      const output = await new Deno.Command("sysctl", {
+        args: ["-n", name],
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      if (!output.success) {
+        throw new Error(`could not read ${name}`);
+      }
+      return Number(new TextDecoder().decode(output.stdout).trim());
+    };
+    return assessDriverPortCapacity(
+      clients,
+      await readSysctl("net.inet.ip.portrange.first"),
+      await readSysctl("net.inet.ip.portrange.last"),
+      "sysctl net.inet.ip.portrange.first/last",
+    );
+  }
+  return null;
 }
 
 function parseControllerOptions(args: string[]): ControllerOptions {

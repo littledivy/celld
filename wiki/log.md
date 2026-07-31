@@ -6854,3 +6854,23 @@
   the summary; the fleet harness and repository check pass. The 8,000-cell
   correctness gate is strong enough to continue the staircase while keeping
   this extreme-tail hypothesis open.
+- 2026-07-30 (The first 10,000-cell attempt found the load driver's socket
+  ceiling) The exact `c5af775d` image advanced to ten loaded nodes and began a
+  10,000-room, 20,000-client run. The celld fleet remained balanced and
+  healthy, but the California macOS driver failed at roughly 98 seconds when
+  concurrent connections reached its complete 49,152–65,535 ephemeral port
+  range: 16,384 ports. Every connection failure was `connect EINVAL` across
+  all ingress nodes, while the successful connections retained 7 ms p99
+  event lateness and 1.368 s p99 connection latency. This is a driver
+  capacity failure, not evidence of a celld correctness or capacity limit.
+
+  The harness now reads the driver's OS port range before launch, requires
+  enough ports for all clients plus 10% reserve, and has a regression that
+  rejects this exact 20,000-on-16,384 shape while accepting Linux's typical
+  28,232-port range. The eleventh Vultr VM is a dedicated load driver: it
+  receives no R2 credential and runs no celld. A committed wrapper sends only
+  the exact harness source, runs pinned Deno in a host-networked container,
+  captures the image digest and driver kernel limits, and retrieves the full
+  output. Fleet collection was also made tolerant of a provisioned
+  driver-only spare; the failed run had exposed an assumption that every VM
+  owns `/var/lib/celld`.
