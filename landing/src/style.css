@@ -814,7 +814,11 @@ section {
   justify-content: center;
   margin-top: 14px;
 }
+.chalk-filter {
+  position: absolute;
+}
 .chalkboard {
+  position: relative;
   width: 100%;
   border: 16px solid #6b4a2e;
   border-radius: 10px;
@@ -829,6 +833,26 @@ section {
   text-align: center;
   font-family: "Chalkboard SE","Comic Sans MS","Comic Neue","Segoe Print",cursive;
   color: #eef3ea;
+}
+/* dusty chalkboard: faint eraser smudges and a fine grain over the slate */
+.chalkboard::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(58% 42% at 24% 30%,rgba(255,255,255,.06),transparent 70%),
+    radial-gradient(48% 44% at 80% 66%,rgba(255,255,255,.05),transparent 72%),
+    radial-gradient(40% 60% at 55% 90%,rgba(255,255,255,.035),transparent 70%),
+    repeating-linear-gradient(97deg,rgba(255,255,255,.02) 0 2px,transparent 2px
+    9px);
+  mix-blend-mode: screen;
+  opacity: .7;
+}
+/* the writing sits above the dust and picks up the roughen filter */
+.chalk-body {
+  position: relative;
+  filter: url(#chalk-rough);
 }
 /* the board hangs level; every glyph is scrawled at its own angle, baseline,
    and size (see Scrawl in App.tsx) so it reads hand-written, not patterned. */

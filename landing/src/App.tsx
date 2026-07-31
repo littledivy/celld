@@ -1024,6 +1024,25 @@ function Scrawl({ text, className }: { text: string; className: string }) {
 function Chalkboard() {
   return (
     <div className="chalkboard-wrap">
+      {/* roughens the chalk edges so the writing looks dusty, not printed */}
+      <svg width="0" height="0" aria-hidden="true" className="chalk-filter">
+        <filter id="chalk-rough" x="-3%" y="-3%" width="106%" height="106%">
+          <feTurbulence
+            type="fractalNoise"
+            baseFrequency="0.9"
+            numOctaves="2"
+            seed="7"
+            result="noise"
+          />
+          <feDisplacementMap
+            in="SourceGraphic"
+            in2="noise"
+            scale="1.6"
+            xChannelSelector="R"
+            yChannelSelector="G"
+          />
+        </filter>
+      </svg>
       <div className="chalkboard">
         <div className="chalk-body">
           <div className="chalk-eq">
