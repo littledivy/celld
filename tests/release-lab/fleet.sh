@@ -38,8 +38,8 @@ Commands:
   overlay                      print a login URL for each unauthenticated node
   overlay-status               verify all nodes and print their MagicDNS names
   upload [ARTIFACT_DIR]        install the preregistered gated pair and fixtures
-  upload-celld FILE COMMIT     fast-loop install one ungated celld build
-  upload-image FILE IMAGE SHA  load one ungated OCI image on every node
+  upload-celld FILE COMMIT     stage one ungated celld build without restart
+  upload-image FILE IMAGE SHA  stage one ungated OCI image without restart
   pull-image IMAGE REVISION SOURCE_COMMIT
                                pull one immutable gated GHCR image on every node
   configure                    install credentials and systemd units
@@ -1770,7 +1770,6 @@ upload_celld() {
   fi
   file=$(cd "$(dirname "$file")" && pwd)/$(basename "$file")
   expected=$(shasum -a 256 "$file" | cut -d' ' -f1)
-  stop_all
   for node in "${ALL_NODES[@]}"; do
     echo "uploading fast-loop celld to $node"
     remote_dir="/opt/cells-lab/dev/$commit"
@@ -1810,8 +1809,6 @@ upload_image() {
   fi
   file=$(cd "$(dirname "$file")" && pwd)/$(basename "$file")
   expected=$(shasum -a 256 "$file" | cut -d' ' -f1)
-  stop_all
-
   for node in "${ALL_NODES[@]}"; do
     (
       # Keep only the installed rollback point and the candidate about to be
@@ -1947,7 +1944,6 @@ pull_image() {
   version=$(git -C "$REPO" show "$source_commit:celld/Cargo.toml" |
     sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)
   : "${version:?could not resolve source package version}"
-  stop_all
   for node in "${ALL_NODES[@]}"; do
     (
       echo "pulling $image on $node"
@@ -2187,7 +2183,7 @@ WantedBy=multi-user.target
 UNIT
     install_egress_deny "$node"
     ssh "${SSH_OPTS[@]}" "$(target "$node")" \
-      "sudo systemctl daemon-reload; sudo systemctl disable celld >/dev/null 2>&1 || true; sudo systemctl stop celld >/dev/null 2>&1 || true"
+      "sudo systemctl daemon-reload; sudo systemctl disable celld >/dev/null 2>&1 || true"
     echo "configured $node$pressure"
   done
 }

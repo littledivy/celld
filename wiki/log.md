@@ -6950,3 +6950,20 @@
   clippy, and the containerized private routing matrix passed with the
   repository's fake Litestream. Build and install this corrected candidate,
   reproduce the n2 timing, then resume the node-by-node deployment.
+- 2026-07-30 (Candidate distribution itself caused an avoidable all-node
+  outage) `fast-candidate.sh` reused every expensive Docker build layer and
+  packed exact corrected commit `3956030` quickly, but its `upload-image`
+  subcommand called `stop_all` before parallel archive transfer. The required
+  follow-up `configure` also stopped every service after rewriting its unit.
+  This coupled artifact distribution to activation and erased the rolling
+  deployment boundary: n1 through n10 were down together for the roughly
+  three-minute transfer/configure interval. State remained intact and all ten
+  nodes restarted on the corrected image; n11 remained an inactive driver.
+
+  Runtime staging is now deliberately non-disruptive. Gated binary upload,
+  fast binary upload, local OCI upload, and GHCR pull may change symlinks or
+  stage immutable images, but do not affect an already-mapped process.
+  `configure` performs `daemon-reload` without stopping the active unit.
+  Explicit node-by-node restarts are the only activation step. A harness
+  regression runs `configure` against a fake live node and rejects any
+  reintroduction of `systemctl stop celld`.

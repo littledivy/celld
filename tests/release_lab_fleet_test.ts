@@ -987,3 +987,121 @@ Deno.test("release lab upload selects the preregistered gated candidate", async 
     await Deno.remove(state, { recursive: true });
   }
 });
+
+Deno.test("release lab stages runtime candidates without stopping live services", async () => {
+  const state = await Deno.makeTempDir({ prefix: "celld-runtime-staging-" });
+  const config = `${state}/config.env`;
+  const fleet = fileURLToPath(
+    new URL("./release-lab/fleet.sh", import.meta.url),
+  );
+  const commandLog = `${state}/ssh-commands.log`;
+  const unit = `${state}/celld.service`;
+
+  try {
+    await Deno.writeTextFile(
+      config,
+      [
+        "LAB_PREFIX=celld-runtime-staging",
+        "LAB_BUCKET=release-bucket",
+        "LAB_R2_ACCOUNT_ID=account",
+        "LAB_PROVIDER=vultr",
+        "LAB_NODE_COUNT=1",
+        "LAB_LOADED_NODE_COUNT=1",
+        "LAB_VM_CPU=4",
+        "LAB_VM_MEMORY=8GB",
+        "LAB_VM_DISK=160GB",
+        "LAB_VM_IMAGE=default",
+        "",
+      ].join("\n"),
+    );
+    await Deno.writeTextFile(
+      `${state}/r2-credentials.env`,
+      [
+        "AWS_ACCESS_KEY_ID=test-access",
+        "AWS_SECRET_ACCESS_KEY=test-secret",
+        "AWS_SESSION_TOKEN=test-session",
+        "AWS_REGION=auto",
+        "AWS_EC2_METADATA_DISABLED=true",
+        "S3_ENDPOINT=https://account.r2.cloudflarestorage.com",
+        "CELLD_BUCKET=release-bucket",
+        "",
+      ].join("\n"),
+    );
+    await Deno.writeTextFile(
+      `${state}/fleet-vms.json`,
+      JSON.stringify([{
+        provider: "vultr",
+        vm_name: "celld-runtime-staging-n1",
+        vm_id: "instance-1",
+        ipv4: "192.0.2.1",
+      }]),
+    );
+    await Deno.writeTextFile(
+      `${state}/overlay.json`,
+      JSON.stringify([{
+        node: "celld-runtime-staging-n1",
+        dns: "celld-runtime-staging-n1.example.test",
+        ip: "100.64.0.1",
+      }]),
+    );
+    await Deno.writeTextFile(
+      `${state}/runtime-image.env`,
+      [
+        `LAB_RUNTIME_IMAGE=celld-release-lab:${"a".repeat(40)}`,
+        `LAB_RUNTIME_CANDIDATE_COMMIT=${"a".repeat(40)}`,
+        "",
+      ].join("\n"),
+    );
+    await Deno.writeTextFile(
+      `${state}/ssh`,
+      [
+        "#!/bin/sh",
+        `printf '%s\\n' "$*" >>${JSON.stringify(commandLog)}`,
+        'case "$*" in',
+        "  *'id -u celld'*) printf '1000\\n'; exit 0 ;;",
+        "  *'id -g celld'*) printf '1000\\n'; exit 0 ;;",
+        `  *'tee /etc/systemd/system/celld.service'*) cat >${JSON.stringify(unit)}; exit 0 ;;`,
+        "esac",
+        "cat >/dev/null",
+        "",
+      ].join("\n"),
+    );
+    await Deno.chmod(`${state}/ssh`, 0o700);
+
+    const result = await new Deno.Command(fleet, {
+      args: ["configure"],
+      env: {
+        LAB_STATE_DIR: state,
+        LAB_CONFIG: config,
+        PATH: `${state}:${Deno.env.get("PATH")!}`,
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(result.code, 0, new TextDecoder().decode(result.stderr));
+    const commands = await Deno.readTextFile(commandLog);
+    assert.match(commands, /systemctl daemon-reload/);
+    assert.doesNotMatch(commands, /systemctl stop celld/);
+    assert.match(
+      await Deno.readTextFile(unit),
+      new RegExp(`celld-release-lab:${"a".repeat(40)}`),
+    );
+
+    const source = await Deno.readTextFile(fleet);
+    const functionBody = (name: string) => {
+      const start = source.indexOf(`\n${name}() {`);
+      assert.notEqual(start, -1, `missing ${name}`);
+      const next = source.slice(start + 1).search(/\n[a-z_]+\(\) \{/);
+      return source.slice(start, next === -1 ? undefined : start + 1 + next);
+    };
+    for (const name of ["upload_celld", "upload_image", "pull_image"]) {
+      assert.doesNotMatch(
+        functionBody(name),
+        /\bstop_all\b/,
+        `${name} must stage without stopping the fleet`,
+      );
+    }
+  } finally {
+    await Deno.remove(state, { recursive: true });
+  }
+});

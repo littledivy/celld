@@ -254,9 +254,12 @@ loads it on every configured node in parallel, and records the image identity un
 `.state/dev-artifacts/`. `--build-only` prepares that exact cached image before any fleet node
 exists; rerunning without it reuses the archive and performs only the upload/install stage.
 `configure` then runs the image under systemd with host networking and `/var/lib/celld` mounted from
-the VM. The build is explicitly ungated: after the focused reproduction passes, run the complete
-release workflow below and reinstall its celld/Litestream pair before collecting release evidence or
-publishing.
+the VM. Candidate upload and `configure` only stage the next image and unit; they never stop or
+restart an already-running service. This keeps image transfer outside the measured rollout and
+prevents the fast loop from accidentally imposing a fleet-wide outage. Restart nodes explicitly, one
+at a time, after the candidate is present everywhere. The build is explicitly ungated: after the
+focused reproduction passes, run the complete release workflow below and reinstall its
+celld/Litestream pair before collecting release evidence or publishing.
 
 Every process start generates its own node-session ID and uses a distinct directory below
 `/var/lib/celld/sessions`. Dead session directories stay mounted for same-host crash recovery, but
