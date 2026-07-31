@@ -6988,6 +6988,10 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
     JSON.stringify({ node: "expired-waker-gc", expires_ms: 0 }),
   );
   bucket.writeText(
+    "nodes/expired-waker-gc-2.json",
+    JSON.stringify({ node: "expired-waker-gc-2", expires_ms: 0 }),
+  );
+  bucket.writeText(
     "nodes/live-waker-gc.json",
     JSON.stringify({
       node: "live-waker-gc",
@@ -7034,6 +7038,11 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
       undefined,
       "a completed death sweep must retire its expired node-session record",
     );
+    assert.equal(
+      bucket.readText("nodes/expired-waker-gc-2.json"),
+      undefined,
+      "one death-sweep batch must retire every expired node-session record",
+    );
     assert.ok(
       bucket.readText("nodes/live-waker-gc.json") !== undefined,
       "the waker must not retire a live node lease",
@@ -7048,6 +7057,15 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
         request.pathname.includes("/nodes/expired-waker-gc.json")
       ),
       "node-session retirement must issue a conditional bucket delete",
+    );
+    assert.equal(
+      bucket.requests.filter((request) =>
+        request.method === "GET" &&
+        request.pathname === "/managed-test/" &&
+        new URLSearchParams(request.search).get("prefix") === "cells/"
+      ).length,
+      1,
+      "one dead-node batch must scan the cell corpus only once",
     );
   } finally {
     await stop([child], [bucket.server], [runtimeDirectory]);

@@ -4874,9 +4874,31 @@ async fn async_main() -> anyhow::Result<()> {
             // declares a healthy node dead cannot steal its cells, because
             // acquire_cell re-reads the owner's lease and refuses the
             // takeover. Being wrong costs one wasted activation attempt.
-            for node in ownership::dead_nodes(&wcx.c, &wcx.bucket, now_ms() as u64).await {
+            let dead_nodes = ownership::dead_nodes(&wcx.c, &wcx.bucket, now_ms() as u64).await;
+            let unswept: std::collections::HashSet<String> = dead_nodes
+                .iter()
+                .filter(|node| !swept.contains(*node))
+                .cloned()
+                .collect();
+            let mut owned_by_dead = if unswept.is_empty() {
+                Some(HashMap::new())
+            } else {
+                match ownership::cells_owned_by_nodes(&wcx.c, &wcx.bucket, &unswept).await {
+                    Ok(owned) => Some(owned),
+                    Err(error) => {
+                        warn!(%error, nodes = unswept.len(), "dead-node ownership scan failed");
+                        None
+                    }
+                }
+            };
+            for node in dead_nodes {
                 if !swept.contains(&node) {
-                    let cells = ownership::cells_owned_by(&wcx.c, &wcx.bucket, &node).await;
+                    let Some(cells) = owned_by_dead
+                        .as_mut()
+                        .and_then(|owned| owned.remove(&node))
+                    else {
+                        continue;
+                    };
                     if !cells.is_empty() {
                         info!(%node, cells = cells.len(), "sweeping cells of a dead node");
                     }

@@ -1156,36 +1156,47 @@ pub async fn retire_dead_node(
     }
 }
 
-/// Cells recorded as owned by `node`. One LIST of `cells/` plus a GET per
-/// own.json — paid per node death, not per alarm arm, which is the right
-/// basis: arms are frequent and deaths are rare.
-pub async fn cells_owned_by(c: &Client, bucket: &str, node: &str) -> Vec<String> {
-    let mut owned = Vec::new();
+const DEATH_SWEEP_OWNERSHIP_CONCURRENCY: usize = 16;
+
+/// Cells recorded as owned by any dead node in this sweep. Discovering a
+/// batch together is essential: process restarts can expose many expired
+/// sessions at once, and scanning the complete cell corpus once per session
+/// turns recovery into O(dead nodes x cells) bucket traffic.
+pub async fn cells_owned_by_nodes(
+    c: &Client,
+    bucket: &str,
+    nodes: &std::collections::HashSet<String>,
+) -> anyhow::Result<HashMap<String, Vec<String>>> {
+    let mut owned: HashMap<String, Vec<String>> =
+        nodes.iter().cloned().map(|node| (node, Vec::new())).collect();
     let mut token: Option<String> = None;
     loop {
         let mut req = c.list_objects_v2().bucket(bucket).prefix("cells/");
         if let Some(t) = &token {
             req = req.continuation_token(t);
         }
-        let page = match req.send().await {
-            Ok(page) => page,
-            Err(e) => {
-                warn!(error = %e, "owned-cell scan list failed");
-                break;
-            }
-        };
-        for object in page.contents() {
-            let Some(key) = object.key() else { continue };
-            let Some(cell) = key
-                .strip_prefix("cells/")
-                .and_then(|rest| rest.strip_suffix("/own.json"))
-            else {
-                continue;
-            };
-            match read::<Own>(c, bucket, key).await {
-                Ok(Some((own, _))) if own.node == node => owned.push(cell.to_string()),
-                Ok(_) => {}
-                Err(e) => warn!(%cell, error = %e, "owned-cell scan read failed"),
+        let page = req.send().await?;
+        let keys: Vec<(String, String)> = page
+            .contents()
+            .iter()
+            .filter_map(|object| {
+                let key = object.key()?;
+                let cell = key
+                    .strip_prefix("cells/")?
+                    .strip_suffix("/own.json")?;
+                Some((key.to_string(), cell.to_string()))
+            })
+            .collect();
+        let mut reads = stream::iter(keys.into_iter().map(|(key, cell)| async move {
+            Ok::<_, anyhow::Error>((cell, read::<Own>(c, bucket, &key).await?))
+        }))
+        .buffer_unordered(DEATH_SWEEP_OWNERSHIP_CONCURRENCY);
+        while let Some(result) = reads.next().await {
+            let (cell, record) = result?;
+            if let Some((owner, _)) = record {
+                if let Some(cells) = owned.get_mut(&owner.node) {
+                    cells.push(cell);
+                }
             }
         }
         match page.next_continuation_token() {
@@ -1193,7 +1204,7 @@ pub async fn cells_owned_by(c: &Client, bucket: &str, node: &str) -> Vec<String>
             None => break,
         }
     }
-    owned
+    Ok(owned)
 }
 
 #[cfg(test)]

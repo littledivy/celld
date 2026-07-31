@@ -7661,6 +7661,17 @@
   556 toward ten, then repeat the eight-hibernation workload before attributing
   the remaining R2 tail solely to foreground restore/hibernate contention.
 
+  The first live deployment exposed a second-order bug before it could clean
+  anything: recovery called the full `cells/` LIST + ownership GET scan once
+  per dead node, making a restart backlog O(dead nodes x cells). Services were
+  stopped before allowing 556 repetitions to hammer R2. Ownership discovery
+  now scans the corpus once for the complete dead-node batch, performs its
+  ownership reads at bounded 16-way concurrency, and groups results by node.
+  Any LIST or GET failure invalidates the entire batch so no lease is retired
+  from a partial view. The focused regression now seeds two expired sessions
+  and requires both to retire after exactly one cell-corpus LIST. Re-run the
+  full gate and deploy this batched candidate before resuming the fleet.
+
 - 2026-07-31 (Released v0.0.1 refresh from private 1660d5e) Force-refreshed the
   public v0.0.1 on denoland/celld from private main 1660d5e (fix(runtime):
   stabilize private cancellation tests), gated on a green Full private tier on
