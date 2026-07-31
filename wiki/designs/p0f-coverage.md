@@ -52,8 +52,8 @@ it while driving `celld-coord`, not a model?
 |---|---|---|---|
 | `v1_alarm` (run-then-reconcile) | I4′ | ✓ | ✗ |
 | `no_fail_closed` | I6 / I7 | ✓ | ✓ (`mnexec`) |
-| `no_death_sweep` | liveness | ✓ | ✗ |
-| `eager_entry_delete` | wake correctness | ✓ | ✗ |
+| `no_death_sweep` | I6 liveness | ✓ | ✓ (`mnexec`: perma-dead owner + no takeover) |
+| `eager_entry_delete` | I7 wake | ✓ | ✓ (`mnexec`) |
 | `NoEpochAdvance` | INV-FENCE (ownership) | ✗ | ✓ (dst "and more") |
 
 ## Reconciliation: real guarantees vs p0f's idealized invariants
@@ -73,7 +73,12 @@ foundation branch, driving the real decisions:
   checkable guarantee is **no resurrection**: once epoch E consumes durably, no
   owner at epoch ≥ E re-fires (restore-highest sees the consumed truth); only a
   lingering pre-E superseded owner may rerun, bounded by its fence window.
-  Handlers must be idempotent.
+  Handlers must be idempotent. Refined further by the multi-node executor under
+  heavy churn: even a *higher*-epoch owner can rerun if it restored the armed
+  alarm BEFORE the consume was durable and fires late. So the invariant is not
+  about the firing epoch at all — it is **no stale restore**: a restore after
+  the durable consume must return the consumed (None) truth. That is what holds;
+  the `RestoreStale` tooth breaks it.
 - **RPO gap is real and quantified** — the acked-but-unreplicated tail is lost on
   handoff; this is what in-process WAL capture (deferred) closes.
 

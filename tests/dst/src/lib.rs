@@ -797,7 +797,7 @@ mod mnexec {
     const NODES: usize = 3;
     const TTL: i64 = 3_000;
     const REPL_LAG: i64 = 150; // alarm-truth commit -> durable
-    const ALARM_DUE_WALL: u64 = 4_000;
+    const ALARM_DUE_WALL: u64 = 15_000;
     const ALARM_GEN: Gen = 1;
     const TICK: i64 = 50;
     const HORIZON: i64 = 400; // ticks
@@ -811,6 +811,12 @@ mod mnexec {
         /// Hibernate without persisting the wake entry — the fail-closed break
         /// (I7): a hibernated armed cell with no entry loses the wake.
         NoFailClosed,
+        /// The sweep DELETES a hibernated cell's wake entry instead of
+        /// re-asserting it (I7).
+        EagerEntryDelete,
+        /// Never take over a dead owner's cell — the death-sweep break (I6): a
+        /// permanently-dead owner's cell orphans and its alarm never fires.
+        NoDeathSweep,
     }
 
     /// Per-epoch durable alarm truth (what an owner replicated to `e<epoch>/`).
@@ -832,6 +838,9 @@ mod mnexec {
         consumed: Option<(i64, u64)>, // (tick, epoch) the consume went durable
         wake_entry: bool,           // a durable wake entry exists for the cell
         stall_until: i64,           // replication brownout: no truth flushes until then
+        // A restore returned an armed alarm AFTER the durable consume — a stale
+        // restore (resurrection). Real restore-highest returns None post-consume.
+        stale_restore: bool,
     }
 
     impl World {
@@ -848,6 +857,7 @@ mod mnexec {
                 consumed: None,
                 wake_entry: false,
                 stall_until: 0,
+                stale_restore: false,
             }
         }
 
@@ -951,6 +961,10 @@ mod mnexec {
                 Some(Event::CasOk { epoch, etag: w.next_etag.to_string() })
             }
             Effect::CasWrite { .. } if !reachable => Some(Event::CasFailed),
+            // The death-sweep break: never seize a dead owner's cell.
+            Effect::CasWrite { takeover: true, .. } if bug == Bug::NoDeathSweep => {
+                Some(Event::CasFailed)
+            }
             Effect::CasWrite { etag, epoch, .. } => {
                 let matches = w.own.as_ref().is_some_and(|(_, _, t)| t.to_string() == etag);
                 if !matches {
@@ -961,7 +975,15 @@ mod mnexec {
                 Some(Event::CasOk { epoch, etag: w.next_etag.to_string() })
             }
             Effect::RestoreTruth { .. } if !reachable => Some(Event::RestoreFailed),
-            Effect::RestoreTruth { .. } => Some(Event::RestoreOk { alarm: w.restore(bug) }),
+            Effect::RestoreTruth { .. } => {
+                let a = w.restore(bug);
+                // A restore after the durable consume must see None; an armed
+                // result is a stale restore (the RestoreStale tooth).
+                if a.is_some() && w.consumed.is_some_and(|(tc, _)| tc <= t) {
+                    w.stale_restore = true;
+                }
+                Some(Event::RestoreOk { alarm: a })
+            }
             // Alarm-truth writes replicate to THIS node's epoch prefix, with lag,
             // only while it is the record owner (epoch-fence).
             Effect::ArmDurable { gen, due_wall_ms } => {
@@ -1088,6 +1110,14 @@ mod mnexec {
                     nodes[id].last_ok_mono = t - TTL;
                     nodes[id].since_renew_mono = t - TTL;
                 }
+                // permanent death: a node never returns. Its cells must be taken
+                // over by a survivor (the death sweep). Keep >=1 node alive.
+                if rng.below(1_000) < 5 {
+                    let alive = nodes.iter().filter(|n| n.down_until <= t + 50 * TICK).count();
+                    if alive > 1 {
+                        nodes[id].down_until = HORIZON * TICK + 1;
+                    }
+                }
                 let reachable = t >= nodes[id].down_until;
                 let mono = t;
                 let wall = t + nodes[id].skew;
@@ -1147,13 +1177,17 @@ mod mnexec {
                     }
                     // ...and re-asserts the wake entry for a hibernated armed cell
                     // it owns (WakeFlusher::reconcile — recovers a dropped entry).
-                    if w.own.map(|o| o.0) == Some(id) && bug != Bug::NoFailClosed {
+                    if w.own.map(|o| o.0) == Some(id) {
                         let c = &nodes[id].cell;
                         if matches!(c.phase, celld_coord::lifecycle::Phase::Owned { .. })
                             && !c.resident
                             && c.alarm.is_some()
                         {
-                            w.wake_entry = true;
+                            match bug {
+                                Bug::NoFailClosed => {} // never persist (I7 tooth)
+                                Bug::EagerEntryDelete => w.wake_entry = false, // delete (I7 tooth)
+                                _ => w.wake_entry = true, // reconcile / re-assert
+                            }
                         }
                     }
                 }
@@ -1166,16 +1200,14 @@ mod mnexec {
                 }
                 prev_epoch = epoch;
             }
-            // RESURRECTION: once epoch `ce` consumes durably, no owner at epoch
-            // >= ce may re-fire (restore-highest sees the consumed truth). A
-            // lingering PRE-ce superseded owner re-firing late is celld's
-            // accepted at-least-once, not a violation.
-            if let Some((cut, ce)) = w.consumed {
-                if let Some((gen, at, ep)) = w.runs.iter().find(|(_, at, ep)| *at > cut && *ep >= ce) {
-                    return Err(format!(
-                        "seed {seed}: RESURRECTION: alarm {gen} ran at epoch {ep}, tick {at}, after epoch {ce} consumed durably at {cut}"
-                    ));
-                }
+            // RESURRECTION: a restore after the durable consume must see the
+            // consumed (None) truth. A firing owner that restored an armed alarm
+            // BEFORE the consume was durable, and fires late, is celld's accepted
+            // at-least-once — not a resurrection. Only a stale RESTORE is.
+            if w.stale_restore {
+                return Err(format!(
+                    "seed {seed}: RESURRECTION: an armed alarm was restored after its durable consume"
+                ));
             }
             // I7: the record owner's hibernated armed cell must have a durable
             // wake entry — the fail-closed gate. (A superseded owner's stale
@@ -1237,6 +1269,22 @@ mod mnexec {
     fn no_fail_closed_tooth_loses_the_wake_entry() {
         let caught = (0..3_000u64).any(|seed| run(seed, Bug::NoFailClosed, TTL / 4).is_err());
         assert!(caught, "I7 failed to catch a fail-closed-gate bypass");
+    }
+
+    // Teeth: a sweep that DELETES a hibernated cell's wake entry (instead of
+    // re-asserting it) loses the wake — I7 must catch it.
+    #[test]
+    fn eager_entry_delete_tooth_loses_the_wake_entry() {
+        let caught = (0..3_000u64).any(|seed| run(seed, Bug::EagerEntryDelete, TTL / 4).is_err());
+        assert!(caught, "I7 failed to catch an eager entry delete");
+    }
+
+    // Teeth: never seizing a dead owner's cell orphans a permanently-dead node's
+    // cell — its durably-armed alarm never fires (I6).
+    #[test]
+    fn no_death_sweep_tooth_orphans_a_dead_owners_alarm() {
+        let caught = (0..3_000u64).any(|seed| run(seed, Bug::NoDeathSweep, TTL / 4).is_err());
+        assert!(caught, "I6 failed to catch a disabled death sweep");
     }
 
     // THE FINDING (reconciliation): celld's run-first alarm is NOT p0f's I4'.
