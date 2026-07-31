@@ -2319,6 +2319,81 @@ async fn proxy(
     Ok(response)
 }
 
+/// Ask a capacity-selected peer to activate an orphaned cell without
+/// dispatching an application request. An epoch-zero `CellRoute::Remote` is
+/// only an admission candidate: treating it as an existing owner would let a
+/// death sweep retire the dead node without anyone restoring the cell's alarm
+/// truth.
+async fn activate_recovery_peer(
+    cx: &Arc<Ctx>,
+    peer: &ownership::ResolvedOwner,
+    scope: &str,
+) -> anyhow::Result<()> {
+    debug_assert_eq!(peer.epoch, 0, "only capacity candidates need activation");
+    let path = format!("/__activate/{scope}");
+    let request = cx.peer_auth.sign(
+        cx.http.post(format!("http://{}{}", peer.addr, path)),
+        "POST",
+        &path,
+        &[],
+        &peer.node,
+    )?;
+    let response = request
+        .body(Vec::new())
+        .send()
+        .await
+        .map_err(|error| owner_unreachable(scope, &peer.addr, error))?;
+    peer_auth::validate_response(response.headers())?;
+    if response_is_stale(response.headers()) {
+        return Err(anyhow::Error::new(StaleRoute {
+            scope: scope.to_string(),
+        }));
+    }
+    if !response.status().is_success() {
+        let status = response.status();
+        let detail = response.text().await.unwrap_or_default();
+        anyhow::bail!("recovery peer returned HTTP {status}: {detail}");
+    }
+    Ok(())
+}
+
+/// Restore one dead owner's cell far enough for its own alarm scheduler to
+/// recover durable truth. Local activity is released before returning so a
+/// large death sweep cannot pin the complete corpus above the resident limit.
+async fn activate_orphaned_cell(
+    cx: &Arc<Ctx>,
+    dead_node: &str,
+    scope: &str,
+) -> anyhow::Result<()> {
+    for attempt in 0..2 {
+        match ensure_cell(cx, scope).await? {
+            CellRoute::Local { .. } => {
+                js::touch(scope);
+                return Ok(());
+            }
+            CellRoute::Remote(owner) if owner.node == dead_node => {
+                anyhow::bail!("dead owner renewed while its recovery sweep was in flight");
+            }
+            CellRoute::Remote(owner) if owner.epoch == 0 => {
+                match activate_recovery_peer(cx, &owner, scope).await {
+                    Ok(()) => return Ok(()),
+                    Err(error)
+                        if attempt == 0
+                            && error.downcast_ref::<StaleRoute>().is_some() =>
+                    {
+                        cx.owner_cache.lock().unwrap().remove(scope);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            // Another live process already acquired the cell. Its resident or
+            // hibernated scheduler now owns alarm reconciliation.
+            CellRoute::Remote(_) => return Ok(()),
+        }
+    }
+    anyhow::bail!("recovery peer changed before orphaned cell activation")
+}
+
 async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
                  args: js::RpcData)
     -> anyhow::Result<js::RpcData>
@@ -3289,6 +3364,28 @@ async fn do_handle(
             response
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("do error: {e}")).into_response(),
+    }
+}
+
+/// Internal recovery endpoint. It is behind the same signed peer-auth layer
+/// as ordinary cross-node dispatch, but deliberately does not invoke Worker
+/// code: startup plus `js::touch` is sufficient to restore and schedule any
+/// durable alarm.
+async fn activate_handle(
+    State(st): State<AppState>,
+    axum::extract::Path(scope): axum::extract::Path<String>,
+) -> Response {
+    match ensure_cell_with_admission(&st.cx, &scope, true).await {
+        Ok(CellRoute::Local { .. }) => {
+            js::touch(&scope);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(CellRoute::Remote(_)) => stale_route_response(&scope),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("could not activate recovery cell: {error}"),
+        )
+            .into_response(),
     }
 }
 
@@ -4877,29 +4974,49 @@ async fn async_main() -> anyhow::Result<()> {
                     if !cells.is_empty() {
                         info!(%node, cells = cells.len(), "sweeping cells of a dead node");
                     }
+                    let candidates = cells.len();
+                    let sweep_started = Instant::now();
+                    let results = run_alarm_wake_batch(cells, {
+                        let wcx = wcx.clone();
+                        let dead_node = node.clone();
+                        move |scope| {
+                            let wcx = wcx.clone();
+                            let dead_node = dead_node.clone();
+                            async move {
+                                let result = if wcx.registry.lock().unwrap().contains_key(&scope) {
+                                    Ok(())
+                                } else {
+                                    activate_orphaned_cell(&wcx, &dead_node, &scope).await
+                                };
+                                (scope, result)
+                            }
+                        }
+                    })
+                    .await;
                     let mut complete = true;
-                    for scope in cells {
-                        if wcx.registry.lock().unwrap().contains_key(&scope) { continue; }
-                        match ensure_cell(&wcx, &scope).await {
-                            Ok(route @ CellRoute::Local { .. }) => {
-                                js::touch(&scope);
-                                guards.push(route);
-                                info!(%scope, %node, "death sweep activated orphaned cell");
+                    let mut activated = 0usize;
+                    for (scope, result) in results {
+                        match result {
+                            Ok(()) => {
+                                activated += 1;
+                                debug!(%scope, %node, "death sweep activated orphaned cell");
                             }
-                            Ok(CellRoute::Remote(owner)) if owner.node == node => {
-                                // The supposedly dead process renewed while
-                                // this sweep was in flight. Keep its markers;
-                                // deleting them would make its next genuine
-                                // death invisible to indexed recovery.
+                            Err(error) => {
                                 complete = false;
-                            }
-                            Ok(CellRoute::Remote(_)) => {}
-                            Err(e) => {
-                                complete = false;
-                                warn!(%scope, error = %e, "death sweep failed");
+                                warn!(%scope, %node, %error, "death sweep failed");
                             }
                         }
                     }
+                    info!(
+                        event = "dead_node_activation_sweep",
+                        %node,
+                        candidates,
+                        activated,
+                        errors = candidates.saturating_sub(activated),
+                        elapsed_ms = sweep_started.elapsed().as_millis() as u64,
+                        complete,
+                        "dead-node activation sweep complete"
+                    );
                     // Never retire the only persistent signal that this
                     // node's cells may need alarm recovery after a partial
                     // sweep. A later waker must retry the missing cells.
@@ -5009,6 +5126,7 @@ async fn async_main() -> anyhow::Result<()> {
     };
     let peer_routes = Router::new()
         .route("/__celld/probe", any(peer_probe_handle))
+        .route("/__activate/:scope", any(activate_handle))
         .route("/__ws/:scope", any(ws_handle))
         .route("/__do/:scope", any(do_handle))
         .route("/__abort/:scope/:request_id", any(abort_do_handle))

@@ -7744,3 +7744,38 @@
   Model checking and simulation are complements at different layers; don't
   adopt madsim/turmoil as the foundation (sans-IO is portable); don't run V8 in
   the sim.
+
+- 2026-07-31 (The legacy migration exposed a pinned and incomplete death
+  sweep before it became an activation storm) The exact indexed candidate
+  `e8660c4` held one renewable waker lease while its bounded legacy fallback
+  scanned 160,000 distinct cell ownership records in 1,194.6 seconds. At that
+  point 131,537 cells still belonged to 596 expired process sessions. Services
+  were stopped with disks and bucket evidence intact before discovery
+  completed: the next loop retained every successful `CellActivityGuard` until
+  the complete fleet sweep ended. A corpus larger than one node's resident
+  ceiling would therefore pin the first cohort against pressure eviction,
+  fail the remainder, preserve every dead-node record, and repeat the global
+  legacy scan on the next waker tick.
+
+  The same inspection found a correctness hole in capacity routing. An
+  epoch-zero remote route is only a least-loaded admission candidate, but the
+  death sweep treated every remote result as proof another live owner covered
+  the cell. It could retire the dead node without the candidate ever acquiring
+  or restoring the orphan, removing the only signal for an alarm hidden before
+  its first wake-index flush.
+
+  Recovery now processes activations at the existing bounded wake concurrency,
+  drops local activity immediately after restored alarm truth is touched, and
+  emits one structured completion event per dead session instead of an info
+  line per cell. A capacity candidate receives a signed internal activation
+  request that invokes no Worker code; retirement waits until that peer has
+  actually moved the ownership CAS. The private two-runtime regression fills
+  the elected waker to its resident limit, introduces an unrestorable orphan,
+  and requires ownership to move to a live peer before the dead lease can
+  disappear. It passed three consecutive focused runs. The exact worktree then
+  passed strict Clippy and the complete private gate: 259 Rust tests, 10
+  real-code DST tests, real Wrangler assets, the full
+  CMCP/standalone matrix, native deploy, the p0f corpus, 1,000 deep-sim runs
+  over 300,000 schedules with zero violations, and every mutation tooth. Next:
+  deploy the exact candidate, allow the one-time migration to converge, then
+  resume the 100,000-cell/10,000-resident working-set hill.

@@ -7015,8 +7015,26 @@ async function wakeEntriesMirrorCommittedAlarms(): Promise<void> {
 
 async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> {
   const bucket = managedBucket(
-    `export default { fetch() { return new Response("waker-gc-ready"); } };`,
+    `export class Agent {
+       fetch() { return new Response("waker-gc-filled"); }
+     }
+     export default {
+       fetch(request, env) {
+         return new URL(request.url).pathname === "/fill"
+           ? env.AGENT.getByName("capacity-sentinel").fetch(request)
+           : new Response("waker-gc-ready");
+       }
+     };`,
     {
+      doClasses: ["Agent"],
+      sqliteClasses: ["Agent"],
+      rawMetadata: {
+        bindings: [{
+          type: "durable_object_namespace",
+          name: "AGENT",
+          class_name: "Agent",
+        }],
+      },
       // Longer than the three-tick role TTL. A second runtime will start a
       // duplicate index scan unless the first holder renews while blocked.
       listDelay: { prefixIncludes: "node-cells/", milliseconds: 600 },
@@ -7081,6 +7099,7 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
         CELLD_WORKERS: "1",
         CELLD_TTL_MS: "1000",
         CELLD_WAKER_TICK_MS: "100",
+        CELLD_MAX_RESIDENT_CELLS: "1",
         AWS_ACCESS_KEY_ID: "standalone-access",
         AWS_SECRET_ACCESS_KEY: "standalone-secret",
         AWS_REGION: "auto",
@@ -7163,6 +7182,79 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
         request.pathname.endsWith(`/${staleMarker}`)
       ),
       "node-index cleanup must issue a marker delete before retirement",
+    );
+
+    // Fill whichever runtime currently holds the waker role. Its next
+    // unowned-cell resolution must return the other runtime as an epoch-zero
+    // capacity candidate. A candidate is not recovery: the waker must send a
+    // signed activation request and wait until ownership has actually moved
+    // before it retires the dead node's only durable signal.
+    const holder = JSON.parse(bucket.readText("wake/waker.json") ?? "{}")
+      .node as string;
+    const holderIndex = ["waker-gc-current-0", "waker-gc-current-1"]
+      .indexOf(holder);
+    assert.notEqual(holderIndex, -1, "one test runtime must hold the waker role");
+    await waitForBody(ports[holderIndex], "waker-gc-filled", "/fill");
+    const loadDeadline = Date.now() + 10_000;
+    while (Date.now() < loadDeadline) {
+      const records = [0, 1].map((index) =>
+        JSON.parse(
+          bucket.readText(`nodes/waker-gc-current-${index}.json`) ?? "{}",
+        )
+      );
+      if (
+        records.every((record) => Number(record.load?.sampled_ms ?? 0) > 0) &&
+        Number(records[holderIndex].load?.resident_cells ?? 0) === 1
+      ) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.equal(
+      JSON.parse(
+        bucket.readText(`nodes/waker-gc-current-${holderIndex}.json`) ?? "{}",
+      ).load?.resident_cells,
+      1,
+      "the elected waker must publish its full resident capacity",
+    );
+
+    const capacityDeadNode = "expired-waker-gc-capacity";
+    const capacityCell = "waker-gc-capacity-cell";
+    const capacityMarker = `node-cells/${capacityDeadNode}/generation-c/${capacityCell}`;
+    bucket.writeText(
+      `nodes/${capacityDeadNode}.json`,
+      JSON.stringify({
+        node: capacityDeadNode,
+        expires_ms: 0,
+        ownership_index_generation: "generation-c",
+      }),
+    );
+    bucket.writeText(
+      `cells/${capacityCell}/own.json`,
+      JSON.stringify({ node: capacityDeadNode, epoch: 1 }),
+    );
+    bucket.writeText(capacityMarker, "");
+    const capacityDeadline = Date.now() + 10_000;
+    while (
+      bucket.readText(`nodes/${capacityDeadNode}.json`) !== undefined &&
+      Date.now() < capacityDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(
+      bucket.readText(`nodes/${capacityDeadNode}.json`),
+      undefined,
+      "the capacity-routed death sweep must eventually retire its dead node",
+    );
+    const recoveredOwner = JSON.parse(
+      bucket.readText(`cells/${capacityCell}/own.json`) ?? "{}",
+    );
+    assert.notEqual(
+      recoveredOwner.node,
+      capacityDeadNode,
+      "retirement must wait until a capacity peer has acquired the orphan",
+    );
+    assert.ok(
+      ["waker-gc-current-0", "waker-gc-current-1"].includes(recoveredOwner.node),
+      "the orphan must move to a live test runtime",
     );
 
     const legacyStart = bucket.requests.length;
