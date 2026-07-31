@@ -956,6 +956,45 @@ const receipts = [
   },
 ];
 
+// Which Cloudflare services run here. The scope rule (docs/cloudflare-compat,
+// wiki/scope-beyond-do): built on Durable Objects → in reach; a fundamentally
+// different primitive → out.
+const compat = [
+  {
+    n: "SUPPORTED",
+    h: "Workers & Durable Objects",
+    p: (
+      <>
+        Module Workers and the full Durable Objects model: SQLite storage,
+        alarms, hibernatable WebSockets, service bindings, objects addressed
+        by name.
+      </>
+    ),
+  },
+  {
+    n: "COMING",
+    h: "D1 · Workflows · Queues",
+    p: (
+      <>
+        Cloudflare builds these on Durable Objects, and celld already has the
+        hard part. A D1 database is a DO with a SQL API — that binding lands
+        soon.
+      </>
+    ),
+  },
+  {
+    n: "NOT PLANNED",
+    h: "KV · R2 · AI · Cache",
+    p: (
+      <>
+        Global edge caches, blob storage, and GPU inference are different
+        primitives, not Durable Objects in disguise. Unsupported bindings fail
+        loudly, never silently.
+      </>
+    ),
+  },
+];
+
 // The lock-in argument as one equation on a chalkboard: every load-bearing
 // piece is open infrastructure someone else already maintains, and the whole
 // thing rests on S3. Tilted, hand-lettered — the one deliberately playful beat.
@@ -1224,6 +1263,23 @@ export default function App() {
           bucket.
         </p>
         <BlockDiagram />
+      </Section>
+
+      <Section id="compat" title="Cloudflare compatibility">
+        <p className="lead mb24">
+          celld runs the Workers and Durable Objects programming model, not
+          the whole Cloudflare platform.{" "}
+          <a href={`${DOCS}/cloudflare-compat/`}>Full service matrix →</a>
+        </p>
+        <div className="cards">
+          {compat.map((c) => (
+            <div className="card" key={c.n}>
+              <div className="n mono">{c.n}</div>
+              <h4>{c.h}</h4>
+              <p>{c.p}</p>
+            </div>
+          ))}
+        </div>
       </Section>
 
       <section id="reliable">

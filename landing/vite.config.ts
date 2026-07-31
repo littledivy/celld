@@ -14,6 +14,37 @@ function ssg(): Plugin {
   return {
     name: "cells-ssg",
     apply: "serve",
+    // Serve /docs/* in dev by rendering ../celld/docs markdown per request —
+    // in production these pages exist only as prerender.ts build output. The
+    // specifier is assembled so esbuild leaves the import for Deno, which
+    // resolves docs.ts's npm: imports natively.
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        const path = (req.url ?? "").split("?")[0];
+        if (path !== "/docs" && !path.startsWith("/docs/")) return next();
+        const { renderDocumentation } = await import(
+          /* @vite-ignore */ "./docs" + ".ts"
+        );
+        const sources = [];
+        for await (const e of Deno.readDir("../celld/docs")) {
+          if (!e.isFile || !e.name.endsWith(".md")) continue;
+          sources.push({
+            filename: e.name,
+            markdown: await Deno.readTextFile(`../celld/docs/${e.name}`),
+          });
+        }
+        const want = path.replace(/\/+$/, "");
+        const page = renderDocumentation(
+          sources,
+          '<link rel="stylesheet" href="/src/style.css">',
+        ).find((p: { outputPath: string }) =>
+          "/" + p.outputPath.replace(/\/?index\.html$/, "") === want
+        );
+        if (!page) return next();
+        res.setHeader("content-type", "text/html; charset=utf-8");
+        res.end(page.html);
+      });
+    },
     transformIndexHtml: {
       order: "pre",
       async handler(html, ctx) {
