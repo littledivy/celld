@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { ChatRoom, rollingChecksum } from "./release-lab/chatroom/index.js";
+import worker, {
+  ChatRoom,
+  DEPLOYMENT_MARKER,
+  rollingChecksum,
+} from "./release-lab/chatroom/index.js";
 import { createLocalCredentials } from "./release-lab/r2-local-credentials.ts";
 import { assessDriverPortCapacity } from "./release-lab/run-chat.ts";
 import { generateManifest, parseOptions, readManifest } from "./release-lab/swarm.ts";
@@ -32,6 +36,17 @@ Deno.test("release chat controller rejects a driver with too few ephemeral ports
     ).ok,
     true,
   );
+});
+
+Deno.test("release chatroom exposes its deployment marker without creating a cell", async () => {
+  const response = await worker.fetch(
+    new Request("http://release-lab.test/__version"),
+    {},
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    deployment: DEPLOYMENT_MARKER,
+  });
 });
 
 Deno.test("release chatroom commits, replays, deduplicates, and verifies its ledger", async () => {

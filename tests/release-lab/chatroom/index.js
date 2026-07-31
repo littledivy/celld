@@ -2,6 +2,7 @@ const MAX_BODY_BYTES = 16 * 1024;
 const MAX_HISTORY_LIMIT = 1000;
 const INITIAL_CHECKSUM = "cbf29ce484222325";
 export const RETAINED_HEAP_BYTES = 100 * 1024;
+export const DEPLOYMENT_MARKER = "release-lab-v2";
 const textEncoder = new TextEncoder();
 
 export class ChatRoom {
@@ -267,6 +268,9 @@ export default {
   fetch(request, env) {
     try {
       const url = new URL(request.url);
+      if (url.pathname === "/__version") {
+        return Response.json({ deployment: DEPLOYMENT_MARKER });
+      }
       const match = /^\/rooms\/([^/]+)(?:\/(messages|verify|alarm))?$/.exec(url.pathname);
       if (match === null) {
         if (url.pathname === "/") return new Response(chatPage(), htmlHeaders());

@@ -132,6 +132,16 @@ need_config() {
 
 target() {
   local node=$1 ip
+  if [[ "${LAB_SSH_VIA_OVERLAY:-0}" == 1 ]]; then
+    if [[ ! -f "$STATE/overlay.json" ]]; then
+      echo "missing overlay inventory for LAB_SSH_VIA_OVERLAY=1" >&2
+      return 1
+    fi
+    ip=$(jq -er --arg node "$node" \
+      '.[] | select(.node == $node) | .ip' "$STATE/overlay.json")
+    printf 'root@%s' "$ip"
+    return
+  fi
   case "$LAB_PROVIDER" in
     exe)
       printf '%s.exe.xyz' "$node"

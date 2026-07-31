@@ -6904,3 +6904,19 @@
   regression requires all three controls. Repeat the exact `c5af775d`
   candidate and workload after applying only this host-policy change; do not
   attribute the interrupted run's 401 cascade to the runtime.
+- 2026-07-30 (10,000 resident cells passed from a dedicated in-region driver)
+  With unattended upgrades disabled and no runtime change, exact candidate
+  `c5af775d` completed the five-minute 10,000-room workload on ten Vultr EWR
+  nodes. All 10,000 SQLite-backed ledgers and 178,781 durable messages
+  verified with zero workload errors, socket errors, process failures,
+  restarts, or OOMs. The 20,000 clients made 23,771 initial and reconnect
+  opens. Connection p50/p95/p99/max was 364/758/1,283/1,744 ms; driver event
+  lateness p99/max was 91/627 ms during the synchronized cohort. This closes
+  the basic 10,000-resident-cell correctness gate.
+
+  Public-IP SSH collection then encountered intermittent Vultr banner
+  timeouts even though the Tailscale peer network remained healthy. Fleet
+  commands can now opt into the already-authenticated overlay with
+  `LAB_SSH_VIA_OVERLAY=1`; provisioning and initial overlay enrollment retain
+  public-IP SSH by default. The green snapshot must be collected over that
+  path before the deployment and fault-injection phases.
