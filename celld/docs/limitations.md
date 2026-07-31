@@ -18,7 +18,9 @@ for the entire Cloudflare Workers platform.
 - The implemented Worker surface focuses on modules, Durable Objects, SQLite
   storage, alarms, service bindings, fetch, and hibernatable WebSockets. It
   does not promise every Web API, Node API, Cloudflare binding, compatibility
-  flag, or arbitrary untrusted tenant program.
+  flag, or arbitrary untrusted tenant program. Which Cloudflare services are
+  supported, planned, or out of scope is
+  [cloudflare-compat](cloudflare-compat.md).
 - WebSocket upgrades and messages route across nodes through the signed
   peer tunnel, so any node can serve as ingress for any cell. Close-code
   propagation and reconnect edge cases across nodes have thinner coverage
