@@ -4320,7 +4320,7 @@ async fn async_main() -> anyhow::Result<()> {
                     continue;
                 }
                 unreplicated_epochs.remove(&scope);
-                let cell = {
+                let (cell, current_idle) = {
                     let mut registry = scx.registry.lock().unwrap();
                     let Some(cell) = registry.get(&scope) else {
                         continue;
@@ -4344,6 +4344,17 @@ async fn async_main() -> anyhow::Result<()> {
                     if !cell.activity.begin_close() {
                         continue;
                     }
+                    // The sweep captured `idle` before replica verification,
+                    // which can take minutes at fleet density. A request may
+                    // have completed while that remote I/O was in flight:
+                    // once close exclusion is held, re-read its last touch and
+                    // abort ordinary eviction if the cell became active.
+                    // Pressure eviction intentionally ignores recency.
+                    let current_idle = js::idle_secs(&scope).unwrap_or(0);
+                    if !pressure_evict && current_idle < idle_evict_s {
+                        cell.activity.abort_close();
+                        continue;
+                    }
                     // Re-check AFTER winning the close: the alarm may have
                     // fired or re-armed since the coverage check, and evicting
                     // on stale coverage invites a stale-truth refire.
@@ -4351,9 +4362,12 @@ async fn async_main() -> anyhow::Result<()> {
                         cell.activity.abort_close();
                         continue;
                     }
-                    registry
-                        .remove(&scope)
-                        .expect("cell inspected under the same registry lock")
+                    (
+                        registry
+                            .remove(&scope)
+                            .expect("cell inspected under the same registry lock"),
+                        current_idle,
+                    )
                 };
                 if let Some(remaining) = pressure_evictions_remaining.as_mut() {
                     *remaining = remaining.saturating_sub(1);
@@ -4422,7 +4436,7 @@ async fn async_main() -> anyhow::Result<()> {
                             "hibernated under pressure; ownership remains sticky"
                         );
                     } else {
-                        info!(%scope, idle_s = idle, "hibernated (idle)");
+                        info!(%scope, idle_s = current_idle, "hibernated (idle)");
                     }
                 });
             }

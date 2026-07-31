@@ -4955,6 +4955,120 @@ async function capacitySamplingOutrunsSlowMaintenanceSweep(): Promise<void> {
   }
 }
 
+async function idleEvictionRechecksAfterSlowReplicaVerification(): Promise<void> {
+  const source = `
+    export class TestObject {
+      constructor(state) { this.state = state; }
+      async fetch() {
+        await this.state.storage.put("last_touch", Date.now());
+        return new Response("alive");
+      }
+    }
+    export default {
+      fetch(request, env) {
+        return env.OBJECT.getByName("stale-idle-snapshot").fetch(request);
+      }
+    };`;
+  const replicaDelayMs = 6_000;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+    listDelay: {
+      prefixIncludes: "/ltx/e",
+      milliseconds: replicaDelayMs,
+    },
+  });
+  const runtime = await Deno.makeTempDir({
+    prefix: "cells-stale-idle-runtime-",
+  });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+      "--advertise",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtime,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "3000",
+      CELLD_IDLE_EVICT_S: "4",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+
+  const ownershipEpoch = (): number => {
+    const key = bucket.keys().find((candidate) =>
+      candidate.startsWith("cells/") && candidate.endsWith("/own.json")
+    );
+    assert.ok(key, "fixture ownership record must exist");
+    const record = JSON.parse(bucket.readText(key) ?? "{}");
+    assert.equal(typeof record.epoch, "number");
+    return record.epoch;
+  };
+
+  try {
+    await waitForBody(port, "alive");
+    const initialEpoch = ownershipEpoch();
+    const slowSweepStarted = () =>
+      bucket.requests.some((request) =>
+        request.method === "GET" &&
+        request.pathname === "/managed-test/" &&
+        (new URLSearchParams(request.search).get("prefix") ?? "").includes(
+          "/ltx/e",
+        )
+      );
+    const sweepDeadline = Date.now() + 15_000;
+    while (!slowSweepStarted() && Date.now() < sweepDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(
+      slowSweepStarted(),
+      "the fixture must block eviction in replica verification",
+    );
+
+    // Refresh the cell near the end of the remote LIST. The sweep selected
+    // it from an older idle snapshot, but this completed dispatch makes that
+    // decision stale before close exclusion is acquired.
+    await new Promise((resolve) => setTimeout(resolve, replicaDelayMs - 1_500));
+    const touched = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(await touched.text(), "alive");
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+
+    const afterSweep = await fetch(`http://127.0.0.1:${port}/`, {
+      signal: AbortSignal.timeout(20_000),
+    });
+    assert.equal(await afterSweep.text(), "alive");
+    assert.equal(
+      ownershipEpoch(),
+      initialEpoch,
+      "a slow sweep must not evict and reactivate a cell touched after selection",
+    );
+  } finally {
+    await stop([child], [bucket.server], [runtime]);
+  }
+}
+
 async function pressureSheddingMovesCellsToSpare(): Promise<void> {
   const source = `
     export class TestObject {
@@ -6359,9 +6473,11 @@ if (selectedSuite === "replication") {
   await replicationProcessExitSelfFences();
 } else if (selectedSuite === "capacity") {
   await capacitySamplingOutrunsSlowMaintenanceSweep();
+  await idleEvictionRechecksAfterSlowReplicaVerification();
   await pressureSheddingMovesCellsToSpare();
 } else if (selectedSuite === "sampling") {
   await capacitySamplingOutrunsSlowMaintenanceSweep();
+  await idleEvictionRechecksAfterSlowReplicaVerification();
 } else if (selectedSuite === "routing") {
   await activationTimingDoesNotWaitForIsolateStartup();
   await liveOwnerRoutingDoesNotCauseTakeover();
@@ -6406,6 +6522,7 @@ if (selectedSuite === "all") {
   await activationTimingDoesNotWaitForIsolateStartup();
   await liveOwnerRoutingDoesNotCauseTakeover();
   await capacitySamplingOutrunsSlowMaintenanceSweep();
+  await idleEvictionRechecksAfterSlowReplicaVerification();
   await pressureSheddingMovesCellsToSpare();
   await sqliteExplorerReadsHibernatedReplica();
   await lazyShadowOnlyObservesRelease();
