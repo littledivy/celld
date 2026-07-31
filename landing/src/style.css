@@ -1020,6 +1020,17 @@ section {
   color: #9a9a8e;
   padding: 6px 16px 6px 0;
 }
+/* Datasheet footer: ties the measured figures to release verification without
+   a separate claim. Understated, matches the spec-sheet mono aesthetic. */
+.kc-foot {
+  border-top: 1px solid #edece5;
+  padding: 8px 16px;
+  font-family: ui-monospace,Menlo,monospace;
+  font-size: 10.5px;
+  color: #9a9a8e;
+  text-align: center;
+  letter-spacing: 0.02em;
+}
 /* same titled-band header as the spec sheet's .keychar-h, so the two datasheet
    cards read as one system. */
 .dchart-cap {

@@ -1209,6 +1209,7 @@ function SpecSheet() {
           ))}
         </div>
       ))}
+      <div className="kc-foot">measured; verified before each release</div>
     </div>
   );
 }
@@ -1330,8 +1331,10 @@ export default function App() {
               Self-hosting is not automatically more reliable. It makes the
               failure domain explicit and inspectable: your nodes, your bucket
               provider, and your operational choices. The single-writer and
-              failover claims are checked by a simulation harness, not inferred
-              from a status page.
+              failover claims are checked before every release — the Workers and
+              Durable Objects surface against a conformance corpus, the ownership
+              protocol against a deterministic simulation under injected faults —
+              not inferred from a status page.
             </div>
             <div className="note">
               <b>And to be clear about the tone:</b>{" "}

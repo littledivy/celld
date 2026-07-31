@@ -163,8 +163,9 @@ protocol lives in `src/protocol.rs`. Small Wrangler projects under `examples/`
 exercise the supported Worker and Durable Object surface.
 
 The runtime and compatibility surface are still evolving. Public tests cover
-the standalone engine smoke path. Broader conformance and distributed-systems
-verification is performed before each release.
+the standalone engine smoke path; conformance against the Workers and Durable
+Objects reference behavior, and a deterministic simulation of the distributed
+protocol under fault injection, run before each release.
 
 ## Contributions
 
