@@ -1150,21 +1150,27 @@ pub async fn dead_nodes(c: &Client, bucket: &str, now_ms: u64) -> Vec<DeadNode> 
             else {
                 continue;
             };
-            match read::<NodeRec>(c, bucket, key).await {
-                Ok(Some((rec, _))) if rec.expires_ms > now_ms => {}
-                Ok(Some((rec, _))) => dead.push(DeadNode {
-                    node: node.to_string(),
-                    ownership_index_generation: if rec.node == node {
-                        rec.ownership_index_generation
-                    } else {
-                        String::new()
-                    },
+            let record = match read::<NodeRec>(c, bucket, key).await {
+                Ok(record) => record,
+                Err(e) => {
+                    warn!(%node, error = %e, "dead-node scan read failed");
+                    continue;
+                }
+            };
+            // The classification is sans-IO; the scan is its executor.
+            let classified = celld_coord::lease::node_liveness(
+                record.as_ref().map(|(rec, _)| celld_coord::lease::NodeRecord {
+                    expires_ms: rec.expires_ms,
+                    node: &rec.node,
+                    ownership_index_generation: &rec.ownership_index_generation,
                 }),
-                Ok(None) => dead.push(DeadNode {
-                    node: node.to_string(),
-                    ownership_index_generation: String::new(),
-                }),
-                Err(e) => warn!(%node, error = %e, "dead-node scan read failed"),
+                node,
+                now_ms,
+            );
+            if let celld_coord::lease::NodeLiveness::Dead { ownership_index_generation } =
+                classified
+            {
+                dead.push(DeadNode { node: node.to_string(), ownership_index_generation });
             }
         }
         match page.next_continuation_token() {
@@ -1188,7 +1194,7 @@ pub async fn retire_dead_node(
     let Some((record, etag)) = read::<NodeRec>(c, bucket, &key).await? else {
         return Ok(true);
     };
-    if record.expires_ms > now_ms {
+    if celld_coord::lease::lease_live(record.expires_ms, now_ms) {
         return Ok(false);
     }
     match c

@@ -15,6 +15,7 @@
 //! source of the coordination decision — see the design pass in the doc.
 #![allow(dead_code)] // interface module: ports and variants wire in per subsystem
 
+pub mod alarm;
 pub mod cell;
 pub mod evict;
 pub mod lease;

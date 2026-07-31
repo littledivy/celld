@@ -85,8 +85,15 @@ the executor):
   idle_evict_s) -> Evict|Keep`.
 - ✅ `evict::replica_gate` — durability gate: stale-check vs unreplicated vs
   durable, so an epoch the bucket can't restore never hibernates.
-- ⬜ `evict::owed_retry` — the owed-alarm reconcile/backoff schedule.
-- ⬜ death/orphan detection — owner-lease lapse → sweep its cells.
+- ✅ `alarm::alarm_retry` — the persisted alarm backoff + ceiling (storage.rs
+  is its executor). *(NB: `on_event` models a separate backoff; converge in B.)*
+- ✅ `lease::node_liveness` / `lease_live` — the death-sweep classifier (live vs
+  dead, with the reused-session generation rule); wired into `dead_nodes` and
+  `retire_dead_node`.
+
+**Bucket A is complete** — the maintenance sweep's pure decisions all run in
+production over `celld-coord`. What is left is structural (B) and verification
+(C), not more leaf extractions.
 
 **B. Wire `ensure_cell` onto `on_event`** (highest leverage). Today production
 composes the lifecycle from leaf calls plus glue; `on_event` runs only in the

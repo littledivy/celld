@@ -88,6 +88,54 @@ fn fence_or_release(active_cells: usize, lazy: bool) -> LeaseAction {
     }
 }
 
+/// Whether a node-session lease is still live at `now_ms` — the one comparison
+/// the whole fleet shares (`ownership.rs`): a lease is live strictly while its
+/// expiry is in the future.
+pub fn lease_live(expires_ms: u64, now_ms: u64) -> bool {
+    expires_ms > now_ms
+}
+
+/// A peer node-session record as the death sweep's classifier reads it. Built
+/// from the bucket `NodeRec` at the edge; the core sees only these fields.
+pub struct NodeRecord<'a> {
+    pub expires_ms: u64,
+    /// The node id the record claims — may differ from the key's node after a
+    /// session-id reuse, in which case its ownership generation is not this
+    /// key's to inherit.
+    pub node: &'a str,
+    pub ownership_index_generation: &'a str,
+}
+
+/// Classification of one `nodes/<key_node>.json` record during the death sweep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeLiveness {
+    /// The lease is still in the future — leave it alone.
+    Live,
+    /// Lapsed or absent: its cells may hold an armed alarm with no wake entry.
+    /// The generation is the dead node's own, or empty when a different (reused)
+    /// session wrote the record.
+    Dead { ownership_index_generation: String },
+}
+
+/// `record` is the read of the node key (`None` if absent — also dead).
+pub fn node_liveness(
+    record: Option<NodeRecord>,
+    key_node: &str,
+    now_ms: u64,
+) -> NodeLiveness {
+    match record {
+        Some(r) if lease_live(r.expires_ms, now_ms) => NodeLiveness::Live,
+        Some(r) => NodeLiveness::Dead {
+            ownership_index_generation: if r.node == key_node {
+                r.ownership_index_generation.to_string()
+            } else {
+                String::new()
+            },
+        },
+        None => NodeLiveness::Dead { ownership_index_generation: String::new() },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,5 +197,42 @@ mod tests {
         assert_eq!(on_renew_rejected(1, true), LeaseAction::Fence);
         assert_eq!(on_renew_rejected(0, false), LeaseAction::Fence);
         assert_eq!(on_renew_rejected(0, true), LeaseAction::Release);
+    }
+
+    fn rec(expires_ms: u64, node: &str) -> NodeRecord<'_> {
+        NodeRecord { expires_ms, node, ownership_index_generation: "g7" }
+    }
+
+    #[test]
+    fn a_future_lease_is_live() {
+        assert!(lease_live(1_001, 1_000));
+        assert!(!lease_live(1_000, 1_000)); // strict: expiry is not the future
+        assert_eq!(node_liveness(Some(rec(1_001, "n1")), "n1", 1_000), NodeLiveness::Live);
+    }
+
+    #[test]
+    fn a_lapsed_node_is_dead_with_its_own_generation() {
+        assert_eq!(
+            node_liveness(Some(rec(500, "n1")), "n1", 1_000),
+            NodeLiveness::Dead { ownership_index_generation: "g7".into() },
+        );
+    }
+
+    // A record whose node id differs from the key (a reused session) does not
+    // lend its generation — the dead cells must be re-indexed fresh.
+    #[test]
+    fn a_reused_session_yields_no_generation() {
+        assert_eq!(
+            node_liveness(Some(rec(500, "other")), "n1", 1_000),
+            NodeLiveness::Dead { ownership_index_generation: String::new() },
+        );
+    }
+
+    #[test]
+    fn an_absent_record_is_dead() {
+        assert_eq!(
+            node_liveness(None, "n1", 1_000),
+            NodeLiveness::Dead { ownership_index_generation: String::new() },
+        );
     }
 }
