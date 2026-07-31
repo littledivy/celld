@@ -65,13 +65,18 @@ docker run --rm --network host \
   -e AWS_ACCESS_KEY_ID \
   -e AWS_SECRET_ACCESS_KEY \
   -e AWS_SESSION_TOKEN \
-  -e TMPDIR=/var/lib/celld/sessions \
+  -e CELLD_WATCH=/var/lib/celld/state \
   -v celld-state:/var/lib/celld \
   ghcr.io/denoland/celld:0.0.1 \
   --bucket s3://my-cells-bucket \
+  --endpoint https://ACCOUNT.r2.cloudflarestorage.com \
+  --region auto \
   --listen 0.0.0.0:8080 \
   --advertise node-a.internal:8080
 ```
+
+Drop `--endpoint`/`--region` for real AWS S3. Behind a load balancer,
+give each node a distinct `--advertise` its peers can reach.
 
 ## Run it
 
