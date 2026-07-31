@@ -11,8 +11,10 @@
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client;
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -863,6 +865,124 @@ pub async fn resolve_node(
     )
 }
 
+const CAPACITY_LOOKUP_CONCURRENCY: usize = 16;
+const CAPACITY_CACHE_MIN_MS: u64 = 250;
+const CAPACITY_CACHE_MAX_MS: u64 = 2_000;
+const CAPACITY_OBJECT_RECENCY_FLOOR_MS: u64 = 60_000;
+
+#[derive(Default)]
+pub struct CapacityPeerCache {
+    refreshed_at: Option<Instant>,
+    peers: Vec<NodeRec>,
+    reservations: HashMap<String, usize>,
+}
+
+fn capacity_object_is_recent(last_modified_secs: i64, now_ms: u64, ttl_ms: u64) -> bool {
+    let recency_ms = ttl_ms
+        .saturating_mul(3)
+        .max(CAPACITY_OBJECT_RECENCY_FLOOR_MS);
+    let cutoff_secs = now_ms.saturating_sub(recency_ms) / 1_000;
+    last_modified_secs >= cutoff_secs as i64
+}
+
+async fn capacity_node_ids(c: &Client, bucket: &str, ttl_ms: u64) -> anyhow::Result<Vec<String>> {
+    let current_ms = now_ms();
+    let mut nodes = Vec::new();
+    let mut token: Option<String> = None;
+    loop {
+        let mut request = c.list_objects_v2().bucket(bucket).prefix("nodes/");
+        if let Some(token) = &token {
+            request = request.continuation_token(token);
+        }
+        let page = request.send().await?;
+        for object in page.contents() {
+            if object.last_modified().is_some_and(|modified| {
+                !capacity_object_is_recent(modified.secs(), current_ms, ttl_ms)
+            }) {
+                continue;
+            }
+            let Some(node) = object
+                .key()
+                .and_then(|key| key.strip_prefix("nodes/"))
+                .and_then(|key| key.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            if !node.is_empty() {
+                nodes.push(node.to_string());
+            }
+        }
+        match page.next_continuation_token() {
+            Some(next) => token = Some(next.to_string()),
+            None => break,
+        }
+    }
+    nodes.sort();
+    nodes.dedup();
+    Ok(nodes)
+}
+
+async fn collect_capacity_records<T, F, Fut>(nodes: Vec<String>, fetch: F) -> anyhow::Result<Vec<T>>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = anyhow::Result<Option<T>>>,
+{
+    let mut reads =
+        stream::iter(nodes.into_iter().map(fetch)).buffer_unordered(CAPACITY_LOOKUP_CONCURRENCY);
+    let mut records = Vec::new();
+    while let Some(record) = reads.next().await {
+        if let Some(record) = record? {
+            records.push(record);
+        }
+    }
+    Ok(records)
+}
+
+fn select_capacity_peer(
+    cache: &mut CapacityPeerCache,
+    local_node: &str,
+    below_resident_cells: Option<usize>,
+) -> Option<ResolvedOwner> {
+    let current_ms = now_ms();
+    let record = cache
+        .peers
+        .iter()
+        .filter(|record| {
+            record.node != local_node
+                && record.expires_ms > current_ms
+                && !record.addr.is_empty()
+                && record.load.sampled_ms != 0
+                && !record.load.pressured
+        })
+        .filter_map(|record| {
+            let projected = record
+                .load
+                .resident_cells
+                .saturating_add(*cache.reservations.get(&record.node).unwrap_or(&0));
+            if below_resident_cells.is_some_and(|local| projected >= local) {
+                return None;
+            }
+            Some((record, projected))
+        })
+        .min_by_key(|(record, projected)| {
+            (
+                *projected,
+                record.load.host_websockets,
+                record.load.rss_bytes,
+                record.node.as_str(),
+            )
+        })
+        .map(|(record, _)| record.clone())?;
+    *cache.reservations.entry(record.node.clone()).or_default() += 1;
+    Some(ResolvedOwner {
+        node: record.node,
+        addr: record.addr,
+        expires_ms: record.expires_ms,
+        epoch: 0,
+        peer_protocol: record.peer_protocol,
+    })
+}
+
 /// Pick a live, non-pressured peer for an unowned cell this node cannot admit.
 ///
 /// This is the standalone scale-out path: node leases are already the
@@ -871,56 +991,33 @@ pub async fn resolve_node(
 /// candidate rather than an existing owner; the peer acquires the real epoch
 /// through the ordinary signed internal request.
 pub async fn capacity_peer(
+    cache: &mut CapacityPeerCache,
     c: &Client,
     bucket: &str,
     local_node: &str,
     below_resident_cells: Option<usize>,
+    ttl_ms: u64,
 ) -> anyhow::Result<Option<ResolvedOwner>> {
-    let mut best: Option<NodeRec> = None;
-    for node in diagnostic_node_ids(c, bucket).await? {
-        if node == local_node {
-            continue;
-        }
-        let Some((record, _)) =
-            read::<NodeRec>(c, bucket, &format!("nodes/{node}.json")).await?
-        else {
-            continue;
-        };
-        if record.expires_ms <= now_ms()
-            || record.addr.is_empty()
-            || record.load.sampled_ms == 0
-            || record.load.pressured
-            || below_resident_cells
-                .is_some_and(|local| record.load.resident_cells >= local)
-        {
-            continue;
-        }
-        let rank = (
-            record.load.resident_cells,
-            record.load.host_websockets,
-            record.load.rss_bytes,
-            record.node.as_str(),
-        );
-        let replace = best.as_ref().is_none_or(|current| {
-            rank
-                < (
-                    current.load.resident_cells,
-                    current.load.host_websockets,
-                    current.load.rss_bytes,
-                    current.node.as_str(),
-                )
-        });
-        if replace {
-            best = Some(record);
-        }
+    let refresh_ms = (ttl_ms / 5).clamp(CAPACITY_CACHE_MIN_MS, CAPACITY_CACHE_MAX_MS);
+    let refresh = cache
+        .refreshed_at
+        .is_none_or(|refreshed| refreshed.elapsed() >= Duration::from_millis(refresh_ms));
+    if refresh {
+        let nodes = capacity_node_ids(c, bucket, ttl_ms).await?;
+        cache.peers = collect_capacity_records(nodes, |node| async move {
+            Ok(read::<NodeRec>(c, bucket, &format!("nodes/{node}.json"))
+                .await?
+                .map(|(record, _)| record))
+        })
+        .await?;
+        cache.reservations.clear();
+        cache.refreshed_at = Some(Instant::now());
     }
-    Ok(best.map(|record| ResolvedOwner {
-        node: record.node,
-        addr: record.addr,
-        expires_ms: record.expires_ms,
-        epoch: 0,
-        peer_protocol: record.peer_protocol,
-    }))
+    Ok(select_capacity_peer(
+        cache,
+        local_node,
+        below_resident_cells,
+    ))
 }
 
 /// Read one node lease for a non-mutating direct reachability diagnostic.
@@ -1116,4 +1213,9 @@ mod tests {
             "hold"
         );
     }
+}
+
+#[cfg(all(test, celld_internal_tests))]
+mod private {
+    include!(env!("CELLD_CONFORMANCE_OWNERSHIP_TESTS"));
 }

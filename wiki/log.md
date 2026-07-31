@@ -6737,3 +6737,33 @@
   request, and anonymous `docker pull ghcr.io/denoland/celld:0.0.1`
   running `celld 0.0.1`. Remaining before the announcement: enable
   release immutability (repo settings; after any final v0.0.1 refresh).
+- 2026-07-30 (A 4,096-entry accept queue made 6,000 cells green and exposed
+  the next placement tail) Exact candidate `b08ea0a` repeated the frozen
+  six-node workload from fresh local state: 6,000 rooms, 12,000 clients,
+  14,188 opens, and 169,255 durable messages. All 6,000 ledgers verified with
+  zero workload errors, process failures, restarts, OOMs, or new kernel SYN
+  flood warnings. Connection p50/p95/p99/max was
+  558/990/1,762/7,732 ms; event lateness p99/max was 3/35 ms. This is the
+  red/green confirmation for the listener backlog fix. Bound snapshot:
+  `20260730T235230Z-six-node-6000-backlog-green`.
+
+  Phase timings explain the remaining connection tail. The driver was on the
+  California workstation while all nodes were in Vultr EWR; direct tailnet RTT
+  was 72–80 ms. The deliberate 1,200-client reconnect cohort at 180 seconds
+  saturated the 64 stateless ingress workers per node: in that window,
+  queue-wait p50/p99 was 169/1,261 ms and total Worker fetch p99 was
+  1,707 ms. Outside the cohort, queue-wait p99 was normally 2–3 ms. Fresh cell
+  ownership still cost about 415 ms at p50 inside celld, predominantly an
+  81 ms bucket read and 327 ms conditional ownership write; isolate startup
+  was only 97 ms at p99.
+
+  A separate sub-one-percent tail was an actual scale-out defect. Once an
+  ingress crossed the 1,000-cell low-water mark, 79 placement decisions each
+  scanned all 54 historical node-lease objects sequentially. The resulting
+  capacity lookup took roughly five seconds even though only six leases were
+  live. Capacity discovery now ignores obviously ancient object versions,
+  reads the remaining lease records with bounded concurrency, coalesces a
+  burst behind a short cache, and records local reservations so concurrent
+  placements spread across equally loaded peers. Private regressions cover
+  parallelism bounds, ancient-object filtering, and burst distribution. The
+  next paid run must prove this path live before the staircase advances.

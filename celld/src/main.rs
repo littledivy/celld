@@ -298,6 +298,8 @@ struct Ctx {
     // bucket read per node, not one read per cell.
     node_cache: Mutex<HashMap<String, ownership::NodeRec>>,
     node_resolving: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    capacity_peers: tokio::sync::Mutex<ownership::CapacityPeerCache>,
+    node_ttl_ms: u64,
     // A remote abort can race ahead of the original proxy request. Keep a
     // short-lived tombstone and serialize the target-cell enqueue with abort
     // delivery so the owner cannot lose that cancellation.
@@ -1579,10 +1581,12 @@ async fn ensure_cell_with_admission(
         let below_resident_cells = (!hard_capacity).then_some(local_resident_cells);
         let capacity_started = Instant::now();
         let peer = match ownership::capacity_peer(
+            &mut *cx.capacity_peers.lock().await,
             &cx.c,
             &cx.bucket,
             &cx.node,
             below_resident_cells,
+            cx.node_ttl_ms,
         )
         .await
         {
@@ -3690,6 +3694,10 @@ async fn async_main() -> anyhow::Result<()> {
         owner_cache: Mutex::new(HashMap::new()),
         node_cache: Mutex::new(HashMap::new()),
         node_resolving: Mutex::new(HashMap::new()),
+        capacity_peers: tokio::sync::Mutex::new(
+            ownership::CapacityPeerCache::default(),
+        ),
+        node_ttl_ms: ttl_ms,
         remote_aborts: Mutex::new(HashMap::new()),
         activating: Mutex::new(HashMap::new()),
         owed_activations: Mutex::new(std::collections::HashSet::new()),

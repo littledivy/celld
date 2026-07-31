@@ -10,6 +10,7 @@ const privateTestEnv = {
   CELLD_CONFORMANCE_JS_RUNTIME_TESTS: `${runtimeRoot}/workerd/js/actor_sqlite_runtime.rs`,
   CELLD_CONFORMANCE_WEB_PLATFORM_TESTS: `${runtimeRoot}/workerd/js/web_platform.rs`,
   CELLD_CONFORMANCE_STARTUP_TESTS: `${runtimeRoot}/p0/perf/listen_backlog.rs`,
+  CELLD_CONFORMANCE_OWNERSHIP_TESTS: `${runtimeRoot}/p0/perf/capacity_lookup.rs`,
 };
 
 // The corpus gate is a private --cfg, not a Cargo feature, so the public
