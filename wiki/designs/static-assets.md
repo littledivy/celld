@@ -461,21 +461,17 @@ Standalone mode has no upload session, JWT, CMCP staging, deployment queue, or
 agent download. The deploy machine already has bucket credentials, so it
 writes the public protocol directly.
 
-A future narrow, open, bucket-only command could be:
+Runtime `152e8fa` implemented the narrow, open, bucket-only command using the
+ordinary Wrangler project shape:
 
 ```sh
-celld deploy \
-  --script chat \
-  --modules ./dist-worker \
-  --assets ./dist/client \
-  --asset-binding ASSETS \
-  --not-found-handling single-page-application
+celld deploy --bucket s3://bucket/path --config wrangler.jsonc
 ```
 
 This revises the tooling punt in
-[deploy-without-cmcp](deploy-without-cmcp.md) only if standalone use justifies
-it. The durable protocol can ship first; CI can author the same objects before
-the convenience command exists.
+[deploy-without-cmcp](deploy-without-cmcp.md). The command accepts asset-only
+and Worker-plus-assets projects but deliberately implements a documented
+configuration allowlist rather than the entire moving Wrangler surface.
 
 The command:
 
@@ -732,9 +728,9 @@ celld-specific starter or manual asset copy is allowed.
    docs; prove on edge before stable.
 5. **Remove workarounds.** Replace the single-file starter with ordinary Vite
    output only after the executable Wrangler-to-celld proof passes.
-6. **Standalone authoring.** After the managed proof is released, test direct
-   bucket authoring against the frozen public format and decide whether it
-   belongs in `celld` or a companion tool.
+6. **Standalone authoring.** **Done locally:** `celld deploy` authors
+   asset-only and Worker-plus-assets projects directly into the same frozen
+   bucket format, with private protocol and live ten-node rollout coverage.
 7. **North-star proof.** With no repository context, deploy stock Vite plus a
    Worker API to a fresh exe.dev VM through the default channel.
 8. **Retire historical workarounds.** After that proof, remove or

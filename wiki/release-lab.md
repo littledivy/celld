@@ -570,3 +570,35 @@ These are lab observations, not yet the website cost denominator.
   every-generation-hibernates control remains useful, but is not a reason to
   delay the independent static-asset hill. Evidence:
   `alarm-hibernate-1000-recurring3-concurrent-c5546ef-20260731T061558Z`.
+- Native `celld deploy` now authors the versioned asset protocol directly from
+  an asset-only or Worker-plus-assets Wrangler JSON/JSONC project. It hashes
+  and uploads bodies before the index, manifest, and pointers; reuses only
+  blobs whose size and SHA-256 metadata verify; includes the asset index in
+  version identity; and refuses unsupported or unsafe filesystem behavior.
+  The private receiver/runtime suite covers directives, bindings,
+  worker-first routing, content types, write ordering, deduplication, metadata
+  repair, asset-only deployments, and real runtime serving. Exact runtime
+  candidate: `152e8fa`.
+- The corrected ten-node A-to-B asset rollout was green. Across 120.3 seconds
+  of native deployment plus rolling process restarts, the credentialless n11
+  driver attempted 50,167 direct-node reads and received 49,963 responses
+  whose complete body and metadata were exactly A or B. It accepted no 404,
+  status, integrity, truncation, or cross-version mixture. All ten nodes were
+  observed on both versions. The 204 transport interruptions (0.41%) comprised
+  202 connections interrupted before response headers and two 1 MiB bodies
+  interrupted after HTTP 200 while their directly addressed node was
+  deliberately restarted. A health-checked ingress should withdraw that
+  endpoint; direct static rotation cannot make a restarted process
+  continuously available. Evidence:
+  `static-assets-ab-b722cc4-20260731T0712Z`.
+- One Deno load-generator process, not celld, capped the first steady small
+  asset measurement around 1.3–1.5k requests/s. Four processes raised exact,
+  error-free aggregate HTML/JS/CSS rates to about 5.1k/5.0k/4.5k requests/s
+  while consuming roughly 2.5 driver cores; celld nodes remained around
+  0.08–0.29 cores and 197–204 MiB. A new-connection isolation check measured
+  n11-to-n1 Tailscale at 1 ms, n11-to-n1 HTTP p50 connect/TTFB/total at
+  1.5/4.5/5.4 ms, and n1 loopback total at 1.6 ms. The 45–55 ms p50 under
+  concurrency was therefore generator queueing, not base asset-serving
+  latency. Do not claim a celld throughput ceiling until independent driver
+  VMs or a more efficient native generator saturate the servers. Evidence:
+  `static-assets-saturation-b-b722cc4-20260731T0718Z`.

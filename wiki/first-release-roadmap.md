@@ -543,6 +543,17 @@ declared versions fails the run. Record per-node cutover time and the period in
 which both valid versions coexist; do not hide that rolling window behind an
 aggregate success rate.
 
+Completed 2026-07-31. Native standalone `celld deploy` now authors asset-only
+and Worker-plus-assets projects. The corrected ten-node A-to-B run returned
+49,963 exact A-or-B responses with zero status, integrity, truncation, or
+cross-version errors. Directly restarting addressed nodes interrupted 204 of
+50,167 attempts; this explicitly scopes rolling process availability to an
+external health-checked ingress. The first throughput ceiling was the n11 Deno
+driver: four processes reached roughly 4.5–5.1k small responses/s while celld
+remained lightly loaded. Do not publish a server maximum from that
+driver-limited result. Exact evidence and latency isolation are recorded in
+[[release-lab]].
+
 A separate 1,000-room write-cadence sweep runs at no writes, hourly, minutely,
 every ten seconds, and ten writes per second. The expected shape matters more
 than one point: object PUTs per cell rise and then flatten at the replication

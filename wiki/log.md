@@ -7174,3 +7174,43 @@
   the static-asset throughput plus A-to-B deploy-consistency probe; a
   longer-interval every-generation-hibernates alarm control is useful but not
   the next blocking hill.
+- 2026-07-31 (Native asset deployment and exact rolling cutover passed)
+  Standalone `celld deploy` now supports asset-only and Worker-plus-assets
+  Wrangler JSON/JSONC projects without CMCP. Candidate `152e8fa` writes
+  content-addressed bodies before the canonical index, manifest, and pointers;
+  verifies blob size/SHA metadata before reuse; repairs invalid metadata;
+  includes assets in version identity; and rejects unsafe or unsupported
+  filesystem/config behavior. The focused native-deploy coverage and all 265
+  private runtime tests passed, including real asset serving, bindings,
+  worker-first routing, directives, range/conditional requests, deduplication,
+  repair, and write ordering. Harness commits `af5efd1` and `b722cc4` add the
+  deterministic A/B fixture, steady probe, rolling cutover oracle, and explicit
+  pre-header versus mid-body interruption accounting.
+
+  The corrected ten-node run
+  `static-assets-ab-b722cc4-20260731T0712Z` was exact. During 120.3 seconds of
+  native A-to-B deployment and rolling restarts, n11 attempted 50,167
+  direct-node reads: 49,963 complete responses were exactly A or B, with zero
+  404, status, integrity, truncation, or cross-version mixture. All ten nodes
+  served both versions. The expected direct-address restart surface was 204
+  transport interruptions (0.41%): 202 before headers and two after HTTP 200
+  during 1 MiB bodies. A health-checked ingress must hide those endpoint
+  restarts; static direct-node rotation cannot.
+
+  One Deno generator limited steady small-object measurements to roughly
+  1.3–1.5k requests/s. Four processes raised exact aggregate HTML/JS/CSS
+  throughput to about 5.1k/5.0k/4.5k requests/s while consuming about 2.5
+  driver cores; server processes remained lightly loaded. Tailscale ping was
+  1 ms, 50 fresh n11-to-n1 HTTP connections measured connect/TTFB/total p50
+  1.5/4.5/5.4 ms, and n1 loopback total p50 was 1.6 ms. Thus the observed
+  45–55 ms concurrent p50 and initial throughput ceiling belonged to the
+  generator, not the asset runtime. Evidence:
+  `static-assets-saturation-b-b722cc4-20260731T0718Z`.
+
+  Exact live handoff: n1–n10 remain active on immutable runtime image
+  `celld-release-lab:152e8fa55283140b037d08f2cdf915020e074c4b`, serving asset
+  deployment B (`85674049f6d935a3`); n11 remains disabled and credentialless.
+  The workload dead-man lease was renewed through
+  `2026-07-31T13:20:37Z` and the dedicated reaper through `14:20:49Z`.
+  Next restore the chat deployment, verify the retained 10,000-ledger corpus,
+  and run the separate mostly-idle WebSocket connection-density staircase.
