@@ -626,8 +626,29 @@ replays and validates its room ledger, then remains open for the complete declar
 fails on an open/protocol/checksum error or any unsolicited close and records how many sockets are
 still open at the hold boundary. Driver ephemeral-port capacity is assessed against the largest
 planned cohort to one ingress, because Linux source ports can be reused for different destination
-tuples. Collect `fleet.sh diagnose` and `fleet.sh collect` evidence during each hold; stop
-increasing at the first repeatable error, resource, or latency boundary.
+tuples.
+
+The wrapper also samples `fleet.sh diagnose` during the hold and writes `diagnose-hold.txt` plus a
+machine-readable `fleet-hold.json`. Ratchet a resident-density step with explicit gates:
+
+```sh
+WS_DENSITY_MIN_RESIDENT_CELLS=10000 \
+WS_DENSITY_MIN_HOST_WEBSOCKETS=20000 \
+WS_DENSITY_MAX_LOAD_AGE_MS=15000 \
+./run-ws-density-remote.sh \
+  "ws-density-20000-resident-$stamp" \
+  ".state/results/<green-snapshot>/workload-manifest.json" \
+  2
+```
+
+`WS_DENSITY_HOLD_SAMPLE_DELAY_SECONDS` selects how far into the hold the snapshot begins (default 20
+seconds). Keep enough hold time for the fleet diagnostic to finish. A hibernatable WebSocket is
+host-owned and intentionally does not pin its isolate: if `LAB_IDLE_EVICT_S` is shorter than the
+test, the socket can remain alive while resident-cell count falls, and its next message reactivates
+the cell at a new epoch. Use an idle threshold longer than the complete run when proving resident
+density. Use a shorter threshold plus low-rate messages in a separate experiment when proving
+hibernation/reactivation behavior. Stop increasing at the first repeatable error, resource, or
+latency boundary.
 
 For smaller steps that fit the operator machine's port range, the equivalent direct command is:
 
