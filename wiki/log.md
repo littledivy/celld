@@ -8395,3 +8395,31 @@
   run predates that split, so its phase rates come from progress cadence and
   remain approximate. Repeat the identical shape on a fresh bucket before
   tuning wake throughput or extending the corpus toward 100,000 cells.
+
+- 2026-08-01 (All eight checked-in public examples now pass exact semantic
+  probes on the ten-node standalone fleet) The suite deploys the directories
+  under `celld/examples/` themselves with native `celld deploy`; it does not
+  substitute lab fixtures. In addition to the router and repaired WebSocket
+  evidence above, `async` proved timers, controlled in-fleet outbound fetch,
+  and a gap-free 1→101 storage interval; `body` populated 100 actors and served
+  1,000 exact JSON/sum updates at 3,797 requests/s in its verification phase;
+  `alarm` produced exactly one firing from one two-second arm; and `counter`
+  serialized 100 concurrent updates into the exact 1→101 interval. Raw results
+  are `.state/results/example-async-20260801T071046Z`,
+  `.state/results/example-body-20260801T071338Z`,
+  `.state/results/example-alarm-20260801T071512Z`, and
+  `.state/results/example-counter-20260801T071810Z`.
+
+  The final stateless gates each completed 1,000 exact responses with zero
+  failures. `hello` took 292 ms (p50 13.1 ms, p99 40.0 ms) and `webapi` took
+  296 ms (p50 13.4 ms, p99 43.4 ms), including path/query, UTF-8, base64, and
+  merged-header assertions. Raw results are
+  `.state/results/example-hello-fixed-20260801T072407Z` and
+  `.state/results/example-webapi-20260801T072448Z`. The first hello attempt
+  caught an incorrect lab oracle: celld deliberately presents the stable
+  internal `http://cell` origin to Worker code while preserving the external
+  path and query. The oracle now has a process regression for that contract.
+  This was harness debt, not a celld state-transition defect, so it did not add
+  a DST wishlist item. The next example-derived hills are faulted alarm and
+  WebSocket lifecycle runs; clean ring/fairness and 100,000-cell claims wait
+  for a fresh R2 bucket so old deployment classes cannot consume recovery work.
