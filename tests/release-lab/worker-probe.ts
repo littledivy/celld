@@ -1,15 +1,18 @@
 interface Options {
   ingresses: string[];
+  expectedVersions: string[];
   profile: "noop" | "cpu";
   durationMs: number;
   concurrency: number;
   iterations: number;
   timeoutMs: number;
+  maxTransportFraction: number;
   output: string;
 }
 
 interface WorkerReply {
   source: string;
+  version: string;
   profile: string;
   seed: number;
   iterations?: number;
@@ -18,9 +21,29 @@ interface WorkerReply {
 
 interface Outcome {
   kind: "ok" | "transport" | "status" | "integrity";
+  node: number;
+  ingress: string;
+  atMs: number;
   latencyMs: number;
   status?: number;
+  version?: string;
   detail?: string;
+}
+
+export interface OutcomeCounts {
+  ok: number;
+  transport: number;
+  status: number;
+  integrity: number;
+}
+
+interface IngressStats {
+  node: number;
+  ingress: string;
+  outcomes: OutcomeCounts;
+  versions: Record<string, number>;
+  firstVersionAt: Record<string, string>;
+  lastVersionAt: Record<string, string>;
 }
 
 if (import.meta.main) {
@@ -28,7 +51,7 @@ if (import.meta.main) {
   const result = await run(options);
   await Deno.writeTextFile(options.output, `${JSON.stringify(result, null, 2)}\n`);
   console.log(JSON.stringify(result));
-  if (result.failures !== 0) Deno.exitCode = 3;
+  if (!result.ok) Deno.exitCode = 3;
 }
 
 async function run(options: Options) {
@@ -43,7 +66,16 @@ async function run(options: Options) {
   const deadline = started + options.durationMs;
   const latencies: number[] = [];
   const anomalies: Outcome[] = [];
-  const counts = { ok: 0, transport: 0, status: 0, integrity: 0 };
+  const counts: OutcomeCounts = { ok: 0, transport: 0, status: 0, integrity: 0 };
+  const versions = Object.fromEntries(options.expectedVersions.map((version) => [version, 0]));
+  const ingressStats: IngressStats[] = options.ingresses.map((ingress, node) => ({
+    node,
+    ingress,
+    outcomes: { ok: 0, transport: 0, status: 0, integrity: 0 },
+    versions: Object.fromEntries(options.expectedVersions.map((version) => [version, 0])),
+    firstVersionAt: {},
+    lastVersionAt: {},
+  }));
   let sequence = 0;
 
   await Promise.all(
@@ -52,8 +84,16 @@ async function run(options: Options) {
         const current = sequence++;
         const outcome = await request(options, current, expectedChecksums);
         counts[outcome.kind]++;
+        const ingress = ingressStats[outcome.node];
+        ingress.outcomes[outcome.kind]++;
         if (outcome.kind === "ok") {
           latencies.push(outcome.latencyMs);
+          const version = outcome.version!;
+          versions[version]++;
+          ingress.versions[version]++;
+          const at = new Date(outcome.atMs).toISOString();
+          ingress.firstVersionAt[version] ??= at;
+          ingress.lastVersionAt[version] = at;
         } else if (anomalies.length < 20) {
           anomalies.push(outcome);
         }
@@ -64,23 +104,44 @@ async function run(options: Options) {
   const elapsedMs = performance.now() - started;
   const requests = Object.values(counts).reduce((sum, count) => sum + count, 0);
   const failures = requests - counts.ok;
+  const ok = probeIsHealthy(counts, requests, options.maxTransportFraction);
   return {
     schema: 1,
     type: "worker_probe_summary",
-    ok: failures === 0,
+    ok,
     started_at: startedAt,
     profile: options.profile,
     iterations: options.profile === "cpu" ? options.iterations : 0,
     ingresses: options.ingresses,
+    expected_versions: options.expectedVersions,
+    max_transport_fraction: options.maxTransportFraction,
     duration_ms: round(elapsedMs),
     concurrency: options.concurrency,
     requests,
     requests_per_second: round(requests * 1000 / elapsedMs),
     failures,
     outcomes: counts,
+    versions,
     latency_ms: distribution(latencies),
+    per_ingress: ingressStats.map((stats) => ({
+      node: stats.node,
+      ingress: stats.ingress,
+      outcomes: stats.outcomes,
+      versions: stats.versions,
+      first_version_at: stats.firstVersionAt,
+      last_version_at: stats.lastVersionAt,
+    })),
     anomaly_examples: anomalies,
   };
+}
+
+export function probeIsHealthy(
+  counts: OutcomeCounts,
+  requests: number,
+  maxTransportFraction: number,
+): boolean {
+  return requests > 0 && counts.status === 0 && counts.integrity === 0 &&
+    counts.transport / Math.max(1, requests) <= maxTransportFraction;
 }
 
 async function request(
@@ -89,37 +150,54 @@ async function request(
   expectedChecksums: number[],
 ): Promise<Outcome> {
   const seed = options.profile === "cpu" ? sequence % expectedChecksums.length : sequence >>> 0;
-  const ingress = options.ingresses[sequence % options.ingresses.length];
+  const node = sequence % options.ingresses.length;
+  const ingress = options.ingresses[node];
   const url = new URL(`/worker/${options.profile}`, ingress);
   url.searchParams.set("seed", String(seed));
   if (options.profile === "cpu") {
     url.searchParams.set("iterations", String(options.iterations));
   }
   const started = performance.now();
+  const atMs = Date.now();
   try {
     const response = await fetch(url, { signal: AbortSignal.timeout(options.timeoutMs) });
     const latencyMs = performance.now() - started;
     if (!response.ok) {
-      return { kind: "status", latencyMs, status: response.status };
+      return { kind: "status", node, ingress, atMs, latencyMs, status: response.status };
     }
     const value = await response.json() as WorkerReply;
     const expectedChecksum = options.profile === "cpu" ? expectedChecksums[seed] : undefined;
     if (
-      value.source !== "worker" || value.profile !== options.profile || value.seed !== seed ||
+      value.source !== "worker" || !options.expectedVersions.includes(value.version) ||
+      value.profile !== options.profile || value.seed !== seed ||
       (options.profile === "cpu" &&
         (value.iterations !== options.iterations || value.checksum !== expectedChecksum))
     ) {
       return {
         kind: "integrity",
+        node,
+        ingress,
+        atMs,
         latencyMs,
         status: response.status,
         detail: JSON.stringify(value).slice(0, 500),
       };
     }
-    return { kind: "ok", latencyMs, status: response.status };
+    return {
+      kind: "ok",
+      node,
+      ingress,
+      atMs,
+      latencyMs,
+      status: response.status,
+      version: value.version,
+    };
   } catch (error) {
     return {
       kind: "transport",
+      node,
+      ingress,
+      atMs,
       latencyMs: performance.now() - started,
       detail: error instanceof Error ? error.message : String(error),
     };
@@ -155,11 +233,13 @@ function round(value: number): number {
 export function parseOptions(args: string[]): Options {
   const options: Options = {
     ingresses: [],
+    expectedVersions: [],
     profile: "noop",
     durationMs: 30_000,
     concurrency: 64,
     iterations: 100_000,
     timeoutMs: 10_000,
+    maxTransportFraction: 0,
     output: "worker-probe.json",
   };
   for (let index = 0; index < args.length; index++) {
@@ -173,6 +253,14 @@ export function parseOptions(args: string[]): Options {
       case "--ingress":
         options.ingresses.push(new URL(value()).toString());
         break;
+      case "--expected-version": {
+        const version = value();
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(version)) {
+          throw new Error("--expected-version has an invalid value");
+        }
+        options.expectedVersions.push(version);
+        break;
+      }
       case "--profile": {
         const profile = value();
         if (profile !== "noop" && profile !== "cpu") {
@@ -193,6 +281,9 @@ export function parseOptions(args: string[]): Options {
       case "--timeout-ms":
         options.timeoutMs = positiveInteger(value(), flag);
         break;
+      case "--max-transport-fraction":
+        options.maxTransportFraction = fraction(value(), flag);
+        break;
       case "--output":
         options.output = value();
         break;
@@ -201,9 +292,19 @@ export function parseOptions(args: string[]): Options {
     }
   }
   if (options.ingresses.length === 0) throw new Error("at least one --ingress is required");
+  if (options.expectedVersions.length === 0) options.expectedVersions.push("baseline");
+  options.expectedVersions = [...new Set(options.expectedVersions)];
   if (options.concurrency > 4096) throw new Error("--concurrency must be <= 4096");
   if (options.iterations > 10_000_000) throw new Error("--iterations must be <= 10000000");
   return options;
+}
+
+function fraction(raw: string, flag: string): number {
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0 || value > 1) {
+    throw new Error(`${flag} must be a number from 0 through 1`);
+  }
+  return value;
 }
 
 function positiveInteger(raw: string, flag: string): number {

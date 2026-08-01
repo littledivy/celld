@@ -865,14 +865,14 @@ The first ten-node staircase on 2026-07-31 established the following lower bound
 for 30 seconds with one loopback generator and one celld process on every 4-vCPU loaded node; every
 response was checked and all 7.94 million requests across the six steps succeeded:
 
-| Profile | Concurrency/node | Fleet RPS | Mean node p99 |
-| --- | ---: | ---: | ---: |
-| noop | 16 | 42,115 | 12.4 ms |
-| noop | 64 | 53,741 | 29.2 ms |
-| noop | 256 | 55,693 | 81.4 ms |
-| CPU, 100k iterations | 16 | 33,539 | 14.5 ms |
-| CPU, 100k iterations | 64 | 40,343 | 36.7 ms |
-| CPU, 100k iterations | 256 | 39,205 | 128.1 ms |
+| Profile              | Concurrency/node | Fleet RPS | Mean node p99 |
+| -------------------- | ---------------: | --------: | ------------: |
+| noop                 |               16 |    42,115 |       12.4 ms |
+| noop                 |               64 |    53,741 |       29.2 ms |
+| noop                 |              256 |    55,693 |       81.4 ms |
+| CPU, 100k iterations |               16 |    33,539 |       14.5 ms |
+| CPU, 100k iterations |               64 |    40,343 |       36.7 ms |
+| CPU, 100k iterations |              256 |    39,205 |      128.1 ms |
 
 Concurrency 64/node is the useful first operating knee: moving to 256 gains only 3.6% for `noop`,
 loses 2.8% for the CPU profile, and greatly increases tails. The colocated generators consume about
@@ -884,6 +884,24 @@ Tailscale/network path, not aggregate celld dispatch, caused that plateau.
 Raw driver results are `.state/results/worker-local-fleet-20260801T051057Z` (concurrency 64) and
 `.state/results/worker-local-stair-20260801T051509Z` (16 and 256). Bound fleet evidence is
 `.state/results/20260801T052115Z-worker-local-fleet-staircase-green`.
+
+Exercise native deployment separately from the throughput staircase. This deploys a versioned Worker
+A, proves every node serves it, starts one continuous probe that accepts only exact A or B
+responses, deploys B through `celld deploy`, and rolls the ten nodes one at a time before proving a
+steady B fleet:
+
+```sh
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+./run-worker-cutover-remote.sh "worker-cutover-$stamp" 15 120 64
+```
+
+The result records exact per-ingress A/B counts and first/last observation timestamps alongside an
+action timeline for deployment and each node's restart/ready edge. Status and response-integrity
+errors are never accepted. The cutover gate permits at most 10% transport errors because this probe
+deliberately addresses each node directly and has no load balancer to remove a restarting endpoint;
+steady A and B permit none. Treat the measured transport fraction and outage duration as evidence
+for the future load-balancing/retry contract, not as an assertion that direct node addresses should
+remain available through process restart.
 
 Start with the listed staircase and preserve the first failed or plateaued point. Then vary one
 axis: CPU iterations at concurrency 64, node count, or deploy/node-loss under load. A clean maximum

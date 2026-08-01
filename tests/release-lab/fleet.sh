@@ -48,7 +48,7 @@ Commands:
   deploy-assets A|B            generate and deploy one static-asset version
   deploy-chat                  deploy the durable chatroom directly to R2
   deploy-actor-bench           deploy the actor-call benchmark directly to R2
-  deploy-worker-bench          deploy the Worker-only benchmark directly to R2
+  deploy-worker-bench [A|B]    deploy the Worker-only benchmark directly to R2
   start-loaded                 start the configured loaded nodes
   start-spare                  start any configured spare nodes
   start-all                    start all nodes
@@ -2852,7 +2852,13 @@ case "$command" in
       deploy-density) deploy_fixture tests/p0/perf/density ;;
       deploy-chat) deploy_fixture tests/release-lab/chatroom ;;
       deploy-actor-bench) deploy_fixture tests/release-lab/actor-bench ;;
-      deploy-worker-bench) deploy_fixture tests/release-lab/worker-bench ;;
+      deploy-worker-bench)
+        if [[ $# -gt 1 || ($# -eq 1 && ! "$1" =~ ^(A|B)$) ]]; then
+          echo "usage: ./fleet.sh deploy-worker-bench [A|B]" >&2
+          exit 2
+        fi
+        deploy_fixture tests/release-lab/worker-bench "${1:-}"
+        ;;
       deploy-assets)
         if [[ $# -ne 1 || ! "$1" =~ ^(A|B)$ ]]; then
           echo "usage: ./fleet.sh deploy-assets A|B" >&2

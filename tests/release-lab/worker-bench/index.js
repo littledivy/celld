@@ -1,3 +1,5 @@
+import { VERSION } from "./version.js";
+
 export function checksum(seed, iterations) {
   let value = seed >>> 0;
   for (let index = 0; index < iterations; index++) {
@@ -22,12 +24,13 @@ export default {
     try {
       const seed = integer(url.searchParams, "seed", 0xffff_ffff);
       if (url.pathname === "/worker/noop") {
-        return Response.json({ source: "worker", profile: "noop", seed });
+        return Response.json({ source: "worker", version: VERSION, profile: "noop", seed });
       }
       if (url.pathname === "/worker/cpu") {
         const iterations = integer(url.searchParams, "iterations", 10_000_000);
         return Response.json({
           source: "worker",
+          version: VERSION,
           profile: "cpu",
           seed,
           iterations,
