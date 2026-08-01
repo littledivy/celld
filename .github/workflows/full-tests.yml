@@ -69,9 +69,9 @@ jobs:
         run: |
           set -euo pipefail
           version=$(sed -n \
-            's/^litestream-version = "\(.*\)"$/\1/p' celld/Cargo.toml)
+            's/^litestream-version = "\(.*\)"$/\1/p' celld/crates/celld/Cargo.toml)
           sha=$(sed -n \
-            's/^litestream-commit = "\(.*\)"$/\1/p' celld/Cargo.toml)
+            's/^litestream-commit = "\(.*\)"$/\1/p' celld/crates/celld/Cargo.toml)
           if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
              [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
             echo "invalid public Litestream release pin" >&2
