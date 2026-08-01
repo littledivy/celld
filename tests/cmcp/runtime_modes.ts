@@ -16,6 +16,7 @@ if (
     "origins",
     "explorer",
     "routing",
+    "reentrant",
     "sampling",
     "capacity",
     "pressure-floor",
@@ -27,7 +28,7 @@ if (
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|sampling|capacity|pressure-floor|pressure-sticky|replication|waker-gc]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|pressure-floor|pressure-sticky|replication|waker-gc]",
   );
 }
 
@@ -1664,6 +1665,107 @@ async function nodeLeaseUsesDedicatedStorageTransport(): Promise<void> {
     );
   } finally {
     await stop([child], [bucket.server], [runtimeDirectory]);
+  }
+}
+
+async function actorFetchCyclesRemainReentrant(): Promise<void> {
+  const source = `
+    export class TestObject {
+      constructor(state, env) { this.env = env; }
+      async fetch(request) {
+        const url = new URL(request.url);
+        const size = Number(url.searchParams.get("size"));
+        const current = Number(url.searchParams.get("current"));
+        const remaining = Number(url.searchParams.get("remaining"));
+        const completed = Number(url.searchParams.get("completed"));
+        if (remaining === 0) {
+          return Response.json({ size, final: current, hops: completed });
+        }
+        const next = (current + 1) % size;
+        const target = new URL("http://actor/chain");
+        target.searchParams.set("size", String(size));
+        target.searchParams.set("current", String(next));
+        target.searchParams.set("remaining", String(remaining - 1));
+        target.searchParams.set("completed", String(completed + 1));
+        return await this.env.OBJECT.getByName("cell-" + next).fetch(target);
+      }
+    }
+    export default {
+      fetch(request, env) {
+        const input = new URL(request.url);
+        if (input.pathname === "/health") return new Response("ready");
+        const target = new URL("http://actor/chain");
+        for (const name of ["size", "remaining"]) {
+          target.searchParams.set(name, input.searchParams.get(name));
+        }
+        target.searchParams.set("current", "0");
+        target.searchParams.set("completed", "0");
+        return env.OBJECT.getByName("cell-0").fetch(target);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const runtime = await Deno.makeTempDir({ prefix: "celld-reentrant-fetch-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+      "--advertise",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtime,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_NODE: "reentrant-fetch",
+      CELLD_WORKERS: "4",
+      CELLD_ACTIVATIONS: "4",
+      CELLD_TTL_MS: "3000",
+      CELLD_IDLE_EVICT_S: "60",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+  try {
+    await waitForBody(port, "ready", "/health");
+    for (
+      const expected of [
+        { name: "A-to-A", size: 1, hops: 1, final: 0 },
+        { name: "A-to-B", size: 2, hops: 1, final: 1 },
+        { name: "A-to-B-to-A", size: 2, hops: 2, final: 0 },
+      ]
+    ) {
+      const response = await fetch(
+        `http://127.0.0.1:${port}/?size=${expected.size}&remaining=${expected.hops}`,
+        { signal: AbortSignal.timeout(10_000) },
+      );
+      assert.equal(response.status, 200, `${expected.name} must complete`);
+      assert.deepEqual(await response.json(), {
+        size: expected.size,
+        final: expected.final,
+        hops: expected.hops,
+      });
+    }
+  } finally {
+    await stop([child], [bucket.server], [runtime]);
   }
 }
 
@@ -7514,6 +7616,8 @@ if (selectedSuite === "replication") {
   await nodeLeaseUsesDedicatedStorageTransport();
   await unavailableNodeLookupIsNegativeCached();
   await liveOwnerRoutingDoesNotCauseTakeover();
+} else if (selectedSuite === "reentrant") {
+  await actorFetchCyclesRemainReentrant();
 } else if (selectedSuite === "explorer") {
   await sqliteExplorerReadsHibernatedReplica();
 } else if (selectedSuite === "waker-gc") {
@@ -7541,6 +7645,7 @@ if (
   selectedSuite !== "byo" &&
   selectedSuite !== "explorer" &&
   selectedSuite !== "routing" &&
+  selectedSuite !== "reentrant" &&
   selectedSuite !== "sampling" &&
   selectedSuite !== "capacity" &&
   selectedSuite !== "pressure-sticky" &&
@@ -7561,6 +7666,7 @@ if (selectedSuite === "all") {
   await nodeLeaseUsesDedicatedStorageTransport();
   await unavailableNodeLookupIsNegativeCached();
   await liveOwnerRoutingDoesNotCauseTakeover();
+  await actorFetchCyclesRemainReentrant();
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
   await pressureSheddingMovesCellsToSpare();

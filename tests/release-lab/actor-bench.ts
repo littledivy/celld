@@ -1,0 +1,390 @@
+interface Options {
+  ingresses: string[];
+  mode: "smoke" | "waterfall" | "ring" | "websocket";
+  durationMs: number;
+  concurrency: number;
+  actors: number;
+  hops: number;
+  ringSize: number;
+  sockets: number;
+  requestTimeoutMs: number;
+  prefix: string;
+  results?: string;
+}
+
+interface ChainPayload {
+  ok: boolean;
+  prefix: string;
+  size: number;
+  hops: number;
+  final_index: number;
+}
+
+interface Distribution {
+  count: number;
+  p50: number;
+  p95: number;
+  p99: number;
+  max: number;
+}
+
+if (import.meta.main) {
+  const options = parseOptions(Deno.args);
+  const summary = options.mode === "smoke"
+    ? await smoke(options)
+    : options.mode === "websocket"
+    ? await websocketBenchmark(options)
+    : await chainBenchmark(options);
+  const encoded = `${JSON.stringify(summary, null, 2)}\n`;
+  console.log(encoded.trimEnd());
+  if (options.results !== undefined) {
+    await Deno.writeTextFile(options.results, encoded);
+  }
+}
+
+async function smoke(options: Options) {
+  const cases = [
+    { path: "/self", size: 1, hops: 1, finalIndex: 0 },
+    { path: "/pair", size: 2, hops: 1, finalIndex: 1 },
+    { path: "/cycle", size: 2, hops: 2, finalIndex: 0 },
+  ];
+  const results: Record<string, unknown>[] = [];
+  for (let ingressIndex = 0; ingressIndex < options.ingresses.length; ingressIndex++) {
+    const ingress = options.ingresses[ingressIndex];
+    const health = await fetchJson(
+      new URL("/health", ingress),
+      options.requestTimeoutMs,
+    ) as { ok?: boolean; workload?: string };
+    if (health.ok !== true || health.workload !== "actor-bench-v1") {
+      throw new Error(`unexpected health response from ${ingress}: ${JSON.stringify(health)}`);
+    }
+    for (const testCase of cases) {
+      const prefix = `${options.prefix}-s${ingressIndex}-${testCase.path.slice(1)}`;
+      const url = new URL(testCase.path, ingress);
+      url.searchParams.set("prefix", prefix);
+      const started = performance.now();
+      const payload = await fetchJson(url, options.requestTimeoutMs) as ChainPayload;
+      const latencyMs = performance.now() - started;
+      assertChain(payload, {
+        prefix,
+        size: testCase.size,
+        hops: testCase.hops,
+        finalIndex: testCase.finalIndex,
+      });
+      results.push({
+        ingress,
+        case: testCase.path.slice(1),
+        latency_ms: round(latencyMs),
+        ...payload,
+      });
+    }
+  }
+  return {
+    schema: 1,
+    mode: "smoke",
+    passed: true,
+    ingresses: options.ingresses.length,
+    checks: results.length,
+    results,
+  };
+}
+
+async function chainBenchmark(options: Options) {
+  const startedAt = new Date().toISOString();
+  const benchmarkStarted = performance.now();
+  const deadline = benchmarkStarted + options.durationMs;
+  const latencies: number[] = [];
+  const errors: Record<string, number> = {};
+  let requestIndex = 0;
+  let successes = 0;
+
+  await Promise.all(Array.from({ length: options.concurrency }, async () => {
+    while (performance.now() < deadline) {
+      const index = requestIndex++;
+      const ingress = options.ingresses[index % options.ingresses.length];
+      const actorGroup = index % options.actors;
+      const prefix = `${options.prefix}-${actorGroup}`;
+      const url = new URL(`/${options.mode}`, ingress);
+      url.searchParams.set("prefix", prefix);
+      url.searchParams.set("hops", String(options.hops));
+      const expectedSize = options.mode === "waterfall" ? options.hops + 1 : options.ringSize;
+      if (options.mode === "ring") url.searchParams.set("size", String(options.ringSize));
+
+      const requestStarted = performance.now();
+      try {
+        const payload = await fetchJson(url, options.requestTimeoutMs) as ChainPayload;
+        assertChain(payload, {
+          prefix,
+          size: expectedSize,
+          hops: options.hops,
+          finalIndex: options.hops % expectedSize,
+        });
+        latencies.push(performance.now() - requestStarted);
+        successes++;
+      } catch (error) {
+        const key = error instanceof Error ? error.name : "UnknownError";
+        errors[key] = (errors[key] ?? 0) + 1;
+      }
+    }
+  }));
+
+  const durationMs = performance.now() - benchmarkStarted;
+  return {
+    schema: 1,
+    mode: options.mode,
+    started_at: startedAt,
+    duration_ms: durationMs,
+    concurrency: options.concurrency,
+    actors: options.actors,
+    hops: options.hops,
+    ring_size: options.mode === "ring" ? options.ringSize : undefined,
+    requests: requestIndex,
+    successes,
+    failures: requestIndex - successes,
+    errors,
+    requests_per_second: round(successes / (durationMs / 1000)),
+    latency_ms: distribution(latencies),
+  };
+}
+
+async function websocketBenchmark(options: Options) {
+  const sockets: WebSocket[] = [];
+  const connectMs: number[] = [];
+  const readyMs: number[] = [];
+  const rttMs: number[] = [];
+  const errors: Record<string, number> = {};
+
+  await mapLimit(
+    Array.from({ length: options.sockets }, (_, index) => index),
+    options.concurrency,
+    async (index) => {
+      const ingress = options.ingresses[index % options.ingresses.length];
+      const url = new URL("/ws", ingress);
+      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+      url.searchParams.set("name", `${options.prefix}-ws-${index % options.actors}`);
+      const opened = await openWebSocket(url, options.requestTimeoutMs);
+      sockets.push(opened.socket);
+      connectMs.push(opened.openMs);
+      readyMs.push(opened.readyMs);
+    },
+  );
+
+  const deadline = performance.now() + options.durationMs;
+  let sequence = 0;
+  await Promise.all(sockets.map(async (socket, socketIndex) => {
+    while (performance.now() < deadline && socket.readyState === WebSocket.OPEN) {
+      const payload = `${socketIndex}:${sequence++}:${crypto.randomUUID()}`;
+      const started = performance.now();
+      try {
+        await echo(socket, payload, options.requestTimeoutMs);
+        rttMs.push(performance.now() - started);
+      } catch (error) {
+        const key = error instanceof Error ? error.name : "UnknownError";
+        errors[key] = (errors[key] ?? 0) + 1;
+        break;
+      }
+    }
+  }));
+  for (const socket of sockets) socket.close(1000, "benchmark complete");
+
+  const failures = Object.values(errors).reduce((sum, count) => sum + count, 0);
+  return {
+    schema: 1,
+    mode: "websocket",
+    sockets_requested: options.sockets,
+    sockets_opened: sockets.length,
+    actors: options.actors,
+    duration_ms: options.durationMs,
+    echoes: rttMs.length,
+    failures,
+    errors,
+    connection_open_ms: distribution(connectMs),
+    connection_ready_ms: distribution(readyMs),
+    round_trip_ms: distribution(rttMs),
+  };
+}
+
+async function openWebSocket(url: URL, timeoutMs: number) {
+  const started = performance.now();
+  const socket = new WebSocket(url);
+  await event(socket, "open", timeoutMs);
+  const openMs = performance.now() - started;
+  const message = await event(socket, "message", timeoutMs) as MessageEvent;
+  if (message.data !== "ready") {
+    socket.close();
+    throw new Error(`expected ready, received ${String(message.data)}`);
+  }
+  return { socket, openMs, readyMs: performance.now() - started };
+}
+
+async function echo(socket: WebSocket, payload: string, timeoutMs: number) {
+  const response = event(socket, "message", timeoutMs) as Promise<MessageEvent>;
+  socket.send(payload);
+  const message = await response;
+  if (message.data !== payload) {
+    throw new Error(`echo mismatch: expected ${payload}, received ${String(message.data)}`);
+  }
+}
+
+function event(target: WebSocket, name: "open" | "message", timeoutMs: number) {
+  return new Promise<Event>((resolve, reject) => {
+    const timeout = setTimeout(
+      () => finish(new DOMException(`${name} timed out`, "TimeoutError")),
+      timeoutMs,
+    );
+    const success = (value: Event) => finish(undefined, value);
+    const failure = () =>
+      finish(
+        new Error(`websocket ${target.readyState === WebSocket.CLOSED ? "closed" : "failed"}`),
+      );
+    const finish = (error?: Error, value?: Event) => {
+      clearTimeout(timeout);
+      target.removeEventListener(name, success);
+      target.removeEventListener("error", failure);
+      target.removeEventListener("close", failure);
+      if (error !== undefined) reject(error);
+      else resolve(value!);
+    };
+    target.addEventListener(name, success, { once: true });
+    target.addEventListener("error", failure, { once: true });
+    target.addEventListener("close", failure, { once: true });
+  });
+}
+
+async function fetchJson(url: URL, timeoutMs: number) {
+  const signal = AbortSignal.timeout(timeoutMs);
+  const response = await fetch(url, { signal });
+  const body = await response.text();
+  if (!response.ok) {
+    throw new Error(`${response.status} ${url}: ${body.slice(0, 500)}`);
+  }
+  try {
+    return JSON.parse(body);
+  } catch {
+    throw new Error(`non-JSON response from ${url}: ${body.slice(0, 500)}`);
+  }
+}
+
+function assertChain(
+  payload: ChainPayload,
+  expected: { prefix: string; size: number; hops: number; finalIndex: number },
+) {
+  if (
+    payload.ok !== true || payload.prefix !== expected.prefix || payload.size !== expected.size ||
+    payload.hops !== expected.hops || payload.final_index !== expected.finalIndex
+  ) {
+    throw new Error(
+      `chain mismatch: expected ${JSON.stringify(expected)}, received ${JSON.stringify(payload)}`,
+    );
+  }
+}
+
+async function mapLimit<T>(values: T[], limit: number, visit: (value: T) => Promise<void>) {
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, values.length) }, async () => {
+    while (next < values.length) {
+      const index = next++;
+      await visit(values[index]);
+    }
+  }));
+}
+
+function distribution(values: number[]): Distribution {
+  if (values.length === 0) return { count: 0, p50: 0, p95: 0, p99: 0, max: 0 };
+  values.sort((a, b) => a - b);
+  const percentile = (value: number) =>
+    values[Math.min(values.length - 1, Math.ceil(value * values.length) - 1)];
+  return {
+    count: values.length,
+    p50: round(percentile(0.50)),
+    p95: round(percentile(0.95)),
+    p99: round(percentile(0.99)),
+    max: round(values.at(-1)!),
+  };
+}
+
+function round(value: number) {
+  return Math.round(value * 100) / 100;
+}
+
+function parseOptions(args: string[]): Options {
+  const options: Options = {
+    ingresses: [],
+    mode: "smoke",
+    durationMs: 30_000,
+    concurrency: 32,
+    actors: 100,
+    hops: 10,
+    ringSize: 10,
+    sockets: 100,
+    requestTimeoutMs: 30_000,
+    prefix: `actor-${Date.now()}`,
+  };
+  const value = (flag: string, index: number) => {
+    const result = args[index + 1];
+    if (result === undefined) throw new Error(`${flag} requires a value`);
+    return result;
+  };
+  for (let index = 0; index < args.length; index++) {
+    const argument = args[index];
+    switch (argument) {
+      case "--ingress":
+        options.ingresses.push(normalizeIngress(value(argument, index++)));
+        break;
+      case "--mode": {
+        const mode = value(argument, index++);
+        if (!["smoke", "waterfall", "ring", "websocket"].includes(mode)) {
+          throw new Error(`invalid mode: ${mode}`);
+        }
+        options.mode = mode as Options["mode"];
+        break;
+      }
+      case "--duration-seconds":
+        options.durationMs = positiveInteger(value(argument, index++), argument) * 1000;
+        break;
+      case "--concurrency":
+        options.concurrency = positiveInteger(value(argument, index++), argument);
+        break;
+      case "--actors":
+        options.actors = positiveInteger(value(argument, index++), argument);
+        break;
+      case "--hops":
+        options.hops = positiveInteger(value(argument, index++), argument);
+        break;
+      case "--ring-size":
+        options.ringSize = positiveInteger(value(argument, index++), argument);
+        break;
+      case "--sockets":
+        options.sockets = positiveInteger(value(argument, index++), argument);
+        break;
+      case "--request-timeout-ms":
+        options.requestTimeoutMs = positiveInteger(value(argument, index++), argument);
+        break;
+      case "--prefix":
+        options.prefix = value(argument, index++);
+        break;
+      case "--results":
+        options.results = value(argument, index++);
+        break;
+      default:
+        throw new Error(`unknown argument: ${argument}`);
+    }
+  }
+  if (options.ingresses.length === 0) throw new Error("at least one --ingress is required");
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$/.test(options.prefix)) {
+    throw new Error("--prefix must be a short actor-name-safe value");
+  }
+  if (options.hops > 256) throw new Error("--hops cannot exceed 256");
+  return options;
+}
+
+function normalizeIngress(value: string) {
+  const url = new URL(value);
+  if (!url.pathname.endsWith("/")) url.pathname += "/";
+  return url.toString();
+}
+
+function positiveInteger(value: string, flag: string) {
+  if (!/^[1-9][0-9]*$/.test(value)) throw new Error(`${flag} requires a positive integer`);
+  return Number(value);
+}

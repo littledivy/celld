@@ -7933,3 +7933,26 @@
   Clippy on the changed crates, and `deno task check` pass. Next: roll the exact
   commit to the fleet and repeat the same pilot before increasing the durable
   population.
+
+- 2026-07-31 (Added the actor-call hill before treating rings as a benchmark)
+  The runtime already contains two intended paths: a currently owned target is
+  dispatched inside the isolate, while another target crosses the host routing
+  channel; the actor event loop drains reentrant jobs while the original event
+  is suspended. What was missing was one exact end-to-end assertion of the
+  composition. A private real-process regression now requires A-to-A, A-to-B,
+  and A-to-B-to-A `fetch()` cycles to finish under a timeout with the exact hop
+  and final-actor result. A-to-B-to-A specifically holds A open while B calls it
+  back, so a reentrancy regression deadlocks the test rather than hiding behind
+  a transport unit.
+
+  Added a directly deployable release-lab Worker and an n11 driver using the
+  same primitive for correctness smoke, sequential waterfalls, wrapped actor
+  rings, and hibernatable WebSocket ping-pong. The driver separates WebSocket
+  open, actor-ready, and echo RTT distributions. The experiment order is:
+  native `celld deploy`; all-ingress self/pair/cycle smoke; waterfall hops;
+  ring size and hops; distinct actor population above the residency ceiling;
+  WebSocket socket count and echo rate; only then combined turnover and node
+  faults. Each axis is climbed independently and the first red point is
+  preserved. This runtime/event-loop behavior is outside the sans-I/O DST
+  boundary; the real process regression is the appropriate ratchet, while the
+  fleet covers actual cross-node placement.

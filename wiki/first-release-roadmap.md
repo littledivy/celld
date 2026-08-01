@@ -29,6 +29,7 @@ operability, and the cost model published on the website.
 - [x] Clear the 1,000-room intermediate step with 2,000 active clients.
 - [x] Gate and publish the exact four-platform runtime for the paid proof.
 - [x] Freeze the 10+1-node paid-run shape and numerical stop conditions.
+- [ ] Prove A-to-A, A-to-B, and reentrant A-to-B-to-A calls, then climb actor-chain load.
 - [ ] Run and publish the 10,000-room cost, capacity, and failure report.
 - [ ] Reconcile the website and support claims with measured results.
 - [ ] Complete release hygiene, rehearsal, immutable publication, and rollback.
@@ -553,6 +554,22 @@ driver: four processes reached roughly 4.5–5.1k small responses/s while celld
 remained lightly loaded. Do not publish a server maximum from that
 driver-limited result. Exact evidence and latency isolation are recorded in
 [[release-lab]].
+
+**Actor-call waterfalls, rings, and WebSocket ping-pong.** Before treating an
+actor ring as a performance result, require exact standalone correctness for
+A-to-A, A-to-B, and A-to-B-to-A `fetch()` calls. The last case is the critical
+reentrancy shape: A remains suspended on B while B calls A back. A timeout,
+wrong final actor, or wrong hop count fails the deployment.
+
+After that gate, climb four axes independently: sequential waterfall length,
+wrapped ring length, distinct actor population, and request concurrency. A
+separate WebSocket run increases sockets and echo rate independently, recording
+connection-open, actor-ready, and steady-state RTT distributions. Run the
+drivers from n11 over the private overlay and address every loaded node as an
+ingress. Small actor populations measure hot routing; populations above the
+resident ceiling deliberately combine routing with activation and LRU
+turnover. The release-lab commands and result schema live in
+`tests/release-lab/README.md`.
 
 A separate 1,000-room write-cadence sweep runs at no writes, hourly, minutely,
 every ten seconds, and ten writes per second. The expected shape matters more

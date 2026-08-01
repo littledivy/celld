@@ -785,6 +785,52 @@ sufficient for an N-2 availability claim: after losing two nodes, 10,000 / 8 lan
 1,250 hard ceiling. The measured N-2 policy is high/low 1,563/1,250, which leaves the 1,250-cell
 survivor equilibrium at 80% of the hard limit. Record the active pair in every fault result.
 
+## Actor-call workloads
+
+The actor benchmark isolates calls between Durable Objects from the larger chat workload. Deploy it
+through the same standalone path a user runs, then restart the loaded processes so every node reads
+the new deployment pointer:
+
+```sh
+./fleet.sh deploy-actor-bench
+./fleet.sh stop-all
+./fleet.sh start-loaded
+./fleet.sh wait-ready 180 10
+```
+
+Start with the correctness gate. It hits every loaded ingress and requires A-to-A, A-to-B, and the
+reentrant A-to-B-to-A cycle to return the exact hop count and final actor. A timeout is a failure;
+the cycle must not deadlock while A awaits B's callback:
+
+```sh
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+./run-actor-bench-remote.sh "actor-smoke-$stamp" smoke
+```
+
+The same actor code provides longer sequential waterfalls and wrapped rings. Change only one axis
+per run and preserve the first failed point:
+
+```sh
+ACTOR_BENCH_ACTORS=1000 ACTOR_BENCH_HOPS=10 \
+  ./run-actor-bench-remote.sh "waterfall-10-$stamp" waterfall 60 64
+
+ACTOR_BENCH_ACTORS=1000 ACTOR_BENCH_RING_SIZE=100 ACTOR_BENCH_HOPS=100 \
+  ./run-actor-bench-remote.sh "ring-100-$stamp" ring 60 64
+```
+
+WebSocket mode opens hibernatable sockets through independently selected ingress nodes and performs
+one outstanding echo at a time on each socket. It reports TCP/WebSocket-open time, actor-ready time,
+and steady-state echo RTT separately:
+
+```sh
+ACTOR_BENCH_ACTORS=1000 ACTOR_BENCH_SOCKETS=10000 \
+  ./run-actor-bench-remote.sh "ws-ping-pong-10000-$stamp" websocket 300 256
+```
+
+Run small actor counts first to measure hot routing, then raise `ACTOR_BENCH_ACTORS` to force cold
+activation, cross-node ownership, and residency turnover. Waterfall length, actor population,
+concurrency, and socket count are independent axes; do not raise them together.
+
 ## Evidence and cleanup
 
 Collected snapshots live under `.state/results/` and intentionally exclude credential files. Before
