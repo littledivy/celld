@@ -72,6 +72,49 @@ about widening the seam so more shipping code runs under the same lens.
    deep sim — the two-exercisers plan in the record below. Catches design bugs
    the random simulator's incompleteness can miss.
 
+### Lab-derived DST wishlist
+
+When a release-lab defect can only be ratcheted with a process test because the
+current sans-IO boundary cannot express it, record the missing model surface
+here. A process test remains the immediate regression; this list is the debt,
+not a reason to delay the fix.
+
+- **Capacity-peer traversal and admission reservations.** Model versioned/stale
+  load samples, local reservations, authenticated capacity rejection, cache
+  invalidation, and bounded traversal through distinct peers. The live bug
+  fixed by `9b6b61b`/`83f7532` needed a four-process test: two admissions raced
+  for A's final slot and the loser had to reject stale-full A and B before
+  reaching spare C. Current DST covers ownership-CAS contention, not this
+  routing/admission protocol. The tooth should retain a disproven peer or omit
+  the pre-activation reservation and fail progress/capacity invariants.
+- **Indexed dead-node recovery as an effect loop.** Extend the store port with
+  paginated/delimited LIST and conditional delete, then drive marker-before-CAS,
+  one batched marker scan for many dead sessions, partial read failure, marker
+  cleanup, node-record retirement, and waker-lease renewal/loss during a long
+  scan. The `4836a00` → `ec68ad9` → `639c7d5` → generation-index fixes have
+  fault-injected process coverage, while DST currently checks the liveness
+  decision and dead-owner takeover but not the storage/index protocol or its
+  asymptotic fanout.
+- **Registry/latch transition mechanism.** `activation_transaction` now models
+  restore → runtime-ready → registry-publication and forbids dead residents,
+  but it does not run the production activation latch, `begin_close`, registry
+  mutex, sender channel, or accounting adapter. Reify reservation acquire/release,
+  publish, close, and retry as effects so DST can catch adapter ordering and
+  publication leaks rather than assuming those effects are faithful.
+- **Atomic WebSocket pending→live publication.** The `c5af775` bug lived in two
+  separately locked registries: a frame could arrive after pending drain but
+  before live-sender publication. It has a 1,000-race process regression, not a
+  DST test. Add an abstract connection-registration state machine (pending
+  frames, live sender, close, emit) driven by the real registry transition;
+  the tooth splits drain from publish and must strand a frame.
+- **Nested actor-call scheduling and fairness.** Rings create dependency graphs
+  of suspended actor events while later hops and reentrant callbacks run. The
+  V8 handler stays outside DST, but `CellRuntime` can emit scripted
+  call/suspend/resume/complete events. Model bounded Worker slots, per-actor
+  serialization, reentrancy, cancellation, and one slow ring among many fast
+  rings; assert global progress and bounded starvation. This is a wishlist
+  item until the ring lab produces a concrete invariant or failure shape.
+
 ### Closing the seam — slice tracker (roadmap #1)
 
 The seam state today: the *leaf* decisions run in production over the core
