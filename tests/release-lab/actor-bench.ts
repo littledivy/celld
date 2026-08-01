@@ -42,6 +42,7 @@ if (import.meta.main) {
   if (options.results !== undefined) {
     await Deno.writeTextFile(options.results, encoded);
   }
+  if ((summary as { failures?: number }).failures) Deno.exitCode = 1;
 }
 
 async function smoke(options: Options) {
@@ -114,6 +115,7 @@ async function smoke(options: Options) {
     schema: 1,
     mode: "smoke",
     passed: true,
+    prefix: options.prefix,
     ingresses: options.ingresses.length,
     checks: results.length,
     placements,
@@ -170,7 +172,7 @@ async function chainBenchmark(options: Options) {
         latencies.push(performance.now() - requestStarted);
         successes++;
       } catch (error) {
-        const key = error instanceof Error ? error.name : "UnknownError";
+        const key = failureKey(error);
         errors[key] = (errors[key] ?? 0) + 1;
       }
     }
@@ -180,6 +182,7 @@ async function chainBenchmark(options: Options) {
   return {
     schema: 1,
     mode: options.mode,
+    prefix: options.prefix,
     started_at: startedAt,
     duration_ms: durationMs,
     concurrency: options.concurrency,
@@ -227,7 +230,7 @@ async function websocketBenchmark(options: Options) {
         await echo(socket, payload, options.requestTimeoutMs);
         rttMs.push(performance.now() - started);
       } catch (error) {
-        const key = error instanceof Error ? error.name : "UnknownError";
+        const key = failureKey(error);
         errors[key] = (errors[key] ?? 0) + 1;
         break;
       }
@@ -239,6 +242,7 @@ async function websocketBenchmark(options: Options) {
   return {
     schema: 1,
     mode: "websocket",
+    prefix: options.prefix,
     sockets_requested: options.sockets,
     sockets_opened: sockets.length,
     actors: options.actors,
@@ -355,6 +359,11 @@ function distribution(values: number[]): Distribution {
 
 function round(value: number) {
   return Math.round(value * 100) / 100;
+}
+
+function failureKey(error: unknown) {
+  if (!(error instanceof Error)) return `UnknownError: ${String(error).slice(0, 300)}`;
+  return `${error.name}: ${error.message.slice(0, 300)}`;
 }
 
 function parseOptions(args: string[]): Options {

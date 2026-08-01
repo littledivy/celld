@@ -123,6 +123,51 @@ run_status=${PIPESTATUS[0]}
 set -e
 
 scp -r "${ssh_opts[@]}" "$target:$remote_output/." "$local_output/"
+if [[ "$mode" == smoke && -f "$local_output/summary.json" &&
+      -f "$STATE/r2-credentials.env" && -x "$(command -v aws || true)" ]]; then
+  # Snapshot authoritative ownership after the calls complete. Touching A and
+  # B through different ingresses is an intent; distinct own.json node IDs are
+  # the proof that the request actually crossed machines.
+  # shellcheck disable=SC1091
+  set -a
+  source "$STATE/r2-credentials.env"
+  set +a
+  export LAB_BUCKET S3_ENDPOINT
+  jq -r ".placements[] | [.prefix, (.current|tostring), .requested_ingress, .actor_id, .actor_name] | @tsv" \
+    "$local_output/summary.json" |
+    xargs -P 8 -n 5 bash -c '
+      record=$(aws s3 cp \
+        "s3://$LAB_BUCKET/cells/BenchActor:$3/own.json" - \
+        --endpoint-url "$S3_ENDPOINT" --only-show-errors)
+      jq -cn \
+        --arg prefix "$0" \
+        --argjson current "$1" \
+        --arg requested_ingress "$2" \
+        --arg actor_id "$3" \
+        --arg actor_name "$4" \
+        --argjson own "$record" \
+        "{prefix:\$prefix,current:\$current,requested_ingress:\$requested_ingress,actor_id:\$actor_id,actor_name:\$actor_name,owner_node:\$own.node,epoch:\$own.epoch}"
+    ' >"$local_output/ownership.jsonl"
+  jq -s '
+    group_by(.prefix)
+    | map({
+        prefix:.[0].prefix,
+        requested_ingresses:(map(.requested_ingress)|unique),
+        owner_nodes:(map(.owner_node)|unique),
+        distinct_owners:(map(.owner_node)|unique|length)
+      })
+    | {
+        pairs:length,
+        cross_node_pairs:(map(select(.distinct_owners == 2))|length),
+        colocated_pairs:(map(select(.distinct_owners != 2))|length),
+        details:.
+      }
+  ' "$local_output/ownership.jsonl" >"$local_output/ownership-summary.json"
+  if [[ "$(jq -r .colocated_pairs "$local_output/ownership-summary.json")" != 0 ]]; then
+    echo "smoke did not place every A/B pair on distinct nodes" >&2
+    run_status=1
+  fi
+fi
 jq -n \
   --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --arg harness_commit "$commit" \
