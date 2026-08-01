@@ -4787,6 +4787,13 @@ async fn async_main() -> anyhow::Result<()> {
 
     let scx = cx.clone();
     let flusher = std::sync::Arc::new(wake::WakeFlusher::new());
+    // Arm-time wake durability: a committed alarm that tightens the durable
+    // bound PUTs its entry before the app's setAlarm/transaction ack.
+    js::set_arm_gate(js::ArmGate {
+        c: cx.c.clone(),
+        bucket: cx.bucket.clone(),
+        flusher: flusher.clone(),
+    });
     let sweep_flusher = flusher.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
@@ -4841,7 +4848,31 @@ async fn async_main() -> anyhow::Result<()> {
                 if !sweep_flusher.tracks(&scope) {
                     sweep_flusher.adopt(&scope, activated_with);
                 }
-                sweep_flusher.reconcile(&scx.c, &scx.bucket, &scope, ms).await;
+                // A consumed alarm's entry may be deleted only once the
+                // consuming commit is replicated: sync-wait the cell's db
+                // first. Losing that commit after the delete would leave
+                // replicated truth armed with no entry — an unrecoverable
+                // lost wake. A failed wait defers the delete one tick (a
+                // stale entry is one spurious wake); an absent control
+                // socket falls back to the historical ungated delete.
+                let consume_durable = if ms < 0 && sweep_flusher.tracks(&scope) {
+                    let epoch =
+                        scx.epochs.lock().unwrap().get(&scope).copied().unwrap_or(1);
+                    match scx
+                        .repl
+                        .sync_wait(&scope, epoch, Duration::from_secs(10))
+                        .await
+                    {
+                        replication::SyncWait::Durable => true,
+                        replication::SyncWait::Unsupported => true,
+                        replication::SyncWait::Failed => false,
+                    }
+                } else {
+                    true
+                };
+                sweep_flusher
+                    .reconcile(&scx.c, &scx.bucket, &scope, ms, consume_durable)
+                    .await;
             }
             // Retry activations we owe. A cell whose ownership CAS won and
             // whose activation then failed is invisible to every
@@ -5225,7 +5256,20 @@ async fn async_main() -> anyhow::Result<()> {
             .map(|(s, c)| (s.clone(), c.next_alarm_ms.load(Ordering::Acquire)))
             .collect();
         for (scope, ms) in &alarms {
-            dflusher.reconcile(&dcx.c, &dcx.bucket, scope, *ms).await;
+            // Same replication gate as the sweep: deleting a consumed
+            // alarm's entry with the consuming commit unreplicated at
+            // process exit is a lost wake.
+            let consume_durable = if *ms < 0 && dflusher.tracks(scope) {
+                let epoch =
+                    dcx.epochs.lock().unwrap().get(scope).copied().unwrap_or(1);
+                !matches!(
+                    dcx.repl.sync_wait(scope, epoch, Duration::from_secs(10)).await,
+                    replication::SyncWait::Failed
+                )
+            } else {
+                true
+            };
+            dflusher.reconcile(&dcx.c, &dcx.bucket, scope, *ms, consume_durable).await;
         }
         info!(cells = alarms.len(), "wake entries drained; exiting on SIGTERM");
         std::process::exit(0);

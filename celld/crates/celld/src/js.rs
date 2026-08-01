@@ -95,6 +95,51 @@ pub fn set_asset_call_tx(tx: tokio::sync::mpsc::UnboundedSender<AssetCallReq>) {
 }
 pub fn set_do_call_tx(tx: tokio::sync::mpsc::UnboundedSender<DoCallReq>) { let _ = DO_CALL_TX.set(tx); }
 
+/// The arm-time wake-entry gate: a committed alarm that tightens the durable
+/// wake bound must have its bucket entry PUT before the arm is acked to the
+/// application (invariant: acked arm ⟹ covered entry — no flush-tick lag).
+pub struct ArmGate {
+    pub c: aws_sdk_s3::Client,
+    pub bucket: String,
+    pub flusher: Arc<crate::wake::WakeFlusher>,
+}
+static ARM_GATE: OnceLock<ArmGate> = OnceLock::new();
+pub fn set_arm_gate(gate: ArmGate) {
+    let _ = ARM_GATE.set(gate);
+}
+
+/// When the committed alarm needs a synchronous wake-entry PUT, return a
+/// promise that resolves only after it lands (rejects on failure, so the
+/// app's setAlarm/transaction ack fails rather than lying about coverage).
+/// `None`: already covered, a delete, or no gate configured (unit tests).
+fn arm_gate_promise<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    cell: &str,
+    at_ms: i64,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let gate = ARM_GATE.get()?;
+    let celld_coord::wake::Op::Put { key, due_ms } = gate.flusher.arm_op(cell, at_ms)?
+    else {
+        return None;
+    };
+    let cell_ = cell.to_string();
+    let id = asyncrt::enqueue(async move {
+        let gate = ARM_GATE.get().unwrap();
+        let body = format!("{{\"cell\":{cell_:?},\"due_ms\":{due_ms}}}");
+        gate.c
+            .put_object()
+            .bucket(&gate.bucket)
+            .key(&key)
+            .body(aws_sdk_s3::primitives::ByteStream::from(body.into_bytes()))
+            .send()
+            .await
+            .map_err(|e| format!("setAlarm wake entry: {e}"))?;
+        gate.flusher.confirm_arm(&cell_, due_ms, key);
+        Ok(String::new())
+    });
+    Some(promise_for(scope, id))
+}
+
 pub type RequestId = u128;
 
 #[derive(Clone, Copy)]
@@ -4715,15 +4760,23 @@ fn op_sql_register_nomem_function_for_test(
 fn op_storage_transaction_control(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
+    mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let action = args.get(1).to_rust_string_lossy(scope);
     let nested = args.get(2).boolean_value(scope);
     let savepoint = args.get(3).to_rust_string_lossy(scope);
     touch(&cell);
-    if let Err(error) = storage::transaction_control(&cell, &action, nested, &savepoint) {
-        throw_storage_error(scope, "transaction", error);
+    match storage::transaction_control(&cell, &action, nested, &savepoint) {
+        Err(error) => throw_storage_error(scope, "transaction", error),
+        // An outermost commit published a dirty alarm: gate the transaction
+        // ack on the wake-entry PUT (the async transaction wrapper awaits).
+        Ok(Some(at)) if at >= 0 => {
+            if let Some(p) = arm_gate_promise(scope, &cell, at) {
+                rv.set(p);
+            }
+        }
+        Ok(_) => {}
     }
 }
 fn op_storage_delete(
@@ -5333,11 +5386,20 @@ fn op_util_preview_entries(
     );
 }
 
-fn op_alarm_set(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
+fn op_alarm_set(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     let s = args.get(0).to_rust_string_lossy(scope);
     let at = args.get(1).number_value(scope).unwrap_or(0.0) as i64;
-    if let Err(error) = storage::set_alarm(&s, at) {
-        throw_storage_error(scope, "setAlarm", error);
+    match storage::set_alarm(&s, at) {
+        Err(error) => throw_storage_error(scope, "setAlarm", error),
+        // Committed immediately: gate the ack on the wake-entry PUT. The JS
+        // shim awaits the returned promise. Inside an explicit transaction
+        // (`Ok(None)`) the gate runs at that transaction's commit instead.
+        Ok(Some(committed)) if committed >= 0 => {
+            if let Some(p) = arm_gate_promise(scope, &s, committed) {
+                rv.set(p);
+            }
+        }
+        Ok(_) => {}
     }
 }
 fn op_alarm_get(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {

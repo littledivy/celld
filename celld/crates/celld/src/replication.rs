@@ -17,6 +17,8 @@ use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,9 +32,24 @@ const DEFAULT_LITESTREAM_GOMEMLIMIT: &str = "512MiB";
 
 pub struct NodeRepl {
     watch: PathBuf,
+    /// Litestream control socket (short path: macOS caps UDS paths at 104
+    /// bytes and watch dirs can be deep). Absent for daemons that never
+    /// created it — `sync_wait` then reports `SyncWait::Unsupported`.
+    socket: PathBuf,
+    sync_unsupported_warned: AtomicBool,
     child: Mutex<Option<Child>>,
     supervisor_stdin: Option<ChildStdin>,
     _runtime_lock: File,
+}
+
+/// Outcome of a blocking replication wait on one cell db.
+pub enum SyncWait {
+    /// The latest local commit is in the bucket.
+    Durable,
+    /// The daemon has no control socket; the caller decides its fallback.
+    Unsupported,
+    /// Socket present but the wait failed or timed out.
+    Failed,
 }
 
 pub struct RestoredSnapshot {
@@ -254,6 +271,13 @@ impl NodeRepl {
         })?;
         let cfg = watch.join("node.litestream.yml");
         let url = storage_url(format!("s3://{bucket}/cells"), endpoint, region);
+        // Short, unique control-socket path: macOS caps UDS paths at 104
+        // bytes, and session watch directories can exceed that.
+        let socket = std::env::temp_dir().join(format!(
+            "celld-ls-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&socket);
         // A time-based checkpoint makes every low-write database periodically
         // take a writer barrier. At high density those barriers form cohorts
         // and stall unrelated cells together. Keep checkpoints workload-shaped
@@ -267,6 +291,9 @@ levels:
   - interval: 24h
 snapshot:
   interval: 168h
+socket:
+  enabled: true
+  path: {socket_path}
 dbs:
   - dir: {}
     pattern: "*.sqlite"
@@ -279,6 +306,7 @@ dbs:
       sync-interval: 1s
 "#,
                 watch.display(),
+                socket_path = socket.display(),
             ),
         )?;
         let (child, supervisor_stdin) =
@@ -286,6 +314,8 @@ dbs:
         debug!(watch = %watch.display(), "node litestream watching");
         Ok(NodeRepl {
             watch,
+            socket,
+            sync_unsupported_warned: std::sync::atomic::AtomicBool::new(false),
             child: Mutex::new(Some(child)),
             supervisor_stdin,
             _runtime_lock: runtime_lock,
@@ -298,6 +328,62 @@ dbs:
             .join("ltx")
             .join(format!("e{epoch}"))
             .join("db.sqlite")
+    }
+
+    /// Force capture plus a blocking upload of one cell's db and return once
+    /// the latest local commit is in the bucket — the v0.5.15 control
+    /// socket's `POST /sync {wait:true}`. TXID order is commit order, so a
+    /// call issued after a commit proves that commit durable. `Unsupported`
+    /// means the daemon never created the socket (fake or old litestream);
+    /// callers warn once and fall back to ungated behavior.
+    pub async fn sync_wait(
+        &self,
+        cell: &str,
+        epoch: u64,
+        timeout: Duration,
+    ) -> SyncWait {
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+        if !self.socket.exists() {
+            if !self.sync_unsupported_warned.swap(true, Ordering::Relaxed) {
+                warn!(
+                    socket = %self.socket.display(),
+                    "litestream control socket absent; sync-wait unsupported"
+                );
+            }
+            return SyncWait::Unsupported;
+        }
+        let db = self.db_path(cell, epoch);
+        let body = format!("{{\"path\":{:?},\"wait\":true}}", db.display().to_string());
+        let request = format!(
+            "POST /sync HTTP/1.1\r\nHost: litestream\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let io = async {
+            let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
+            stream.write_all(request.as_bytes()).await?;
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await?;
+            Ok::<String, std::io::Error>(response)
+        };
+        match tokio::time::timeout(timeout, io).await {
+            Ok(Ok(response)) if response.starts_with("HTTP/1.1 200") => SyncWait::Durable,
+            Ok(Ok(response)) => {
+                let status = response.lines().next().unwrap_or("").to_string();
+                warn!(cell, epoch, %status, "litestream sync-wait rejected");
+                SyncWait::Failed
+            }
+            Ok(Err(error)) => {
+                warn!(cell, epoch, %error, "litestream sync-wait failed");
+                SyncWait::Failed
+            }
+            Err(_) => {
+                warn!(cell, epoch, "litestream sync-wait timed out");
+                SyncWait::Failed
+            }
+        }
     }
 
     /// Copy one resident database into a private, read-only inspection
@@ -916,6 +1002,8 @@ mod tests {
         let live_lock = lock_runtime(&live);
         let repl = NodeRepl {
             watch: current,
+            socket: root.join("no.sock"),
+            sync_unsupported_warned: AtomicBool::new(false),
             child: Mutex::new(None),
             supervisor_stdin: None,
             _runtime_lock: current_lock,

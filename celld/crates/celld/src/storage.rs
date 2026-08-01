@@ -1175,15 +1175,19 @@ pub fn sql_database_size(scope: &str) -> Result<u64, String> {
     .unwrap_or_else(|| Err(format!("no db for {scope}")))
 }
 
+/// `Ok(Some(at_ms))` when an outermost commit published a dirty committed
+/// alarm: the caller performs the arm-time wake-entry gate before acking the
+/// transaction. Rollbacks restore previously committed (already covered)
+/// state and never gate.
 pub fn transaction_control(
     scope: &str,
     action: &str,
     nested: bool,
     savepoint: &str,
-) -> Result<(), String> {
+) -> Result<Option<i64>, String> {
     if let Some(error) = sql_critical_error(scope) {
         let result = match action {
-            "rollback" => Ok(()),
+            "rollback" => Ok(None),
             "rollback_explicit" => Err(error),
             "commit" => {
                 Err("Cannot commit transaction due to an earlier SQL critical error".to_string())
@@ -1242,11 +1246,15 @@ pub fn transaction_control(
         })
     })
     .unwrap_or_else(|| Err(format!("no db for {scope}")));
+    let result = result.map(|()| None);
     if result.is_ok()
         && !nested
         && matches!(action, "commit" | "rollback" | "rollback_explicit")
     {
-        publish_alarm_if_transaction_dirty(scope);
+        let published = publish_alarm_if_transaction_dirty(scope);
+        if action == "commit" {
+            return Ok(published);
+        }
     }
     result
 }
@@ -2172,7 +2180,12 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
 // An alarm write that fails must reach the caller: setAlarm is a durability
 // promise, and a swallowed SQLITE_FULL here resolved the JS promise while
 // persisting nothing, then republished the stale committed state.
-pub fn set_alarm(scope: &str, at_ms: i64) -> anyhow::Result<()> {
+//
+// Returns the committed alarm value when the write committed immediately
+// (autocommit): the caller performs the arm-time wake-entry gate before
+// acking. `None` means the write is deferred inside an explicit transaction;
+// the gate runs at that transaction's commit instead.
+pub fn set_alarm(scope: &str, at_ms: i64) -> anyhow::Result<Option<i64>> {
     with(scope, |c| {
         c.execute(
             "INSERT INTO alarms(scope,at_ms,retry,counted_retry,generation) \
@@ -2185,8 +2198,7 @@ pub fn set_alarm(scope: &str, at_ms: i64) -> anyhow::Result<()> {
         .map_err(Into::into)
     })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))?;
-    publish_alarm(scope);
-    Ok(())
+    Ok(publish_alarm(scope))
 }
 
 pub fn get_alarm(scope: &str) -> Option<i64> {
@@ -2211,7 +2223,7 @@ pub fn delete_alarm(scope: &str) -> anyhow::Result<()> {
             .map_err(Into::into)
     })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))?;
-    publish_alarm(scope);
+    let _ = publish_alarm(scope); // a delete loosens: never gated
     Ok(())
 }
 
@@ -2235,7 +2247,11 @@ pub fn unwatch_alarm(scope: &str) {
     });
 }
 
-fn publish_alarm(scope: &str) {
+/// Publish committed alarm state to the watcher. Returns the committed value
+/// (`-1` for none) when publication happened, `None` when the mutation is
+/// still inside an explicit transaction (published at its boundary) or the
+/// db is gone. The returned value drives the arm-time wake-entry gate.
+fn publish_alarm(scope: &str) -> Option<i64> {
     // A storage transaction may call setAlarm()/deleteAlarm() several times
     // before committing or may roll them back. Publish only committed state;
     // the outer transaction boundary reconciles the watcher after either
@@ -2260,9 +2276,9 @@ fn publish_alarm(scope: &str) {
             ALARM_DIRTY_TRANSACTIONS.with(|dirty| {
                 dirty.borrow_mut().insert(scope.to_string());
             });
-            return;
+            return None;
         }
-        None => return,
+        None => return None,
     };
     ALARM_DIRTY_TRANSACTIONS.with(|dirty| {
         dirty.borrow_mut().remove(scope);
@@ -2272,12 +2288,15 @@ fn publish_alarm(scope: &str) {
             watcher.store(at_ms, Ordering::Release);
         }
     });
+    Some(at_ms)
 }
 
-fn publish_alarm_if_transaction_dirty(scope: &str) {
+fn publish_alarm_if_transaction_dirty(scope: &str) -> Option<i64> {
     let dirty = ALARM_DIRTY_TRANSACTIONS.with(|scopes| scopes.borrow().contains(scope));
     if dirty {
-        publish_alarm(scope);
+        publish_alarm(scope)
+    } else {
+        None
     }
 }
 

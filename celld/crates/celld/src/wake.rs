@@ -139,10 +139,18 @@ impl WakeFlusher {
 
     /// Reconcile one cell against S3 — the async executor for `WakeCore::decide`.
     /// Failed PUTs keep local state unchanged so the next tick retries (an entry
-    /// may be late, never silently absent); failed deletes drop state anyway —
-    /// a stale entry is one spurious wake.
-    pub async fn reconcile(&self, c: &Client, bucket: &str, cell: &str, next_alarm_ms: i64) {
-        let ops = self.core.lock().unwrap().decide(cell, next_alarm_ms);
+    /// may be late, never silently absent); failed deletes drop matching state
+    /// anyway — a stale entry is one spurious wake. `consume_durable` gates the
+    /// final delete of a consumed alarm on the consuming commit's replication.
+    pub async fn reconcile(
+        &self,
+        c: &Client,
+        bucket: &str,
+        cell: &str,
+        next_alarm_ms: i64,
+        consume_durable: bool,
+    ) {
+        let ops = self.core.lock().unwrap().decide(cell, next_alarm_ms, consume_durable);
         for op in ops {
             match op {
                 Op::Put { key, due_ms } => {
@@ -150,17 +158,36 @@ impl WakeFlusher {
                     match c.put_object().bucket(bucket).key(&key)
                         .body(ByteStream::from(body.into_bytes())).send().await {
                         Ok(_) => self.core.lock().unwrap().confirm_put(cell, due_ms, key),
-                        Err(e) => warn!(%cell, %key, error = %e, "wake entry put failed"),
+                        // A later Delete in this batch depends on this PUT:
+                        // deleting the old entry without the new one present
+                        // would leave the armed alarm entryless. Abort; the
+                        // next tick retries.
+                        Err(e) => {
+                            warn!(%cell, %key, error = %e, "wake entry put failed");
+                            return;
+                        }
                     }
                 }
                 Op::Delete { key } => {
                     if let Err(e) = c.delete_object().bucket(bucket).key(&key).send().await {
                         warn!(%cell, %key, error = %e, "wake entry delete failed");
                     }
-                    self.core.lock().unwrap().forget(cell);
+                    self.core.lock().unwrap().retire(cell, &key);
                 }
             }
         }
+    }
+
+    /// Arm-time decision — the PUT that must land before this arm is acked,
+    /// or `None` when the durable bound already covers it. Pure passthrough to
+    /// `WakeCore::arm`; the caller performs the PUT and then `confirm_arm`.
+    pub fn arm_op(&self, cell: &str, next_alarm_ms: i64) -> Option<Op> {
+        self.core.lock().unwrap().arm(cell, next_alarm_ms)
+    }
+
+    /// An arm-time PUT landed: record the proven entry.
+    pub fn confirm_arm(&self, cell: &str, due_ms: i64, key: String) {
+        self.core.lock().unwrap().confirm_put(cell, due_ms, key);
     }
 
     /// Is this exact committed alarm durably covered by a proven entry? The
