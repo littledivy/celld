@@ -4660,6 +4660,8 @@ async fn async_main() -> anyhow::Result<()> {
             // Every committed alarm change reaches the bucket within one tick,
             // so a wake hint survives fence, crash, and deploy. This reads only
             // the lock-free next_alarm_ms mirror, never the request path.
+            let cycle_started = Instant::now();
+            let mut sync_waits = 0usize;
             let alarms: Vec<(String, i64, i64)> = scx.registry.lock().unwrap()
                 .iter()
                 .map(|(s, c)| (
@@ -4686,6 +4688,7 @@ async fn async_main() -> anyhow::Result<()> {
                 let consume_durable = if ms < 0 && sweep_flusher.tracks(&scope) {
                     let epoch =
                         scx.epochs.lock().unwrap().get(&scope).copied().unwrap_or(1);
+                    sync_waits += 1;
                     match scx
                         .repl
                         .sync_wait(&scope, epoch, Duration::from_secs(10))
@@ -4702,6 +4705,7 @@ async fn async_main() -> anyhow::Result<()> {
                     .reconcile(&scx.c, &scx.bucket, &scope, ms, consume_durable)
                     .await;
             }
+            let flush_ms = cycle_started.elapsed().as_millis() as u64;
             // Retry activations we owe. A cell whose ownership CAS won and
             // whose activation then failed is invisible to every
             // reconciliation path — no wake entry for the waker, and a live
@@ -4733,7 +4737,9 @@ async fn async_main() -> anyhow::Result<()> {
             // fires the alarm, and the flusher's next pass deletes the entry
             // once the alarm is consumed.
             let now = now_ms();
+            let owed_done_ms = cycle_started.elapsed().as_millis() as u64;
             let due = sweep_flusher.due_cells(now);
+            let due_candidates = due.len();
             if !due.is_empty() {
                 let batch_started = Instant::now();
                 let candidates = due.len();
@@ -4788,6 +4794,22 @@ async fn async_main() -> anyhow::Result<()> {
                     concurrency = ALARM_WAKE_ACTIVATION_CONCURRENCY,
                     elapsed_ms = batch_started.elapsed().as_millis() as u64,
                     "alarm wake batch completed"
+                );
+            }
+            // Attribution for wake lateness: the flush loop, owed retries,
+            // and the wake batch share this serial cycle, so a slow section
+            // delays every due cell behind it. Quiet cycles stay silent.
+            if sync_waits > 0 || due_candidates > 0 || flush_ms > 250 {
+                info!(
+                    event = "maintenance_cycle_timing",
+                    node = %scx.node,
+                    tracked_alarm_cells = sweep_flusher.due_cells(i64::MAX).len(),
+                    sync_waits,
+                    flush_ms,
+                    owed_ms = owed_done_ms.saturating_sub(flush_ms),
+                    due_candidates,
+                    cycle_ms = cycle_started.elapsed().as_millis() as u64,
+                    "maintenance cycle timing"
                 );
             }
             let mut scopes: Vec<(String, u64)> = scx
