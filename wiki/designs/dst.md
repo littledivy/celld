@@ -141,12 +141,20 @@ not a reason to delay the fix.
   production latency curve.
 - **Indexed dead-node recovery as an effect loop.** Extend the store port with
   paginated/delimited LIST and conditional delete, then drive marker-before-CAS,
-  one batched marker scan for many dead sessions, partial read failure, marker
-  cleanup, node-record retirement, and waker-lease renewal/loss during a long
-  scan. The `4836a00` → `ec68ad9` → `639c7d5` → generation-index fixes have
-  fault-injected process coverage, while DST currently checks the liveness
-  decision and dead-owner takeover but not the storage/index protocol or its
-  asymptotic fanout.
+  one batched marker scan for many dead sessions, partial read/activation
+  failure, incremental marker cleanup, node-record retirement, and waker-lease
+  renewal/loss during a long scan. A 9,842-cell release-lab sweep activated
+  5,857 cells and failed 3,985 after 57.6 minutes; because the batch was
+  incomplete, the old implementation retained all 9,842 markers and the next
+  elected waker replayed the whole sweep. Require each successful ownership
+  reconciliation to retire its old-generation marker even while the failed
+  tail and expired node record remain retryable. A tooth that makes marker
+  cleanup all-or-nothing at the batch boundary must exhibit repeated work
+  proportional to prior successes. The `4836a00` → `ec68ad9` → `639c7d5` →
+  generation-index fixes and the incremental-cleanup fix have fault-injected
+  process coverage, while DST currently checks the liveness decision and
+  dead-owner takeover but not the storage/index protocol or its asymptotic
+  fanout.
 - **Deployment-aware recovery eligibility.** The actor bucket repeatedly
   restored old `BenchActor` sessions while the active deployment exported only
   `Counter`; startup correctly rejected the missing class and published no dead

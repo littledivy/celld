@@ -8105,6 +8105,53 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
       "the orphan must move to a live test runtime",
     );
 
+    // Both runtimes are now at their one-cell resident limit. Give one new
+    // expired session a stale marker for an already-live cell and a marker for
+    // a genuinely orphaned cell that cannot currently be admitted. The sweep
+    // is necessarily partial, but its successful ownership reconciliation
+    // must still retire the stale marker. Otherwise every waker tick replays
+    // the complete successful prefix while one blocked tail keeps the dead
+    // session alive.
+    const partialNode = "expired-waker-gc-partial";
+    const partialGeneration = "generation-partial";
+    const reconciledMarker = `node-cells/${partialNode}/${partialGeneration}/live-waker-gc-cell`;
+    const blockedCell = "waker-gc-partial-blocked-cell";
+    const blockedMarker = `node-cells/${partialNode}/${partialGeneration}/${blockedCell}`;
+    bucket.writeText(
+      `nodes/${partialNode}.json`,
+      JSON.stringify({
+        node: partialNode,
+        expires_ms: 0,
+        ownership_index_generation: partialGeneration,
+      }),
+    );
+    bucket.writeText(reconciledMarker, "");
+    bucket.writeText(blockedMarker, "");
+    bucket.writeText(
+      `cells/${blockedCell}/own.json`,
+      JSON.stringify({ node: partialNode, epoch: 1 }),
+    );
+    const partialDeadline = Date.now() + 10_000;
+    while (
+      bucket.readText(reconciledMarker) !== undefined &&
+      Date.now() < partialDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(
+      bucket.readText(reconciledMarker),
+      undefined,
+      "a partial death sweep must retire each successfully reconciled marker",
+    );
+    assert.ok(
+      bucket.readText(blockedMarker) !== undefined,
+      "a partial death sweep must retain the marker whose alarm truth is not recovered",
+    );
+    assert.ok(
+      bucket.readText(`nodes/${partialNode}.json`) !== undefined,
+      "a partial death sweep must retain its expired node-session signal",
+    );
+
     const legacyStart = bucket.requests.length;
     bucket.writeText(
       "nodes/legacy-waker-gc.json",

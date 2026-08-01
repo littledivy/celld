@@ -5161,13 +5161,16 @@ async fn async_main() -> anyhow::Result<()> {
                 .map(|node| node.node.clone())
                 .collect();
             let mut owned_by_dead: HashMap<String, Vec<String>> = HashMap::new();
-            let mut markers_by_dead: HashMap<String, Vec<String>> = HashMap::new();
+            let mut markers_by_dead: HashMap<String, HashMap<String, String>> = HashMap::new();
             if !indexed.is_empty() {
                 match ownership::cells_indexed_by_nodes(&wcx.c, &wcx.bucket, &indexed).await {
                     Ok(owned) => {
                         for (node, indexed) in owned {
+                            let markers = indexed.cells.iter().cloned()
+                                .zip(indexed.markers)
+                                .collect();
                             owned_by_dead.insert(node.clone(), indexed.cells);
-                            markers_by_dead.insert(node, indexed.markers);
+                            markers_by_dead.insert(node, markers);
                         }
                     }
                     Err(error) => {
@@ -5196,6 +5199,7 @@ async fn async_main() -> anyhow::Result<()> {
                     }
                     let candidates = cells.len();
                     let sweep_started = Instant::now();
+                    let mut indexed_markers = markers_by_dead.remove(&node).unwrap_or_default();
                     let results = run_alarm_wake_batch(cells, {
                         let wcx = wcx.clone();
                         let dead_node = node.clone();
@@ -5215,15 +5219,35 @@ async fn async_main() -> anyhow::Result<()> {
                     .await;
                     let mut complete = true;
                     let mut activated = 0usize;
+                    let mut reconciled_markers = Vec::new();
                     for (scope, result) in results {
                         match result {
                             Ok(()) => {
                                 activated += 1;
+                                if let Some(marker) = indexed_markers.remove(&scope) {
+                                    reconciled_markers.push(marker);
+                                }
                                 debug!(%scope, %node, "death sweep activated orphaned cell");
                             }
                             Err(error) => {
                                 complete = false;
                                 warn!(%scope, %node, %error, "death sweep failed");
+                            }
+                        }
+                    }
+                    let mut markers_retired = 0usize;
+                    if !reconciled_markers.is_empty() {
+                        let count = reconciled_markers.len();
+                        match ownership::delete_node_cell_markers(
+                            &wcx.c,
+                            &wcx.bucket,
+                            reconciled_markers,
+                        ).await {
+                            Ok(()) => markers_retired = count,
+                            Err(error) => {
+                                complete = false;
+                                warn!(%node, %error, markers = count,
+                                    "reconciled dead-node index cleanup failed");
                             }
                         }
                     }
@@ -5233,16 +5257,20 @@ async fn async_main() -> anyhow::Result<()> {
                         candidates,
                         activated,
                         errors = candidates.saturating_sub(activated),
+                        markers_retired,
                         elapsed_ms = sweep_started.elapsed().as_millis() as u64,
                         complete,
                         "dead-node activation sweep complete"
                     );
                     // Never retire the only persistent signal that this
                     // node's cells may need alarm recovery after a partial
-                    // sweep. A later waker must retry the missing cells.
+                    // sweep. Successfully reconciled indexed cells have
+                    // already retired their old markers, so a later waker
+                    // retries only the missing cells rather than replaying
+                    // the complete successful prefix.
                     if !complete { continue; }
                     if !dead_node.ownership_index_generation.is_empty() {
-                        let markers = markers_by_dead.remove(&node).unwrap_or_default();
+                        let markers = indexed_markers.into_values().collect();
                         if let Err(error) = ownership::delete_node_cell_markers(
                             &wcx.c,
                             &wcx.bucket,
