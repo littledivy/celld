@@ -125,9 +125,11 @@ restore, `spawn_cell` = serve); and it holds **alarm truth in `Cell`** where
 production holds it in SQLite. The flip is cutover-only — the CAS side effects
 cannot be shadowed.
 
-*First slice — acquisition cutover (mapped, ready to build):* replace both
-`create_cell` and `acquire_cell` with one executor `ownership::acquire_via_core`
-driving the machine from `Activate` to a terminal phase:
+*First slice — acquisition cutover: ✅ LANDED.* `create_cell` and `acquire_cell`
+are retired; one executor `ownership::acquire_via_core` drives the machine from
+`Activate` to a terminal phase — production now runs the acquisition state
+machine the simulator tests. Verified against the full CMCP activation gate
+(real cell activation), not just units. The mapping it implements:
 
 | `on_event` effect | executor performs | feeds back |
 |---|---|---|
