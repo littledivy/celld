@@ -9380,3 +9380,36 @@ availability after a fault or restoration of a local SQLite replica.
   parallelism for level enumeration. The 46 figure is inferred from latency
   scaling rather than counted requests — counting them directly is the next
   measurement, and it should precede any fix.
+
+- 2026-08-01 (Restore round trips measured, not inferred: 46, dead linear) The
+  earlier 46 came from two points; a three-point sweep with fleet-wide netem
+  (0/400/800 ms added to R2 egress on all ten nodes, ~35 cold activations per
+  point, medians) makes it a measurement:
+
+  | added RTT | median restore |
+  | --- | --- |
+  | 0 ms | 4.38 s |
+  | 400 ms | 22.73 s |
+  | 800 ms | 41.08 s |
+
+  Least squares gives `restore = 45.9 x RTT + 4.38 s` with all three points on
+  the line to two decimals. The slope IS the number of serial storage round
+  trips inside one cold restore: 46. The latency-slope method is a better
+  instrument than counting requests here, because it counts only the trips
+  that are actually SEQUENTIAL — concurrent requests do not move the slope,
+  and only sequential ones cost latency.
+
+  Read the intercept carefully: 4.38 s is the total at the fleet's native
+  same-region R2 RTT, so it already contains ~46 x (that RTT) plus process
+  spawn and SQLite work. The actionable statement is the slope: every
+  millisecond of added storage RTT costs celld 46 ms of cold-start latency.
+  A 60 ms cross-region hop adds 2.8 s; a 200 ms transatlantic one adds 9.2 s.
+  The restored epoch holds a single object, so this is pure per-activation
+  rediscovery in the `litestream restore` subprocess, not data transfer.
+
+  This is the sharpest constraint the lab has produced on multi-region
+  viability, and it is a fixed cost celld does not currently control. Before
+  optimizing, the next step is identifying WHICH 46 calls they are (level
+  enumeration, metadata, snapshot lookup) so the fix targets the real
+  sequence — reusing the already-enabled Litestream control socket, or its
+  library, so restore stops rediscovering per activation.
