@@ -1369,6 +1369,7 @@ function managedBucket(
   maxConcurrentReplicaLists(): number;
   setNodeLeaseWritesAvailable(available: boolean): void;
   setNodeLeaseWritesStalled(stalled: boolean): void;
+  setAllRequestsStalled(stalled: boolean): void;
   releaseStalledRequests(): void;
   setDeleteFault(keyIncludes: string | null): void;
 } {
@@ -1378,6 +1379,7 @@ function managedBucket(
   let etagSequence = 1;
   let nodeLeaseWritesAvailable = true;
   let nodeLeaseWritesStalled = false;
+  let allRequestsStalled = false;
   // Stalled handlers must be releasable: Deno's server shutdown waits for
   // in-flight requests, so a never-resolving handler would hang teardown.
   const stalledResolvers: Array<() => void> = [];
@@ -1543,6 +1545,10 @@ function managedBucket(
       return new Response(null, { status: 404 });
     }
     const key = decodeURIComponent(url.pathname.slice(prefix.length));
+    if (allRequestsStalled) {
+      await new Promise<void>((resolve) => stalledResolvers.push(resolve));
+      return new Response(null, { status: 503 });
+    }
     if (request.method === "GET") {
       return await withCellOwnershipTracking(key, () => {
         const object = objects.get(key);
@@ -1653,8 +1659,12 @@ function managedBucket(
     setNodeLeaseWritesStalled(stalled: boolean): void {
       nodeLeaseWritesStalled = stalled;
     },
+    setAllRequestsStalled(stalled: boolean): void {
+      allRequestsStalled = stalled;
+    },
     releaseStalledRequests(): void {
       nodeLeaseWritesStalled = false;
+      allRequestsStalled = false;
       while (stalledResolvers.length > 0) stalledResolvers.pop()!();
     },
     setDeleteFault(keyIncludes: string | null): void {
@@ -7886,6 +7896,98 @@ async function stalledLeaseRenewalStillSelfFences(): Promise<void> {
   }
 }
 
+// Storage that HANGS must not hang a request forever. The AWS SDK's default
+// connect timeout only bounds NEW connections; a black-holed pooled
+// connection has no read timeout, which is what let a partitioned node's
+// lease renewal wait indefinitely on 2026-08-01. With explicit operation
+// timeouts every storage-dependent request fails in bounded time instead.
+async function stalledStorageFailsRequestsInBoundedTime(): Promise<void> {
+  const bucket = managedBucket(
+    `export class Agent { fetch() { return new Response("bounded-agent"); } }
+     export default {
+       fetch(request, env) {
+         return new URL(request.url).pathname.startsWith("/cell")
+           ? env.AGENT.getByName(new URL(request.url).searchParams.get("n"))
+               .fetch(request)
+           : new Response("bounded-ready");
+       }
+     };`,
+    {
+      doClasses: ["Agent"],
+      sqliteClasses: ["Agent"],
+      rawMetadata: {
+        bindings: [{
+          type: "durable_object_namespace",
+          name: "AGENT",
+          class_name: "Agent",
+        }],
+      },
+    },
+  );
+  const runtimeDirectory = await Deno.makeTempDir({ prefix: "celld-bounded-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_NODE: "bounded-storage-node",
+      CELLD_WORKERS: "1",
+      // Long TTL: this test is about the REQUEST path's storage bound, not
+      // about the lease watchdog fencing the process.
+      CELLD_TTL_MS: "600000",
+      CELLD_IDLE_EVICT_S: "600",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+  try {
+    await waitForBody(port, "bounded-ready");
+    await waitForBody(port, "bounded-agent", "/cell?n=warm");
+    bucket.setAllRequestsStalled(true);
+    // A cold cell must consult storage, which now hangs. The request must
+    // resolve (success or error) inside the operation timeout budget, not
+    // wait forever.
+    const started = Date.now();
+    let settled = false;
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/cell?n=cold-one`, {
+        signal: AbortSignal.timeout(90_000),
+      });
+      await response.text();
+      settled = true;
+    } catch (error) {
+      // A transport error from celld closing the request is still "settled";
+      // only the client-side 90 s timeout means celld hung.
+      settled = !(error instanceof DOMException && error.name === "TimeoutError");
+    }
+    const elapsed = Date.now() - started;
+    assert.ok(
+      settled,
+      `a storage-dependent request hung past 90 s while storage stalled`,
+    );
+    assert.ok(
+      elapsed < 75_000,
+      `storage-dependent request took ${elapsed} ms; operation timeouts must bound it`,
+    );
+  } finally {
+    bucket.releaseStalledRequests();
+    await stop([child], [bucket.server], [runtimeDirectory]);
+  }
+}
+
 async function wakeEntriesMirrorCommittedAlarms(): Promise<void> {
   const source = `
     export class Agent {
@@ -8664,6 +8766,7 @@ if (selectedSuite === "replication") {
   await wakeEntriesMirrorCommittedAlarms();
 } else if (selectedSuite === "stall-fence") {
   await stalledLeaseRenewalStillSelfFences();
+  await stalledStorageFailsRequestsInBoundedTime();
 } else if (selectedSuite === "all") {
   await publicHelpListsConfigurationSurface();
   await standaloneNeverContactsControlPlane();
@@ -8725,6 +8828,7 @@ if (selectedSuite === "all") {
 }
 if (selectedSuite === "all" || selectedSuite === "origins") {
   await stalledLeaseRenewalStillSelfFences();
+  await stalledStorageFailsRequestsInBoundedTime();
   await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes("managed_r2");
   await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes("byo");
 }

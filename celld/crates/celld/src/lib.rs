@@ -2643,7 +2643,21 @@ async fn s3(
     managed: Option<&control_plane::ManagedStorageConfig>,
     isolated_transport: bool,
 ) -> Client {
+    // Bound EVERY storage operation. The SDK's default connect timeout only
+    // covers new connections: a black-holed POOLED connection has no read
+    // timeout and waits forever. That is what let a partitioned node's lease
+    // renewal hang indefinitely on 2026-08-01 while routing calls (which
+    // opened fresh connections) failed in ~10 s. Deadline-bound decisions
+    // must never be able to wait on storage without limit; the per-call
+    // timeouts and the lease watchdog are independent layers of that rule.
+    let timeouts = aws_config::timeout::TimeoutConfig::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .read_timeout(Duration::from_secs(10))
+        .operation_attempt_timeout(Duration::from_secs(15))
+        .operation_timeout(Duration::from_secs(30))
+        .build();
     let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .timeout_config(timeouts)
         .region(aws_config::Region::new(region.to_string()));
     if isolated_transport {
         let http_client = aws_smithy_http_client::Builder::new()

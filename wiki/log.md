@@ -9243,3 +9243,28 @@ availability after a fault or restoration of a local SQLite replica.
   known-green envelope gains a storage-partition row and the red-frontier
   list gains the general lesson: a fault that HANGS is a different fault from
   one that FAILS, and every celld test before today injected only the latter.
+
+- 2026-08-01 (Root cause behind the unfenced partition: celld set NO storage
+  timeouts) Root-causing the fence failure exposed a wider defect by code
+  audit rather than by the fleet. `s3()` built every client with the SDK
+  defaults and no `TimeoutConfig`: the default connect timeout bounds only
+  NEW connections, so a black-holed POOLED connection has no read timeout and
+  waits forever. That exactly explains the lab asymmetry — routing calls
+  opened fresh connections and failed at ~10 s while the lease renewal reused
+  a pooled connection and never failed at all.
+
+  The blast radius is much larger than the lease. A new tooth that stalls
+  every bucket request proves an ordinary client request to a cold cell hangs
+  PAST 90 SECONDS — indefinitely — on the unfixed build, which in production
+  means hung clients, exhausted connections, and a cascade from one
+  partition. Every storage client now sets connect 3 s, read 10 s, attempt
+  15 s, operation 30 s; the request settles in bounded time and
+  `stalledStorageFailsRequestsInBoundedTime` fails without the config.
+
+  Provenance, stated precisely: the fence bug was a lab discovery that no
+  existing test could have made, and its data pointed at pooling. THIS bug
+  was found by inspection following that lead and is so far verified only in
+  the test harness. Demonstrating the request-path hang on the fleet — hold a
+  partition against a node that owns cells and watch whether client requests
+  hang or fail bounded — is queued, because the rest of the envelope is held
+  to production-shape evidence and this claim should be too.
