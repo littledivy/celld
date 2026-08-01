@@ -8337,7 +8337,14 @@
   `WebSocketPair` or called `acceptWebSocket`. Raw driver evidence is
   `.state/results/example-wsecho-20260801T061909Z`; bound fleet evidence is
   `.state/results/20260801T062048Z-20260801T062021Z-public-wsecho-example-red`.
-  The fix must be redeployed from the exact public directory and pass echo plus
-  monotonic durable-count validation before this entry is green. This is an
-  example-wiring defect, not missing distributed-system behavior, so it does
-  not create a `tests/dst` model wishlist item.
+  The actor now validates the upgrade, creates a `WebSocketPair`, hands the
+  server side to `acceptWebSocket`, and returns the client side with status 101.
+  Redeploying the exact public directory then passed 10/10 echoes and returned
+  the durable gap-free count 1 through 10. Green driver evidence is
+  `.state/results/example-wsecho-fixed-20260801T062302Z`; bound fleet evidence
+  is
+  `.state/results/20260801T062430Z-20260801T062414Z-public-wsecho-example-fixed-green`.
+  A private source-contract test prevents the public example from losing its
+  upgrade plumbing again. This is an example-wiring defect, not missing
+  distributed-system behavior, so it does not create a `tests/dst` model
+  wishlist item.
