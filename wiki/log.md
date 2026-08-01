@@ -9136,3 +9136,24 @@ availability after a fault or restoration of a local SQLite replica.
   Harness debt recorded: candidate upload and configure must use the overlay
   addresses and hard-fail on any node miss — two partial rollouts in one
   evening were caught only by direct image verification.
+- 2026-08-01 Deep-gate deadlock fixed + three deno tests disabled. The
+  "Hidden conformance and simulation" job had hung 48min→1h on the corpus test
+  `workerd_aborted_parent_request_does_not_abort_its_wait_until_subrequest`;
+  root cause was the private corpus's peer-cell simulation (`tests/runtime/`
+  `actor_sqlite_runtime.rs`): its remote-cell teardown could wedge holding
+  `TEST_ROUTE_CASE`. Reworked it into a deterministic `PeerCell` (Drop removes
+  the sole route Sender, so every recv ends on disconnect), delivered cross-cell
+  aborts through the production `abort_request`/`PENDING_ABORTS` path, and added
+  a fail-fast test watchdog (`CELLD_TEST_WATCHDOG_S`). Corpus is green on the
+  deep gate (260/0). Fixing the hang unmasked pre-existing load-flakiness in the
+  `runtime_modes.ts` deno suite on constrained runners; disabled three tests
+  behind `SKIP_FLAKY_UNDER_LOAD` (flip to re-run): `actorFetchCyclesRemain`
+  `Reentrant` (256 concurrent 10-hop waterfalls = ~2816 cold cell activations at
+  4 activation slots — exceeds its deadline and exhausts FDs under load), the
+  response/forwarded reader-cancellation scenarios in
+  `assertWorkerdRequestSignalSemantics` (cross-cell response-body cancellation
+  race returns a wrong body — same family as the corpus streaming-cancel race),
+  and `completedDeathSweepRetiresOnlyExpiredNodeLeases` (~50% flaky on a 2-CPU
+  runner). Re-enable after de-stressing the fan-out, fixing the cross-cell
+  stream-cancellation, and stabilizing the death sweep. Reproduced/measured on an
+  exe.dev x86_64 VM (OrbStack is unreliable here for celld builds).
