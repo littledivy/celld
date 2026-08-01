@@ -7980,3 +7980,40 @@
   plumbing, not the correctness that reliability turns on. Contrast the storage
   path (`51d4e19`, local hibernation cache): a durability bug the coordination
   sim cannot reach at all until in-process WAL capture lands (dst.md roadmap #2).
+
+- 2026-07-31 (A clean actor bucket separated correctness, cold activation, and
+  steady-state routing) Created `celld-actor-lab-20260801`, proved it empty,
+  preserved every node's old local state, installed bucket-scoped temporary
+  credentials, deployed the actor fixture through native `celld deploy`, and
+  started ten loaded nodes at zero residents. This removed the historical
+  ChatRoom alarms and missing-class restores that contaminated the first
+  waterfall with `worker gone` responses.
+
+  The clean all-ingress smoke passed 60/60 A-to-A, A-to-B, and A-to-B-to-A
+  checks. Authoritative `own.json` snapshots proved all 20 intended A/B pairs
+  were on distinct nodes (zero colocated). The final evidence is
+  `.state/results/actor-clean-proof-20260801T005117Z`. Median cold self
+  activation was 628 ms; the first call to an already touched remote actor was
+  840 ms; resident repeats were 4.7 ms for self, 12.0 ms for one remote hop,
+  and 23.5 ms for the reentrant two-hop cycle.
+
+  A fresh 100-actor, ten-hop waterfall then passed 4,984/4,984 at 166 req/s
+  (`waterfall-clean-10x100-20260801T004809Z`): p50 15 ms, p95 66 ms, but p99
+  7.03 s. Repeating the exact actor names while resident passed 65,481/65,481
+  at 2,181 req/s (`waterfall-hot-10x100-20260801T004857Z`): p50 11.3 ms, p95
+  31.8 ms, p99 56.4 ms, max 326 ms. Thus the long tail is cold
+  activation/ownership establishment, not resident cross-node dispatch. That
+  cold path is the next phase-level optimization target; steady actor routing
+  and reentrancy are green.
+
+- 2026-07-31 (Promoted the pressure-floor regression into private DST) The
+  original coord regression was one fixed convergence case. `tests/dst` now
+  drives the real `PressureConfig`, `plan_candidates`, `PressureBudget`,
+  replica/alarm gates, and post-close decision through 5,000 seeded partial
+  sweeps. Candidate failures consume the nomination reserve while successful
+  removals alone spend the real cut; every healthy schedule converges exactly
+  to the low watermark without crossing it. Two anti-vacuity teeth recreate
+  the lab defects: losing the resource-specific reason inside hysteresis
+  crosses the floor, while spending the cut at nomination stalls one resident
+  above it behind a permanently pinned oldest candidate. All 27 private DST
+  tests and strict clippy are green.

@@ -51,6 +51,7 @@
 // The lazy-lease-shadow oracle, migrated out of the retired p0f driver — it
 // guards the live rollout's golden decision table against `lease::decide`.
 mod lazy_shadow;
+mod pressure_floor;
 
 use celld_coord::cell::{acquire, Acquire, Owner};
 use celld_coord::lease::{decide, LeaseAction, LeaseTick};
