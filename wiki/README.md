@@ -1,85 +1,55 @@
 [![Full private tests](https://github.com/denoland/celld.dev/actions/workflows/full-tests.yml/badge.svg)](https://github.com/denoland/celld.dev/actions/workflows/full-tests.yml)
 
-# Cells
+# celld project wiki
 
-**A self-hosted Durable Objects implementation, built around one Rust binary
-and an S3-compatible bucket.**
+This directory is the private design and operating record for celld: an
+open-source, self-hosted Durable Objects runtime built around one Rust daemon
+and an S3-compatible bucket.
 
-> **Status: active prototype, not yet publicly released.** The engine lives
-> at `celld/` in this monorepo (MIT; `denoland/celld` is frozen — export
-> design in `raw/cells-monorepo-design.md`). It executes real Wrangler
-> bundles and implements a substantial Durable Objects surface; remaining
-> gates are tracked in [`PLAN.md`](PLAN.md) and
-> [`cmcp-roadmap.md`](cmcp-roadmap.md).
+The public engine lives in [`../celld/`](../celld/). It runs Wrangler bundles,
+gives each Durable Object its own SQLite database, replicates through
+Litestream, and coordinates a multi-node fleet through bucket leases and
+conditional writes. The bucket is the runtime authority. The closed-source
+Managed Control Plane is the commercial product around that engine, but it is
+not on the serving path.
 
-Each cell is a uniquely addressed JS/TS isolate with its own private SQLite
-database, replicated to object storage. Cells hibernate when idle and wake on
-request or alarm. The design is intended to permit exactly one active writer
-for any given ID across the cluster, enforced at the bucket by compare-and-swap
-rather than by a consensus protocol.
+## Start here
 
-There is no join, seed list, or quorum. The bucket is the rendezvous,
-membership list, routing table, ownership authority, and replication target.
+1. [`index.md`](index.md) — current state, honest limits, and the small set of
+   canonical pages.
+2. [`DESIGN.md`](DESIGN.md) — architecture and product rationale.
+3. [`dev-environment.md`](dev-environment.md) — the current build, test, and
+   release-lab loops.
+4. [`first-release-roadmap.md`](first-release-roadmap.md) — remaining v0.0.1
+   gates.
+5. [`release-lab.md`](release-lab.md) — measured multi-node results and the
+   hill-climb method.
+6. The latest entries in [`log.md`](log.md) — append-only project memory.
 
-## Current state
+## Repository map
 
-The prototype embeds raw `rusty_v8`, runs unmodified Wrangler uploads, and has
-been exercised with Cloudflare Agents and the full Dactyl Worker. Working paths
-include per-object SQLite storage, alarms — including wake-from-hibernation
-via the durable bucket index and per-fleet waker ([[alarms]]) — on-demand
-activation, multi-node routing, Litestream restore, hibernatable WebSockets,
-streaming responses, `waitUntil`, Web Crypto, and Workers AI bindings. R2
-binding emulation is deliberately out of scope ([[scope-beyond-do]]);
-declared bindings load but throw on use.
-
-`cargo test` currently includes ports of Workerd's ActorCache and ActorSqlite
-storage semantics. `cargo build` and `cargo test` pass on the pinned toolchain.
-
-This is not yet a production release. The deterministic simulator, the
-conformance corpus, the installable static binary, and the release train
-exist; migration tooling, the public repo export, and published
-multi-region measurements remain unfinished. See [`dev-environment.md`](dev-environment.md) for the current
-handoff and [`running-real-workers.md`](running-real-workers.md)
-for the compatibility evidence.
-
-## Why
-
-Cloudflare Durable Objects proved the abstraction and developers like it. What
-it lacks is somewhere else to run. Their own documentation records that objects
-are evicted by vendor code pushes **1–2× per day**, non-deterministically; a
-2026 incident took seven products offline across two continents without ever
-publishing a root cause; and duration billing charges 128 MB × wall-clock for
-every second an object is resident — including the seconds it spends merely
-blocked on a model API.
-
-Cells targets that gap: the same programming model, on machines you control,
-with state in a bucket you own and can read with your own tools.
-
-## Private project record
-
-| path | contents |
+| path | purpose |
 | --- | --- |
-| [`index.md`](index.md) | catalog of the sourced, interlinked research knowledge base |
-| [`DESIGN.md`](DESIGN.md) | current design and rationale |
-| [`PLAN.md`](PLAN.md) | staged plan of action and numeric gates |
-| [`spec-sheet.md`](spec-sheet.md) | predicted min/typ/max values and tolerances |
-| [`designs/`](designs/) | candidate designs and the comparison between them |
-| [`p0/`](p0/) | Stage 0 findings and falsification reports |
-| [`../raw/`](../raw/) | immutable archived source documents |
-| [`../tests/p0/`](../tests/p0/) | executable Stage 0 harnesses |
-| [`../tests/workerd/`](../tests/workerd/) | attributed ports of upstream Durable Objects tests |
-| [`../celld/`](../celld/) | the MIT engine (exported verbatim on public release) |
+| [`../celld/`](../celld/) | MIT engine exported to the public repository |
+| [`../tests/`](../tests/) | private conformance, DST, process, and lab corpus |
+| [`../control-plane/`](../control-plane/) | private Managed Control Plane |
+| [`designs/`](designs/) | active proposals and design records |
+| [`p0/`](p0/) | dated falsification reports; historical evidence |
+| [`../raw/`](../raw/) | immutable source material |
 
-## How this is being built
+Tests for the public engine intentionally live outside `celld/`. The private
+corpus is the verification moat; thin public coverage is a product decision,
+not missing housekeeping.
 
-Predictions are written down with tolerances **before** they are measured, so a
-surprising result reads as falsification rather than as a number to quietly
-adopt. Every stage gate in `PLAN.md` is a number, not a judgement. Findings that
-contradict earlier conclusions are recorded as corrections in [`log.md`](log.md)
-rather than edited away.
+## Documentation rules
 
-The spec sheet — including the misses — is intended to ship publicly. A vendor
-that publishes its own failure modes is making a claim a status page cannot.
+- Current pages state the modern contract. Dated reports preserve what was
+  believed and measured at the time.
+- `log.md` is append-only and is never compacted. Corrections are appended.
+- Predictions and measurements are labeled; surprising results are recorded
+  rather than normalized away.
+- Prefer one canonical page plus links over repeating a chronological account.
+  Command-level lab instructions belong with the executable harness.
 
 ## License
 

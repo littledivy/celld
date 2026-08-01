@@ -1,210 +1,136 @@
-# Dev environment + handoff (the road-crib box, build loop, where to pick up)
+# Development environment
 
-**Summary.** The engine lives at `celld/` in this monorepo
-(`raw/cells-monorepo-design.md`): `deno task test:private` and the release
-gate build the in-repo engine, and `CELLD_REPO` exists only for out-of-tree
-tests. celld is edited here but **built and run on `road-crib.exe.xyz`** —
-local rustc 1.94 can't build the aws crates (needs 1.94.1+); the box has
-1.97.1. This page records the box, the edit→build→test loop, what's deployed,
-and the current worker-compat example state, so the next session can resume
-without re-deriving any of it. History: until 2026-07-25 the engine was the
-standalone `denoland/cells` repo at `~/src/cells`; that checkout is deleted
-and the repo frozen, imported here with full history.
+The source of truth is this monorepo. The public engine is the independently
+buildable tree at `celld/`; private tests, deterministic models, release-lab
+automation, research, and the Managed Control Plane remain outside it.
 
-**Runtime decision:** celld embeds **raw `rusty_v8` directly, not
-`deno_core`**. This is deliberate: owning the V8 integration and event loop
-gives us maximum flexibility over the runtime, DO concurrency semantics, and
-the compatibility surface. The `deno_core_icudata` crate in `Cargo.toml` is
-only a version-aligned ICU data artifact; it does not make `deno_core` part of
-the runtime.
+Read [`index.md`](index.md), the relevant design page, and the latest entries in
+[`log.md`](log.md) before a broad runtime change. Old `road-crib.exe.xyz` and
+manual MinIO instructions are historical; local builds, Docker candidates, and
+the executable harnesses are the current loop.
 
-## Working contract
+## Repository contract
 
-The public `celld/AGENTS.md` is intentionally only a pointer here. Keeping
-implementation detail in this private wiki avoids duplicating facts that will
-bitrot and avoids publishing the private testing and research layout.
+- Do not reference private monorepo paths from inside `celld/`.
+- Tests for celld live in `tests/` and do not move into the exported engine
+  without a human decision. Thin public coverage is intentional.
+- Keep the `celld/` root exceptionally small. Add a top-level item only when it
+  is necessary to understand, build, use, or legally distribute the daemon.
+- Treat `raw/` as immutable evidence. Put synthesis in `wiki/` and executable
+  verification in `tests/`.
+- Preserve the ordinary request path. Exceptional cancellation, streaming, or
+  fault behavior should pay for its own allocations and tasks.
+- For every celld fix, ask whether the invariant can be expressed in
+  `tests/dst/`. Record missing simulator effects in
+  [`designs/dst.md`](designs/dst.md) rather than writing a vacuous model.
 
-- **Orient before broad changes:** read [[index]], then the relevant topic
-  pages, then the most recent entries in [[log]]. The log records the latest
-  measurements, regressions, and decisions that may supersede older prose.
-- **Preserve the repository boundary:** `celld/` is the public engine tree
-  (exported at release). Workerd-derived conformance tests, the deterministic
-  simulator, internal research, raw sources, and authored project writing live
-  outside it in this repo — tests for cells live in `tests/` and never move
-  (root AGENTS.md carries the monorepo contract). The public tree must remain
-  independently buildable and testable; it may expose a narrow injection point
-  for private tests, but must not copy the private corpus back in.
-- **Keep the public root insanely simple:** do not increase the number of
-  top-level items in `celld/` lightly. Every root entry must be necessary to
-  understand, build, use, or legally distribute celld; fold small release
-  metadata into an existing source of truth and place supporting machinery
-  outside the exported tree whenever possible.
-- **Protect established fast paths:** exceptional semantics pay their own
-  costs. Buffered responses and unsignaled requests must not acquire
-  streaming/cancellation-only allocations, channels, tasks, registries, or
-  wrappers. Start with a red behavioral test, identify the cost on the ordinary
-  path, and preserve direct paths where the extra machinery is unnecessary.
-  See [[design-principles]].
-- **Treat `raw/` as immutable:** copied source material is evidence. Synthesis,
-  decisions, and updates belong in `wiki/`; executable private tests and
-  benchmarks belong in `tests/`.
+## Local loop
 
-## The box: `road-crib.exe.xyz`
+Repository-wide checks:
 
-- Linux 6.12, `ssh road-crib.exe.xyz` (user `exedev`). rustc/cargo at
-  `~/.cargo/bin` (1.97.1).
-- **MinIO** (the bucket / object-storage spine): `~/bin/minio server
-  ~/minio-data --address :9000 --console-address :9001`, creds
-  `minioadmin/minioadmin`, region `us-east-1`, bucket **`cells`**. CLI: `~/bin/
-  mc` (alias `local`). Export `AWS_ACCESS_KEY_ID/SECRET=minioadmin` for mc/aws.
-- **Control plane** on `:8787` (up; celld doesn't need it — the bucket is the
-  deploy channel).
-- **litestream**: `~/bin/litestream` → **`litestream-head`** (our shipped HEAD
-  build from `~/src/litestream`, with the dynamic directory-watch membership
-  celld's replication depends on — 0.5.15 lacks it). We ship this binary in the
-  container, so "unreleased" = a pinned commit.
+```sh
+deno task check
+deno task test
+deno task test:private
+```
 
-## Edit → build → test loop
+Engine-only checks:
 
-1. Edit locally in `celld/src/`.
-2. Sync the changed paths to `road-crib.exe.xyz:~/cells-v2/` (include the
-   root `Cargo.toml` and `Cargo.lock` when dependencies change).
-3. Build on box: `ssh road-crib.exe.xyz 'cd ~/cells-v2 && ~/.cargo/bin/cargo
-   build --release'`. Binary: `~/cells-v2/target/release/celld`
-   (~20s incremental).
-4. Run a test script (below). Commit/push from local when green.
+```sh
+cd celld
+cargo build --locked
+cargo test --workspace --locked
+cargo clippy --all-targets --all-features --locked -- -D warnings
+```
 
-## Deploys in MinIO
+Deterministic distributed-system tests:
 
-Layout: fleet-wide `deploy/current.json` (→ `prefix`), plus immutable
-`deploy/<script>/<version>/manifest.json`, modules, and assets. Named current
-pointers may remain in older test buckets for migration and service-binding
-resolution, but are not application selectors. Present:
-- **`dactyl`** — the current example: the full 22.7 MB Wrangler upload from
-  `~/src/dactyl/platform`, including its three text modules.
-- **`agents`** — the smaller Cloudflare Agents compatibility milestone.
-- `echo`, `conc`, `wsecho`, `asyncdo`, `counter`, `router`, `alarmtest` — the
-  fixtures the test scripts use.
+```sh
+cd tests/dst
+cargo test --locked
+```
 
-## Test scripts (`~/*.sh` on the box)
+`test:private` builds the in-tree engine and runs the private corpus. Set
+`CELLD_REPO` only when intentionally testing an out-of-tree engine checkout.
+Some real-process tests require Litestream; use the binary selected by the
+release metadata or set `LITESTREAM_BIN` explicitly.
 
-Each pkills, cleans `cells/`+`nodes/` in the bucket, launches celld with env,
-curls, greps the log. Key ones:
-- `ondemand.sh` — on-demand activation + hibernate + local-ingress wake (echo).
-- `bodytest.sh` — single + **cross-node** request bodies.
-- `hibtest2.sh` — multi-cycle hibernate/wake **data integrity**.
-- `conctest2.sh` — **concurrency** (10 cells parallel vs same-cell serial).
-- `wshib.sh` — **hibernatable WebSocket** (socket survives isolate hibernation).
-- `specmeasure.sh` / `densdrop.sh` / `lsrss2.sh` — **density** (RSS per active/
-  idle cell/db; run in background, poll the `.out`).
-- `dacload.sh` — load the `dactyl` bundle (compat probe).
-- `agtest.sh` — load + hit the smaller `agents` worker.
+Avoid repository-wide formatting with a different local Rust formatter. It can
+produce thousands of unrelated lines. Format touched Rust narrowly, inspect
+the diff, and use strict Clippy plus the normal repository check as the gate.
 
-celld env vars: `S3_ENDPOINT`, `CELLS_BUCKET=cells`,
-`CELLS_CELLS=""` (pure on-demand) or a comma list, `CELLS_WATCH=<dir>`,
-`CELLS_NODE`, `CELLS_TTL_MS`, `CELLS_IDLE_EVICT_S`, `CELLS_WORKERS`,
-`CELLD_ADDR`, `CELLS_ADVERTISE`, `CELLS_MAX_RESIDENT_CELLS`,
-`CELLS_RESIDENT_LOW_WATER`, `CELLS_MAX_RSS_MB`, `CELLS_MAX_CPU_PERCENT`,
-`LITESTREAM_BIN=$HOME/bin/litestream`.
+## Test selection
 
-## THE CURRENT EXAMPLE — full Dactyl
+Use the cheapest layer that actually has the required tooth:
 
-**Goal:** run the unmodified worker uploaded by
-`~/src/dactyl/platform/wrangler.jsonc`, not a reduced fixture. Its Wrangler
-dry-run output is about 22.7 MB plus three text modules and includes the Hono
-front door, PlatformDO, AgentDO, RelayDO, Cloudflare Agents/PartyServer, model
-and tool loops, hibernatable WebSockets, assets, R2, Workers AI, and Web
-Crypto.
+| change | first useful checks |
+| --- | --- |
+| pure ownership/lease policy | engine unit test and `tests/dst/` |
+| Worker or DO semantics | focused private corpus, then `test:private` |
+| process lifecycle or storage fault | black-box runtime matrix |
+| routing/performance | focused process test plus five-number benchmark |
+| fleet scheduling or provider behavior | release lab after deterministic coverage |
 
-**Working on road-crib as of 2026-07-24:**
+A test should fail when the relevant behavior is disabled. Retries in the test
+harness do not establish correctness; retry behavior belongs in the modeled or
+running system.
 
-- the full module graph evaluates and stateless routes serve;
-- auth, sessions, projects, project files, and PlatformDO's 48-table schema;
-- AgentDO model turns and a real bash+gzip tool turn;
-- SQL/KV persistence plus Litestream restore after process restart;
-- WebSocket attach/events/ping, missing-project close, RelayDO broadcast, and
-  hibernation/wake with serialized attachments;
-- exact static assets and binary proxy responses;
-- the Workers AI binding via a configurable host adapter; and
-- the exercised crypto paths: digest, HMAC webhook verification, AES-GCM
-  stored-key encryption, and RSA key generation/JWK persistence.
+## Docker candidate loop
 
-The runtime accepts manifest bindings and development env fallbacks for the
-manual deploy (`CELLS_AI_URL`, `CELLS_ASSETS_DIR`, `CELLS_VARS_FILE`). The
-test instance is a manual MinIO upload, so a later pass must prove the same
-behavior from control-plane-produced metadata.
+The public [`../celld/Dockerfile`](../celld/Dockerfile) is the normal way to
+build a Linux lab candidate locally. BuildKit separately caches the Rust
+dependency graph, target artifacts, Litestream source/modules, and esbuild.
+A source-only warm build should rebuild the celld crate rather than V8 or the
+complete AWS graph.
 
-**R2 bindings are deliberately not implemented** ([[scope-beyond-do]]: out,
-definitively). Declared `r2_buckets` bindings load but every method throws —
-the earlier filesystem-backed shim that served Dactyl's `get`/`head`/`put`/
-`delete` was removed because node-local durable-looking storage contradicts
-the bucket-as-authority model. Dactyl's R2 paths (image storage from the tool
-loop) fail loudly instead of working node-locally; re-verify which Dactyl
-features this takes down.
+For an exact clean commit:
 
-**Streaming is proven end to end.** Outbound `fetch()` resolves after headers,
-its host body is exposed through the deno3 `ReadableStream` implementation,
-and a host-native `tee()` supports Dactyl's simultaneous client stream and
-usage scanner. Final Worker responses move through a bounded channel into
-Axum rather than being materialized. On the real
-`/api/llm/chat/completions` route, a delayed upstream produced headers and the
-first SSE chunk at about 245 ms and the second at 4.25 s: a 4.00 s observed
-lead.
+```sh
+cd tests/release-lab
+./fast-candidate.sh --build-only HEAD
+./fast-candidate.sh HEAD
+```
 
-Worker and Durable Object events now have scoped `waitUntil()` tracking.
-Top-level responses are published before background work finishes; DO events
-also drain handler-started I/O, which PartyServer and Dactyl use from
-synchronous callbacks. A regression caught and fixed the latter distinction:
-otherwise AgentDO's fire-and-forget attach handshake was aborted before its
-snapshot.
+The second command uploads the cached image to the configured lab fleet. It
+does not restart a running fleet. Stage everywhere, then roll nodes explicitly
+and preserve the previous image as the rollback point. Full commands and
+credential boundaries live in [`../tests/release-lab/README.md`](../tests/release-lab/README.md).
 
-Restart durability was tightened at the same time. Every activation claims a
-fresh fencing epoch even when a restarted process reuses its node ID, and a
-failed Litestream restore now fails closed instead of opening an empty
-database. A same-node restart advanced the tested cells through fresh epochs
-and restored project state.
+Fast candidates answer focused questions; they are not release artifacts. A
+release claim requires the full private gate and the exact public commit/image
+identity described in [`releases.md`](releases.md).
 
-**Alarm wake** is on by default (`CELLS_ALARM_WAKE=off|shadow`
-to opt out/observe): alarm-bearing cells hibernate behind durable
-`wake/<minute>/<cell>` entries and wake via owner heap, boot scan, or the
-per-fleet waker ([[alarms]]). Knobs: `CELLS_ALARM_RESIDENT_MS` (stay-resident
-threshold, default 1 h), `CELLS_WAKER_TICK_MS` (default 60 s). **macOS
-caveat**: litestream-HEAD's live sync loop does not track WAL frames on
-macOS (fstat 1802; only the shutdown flush uploads), so replica-verified
-hibernation fails closed there — cells stay resident with one "hibernate
-blocked: no bucket replica" warning per cell epoch while silent retries
-continue. Full wake cycles need Linux
-(tests/p0/alarm/wake-e2e.sh, green on exe.dev).
+## Release lab safety
 
-Other honest gaps: aborting a signal does not cancel a host fetch; cross-node
-WebSocket message/close routing is incomplete; generic Node streams, multipart
-FormData serialization, and arbitrary binary ingress are partial. `setInterval`
-now throws instead of silently returning 0 (unimplemented surface must fail
-loudly); R2 bindings throw on every method, per the scope line above.
+Lab state and credentials live under ignored `tests/release-lab/.state/` files.
+Parent R2 and Vultr credentials remain on the operator machine. Runtime nodes
+receive only scoped temporary bucket credentials; a separate reaper VM holds
+the separately scoped provider credential used by the six-hour dead-man lease.
 
-## Reuse the raw-rusty_v8 work in `~/src/deno3`
+The fleet uses Tailscale for peer reachability because celld authenticates but
+does not encrypt peer HTTP. The lab has no CMCP enrollment, presence, or deploy
+dependency; it exercises the standalone bucket path.
 
-`~/src/deno3` made the same architecture choice: raw `rusty_v8`, with
-web-platform behavior implemented as small JS modules over typed Rust host
-ops. Do not reproduce that surface ad hoc in celld. Lift and adapt, in roughly
-this order:
+Do not destroy a useful paid fleet because an interactive step pauses briefly.
+Renew the lease during active work and let the dedicated reaper enforce the
+bounded unattended lifetime. Capture evidence before changing failed state.
 
-1. `src/js/crypto.js` plus its ops and conformance tests — lifted;
-2. streams — the readable-stream implementation is lifted; writable streams
-   remain;
-3. Request/Response/Headers and fetch body handling;
-4. Blob/File/FormData, events/DOMException, text encoding, and URL APIs.
+## Runtime configuration
 
-Cells needs additional Cloudflare algorithms (RSA-OAEP, ECDSA, Ed25519) beyond
-deno3's current HMAC/AES set, but deno3 already has the better Web Crypto
-validation, `CryptoKey` shape, DOMException names, random-value limits, and
-zero-copy typed-array host-op pattern. Reuse those semantics while retaining
-Cells-specific algorithms and the Cells event loop.
+`celld --help` and [`../celld/docs/README.md`](../celld/docs/README.md) are the
+authoritative current lists. Common variables are `CELLD_BUCKET`,
+`S3_ENDPOINT`, the standard AWS credential chain, `CELLD_ADDR`,
+`CELLD_ADVERTISE`, `CELLD_NODE`, `CELLD_WATCH`, `LITESTREAM_BIN`,
+`CELLD_ESBUILD`, `CELLD_WORKERS`, `CELLD_ACTIVATIONS`, the resident high/low
+watermarks, and Linux RSS/CPU pressure limits.
 
-## Sources
+Do not copy old `CELLS_*` spellings from dated wiki reports into new services
+or tests.
 
-Box state captured 2026-07-24 from `road-crib`; monorepo layout 2026-07-25.
-Cross-ref [[running-real-workers]]
-(the compat work), [[replication-density]], [[worker-do-dispatch]],
-[[websocket-hibernation]]. Box artifacts: `~/cells-v2` (synced source),
-`~/bin/{litestream,mc,minio}`, `~/*.sh` (tests), `deploy/*` in MinIO.
+## Landing changes
+
+Record exact commits and measured results in `log.md`. Keep chronological run
+detail there or in collected lab evidence; update canonical pages with only the
+surviving contract, known-green envelope, and honest frontier. Rebase on the
+latest `origin/main` before landing because other agents regularly contribute
+to the monorepo.

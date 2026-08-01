@@ -1,271 +1,155 @@
-# Installing, starting, and updating celld
+# Installation and updates
 
-**Summary.** v0.0.1 installs and starts as a standalone engine. The installer
-verifies the `celld` binary, retains it by exact release tag, and atomically
-changes one `current` pointer. It never executes the binary. Litestream and
-esbuild are ordinary external `PATH` dependencies (Unix convention); the
-daemon verifies Litestream at boot and exits immediately if it is missing.
-Bare `celld` prints bucket-first help and makes no network request; a usable
-runtime always names its bucket. Managed enrollment remains private
-development code and is not part of the first public release.
+celld ships as attested native binaries and a multi-architecture Linux
+container. Native installation is convenient for local CLI use; the container
+is the normal server and release-lab distribution because it includes the
+pinned Litestream binary and esbuild.
 
-## Target user flow
+The standalone v0.0.1 update model is explicit and reversible. Automatic
+fleet updates belong to CMCP after its rollout, health, roles, and support
+systems exist.
 
-Install or update the current stable binary:
+## Native installation
 
 ```sh
 curl -fsSL https://celld.dev/install.sh | sh
 ```
 
-Deploy and run against an S3-compatible bucket:
+The installer downloads the release asset, verifies release metadata, writes
+it under `~/.local/lib/celld/releases/`, and atomically switches a `current`
+pointer. It installs but does not execute the daemon, enroll with CMCP, create
+a bucket, or make an unsolicited serving connection.
+
+Install an exact version with `CELLD_VERSION`, then verify provenance with
+GitHub's attestation tooling. Rerunning the installer with an older exact tag is
+the native rollback path. Uninstallation uses the guarded public script and
+does not delete an operator's bucket or application state.
+
+Native celld expects Litestream on `PATH` or at `LITESTREAM_BIN`. `celld deploy`
+also needs esbuild (`CELLD_ESBUILD`) for Worker code; asset-only deployments do
+not.
+
+## Container
 
 ```sh
-celld deploy . --bucket s3://your-bucket
-celld --bucket s3://your-bucket \
+docker pull ghcr.io/denoland/celld:0.0.1
+docker run --rm ghcr.io/denoland/celld:0.0.1 --version
+```
+
+The release publishes x86-64 and ARM64 Linux images. Tag roles:
+
+| selector | use |
+| --- | --- |
+| `sha-<public-commit>` | exact public source snapshot |
+| manifest digest | immutable deployment/evidence identity |
+| `0.0.1` | human release tag; immutable after announcement |
+| `latest` | convenience only; never release evidence |
+
+Persist `/var/lib/celld`, use host/private-network reachability appropriate to
+the platform, and pass the standard AWS credential environment. Every process
+start should use its own session watch directory so Litestream observes the
+databases activated by that process rather than every database left by prior
+experiments.
+
+```sh
+docker run --rm --network host \
+  -e AWS_ACCESS_KEY_ID \
+  -e AWS_SECRET_ACCESS_KEY \
+  -e AWS_SESSION_TOKEN \
+  -e CELLD_WATCH=/var/lib/celld/state \
+  -v celld-state:/var/lib/celld \
+  ghcr.io/denoland/celld@sha256:... \
+  --bucket s3://my-fleet \
+  --endpoint https://ACCOUNT.r2.cloudflarestorage.com \
+  --region auto \
   --listen 0.0.0.0:8080 \
   --advertise node-a.internal:8080
 ```
 
-The installer:
+The public Dockerfile is cache-structured so a celld source edit does not
+rebuild V8, the AWS graph, Litestream, or esbuild. Build/cache details belong in
+[`release-lab.md`](release-lab.md), not in another release metadata file at the
+public repository root.
 
-1. detects macOS/Linux and x86-64/ARM64;
-2. resolves the newest GitHub release tag from the
-   `releases/latest/download` redirect;
-3. downloads the matching celld gzip from that exact release (gzip's CRC
-   rejects corruption; provenance is the release attestation);
-4. retains the release under `~/.local/lib/celld/releases/<tag>`; and
-5. exposes `celld` through an atomically swapped `~/.local/bin` symlink.
+## Standalone update procedure
 
-It does **not** execute the downloaded binary. Litestream comes from `PATH`,
-with `LITESTREAM_BIN` as an explicit developer/operator override. Installation
-must not accidentally start a partially configured service, turn a package
-update into an enrollment attempt, or leave a daemon attached to the
-installer's terminal.
+For a multi-node fleet:
 
-Bare startup is inert:
+1. Select one exact attested release or image digest.
+2. Stage it on every node without restarting the current process.
+3. Confirm backup/replica health and current fleet diagnostics.
+4. Restart one node and wait for its peer reachability, deployment version,
+   workload smoke, and resource state to become healthy.
+5. Continue one node at a time, stopping on a failed health gate.
+6. Keep the prior exact binary/image until the soak completes.
 
-```sh
-celld
-```
+Compatible rolling updates preserve bucket protocol and peer-version
+interoperability. A failed node update is rolled back by restoring the previous
+exact selector and restarting only that node.
 
-It prints the standalone setup path without contacting celld.dev, an object
-store, or a peer. The old `--no-control-plane` spelling remains only as a
-compatibility alias and does not appear in public instructions.
+Do not use a mutable tag as rollout state. Do not restart the whole fleet at
+once merely because every image is staged. A rolling process restart also
+creates expired process generations and maintenance work; preserving fault
+reserve keeps that work from competing with a full-capacity fleet.
 
-An alternate S3-compatible service also needs its endpoint:
+## Deployment versus daemon update
 
-```sh
-celld --bucket s3://your-bucket \
-  --endpoint https://objects.example.com
-```
+Application deployment changes `deploy/current.json` after immutable content
+is uploaded. A daemon update replaces the celld/Litestream/esbuild runtime
+pair. They are separate operations and need separate rollback:
 
-Standalone flags are not automatically written to a general celld
-configuration file. A service manager should keep the invocation and
-credentials in its ordinary service definition/credential mechanism.
+- application rollback repoints the deployment to an earlier compatible
+  bundle; and
+- runtime rollback restarts the previous exact binary/image.
 
-## Private managed-development appendix
+Neither operation may silently interpret removal/rename of a historical
+Durable Object class as data deletion. Class migration and quarantine remain an
+explicit product gap.
 
-The remaining managed installation record and enrollment design below is
-internal CMCP development context. It is not advertised, supported, or enabled
-by the v0.0.1 public flow.
+## Automatic updates through CMCP
 
-In CMCP mode, browser approval supplies a managed bucket, endpoint, CMCP
-installation credential, and long-lived bucket-scoped credential for this
-local machine/user installation. `celld` stores them in an opaque managed
-installation record with owner-only permissions and subsequently starts
-directly from R2. CMCP availability is not required to refresh them.
+CMCP is the right place to automate the manual rolling procedure because it can
+show exact fleet skew, enforce roles/windows, stage artifacts, canary, stop,
+resume, and roll back. It must still use public attested artifacts and bucket/
+direct-peer health rather than treating presence as authority.
 
-Processes owned by that local user share the installation credentials but each
-creates a random node-session identity, lease, presence session, loopback port,
-and local runtime directory. A lock serializes enrollment and credential
-rotation only; it does not prevent a second runtime node.
+Before opt-in automatic updates ship, CMCP needs:
 
-Each runtime directory has a separate exclusive process lock. Crash leftovers
-are intentional: after the dead node's bucket lease expires and ownership
-advances, another local node can recover the newest prior SQLite epoch from an
-unlocked sibling directory, including committed WAL state. It never reads a
-directory still locked by a running process. This protects acknowledged writes
-from same-host process death; losing the machine still has the RPO of the
-latest completed Litestream replication.
+- account/fleet authorization and audit events;
+- exact pins, maintenance windows, and an off switch;
+- compatibility metadata for peer protocol and storage/deployment schema;
+- one-node canary and bounded unavailable count;
+- health timeout and rollback on workload, peer, or bucket failure;
+- safe behavior when CMCP disconnects in the middle; and
+- a supported-version/security-upgrade policy.
 
-### Managed installation record
+An unannounced v0.0.1 tag may be revised while the release is still being
+defined. After announcement, version tags and release assets are immutable; a
+new fix gets a new version.
 
-The managed record is an opaque secret-bearing file, not a general
-configuration language. Its location is:
+## Configuration and state ownership
 
-1. `$CELLD_CONFIG_DIR/cloud.json` when `CELLD_CONFIG_DIR` is set;
-2. `$XDG_CONFIG_HOME/celld/cloud.json` when `XDG_CONFIG_HOME` is set;
-3. otherwise `~/.config/celld/cloud.json`.
+`celld --help` and the public docs are the authoritative environment/flag
+lists. Current standalone names use `CELLD_*` plus the standard AWS credential
+chain and `S3_ENDPOINT`.
 
-`celld` writes it atomically with owner-only permissions. It contains the
-long-lived installation token and bucket credential, so backups need the same
-protection as a password. Stop every local `celld` process sharing the
-installation before copying or restoring it. Do not clone the record to
-another machine; enroll that machine as a separate installation with its own
-revocation boundary. Restoring a backup does not restore cell data—the fleet
-bucket is the durable data source—and an archived or remotely revoked record
-cannot make its credentials valid again.
+The fleet bucket is durable application state and administrator authority. An
+installer, updater, disconnect, or uninstaller never deletes it. Local watch
+directories are caches plus same-host restart material; do not treat copying
+one active directory as a consistent fleet export. Managed R2 export and BYO
+migration have their own explicit storage workflows.
 
-Rotation is explicit:
+## Release gate
 
-1. choose **Rotate credential** for the installation in the control panel;
-2. stop every `celld` process sharing that installation;
-3. run `celld credentials refresh`;
-4. restart the local processes.
+For every published version:
 
-The refresh saves the replacement and a rollback copy before acknowledging
-delivery. The old CMCP and bucket credentials remain valid until that
-acknowledgement succeeds. If the command reports a pending acknowledgement,
-rerun it; the same saved handoff is finalized rather than creating another
-credential.
+- public snapshot/version/tag invariants pass;
+- native assets and container map to the same public commit and Cargo version;
+- GitHub attestations and anonymous downloads/pulls work;
+- installer installs and rolls back without executing celld;
+- the complete private tier passes against the exact artifacts;
+- a fresh standalone `celld deploy` and multi-node smoke work with celld.dev
+  blocked; and
+- public docs and limitations match the measured release report.
 
-To retire the installation, stop its processes and run:
-
-```sh
-celld disconnect --yes
-```
-
-The command revokes the current and any staged credential before renaming the
-local record to a timestamped `cloud.json.disconnected-*` archive. Other
-installations in the fleet are unaffected. If the active record is lost or
-corrupt, revoke the old installation from the control panel and run bare
-`celld` to enroll a new one; CMCP cannot redisclose the old R2 secret.
-
-Configuration backup is not a data export. For a managed bucket, the Storage
-screen can mint a seven-day, bucket-scoped read-only session and show an
-`aws s3 sync` command. Save the session before acknowledging it; CMCP then
-erases its staged copy. Stop writers or use a confirmed snapshot boundary
-before treating the copied object namespace as consistent. This is a recovery
-export, not yet an in-place migration to a BYO bucket. See
-[[managed-storage-export]]. Copying `cloud.json` is never a data exit path.
-
-In standalone mode, the operator supplies the bucket and applicable standard
-AWS/S3 credential chain. The bucket's fleet-wide pointer selects the
-application:
-
-```sh
-celld --bucket s3://your-bucket \
-  --endpoint https://objects.example.com
-```
-
-The older `S3_ENDPOINT`, `CELLS_BUCKET`, `CELLD_ADDR`, and `CELLS_ADVERTISE`
-environment variables remain compatibility inputs. CLI flags win over
-environment values. Missing configuration is a single startup error; there is
-no implicit MinIO credential or node-lease retry loop.
-
-The target ordering is deliberate:
-
-1. parse flags and compatibility environment variables into runtime settings;
-2. bind and retain the requested listener (or the first free managed loopback
-   port) before any remote or bucket side effect;
-3. load an existing managed installation record, or offer browser enrollment;
-4. merge managed storage into the same normalized runtime settings;
-5. create a unique node-session identity and local runtime directory;
-6. validate bucket settings and credentials;
-7. only then start replication, the authoritative lease lifecycle, advisory
-   CMCP agents, and the serving loop.
-
-The public bucket-first path skips enrollment and presence, never bucket
-validation.
-
-## Current implementation state
-
-As of 2026-07-25:
-
-- browser enrollment provisions a deterministic per-fleet R2 bucket through a
-  separate non-public Worker and returns one installation-scoped credential.
-  Provisioning is operator-allowlisted and same-operation calls are serialized
-  to prevent concurrent credential creation. Ambiguous responses return the
-  same staged credential until `celld` atomically saves and acknowledges it;
-  acknowledgement removes the staged secret. Browser approval starts
-  provisioning, and a scheduled cleanup revokes only staged handoffs for which
-  D1 proves agent delivery never began. Once delivery starts, no timeout may
-  revoke a credential that might already be saved locally;
-- the owner-only, versioned installation record contains fleet, environment,
-  bucket, endpoint, installation token, and storage credential;
-- dashboard controls and `celld credentials refresh` implement two-phase,
-  retry-safe credential rotation. `celld disconnect --yes` revokes the
-  installation and archives its local record;
-- simultaneous first starts share the browser URL and enrollment lock, then
-  continue with distinct ports, random node-session IDs, presence sockets, and
-  local runtime directories;
-- `--bucket`, `--endpoint`, `--region`, `--listen`, and
-  `--advertise` feed the standalone path, using the standard AWS credential
-  chain;
-- `celld diagnose [--peer NODE_ID]` reuses the same managed or standalone
-  storage settings to validate the listener, advertise scope, bucket, and
-  direct signed peer identity without starting replication, acquiring a node
-  lease, or changing cell ownership;
-- one hibernating presence DO exists per fleet. Deployment notifications use
-  that socket, with a durable low-frequency D1 poll as fallback;
-- optional `CELLS_PRESENCE_SHADOW=on` canaries compare each node's advisory
-  lease hint with an independent read of its authoritative bucket lease. The
-  Nodes screen reports agreement, disagreement, or an unavailable comparison,
-  but the result never changes routing, ownership, renewal, or fencing. The
-  switch is off by default and costs one Class B read per connected presence
-  heartbeat while enabled;
-- cached managed starts read the deployment and storage directly from the
-  bucket before the advisory CMCP tasks start;
-- the explicit lease lifecycle manager is always used. Continuous leases remain
-  the default; `CELLS_LAZY_NODE_LEASE=shadow` records proposed idle releases,
-  and `CELLS_LAZY_NODE_LEASE=on` enables the experimental acquire-before-first-
-  ownership/release-after-last-hibernation path. Cell eviction atomically
-  excludes queued, running, and post-response work. Alarm-bearing cells
-  hibernate behind durable wake entries and are woken by the owner's timer
-  heap, the boot scan, or the per-fleet advisory waker ([[alarms]], on by
-  default); only an alarm due within `CELLS_ALARM_RESIDENT_MS` keeps its
-  cell resident. Lazy mode still pins host-held WebSockets, preferring
-  correctness over idle savings until cross-owner socket forwarding
-  exists.
-
-Real-R2 provisioning and credential lifecycle still need their provider
-failure matrix. Outage parity and the two-process failover scenario also remain
-release gates before the private-beta path is promoted as stable.
-
-## Selecting a release
-
-The newest published release is the default. Operators can pin an exact
-immutable release by tag:
-
-```sh
-curl -fsSL https://celld.dev/install.sh | CELLD_VERSION=v0.0.1 sh
-```
-
-Rerunning the installer is the update operation. There is no separate
-self-update path in the binary yet. There are no channels; anything sharper
-than the newest release is built from source.
-
-## Publishing a new version
-
-See [[releases]]. In short: green CI on the exact monorepo commit, then
-`scripts/release.sh stage` pushes a leak-gated candidate to the public
-repository, its `Build release` workflow builds and attests a draft
-release, and `scripts/release.sh promote` verifies the exact bytes with
-the black-box suites before publishing and fast-forwarding public `main`.
-
-## 2026-07-24 bootstrap failure
-
-The first R2 release contained the public `cells` `main` from before the new
-`connect` subcommand. The installer executed:
-
-```sh
-celld connect --env prod
-```
-
-but that older binary ignored the unknown arguments and entered normal daemon
-startup with implicit local test defaults. With no real bucket configured, it
-printed repeated:
-
-```text
-node-lease acquire failed; retrying (bucket not ready?)
-```
-
-This exposed three required invariants:
-
-- unknown CLI arguments must fail instead of falling through to daemon startup;
-- the installer must not execute the installed binary; and
-- daemon startup must validate required bucket configuration before attempting
-  a lease.
-
-The warnings were a symptom of the wrong startup path, not a condition to hide
-with quieter logging.
+See [`releases.md`](releases.md) for the publication workflow.

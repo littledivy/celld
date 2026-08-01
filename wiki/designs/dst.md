@@ -139,7 +139,7 @@ not a reason to delay the fix.
   each must violate bounded-progress or recovery invariants. Real storage-DST
   is still required to determine which executor/storage component supplies the
   production latency curve.
-- **Indexed dead-node recovery as an effect loop.** Extend the store port with
+- **Indexed dead-node reconciliation as an effect loop.** Extend the store port with
   paginated/delimited LIST and conditional delete, then drive marker-before-CAS,
   one batched marker scan for many dead sessions, partial read/activation
   failure, incremental marker cleanup, node-record retirement, and waker-lease
@@ -167,7 +167,7 @@ not a reason to delay the fix.
   process coverage, while DST currently checks the liveness decision and
   dead-owner takeover but not the storage/index protocol, restart resume, or
   its asymptotic fanout.
-- **Deployment-aware recovery eligibility.** The actor bucket repeatedly
+- **Deployment-aware reconciliation eligibility.** The actor bucket repeatedly
   restored old `BenchActor` sessions while the active deployment exported only
   `Counter`; startup correctly rejected the missing class and published no dead
   resident, but recovery still spent ownership epochs, R2 reads, activation
@@ -243,7 +243,7 @@ the executor):
 - ✅ `alarm::alarm_retry` — the persisted alarm backoff + ceiling (storage.rs
   is its executor). *(B1: `on_event` now calls this too — one policy, counted-
   vs-uncounted modeled, due-time rescheduled forward as production does.)*
-- ✅ `lease::node_liveness` / `lease_live` — the death-sweep classifier (live vs
+- ✅ `lease::node_liveness` / `lease_live` — the dead-node reconciliation classifier (live vs
   dead, with the reused-session generation rule); wired into `dead_nodes` and
   `retire_dead_node`.
 - ✅ `evict::PressureBudget` — the eviction budget (nominate = reserve, commit =

@@ -68,13 +68,13 @@ held as principles to test candidate designs against. These are OURS
    re-confirmed p0/REMEASURE-2026-07-24), plus O(1) per fleet per wake tick
    while hibernated alarms are pending ([[alarms]]); no cost term scales with
    cells × time. Alarm-bearing cells hibernate with durable wake entries —
-   alarm wake shipped 2026-07-25, on by default (`CELLS_ALARM_WAKE=off` or
-   `=shadow` opt out) — instead of pinning resident. Wake from hibernation is
-   MEASURED at p50 1.9 ms / p99 68 ms; density is MEASURED at ~6k cells per
-   8 GB box, memory-bound — hibernation frees threads, not RAM (hibernated
-   RSS ~3.58 MB; the 10k/node "disk-bound" target is falsified,
-   REMEASURE-2026-07-24). Density requires isolates, not process-per-cell,
-   and is still the moat vs VM/container-per-agent ([[fly-sprites]], E2B).
+   alarm wake is always part of the runtime — instead of pinning resident.
+   Hibernation frees the isolate/thread, but Litestream and local database
+   state remain real per-cell costs. Density requires isolates, not
+   process-per-cell, and is still the moat vs VM/container-per-agent
+   ([[fly-sprites]], E2B). The release lab has measured 10,000 resident cells
+   across ten 8-GB nodes; the per-node ceiling still depends on application
+   heap, replication peaks, and required failure reserve.
    It is NOT the moat vs DO, whose idle is also ~free (10k idle cells ≈
    $1/mo). Our cost advantage is **residency** — DO bills 128 MB × wall-clock
    including time merely blocked on an LLM response, ~9× at conservative
@@ -164,9 +164,9 @@ held as principles to test candidate designs against. These are OURS
 
 15. **Public engine, private falsification corpus.** The engine lives at
     `celld/` inside this monorepo and is the independently buildable
-    open-source (MIT) runtime; `denoland/celld` is frozen, its name reserved
-    for the eventual snapshot-export public repo (export design in
-    raw/cells-monorepo-design.md). Workerd-derived conformance tests, the
+    open-source (MIT) runtime; release snapshots are exported to the public
+    `denoland/celld` repository (export design in
+    `raw/cells-monorepo-design.md`). Workerd-derived conformance tests, the
     deterministic simulator, internal research, raw sources, and authored
     project writing stay in `celld.dev`. The public engine may provide
     narrow, empty-by-default test injection points, but it must not depend on

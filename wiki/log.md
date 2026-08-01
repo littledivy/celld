@@ -1,5 +1,12 @@
 # Log
 
+Terminology note (2026-08-01): current documentation and operator events call
+the background process that examines expired node sessions **dead-node
+reconciliation**. Earlier entries use “owner-death sweep,” “death sweep,” or
+“dead-node recovery” for the same mechanism; those historical names are left
+as written. “Recovery” without that qualifier still describes client-visible
+availability after a fault or restoration of a local SQLite replica.
+
 - 2026-07-16 Ingested: DO incident kdnfshk5vs51, orangecloud DO review,
   litestream-revamped, litestream-writable-vfs, mtlynch 0.5.0 warning,
   simonwillison litestream tag, asupersync repo, pi repo, just-bash repo,
@@ -8864,3 +8871,36 @@
   should prioritize live leases or avoid paying per-record output/work for
   expired history so the readiness oracle scales with the current fleet rather
   than all process generations ever written.
+
+- 2026-08-01 (Wiki compaction and current product map) Renamed the specific
+  expired-session alarm mechanism to **dead-node reconciliation** in current
+  runtime symbols, operator events, tests, and the canonical alarm page. The
+  broader word “recovery” remains correct for client-visible fault handling,
+  local SQLite restoration, and historical records. The existing retry policy
+  remains behaviorally unchanged; its renamed DST tests and the black-box alarm
+  tooth stay green.
+
+  Compacted the active wiki around a smaller canonical set. `README` and
+  `index` now lead with the current architecture, measured ten-node envelope,
+  honest red frontiers, and separate engine/release/CMCP reading paths.
+  `DESIGN`, the first-release roadmap, alarms, release lab, spec sheet,
+  development environment, installation, measurement, product shape, pricing,
+  environments, and CMCP pages were rewritten to remove obsolete road-crib,
+  pre-runtime, frozen-repository, old-variable, and unfinished-10k narratives.
+  The original staged `PLAN`, four-region `test-cluster`, and dated north-star
+  handoff are now short historical pointers rather than competing current
+  plans. The append-only log and dated research remain intact.
+
+  The commercial framing is explicit: CMCP is the closed-source product around
+  the open engine, not a discarded future idea and not a serving authority.
+  Existing provisioning/deployment/presence/BYO/usage foundations are recorded
+  alongside the real missing systems—accounts and roles, environment
+  isolation, billing, fleet operations, automatic-update policy, and support.
+  v0.0.1 remains a standalone release gate without making CMCP less important
+  to the product.
+
+  Net active-wiki reduction is roughly 5,300 lines. Repository formatting,
+  lint/type checks, regular and integration tests, engine workspace tests,
+  strict Clippy, all 33 DST tests, shell parsing, and Markdown target checks are
+  green. Historical `p0/` links into the retired `runtime-tests/` layout remain
+  intentionally unresolved records; current canonical Markdown links resolve.
