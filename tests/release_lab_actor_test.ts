@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   mapLimitSettled,
+  recordFailure,
   runBoundedRoundRobin,
   summarizeGroupObservations,
 } from "./release-lab/actor-bench.ts";
@@ -89,6 +90,40 @@ Deno.test("actor WebSocket connection ramp records failures without aborting", a
     results.flatMap((result) => result.status === "rejected" ? [result.reason.message] : []),
     ["rejected 3", "rejected 11"],
   );
+});
+
+Deno.test("actor benchmark bounds high-cardinality error samples", () => {
+  const counts: Record<string, number> = {};
+  const samples: Record<string, string[]> = {};
+  for (let index = 0; index < 20; index++) {
+    recordFailure(
+      counts,
+      samples,
+      new Error(
+        `500 http://node/ring?prefix=ring-${index}: ` +
+          "DurableObjectRoutingError: The Durable Object owner is currently unreachable",
+      ),
+    );
+  }
+  recordFailure(
+    counts,
+    samples,
+    new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+  );
+  recordFailure(
+    counts,
+    samples,
+    new Error("500 http://node/ring: timed out waiting for resident capacity"),
+  );
+
+  assert.deepEqual(counts, {
+    owner_unreachable: 20,
+    client_timeout: 1,
+    resident_capacity_wait_timeout: 1,
+  });
+  assert.equal(samples.owner_unreachable.length, 3);
+  assert.equal(samples.client_timeout.length, 1);
+  assert.equal(samples.resident_capacity_wait_timeout.length, 1);
 });
 
 Deno.test("actor chain summary exposes starved and overlapping groups", () => {

@@ -154,6 +154,7 @@ async function chainBenchmark(options: Options) {
   const deadline = benchmarkStarted + options.durationMs;
   const latencies: number[] = [];
   const errors: Record<string, number> = {};
+  const errorSamples: Record<string, string[]> = {};
   const groups = Array.from(
     { length: options.actors },
     (): GroupObservation => ({
@@ -200,8 +201,7 @@ async function chainBenchmark(options: Options) {
         successes++;
       } catch (error) {
         group.failures++;
-        const key = failureKey(error);
-        errors[key] = (errors[key] ?? 0) + 1;
+        recordFailure(errors, errorSamples, error);
       } finally {
         group.inFlight--;
       }
@@ -210,7 +210,7 @@ async function chainBenchmark(options: Options) {
 
   const elapsedMs = performance.now() - benchmarkStarted;
   return {
-    schema: 2,
+    schema: 3,
     mode: options.mode,
     prefix: options.prefix,
     started_at: startedAt,
@@ -225,6 +225,7 @@ async function chainBenchmark(options: Options) {
     successes,
     failures: requestIndex - successes,
     errors,
+    error_samples: errorSamples,
     requests_per_second: round(successes / (options.durationMs / 1000)),
     latency_ms: distribution(latencies),
     group_fairness: summarizeGroupObservations(groups),
@@ -280,6 +281,7 @@ async function websocketBenchmark(options: Options) {
   const readyMs: number[] = [];
   const rttMs: number[] = [];
   const errors: Record<string, number> = {};
+  const errorSamples: Record<string, string[]> = {};
 
   const connections = await mapLimitSettled(
     Array.from({ length: options.sockets }, (_, index) => index),
@@ -299,8 +301,7 @@ async function websocketBenchmark(options: Options) {
       connectMs.push(connection.value.openMs);
       readyMs.push(connection.value.readyMs);
     } else {
-      const key = failureKey(connection.reason);
-      errors[key] = (errors[key] ?? 0) + 1;
+      recordFailure(errors, errorSamples, connection.reason);
       connectionFailures++;
     }
   }
@@ -321,8 +322,7 @@ async function websocketBenchmark(options: Options) {
         await echo(socket, payload, options.requestTimeoutMs);
         rttMs.push(performance.now() - started);
       } catch (error) {
-        const key = failureKey(error);
-        errors[key] = (errors[key] ?? 0) + 1;
+        recordFailure(errors, errorSamples, error);
         failedSockets.add(socket);
       }
     },
@@ -332,7 +332,7 @@ async function websocketBenchmark(options: Options) {
   const echoFailures = failedSockets.size;
   const failures = connectionFailures + echoFailures;
   return {
-    schema: 1,
+    schema: 2,
     mode: "websocket",
     prefix: options.prefix,
     sockets_requested: options.sockets,
@@ -345,6 +345,7 @@ async function websocketBenchmark(options: Options) {
     connection_failures: connectionFailures,
     echo_failures: echoFailures,
     errors,
+    error_samples: errorSamples,
     connection_open_ms: distribution(connectMs),
     connection_ready_ms: distribution(readyMs),
     round_trip_ms: distribution(rttMs),
@@ -494,6 +495,37 @@ function round(value: number) {
 function failureKey(error: unknown) {
   if (!(error instanceof Error)) return `UnknownError: ${String(error).slice(0, 300)}`;
   return `${error.name}: ${error.message.slice(0, 300)}`;
+}
+
+function failureCategory(error: unknown): string {
+  if (!(error instanceof Error)) return "unknown";
+  const message = error.message;
+  if (error.name === "TimeoutError") return "client_timeout";
+  if (/timed out waiting for resident c/.test(message)) {
+    return "resident_capacity_wait_timeout";
+  }
+  if (/resident capacity exhausted/.test(message)) return "resident_capacity_exhausted";
+  if (/owner is currently unreachable/.test(message)) return "owner_unreachable";
+  if (/chain mismatch/.test(message)) return "chain_mismatch";
+  if (/non-JSON response/.test(message)) return "non_json_response";
+  if (/websocket/i.test(message)) return "websocket_error";
+  const status = message.match(/^(\d{3})\s/);
+  if (status !== null) return `http_${status[1]}`;
+  return error.name === "Error" ? "error" : error.name;
+}
+
+export function recordFailure(
+  counts: Record<string, number>,
+  samples: Record<string, string[]>,
+  error: unknown,
+): void {
+  const category = failureCategory(error);
+  counts[category] = (counts[category] ?? 0) + 1;
+  const sample = failureKey(error);
+  const categorySamples = samples[category] ??= [];
+  if (categorySamples.length < 3 && !categorySamples.includes(sample)) {
+    categorySamples.push(sample);
+  }
 }
 
 function parseOptions(args: string[]): Options {
