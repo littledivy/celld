@@ -9046,3 +9046,23 @@ availability after a fault or restoration of a local SQLite replica.
   Litestream v0.5.15, which also proves v0.5.15 accepts the generated
   `socket:` config block (present since v0.5.10) and passes the real-
   replication fault matrix with the control socket enabled.
+
+- 2026-08-01 (Fleet rollout: the 32-hour reconciliation backlog cleared in 14
+  minutes) Exact commit `b53e962` was built, staged on all 11 Vultr nodes, and
+  rolled across the ten serving nodes in 93 seconds (18:24:40-18:26:13Z),
+  waker last. The pre-rollout inventory held 185,760 markers; killing the ten
+  pre-GC processes added their own generations to the debris. The new elected
+  waker (n5) classified 332 node records, scanned 185 LIST pages in 86.6
+  seconds, and — with node-scoped matching — matched all 184,228 markers
+  across 322 dead generations, where generation-scoped matching would have
+  permanently stranded every superseded generation. The delete phase ran
+  416.6 seconds at concurrency 64 with zero failures, zero activations, and
+  zero ownership reads; all 322 node records were retired by 18:38:38Z. Final
+  state: zero `node-cells/` objects and exactly ten live node records. The
+  same backlog at the measured activation-sweep rate (~5,800 markers/hour)
+  projected to roughly 32 hours of fleet-contending restores. `celld
+  diagnose` now completes in 4.6 seconds against live peers only, closing the
+  expired-history diagnostics frontier as a side effect. One quirk retained
+  for follow-up: `fleet.sh wait-ready` reported stale process metrics while
+  every signed probe answered fresh; the readiness oracle, not the fleet.
+  Bound evidence is `.state/results/20260801T184025Z-marker-gc-clean-green`.
