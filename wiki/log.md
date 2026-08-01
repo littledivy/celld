@@ -9091,3 +9091,29 @@ availability after a fault or restoration of a local SQLite replica.
   scaling; half of it was operator error — the second argument is the
   EXPECTED PEER COUNT, and `120 5` against a ten-node fleet can never pass.
   With `120 10` and the retired records, readiness is green in seconds.
+
+- 2026-08-01 (Wake tail attributed and fixed: phantom re-consume loop plus a
+  serial maintenance cycle) The instrumented rerun reproduced the regression
+  exactly (3,000/3,000 firings, zero errors, lateness p99 51.6 s) and the new
+  `maintenance_cycle_timing` events convicted two mechanisms. First, the
+  activation-alarm latch — the hint a woken cell restores with — was never
+  cleared after its alarm consumed, so every later 5-second cycle re-adopted
+  a phantom entry for the still-resident cell and re-consumed it: a
+  sync-wait plus an R2 delete per cell per cycle (measured at 18 phantoms
+  costing 2.5 s per cycle after the final generation; the pre-change code
+  looped the same way at about half the per-iteration cost, which is why the
+  old p99 was 18.7 s rather than good). The latch is now cleared exactly
+  once, when the flusher stops tracking the consumed cell. Second and
+  larger: during generation-sized re-arm waves the per-cell entry
+  maintenance ran serially — two R2 ops per moved entry — measuring 6-11 s
+  of flush with zero sync-waits, and whole cycles of 12-25 s with the tier-2
+  wake batch queued at the back. Entry maintenance now runs at bounded
+  concurrency 16, and tier-2 wake moved to its own 1-second-tick task so due
+  cells never queue behind maintenance or eviction; its wake guards hold
+  woken routes six seconds, preserving the same-tick eviction protection the
+  shared loop provided. The `wake-entries` runtime suite gained a direct
+  invocation name and a stricter quiet gate that keeps the woken cell
+  resident through the window; the phantom did not reproduce under the fake
+  bucket locally (the tooth is honest but fleet-shaped), so the fleet rerun
+  remains the arbiter. Engine tests, DST, strict Clippy, and the wake-entries
+  and waker-gc suites are green locally.

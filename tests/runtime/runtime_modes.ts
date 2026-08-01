@@ -24,12 +24,13 @@ if (
     "pressure-sticky",
     "replication",
     "waker-gc",
+  "wake-entries",
   ].includes(
     selectedSuite,
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries]",
   );
 }
 
@@ -7796,8 +7797,11 @@ async function wakeEntriesMirrorCommittedAlarms(): Promise<void> {
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
       // the alarm is ~8 s out; a 2 s residency window puts it on the
-      // hibernate-behind-an-entry path instead of keeping the cell pinned
+      // hibernate-behind-an-entry path instead of keeping the cell pinned,
+      // and a 3 s idle threshold makes the cell REALLY hibernate so the
+      // firing is a wake activation (which latches the restored alarm).
       CELLD_ALARM_RESIDENT_MS: "2000",
+      CELLD_IDLE_EVICT_S: "3",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
       AWS_REGION: "auto",
@@ -7873,14 +7877,33 @@ async function wakeEntriesMirrorCommittedAlarms(): Promise<void> {
     assert.equal(fired.pending, null);
 
     // quiet-fleet gate: with no alarm armed, the flusher produces ZERO
-    // wake-prefix operations — cost is O(changed alarms), never O(time)
+    // wake-prefix operations — cost is O(changed alarms), never O(time).
+    // The fired cell was a WAKE activation, so its activation-alarm latch
+    // held the restored due time; the sweep must consume that hint exactly
+    // once. A stale latch re-adopts a phantom entry and re-deletes it every
+    // cycle — this window measures the woken-then-consumed RESIDENT cell,
+    // which the fleet observed costing 2.5 s of every maintenance cycle.
+    // Keep the cell resident with traffic from the moment the fire is
+    // observed (requests are not wake-prefix ops); the 3 s idle threshold
+    // would otherwise hibernate it and reset the latch by accident. One
+    // settle cycle absorbs the legitimate consume delete, then the strict
+    // window runs while the woken cell stays resident.
     const wakeOps = () => bucket.requests.filter((request) => isEntry(request.pathname)).length;
+    const settleDeadline = Date.now() + 6_000;
+    while (Date.now() < settleDeadline) {
+      await waitForJson(port, "/");
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
     const quietBaseline = wakeOps();
-    await new Promise((resolve) => setTimeout(resolve, 12_000));
+    const quietDeadline = Date.now() + 12_000;
+    while (Date.now() < quietDeadline) {
+      await waitForJson(port, "/");
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
     assert.equal(
       wakeOps(),
       quietBaseline,
-      "an alarmless fleet must produce no wake-prefix bucket operations",
+      "a woken cell's consumed alarm must not produce recurring wake-prefix operations",
     );
   } finally {
     await stop([child], [bucket.server], [runtimeDirectory]);
@@ -8485,6 +8508,8 @@ if (selectedSuite === "replication") {
   await incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals();
 } else if (selectedSuite === "byo") {
   await byoEnrollmentColdStartsWithoutControlPlane();
+} else if (selectedSuite === "wake-entries") {
+  await wakeEntriesMirrorCommittedAlarms();
 } else if (selectedSuite === "all") {
   await publicHelpListsConfigurationSurface();
   await standaloneNeverContactsControlPlane();

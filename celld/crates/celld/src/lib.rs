@@ -4615,6 +4615,85 @@ async fn async_main() -> anyhow::Result<()> {
 
     let scx = cx.clone();
     let flusher = std::sync::Arc::new(wake::WakeFlusher::new());
+    // Tier-2 wake runs on its own fast tick: re-activate hibernated cells
+    // whose flushed alarm is due. Sharing the 5-second maintenance cycle
+    // queued due cells behind entry maintenance and eviction — measured as
+    // 12-25 second cycles and a 52-second wake-lateness p99 during
+    // generation-sized re-arm waves. Activation is the normal CAS + restore
+    // + spawn path; the spawned cell's own scheduler fires the alarm, and
+    // the flusher's next pass deletes the entry once the alarm is consumed.
+    let wake_cx = cx.clone();
+    let tier2_flusher = flusher.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Guards pin woken cells past one eviction tick (5 s), so the sweep
+        // cannot reap a cell in the same window it woke, before its first
+        // alarm poll ever runs.
+        let mut wake_guards: Vec<(Instant, CellRoute)> = Vec::new();
+        loop {
+            tick.tick().await;
+            wake_guards.retain(|(held, _)| held.elapsed() < Duration::from_secs(6));
+            let due = tier2_flusher.due_cells(now_ms());
+            if due.is_empty() {
+                continue;
+            }
+            let batch_started = Instant::now();
+            let candidates = due.len();
+            let results = run_alarm_wake_batch(due, {
+                let wake_cx = wake_cx.clone();
+                move |scope| {
+                    let wake_cx = wake_cx.clone();
+                    async move {
+                        if wake_cx.registry.lock().unwrap().contains_key(&scope) {
+                            // Resident again; its own scheduler owns it.
+                            return (scope, None);
+                        }
+                        let result = ensure_cell(&wake_cx, &scope).await;
+                        (scope, Some(result))
+                    }
+                }
+            })
+            .await;
+            let mut local = 0usize;
+            let mut remote = 0usize;
+            let mut resident = 0usize;
+            let mut errors = 0usize;
+            for (scope, result) in results {
+                match result {
+                    None => resident += 1,
+                    Some(Ok(route @ CellRoute::Local { .. })) => {
+                        js::touch(&scope);
+                        wake_guards.push((Instant::now(), route));
+                        local += 1;
+                        info!(%scope, "alarm wake activated hibernated cell");
+                    }
+                    Some(Ok(CellRoute::Remote(_))) => {
+                        tier2_flusher.forget(&scope);
+                        remote += 1;
+                    }
+                    Some(Err(e)) => {
+                        errors += 1;
+                        warn!(%scope, error = %e, "alarm wake failed");
+                    }
+                }
+            }
+            info!(
+                event = "alarm_wake_batch",
+                node = %wake_cx.node,
+                region = %wake_cx.region,
+                runtime_version = env!("CARGO_PKG_VERSION"),
+                candidates,
+                local,
+                remote,
+                resident,
+                errors,
+                concurrency = ALARM_WAKE_ACTIVATION_CONCURRENCY,
+                elapsed_ms = batch_started.elapsed().as_millis() as u64,
+                "alarm wake batch completed"
+            );
+        }
+    });
     // Arm-time wake durability: a committed alarm that tightens the durable
     // bound PUTs its entry before the app's setAlarm/transaction ack.
     js::set_arm_gate(js::ArmGate {
@@ -4627,15 +4706,8 @@ async fn async_main() -> anyhow::Result<()> {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut unreplicated_epochs = std::collections::HashMap::<String, u64>::new();
-        // Routes of cells this task woke last tick. Holding them one tick
-        // keeps the activity pin alive until the woken cell's thread has
-        // seeded next_alarm_ms and touched its idle clock — otherwise the
-        // eviction pass below can reap a cell in the same tick that woke it,
-        // before its first alarm poll ever runs.
-        let mut wake_guards: Vec<CellRoute> = Vec::new();
         loop {
             tick.tick().await;
-            wake_guards.clear();
             let load = scx.node_load.snapshot();
             // The sampler is intentionally independent of this potentially
             // slow R2 sweep, so its resident count can be one tick old. Use
@@ -4661,50 +4733,83 @@ async fn async_main() -> anyhow::Result<()> {
             // so a wake hint survives fence, crash, and deploy. This reads only
             // the lock-free next_alarm_ms mirror, never the request path.
             let cycle_started = Instant::now();
-            let mut sync_waits = 0usize;
-            let alarms: Vec<(String, i64, i64)> = scx.registry.lock().unwrap()
+            let alarms: Vec<(String, i64, i64, Arc<std::sync::atomic::AtomicI64>)> =
+                scx.registry.lock().unwrap()
                 .iter()
                 .map(|(s, c)| (
                     s.clone(),
                     c.next_alarm_ms.load(Ordering::Acquire),
                     c.activation_alarm_ms.load(Ordering::Acquire),
+                    c.activation_alarm_ms.clone(),
                 ))
                 .collect();
-            for (scope, ms, activated_with) in alarms {
-                // A cell this process did not hibernate carries an entry
-                // it has no record of. Adopt it from the alarm the cell
-                // restored with, so a consume deletes it instead of
-                // leaving it to be re-LISTed and re-woken forever.
-                if !sweep_flusher.tracks(&scope) {
-                    sweep_flusher.adopt(&scope, activated_with);
-                }
-                // A consumed alarm's entry may be deleted only once the
-                // consuming commit is replicated: sync-wait the cell's db
-                // first. Losing that commit after the delete would leave
-                // replicated truth armed with no entry — an unrecoverable
-                // lost wake. A failed wait defers the delete one tick (a
-                // stale entry is one spurious wake); an absent control
-                // socket falls back to the historical ungated delete.
-                let consume_durable = if ms < 0 && sweep_flusher.tracks(&scope) {
-                    let epoch =
-                        scx.epochs.lock().unwrap().get(&scope).copied().unwrap_or(1);
-                    sync_waits += 1;
-                    match scx
-                        .repl
-                        .sync_wait(&scope, epoch, Duration::from_secs(10))
-                        .await
-                    {
-                        replication::SyncWait::Durable => true,
-                        replication::SyncWait::Unsupported => true,
-                        replication::SyncWait::Failed => false,
-                    }
-                } else {
-                    true
-                };
-                sweep_flusher
-                    .reconcile(&scx.c, &scx.bucket, &scope, ms, consume_durable)
-                    .await;
+            // A generation-sized wave re-arms hundreds of cells at once, and
+            // one moved entry is two R2 ops. Serial per-cell awaits measured
+            // 6-11 s of flush ahead of everything behind this loop; run the
+            // per-cell maintenance with bounded concurrency instead.
+            let sync_wait_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            {
+                use futures_util::stream::{self, StreamExt};
+                let mut passes = stream::iter(alarms)
+                    .map(|(scope, ms, activated_with, activation_latch)| {
+                        let scx = scx.clone();
+                        let sweep_flusher = sweep_flusher.clone();
+                        let sync_wait_count = sync_wait_count.clone();
+                        async move {
+                            // A cell this process did not hibernate carries
+                            // an entry it has no record of. Adopt it from the
+                            // alarm the cell restored with, so a consume
+                            // deletes it instead of leaving it to be
+                            // re-LISTed and re-woken forever.
+                            if !sweep_flusher.tracks(&scope) {
+                                sweep_flusher.adopt(&scope, activated_with);
+                            }
+                            // A consumed alarm's entry may be deleted only
+                            // once the consuming commit is replicated:
+                            // sync-wait the cell's db first. Losing that
+                            // commit after the delete would leave replicated
+                            // truth armed with no entry — an unrecoverable
+                            // lost wake. A failed wait defers the delete one
+                            // tick; an absent control socket falls back to
+                            // the historical ungated delete.
+                            let consume_durable = if ms < 0 && sweep_flusher.tracks(&scope) {
+                                let epoch = scx
+                                    .epochs
+                                    .lock()
+                                    .unwrap()
+                                    .get(&scope)
+                                    .copied()
+                                    .unwrap_or(1);
+                                sync_wait_count.fetch_add(1, Ordering::Relaxed);
+                                match scx
+                                    .repl
+                                    .sync_wait(&scope, epoch, Duration::from_secs(10))
+                                    .await
+                                {
+                                    replication::SyncWait::Durable => true,
+                                    replication::SyncWait::Unsupported => true,
+                                    replication::SyncWait::Failed => false,
+                                }
+                            } else {
+                                true
+                            };
+                            sweep_flusher
+                                .reconcile(&scx.c, &scx.bucket, &scope, ms, consume_durable)
+                                .await;
+                            // The activation hint is consumed exactly once.
+                            // Left latched, every later cycle re-adopts a
+                            // phantom entry for this resident cell and
+                            // re-consumes it — a sync-wait plus an R2 delete
+                            // per cell per cycle, forever while resident.
+                            if ms < 0 && !sweep_flusher.tracks(&scope) {
+                                activation_latch.store(-1, Ordering::Release);
+                            }
+                        }
+                    })
+                    .buffer_unordered(16);
+                while passes.next().await.is_some() {}
             }
+            let sync_waits = sync_wait_count.load(Ordering::Relaxed);
             let flush_ms = cycle_started.elapsed().as_millis() as u64;
             // Retry activations we owe. A cell whose ownership CAS won and
             // whose activation then failed is invisible to every
@@ -4731,75 +4836,11 @@ async fn async_main() -> anyhow::Result<()> {
                     Err(e) => warn!(%scope, error = %e, "activation retry failed"),
                 }
             }
-            // Tier-2 wake: re-activate hibernated cells whose flushed alarm
-            // is due. Activation is the normal CAS + restore + spawn path (a
-            // fresh epoch, like any wake); the spawned cell's own scheduler
-            // fires the alarm, and the flusher's next pass deletes the entry
-            // once the alarm is consumed.
-            let now = now_ms();
             let owed_done_ms = cycle_started.elapsed().as_millis() as u64;
-            let due = sweep_flusher.due_cells(now);
-            let due_candidates = due.len();
-            if !due.is_empty() {
-                let batch_started = Instant::now();
-                let candidates = due.len();
-                let results = run_alarm_wake_batch(due, {
-                    let scx = scx.clone();
-                    move |scope| {
-                        let scx = scx.clone();
-                        async move {
-                            if scx.registry.lock().unwrap().contains_key(&scope) {
-                                // Resident again; its own scheduler owns it.
-                                return (scope, None);
-                            }
-                            let result = ensure_cell(&scx, &scope).await;
-                            (scope, Some(result))
-                        }
-                    }
-                })
-                .await;
-                let mut local = 0usize;
-                let mut remote = 0usize;
-                let mut resident = 0usize;
-                let mut errors = 0usize;
-                for (scope, result) in results {
-                    match result {
-                        None => resident += 1,
-                        Some(Ok(route @ CellRoute::Local { .. })) => {
-                            js::touch(&scope);
-                            wake_guards.push(route);
-                            local += 1;
-                            info!(%scope, "alarm wake activated hibernated cell");
-                        }
-                        Some(Ok(CellRoute::Remote(_))) => {
-                            sweep_flusher.forget(&scope);
-                            remote += 1;
-                        }
-                        Some(Err(e)) => {
-                            errors += 1;
-                            warn!(%scope, error = %e, "alarm wake failed");
-                        }
-                    }
-                }
-                info!(
-                    event = "alarm_wake_batch",
-                    node = %scx.node,
-                    region = %scx.region,
-                    runtime_version = env!("CARGO_PKG_VERSION"),
-                    candidates,
-                    local,
-                    remote,
-                    resident,
-                    errors,
-                    concurrency = ALARM_WAKE_ACTIVATION_CONCURRENCY,
-                    elapsed_ms = batch_started.elapsed().as_millis() as u64,
-                    "alarm wake batch completed"
-                );
-            }
-            // Attribution for wake lateness: the flush loop, owed retries,
-            // and the wake batch share this serial cycle, so a slow section
-            // delays every due cell behind it. Quiet cycles stay silent.
-            if sync_waits > 0 || due_candidates > 0 || flush_ms > 250 {
+            // Attribution for maintenance stalls. Quiet cycles stay
+            // silent; the tier-2 wake batch runs on its own fast tick and
+            // reports its own timing.
+            if sync_waits > 0 || flush_ms > 250 {
                 info!(
                     event = "maintenance_cycle_timing",
                     node = %scx.node,
@@ -4807,7 +4848,6 @@ async fn async_main() -> anyhow::Result<()> {
                     sync_waits,
                     flush_ms,
                     owed_ms = owed_done_ms.saturating_sub(flush_ms),
-                    due_candidates,
                     cycle_ms = cycle_started.elapsed().as_millis() as u64,
                     "maintenance cycle timing"
                 );
