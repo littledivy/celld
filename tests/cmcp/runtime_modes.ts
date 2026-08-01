@@ -1675,6 +1675,7 @@ async function actorFetchCyclesRemainReentrant(): Promise<void> {
       async fetch(request) {
         const url = new URL(request.url);
         const size = Number(url.searchParams.get("size"));
+        const prefix = url.searchParams.get("prefix");
         const current = Number(url.searchParams.get("current"));
         const remaining = Number(url.searchParams.get("remaining"));
         const completed = Number(url.searchParams.get("completed"));
@@ -1684,10 +1685,11 @@ async function actorFetchCyclesRemainReentrant(): Promise<void> {
         const next = (current + 1) % size;
         const target = new URL("http://actor/chain");
         target.searchParams.set("size", String(size));
+        target.searchParams.set("prefix", prefix);
         target.searchParams.set("current", String(next));
         target.searchParams.set("remaining", String(remaining - 1));
         target.searchParams.set("completed", String(completed + 1));
-        return await this.env.OBJECT.getByName("cell-" + next).fetch(target);
+        return await this.env.OBJECT.getByName(prefix + "-" + next).fetch(target);
       }
     }
     export default {
@@ -1695,12 +1697,12 @@ async function actorFetchCyclesRemainReentrant(): Promise<void> {
         const input = new URL(request.url);
         if (input.pathname === "/health") return new Response("ready");
         const target = new URL("http://actor/chain");
-        for (const name of ["size", "remaining"]) {
+        for (const name of ["size", "remaining", "prefix"]) {
           target.searchParams.set(name, input.searchParams.get(name));
         }
         target.searchParams.set("current", "0");
         target.searchParams.set("completed", "0");
-        return env.OBJECT.getByName("cell-0").fetch(target);
+        return env.OBJECT.getByName(input.searchParams.get("prefix") + "-0").fetch(target);
       }
     };`;
   const bucket = managedBucket(source, {
@@ -1751,10 +1753,11 @@ async function actorFetchCyclesRemainReentrant(): Promise<void> {
         { name: "A-to-A", size: 1, hops: 1, final: 0 },
         { name: "A-to-B", size: 2, hops: 1, final: 1 },
         { name: "A-to-B-to-A", size: 2, hops: 2, final: 0 },
+        { name: "ten-hop-waterfall", size: 11, hops: 10, final: 10 },
       ]
     ) {
       const response = await fetch(
-        `http://127.0.0.1:${port}/?size=${expected.size}&remaining=${expected.hops}`,
+        `http://127.0.0.1:${port}/?size=${expected.size}&remaining=${expected.hops}&prefix=sequential-${expected.hops}`,
         { signal: AbortSignal.timeout(10_000) },
       );
       assert.equal(response.status, 200, `${expected.name} must complete`);
@@ -1763,6 +1766,17 @@ async function actorFetchCyclesRemainReentrant(): Promise<void> {
         final: expected.final,
         hops: expected.hops,
       });
+    }
+    const concurrent = await Promise.all(
+      Array.from({ length: 8 }, (_, index) =>
+        fetch(
+          `http://127.0.0.1:${port}/?size=11&remaining=10&prefix=concurrent-${index}`,
+          { signal: AbortSignal.timeout(10_000) },
+        )),
+    );
+    for (const [index, response] of concurrent.entries()) {
+      assert.equal(response.status, 200, `concurrent waterfall ${index} must complete`);
+      assert.deepEqual(await response.json(), { size: 11, final: 10, hops: 10 });
     }
   } finally {
     await stop([child], [bucket.server], [runtime]);
