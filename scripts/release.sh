@@ -71,10 +71,12 @@ stage() {
   test -z "$(git status --porcelain)" ||
     { echo "release: commit or stash local changes first" >&2; exit 1; }
 
-  local head tree tmp parent
+  local head tree parent
   head=$(git rev-parse HEAD)
   tree=$(git rev-parse "HEAD:celld")
 
+  # Not `local`: the EXIT trap runs in global scope after stage() returns, so a
+  # local would be unbound there (and `set -u` would abort the cleanup).
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
   git archive "HEAD:celld" | tar -x -C "$tmp"
