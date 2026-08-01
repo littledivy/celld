@@ -5,6 +5,7 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$ROOT/../.." && pwd)
 STATE="$ROOT/.state"
 CONFIG="$STATE/config.env"
+CREDENTIALS=${LAB_R2_CREDENTIAL_ENV:-"$STATE/r2-credentials.env"}
 DENO_IMAGE=${DENO_IMAGE:-denoland/deno:2.9.4}
 
 if [[ $# -lt 2 || $# -gt 4 ]]; then
@@ -124,13 +125,13 @@ set -e
 
 scp -r "${ssh_opts[@]}" "$target:$remote_output/." "$local_output/"
 if [[ "$mode" == smoke && -f "$local_output/summary.json" &&
-      -f "$STATE/r2-credentials.env" && -x "$(command -v aws || true)" ]]; then
+      -f "$CREDENTIALS" && -x "$(command -v aws || true)" ]]; then
   # Snapshot authoritative ownership after the calls complete. Touching A and
   # B through different ingresses is an intent; distinct own.json node IDs are
   # the proof that the request actually crossed machines.
   # shellcheck disable=SC1091
   set -a
-  source "$STATE/r2-credentials.env"
+  source "$CREDENTIALS"
   set +a
   export LAB_BUCKET S3_ENDPOINT
   jq -r ".placements[] | [.prefix, (.current|tostring), .requested_ingress, .actor_id, .actor_name] | @tsv" \
