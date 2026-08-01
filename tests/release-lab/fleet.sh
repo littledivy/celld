@@ -2702,7 +2702,7 @@ REMOTE
         driver_sha256:$workload_driver_sha256,
         trace_checksum:$workload_trace_checksum
       },
-      phase_timings:{schema:1,summary:"phase-timings.json"},
+      phase_timings:{schema:2,summary:"phase-timings.json"},
       fleet_preregistration:"preregister.json",
       fleet:{
         provider:$provider,

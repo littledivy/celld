@@ -113,6 +113,15 @@ Deno.test("phase timing summary reports distributions and route outcomes", () =>
     p99_us: 300,
     max_us: 300,
     mean_us: 200,
+    zero_count: 0,
+    nonzero: {
+      count: 3,
+      p50_us: 200,
+      p95_us: 300,
+      p99_us: 300,
+      max_us: 300,
+      mean_us: 200,
+    },
   });
   assert.equal(summary.cell_route.phases.activation_slot_wait_us.p50_us, 10);
   assert.equal(summary.cell_route.phases.capacity_wait_us.p50_us, 7);
@@ -158,6 +167,15 @@ Deno.test("phase timing summary preserves per-node latency skew", () => {
     p99_us: 40,
     max_us: 40,
     mean_us: 30,
+    zero_count: 0,
+    nonzero: {
+      count: 2,
+      p50_us: 20,
+      p95_us: 40,
+      p99_us: 40,
+      max_us: 40,
+      mean_us: 30,
+    },
   });
   assert.deepEqual(summary.cell_isolate_startup.nodes.n2.phases.total_us, {
     count: 2,
@@ -166,6 +184,39 @@ Deno.test("phase timing summary preserves per-node latency skew", () => {
     p99_us: 4_000,
     max_us: 4_000,
     mean_us: 3_000,
+    zero_count: 0,
+    nonzero: {
+      count: 2,
+      p50_us: 2_000,
+      p95_us: 4_000,
+      p99_us: 4_000,
+      max_us: 4_000,
+      mean_us: 3_000,
+    },
+  });
+});
+
+Deno.test("phase timing summary exposes sparse nonzero latency", () => {
+  const lines = Array.from(
+    { length: 20 },
+    (_, index) =>
+      cell(index + 1).replace(
+        "restore_us=30",
+        `restore_us=${index === 19 ? 9_000_000 : 0}`,
+      ),
+  );
+  const restore = summarizeTimingLines(lines).cell_route.phases.restore_us;
+
+  assert.equal(restore.count, 20);
+  assert.equal(restore.p95_us, 0);
+  assert.equal(restore.zero_count, 19);
+  assert.deepEqual(restore.nonzero, {
+    count: 1,
+    p50_us: 9_000_000,
+    p95_us: 9_000_000,
+    p99_us: 9_000_000,
+    max_us: 9_000_000,
+    mean_us: 9_000_000,
   });
 });
 

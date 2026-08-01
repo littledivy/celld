@@ -76,6 +76,15 @@ function distribution(values: number[]) {
   };
 }
 
+function phaseDistribution(values: number[]) {
+  const nonzero = values.filter((value) => value > 0);
+  return {
+    ...distribution(values),
+    zero_count: values.length - nonzero.length,
+    nonzero: nonzero.length > 0 ? distribution(nonzero) : null,
+  };
+}
+
 function countBy(events: TimingFields[], field: string): Record<string, number> {
   const counts: Record<string, number> = {};
   for (const event of events) {
@@ -94,7 +103,7 @@ function summarizeEvent(
 ) {
   const nodes: Record<string, {
     count: number;
-    phases: Record<string, ReturnType<typeof distribution>>;
+    phases: Record<string, ReturnType<typeof phaseDistribution>>;
   }> = {};
   for (const node of [...new Set(events.map((event) => event.node ?? ""))].sort()) {
     if (node === "") continue;
@@ -116,13 +125,13 @@ function summarizePhases(
   events: TimingFields[],
   phases: readonly string[],
 ) {
-  const phaseSummary: Record<string, ReturnType<typeof distribution>> = {};
+  const phaseSummary: Record<string, ReturnType<typeof phaseDistribution>> = {};
   for (const phase of phases) {
     const values = events
       .map((event) => Number(event[phase]))
       .filter((value) => Number.isSafeInteger(value) && value >= 0);
     if (values.length > 0) {
-      phaseSummary[phase] = distribution(values);
+      phaseSummary[phase] = phaseDistribution(values);
     }
   }
   return phaseSummary;
@@ -150,7 +159,7 @@ function summarizeTimingEvents(events: TimingFields[]) {
     (event) => event.event === "websocket_route_timing",
   );
   return {
-    schema: 1,
+    schema: 2,
     cell_route: summarizeEvent(
       cellRoutes,
       CELL_PHASES,
