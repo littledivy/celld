@@ -275,6 +275,7 @@ fn test_worker_for_script_with_owned(
     delete_all_deletes_alarm: bool,
     owned: &[String],
 ) -> Worker {
+    arm_test_watchdog();
     init_engine_for_tests();
     asyncrt::init();
     Worker::load(
@@ -317,6 +318,31 @@ fn test_worker_for_script(
         delete_all_deletes_alarm,
         &[scope.to_string()],
     )
+}
+
+/// Fail fast if any conformance test wedges. The suite runs in seconds, so a
+/// generous cap never false-fires, but it turns a hang — like the cross-cell
+/// stream-cancellation race under pathological oversubscription — into a prompt,
+/// diagnosable abort (libtest's "has been running" line names the culprit)
+/// instead of burning the CI job to its hour-long timeout. Tune or lift with
+/// CELLD_TEST_WATCHDOG_S. Armed once, on the first worker any test builds.
+fn arm_test_watchdog() {
+    static ARMED: std::sync::Once = std::sync::Once::new();
+    ARMED.call_once(|| {
+        let secs = std::env::var("CELLD_TEST_WATCHDOG_S")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(300u64);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            eprintln!(
+                "\nWATCHDOG: conformance tests exceeded {secs}s — a test is hung \
+                 (see the most recent \"has been running\" line). Aborting to fail \
+                 fast instead of burning the CI timeout."
+            );
+            std::process::abort();
+        });
+    });
 }
 
 fn test_worker(scope: &str, delete_all_deletes_alarm: bool) -> Worker {
