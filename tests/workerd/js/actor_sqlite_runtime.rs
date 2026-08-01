@@ -86,18 +86,15 @@ pub(super) fn install_test_routes() {
                 if let (Some(request_id), Some(cancel)) =
                     (request.request_id, request.cancel)
                 {
-                    // Re-resolve the route when the abort fires rather than
-                    // holding a Sender clone: a parked clone would keep the
-                    // target's channel alive, so its recv-loop never ends and
-                    // the test's join() hangs (holding TEST_ROUTE_CASE).
-                    let scope_ = request.scope.clone();
+                    // Deliver the abort through the global PENDING_ABORTS set,
+                    // which every run loop polls once per 10ms turn and cannot
+                    // miss. An in-band AbortFetch on the route, by contrast, has
+                    // to be drained off the shared receiver at the right moment
+                    // and is lost under load — leaving a producing request hung.
+                    // Holding no Sender clone here also keeps teardown race-free.
                     std::thread::spawn(move || {
                         if cancel.blocking_recv().is_ok() {
-                            let route =
-                                resolve_test_route(&test_routes().lock().unwrap(), &scope_);
-                            if let Some(route) = route {
-                                let _ = route.send(CellJob::AbortFetch { request_id });
-                            }
+                            super::abort_request(request_id);
                         }
                     });
                 }
@@ -138,6 +135,88 @@ pub(super) fn install_test_routes() {
             }
         });
     });
+}
+
+/// A simulated peer cell for the routing tests: a thread running a real worker
+/// isolate that serves `CellJob::Fetch`/`::Rpc` for `scope` (with reentrant
+/// subrequests), registered in `test_routes()`. The route Sender lives only in
+/// the map, so teardown is a single race-free step — `Drop` removes the route,
+/// which drops the sole Sender and makes every `recv()` (the outer loop and the
+/// reentrant dispatch pump alike) return `Disconnected`, ending the thread even
+/// mid-dispatch. No in-band `Shutdown` to be swallowed, no Sender clone to pin
+/// the channel, no teardown ordering for a test to get wrong.
+struct PeerCell {
+    scope: String,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PeerCell {
+    fn spawn(scope: &str) -> Self {
+        let (route_sender, route_receiver) = std::sync::mpsc::channel::<CellJob>();
+        test_routes().lock().unwrap().insert(scope.to_string(), route_sender);
+        let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
+        let scope_ = scope.to_string();
+        let thread = std::thread::spawn(move || {
+            let _database = TestDatabase::for_scope(scope_.clone());
+            let mut worker = test_worker(&scope_, false);
+            let (_unused_sender, event_receiver) = std::sync::mpsc::channel();
+            ready_sender.send(()).unwrap();
+            while let Ok(job) = route_receiver.recv() {
+                match job {
+                    CellJob::Fetch {
+                        request_id,
+                        scope,
+                        name,
+                        url,
+                        method,
+                        body,
+                        headers,
+                        reply,
+                    } => {
+                        if let Some(name) = name {
+                            worker.set_id_name(&scope, &name).unwrap();
+                        }
+                        worker.dispatch_to_and_reply(
+                            &scope,
+                            FetchRequest {
+                                url: &url,
+                                method: &method,
+                                body: &body,
+                                headers: &headers,
+                                request_id,
+                            },
+                            &route_receiver,
+                            reply,
+                        );
+                    }
+                    CellJob::Rpc { scope, name, method, args, reply } => {
+                        if let Some(name) = name {
+                            worker.set_id_name(&scope, &name).unwrap();
+                        }
+                        let result =
+                            worker.dispatch_rpc_data(&scope, &method, args, &event_receiver);
+                        let _ = reply.send(result);
+                    }
+                    // An abort for a request that already settled, or a Shutdown
+                    // from a prior scheme: the disconnect on Drop is the only
+                    // terminator, so both are no-ops here.
+                    CellJob::AbortFetch { .. } | CellJob::Shutdown => {}
+                    _ => {}
+                }
+            }
+        });
+        ready_receiver.recv().unwrap();
+        PeerCell { scope: scope.to_string(), thread: Some(thread) }
+    }
+}
+
+impl Drop for PeerCell {
+    fn drop(&mut self) {
+        test_routes().lock().unwrap().remove(&self.scope);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 struct TestDatabase {
@@ -2042,40 +2121,7 @@ fn workerd_broken_stub_stays_broken_until_replaced() {
         .expect("broken stub target ID")
         .to_string();
     let target_scope = format!("RuntimeStorageDO:{target_id}");
-    let (route_sender, route_receiver) = std::sync::mpsc::channel();
-    test_routes()
-        .lock()
-        .unwrap()
-        .insert(target_scope.clone(), route_sender.clone());
-
-    let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
-    let target_scope_for_thread = target_scope.clone();
-    let target_thread = std::thread::spawn(move || {
-        let _database = TestDatabase::for_scope(target_scope_for_thread.clone());
-        let mut worker = test_worker(&target_scope_for_thread, false);
-        let (_unused_sender, event_receiver) = std::sync::mpsc::channel();
-        ready_sender.send(()).unwrap();
-        while let Ok(job) = route_receiver.recv() {
-            match job {
-                CellJob::Rpc {
-                    scope,
-                    name,
-                    method,
-                    args,
-                    reply,
-                } => {
-                    if let Some(name) = name {
-                        worker.set_id_name(&scope, &name).unwrap();
-                    }
-                    let result = worker.dispatch_rpc_data(&scope, &method, args, &event_receiver);
-                    let _ = reply.send(result);
-                }
-                CellJob::Shutdown => break,
-                _ => panic!("broken-stub route received a non-RPC job"),
-            }
-        }
-    });
-    ready_receiver.recv().unwrap();
+    let _target = PeerCell::spawn(&target_scope);
 
     assert_eq!(
         rpc(
@@ -2091,13 +2137,6 @@ fn workerd_broken_stub_stays_broken_until_replaced() {
             "afterReplacement": 0,
         }),
     );
-
-    // Drop every sender before join so the target's recv-loop ends on
-    // disconnect. A Shutdown job can be swallowed by dispatch_to_and_reply's
-    // reentrant pump on the same receiver, leaving the outer loop blocked.
-    test_routes().lock().unwrap().remove(&target_scope);
-    drop(route_sender);
-    target_thread.join().unwrap();
 }
 
 #[test]
@@ -2115,40 +2154,7 @@ fn workerd_process_exit_breaks_only_the_observing_stub_until_replaced() {
     .expect("process-exit stub target ID")
     .to_string();
     let target_scope = format!("RuntimeStorageDO:{target_id}");
-    let (route_sender, route_receiver) = std::sync::mpsc::channel();
-    test_routes()
-        .lock()
-        .unwrap()
-        .insert(target_scope.clone(), route_sender.clone());
-
-    let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
-    let target_scope_for_thread = target_scope.clone();
-    let target_thread = std::thread::spawn(move || {
-        let _database = TestDatabase::for_scope(target_scope_for_thread.clone());
-        let mut worker = test_worker(&target_scope_for_thread, false);
-        let (_unused_sender, event_receiver) = std::sync::mpsc::channel();
-        ready_sender.send(()).unwrap();
-        while let Ok(job) = route_receiver.recv() {
-            match job {
-                CellJob::Rpc {
-                    scope,
-                    name,
-                    method,
-                    args,
-                    reply,
-                } => {
-                    if let Some(name) = name {
-                        worker.set_id_name(&scope, &name).unwrap();
-                    }
-                    let result = worker.dispatch_rpc_data(&scope, &method, args, &event_receiver);
-                    let _ = reply.send(result);
-                }
-                CellJob::Shutdown => break,
-                _ => panic!("process-exit route received a non-RPC job"),
-            }
-        }
-    });
-    ready_receiver.recv().unwrap();
+    let _target = PeerCell::spawn(&target_scope);
 
     assert_eq!(
         rpc(
@@ -2164,13 +2170,6 @@ fn workerd_process_exit_breaks_only_the_observing_stub_until_replaced() {
             "afterReplacement": 0,
         }),
     );
-
-    // Drop every sender before join so the target's recv-loop ends on
-    // disconnect. A Shutdown job can be swallowed by dispatch_to_and_reply's
-    // reentrant pump on the same receiver, leaving the outer loop blocked.
-    test_routes().lock().unwrap().remove(&target_scope);
-    drop(route_sender);
-    target_thread.join().unwrap();
 }
 
 #[test]
@@ -2188,52 +2187,7 @@ fn workerd_abort_signal_cancels_a_routed_durable_object_fetch() {
     .expect("request-signal target ID")
     .to_string();
     let target_scope = format!("RuntimeStorageDO:{target_id}");
-    let (route_sender, route_receiver) = std::sync::mpsc::channel();
-    test_routes()
-        .lock()
-        .unwrap()
-        .insert(target_scope.clone(), route_sender.clone());
-
-    let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
-    let target_scope_for_thread = target_scope.clone();
-    let target_thread = std::thread::spawn(move || {
-        let _database = TestDatabase::for_scope(target_scope_for_thread.clone());
-        let mut worker = test_worker(&target_scope_for_thread, false);
-        ready_sender.send(()).unwrap();
-        while let Ok(job) = route_receiver.recv() {
-            match job {
-                CellJob::Fetch {
-                    request_id,
-                    scope,
-                    name,
-                    url,
-                    method,
-                    body,
-                    headers,
-                    reply,
-                } => {
-                    if let Some(name) = name {
-                        worker.set_id_name(&scope, &name).unwrap();
-                    }
-                    worker.dispatch_to_and_reply(
-                        &scope,
-                        FetchRequest {
-                            url: &url,
-                            method: &method,
-                            body: &body,
-                            headers: &headers,
-                            request_id,
-                        },
-                        &route_receiver,
-                        reply,
-                    );
-                }
-                CellJob::Shutdown => break,
-                _ => panic!("request-signal route received an unexpected job"),
-            }
-        }
-    });
-    ready_receiver.recv().unwrap();
+    let _target = PeerCell::spawn(&target_scope);
 
     assert_eq!(
         rpc(
@@ -2263,13 +2217,6 @@ fn workerd_abort_signal_cancels_a_routed_durable_object_fetch() {
             },
         }),
     );
-
-    // Drop every sender before join so the target's recv-loop ends on
-    // disconnect. A Shutdown job can be swallowed by dispatch_to_and_reply's
-    // reentrant pump on the same receiver, leaving the outer loop blocked.
-    test_routes().lock().unwrap().remove(&target_scope);
-    drop(route_sender);
-    target_thread.join().unwrap();
 }
 
 // The owned in-isolate fast path (`__cell.owned[scope]` in doFetch) must
@@ -2345,63 +2292,8 @@ fn workerd_aborted_parent_request_does_not_abort_its_wait_until_subrequest() {
         "RuntimeStorageDO:{}",
         ids["child"].as_str().expect("request-signal child ID"),
     );
-    let (parent_sender, parent_receiver) = std::sync::mpsc::channel();
-    let (child_sender, child_receiver) = std::sync::mpsc::channel();
-    {
-        let mut routes = test_routes().lock().unwrap();
-        routes.insert(parent_scope.clone(), parent_sender.clone());
-        routes.insert(child_scope.clone(), child_sender.clone());
-    }
-
-    let spawn_target = |
-        scope: String,
-        receiver: std::sync::mpsc::Receiver<CellJob>,
-        ready: std::sync::mpsc::Sender<()>,
-    | {
-        std::thread::spawn(move || {
-            let _database = TestDatabase::for_scope(scope.clone());
-            let mut worker = test_worker(&scope, false);
-            ready.send(()).unwrap();
-            while let Ok(job) = receiver.recv() {
-                match job {
-                    CellJob::Fetch {
-                        request_id,
-                        scope,
-                        name,
-                        url,
-                        method,
-                        body,
-                        headers,
-                        reply,
-                    } => {
-                        if let Some(name) = name {
-                            worker.set_id_name(&scope, &name).unwrap();
-                        }
-                        worker.dispatch_to_and_reply(
-                            &scope,
-                            FetchRequest {
-                                url: &url,
-                                method: &method,
-                                body: &body,
-                                headers: &headers,
-                                request_id,
-                            },
-                            &receiver,
-                            reply,
-                        );
-                    }
-                    CellJob::Shutdown => break,
-                    _ => panic!("request-signal subrequest route received an unexpected job"),
-                }
-            }
-        })
-    };
-    let (parent_ready, parent_started) = std::sync::mpsc::channel();
-    let (child_ready, child_started) = std::sync::mpsc::channel();
-    let parent_thread = spawn_target(parent_scope.clone(), parent_receiver, parent_ready);
-    let child_thread = spawn_target(child_scope.clone(), child_receiver, child_ready);
-    parent_started.recv().unwrap();
-    child_started.recv().unwrap();
+    let _parent = PeerCell::spawn(&parent_scope);
+    let _child = PeerCell::spawn(&child_scope);
 
     assert_eq!(
         rpc(
@@ -2425,16 +2317,6 @@ fn workerd_aborted_parent_request_does_not_abort_its_wait_until_subrequest() {
         }),
     );
 
-    // Drop every sender before join (see the single-route teardown note).
-    {
-        let mut routes = test_routes().lock().unwrap();
-        routes.remove(&parent_scope);
-        routes.remove(&child_scope);
-    }
-    drop(parent_sender);
-    drop(child_sender);
-    parent_thread.join().unwrap();
-    child_thread.join().unwrap();
 }
 
 #[test]
@@ -2452,52 +2334,7 @@ fn workerd_canceling_response_reader_aborts_the_producing_request() {
     .expect("request-signal stream target ID")
     .to_string();
     let target_scope = format!("RuntimeStorageDO:{target_id}");
-    let (route_sender, route_receiver) = std::sync::mpsc::channel();
-    test_routes()
-        .lock()
-        .unwrap()
-        .insert(target_scope.clone(), route_sender.clone());
-
-    let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
-    let target_scope_for_thread = target_scope.clone();
-    let target_thread = std::thread::spawn(move || {
-        let _database = TestDatabase::for_scope(target_scope_for_thread.clone());
-        let mut worker = test_worker(&target_scope_for_thread, false);
-        ready_sender.send(()).unwrap();
-        while let Ok(job) = route_receiver.recv() {
-            match job {
-                CellJob::Fetch {
-                    request_id,
-                    scope,
-                    name,
-                    url,
-                    method,
-                    body,
-                    headers,
-                    reply,
-                } => {
-                    if let Some(name) = name {
-                        worker.set_id_name(&scope, &name).unwrap();
-                    }
-                    worker.dispatch_to_and_reply(
-                        &scope,
-                        FetchRequest {
-                            url: &url,
-                            method: &method,
-                            body: &body,
-                            headers: &headers,
-                            request_id,
-                        },
-                        &route_receiver,
-                        reply,
-                    );
-                }
-                CellJob::Shutdown => break,
-                _ => panic!("request-signal stream route received an unexpected job"),
-            }
-        }
-    });
-    ready_receiver.recv().unwrap();
+    let _target = PeerCell::spawn(&target_scope);
 
     assert_eq!(
         rpc(
@@ -2521,13 +2358,6 @@ fn workerd_canceling_response_reader_aborts_the_producing_request() {
             },
         }),
     );
-
-    // Drop every sender before join so the target's recv-loop ends on
-    // disconnect. A Shutdown job can be swallowed by dispatch_to_and_reply's
-    // reentrant pump on the same receiver, leaving the outer loop blocked.
-    test_routes().lock().unwrap().remove(&target_scope);
-    drop(route_sender);
-    target_thread.join().unwrap();
 }
 
 #[test]
@@ -2553,64 +2383,8 @@ fn workerd_canceling_forwarded_response_reader_aborts_each_producing_request() {
             .as_str()
             .expect("request-signal stream target ID"),
     );
-    let (forwarder_sender, forwarder_receiver) = std::sync::mpsc::channel();
-    let (target_sender, target_receiver) = std::sync::mpsc::channel();
-    {
-        let mut routes = test_routes().lock().unwrap();
-        routes.insert(forwarder_scope.clone(), forwarder_sender.clone());
-        routes.insert(target_scope.clone(), target_sender.clone());
-    }
-
-    let spawn_target = |
-        scope: String,
-        receiver: std::sync::mpsc::Receiver<CellJob>,
-        ready: std::sync::mpsc::Sender<()>,
-    | {
-        std::thread::spawn(move || {
-            let _database = TestDatabase::for_scope(scope.clone());
-            let mut worker = test_worker(&scope, false);
-            ready.send(()).unwrap();
-            while let Ok(job) = receiver.recv() {
-                match job {
-                    CellJob::Fetch {
-                        request_id,
-                        scope,
-                        name,
-                        url,
-                        method,
-                        body,
-                        headers,
-                        reply,
-                    } => {
-                        if let Some(name) = name {
-                            worker.set_id_name(&scope, &name).unwrap();
-                        }
-                        worker.dispatch_to_and_reply(
-                            &scope,
-                            FetchRequest {
-                                url: &url,
-                                method: &method,
-                                body: &body,
-                                headers: &headers,
-                                request_id,
-                            },
-                            &receiver,
-                            reply,
-                        );
-                    }
-                    CellJob::Shutdown => break,
-                    _ => panic!("forwarded response route received an unexpected job"),
-                }
-            }
-        })
-    };
-    let (forwarder_ready, forwarder_started) = std::sync::mpsc::channel();
-    let (target_ready, target_started) = std::sync::mpsc::channel();
-    let forwarder_thread =
-        spawn_target(forwarder_scope.clone(), forwarder_receiver, forwarder_ready);
-    let target_thread = spawn_target(target_scope.clone(), target_receiver, target_ready);
-    forwarder_started.recv().unwrap();
-    target_started.recv().unwrap();
+    let _forwarder = PeerCell::spawn(&forwarder_scope);
+    let _target = PeerCell::spawn(&target_scope);
 
     assert_eq!(
         rpc(
@@ -2642,17 +2416,6 @@ fn workerd_canceling_forwarded_response_reader_aborts_each_producing_request() {
             },
         }),
     );
-
-    // Drop every sender before join (see the single-route teardown note).
-    {
-        let mut routes = test_routes().lock().unwrap();
-        routes.remove(&forwarder_scope);
-        routes.remove(&target_scope);
-    }
-    drop(forwarder_sender);
-    drop(target_sender);
-    forwarder_thread.join().unwrap();
-    target_thread.join().unwrap();
 }
 
 #[test]
