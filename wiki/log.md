@@ -9117,3 +9117,22 @@ availability after a fault or restoration of a local SQLite replica.
   bucket locally (the tooth is honest but fleet-shaped), so the fleet rerun
   remains the arbiter. Engine tests, DST, strict Clippy, and the wake-entries
   and waker-gc suites are green locally.
+
+- 2026-08-01 (Wake tail fixed and better than the original baseline) Exact
+  commit `da79534` rolled across the ten nodes (two of which turned out to
+  have silently missed the previous rollout — `fast-candidate.sh` upload
+  failures over dead public IPs; installs completed over the Tailscale
+  overlay and every unit was verified against the exact tag before restart).
+  The same 1,000-room wake probe observed exactly 3,000/3,000 durable
+  firings with zero errors and lateness p50/p95/p99/max of
+  8.63/11.47/15.10/21.19 s — better than the pre-arm-gate clean baseline
+  (9.79/16.03/18.72/24.40 s) and 3.5x better at p99 than the regressed run.
+  The activation-latch phantom fix, concurrency-16 entry maintenance, and
+  the dedicated 1-second tier-2 wake tick are all confirmed by the same
+  probe that convicted them. The known-green envelope's alarm row is
+  updated. Bound evidence is
+  `.state/results/20260801T203221Z-alarm-wake-1000-wakefix-green`; raw
+  driver output is `.state/results/alarm-wake-1000-wakefix-20260801T201256Z`.
+  Harness debt recorded: candidate upload and configure must use the overlay
+  addresses and hard-fail on any node miss — two partial rollouts in one
+  evening were caught only by direct image verification.

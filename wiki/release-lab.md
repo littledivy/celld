@@ -92,7 +92,7 @@ These are measured results, not target claims:
 | fleet residency | 10,000 resident cells across ten Vultr nodes |
 | WebSockets | 20,000 concurrent clients held after the connection-epoch fix |
 | N-2 node loss | all 10,000 cells retained on eight survivors with 1,563/1,250 high/low watermarks; affected-request availability p50/p95/p99/max 4.9/10.9/11.2/11.2 s; exact ledgers |
-| recurring alarms | 1,000 hibernating cells × 3 generations, exactly 3,000 fires; lateness p50/p95/p99/max 9.79/16.03/18.72/24.40 s |
+| recurring alarms | 1,000 hibernating cells × 3 generations, exactly 3,000 fires; lateness p50/p95/p99/max 8.63/11.47/15.10/21.19 s (arm-time durable entries, dedicated 1 s wake tick) |
 | actor rings | 1,000 independent ten-cell rings, 10,000 addressable cells; 151,993/151,993 hops, about 1,267 traversals/s, p99 6.04 s |
 | static deployment | `celld deploy`, A→B rolling switch, zero integrity/status mixing; expected transport interruption only when directly addressed nodes restart |
 | stateless Workers | ten local generators: about 55.7k fleet no-op RPS; CPU workload knee near concurrency 64 at about 40.3k RPS |
