@@ -8027,3 +8027,27 @@
   crosses the floor, while spending the cut at nomination stalls one resident
   above it behind a permanently pinned oldest candidate. All 27 private DST
   tests and strict clippy are green.
+
+- 2026-07-31 (First ensure_cell → on_event cutover: production runs the state
+  machine the simulator tests) The acquisition path is the first of the
+  scattered production lifecycle pieces flipped onto the sans-IO core. Retired
+  `create_cell` + `acquire_cell`; one executor `ownership::acquire_via_core`
+  drives `celld_coord::lifecycle::on_event` from `Activate` to a terminal phase,
+  performing each effect against real S3 (Get → own.json; GetOwnerLease →
+  nodes/<n>.json; CasCreate → if-none-match; CasWrite → if-match) and looping to
+  `Owned` (return epoch, record_acquisition) or `Idle` (live owner or lost race
+  → None). Transient errors propagate via `?`; `on_event`'s `*Failed` events are
+  the simulator's. The cold-start re-GET optimization survives via the `fresh`
+  hint. Verified against the FULL activation gate — the CMCP suite spawns celld +
+  fake Litestream and really activates cells (runtime-mode matrix, native deploy,
+  Wrangler→CMCP assets), all green — not just units.
+
+  Also covered the contention the cutover ships: a two-node create race in
+  `tests/dst` (both see the record absent, both create, CAS serializes one
+  winner, the loser returns to Idle rather than looping) — the wrapper contract
+  the single-node executor sim never exercised.
+
+  What remains of bucket B (restore/serve, alarm, hibernation onto on_event) all
+  needs production to HOLD a per-scope `lifecycle::Cell` — the reify-Ctx→State
+  foundation, intricate on the critical activation path (the acquire → spawn →
+  finish_activation split). That is the next focused pass, not a quick slice.
