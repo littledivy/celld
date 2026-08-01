@@ -95,7 +95,9 @@ if [[ "$reuse_deployment" == 0 ]]; then
 else
   echo "reusing the caller-verified current $example deployment" | tee "$local_output/reuse.log"
 fi
-"$ROOT/fleet.sh" wait-ready 180 "$LAB_LOADED_NODE_COUNT" | tee "$local_output/ready.log"
+"$ROOT/fleet.sh" wait-ready 180 "$LAB_LOADED_NODE_COUNT" |
+  tee "$local_output/ready.log" |
+  awk '/^ok (listen|advertise|bucket|peer )/ || /^ok fleet ([0-9]+ node|skipped)/'
 
 ssh "${ssh_opts[@]}" "$target" \
   "test ! -e '$remote_output' && mkdir -p '$remote_source' '$remote_output' '$remote_cache'"
