@@ -9,3 +9,13 @@ Deno.test("public example probe rejects missing and duplicate values", () => {
   assert.throws(() => assertGapFree([11, 12, 12, 14], 11, 4, "counter"), /expected 13/);
   assert.throws(() => assertGapFree([11, 12, 13], 11, 4, "counter"), /expected 4 values/);
 });
+
+Deno.test("public WebSocket example actually accepts the upgrade", async () => {
+  const source = await Deno.readTextFile(
+    new URL("../celld/examples/wsecho/index.js", import.meta.url),
+  );
+  assert.match(source, /request\.headers\.get\("Upgrade"\)/);
+  assert.match(source, /new WebSocketPair\(\)/);
+  assert.match(source, /this\.state\.acceptWebSocket\(server\)/);
+  assert.match(source, /status:\s*101/);
+});

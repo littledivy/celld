@@ -5,7 +5,15 @@
 //   websocat ws://127.0.0.1:8080/
 export class W {
   constructor(state, env) { this.state = state; }
-  async fetch(request) { return new Response("ws only"); }
+  async fetch(request) {
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+      return new Response("websocket upgrade required", { status: 426 });
+    }
+    const pair = new WebSocketPair();
+    const server = pair[0];
+    this.state.acceptWebSocket(server);
+    return new Response(null, { status: 101, webSocket: pair[1] });
+  }
   async webSocketMessage(ws, msg) {
     let count = (await this.state.storage.get("count")) ?? 0;
     count++;
