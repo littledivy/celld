@@ -1025,6 +1025,17 @@ independent. The semantic oracle is example-specific; for example, the router in
 requires each of 100 paths to produce its own gap-free sequence despite requests rotating over all
 ten ingresses.
 
+If a harness-only failure occurs after the exact deployment is already current and the nodes have
+not changed version, retry without paying another deployment/restart cycle:
+
+```sh
+EXAMPLE_PROBE_REUSE_DEPLOYMENT=1 \
+  ./run-example-probe-remote.sh "example-router-retry-$stamp" router 1000 64 100
+```
+
+This is deliberately opt-in and recorded in `driver.json`; never use it to claim that a newly
+changed example was deployed.
+
 ## Evidence and cleanup
 
 Collected snapshots live under `.state/results/` and intentionally exclude credential files. Before

@@ -6,6 +6,7 @@ REPO=$(cd "$ROOT/../.." && pwd)
 STATE="$ROOT/.state"
 CONFIG="$STATE/config.env"
 DENO_IMAGE=${DENO_IMAGE:-denoland/deno:2.9.4}
+reuse_deployment=${EXAMPLE_PROBE_REUSE_DEPLOYMENT:-0}
 
 if [[ $# -lt 2 || $# -gt 5 ]]; then
   echo "usage: ./run-example-probe-remote.sh LABEL EXAMPLE [REQUESTS] [CONCURRENCY] [ACTORS]" >&2
@@ -28,6 +29,10 @@ if [[ ! "$requests" =~ ^[1-9][0-9]*$ ||
       ! "$concurrency" =~ ^[1-9][0-9]*$ ||
       ! "$actors" =~ ^[1-9][0-9]*$ ]]; then
   echo "requests, concurrency, and actors must be positive integers" >&2
+  exit 2
+fi
+if [[ "$reuse_deployment" != 0 && "$reuse_deployment" != 1 ]]; then
+  echo "EXAMPLE_PROBE_REUSE_DEPLOYMENT must be 0 or 1" >&2
   exit 2
 fi
 if [[ ! -f "$CONFIG" || ! -f "$STATE/overlay.json" || ! -f "$STATE/fleet-vms.json" ]]; then
@@ -82,10 +87,14 @@ if [[ -e "$local_output" ]]; then
 fi
 mkdir -p "$local_output"
 
-echo "deploying exact celld/examples/$example through native celld deploy"
-"$ROOT/fleet.sh" deploy-example "$example" | tee "$local_output/deploy.log"
-"$ROOT/fleet.sh" stop-all | tee "$local_output/stop.log"
-"$ROOT/fleet.sh" start-loaded | tee "$local_output/start.log"
+if [[ "$reuse_deployment" == 0 ]]; then
+  echo "deploying exact celld/examples/$example through native celld deploy"
+  "$ROOT/fleet.sh" deploy-example "$example" | tee "$local_output/deploy.log"
+  "$ROOT/fleet.sh" stop-all | tee "$local_output/stop.log"
+  "$ROOT/fleet.sh" start-loaded | tee "$local_output/start.log"
+else
+  echo "reusing the caller-verified current $example deployment" | tee "$local_output/reuse.log"
+fi
 "$ROOT/fleet.sh" wait-ready 180 "$LAB_LOADED_NODE_COUNT" | tee "$local_output/ready.log"
 
 ssh "${ssh_opts[@]}" "$target" \
@@ -142,6 +151,7 @@ jq -n \
   --argjson requests "$requests" \
   --argjson concurrency "$concurrency" \
   --argjson actors "$actors" \
+  --argjson deployment_reused "$reuse_deployment" \
   --argjson exit_code "$run_status" \
   '{
     schema:1,
@@ -153,6 +163,7 @@ jq -n \
     requests:$requests,
     concurrency:$concurrency,
     actors:$actors,
+    deployment_reused:($deployment_reused == 1),
     exit_code:$exit_code
   }' >"$local_output/driver.json"
 
