@@ -86,10 +86,18 @@ pub(super) fn install_test_routes() {
                 if let (Some(request_id), Some(cancel)) =
                     (request.request_id, request.cancel)
                 {
-                    let abort_route = route.clone();
+                    // Re-resolve the route when the abort fires rather than
+                    // holding a Sender clone: a parked clone would keep the
+                    // target's channel alive, so its recv-loop never ends and
+                    // the test's join() hangs (holding TEST_ROUTE_CASE).
+                    let scope_ = request.scope.clone();
                     std::thread::spawn(move || {
                         if cancel.blocking_recv().is_ok() {
-                            let _ = abort_route.send(CellJob::AbortFetch { request_id });
+                            let route =
+                                resolve_test_route(&test_routes().lock().unwrap(), &scope_);
+                            if let Some(route) = route {
+                                let _ = route.send(CellJob::AbortFetch { request_id });
+                            }
                         }
                     });
                 }
@@ -2084,9 +2092,12 @@ fn workerd_broken_stub_stays_broken_until_replaced() {
         }),
     );
 
-    let _ = route_sender.send(CellJob::Shutdown);
-    target_thread.join().unwrap();
+    // Drop every sender before join so the target's recv-loop ends on
+    // disconnect. A Shutdown job can be swallowed by dispatch_to_and_reply's
+    // reentrant pump on the same receiver, leaving the outer loop blocked.
     test_routes().lock().unwrap().remove(&target_scope);
+    drop(route_sender);
+    target_thread.join().unwrap();
 }
 
 #[test]
@@ -2154,9 +2165,12 @@ fn workerd_process_exit_breaks_only_the_observing_stub_until_replaced() {
         }),
     );
 
-    let _ = route_sender.send(CellJob::Shutdown);
-    target_thread.join().unwrap();
+    // Drop every sender before join so the target's recv-loop ends on
+    // disconnect. A Shutdown job can be swallowed by dispatch_to_and_reply's
+    // reentrant pump on the same receiver, leaving the outer loop blocked.
     test_routes().lock().unwrap().remove(&target_scope);
+    drop(route_sender);
+    target_thread.join().unwrap();
 }
 
 #[test]
@@ -2250,9 +2264,12 @@ fn workerd_abort_signal_cancels_a_routed_durable_object_fetch() {
         }),
     );
 
-    let _ = route_sender.send(CellJob::Shutdown);
-    target_thread.join().unwrap();
+    // Drop every sender before join so the target's recv-loop ends on
+    // disconnect. A Shutdown job can be swallowed by dispatch_to_and_reply's
+    // reentrant pump on the same receiver, leaving the outer loop blocked.
     test_routes().lock().unwrap().remove(&target_scope);
+    drop(route_sender);
+    target_thread.join().unwrap();
 }
 
 // The owned in-isolate fast path (`__cell.owned[scope]` in doFetch) must
@@ -2408,13 +2425,16 @@ fn workerd_aborted_parent_request_does_not_abort_its_wait_until_subrequest() {
         }),
     );
 
-    let _ = parent_sender.send(CellJob::Shutdown);
-    let _ = child_sender.send(CellJob::Shutdown);
+    // Drop every sender before join (see the single-route teardown note).
+    {
+        let mut routes = test_routes().lock().unwrap();
+        routes.remove(&parent_scope);
+        routes.remove(&child_scope);
+    }
+    drop(parent_sender);
+    drop(child_sender);
     parent_thread.join().unwrap();
     child_thread.join().unwrap();
-    let mut routes = test_routes().lock().unwrap();
-    routes.remove(&parent_scope);
-    routes.remove(&child_scope);
 }
 
 #[test]
@@ -2502,9 +2522,12 @@ fn workerd_canceling_response_reader_aborts_the_producing_request() {
         }),
     );
 
-    let _ = route_sender.send(CellJob::Shutdown);
-    target_thread.join().unwrap();
+    // Drop every sender before join so the target's recv-loop ends on
+    // disconnect. A Shutdown job can be swallowed by dispatch_to_and_reply's
+    // reentrant pump on the same receiver, leaving the outer loop blocked.
     test_routes().lock().unwrap().remove(&target_scope);
+    drop(route_sender);
+    target_thread.join().unwrap();
 }
 
 #[test]
@@ -2620,13 +2643,16 @@ fn workerd_canceling_forwarded_response_reader_aborts_each_producing_request() {
         }),
     );
 
-    let _ = forwarder_sender.send(CellJob::Shutdown);
-    let _ = target_sender.send(CellJob::Shutdown);
+    // Drop every sender before join (see the single-route teardown note).
+    {
+        let mut routes = test_routes().lock().unwrap();
+        routes.remove(&forwarder_scope);
+        routes.remove(&target_scope);
+    }
+    drop(forwarder_sender);
+    drop(target_sender);
     forwarder_thread.join().unwrap();
     target_thread.join().unwrap();
-    let mut routes = test_routes().lock().unwrap();
-    routes.remove(&forwarder_scope);
-    routes.remove(&target_scope);
 }
 
 #[test]
