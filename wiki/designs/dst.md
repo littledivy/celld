@@ -506,7 +506,7 @@ locally without an R2 round trip, R2 still authoritative after node loss. Its
 failure modes — a torn snapshot, a stale local cache winning over R2, the atomic
 rename — are exactly what coordination-DST cannot see, because durability is a
 *modeled* `Replicator` port there. So it needed a process-level regression
-(`tests/cmcp/fake_litestream` + `runtime_modes.ts`). In-process capture is what
+(`tests/runtime/fake_litestream` + `runtime_modes.ts`). In-process capture is what
 would let this class be driven deterministically against the real capture code.
 Contrast `4f4b8df` (the pressure controller) the same day: a *coordination* bug,
 pure and latched, that the sans-IO sim is built to catch.

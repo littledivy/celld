@@ -1,12 +1,20 @@
-# Private runtime verification
+# Tests
 
-This directory owns CMCP's executable private runtime verification assets.
+Tests are grouped by the system they exercise:
 
-- `workerd-tests/` contains the Workerd-derived Durable Object conformance corpus.
-- `p0/` contains the deterministic simulator and falsification harnesses.
-- `cmcp/` contains black-box managed/standalone runtime-mode and outage tests.
-- `../wiki/` contains their design, coverage, and results writing.
-- `../raw/` contains the wiki's immutable source material.
+- `control-plane/` covers the closed-source Managed Control Plane and provisioner.
+- `landing/` covers documentation, starters, and rendered website behavior.
+- `lab/` is the ongoing standalone real-fleet harness, its workloads, and their local tests.
+- `runtime/` contains black-box celld process, deployment, asset, and Litestream integration tests.
+  Despite exercising both managed and standalone modes, these tests do not depend on CMCP.
+- `dst/` drives the real coordination core under deterministic faults.
+- `p0/` contains deterministic falsification and performance fixtures.
+- `workerd/` contains the Workerd-derived Durable Object conformance corpus.
+- `fixtures/` contains data shared by the private test suites.
+
+`run.ts` orchestrates the private engine corpus. `install_test.sh` verifies the public installer.
+The wiki contains the design, coverage, and results writing; `raw/` contains its immutable source
+material.
 
 The Cells engine remains independently buildable and testable. Its `celld_internal_tests` cfg
 (enabled by this repository's runner via `RUSTFLAGS="--cfg celld_internal_tests"`, never by a public

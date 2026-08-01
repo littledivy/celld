@@ -5,7 +5,7 @@ name: Full private tests
 # on demand rather than per-push — CI minutes are not free, and the fast tier
 # (ci.yml) already covers every push and PR in minutes. Dispatch it manually
 # (workflow_dispatch) before staging a release. Real distributed-systems
-# validation lives in the on-demand real-fleet tests/release-lab, not here.
+# validation lives in the on-demand real-fleet tests/lab, not here.
 # Distribution happens through the public repository's attested GitHub
 # Releases; see wiki/releases.md.
 on:

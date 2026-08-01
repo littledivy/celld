@@ -12,7 +12,7 @@
 >
 > 2026-07-28: the punt is **reopened and option D is built**. `celld deploy`
 > (`celld/src/deploy.rs`) bundles with an esbuild subprocess and writes the
-> four objects; `tests/cmcp/native_deploy.ts` proves a real project through
+> four objects; `tests/runtime/native_deploy.ts` proves a real project through
 > real esbuild to a real celld serving the result. Both reasons option C was
 > rejected (Node dependency, coupling to wrangler's private API) are gone.
 > The bucket sink shipped; a CMCP sink has not. The raw wrangler endpoint

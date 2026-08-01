@@ -145,14 +145,14 @@ promote() {
   chmod 755 "$assets/celld"
 
   echo "release: running black-box verification against the exact bytes"
-  local fake="tests/cmcp/fake_litestream"
+  local fake="tests/runtime/fake_litestream"
   cargo build --quiet --locked --manifest-path "$fake/Cargo.toml"
   CELLD_TEST_LITESTREAM_BIN="$fake/target/debug/cells-fake-litestream" \
-    deno run -A tests/cmcp/assets_runtime.ts "$assets/celld"
+    deno run -A tests/runtime/assets_runtime.ts "$assets/celld"
   CELLD_TEST_LITESTREAM_BIN="$fake/target/debug/cells-fake-litestream" \
-    deno run -A tests/cmcp/runtime_modes.ts "$assets/celld"
+    deno run -A tests/runtime/runtime_modes.ts "$assets/celld"
   CELLD_TEST_LITESTREAM_BIN="$fake/target/debug/cells-fake-litestream" \
-    deno run -A tests/cmcp/native_deploy.ts "$assets/celld"
+    deno run -A tests/runtime/native_deploy.ts "$assets/celld"
   "$assets/celld" --version | grep -F "$version"
 
   local candidate

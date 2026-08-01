@@ -86,7 +86,7 @@ complete AWS graph.
 For an exact clean commit:
 
 ```sh
-cd tests/release-lab
+cd tests/lab
 ./fast-candidate.sh --build-only HEAD
 ./fast-candidate.sh HEAD
 ```
@@ -94,7 +94,7 @@ cd tests/release-lab
 The second command uploads the cached image to the configured lab fleet. It
 does not restart a running fleet. Stage everywhere, then roll nodes explicitly
 and preserve the previous image as the rollback point. Full commands and
-credential boundaries live in [`../tests/release-lab/README.md`](../tests/release-lab/README.md).
+credential boundaries live in [`../tests/lab/README.md`](../tests/lab/README.md).
 
 Fast candidates answer focused questions; they are not release artifacts. A
 release claim requires the full private gate and the exact public commit/image
@@ -102,7 +102,7 @@ identity described in [`releases.md`](releases.md).
 
 ## Release lab safety
 
-Lab state and credentials live under ignored `tests/release-lab/.state/` files.
+Lab state and credentials live under ignored `tests/lab/.state/` files.
 Parent R2 and Vultr credentials remain on the operator machine. Runtime nodes
 receive only scoped temporary bucket credentials; a separate reaper VM holds
 the separately scoped provider credential used by the six-hour dead-man lease.

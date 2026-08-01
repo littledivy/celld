@@ -42,7 +42,7 @@ every engine/test commit (and, with `cancel-in-progress: false`, queuing
 one full run per push) — CI minutes are not free. Determinism means a
 nightly cadence still catches regressions; the fast `ci.yml` tier still
 runs on every push and PR. Real distributed-systems validation lives in
-the on-demand real-fleet `tests/release-lab`, not here. The scheduled run
+the on-demand real-fleet `tests/lab`, not here. The scheduled run
 also skips itself when `main` is unchanged since the last full-tests run
 (a `changes` gate compares SHAs), so quiet days cost nothing.
 

@@ -6,7 +6,7 @@ runtime findings into deterministic tests where possible, and expand the
 workload when the remaining cost is a real dependency floor.
 
 The executable harness and complete command reference live in
-[`../tests/release-lab/README.md`](../tests/release-lab/README.md). This page is
+[`../tests/lab/README.md`](../tests/lab/README.md). This page is
 the durable summary of the method, known-green envelope, and current red
 frontiers. Chronological run detail belongs in [`log.md`](log.md) and collected
 `.state/results/` evidence.

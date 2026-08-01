@@ -82,7 +82,7 @@ for the current flow is [[github-releases-plan]].
    release named from the Cargo version. Drafts are invisible without push
    access; a rerun replaces the draft.
 3. `release.sh promote` — downloads the draft assets, unpacks the host
-   target's binary, runs `tests/cmcp/assets_runtime.ts`,
+   target's binary, runs `tests/runtime/assets_runtime.ts`,
    `runtime_modes.ts`, and `native_deploy.ts` against the exact release
    binary, publishes the release, fast-forwards public `main` to the
    candidate commit, and deletes the candidate ref. Publishing fires the
