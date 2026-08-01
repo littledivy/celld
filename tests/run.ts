@@ -81,7 +81,7 @@ async function conformance() {
     cwd: celldRepo,
     env: privateTestEnv,
   });
-  const fakeLitestreamManifest = `${runtimeRoot}/cmcp/fake_litestream/Cargo.toml`;
+  const fakeLitestreamManifest = `${runtimeRoot}/runtime/fake_litestream/Cargo.toml`;
   await run("cargo", [
     "clippy",
     "--manifest-path",
@@ -102,7 +102,7 @@ async function conformance() {
     [
       "run",
       "-A",
-      `${runtimeRoot}/cmcp/assets_runtime.ts`,
+      `${runtimeRoot}/runtime/assets_runtime.ts`,
       `${celldRepo}/target/debug/celld`,
     ],
     {
@@ -110,7 +110,7 @@ async function conformance() {
       env: {
         ...privateTestEnv,
         CELLD_TEST_LITESTREAM_BIN:
-          `${runtimeRoot}/cmcp/fake_litestream/target/debug/cells-fake-litestream`,
+          `${runtimeRoot}/runtime/fake_litestream/target/debug/cells-fake-litestream`,
       },
     },
   );
@@ -119,7 +119,7 @@ async function conformance() {
     [
       "run",
       "-A",
-      `${runtimeRoot}/cmcp/runtime_modes.ts`,
+      `${runtimeRoot}/runtime/runtime_modes.ts`,
       `${celldRepo}/target/debug/celld`,
     ],
     {
@@ -127,7 +127,7 @@ async function conformance() {
       env: {
         ...privateTestEnv,
         CELLD_TEST_LITESTREAM_BIN:
-          `${runtimeRoot}/cmcp/fake_litestream/target/debug/cells-fake-litestream`,
+          `${runtimeRoot}/runtime/fake_litestream/target/debug/cells-fake-litestream`,
       },
     },
   );
@@ -136,7 +136,7 @@ async function conformance() {
     [
       "run",
       "-A",
-      `${runtimeRoot}/cmcp/native_deploy.ts`,
+      `${runtimeRoot}/runtime/native_deploy.ts`,
       `${celldRepo}/target/debug/celld`,
     ],
     {
@@ -144,7 +144,7 @@ async function conformance() {
       env: {
         ...privateTestEnv,
         CELLD_TEST_LITESTREAM_BIN:
-          `${runtimeRoot}/cmcp/fake_litestream/target/debug/cells-fake-litestream`,
+          `${runtimeRoot}/runtime/fake_litestream/target/debug/cells-fake-litestream`,
       },
     },
   );
@@ -155,7 +155,7 @@ async function conformance() {
       [
         "run",
         "-A",
-        `${runtimeRoot}/cmcp/real_litestream.ts`,
+        `${runtimeRoot}/runtime/real_litestream.ts`,
         `${celldRepo}/target/debug/celld`,
         realLitestream,
       ],

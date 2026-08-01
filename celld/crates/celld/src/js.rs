@@ -12,7 +12,7 @@ use anyhow::{anyhow, Result};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use v8::{ValueDeserializerHelper, ValueSerializerHelper};
@@ -95,9 +95,12 @@ pub fn set_asset_call_tx(tx: tokio::sync::mpsc::UnboundedSender<AssetCallReq>) {
 }
 pub fn set_do_call_tx(tx: tokio::sync::mpsc::UnboundedSender<DoCallReq>) { let _ = DO_CALL_TX.set(tx); }
 
-/// The arm-time wake-entry gate: a committed alarm that tightens the durable
-/// wake bound must have its bucket entry PUT before the arm is acked to the
-/// application (invariant: acked arm ⟹ covered entry — no flush-tick lag).
+/// The arm-time wake-entry gate, output-gate style (matching Durable
+/// Objects): `setAlarm()` resolves optimistically on the committed local
+/// write — it never yields the cell's event scheduling to remote I/O — and
+/// the cell's response edge is withheld until every pending wake-entry PUT
+/// has landed. Invariant: an arm the caller has OBSERVED acknowledged
+/// (received the response) is covered by a durable entry.
 pub struct ArmGate {
     pub c: aws_sdk_s3::Client,
     pub bucket: String,
@@ -108,36 +111,67 @@ pub fn set_arm_gate(gate: ArmGate) {
     let _ = ARM_GATE.set(gate);
 }
 
-/// When the committed alarm needs a synchronous wake-entry PUT, return a
-/// promise that resolves only after it lands (rejects on failure, so the
-/// app's setAlarm/transaction ack fails rather than lying about coverage).
-/// `None`: already covered, a delete, or no gate configured (unit tests).
-fn arm_gate_promise<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    cell: &str,
-    at_ms: i64,
-) -> Option<v8::Local<'s, v8::Value>> {
-    let gate = ARM_GATE.get()?;
-    let celld_coord::wake::Op::Put { key, due_ms } = gate.flusher.arm_op(cell, at_ms)?
+type ArmGateRx = tokio::sync::oneshot::Receiver<Result<(), String>>;
+static PENDING_ARM_GATES: OnceLock<Mutex<HashMap<String, Vec<ArmGateRx>>>> =
+    OnceLock::new();
+fn pending_arm_gates() -> &'static Mutex<HashMap<String, Vec<ArmGateRx>>> {
+    PENDING_ARM_GATES.get_or_init(Default::default)
+}
+
+/// A committed alarm tightened the durable wake bound: launch the entry PUT
+/// and register it against the cell's output gate. No-op when the bound
+/// already covers it or no gate is configured (unit tests).
+fn spawn_arm_gate(cell: &str, at_ms: i64) {
+    let Some(gate) = ARM_GATE.get() else { return };
+    let Some(celld_coord::wake::Op::Put { key, due_ms }) =
+        gate.flusher.arm_op(cell, at_ms)
     else {
-        return None;
+        return;
     };
     let cell_ = cell.to_string();
-    let id = asyncrt::enqueue(async move {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        let mut pending = pending_arm_gates().lock().unwrap();
+        let gates = pending.entry(cell_.clone()).or_default();
+        // Arms with no response edge to drain them (alarm handlers,
+        // WebSocket events) must not accumulate: drop already-settled gates.
+        gates.retain_mut(|gate| {
+            matches!(gate.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty))
+        });
+        gates.push(rx);
+    }
+    asyncrt::op_handle().spawn(async move {
         let gate = ARM_GATE.get().unwrap();
         let body = format!("{{\"cell\":{cell_:?},\"due_ms\":{due_ms}}}");
-        gate.c
+        let result = gate
+            .c
             .put_object()
             .bucket(&gate.bucket)
             .key(&key)
             .body(aws_sdk_s3::primitives::ByteStream::from(body.into_bytes()))
             .send()
             .await
-            .map_err(|e| format!("setAlarm wake entry: {e}"))?;
-        gate.flusher.confirm_arm(&cell_, due_ms, key);
-        Ok(String::new())
+            .map(|_| gate.flusher.confirm_arm(&cell_, due_ms, key))
+            .map_err(|e| format!("setAlarm wake entry: {e}"));
+        let _ = tx.send(result);
     });
-    Some(promise_for(scope, id))
+}
+
+/// Await the cell's pending wake-entry PUTs — the output-gate drain a
+/// response edge performs before releasing its reply. An error means an arm
+/// the response would acknowledge is not durably covered; the caller must
+/// fail the response rather than lie (the flusher retries the entry).
+pub async fn drain_arm_gates(cell: &str) -> Result<(), String> {
+    let gates = pending_arm_gates().lock().unwrap().remove(cell);
+    let Some(gates) = gates else { return Ok(()) };
+    for gate in gates {
+        match gate.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err("wake-entry gate task dropped".into()),
+        }
+    }
+    Ok(())
 }
 
 pub type RequestId = u128;
@@ -4760,7 +4794,7 @@ fn op_sql_register_nomem_function_for_test(
 fn op_storage_transaction_control(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
+    _rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let action = args.get(1).to_rust_string_lossy(scope);
@@ -4769,13 +4803,9 @@ fn op_storage_transaction_control(
     touch(&cell);
     match storage::transaction_control(&cell, &action, nested, &savepoint) {
         Err(error) => throw_storage_error(scope, "transaction", error),
-        // An outermost commit published a dirty alarm: gate the transaction
-        // ack on the wake-entry PUT (the async transaction wrapper awaits).
-        Ok(Some(at)) if at >= 0 => {
-            if let Some(p) = arm_gate_promise(scope, &cell, at) {
-                rv.set(p);
-            }
-        }
+        // An outermost commit published a dirty alarm: register its
+        // wake-entry PUT against the cell's output gate.
+        Ok(Some(at)) if at >= 0 => spawn_arm_gate(&cell, at),
         Ok(_) => {}
     }
 }
@@ -5386,19 +5416,15 @@ fn op_util_preview_entries(
     );
 }
 
-fn op_alarm_set(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+fn op_alarm_set(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let s = args.get(0).to_rust_string_lossy(scope);
     let at = args.get(1).number_value(scope).unwrap_or(0.0) as i64;
     match storage::set_alarm(&s, at) {
         Err(error) => throw_storage_error(scope, "setAlarm", error),
-        // Committed immediately: gate the ack on the wake-entry PUT. The JS
-        // shim awaits the returned promise. Inside an explicit transaction
-        // (`Ok(None)`) the gate runs at that transaction's commit instead.
-        Ok(Some(committed)) if committed >= 0 => {
-            if let Some(p) = arm_gate_promise(scope, &s, committed) {
-                rv.set(p);
-            }
-        }
+        // Committed immediately: register the wake-entry PUT against the
+        // cell's output gate. Inside an explicit transaction (`Ok(None)`)
+        // the gate registers at that transaction's commit instead.
+        Ok(Some(committed)) if committed >= 0 => spawn_arm_gate(&s, committed),
         Ok(_) => {}
     }
 }

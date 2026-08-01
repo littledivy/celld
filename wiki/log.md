@@ -8978,3 +8978,71 @@ availability after a fault or restoration of a local SQLite replica.
   streaming-retirement/dedupe/backoff machinery the index required.
   Implementation, DST invariants, and lab teeth (kill-after-acked-arm, GC
   rate versus the 13-hour sweep) are tracked as the next lab iteration.
+
+- 2026-08-01 (Arm-time wake entries implemented; the activation sweep and the
+  node-cells index are gone) `WakeCore` gained the pure arm decision — only an
+  arm that tightens the minute-bucketed durable bound pays a synchronous PUT;
+  same-minute re-arms and postponements are free — plus put-before-delete
+  ordering for moved entries, key-matched retirement, and a
+  replication-gated consume delete. The new always-checked DST invariant
+  (`replicated_armed_truth_is_never_entryless`) immediately caught two real
+  lost-wake orderings in the previous executor: a moved entry deleted its old
+  key before the new PUT landed, and a batch continued into its delete after
+  the PUT failed. Engine-side the gate is output-gate shaped, matching
+  Durable Objects: `setAlarm()` still resolves optimistically on the local
+  commit, and the cell's HTTP/RPC response edge is held until the pending
+  entry PUTs land (a failed PUT fails the response). The first attempt
+  gated the setAlarm promise itself; the private
+  `exerciseAlarmTransactions` conformance test rejected it — awaiting
+  remote I/O inside the storage op yields the cell's event scheduling, and
+  an already-due alarm fired mid-request, consuming the row the test read
+  next. Consumed alarms' entries are deleted only after Litestream's
+  control-socket `POST /sync {wait:true}` proves the consuming commit
+  replicated — the sync-gate research finding in production use. The
+  generated Litestream config now enables the control socket on a short
+  temp-dir path (macOS caps UDS paths at 104 bytes).
+
+  With acked arms always covered, dead-node reconciliation stopped needing
+  activation: the waker now garbage-collects dead generations' `node-cells/`
+  markers in bounded concurrent deletes and retires node records, keeping the
+  same incremental-progress and backoff behavior. The `IndexCellMarker`
+  effect left the acquisition machine, new processes write no markers (one
+  fewer R2 Class A PUT on every cold activation), and the legacy whole-corpus
+  ownership scan, the `/__activate` peer endpoint, and the per-cell
+  activation/dedupe machinery were deleted outright. The old cost comment
+  defending the sweep ("a synchronous entry PUT on every setAlarm costs
+  ~$2,160/mo") compared against a counterfactual: the periodic flusher
+  already paid exactly that entry churn for resident armed cells; arm-time
+  moves the write before the ack instead of adding one. `alarms.md`,
+  `designs/arm-time-wake.md`, and the retired DST wishlist item record the
+  contract; engine tests, strict Clippy, and all 33 DST tests are green
+  locally. Also fixed: `tests/run.ts` still pointed at the pre-rename
+  `tests/cmcp/` fake-litestream path, which made `test:private` fail at
+  startup while exiting zero through a tail pipe.
+
+- 2026-08-01 (Private ratchets converted to the GC contract; a stranded-
+  generation leak found in the process) The routing ratchet now asserts the
+  ABSENCE of the node-cell marker PUT on fresh activation; the death-sweep
+  suite asserts marker GC deletes markers and retires records with zero
+  ownership reads and zero activations (the 15-second ownership-read delay
+  that used to model a blocked cell is now a tooth: an implementation that
+  regresses into per-cell revalidation misses the deadline instead of
+  passing slowly); and the backoff ratchet injects non-retryable marker
+  DELETE faults through a new fake-bucket hook, requiring retained signals,
+  bounded retry, immediate replacement-generation rescan, and — new —
+  complete GC plus record retirement once the fault clears. That last
+  assertion exposed a real pre-existing leak: discovery matched markers only
+  against the node record's current generation, so a same-ID restart rolled
+  the record and permanently stranded every superseded generation's markers
+  while the record itself was retired. Discovery now treats any generation
+  under a dead node's prefix as debris.
+
+  `tests/p0/alarm/wake-e2e.sh` phase 5 inverted cleanly: the old "kill
+  between arm and sweep, reconciliation must find the alarm" scenario is now
+  "SIGKILL immediately after an acked arm — the entry must already be
+  durable," which is exactly the arm-time gate's tooth; the phase also
+  requires marker GC to complete without per-cell activation, and the alarm
+  still fires exactly once. Green against real minio and the pinned
+  Litestream v0.5.15, which also proves v0.5.15 accepts the generated
+  `socket:` config block (present since v0.5.10) and passes the real-
+  replication fault matrix with the control socket enabled.

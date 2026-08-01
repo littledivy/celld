@@ -139,34 +139,21 @@ not a reason to delay the fix.
   each must violate bounded-progress or recovery invariants. Real storage-DST
   is still required to determine which executor/storage component supplies the
   production latency curve.
-- **Indexed dead-node reconciliation as an effect loop.** Extend the store port with
-  paginated/delimited LIST and conditional delete, then drive marker-before-CAS,
-  one batched marker scan for many dead sessions, partial read/activation
-  failure, incremental marker cleanup, node-record retirement, and waker-lease
-  renewal/loss during a long scan. A 9,842-cell release-lab sweep activated
-  5,857 cells and failed 3,985 after 57.6 minutes; because the batch was
-  incomplete, the old implementation retained all 9,842 markers and the next
-  elected waker replayed the whole sweep. Require each successful ownership
-  reconciliation to retire its old-generation marker even while the failed
-  tail and expired node record remain retryable. A tooth that makes marker
-  cleanup all-or-nothing at the batch boundary must exhibit repeated work
-  proportional to prior successes. Live crash/resume validation retired 242
-  markers before killing the elected waker; its replacement discovered 9,600
-  candidates rather than replaying the original 9,842, then continued deleting
-  markers before its own terminal batch event. The same scan exposed 215,960
-  matched markers across 292 expired process generations and 216 LIST pages
-  after repeated fleet restarts. A direct inventory found 216,073 hints for
-  113,616 distinct cells (1.90x amplification): 33,381 cells appeared in more
-  than one generation and one appeared in 22. Add a churn schedule with many
-  generations indexing the same bounded cell set: alarm-truth reconciliation
-  must scale with distinct unresolved cells, successful marker retirement must
-  survive waker loss, and obsolete generation hints must not multiply restores.
-  Teeth should discard the completed prefix on restart or reconcile once per
-  historical generation. The `4836a00` → `ec68ad9` → `639c7d5` →
-  generation-index fixes and the incremental-cleanup fixes have fault-injected
-  process coverage, while DST currently checks the liveness decision and
-  dead-owner takeover but not the storage/index protocol, restart resume, or
-  its asymptotic fanout.
+- **Indexed dead-node reconciliation as an effect loop.** RETIRED 2026-08-01
+  by [`arm-time-wake.md`](arm-time-wake.md): arm-time durable wake entries
+  ended the activation sweep, so the marker index lost its only reader and new
+  processes no longer write it. The measured history that motivated this item
+  (57.6-minute all-or-nothing sweeps, 1.90x cross-generation amplification,
+  216-LIST-page scans) moved into that design page. What remains modelable is
+  small: bounded marker GC over a paginated LIST with conditional deletes,
+  retries with backoff, and node-record retirement once a prefix is clean —
+  covered adequately by the existing `dead_node_reconciliation` retry ratchets
+  plus process tests until the GC itself shows novel failure modes. The wake
+  model's new always-checked invariant (`replicated_armed_truth_is_never_
+  entryless`) now carries the lost-wake burden the sweep used to: it already
+  caught two real executor orderings (delete-before-put on a moved entry, and
+  batch continuation past a failed PUT) that each stranded an armed alarm
+  entryless.
 - **Deployment-aware reconciliation eligibility.** The actor bucket repeatedly
   restored old `BenchActor` sessions while the active deployment exported only
   `Counter`; startup correctly rejected the missing class and published no dead

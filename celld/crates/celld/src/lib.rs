@@ -341,7 +341,6 @@ struct Ctx {
     storage_credentials: Option<replication::StorageCredentials>,
     litestream: String,
     node: String,
-    ownership_index_generation: String,
     advertise: String,
     peer_auth: Arc<peer_auth::PeerAuth>,
     worker_config: Arc<js::WorkerConfig>,
@@ -2028,7 +2027,6 @@ async fn ensure_cell_with_admission(
         &cx.bucket,
         scope,
         &cx.node,
-        &cx.ownership_index_generation,
         fresh,
     ).await;
     let acquired = match acquired_result {
@@ -2336,7 +2334,15 @@ async fn run_do_local(
     if let Some(request_id) = request.request_id {
         cx.remote_aborts.lock().unwrap().remove(&request_id);
     }
-    result?
+    // Output gate: the response may acknowledge alarms this event armed;
+    // hold it until their wake-entry PUTs are durable. Drain even on an
+    // error result — arms can commit before a handler throws.
+    let gate = js::drain_arm_gates(request.scope).await;
+    let response = result??;
+    if let Err(error) = gate {
+        anyhow::bail!("setAlarm durability gate: {error}");
+    }
+    Ok(response)
 }
 
 async fn send_remote_abort(
@@ -2450,239 +2456,78 @@ async fn proxy(
     Ok(response)
 }
 
-/// Ask a capacity-selected peer to activate an orphaned cell without
-/// dispatching an application request. An epoch-zero `CellRoute::Remote` is
-/// only an admission candidate: treating it as an existing owner would let a
-/// dead-node reconciliation retire the dead node without anyone restoring the
-/// cell's alarm truth.
-async fn activate_reconciliation_peer(
-    cx: &Arc<Ctx>,
-    peer: &ownership::ResolvedOwner,
-    scope: &str,
-) -> anyhow::Result<()> {
-    debug_assert_eq!(peer.epoch, 0, "only capacity candidates need activation");
-    let path = format!("/__activate/{scope}");
-    let request = cx.peer_auth.sign(
-        cx.http.post(format!("http://{}{}", peer.addr, path)),
-        "POST",
-        &path,
-        &[],
-        &peer.node,
-    )?;
-    let response = request
-        .body(Vec::new())
-        .send()
-        .await
-        .map_err(|error| owner_unreachable(scope, &peer.addr, error))?;
-    peer_auth::validate_response(response.headers())?;
-    if response_is_stale(response.headers()) {
-        return Err(anyhow::Error::new(StaleRoute {
-            scope: scope.to_string(),
-        }));
-    }
-    if !response.status().is_success() {
-        let status = response.status();
-        let detail = response.text().await.unwrap_or_default();
-        anyhow::bail!("reconciliation peer returned HTTP {status}: {detail}");
-    }
-    Ok(())
-}
-
-/// Restore one dead owner's cell far enough for its own alarm scheduler to
-/// recover durable truth. Local activity is released before returning so a
-/// large reconciliation pass cannot pin the complete corpus above the resident
-/// limit.
-async fn activate_orphaned_cell(
-    cx: &Arc<Ctx>,
-    dead_nodes: &HashSet<String>,
-    scope: &str,
-) -> anyhow::Result<Option<String>> {
-    let mut rejected_capacity_peers = HashSet::new();
-    loop {
-        match ensure_cell(cx, scope).await? {
-            CellRoute::Local { .. } => {
-                js::touch(scope);
-                return Ok(None);
-            }
-            CellRoute::Remote(owner) if owner.epoch == 0 => {
-                if rejected_capacity_peers.contains(&owner.node) {
-                    ownership::reject_capacity_peer(
-                        &mut *cx.capacity_peers.lock().await,
-                        &owner.node,
-                    );
-                    continue;
-                }
-                match activate_reconciliation_peer(cx, &owner, scope).await {
-                    Ok(()) => return Ok(None),
-                    Err(error) if error.downcast_ref::<StaleRoute>().is_some() => {
-                        cx.owner_cache.lock().unwrap().remove(scope);
-                        rejected_capacity_peers.insert(owner.node.clone());
-                        ownership::reject_capacity_peer(
-                            &mut *cx.capacity_peers.lock().await,
-                            &owner.node,
-                        );
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            // The dead-node snapshot is advisory. If one of its processes
-            // renewed before activation resolved, its scheduler covers alarm
-            // truth but its current-generation marker must remain available
-            // for a later real death. Other historical generation hints for
-            // the same cell are obsolete and may still be retired.
-            CellRoute::Remote(owner) if dead_nodes.contains(&owner.node) => {
-                return Ok(Some(owner.node));
-            }
-            // Another live process already acquired the cell. Its resident or
-            // hibernated scheduler now owns alarm reconciliation.
-            CellRoute::Remote(_) => return Ok(None),
-        }
-    }
-}
-
+/// GC summary for one dead process generation's markers.
 #[derive(Default)]
-struct DeadNodeActivationSummary {
-    candidates: usize,
-    activated: usize,
-    markers_retired: usize,
-    failures: Vec<(String, String)>,
+struct MarkerGcSummary {
+    markers: usize,
+    retired: usize,
+    failures: usize,
 }
 
-/// Reconcile indexed dead generations once per distinct cell. Repeated
-/// process restarts can leave the same cell in many generations; activating
-/// every hint independently turns restart history into repeated restores.
-/// Marker deletion remains inside each bounded cell future so completed work
-/// survives a slow tail or elected-waker loss.
-async fn activate_indexed_dead_node_cells(
+const MARKER_GC_CONCURRENCY: usize = 64;
+
+/// Retire the `node-cells/` markers of indexed dead generations. Pure
+/// garbage collection: arm-time wake entries make a dead generation's armed
+/// alarms discoverable by `due_scan` with no activation, and ownership
+/// takeover is lazy on the next request, so the index has no reader beyond
+/// this GC. Each marker deletes independently; completed deletions survive
+/// a slow tail or elected-waker loss.
+async fn gc_indexed_dead_node_markers(
     cx: Arc<Ctx>,
     indexed: HashMap<String, ownership::IndexedOwnership>,
-) -> HashMap<String, DeadNodeActivationSummary> {
+) -> HashMap<String, MarkerGcSummary> {
     use futures_util::stream::{self, StreamExt};
 
-    let mut summaries: HashMap<String, DeadNodeActivationSummary> = indexed
-        .keys()
-        .cloned()
-        .map(|node| (node, DeadNodeActivationSummary::default()))
-        .collect();
-    let dead_nodes: HashSet<String> = indexed.keys().cloned().collect();
-    let mut markers_by_cell: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut summaries: HashMap<String, MarkerGcSummary> = HashMap::new();
+    let mut work = Vec::new();
     for (node, indexed) in indexed {
-        let candidates = indexed.cells.len();
-        summaries.get_mut(&node).unwrap().candidates = candidates;
-        for (scope, marker) in indexed.cells.into_iter().zip(indexed.markers) {
-            markers_by_cell.entry(scope).or_default().push((node.clone(), marker));
+        summaries.entry(node.clone()).or_default().markers = indexed.markers.len();
+        for marker in indexed.markers {
+            work.push((node.clone(), marker));
         }
     }
-    let marker_count: usize = summaries.values().map(|summary| summary.candidates).sum();
-    let distinct_cells = markers_by_cell.len();
+    let marker_count = work.len();
     let started = Instant::now();
     info!(
-        event = "dead_node_activation_batch_started",
+        event = "dead_node_marker_gc_started",
         generations = summaries.len(),
         markers = marker_count,
-        distinct_cells,
-        duplicate_markers = marker_count.saturating_sub(distinct_cells),
-        "indexed dead-node activation batch started"
+        "dead-node marker GC started"
     );
-    let dead_nodes = Arc::new(dead_nodes);
-    let mut results = stream::iter(markers_by_cell)
-        .map(|(scope, markers)| {
+    let mut results = stream::iter(work)
+        .map(|(node, marker)| {
             let cx = cx.clone();
-            let dead_nodes = dead_nodes.clone();
             async move {
-                let activation = if cx.registry.lock().unwrap().contains_key(&scope) {
-                    Ok(None)
-                } else {
-                    activate_orphaned_cell(&cx, &dead_nodes, &scope).await
-                };
-                let live_indexed_owner = match activation {
-                    Ok(owner) => owner,
-                    Err(error) => {
-                        let error = format!("{error:#}");
-                        return (
-                            scope,
-                            markers.into_iter()
-                                .map(|(node, _)| (node, Err(error.clone())))
-                                .collect::<Vec<_>>(),
-                        );
-                    }
-                };
-                let mut outcomes = Vec::with_capacity(markers.len());
-                for (node, marker) in markers {
-                    if live_indexed_owner.as_deref() == Some(node.as_str()) {
-                        outcomes.push((node, Err(
-                            "dead owner renewed while reconciliation was in flight".into(),
-                        )));
-                        continue;
-                    }
-                    let result = ownership::delete_node_cell_markers(
-                            &cx.c,
-                            &cx.bucket,
-                            vec![marker],
-                        )
-                        .await
-                        .map(|()| true)
-                        .map_err(|error| format!(
-                            "delete reconciled dead-node ownership marker: {error:#}"
-                        ));
-                    outcomes.push((node, result));
-                }
-                (scope, outcomes)
+                let result = ownership::delete_node_cell_markers(
+                    &cx.c,
+                    &cx.bucket,
+                    vec![marker],
+                )
+                .await;
+                (node, result)
             }
         })
-        .buffer_unordered(ALARM_WAKE_ACTIVATION_CONCURRENCY);
-    while let Some((scope, outcomes)) = results.next().await {
-        for (node, outcome) in outcomes {
-            let summary = summaries.get_mut(&node).unwrap();
-            match outcome {
-                Ok(marker_retired) => {
-                    summary.activated += 1;
-                    summary.markers_retired += usize::from(marker_retired);
+        .buffer_unordered(MARKER_GC_CONCURRENCY);
+    while let Some((node, result)) = results.next().await {
+        let summary = summaries.get_mut(&node).unwrap();
+        match result {
+            Ok(()) => summary.retired += 1,
+            Err(error) => {
+                if summary.failures == 0 {
+                    warn!(%node, error = format!("{error:#}"), "marker GC delete failed");
                 }
-                Err(error) => summary.failures.push((scope.clone(), error)),
+                summary.failures += 1;
             }
         }
     }
     info!(
-        event = "dead_node_activation_batch",
+        event = "dead_node_marker_gc",
         generations = summaries.len(),
         markers = marker_count,
-        distinct_cells,
-        duplicate_markers = marker_count.saturating_sub(distinct_cells),
         elapsed_ms = started.elapsed().as_millis() as u64,
-        "indexed dead-node activation batch complete"
+        "dead-node marker GC complete"
     );
     summaries
-}
-
-async fn activate_legacy_dead_node_cells(
-    cx: Arc<Ctx>,
-    dead_node: String,
-    cells: Vec<String>,
-) -> Vec<(String, anyhow::Result<()>)> {
-    let dead_nodes = Arc::new(HashSet::from([dead_node.clone()]));
-    run_alarm_wake_batch(cells, move |scope| {
-        let cx = cx.clone();
-        let dead_nodes = dead_nodes.clone();
-        let dead_node = dead_node.clone();
-        async move {
-            let result = if cx.registry.lock().unwrap().contains_key(&scope) {
-                Ok(())
-            } else {
-                match activate_orphaned_cell(&cx, &dead_nodes, &scope).await {
-                    Ok(Some(owner)) if owner == dead_node => {
-                        Err(anyhow::anyhow!(
-                            "dead owner renewed while reconciliation was in flight"
-                        ))
-                    }
-                    Ok(_) => Ok(()),
-                    Err(error) => Err(error),
-                }
-            };
-            (scope, result)
-        }
-    })
-    .await
 }
 
 async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
@@ -2704,7 +2549,15 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
                     reply,
                 })
                 .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
-                return rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?;
+                let result = rx.await.map_err(|_| anyhow::anyhow!("cell dropped"));
+                // Output gate: hold the RPC reply until this event's
+                // wake-entry PUTs are durable (see run_do_local).
+                let gate = js::drain_arm_gates(scope).await;
+                let reply = result??;
+                if let Err(error) = gate {
+                    anyhow::bail!("setAlarm durability gate: {error}");
+                }
+                return Ok(reply);
             }
             CellRoute::Remote(owner) => {
                 if owner.epoch == 0 && rejected_capacity_peers.contains(&owner.node) {
@@ -3684,31 +3537,6 @@ async fn do_handle(
     }
 }
 
-/// Internal dead-node reconciliation endpoint. It is behind the same signed
-/// peer-auth layer as ordinary cross-node dispatch, but deliberately does not
-/// invoke Worker code: startup plus `js::touch` is sufficient to restore and
-/// schedule any durable alarm.
-async fn activate_handle(
-    State(st): State<AppState>,
-    axum::extract::Path(scope): axum::extract::Path<String>,
-) -> Response {
-    match ensure_cell_with_admission(&st.cx, &scope, true, false).await {
-        Ok(CellRoute::Local { .. }) => {
-            js::touch(&scope);
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Ok(CellRoute::Remote(_)) => stale_route_response(&scope),
-        Err(error) if error.downcast_ref::<CapacityExhausted>().is_some() => {
-            stale_route_response(&scope)
-        }
-        Err(error) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("could not activate reconciliation cell: {error}"),
-        )
-            .into_response(),
-    }
-}
-
 async fn abort_do_handle(
     State(st): State<AppState>,
     axum::extract::Path((scope, request_id)): axum::extract::Path<(String, String)>,
@@ -4461,7 +4289,7 @@ async fn async_main() -> anyhow::Result<()> {
         owed_activations: Mutex::new(std::collections::HashSet::new()),
         bucket: bucket.clone(), endpoint: endpoint.clone(), region: region.clone(),
         storage_credentials: storage_credentials.clone(), litestream: litestream.clone(),
-        node: node.clone(), ownership_index_generation: probe_public_key.clone(),
+        node: node.clone(),
         advertise: advertise.clone(),
         peer_auth,
         worker_config,
@@ -5328,26 +5156,18 @@ async fn async_main() -> anyhow::Result<()> {
                 }
             });
             let work = async {
-            // A wake entry is written by the owner's own reconcile pass,
-            // so an owner that died between arming an alarm and its next
-            // sweep left no entry. Entry-driven discovery cannot see that
-            // alarm until the dead owner's cells are activated.
-            // Activating the dead node's cells restores their truth,
-            // which is the only way to learn an alarm is armed.
-            //
-            // Indexed process generations need one node-cells/ LIST for the
-            // whole batch. Pre-index records fall back to one legacy cells/
-            // scan plus a GET per ownership record. Arms are frequent and
-            // deaths are rare, so
-            // insuring the rare event at per-arm cost is backwards —
-            // a synchronous entry PUT on every setAlarm costs ~$2,160/mo
-            // at 10k cells arming once a minute, against ~$0.04 per death
-            // at 100k cells here.
+            // Dead-node reconciliation is garbage collection, not recovery.
+            // Arm-time wake entries guarantee every acked arm is covered in
+            // the bucket before the application learns it exists, so a dead
+            // generation's armed alarms are found by the due scan below with
+            // no activation; ownership takeover is lazy on the next request.
+            // What a dead generation leaves behind is index debris: its
+            // node-cells/ markers (written by pre-GC deployments; new
+            // processes no longer write them) and its node-session record.
             //
             // Advisory, like every other wake tier: a skewed clock that
-            // declares a healthy node dead cannot steal its cells, because
-            // acquire_cell re-reads the owner's lease and refuses the
-            // takeover. Being wrong costs one wasted activation attempt.
+            // declares a healthy node dead deletes only that node's markers,
+            // and a renewed node writes no markers to lose.
             let dead_nodes = ownership::dead_nodes(&wcx.c, &wcx.bucket, now_ms() as u64).await;
             let dead_node_names: HashSet<&str> =
                 dead_nodes.iter().map(|node| node.node.as_str()).collect();
@@ -5366,19 +5186,6 @@ async fn async_main() -> anyhow::Result<()> {
                 })
                 .map(|node| (node.node.clone(), node.ownership_index_generation.clone()))
                 .collect();
-            let legacy: std::collections::HashSet<String> = dead_nodes
-                .iter()
-                .filter(|node| {
-                    !swept.contains(&node.node) &&
-                        reconciliation_retries.get(&node.node)
-                            .is_none_or(|(generation, _, retry_at)| {
-                                generation != &node.ownership_index_generation ||
-                                    *retry_at <= retry_now
-                            }) &&
-                        node.ownership_index_generation.is_empty()
-                })
-                .map(|node| node.node.clone())
-                .collect();
             let mut indexed_owned = None;
             if !indexed.is_empty() {
                 match ownership::cells_indexed_by_nodes(&wcx.c, &wcx.bucket, &indexed).await {
@@ -5388,108 +5195,41 @@ async fn async_main() -> anyhow::Result<()> {
                     }
                 }
             }
-            let mut legacy_owned = HashMap::new();
-            if !legacy.is_empty() {
-                match ownership::cells_owned_by_nodes(&wcx.c, &wcx.bucket, &legacy).await {
-                    Ok(owned) => legacy_owned = owned,
-                    Err(error) => {
-                        warn!(%error, nodes = legacy.len(), "legacy dead-node scan failed");
-                    }
-                }
-            }
-            let indexed_sweep_started = Instant::now();
-            let mut indexed_summaries = if let Some(owned) = indexed_owned {
-                for (node, indexed) in &owned {
-                    if !indexed.cells.is_empty() {
-                        info!(%node, cells = indexed.cells.len(),
-                            "sweeping indexed cells of a dead node");
-                    }
-                }
-                activate_indexed_dead_node_cells(wcx.clone(), owned).await
+            let gc_started = Instant::now();
+            let mut gc_summaries = if let Some(owned) = indexed_owned {
+                gc_indexed_dead_node_markers(wcx.clone(), owned).await
             } else {
                 HashMap::new()
             };
-            let indexed_elapsed_ms = indexed_sweep_started.elapsed().as_millis() as u64;
+            let gc_elapsed_ms = gc_started.elapsed().as_millis() as u64;
             for dead_node in dead_nodes {
                 let node = dead_node.node;
                 let generation = dead_node.ownership_index_generation;
                 if !swept.contains(&node) {
-                    let (candidates, activated, markers_retired, elapsed_ms, complete) =
-                        if generation.is_empty() {
-                            let Some(cells) = legacy_owned.remove(&node) else {
-                                continue;
-                            };
-                            if !cells.is_empty() {
-                                info!(%node, cells = cells.len(),
-                                    "sweeping legacy cells of a dead node");
-                            }
-                            let candidates = cells.len();
-                            let sweep_started = Instant::now();
-                            let results = activate_legacy_dead_node_cells(
-                                wcx.clone(),
-                                node.clone(),
-                                cells,
-                            ).await;
-                            let mut activated = 0usize;
-                            let mut complete = true;
-                            for (scope, result) in results {
-                                match result {
-                                    Ok(()) => activated += 1,
-                                    Err(error) => {
-                                        complete = false;
-                                        warn!(
-                                            %scope,
-                                            %node,
-                                            %error,
-                                            "dead-node reconciliation failed"
-                                        );
-                                    }
-                                }
-                            }
-                            (
-                                candidates,
-                                activated,
-                                0,
-                                sweep_started.elapsed().as_millis() as u64,
-                                complete,
-                            )
-                        } else {
-                            let Some(summary) = indexed_summaries.remove(&node) else {
-                                continue;
-                            };
-                            for (scope, error) in &summary.failures {
-                                warn!(
-                                    %scope,
-                                    %node,
-                                    %error,
-                                    "dead-node reconciliation failed"
-                                );
-                            }
-                            (
-                                summary.candidates,
-                                summary.activated,
-                                summary.markers_retired,
-                                indexed_elapsed_ms,
-                                summary.failures.is_empty(),
-                            )
+                    // Generation-less records predate the marker index: they
+                    // have no debris beyond the node record itself.
+                    let (markers, retired, failures, complete) = if generation.is_empty() {
+                        (0, 0, 0, true)
+                    } else {
+                        let Some(summary) = gc_summaries.remove(&node) else {
+                            continue;
                         };
+                        let complete = summary.failures == 0;
+                        (summary.markers, summary.retired, summary.failures, complete)
+                    };
                     info!(
                         event = "dead_node_reconciliation",
                         %node,
-                        candidates,
-                        activated,
-                        errors = candidates.saturating_sub(activated),
-                        markers_retired,
-                        elapsed_ms,
+                        markers,
+                        retired,
+                        failures,
+                        elapsed_ms = gc_elapsed_ms,
                         complete,
-                        "dead-node reconciliation complete"
+                        "dead-node marker GC complete"
                     );
-                    // Never retire the only persistent signal that this
-                    // node's cells may need alarm reconciliation after a partial
-                    // sweep. Successfully reconciled indexed cells have
-                    // already retired their old markers, so a later waker
-                    // retries only the missing cells rather than replaying
-                    // the complete successful prefix.
+                    // Retired markers are already durable deletions; an
+                    // incomplete pass retries only the survivors, with the
+                    // same backoff that bounds a persistently failing store.
                     if !complete {
                         let failure_count = reconciliation_retries
                             .get(&node)
@@ -5512,7 +5252,7 @@ async fn async_main() -> anyhow::Result<()> {
                             %node,
                             failure_count,
                             retry_ms,
-                            "incomplete dead-node reconciliation scheduled with backoff"
+                            "incomplete dead-node marker GC scheduled with backoff"
                         );
                         continue;
                     }
@@ -5611,7 +5351,6 @@ async fn async_main() -> anyhow::Result<()> {
     };
     let peer_routes = Router::new()
         .route("/__celld/probe", any(peer_probe_handle))
-        .route("/__activate/:scope", any(activate_handle))
         .route("/__ws/:scope", any(ws_handle))
         .route("/__do/:scope", any(do_handle))
         .route("/__abort/:scope/:request_id", any(abort_do_handle))

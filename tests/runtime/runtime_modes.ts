@@ -1333,12 +1333,14 @@ function managedBucket(
   maxConcurrentCellOwnershipRequests(): number;
   maxConcurrentReplicaLists(): number;
   setNodeLeaseWritesAvailable(available: boolean): void;
+  setDeleteFault(keyIncludes: string | null): void;
 } {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   const objects = new Map<string, StoredObject>();
   let etagSequence = 1;
   let nodeLeaseWritesAvailable = true;
+  let deleteFaultKeyIncludes: string | null = null;
   let concurrentCellOwnershipRequests = 0;
   let maxConcurrentCellOwnershipRequests = 0;
   let concurrentReplicaLists = 0;
@@ -1551,6 +1553,15 @@ function managedBucket(
       });
     }
     if (request.method === "DELETE") {
+      if (deleteFaultKeyIncludes && key.includes(deleteFaultKeyIncludes)) {
+        // 400 is deliberately non-retryable: the SDK's automatic 5xx retry
+        // backoff would stretch each GC pass and blur the waker's own
+        // backoff schedule, which is what the caller measures.
+        return new Response(
+          "<Error><Code>InvalidRequest</Code><Message>delete fault</Message></Error>",
+          { status: 400, headers: { "Content-Type": "application/xml" } },
+        );
+      }
       const current = objects.get(key);
       const ifMatch = request.headers.get("If-Match");
       if (key.startsWith("nodes/") && !ifMatch) {
@@ -1588,6 +1599,9 @@ function managedBucket(
     },
     setNodeLeaseWritesAvailable(available: boolean): void {
       nodeLeaseWritesAvailable = available;
+    },
+    setDeleteFault(keyIncludes: string | null): void {
+      deleteFaultKeyIncludes = keyIncludes;
     },
   };
 }
@@ -4783,22 +4797,22 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       /^[0-9a-f]{64}$/,
       "new node leases must advertise a per-process ownership-index generation",
     );
-    const freshMarkerPath = `/managed-test/node-cells/routing-owner/${
-      freshNodeLease!.ownership_index_generation
-    }/${freshScope}`;
+    // Arm-time wake entries retired the node-cells recovery index: a fresh
+    // activation must not spend a Class A PUT on a marker no reader needs.
     const markerPut = freshRequests.findIndex((request) =>
       request.method === "PUT" &&
-      decodeURIComponent(request.pathname) === freshMarkerPath
+      decodeURIComponent(request.pathname).includes("/node-cells/")
     );
     const ownershipPut = freshRequests.findIndex((request) =>
       request.method === "PUT" &&
       decodeURIComponent(request.pathname) === freshOwnershipPath
     );
-    assert.ok(markerPut >= 0, "fresh activation must publish its node-cell marker");
-    assert.ok(
-      markerPut < ownershipPut,
-      "the recovery marker must commit before the ownership CAS",
+    assert.equal(
+      markerPut,
+      -1,
+      "fresh activation must not publish a node-cell marker",
     );
+    assert.ok(ownershipPut >= 0, "fresh activation must CAS its ownership");
     assert.equal(
       freshRequests.filter((request) =>
         request.method === "GET" &&
@@ -8028,8 +8042,8 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
         request.method === "GET" &&
         request.pathname === "/managed-test/cells/live-waker-gc-cell/own.json"
       ).length,
-      1,
-      "one stale marker must require only one ownership revalidation",
+      0,
+      "marker GC must not read cell ownership",
     );
     assert.equal(
       bucket.readText(staleMarker),
@@ -8044,79 +8058,60 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
       "node-index cleanup must issue a marker delete before retirement",
     );
 
-    // Fill whichever runtime currently holds the waker role. Its next
-    // unowned-cell resolution must return the other runtime as an epoch-zero
-    // capacity candidate. A candidate is not recovery: the waker must send a
-    // signed activation request and wait until ownership has actually moved
-    // before it retires the dead node's only durable signal.
-    const holder = JSON.parse(bucket.readText("wake/waker.json") ?? "{}")
-      .node as string;
-    const holderIndex = ["waker-gc-current-0", "waker-gc-current-1"]
-      .indexOf(holder);
-    assert.notEqual(holderIndex, -1, "one test runtime must hold the waker role");
-    await waitForBody(ports[holderIndex], "waker-gc-filled", "/fill");
-    const loadDeadline = Date.now() + 10_000;
-    while (Date.now() < loadDeadline) {
-      const records = [0, 1].map((index) =>
-        JSON.parse(
-          bucket.readText(`nodes/waker-gc-current-${index}.json`) ?? "{}",
-        )
-      );
-      if (
-        records.every((record) => Number(record.load?.sampled_ms ?? 0) > 0) &&
-        Number(records[holderIndex].load?.resident_cells ?? 0) === 1
-      ) break;
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    assert.equal(
-      JSON.parse(
-        bucket.readText(`nodes/waker-gc-current-${holderIndex}.json`) ?? "{}",
-      ).load?.resident_cells,
-      1,
-      "the elected waker must publish its full resident capacity",
-    );
-
-    const capacityDeadNode = "expired-waker-gc-capacity";
-    const capacityCell = "waker-gc-capacity-cell";
-    const capacityMarker = `node-cells/${capacityDeadNode}/generation-c/${capacityCell}`;
+    // A dead generation whose cell is never requested again: GC retires the
+    // markers and the node record without touching ownership. Takeover is
+    // lazy — the stale ownership record remains until real demand CASes it —
+    // and the waker must not spend an activation on it.
+    const orphanStart = bucket.requests.length;
+    const orphanDeadNode = "expired-waker-gc-orphan";
+    const orphanCell = "waker-gc-orphan-cell";
+    const orphanMarker = `node-cells/${orphanDeadNode}/generation-c/${orphanCell}`;
     bucket.writeText(
-      `nodes/${capacityDeadNode}.json`,
+      `nodes/${orphanDeadNode}.json`,
       JSON.stringify({
-        node: capacityDeadNode,
+        node: orphanDeadNode,
         expires_ms: 0,
         ownership_index_generation: "generation-c",
       }),
     );
     bucket.writeText(
-      `cells/${capacityCell}/own.json`,
-      JSON.stringify({ node: capacityDeadNode, epoch: 1 }),
+      `cells/${orphanCell}/own.json`,
+      JSON.stringify({ node: orphanDeadNode, epoch: 1 }),
     );
-    bucket.writeText(capacityMarker, "");
-    const capacityDeadline = Date.now() + 10_000;
+    bucket.writeText(orphanMarker, "");
+    const orphanDeadline = Date.now() + 10_000;
     while (
-      bucket.readText(`nodes/${capacityDeadNode}.json`) !== undefined &&
-      Date.now() < capacityDeadline
+      bucket.readText(`nodes/${orphanDeadNode}.json`) !== undefined &&
+      Date.now() < orphanDeadline
     ) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     assert.equal(
-      bucket.readText(`nodes/${capacityDeadNode}.json`),
+      bucket.readText(`nodes/${orphanDeadNode}.json`),
       undefined,
-      "capacity-routed reconciliation must eventually retire its dead node",
+      "marker GC must eventually retire its dead node",
     );
-    const recoveredOwner = JSON.parse(
-      bucket.readText(`cells/${capacityCell}/own.json`) ?? "{}",
+    assert.equal(
+      bucket.readText(orphanMarker),
+      undefined,
+      "the dead generation's marker must be gone",
     );
-    assert.notEqual(
-      recoveredOwner.node,
-      capacityDeadNode,
-      "retirement must wait until a capacity peer has acquired the orphan",
+    assert.deepEqual(
+      JSON.parse(bucket.readText(`cells/${orphanCell}/own.json`) ?? "{}"),
+      { node: orphanDeadNode, epoch: 1 },
+      "GC must leave the stale ownership record for lazy takeover",
     );
-    assert.ok(
-      ["waker-gc-current-0", "waker-gc-current-1"].includes(recoveredOwner.node),
-      "the orphan must move to a live test runtime",
+    assert.equal(
+      bucket.requests.slice(orphanStart).filter((request) =>
+        request.method === "GET" &&
+        request.pathname === `/managed-test/cells/${orphanCell}/own.json`
+      ).length,
+      0,
+      "GC must not read or activate the orphaned cell",
     );
 
+    // A pre-index (generation-less) node has no marker debris: it retires
+    // directly, with no fleet-wide corpus scan and no ownership reads.
     const legacyStart = bucket.requests.length;
     bucket.writeText(
       "nodes/legacy-waker-gc.json",
@@ -8132,38 +8127,24 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
     assert.equal(
       bucket.readText("nodes/legacy-waker-gc.json"),
       undefined,
-      "a pre-index node must retain the bounded legacy reconciliation path",
+      "a pre-index node must retire without a legacy corpus scan",
     );
     const legacyRequests = bucket.requests.slice(legacyStart);
-    const legacyCellScans = legacyRequests.filter((request) =>
-      request.method === "GET" &&
-      request.pathname === "/managed-test/" &&
-      new URLSearchParams(request.search).get("prefix") === "cells/"
-    );
-    assert.equal(
-      legacyCellScans.length,
-      1,
-      "one legacy dead-node batch must scan cell prefixes exactly once",
-    );
-    assert.equal(
-      new URLSearchParams(legacyCellScans[0].search).get("delimiter"),
-      "/",
-      "legacy reconciliation must enumerate cells rather than replica objects",
-    );
     assert.equal(
       legacyRequests.filter((request) =>
         request.method === "GET" &&
-        request.pathname === "/managed-test/cells/live-waker-gc-cell/own.json"
+        request.pathname === "/managed-test/" &&
+        new URLSearchParams(request.search).get("prefix") === "cells/"
       ).length,
-      1,
-      "legacy reconciliation must read each cell owner once",
+      0,
+      "generation-less retirement must not scan the fleet-wide cell corpus",
     );
   } finally {
     await stop(children, [bucket.server], runtimeDirectories);
   }
 }
 
-async function indexedDeathSweepDeduplicatesGenerationsInFlight(): Promise<void> {
+async function markerGcRetiresOverlappingGenerationsWithoutOwnershipReads(): Promise<void> {
   const blockedCell = "waker-dedupe-blocked-cell";
   const liveCell = "waker-dedupe-live-cell";
   const partialNode = "expired-waker-dedupe-a-partial";
@@ -8186,9 +8167,9 @@ async function indexedDeathSweepDeduplicatesGenerationsInFlight(): Promise<void>
       // Longer than the three-tick role TTL, proving the elected waker renews
       // while discovery is in flight.
       listDelay: { prefixIncludes: "node-cells/", milliseconds: 600 },
-      // The later generation must be retired before this distinct-cell batch
-      // can complete. A per-generation implementation cannot reach it in the
-      // observation window because the lexically first generation blocks.
+      // Marker GC never reads cell ownership. If an implementation regresses
+      // into per-cell ownership revalidation, this delay makes the pass miss
+      // the observation deadline instead of passing slowly.
       cellOwnershipDelay: {
         keyIncludes: blockedCell,
         milliseconds: 15_000,
@@ -8264,31 +8245,42 @@ async function indexedDeathSweepDeduplicatesGenerationsInFlight(): Promise<void>
     while (
       (
         bucket.readText(reconciledMarker) !== undefined ||
-        bucket.readText(overlapMarker) !== undefined
+        bucket.readText(overlapMarker) !== undefined ||
+        bucket.readText(blockedMarker) !== undefined ||
+        bucket.readText(`nodes/${partialNode}.json`) !== undefined ||
+        bucket.readText(`nodes/${overlapNode}.json`) !== undefined
       ) &&
       Date.now() < deadline
     ) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
-    assert.equal(
-      bucket.readText(reconciledMarker),
-      undefined,
-      "an in-flight sweep must persist each successful marker retirement",
-    );
-    assert.equal(
-      bucket.readText(overlapMarker),
-      undefined,
-      "one reconciliation must retire the same cell's obsolete generations",
-    );
+    // All three markers — including the same cell indexed by two dead
+    // generations, and a cell whose ownership read is delayed 15 s — must be
+    // GC'd well inside the window: deletion never waits on ownership state.
+    for (
+      const [marker, message] of [
+        [reconciledMarker, "the first generation's marker must be gone"],
+        [overlapMarker, "the overlapping generation's marker must be gone"],
+        [blockedMarker, "the delayed cell's marker must be gone"],
+      ] as const
+    ) {
+      assert.equal(bucket.readText(marker), undefined, message);
+    }
     assert.ok(
-      bucket.readText(blockedMarker) !== undefined,
-      "the blocked cell's marker must remain retryable",
+      bucket.readText(`nodes/${partialNode}.json`) === undefined &&
+        bucket.readText(`nodes/${overlapNode}.json`) === undefined,
+      "both dead-node records must be retired after their markers",
     );
-    assert.ok(
-      bucket.readText(`nodes/${partialNode}.json`) !== undefined &&
-        bucket.readText(`nodes/${overlapNode}.json`) !== undefined,
-      "node retirement must wait for the blocked distinct-cell tail",
-    );
+    for (const cell of [liveCell, blockedCell]) {
+      assert.equal(
+        bucket.requests.filter((request) =>
+          request.method === "GET" &&
+          request.pathname === `/managed-test/cells/${cell}/own.json`
+        ).length,
+        0,
+        `marker GC must not read ${cell} ownership`,
+      );
+    }
   } finally {
     await stop([child], [bucket.server], [runtimeDirectory]);
   }
@@ -8324,6 +8316,9 @@ async function incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals(): P
     JSON.stringify({ node: expiredNode, epoch: 1 }),
   );
   bucket.writeText(marker, "");
+  // The store rejects this generation's marker deletes: every GC pass is
+  // incomplete until the fault clears.
+  bucket.setDeleteFault(`node-cells/${expiredNode}/`);
 
   const runtimeDirectory = await Deno.makeTempDir({ prefix: "celld-waker-retry-" });
   const port = availableLoopbackPort();
@@ -8342,7 +8337,6 @@ async function incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals(): P
       CELLD_NODE: "waker-retry-current",
       CELLD_TTL_MS: "1000",
       CELLD_WAKER_TICK_MS: "100",
-      CELLD_TEST_CELL_STARTUP_FAILURE: "1",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
       AWS_REGION: "auto",
@@ -8375,11 +8369,11 @@ async function incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals(): P
     );
     assert.ok(
       bucket.readText(marker) !== undefined,
-      "failed reconciliation must retain its indexed marker",
+      "failed marker GC must retain its indexed marker",
     );
     assert.ok(
       bucket.readText(`nodes/${expiredNode}.json`) !== undefined,
-      "failed reconciliation must retain its dead-node record",
+      "failed marker GC must retain its dead-node record",
     );
 
     // A configured node ID may be reused by another process generation. Its
@@ -8419,6 +8413,32 @@ async function incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals(): P
     assert.ok(
       bucket.readText(replacementMarker) !== undefined,
       "the replacement generation's failed marker must remain retryable",
+    );
+
+    // Clearing the fault must let a later retry finish the GC and retire the
+    // node record: backoff delays completion, it never abandons the debris.
+    bucket.setDeleteFault(null);
+    const recoveryDeadline = Date.now() + 15_000;
+    while (
+      (
+        bucket.readText(marker) !== undefined ||
+        bucket.readText(replacementMarker) !== undefined ||
+        bucket.readText(`nodes/${expiredNode}.json`) !== undefined
+      ) &&
+      Date.now() < recoveryDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.equal(bucket.readText(marker), undefined, "the marker must be GC'd");
+    assert.equal(
+      bucket.readText(replacementMarker),
+      undefined,
+      "the replacement generation's marker must be GC'd",
+    );
+    assert.equal(
+      bucket.readText(`nodes/${expiredNode}.json`),
+      undefined,
+      "the recovered pass must retire the dead-node record",
     );
   } finally {
     await stop([child], [bucket.server], [runtimeDirectory]);
@@ -8461,7 +8481,7 @@ if (selectedSuite === "replication") {
   await sqliteExplorerReadsHibernatedReplica();
 } else if (selectedSuite === "waker-gc") {
   await completedDeathSweepRetiresOnlyExpiredNodeLeases();
-  await indexedDeathSweepDeduplicatesGenerationsInFlight();
+  await markerGcRetiresOverlappingGenerationsWithoutOwnershipReads();
   await incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals();
 } else if (selectedSuite === "byo") {
   await byoEnrollmentColdStartsWithoutControlPlane();
@@ -8520,7 +8540,7 @@ if (selectedSuite === "all") {
   await lazyShadowOnlyObservesRelease();
   await lazyIdleNodeStopsAuthoritativeLeaseWrites();
   await completedDeathSweepRetiresOnlyExpiredNodeLeases();
-  await indexedDeathSweepDeduplicatesGenerationsInFlight();
+  await markerGcRetiresOverlappingGenerationsWithoutOwnershipReads();
   await incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals();
   await wakeEntriesMirrorCommittedAlarms();
 }

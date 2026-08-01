@@ -740,8 +740,7 @@ mod executor {
                     runs.push(gen);
                     None
                 }
-                Effect::IndexCellMarker { .. }
-                | Effect::StartServing { .. }
+                Effect::StartServing { .. }
                 | Effect::StopServing | Effect::PutWakeEntry { .. } | Effect::DeleteWakeEntries => None,
             }
         }
@@ -1101,7 +1100,7 @@ mod mnexec {
                 }
                 None
             }
-            Effect::IndexCellMarker { .. } | Effect::StartServing { .. } | Effect::StopServing => None,
+            Effect::StartServing { .. } | Effect::StopServing => None,
         }
     }
 

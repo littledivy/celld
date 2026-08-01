@@ -104,7 +104,6 @@ impl Executor {
     fn perform(&mut self, effect: Effect, seed: u64) -> Result<Option<Event>, String> {
         let next = match effect {
             Effect::Get => Some(Event::GetMissing),
-            Effect::IndexCellMarker { .. } => None,
             Effect::CasCreate { epoch } => Some(Event::CasOk {
                 epoch,
                 etag: "etag-1".into(),

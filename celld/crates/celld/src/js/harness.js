@@ -799,11 +799,7 @@ class DurableObjectStorage {
   async setAlarm(t) {
     await Promise.resolve();
     if (!this._flushPendingPuts()) return;
-    // The op returns a promise only when the committed arm tightened the
-    // durable wake bound: the ack waits for the bucket entry to land.
-    const gate =
-      __alarm_set(this._scope, t instanceof Date ? t.getTime() : Number(t));
-    if (gate) await gate;
+    __alarm_set(this._scope, t instanceof Date ? t.getTime() : Number(t));
   }
   async getAlarm() {
     await Promise.resolve();
@@ -825,11 +821,7 @@ class DurableObjectStorage {
     return savepoint;
   }
   _transactionCommit(savepoint) {
-    // An outermost commit that published a tightened alarm returns the
-    // arm-gate promise; the async transaction wrapper awaits it. The
-    // transactionSync path never commits alarm state (the async setAlarm
-    // shim's microtask runs after its synchronous commit).
-    return __storage_transaction_control(
+    __storage_transaction_control(
       this._scope, "commit", this._transactionDepth > 0, savepoint,
     );
   }
@@ -884,10 +876,7 @@ class DurableObjectStorage {
     };
     try {
       const value = await f(this._transactionView(control));
-      if (!control.rolledBack) {
-        const gate = this._transactionCommit(savepoint);
-        if (gate) await gate;
-      }
+      if (!control.rolledBack) this._transactionCommit(savepoint);
       return value;
     } catch (error) {
       if (!control.rolledBack) {

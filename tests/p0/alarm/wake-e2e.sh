@@ -192,32 +192,32 @@ for _ in $(seq 1 40); do
 done
 no_wake_entries "wake entry orphaned after cross-restart revival"
 
-# The hole option 4 closes: an owner that dies between arming an alarm and
-# its next reconcile sweep leaves durable truth with NO wake entry. Every
-# entry-driven path (waker, boot scan) is blind to it. Only dead-node
-# reconciliation — triggered by the node lease lapsing — can find it, by
-# activating the dead node's cells and restoring their truth.
-echo "[5/5] kill between arm and sweep; dead-node reconciliation finds the alarm"
+# The hole arm-time durability closes: an owner used to be able to die
+# between arming an alarm and its next reconcile sweep, leaving durable
+# truth with NO wake entry — recoverable only by activating every dead
+# node's cell. The output gate now holds the arming request's response
+# until the entry PUT lands, so an arm the CLIENT observed acknowledged is
+# covered even by an immediate SIGKILL. Dead-node reconciliation is marker
+# GC and never needs to find the alarm.
+echo "[5/5] SIGKILL immediately after an acked arm; the entry must already be durable"
 FIRES_BEFORE=$(read_fires)
 # arm far enough out that the cell stays resident (no hibernation, so the
-# only entry would come from the sweep), then kill inside the sweep window
-curl -sf "http://127.0.0.1:$CELLD_PORT/arm/12000" >/dev/null || fail "arm for sweep race"
+# entry can only come from the arm-time gate), then kill instantly
+curl -sf "http://127.0.0.1:$CELLD_PORT/arm/12000" >/dev/null || fail "arm for kill race"
 ARM2_AT=$(date +%s)
 kill -9 "$CELLD_PID"
 wait "$CELLD_PID" 2>/dev/null || true
-# the entry may or may not have landed; if it did, this phase proves nothing,
-# so assert the state we meant to create
-if wake_entries | grep -q Agent; then
-  echo "note: entry landed before the kill; phase 5 degenerates to phase 3"
-fi
+# The tooth: deleting the arm-time gate (or reverting to flush-tick lag)
+# makes this entry absent and the alarm unrecoverable without a sweep.
+wake_entries | grep -q Agent \
+  || fail "acked arm left no durable wake entry at SIGKILL"
 while [ "$(date +%s)" -lt "$((ARM2_AT + 14))" ]; do sleep 0.5; done
 LOG_MARK=0
 start_celld
-# Specifically dead-node reconciliation. Accepting the boot scan here would
-# let the feature be deleted entirely and still pass, which is the mistake
-# phase 3 used to make.
-wait_log_after "dead-node reconciliation complete" 40 \
-  || fail "dead-node reconciliation did not find the alarm armed before the death"
+# The dead generation must still be garbage-collected and retired, with no
+# per-cell activation required to recover the alarm.
+wait_log_after "dead-node marker GC complete" 40 \
+  || fail "dead-node marker GC did not run after the owner death"
 expect_fires "$((FIRES_BEFORE + 1))" "alarm armed before owner death did not fire"
 
 echo "alarm wake e2e passed"

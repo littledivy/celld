@@ -686,30 +686,6 @@ impl Drop for ActivationPermit {
     }
 }
 
-async fn ensure_node_cell_marker(
-    c: &Client,
-    bucket: &str,
-    node: &str,
-    generation: &str,
-    cell: &str,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(!generation.is_empty(), "ownership index generation is empty");
-    let key = format!("node-cells/{node}/{generation}/{cell}");
-    match c
-        .put_object()
-        .bucket(bucket)
-        .key(key)
-        .if_none_match("*")
-        .body(ByteStream::from(Vec::new()))
-        .send()
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(SdkError::ServiceError(error)) if error.raw().status().as_u16() == 412 => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
 /// Acquire a cell — create if absent, take over a dead owner, defer to a live
 /// one — by driving the sans-IO acquisition machine (`celld_coord::lifecycle`)
 /// and performing the effects it asks for. One executor for what used to split
@@ -725,7 +701,6 @@ pub async fn acquire_via_core(
     bucket: &str,
     cell: &str,
     node: &str,
-    ownership_index_generation: &str,
     fresh: bool,
 ) -> anyhow::Result<Option<u64>> {
     use celld_coord::cell::Owner;
@@ -756,10 +731,6 @@ pub async fn acquire_via_core(
                         .await?
                         .is_some_and(|(rec, _)| rec.expires_ms > now_ms());
                     next = Some(Event::OwnerLive { live });
-                }
-                Effect::IndexCellMarker { .. } => {
-                    ensure_node_cell_marker(c, bucket, node, ownership_index_generation, cell)
-                        .await?;
                 }
                 Effect::CasCreate { epoch } => {
                     next = Some(put_own(c, bucket, &key, node, epoch, None).await?);
@@ -1264,12 +1235,16 @@ pub async fn cells_indexed_by_nodes(
             let Some(key) = object.key() else { continue };
             let Some(rest) = key.strip_prefix("node-cells/") else { continue };
             let mut parts = rest.splitn(3, '/');
-            let (Some(node), Some(generation), Some(cell)) =
+            let (Some(node), Some(_generation), Some(cell)) =
                 (parts.next(), parts.next(), parts.next())
             else {
                 continue;
             };
-            if cell.is_empty() || nodes.get(node).map(String::as_str) != Some(generation) {
+            // Any generation under a dead node's prefix is debris. Matching
+            // only the record's current generation stranded every superseded
+            // generation's markers: a same-ID restart rolled the record and
+            // the old markers became permanently unreachable garbage.
+            if cell.is_empty() || !nodes.contains_key(node) {
                 continue;
             }
             if let Some(entry) = owned.get_mut(node) {
@@ -1310,82 +1285,6 @@ pub async fn delete_node_cell_markers(
         result?;
     }
     Ok(())
-}
-
-/// Cells recorded as owned by any dead node in this sweep. Discovering a
-/// batch together is essential: process restarts can expose many expired
-/// sessions at once, and scanning the complete cell corpus once per session
-/// turns recovery into O(dead nodes x cells) bucket traffic.
-pub async fn cells_owned_by_nodes(
-    c: &Client,
-    bucket: &str,
-    nodes: &std::collections::HashSet<String>,
-) -> anyhow::Result<HashMap<String, Vec<String>>> {
-    let started = Instant::now();
-    let mut pages = 0_u64;
-    let mut ownership_records = 0_u64;
-    let mut matched_cells = 0_u64;
-    let mut owned: HashMap<String, Vec<String>> =
-        nodes.iter().cloned().map(|node| (node, Vec::new())).collect();
-    let mut token: Option<String> = None;
-    loop {
-        // Ask S3 for one common prefix per cell instead of walking every
-        // replica object below it. A large cell can have many LTX generations;
-        // discovery only needs the cell name so it can read own.json directly.
-        let mut req = c
-            .list_objects_v2()
-            .bucket(bucket)
-            .prefix("cells/")
-            .delimiter("/");
-        if let Some(t) = &token {
-            req = req.continuation_token(t);
-        }
-        let page = req.send().await?;
-        let keys: Vec<(String, String)> = page
-            .common_prefixes()
-            .iter()
-            .filter_map(|common| {
-                let cell = common
-                    .prefix()?
-                    .strip_prefix("cells/")?
-                    .strip_suffix('/')?;
-                Some((format!("cells/{cell}/own.json"), cell.to_string()))
-            })
-            .collect();
-        ownership_records += keys.len() as u64;
-        let mut reads = stream::iter(keys.into_iter().map(|(key, cell)| async move {
-            Ok::<_, anyhow::Error>((cell, read::<Own>(c, bucket, &key).await?))
-        }))
-        .buffer_unordered(DEATH_SWEEP_OWNERSHIP_CONCURRENCY);
-        while let Some(result) = reads.next().await {
-            let (cell, record) = result?;
-            if let Some((owner, _)) = record {
-                if let Some(cells) = owned.get_mut(&owner.node) {
-                    cells.push(cell);
-                    matched_cells += 1;
-                }
-            }
-        }
-        pages += 1;
-        let next = page.next_continuation_token().map(str::to_string);
-        if pages.is_multiple_of(10) || next.is_none() {
-            info!(
-                phase = "legacy_ownership_discovery",
-                pages,
-                ownership_records,
-                matched_cells,
-                dead_nodes = nodes.len(),
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                complete = next.is_none(),
-                "dead-node ownership discovery progress"
-            );
-        }
-        match next {
-            Some(t) => token = Some(t),
-            None => break,
-        }
-    }
-    Ok(owned)
 }
 
 #[cfg(test)]

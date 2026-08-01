@@ -103,7 +103,6 @@ pub enum Effect {
     GetOwnerLease { node: String },
     CasCreate { epoch: Epoch },
     CasWrite { etag: Etag, epoch: Epoch, takeover: bool },
-    IndexCellMarker { epoch: Epoch },
     RestoreTruth { epoch: Epoch },
     StartRuntime { epoch: Epoch },
     PublishResident { epoch: Epoch },
@@ -196,7 +195,6 @@ impl Cell {
             (Phase::Probing, Event::GetMissing) => {
                 self.inflight = true;
                 self.phase = Phase::Claiming { epoch: 1 };
-                out.push(Effect::IndexCellMarker { epoch: 1 });
                 out.push(Effect::CasCreate { epoch: 1 });
             }
             (Phase::Probing, Event::GetOwner { owner, etag }) => {
@@ -395,7 +393,6 @@ impl Cell {
     fn begin_claim(&mut self, epoch: Epoch, etag: Etag, takeover: bool, out: &mut Vec<Effect>) {
         self.phase = Phase::Claiming { epoch };
         self.inflight = true;
-        out.push(Effect::IndexCellMarker { epoch });
         out.push(Effect::CasWrite { etag, epoch, takeover });
     }
 
@@ -454,7 +451,7 @@ mod tests {
         assert_eq!(c.on_event(0, 0, Event::Activate), vec![Effect::Get]);
         assert_eq!(
             c.on_event(0, 0, Event::GetMissing),
-            vec![Effect::IndexCellMarker { epoch: 1 }, Effect::CasCreate { epoch: 1 }]
+            vec![Effect::CasCreate { epoch: 1 }]
         );
         assert_eq!(
             c.on_event(0, 0, Event::CasOk { epoch: 1, etag: "e1".into() }),
@@ -542,10 +539,7 @@ mod tests {
         let ops = c.on_event(0, 0, Event::GetOwner { owner: owner("a", 7), etag: "e".into() });
         assert_eq!(
             ops,
-            vec![
-                Effect::IndexCellMarker { epoch: 8 },
-                Effect::CasWrite { etag: "e".into(), epoch: 8, takeover: false },
-            ]
+            vec![Effect::CasWrite { etag: "e".into(), epoch: 8, takeover: false }]
         );
     }
 
@@ -558,10 +552,7 @@ mod tests {
         let ops = c.on_event(0, 0, Event::OwnerLive { live: false });
         assert_eq!(
             ops,
-            vec![
-                Effect::IndexCellMarker { epoch: 5 },
-                Effect::CasWrite { etag: "e".into(), epoch: 5, takeover: true },
-            ]
+            vec![Effect::CasWrite { etag: "e".into(), epoch: 5, takeover: true }]
         );
     }
 

@@ -7,10 +7,14 @@ that a hibernated alarm is discoverable and its replica is current, it keeps the
 cell resident.
 
 The alarm path is shipped and has been exercised across ten nodes with 1,000
-recurring alarm-bearing cells. The old O(all cells for every expired process)
-description is no longer current. Dead-node reconciliation now uses
-per-process-generation cell indexes, deduplicates repeated historical hints,
-retires successful markers incrementally, and backs off incomplete passes.
+recurring alarm-bearing cells. Since 2026-08-01, wake entries are durable at
+arm time: a committed alarm that tightens the durable bound PUTs its bucket
+entry before the application's `setAlarm()` (or transaction) ack resolves, and
+a consumed alarm's entry is deleted only after the consuming commit is
+replicated (proven by Litestream's control-socket sync-wait). Dead-node
+reconciliation is therefore garbage collection of index debris, not an
+activation sweep; see [`designs/arm-time-wake.md`](designs/arm-time-wake.md)
+for the evidence that retired the sweep.
 
 ## Contract
 
@@ -25,10 +29,14 @@ The supported Durable Objects semantics are:
 - pending alarms do not prevent hibernation; and
 - an alarm may fire late, but never before its scheduled time.
 
-celld's declared durability boundary still applies: an acknowledged SQLite
-write, including `setAlarm()`, inherits the fleet's Litestream replication
-window rather than Cloudflare's output-gate durability. That divergence belongs
-in the public limitations and spec sheet.
+celld's declared durability boundary still applies to ordinary writes: an
+acknowledged SQLite write inherits the fleet's Litestream replication window
+rather than Cloudflare's output-gate durability. An acked `setAlarm()` is
+stronger: its wake entry is durable before the ack, so a crash immediately
+after the ack can lose the alarm's payload writes to the replication window
+but not the wake itself — the entry produces a wake, and an unreplicated arm
+costs one spurious activation. That divergence belongs in the public
+limitations and spec sheet.
 
 ## The four wake paths
 
@@ -69,42 +77,36 @@ attempted a wake.
 
 ### 4. Dead-node reconciliation
 
-A process can die after committing an alarm but before publishing its wake
-hint. An entry-driven scan cannot discover that cell. Once the process's node
-session expires, the elected waker therefore reconciles the cells associated
-with that dead process generation: it activates each distinct cell far enough
-to restore alarm truth and rebuild the normal scheduling state.
-
-Modern generations publish `node-cells/` markers. One paginated pass groups all
-expired generations, then:
-
-1. deduplicates markers by cell, so a cell mentioned by many historical
-   process generations is restored at most once in the batch;
-2. performs bounded concurrent activations;
-3. retires every obsolete marker for a successfully reconciled cell as that
-   activation finishes;
-4. retains failed markers and the expired node record as durable retry signals;
-5. backs off incomplete generations exponentially, up to 64 waker ticks; and
-6. retries immediately when the same configured node ID appears with a new
-   process generation.
-
-The waker renews its own advisory lease while the pass runs and cancels work if
-it loses the conditional-write race. Old deployments without generation
-markers retain a slower legacy ownership scan for compatibility.
+Arm-time entries mean an expired process generation leaves no undiscoverable
+alarms: everything its cells armed and acked is covered by `wake/` entries the
+fleet waker already scans, and ownership takeover is lazy on the next request.
+What a dead generation does leave is debris — `node-cells/` markers written by
+pre-GC deployments and its node-session record. The elected waker deletes the
+markers in bounded concurrent batches (no activation, no restore), retries
+survivors with exponential backoff up to 64 ticks, and retires the node record
+once its prefix is clean. New processes write no markers, so this pass shrinks
+to record retirement as historical buckets drain.
 
 If celld wins a cell ownership CAS but fails before publishing the resident
-route, the live node lease would hide that cell from dead-node reconciliation.
-The runtime therefore also keeps explicit activation debt and retries it until
-the cell becomes routable. This is a separate local invariant.
+route, the live node lease would hide that cell from every discovery path. The
+runtime therefore keeps explicit activation debt and retries it until the cell
+becomes routable. This is a separate local invariant.
 
 ## Why the design has these pieces
 
 - Alarm truth cannot move to a fleet-global database without becoming a
   non-transactional dual write and a new shared failure domain.
-- A synchronous bucket PUT on every `setAlarm()` would charge the common arm
-  path to insure the rare node-death path. Reconciliation pays on death.
-- Wake hints exist mainly to make hibernation economical. Missing hints degrade
-  to residency or late delivery when reconciliation is functioning.
+- The arm-time PUT prices correctly because entries are minute-bucketed lower
+  bounds: same-minute re-arms are covered, postponements are lazy (a
+  stale-early entry is one spurious wake, never a lost one), and only
+  tightening pays. The periodic flusher already paid this entry churn for
+  resident armed cells; arm-time moves the write before the ack instead of
+  adding one. The alternative — activating every dead generation's cell to
+  rediscover alarms — measured 13 hours and fleet-wide contention against a
+  113k-cell bucket, per deploy, not per rare death.
+- Entry deletion waits for the consuming commit's replication because deleting
+  early and losing that commit to the replication window leaves replicated
+  truth armed with no entry — the one unrecoverable state.
 - The waker lease is never authority. Correctness must survive a delayed,
   duplicated, or restarted waker.
 - Early activation is legal; early handler execution is not. This permits
@@ -144,16 +146,16 @@ that successful prefixes survive a restart.
 Alarm behavior is covered at several layers:
 
 - private Workerd-derived storage and API conformance tests;
-- deterministic schedules and mutation teeth in `tests/dst/`;
-- `tests/p0/alarm/wake-e2e.sh`, which specifically requires dead-node
-  reconciliation rather than accepting a boot-scan-only implementation;
-- black-box tests for bounded wake concurrency, activation debt, generation
-  deduplication, incremental retirement, and retry backoff; and
+- deterministic schedules and mutation teeth in `tests/dst/`, including the
+  always-checked wake invariant that replicated armed truth is never
+  entryless (which caught two real lost-wake orderings on arrival);
+- black-box tests for bounded wake concurrency, activation debt, marker GC
+  without ownership reads or activation, delete-fault retry backoff with
+  eventual retirement, and the no-marker-PUT activation cost ratchet; and
 - exact-ledger multi-node release-lab workloads.
 
 The DST wishlist in [`designs/dst.md`](designs/dst.md) records the parts still
-owned by process/storage tests, especially paginated marker-store effects,
-waker re-election during a pass, and deployment-aware class migration.
+owned by process/storage tests, especially deployment-aware class migration.
 
 ## Remaining work
 
