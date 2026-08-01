@@ -846,6 +846,21 @@ latency, exact response failures, and a simultaneous Docker resource sample for 
 servers. A plateau is a celld result only when the driver sample retains CPU headroom; otherwise add
 driver VMs or shard the generator before raising server-side conclusions.
 
+If the central driver plateaus with CPU headroom, distribute one loopback generator onto each loaded
+node. This intentionally spends host CPU on generation, so it is a lower bound on server capacity,
+but it removes the single Tailscale/driver path and can prove whether aggregate Worker throughput
+scales with nodes:
+
+```sh
+WORKER_PROBE_PROFILES=noop,cpu \
+WORKER_PROBE_CONCURRENCIES=64 \
+  ./run-worker-probe-local-fleet.sh "worker-local-$stamp"
+```
+
+The distributed summary sums exact request counts/RPS and reports the range of per-node latency
+percentiles. Resource evidence contains simultaneous celld and generator samples on every host;
+interpret their combined CPU because the generator is deliberately colocated.
+
 Start with the listed staircase and preserve the first failed or plateaued point. Then vary one
 axis: concurrency, CPU iterations, node count, or deploy/node-loss under load. Use a fresh bucket
 for a clean Worker capacity claim; a bucket containing old actor ownership is still useful as a
