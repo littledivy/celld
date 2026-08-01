@@ -1,8 +1,20 @@
 import assert from "node:assert/strict";
-import { assertGapFree, mapLimit, measurePhase } from "./release-lab/example-probe.ts";
+import {
+  assertGapFree,
+  mapLimit,
+  measurePhase,
+  runtimeRequestUrl,
+} from "./release-lab/example-probe.ts";
 
 Deno.test("public example probe accepts a gap-free concurrent sequence", () => {
   assert.doesNotThrow(() => assertGapFree([14, 12, 13, 11], 11, 4, "counter"));
+});
+
+Deno.test("public example probe preserves the ingress path behind celld's internal origin", () => {
+  assert.equal(
+    runtimeRequestUrl(new URL("https://n1.example.test/a%20b?x=1")).toString(),
+    "http://cell/a%20b?x=1",
+  );
 });
 
 Deno.test("public example probe rejects missing and duplicate values", () => {

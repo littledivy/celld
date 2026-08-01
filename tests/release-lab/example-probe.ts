@@ -122,7 +122,7 @@ async function probeHello(context: ProbeContext) {
     const url = new URL(`/hello-${index}`, ingress);
     url.searchParams.set("probe", context.options.prefix);
     const response = await fetchText(context, url);
-    const expected = `Hello from cells! url=${url}`;
+    const expected = `Hello from cells! url=${runtimeRequestUrl(url)}`;
     if (response !== expected) throw new Error(`response mismatch: ${response.slice(0, 300)}`);
   });
   return { exact_responses: context.options.requests };
@@ -141,8 +141,8 @@ async function probeWebApi(context: ProbeContext) {
       b64: "aGVsbG8=",
       back: "hello",
       header: "1, 2",
-      protocol: url.protocol,
-      host: url.host,
+      protocol: "http:",
+      host: "cell",
     };
     if (JSON.stringify(payload) !== JSON.stringify(expected)) {
       throw new Error(`response mismatch: ${JSON.stringify(payload)}`);
@@ -449,6 +449,12 @@ export function assertGapFree(values: number[], first: number, count: number, la
       throw new Error(`${label}: expected ${first + index} at ${index}, received ${sorted[index]}`);
     }
   }
+}
+
+// celld deliberately presents ingress requests to Workers with a stable internal
+// origin. The externally addressed path and query string remain observable.
+export function runtimeRequestUrl(external: URL) {
+  return new URL(`${external.pathname}${external.search}`, "http://cell");
 }
 
 export async function mapLimit<T, R>(
