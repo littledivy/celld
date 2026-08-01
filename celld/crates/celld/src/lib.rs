@@ -4622,32 +4622,34 @@ async fn async_main() -> anyhow::Result<()> {
                     max_concurrent_hibernations,
                 )
             });
-            let mut pressure_candidates = std::collections::HashSet::new();
-            let mut replica_candidates = Vec::new();
-            for (scope, idle) in &scopes {
-                let pressure_evict =
-                    pressure_budget.as_ref().is_some_and(|b| b.may_nominate());
-                if *idle < idle_evict_s && !pressure_evict {
-                    continue;
-                }
-                if js::has_regular_websocket(scope) { continue; }
-                let pressure_handoff =
-                    pressure_evict && scx.pressure_ownership == PressureOwnership::Release;
-                if (scx.lazy_leases || pressure_handoff)
-                    && scx.websocket_counts.lock().unwrap().get(scope)
-                        .is_some_and(|count| *count > 0)
-                {
-                    continue;
-                }
-                let epoch = scx.epochs.lock().unwrap().get(scope).copied().unwrap_or(1);
-                replica_candidates.push((scope.clone(), epoch));
-                if pressure_evict {
-                    pressure_candidates.insert(scope.clone());
-                    if let Some(b) = pressure_budget.as_mut() {
-                        b.nominate();
-                    }
-                }
-            }
+            // Phase 1 is sans-IO (`celld_coord::evict::plan_candidates`); the
+            // executor gathers the snapshot under its locks, and this selects
+            // candidates and nominates against the budget.
+            let cells: Vec<celld_coord::evict::CellState> = scopes
+                .iter()
+                .map(|(scope, idle)| celld_coord::evict::CellState {
+                    scope: scope.clone(),
+                    idle_s: *idle,
+                    has_regular_websocket: js::has_regular_websocket(scope),
+                    websocket_count: scx
+                        .websocket_counts
+                        .lock()
+                        .unwrap()
+                        .get(scope)
+                        .copied()
+                        .unwrap_or(0),
+                    epoch: scx.epochs.lock().unwrap().get(scope).copied().unwrap_or(1),
+                })
+                .collect();
+            let plan = celld_coord::evict::plan_candidates(
+                &cells,
+                idle_evict_s,
+                scx.lazy_leases,
+                scx.pressure_ownership == PressureOwnership::Release,
+                &mut pressure_budget,
+            );
+            let pressure_candidates = plan.pressure_candidates;
+            let replica_candidates = plan.replica_candidates;
             // Replica verification is remote I/O. Running it inline made the
             // semaphore below ineffective and serialized an entire pressure
             // sweep to one R2 LIST at a time.

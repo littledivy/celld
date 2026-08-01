@@ -131,6 +131,67 @@ impl PressureBudget {
     }
 }
 
+/// One cell as the sweep's candidate selection reads it — a snapshot the
+/// executor gathers (under its locks) so the selection itself is pure. No I/O,
+/// no locks here.
+pub struct CellState {
+    pub scope: String,
+    pub idle_s: u64,
+    /// A regular (non-hibernatable) WebSocket pins the actor.
+    pub has_regular_websocket: bool,
+    /// Live hibernatable-socket count — a handoff cannot move a live transport.
+    pub websocket_count: usize,
+    pub epoch: u64,
+}
+
+/// The sweep's Phase-1 output: cells to replica-verify, and the subset selected
+/// for pressure eviction.
+#[derive(Default)]
+pub struct CandidatePlan {
+    /// `(scope, epoch)` to check for a durable replica (the executor's I/O step).
+    pub replica_candidates: Vec<(String, u64)>,
+    /// Scopes nominated for pressure eviction (spent the reserve budget).
+    pub pressure_candidates: std::collections::HashSet<String>,
+}
+
+/// Phase 1 of the maintenance sweep, reified: pick eviction candidates from
+/// `cells` (given in eviction-priority — idle descending — order), nominating
+/// pressure candidates against `budget`. Pure; the executor performs the
+/// replica I/O and the eviction against this plan.
+pub fn plan_candidates(
+    cells: &[CellState],
+    idle_evict_s: u64,
+    lazy_leases: bool,
+    pressure_release: bool,
+    budget: &mut Option<PressureBudget>,
+) -> CandidatePlan {
+    let mut plan = CandidatePlan::default();
+    for c in cells {
+        let pressure_evict = budget.as_ref().is_some_and(|b| b.may_nominate());
+        // Idle-young cells are only touched under pressure.
+        if c.idle_s < idle_evict_s && !pressure_evict {
+            continue;
+        }
+        if c.has_regular_websocket {
+            continue;
+        }
+        // A live host transport cannot move with ownership: skip when a lazy
+        // lease or a release-policy pressure handoff would migrate it.
+        let pressure_handoff = pressure_evict && pressure_release;
+        if (lazy_leases || pressure_handoff) && c.websocket_count > 0 {
+            continue;
+        }
+        plan.replica_candidates.push((c.scope.clone(), c.epoch));
+        if pressure_evict {
+            plan.pressure_candidates.insert(c.scope.clone());
+            if let Some(b) = budget.as_mut() {
+                b.nominate();
+            }
+        }
+    }
+    plan
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,59 +300,88 @@ mod tests {
         assert_eq!(committed, 3, "the cut still reaches the target");
     }
 
-    // The convergence property, over the real `PressureConfig` + `PressureBudget`
-    // decisions: a fleet under pressure with a pinned (unevictable) oldest cell
-    // sheds to EXACTLY the low watermark and never dips below it. The pre-fix
-    // accounting settled one below the floor (the "honor low watermark" bug).
+    #[test]
+    fn plan_candidates_respects_idle_pressure_and_websocket_gates() {
+        let cell = |scope: &str, idle_s, ws| CellState {
+            scope: scope.into(),
+            idle_s,
+            has_regular_websocket: ws,
+            websocket_count: 0,
+            epoch: 1,
+        };
+        let cells = [cell("old", 100, false), cell("young", 1, false), cell("ws", 100, true)];
+        // No pressure: only the idle-past-threshold, non-websocket cell.
+        let mut off = None;
+        let plan = plan_candidates(&cells, 60, false, false, &mut off);
+        assert!(plan.pressure_candidates.is_empty());
+        let scopes: Vec<&str> = plan.replica_candidates.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(scopes, ["old"]);
+        // Under pressure the idle-young cell joins, up to the reserve; a regular
+        // websocket still pins.
+        let mut budget = Some(PressureBudget::new(3, 1, 0)); // cut 2, no reserve
+        let plan = plan_candidates(&cells, 60, false, false, &mut budget);
+        assert_eq!(plan.pressure_candidates.len(), 2);
+        assert!(!plan.pressure_candidates.contains("ws"));
+    }
+
+    // The convergence property, over the REAL Phase-1 `plan_candidates` +
+    // `PressureBudget`: a fleet under pressure with a pinned (unevictable) oldest
+    // cell sheds to EXACTLY the low watermark and never dips below it. The
+    // pre-fix accounting settled one below the floor ("honor low watermark").
     #[test]
     fn the_controller_converges_to_the_low_watermark_never_below() {
         use crate::pressure::Load;
         use crate::pressure::PressureConfig;
+        use std::collections::HashSet;
         let cfg = PressureConfig {
             resident_high: Some(30),
             resident_low: 27,
             rss_high_bytes: None,
             cpu_high_x100: None,
         };
-        // 30 cells; idle age descending, the oldest one alarm-pinned.
-        let mut cells: Vec<(u64, bool)> =
-            (0..30u64).map(|i| (30 - i, i == 0)).collect();
+        // (scope, idle, pinned) — the oldest cell is alarm-pinned.
+        let mut alive: Vec<(String, u64, bool)> =
+            (0..30u64).map(|i| (i.to_string(), 30 - i, i == 0)).collect();
         let mut shedding = false;
         for _ in 0..10 {
-            let resident = cells.len();
+            let resident = alive.len();
             let load = Load { resident_cells: resident, rss_bytes: 0, cpu_percent_x100: 0 };
             let Some(reason) = cfg.shedding_trigger(load, shedding) else {
                 break; // relieved — stable
             };
             shedding = true;
             let target = cfg.release_target(resident, reason);
-            let mut budget = PressureBudget::new(resident, target, 1);
-            cells.sort_by_key(|c| std::cmp::Reverse(c.0)); // oldest first
-            // Phase 1: nominate candidates up to the reserve.
-            let mut nominated = Vec::new();
-            for i in 0..cells.len() {
-                if !budget.may_nominate() {
-                    break;
-                }
-                budget.nominate();
-                nominated.push(i);
-            }
-            // Phase 2: evict nominated, non-pinned cells while the real cut lasts.
-            let evicted: Vec<usize> = nominated
-                .into_iter()
-                .filter(|&i| {
-                    let evict = !cells[i].1 && budget.may_evict();
-                    if evict {
-                        budget.commit();
-                    }
-                    evict
+            let mut budget = Some(PressureBudget::new(resident, target, 1));
+            alive.sort_by_key(|c| std::cmp::Reverse(c.1)); // oldest first
+            let cells: Vec<CellState> = alive
+                .iter()
+                .map(|(scope, idle, _)| CellState {
+                    scope: scope.clone(),
+                    idle_s: *idle,
+                    has_regular_websocket: false,
+                    websocket_count: 0,
+                    epoch: 1,
                 })
                 .collect();
-            for i in evicted.into_iter().rev() {
-                cells.remove(i); // descending indices: removal is stable
+            // Real Phase 1.
+            let plan = plan_candidates(&cells, 0, false, false, &mut budget);
+            let mut budget = budget.unwrap();
+            let pinned: HashSet<&str> =
+                alive.iter().filter(|c| c.2).map(|c| c.0.as_str()).collect();
+            // Executor: evict nominated, non-pinned cells while the real cut lasts.
+            let mut evicted: HashSet<String> = HashSet::new();
+            for (scope, _) in &plan.replica_candidates {
+                if plan.pressure_candidates.contains(scope)
+                    && !pinned.contains(scope.as_str())
+                    && budget.may_evict()
+                {
+                    budget.commit();
+                    evicted.insert(scope.clone());
+                }
             }
-            assert!(cells.len() >= cfg.resident_low, "overshot the floor");
+            alive.retain(|c| !evicted.contains(&c.0));
+            assert!(alive.len() >= cfg.resident_low, "overshot the floor");
         }
-        assert_eq!(cells.len(), 27, "converged to exactly the low watermark");
+        assert_eq!(alive.len(), 27, "converged to exactly the low watermark");
     }
 }
