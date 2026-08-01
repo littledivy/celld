@@ -222,8 +222,14 @@ async function websocketBenchmark(options: Options) {
 
   const deadline = performance.now() + options.durationMs;
   let sequence = 0;
-  await Promise.all(sockets.map(async (socket, socketIndex) => {
-    while (performance.now() < deadline && socket.readyState === WebSocket.OPEN) {
+  const failedSockets = new Set<WebSocket>();
+  const echoSockets = sockets.map((socket, socketIndex) => ({ socket, socketIndex }));
+  await runBoundedRoundRobin(
+    echoSockets,
+    options.concurrency,
+    () => performance.now() < deadline,
+    async ({ socket, socketIndex }) => {
+      if (socket.readyState !== WebSocket.OPEN || failedSockets.has(socket)) return;
       const payload = `${socketIndex}:${sequence++}:${crypto.randomUUID()}`;
       const started = performance.now();
       try {
@@ -232,10 +238,10 @@ async function websocketBenchmark(options: Options) {
       } catch (error) {
         const key = failureKey(error);
         errors[key] = (errors[key] ?? 0) + 1;
-        break;
+        failedSockets.add(socket);
       }
-    }
-  }));
+    },
+  );
   for (const socket of sockets) socket.close(1000, "benchmark complete");
 
   const failures = Object.values(errors).reduce((sum, count) => sum + count, 0);
@@ -247,6 +253,7 @@ async function websocketBenchmark(options: Options) {
     sockets_opened: sockets.length,
     actors: options.actors,
     duration_ms: options.durationMs,
+    echo_concurrency: Math.min(options.concurrency, sockets.length),
     echoes: rttMs.length,
     failures,
     errors,
@@ -254,6 +261,24 @@ async function websocketBenchmark(options: Options) {
     connection_ready_ms: distribution(readyMs),
     round_trip_ms: distribution(rttMs),
   };
+}
+
+export async function runBoundedRoundRobin<T>(
+  values: T[],
+  concurrency: number,
+  shouldContinue: () => boolean,
+  visit: (value: T, sequence: number) => Promise<void>,
+) {
+  if (values.length === 0) return;
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, values.length) }, async () => {
+      while (shouldContinue()) {
+        const sequence = next++;
+        await visit(values[sequence % values.length], sequence);
+      }
+    }),
+  );
 }
 
 async function openWebSocket(url: URL, timeoutMs: number) {
