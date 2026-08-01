@@ -111,25 +111,38 @@ snapshot_resources() {
   local name=$1
   local container=$2
   local output="$local_output/resources-$name.jsonl"
-  local index node public_ip stats
+  local index node public_ip pid failed=0
+  local -a pids=()
   : >"$output"
-  stats=$(ssh "${ssh_opts[@]}" "$target" \
-    "docker stats --no-stream --format \
-      '{\"cpu\":\"{{.CPUPerc}}\",\"memory\":\"{{.MemUsage}}\",\"network\":\"{{.NetIO}}\",\"pids\":{{.PIDs}}}' \
-      '$container'")
-  jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg node "$driver_name" \
-    --argjson stats "$stats" '{at:$at,node:$node,role:"driver"} + $stats' >>"$output"
+  (
+    stats=$(ssh "${ssh_opts[@]}" "$target" \
+      "docker stats --no-stream --format \
+        '{\"cpu\":\"{{.CPUPerc}}\",\"memory\":\"{{.MemUsage}}\",\"network\":\"{{.NetIO}}\",\"pids\":{{.PIDs}}}' \
+        '$container'")
+    jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg node "$driver_name" \
+      --argjson stats "$stats" '{at:$at,node:$node,role:"driver"} + $stats' >>"$output"
+  ) &
+  pids+=("$!")
   for index in $(seq 1 "$LAB_LOADED_NODE_COUNT"); do
     node="${LAB_PREFIX}-n$index"
     public_ip=$(jq -er --arg node "$node" \
       '.[] | select(.vm_name == $node) | .ipv4' "$STATE/fleet-vms.json")
-    stats=$(ssh "${ssh_opts[@]}" "root@$public_ip" \
-      "docker stats --no-stream --format \
-        '{\"cpu\":\"{{.CPUPerc}}\",\"memory\":\"{{.MemUsage}}\",\"network\":\"{{.NetIO}}\",\"pids\":{{.PIDs}}}' \
-        celld")
-    jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg node "$node" \
-      --argjson stats "$stats" '{at:$at,node:$node,role:"server"} + $stats' >>"$output"
+    (
+      stats=$(ssh "${ssh_opts[@]}" "root@$public_ip" \
+        "docker stats --no-stream --format \
+          '{\"cpu\":\"{{.CPUPerc}}\",\"memory\":\"{{.MemUsage}}\",\"network\":\"{{.NetIO}}\",\"pids\":{{.PIDs}}}' \
+          celld")
+      jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg node "$node" \
+        --argjson stats "$stats" '{at:$at,node:$node,role:"server"} + $stats' >>"$output"
+    ) &
+    pids+=("$!")
   done
+  for pid in "${pids[@]}"; do
+    if ! wait "$pid"; then
+      failed=1
+    fi
+  done
+  return "$failed"
 }
 
 overall_status=0
