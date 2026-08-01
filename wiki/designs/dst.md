@@ -117,6 +117,28 @@ not a reason to delay the fix.
   deadlines. Teeth should omit token propagation, admit one token per hop, leak
   a hold on cancellation, or let all roots enter without reserving downstream
   progress, and must violate the liveness/bounded-resource invariant.
+- **Shared maintenance/restore contention and post-load recovery.** The same
+  2,000-ring corpus showed that residency is not only a slot-count problem.
+  Under the first fair c256 run with 16 hibernation workers, positive restore
+  latency was p50 2.5 ms / p95 31 ms and the fleet completed 2,276 traversals.
+  After a restart and another pressure wave, 32 workers produced p50 9.07 s /
+  p95 10.73 s restores and only 339 successes; reverting to 16 workers did not
+  restore the old regime (p50 8.55 s / p95 10.60 s, 134 successes). This does
+  not isolate R2 from Litestream, SQLite, or local executor contention, but it
+  proves that maintenance parallelism is not a monotonic throughput knob and
+  that the shared durability path can remain degraded after offered load ends.
+  DST currently treats storage effects as prompt independent completions and
+  cannot express this feedback loop. Add a bounded shared effect executor with
+  queued restore and hibernate work, concurrency-dependent completion latency,
+  cancellation/deadline release, retry/backoff, and explicit post-load drain.
+  Assert that background shedding cannot starve foreground restore, in-flight
+  maintenance remains bounded, and the system returns to a quiescent latency
+  regime after demand stops. Teeth should launch hibernations without a bound,
+  give writes unconditional priority over restores, leak canceled effects, or
+  make completion latency worsen with queue depth without admission feedback;
+  each must violate bounded-progress or recovery invariants. Real storage-DST
+  is still required to determine which executor/storage component supplies the
+  production latency curve.
 - **Indexed dead-node recovery as an effect loop.** Extend the store port with
   paginated/delimited LIST and conditional delete, then drive marker-before-CAS,
   one batched marker scan for many dead sessions, partial read failure, marker

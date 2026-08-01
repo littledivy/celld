@@ -8653,3 +8653,48 @@
   repeat. A delayed-ring regression proves all groups receive one visit before
   any fast group repeats. This is another workload-oracle correction, not a
   celld/DST change; rerun c256 before claiming 20,000-cell cycling.
+
+- 2026-08-01 (Fair scheduling confirmed a turnover and durability-path cliff,
+  not merely driver starvation) The fair c256 rerun visited 1,223 distinct
+  rings in 120 seconds, completing 1,213 with ten client deadlines and no
+  application-visible capacity error. Extending the identical workload to 300
+  seconds finally visited all 2,000 rings, but only 1,818 rings succeeded:
+  2,276/2,481 traversals completed, 167 reached the client deadline, and 38
+  reached the capacity-wait deadline. Successful traversal latency was p50
+  29.85 s, p95 51.63 s, p99 58.43 s. Raw results are
+  `.state/results/ring-n2000-c256-fair-cycle-20260801T100000Z` and
+  `.state/results/ring-n2000-c256-fair-cycle-300s-20260801T100200Z`; bound
+  evidence is
+  `.state/results/20260801T100657Z-20260801T100200Z-ring-n2000-c256-fair-cycle-300s-red`.
+
+  The 300-second run recorded 2,485 pressure hibernations during its exact
+  offered-plus-drain window, about 7.5 fleet-wide per second. Conditional on a
+  restore actually running, restore latency was p50 2.5 ms, p95 31 ms, p99
+  8.15 s. That maintenance rate closely matched completed ring throughput and
+  made the hibernation/storage path an independent suspected limiter in
+  addition to the nested-call residency wait graph.
+
+  A controlled knob experiment doubled `CELLD_HIBERNATIONS` from 16 to 32 and
+  repeated the same corpus after a rolling restart. It became more red: only
+  339/1,515 attempted traversals succeeded, 1,176 reached the client deadline,
+  and 485 rings were never visited. Positive restore latency shifted to p50
+  9.07 s, p95 10.73 s, p99 11.09 s; only 889 pressure hibernations completed.
+  Raw and bound evidence is
+  `.state/results/ring-n2000-c256-fair-cycle-h32-300s-20260801T102610Z` and
+  `.state/results/20260801T103300Z-20260801T102610Z-ring-n2000-c256-fair-cycle-h32-300s-red`.
+
+  Reverting to 16 and repeating after the same rolling-restart treatment did
+  not recover the original regime, so the collapse cannot honestly be assigned
+  to the concurrency knob alone. The control completed only 134/1,398 attempts;
+  positive restore latency remained p50 8.55 s, p95 10.60 s, p99 11.30 s even
+  though 1,886 pressure hibernations completed. Raw and bound evidence is
+  `.state/results/ring-n2000-c256-fair-cycle-h16-control-300s-20260801T103800Z`
+  and
+  `.state/results/20260801T104609Z-20260801T103800Z-ring-n2000-c256-fair-cycle-h16-control-300s-red`.
+  The fleet is back on the safer h16 setting. The present conclusion is that
+  maintenance parallelism is not a monotonic tuning lever and the shared
+  restore/durability path can enter a persistent degraded regime; the evidence
+  does not yet separate R2, Litestream, SQLite, and local executor contention.
+  `wiki/designs/dst.md` now records the missing shared-effect/backpressure and
+  post-load-recovery model rather than pretending prompt independent storage
+  completions are sufficient.
