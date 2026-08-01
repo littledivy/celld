@@ -178,7 +178,22 @@ not a reason to delay the fix.
   must not consume activation admission or spin, while a later compatible
   deployment must make them recoverable without losing state. Current process
   coverage proves failed startup is not published, not this recovery-selection
-  policy.
+  policy. The deduplicated recovery rollout exposed the reverse transition at
+  larger scale: the active deployment exported `BenchActor`, while historical
+  `Counter` and `ChatRoom` replicas restored and then failed actor-name
+  validation because their namespace keys were absent. In the first 16 minutes,
+  indexed markers fell from 217,286 to 215,468, but distinct cells moved only
+  from 113,616 to 113,601; duplicate hints were retiring while incompatible
+  cells remained deliberately unresolved. Extend the model with Wrangler class
+  migrations (rename/delete), classification of transient metadata absence
+  versus a terminally removed class, bounded retry/backoff or quarantine, and a
+  deployment-change wakeup. An unsupported historical class must not consume
+  unbounded ownership epochs, storage restores, or activation slots; neither may
+  it be silently retired while an alarm-bearing lineage could become valid
+  again. Teeth should retry a terminal class on every waker tick, permanently
+  park a transiently missing class across a compatible redeploy, delete a
+  lineage before its migration decision, or map a renamed class to the wrong
+  namespace identity.
 - **Registry/latch transition mechanism.** `activation_transaction` now models
   restore → runtime-ready → registry-publication and forbids dead residents,
   but it does not run the production activation latch, `begin_close`, registry

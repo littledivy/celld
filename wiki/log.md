@@ -8806,3 +8806,16 @@
   Write parent scoped only to `celld-ring-lab-20260801`. No node was
   reconfigured or restarted. The workload lease was renewed through 18:51Z and
   the dedicated reaper through 19:52Z.
+
+  Sixteen minutes into the live deduplicated sweep, an exact paginated inventory
+  counted 215,468 indexed markers for 113,601 distinct cells (1.8967x), 33,640
+  repeated cells, and a 22-generation maximum. This is a net reduction of 1,818
+  markers from the 217,286-marker batch snapshot while distinct cells fell by
+  only 15: successful takeovers create a current-generation hint, so early net
+  movement is primarily obsolete-generation compaction rather than cell loss.
+  Logs also make the remaining policy gap concrete: historical `Counter` and
+  `ChatRoom` replicas restore, then fail actor-name validation under the current
+  `BenchActor` deployment. Their markers correctly remain because celld does
+  not yet implement class rename/delete migration semantics. The existing
+  deployment-aware recovery item in `wiki/designs/dst.md` now records this exact
+  schedule and adds bounded retry/quarantine and migration teeth.
