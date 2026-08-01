@@ -162,16 +162,73 @@ time-to-first-availability. `celld diagnose` also needs to prioritize live
 leases or avoid sequential per-expired-record cost: readiness should scale with
 the current fleet, not every process generation ever written.
 
-## Next workload axes
+## Next experiments (2026-08-01 first-principles review)
 
-- resident-cap turnover with 100,000 durable cells and a 10,000-cell cap,
-  measuring LRU quality, hot-set hit rate, and activation debt;
-- many concurrent actor rings and waterfall A→B call chains;
-- cellA→cellA and cellA→cellB fetch semantics, including reentrant cycles;
-- WebSocket ping-pong and maximum mostly-idle connection density;
-- alarm storms combined with node loss and rolling deploy;
-- static-asset throughput and cache behavior during deploy; and
-- class migration/quarantine on a deliberately dirty bucket.
+The lab so far has proven load (density, sockets, RPS, alarms) and crash-fault
+recovery (process kill, VM loss). It has not yet tested the safety invariant
+under partition, the storage spine failing, realistic state sizes, durability
+under an acked-write definition, or time. Ordered by leverage:
+
+1. **Split-brain fencing under real partition.** One-writer-per-epoch has only
+   been validated in DST and by killing owners; a dead node cannot misbehave.
+   Partition a live owner (open WebSockets, writes in flight, optional clock
+   skew) with iptables/`tc` so it keeps running while its lease expires and a
+   peer takes over. Oracle: no divergent ledger, the fenced process commits no
+   replicated write, exact fencing latency. A red result here invalidates the
+   product thesis, which is why it must be run for real.
+2. **R2 outage and brownout injection.** The bucket is membership, ownership,
+   deployment, and durability, and it has never failed in any experiment.
+   Black-hole R2 egress mid-load: do resident cells keep serving, what do
+   lease renewal and fencing do, is restoration a thundering herd? Then
+   brownout with injected 200 ms–5 s latency to map which paths are
+   synchronously coupled to storage tails.
+3. **Acked-write RPO measurement, then the sync-wait gate.** A driver records
+   every HTTP-acked write; `kill -9` the owner at varying write rates; count
+   acked-but-lost writes. Repeat with the commit path gated on Litestream's
+   `POST /sync {wait:true}` (see `litestream-sync-gate.md`) and measure the
+   latency price of RPO=0. Turns the durability contract from a caveat into a
+   measured, tunable axis.
+4. **Root-cause the persistent degraded restore regime.** The h32→h16 revert
+   not recovering (restore p50 2.5 ms → ~9 s, sticky) is the most alarming
+   unexplained result in the log. Reproduce, then bisect per-restore timing
+   into R2 GET, Litestream restore, executor queue wait, and SQLite open;
+   test whether node restart, Litestream restart alone, or replica reuse
+   clears it. Name the mechanism before any more tuning.
+5. **Chain-depth admission staircase on the clean ring bucket.** Mint the
+   scoped parent for `celld-ring-lab-20260801`, hold overcommit fixed at 2x,
+   sweep hop depth 1/2/3/5/10. The wait-graph model predicts collapse
+   threshold scales inversely with depth; confirm or kill it quantitatively,
+   then probe the candidate fix (caller releases residency while awaiting
+   downstream) on the same corpus.
+6. **Per-cell state-size staircase.** Every run to date uses toy databases.
+   Seed cohorts at 1/10/100/1000 MB of SQLite and measure restore time,
+   replication lag, hibernation cost, memory, and R2 cost as functions of
+   size. This likely moves the residency and cold-wake numbers by an order of
+   magnitude, direction unknown.
+7. **Write-throughput hill and the Litestream memory anomaly.** No experiment
+   has pushed durable write rate. Find max sustained writes/s for one hot
+   cell and fleet-wide; watch WAL growth, sync cadence, and Litestream RSS —
+   observed at 2.9–3.2 GB on idle nodes despite the 512 MiB `GOMEMLIMIT`.
+8. **72-hour soak with churn.** Longest run so far is minutes-to-hours; the
+   product claim is always-on. Three days of mixed load with periodic rolling
+   deploys, node restarts, and alarm cadence, sampling memory, bucket object
+   count, LTX/marker accumulation, and $/cell-day. Answers whether marker
+   hygiene converges or merely decelerates growth.
+9. **Noisy-neighbor isolation.** All workloads are homogeneous and polite.
+   One hostile cell per node (CPU spin, heap growth, alarm spam, 100 MB
+   responses); measure p99 damage to colocated cells, Worker-pool starvation,
+   and whether pressure eviction targets the offender or its victims.
+10. **Cold-activation decomposition and warming.** The 19-second p99
+    hibernated-wake tax is the worst user-visible green-envelope number.
+    Instrument activation stages (ownership CAS, R2 fetch, restore, V8 init),
+    then test replica reuse and due-alarm prefetch against the same
+    1,000-room wake corpus. Target cold wake p99 under 2 s or a measured
+    explanation.
+
+Still queued from earlier reviews: alarm storms combined with node loss and
+rolling deploy; class migration/quarantine on a deliberately dirty bucket;
+multi-region WAN topology (deferred until 1–2 pin down storage coupling); and
+a real load-balancer retry contract scoped by the cutover run.
 
 The roadmap is a queue, not a requirement to combine every stressor into one
 uninterpretable run.

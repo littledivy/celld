@@ -8950,3 +8950,31 @@ availability after a fault or restoration of a local SQLite replica.
   in litestream-sync-gate; contract page cross-linked. Lab verification
   (dynamic-membership races, latency distribution, whether explicit sync
   dodges the macOS live-sync defect) is open.
+
+- 2026-08-01 (Reconciliation is a deploy tax; arm-time wake design accepted)
+  Resuming the soak: a 16:50Z paginated inventory of the actor bucket counted
+  193,044 `node-cells/` markers for 113,564 distinct cells across 207 node
+  sessions — 18,128 markers retired in the 3.1 hours since the 13:43Z batch
+  start, about 5,800/hour, projecting ~13 more hours for the remaining
+  obsolete hints. Waker journal sampling at 16:40Z showed why: each sweep
+  activation pays 0.3–0.9 s of sequential R2 reads (ownership ~230 ms, node
+  lease ~100 ms, capacity lookup up to 389 ms), forwards as `capacity_peer`
+  against the residency cap, and historical `Counter`/`ChatRoom` cells still
+  pay full ownership-acquire, replica discovery, and restore before failing
+  `actor_name_restore`. Marker list is preserved in the session scratchpad;
+  the running fleet was left undisturbed.
+
+  First-principles conclusion recorded in `designs/arm-time-wake.md`: the
+  activation sweep insures only the 5-second arm-to-flush window, a window
+  partially unclosable anyway because Litestream replication lag loses the
+  alarm row itself; meanwhile every rolling deploy mints ten dead
+  generations, each indexing its whole corpus. The accepted design makes the
+  minute-bucketed wake entry durable at arm time (synchronous PUT only when
+  the due bound tightens; postponements stay lazy), gates entry deletion on
+  the Litestream replicated position (the sync-gate research finding), and
+  reduces dead-node reconciliation to bounded marker/record GC with no
+  activation. The `node-cells/` index loses its only reader and is deleted,
+  removing one R2 PUT from every cold activation and retiring the
+  streaming-retirement/dedupe/backoff machinery the index required.
+  Implementation, DST invariants, and lab teeth (kill-after-acked-arm, GC
+  rate versus the 13-hour sweep) are tracked as the next lab iteration.
