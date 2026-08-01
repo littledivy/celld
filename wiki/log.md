@@ -8928,3 +8928,25 @@ availability after a fault or restoration of a local SQLite replica.
   Deno tests, 49 integration/browser/lab tests, the installer matrix, all 33
   DST tests, and strict DST Clippy are green. The gated-candidate test also
   proves the release archive can package `tests/lab/` from the committed tree.
+
+- 2026-08-01 (Litestream sync ack research) Explored upgrading the durability
+  contract to output-gate semantics without the deferred in-process WAL
+  capture. Finding: the pinned v0.5.15 daemon's control socket already
+  provides the ack — `POST /sync {wait: true}` blocks through capture and
+  upload and returns `{txid, replicated_txid}`, and since TXID order is
+  commit order, a sync-wait issued after a commit proves that commit durable
+  with no in-process hooks or TXID bookkeeping. Issue-tracker survey shows
+  the semantics are maintainer-endorsed (Ben Johnson sketched exactly this
+  watermark scheme in #868; shipped as `sync --wait` + `replicated_txid`,
+  PR #1141). Missing upstream, all UDS-local and zero-S3-cost: a blocking
+  wait on the cached replicated position that does not force a sync, a cheap
+  cached-position read, and a position event stream. All three were filed
+  the same day as litestream #1420 (/wait + cached position) and #1421
+  (`GET /events` position stream), both opened by ry. Storage-DST resolves as model conformance —
+  a Go harness importing Litestream as a library (#942) with a
+  fault-injecting `ReplicaClient` over the `file://` backend falsifies the
+  sim's durability oracle against real capture/restore code; the in-process
+  capture punt in designs/dst stands only as the escalation path. Recorded
+  in litestream-sync-gate; contract page cross-linked. Lab verification
+  (dynamic-membership races, latency distribution, whether explicit sync
+  dodges the macOS live-sync defect) is open.

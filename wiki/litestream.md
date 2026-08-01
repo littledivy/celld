@@ -58,6 +58,13 @@ Checked against the pinned binary on 2026-07-26, not inferred from docs:
   replicated database straight from the bucket **without talking to its
   writer**. This is the multi-reader primitive behind
   [[designs/wake-index-per-node]] variant B.
+- **Control socket + synchronous ack** (help/source-verified 2026-08-01,
+  not yet lab-verified): with `socket: {enabled: true}` in the config, the
+  daemon serves `POST /sync {path, wait: true}` (CLI `litestream sync
+  -wait`), which captures WAL→LTX, blocks on the upload, and returns
+  `{txid, replicated_txid}`. A sync-wait issued after a commit returns only
+  once that commit is in the bucket — the primitive behind the output-gate
+  design in [[litestream-sync-gate]].
 - **There is no follow/subscribe command.** Multi-reader means *pull*,
   not push. Any design that wants freshness must poll `ltx` or restore on
   a trigger — which is fine when the trigger is rare (a node death)
