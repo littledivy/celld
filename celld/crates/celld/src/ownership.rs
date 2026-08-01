@@ -1233,18 +1233,14 @@ pub async fn cells_indexed_by_nodes(
         for object in page.contents() {
             markers_scanned += 1;
             let Some(key) = object.key() else { continue };
-            let Some(rest) = key.strip_prefix("node-cells/") else { continue };
-            let mut parts = rest.splitn(3, '/');
-            let (Some(node), Some(_generation), Some(cell)) =
-                (parts.next(), parts.next(), parts.next())
+            // Shared with the DST property test: candidacy depends only on
+            // the node's deadness, never the record's current generation.
+            let Some((node, cell)) =
+                celld_coord::dead_node_reconciliation::parse_marker_key(key)
             else {
                 continue;
             };
-            // Any generation under a dead node's prefix is debris. Matching
-            // only the record's current generation stranded every superseded
-            // generation's markers: a same-ID restart rolled the record and
-            // the old markers became permanently unreachable garbage.
-            if cell.is_empty() || !nodes.contains_key(node) {
+            if !nodes.contains_key(node) {
                 continue;
             }
             if let Some(entry) = owned.get_mut(node) {

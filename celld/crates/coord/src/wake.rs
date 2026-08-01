@@ -214,6 +214,45 @@ impl WakeCore {
     }
 }
 
+/// The sweep executor's per-cell hint decisions, shared with production.
+///
+/// A cell revived by another process carries a wake entry this core never
+/// PUT; the activation hint (the alarm it restored with) is adopted so a
+/// consume deletes that entry instead of orphaning it. The hint is consumed
+/// EXACTLY ONCE: once the consumed cell is no longer tracked, a still-latched
+/// hint re-adopts a phantom entry every cycle and re-deletes it forever —
+/// the op-quiescence violation `sweep_cell`'s test pins.
+pub fn should_adopt_hint(tracks: bool, hint_ms: Ms) -> bool {
+    !tracks && hint_ms >= 0
+}
+
+/// After the cycle's ops ran: is the activation hint spent? True exactly when
+/// the committed alarm is consumed and nothing is tracked anymore.
+pub fn hint_consumed(mirror_ms: Ms, tracks_after: bool) -> bool {
+    mirror_ms < 0 && !tracks_after
+}
+
+/// One maintenance cycle for one cell — the sans-IO twin of the production
+/// flush loop. Returns the updated activation hint (`-1` once consumed).
+pub fn sweep_cell<S: ObjectStore>(
+    core: &mut WakeCore,
+    store: &mut S,
+    cell: &str,
+    mirror_ms: Ms,
+    hint_ms: Ms,
+    consume_durable: bool,
+) -> Ms {
+    if should_adopt_hint(core.tracks(cell), hint_ms) {
+        core.adopt(cell, hint_ms);
+    }
+    reconcile(core, store, cell, mirror_ms, consume_durable);
+    if hint_consumed(mirror_ms, core.tracks(cell)) {
+        -1
+    } else {
+        hint_ms
+    }
+}
+
 /// Reconcile one cell against the store — the sans-IO executor for wake. This
 /// is `WakeFlusher::reconcile` with `aws_sdk_s3::Client` replaced by an
 /// `ObjectStore` port: identical control flow, two backends. Failed PUTs keep
@@ -263,6 +302,7 @@ mod tests {
         objects: BTreeMap<String, (Vec<u8>, u64)>,
         next_etag: u64,
         fail_next: u32,
+        mutations: u32,
     }
 
     impl MemStore {
@@ -323,6 +363,7 @@ mod tests {
             if self.tripped() {
                 return Err(StoreError::Transient);
             }
+            self.mutations += 1;
             let e = self.bump();
             self.objects.insert(key.to_string(), (body.to_vec(), e));
             Ok(Self::tag(e))
@@ -339,6 +380,7 @@ mod tests {
             if self.tripped() {
                 return Err(StoreError::Transient);
             }
+            self.mutations += 1;
             self.objects.remove(key);
             Ok(())
         }
@@ -680,6 +722,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    // Op quiescence: for a fixed committed state, repeated maintenance
+    // cycles settle — after the cycle that performs the real work, further
+    // cycles emit ZERO bucket operations. The fleet violated this for every
+    // woken-then-consumed resident cell: the un-consumed activation hint
+    // re-adopted a phantom entry and re-deleted it every 5 seconds, forever
+    // (measured at 2.5 s of every cycle across 18 phantoms).
+    #[test]
+    fn consumed_cells_reach_op_quiescence() {
+        let mut core = WakeCore::new();
+        let mut store = MemStore::default();
+        let cell = "Agent:woken";
+        // A woken cell: entry present in the bucket, hint latched from the
+        // restored alarm, tracked from the wake adoption.
+        store.put(&entry_key(5_000, cell), b"{}").unwrap();
+        core.adopt(cell, 5_000);
+        let mut hint: Ms = 5_000;
+        // The alarm fired and consumed: mirror is -1 from here on.
+        for cycle in 0..8 {
+            let before = store.mutations;
+            hint = sweep_cell(&mut core, &mut store, cell, -1, hint, true);
+            if cycle >= 1 {
+                assert_eq!(
+                    store.mutations, before,
+                    "cycle {cycle} emitted ops after the consume settled"
+                );
+            }
+        }
+        assert_eq!(hint, -1, "the activation hint must be consumed");
+        assert!(store.objects.is_empty());
+
+        // The tooth: a driver that never consumes the hint (the production
+        // bug) violates quiescence — ops every single cycle.
+        let mut core = WakeCore::new();
+        let mut store = MemStore::default();
+        store.put(&entry_key(5_000, cell), b"{}").unwrap();
+        core.adopt(cell, 5_000);
+        let mut phantom_ops = 0;
+        for _ in 0..4 {
+            let before = store.mutations;
+            // hint never updated: the stale latch re-adopts each cycle
+            sweep_cell(&mut core, &mut store, cell, -1, 5_000, true);
+            phantom_ops += store.mutations - before;
+        }
+        assert!(
+            phantom_ops >= 3,
+            "the un-consumed hint must loop ops (got {phantom_ops});              if this stops reproducing, the quiescence invariant is vacuous"
+        );
+    }
+
+    // Quiescence also holds for the armed steady state: a covered armed cell
+    // produces no further ops however many cycles pass.
+    #[test]
+    fn armed_covered_cells_reach_op_quiescence() {
+        let mut core = WakeCore::new();
+        let mut store = MemStore::default();
+        let cell = "Agent:armed";
+        let mut hint: Ms = -1;
+        sweep_cell(&mut core, &mut store, cell, 300_000, hint, true);
+        let settled = store.mutations;
+        for _ in 0..8 {
+            hint = sweep_cell(&mut core, &mut store, cell, 300_000, hint, true);
+        }
+        assert_eq!(store.mutations, settled, "armed steady state must be silent");
+        assert!(core.covered(cell, 300_000));
     }
 
     // The key scheme (relocated here with the functions it exercises).

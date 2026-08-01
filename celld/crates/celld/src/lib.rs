@@ -4760,8 +4760,12 @@ async fn async_main() -> anyhow::Result<()> {
                             // an entry it has no record of. Adopt it from the
                             // alarm the cell restored with, so a consume
                             // deletes it instead of leaving it to be
-                            // re-LISTed and re-woken forever.
-                            if !sweep_flusher.tracks(&scope) {
+                            // re-LISTed and re-woken forever. The decision is
+                            // sans-IO (`celld_coord::wake::should_adopt_hint`).
+                            if celld_coord::wake::should_adopt_hint(
+                                sweep_flusher.tracks(&scope),
+                                activated_with,
+                            ) {
                                 sweep_flusher.adopt(&scope, activated_with);
                             }
                             // A consumed alarm's entry may be deleted only
@@ -4800,8 +4804,14 @@ async fn async_main() -> anyhow::Result<()> {
                             // Left latched, every later cycle re-adopts a
                             // phantom entry for this resident cell and
                             // re-consumes it — a sync-wait plus an R2 delete
-                            // per cell per cycle, forever while resident.
-                            if ms < 0 && !sweep_flusher.tracks(&scope) {
+                            // per cell per cycle, forever while resident. The
+                            // decision is sans-IO (`celld_coord::wake::
+                            // hint_consumed`), pinned by the op-quiescence
+                            // DST invariant.
+                            if celld_coord::wake::hint_consumed(
+                                ms,
+                                sweep_flusher.tracks(&scope),
+                            ) {
                                 activation_latch.store(-1, Ordering::Release);
                             }
                         }

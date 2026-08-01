@@ -9157,3 +9157,32 @@ availability after a fault or restoration of a local SQLite replica.
   runner). Re-enable after de-stressing the fan-out, fixing the cross-cell
   stream-cancellation, and stabilizing the death sweep. Reproduced/measured on an
   exe.dev x86_64 VM (OrbStack is unreliable here for celld builds).
+
+- 2026-08-01 (Three DST additions convert today's fleet discoveries into held
+  ground) `tests/dst/src/wake_liveness.rs` is a new seeded multi-node sim
+  driving the real `WakeCore` through crash, hibernation, takeover, and
+  replication-lag schedules with NO reconciliation sweep in the model. Its
+  invariant, checked at every tick boundary, is INV-NO-STRANDED-ALARM: an
+  alarm present in replicated truth is always discoverable — its wake entry
+  exists, or a live owner holds it locally — and a later demand rescue cannot
+  un-happen a stranded tick. Two Buggify teeth invert the contract's halves
+  and both bite: skipping the arm-time PUT strands arms whose owner dies
+  resident, and deleting the entry on the local (unreplicated) consume
+  strands re-fire obligations. Building the teeth taught two modeling
+  lessons worth recording: alarms must re-arm after a young death or
+  schedules never reach the replicated-armed state the invariant is about,
+  and the flusher cadence must be SLOWER than replication (production's
+  5 s versus ~1 s) — with the inequality inverted the flusher repairs the
+  missing entry before the arm is durable and the tooth is vacuous.
+
+  `celld_coord::wake` gained the reified sweep step (`should_adopt_hint`,
+  `hint_consumed`, `sweep_cell`) that production's flush loop now drives,
+  plus the op-quiescence invariant: for a fixed committed state, repeated
+  maintenance cycles emit zero ops after one settling cycle. The tooth
+  replays the fleet's phantom re-consume loop (the un-consumed activation
+  hint) and fails without the fix — the deterministic version of the bug
+  the fleet found first. `celld_coord::dead_node_reconciliation` gained
+  `parse_marker_key` with the stranded-generation property test (marker GC
+  candidacy depends only on the node's deadness, never the record's current
+  generation), and the engine's discovery now parses through it. All 36 DST
+  tests, coord's 70, engine tests, and strict Clippy are green.

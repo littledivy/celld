@@ -54,6 +54,7 @@ mod activation_transaction;
 #[cfg(test)]
 mod dead_node_reconciliation;
 mod lazy_shadow;
+mod wake_liveness;
 mod pressure_floor;
 
 use celld_coord::cell::{acquire, Acquire, Owner};
