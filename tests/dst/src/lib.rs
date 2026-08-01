@@ -676,7 +676,7 @@ mod tests {
 #[cfg(test)]
 mod executor {
     use celld_coord::cell::Owner;
-    use celld_coord::lifecycle::{AlarmLocal, Cell, Effect, Event, Gen};
+    use celld_coord::lifecycle::{AlarmLocal, Cell, Effect, Event, Gen, Phase};
 
     /// The single-owner bucket the executor performs effects against.
     struct Bucket {
@@ -803,6 +803,48 @@ mod executor {
         assert!(restarted.alarm.is_some(), "durable alarm restored");
         // and it fires when due.
         assert_eq!(pump(&mut restarted, &mut bucket, "a", 0, 200, Event::Tick), vec![3]);
+    }
+
+    /// Drive one cell to a terminal acquisition phase, performing each effect.
+    fn drive(node: &str, cell: &mut Cell, bucket: &mut Bucket, mut ev: Event) {
+        let mut runs = Vec::new();
+        loop {
+            let mut next = None;
+            for effect in cell.on_event(0, 0, ev) {
+                if let Some(v) = bucket.perform(node, effect, &mut runs) {
+                    next = Some(v);
+                }
+            }
+            match &cell.phase {
+                Phase::Owned { .. } | Phase::Idle | Phase::Fenced => return,
+                _ => ev = next.expect("a non-terminal acquisition step yields an event"),
+            }
+        }
+    }
+
+    // Two nodes race to CREATE the same missing cell: both observe it absent,
+    // both attempt the epoch-1 create, the CAS serializes ONE winner, and the
+    // loser GIVES UP (back to Idle) rather than looping. This is the wrapper
+    // contention contract production now runs via `acquire_via_core`; the
+    // single-node executor tests never exercised a loser.
+    #[test]
+    fn racing_creators_yield_one_owner_and_a_clean_loser() {
+        let mut bucket = Bucket::new();
+        let mut runs = Vec::new();
+        let mut a = Cell::new("a");
+        let mut b = Cell::new("b");
+        // Both probe the empty record BEFORE either writes (interleaved gets).
+        let ga = a.on_event(0, 0, Event::Activate).pop().unwrap();
+        let gb = b.on_event(0, 0, Event::Activate).pop().unwrap();
+        let a0 = bucket.perform("a", ga, &mut runs).unwrap();
+        let b0 = bucket.perform("b", gb, &mut runs).unwrap();
+        assert_eq!(a0, Event::GetMissing);
+        assert_eq!(b0, Event::GetMissing);
+        drive("a", &mut a, &mut bucket, a0);
+        drive("b", &mut b, &mut bucket, b0);
+        assert!(matches!(a.phase, Phase::Owned { epoch: 1, .. }), "first creator owns e1");
+        assert_eq!(b.phase, Phase::Idle, "the loser gives up, does not loop");
+        assert_eq!(bucket.own.as_ref().map(|o| (o.0.as_str(), o.1)), Some(("a", 1)));
     }
 }
 
