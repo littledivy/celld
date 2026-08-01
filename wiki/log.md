@@ -8842,3 +8842,25 @@
   tests, all 33 DST tests, real Wrangler/assets, the complete runtime-mode
   matrix, and native deploy. This bounds generic retry amplification; it does
   not substitute for the still-required deployment migration/quarantine policy.
+
+  Exact Docker revision `e58f380` was then staged on all 11 Vultr nodes and
+  rolled across the ten serving nodes one at a time, with the incumbent waker
+  restarted last. Every serving container reported the exact revision and
+  remained active; the spare remained stopped. After the prior waker lease
+  expired, n3 won election and began one real indexed batch with 312 expired
+  generations, 211,172 markers, 113,443 distinct cells, and 97,729 duplicate
+  hints removed before activation. This batch is intentionally left running:
+  backoff applies after an incomplete pass, and waiting hours for the known
+  historical-class tail would conflate rollout proof with migration policy.
+  Evidence is
+  `.state/results/20260801T134340Z-recovery-backoff-rollout`.
+
+  The rollout also found a lab observability limit worth addressing on resume.
+  All ten current peers answered signed probes with fresh metrics, but
+  `fleet.sh wait-ready` remained red because `celld diagnose` sequentially
+  printed 312 expired leases before reaching every live peer and exhausted its
+  30-second attempt timeout. This is not evidence of a missing live peer; the
+  exact-image snapshot independently records ten active services. Diagnose
+  should prioritize live leases or avoid paying per-record output/work for
+  expired history so the readiness oracle scales with the current fleet rather
+  than all process generations ever written.
