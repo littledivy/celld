@@ -572,6 +572,19 @@ impl std::fmt::Display for StaleRoute {
 
 impl std::error::Error for StaleRoute {}
 
+#[derive(Debug)]
+struct CapacityExhausted {
+    scope: String,
+}
+
+impl std::fmt::Display for CapacityExhausted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "resident capacity exhausted for {}", self.scope)
+    }
+}
+
+impl std::error::Error for CapacityExhausted {}
+
 fn stale_route_response(scope: &str) -> Response {
     Response::builder()
         .status(StatusCode::CONFLICT)
@@ -1490,13 +1503,13 @@ impl Drop for ResidentReservation {
     }
 }
 
-fn reserve_resident(cx: &Ctx, force: bool) -> Option<ResidentReservation> {
-    if !force && cx.admission_pressure.load(Ordering::Acquire) {
+fn reserve_resident(cx: &Ctx) -> Option<ResidentReservation> {
+    if cx.admission_pressure.load(Ordering::Acquire) {
         return None;
     }
     loop {
         let pending = cx.resident_reservations.load(Ordering::Acquire);
-        if !force && cx.pressure_config.resident_high.is_some_and(|high| {
+        if cx.pressure_config.resident_high.is_some_and(|high| {
             cx.owned_cells.load(Ordering::Acquire).saturating_add(pending) >= high
         }) {
             return None;
@@ -1671,7 +1684,7 @@ async fn ensure_cell_with_admission(
         let capacity_wait_started = Instant::now();
         let resident_reservation = loop {
             let changed = cx.resident_capacity_changed.notified();
-            if let Some(reservation) = reserve_resident(cx, force_admit) {
+            if let Some(reservation) = reserve_resident(cx) {
                 break reservation;
             }
             // Demand has consumed the high/low gap before the five-second
@@ -1804,14 +1817,18 @@ async fn ensure_cell_with_admission(
             return Ok(route);
         }
     }
-    let local_resident_cells = cx.owned_cells.load(Ordering::Relaxed);
-    let hard_capacity = cx.admission_pressure.load(Ordering::Acquire)
-        || cx
-            .pressure_config
-            .resident_high
-            .is_some_and(|high| local_resident_cells >= high);
+    let local_resident_cells = cx.owned_cells.load(Ordering::Acquire);
+    let pending_residents = cx.resident_reservations.load(Ordering::Acquire);
+    // Reserve before choosing local admission. Without this atomic claim,
+    // concurrent cold requests can all observe the same spare slot and race
+    // through activation. A capacity-selected peer passes `force_admit` to
+    // suppress another forwarding hop, but it still needs a real slot; if its
+    // advertised capacity went stale, the caller retries another peer.
+    let resident_reservation = reserve_resident(cx);
+    let hard_capacity = resident_reservation.is_none();
     let balance_new_cell = cx.pressure_config.resident_low > 0
-        && local_resident_cells >= cx.pressure_config.resident_low;
+        && local_resident_cells.saturating_add(pending_residents)
+            >= cx.pressure_config.resident_low;
     if !force_admit && (hard_capacity || balance_new_cell) {
         let below_resident_cells = (!hard_capacity).then_some(local_resident_cells);
         let capacity_started = Instant::now();
@@ -1876,10 +1893,12 @@ async fn ensure_cell_with_admission(
             None,
             false,
         );
-        anyhow::bail!(
-            "node is at capacity and no healthy fleet peer can admit this unowned cell"
-        );
+        return Err(anyhow::Error::new(CapacityExhausted {
+            scope: scope.to_string(),
+        }));
     }
+    let resident_reservation = resident_reservation
+        .expect("a locally admitted activation holds a resident reservation");
     // Ours (or unowned): every activation, including a same-node process
     // restart, atomically claims a fresh epoch before creating its db file.
     let lease_started = Instant::now();
@@ -1962,7 +1981,7 @@ async fn ensure_cell_with_admission(
         ActivationHold {
             _guard: activation_guard,
             _slot: activation_slot,
-            _resident_reservation: None,
+            _resident_reservation: Some(resident_reservation),
         },
         timing,
     ));
@@ -2276,7 +2295,7 @@ async fn proxy(
         // peers leave it absent, in which case refresh ownership rather than
         // opening the host tunnel with a stale epoch.
         let response_epoch = target.peer_epoch.filter(|epoch| *epoch > 0);
-        let websocket_owner = if owner.epoch == 0 || response_epoch.is_none() {
+        let websocket_owner = if response_epoch.is_none() {
             ownership::resolve_owner(peer.storage, peer.bucket, request.scope)
                 .await?
                 .filter(|resolved| resolved.node == owner.node)
@@ -3356,6 +3375,9 @@ async fn do_handle(
             }
             response
         }
+        Err(error) if error.downcast_ref::<CapacityExhausted>().is_some() => {
+            stale_route_response(&scope)
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("do error: {e}")).into_response(),
     }
 }
@@ -3374,6 +3396,9 @@ async fn activate_handle(
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(CellRoute::Remote(_)) => stale_route_response(&scope),
+        Err(error) if error.downcast_ref::<CapacityExhausted>().is_some() => {
+            stale_route_response(&scope)
+        }
         Err(error) => (
             StatusCode::SERVICE_UNAVAILABLE,
             format!("could not activate recovery cell: {error}"),
@@ -3459,6 +3484,9 @@ async fn rpc_handle(
             .status(StatusCode::OK).body(Body::from(value)).unwrap(),
         Ok(js::RpcData::V8(bytes)) => Response::builder()
             .status(StatusCode::OK).body(Body::from(bytes)).unwrap(),
+        Err(error) if error.downcast_ref::<CapacityExhausted>().is_some() => {
+            stale_route_response(&scope)
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("rpc error: {e}")).into_response(),
     }
 }

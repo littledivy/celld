@@ -19,6 +19,7 @@ if (
     "reentrant",
     "sampling",
     "capacity",
+    "capacity-admission",
     "pressure-floor",
     "pressure-sticky",
     "replication",
@@ -28,7 +29,7 @@ if (
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|pressure-floor|pressure-sticky|replication|waker-gc]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc]",
   );
 }
 
@@ -5334,6 +5335,180 @@ async function unavailableNodeLookupIsNegativeCached(): Promise<void> {
   }
 }
 
+async function concurrentCapacityHandoffsReserveBeforeActivation(): Promise<void> {
+  const source = `
+    export class TestObject {
+      constructor(state) { this.state = state; }
+      fetch(request) {
+        if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
+          const pair = new WebSocketPair();
+          this.state.acceptWebSocket(pair[0]);
+          return new Response(null, { status: 101, webSocket: pair[1] });
+        }
+        return new Response(new URL(request.url).searchParams.get("name") ?? "missing");
+      }
+      webSocketMessage(socket, message) { socket.send("echo:" + message); }
+      webSocketClose(socket, code, reason) { socket.close(code, reason); }
+    }
+    export default {
+      fetch(request, env) {
+        const url = new URL(request.url);
+        if (url.pathname === "/health") return new Response("ready");
+        const name = url.searchParams.get("name") ?? "missing";
+        return env.OBJECT.getByName(name).fetch(new Request(
+          "http://object/?name=" + encodeURIComponent(name),
+          request,
+        ));
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+    // Keep both target admissions in the ownership window together. The
+    // resident reservation, not lucky activation completion order, must decide
+    // which request consumes the target's final slot.
+    cellOwnershipDelayMs: 250,
+  });
+  const nodes = [
+    { name: "capacity-ingress", max: 1, activations: 8 },
+    { name: "capacity-target-a", max: 4, activations: 2 },
+    { name: "capacity-target-b", max: 4, activations: 2 },
+  ];
+  const runtimes = await Promise.all(
+    nodes.map((node) => Deno.makeTempDir({ prefix: `${node.name}-` })),
+  );
+  const ports: number[] = [];
+  while (ports.length < nodes.length) {
+    const port = availableLoopbackPort();
+    if (!ports.includes(port)) ports.push(port);
+  }
+  const children: Deno.ChildProcess[] = [];
+  const start = (index: number) => {
+    const node = nodes[index];
+    const port = ports[index];
+    const child = new Deno.Command(binary, {
+      args: [
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        `127.0.0.1:${port}`,
+        "--advertise",
+        `127.0.0.1:${port}`,
+      ],
+      env: {
+        TMPDIR: runtimes[index],
+        LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+        CELLD_NODE: node.name,
+        CELLD_WORKERS: "8",
+        CELLD_ACTIVATIONS: String(node.activations),
+        CELLD_TTL_MS: "10000",
+        CELLD_IDLE_EVICT_S: "3600",
+        CELLD_MAX_RESIDENT_CELLS: String(node.max),
+        CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+        AWS_ACCESS_KEY_ID: "standalone-access",
+        AWS_SECRET_ACCESS_KEY: "standalone-secret",
+        AWS_REGION: "auto",
+        AWS_EC2_METADATA_DISABLED: "true",
+        RUST_LOG: "error",
+      },
+      stdout: "null",
+      stderr: "inherit",
+    }).spawn();
+    children.push(child);
+  };
+
+  try {
+    start(0);
+    await waitForBody(ports[0], "ready", "/health");
+    assert.equal(
+      await (await fetch(`http://127.0.0.1:${ports[0]}/?name=sentinel`)).text(),
+      "sentinel",
+    );
+
+    start(1);
+    await waitForBody(ports[1], "ready", "/health");
+    for (let index = 0; index < 3; index++) {
+      const name = `target-a-seed-${index}`;
+      assert.equal(
+        await (await fetch(`http://127.0.0.1:${ports[1]}/?name=${name}`)).text(),
+        name,
+      );
+    }
+
+    start(2);
+    await waitForBody(ports[2], "ready", "/health");
+    const leaseDeadline = Date.now() + 10_000;
+    while (
+      nodes.some((node) => bucket.readText(`nodes/${node.name}.json`) === undefined) &&
+      Date.now() < leaseDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    for (const node of nodes) assert.ok(bucket.readText(`nodes/${node.name}.json`));
+
+    // Model the release-lab race: target A has one real slot left, but its
+    // advisory record is stale and says zero residents. Target B advertises
+    // one resident, so both simultaneous handoffs first choose A. Exactly one
+    // may reserve A's final slot; the other must retry B instead of becoming a
+    // 500 or oversubscribing A.
+    for (const [name, residents] of [[nodes[1].name, 0], [nodes[2].name, 1]] as const) {
+      const key = `nodes/${name}.json`;
+      const record = JSON.parse(bucket.readText(key) ?? "null");
+      assert.ok(record);
+      record.load = {
+        ...(record.load ?? {}),
+        resident_cells: residents,
+        pressured: false,
+        sampled_ms: Date.now(),
+      };
+      bucket.writeText(key, JSON.stringify(record));
+    }
+
+    const burstNames = ["capacity-burst-a", "capacity-burst-b"];
+    const responses = await Promise.all(
+      burstNames.map((name) =>
+        fetch(`http://127.0.0.1:${ports[0]}/?name=${name}`, {
+          signal: AbortSignal.timeout(20_000),
+        })
+      ),
+    );
+    assert.deepEqual(
+      await Promise.all(responses.map(async (response) => ({
+        status: response.status,
+        body: await response.text(),
+      }))),
+      burstNames.map((body) => ({ status: 200, body })),
+    );
+    const burstOwnerNodes = bucket.keys()
+      .filter((key) => key.startsWith("cells/TestObject:") && key.endsWith("/own.json"))
+      .map((key) => JSON.parse(bucket.readText(key) ?? "{}"))
+      .filter((record) => record.node !== nodes[0].name)
+      .map((record) => record.node);
+    assert.equal(
+      burstOwnerNodes.filter((node) => node === nodes[1].name).length,
+      4,
+      "target A must stop at its four-cell resident watermark",
+    );
+    assert.equal(
+      burstOwnerNodes.filter((node) => node === nodes[2].name).length,
+      1,
+      "the raced handoff must retry the spare target",
+    );
+    await assertWebSocketEcho(ports[0], "capacity-admission-websocket", true);
+  } finally {
+    await stop(children, [bucket.server], runtimes);
+  }
+}
+
 async function capacitySamplingOutrunsSlowMaintenanceSweep(): Promise<void> {
   const source = `
     export class TestObject {
@@ -7616,11 +7791,14 @@ if (selectedSuite === "replication") {
 } else if (selectedSuite === "pressure-floor") {
   await pressureHysteresisDoesNotOvershootLowWatermark();
 } else if (selectedSuite === "capacity") {
+  await concurrentCapacityHandoffsReserveBeforeActivation();
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
   await pressureSheddingMovesCellsToSpare();
   await pressureSheddingCanRemainOwnerSticky();
   await pressureHysteresisDoesNotOvershootLowWatermark();
+} else if (selectedSuite === "capacity-admission") {
+  await concurrentCapacityHandoffsReserveBeforeActivation();
 } else if (selectedSuite === "sampling") {
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
@@ -7662,6 +7840,7 @@ if (
   selectedSuite !== "reentrant" &&
   selectedSuite !== "sampling" &&
   selectedSuite !== "capacity" &&
+  selectedSuite !== "capacity-admission" &&
   selectedSuite !== "pressure-sticky" &&
   selectedSuite !== "replication" &&
   selectedSuite !== "waker-gc"
@@ -7681,6 +7860,7 @@ if (selectedSuite === "all") {
   await unavailableNodeLookupIsNegativeCached();
   await liveOwnerRoutingDoesNotCauseTakeover();
   await actorFetchCyclesRemainReentrant();
+  await concurrentCapacityHandoffsReserveBeforeActivation();
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
   await pressureSheddingMovesCellsToSpare();
