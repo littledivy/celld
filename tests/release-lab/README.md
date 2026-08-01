@@ -885,6 +885,15 @@ Raw driver results are `.state/results/worker-local-fleet-20260801T051057Z` (con
 `.state/results/worker-local-stair-20260801T051509Z` (16 and 256). Bound fleet evidence is
 `.state/results/20260801T052115Z-worker-local-fleet-staircase-green`.
 
+The CPU-intensity follow-up held the deployment and node count fixed. At one million iterations and
+concurrency 64/node, the fleet sustained 11,246 RPS with zero failures and mean node p99 125 ms;
+celld averaged 3.05 cores/node. At ten million iterations, c4/c16/c64 produced 1,858/2,000/1,951 RPS
+and mean node p99 35.5/195.5/1,586 ms. c4 therefore retained 93% of maximum throughput with a 45x
+smaller tail than c64. Concurrency is an offered-load control, not one universal Worker tuning
+value: CPU-heavy requests need a much lower queue depth. Raw results are
+`.state/results/worker-cpu-1m-20260801T052419Z`, `.state/results/worker-cpu-10m-20260801T052710Z`,
+and `.state/results/worker-cpu-10m-lowc-20260801T052940Z`.
+
 Exercise native deployment separately from the throughput staircase. This deploys a versioned Worker
 A, proves every node serves it, starts one continuous probe that accepts only exact A or B
 responses, deploys B through `celld deploy`, and rolls the ten nodes one at a time before proving a
@@ -902,6 +911,13 @@ deliberately addresses each node directly and has no load balancer to remove a r
 steady A and B permit none. Treat the measured transport fraction and outage duration as evidence
 for the future load-balancing/retry contract, not as an assertion that direct node addresses should
 remain available through process restart.
+
+The first A→B cutover completed 533,637 requests while all ten nodes restarted serially: 531,015
+exact A/B responses, 2,622 direct-endpoint transport failures (0.49%), and zero status or integrity
+errors. Successful-response p99 remained 27.5 ms, every node stopped returning A before returning B,
+and each observed version gap was below 0.8 seconds. The steady A and B controls completed 171,503
+requests with zero failures. Raw results are `.state/results/worker-cutover-20260801T054243Z`; bound
+evidence is `.state/results/20260801T054732Z-worker-cutover-green`.
 
 Start with the listed staircase and preserve the first failed or plateaued point. Then vary one
 axis: CPU iterations at concurrency 64, node count, or deploy/node-loss under load. A clean maximum
@@ -942,6 +958,13 @@ ACTOR_BENCH_ACTORS=1000 ACTOR_BENCH_HOPS=10 \
 ACTOR_BENCH_ACTORS=1000 ACTOR_BENCH_RING_SIZE=100 ACTOR_BENCH_HOPS=100 \
   ./run-actor-bench-remote.sh "ring-100-$stamp" ring 60 64
 ```
+
+In ring mode, `ACTOR_BENCH_ACTORS` is the number of disjoint ring prefixes (ring count), not the
+number of cells: the addressable population is ring count × `ACTOR_BENCH_RING_SIZE`. Concurrency 64
+with one ring sends 64 overlapping traversals through the same actors; 64 rings approximates one
+in-flight traversal per ring; 1,000 rings of size 100 defines a 100,000-cell population that can
+exercise activation and residency turnover without requiring 100,000 simultaneous clients. Compare
+those shapes at fixed hops and concurrency before changing ring length.
 
 WebSocket mode opens hibernatable sockets through independently selected ingress nodes and performs
 one outstanding echo at a time on each socket. It reports TCP/WebSocket-open time, actor-ready time,

@@ -8292,3 +8292,37 @@
   `.state/results/worker-local-fleet-20260801T051057Z` and
   `.state/results/worker-local-stair-20260801T051509Z`; bound evidence is
   `.state/results/20260801T052115Z-worker-local-fleet-staircase-green`.
+
+- 2026-07-31 (CPU-heavy Workers moved the concurrency knee instead of finding
+  a correctness ceiling) Holding ten nodes and the c64 load shape fixed, one
+  million checksum iterations/request sustained 11,246 fleet RPS with zero
+  failures, mean node p99 125 ms, and 3.05 celld cores/node. At ten million
+  iterations, celld reached 3.75 cores/node. Concurrency 4, 16, and 64 produced
+  1,858 / 2,000 / 1,951 RPS, but mean node p99 widened from 35.5 to 195.5 to
+  1,586 ms. Four outstanding requests/node retained 93% of peak throughput
+  with a 45x smaller tail than 64. Raw evidence is
+  `.state/results/worker-cpu-1m-20260801T052419Z`,
+  `.state/results/worker-cpu-10m-20260801T052710Z`, and
+  `.state/results/worker-cpu-10m-lowc-20260801T052940Z`. This is ordinary
+  CPU queueing, not a runtime bug; any future admission policy must account
+  for work duration rather than promote one fleet-wide concurrency constant.
+
+- 2026-07-31 (Native Worker A→B deployment stayed semantically clean under
+  continuous traffic) Added version teeth to the Worker-only fixture and a
+  probe that records per-ingress A/B counts and first/last timestamps. The
+  harness deploys A with native `celld deploy`, proves steady A, starts a
+  continuous ten-ingress probe, deploys B, rolls every node serially, then
+  proves steady B. Private tests reject unknown versions, status/integrity
+  errors, a vacuous zero-request pass, and transport loss beyond the declared
+  direct-endpoint budget.
+
+  The first cutover completed 533,637 requests: 531,015 exact A/B responses,
+  2,622 transport failures (0.49%), zero HTTP or integrity errors, and a 27.5
+  ms successful-response p99. Every ingress stopped returning A before its
+  first B, with an observed transition gap below 0.8 seconds. Steady A and B
+  added 171,503 responses with zero failures. Direct node addresses are
+  expected to refuse connections during process restart; the measured 0.49%
+  is input to the future load-balancing/retry contract, not hidden as celld
+  availability. Raw results are
+  `.state/results/worker-cutover-20260801T054243Z`; bound evidence is
+  `.state/results/20260801T054732Z-worker-cutover-green`.
