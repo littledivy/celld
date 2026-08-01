@@ -1058,6 +1058,14 @@ pub async fn capacity_peer(
     ))
 }
 
+/// Stop routing new admissions to a peer whose capacity response disproved
+/// its cached load sample. The ordinary bounded refresh will reconsider it
+/// once the node publishes a newer sample.
+pub fn reject_capacity_peer(cache: &mut CapacityPeerCache, node: &str) {
+    cache.peers.retain(|record| record.node != node);
+    cache.reservations.remove(node);
+}
+
 /// Read one node lease for a non-mutating direct reachability diagnostic.
 ///
 /// An expired lease is a normal result so fleet enumeration can omit dead

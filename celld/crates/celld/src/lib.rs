@@ -36,7 +36,7 @@ use celld_coord::pressure::Load;
 use celld_coord::pressure::PressureConfig;
 use js::CellJob;
 use rand::RngCore;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -2062,9 +2062,11 @@ async fn run_do_cancellable(
         dispatch_us: 0,
         attempts: 0,
     });
-    for attempt in 0..2 {
+    let mut retried_stale_owner = false;
+    let mut rejected_capacity_peers = HashSet::new();
+    loop {
         if let Some(timing) = websocket_timing.as_mut() {
-            timing.attempts += 1;
+            timing.attempts = timing.attempts.saturating_add(1);
         }
         let route_started = Instant::now();
         let route = match ensure_cell(cx, request.scope).await {
@@ -2098,6 +2100,13 @@ async fn run_do_cancellable(
                 return result;
             }
             CellRoute::Remote(owner) => {
+                if owner.epoch == 0 && rejected_capacity_peers.contains(&owner.node) {
+                    ownership::reject_capacity_peer(
+                        &mut *cx.capacity_peers.lock().await,
+                        &owner.node,
+                    );
+                    continue;
+                }
                 let dispatch_started = Instant::now();
                 let result = match (request.request_id, cancel.as_mut()) {
                     (Some(request_id), Some(cancel)) => {
@@ -2135,13 +2144,23 @@ async fn run_do_cancellable(
                 if result.is_err() {
                     cx.owner_cache.lock().unwrap().remove(request.scope);
                 }
-                if attempt == 0
-                    && result
-                        .as_ref()
-                        .err()
-                        .is_some_and(|error| error.downcast_ref::<StaleRoute>().is_some())
-                {
-                    continue;
+                let stale = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| error.downcast_ref::<StaleRoute>().is_some());
+                if stale {
+                    if owner.epoch == 0 {
+                        rejected_capacity_peers.insert(owner.node.clone());
+                        ownership::reject_capacity_peer(
+                            &mut *cx.capacity_peers.lock().await,
+                            &owner.node,
+                        );
+                        continue;
+                    }
+                    if !retried_stale_owner {
+                        retried_stale_owner = true;
+                        continue;
+                    }
                 }
                 let result = result.map_err(|error| {
                     if error.downcast_ref::<StaleRoute>().is_some() {
@@ -2163,7 +2182,6 @@ async fn run_do_cancellable(
             }
         }
     }
-    unreachable!("bounded route retry returns from each terminal branch")
 }
 
 async fn run_do_local(
@@ -2377,7 +2395,8 @@ async fn activate_orphaned_cell(
     dead_node: &str,
     scope: &str,
 ) -> anyhow::Result<()> {
-    for attempt in 0..2 {
+    let mut rejected_capacity_peers = HashSet::new();
+    loop {
         match ensure_cell(cx, scope).await? {
             CellRoute::Local { .. } => {
                 js::touch(scope);
@@ -2387,13 +2406,22 @@ async fn activate_orphaned_cell(
                 anyhow::bail!("dead owner renewed while its recovery sweep was in flight");
             }
             CellRoute::Remote(owner) if owner.epoch == 0 => {
+                if rejected_capacity_peers.contains(&owner.node) {
+                    ownership::reject_capacity_peer(
+                        &mut *cx.capacity_peers.lock().await,
+                        &owner.node,
+                    );
+                    continue;
+                }
                 match activate_recovery_peer(cx, &owner, scope).await {
                     Ok(()) => return Ok(()),
-                    Err(error)
-                        if attempt == 0
-                            && error.downcast_ref::<StaleRoute>().is_some() =>
-                    {
+                    Err(error) if error.downcast_ref::<StaleRoute>().is_some() => {
                         cx.owner_cache.lock().unwrap().remove(scope);
+                        rejected_capacity_peers.insert(owner.node.clone());
+                        ownership::reject_capacity_peer(
+                            &mut *cx.capacity_peers.lock().await,
+                            &owner.node,
+                        );
                     }
                     Err(error) => return Err(error),
                 }
@@ -2403,7 +2431,6 @@ async fn activate_orphaned_cell(
             CellRoute::Remote(_) => return Ok(()),
         }
     }
-    anyhow::bail!("recovery peer changed before orphaned cell activation")
 }
 
 async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
@@ -2411,7 +2438,9 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
     -> anyhow::Result<js::RpcData>
 {
     use base64::Engine;
-    for attempt in 0..2 {
+    let mut retried_stale_owner = false;
+    let mut rejected_capacity_peers = HashSet::new();
+    loop {
         match ensure_cell(cx, scope).await? {
             CellRoute::Local { tx, _activity } => {
                 let (reply, rx) = tokio::sync::oneshot::channel();
@@ -2426,6 +2455,13 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
                 return rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?;
             }
             CellRoute::Remote(owner) => {
+                if owner.epoch == 0 && rejected_capacity_peers.contains(&owner.node) {
+                    ownership::reject_capacity_peer(
+                        &mut *cx.capacity_peers.lock().await,
+                        &owner.node,
+                    );
+                    continue;
+                }
                 // Structured-clone payloads ride the JSON envelope base64'd;
                 // the response comes back as raw clone bytes.
                 let sc = matches!(args, js::RpcData::V8(_));
@@ -2463,7 +2499,16 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
                 peer_auth::validate_response(r.headers())?;
                 if response_is_stale(r.headers()) {
                     cx.owner_cache.lock().unwrap().remove(scope);
-                    if attempt == 0 {
+                    if owner.epoch == 0 {
+                        rejected_capacity_peers.insert(owner.node.clone());
+                        ownership::reject_capacity_peer(
+                            &mut *cx.capacity_peers.lock().await,
+                            &owner.node,
+                        );
+                        continue;
+                    }
+                    if !retried_stale_owner {
+                        retried_stale_owner = true;
                         continue;
                     }
                     return Err(stale_owner_unavailable(scope, &owner.addr));
@@ -2485,7 +2530,6 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
             }
         }
     }
-    unreachable!("bounded RPC route retry returns from each terminal branch")
 }
 
 async fn s3(

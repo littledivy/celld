@@ -5380,6 +5380,7 @@ async function concurrentCapacityHandoffsReserveBeforeActivation(): Promise<void
     { name: "capacity-ingress", max: 1, activations: 8 },
     { name: "capacity-target-a", max: 4, activations: 2 },
     { name: "capacity-target-b", max: 4, activations: 2 },
+    { name: "capacity-target-c", max: 4, activations: 2 },
   ];
   const runtimes = await Promise.all(
     nodes.map((node) => Deno.makeTempDir({ prefix: `${node.name}-` })),
@@ -5427,6 +5428,18 @@ async function concurrentCapacityHandoffsReserveBeforeActivation(): Promise<void
   };
 
   try {
+    // Fill target B before any peer is visible so its own balancing policy
+    // cannot redirect the fourth seed elsewhere.
+    start(2);
+    await waitForBody(ports[2], "ready", "/health");
+    for (let index = 0; index < 4; index++) {
+      const name = `target-b-seed-${index}`;
+      assert.equal(
+        await (await fetch(`http://127.0.0.1:${ports[2]}/?name=${name}`)).text(),
+        name,
+      );
+    }
+
     start(0);
     await waitForBody(ports[0], "ready", "/health");
     assert.equal(
@@ -5444,8 +5457,8 @@ async function concurrentCapacityHandoffsReserveBeforeActivation(): Promise<void
       );
     }
 
-    start(2);
-    await waitForBody(ports[2], "ready", "/health");
+    start(3);
+    await waitForBody(ports[3], "ready", "/health");
     const leaseDeadline = Date.now() + 10_000;
     while (
       nodes.some((node) => bucket.readText(`nodes/${node.name}.json`) === undefined) &&
@@ -5456,11 +5469,18 @@ async function concurrentCapacityHandoffsReserveBeforeActivation(): Promise<void
     for (const node of nodes) assert.ok(bucket.readText(`nodes/${node.name}.json`));
 
     // Model the release-lab race: target A has one real slot left, but its
-    // advisory record is stale and says zero residents. Target B advertises
-    // one resident, so both simultaneous handoffs first choose A. Exactly one
-    // may reserve A's final slot; the other must retry B instead of becoming a
-    // 500 or oversubscribing A.
-    for (const [name, residents] of [[nodes[1].name, 0], [nodes[2].name, 1]] as const) {
+    // advisory record is stale and says zero residents. Full target B says
+    // one, while spare target C says two, so both simultaneous handoffs first
+    // choose A. Exactly one may reserve A's final slot; the other must reject
+    // stale A and B before reaching C instead of becoming a 500 or
+    // oversubscribing either full target.
+    for (
+      const [name, residents] of [
+        [nodes[1].name, 0],
+        [nodes[2].name, 1],
+        [nodes[3].name, 2],
+      ] as const
+    ) {
       const key = `nodes/${name}.json`;
       const record = JSON.parse(bucket.readText(key) ?? "null");
       assert.ok(record);
@@ -5500,8 +5520,13 @@ async function concurrentCapacityHandoffsReserveBeforeActivation(): Promise<void
     );
     assert.equal(
       burstOwnerNodes.filter((node) => node === nodes[2].name).length,
+      4,
+      "target B's stale advisory must not let it exceed its four-cell watermark",
+    );
+    assert.equal(
+      burstOwnerNodes.filter((node) => node === nodes[3].name).length,
       1,
-      "the raced handoff must retry the spare target",
+      "the raced handoff must traverse two stale targets and reach the spare target",
     );
     await assertWebSocketEcho(ports[0], "capacity-admission-websocket", true);
   } finally {
