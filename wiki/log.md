@@ -8582,3 +8582,16 @@
   regression proves every group stays at one in-flight request even when group
   latencies differ. This is a lab workload correction, not a celld transition,
   so it does not require a DST wishlist item.
+
+  Repeating the exact same 1,000 rings at concurrency 256 under schema 4
+  completed 116,546/116,546 traversals with zero failures and no overlapping
+  rings. Throughput reached 971 rings/s, p50 was 93.6 ms, p95 848 ms, and p99
+  2.10 s: 3.05x the warm open-loop throughput with a 7.2x smaller p99. The
+  39.06-second maximum was real but cumulative across the ten hops. Per-hop
+  route timing maxed at 10.16 s, including up to 9.11 s of bounded capacity wait
+  and 6.68 s of restore time. One forced capacity candidate rejected internally
+  and was successfully rerouted; no capacity error reached a client. Raw
+  evidence is
+  `.state/results/ring-n1000-c256-closed-loop-warm-20260801T092500Z`; bound
+  phase and node evidence is
+  `.state/results/20260801T092631Z-20260801T092500Z-ring-n1000-closed-loop-green`.
