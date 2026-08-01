@@ -7898,12 +7898,6 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
       // Longer than the three-tick role TTL. A second runtime will start a
       // duplicate index scan unless the first holder renews while blocked.
       listDelay: { prefixIncludes: "node-cells/", milliseconds: 600 },
-      // The successful marker in the partial-sweep case must be deleted while
-      // this tail activation is still blocked, not after the batch returns.
-      cellOwnershipDelay: {
-        keyIncludes: "waker-gc-partial-blocked-cell",
-        milliseconds: 5_000,
-      },
     },
   );
   const runtimeDirectories = await Promise.all([
@@ -8164,55 +8158,139 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
       1,
       "legacy recovery must read each cell owner once",
     );
+  } finally {
+    await stop(children, [bucket.server], runtimeDirectories);
+  }
+}
 
-    // Both runtimes are now at their one-cell resident limit. Give one new
-    // expired session a stale marker for an already-live cell and a marker for
-    // a genuinely orphaned cell that cannot currently be admitted. The sweep
-    // is necessarily partial, but its successful ownership reconciliation
-    // must still retire the stale marker while the blocked tail is in flight.
-    // Otherwise interruption or one slow failure replays every earlier
-    // success in the next waker pass.
-    const partialNode = "expired-waker-gc-partial";
-    const partialGeneration = "generation-partial";
-    const reconciledMarker = `node-cells/${partialNode}/${partialGeneration}/live-waker-gc-cell`;
-    const blockedCell = "waker-gc-partial-blocked-cell";
-    const blockedMarker = `node-cells/${partialNode}/${partialGeneration}/${blockedCell}`;
-    bucket.writeText(
-      `nodes/${partialNode}.json`,
-      JSON.stringify({
-        node: partialNode,
-        expires_ms: 0,
-        ownership_index_generation: partialGeneration,
-      }),
-    );
-    bucket.writeText(reconciledMarker, "");
-    bucket.writeText(blockedMarker, "");
-    bucket.writeText(
-      `cells/${blockedCell}/own.json`,
-      JSON.stringify({ node: partialNode, epoch: 1 }),
-    );
-    const partialDeadline = Date.now() + 3_000;
+async function indexedDeathSweepDeduplicatesGenerationsInFlight(): Promise<void> {
+  const blockedCell = "waker-dedupe-blocked-cell";
+  const liveCell = "waker-dedupe-live-cell";
+  const partialNode = "expired-waker-dedupe-a-partial";
+  const partialGeneration = "generation-partial";
+  const overlapNode = "expired-waker-dedupe-z-overlap";
+  const overlapGeneration = "generation-overlap";
+  const reconciledMarker = `node-cells/${partialNode}/${partialGeneration}/${liveCell}`;
+  const overlapMarker = `node-cells/${overlapNode}/${overlapGeneration}/${liveCell}`;
+  const blockedMarker = `node-cells/${partialNode}/${partialGeneration}/${blockedCell}`;
+  const bucket = managedBucket(
+    `export class Agent {
+       fetch() { return new Response("waker-dedupe-agent"); }
+     }
+     export default {
+       fetch() { return new Response("waker-dedupe-ready"); }
+     };`,
+    {
+      doClasses: ["Agent"],
+      sqliteClasses: ["Agent"],
+      // Longer than the three-tick role TTL, proving the elected waker renews
+      // while discovery is in flight.
+      listDelay: { prefixIncludes: "node-cells/", milliseconds: 600 },
+      // The later generation must be retired before this distinct-cell batch
+      // can complete. A per-generation implementation cannot reach it in the
+      // observation window because the lexically first generation blocks.
+      cellOwnershipDelay: {
+        keyIncludes: blockedCell,
+        milliseconds: 15_000,
+      },
+    },
+  );
+  bucket.writeText(
+    "nodes/waker-dedupe-live-owner.json",
+    JSON.stringify({
+      node: "waker-dedupe-live-owner",
+      expires_ms: Date.now() + 60_000,
+      addr: "127.0.0.1:1",
+      peer_protocol: PEER_PROTOCOL_VERSION,
+    }),
+  );
+  bucket.writeText(
+    `cells/${liveCell}/own.json`,
+    JSON.stringify({ node: "waker-dedupe-live-owner", epoch: 1 }),
+  );
+  bucket.writeText(
+    `cells/${blockedCell}/own.json`,
+    JSON.stringify({ node: partialNode, epoch: 1 }),
+  );
+  bucket.writeText(reconciledMarker, "");
+  bucket.writeText(overlapMarker, "");
+  bucket.writeText(blockedMarker, "");
+  bucket.writeText(
+    `nodes/${partialNode}.json`,
+    JSON.stringify({
+      node: partialNode,
+      expires_ms: 0,
+      ownership_index_generation: partialGeneration,
+    }),
+  );
+  bucket.writeText(
+    `nodes/${overlapNode}.json`,
+    JSON.stringify({
+      node: overlapNode,
+      expires_ms: 0,
+      ownership_index_generation: overlapGeneration,
+    }),
+  );
+  const runtimeDirectory = await Deno.makeTempDir({ prefix: "celld-waker-dedupe-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_NODE: "waker-dedupe-current",
+      CELLD_TTL_MS: "1000",
+      CELLD_WAKER_TICK_MS: "100",
+      CELLD_MAX_RESIDENT_CELLS: "10",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+  try {
+    await waitForBody(port, "waker-dedupe-ready");
+    const deadline = Date.now() + 8_000;
     while (
-      bucket.readText(reconciledMarker) !== undefined &&
-      Date.now() < partialDeadline
+      (
+        bucket.readText(reconciledMarker) !== undefined ||
+        bucket.readText(overlapMarker) !== undefined
+      ) &&
+      Date.now() < deadline
     ) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     assert.equal(
       bucket.readText(reconciledMarker),
       undefined,
-      "an in-flight death sweep must retire each successfully reconciled marker",
+      "an in-flight sweep must persist each successful marker retirement",
+    );
+    assert.equal(
+      bucket.readText(overlapMarker),
+      undefined,
+      "one reconciliation must retire the same cell's obsolete generations",
     );
     assert.ok(
       bucket.readText(blockedMarker) !== undefined,
-      "an in-flight death sweep must retain the marker whose alarm truth is not recovered",
+      "the blocked cell's marker must remain retryable",
     );
     assert.ok(
-      bucket.readText(`nodes/${partialNode}.json`) !== undefined,
-      "an in-flight death sweep must retain its expired node-session signal",
+      bucket.readText(`nodes/${partialNode}.json`) !== undefined &&
+        bucket.readText(`nodes/${overlapNode}.json`) !== undefined,
+      "node retirement must wait for the blocked distinct-cell tail",
     );
   } finally {
-    await stop(children, [bucket.server], runtimeDirectories);
+    await stop([child], [bucket.server], [runtimeDirectory]);
   }
 }
 
@@ -8252,6 +8330,7 @@ if (selectedSuite === "replication") {
   await sqliteExplorerReadsHibernatedReplica();
 } else if (selectedSuite === "waker-gc") {
   await completedDeathSweepRetiresOnlyExpiredNodeLeases();
+  await indexedDeathSweepDeduplicatesGenerationsInFlight();
 } else if (selectedSuite === "byo") {
   await byoEnrollmentColdStartsWithoutControlPlane();
 } else if (selectedSuite === "all") {
@@ -8309,6 +8388,7 @@ if (selectedSuite === "all") {
   await lazyShadowOnlyObservesRelease();
   await lazyIdleNodeStopsAuthoritativeLeaseWrites();
   await completedDeathSweepRetiresOnlyExpiredNodeLeases();
+  await indexedDeathSweepDeduplicatesGenerationsInFlight();
   await wakeEntriesMirrorCommittedAlarms();
 }
 if (selectedSuite === "all" || selectedSuite === "origins") {

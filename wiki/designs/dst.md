@@ -155,11 +155,13 @@ not a reason to delay the fix.
   candidates rather than replaying the original 9,842, then continued deleting
   markers before its own terminal batch event. The same scan exposed 215,960
   matched markers across 292 expired process generations and 216 LIST pages
-  after repeated fleet restarts. Add a churn schedule with many generations
-  indexing the same bounded cell set: alarm-truth reconciliation must scale
-  with distinct unresolved cells, successful marker retirement must survive
-  waker loss, and obsolete generation hints must not multiply restores. Teeth
-  should discard the completed prefix on restart or reconcile once per
+  after repeated fleet restarts. A direct inventory found 216,073 hints for
+  113,616 distinct cells (1.90x amplification): 33,381 cells appeared in more
+  than one generation and one appeared in 22. Add a churn schedule with many
+  generations indexing the same bounded cell set: alarm-truth reconciliation
+  must scale with distinct unresolved cells, successful marker retirement must
+  survive waker loss, and obsolete generation hints must not multiply restores.
+  Teeth should discard the completed prefix on restart or reconcile once per
   historical generation. The `4836a00` → `ec68ad9` → `639c7d5` →
   generation-index fixes and the incremental-cleanup fixes have fault-injected
   process coverage, while DST currently checks the liveness decision and
