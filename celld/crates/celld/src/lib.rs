@@ -255,7 +255,7 @@ const DEFAULT_MAX_CONCURRENT_HIBERNATIONS: usize = 4;
 /// strands every later request round-robined to that isolate even while another
 /// isolate is idle. A single receiver lets the next available isolate take the
 /// oldest request.
-struct WorkerPool {
+pub(crate) struct WorkerPool {
     tx: mpsc::Sender<WorkerJob>,
 }
 
@@ -1085,6 +1085,7 @@ fn spawn_cell(
                             body,
                             headers,
                             inline_activity: _inline_activity,
+                            fallback_workers: _fallback_workers,
                             reply,
                         } => {
                             if let Err(error) = w.worker_fetch_and_reply(
@@ -3190,6 +3191,7 @@ async fn handle(State(st): State<AppState>, mut req: axum::extract::Request) -> 
                 body,
                 headers,
                 inline_activity,
+                fallback_workers: st.workers.clone(),
                 reply,
             })
             .map_err(|_| ()),

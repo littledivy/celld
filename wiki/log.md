@@ -8423,3 +8423,41 @@
   a DST wishlist item. The next example-derived hills are faulted alarm and
   WebSocket lifecycle runs; clean ring/fairness and 100,000-cell claims wait
   for a fresh R2 bucket so old deployment classes cannot consume recovery work.
+
+- 2026-08-01 (Simultaneous actor rings found and fixed an inline-Worker
+  collision) The ten-node standalone fleet first passed 60/60 exact A→A,
+  A→B, and reentrant A→B→A checks across every ingress. With ten-cell,
+  ten-hop rings and a one-hour idle threshold, one ring under 64 overlapping
+  traversals sustained 234 completed rings/s; 64 independent rings at the same
+  total concurrency sustained 708 rings/s with 21,235/21,235 successes and
+  evenly distributed progress. Raising both ring count and concurrency to 256
+  completed 19,811/19,811 cold traversals but moved beyond the latency knee
+  (p99 7.70 s, max 29.98 s). Raw results are
+  `.state/results/actor-smoke-20260801T073146Z`,
+  `.state/results/ring-n1-c64-20260801T073314Z`,
+  `.state/results/ring-n64-c64-20260801T073358Z`, and
+  `.state/results/ring-n256-c256-20260801T073445Z`.
+
+  An immediate warm repeat of those same 2,560 cells raised throughput to
+  1,759 completed rings/s and improved p99 to 1.85 s, showing that most of the
+  first-run tail was activation/R2. It also produced one genuine failure among
+  52,765 attempts: `reentrant worker-fetch unsupported`. An idle cell normally
+  hosts the top-level Worker inline so calls to its own actor avoid a host hop;
+  under this overlap, one Worker job was observed while that isolate was
+  already pumping a nested actor event. Two Worker events cannot run nested in
+  one V8 isolate. The runtime now reschedules the colliding job to the ordinary
+  stateless Worker pool with the same request ID and reply channel; subsequent
+  actor calls can re-enter the busy cell through the supported host path. Raw
+  red evidence is
+  `.state/results/ring-n256-c256-warm-20260801T073533Z`.
+
+  The process corpus now runs two 256-way overlapping warm waterfall rounds,
+  and a source-contract tooth prevents the explicit rejection from returning.
+  Rust tests, the regular monorepo suite, the focused reentrant matrix, and the
+  complete private engine/DST/standalone/native-deploy gate are green. The
+  `wiki/designs/dst.md` nested-call wishlist now records the concrete invariant:
+  collision must reschedule without losing request/reply identity or actor
+  progress. DST still lacks the Worker/cell queue boundary needed to execute
+  that tooth. This reused bucket had 229 expired node sessions, so the semantic
+  failure is valid but the rates remain exploratory rather than clean capacity
+  claims.

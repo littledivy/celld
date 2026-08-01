@@ -124,8 +124,16 @@ not a reason to delay the fix.
   V8 handler stays outside DST, but `CellRuntime` can emit scripted
   call/suspend/resume/complete events. Model bounded Worker slots, per-actor
   serialization, reentrancy, cancellation, and one slow ring among many fast
-  rings; assert global progress and bounded starvation. This is a wishlist
-  item until the ring lab produces a concrete invariant or failure shape.
+  rings; assert global progress and bounded starvation. The 256-ring warm lab
+  produced the first concrete failure: one top-level Worker fetch was observed
+  while its chosen cell isolate was pumping a nested actor event and escaped
+  as `reentrant worker-fetch unsupported`. Add top-level Worker dispatch and a
+  stateless fallback queue to the model. The invariant is that a Worker event
+  may never execute nested in the same isolate, but collision must reschedule
+  it with the same request/reply identity while actor callbacks continue to
+  make progress. A tooth that rejects instead of rescheduling must fail. The
+  process suite immediately covers overlapping warm waterfalls; DST cannot
+  yet express the Worker/cell queue boundary.
 
 ### Closing the seam — slice tracker (roadmap #1)
 

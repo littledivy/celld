@@ -1779,6 +1779,30 @@ async function actorFetchCyclesRemainReentrant(): Promise<void> {
       assert.equal(response.status, 200, `concurrent waterfall ${index} must complete`);
       assert.deepEqual(await response.json(), { size: 11, final: 10, hops: 10 });
     }
+    // The release lab found that a warm fleet with many overlapping rings can
+    // deliver a second top-level Worker fetch to a cell while its isolate is
+    // pumping a nested actor event. That Worker event must fall back to the
+    // stateless pool, not escape as "reentrant worker-fetch unsupported".
+    // Reuse every ring for the second round so this covers the warm shape that
+    // exposed the failure rather than only concurrent cold activation.
+    for (let round = 0; round < 2; round++) {
+      const overlapped = await Promise.all(
+        Array.from({ length: 256 }, (_, index) =>
+          fetch(
+            `http://127.0.0.1:${port}/?size=11&remaining=10&prefix=overlapped-${index}`,
+            { signal: AbortSignal.timeout(30_000) },
+          )),
+      );
+      for (const [index, response] of overlapped.entries()) {
+        const text = await response.text();
+        assert.equal(
+          response.status,
+          200,
+          `warm overlapped waterfall ${round}:${index} failed: ${text}`,
+        );
+        assert.deepEqual(JSON.parse(text), { size: 11, final: 10, hops: 10 });
+      }
+    }
   } finally {
     await stop([child], [bucket.server], [runtime]);
   }

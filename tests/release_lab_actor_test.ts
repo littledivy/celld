@@ -131,3 +131,12 @@ Deno.test("actor chain summary exposes starved and overlapping groups", () => {
   assert.equal(summary.successful_latency_p99_ms.p99, 30);
   assert.deepEqual(summary.least_progress_groups.map((group) => group.group), [2, 1, 0]);
 });
+
+Deno.test("reentrant Worker collisions retain a stateless fallback", async () => {
+  const source = await Deno.readTextFile(
+    new URL("../celld/crates/celld/src/js.rs", import.meta.url),
+  );
+  assert.doesNotMatch(source, /reply\.send\(Err\(anyhow!\("reentrant worker-fetch unsupported"/);
+  assert.match(source, /fallback_workers\.send\(crate::WorkerJob::Fetch/);
+  assert.match(source, /request_id:\s*Some\(request_id\)/);
+});

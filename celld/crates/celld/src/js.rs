@@ -287,6 +287,11 @@ pub enum CellJob {
         /// Keeps the landing cell unavailable to another top-level Worker
         /// request until this event, including post-response work, is done.
         inline_activity: crate::CellActivityGuard,
+        /// If this job is observed while another event is already driving the
+        /// landing isolate, run it on the ordinary stateless Worker pool. A
+        /// Worker fetch cannot be nested in the same V8 isolate, but its DO
+        /// calls may safely re-enter this cell through the normal host path.
+        fallback_workers: Arc<crate::WorkerPool>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     },
     Rpc {
@@ -929,12 +934,30 @@ fn handle_reentrant_job(
                 call_dispatch_ws_closed(tc, &scope, ws_id, code, &reason, was_clean, rx);
             let _ = reply.send(result);
         }
-        // Reentrant worker-fetch does not arise for sync handlers (resolves in
-        // microtasks without an await). The prototype's inline-worker flow never
-        // re-enters here; a real async worker under the flag would need the
-        // non-reentrant path. Reply so the caller never hangs.
-        CellJob::WorkerFetch { reply, .. } => {
-            let _ = reply.send(Err(anyhow!("reentrant worker-fetch unsupported")));
+        // Two top-level Worker events cannot run concurrently in one isolate.
+        // The idle reservation normally prevents this path, but a queued job
+        // can be observed by a nested actor event under enough overlap. Move
+        // it to the stateless pool; any call back to this cell then arrives as
+        // an ordinary reentrant CellJob::Fetch, which is supported above.
+        CellJob::WorkerFetch {
+            request_id,
+            url,
+            method,
+            body,
+            headers,
+            inline_activity: _inline_activity,
+            fallback_workers,
+            reply,
+        } => {
+            let _ = fallback_workers.send(crate::WorkerJob::Fetch {
+                queued_at: Instant::now(),
+                url,
+                method,
+                body,
+                headers,
+                request_id: Some(request_id),
+                reply,
+            });
         }
         CellJob::AbortFetch { request_id } => {
             match abort_incoming_request(tc, request_id) {
