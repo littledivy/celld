@@ -8595,3 +8595,15 @@
   `.state/results/ring-n1000-c256-closed-loop-warm-20260801T092500Z`; bound
   phase and node evidence is
   `.state/results/20260801T092631Z-20260801T092500Z-ring-n1000-closed-loop-green`.
+
+  Raising concurrency to 1,000 made every ring active simultaneously and stayed
+  green: 151,993/151,993 exact traversals, zero failures, all 1,000 rings
+  progressing, and 1,267 rings/s. Relative to c256, throughput rose 30% while
+  p50 moved from 94 to 405 ms and p99 from 2.10 to 6.04 s; max was 42.61 s.
+  Per-hop route p99/max were 6.29/10.74 s, with capacity-wait max 8.90 s and
+  restore max 6.32 s. Nine forced capacity candidates rejected internally, all
+  rerouted without a client error. Every node converged unpressured at 920-931
+  residents after shedding 2,586-4,269 cells. Raw evidence is
+  `.state/results/ring-n1000-c1000-closed-loop-warm-20260801T093000Z`; bound
+  evidence is
+  `.state/results/20260801T093132Z-20260801T093000Z-ring-n1000-c1000-closed-loop-green`.
