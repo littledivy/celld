@@ -964,8 +964,12 @@ fn spawn_cell(
     cx: &Arc<Ctx>,
     epoch: u64,
     fresh: bool,
-) -> Cell {
+) -> (
+    Cell,
+    tokio::sync::oneshot::Receiver<anyhow::Result<()>>,
+) {
     let (tx, rx) = mpsc::channel::<CellJob>();
+    let (startup_tx, startup_rx) = tokio::sync::oneshot::channel();
     let activity = CellActivity::new();
     let thread_activity = activity.clone();
     let next_alarm_ms = Arc::new(std::sync::atomic::AtomicI64::new(-1));
@@ -989,6 +993,16 @@ fn spawn_cell(
         if let Err(e) = storage::open(&sc, &db) {
             warn!(%e, cell = %sc, "storage open");
             startup_timing.emit("error", "storage_open");
+            let _ = startup_tx.send(Err(e.context("cell storage open failed")));
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if std::env::var("CELLD_TEST_CELL_STARTUP_FAILURE").as_deref() == Ok("1") {
+            let error = anyhow::anyhow!("injected cell isolate startup failure");
+            warn!(%error, cell = %sc, "cell isolate load failed");
+            startup_timing.emit("error", "worker_load");
+            storage::close(&sc);
+            let _ = startup_tx.send(Err(error));
             return;
         }
         js::touch(&sc);
@@ -997,6 +1011,8 @@ fn spawn_cell(
             Err(e) => {
                 warn!(%e, cell = %sc, "cell isolate load failed");
                 startup_timing.emit("error", "worker_load");
+                storage::close(&sc);
+                let _ = startup_tx.send(Err(e.context("cell isolate load failed")));
                 return;
             }
         };
@@ -1005,6 +1021,8 @@ fn spawn_cell(
                 if let Err(e) = w.set_id_name(&sc, &name) {
                     warn!(%e, cell = %sc, "restore actor name");
                     startup_timing.emit("error", "actor_name_restore");
+                    storage::close(&sc);
+                    let _ = startup_tx.send(Err(e.context("restore actor name")));
                     return;
                 }
             }
@@ -1012,6 +1030,8 @@ fn spawn_cell(
             Err(e) => {
                 warn!(%e, cell = %sc, "read actor name");
                 startup_timing.emit("error", "actor_name_read");
+                storage::close(&sc);
+                let _ = startup_tx.send(Err(e.context("read actor name")));
                 return;
             }
         }
@@ -1020,6 +1040,7 @@ fn spawn_cell(
         thread_activation_alarm_ms
             .store(alarm_mirror.load(Ordering::Acquire), Ordering::Release);
         startup_timing.emit("ready", "");
+        let _ = startup_tx.send(Ok(()));
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(CellJob::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1140,12 +1161,15 @@ fn spawn_cell(
         storage::unwatch_alarm(&sc);
         storage::close(&sc);
     });
-    Cell {
-        tx,
-        activity,
-        next_alarm_ms,
-        activation_alarm_ms,
-    }
+    (
+        Cell {
+            tx,
+            activity,
+            next_alarm_ms,
+            activation_alarm_ms,
+        },
+        startup_rx,
+    )
 }
 
 async fn resolve_owner_cached(
@@ -1191,6 +1215,7 @@ struct CellRouteTiming {
     ownership_acquire_us: u64,
     replica_discovery_us: u64,
     restore_us: u64,
+    isolate_startup_us: u64,
     registry_insert_us: u64,
     owner_cache_hit: bool,
     node_cache_hit: bool,
@@ -1259,6 +1284,7 @@ impl CellRouteTiming {
             ownership_acquire_us: 0,
             replica_discovery_us: 0,
             restore_us: 0,
+            isolate_startup_us: 0,
             registry_insert_us: 0,
             owner_cache_hit: false,
             node_cache_hit: false,
@@ -1301,6 +1327,7 @@ impl CellRouteTiming {
             ownership_acquire_us = self.ownership_acquire_us,
             replica_discovery_us = self.replica_discovery_us,
             restore_us = self.restore_us,
+            isolate_startup_us = self.isolate_startup_us,
             registry_insert_us = self.registry_insert_us,
             "cell route resolved"
         );
@@ -1568,11 +1595,29 @@ async fn finish_activation(
     timing.replica_discovery_us = activated.replica_discovery_us;
     timing.restore_us = activated.restore_us;
     let db = activated.path.to_string_lossy().into_owned();
-    // Registration intentionally does not wait for V8 startup. Dispatches
-    // queue on the cell channel until its isolate is ready, preserving the
-    // established activation lifecycle while the isolate thread emits its
-    // own asynchronous startup timing event.
-    let cell = spawn_cell(&scope, &db, &cx, epoch, fresh);
+    // A failed isolate must never become a resident route. In particular, a
+    // deployment that removes a Durable Object class can encounter older
+    // cells during alarm/dead-node recovery; registering before actor-name
+    // restoration completes leaves a dead sender that poisons unrelated
+    // top-level Worker requests and consumes resident capacity indefinitely.
+    let isolate_started = Instant::now();
+    let (cell, startup) = spawn_cell(&scope, &db, &cx, epoch, fresh);
+    let startup = startup
+        .await
+        .map_err(|error| anyhow::anyhow!("cell isolate startup channel closed: {error}"))
+        .and_then(|result| result);
+    timing.isolate_startup_us = isolate_started.elapsed().as_micros() as u64;
+    if let Err(error) = startup {
+        timing.emit(
+            &cx,
+            &scope,
+            "activation_error",
+            "isolate_startup",
+            Some((&cx.node, epoch)),
+            fresh,
+        );
+        return Err(error);
+    }
     let registry_started = Instant::now();
     let mut reg = cx.registry.lock().unwrap();
     if let Some(existing) = reg.get(&scope) {

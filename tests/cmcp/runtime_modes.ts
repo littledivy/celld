@@ -2083,7 +2083,7 @@ async function assertCrossNodeWebSocketBroadcast(
   }
 }
 
-async function activationTimingDoesNotWaitForIsolateStartup(): Promise<void> {
+async function activationWaitsForIsolateStartup(): Promise<void> {
   const source = `
     export class TestObject {
       fetch() { return new Response("startup-barrier-ready"); }
@@ -2225,25 +2225,114 @@ async function activationTimingDoesNotWaitForIsolateStartup(): Promise<void> {
       (value) => ({ value, error: undefined }),
       (error) => ({ value: undefined, error }),
     );
-    await within(
-      routeObserved,
-      "activation stayed coupled to the blocked isolate startup",
+    const routeCompletedWhileBlocked = await Promise.race([
+      routeObserved.then(() => true),
+      new Promise<false>((resolve) => setTimeout(() => resolve(false), 250)),
+    ]);
+    assert.equal(
+      routeCompletedWhileBlocked,
+      false,
+      "activation must not publish a resident route before isolate startup succeeds",
     );
     await assert.rejects(
       Deno.stat(barrier),
       Deno.errors.NotFound,
-      "the test must observe route completion before releasing isolate startup",
+      "the test must hold isolate startup until it checks route admission",
     );
     await Deno.writeTextFile(barrier, "continue");
     const fetched = await response;
     if (fetched.error) throw fetched.error;
     assert.equal(await fetched.value.text(), "startup-barrier-ready");
-    await within(startupObserved, "isolate startup timing was not emitted");
+    const startupLine = await within(startupObserved, "isolate startup timing was not emitted");
+    const routeLine = await within(routeObserved, "activation timing was not emitted");
+    assert.match(routeLine, /isolate_startup_us=[1-9][0-9]*/);
+    assert.ok(
+      observed.indexOf(startupLine) < observed.indexOf(routeLine),
+      "isolate readiness must precede resident route publication",
+    );
   } finally {
     await Deno.writeTextFile(barrier, "continue").catch(() => {});
     await stop([child], [bucket.server], [runtimeDirectory]);
     await logPump;
     await childStatus;
+  }
+}
+
+async function failedIsolateStartupDoesNotPoisonIngress(): Promise<void> {
+  const source = `
+    export class TestObject {
+      fetch() { return new Response("cell-ready"); }
+    }
+    export default {
+      fetch(request, env) {
+        if (new URL(request.url).pathname === "/activate") {
+          return env.OBJECT.getByName("startup-failure").fetch(request);
+        }
+        return new Response("worker-healthy");
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const runtimeDirectory = await Deno.makeTempDir({
+    prefix: "celld-isolate-startup-failure-",
+  });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_NODE: "failed-isolate-startup",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "10000",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      CELLD_TEST_CELL_STARTUP_FAILURE: "1",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+  try {
+    await waitForBody(port, "worker-healthy");
+    const activation = await fetch(`http://127.0.0.1:${port}/activate`, {
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(activation.status, 500);
+    assert.match(await activation.text(), /injected cell isolate startup failure/);
+
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const response = await fetch(`http://127.0.0.1:${port}/`, {
+        signal: AbortSignal.timeout(1_000),
+      });
+      assert.equal(response.status, 200);
+      assert.equal(
+        await response.text(),
+        "worker-healthy",
+        "a failed cell isolate must not leave a dead resident Worker route",
+      );
+    }
+  } finally {
+    await stop([child], [bucket.server], [runtimeDirectory]);
   }
 }
 
@@ -7828,7 +7917,8 @@ if (selectedSuite === "replication") {
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
 } else if (selectedSuite === "routing") {
-  await activationTimingDoesNotWaitForIsolateStartup();
+  await activationWaitsForIsolateStartup();
+  await failedIsolateStartupDoesNotPoisonIngress();
   await coldActivationsRespectDedicatedBudget();
   await nodeLeaseUsesDedicatedStorageTransport();
   await unavailableNodeLookupIsNegativeCached();
@@ -7879,7 +7969,8 @@ if (selectedSuite === "all") {
   await twoCachedManagedNodesStartWhileControlIsUnavailable();
   await warmManagedRestartUsesSavedEnrollment();
   await twoBareManagedNodesProxyAndFailOver();
-  await activationTimingDoesNotWaitForIsolateStartup();
+  await activationWaitsForIsolateStartup();
+  await failedIsolateStartupDoesNotPoisonIngress();
   await coldActivationsRespectDedicatedBudget();
   await nodeLeaseUsesDedicatedStorageTransport();
   await unavailableNodeLookupIsNegativeCached();
