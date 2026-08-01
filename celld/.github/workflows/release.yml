@@ -56,7 +56,7 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
           cargo build --release --locked
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/celld/Cargo.toml | head -1)
           target/release/celld --version | grep -F "$version"
 
       - name: Package
@@ -99,7 +99,7 @@ jobs:
       - name: Build the test stage
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/celld/Cargo.toml | head -1)
           docker buildx build \
             --platform linux/amd64 \
             --target test \
@@ -154,7 +154,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/celld/Cargo.toml | head -1)
           tag="v$version"
           existing=$(gh release view "$tag" --json isDraft \
             --jq .isDraft 2>/dev/null || echo "absent")
@@ -214,7 +214,7 @@ jobs:
       - name: Resolve and validate the release tag
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/celld/Cargo.toml | head -1)
           test "${{ github.event.release.tag_name }}" = "v$version"
           echo "TAG_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "CELLD_VERSION=$version" >> "$GITHUB_ENV"
@@ -279,7 +279,7 @@ jobs:
       - name: Resolve and validate the release tag
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/celld/Cargo.toml | head -1)
           test "${{ github.event.release.tag_name }}" = "v$version"
           echo "TAG_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "CELLD_VERSION=$version" >> "$GITHUB_ENV"
