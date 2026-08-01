@@ -1039,7 +1039,10 @@ changed example was deployed.
 Population phases print progress every 100 completed requests. Once any request fails, the driver
 stops scheduling new work, drains only the at-most-concurrency requests already in flight, and
 returns the first red result. A large corpus must not multiply one systemic timeout by every
-remaining cell.
+remaining cell. For multi-cell `router` and `body` runs, the summary also separates initial
+population from the verification pass, including elapsed time, throughput, and latency distributions
+for each. Keep the idle threshold shorter than the population phase when the verification pass is
+intended to measure hibernate/wake cycling.
 
 ## Evidence and cleanup
 

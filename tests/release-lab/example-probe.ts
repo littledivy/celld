@@ -203,64 +203,92 @@ async function probeAsyncCounter(context: ProbeContext) {
 }
 
 async function probeBody(context: ProbeContext) {
-  const baselines = await mapLimit(
-    Array.from({ length: context.options.actors }, (_, actor) => actor),
-    context.options.concurrency,
-    async (actor) => {
-      const url = new URL(`/${context.options.prefix}-${actor}`, ingressFor(context, actor));
-      const payload = await fetchJson(context, url, {
-        method: "POST",
-        body: JSON.stringify({ n: 0, marker: `baseline-${actor}` }),
-      }) as { echoed: { marker: string }; sum: number };
-      if (payload.echoed.marker !== `baseline-${actor}`) throw new Error(`baseline echo ${actor}`);
-      return payload.sum;
-    },
+  const population = await measurePhase(
+    context,
+    "population",
+    () =>
+      mapLimit(
+        Array.from({ length: context.options.actors }, (_, actor) => actor),
+        context.options.concurrency,
+        async (actor) => {
+          const url = new URL(`/${context.options.prefix}-${actor}`, ingressFor(context, actor));
+          const payload = await fetchJson(context, url, {
+            method: "POST",
+            body: JSON.stringify({ n: 0, marker: `baseline-${actor}` }),
+          }) as { echoed: { marker: string }; sum: number };
+          if (payload.echoed.marker !== `baseline-${actor}`) {
+            throw new Error(`baseline echo ${actor}`);
+          }
+          return payload.sum;
+        },
+      ),
   );
+  const baselines = population.value;
   const values = Array.from({ length: context.options.actors }, () => [] as number[]);
-  await runLoad(context, async (index, ingress) => {
-    const actor = index % context.options.actors;
-    const marker = `${context.options.prefix}-${index}`;
-    const payload = await fetchJson(
-      context,
-      new URL(`/${context.options.prefix}-${actor}`, ingress),
-      { method: "POST", body: JSON.stringify({ n: 1, marker }) },
-    ) as { echoed: { n: number; marker: string }; sum: number };
-    if (payload.echoed.n !== 1 || payload.echoed.marker !== marker) {
-      throw new Error(`echo mismatch for ${marker}: ${JSON.stringify(payload)}`);
-    }
-    values[actor].push(payload.sum);
-  });
+  const verification = await measurePhase(
+    context,
+    "verification",
+    () =>
+      runLoad(context, async (index, ingress) => {
+        const actor = index % context.options.actors;
+        const marker = `${context.options.prefix}-${index}`;
+        const payload = await fetchJson(
+          context,
+          new URL(`/${context.options.prefix}-${actor}`, ingress),
+          { method: "POST", body: JSON.stringify({ n: 1, marker }) },
+        ) as { echoed: { n: number; marker: string }; sum: number };
+        if (payload.echoed.n !== 1 || payload.echoed.marker !== marker) {
+          throw new Error(`echo mismatch for ${marker}: ${JSON.stringify(payload)}`);
+        }
+        values[actor].push(payload.sum);
+      }),
+  );
   for (let actor = 0; actor < values.length; actor++) {
     assertGapFree(values[actor], baselines[actor] + 1, values[actor].length, `body actor ${actor}`);
   }
-  return { actors: context.options.actors, exact_responses: context.options.requests };
+  return {
+    actors: context.options.actors,
+    exact_responses: context.options.requests,
+    phases: { population: population.metrics, verification: verification.metrics },
+  };
 }
 
 async function probeRouter(context: ProbeContext) {
-  const baselines = await mapLimit(
-    Array.from({ length: context.options.actors }, (_, actor) => actor),
-    context.options.concurrency,
-    async (actor) => {
-      const name = `${context.options.prefix}-${actor}`;
-      const payload = await fetchJson(context, new URL(`/${name}`, ingressFor(context, actor))) as {
-        name: string;
-        n: number;
-      };
-      if (payload.name !== name) throw new Error(`route mismatch for ${name}`);
-      return payload.n;
-    },
+  const population = await measurePhase(
+    context,
+    "population",
+    () =>
+      mapLimit(
+        Array.from({ length: context.options.actors }, (_, actor) => actor),
+        context.options.concurrency,
+        async (actor) => {
+          const name = `${context.options.prefix}-${actor}`;
+          const payload = await fetchJson(
+            context,
+            new URL(`/${name}`, ingressFor(context, actor)),
+          ) as { name: string; n: number };
+          if (payload.name !== name) throw new Error(`route mismatch for ${name}`);
+          return payload.n;
+        },
+      ),
   );
+  const baselines = population.value;
   const values = Array.from({ length: context.options.actors }, () => [] as number[]);
-  await runLoad(context, async (index, ingress) => {
-    const actor = index % context.options.actors;
-    const name = `${context.options.prefix}-${actor}`;
-    const payload = await fetchJson(context, new URL(`/${name}`, ingress)) as {
-      name: string;
-      n: number;
-    };
-    if (payload.name !== name) throw new Error(`route mismatch for ${name}`);
-    values[actor].push(payload.n);
-  });
+  const verification = await measurePhase(
+    context,
+    "verification",
+    () =>
+      runLoad(context, async (index, ingress) => {
+        const actor = index % context.options.actors;
+        const name = `${context.options.prefix}-${actor}`;
+        const payload = await fetchJson(context, new URL(`/${name}`, ingress)) as {
+          name: string;
+          n: number;
+        };
+        if (payload.name !== name) throw new Error(`route mismatch for ${name}`);
+        values[actor].push(payload.n);
+      }),
+  );
   for (let actor = 0; actor < values.length; actor++) {
     assertGapFree(
       values[actor],
@@ -269,7 +297,11 @@ async function probeRouter(context: ProbeContext) {
       `router actor ${actor}`,
     );
   }
-  return { actors: context.options.actors, exact_responses: context.options.requests };
+  return {
+    actors: context.options.actors,
+    exact_responses: context.options.requests,
+    phases: { population: population.metrics, verification: verification.metrics },
+  };
 }
 
 async function probeWebSocket(context: ProbeContext) {
@@ -381,6 +413,30 @@ async function fetchText(context: ProbeContext, url: URL, init?: RequestInit) {
       }));
     }
   }
+}
+
+export async function measurePhase<T>(
+  context: Pick<ProbeContext, "requests" | "completed" | "latencies">,
+  name: string,
+  operation: () => Promise<T>,
+) {
+  const started = performance.now();
+  const requestStart = context.requests;
+  const completedStart = context.completed;
+  const latencyStart = context.latencies.length;
+  console.log(JSON.stringify({ type: "subphase", phase: name, state: "start" }));
+  const value = await operation();
+  const elapsedMs = performance.now() - started;
+  const completed = context.completed - completedStart;
+  const metrics = {
+    elapsed_ms: round(elapsedMs),
+    attempted_requests: context.requests - requestStart,
+    completed_requests: completed,
+    requests_per_second: round(completed / (elapsedMs / 1000)),
+    latency_ms: distribution(context.latencies.slice(latencyStart)),
+  };
+  console.log(JSON.stringify({ type: "subphase", phase: name, state: "end", ...metrics }));
+  return { value, metrics };
 }
 
 export function assertGapFree(values: number[], first: number, count: number, label: string) {

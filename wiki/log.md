@@ -8371,3 +8371,27 @@
   under the fleet's 10,000-resident cap without launching 100,000 requests at
   once. These were harness defects, not runtime transitions, so no DST wishlist
   item was added.
+
+- 2026-08-01 (The exact public router completed a 10,000-cell residency cycle,
+  but the dirty bucket made wake performance deliberately non-canonical) With
+  a fleet cap of 1,000 residents/node and a 30-second idle threshold, the probe
+  created 10,000 independent named counters, then revisited every counter after
+  early names had hibernated. All 20,000 operations completed and every one of
+  10,000 counters returned the exact next value: zero transport, status,
+  integrity, missing, or duplicate failures. Total elapsed time was 1,176
+  seconds; combined latency was p50 1.32 s, p95 7.62 s, p99 9.29 s, max 18.04
+  s. Progress evidence shows initial population around 70 cells/s and the
+  hibernated verification pass mostly around 10-25 wakes/s.
+
+  Do not publish those rates as clean celld capacity. The bucket held 183 node
+  sessions (173 expired), and n1 simultaneously retried old `BenchActor`
+  sessions absent from the `Counter` deployment. During the run n1 reached
+  roughly 3.5 cores/4.9 GiB while peers were around 0.5-1.3 cores/2 GiB. Raw
+  driver evidence is
+  `.state/results/example-router-10000-retry-20260801T064508Z`; bound fleet
+  evidence is
+  `.state/results/20260801T070545Z-20260801T070517Z-public-router-10000-cycle-green`.
+  The driver now records population and verification latency separately; this
+  run predates that split, so its phase rates come from progress cadence and
+  remain approximate. Repeat the identical shape on a fresh bucket before
+  tuning wake throughput or extending the corpus toward 100,000 cells.

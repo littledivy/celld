@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { assertGapFree, mapLimit } from "./release-lab/example-probe.ts";
+import { assertGapFree, mapLimit, measurePhase } from "./release-lab/example-probe.ts";
 
 Deno.test("public example probe accepts a gap-free concurrent sequence", () => {
   assert.doesNotThrow(() => assertGapFree([14, 12, 13, 11], 11, 4, "counter"));
@@ -54,4 +54,25 @@ Deno.test("public example population stops scheduling after the first red reques
     /systemic red/,
   );
   assert.deepEqual(attempted.sort((left, right) => left - right), [0, 1, 2, 3, 4, 5, 6]);
+});
+
+Deno.test("public example phases isolate request and latency deltas", async () => {
+  const context = { requests: 10, completed: 9, latencies: [999] };
+  const phase = await measurePhase(context, "verification", () => {
+    context.requests += 3;
+    context.completed += 3;
+    context.latencies.push(10, 20, 30);
+    return Promise.resolve("value");
+  });
+  assert.equal(phase.value, "value");
+  assert.equal(phase.metrics.attempted_requests, 3);
+  assert.equal(phase.metrics.completed_requests, 3);
+  assert.deepEqual(phase.metrics.latency_ms, {
+    count: 3,
+    p50: 20,
+    p95: 30,
+    p99: 30,
+    max: 30,
+  });
+  assert.ok(phase.metrics.elapsed_ms >= 0);
 });
