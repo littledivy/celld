@@ -147,6 +147,32 @@ errors PROPAGATE via `?` (matching `create_cell`/`acquire_cell` today);
 `finish_activation`'s `if fresh { create_cell } else { acquire_cell }` site;
 retire both once the ownership conformance tests are green.
 
+*Remaining slices — the per-scope `Cell` foundation (reify `Ctx` → `State`).*
+Every flip past acquisition needs production to HOLD a `lifecycle::Cell` per
+scope and make it the source of truth. The seam (mapped): `acquire_via_core`
+returns the `Owned` `Cell`; store it in a new `Ctx.lifecycle_cells` map at
+acquisition; `finish_activation` retrieves it (no threading through the spawn).
+Then:
+
+- *Slice 2 — restore → resident.* After `repl.activate`, read `alarm_state(scope)`
+  (the SQLite truth the restore loaded — the same source `watch_alarm` seeds the
+  atomic from) into `RestoreOk{alarm}`, driving the `Cell` to `resident`; perform
+  `DeleteWakeEntries` via the flusher (unifying its existing activation-delete).
+  Modest standalone value — the transition runs, but nothing reads the `Cell`
+  yet.
+- *Slice 3 — alarm ownership.* The hard one: `fire_due_alarm` drives `on_event`
+  (`Tick → RunAlarm`, `AlarmOutcome → ConsumeAlarm`/reschedule) with `Cell.alarm`
+  as truth and `storage` as the executor of `ArmDurable`/`ConsumeAlarm`. This is
+  a state-ownership MIGRATION — `Cell.alarm` replaces the SQLite value that
+  `fire_due_alarm`, the sweep, and `watch_alarm`'s atomic all read today, so all
+  those readers move to the `Cell`. Large; the SQLite impedance B1 flagged.
+- *Slice 4 — hibernation.* The sweep feeds `BeginHibernate → PutWakeEntry`,
+  gating eviction on `WakeEntryOk`.
+
+Each slice is cutover-only on the critical activation/alarm paths — verify every
+one against the full CMCP activation gate, as the acquisition cutover was. This
+is a multi-slice project, not one pass.
+
 **C. Adapter-faithfulness test** (orthogonal, cheap). A conformance test that
 the executor performs each `Effect` correctly: `Fence ⇒ process::exit`,
 `CasWrite ⇒ the conditional S3 call`, `ArmDurable ⇒ wake-entry write`,
