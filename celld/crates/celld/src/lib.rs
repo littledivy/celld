@@ -2533,6 +2533,59 @@ async fn activate_orphaned_cell(
     }
 }
 
+/// Reconcile a dead owner's cells with bounded concurrency and persist
+/// progress as each activation completes. A large batch can run for minutes;
+/// deferring old-marker deletion until its slowest failure returns makes an
+/// interrupted or partial sweep replay every earlier success.
+async fn activate_dead_node_cells(
+    cx: Arc<Ctx>,
+    dead_node: String,
+    cells: Vec<String>,
+    mut markers: HashMap<String, String>,
+) -> (Vec<(String, bool, anyhow::Result<()>)>, Vec<String>) {
+    use futures_util::stream::{self, StreamExt};
+
+    let cells: Vec<(String, Option<String>)> = cells
+        .into_iter()
+        .map(|scope| {
+            let marker = markers.remove(&scope);
+            (scope, marker)
+        })
+        .collect();
+    let results = stream::iter(cells)
+        .map(|(scope, marker)| {
+            let cx = cx.clone();
+            let dead_node = dead_node.clone();
+            async move {
+                let mut result = if cx.registry.lock().unwrap().contains_key(&scope) {
+                    Ok(())
+                } else {
+                    activate_orphaned_cell(&cx, &dead_node, &scope).await
+                };
+                let mut marker_retired = false;
+                if result.is_ok() {
+                    if let Some(marker) = marker {
+                        match ownership::delete_node_cell_markers(
+                            &cx.c,
+                            &cx.bucket,
+                            vec![marker],
+                        ).await {
+                            Ok(()) => marker_retired = true,
+                            Err(error) => result = Err(error.context(
+                                "delete reconciled dead-node ownership marker",
+                            )),
+                        }
+                    }
+                }
+                (scope, marker_retired, result)
+            }
+        })
+        .buffer_unordered(ALARM_WAKE_ACTIVATION_CONCURRENCY)
+        .collect()
+        .await;
+    (results, markers.into_values().collect())
+}
+
 async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
                  args: js::RpcData)
     -> anyhow::Result<js::RpcData>
@@ -5199,55 +5252,25 @@ async fn async_main() -> anyhow::Result<()> {
                     }
                     let candidates = cells.len();
                     let sweep_started = Instant::now();
-                    let mut indexed_markers = markers_by_dead.remove(&node).unwrap_or_default();
-                    let results = run_alarm_wake_batch(cells, {
-                        let wcx = wcx.clone();
-                        let dead_node = node.clone();
-                        move |scope| {
-                            let wcx = wcx.clone();
-                            let dead_node = dead_node.clone();
-                            async move {
-                                let result = if wcx.registry.lock().unwrap().contains_key(&scope) {
-                                    Ok(())
-                                } else {
-                                    activate_orphaned_cell(&wcx, &dead_node, &scope).await
-                                };
-                                (scope, result)
-                            }
-                        }
-                    })
-                    .await;
+                    let (results, remaining_markers) = activate_dead_node_cells(
+                        wcx.clone(),
+                        node.clone(),
+                        cells,
+                        markers_by_dead.remove(&node).unwrap_or_default(),
+                    ).await;
                     let mut complete = true;
                     let mut activated = 0usize;
-                    let mut reconciled_markers = Vec::new();
-                    for (scope, result) in results {
+                    let mut markers_retired = 0usize;
+                    for (scope, marker_retired, result) in results {
                         match result {
                             Ok(()) => {
                                 activated += 1;
-                                if let Some(marker) = indexed_markers.remove(&scope) {
-                                    reconciled_markers.push(marker);
-                                }
+                                markers_retired += usize::from(marker_retired);
                                 debug!(%scope, %node, "death sweep activated orphaned cell");
                             }
                             Err(error) => {
                                 complete = false;
                                 warn!(%scope, %node, %error, "death sweep failed");
-                            }
-                        }
-                    }
-                    let mut markers_retired = 0usize;
-                    if !reconciled_markers.is_empty() {
-                        let count = reconciled_markers.len();
-                        match ownership::delete_node_cell_markers(
-                            &wcx.c,
-                            &wcx.bucket,
-                            reconciled_markers,
-                        ).await {
-                            Ok(()) => markers_retired = count,
-                            Err(error) => {
-                                complete = false;
-                                warn!(%node, %error, markers = count,
-                                    "reconciled dead-node index cleanup failed");
                             }
                         }
                     }
@@ -5270,11 +5293,10 @@ async fn async_main() -> anyhow::Result<()> {
                     // the complete successful prefix.
                     if !complete { continue; }
                     if !dead_node.ownership_index_generation.is_empty() {
-                        let markers = indexed_markers.into_values().collect();
                         if let Err(error) = ownership::delete_node_cell_markers(
                             &wcx.c,
                             &wcx.bucket,
-                            markers,
+                            remaining_markers,
                         ).await {
                             warn!(%node, %error, "dead-node index cleanup failed");
                             continue;
