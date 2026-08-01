@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { runBoundedRoundRobin } from "./release-lab/actor-bench.ts";
+import { mapLimitSettled, runBoundedRoundRobin } from "./release-lab/actor-bench.ts";
 
 Deno.test("actor WebSocket probes bound fanout and visit every open socket", async () => {
   const sockets = Array.from({ length: 10 }, (_, index) => index);
@@ -34,4 +34,34 @@ Deno.test("actor WebSocket probe scheduler accepts an empty socket set", async (
     return Promise.resolve();
   });
   assert.equal(visited, false);
+});
+
+Deno.test("actor WebSocket connection ramp records failures without aborting", async () => {
+  let active = 0;
+  let maxActive = 0;
+  const visited: number[] = [];
+  const results = await mapLimitSettled(
+    Array.from({ length: 20 }, (_, index) => index),
+    4,
+    async (index) => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await Promise.resolve();
+      visited.push(index);
+      active--;
+      if (index === 3 || index === 11) throw new Error(`rejected ${index}`);
+      return index * 2;
+    },
+  );
+
+  assert.equal(maxActive, 4);
+  assert.deepEqual(
+    visited.sort((left, right) => left - right),
+    Array.from({ length: 20 }, (_, i) => i),
+  );
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 18);
+  assert.deepEqual(
+    results.flatMap((result) => result.status === "rejected" ? [result.reason.message] : []),
+    ["rejected 3", "rejected 11"],
+  );
 });

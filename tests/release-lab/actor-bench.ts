@@ -205,7 +205,7 @@ async function websocketBenchmark(options: Options) {
   const rttMs: number[] = [];
   const errors: Record<string, number> = {};
 
-  await mapLimit(
+  const connections = await mapLimitSettled(
     Array.from({ length: options.sockets }, (_, index) => index),
     options.concurrency,
     async (index) => {
@@ -213,12 +213,21 @@ async function websocketBenchmark(options: Options) {
       const url = new URL("/ws", ingress);
       url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
       url.searchParams.set("name", `${options.prefix}-ws-${index % options.actors}`);
-      const opened = await openWebSocket(url, options.requestTimeoutMs);
-      sockets.push(opened.socket);
-      connectMs.push(opened.openMs);
-      readyMs.push(opened.readyMs);
+      return await openWebSocket(url, options.requestTimeoutMs);
     },
   );
+  let connectionFailures = 0;
+  for (const connection of connections) {
+    if (connection.status === "fulfilled") {
+      sockets.push(connection.value.socket);
+      connectMs.push(connection.value.openMs);
+      readyMs.push(connection.value.readyMs);
+    } else {
+      const key = failureKey(connection.reason);
+      errors[key] = (errors[key] ?? 0) + 1;
+      connectionFailures++;
+    }
+  }
 
   const deadline = performance.now() + options.durationMs;
   let sequence = 0;
@@ -244,7 +253,8 @@ async function websocketBenchmark(options: Options) {
   );
   for (const socket of sockets) socket.close(1000, "benchmark complete");
 
-  const failures = Object.values(errors).reduce((sum, count) => sum + count, 0);
+  const echoFailures = failedSockets.size;
+  const failures = connectionFailures + echoFailures;
   return {
     schema: 1,
     mode: "websocket",
@@ -256,6 +266,8 @@ async function websocketBenchmark(options: Options) {
     echo_concurrency: Math.min(options.concurrency, sockets.length),
     echoes: rttMs.length,
     failures,
+    connection_failures: connectionFailures,
+    echo_failures: echoFailures,
     errors,
     connection_open_ms: distribution(connectMs),
     connection_ready_ms: distribution(readyMs),
@@ -284,14 +296,18 @@ export async function runBoundedRoundRobin<T>(
 async function openWebSocket(url: URL, timeoutMs: number) {
   const started = performance.now();
   const socket = new WebSocket(url);
-  await event(socket, "open", timeoutMs);
-  const openMs = performance.now() - started;
-  const message = await event(socket, "message", timeoutMs) as MessageEvent;
-  if (message.data !== "ready") {
+  try {
+    await event(socket, "open", timeoutMs);
+    const openMs = performance.now() - started;
+    const message = await event(socket, "message", timeoutMs) as MessageEvent;
+    if (message.data !== "ready") {
+      throw new Error(`expected ready, received ${String(message.data)}`);
+    }
+    return { socket, openMs, readyMs: performance.now() - started };
+  } catch (error) {
     socket.close();
-    throw new Error(`expected ready, received ${String(message.data)}`);
+    throw error;
   }
-  return { socket, openMs, readyMs: performance.now() - started };
 }
 
 async function echo(socket: WebSocket, payload: string, timeoutMs: number) {
@@ -358,14 +374,24 @@ function assertChain(
   }
 }
 
-async function mapLimit<T>(values: T[], limit: number, visit: (value: T) => Promise<void>) {
+export async function mapLimitSettled<T, R>(
+  values: T[],
+  limit: number,
+  visit: (value: T) => Promise<R>,
+): Promise<PromiseSettledResult<R>[]> {
   let next = 0;
+  const results: PromiseSettledResult<R>[] = new Array(values.length);
   await Promise.all(Array.from({ length: Math.min(limit, values.length) }, async () => {
     while (next < values.length) {
       const index = next++;
-      await visit(values[index]);
+      try {
+        results[index] = { status: "fulfilled", value: await visit(values[index]) };
+      } catch (reason) {
+        results[index] = { status: "rejected", reason };
+      }
     }
   }));
+  return results;
 }
 
 function distribution(values: number[]): Distribution {
