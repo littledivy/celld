@@ -8738,3 +8738,53 @@
   generation hints. The next architectural question is how to make expensive
   alarm-truth reconciliation scale with distinct unresolved cells rather than
   historical generations; the DST wishlist now includes that exact schedule.
+
+- 2026-08-01 (Recovery now reconciles distinct cells rather than process
+  generations) A direct R2 inventory quantified the restart-history penalty
+  before changing code: 216,073 indexed hints represented 113,616 distinct
+  cells (1.90x amplification), 33,381 cells appeared in multiple process
+  generations, and one cell appeared in 22. Sequential generation sweeps could
+  therefore restore a cell again after the prior pass had already hibernated
+  it, even though one current ownership/alarm-truth reconciliation covers every
+  obsolete hint.
+
+  `2db7781` groups all indexed dead generations by cell, performs one bounded
+  activation per distinct cell, and retires every obsolete generation marker
+  inside that cell's future. Per-node success/failure accounting still retains
+  failed markers and node records. A node that renews during the advisory sweep
+  is fail-closed: its own marker and record remain, while unrelated historical
+  hints for the same cell may be removed. Results are folded as futures finish
+  rather than retaining a second bucket-sized result corpus. `ab01fab` adds an
+  immediate structured batch-start event so operators need not wait hours for
+  the terminal batch to learn the dedupe ratio.
+
+  The private process ratchet seeds two expired generations for one live cell
+  plus a lexically earlier cell whose ownership read blocks for 15 seconds. It
+  requires both obsolete live-cell markers to disappear within eight seconds,
+  while the blocked marker and both node records remain. The old per-generation
+  loop cannot reach the later generation inside that window. An initial attempt
+  to append this case to a stateful multi-runtime fixture was timing-sensitive;
+  the final isolated, fully preseeded test passed five consecutive focused
+  runs. Strict Clippy, all engine tests, repository check/standard tests, the
+  complete private tier (259 engine tests and 31 DST tests), real assets, the
+  full runtime matrix, and native deploy are green. DST still lacks the
+  paginated marker-store and waker re-election effects; its wishlist records
+  the measured 1.90x/22-generation schedule and required teeth.
+
+  Exact Docker revision `ab01fab` was installed on all 11 nodes and started on
+  the ten serving nodes. The previous streaming fix had already reduced the
+  original 9,842-marker prefix to 1,935 before rollout, proving 7,907 durable
+  retirements across the long local validation window. After the old waker
+  lease expired, n1 acquired leadership and scanned 217,286 markers across 302
+  expired generations in 69.8 seconds. Its new start event reported 113,616
+  distinct cells and 103,670 duplicate hints: 47.7% of the activation attempts
+  removed from this real batch immediately. The running batch reached 546 real
+  restores with zero sweep failures at 2.11 GiB container memory; an early
+  inventory had already fallen to 217,004 markers despite successful takeovers
+  writing new-generation hints. Exact-image evidence is
+  `.state/results/20260801T124605Z-recovery-generation-dedupe-start-green`.
+
+  Recovery remains a long soak rather than a foreground benchmark. Let this
+  batch compact without another restart, then use a fresh bucket for the next
+  2,000-ring/20,000-cell hill so historical recovery pressure is measured as a
+  separate coexistence axis rather than silently contaminating the baseline.
