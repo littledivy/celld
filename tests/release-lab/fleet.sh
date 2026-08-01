@@ -49,6 +49,7 @@ Commands:
   deploy-chat                  deploy the durable chatroom directly to R2
   deploy-actor-bench           deploy the actor-call benchmark directly to R2
   deploy-worker-bench [A|B]    deploy the Worker-only benchmark directly to R2
+  deploy-example NAME          deploy an exact public celld example to R2
   start-loaded                 start the configured loaded nodes
   start-spare                  start any configured spare nodes
   start-all                    start all nodes
@@ -2826,7 +2827,8 @@ case "$command" in
     case "$command" in
       setup | overlay | overlay-status | upload | upload-celld | upload-image | \
         pull-image | configure | deploy | deploy-density | deploy-chat | deploy-actor-bench | \
-        deploy-worker-bench | start-loaded | start-spare | start-all | wait-ready | stop-all | \
+        deploy-worker-bench | deploy-example | start-loaded | start-spare | start-all | \
+        wait-ready | stop-all | \
         fresh-local-state | status | diagnose | collect)
         select_provisioned_nodes
         ;;
@@ -2858,6 +2860,13 @@ case "$command" in
           exit 2
         fi
         deploy_fixture tests/release-lab/worker-bench "${1:-}"
+        ;;
+      deploy-example)
+        if [[ $# -ne 1 || ! "$1" =~ ^(hello|webapi|counter|async|body|router|wsecho|alarm)$ ]]; then
+          echo "usage: ./fleet.sh deploy-example hello|webapi|counter|async|body|router|wsecho|alarm" >&2
+          exit 2
+        fi
+        deploy_fixture "celld/examples/$1"
         ;;
       deploy-assets)
         if [[ $# -ne 1 || ! "$1" =~ ^(A|B)$ ]]; then

@@ -987,6 +987,44 @@ Run small actor counts first to measure hot routing, then raise `ACTOR_BENCH_ACT
 activation, cross-node ownership, and residency turnover. Waterfall length, actor population,
 concurrency, and socket count are independent axes; do not raise them together.
 
+## Public-example workload matrix
+
+The small projects in `celld/examples/` are executable release contracts, not merely snippets. Run
+the exact checked-in project through native deployment with `./fleet.sh deploy-example NAME`, then
+restart the loaded nodes and probe every ingress. Do not copy one into a lab-only fixture: drift
+would allow the public example to be broken while its substitute stays green.
+
+| Example   | Semantic oracle                                              | Scale axis                            | Fault/lifecycle axis                                |
+| --------- | ------------------------------------------------------------ | ------------------------------------- | --------------------------------------------------- |
+| `hello`   | exact URL-bearing response on every ingress                  | stateless RPS and body size           | A→B deploy during traffic                           |
+| `webapi`  | URL, query, UTF-8, base64, and merged-header values          | query/header variation                | deploy cutover preserves response shape             |
+| `counter` | concurrent results form one gap-free integer interval        | same-cell serialization               | restart owner and preserve the next value           |
+| `async`   | timer advances, async state increments remain gap-free       | slow-event fairness versus fast cells | kill during timer/storage continuation              |
+| `body`    | exact JSON echo and per-cell accumulated sum                 | cell count and request-body size      | cross-node proxy plus owner loss                    |
+| `router`  | each path has an independent gap-free sequence               | many names, hot/cold/uniform traffic  | residency cycling and node loss                     |
+| `wsecho`  | exact echo and durable monotonic message count               | sockets per actor and actor count     | hibernate between pings; reconnect after owner loss |
+| `alarm`   | one arm produces one durable firing and clears pending state | independent due-time cohorts          | hibernate, restart, synchronized herd, retry        |
+
+The first pass is a semantic deploy suite over all eight projects. The hills then reuse the most
+discriminating shapes instead of treating every example as an RPS benchmark: `router` supplies the
+100,000-cell residency corpus, `async` supplies scheduler head-of-line pressure, `wsecho` supplies
+socket/hibernation churn, and `alarm` supplies timer herds. Every result needs a non-vacuity tooth
+(all names attempted, every ingress observed, or every due generation accounted for) before its
+aggregate latency or throughput is meaningful.
+
+Run one exact-example gate from the spare driver with:
+
+```sh
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+./run-example-probe-remote.sh "example-router-$stamp" router 1000 64 100
+```
+
+The wrapper deploys the selected public project, restarts the loaded fleet onto that deployment, and
+preserves deployment/readiness/driver evidence. Request count, concurrency, and actor count are
+independent. The semantic oracle is example-specific; for example, the router invocation above
+requires each of 100 paths to produce its own gap-free sequence despite requests rotating over all
+ten ingresses.
+
 ## Evidence and cleanup
 
 Collected snapshots live under `.state/results/` and intentionally exclude credential files. Before
