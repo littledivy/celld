@@ -8006,6 +8006,16 @@
   cold path is the next phase-level optimization target; steady actor routing
   and reentrancy are green.
 
+  The bound fleet snapshot is
+  `.state/results/20260801T005611Z-actor-clean-waterfall`. Filtering its journals
+  to the 1,200 fresh BenchActor activations after the bucket cutover explains
+  the cold tail: activation was p50 572 ms / p99 971 ms, dominated by ownership
+  acquisition (p50 464 ms) and the initial ownership read (p50 98 ms). Replica
+  discovery was 0.1 ms median, restore 0.7 ms, and asynchronous isolate startup
+  24 ms. A ten-hop cold waterfall serially pays roughly ten ownership creates;
+  the optimization target is therefore ownership creation/route establishment,
+  not V8 startup, SQLite restore, or resident actor dispatch.
+
 - 2026-07-31 (Promoted the pressure-floor regression into private DST) The
   original coord regression was one fixed convergence case. `tests/dst` now
   drives the real `PressureConfig`, `plan_candidates`, `PressureBudget`,
