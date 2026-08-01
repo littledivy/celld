@@ -2574,6 +2574,14 @@ async fn activate_indexed_dead_node_cells(
     let marker_count: usize = summaries.values().map(|summary| summary.candidates).sum();
     let distinct_cells = markers_by_cell.len();
     let started = Instant::now();
+    info!(
+        event = "dead_node_activation_batch_started",
+        generations = summaries.len(),
+        markers = marker_count,
+        distinct_cells,
+        duplicate_markers = marker_count.saturating_sub(distinct_cells),
+        "indexed dead-node activation batch started"
+    );
     let dead_nodes = Arc::new(dead_nodes);
     let mut results = stream::iter(markers_by_cell)
         .map(|(scope, markers)| {
