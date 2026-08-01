@@ -178,4 +178,28 @@ mod tests {
         assert_eq!(on_edges, 1, "shed engaged more than once");
         assert_eq!(off_edges, 1, "shed released more than once");
     }
+
+    // Shedding INSIDE the hysteresis band must still target the low watermark,
+    // not a generic percentage. A latched controller that forgot the resource
+    // trigger in the band applied a repeated 10% cut with no floor and overshot
+    // below the configured low watermark (the "honor pressure low watermark"
+    // regression). The reason must persist so `release_target` sheds to `low`.
+    #[test]
+    fn shedding_in_the_band_targets_the_low_watermark() {
+        let c = cfg(); // high 100, low 80
+        let s = load(90); // in the band: below high, above low
+        // No instantaneous trigger, but the latch is held by resident_cells...
+        assert_eq!(c.trigger(s), None);
+        assert_eq!(c.shedding_trigger(s, true), Some("resident_cells"));
+        // ...so the shed target is the LOW watermark — reached in one cut.
+        assert_eq!(c.release_target(90, "resident_cells"), 80);
+        // The lost-trigger path took a 10% cut (→ 81) and, re-applied every
+        // tick from the shrinking count, sheds past 80 with no floor.
+        assert_eq!(c.release_target(90, "hysteresis"), 81);
+        let mut r = 90;
+        for _ in 0..8 {
+            r = c.release_target(r, "hysteresis");
+        }
+        assert!(r < 80, "the floorless percentage cut overshoots the watermark");
+    }
 }

@@ -57,6 +57,11 @@ about widening the seam so more shipping code runs under the same lens.
    Litestream's format/replication/restore. Turns the RPO gap from *modeled* to
    *driven* and makes torn-frame / lost-window-on-crash DST-testable against real
    code. Most invasive; a separate bottom-up effort already prototypes it.
+   *Evidence it matters:* `51d4e19` (local sticky-hibernation cache — snapshot
+   committed SQLite state outside Litestream's watched path, restore local vs
+   R2) is a durability-path bug the coordination sim cannot reach; its
+   correctness is filesystem/SQLite/Litestream fidelity, exactly what storage-DST
+   would cover. It needed a process-level test instead (see below).
 3. **A state-space coverage metric.** Today it is seed sweeps — we do not
    *measure* which schedules we hit. Without that, "N seeds" is a number, not a
    coverage claim. Add branch/liveness coverage over the FSM so the sweep's
@@ -277,6 +282,18 @@ deliberately: it is the most invasive change and it is not where the
 coordination bugs live. It slots behind the **same** `Replicator` trait, so the
 sans-IO refactor is what makes it a later drop-in. A separate bottom-up effort
 is already prototyping this; fold it in when the core lands.
+
+A concrete case landed 2026-07-31: `51d4e19` (`fix(runtime): cache sticky
+hibernations locally`) changes `replication.rs` to snapshot committed SQLite
+state into a file outside Litestream's watched `*.sqlite` tree and restore it
+locally without an R2 round trip, R2 still authoritative after node loss. Its
+failure modes — a torn snapshot, a stale local cache winning over R2, the atomic
+rename — are exactly what coordination-DST cannot see, because durability is a
+*modeled* `Replicator` port there. So it needed a process-level regression
+(`tests/cmcp/fake_litestream` + `runtime_modes.ts`). In-process capture is what
+would let this class be driven deterministically against the real capture code.
+Contrast `4f4b8df` (the pressure controller) the same day: a *coordination* bug,
+pure and latched, that the sans-IO sim is built to catch.
 
 ## Migration order (incremental; each subsystem lands behind a trait alone)
 

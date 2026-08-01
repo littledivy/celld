@@ -88,6 +88,49 @@ pub fn replica_gate(epoch: u64, checked_epoch: u64, replicated: bool) -> Replica
     }
 }
 
+/// The pressure-eviction budget for one sweep pass — two counters that keep a
+/// shed from overshooting or stalling. `to_evict` is the real cut needed to
+/// reach the target; `to_nominate` is a small reserve beyond it so a pinned,
+/// busy, or stale candidate cannot starve the pass. The load-bearing rule: the
+/// real budget is spent ONLY on `commit`, called after a cell is actually
+/// removed — spending it at nomination let candidates that never evicted eat the
+/// cut and the controller settled below its floor.
+#[derive(Clone, Copy, Debug)]
+pub struct PressureBudget {
+    to_evict: usize,
+    to_nominate: usize,
+}
+
+impl PressureBudget {
+    /// `reserve` (production: the hibernation concurrency) bounds how far past
+    /// the real cut the pass may nominate candidates.
+    pub fn new(resident_cells: usize, target: usize, reserve: usize) -> Self {
+        let to_evict = resident_cells.saturating_sub(target);
+        Self { to_evict, to_nominate: to_evict.saturating_add(reserve) }
+    }
+
+    /// Room to nominate another eviction candidate this pass.
+    pub fn may_nominate(&self) -> bool {
+        self.to_nominate > 0
+    }
+
+    /// Nominate a candidate — spends the reserve, not the real cut.
+    pub fn nominate(&mut self) {
+        self.to_nominate = self.to_nominate.saturating_sub(1);
+    }
+
+    /// Room to actually evict — the real cut, so the sweep never dips below the
+    /// target watermark.
+    pub fn may_evict(&self) -> bool {
+        self.to_evict > 0
+    }
+
+    /// Commit a real eviction. Call ONLY after the cell is removed.
+    pub fn commit(&mut self) {
+        self.to_evict = self.to_evict.saturating_sub(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +205,93 @@ mod tests {
     fn a_moved_epoch_is_stale_first() {
         assert_eq!(replica_gate(6, 5, true), ReplicaGate::StaleCheck);
         assert_eq!(replica_gate(6, 5, false), ReplicaGate::StaleCheck);
+    }
+
+    #[test]
+    fn budget_nominates_a_reserve_beyond_the_real_cut() {
+        let mut b = PressureBudget::new(100, 80, 3); // cut 20, reserve 3
+        let mut nominated = 0;
+        while b.may_nominate() {
+            b.nominate();
+            nominated += 1;
+        }
+        assert_eq!(nominated, 23);
+        let mut evicted = 0;
+        while b.may_evict() {
+            b.commit();
+            evicted += 1;
+        }
+        assert_eq!(evicted, 20);
+    }
+
+    // A nominated candidate that turns out unevictable spends the reserve but
+    // NOT the real cut, so the full cut still reaches the target.
+    #[test]
+    fn only_committed_evictions_spend_the_real_cut() {
+        let mut b = PressureBudget::new(10, 7, 2); // cut 3
+        b.nominate();
+        b.nominate(); // two candidates considered, both (say) pinned: no commit
+        let mut committed = 0;
+        while b.may_evict() {
+            b.commit();
+            committed += 1;
+        }
+        assert_eq!(committed, 3, "the cut still reaches the target");
+    }
+
+    // The convergence property, over the real `PressureConfig` + `PressureBudget`
+    // decisions: a fleet under pressure with a pinned (unevictable) oldest cell
+    // sheds to EXACTLY the low watermark and never dips below it. The pre-fix
+    // accounting settled one below the floor (the "honor low watermark" bug).
+    #[test]
+    fn the_controller_converges_to_the_low_watermark_never_below() {
+        use crate::pressure::Load;
+        use crate::pressure::PressureConfig;
+        let cfg = PressureConfig {
+            resident_high: Some(30),
+            resident_low: 27,
+            rss_high_bytes: None,
+            cpu_high_x100: None,
+        };
+        // 30 cells; idle age descending, the oldest one alarm-pinned.
+        let mut cells: Vec<(u64, bool)> =
+            (0..30u64).map(|i| (30 - i, i == 0)).collect();
+        let mut shedding = false;
+        for _ in 0..10 {
+            let resident = cells.len();
+            let load = Load { resident_cells: resident, rss_bytes: 0, cpu_percent_x100: 0 };
+            let Some(reason) = cfg.shedding_trigger(load, shedding) else {
+                break; // relieved — stable
+            };
+            shedding = true;
+            let target = cfg.release_target(resident, reason);
+            let mut budget = PressureBudget::new(resident, target, 1);
+            cells.sort_by_key(|c| std::cmp::Reverse(c.0)); // oldest first
+            // Phase 1: nominate candidates up to the reserve.
+            let mut nominated = Vec::new();
+            for i in 0..cells.len() {
+                if !budget.may_nominate() {
+                    break;
+                }
+                budget.nominate();
+                nominated.push(i);
+            }
+            // Phase 2: evict nominated, non-pinned cells while the real cut lasts.
+            let evicted: Vec<usize> = nominated
+                .into_iter()
+                .filter(|&i| {
+                    let evict = !cells[i].1 && budget.may_evict();
+                    if evict {
+                        budget.commit();
+                    }
+                    evict
+                })
+                .collect();
+            for i in evicted.into_iter().rev() {
+                cells.remove(i); // descending indices: removal is stable
+            }
+            assert!(cells.len() >= cfg.resident_low, "overshot the floor");
+        }
+        assert_eq!(cells.len(), 27, "converged to exactly the low watermark");
     }
 }

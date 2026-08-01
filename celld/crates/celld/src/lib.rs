@@ -4611,19 +4611,22 @@ async fn async_main() -> anyhow::Result<()> {
                 .map(|scope| (scope.clone(), js::idle_secs(scope).unwrap_or(0)))
                 .collect();
             scopes.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-            let mut pressure_checks_remaining =
-                pressure_target.map(|target| resident_cells.saturating_sub(target));
-            // Verify a small reserve beyond the actual eviction budget so a
-            // pinned, busy, or stale candidate cannot consume the whole pass.
-            // Bounding the reserve by hibernation concurrency avoids turning
-            // a 100-cell pressure cut into replica LISTs for every resident.
-            let mut pressure_candidate_checks_remaining = pressure_checks_remaining
-                .map(|remaining| remaining.saturating_add(max_concurrent_hibernations));
+            // The eviction budget is sans-IO (`celld_coord::evict::PressureBudget`);
+            // this sweep is its executor. The reserve (hibernation concurrency)
+            // lets a pinned, busy, or stale candidate be skipped without starving
+            // the pass; the real cut is spent only when a cell is actually removed.
+            let mut pressure_budget = pressure_target.map(|target| {
+                celld_coord::evict::PressureBudget::new(
+                    resident_cells,
+                    target,
+                    max_concurrent_hibernations,
+                )
+            });
             let mut pressure_candidates = std::collections::HashSet::new();
             let mut replica_candidates = Vec::new();
             for (scope, idle) in &scopes {
-                let pressure_evict = pressure_candidate_checks_remaining
-                    .is_some_and(|remaining| remaining > 0);
+                let pressure_evict =
+                    pressure_budget.as_ref().is_some_and(|b| b.may_nominate());
                 if *idle < idle_evict_s && !pressure_evict {
                     continue;
                 }
@@ -4640,8 +4643,8 @@ async fn async_main() -> anyhow::Result<()> {
                 replica_candidates.push((scope.clone(), epoch));
                 if pressure_evict {
                     pressure_candidates.insert(scope.clone());
-                    if let Some(remaining) = pressure_candidate_checks_remaining.as_mut() {
-                        *remaining = remaining.saturating_sub(1);
+                    if let Some(b) = pressure_budget.as_mut() {
+                        b.nominate();
                     }
                 }
             }
@@ -4661,7 +4664,7 @@ async fn async_main() -> anyhow::Result<()> {
                     continue;
                 };
                 let pressure_evict = pressure_candidates.contains(&scope)
-                    && pressure_checks_remaining.is_some_and(|remaining| remaining > 0);
+                    && pressure_budget.as_ref().is_some_and(|b| b.may_evict());
                 // Regular WebSockets retain JS listener closures and pin the
                 // actor. Hibernatable sockets normally live in host metadata
                 // and allow isolate eviction.
@@ -4782,8 +4785,8 @@ async fn async_main() -> anyhow::Result<()> {
                     )
                 };
                 if pressure_evict {
-                    if let Some(remaining) = pressure_checks_remaining.as_mut() {
-                        *remaining = remaining.saturating_sub(1);
+                    if let Some(b) = pressure_budget.as_mut() {
+                        b.commit();
                     }
                 }
                 hibernations_in_flight.fetch_add(1, Ordering::Relaxed);
