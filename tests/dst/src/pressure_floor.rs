@@ -4,15 +4,15 @@
 //! configured floor without crossing it.
 
 use celld_coord::evict::{
-    alarm_pin, decide_post_close, plan_candidates, replica_gate, AlarmPin, CellState, PostClose, PressureBudget,
-    ReplicaGate,
+    alarm_pin, decide_post_close, plan_candidates, replica_gate, AlarmPin, CellState, PostClose,
+    PressureBudget, ReplicaGate,
 };
 use celld_coord::pressure::{Load, PressureConfig};
 use std::collections::HashSet;
 
-const HIGH: usize = 100;
-const LOW: usize = 80;
 const NOW_MS: i64 = 100_000;
+const ACCOUNTING_HIGH: usize = 100;
+const ACCOUNTING_LOW: usize = 80;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Bug {
@@ -36,25 +36,32 @@ impl Rng {
     }
 }
 
-fn config() -> PressureConfig {
+fn config(high: usize, low: usize) -> PressureConfig {
     PressureConfig {
-        resident_high: Some(HIGH),
-        resident_low: LOW,
+        resident_high: Some(high),
+        resident_low: low,
         rss_high_bytes: None,
         cpu_high_x100: None,
     }
 }
 
-fn cells(alive: &[String]) -> Vec<CellState> {
+struct SimCell {
+    scope: String,
+    idle_s: u64,
+    has_regular_websocket: bool,
+    websocket_count: usize,
+    epoch: u64,
+}
+
+fn cells(alive: &[SimCell]) -> Vec<CellState> {
     alive
         .iter()
-        .enumerate()
-        .map(|(i, scope)| CellState {
-            scope: scope.clone(),
-            idle_s: (alive.len() - i) as u64,
-            has_regular_websocket: false,
-            websocket_count: 0,
-            epoch: 7,
+        .map(|cell| CellState {
+            scope: cell.scope.clone(),
+            idle_s: cell.idle_s,
+            has_regular_websocket: cell.has_regular_websocket,
+            websocket_count: cell.websocket_count,
+            epoch: cell.epoch,
         })
         .collect()
 }
@@ -64,11 +71,31 @@ fn cells(alive: &[String]) -> Vec<CellState> {
 /// hysteresis band. Up to `reserve` earlier candidates fail at different real
 /// gates, which exercises the distinction between nomination and commit.
 fn run(seed: u64, bug: Bug) -> Result<(), String> {
-    let cfg = config();
     let mut rng = Rng(seed);
-    let initial = HIGH + rng.below(41);
-    let mut alive: Vec<String> = (0..initial).map(|i| format!("cell-{i}")).collect();
+    let low = 16 + rng.below(105);
+    let high = low + 1 + rng.below(40);
+    let cfg = config(high, low);
+    let initial = high + rng.below(41);
     let reserve = 1 + rng.below(8);
+    // Keep some cells ineligible for pressure eviction, without making the
+    // requested floor impossible to reach. Regular sockets always pin; live
+    // hibernatable sockets pin only under release-policy pressure because the
+    // host transport cannot move with ownership.
+    let socket_bearing = 2 + rng.below((low - reserve).min(7));
+    let pressure_release = rng.below(2) == 0;
+    let mut alive: Vec<SimCell> = (0..initial)
+        .map(|i| {
+            let socket_bearing = i < socket_bearing;
+            let regular = socket_bearing && i % 2 == 0;
+            SimCell {
+                scope: format!("cell-{i}"),
+                idle_s: rng.below(121) as u64,
+                has_regular_websocket: regular,
+                websocket_count: usize::from(socket_bearing && !regular),
+                epoch: 1 + rng.below(7) as u64,
+            }
+        })
+        .collect();
     let mut shedding = false;
 
     for sweep in 0..256 {
@@ -79,11 +106,11 @@ fn run(seed: u64, bug: Bug) -> Result<(), String> {
             cpu_percent_x100: 0,
         };
         let Some(reason) = cfg.shedding_trigger(load, shedding) else {
-            if resident == LOW {
+            if resident == low {
                 return Ok(());
             }
             return Err(format!(
-                "seed {seed} sweep {sweep}: latch released at {resident}, expected {LOW}"
+                "seed {seed} sweep {sweep}: latch released at {resident}, expected {low}"
             ));
         };
         shedding = true;
@@ -95,29 +122,55 @@ fn run(seed: u64, bug: Bug) -> Result<(), String> {
         };
         let target = cfg.release_target(resident, reason);
         let mut budget = Some(PressureBudget::new(resident, target, reserve));
-        let plan = plan_candidates(&cells(&alive), u64::MAX, false, false, &mut budget);
+        let plan = plan_candidates(&cells(&alive), 60, false, pressure_release, &mut budget);
         let mut budget = budget.unwrap();
         let failed = rng.below(reserve + 1);
         let close_limit = 1 + rng.below(8);
         let mut closed = 0;
+        let mut attempted = 0;
         let mut removed = HashSet::new();
 
-        for (index, (scope, _)) in plan.replica_candidates.iter().enumerate() {
+        for cell in &alive {
+            if cell.has_regular_websocket || (pressure_release && cell.websocket_count > 0) {
+                assert!(!plan.pressure_candidates.contains(&cell.scope));
+            }
+        }
+        if sweep == 0 && !pressure_release {
+            assert!(alive.iter().any(|cell| {
+                cell.websocket_count > 0 && plan.pressure_candidates.contains(&cell.scope)
+            }));
+        }
+
+        for (scope, checked_epoch) in &plan.replica_candidates {
             if !plan.pressure_candidates.contains(scope) || !budget.may_evict() {
                 continue;
             }
-            if index < failed {
-                match index % 3 {
-                    0 => assert_eq!(replica_gate(7, 6, true), ReplicaGate::StaleCheck),
-                    1 => assert_eq!(alarm_pin(NOW_MS + 60_000, NOW_MS, 30_000, false), AlarmPin::Hold),
-                    _ => assert_eq!(decide_post_close(0, u64::MAX, true, false), PostClose::Abort),
+            if attempted < failed {
+                match attempted % 3 {
+                    0 => assert_eq!(
+                        replica_gate(*checked_epoch + 1, *checked_epoch, true),
+                        ReplicaGate::StaleCheck
+                    ),
+                    1 => assert_eq!(
+                        alarm_pin(NOW_MS + 60_000, NOW_MS, 30_000, false),
+                        AlarmPin::Hold
+                    ),
+                    _ => assert_eq!(
+                        decide_post_close(0, u64::MAX, true, false),
+                        PostClose::Abort
+                    ),
                 }
+                attempted += 1;
                 continue;
             }
             if closed == close_limit {
                 break;
             }
-            assert_eq!(replica_gate(7, 7, true), ReplicaGate::Durable);
+            attempted += 1;
+            assert_eq!(
+                replica_gate(*checked_epoch, *checked_epoch, true),
+                ReplicaGate::Durable
+            );
             assert_eq!(alarm_pin(-1, NOW_MS, 30_000, false), AlarmPin::Lift);
             assert_eq!(decide_post_close(0, u64::MAX, true, true), PostClose::Evict);
             removed.insert(scope.clone());
@@ -125,10 +178,10 @@ fn run(seed: u64, bug: Bug) -> Result<(), String> {
             closed += 1;
         }
 
-        alive.retain(|scope| !removed.contains(scope));
-        if alive.len() < LOW {
+        alive.retain(|cell| !removed.contains(&cell.scope));
+        if alive.len() < low {
             return Err(format!(
-                "seed {seed} sweep {sweep}: crossed pressure floor: {} < {LOW}",
+                "seed {seed} sweep {sweep}: crossed pressure floor: {} < {low}",
                 alive.len()
             ));
         }
@@ -154,7 +207,10 @@ fn seeded_pressure_sweeps_converge_exactly_to_the_low_watermark() {
 #[test]
 fn lost_latched_reason_tooth_crosses_the_floor() {
     let caught = (0..5_000).any(|seed| run(seed, Bug::LoseLatchedReason).is_err());
-    assert!(caught, "floor invariant did not catch the lost pressure reason");
+    assert!(
+        caught,
+        "floor invariant did not catch the lost pressure reason"
+    );
 }
 
 /// The second original defect: spending the real cut when a candidate is
@@ -162,16 +218,27 @@ fn lost_latched_reason_tooth_crosses_the_floor() {
 /// every pass. The shipping budget commits only after removal and converges;
 /// the old accounting tooth stalls one above the floor.
 fn run_nomination_accounting(spend_at_nomination: bool) -> usize {
-    let mut alive: Vec<String> = (0..HIGH).map(|i| format!("cell-{i}")).collect();
+    let mut alive: Vec<String> = (0..ACCOUNTING_HIGH).map(|i| format!("cell-{i}")).collect();
     for _ in 0..8 {
         let resident = alive.len();
-        if resident == LOW {
+        if resident == ACCOUNTING_LOW {
             break;
         }
-        let mut budget = Some(PressureBudget::new(resident, LOW, 1));
-        let plan = plan_candidates(&cells(&alive), u64::MAX, false, false, &mut budget);
+        let mut budget = Some(PressureBudget::new(resident, ACCOUNTING_LOW, 1));
+        let states: Vec<CellState> = alive
+            .iter()
+            .enumerate()
+            .map(|(i, scope)| CellState {
+                scope: scope.clone(),
+                idle_s: (alive.len() - i) as u64,
+                has_regular_websocket: false,
+                websocket_count: 0,
+                epoch: 7,
+            })
+            .collect();
+        let plan = plan_candidates(&states, u64::MAX, false, false, &mut budget);
         let mut budget = budget.unwrap();
-        let mut old_remaining = resident - LOW;
+        let mut old_remaining = resident - ACCOUNTING_LOW;
         let mut removed = HashSet::new();
         for (scope, _) in plan.replica_candidates {
             if !plan.pressure_candidates.contains(&scope) {
@@ -186,7 +253,10 @@ fn run_nomination_accounting(spend_at_nomination: bool) -> usize {
                 break;
             }
             if scope == "cell-0" {
-                assert_eq!(alarm_pin(NOW_MS + 60_000, NOW_MS, 30_000, false), AlarmPin::Hold);
+                assert_eq!(
+                    alarm_pin(NOW_MS + 60_000, NOW_MS, 30_000, false),
+                    AlarmPin::Hold
+                );
                 continue;
             }
             removed.insert(scope);
@@ -201,6 +271,6 @@ fn run_nomination_accounting(spend_at_nomination: bool) -> usize {
 
 #[test]
 fn removal_commit_converges_while_nomination_spend_tooth_stalls() {
-    assert_eq!(run_nomination_accounting(false), LOW);
-    assert_eq!(run_nomination_accounting(true), LOW + 1);
+    assert_eq!(run_nomination_accounting(false), ACCOUNTING_LOW);
+    assert_eq!(run_nomination_accounting(true), ACCOUNTING_LOW + 1);
 }
