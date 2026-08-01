@@ -1,6 +1,21 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 
+Deno.test("release lab bounds every readiness diagnosis by the remaining deadline", async () => {
+  const fleet = await Deno.readTextFile(
+    new URL("./release-lab/fleet.sh", import.meta.url),
+  );
+  assert.match(fleet, /remaining=\$\(\(deadline - SECONDS\)\)/);
+  assert.match(
+    fleet,
+    /CELLD_DIAGNOSE_TIMEOUT_S=\$attempt_timeout diagnose/,
+  );
+  assert.match(
+    fleet,
+    /\/usr\/bin\/timeout --signal=TERM --kill-after=5s "\$\{timeout_s\}s"[\s\\]+\/usr\/local\/bin\/celld diagnose/,
+  );
+});
+
 Deno.test("paid release lab validates frozen intent and current R2 bucket credentials", async () => {
   const state = await Deno.makeTempDir({ prefix: "celld-paid-preregister-" });
   const candidate = "a".repeat(40);

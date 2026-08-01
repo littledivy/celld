@@ -99,6 +99,7 @@ need_config() {
   : "${LAB_VULTR_REAPER_LEASE_HOURS:=7}"
   : "${LAB_VULTR_REAPER_PLAN:=vc2-1c-1gb}"
   : "${LAB_VULTR_REAPER_PREFIX:=cells-release-lab-reaper}"
+  : "${LAB_DIAGNOSE_TIMEOUT_S:=30}"
   LAB_VULTR_REAPER_NAME="$LAB_VULTR_REAPER_PREFIX-n1"
   if [[ "$LAB_PROVIDER" != exe && "$LAB_PROVIDER" != digitalocean &&
         "$LAB_PROVIDER" != vultr ]]; then
@@ -123,6 +124,10 @@ need_config() {
   fi
   if [[ ! "$LAB_HIBERNATIONS" =~ ^[1-9][0-9]*$ ]]; then
     echo "LAB_HIBERNATIONS must be a positive integer" >&2
+    exit 2
+  fi
+  if [[ ! "$LAB_DIAGNOSE_TIMEOUT_S" =~ ^[1-9][0-9]*$ ]]; then
+    echo "LAB_DIAGNOSE_TIMEOUT_S must be a positive integer" >&2
     exit 2
   fi
   if [[ "$LAB_PRESSURE_OWNERSHIP" != release &&
@@ -2282,7 +2287,7 @@ start_nodes() {
 wait_ready() {
   local timeout=${1:-120}
   local expected=${2:-${#LOADED_NODES[@]}}
-  local deadline output peer_count diagnose_ok
+  local deadline output peer_count diagnose_ok remaining attempt_timeout
   if [[ ! "$timeout" =~ ^[1-9][0-9]*$ ]]; then
     echo "wait-ready timeout must be a positive integer" >&2
     exit 2
@@ -2293,8 +2298,13 @@ wait_ready() {
   fi
   deadline=$((SECONDS + timeout))
   while ((SECONDS < deadline)); do
+    remaining=$((deadline - SECONDS))
+    attempt_timeout=$LAB_DIAGNOSE_TIMEOUT_S
+    if ((attempt_timeout > remaining)); then
+      attempt_timeout=$remaining
+    fi
     diagnose_ok=0
-    if output=$(diagnose 2>&1); then
+    if output=$(CELLD_DIAGNOSE_TIMEOUT_S=$attempt_timeout diagnose 2>&1); then
       diagnose_ok=1
     fi
     peer_count=$(grep -c '^ok peer ' <<<"$output" || true)
@@ -2380,18 +2390,14 @@ status() {
 }
 
 diagnose() {
-  local peer_args=()
-  local peer
-  for peer in "$@"; do
-    peer_args+=(--peer "$peer")
-  done
+  local timeout_s=${CELLD_DIAGNOSE_TIMEOUT_S:-$LAB_DIAGNOSE_TIMEOUT_S}
   run_as_celld "${LOADED_NODES[0]}" \
+    /usr/bin/timeout --signal=TERM --kill-after=5s "${timeout_s}s" \
     /usr/local/bin/celld diagnose \
     --listen 127.0.0.1:0 \
     --bucket "s3://$LAB_BUCKET" \
     --endpoint "$LAB_ENDPOINT" \
-    --region "$LAB_R2_REGION" \
-    "${peer_args[@]}"
+    --region "$LAB_R2_REGION"
 }
 
 collect() {
