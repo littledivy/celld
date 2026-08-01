@@ -8631,3 +8631,25 @@
   changing runtime architecture. Nodes remained healthy and converged to
   900-911 residents after cancellation. `wiki/designs/dst.md` now records the
   missing invocation-edge/active-hold model and chain-aware admission teeth.
+
+  The same-prefix idle control improved to 1,257/6,313 successes but remained
+  red: 2,486 capacity errors/wait deadlines, 2,570 client deadlines, and 1,754
+  starved rings. Raw evidence is
+  `.state/results/ring-n2000-c2000-closed-loop-idle-repeat-20260801T094200Z`;
+  bound evidence is
+  `.state/results/20260801T094452Z-20260801T094200Z-ring-n2000-c2000-idle-repeat-red`.
+  Lowering root concurrency to 1,000 raised progress to 3,677/6,117 but still
+  left 2,440 failures and 1,408 starved rings; raw/bound evidence is
+  `.state/results/ring-n2000-c1000-closed-loop-cycle-20260801T094600Z` and
+  `.state/results/20260801T095011Z-20260801T094600Z-ring-n2000-c1000-cycle-red`.
+
+  At c256 the runtime error rate fell to 49/5,347, but the driver attempted only
+  1,486 of 2,000 rings. The static closed-loop scheduler partitioned rings by
+  worker, allowing fast partitions to repeat while slow workers never reached
+  later assigned rings. Raw evidence is
+  `.state/results/ring-n2000-c256-closed-loop-cycle-20260801T095100Z`. The
+  scheduler now uses one global fixed-size FIFO of available rings: a ring is
+  requeued only after completion, and all initial rings remain ahead of every
+  repeat. A delayed-ring regression proves all groups receive one visit before
+  any fast group repeats. This is another workload-oracle correction, not a
+  celld/DST change; rerun c256 before claiming 20,000-cell cycling.

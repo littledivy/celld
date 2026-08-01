@@ -364,14 +364,31 @@ export async function runBoundedRoundRobin<T>(
 ) {
   if (values.length === 0) return;
   const workers = Math.min(concurrency, values.length);
+  // Only available values live in this fixed-size FIFO. A visitor returns its
+  // value after completion, so the same ring/socket can never overlap itself.
+  // Initial values stay ahead of repeats, preventing a fast worker partition
+  // from cycling while a slow partition starves values it has not reached.
+  const available = [...values];
+  let head = 0;
+  let tail = 0;
+  let availableCount = values.length;
   let sequence = 0;
   await Promise.all(
-    Array.from({ length: workers }, async (_, worker) => {
-      let index = worker;
+    Array.from({ length: workers }, async () => {
       while (shouldContinue()) {
-        await visit(values[index], sequence++);
-        index += workers;
-        if (index >= values.length) index = worker;
+        // Every worker returns one value before taking another, so with at most
+        // values.length workers the queue cannot be empty at this point.
+        if (availableCount === 0) throw new Error("round-robin queue underflow");
+        const value = available[head];
+        head = (head + 1) % available.length;
+        availableCount--;
+        try {
+          await visit(value, sequence++);
+        } finally {
+          available[tail] = value;
+          tail = (tail + 1) % available.length;
+          availableCount++;
+        }
       }
     }),
   );

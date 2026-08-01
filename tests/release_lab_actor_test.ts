@@ -112,6 +112,24 @@ Deno.test("actor WebSocket probes never overlap echoes on one socket", async () 
   assert.equal(remaining, 0);
 });
 
+Deno.test("actor scheduler visits every group before repeating a fast group", async () => {
+  const groups = Array.from({ length: 10 }, (_, index) => index);
+  const visited: number[] = [];
+
+  await runBoundedRoundRobin(
+    groups,
+    2,
+    () => visited.length < groups.length,
+    async (group) => {
+      visited.push(group);
+      await new Promise((resolve) => setTimeout(resolve, group === 0 ? 10 : 0));
+    },
+  );
+
+  assert.deepEqual(new Set(visited), new Set(groups));
+  assert.equal(visited.length, groups.length);
+});
+
 Deno.test("actor WebSocket connection ramp records failures without aborting", async () => {
   let active = 0;
   let maxActive = 0;
