@@ -51,10 +51,10 @@
 // The lazy-lease-shadow oracle, migrated out of the retired p0f driver — it
 // guards the live rollout's golden decision table against `lease::decide`.
 mod activation_transaction;
+#[cfg(test)]
+mod dead_node_reconciliation;
 mod lazy_shadow;
 mod pressure_floor;
-#[cfg(test)]
-mod recovery_retry;
 
 use celld_coord::cell::{acquire, Acquire, Owner};
 use celld_coord::lease::{decide, LeaseAction, LeaseTick};
@@ -888,9 +888,10 @@ mod mnexec {
         /// The sweep DELETES a hibernated cell's wake entry instead of
         /// re-asserting it (I7).
         EagerEntryDelete,
-        /// Never take over a dead owner's cell — the death-sweep break (I6): a
-        /// permanently-dead owner's cell orphans and its alarm never fires.
-        NoDeathSweep,
+        /// Never take over a dead owner's cell — the reconciliation break
+        /// (I6): a permanently-dead owner's cell orphans and its alarm never
+        /// fires.
+        NoDeadNodeReconciliation,
     }
 
     /// Per-epoch durable alarm truth (what an owner replicated to `e<epoch>/`).
@@ -1035,8 +1036,8 @@ mod mnexec {
                 Some(Event::CasOk { epoch, etag: w.next_etag.to_string() })
             }
             Effect::CasWrite { .. } if !reachable => Some(Event::CasFailed),
-            // The death-sweep break: never seize a dead owner's cell.
-            Effect::CasWrite { takeover: true, .. } if bug == Bug::NoDeathSweep => {
+            // The reconciliation break: never seize a dead owner's cell.
+            Effect::CasWrite { takeover: true, .. } if bug == Bug::NoDeadNodeReconciliation => {
                 Some(Event::CasFailed)
             }
             Effect::CasWrite { etag, epoch, .. } => {
@@ -1188,7 +1189,7 @@ mod mnexec {
                     nodes[id].since_renew_mono = t - TTL;
                 }
                 // permanent death: a node never returns. Its cells must be taken
-                // over by a survivor (the death sweep). Keep >=1 node alive.
+                // over by a survivor (dead-node reconciliation). Keep >=1 node alive.
                 if rng.below(1_000) < 5 {
                     let alive = nodes.iter().filter(|n| n.down_until <= t + 50 * TICK).count();
                     if alive > 1 {
@@ -1373,9 +1374,13 @@ mod mnexec {
     // Teeth: never seizing a dead owner's cell orphans a permanently-dead node's
     // cell — its durably-armed alarm never fires (I6).
     #[test]
-    fn no_death_sweep_tooth_orphans_a_dead_owners_alarm() {
-        let caught = (0..3_000u64).any(|seed| run(seed, Bug::NoDeathSweep, TTL / 4).is_err());
-        assert!(caught, "I6 failed to catch a disabled death sweep");
+    fn no_dead_node_reconciliation_tooth_orphans_a_dead_owners_alarm() {
+        let caught = (0..3_000u64)
+            .any(|seed| run(seed, Bug::NoDeadNodeReconciliation, TTL / 4).is_err());
+        assert!(
+            caught,
+            "I6 failed to catch disabled dead-node reconciliation"
+        );
     }
 
     // THE FINDING (reconciliation): celld's run-first alarm is NOT p0f's I4'.

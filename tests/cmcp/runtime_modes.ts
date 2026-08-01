@@ -5374,7 +5374,7 @@ async function unavailableNodeLookupIsNegativeCached(): Promise<void> {
     },
   });
   // Keep the routing read budget independent from the concurrently scheduled
-  // dead-node recovery path, which legitimately re-reads an expired lease
+  // dead-node reconciliation path, which legitimately re-reads an expired lease
   // before conditional retirement.
   bucket.writeText(
     "wake/waker.json",
@@ -7982,7 +7982,7 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
     assert.equal(
       bucket.readText("nodes/expired-waker-gc.json"),
       undefined,
-      "a completed death sweep must retire its expired node-session record",
+      "completed dead-node reconciliation must retire its expired node-session record",
     );
     assert.equal(
       bucket.readText("nodes/expired-waker-gc-2.json"),
@@ -8102,7 +8102,7 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
     assert.equal(
       bucket.readText(`nodes/${capacityDeadNode}.json`),
       undefined,
-      "the capacity-routed death sweep must eventually retire its dead node",
+      "capacity-routed reconciliation must eventually retire its dead node",
     );
     const recoveredOwner = JSON.parse(
       bucket.readText(`cells/${capacityCell}/own.json`) ?? "{}",
@@ -8132,7 +8132,7 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
     assert.equal(
       bucket.readText("nodes/legacy-waker-gc.json"),
       undefined,
-      "a pre-index node must retain the bounded legacy recovery path",
+      "a pre-index node must retain the bounded legacy reconciliation path",
     );
     const legacyRequests = bucket.requests.slice(legacyStart);
     const legacyCellScans = legacyRequests.filter((request) =>
@@ -8148,7 +8148,7 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
     assert.equal(
       new URLSearchParams(legacyCellScans[0].search).get("delimiter"),
       "/",
-      "legacy recovery must enumerate cells rather than replica objects",
+      "legacy reconciliation must enumerate cells rather than replica objects",
     );
     assert.equal(
       legacyRequests.filter((request) =>
@@ -8156,7 +8156,7 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
         request.pathname === "/managed-test/cells/live-waker-gc-cell/own.json"
       ).length,
       1,
-      "legacy recovery must read each cell owner once",
+      "legacy reconciliation must read each cell owner once",
     );
   } finally {
     await stop(children, [bucket.server], runtimeDirectories);
@@ -8294,7 +8294,7 @@ async function indexedDeathSweepDeduplicatesGenerationsInFlight(): Promise<void>
   }
 }
 
-async function incompleteDeathSweepBacksOffWithoutLosingSignals(): Promise<void> {
+async function incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals(): Promise<void> {
   const expiredNode = "expired-waker-retry";
   const generation = "generation-retry";
   const cell = "Agent:waker-retry-cell";
@@ -8364,22 +8364,22 @@ async function incompleteDeathSweepBacksOffWithoutLosingSignals(): Promise<void>
     while (indexScans() === 0 && Date.now() < firstAttemptDeadline) {
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
-    assert.equal(indexScans(), 1, "the fixture must start one failed recovery pass");
+    assert.equal(indexScans(), 1, "the fixture must start one failed reconciliation pass");
 
     await new Promise((resolve) => setTimeout(resolve, 1_300));
     const scans = indexScans();
-    assert.ok(scans >= 3, `recovery must remain retryable; observed ${scans} scans`);
+    assert.ok(scans >= 3, `reconciliation must remain retryable; observed ${scans} scans`);
     assert.ok(
       scans <= 5,
       `exponential backoff must prevent one scan per 100 ms tick; observed ${scans}`,
     );
     assert.ok(
       bucket.readText(marker) !== undefined,
-      "a failed recovery must retain its indexed marker",
+      "failed reconciliation must retain its indexed marker",
     );
     assert.ok(
       bucket.readText(`nodes/${expiredNode}.json`) !== undefined,
-      "a failed recovery must retain its dead-node record",
+      "failed reconciliation must retain its dead-node record",
     );
 
     // A configured node ID may be reused by another process generation. Its
@@ -8462,7 +8462,7 @@ if (selectedSuite === "replication") {
 } else if (selectedSuite === "waker-gc") {
   await completedDeathSweepRetiresOnlyExpiredNodeLeases();
   await indexedDeathSweepDeduplicatesGenerationsInFlight();
-  await incompleteDeathSweepBacksOffWithoutLosingSignals();
+  await incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals();
 } else if (selectedSuite === "byo") {
   await byoEnrollmentColdStartsWithoutControlPlane();
 } else if (selectedSuite === "all") {
@@ -8521,7 +8521,7 @@ if (selectedSuite === "all") {
   await lazyIdleNodeStopsAuthoritativeLeaseWrites();
   await completedDeathSweepRetiresOnlyExpiredNodeLeases();
   await indexedDeathSweepDeduplicatesGenerationsInFlight();
-  await incompleteDeathSweepBacksOffWithoutLosingSignals();
+  await incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals();
   await wakeEntriesMirrorCommittedAlarms();
 }
 if (selectedSuite === "all" || selectedSuite === "origins") {

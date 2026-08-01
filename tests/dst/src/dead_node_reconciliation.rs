@@ -1,9 +1,9 @@
-//! Dead-node recovery retry policy over the real sans-IO decision.
+//! Dead-node reconciliation retry policy over the real sans-IO decision.
 
-use celld_coord::recovery::retry_delay_ms;
+use celld_coord::dead_node_reconciliation::retry_delay_ms;
 
 #[test]
-fn incomplete_recovery_backs_off_and_saturates() {
+fn incomplete_reconciliation_backs_off_and_saturates() {
     let tick_ms = 1_000;
     assert_eq!(retry_delay_ms(tick_ms, 1), 1_000);
     assert_eq!(retry_delay_ms(tick_ms, 2), 2_000);
@@ -37,6 +37,6 @@ fn permanent_failure_cannot_consume_every_waker_tick() {
     );
     assert!(
         attempts * 10 < horizon_ms / tick_ms,
-        "backoff must rule out one recovery attempt per ordinary waker tick",
+        "backoff must rule out one reconciliation attempt per ordinary waker tick",
     );
 }

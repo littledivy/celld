@@ -95,7 +95,7 @@ pub fn lease_live(expires_ms: u64, now_ms: u64) -> bool {
     expires_ms > now_ms
 }
 
-/// A peer node-session record as the death sweep's classifier reads it. Built
+/// A peer node-session record as dead-node reconciliation reads it. Built
 /// from the bucket `NodeRec` at the edge; the core sees only these fields.
 pub struct NodeRecord<'a> {
     pub expires_ms: u64,
@@ -106,7 +106,8 @@ pub struct NodeRecord<'a> {
     pub ownership_index_generation: &'a str,
 }
 
-/// Classification of one `nodes/<key_node>.json` record during the death sweep.
+/// Classification of one `nodes/<key_node>.json` record during dead-node
+/// reconciliation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeLiveness {
     /// The lease is still in the future — leave it alone.

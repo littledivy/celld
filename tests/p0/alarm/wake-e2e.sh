@@ -194,10 +194,10 @@ no_wake_entries "wake entry orphaned after cross-restart revival"
 
 # The hole option 4 closes: an owner that dies between arming an alarm and
 # its next reconcile sweep leaves durable truth with NO wake entry. Every
-# entry-driven path (waker, boot scan) is blind to it. Only the owner-death
-# sweep — triggered by the node lease lapsing — can find it, by activating
-# the dead node's cells and restoring their truth.
-echo "[5/5] kill between arm and sweep; owner-death sweep recovers the alarm"
+# entry-driven path (waker, boot scan) is blind to it. Only dead-node
+# reconciliation — triggered by the node lease lapsing — can find it, by
+# activating the dead node's cells and restoring their truth.
+echo "[5/5] kill between arm and sweep; dead-node reconciliation finds the alarm"
 FIRES_BEFORE=$(read_fires)
 # arm far enough out that the cell stays resident (no hibernation, so the
 # only entry would come from the sweep), then kill inside the sweep window
@@ -213,11 +213,11 @@ fi
 while [ "$(date +%s)" -lt "$((ARM2_AT + 14))" ]; do sleep 0.5; done
 LOG_MARK=0
 start_celld
-# Specifically the death sweep. Accepting the boot scan here would let the
-# feature be deleted entirely and still pass, which is the mistake phase 3
-# used to make.
-wait_log_after "death sweep activated orphaned cell" 40 \
-  || fail "owner-death sweep did not recover the alarm armed before the death"
+# Specifically dead-node reconciliation. Accepting the boot scan here would
+# let the feature be deleted entirely and still pass, which is the mistake
+# phase 3 used to make.
+wait_log_after "dead-node reconciliation complete" 40 \
+  || fail "dead-node reconciliation did not find the alarm armed before the death"
 expect_fires "$((FIRES_BEFORE + 1))" "alarm armed before owner death did not fire"
 
 echo "alarm wake e2e passed"

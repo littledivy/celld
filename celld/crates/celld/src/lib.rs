@@ -331,7 +331,7 @@ struct Ctx {
     resident_capacity_changed: Arc<tokio::sync::Notify>,
     // Cells whose ownership CAS won but whose activation then failed. Holding
     // ownership without running the cell strands its alarm: the waker cannot
-    // see it (no wake entry yet) and the owner-death sweep cannot see it
+    // see it (no wake entry yet) and dead-node reconciliation cannot see it
     // (this node's lease is alive). Ownership you do not honour is v1 failure
     // class 5 — the sweep retries these until they activate.
     owed_activations: Mutex<std::collections::HashSet<String>>,
@@ -1604,9 +1604,10 @@ async fn finish_activation(
     let db = activated.path.to_string_lossy().into_owned();
     // A failed isolate must never become a resident route. In particular, a
     // deployment that removes a Durable Object class can encounter older
-    // cells during alarm/dead-node recovery; registering before actor-name
-    // restoration completes leaves a dead sender that poisons unrelated
-    // top-level Worker requests and consumes resident capacity indefinitely.
+    // cells during alarm/dead-node reconciliation; registering before
+    // actor-name restoration completes leaves a dead sender that poisons
+    // unrelated top-level Worker requests and consumes resident capacity
+    // indefinitely.
     let isolate_started = Instant::now();
     let (cell, startup) = spawn_cell(&scope, &db, &cx, epoch, fresh);
     let startup = match tokio::time::timeout(ISOLATE_STARTUP_TIMEOUT, startup).await {
@@ -2452,9 +2453,9 @@ async fn proxy(
 /// Ask a capacity-selected peer to activate an orphaned cell without
 /// dispatching an application request. An epoch-zero `CellRoute::Remote` is
 /// only an admission candidate: treating it as an existing owner would let a
-/// death sweep retire the dead node without anyone restoring the cell's alarm
-/// truth.
-async fn activate_recovery_peer(
+/// dead-node reconciliation retire the dead node without anyone restoring the
+/// cell's alarm truth.
+async fn activate_reconciliation_peer(
     cx: &Arc<Ctx>,
     peer: &ownership::ResolvedOwner,
     scope: &str,
@@ -2482,14 +2483,15 @@ async fn activate_recovery_peer(
     if !response.status().is_success() {
         let status = response.status();
         let detail = response.text().await.unwrap_or_default();
-        anyhow::bail!("recovery peer returned HTTP {status}: {detail}");
+        anyhow::bail!("reconciliation peer returned HTTP {status}: {detail}");
     }
     Ok(())
 }
 
 /// Restore one dead owner's cell far enough for its own alarm scheduler to
 /// recover durable truth. Local activity is released before returning so a
-/// large death sweep cannot pin the complete corpus above the resident limit.
+/// large reconciliation pass cannot pin the complete corpus above the resident
+/// limit.
 async fn activate_orphaned_cell(
     cx: &Arc<Ctx>,
     dead_nodes: &HashSet<String>,
@@ -2510,7 +2512,7 @@ async fn activate_orphaned_cell(
                     );
                     continue;
                 }
-                match activate_recovery_peer(cx, &owner, scope).await {
+                match activate_reconciliation_peer(cx, &owner, scope).await {
                     Ok(()) => return Ok(None),
                     Err(error) if error.downcast_ref::<StaleRoute>().is_some() => {
                         cx.owner_cache.lock().unwrap().remove(scope);
@@ -2609,7 +2611,7 @@ async fn activate_indexed_dead_node_cells(
                 for (node, marker) in markers {
                     if live_indexed_owner.as_deref() == Some(node.as_str()) {
                         outcomes.push((node, Err(
-                            "dead owner renewed while its recovery sweep was in flight".into(),
+                            "dead owner renewed while reconciliation was in flight".into(),
                         )));
                         continue;
                     }
@@ -2670,7 +2672,7 @@ async fn activate_legacy_dead_node_cells(
                 match activate_orphaned_cell(&cx, &dead_nodes, &scope).await {
                     Ok(Some(owner)) if owner == dead_node => {
                         Err(anyhow::anyhow!(
-                            "dead owner renewed while its recovery sweep was in flight"
+                            "dead owner renewed while reconciliation was in flight"
                         ))
                     }
                     Ok(_) => Ok(()),
@@ -3682,10 +3684,10 @@ async fn do_handle(
     }
 }
 
-/// Internal recovery endpoint. It is behind the same signed peer-auth layer
-/// as ordinary cross-node dispatch, but deliberately does not invoke Worker
-/// code: startup plus `js::touch` is sufficient to restore and schedule any
-/// durable alarm.
+/// Internal dead-node reconciliation endpoint. It is behind the same signed
+/// peer-auth layer as ordinary cross-node dispatch, but deliberately does not
+/// invoke Worker code: startup plus `js::touch` is sufficient to restore and
+/// schedule any durable alarm.
 async fn activate_handle(
     State(st): State<AppState>,
     axum::extract::Path(scope): axum::extract::Path<String>,
@@ -3701,7 +3703,7 @@ async fn activate_handle(
         }
         Err(error) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("could not activate recovery cell: {error}"),
+            format!("could not activate reconciliation cell: {error}"),
         )
             .into_response(),
     }
@@ -4842,11 +4844,11 @@ async fn async_main() -> anyhow::Result<()> {
                 sweep_flusher.reconcile(&scx.c, &scx.bucket, &scope, ms).await;
             }
             // Retry activations we owe. A cell whose ownership CAS won and
-            // whose activation then failed is invisible to every recovery
-            // path — no wake entry for the waker, and a live lease hides it
-            // from the owner-death sweep — so nothing but this retries it
-            // Without this retry, the death sweep leaves alarms stranded under
-            // a live owner.
+            // whose activation then failed is invisible to every
+            // reconciliation path — no wake entry for the waker, and a live
+            // lease hides it from dead-node reconciliation — so nothing but
+            // this retries it. Without this retry, reconciliation leaves
+            // alarms stranded under a live owner.
             let owed: Vec<String> = {
                 let owed = scx.owed_activations.lock().unwrap();
                 owed.iter()
@@ -5251,7 +5253,7 @@ async fn async_main() -> anyhow::Result<()> {
         // deployment) must not turn every waker tick into another restore
         // storm. Deploy/restart creates a fresh waker and therefore retries
         // immediately; within one process, failures back off exponentially.
-        let mut recovery_retries: HashMap<String, (String, u32, Instant)> = HashMap::new();
+        let mut reconciliation_retries: HashMap<String, (String, u32, Instant)> = HashMap::new();
         loop {
             tick.tick().await;
             guards.clear();
@@ -5260,12 +5262,12 @@ async fn async_main() -> anyhow::Result<()> {
             ).await {
                 continue;
             }
-            // A death sweep can legitimately outlive the ordinary waker
-            // tick: a large bucket may require hundreds of LIST pages before
-            // ownership records can be grouped. Renew independently while
-            // the sweep is in flight, and cancel the work if renewal loses
-            // its conditional-write race. Otherwise another node can acquire
-            // the expired role and multiply an already expensive scan.
+            // Dead-node reconciliation can legitimately outlive the ordinary
+            // waker tick: a large bucket may require hundreds of LIST pages
+            // before ownership records can be grouped. Renew independently
+            // while the pass is in flight, and cancel the work if renewal
+            // loses its conditional-write race. Otherwise another node can
+            // acquire the expired role and multiply an already expensive scan.
             let renew_c = wcx.c.clone();
             let renew_bucket = wcx.bucket.clone();
             let renew_node = wcx.node.clone();
@@ -5305,13 +5307,13 @@ async fn async_main() -> anyhow::Result<()> {
             let dead_nodes = ownership::dead_nodes(&wcx.c, &wcx.bucket, now_ms() as u64).await;
             let dead_node_names: HashSet<&str> =
                 dead_nodes.iter().map(|node| node.node.as_str()).collect();
-            recovery_retries.retain(|node, _| dead_node_names.contains(node.as_str()));
+            reconciliation_retries.retain(|node, _| dead_node_names.contains(node.as_str()));
             let retry_now = Instant::now();
             let indexed: HashMap<String, String> = dead_nodes
                 .iter()
                 .filter(|node| {
                     !swept.contains(&node.node) &&
-                        recovery_retries.get(&node.node)
+                        reconciliation_retries.get(&node.node)
                             .is_none_or(|(generation, _, retry_at)| {
                                 generation != &node.ownership_index_generation ||
                                     *retry_at <= retry_now
@@ -5324,7 +5326,7 @@ async fn async_main() -> anyhow::Result<()> {
                 .iter()
                 .filter(|node| {
                     !swept.contains(&node.node) &&
-                        recovery_retries.get(&node.node)
+                        reconciliation_retries.get(&node.node)
                             .is_none_or(|(generation, _, retry_at)| {
                                 generation != &node.ownership_index_generation ||
                                     *retry_at <= retry_now
@@ -5391,7 +5393,12 @@ async fn async_main() -> anyhow::Result<()> {
                                     Ok(()) => activated += 1,
                                     Err(error) => {
                                         complete = false;
-                                        warn!(%scope, %node, %error, "death sweep failed");
+                                        warn!(
+                                            %scope,
+                                            %node,
+                                            %error,
+                                            "dead-node reconciliation failed"
+                                        );
                                     }
                                 }
                             }
@@ -5407,7 +5414,12 @@ async fn async_main() -> anyhow::Result<()> {
                                 continue;
                             };
                             for (scope, error) in &summary.failures {
-                                warn!(%scope, %node, %error, "death sweep failed");
+                                warn!(
+                                    %scope,
+                                    %node,
+                                    %error,
+                                    "dead-node reconciliation failed"
+                                );
                             }
                             (
                                 summary.candidates,
@@ -5418,7 +5430,7 @@ async fn async_main() -> anyhow::Result<()> {
                             )
                         };
                     info!(
-                        event = "dead_node_activation_sweep",
+                        event = "dead_node_reconciliation",
                         %node,
                         candidates,
                         activated,
@@ -5426,24 +5438,24 @@ async fn async_main() -> anyhow::Result<()> {
                         markers_retired,
                         elapsed_ms,
                         complete,
-                        "dead-node activation sweep complete"
+                        "dead-node reconciliation complete"
                     );
                     // Never retire the only persistent signal that this
-                    // node's cells may need alarm recovery after a partial
+                    // node's cells may need alarm reconciliation after a partial
                     // sweep. Successfully reconciled indexed cells have
                     // already retired their old markers, so a later waker
                     // retries only the missing cells rather than replaying
                     // the complete successful prefix.
                     if !complete {
-                        let failure_count = recovery_retries
+                        let failure_count = reconciliation_retries
                             .get(&node)
                             .filter(|(retry_generation, _, _)| retry_generation == &generation)
                             .map_or(1, |(_, count, _)| count.saturating_add(1));
-                        let retry_ms = celld_coord::recovery::retry_delay_ms(
+                        let retry_ms = celld_coord::dead_node_reconciliation::retry_delay_ms(
                             tick_ms,
                             failure_count,
                         );
-                        recovery_retries.insert(
+                        reconciliation_retries.insert(
                             node.clone(),
                             (
                                 generation,
@@ -5452,15 +5464,15 @@ async fn async_main() -> anyhow::Result<()> {
                             ),
                         );
                         warn!(
-                            event = "dead_node_recovery_retry_scheduled",
+                            event = "dead_node_reconciliation_retry_scheduled",
                             %node,
                             failure_count,
                             retry_ms,
-                            "incomplete dead-node recovery scheduled with backoff"
+                            "incomplete dead-node reconciliation scheduled with backoff"
                         );
                         continue;
                     }
-                    recovery_retries.remove(&node);
+                    reconciliation_retries.remove(&node);
                     swept.insert(node.clone());
                 }
                 match ownership::retire_dead_node(
@@ -5509,7 +5521,7 @@ async fn async_main() -> anyhow::Result<()> {
                 result = &mut lease_lost_rx => {
                     warn!(
                         channel_closed = result.is_err(),
-                        "waker lease renewal failed; cancelling in-flight recovery"
+                        "waker lease renewal failed; cancelling in-flight reconciliation"
                     );
                 }
                 _ = &mut work => {}

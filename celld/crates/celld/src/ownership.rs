@@ -1198,7 +1198,7 @@ pub async fn dead_nodes(c: &Client, bucket: &str, now_ms: u64) -> Vec<DeadNode> 
 
 /// Delete one node-session record only if it is still the expired version we
 /// inspected. A configured node id can be reused by a restarted process, so an
-/// unconditional delete after the death sweep could remove a newly live lease.
+/// unconditional delete after reconciliation could remove a newly live lease.
 pub async fn retire_dead_node(
     c: &Client,
     bucket: &str,
