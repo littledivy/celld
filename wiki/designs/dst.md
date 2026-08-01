@@ -86,7 +86,7 @@ interleaving in the caller). Easiest → highest-leverage:
 **A. The sweep** (one decision each, low risk — the interleaving guards stay in
 the executor):
 - ✅ `evict::alarm_pin` — fail-closed hibernation gate for an armed cell.
-- ⬜ `evict::idle` — idle/pressure eviction: `(pressure_evict, idle_s,
+- ✅ `evict::idle` — idle/pressure eviction: `(pressure_evict, idle_s,
   idle_evict_s) -> Evict|Keep`.
 - ✅ `evict::replica_gate` — durability gate: stale-check vs unreplicated vs
   durable, so an epoch the bucket can't restore never hibernates.
@@ -96,10 +96,19 @@ the executor):
 - ✅ `lease::node_liveness` / `lease_live` — the death-sweep classifier (live vs
   dead, with the reused-session generation rule); wired into `dead_nodes` and
   `retire_dead_node`.
+- ✅ `evict::PressureBudget` — the eviction budget (nominate = reserve, commit =
+  real cut, spent only after removal), fixing the release-lab overshoot.
+- ✅ `evict::plan_candidates` — Phase 1 candidate selection over a `CellState`
+  snapshot; the convergence property runs against it, not a modeled loop.
+- ✅ `evict::decide_post_close` — Phase 2's post-close idle/alarm re-check verdict.
 
-**Bucket A is complete** — the maintenance sweep's pure decisions all run in
-production over `celld-coord`. What is left is structural (B) and verification
-(C), not more leaf extractions.
+**Bucket A is complete, and the sweep's decisions are fully reified** — Phase 1
+selection, the pre-close gates, the budget, and the post-close verdict all run
+in production over `celld-coord`. The line this drew: what stays inline is the
+concurrency PROTOCOL (activation latch, `begin_close`, registry lock, `spawn`) —
+mechanism, not decision-content, and where no bug in this class has lived.
+Modeling `begin_close` as an effect loop is possible but tests plumbing, not
+correctness. What is left is structural (B) and verification (C).
 
 **B. Wire `ensure_cell` onto `on_event`** (highest leverage). Today production
 composes the lifecycle from leaf calls plus glue; `on_event` runs only in the

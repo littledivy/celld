@@ -7956,3 +7956,27 @@
   preserved. This runtime/event-loop behavior is outside the sans-I/O DST
   boundary; the real process regression is the appropriate ratchet, while the
   fleet covers actual cross-node placement.
+
+- 2026-07-31 (Reified the maintenance sweep's decisions; drew the decision vs
+  mechanism line) Pointed DST at the pressure controller after release-lab
+  `4f4b8df` ("honor pressure low watermark") — a two-part coordination bug (a
+  pure reason-in-band defect in `PressureConfig`, and a budget-accounting defect
+  spending the cut at candidacy instead of removal). Added the pure watermark
+  test that would have caught the first, lifted `evict::PressureBudget`
+  (nominate = reserve, commit = real cut, only after removal) for the second,
+  then reified the whole eviction sweep's decisions into `coord`: Phase 1
+  `plan_candidates` (candidate selection + nomination over a gathered
+  `CellState` snapshot), the pre-close gates (`replica_gate`, `alarm_pin`), and
+  Phase 2 `decide_post_close` (the idle/alarm re-checks after winning the
+  close). The convergence property — sheds to exactly the low watermark, never
+  below, with a pinned cell present — now runs against the REAL `plan_candidates`
+  + `PressureBudget`, not a modeled loop.
+
+  The line this drew: every DECISION in the sweep is now pure and DST-drivable;
+  what stays inline is the concurrency PROTOCOL (activation latch, `begin_close`,
+  the registry lock, `spawn`). That residue is mechanism, not decision-content,
+  and no bug in this class has lived there — the pressure bug was entirely in the
+  decisions. Fully modeling `begin_close` as an effect loop is possible but tests
+  plumbing, not the correctness that reliability turns on. Contrast the storage
+  path (`51d4e19`, local hibernation cache): a durability bug the coordination
+  sim cannot reach at all until in-process WAL capture lands (dst.md roadmap #2).
