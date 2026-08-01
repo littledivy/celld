@@ -8051,3 +8051,50 @@
   needs production to HOLD a per-scope `lifecycle::Cell` — the reify-Ctx→State
   foundation, intricate on the critical activation path (the acquire → spawn →
   finish_activation split). That is the next focused pass, not a quick slice.
+
+- 2026-07-31 (The 10,000-distinct-actor WebSocket hill turned stale capacity
+  advice into a retry protocol) A clean ten-node ramp on exact image `9b6b61b`
+  requested 10,000 hibernatable WebSockets for 10,000 distinct actors at 128
+  concurrent handshakes. It opened 9,181, then preserved the remaining 819
+  handshake closes instead of aborting the whole run. The bound red evidence is
+  `.state/results/20260801T020529Z-websocket-10000-distinct-first-red`.
+
+  Journals showed the concrete failure: once nodes approached their 1,000-cell
+  ceiling, a source would select a peer from a stale load sample, receive the
+  authenticated capacity rejection, clear only the scope owner cache, and try
+  at most one more peer. The source retained the disproven peer in its capacity
+  projection and reported a DurableObjectRoutingError after exactly two
+  attempts even while other fleet members still had slots. Admission now holds
+  a real atomic resident reservation before activation; a rejected epoch-zero
+  candidate is removed from the bounded capacity cache until its next load
+  refresh; and fetch, RPC, and orphan recovery continue through distinct stale
+  candidates while making monotonic progress. The private four-process
+  regression forces two concurrent admissions to race for A's final slot, then
+  requires the loser to traverse separately full stale A and B before reaching
+  spare C. It is green repeatedly, as are the capacity matrix, full private
+  corpus, all 28 DST tests, clippy, and the ordinary/elevated suite.
+
+  The same red run exposed a measurement defect: the driver's global
+  round-robin could wrap while a slow socket still had an echo outstanding,
+  so later replies were misclassified as 629 payload mismatches. Socket shards
+  now serialize each socket while retaining bounded fleet-wide concurrency; a
+  deterministic test holds one slow socket and proves it never overlaps.
+
+  Exact image `83f7532` then repeated the clean ramp from zero residents:
+  10,000/10,000 sockets opened, 469,596 echoes completed, and connection and
+  echo failures were both zero. Connection-ready latency was p50 625 ms, p95
+  1.43 s, p99 2.06 s, max 3.04 s. Resident echo RTT was p50 4.67 ms, p95 10.96
+  ms, p99 17.82 ms; one 7.52 s max remains a tail investigation, not a failed
+  request. During the hold the fleet reported 10,000 host WebSockets, 9,864
+  resident cells, 1,136 pressure hibernations, and about 32.1 GiB aggregate
+  celld RSS. This is the intended separation: hibernatable sockets survive
+  residency recycling. Driver output is
+  `.state/results/websocket-10000-retry-20260801T022707Z`; bound fleet evidence
+  is `.state/results/20260801T022855Z-websocket-10000-distinct-green`.
+
+  Operational footgun harvested on the same cycle: changing `LAB_BUCKET` while
+  leaving a second credential file beside the canonical one does not select it.
+  `configure` and remote drivers default to `.state/r2-credentials.env`. The
+  actor-bucket parent token minted a fresh bucket-only seven-day credential,
+  `storage-check` proved it, and the lab guide now requires reminting the
+  selected file plus a pre-restart storage check after every bucket switch.

@@ -95,6 +95,13 @@ mint the VM credential:
 ./mint-r2-credentials.sh
 ```
 
+`fleet.sh configure` and the remote workload wrappers both default to `.state/r2-credentials.env`.
+When switching `LAB_BUCKET`, mint that selected file again before configuring the fleet. An
+alternate credential file is not discovered by its filename; select it explicitly with
+`LAB_R2_CREDENTIAL_ENV=/absolute/path/to/file` for every configure and driver command, or keep the
+canonical default. Always run `./fleet.sh storage-check` after the switch and before restarting
+celld.
+
 ## Ten-node cost-model fleet
 
 The final 10,000-cell experiment uses ten loaded Vultr `vc2-4c-8gb` instances in one region, not the
