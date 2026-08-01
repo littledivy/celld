@@ -656,7 +656,10 @@ Documentation: https://celld.dev/docs"#
 }
 
 pub fn print_version() {
-    println!("celld {}", env!("CARGO_PKG_VERSION"));
+    // Debug builds compile in the `#[cfg(debug_assertions)]` isolate-startup
+    // test hooks; the marker lets the black-box suite skip tests that need them.
+    let profile = if cfg!(debug_assertions) { " (debug)" } else { "" };
+    println!("celld {}{profile}", env!("CARGO_PKG_VERSION"));
 }
 
 pub fn print_diagnose_help() {

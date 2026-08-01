@@ -34,6 +34,23 @@ if (
   );
 }
 
+// The isolate-startup barrier and failure-injection hooks are
+// #[cfg(debug_assertions)], so they are absent from release binaries. Tests
+// that drive them can only run against a debug build; the black-box release
+// verification (scripts/release.sh promote) tests the release binary and skips
+// them via requiresDebugBuild().
+const isDebugBuild = new TextDecoder()
+  .decode(
+    (await new Deno.Command(binary, { args: ["--version"] }).output()).stdout,
+  )
+  .includes("(debug)");
+
+function requiresDebugBuild(name: string): boolean {
+  if (isDebugBuild) return true;
+  console.log(`skip ${name}: requires a debug build (isolate startup hooks)`);
+  return false;
+}
+
 type ManagedStorageOrigin = "managed_r2" | "byo";
 
 function installationStorageConfig(
@@ -2135,6 +2152,7 @@ async function assertCrossNodeWebSocketBroadcast(
 }
 
 async function activationWaitsForIsolateStartup(): Promise<void> {
+  if (!requiresDebugBuild("activationWaitsForIsolateStartup")) return;
   const source = `
     export class TestObject {
       fetch() { return new Response("startup-barrier-ready"); }
@@ -2310,6 +2328,7 @@ async function activationWaitsForIsolateStartup(): Promise<void> {
 }
 
 async function failedIsolateStartupDoesNotPoisonIngress(): Promise<void> {
+  if (!requiresDebugBuild("failedIsolateStartupDoesNotPoisonIngress")) return;
   const source = `
     export class TestObject {
       fetch() { return new Response("cell-ready"); }
@@ -8310,6 +8329,13 @@ async function markerGcRetiresOverlappingGenerationsWithoutOwnershipReads(): Pro
 }
 
 async function incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals(): Promise<void> {
+  if (
+    !requiresDebugBuild(
+      "incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals",
+    )
+  ) {
+    return;
+  }
   const expiredNode = "expired-waker-retry";
   const generation = "generation-retry";
   const cell = "Agent:waker-retry-cell";
