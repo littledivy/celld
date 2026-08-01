@@ -8904,3 +8904,27 @@ availability after a fault or restoration of a local SQLite replica.
   strict Clippy, all 33 DST tests, shell parsing, and Markdown target checks are
   green. Historical `p0/` links into the retired `runtime-tests/` layout remain
   intentionally unresolved records; current canonical Markdown links resolve.
+
+- 2026-08-01 (Tests organized by ownership) Renamed `tests/release-lab/` to
+  `tests/lab/` because it is an ongoing capacity and robustness system, not a
+  one-release artifact. Its seven formerly root-level `release_lab_*` test
+  files now live beside the harness with concise workload-oriented names. The
+  ignored `.state/` directory and its credentials moved intact; existing VM
+  tags, image names, bucket names, and other operational identities did not
+  change.
+
+  The rest of the root test clutter now has explicit ownership:
+  `control-plane/` contains CMCP and provisioner tests, `landing/` contains
+  website/docs/starter tests, and the misleading `cmcp/` process corpus is now
+  `runtime/`. That runtime corpus continues to cover both standalone and
+  managed launch modes without depending on CMCP. The tests root is left with
+  the suite guide, private orchestrator, install test, and the first-class
+  `dst/`, `lab/`, `runtime/`, `control-plane/`, `landing/`, `p0/`, `workerd/`,
+  and fixture directories.
+
+  All current paths in tasks, release scripts, CI commentary, and canonical
+  wiki pages were updated. Recursive Deno discovery now explicitly excludes
+  ignored lab state. Repository formatting/lint/type checks, 99 restricted
+  Deno tests, 49 integration/browser/lab tests, the installer matrix, all 33
+  DST tests, and strict DST Clippy are green. The gated-candidate test also
+  proves the release archive can package `tests/lab/` from the committed tree.

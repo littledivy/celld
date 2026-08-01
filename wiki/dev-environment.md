@@ -100,7 +100,7 @@ Fast candidates answer focused questions; they are not release artifacts. A
 release claim requires the full private gate and the exact public commit/image
 identity described in [`releases.md`](releases.md).
 
-## Release lab safety
+## Lab safety
 
 Lab state and credentials live under ignored `tests/lab/.state/` files.
 Parent R2 and Vultr credentials remain on the operator machine. Runtime nodes
