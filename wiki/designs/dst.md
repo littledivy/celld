@@ -93,6 +93,9 @@ not a reason to delay the fix.
   capacity errors instead of applying bounded backpressure until a shedding
   completion notification made a slot available. Model the maintenance effect
   loop, high/low hysteresis, admission wait deadline, and notification races;
+  include the post-CAS activation-debt state, where a real local owner is
+  nonresident and must wait locally rather than being misclassified as a new
+  cell and capacity-forwarded to another peer;
   assert that an evictable idle fleet makes progress without a capacity error,
   while a genuinely pinned/full fleet fails at the bounded deadline. Teeth
   should retain a disproven peer, omit the pre-activation reservation, drop the

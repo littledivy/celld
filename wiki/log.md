@@ -8513,3 +8513,46 @@
   for a capacity/maintenance effect loop with stale samples, high/low
   hysteresis, bounded waits, completion notifications, and teeth for dropped
   wakeups and premature errors.
+
+- 2026-08-01 (The first admission fix removed 98% of ring-turnover failures;
+  the remainder exposed activation debt being mistaken for a new cell) Commit
+  `2afd19e` was installed on all ten nodes and the identical 1,000-ring,
+  10,000-new-cell workload was repeated. Successful traversals rose from
+  17,039/25,093 to 34,870/35,031, failures fell from 8,054 to 161, and useful
+  throughput rose from 142 to 291 completed rings/s. Every one of the 1,000
+  rings progressed. Raw evidence is
+  `.state/results/ring-n1000-c256-admission-fix-20260801T084001Z`.
+
+  Of the remaining failures, 118 surfaced as "owner currently unreachable",
+  36 reached the 60-second client deadline, and about seven reached the
+  resident-capacity wait deadline. The dominant error had a distinct cause. A
+  cell can have a valid local ownership record but not be resident after its
+  ownership CAS succeeds and activation fails or is delayed. Capacity routing
+  treated that activation-debt state like an unowned new cell and forwarded it
+  to a peer without relinquishing ownership. The peer correctly rediscovered
+  the real owner; after two stale-route retries the ingress mislabeled the live
+  owner as unreachable.
+
+  A real local owner now keeps that admission local and waits for foreground
+  pressure shedding. Non-forced internal fetch and RPC requests use the same
+  bounded wait as external requests, while epoch-zero forced capacity probes
+  remain immediate rejections so peer traversal cannot deadlock. The process
+  corpus synthesizes the exact two-node state: eight alarm-pinned residents, a
+  live owner record for a nonresident cell, and a remote caller that must remain
+  pending until capacity is released and then receive the real owner's 200.
+  Strengthening the fixture also found that its Worker wrapper had dropped the
+  `pin`/`unpin` query parameters; forwarding the original Request makes the
+  pressure state deterministic. The focused regression passed twice and the
+  complete private gate is green, including 259 engine tests, all 31 DST
+  tests/teeth, real Wrangler/assets deployment, the full runtime matrix, and
+  native deploy.
+
+  DST cannot yet model the maintenance/admission effect loop or this post-CAS
+  activation-debt transition. The wishlist now names the invariant explicitly:
+  a real nonresident local owner must wait locally rather than being classified
+  as a new cell and capacity-forwarded. The actor driver now reports bounded
+  samples under stable error categories, preventing thousands of unique URLs
+  from turning a failure summary into a high-cardinality 40 KB blob. Fleet
+  validation of this second fix is the next hill; the remaining deadline errors
+  should be measured after the owner-routing error disappears rather than
+  tuned preemptively.

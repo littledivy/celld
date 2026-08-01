@@ -1878,6 +1878,10 @@ async fn ensure_cell_with_admission(
             return Ok(route);
         }
     }
+    let owned_locally = matches!(
+        &owner_lookup.lookup,
+        OwnerLookup::Live(owner) if owner.node == cx.node
+    );
     let local_resident_cells = cx.owned_cells.load(Ordering::Acquire);
     let pending_residents = cx.resident_reservations.load(Ordering::Acquire);
     // Reserve before choosing local admission. Without this atomic claim,
@@ -1890,7 +1894,12 @@ async fn ensure_cell_with_admission(
     let balance_new_cell = cx.pressure_config.resident_low > 0
         && local_resident_cells.saturating_add(pending_residents)
             >= cx.pressure_config.resident_low;
-    if !force_admit && (hard_capacity || balance_new_cell) {
+    // A real local owner cannot balance its nonresident cell to a capacity
+    // peer without first relinquishing the fenced ownership record. This state
+    // occurs after a post-CAS activation failure and while retrying activation
+    // debt. Keep it local and let a foreground request wait for shedding;
+    // epoch-zero capacity candidates remain free to traverse other peers.
+    if !force_admit && !owned_locally && (hard_capacity || balance_new_cell) {
         let below_resident_cells = (!hard_capacity).then_some(local_resident_cells);
         let capacity_started = Instant::now();
         let peer = match ownership::capacity_peer(
@@ -3463,7 +3472,12 @@ async fn do_handle(
     let headers: Vec<(String, String)> = serde_json::from_value(
         v.get("headers").cloned().unwrap_or_else(|| serde_json::json!([])),
     ).unwrap_or_default();
-    let result = match ensure_cell_with_admission(&st.cx, &scope, force_admit, false).await {
+    let result = match ensure_cell_with_admission(
+        &st.cx,
+        &scope,
+        force_admit,
+        !force_admit,
+    ).await {
         Ok(CellRoute::Local { tx, _activity }) => {
             let epoch = st.cx.epochs.lock().unwrap().get(&scope).copied()
                 .context("locally routed cell has no fencing epoch");
@@ -3592,7 +3606,12 @@ async fn rpc_handle(
                 .to_string(),
         ),
     };
-    let result = match ensure_cell_with_admission(&st.cx, &scope, force_admit, false).await {
+    let result = match ensure_cell_with_admission(
+        &st.cx,
+        &scope,
+        force_admit,
+        !force_admit,
+    ).await {
         Ok(CellRoute::Local { tx, _activity }) => {
             let (reply, rx) = tokio::sync::oneshot::channel();
             let sent = tx

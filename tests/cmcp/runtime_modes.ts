@@ -6273,9 +6273,10 @@ async function transientCapacityWaitsForPressureShedding(): Promise<void> {
         const url = new URL(request.url);
         if (url.pathname === "/health") return new Response("ready");
         const name = url.searchParams.get("name") ?? "missing";
-        return env.OBJECT.getByName(name).fetch(new Request(
-          "http://object/?name=" + encodeURIComponent(name),
-        ));
+        if (url.pathname === "/scope") {
+          return new Response("TestObject:" + env.OBJECT.idFromName(name).toString());
+        }
+        return env.OBJECT.getByName(name).fetch(request);
       }
     };`;
   const bucket = managedBucket(source, {
@@ -6293,7 +6294,12 @@ async function transientCapacityWaitsForPressureShedding(): Promise<void> {
   const runtime = await Deno.makeTempDir({
     prefix: "cells-transient-capacity-",
   });
+  const ingressRuntime = await Deno.makeTempDir({
+    prefix: "cells-transient-capacity-ingress-",
+  });
   const port = availableLoopbackPort();
+  let ingressPort = availableLoopbackPort();
+  while (ingressPort === port) ingressPort = availableLoopbackPort();
   const child = new Deno.Command(binary, {
     args: [
       "--bucket",
@@ -6326,6 +6332,7 @@ async function transientCapacityWaitsForPressureShedding(): Promise<void> {
     stdout: "null",
     stderr: "inherit",
   }).spawn();
+  const children = [child];
 
   try {
     await waitForBody(port, "ready", "/health");
@@ -6389,8 +6396,90 @@ async function transientCapacityWaitsForPressureShedding(): Promise<void> {
       names.map((body) => ({ status: 200, body })),
       "evictable transient saturation must wait for shedding rather than become HTTP 500",
     );
+
+    // Refill the owner with pinned residents, then synthesize activation debt:
+    // a live local ownership record whose cell is not resident. A remote
+    // foreground caller must wait on that real owner. Treating the cell as a
+    // new admission would capacity-forward it to the ingress, return two stale
+    // routes, and surface "owner unreachable" even though both nodes are live.
+    for (const name of residentNames) {
+      const response = await fetch(
+        `http://127.0.0.1:${port}/?name=${encodeURIComponent(name)}&pin=1`,
+        { signal: AbortSignal.timeout(30_000) },
+      );
+      assert.equal(response.status, 200, await response.text());
+    }
+    const debtName = "remote-owned-waiting";
+    const debtScope = await (await fetch(
+      `http://127.0.0.1:${port}/scope?name=${debtName}`,
+    )).text();
+    bucket.writeText(
+      `cells/${debtScope}/own.json`,
+      JSON.stringify({ node: "transient-capacity", epoch: 1 }),
+    );
+    const ingress = new Deno.Command(binary, {
+      args: [
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        `127.0.0.1:${ingressPort}`,
+        "--advertise",
+        `127.0.0.1:${ingressPort}`,
+      ],
+      env: {
+        TMPDIR: ingressRuntime,
+        LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+        CELLD_NODE: "transient-capacity-ingress",
+        CELLD_WORKERS: "8",
+        CELLD_ACTIVATIONS: "4",
+        CELLD_TTL_MS: "3000",
+        CELLD_IDLE_EVICT_S: "3600",
+        CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+        AWS_ACCESS_KEY_ID: "standalone-access",
+        AWS_SECRET_ACCESS_KEY: "standalone-secret",
+        AWS_REGION: "auto",
+        AWS_EC2_METADATA_DISABLED: "true",
+        RUST_LOG: "error",
+      },
+      stdout: "null",
+      stderr: "inherit",
+    }).spawn();
+    children.push(ingress);
+    await waitForBody(ingressPort, "ready", "/health");
+
+    let remoteCompleted = false;
+    const remotePending = (async () => {
+      try {
+        const response = await fetch(
+          `http://127.0.0.1:${ingressPort}/?name=${debtName}`,
+          { signal: AbortSignal.timeout(30_000) },
+        );
+        return { status: response.status, body: await response.text() };
+      } finally {
+        remoteCompleted = true;
+      }
+    })();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(
+      remoteCompleted,
+      false,
+      "a remote request must remain pending while its real owner sheds capacity",
+    );
+    await Promise.all(residentNames.map(async (name) => {
+      const response = await fetch(
+        `http://127.0.0.1:${port}/?name=${encodeURIComponent(name)}&unpin=1`,
+      );
+      assert.equal(response.status, 200, await response.text());
+    }));
+    assert.deepEqual(
+      await remotePending,
+      { status: 200, body: debtName },
+      "the live owner must activate its own debt after pressure shedding",
+    );
   } finally {
-    await stop([child], [bucket.server], [runtime]);
+    await stop(children, [bucket.server], [runtime, ingressRuntime]);
   }
 }
 
