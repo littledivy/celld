@@ -8266,3 +8266,29 @@
   local HTTP end-to-end probes, shell syntax, lint, and the monorepo check are
   green. Use a fresh bucket before making a clean capacity claim; the current
   actor bucket remains useful for the first noisy deployment-switch smoke.
+
+- 2026-07-31 (Distributed Worker load disproved the apparent 5,000-RPS fleet
+  ceiling) The first Worker-only staircase from spare node n11 plateaued at
+  roughly 5,000 RPS for both `noop` and the 100,000-iteration JS checksum while
+  retaining driver CPU headroom. A discriminating loopback probe on n1 also
+  reached about 4,900 no-op RPS by itself. The central Tailscale/network path
+  was therefore the shared limit, not ten-node celld dispatch.
+
+  Added a distributed mode with one loopback generator on each loaded node and
+  repeated concurrency 16, 64, and 256 per node. Across all six 30-second
+  steps, 7.94 million validated responses completed with zero failures. No-op
+  throughput was 42,115 / 53,741 / 55,693 fleet RPS, with mean per-node p99
+  12.4 / 29.2 / 81.4 ms. The CPU profile produced 33,539 / 40,343 / 39,205
+  fleet RPS, with mean per-node p99 14.5 / 36.7 / 128.1 ms. Concurrency 64 is
+  the measured knee: 256 buys only 3.6% for no-op, loses 2.8% for CPU work, and
+  sharply increases queues.
+
+  Server CPU averaged 1.63-2.05 cores and the colocated generator spent about
+  0.83-1.02 cores, so this is a meaningful scaling proof and conservative
+  capacity lower bound, not a four-core/server maximum. Next Worker hills vary
+  JS work at concurrency 64, then exercise deployment and node loss under
+  sustained traffic; a clean peak-capacity number needs separate generator
+  VMs. Raw results are
+  `.state/results/worker-local-fleet-20260801T051057Z` and
+  `.state/results/worker-local-stair-20260801T051509Z`; bound evidence is
+  `.state/results/20260801T052115Z-worker-local-fleet-staircase-green`.

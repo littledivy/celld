@@ -861,10 +861,36 @@ The distributed summary sums exact request counts/RPS and reports the range of p
 percentiles. Resource evidence contains simultaneous celld and generator samples on every host;
 interpret their combined CPU because the generator is deliberately colocated.
 
+The first ten-node staircase on 2026-07-31 established the following lower bound. Each profile ran
+for 30 seconds with one loopback generator and one celld process on every 4-vCPU loaded node; every
+response was checked and all 7.94 million requests across the six steps succeeded:
+
+| Profile | Concurrency/node | Fleet RPS | Mean node p99 |
+| --- | ---: | ---: | ---: |
+| noop | 16 | 42,115 | 12.4 ms |
+| noop | 64 | 53,741 | 29.2 ms |
+| noop | 256 | 55,693 | 81.4 ms |
+| CPU, 100k iterations | 16 | 33,539 | 14.5 ms |
+| CPU, 100k iterations | 64 | 40,343 | 36.7 ms |
+| CPU, 100k iterations | 256 | 39,205 | 128.1 ms |
+
+Concurrency 64/node is the useful first operating knee: moving to 256 gains only 3.6% for `noop`,
+loses 2.8% for the CPU profile, and greatly increases tails. The colocated generators consume about
+0.8-1.0 CPU each, so these figures are not a clean maximum for four server cores. They do prove that
+Worker throughput scales across the fleet. A central n11 driver had plateaued around 5,000 RPS with
+CPU headroom, while one node's loopback probe independently reached the same rate; the central
+Tailscale/network path, not aggregate celld dispatch, caused that plateau.
+
+Raw driver results are `.state/results/worker-local-fleet-20260801T051057Z` (concurrency 64) and
+`.state/results/worker-local-stair-20260801T051509Z` (16 and 256). Bound fleet evidence is
+`.state/results/20260801T052115Z-worker-local-fleet-staircase-green`.
+
 Start with the listed staircase and preserve the first failed or plateaued point. Then vary one
-axis: concurrency, CPU iterations, node count, or deploy/node-loss under load. Use a fresh bucket
-for a clean Worker capacity claim; a bucket containing old actor ownership is still useful as a
-noisy deployment-migration test, but background recovery can contaminate CPU and R2 observations.
+axis: CPU iterations at concurrency 64, node count, or deploy/node-loss under load. A clean maximum
+throughput experiment needs generators on separate VMs or a generator demonstrably using less than
+one core per server core under test. Use a fresh bucket for a clean Worker capacity claim; a bucket
+containing old actor ownership is still useful as a noisy deployment-migration test, but background
+recovery can contaminate CPU and R2 observations.
 
 ## Actor-call workloads
 
