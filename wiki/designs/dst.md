@@ -150,11 +150,21 @@ not a reason to delay the fix.
   reconciliation to retire its old-generation marker even while the failed
   tail and expired node record remain retryable. A tooth that makes marker
   cleanup all-or-nothing at the batch boundary must exhibit repeated work
-  proportional to prior successes. The `4836a00` → `ec68ad9` → `639c7d5` →
-  generation-index fixes and the incremental-cleanup fix have fault-injected
+  proportional to prior successes. Live crash/resume validation retired 242
+  markers before killing the elected waker; its replacement discovered 9,600
+  candidates rather than replaying the original 9,842, then continued deleting
+  markers before its own terminal batch event. The same scan exposed 215,960
+  matched markers across 292 expired process generations and 216 LIST pages
+  after repeated fleet restarts. Add a churn schedule with many generations
+  indexing the same bounded cell set: alarm-truth reconciliation must scale
+  with distinct unresolved cells, successful marker retirement must survive
+  waker loss, and obsolete generation hints must not multiply restores. Teeth
+  should discard the completed prefix on restart or reconcile once per
+  historical generation. The `4836a00` → `ec68ad9` → `639c7d5` →
+  generation-index fixes and the incremental-cleanup fixes have fault-injected
   process coverage, while DST currently checks the liveness decision and
-  dead-owner takeover but not the storage/index protocol or its asymptotic
-  fanout.
+  dead-owner takeover but not the storage/index protocol, restart resume, or
+  its asymptotic fanout.
 - **Deployment-aware recovery eligibility.** The actor bucket repeatedly
   restored old `BenchActor` sessions while the active deployment exported only
   `Counter`; startup correctly rejected the missing class and published no dead

@@ -8698,3 +8698,43 @@
   `wiki/designs/dst.md` now records the missing shared-effect/backpressure and
   post-load-recovery model rather than pretending prompt independent storage
   completions are sufficient.
+
+- 2026-08-01 (Persistent post-restart degradation was a replaying death sweep)
+  Direct index and journal inspection separated the hibernation-concurrency
+  experiment from the state that survived it. One expired process generation
+  retained 9,842 indexed cells. Its sweep activated 5,857, failed 3,985, and
+  ran for 3,457,200 ms (57.6 minutes). Because cleanup was conditional on the
+  whole generation succeeding, none of the 5,857 successful markers were
+  retired; every later waker replayed the complete 9,842-cell batch. Rolling
+  restarts therefore created more expired sessions and more recovery work even
+  after offered load stopped.
+
+  `0bfe7ea` first made successful cleanup independent of failed siblings.
+  `7bb94f5` strengthened it to delete each marker inside its bounded activation
+  future, before the slowest tail finishes, so interruption cannot discard a
+  long completed prefix. The private two-runtime regression delays one
+  ownership read for five seconds and requires another marker to disappear
+  within three seconds while the tail, failed marker, and expired node record
+  remain present. The complete gate is green: 259 engine tests, all 31 DST
+  tests, the full standalone/CMCP process matrix, real Wrangler/assets, and
+  native deploy. DST cannot yet drive the paginated marker store and waker
+  crash/re-election; `wiki/designs/dst.md` records the missing effects,
+  invariants, and replay/churn teeth.
+
+  Exact Docker revision `7bb94f5` was installed on all 11 nodes and started on
+  the ten serving nodes at 16 hibernation workers. The elected n1 waker began
+  with 9,842 candidates. Before any terminal sweep event, the R2 prefix fell to
+  9,600 markers. n1 was deliberately restarted at 11:39:40Z; after its lease
+  expired, n2 acquired the role and logged exactly 9,600 candidates, proving
+  the 242-marker prefix survived process loss instead of replaying. The resumed
+  sweep continued to 9,225 markers before any terminal event, for 617 total
+  durable retirements. Evidence is
+  `.state/results/20260801T114607Z-recovery-streaming-crash-resume-green`.
+
+  The crash-resume proof exposed the next recovery hill rather than hiding it:
+  n2's discovery scanned 215,960 matched markers across 216 LIST pages and 292
+  expired process generations in 70.9 seconds. Incremental deletion prevents
+  multiplicative replay, but restart churn still leaves overlapping historical
+  generation hints. The next architectural question is how to make expensive
+  alarm-truth reconciliation scale with distinct unresolved cells rather than
+  historical generations; the DST wishlist now includes that exact schedule.
