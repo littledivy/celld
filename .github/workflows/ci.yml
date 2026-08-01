@@ -90,13 +90,15 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            tests/p0/p0f/target/
-          key: p0f-${{ runner.os }}-${{ hashFiles('tests/p0/p0f/Cargo.lock') }}
-          restore-keys: p0f-${{ runner.os }}-
-      # Includes the teeth meta-test: each sabotage feature must still
-      # violate an invariant. A simulator whose checks have gone vacuous
-      # fails here rather than silently certifying everything.
-      - run: deno task test:sim
+            tests/dst/target/
+          key: dst-${{ runner.os }}-${{ hashFiles('tests/dst/Cargo.lock') }}
+          restore-keys: dst-${{ runner.os }}-
+      # The deterministic sim drives the REAL celld-coord core (ownership,
+      # alarm, hibernation, pressure) under fault injection. The anti-vacuity
+      # teeth — each sabotage must still violate an invariant — live in the
+      # mnexec tests, so a sim whose checks have gone vacuous fails here.
+      - run: cargo test --locked --manifest-path tests/dst/Cargo.toml
+      - run: cargo clippy --all-targets --locked --manifest-path tests/dst/Cargo.toml -- -D warnings
 
   engine:
     name: Engine unit tests

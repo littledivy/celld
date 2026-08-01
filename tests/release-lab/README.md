@@ -621,8 +621,7 @@ mask a broken alarm waker.
 The first measured resident control used 1,000 rooms, three generations, a 60-second jitter window,
 and a 60-second recurrence. It observed exactly 3,000/3,000 durable firings with no early, missing,
 duplicate, pending, or ledger errors; lateness was p50 260 ms, p95 472 ms, p99 494 ms, max 500 ms.
-Its bound evidence is
-`.state/results/20260801T033542Z-alarm-resident-1000-warm-green`.
+Its bound evidence is `.state/results/20260801T033542Z-alarm-resident-1000-warm-green`.
 
 Warm the corpus as its own preregistered phase before using that control as an alarm-semantic gate.
 At 64-way concurrency, the first cold baseline had 18/1,000 requests exceed the 20-second request

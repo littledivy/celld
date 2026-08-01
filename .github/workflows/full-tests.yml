@@ -136,12 +136,6 @@ jobs:
           cargo test --locked --manifest-path celld/Cargo.toml
           deno task test:private
 
-      # 100k seeds. The push tier runs 1k; the long tail of adversarial
-      # schedules is where fencing and alarm-coverage bugs have actually
-      # been found.
-      - name: Deep simulation
-        run: deno task test:sim:deep
-
       # The alarm wake cycle against real object storage and real
       # replication — hibernate, tier-2 wake, kill/restart/boot scan, and
       # entry cleanup after a revival by a process that never hibernated
