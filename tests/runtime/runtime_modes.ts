@@ -24,13 +24,14 @@ if (
     "pressure-sticky",
     "replication",
     "waker-gc",
-  "wake-entries",
+    "wake-entries",
+    "stall-fence",
   ].includes(
     selectedSuite,
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence]",
   );
 }
 
@@ -1367,6 +1368,8 @@ function managedBucket(
   maxConcurrentCellOwnershipRequests(): number;
   maxConcurrentReplicaLists(): number;
   setNodeLeaseWritesAvailable(available: boolean): void;
+  setNodeLeaseWritesStalled(stalled: boolean): void;
+  releaseStalledRequests(): void;
   setDeleteFault(keyIncludes: string | null): void;
 } {
   const encoder = new TextEncoder();
@@ -1374,6 +1377,10 @@ function managedBucket(
   const objects = new Map<string, StoredObject>();
   let etagSequence = 1;
   let nodeLeaseWritesAvailable = true;
+  let nodeLeaseWritesStalled = false;
+  // Stalled handlers must be releasable: Deno's server shutdown waits for
+  // in-flight requests, so a never-resolving handler would hang teardown.
+  const stalledResolvers: Array<() => void> = [];
   let deleteFaultKeyIncludes: string | null = null;
   let concurrentCellOwnershipRequests = 0;
   let maxConcurrentCellOwnershipRequests = 0;
@@ -1557,6 +1564,15 @@ function managedBucket(
       });
     }
     if (request.method === "PUT") {
+      // A black-holed endpoint: the request is accepted and then never
+      // answered, exactly like dropped packets. This is the shape that
+      // parked the renewal future inside its lock on the 2026-08-01 lab
+      // fleet, postponing the self-fence indefinitely; a fast 503 does not
+      // reproduce it.
+      if (key.startsWith("nodes/") && nodeLeaseWritesStalled) {
+        await new Promise<void>((resolve) => stalledResolvers.push(resolve));
+        return new Response(null, { status: 503 });
+      }
       if (key.startsWith("nodes/") && !nodeLeaseWritesAvailable) {
         return new Response(
           "<Error><Code>ServiceUnavailable</Code><Message>lease store unavailable</Message></Error>",
@@ -1633,6 +1649,13 @@ function managedBucket(
     },
     setNodeLeaseWritesAvailable(available: boolean): void {
       nodeLeaseWritesAvailable = available;
+    },
+    setNodeLeaseWritesStalled(stalled: boolean): void {
+      nodeLeaseWritesStalled = stalled;
+    },
+    releaseStalledRequests(): void {
+      nodeLeaseWritesStalled = false;
+      while (stalledResolvers.length > 0) stalledResolvers.pop()!();
     },
     setDeleteFault(keyIncludes: string | null): void {
       deleteFaultKeyIncludes = keyIncludes;
@@ -7783,6 +7806,86 @@ async function lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes(
   }
 }
 
+// A node whose lease renewal HANGS (black-holed storage, not refused) must
+// still self-fence within its TTL. Found red on the lab fleet 2026-08-01: a
+// 124-second R2 partition never fenced a 10-second-TTL node, because the
+// fence decision sat behind the renewal's own await inside the lease lock.
+// The watchdog that fixed it reads only atomics, so this test fails against
+// any implementation that couples the fence to renewal I/O.
+async function stalledLeaseRenewalStillSelfFences(): Promise<void> {
+  const bucket = managedBucket(
+    `export class Agent { fetch() { return new Response("fence-agent"); } }
+     export default {
+       fetch(request, env) {
+         return new URL(request.url).pathname === "/cell"
+           ? env.AGENT.getByName("fence-cell").fetch(request)
+           : new Response("stall-fence-ready");
+       }
+     };`,
+    {
+      doClasses: ["Agent"],
+      sqliteClasses: ["Agent"],
+      rawMetadata: {
+        bindings: [{
+          type: "durable_object_namespace",
+          name: "AGENT",
+          class_name: "Agent",
+        }],
+      },
+    },
+  );
+  const runtimeDirectory = await Deno.makeTempDir({ prefix: "celld-stall-fence-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_NODE: "stall-fence-node",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "1000",
+      CELLD_IDLE_EVICT_S: "600",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "piped",
+  }).spawn();
+  try {
+    await waitForBody(port, "stall-fence-ready");
+    // Own a cell: the fence is only due while the node has dependents.
+    await waitForBody(port, "fence-agent", "/cell");
+    bucket.setNodeLeaseWritesStalled(true);
+    // Generous versus the 1 s TTL, tight versus "never": the pre-watchdog
+    // build survived 124 s of this on the real fleet.
+    const status = await waitForExit(child, 15_000);
+    const errors = await new Response(child.stderr).text();
+    assert.equal(
+      status.success,
+      false,
+      `a node whose lease renewal hangs must not keep serving:\n${errors}`,
+    );
+    assert.equal(
+      status.code,
+      3,
+      `a stalled lease renewal must self-fence with the fence exit code:\n${errors}`,
+    );
+  } finally {
+    bucket.releaseStalledRequests();
+    await stop([child], [bucket.server], [runtimeDirectory]);
+  }
+}
+
 async function wakeEntriesMirrorCommittedAlarms(): Promise<void> {
   const source = `
     export class Agent {
@@ -8559,6 +8662,8 @@ if (selectedSuite === "replication") {
   await byoEnrollmentColdStartsWithoutControlPlane();
 } else if (selectedSuite === "wake-entries") {
   await wakeEntriesMirrorCommittedAlarms();
+} else if (selectedSuite === "stall-fence") {
+  await stalledLeaseRenewalStillSelfFences();
 } else if (selectedSuite === "all") {
   await publicHelpListsConfigurationSurface();
   await standaloneNeverContactsControlPlane();
@@ -8619,6 +8724,7 @@ if (selectedSuite === "all") {
   await wakeEntriesMirrorCommittedAlarms();
 }
 if (selectedSuite === "all" || selectedSuite === "origins") {
+  await stalledLeaseRenewalStillSelfFences();
   await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes("managed_r2");
   await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes("byo");
 }

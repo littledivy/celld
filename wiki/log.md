@@ -9186,3 +9186,41 @@ availability after a fault or restoration of a local SQLite replica.
   candidacy depends only on the node's deadness, never the record's current
   generation), and the engine's discovery now parses through it. All 36 DST
   tests, coord's 70, engine tests, and strict Clippy are green.
+
+- 2026-08-01 (RED: a black-holed storage endpoint defeats the self-fence) The
+  first real partition experiment. With the 1,000-room fault probe running,
+  n7's egress to both R2 endpoint IPs was dropped (not refused) for 124
+  seconds against a 10-second node TTL. Data safety held completely: zero
+  integrity errors, zero unrecovered rooms, every ledger exact, recovery p99
+  26.1 s inside the 30 s budget. The safety PROMISE did not: n7 never
+  self-fenced, never restarted (`NRestarts=0`), logged no renewal failure at
+  all, and kept serving for the whole partition — twelve times its TTL.
+
+  Cause, confirmed in `ownership.rs`: the renewal loop awaits the lease PUT
+  inside the lease lock, and `lease::decide` — the fence — only runs on the
+  loop's next iteration. Dropped packets give no fast failure, so the future
+  parks indefinitely and the fence that exists to survive exactly this can
+  never fire. The existing self-fence tests all inject a fast 503, which
+  returns promptly and reaches the decision; that is why this survived to a
+  real partition. The monotonic self-fence was never actually independent of
+  the I/O it guards.
+
+  Fix: a dedicated watchdog thread that reads only atomics (last successful
+  renewal in monotonic millis, plus a lease-held flag) and calls the same
+  shared `celld_coord::lease::decide`, so it cannot be delayed by any lock
+  or in-flight request; renewal itself is additionally bounded by a timeout
+  so the loop keeps retrying. New tooth: the fake bucket can now STALL
+  node-lease writes (releasable, so teardown does not hang) and the
+  `stall-fence` runtime suite requires exit code 3 within 15 s. It passes on
+  the fixed build and fails with "celld did not exit" on every build shipped
+  before it. Red evidence is
+  `.state/results/20260801T214827Z-fault-partition-r2-unfenced-red`, with the
+  partition-window journal preserved alongside it.
+
+  Interpretation for the record: epoch-fenced durability is what kept this
+  from being a correctness failure — a partitioned owner's writes land in a
+  superseded epoch prefix and cannot corrupt the surviving lineage, exactly
+  as the DST sim models. The fence is a liveness and cost guarantee, not the
+  safety boundary. But an unfenced node holding capacity and serving stale
+  reads for an unbounded time is a real operational defect, and "halts within
+  TTL" is a published claim.

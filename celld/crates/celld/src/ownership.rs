@@ -180,6 +180,13 @@ pub struct NodeLeaseManager {
     linger: Duration,
     mode: LeaseLifecycleMode,
     active_cells: AtomicUsize,
+    /// Monotonic millis (since process start) of the last successful lease
+    /// renewal, plus whether a lease is held at all. The watchdog reads ONLY
+    /// these atomics: its fence must never be delayed by the renewal's lock
+    /// or its in-flight I/O.
+    last_ok_mono_ms: AtomicU64,
+    lease_live: AtomicBool,
+    started_at: Instant,
     last_inactive: Mutex<Instant>,
     shadow_release_reported: AtomicBool,
     lease: tokio::sync::Mutex<Option<NodeLease>>,
@@ -413,6 +420,9 @@ impl NodeLeaseManager {
             linger: Duration::from_millis(options.linger_ms),
             mode: options.mode,
             active_cells: AtomicUsize::new(0),
+            last_ok_mono_ms: AtomicU64::new(0),
+            lease_live: AtomicBool::new(false),
+            started_at: Instant::now(),
             last_inactive: Mutex::new(Instant::now()),
             shadow_release_reported: AtomicBool::new(false),
             lease: tokio::sync::Mutex::new(None),
@@ -426,6 +436,24 @@ impl NodeLeaseManager {
         if options.mode != LeaseLifecycleMode::Lazy {
             manager.ensure_lease().await?;
         }
+        // The self-fence watchdog runs on its OWN thread and reads only
+        // atomics. The 2026-08-01 lab partition proved why: a black-holed
+        // R2 endpoint (packets dropped, not refused) leaves the renewal
+        // future awaiting inside the lease lock, so the loop never reaches
+        // its own fence decision and the node kept serving 124 s past a
+        // 10 s TTL. A fence that can be postponed by the very I/O it exists
+        // to survive is not a fence.
+        let watchdog_manager = manager.clone();
+        std::thread::Builder::new()
+            .name("celld-lease-watchdog".into())
+            .spawn(move || {
+                let interval = Duration::from_millis((watchdog_manager.ttl_ms / 5).max(50));
+                loop {
+                    std::thread::sleep(interval);
+                    watchdog_manager.fence_if_lease_expired();
+                }
+            })
+            .map_err(|error| anyhow::anyhow!("start node lease watchdog: {error}"))?;
         let renewal_manager = manager.clone();
         std::thread::Builder::new()
             .name("celld-node-lease".into())
@@ -441,6 +469,49 @@ impl NodeLeaseManager {
             })
             .map_err(|error| anyhow::anyhow!("start node lease runtime: {error}"))?;
         Ok(manager)
+    }
+
+    fn mono_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
+    /// Record a successful renewal for the watchdog. Called from the renewal
+    /// loop; deliberately lock-free.
+    fn mark_lease_ok(&self) {
+        self.last_ok_mono_ms.store(self.mono_ms(), Ordering::Release);
+        self.lease_live.store(true, Ordering::Release);
+    }
+
+    /// The independent self-fence: halt when the node lease has not been
+    /// renewed within its TTL, whatever the renewal task is doing. The
+    /// decision itself is the shared sans-IO `lease::decide`, so the
+    /// watchdog and the renewal loop can never disagree about when a fence
+    /// is due.
+    fn fence_if_lease_expired(&self) {
+        if !self.lease_live.load(Ordering::Acquire) {
+            return;
+        }
+        let elapsed = self
+            .mono_ms()
+            .saturating_sub(self.last_ok_mono_ms.load(Ordering::Acquire));
+        let decision = celld_coord::lease::decide(&LeaseTick {
+            lease_held: true,
+            active_cells: self.active_cells.load(Ordering::SeqCst),
+            idle_long_enough: false,
+            elapsed_since_ok_ms: elapsed,
+            elapsed_since_renew_ms: 0,
+            ttl_ms: self.ttl_ms,
+            lazy: self.mode == LeaseLifecycleMode::Lazy,
+        });
+        if decision == LeaseAction::Fence {
+            warn!(
+                event = "node_lease_watchdog_fence",
+                elapsed_since_ok_ms = elapsed,
+                ttl_ms = self.ttl_ms,
+                "SELF-FENCE: node lease not renewed within TTL — halting"
+            );
+            std::process::exit(3);
+        }
     }
 
     /// Reserve the node lease before attempting cell ownership. Dropping an
@@ -472,6 +543,7 @@ impl NodeLeaseManager {
         if lease.is_none() {
             *lease = Some(NodeLease::acquire(self).await?);
             *self.lease_started.lock().unwrap() = Some(Instant::now());
+            self.mark_lease_ok();
             debug!(
                 node = %self.node,
                 mode = ?self.mode,
@@ -556,6 +628,9 @@ impl NodeLeaseManager {
     }
 
     fn record_lease_end(&self) {
+        // A deliberate release (lazy idle, or losing the id) is not a fence
+        // condition: stand the watchdog down until a lease is held again.
+        self.lease_live.store(false, Ordering::Release);
         let Some(started) = self.lease_started.lock().unwrap().take() else {
             return;
         };
@@ -650,8 +725,19 @@ impl NodeLeaseManager {
                 }
                 LeaseAction::Renew => {
                     since_renew = Instant::now();
-                    match current.renew(&self.class_a_writes).await {
-                        Ok(true) => {}
+                    // Bound the renewal: a black-holed endpoint must not park
+                    // this loop indefinitely. The watchdog fences regardless,
+                    // but a loop that keeps ticking also retries sooner.
+                    let renewal = tokio::time::timeout(
+                        Duration::from_millis((self.ttl_ms / 2).max(1_000)),
+                        current.renew(&self.class_a_writes),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!("node-lease renew timed out"))
+                    });
+                    match renewal {
+                        Ok(true) => self.mark_lease_ok(),
                         Ok(false) => match celld_coord::lease::on_renew_rejected(active, lazy) {
                             LeaseAction::Fence => {
                                 warn!("node id taken by another process — halting");
