@@ -54,8 +54,9 @@ mod activation_transaction;
 #[cfg(test)]
 mod dead_node_reconciliation;
 mod lazy_shadow;
-mod wake_liveness;
 mod pressure_floor;
+mod wake_liveness;
+mod websocket_registration;
 
 use celld_coord::cell::{acquire, Acquire, Owner};
 use celld_coord::lease::{decide, LeaseAction, LeaseTick};
@@ -121,9 +122,15 @@ impl Store {
     }
 
     fn owner(&self, cell: usize) -> Option<(Owner, u64)> {
-        self.own[cell]
-            .as_ref()
-            .map(|(n, e, tag)| (Owner { node: n.to_string(), epoch: *e }, *tag))
+        self.own[cell].as_ref().map(|(n, e, tag)| {
+            (
+                Owner {
+                    node: n.to_string(),
+                    epoch: *e,
+                },
+                *tag,
+            )
+        })
     }
 
     fn bump(&mut self) -> u64 {
@@ -143,7 +150,14 @@ impl Store {
     }
 
     /// Advance ownership via if-match. `guard` false models a broken CAS.
-    fn cas(&mut self, cell: usize, if_tag: u64, node: usize, epoch: u64, guard: bool) -> Option<u64> {
+    fn cas(
+        &mut self,
+        cell: usize,
+        if_tag: u64,
+        node: usize,
+        epoch: u64,
+        guard: bool,
+    ) -> Option<u64> {
         if guard && self.own[cell].as_ref().map(|o| o.2) != Some(if_tag) {
             return None; // 412
         }
@@ -153,7 +167,10 @@ impl Store {
     }
 
     fn write_prefix(&mut self, cell: usize, epoch: u64, node: usize) {
-        self.prefix_writers[cell].entry(epoch).or_default().insert(node);
+        self.prefix_writers[cell]
+            .entry(epoch)
+            .or_default()
+            .insert(node);
     }
 }
 
@@ -322,7 +339,9 @@ fn run(seed: u64, bug: Buggify, skew_max: i64) -> Result<Obs, String> {
                         match d {
                             Acquire::Take { epoch, .. } if bug == Buggify::NoEpochAdvance => {
                                 // teeth: reuse epoch, skip the CAS guard
-                                store.cas(cell, tag, id, epoch - 1, false).map(|e| (e, true))
+                                store
+                                    .cas(cell, tag, id, epoch - 1, false)
+                                    .map(|e| (e, true))
                             }
                             Acquire::Take { epoch, takeover } => {
                                 store.cas(cell, tag, id, epoch, true).map(|e| (e, takeover))
@@ -479,7 +498,10 @@ mod tests {
             .map(|seed| run(seed, Buggify::None, TTL_MS / 4).unwrap().max_serving)
             .max()
             .unwrap();
-        assert!(peak >= 2, "expected a transient split-brain-serve window, saw {peak}");
+        assert!(
+            peak >= 2,
+            "expected a transient split-brain-serve window, saw {peak}"
+        );
     }
 
     // The RPO gap made concrete: writes acked to clients but not yet replicated
@@ -492,7 +514,10 @@ mod tests {
             .map(|seed| run(seed, Buggify::None, TTL_MS / 4).unwrap().max_rpo_loss)
             .max()
             .unwrap();
-        assert!(worst > 0, "expected a non-empty RPO window under async replication");
+        assert!(
+            worst > 0,
+            "expected a non-empty RPO window under async replication"
+        );
     }
 
     // The RPO BOUND ("lost arm died young"): the loss on any handoff never
@@ -505,7 +530,10 @@ mod tests {
             .map(|seed| run(seed, Buggify::None, TTL_MS / 4).unwrap().max_rpo_loss)
             .max()
             .unwrap();
-        assert!(worst <= RPO_WINDOW, "RPO loss {worst} exceeded the lag window {RPO_WINDOW}");
+        assert!(
+            worst <= RPO_WINDOW,
+            "RPO loss {worst} exceeded the lag window {RPO_WINDOW}"
+        );
     }
 
     // Alarms fire AT LEAST once: across every seeded schedule, every cell's
@@ -531,9 +559,16 @@ mod tests {
     #[test]
     fn alarms_are_not_exactly_once() {
         let repeated = (0..5_000u64).any(|seed| {
-            run(seed, Buggify::None, TTL_MS / 4).unwrap().alarm_fires.iter().any(|&n| n >= 2)
+            run(seed, Buggify::None, TTL_MS / 4)
+                .unwrap()
+                .alarm_fires
+                .iter()
+                .any(|&n| n >= 2)
         });
-        assert!(repeated, "expected a handoff to re-fire an alarm (at-least-once semantics)");
+        assert!(
+            repeated,
+            "expected a handoff to re-fire an alarm (at-least-once semantics)"
+        );
     }
 
     // Anti-vacuity: the seeded schedules genuinely drive the paths the findings
@@ -650,20 +685,30 @@ mod tests {
         ];
         for owner in owners {
             for live in [None, Some(true), Some(false)] {
-                let ow = owner.map(|(n, e)| Owner { node: n.to_string(), epoch: e });
+                let ow = owner.map(|(n, e)| Owner {
+                    node: n.to_string(),
+                    epoch: e,
+                });
                 let d = acquire(ow.as_ref(), "me", live);
                 let expect = match &ow {
                     None => Acquire::GiveUp,
-                    Some(o) if o.node == "me" => {
-                        Acquire::Take { epoch: o.epoch + 1, takeover: false }
-                    }
+                    Some(o) if o.node == "me" => Acquire::Take {
+                        epoch: o.epoch + 1,
+                        takeover: false,
+                    },
                     Some(o) => match live {
                         None => Acquire::NeedLiveness,
                         Some(true) => Acquire::Defer,
-                        Some(false) => Acquire::Take { epoch: o.epoch + 1, takeover: true },
+                        Some(false) => Acquire::Take {
+                            epoch: o.epoch + 1,
+                            takeover: true,
+                        },
                     },
                 };
-                assert_eq!(d, expect, "acquire table mismatch owner={ow:?} live={live:?}");
+                assert_eq!(
+                    d, expect,
+                    "acquire table mismatch owner={ow:?} live={live:?}"
+                );
                 // Every acquisition strictly advances the fencing epoch.
                 if let Acquire::Take { epoch, .. } = d {
                     assert!(epoch > ow.as_ref().unwrap().epoch);
@@ -692,7 +737,12 @@ mod executor {
 
     impl Bucket {
         fn new() -> Self {
-            Bucket { own: None, next_etag: 0, owner_lease_fresh: false, alarm: None }
+            Bucket {
+                own: None,
+                next_etag: 0,
+                owner_lease_fresh: false,
+                alarm: None,
+            }
         }
 
         /// Perform one effect; return the event it produces, if any. `RunAlarm`
@@ -702,35 +752,52 @@ mod executor {
                 Effect::Get => Some(match &self.own {
                     None => Event::GetMissing,
                     Some((n, e, tag)) => Event::GetOwner {
-                        owner: Owner { node: n.clone(), epoch: *e },
+                        owner: Owner {
+                            node: n.clone(),
+                            epoch: *e,
+                        },
                         etag: tag.to_string(),
                     },
                 }),
-                Effect::GetOwnerLease { .. } => {
-                    Some(Event::OwnerLive { live: self.owner_lease_fresh })
-                }
+                Effect::GetOwnerLease { .. } => Some(Event::OwnerLive {
+                    live: self.owner_lease_fresh,
+                }),
                 Effect::CasCreate { epoch } => {
                     if self.own.is_some() {
                         return Some(Event::CasRejected);
                     }
                     self.next_etag += 1;
                     self.own = Some((node.to_string(), epoch, self.next_etag));
-                    Some(Event::CasOk { epoch, etag: self.next_etag.to_string() })
+                    Some(Event::CasOk {
+                        epoch,
+                        etag: self.next_etag.to_string(),
+                    })
                 }
                 Effect::CasWrite { etag, epoch, .. } => {
-                    let matches = self.own.as_ref().is_some_and(|(_, _, t)| t.to_string() == etag);
+                    let matches = self
+                        .own
+                        .as_ref()
+                        .is_some_and(|(_, _, t)| t.to_string() == etag);
                     if !matches {
                         return Some(Event::CasRejected);
                     }
                     self.next_etag += 1;
                     self.own = Some((node.to_string(), epoch, self.next_etag));
-                    Some(Event::CasOk { epoch, etag: self.next_etag.to_string() })
+                    Some(Event::CasOk {
+                        epoch,
+                        etag: self.next_etag.to_string(),
+                    })
                 }
                 Effect::RestoreTruth { .. } => Some(Event::RestoreOk { alarm: self.alarm }),
                 Effect::StartRuntime { .. } => Some(Event::RuntimeReady),
                 Effect::PublishResident { .. } => Some(Event::PublishOk),
                 Effect::ArmDurable { gen, due_wall_ms } => {
-                    self.alarm = Some(AlarmLocal { gen, due_wall_ms, retry: 0, counted_retry: 0 });
+                    self.alarm = Some(AlarmLocal {
+                        gen,
+                        due_wall_ms,
+                        retry: 0,
+                        counted_retry: 0,
+                    });
                     None
                 }
                 Effect::ConsumeAlarm { .. } => {
@@ -742,14 +809,23 @@ mod executor {
                     None
                 }
                 Effect::StartServing { .. }
-                | Effect::StopServing | Effect::PutWakeEntry { .. } | Effect::DeleteWakeEntries => None,
+                | Effect::StopServing
+                | Effect::PutWakeEntry { .. }
+                | Effect::DeleteWakeEntries => None,
             }
         }
     }
 
     /// Feed one event and process every follow-up effect to quiescence.
     /// Returns the alarm gens whose handler was run during this pump.
-    fn pump(cell: &mut Cell, bucket: &mut Bucket, node: &str, mono: u64, wall: u64, ev: Event) -> Vec<Gen> {
+    fn pump(
+        cell: &mut Cell,
+        bucket: &mut Bucket,
+        node: &str,
+        mono: u64,
+        wall: u64,
+        ev: Event,
+    ) -> Vec<Gen> {
         let mut runs = Vec::new();
         let mut queue = std::collections::VecDeque::from([ev]);
         while let Some(ev) = queue.pop_front() {
@@ -774,18 +850,41 @@ mod executor {
         assert!(cell.ready(), "acquired and restored");
         assert!(bucket.own.is_some());
 
-        pump(&mut cell, &mut bucket, "a", 0, 0, Event::ArmAlarm { gen: 7, due_wall_ms: 500 });
+        pump(
+            &mut cell,
+            &mut bucket,
+            "a",
+            0,
+            0,
+            Event::ArmAlarm {
+                gen: 7,
+                due_wall_ms: 500,
+            },
+        );
         assert!(bucket.alarm.is_some(), "alarm is durable");
 
         // I5: not due -> no run.
         assert!(pump(&mut cell, &mut bucket, "a", 0, 400, Event::Tick).is_empty());
         // due -> run-first.
-        assert_eq!(pump(&mut cell, &mut bucket, "a", 0, 500, Event::Tick), vec![7]);
+        assert_eq!(
+            pump(&mut cell, &mut bucket, "a", 0, 500, Event::Tick),
+            vec![7]
+        );
         // still running -> no double fire.
         assert!(pump(&mut cell, &mut bucket, "a", 0, 600, Event::Tick).is_empty());
         // success consumes durably.
-        pump(&mut cell, &mut bucket, "a", 0, 600,
-            Event::AlarmOutcome { gen: 7, ok: true, counts_against_limit: true });
+        pump(
+            &mut cell,
+            &mut bucket,
+            "a",
+            0,
+            600,
+            Event::AlarmOutcome {
+                gen: 7,
+                ok: true,
+                counts_against_limit: true,
+            },
+        );
         assert!(bucket.alarm.is_none() && cell.alarm.is_none());
         // no re-fire after the durable consume.
         assert!(pump(&mut cell, &mut bucket, "a", 0, 999, Event::Tick).is_empty());
@@ -798,7 +897,17 @@ mod executor {
         let mut cell = Cell::new("a");
         let mut bucket = Bucket::new();
         pump(&mut cell, &mut bucket, "a", 0, 0, Event::Activate);
-        pump(&mut cell, &mut bucket, "a", 0, 0, Event::ArmAlarm { gen: 3, due_wall_ms: 200 });
+        pump(
+            &mut cell,
+            &mut bucket,
+            "a",
+            0,
+            0,
+            Event::ArmAlarm {
+                gen: 3,
+                due_wall_ms: 200,
+            },
+        );
 
         // The node "restarts": a fresh Cell re-activates the same bucket (its
         // own record shows node "a", so it advances the epoch and restores).
@@ -807,7 +916,10 @@ mod executor {
         assert!(restarted.ready());
         assert!(restarted.alarm.is_some(), "durable alarm restored");
         // and it fires when due.
-        assert_eq!(pump(&mut restarted, &mut bucket, "a", 0, 200, Event::Tick), vec![3]);
+        assert_eq!(
+            pump(&mut restarted, &mut bucket, "a", 0, 200, Event::Tick),
+            vec![3]
+        );
     }
 
     /// Drive one cell to a terminal acquisition phase, performing each effect.
@@ -847,9 +959,15 @@ mod executor {
         assert_eq!(b0, Event::GetMissing);
         drive("a", &mut a, &mut bucket, a0);
         drive("b", &mut b, &mut bucket, b0);
-        assert!(matches!(a.phase, Phase::Owned { epoch: 1, .. }), "first creator owns e1");
+        assert!(
+            matches!(a.phase, Phase::Owned { epoch: 1, .. }),
+            "first creator owns e1"
+        );
         assert_eq!(b.phase, Phase::Idle, "the loser gives up, does not loop");
-        assert_eq!(bucket.own.as_ref().map(|o| (o.0.as_str(), o.1)), Some(("a", 1)));
+        assert_eq!(
+            bucket.own.as_ref().map(|o| (o.0.as_str(), o.1)),
+            Some(("a", 1))
+        );
     }
 }
 
@@ -908,11 +1026,11 @@ mod mnexec {
         truth: BTreeMap<u64, EpochTruth>, // epoch -> its durable alarm truth
         repl: Vec<(u64, Option<AlarmLocal>, i64)>, // (epoch, value, apply_tick)
         armed: bool,
-        arm_durable: bool,          // the arm reached a replicated epoch prefix
-        runs: Vec<(Gen, i64, u64)>, // (gen, tick, firing epoch)
+        arm_durable: bool,            // the arm reached a replicated epoch prefix
+        runs: Vec<(Gen, i64, u64)>,   // (gen, tick, firing epoch)
         consumed: Option<(i64, u64)>, // (tick, epoch) the consume went durable
-        wake_entry: bool,           // a durable wake entry exists for the cell
-        stall_until: i64,           // replication brownout: no truth flushes until then
+        wake_entry: bool,             // a durable wake entry exists for the cell
+        stall_until: i64,             // replication brownout: no truth flushes until then
         // A restore returned an armed alarm AFTER the durable consume — a stale
         // restore (resurrection). Real restore-highest returns None post-consume.
         stale_restore: bool,
@@ -953,7 +1071,12 @@ mod mnexec {
             if now < self.stall_until {
                 return; // brownout: the replicator is stalled, nothing flushes
             }
-            let due: Vec<_> = self.repl.iter().filter(|(_, _, at)| *at <= now).cloned().collect();
+            let due: Vec<_> = self
+                .repl
+                .iter()
+                .filter(|(_, _, at)| *at <= now)
+                .cloned()
+                .collect();
             self.repl.retain(|(_, _, at)| *at > now);
             for (epoch, value, _) in due {
                 if value.is_some() {
@@ -1009,7 +1132,13 @@ mod mnexec {
     /// Perform one effect against the world, returning the event it produces (if
     /// any). Bucket effects fail when the node is partitioned. The node's own
     /// epoch is `my_epoch` (for epoch-fenced replication).
-    fn perform(w: &mut World, node: usize, my_epoch: Option<u64>, env: Env, eff: Effect) -> Option<Event> {
+    fn perform(
+        w: &mut World,
+        node: usize,
+        my_epoch: Option<u64>,
+        env: Env,
+        eff: Effect,
+    ) -> Option<Event> {
         let (reachable, bug, t) = (env.reachable, env.bug, env.t);
         let wall = env.wall.max(0) as u64;
         match eff {
@@ -1017,13 +1146,18 @@ mod mnexec {
             Effect::Get => Some(match &w.own {
                 None => Event::GetMissing,
                 Some((n, e, tag)) => Event::GetOwner {
-                    owner: Owner { node: n.to_string(), epoch: *e },
+                    owner: Owner {
+                        node: n.to_string(),
+                        epoch: *e,
+                    },
                     etag: tag.to_string(),
                 },
             }),
             Effect::GetOwnerLease { node: owner } if reachable => {
                 let owner_id: usize = owner.parse().unwrap();
-                Some(Event::OwnerLive { live: w.lease_expires[owner_id] > wall as i64 })
+                Some(Event::OwnerLive {
+                    live: w.lease_expires[owner_id] > wall as i64,
+                })
             }
             Effect::GetOwnerLease { .. } => Some(Event::OwnerLeaseFailed),
             Effect::CasCreate { .. } if !reachable => Some(Event::CasFailed),
@@ -1033,7 +1167,10 @@ mod mnexec {
                 }
                 w.next_etag += 1;
                 w.own = Some((node, epoch, w.next_etag));
-                Some(Event::CasOk { epoch, etag: w.next_etag.to_string() })
+                Some(Event::CasOk {
+                    epoch,
+                    etag: w.next_etag.to_string(),
+                })
             }
             Effect::CasWrite { .. } if !reachable => Some(Event::CasFailed),
             // The reconciliation break: never seize a dead owner's cell.
@@ -1041,13 +1178,19 @@ mod mnexec {
                 Some(Event::CasFailed)
             }
             Effect::CasWrite { etag, epoch, .. } => {
-                let matches = w.own.as_ref().is_some_and(|(_, _, t)| t.to_string() == etag);
+                let matches = w
+                    .own
+                    .as_ref()
+                    .is_some_and(|(_, _, t)| t.to_string() == etag);
                 if !matches {
                     return Some(Event::CasRejected);
                 }
                 w.next_etag += 1;
                 w.own = Some((node, epoch, w.next_etag));
-                Some(Event::CasOk { epoch, etag: w.next_etag.to_string() })
+                Some(Event::CasOk {
+                    epoch,
+                    etag: w.next_etag.to_string(),
+                })
             }
             Effect::RestoreTruth { .. } if !reachable => Some(Event::RestoreFailed),
             Effect::RestoreTruth { .. } => {
@@ -1066,7 +1209,16 @@ mod mnexec {
             Effect::ArmDurable { gen, due_wall_ms } => {
                 if my_epoch == w.own.map(|o| o.1) {
                     let e = my_epoch.unwrap();
-                    w.repl.push((e, Some(AlarmLocal { gen, due_wall_ms, retry: 0, counted_retry: 0 }), t + REPL_LAG));
+                    w.repl.push((
+                        e,
+                        Some(AlarmLocal {
+                            gen,
+                            due_wall_ms,
+                            retry: 0,
+                            counted_retry: 0,
+                        }),
+                        t + REPL_LAG,
+                    ));
                 }
                 None
             }
@@ -1121,8 +1273,11 @@ mod mnexec {
                 }
                 // A run's handler completes successfully next: deliver the outcome.
                 if run_gen {
-                    queue.push_back(
-                        Event::AlarmOutcome { gen: ALARM_GEN, ok: true, counts_against_limit: true });
+                    queue.push_back(Event::AlarmOutcome {
+                        gen: ALARM_GEN,
+                        ok: true,
+                        counts_against_limit: true,
+                    });
                 }
             }
         }
@@ -1180,7 +1335,8 @@ mod mnexec {
                 // epoch (the crash window). The bucket records persist; the
                 // restarted node re-acquires on demand.
                 if rng.below(1000) < 4 {
-                    if let celld_coord::lifecycle::Phase::Owned { epoch, .. } = nodes[id].cell.phase {
+                    if let celld_coord::lifecycle::Phase::Owned { epoch, .. } = nodes[id].cell.phase
+                    {
                         w.repl.retain(|(e, _, _)| *e != epoch);
                     }
                     nodes[id].cell = Cell::new(id.to_string());
@@ -1191,7 +1347,10 @@ mod mnexec {
                 // permanent death: a node never returns. Its cells must be taken
                 // over by a survivor (dead-node reconciliation). Keep >=1 node alive.
                 if rng.below(1_000) < 5 {
-                    let alive = nodes.iter().filter(|n| n.down_until <= t + 50 * TICK).count();
+                    let alive = nodes
+                        .iter()
+                        .filter(|n| n.down_until <= t + 50 * TICK)
+                        .count();
                     if alive > 1 {
                         nodes[id].down_until = HORIZON * TICK + 1;
                     }
@@ -1199,7 +1358,13 @@ mod mnexec {
                 let reachable = t >= nodes[id].down_until;
                 let mono = t;
                 let wall = t + nodes[id].skew;
-                let env = Env { reachable, mono, wall, bug, t };
+                let env = Env {
+                    reachable,
+                    mono,
+                    wall,
+                    bug,
+                    t,
+                };
 
                 // node lease
                 let n = &mut nodes[id];
@@ -1246,8 +1411,16 @@ mod mnexec {
                     // arm the alarm once, when first resident with nothing restored
                     if nodes[id].cell.ready() && !w.armed && nodes[id].cell.alarm.is_none() {
                         w.armed = true;
-                        pump(id, &mut nodes[id], &mut w, env,
-                            Event::ArmAlarm { gen: ALARM_GEN, due_wall_ms: ALARM_DUE_WALL });
+                        pump(
+                            id,
+                            &mut nodes[id],
+                            &mut w,
+                            env,
+                            Event::ArmAlarm {
+                                gen: ALARM_GEN,
+                                due_wall_ms: ALARM_DUE_WALL,
+                            },
+                        );
                     }
                     // the eviction sweep occasionally hibernates a resident cell
                     if nodes[id].cell.resident && rng.below(100) < 6 {
@@ -1262,7 +1435,7 @@ mod mnexec {
                             && c.alarm.is_some()
                         {
                             match bug {
-                                Bug::NoFailClosed => {} // never persist (I7 tooth)
+                                Bug::NoFailClosed => {}                        // never persist (I7 tooth)
                                 Bug::EagerEntryDelete => w.wake_entry = false, // delete (I7 tooth)
                                 _ => w.wake_entry = true, // reconcile / re-assert
                             }
@@ -1352,7 +1525,10 @@ mod mnexec {
     #[test]
     fn restore_stale_tooth_resurrects_a_consumed_alarm() {
         let caught = (0..3_000u64).any(|seed| run(seed, Bug::RestoreStale, TTL / 4).is_err());
-        assert!(caught, "resurrection check failed to catch a stale-epoch restore");
+        assert!(
+            caught,
+            "resurrection check failed to catch a stale-epoch restore"
+        );
     }
 
     // Teeth: hibernating without persisting the wake entry drops a hibernated
@@ -1375,8 +1551,8 @@ mod mnexec {
     // cell — its durably-armed alarm never fires (I6).
     #[test]
     fn no_dead_node_reconciliation_tooth_orphans_a_dead_owners_alarm() {
-        let caught = (0..3_000u64)
-            .any(|seed| run(seed, Bug::NoDeadNodeReconciliation, TTL / 4).is_err());
+        let caught =
+            (0..3_000u64).any(|seed| run(seed, Bug::NoDeadNodeReconciliation, TTL / 4).is_err());
         assert!(
             caught,
             "I6 failed to catch disabled dead-node reconciliation"
@@ -1394,6 +1570,9 @@ mod mnexec {
             .filter_map(|seed| run(seed, Bug::None, TTL / 4).ok())
             .max()
             .unwrap();
-        assert!(most >= 2, "expected a handoff to re-run the handler, saw {most}");
+        assert!(
+            most >= 2,
+            "expected a handoff to re-run the handler, saw {most}"
+        );
     }
 }
