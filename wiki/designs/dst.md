@@ -101,6 +101,22 @@ not a reason to delay the fix.
   should retain a disproven peer, omit the pre-activation reservation, drop the
   shedding notification, or fail immediately at transient fleet saturation and
   must violate progress/capacity invariants.
+- **Nested-call residency wait graphs.** The 2,000-ring/ten-hop lab offered
+  20,000 fresh cells concurrently to a fleet capped near 10,000 residents and
+  completed only one traversal. Upstream actor events remain active and
+  resident while awaiting downstream actors; admission can therefore fill the
+  fleet with non-evictable callers that are themselves waiting for another
+  resident slot. The current model has neither invocation edges nor the
+  executor's active-event residency hold, so it cannot distinguish ordinary
+  transient pressure from this distributed wait-for cycle. Model nested call
+  depth, active-event holds, fleet admission tokens/reservations, idle-eviction
+  eligibility, and cancellation/deadline release. A wave whose total potential
+  call depth exceeds residency must either make bounded forward progress under
+  an explicit chain-aware admission policy or reject before partial chains
+  consume the fleet; it must not strand nearly all callers until their client
+  deadlines. Teeth should omit token propagation, admit one token per hop, leak
+  a hold on cancellation, or let all roots enter without reserving downstream
+  progress, and must violate the liveness/bounded-resource invariant.
 - **Indexed dead-node recovery as an effect loop.** Extend the store port with
   paginated/delimited LIST and conditional delete, then drive marker-before-CAS,
   one batched marker scan for many dead sessions, partial read failure, marker

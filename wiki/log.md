@@ -8607,3 +8607,27 @@
   `.state/results/ring-n1000-c1000-closed-loop-warm-20260801T093000Z`; bound
   evidence is
   `.state/results/20260801T093132Z-20260801T093000Z-ring-n1000-c1000-closed-loop-green`.
+
+- 2026-08-01 (Two thousand simultaneous ten-hop rings crossed a sharp residency
+  cliff) The next staircase step used 2,000 fresh rings—20,000 addressable
+  cells—with every ring active against the roughly 10,000-resident fleet cap.
+  It completed only 1 of 4,871 traversals: 1,169 returned resident-capacity
+  exhaustion and 3,701 hit the 60-second client deadline. All but one ring were
+  starved. The runtime recorded 5,608 capacity-exhausted route attempts, 1,293
+  requests that reached the 20-second capacity-wait deadline, and only 1,731
+  activations before progress collapsed. Raw evidence is
+  `.state/results/ring-n2000-c2000-closed-loop-turnover-20260801T093500Z`; bound
+  evidence is
+  `.state/results/20260801T093743Z-20260801T093500Z-ring-n2000-c2000-residency-deadlock-red`.
+
+  The leading mechanism is a nested-call residency wait graph: upstream actor
+  events remain active/resident while waiting for downstream actors, so enough
+  partially admitted ten-hop chains can consume every slot with callers that
+  each need another slot to make progress. The exact threshold is suggestive:
+  1,000 roots × ten potential hops stayed green at the fleet cap; 2,000 × ten
+  collapsed above it. A confound remains: the fresh wave began while the prior
+  10,000-cell working set was still inside the 30-second idle-eviction window.
+  Repeat the same partially created corpus after a full idle period before
+  changing runtime architecture. Nodes remained healthy and converged to
+  900-911 residents after cancellation. `wiki/designs/dst.md` now records the
+  missing invocation-edge/active-hold model and chain-aware admission teeth.
