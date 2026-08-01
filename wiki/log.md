@@ -8098,3 +8098,35 @@
   actor-bucket parent token minted a fresh bucket-only seven-day credential,
   `storage-check` proved it, and the lab guide now requires reminting the
   selected file plus a pre-restart storage check after every bucket switch.
+
+- 2026-07-31 (Twenty thousand hot sockets exposed hibernation throughput, not
+  connection capacity) Reopening the same 10,000 owned actors with two sockets
+  each isolated host/WebSocket density from cold ownership creation. With the
+  existing hibernation concurrency of 8, two identical 20,000-socket runs were
+  red at 19,997 and 19,990 opens. Every opened socket remained correct; all
+  echo failures were zero. Full journals recovered the initiating failures:
+  sticky-owned actors waited exactly the 20-second resident-capacity budget for
+  their own node to recycle an isolate, then returned HTTP 500. There was no
+  node death, OOM, peer-routing failure, or socket loss after acceptance. The
+  first bound red evidence is
+  `.state/results/20260801T023244Z-websocket-20000-hot-first-red`.
+
+  Changed one axis only: `CELLD_HIBERNATIONS` 8 → 16, restarted the same ten
+  4-vCPU/8-GiB nodes, established a fresh 10,000-actor baseline, then repeated
+  the same 20,000-socket workload at 128 concurrent handshakes. The 10k
+  baseline passed 10,000/10,000 with 483,146 echoes and zero failures
+  (`websocket-10000-h16-20260801T024208Z`). The 20k step then passed
+  20,000/20,000 with 379,358 echoes and zero failures
+  (`websocket-20000-h16-20260801T024415Z`). Hot-open p50/p95/p99 were 18 ms /
+  268 ms / 758 ms, versus 16 ms / 3.32 s / 10.34 s in the repeated concurrency-8
+  red run. Max open remained 10.47 s and max echo RTT 7.58 s, so the extreme
+  tail is still a hill even though availability is green.
+
+  At the 20k hold the fleet reported 20,000 host sockets, 9,449 resident cells,
+  6,655 pressure hibernations, and about 35 GiB aggregate celld RSS. This is the
+  useful distinction for capacity planning: socket count is no longer equal to
+  resident isolate count. The bound green snapshot is
+  `.state/results/20260801T024545Z-websocket-20000-h16-green`. Keep 16 as the
+  next lab point, not yet a product default; the next socket step must show
+  whether extra hibernation concurrency eventually moves the bottleneck into
+  R2/replica tails.
