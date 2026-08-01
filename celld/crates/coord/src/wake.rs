@@ -303,6 +303,11 @@ mod tests {
         next_etag: u64,
         fail_next: u32,
         mutations: u32,
+        /// A tripped op APPLIES its mutation and then reports the error —
+        /// the ambiguous completion a timeout produces. Storage timeouts
+        /// (added 2026-08-01) make this the common failure shape: the
+        /// request may well have landed at the server before the deadline.
+        ambiguous: bool,
     }
 
     impl MemStore {
@@ -361,6 +366,11 @@ mod tests {
         }
         fn put(&mut self, key: &str, body: &[u8]) -> StoreResult<Etag> {
             if self.tripped() {
+                if self.ambiguous {
+                    self.mutations += 1;
+                    let e = self.bump();
+                    self.objects.insert(key.to_string(), (body.to_vec(), e));
+                }
                 return Err(StoreError::Transient);
             }
             self.mutations += 1;
@@ -378,6 +388,10 @@ mod tests {
         }
         fn delete(&mut self, key: &str) -> StoreResult<()> {
             if self.tripped() {
+                if self.ambiguous {
+                    self.mutations += 1;
+                    self.objects.remove(key);
+                }
                 return Err(StoreError::Transient);
             }
             self.mutations += 1;
@@ -788,6 +802,55 @@ mod tests {
         }
         assert_eq!(store.mutations, settled, "armed steady state must be silent");
         assert!(core.covered(cell, 300_000));
+    }
+
+    // Ambiguous completion: with storage timeouts, a failed op may still
+    // have APPLIED at the server. The core must never claim coverage it
+    // cannot prove, and must never end a settled cycle believing an armed
+    // alarm is covered when the bucket disagrees. Runs the same seeded
+    // schedule as the agreement test with every fault applying its
+    // mutation before reporting failure.
+    #[test]
+    fn ambiguous_failures_never_produce_false_coverage() {
+        let cells = ["a/1", "a/2", "b/3"];
+        let mut rng = Lcg(0x0a3b_1907_c0de_5eed);
+        for trial in 0..64u64 {
+            let mut core = WakeCore::new();
+            let mut store = MemStore { ambiguous: true, ..Default::default() };
+            let mut armed: [Ms; 3] = [-1, -1, -1];
+            for _ in 0..40 {
+                let i = (rng.next() % 3) as usize;
+                let cell = cells[i];
+                let alarm: Ms = match rng.next() % 4 {
+                    0 => -1,
+                    _ => ((rng.next() % 30) as Ms) * 60_000 + 1_000,
+                };
+                store.fail_next = (rng.next() % 2) as u32;
+                reconcile(&mut core, &mut store, cell, alarm, true);
+                store.fail_next = 0;
+                reconcile(&mut core, &mut store, cell, alarm, true);
+                armed[i] = alarm;
+
+                for (j, c) in cells.iter().enumerate() {
+                    // The load-bearing direction: claimed coverage must be
+                    // real. An ambiguous PUT that silently applied may leave
+                    // the bucket AHEAD of the core's belief (harmless: a
+                    // spurious entry), never behind it (a lost wake).
+                    if core.covered(c, armed[j]) {
+                        assert!(
+                            store.has(&entry_key(armed[j], c)),
+                            "trial {trial}: {c} claimed coverage the bucket lacks"
+                        );
+                    }
+                    if armed[j] >= 0 {
+                        assert!(
+                            core.covered(c, armed[j]),
+                            "trial {trial}: {c} uncovered after settling"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // The key scheme (relocated here with the functions it exercises).

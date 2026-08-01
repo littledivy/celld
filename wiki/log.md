@@ -9268,3 +9268,32 @@ availability after a fault or restoration of a local SQLite replica.
   partition against a node that owns cells and watch whether client requests
   hang or fail bounded — is queued, because the rest of the envelope is held
   to production-shape evidence and this claim should be too.
+
+- 2026-08-01 (Production-shape proof of the request-path hang, and what
+  timeouts mean for the DST model) The harness-only claim was closed on real
+  hardware with an A/B on one node. n7 was given a long TTL so the watchdog
+  could not fence it, warmed, and partitioned from R2. On the pre-timeout
+  build the first cold-cell request HUNG the full 120-second client budget
+  while the second failed at 10.4 s — the pooling asymmetry made visible: a
+  reused connection has no read timeout, a fresh one hits the connect
+  timeout. On the timeout build the same requests failed at 23.7/11.9/10.4 s,
+  every one inside the 30-second operation budget. n7 was restored to the
+  fleet TTL afterward.
+
+  The DST question this raises is sharper than the fix. The sim's stores
+  model a transient error as "definitely did not happen" — the fault trips
+  BEFORE the mutation. Timeouts make the opposite case the common one: a
+  request that times out may well have applied at the server. So the model
+  did not become wrong when timeouts were added; it was already missing
+  ambiguous completion, and timeouts promote that omission from rare to
+  routine. `celld_coord::wake`'s store now has an `ambiguous` fault mode
+  that applies a mutation and THEN reports failure, plus
+  `ambiguous_failures_never_produce_false_coverage`: the core may never
+  claim coverage the bucket lacks, though the bucket may legitimately run
+  ahead of the core's belief (a spurious entry, the cheap direction). It
+  passes — the wake path's asymmetry (failed PUTs keep state unchanged,
+  failed deletes drop it) turns out to be exactly what ambiguity requires.
+  The same fault belongs on the ownership CAS and lease paths next, where
+  the interesting case is a renewal that times out but landed: the node
+  fences while its record still looks live, which costs liveness, not
+  safety.
