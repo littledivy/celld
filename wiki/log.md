@@ -8461,3 +8461,16 @@
   that tooth. This reused bucket had 229 expired node sessions, so the semantic
   failure is valid but the rates remain exploratory rather than clean capacity
   claims.
+
+  Commit `542aaea` passed the complete private release gate, was built with the
+  cached public Dockerfile, and was installed on all ten nodes. The first pass
+  after process restart restored the same 2,560-cell corpus and timed out 6 of
+  5,266 traversals at the 30-second client deadline; it returned no unsupported
+  reentrancy errors, but remains a red cold-recovery result on the dirty bucket.
+  The immediate resident repeat is the red→green fix validation: 54,723/54,723
+  exact ten-hop traversals, zero failures, all 256 rings progressing, 1,824
+  completed rings/s, p50 51 ms, p99 1.91 s, and max 10.94 s. Raw results are
+  `.state/results/ring-n256-c256-fixed-restore-20260801T075904Z` and
+  `.state/results/ring-n256-c256-fixed-hot-20260801T080002Z`; bound fixed-image
+  evidence is
+  `.state/results/20260801T080052Z-ring-n256-fixed-hot-green`.
