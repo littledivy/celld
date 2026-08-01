@@ -1224,6 +1224,12 @@ struct CellRouteTiming {
 
 const ALARM_WAKE_ACTIVATION_CONCURRENCY: usize = 16;
 const STICKY_CAPACITY_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+/// A cell's isolate startup (open storage, load the module, restore the actor
+/// name) must complete within this bound. An unbounded wait let a startup that
+/// blocked — e.g. on a DB read a live-sync replicator was holding — wedge
+/// activation, and the request behind it, forever; fail closed instead so the
+/// cell fails the activation and can be retried rather than hanging.
+const ISOLATE_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Run one tier-2 alarm wake batch concurrently. Restoring a hibernated cell
 /// is dominated by object-store round trips and the Litestream restore
@@ -1602,10 +1608,14 @@ async fn finish_activation(
     // top-level Worker requests and consumes resident capacity indefinitely.
     let isolate_started = Instant::now();
     let (cell, startup) = spawn_cell(&scope, &db, &cx, epoch, fresh);
-    let startup = startup
-        .await
-        .map_err(|error| anyhow::anyhow!("cell isolate startup channel closed: {error}"))
-        .and_then(|result| result);
+    let startup = match tokio::time::timeout(ISOLATE_STARTUP_TIMEOUT, startup).await {
+        Ok(received) => received
+            .map_err(|error| anyhow::anyhow!("cell isolate startup channel closed: {error}"))
+            .and_then(|result| result),
+        Err(_) => Err(anyhow::anyhow!(
+            "cell isolate startup timed out after {ISOLATE_STARTUP_TIMEOUT:?}"
+        )),
+    };
     timing.isolate_startup_us = isolate_started.elapsed().as_micros() as u64;
     if let Err(error) = startup {
         timing.emit(
