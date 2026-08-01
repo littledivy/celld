@@ -612,13 +612,21 @@ generation list, and matching ledger message IDs. It also fails a run whose armi
 the earliest due time. Increase `ALARM_PROBE_FIRST_DELAY_SECONDS` before scaling room count; do not
 reinterpret schedules rejected as already past due.
 
-The first 1,000-room wake attempt took about 371 seconds to baseline and arm at concurrency 16, so
-a 180-second first delay overlapped the due window. Use at least 600 seconds for the next 1,000-room
+The first 1,000-room wake attempt took about 371 seconds to baseline and arm at concurrency 16, so a
+180-second first delay overlapped the due window. Use at least 600 seconds for the next 1,000-room
 wake run unless the harness first separates prewarming from arming. The overlapped run is still
 useful red evidence: it produced exactly 3,000/3,000 durable effects with no semantic errors, while
 wake lateness was p50 11.9 seconds, p99 53.3 seconds, and max 304.8 seconds. Do not treat those
 latencies as a clean capacity result because some alarms were already due before arming completed.
 Bound evidence is `.state/results/20260801T040832Z-alarm-wake-1000-overlap-red`.
+
+Repeating the same cohort with only the first delay changed to 600 seconds completed arming 259
+seconds before the earliest due alarm. Fleet residency fell to 109 before the due edge and cycled
+through repeated wake/idle eviction during the 60-second recurrence. The run observed exactly
+3,000/3,000 durable effects with zero semantic or request errors; wake lateness was p50 9.79
+seconds, p95 16.03 seconds, p99 18.72 seconds, and max 24.40 seconds. Driver output is
+`.state/results/alarm-wake-1000-clean-20260801T041801Z`; bound evidence is
+`.state/results/20260801T045021Z-alarm-wake-1000-clean-green`.
 
 To exercise wake rather than only resident scheduling, preregister an alarm phase with
 `LAB_IDLE_EVICT_S` shorter than the first delay and `LAB_ALARM_RESIDENT_MS=0`, run `configure`, and
@@ -816,6 +824,32 @@ staircase so the website's 1,000 residents/node target retains 25% admission hea
 sufficient for an N-2 availability claim: after losing two nodes, 10,000 / 8 lands exactly on the
 1,250 hard ceiling. The measured N-2 policy is high/low 1,563/1,250, which leaves the 1,250-cell
 survivor equilibrium at 80% of the hard limit. Record the active pair in every fault result.
+
+## Worker-only workloads
+
+The Worker probe deliberately makes no Durable Object calls. It deploys a top-level Worker through
+native `celld deploy`, restarts the ten loaded nodes onto that deployment, and runs a closed-loop
+concurrency staircase from the spare driver VM:
+
+```sh
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+WORKER_PROBE_DURATION_SECONDS=30 \
+WORKER_PROBE_CONCURRENCIES=16,64,256 \
+WORKER_PROBE_CPU_ITERATIONS=100000 \
+  ./run-worker-probe-remote.sh "worker-$stamp"
+```
+
+The `noop` profile measures the HTTP server, top-level isolate dispatch, JSON response, and network
+path. The `cpu` profile runs a deterministic integer checksum in user JavaScript and verifies it on
+the driver, exposing scheduler saturation without storage or actor routing. Every step records RPS,
+latency, exact response failures, and a simultaneous Docker resource sample for the driver and all
+servers. A plateau is a celld result only when the driver sample retains CPU headroom; otherwise add
+driver VMs or shard the generator before raising server-side conclusions.
+
+Start with the listed staircase and preserve the first failed or plateaued point. Then vary one
+axis: concurrency, CPU iterations, node count, or deploy/node-loss under load. Use a fresh bucket
+for a clean Worker capacity claim; a bucket containing old actor ownership is still useful as a
+noisy deployment-migration test, but background recovery can contaminate CPU and R2 observations.
 
 ## Actor-call workloads
 

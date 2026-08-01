@@ -8231,3 +8231,38 @@
   `.state/results/20260801T040832Z-alarm-wake-1000-overlap-red`. Next run uses a
   first delay of at least 600 seconds (or splits prewarm from arm) and changes
   no other axis.
+
+- 2026-07-31 (Clean 1,000-room alarm wake hill is green, with a real 19-second
+  p99 residency-recovery tax) Repeated the exact hibernated cohort and changed
+  only the first delay from 180 to 600 seconds. All 1,000 rooms armed with zero
+  failures and completed 259 seconds before the earliest due alarm. With no
+  room traffic, fleet residency fell to 109 before the due edge, then rose
+  across all ten nodes and cycled down again under the 30-second idle threshold
+  while 60-second recurring generations were still scheduled. This exercised
+  repeated hibernate → wake turnover rather than one cold wake followed by
+  resident dispatch.
+
+  Final independent verification found exactly 3,000/3,000 durable firings and
+  matching ledger messages: zero baseline, arm, room, early, missing,
+  duplicate, message, or pending-schedule errors. Wake lateness was p50 9.79 s,
+  p95 16.03 s, p99 18.72 s, max 24.40 s, versus the resident control's p99 494
+  ms. This is now a clean performance result: alarm semantics are sound at this
+  scale, and the next hill is waker/restore throughput rather than scheduler
+  polling. Driver output is
+  `.state/results/alarm-wake-1000-clean-20260801T041801Z`; bound fleet evidence
+  is `.state/results/20260801T045021Z-alarm-wake-1000-clean-green`.
+
+- 2026-07-31 (Worker-only hill added to separate top-level dispatch from actor
+  costs) Added a deployment with no Durable Object bindings and a remote-driver
+  staircase for two profiles: `noop` measures HTTP → top-level V8 fetch → JSON
+  response, while `cpu` runs and verifies a configurable deterministic user-JS
+  checksum. The driver records exact errors, RPS, latency, and simultaneous
+  Docker resource samples for itself and all ten servers at each concurrency.
+  CPU checksums are precomputed over a bounded seed corpus before timing so the
+  load generator does not duplicate the server's work per response. The first
+  planned staircase is concurrency 16/64/256 for 30 seconds at 100,000 CPU
+  iterations. Driver CPU headroom is a required interpretation gate; a plateau
+  with a saturated generator is not a celld capacity result. Unit/oracle tests,
+  local HTTP end-to-end probes, shell syntax, lint, and the monorepo check are
+  green. Use a fresh bucket before making a clean capacity claim; the current
+  actor bucket remains useful for the first noisy deployment-switch smoke.
