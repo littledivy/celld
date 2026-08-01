@@ -9347,3 +9347,36 @@ availability after a fault or restoration of a local SQLite replica.
   `actorFetchCyclesRemainReentrant` process test stays deferred: it was
   disabled for load flakiness, not a scheduling logic gap, which the DST now
   covers deterministically regardless. 45 DST tests green.
+- 2026-08-01 (Brownout: cold restore is round-trip bound, ~46 serial trips
+  per activation) The whole fleet was rolled onto the storage-timeout build
+  and 800 ms of latency was injected on three nodes' R2 egress for three
+  minutes under the 1,000-room workload — deliberately inside the new 10 s
+  read timeout so the system would degrade rather than fail. It degraded
+  cleanly: no fences, no restarts, no request errors on the browned nodes.
+
+  The latency decomposition is the finding. Metadata operations inherited
+  exactly one round trip each, as they should: ownership read 240 ms -> 1,015
+  ms, replica discovery 103 ms -> 906 ms. Restore did not: 4,423 ms -> 41,009
+  ms, a 36.6-second delta against an 800 ms RTT, implying roughly 46
+  SEQUENTIAL storage round trips inside one cold activation. Total activation
+  went 5.4 s -> 45.3 s, an 8.4x amplification from a 0.8 s network penalty.
+
+  The count is not explained by replica size: the restored epoch prefix held
+  exactly ONE object (the cell's 95 ltx objects are spread across 45 historical
+  epochs, and only the highest non-empty one is fetched). So the round trips
+  are rediscovery, not data — each activation spawns a fresh `litestream
+  restore` subprocess that re-enumerates levels and metadata from scratch
+  before fetching a single file. At same-region RTT (~30 ms) that is ~1.4 s,
+  which matches the 4.4 s baseline restore once process spawn and SQLite work
+  are added; it is invisible until RTT grows.
+
+  Consequences worth stating plainly: cold-start latency is THE durable-object
+  metric, and celld's is dominated by a fixed round-trip count it does not
+  control. Any cross-region or degraded-network deployment inherits an
+  order-of-magnitude cold start, which bears directly on multi-region
+  viability. The levers, in order of appeal: reuse the already-enabled
+  Litestream control socket (or the library) so restore does not rediscover
+  per activation; keep local replicas so restore is rare; and upstream
+  parallelism for level enumeration. The 46 figure is inferred from latency
+  scaling rather than counted requests — counting them directly is the next
+  measurement, and it should precede any fix.
