@@ -612,6 +612,14 @@ generation list, and matching ledger message IDs. It also fails a run whose armi
 the earliest due time. Increase `ALARM_PROBE_FIRST_DELAY_SECONDS` before scaling room count; do not
 reinterpret schedules rejected as already past due.
 
+The first 1,000-room wake attempt took about 371 seconds to baseline and arm at concurrency 16, so
+a 180-second first delay overlapped the due window. Use at least 600 seconds for the next 1,000-room
+wake run unless the harness first separates prewarming from arming. The overlapped run is still
+useful red evidence: it produced exactly 3,000/3,000 durable effects with no semantic errors, while
+wake lateness was p50 11.9 seconds, p99 53.3 seconds, and max 304.8 seconds. Do not treat those
+latencies as a clean capacity result because some alarms were already due before arming completed.
+Bound evidence is `.state/results/20260801T040832Z-alarm-wake-1000-overlap-red`.
+
 To exercise wake rather than only resident scheduling, preregister an alarm phase with
 `LAB_IDLE_EVICT_S` shorter than the first delay and `LAB_ALARM_RESIDENT_MS=0`, run `configure`, and
 restart nodes one at a time before arming. Preserve a resident control run separately. Do not poll

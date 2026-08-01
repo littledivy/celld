@@ -768,8 +768,9 @@ pub async fn acquire_via_core(
                     took_over = takeover;
                     next = Some(put_own(c, bucket, &key, node, epoch, Some(&etag)).await?);
                 }
-                // `Owned` reached: serving + restore are the caller's next steps.
-                Effect::StartServing { .. } | Effect::RestoreTruth { .. } => {}
+                // `Owned` reached: restore, runtime startup, and publication are
+                // the caller's next steps. Ownership alone is never routable.
+                Effect::RestoreTruth { .. } => {}
                 _ => {}
             }
         }

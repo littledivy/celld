@@ -50,6 +50,7 @@
 
 // The lazy-lease-shadow oracle, migrated out of the retired p0f driver — it
 // guards the live rollout's golden decision table against `lease::decide`.
+mod activation_transaction;
 mod lazy_shadow;
 mod pressure_floor;
 
@@ -723,6 +724,8 @@ mod executor {
                     Some(Event::CasOk { epoch, etag: self.next_etag.to_string() })
                 }
                 Effect::RestoreTruth { .. } => Some(Event::RestoreOk { alarm: self.alarm }),
+                Effect::StartRuntime { .. } => Some(Event::RuntimeReady),
+                Effect::PublishResident { .. } => Some(Event::PublishOk),
                 Effect::ArmDurable { gen, due_wall_ms } => {
                     self.alarm = Some(AlarmLocal { gen, due_wall_ms, retry: 0, counted_retry: 0 });
                     None
@@ -1053,6 +1056,8 @@ mod mnexec {
                 }
                 Some(Event::RestoreOk { alarm: a })
             }
+            Effect::StartRuntime { .. } => Some(Event::RuntimeReady),
+            Effect::PublishResident { .. } => Some(Event::PublishOk),
             // Alarm-truth writes replicate to THIS node's epoch prefix, with lag,
             // only while it is the record owner (epoch-fence).
             Effect::ArmDurable { gen, due_wall_ms } => {

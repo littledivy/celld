@@ -71,6 +71,16 @@ pub enum Event {
     /// (None = no alarm, or not yet durable).
     RestoreOk { alarm: Option<AlarmLocal> },
     RestoreFailed,
+    /// The restored cell's isolate has completed startup. Startup includes
+    /// loading the deployment and restoring actor identity; neither ownership
+    /// nor a successful restore makes a cell routable.
+    RuntimeReady,
+    RuntimeFailed,
+    /// Publishing the live runtime in the local registry completed. This is
+    /// the activation commit point: only `PublishOk` makes the cell resident
+    /// and serving.
+    PublishOk,
+    PublishFailed,
     /// User code on a resident cell called `setAlarm` (gen durably unique).
     ArmAlarm { gen: Gen, due_wall_ms: Ms },
     /// The handler finished (the executor sampled its outcome).
@@ -95,6 +105,8 @@ pub enum Effect {
     CasWrite { etag: Etag, epoch: Epoch, takeover: bool },
     IndexCellMarker { epoch: Epoch },
     RestoreTruth { epoch: Epoch },
+    StartRuntime { epoch: Epoch },
+    PublishResident { epoch: Epoch },
     StartServing { epoch: Epoch },
     StopServing,
     /// Write the alarm into the cell's replicated storage (lagged).
@@ -115,7 +127,8 @@ pub struct Cell {
     pub node: String,
     pub phase: Phase,
     pub serving: bool,
-    /// Isolate live + truth loaded. `Owned && !resident` == hibernated-owned.
+    /// Isolate live, truth loaded, and published in the local registry.
+    /// `Owned && !resident` is either hibernated-owned or activation debt.
     pub resident: bool,
     pub alarm: Option<AlarmLocal>,
     /// A fail-closed wake-entry PUT is in flight (mid-hibernation).
@@ -123,6 +136,8 @@ pub struct Cell {
     inflight: bool,
     wake_pending: bool,
     restore_inflight: bool,
+    runtime_start_inflight: bool,
+    publish_inflight: bool,
     /// Handler in flight: no re-fire until the outcome lands.
     running: Option<Gen>,
     pending_owner: Option<(Owner, Etag)>,
@@ -140,6 +155,8 @@ impl Cell {
             inflight: false,
             wake_pending: false,
             restore_inflight: false,
+            runtime_start_inflight: false,
+            publish_inflight: false,
             running: None,
             pending_owner: None,
         }
@@ -217,18 +234,31 @@ impl Cell {
             (Phase::Claiming { epoch }, Event::CasOk { epoch: got, etag }) if *epoch == got => {
                 self.inflight = false;
                 self.phase = Phase::Owned { epoch: got, etag };
-                self.serving = true;
                 self.restore_inflight = true;
-                out.push(Effect::StartServing { epoch: got });
                 out.push(Effect::RestoreTruth { epoch: got });
             }
             (Phase::Claiming { .. }, Event::CasRejected | Event::CasFailed) => {
                 self.give_up();
             }
-            (Phase::Owned { .. }, Event::RestoreOk { alarm }) if self.restore_inflight => {
+            (Phase::Owned { epoch, .. }, Event::RestoreOk { alarm }) if self.restore_inflight => {
                 self.restore_inflight = false;
-                self.resident = true;
                 self.alarm = alarm; // durable truth wins over any heap value
+                self.runtime_start_inflight = true;
+                out.push(Effect::StartRuntime { epoch: *epoch });
+            }
+            (Phase::Owned { epoch, .. }, Event::RuntimeReady)
+                if self.runtime_start_inflight =>
+            {
+                self.runtime_start_inflight = false;
+                self.publish_inflight = true;
+                out.push(Effect::PublishResident { epoch: *epoch });
+            }
+            (Phase::Owned { epoch, .. }, Event::PublishOk) if self.publish_inflight => {
+                self.publish_inflight = false;
+                self.resident = true;
+                self.serving = true;
+                self.wake_pending = false;
+                out.push(Effect::StartServing { epoch: *epoch });
                 out.push(Effect::DeleteWakeEntries);
             }
             // ---- fail-closed hibernation ----
@@ -242,7 +272,11 @@ impl Cell {
                         out.push(Effect::PutWakeEntry { gen: a.gen, due_wall_ms: a.due_wall_ms });
                     }
                     // No alarm to wake for: hibernate immediately.
-                    None => self.resident = false,
+                    None => {
+                        self.resident = false;
+                        self.serving = false;
+                        out.push(Effect::StopServing);
+                    }
                 }
             }
             (Phase::Owned { .. }, Event::WakeEntryOk) if self.hibernating => {
@@ -251,6 +285,8 @@ impl Cell {
                 // begun firing inside the window. The heap keeps `alarm` (tier-2).
                 if self.running.is_none() {
                     self.resident = false;
+                    self.serving = false;
+                    out.push(Effect::StopServing);
                 }
             }
             (Phase::Owned { .. }, Event::WakeEntryFailed) if self.hibernating => {
@@ -260,6 +296,12 @@ impl Cell {
             }
             (Phase::Owned { .. }, Event::RestoreFailed) => {
                 self.restore_inflight = false;
+            }
+            (Phase::Owned { .. }, Event::RuntimeFailed) => {
+                self.runtime_start_inflight = false;
+            }
+            (Phase::Owned { .. }, Event::PublishFailed) => {
+                self.publish_inflight = false;
             }
             (Phase::Owned { .. }, Event::CasRejected) => {
                 out = self.fence();
@@ -287,13 +329,28 @@ impl Cell {
                 // tier-2: hibernated-owned with a due alarm re-activates. Sticky
                 // (same epoch): the node kept its lease and fenced epoch, so this
                 // is a local restore, not a re-acquisition.
-                if !self.resident && !self.hibernating && !self.restore_inflight {
-                    if let Some(a) = self.alarm {
-                        if wall_ms >= a.due_wall_ms {
-                            self.restore_inflight = true;
-                            out.push(Effect::RestoreTruth { epoch });
-                        }
-                    }
+                let alarm_due = self.alarm.is_some_and(|a| wall_ms >= a.due_wall_ms);
+                if !self.resident
+                    && !self.hibernating
+                    && !self.restore_inflight
+                    && !self.runtime_start_inflight
+                    && !self.publish_inflight
+                    && (self.wake_pending || alarm_due)
+                {
+                    self.restore_inflight = true;
+                    out.push(Effect::RestoreTruth { epoch });
+                }
+            }
+            (Phase::Owned { epoch, .. }, Event::Activate) => {
+                self.wake_pending = true;
+                if !self.resident
+                    && !self.hibernating
+                    && !self.restore_inflight
+                    && !self.runtime_start_inflight
+                    && !self.publish_inflight
+                {
+                    self.restore_inflight = true;
+                    out.push(Effect::RestoreTruth { epoch: *epoch });
                 }
             }
             (Phase::Owned { .. }, Event::AlarmOutcome { gen, ok, counts_against_limit }) => {
@@ -355,7 +412,10 @@ impl Cell {
         self.resident = false;
         self.hibernating = false;
         self.restore_inflight = false;
+        self.runtime_start_inflight = false;
+        self.publish_inflight = false;
         self.inflight = false;
+        self.wake_pending = false;
         self.alarm = None;
         self.running = None;
         self.pending_owner = None;
@@ -382,6 +442,8 @@ mod tests {
         c.on_event(0, 0, Event::GetMissing);
         c.on_event(0, 0, Event::CasOk { epoch: 1, etag: "e".into() });
         c.on_event(0, 0, Event::RestoreOk { alarm: None });
+        c.on_event(0, 0, Event::RuntimeReady);
+        c.on_event(0, 0, Event::PublishOk);
         assert!(c.ready());
         c
     }
@@ -396,12 +458,22 @@ mod tests {
         );
         assert_eq!(
             c.on_event(0, 0, Event::CasOk { epoch: 1, etag: "e1".into() }),
-            vec![Effect::StartServing { epoch: 1 }, Effect::RestoreTruth { epoch: 1 }]
+            vec![Effect::RestoreTruth { epoch: 1 }]
         );
         assert!(!c.ready());
         assert_eq!(
             c.on_event(0, 0, Event::RestoreOk { alarm: None }),
-            vec![Effect::DeleteWakeEntries]
+            vec![Effect::StartRuntime { epoch: 1 }]
+        );
+        assert!(!c.ready());
+        assert_eq!(
+            c.on_event(0, 0, Event::RuntimeReady),
+            vec![Effect::PublishResident { epoch: 1 }]
+        );
+        assert!(!c.ready());
+        assert_eq!(
+            c.on_event(0, 0, Event::PublishOk),
+            vec![Effect::StartServing { epoch: 1 }, Effect::DeleteWakeEntries]
         );
         assert!(c.ready());
     }
@@ -423,7 +495,7 @@ mod tests {
         assert!(c.resident && !c.hibernating);
         // retry, entry OK: now evict.
         c.on_event(0, 0, Event::BeginHibernate);
-        assert!(c.on_event(0, 0, Event::WakeEntryOk).is_empty());
+        assert_eq!(c.on_event(0, 0, Event::WakeEntryOk), vec![Effect::StopServing]);
         assert!(!c.resident && !c.hibernating, "hibernated");
         assert!(c.alarm.is_some(), "the heap keeps the alarm for tier-2");
     }
@@ -432,7 +504,7 @@ mod tests {
     #[test]
     fn hibernation_without_an_alarm_is_immediate() {
         let mut c = resident_cell();
-        assert!(c.on_event(0, 0, Event::BeginHibernate).is_empty());
+        assert_eq!(c.on_event(0, 0, Event::BeginHibernate), vec![Effect::StopServing]);
         assert!(!c.resident);
     }
 
@@ -451,7 +523,12 @@ mod tests {
         assert_eq!(c.on_event(0, 1_000, Event::Tick), vec![Effect::RestoreTruth { epoch: 1 }]);
         assert_eq!(
             c.on_event(0, 1_000, Event::RestoreOk { alarm: c.alarm }),
-            vec![Effect::DeleteWakeEntries]
+            vec![Effect::StartRuntime { epoch: 1 }]
+        );
+        assert_eq!(c.on_event(0, 1_000, Event::RuntimeReady), vec![Effect::PublishResident { epoch: 1 }]);
+        assert_eq!(
+            c.on_event(0, 1_000, Event::PublishOk),
+            vec![Effect::StartServing { epoch: 1 }, Effect::DeleteWakeEntries]
         );
         assert!(c.resident);
         // now resident and due: fires
@@ -516,10 +593,7 @@ mod tests {
 
     #[test]
     fn cas_rejection_while_owned_fences() {
-        let mut c = Cell::new("a");
-        c.on_event(0, 0, Event::Activate);
-        c.on_event(0, 0, Event::GetMissing);
-        c.on_event(0, 0, Event::CasOk { epoch: 1, etag: "e".into() });
+        let mut c = resident_cell();
         assert_eq!(c.on_event(0, 0, Event::CasRejected), vec![Effect::StopServing]);
         assert_eq!(c.phase, Phase::Fenced);
     }

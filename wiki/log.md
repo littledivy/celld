@@ -8197,3 +8197,37 @@
   with an idle threshold shorter than the first delay and
   `LAB_ALARM_RESIDENT_MS=0`, verify the corpus actually hibernates, restart
   nodes before arming, and measure waker-driven restore/lateness separately.
+
+- 2026-07-31 (Activation is now an explicit DST transaction) The sans-I/O
+  lifecycle previously marked a cell serving immediately after its ownership
+  CAS and resident immediately after restore. Production had already fixed the
+  release-lab dead-sender defect by waiting for isolate readiness and registry
+  insertion, but the model could not express either boundary or their failure.
+  The lifecycle now orders ownership → restore → runtime startup → registry
+  publication and treats publication success as the only resident/serving
+  commit point. Restore, runtime, and publication failures remain non-routable
+  activation debt and retry on later demand/ticks.
+
+  The new private `activation_transaction` DST drives the shipping lifecycle
+  through 5,000 seeded schedules with transient failure counts at all three
+  boundaries. Every failed attempt must release its admission reservation and
+  leak neither registry publication nor resident accounting; every healthy
+  schedule must eventually converge. Two anti-vacuity executors publish after
+  ownership or after restore and are immediately rejected. All 31 DST tests,
+  62 coordination tests, strict workspace Clippy, and the full private corpus
+  are green.
+
+- 2026-07-31 (First hibernated alarm cohort was semantically exact but its
+  setup window overlapped due time) With `LAB_IDLE_EVICT_S=30`, no resident
+  alarm pin, and 16 hibernation slots, 1,000 rooms visibly fell out of residency
+  and woke again. The run produced exactly 3,000/3,000 durable generations with
+  zero early, missing, duplicate, room, message, or pending-schedule errors.
+  Setup at concurrency 16 took about 371 seconds, however, while the first delay
+  was only 180 seconds; the driver correctly marked `arming_overlapped_due` and
+  the result stays red. Observed lateness was p50 11.86 s, p95 38.71 s, p99
+  53.31 s, max 304.75 s. Some of that queue is real wake pressure, but this is
+  not a clean latency baseline because alarms became due during arming. Bound
+  evidence is
+  `.state/results/20260801T040832Z-alarm-wake-1000-overlap-red`. Next run uses a
+  first delay of at least 600 seconds (or splits prewarm from arm) and changes
+  no other axis.
