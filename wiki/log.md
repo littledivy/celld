@@ -8552,7 +8552,17 @@
   a real nonresident local owner must wait locally rather than being classified
   as a new cell and capacity-forwarded. The actor driver now reports bounded
   samples under stable error categories, preventing thousands of unique URLs
-  from turning a failure summary into a high-cardinality 40 KB blob. Fleet
-  validation of this second fix is the next hill; the remaining deadline errors
-  should be measured after the owner-routing error disappears rather than
-  tuned preemptively.
+  from turning a failure summary into a high-cardinality 40 KB blob.
+
+  Exact image `08b8277` was then rolled across all ten serving nodes and tested
+  cold with another fresh 10,000-cell prefix. The result was 65,510/65,510
+  exact traversals, zero errors, all 1,000 rings progressing, and 546 completed
+  rings/s: 1.88x the first-fix throughput and 3.84x the original red run. p50
+  was 47.7 ms, p95 1.92 s, p99 8.68 s, and max 50.64 s. The correctness defect
+  and all three prior error categories disappeared; the long maximum remains a
+  separate tail-latency hill rather than an admission error. All nodes remained
+  healthy and unpressured, with 925-998 residents each, roughly 4.3-4.5 GB RSS,
+  and successful shedding toward the 900-cell low watermark. Raw results are
+  `.state/results/ring-n1000-c256-owned-fix-20260801T091231Z`; exact-image,
+  per-node, journal, and diagnostic evidence is
+  `.state/results/20260801T091455Z-20260801T091231Z-ring-n1000-owned-fix-green`.
