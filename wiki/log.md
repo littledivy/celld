@@ -8474,3 +8474,42 @@
   `.state/results/ring-n256-c256-fixed-hot-20260801T080002Z`; bound fixed-image
   evidence is
   `.state/results/20260801T080052Z-ring-n256-fixed-hot-green`.
+
+- 2026-08-01 (A 10,000-new-cell ring turnover exposed transient capacity as
+  application errors; foreground admission now waits for pressure shedding)
+  The next run expanded to 1,000 simultaneous ten-cell rings: 10,000 new
+  addressable cells offered through 256 concurrent ten-hop traversals for 120
+  seconds. It completed 17,039 of 25,093 attempts and returned 8,054 errors,
+  overwhelmingly `resident capacity exhausted`; p50 was 149 ms, p95 8.08 s,
+  p99 17.66 s, and max 38.91 s. Every ring made some progress, so this was not
+  ownership starvation. Raw evidence is
+  `.state/results/ring-n1000-c256-turnover-20260801T080621Z`.
+
+  Immediately afterward all ten nodes were healthy and unpressured near their
+  900-cell low watermarks (about 9,045 residents fleet-wide), having shed about
+  8,700 cells in aggregate. The eviction machinery therefore had ample idle
+  work and converged; the admission path simply outran its asynchronous
+  control loop. Once local and cached peers reached the 1,000-cell high
+  watermark, traversal exhausted the temporarily full peer set and leaked a
+  500 before a shedding completion could publish another slot.
+
+  Foreground fetch and RPC routing now apply bounded backpressure for up to 20
+  seconds after peer traversal exhausts: they set admission pressure, request
+  local shedding, and wait inside the activation budget for the existing
+  capacity notification. Forced peer admission still rejects immediately so
+  ingress can try another candidate, and background alarm/dead-owner recovery
+  deliberately does not wait because blocking the maintenance executor could
+  delay the eviction that releases capacity. A deterministic process
+  regression fills an eight-cell node with replicated alarm-pinned residents,
+  verifies four new one-shot requests stay pending at the hard watermark,
+  unpins the resident cache, and requires the original requests to return 200
+  without client retries. The old runtime returned capacity 500s; the fixed
+  runtime and complete capacity matrix are green.
+
+  Rust tests, Clippy, the monorepo check and standard suites, and the complete
+  private gate are green: 259 engine tests, all 31 DST tests/teeth, the runtime
+  matrix, real Wrangler/assets integration, and native deploy. This executor
+  behavior is not currently expressible in DST. `wiki/designs/dst.md` now asks
+  for a capacity/maintenance effect loop with stale samples, high/low
+  hysteresis, bounded waits, completion notifications, and teeth for dropped
+  wakeups and premature errors.

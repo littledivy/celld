@@ -1224,7 +1224,7 @@ struct CellRouteTiming {
 }
 
 const ALARM_WAKE_ACTIVATION_CONCURRENCY: usize = 16;
-const STICKY_CAPACITY_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+const RESIDENT_CAPACITY_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// A cell's isolate startup (open storage, load the module, restore the actor
 /// name) must complete within this bound. An unbounded wait let a startup that
 /// blocked — e.g. on a DB read a live-sync replicator was holding — wedge
@@ -1675,13 +1675,18 @@ async fn finish_activation(
 /// peer → that address; otherwise acquire/wake (fresh epoch) + restore + spawn
 /// its isolate locally. Activation runs OUTSIDE the registry lock.
 async fn ensure_cell(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
-    ensure_cell_with_admission(cx, scope, false).await
+    ensure_cell_with_admission(cx, scope, false, false).await
+}
+
+async fn ensure_cell_for_request(cx: &Arc<Ctx>, scope: &str) -> anyhow::Result<CellRoute> {
+    ensure_cell_with_admission(cx, scope, false, true).await
 }
 
 async fn ensure_cell_with_admission(
     cx: &Arc<Ctx>,
     scope: &str,
     force_admit: bool,
+    wait_for_capacity: bool,
 ) -> anyhow::Result<CellRoute> {
     if let Some(route) = cx
         .registry
@@ -1751,7 +1756,7 @@ async fn ensure_cell_with_admission(
             cx.admission_pressure.store(true, Ordering::Release);
             cx.shedding.store(true, Ordering::Release);
             let elapsed = capacity_wait_started.elapsed();
-            if elapsed >= STICKY_CAPACITY_WAIT_TIMEOUT {
+            if elapsed >= RESIDENT_CAPACITY_WAIT_TIMEOUT {
                 cx.hibernated_owned
                     .lock()
                     .unwrap()
@@ -1769,7 +1774,7 @@ async fn ensure_cell_with_admission(
                     "timed out waiting for resident capacity to restore a sticky cell"
                 );
             }
-            let remaining = STICKY_CAPACITY_WAIT_TIMEOUT.saturating_sub(elapsed);
+            let remaining = RESIDENT_CAPACITY_WAIT_TIMEOUT.saturating_sub(elapsed);
             let _ = tokio::time::timeout(
                 remaining.min(Duration::from_secs(5)),
                 changed,
@@ -1880,7 +1885,7 @@ async fn ensure_cell_with_admission(
     // through activation. A capacity-selected peer passes `force_admit` to
     // suppress another forwarding hop, but it still needs a real slot; if its
     // advertised capacity went stale, the caller retries another peer.
-    let resident_reservation = reserve_resident(cx);
+    let mut resident_reservation = reserve_resident(cx);
     let hard_capacity = resident_reservation.is_none();
     let balance_new_cell = cx.pressure_config.resident_low > 0
         && local_resident_cells.saturating_add(pending_residents)
@@ -1940,15 +1945,45 @@ async fn ensure_cell_with_admission(
         }
         timing.capacity_lookup_us = capacity_started.elapsed().as_micros() as u64;
     }
-    if hard_capacity {
-        timing.emit(
-            cx,
-            scope,
-            "capacity_exhausted",
-            "",
-            None,
-            false,
-        );
+    if resident_reservation.is_none() && wait_for_capacity {
+        let capacity_wait_started = Instant::now();
+        loop {
+            let changed = cx.resident_capacity_changed.notified();
+            if let Some(reservation) = reserve_resident(cx) {
+                resident_reservation = Some(reservation);
+                break;
+            }
+            // Every advertised peer may transiently be at its high watermark
+            // while idle cells are already eligible for the asynchronous
+            // pressure sweep. Keep this request inside the activation budget,
+            // ask the local maintenance loop to make room, and wait for its
+            // completion notification instead of leaking cache churn as a
+            // Worker-visible 500. A forced peer admission still rejects
+            // immediately so the ingress can traverse another candidate.
+            cx.admission_pressure.store(true, Ordering::Release);
+            cx.shedding.store(true, Ordering::Release);
+            let elapsed = capacity_wait_started.elapsed();
+            if elapsed >= RESIDENT_CAPACITY_WAIT_TIMEOUT {
+                timing.capacity_wait_us = elapsed.as_micros() as u64;
+                timing.emit(
+                    cx,
+                    scope,
+                    "capacity_exhausted",
+                    "capacity_wait",
+                    None,
+                    false,
+                );
+                return Err(anyhow::Error::new(CapacityExhausted {
+                    scope: scope.to_string(),
+                }));
+            }
+            let remaining = RESIDENT_CAPACITY_WAIT_TIMEOUT.saturating_sub(elapsed);
+            let _ = tokio::time::timeout(remaining.min(Duration::from_secs(5)), changed).await;
+        }
+        timing.capacity_wait_us = capacity_wait_started.elapsed().as_micros() as u64;
+    }
+    if resident_reservation.is_none() {
+        timing.emit(cx, scope, "capacity_exhausted", "", None, false);
         return Err(anyhow::Error::new(CapacityExhausted {
             scope: scope.to_string(),
         }));
@@ -2125,7 +2160,7 @@ async fn run_do_cancellable(
             timing.attempts = timing.attempts.saturating_add(1);
         }
         let route_started = Instant::now();
-        let route = match ensure_cell(cx, request.scope).await {
+        let route = match ensure_cell_for_request(cx, request.scope).await {
             Ok(route) => route,
             Err(error) => {
                 if let Some(timing) = websocket_timing.as_mut() {
@@ -2497,7 +2532,7 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
     let mut retried_stale_owner = false;
     let mut rejected_capacity_peers = HashSet::new();
     loop {
-        match ensure_cell(cx, scope).await? {
+        match ensure_cell_for_request(cx, scope).await? {
             CellRoute::Local { tx, _activity } => {
                 let (reply, rx) = tokio::sync::oneshot::channel();
                 tx.send(CellJob::Rpc {
@@ -3428,7 +3463,7 @@ async fn do_handle(
     let headers: Vec<(String, String)> = serde_json::from_value(
         v.get("headers").cloned().unwrap_or_else(|| serde_json::json!([])),
     ).unwrap_or_default();
-    let result = match ensure_cell_with_admission(&st.cx, &scope, force_admit).await {
+    let result = match ensure_cell_with_admission(&st.cx, &scope, force_admit, false).await {
         Ok(CellRoute::Local { tx, _activity }) => {
             let epoch = st.cx.epochs.lock().unwrap().get(&scope).copied()
                 .context("locally routed cell has no fencing epoch");
@@ -3491,7 +3526,7 @@ async fn activate_handle(
     State(st): State<AppState>,
     axum::extract::Path(scope): axum::extract::Path<String>,
 ) -> Response {
-    match ensure_cell_with_admission(&st.cx, &scope, true).await {
+    match ensure_cell_with_admission(&st.cx, &scope, true, false).await {
         Ok(CellRoute::Local { .. }) => {
             js::touch(&scope);
             StatusCode::NO_CONTENT.into_response()
@@ -3557,7 +3592,7 @@ async fn rpc_handle(
                 .to_string(),
         ),
     };
-    let result = match ensure_cell_with_admission(&st.cx, &scope, force_admit).await {
+    let result = match ensure_cell_with_admission(&st.cx, &scope, force_admit, false).await {
         Ok(CellRoute::Local { tx, _activity }) => {
             let (reply, rx) = tokio::sync::oneshot::channel();
             let sent = tx

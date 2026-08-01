@@ -6251,6 +6251,149 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
   }
 }
 
+async function transientCapacityWaitsForPressureShedding(): Promise<void> {
+  const source = `
+    export class TestObject {
+      constructor(state) { this.state = state; }
+      async fetch(request) {
+        const url = new URL(request.url);
+        const name = url.searchParams.get("name") ?? "missing";
+        if (url.searchParams.has("pin")) {
+          await this.state.storage.setAlarm(Date.now() + 600_000);
+        }
+        if (url.searchParams.has("unpin")) {
+          await this.state.storage.deleteAlarm();
+        }
+        await this.state.storage.put("value", name);
+        return new Response(name);
+      }
+    }
+    export default {
+      fetch(request, env) {
+        const url = new URL(request.url);
+        if (url.pathname === "/health") return new Response("ready");
+        const name = url.searchParams.get("name") ?? "missing";
+        return env.OBJECT.getByName(name).fetch(new Request(
+          "http://object/?name=" + encodeURIComponent(name),
+        ));
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+    replicaListDelayMs: 100,
+  });
+  const runtime = await Deno.makeTempDir({
+    prefix: "cells-transient-capacity-",
+  });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+      "--advertise",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtime,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_NODE: "transient-capacity",
+      CELLD_WORKERS: "16",
+      CELLD_ACTIVATIONS: "8",
+      CELLD_TTL_MS: "3000",
+      CELLD_IDLE_EVICT_S: "3600",
+      CELLD_MAX_RESIDENT_CELLS: "8",
+      CELLD_RESIDENT_LOW_WATER: "4",
+      CELLD_HIBERNATIONS: "4",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+
+  try {
+    await waitForBody(port, "ready", "/health");
+    const residentNames = Array.from(
+      { length: 8 },
+      (_, index) => `resident-room-${index}`,
+    );
+    for (const name of residentNames) {
+      const response = await fetch(
+        `http://127.0.0.1:${port}/?name=${encodeURIComponent(name)}&pin=1`,
+      );
+      assert.equal(response.status, 200, await response.text());
+    }
+    const replicaDeadline = Date.now() + 15_000;
+    while (
+      bucket.keys().filter((key) => key.includes("/ltx/")).length < residentNames.length &&
+      Date.now() < replicaDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.ok(
+      bucket.keys().filter((key) => key.includes("/ltx/")).length >= residentNames.length,
+      `the pinned residents must be restorable before the admission wait begins: ${
+        bucket.keys().join(",")
+      }`,
+    );
+
+    const names = Array.from(
+      { length: 4 },
+      (_, index) => `waiting-room-${index}`,
+    );
+    let completed = 0;
+    const pending = names.map(async (name) => {
+      try {
+        const response = await fetch(
+          `http://127.0.0.1:${port}/?name=${encodeURIComponent(name)}`,
+          { signal: AbortSignal.timeout(30_000) },
+        );
+        return { status: response.status, body: await response.text() };
+      } finally {
+        completed++;
+      }
+    });
+    // The pending requests have already observed the hard watermark. Make
+    // the resident cache evictable without asking the clients to retry.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(
+      completed,
+      0,
+      "foreground admissions must remain pending at transient capacity",
+    );
+    await Promise.all(residentNames.map(async (name) => {
+      const response = await fetch(
+        `http://127.0.0.1:${port}/?name=${encodeURIComponent(name)}&unpin=1`,
+      );
+      assert.equal(response.status, 200, await response.text());
+    }));
+    const results = await Promise.all(pending);
+    assert.deepEqual(
+      results,
+      names.map((body) => ({ status: 200, body })),
+      "evictable transient saturation must wait for shedding rather than become HTTP 500",
+    );
+  } finally {
+    await stop([child], [bucket.server], [runtime]);
+  }
+}
+
 async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
   const source = `
     export class TestObject {
@@ -7930,6 +8073,7 @@ if (selectedSuite === "replication") {
   await pressureHysteresisDoesNotOvershootLowWatermark();
 } else if (selectedSuite === "capacity") {
   await concurrentCapacityHandoffsReserveBeforeActivation();
+  await transientCapacityWaitsForPressureShedding();
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
   await pressureSheddingMovesCellsToSpare();
@@ -7937,6 +8081,7 @@ if (selectedSuite === "replication") {
   await pressureHysteresisDoesNotOvershootLowWatermark();
 } else if (selectedSuite === "capacity-admission") {
   await concurrentCapacityHandoffsReserveBeforeActivation();
+  await transientCapacityWaitsForPressureShedding();
 } else if (selectedSuite === "sampling") {
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
@@ -8001,6 +8146,7 @@ if (selectedSuite === "all") {
   await liveOwnerRoutingDoesNotCauseTakeover();
   await actorFetchCyclesRemainReentrant();
   await concurrentCapacityHandoffsReserveBeforeActivation();
+  await transientCapacityWaitsForPressureShedding();
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
   await pressureSheddingMovesCellsToSpare();

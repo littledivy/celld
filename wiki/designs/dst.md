@@ -85,8 +85,19 @@ not a reason to delay the fix.
   fixed by `9b6b61b`/`83f7532` needed a four-process test: two admissions raced
   for A's final slot and the loser had to reject stale-full A and B before
   reaching spare C. Current DST covers ownership-CAS contention, not this
-  routing/admission protocol. The tooth should retain a disproven peer or omit
-  the pre-activation reservation and fail progress/capacity invariants.
+  routing/admission protocol. The 1,000-ring turnover lab exposed the next
+  missing state: all ten peers could transiently advertise their high
+  watermark while asynchronous pressure maintenance was already capable of
+  evicting idle cells toward the low watermark. New-cell admission exhausted
+  the stale peer traversal and leaked thousands of application-visible
+  capacity errors instead of applying bounded backpressure until a shedding
+  completion notification made a slot available. Model the maintenance effect
+  loop, high/low hysteresis, admission wait deadline, and notification races;
+  assert that an evictable idle fleet makes progress without a capacity error,
+  while a genuinely pinned/full fleet fails at the bounded deadline. Teeth
+  should retain a disproven peer, omit the pre-activation reservation, drop the
+  shedding notification, or fail immediately at transient fleet saturation and
+  must violate progress/capacity invariants.
 - **Indexed dead-node recovery as an effect loop.** Extend the store port with
   paginated/delimited LIST and conditional delete, then drive marker-before-CAS,
   one batched marker scan for many dead sessions, partial read failure, marker
