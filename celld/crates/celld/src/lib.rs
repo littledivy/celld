@@ -4766,16 +4766,19 @@ async fn async_main() -> anyhow::Result<()> {
                     // abort ordinary eviction if the cell became active.
                     // Pressure eviction intentionally ignores recency.
                     let current_idle = js::idle_secs(&scope).unwrap_or(0);
-                    if celld_coord::evict::idle(pressure_evict, current_idle, idle_evict_s)
-                        == celld_coord::evict::Verdict::Keep
+                    // Post-close is sans-IO (`decide_post_close`): re-read idle
+                    // and the alarm AFTER winning the close — the cell may have
+                    // become active or re-armed during the replica I/O, and
+                    // evicting on stale coverage invites a stale-truth refire.
+                    let alarm_unchanged =
+                        cell.next_alarm_ms.load(Ordering::Acquire) == next_alarm_ms;
+                    if celld_coord::evict::decide_post_close(
+                        current_idle,
+                        idle_evict_s,
+                        pressure_evict,
+                        alarm_unchanged,
+                    ) == celld_coord::evict::PostClose::Abort
                     {
-                        cell.activity.abort_close();
-                        continue;
-                    }
-                    // Re-check AFTER winning the close: the alarm may have
-                    // fired or re-armed since the coverage check, and evicting
-                    // on stale coverage invites a stale-truth refire.
-                    if cell.next_alarm_ms.load(Ordering::Acquire) != next_alarm_ms {
                         cell.activity.abort_close();
                         continue;
                     }

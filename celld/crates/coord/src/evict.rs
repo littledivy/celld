@@ -192,6 +192,36 @@ pub fn plan_candidates(
     plan
 }
 
+/// The eviction verdict after the executor has won the close exclusion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostClose {
+    /// Remove the cell and hibernate it.
+    Evict,
+    /// Put it back — it became active, or its alarm changed, during the replica
+    /// I/O window.
+    Abort,
+}
+
+/// Phase 2's post-close decision: after `begin_close` succeeds, the sweep
+/// re-reads the cell's idle time and alarm (both may have moved during the
+/// replica verification I/O) and decides evict-or-abort. `alarm_unchanged` is
+/// the fresh alarm compared against the value the pin decision saw — a change
+/// means the coverage check is stale and a refire could be lost.
+pub fn decide_post_close(
+    current_idle: u64,
+    idle_evict_s: u64,
+    pressure_evict: bool,
+    alarm_unchanged: bool,
+) -> PostClose {
+    if idle(pressure_evict, current_idle, idle_evict_s) == Verdict::Keep {
+        return PostClose::Abort;
+    }
+    if !alarm_unchanged {
+        return PostClose::Abort;
+    }
+    PostClose::Evict
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +328,17 @@ mod tests {
             committed += 1;
         }
         assert_eq!(committed, 3, "the cut still reaches the target");
+    }
+
+    #[test]
+    fn post_close_aborts_on_a_reactivated_or_raced_alarm() {
+        // pressure eviction ignores recency; ordinary eviction needs idle.
+        assert_eq!(decide_post_close(0, 60, true, true), PostClose::Evict);
+        assert_eq!(decide_post_close(100, 60, false, true), PostClose::Evict);
+        // became active during the I/O window → abort (ordinary only).
+        assert_eq!(decide_post_close(5, 60, false, true), PostClose::Abort);
+        // alarm changed since the coverage check → abort even if idle/pressured.
+        assert_eq!(decide_post_close(100, 60, true, false), PostClose::Abort);
     }
 
     #[test]
