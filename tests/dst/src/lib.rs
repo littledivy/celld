@@ -92,6 +92,20 @@ enum Buggify {
     NoEpochAdvance,
 }
 
+/// How often a storage mutation APPLIES but reports failure — the ambiguous
+/// completion a timeout produces. Before storage timeouts existed (added
+/// 2026-08-01) an operation could simply hang forever; with them, the client
+/// learns "failed" about work the server may well have done. Both the
+/// ownership CAS and the lease renewal have this shape, and each has a
+/// distinct hazard:
+///   - a CAS that landed while we believe we lost it: the record names us
+///     owner, but we do not serve — activation debt, a liveness cost, and
+///     it must never let a SECOND node believe it owns the same epoch;
+///   - a renewal that landed while we believe it failed: we self-fence
+///     while the bucket still shows us live, so the cell is un-takeable for
+///     up to one TTL — again liveness, never safety.
+const AMBIGUOUS_ONE_IN: u64 = 7;
+
 /// The shared bucket: per-cell CAS ownership records, per-node leases, and the
 /// set of epoch prefixes each cell's durable writes landed in (with who wrote).
 struct Store {
@@ -246,11 +260,24 @@ struct Obs {
     /// exercising these, the findings pass vacuously.
     saw_takeover: bool,
     saw_fence: bool,
+    /// Anti-vacuity for the ambiguous-completion schedules.
+    saw_ambiguous_cas: bool,
+    saw_ambiguous_renew: bool,
 }
 
 /// One trial. `Err(msg)` on a durability-invariant violation (seed in the
 /// message so it reproduces); `Ok(Obs)` otherwise.
 fn run(seed: u64, bug: Buggify, skew_max: i64) -> Result<Obs, String> {
+    run_with_ambiguity(seed, bug, skew_max, false)
+}
+
+/// `ambiguous`: storage mutations sometimes apply and then report failure.
+fn run_with_ambiguity(
+    seed: u64,
+    bug: Buggify,
+    skew_max: i64,
+    ambiguous: bool,
+) -> Result<Obs, String> {
     let mut rng = Rng(seed);
     let mut store = Store::new();
     let mut nodes: Vec<Node> = (0..NODES)
@@ -300,9 +327,20 @@ fn run(seed: u64, bug: Buggify, skew_max: i64) -> Result<Obs, String> {
             }
             match action {
                 LeaseAction::Renew if reachable => {
+                    // An ambiguous renewal: the record IS extended, but the
+                    // node is told it failed, so it does not refresh its own
+                    // monotonic clock and will fence while the bucket still
+                    // shows it live.
+                    let ambiguous_now =
+                        ambiguous && rng.below(AMBIGUOUS_ONE_IN) == 0;
                     store.lease_expires[id] = wall + TTL_MS;
-                    n.last_ok_mono = mono;
-                    n.since_renew_mono = mono;
+                    if ambiguous_now {
+                        obs.saw_ambiguous_renew = true;
+                        n.since_renew_mono = mono;
+                    } else {
+                        n.last_ok_mono = mono;
+                        n.since_renew_mono = mono;
+                    }
                 }
                 LeaseAction::Renew => n.since_renew_mono = mono, // attempt failed
                 LeaseAction::Fence | LeaseAction::Release => {
@@ -350,6 +388,24 @@ fn run(seed: u64, bug: Buggify, skew_max: i64) -> Result<Obs, String> {
                             _ => None,
                         }
                     }
+                };
+                // An ambiguous CAS: the record names us, but we are told we
+                // lost. We must not serve the cell (we believe we have no
+                // epoch), and no other node may win that same epoch.
+                let got = match got {
+                    Some((epoch, takeover)) if ambiguous && rng.below(AMBIGUOUS_ONE_IN) == 0 => {
+                        obs.saw_ambiguous_cas = true;
+                        if let Some(prev) = claimed.insert((cell, epoch), id) {
+                            if prev != id {
+                                return Err(format!(
+                                    "seed {seed}: INV-ONE-PER-EPOCH: nodes {prev} and {id} both won cell {cell} epoch {epoch}"
+                                ));
+                            }
+                        }
+                        let _ = takeover;
+                        None
+                    }
+                    other => other,
                 };
                 if let Some((epoch, takeover)) = got {
                     if let Some(prev) = claimed.insert((cell, epoch), id) {
@@ -569,6 +625,57 @@ mod tests {
         assert!(
             repeated,
             "expected a handoff to re-fire an alarm (at-least-once semantics)"
+        );
+    }
+
+    // Storage timeouts turned "hangs forever" into "reports failure about
+    // work that may have happened." Every durability invariant inside `run`
+    // — epoch monotonicity, one-winner-per-epoch, epoch-prefix fencing,
+    // durable monotonicity, alarm-consume monotonicity — must survive that,
+    // because celld cannot distinguish a timed-out write from a lost one.
+    #[test]
+    fn ambiguous_storage_completions_preserve_every_durability_invariant() {
+        let (mut cas, mut renew) = (false, false);
+        for seed in 0..4_000u64 {
+            match run_with_ambiguity(seed, Buggify::None, TTL_MS / 4, true) {
+                Err(msg) => panic!("{msg}"),
+                Ok(o) => {
+                    cas |= o.saw_ambiguous_cas;
+                    renew |= o.saw_ambiguous_renew;
+                }
+            }
+        }
+        assert!(cas, "no schedule produced an ambiguous ownership CAS");
+        assert!(renew, "no schedule produced an ambiguous lease renewal");
+    }
+
+    // Teeth for the ambiguous schedules themselves: with fencing sabotaged,
+    // they must still catch the violation. Otherwise the invariant test
+    // above could be passing because ambiguity somehow masks the checks.
+    #[test]
+    fn ambiguous_schedules_still_catch_broken_fencing() {
+        let caught = (0..2_000u64).any(|seed| {
+            run_with_ambiguity(seed, Buggify::NoEpochAdvance, TTL_MS / 4, true).is_err()
+        });
+        assert!(caught, "ambiguous schedules lost their fencing teeth");
+    }
+
+    // The liveness price of ambiguity, made explicit rather than assumed: a
+    // node that fences on a renewal which actually landed leaves its cells
+    // un-takeable until the bucket record expires, and a CAS that landed
+    // while the caller believed it lost leaves a record with no server. Both
+    // are acceptable (they cost availability, not correctness) but the sim
+    // must keep exercising them or the invariant test above goes vacuous.
+    #[test]
+    fn ambiguity_costs_liveness_not_safety() {
+        let mut alarms_still_fire = true;
+        for seed in 0..2_000u64 {
+            let o = run_with_ambiguity(seed, Buggify::None, TTL_MS / 4, true).unwrap();
+            alarms_still_fire &= o.alarm_fires.iter().all(|&n| n >= 1);
+        }
+        assert!(
+            alarms_still_fire,
+            "ambiguous completions must not drop an alarm entirely"
         );
     }
 

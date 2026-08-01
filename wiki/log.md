@@ -9297,3 +9297,25 @@ availability after a fault or restoration of a local SQLite replica.
   the interesting case is a renewal that times out but landed: the node
   fences while its record still looks live, which costs liveness, not
   safety.
+
+- 2026-08-01 (Ambiguous completion reaches the ownership CAS and the lease)
+  The multi-node sim now models the timeout's real client-side shape on the
+  two paths where it could threaten safety rather than merely availability:
+  an ownership CAS that lands while the caller is told it lost, and a lease
+  renewal that lands while the caller is told it failed. Each has a distinct
+  hazard — the first leaves a record naming an owner that does not serve
+  (activation debt), the second makes a node self-fence while the bucket
+  still shows it live (its cells are un-takeable for up to one TTL). Both
+  cost liveness; neither may cost safety.
+
+  Every existing durability invariant — epoch monotonicity,
+  one-winner-per-epoch, epoch-prefix fencing, durable monotonicity,
+  alarm-consume monotonicity — holds across 4,000 ambiguous seeded
+  schedules, and alarms still fire at least once across 2,000 more.
+  Anti-vacuity assertions require both ambiguous shapes to actually occur,
+  and a teeth test confirms the ambiguous schedules still catch sabotaged
+  fencing, so the clean result is not ambiguity masking the checks. The
+  design survives the fault it could not previously express: celld cannot
+  distinguish a timed-out write from a lost one, and it does not have to,
+  because the CAS decides the winner and the epoch prefix isolates the
+  loser. 42 DST tests green.
