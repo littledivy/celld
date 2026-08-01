@@ -1,10 +1,60 @@
 import assert from "node:assert/strict";
 import {
+  chainBenchmark,
   mapLimitSettled,
   recordFailure,
   runBoundedRoundRobin,
   summarizeGroupObservations,
 } from "./release-lab/actor-bench.ts";
+
+Deno.test("actor rings run closed-loop without self-queueing", async () => {
+  const active = new Map<string, number>();
+  const maxActive = new Map<string, number>();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const prefix = url.searchParams.get("prefix")!;
+    const inFlight = (active.get(prefix) ?? 0) + 1;
+    active.set(prefix, inFlight);
+    maxActive.set(prefix, Math.max(maxActive.get(prefix) ?? 0, inFlight));
+    await new Promise((resolve) => setTimeout(resolve, prefix.endsWith("-0") ? 5 : 0));
+    active.set(prefix, inFlight - 1);
+    const size = Number(url.searchParams.get("size"));
+    const hops = Number(url.searchParams.get("hops"));
+    const finalIndex = hops % size;
+    return Response.json({
+      ok: true,
+      prefix,
+      size,
+      hops,
+      final_index: finalIndex,
+      actor_id: "0".repeat(64),
+      actor_name: `${prefix}-${finalIndex}`,
+    });
+  }) as typeof fetch;
+
+  try {
+    const summary = await chainBenchmark({
+      ingresses: ["http://driver.invalid"],
+      mode: "ring",
+      durationMs: 100,
+      concurrency: 4,
+      actors: 8,
+      hops: 10,
+      ringSize: 10,
+      sockets: 0,
+      requestTimeoutMs: 1_000,
+      prefix: "closed-loop",
+    });
+    assert.equal(summary.schema, 4);
+    assert.equal(summary.scheduler, "closed_loop_per_group");
+    assert.equal(summary.failures, 0);
+    assert.equal(summary.group_fairness.max_in_flight_per_group.max, 1);
+    assert.deepEqual(new Set(maxActive.values()), new Set([1]));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
 Deno.test("actor WebSocket probes bound fanout and visit every open socket", async () => {
   const sockets = Array.from({ length: 10 }, (_, index) => index);

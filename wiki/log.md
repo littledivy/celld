@@ -8566,3 +8566,19 @@
   `.state/results/ring-n1000-c256-owned-fix-20260801T091231Z`; exact-image,
   per-node, journal, and diagnostic evidence is
   `.state/results/20260801T091455Z-20260801T091231Z-ring-n1000-owned-fix-green`.
+
+- 2026-08-01 (The ring driver was measuring self-queueing, not just N rings)
+  An immediate same-prefix repeat remained semantically green but fell to 318
+  rings/s with p99 15.14 s and max 38.55 s. It reused the same 10,000 actor
+  identities, yet 667 of 1,000 rings accumulated overlapping traversals; some
+  rings had 13 requests simultaneously queued behind the same serialized
+  actors. Raw evidence is
+  `.state/results/ring-n1000-c256-owned-fix-warm-20260801T091800Z`.
+
+  Schema 4 of the private actor driver now assigns each ring a closed loop:
+  global concurrency is still bounded, but a ring cannot receive its next
+  traversal until its prior traversal completes. That isolates fleet-level N
+  ring concurrency from artificial per-ring queue buildup. A local delayed-ring
+  regression proves every group stays at one in-flight request even when group
+  latencies differ. This is a lab workload correction, not a celld transition,
+  so it does not require a DST wishlist item.

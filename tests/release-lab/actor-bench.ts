@@ -1,4 +1,4 @@
-interface Options {
+export interface Options {
   ingresses: string[];
   mode: "smoke" | "waterfall" | "ring" | "websocket";
   durationMs: number;
@@ -148,7 +148,7 @@ async function touch(
   return payload;
 }
 
-async function chainBenchmark(options: Options) {
+export async function chainBenchmark(options: Options) {
   const startedAt = new Date().toISOString();
   const benchmarkStarted = performance.now();
   const deadline = benchmarkStarted + options.durationMs;
@@ -169,11 +169,14 @@ async function chainBenchmark(options: Options) {
   let requestIndex = 0;
   let successes = 0;
 
-  await Promise.all(Array.from({ length: options.concurrency }, async () => {
-    while (performance.now() < deadline) {
-      const index = requestIndex++;
+  await runBoundedRoundRobin(
+    groups.map((_, index) => index),
+    options.concurrency,
+    () => performance.now() < deadline,
+    async (actorGroup, sequence) => {
+      requestIndex++;
+      const index = sequence;
       const ingress = options.ingresses[index % options.ingresses.length];
-      const actorGroup = index % options.actors;
       const group = groups[actorGroup];
       group.requests++;
       group.inFlight++;
@@ -205,12 +208,12 @@ async function chainBenchmark(options: Options) {
       } finally {
         group.inFlight--;
       }
-    }
-  }));
+    },
+  );
 
   const elapsedMs = performance.now() - benchmarkStarted;
   return {
-    schema: 3,
+    schema: 4,
     mode: options.mode,
     prefix: options.prefix,
     started_at: startedAt,
@@ -218,6 +221,7 @@ async function chainBenchmark(options: Options) {
     elapsed_ms: elapsedMs,
     drain_ms: Math.max(0, elapsedMs - options.durationMs),
     concurrency: options.concurrency,
+    scheduler: "closed_loop_per_group",
     actors: options.actors,
     hops: options.hops,
     ring_size: options.mode === "ring" ? options.ringSize : undefined,
