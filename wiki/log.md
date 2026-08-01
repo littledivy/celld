@@ -9066,3 +9066,28 @@ availability after a fault or restoration of a local SQLite replica.
   for follow-up: `fleet.sh wait-ready` reported stale process metrics while
   every signed probe answered fresh; the readiness oracle, not the fleet.
   Bound evidence is `.state/results/20260801T184025Z-marker-gc-clean-green`.
+
+- 2026-08-01 (Arm-gate wake probe: contract green, tail regressed 2.8x) The
+  1,000-room wake probe on the GC-clean bucket, exact commit `b53e962`,
+  observed exactly 3,000/3,000 durable firings with zero arm, baseline, room,
+  early, missing, duplicate, or ledger errors — arming all 1,000 rooms paid
+  the arm-time entry gate with zero failures and finished 8.5 minutes before
+  the earliest due alarm. The durability contract holds end to end. Wake
+  lateness regressed against the pre-change clean run: p50 10.2 s (was 9.8),
+  p95 38.0 s (was 16.0), p99 52.5 s (was 18.7), max 63.9 s (was 24.4), inside
+  the 90 s budget. Per generation: p99 55.9/51.2/40.2 s; generation 3's p50
+  of 0.44 s shows late generation-2 fires kept many cells resident.
+  Elimination so far: zero fleet-waker orphan revivals (tier-2 owns every
+  wake); per-batch wake cost is unchanged (~5.6 s constant, matching the old
+  run's journals); runtime policy is identical between runs. The visible
+  difference is drain shape — old batches carried 10-19 candidates per
+  cycle, new ones 2-10 at the same due-arrival rate, so the backlog drains
+  slower than it arrives. The 5-second maintenance loop runs entry flushes,
+  owed activations, and the wake batch serially, and the new consume
+  sync-wait also lives there; attribution needs per-cycle structured timing
+  (flush ops/duration, due-set size, batch size) rather than inference.
+  Raw driver output is `.state/results/alarm-wake-1000-armgate-20260801T185029Z`.
+  Also corrected: yesterday's `wait-ready` failure note blamed diagnose
+  scaling; half of it was operator error — the second argument is the
+  EXPECTED PEER COUNT, and `120 5` against a ten-node fleet can never pass.
+  With `120 10` and the retired records, readiness is green in seconds.
