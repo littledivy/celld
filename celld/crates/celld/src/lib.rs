@@ -5240,11 +5240,18 @@ async fn async_main() -> anyhow::Result<()> {
         let lease_ttl_ms = tick_ms.saturating_mul(3).min(i64::MAX as u64);
         let renew_ms = (lease_ttl_ms / 3).max(1);
         let mut tick = tokio::time::interval(Duration::from_millis(tick_ms));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut guards: Vec<CellRoute> = Vec::new();
         // Nodes whose cells were swept but whose expired lease record could
         // not yet be retired. Retrying retirement must not repeat the
         // fleet-wide cell scan.
         let mut swept: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Incomplete generations remain durable and retryable, but a permanent
+        // incompatibility (for example an old class absent from the current
+        // deployment) must not turn every waker tick into another restore
+        // storm. Deploy/restart creates a fresh waker and therefore retries
+        // immediately; within one process, failures back off exponentially.
+        let mut recovery_retries: HashMap<String, (String, u32, Instant)> = HashMap::new();
         loop {
             tick.tick().await;
             guards.clear();
@@ -5296,17 +5303,33 @@ async fn async_main() -> anyhow::Result<()> {
             // acquire_cell re-reads the owner's lease and refuses the
             // takeover. Being wrong costs one wasted activation attempt.
             let dead_nodes = ownership::dead_nodes(&wcx.c, &wcx.bucket, now_ms() as u64).await;
+            let dead_node_names: HashSet<&str> =
+                dead_nodes.iter().map(|node| node.node.as_str()).collect();
+            recovery_retries.retain(|node, _| dead_node_names.contains(node.as_str()));
+            let retry_now = Instant::now();
             let indexed: HashMap<String, String> = dead_nodes
                 .iter()
                 .filter(|node| {
-                    !swept.contains(&node.node) && !node.ownership_index_generation.is_empty()
+                    !swept.contains(&node.node) &&
+                        recovery_retries.get(&node.node)
+                            .is_none_or(|(generation, _, retry_at)| {
+                                generation != &node.ownership_index_generation ||
+                                    *retry_at <= retry_now
+                            }) &&
+                        !node.ownership_index_generation.is_empty()
                 })
                 .map(|node| (node.node.clone(), node.ownership_index_generation.clone()))
                 .collect();
             let legacy: std::collections::HashSet<String> = dead_nodes
                 .iter()
                 .filter(|node| {
-                    !swept.contains(&node.node) && node.ownership_index_generation.is_empty()
+                    !swept.contains(&node.node) &&
+                        recovery_retries.get(&node.node)
+                            .is_none_or(|(generation, _, retry_at)| {
+                                generation != &node.ownership_index_generation ||
+                                    *retry_at <= retry_now
+                            }) &&
+                        node.ownership_index_generation.is_empty()
                 })
                 .map(|node| node.node.clone())
                 .collect();
@@ -5343,9 +5366,10 @@ async fn async_main() -> anyhow::Result<()> {
             let indexed_elapsed_ms = indexed_sweep_started.elapsed().as_millis() as u64;
             for dead_node in dead_nodes {
                 let node = dead_node.node;
+                let generation = dead_node.ownership_index_generation;
                 if !swept.contains(&node) {
                     let (candidates, activated, markers_retired, elapsed_ms, complete) =
-                        if dead_node.ownership_index_generation.is_empty() {
+                        if generation.is_empty() {
                             let Some(cells) = legacy_owned.remove(&node) else {
                                 continue;
                             };
@@ -5410,7 +5434,33 @@ async fn async_main() -> anyhow::Result<()> {
                     // already retired their old markers, so a later waker
                     // retries only the missing cells rather than replaying
                     // the complete successful prefix.
-                    if !complete { continue; }
+                    if !complete {
+                        let failure_count = recovery_retries
+                            .get(&node)
+                            .filter(|(retry_generation, _, _)| retry_generation == &generation)
+                            .map_or(1, |(_, count, _)| count.saturating_add(1));
+                        let retry_ms = celld_coord::recovery::retry_delay_ms(
+                            tick_ms,
+                            failure_count,
+                        );
+                        recovery_retries.insert(
+                            node.clone(),
+                            (
+                                generation,
+                                failure_count,
+                                Instant::now() + Duration::from_millis(retry_ms),
+                            ),
+                        );
+                        warn!(
+                            event = "dead_node_recovery_retry_scheduled",
+                            %node,
+                            failure_count,
+                            retry_ms,
+                            "incomplete dead-node recovery scheduled with backoff"
+                        );
+                        continue;
+                    }
+                    recovery_retries.remove(&node);
                     swept.insert(node.clone());
                 }
                 match ownership::retire_dead_node(

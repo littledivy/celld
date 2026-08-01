@@ -8294,6 +8294,137 @@ async function indexedDeathSweepDeduplicatesGenerationsInFlight(): Promise<void>
   }
 }
 
+async function incompleteDeathSweepBacksOffWithoutLosingSignals(): Promise<void> {
+  const expiredNode = "expired-waker-retry";
+  const generation = "generation-retry";
+  const cell = "Agent:waker-retry-cell";
+  const marker = `node-cells/${expiredNode}/${generation}/${cell}`;
+  const bucket = managedBucket(
+    `export class Agent {
+       fetch() { return new Response("waker-retry-agent"); }
+     }
+     export default {
+       fetch() { return new Response("waker-retry-ready"); }
+     };`,
+    {
+      doClasses: ["Agent"],
+      sqliteClasses: ["Agent"],
+    },
+  );
+  bucket.writeText(
+    `nodes/${expiredNode}.json`,
+    JSON.stringify({
+      node: expiredNode,
+      expires_ms: 0,
+      ownership_index_generation: generation,
+    }),
+  );
+  bucket.writeText(
+    `cells/${cell}/own.json`,
+    JSON.stringify({ node: expiredNode, epoch: 1 }),
+  );
+  bucket.writeText(marker, "");
+
+  const runtimeDirectory = await Deno.makeTempDir({ prefix: "celld-waker-retry-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_NODE: "waker-retry-current",
+      CELLD_TTL_MS: "1000",
+      CELLD_WAKER_TICK_MS: "100",
+      CELLD_TEST_CELL_STARTUP_FAILURE: "1",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+  const indexScans = () =>
+    bucket.requests.filter((request) =>
+      request.method === "GET" &&
+      request.pathname === "/managed-test/" &&
+      new URLSearchParams(request.search).get("prefix") === "node-cells/"
+    ).length;
+  try {
+    await waitForBody(port, "waker-retry-ready");
+    const firstAttemptDeadline = Date.now() + 5_000;
+    while (indexScans() === 0 && Date.now() < firstAttemptDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(indexScans(), 1, "the fixture must start one failed recovery pass");
+
+    await new Promise((resolve) => setTimeout(resolve, 1_300));
+    const scans = indexScans();
+    assert.ok(scans >= 3, `recovery must remain retryable; observed ${scans} scans`);
+    assert.ok(
+      scans <= 5,
+      `exponential backoff must prevent one scan per 100 ms tick; observed ${scans}`,
+    );
+    assert.ok(
+      bucket.readText(marker) !== undefined,
+      "a failed recovery must retain its indexed marker",
+    );
+    assert.ok(
+      bucket.readText(`nodes/${expiredNode}.json`) !== undefined,
+      "a failed recovery must retain its dead-node record",
+    );
+
+    // A configured node ID may be reused by another process generation. Its
+    // new failure signal must not inherit the prior generation's backoff.
+    const fifthAttemptDeadline = Date.now() + 2_000;
+    while (indexScans() < 5 && Date.now() < fifthAttemptDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(
+      indexScans(),
+      5,
+      "the fixture must reach the fifth backoff before replacing its generation",
+    );
+    const beforeGenerationChange = indexScans();
+    const replacementGeneration = "generation-retry-replacement";
+    const replacementMarker = `node-cells/${expiredNode}/${replacementGeneration}/${cell}`;
+    bucket.writeText(
+      `nodes/${expiredNode}.json`,
+      JSON.stringify({
+        node: expiredNode,
+        expires_ms: 0,
+        ownership_index_generation: replacementGeneration,
+      }),
+    );
+    bucket.writeText(replacementMarker, "");
+    const replacementDeadline = Date.now() + 500;
+    while (
+      indexScans() === beforeGenerationChange &&
+      Date.now() < replacementDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(
+      indexScans() > beforeGenerationChange,
+      "a replacement process generation must bypass the old generation's backoff",
+    );
+    assert.ok(
+      bucket.readText(replacementMarker) !== undefined,
+      "the replacement generation's failed marker must remain retryable",
+    );
+  } finally {
+    await stop([child], [bucket.server], [runtimeDirectory]);
+  }
+}
+
 if (selectedSuite === "replication") {
   await litestreamDiesAfterSigkill();
   await invalidLitestreamBinaryFailsBeforeServing();
@@ -8331,6 +8462,7 @@ if (selectedSuite === "replication") {
 } else if (selectedSuite === "waker-gc") {
   await completedDeathSweepRetiresOnlyExpiredNodeLeases();
   await indexedDeathSweepDeduplicatesGenerationsInFlight();
+  await incompleteDeathSweepBacksOffWithoutLosingSignals();
 } else if (selectedSuite === "byo") {
   await byoEnrollmentColdStartsWithoutControlPlane();
 } else if (selectedSuite === "all") {
@@ -8389,6 +8521,7 @@ if (selectedSuite === "all") {
   await lazyIdleNodeStopsAuthoritativeLeaseWrites();
   await completedDeathSweepRetiresOnlyExpiredNodeLeases();
   await indexedDeathSweepDeduplicatesGenerationsInFlight();
+  await incompleteDeathSweepBacksOffWithoutLosingSignals();
   await wakeEntriesMirrorCommittedAlarms();
 }
 if (selectedSuite === "all" || selectedSuite === "origins") {

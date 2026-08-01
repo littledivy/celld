@@ -8819,3 +8819,26 @@
   not yet implement class rename/delete migration semantics. The existing
   deployment-aware recovery item in `wiki/designs/dst.md` now records this exact
   schedule and adds bounded retry/quarantine and migration teeth.
+
+- 2026-08-01 (Incomplete recovery is retryable without becoming a restore
+  storm) The historical-class failures above exposed a generic executor flaw:
+  an incomplete dead-node sweep remained correctly durable, but the elected
+  waker retried it on every ordinary tick. A permanently incompatible replica
+  could therefore turn a 100 ms maintenance clock into ten fleet-wide index
+  scans and restore attempts per second, while a slow pass also caused Tokio's
+  default missed-tick catch-up behavior to burst immediately afterward.
+
+  The waker now delays missed ticks and keeps per-node, per-process-generation
+  retry state. Incomplete passes wait one tick, double through a 64-tick cap,
+  retain their marker and expired-node record, and retry immediately when the
+  same configured node ID presents a new ownership-index generation. A pure
+  `celld_coord` retry decision has two DST ratchets covering the exact schedule,
+  saturation, overflow, and the invariant that permanent failure cannot consume
+  every maintenance tick. The black-box process ratchet forces startup failure,
+  bounds real `node-cells/` LIST scans to three through five over 1.3 seconds,
+  proves both durable signals remain, then replaces the generation and requires
+  a new attempt within 500 ms. It passed five consecutive focused runs. The
+  exact final diff is green under strict Clippy, repository checks, 259 engine
+  tests, all 33 DST tests, real Wrangler/assets, the complete runtime-mode
+  matrix, and native deploy. This bounds generic retry amplification; it does
+  not substitute for the still-required deployment migration/quarantine policy.

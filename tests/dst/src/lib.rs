@@ -53,6 +53,8 @@
 mod activation_transaction;
 mod lazy_shadow;
 mod pressure_floor;
+#[cfg(test)]
+mod recovery_retry;
 
 use celld_coord::cell::{acquire, Acquire, Owner};
 use celld_coord::lease::{decide, LeaseAction, LeaseTick};
