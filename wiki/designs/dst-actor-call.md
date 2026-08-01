@@ -94,9 +94,30 @@ channels. The decision itself is pure and replayable.
 
 ## Phasing
 
-0. This doc.
-1. B: the model + invariants + teeth in `tests/dst` (spec, no production change).
-2. A1: `celld_coord::schedule` pure module matching B.
-3. A2: rewire `js.rs`/`lib.rs` to drive it; verify corpus + deep gate.
-4. A3: point the DST sim at the coord decision; retire the abstract copy.
-5. Re-enable the disabled reentrant process test; record in `wiki/log.md`.
+0. This doc. ✓
+1. B: the model + invariants + teeth in `tests/dst`. ✓ (`actor_call`)
+2. A1: `celld_coord::schedule::route_worker_fetch` pure decision. ✓
+3. A2: engine collision site (`js.rs`) asserts against the coord decision. ✓
+4. A3: the DST drives the shipping decision directly; teeth are deviations
+   from it. ✓
+5. Re-enable the disabled reentrant process test — deferred (see scope note).
+
+## Scope note (what A can and cannot reify)
+
+Unlike `lease`/`cell`/`evict`, cell-isolate scheduling is mostly runtime
+plumbing — mpsc channels, an idle-reservation semaphore, and the nested
+reentrant pump — not a pure `(state, event) -> effects` decision. The one
+load-bearing decision that *is* pure is the routing invariant
+(`route_worker_fetch`): a Worker fetch meeting a busy isolate reschedules to the
+pool, never runs nested. That is now reified in coord, asserted from the engine,
+and driven directly by the DST — the same shape as the other coord decisions.
+
+The pool's FIFO fairness (the BOUNDED-STARVATION property) is FIFO *by
+construction* — production's shared mpsc queue — so there is no pure decision to
+reify; the DST models the property the plumbing must satisfy, and asserts it.
+
+Phase 5 stays deferred on purpose: `actorFetchCyclesRemainReentrant` was
+disabled for **load flakiness** (a genuine timeout under ~2816 cold activations
+over 4 slots), not a scheduling logic gap. Re-enabling it needs the load budget
+addressed, which is orthogonal to this invariant. The DST now covers the
+scheduling *decision* deterministically regardless.

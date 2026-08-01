@@ -4,9 +4,10 @@
 //! resident-isolate fast path, but must never run nested: if it reaches an
 //! isolate already pumping an actor event, it is rescheduled to the stateless
 //! Worker pool carrying the same request identity (`js.rs:1016` — the fix the
-//! 256-ring warm lab forced). This sim is the executable spec for that decision;
-//! `celld_coord::schedule` (phase A) will be pointed at the same `route` core so
-//! DST ratchets the shipping code. See
+//! 256-ring warm lab forced). The correct routing comes straight from the
+//! shipping decision `celld_coord::schedule::route_worker_fetch`, which the
+//! engine's collision site also asserts against, so a regression there surfaces
+//! here and in the corpus. See
 //! [`designs/dst-actor-call.md`](../../../wiki/designs/dst-actor-call.md).
 //!
 //! Invariants: WORKER-NEVER-NESTED, RESCHEDULE-IDENTITY, PROGRESS (every request
@@ -47,8 +48,9 @@ enum Bug {
     UnfairPool,
 }
 
-/// The sans-IO routing decision for one top-level Worker fetch reaching a cell
-/// isolate — the core phase A lifts into `celld_coord::schedule`.
+/// The routing outcome the sim applies. The correct outcomes come straight from
+/// the shipping decision `celld_coord::schedule::route_worker_fetch`; the teeth
+/// are deviations *from* it, so a regression in the coord function surfaces here.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Route {
     RunOnIsolate,
@@ -58,13 +60,13 @@ enum Route {
 }
 
 fn route(isolate_active: bool, bug: Bug) -> Route {
-    if !isolate_active {
-        return Route::RunOnIsolate;
-    }
     match bug {
-        Bug::RejectOnCollision => Route::Reject,
-        Bug::RunNested => Route::RunNested,
-        _ => Route::RescheduleToPool,
+        Bug::RejectOnCollision if isolate_active => Route::Reject,
+        Bug::RunNested if isolate_active => Route::RunNested,
+        _ => match celld_coord::schedule::route_worker_fetch(isolate_active) {
+            celld_coord::schedule::Route::OnIsolate => Route::RunOnIsolate,
+            celld_coord::schedule::Route::RescheduleToPool => Route::RescheduleToPool,
+        },
     }
 }
 
@@ -82,7 +84,12 @@ struct Pool {
 
 impl Pool {
     fn new(slots: usize, bug: Bug) -> Self {
-        Pool { slots, running: Vec::new(), waiting: VecDeque::new(), bug }
+        Pool {
+            slots,
+            running: Vec::new(),
+            waiting: VecDeque::new(),
+            bug,
+        }
     }
 
     fn admit(&mut self, req: Req) {
@@ -180,8 +187,7 @@ fn run(seed: u64, bug: Bug) -> Result<(bool, bool), String> {
                 active[cell] = !active[cell];
             }
             1 => {
-                let unarrived: Vec<usize> =
-                    (0..count).filter(|&i| !arrived[i]).collect();
+                let unarrived: Vec<usize> = (0..count).filter(|&i| !arrived[i]).collect();
                 if let Some(i) = pick(&mut rng, &unarrived) {
                     arrived[i] = true;
                     let cell = fetches[i].cell;
@@ -249,7 +255,10 @@ fn run(seed: u64, bug: Bug) -> Result<(bool, bool), String> {
                 ));
             }
             Stage::Rejected => {
-                return Err(format!("seed {seed}: fetch {} was rejected (PROGRESS)", f.id));
+                return Err(format!(
+                    "seed {seed}: fetch {} was rejected (PROGRESS)",
+                    f.id
+                ));
             }
             Stage::Pending => {
                 return Err(format!("seed {seed}: fetch {} never completed", f.id));

@@ -1028,6 +1028,13 @@ fn handle_reentrant_job(
             fallback_workers,
             reply,
         } => {
+            // The reentrant pump implies this isolate is running an actor event,
+            // so the sans-IO routing is fixed: a Worker event never runs nested
+            // — reschedule to the pool carrying the request identity.
+            debug_assert_eq!(
+                celld_coord::schedule::route_worker_fetch(true),
+                celld_coord::schedule::Route::RescheduleToPool,
+            );
             let _ = fallback_workers.send(crate::WorkerJob::Fetch {
                 queued_at: Instant::now(),
                 url,

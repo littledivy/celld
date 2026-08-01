@@ -22,6 +22,7 @@ pub mod evict;
 pub mod lease;
 pub mod lifecycle;
 pub mod pressure;
+pub mod schedule;
 pub mod wake;
 
 /// S3 entity tag. Opaque to the core; equality is the only operation it needs.
