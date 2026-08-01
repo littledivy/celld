@@ -14,6 +14,7 @@ interface Options {
 interface ProbeContext {
   options: Options;
   requests: number;
+  completed: number;
   latencies: number[];
 }
 
@@ -26,7 +27,7 @@ interface Check {
 
 if (import.meta.main) {
   const options = parseOptions(Deno.args);
-  const context: ProbeContext = { options, requests: 0, latencies: [] };
+  const context: ProbeContext = { options, requests: 0, completed: 0, latencies: [] };
   let upstream: Deno.HttpServer | undefined;
   if (options.example === "async") {
     if (options.upstreamHost === undefined) {
@@ -57,6 +58,7 @@ if (import.meta.main) {
     requested_load_requests: options.requests,
     actors: options.actors,
     requests: context.requests,
+    completed_requests: context.completed,
     failures,
     latency_ms: distribution(context.latencies),
     checks,
@@ -70,11 +72,18 @@ if (import.meta.main) {
 async function runProbe(context: ProbeContext): Promise<Check[]> {
   const checks: Check[] = [];
   const check = async (name: string, operation: () => Promise<unknown>) => {
+    console.log(JSON.stringify({ type: "phase", phase: name, state: "start" }));
     try {
       checks.push({ name, passed: true, detail: await operation() });
     } catch (error) {
       checks.push({ name, passed: false, error: failureKey(error) });
     }
+    console.log(JSON.stringify({
+      type: "phase",
+      phase: name,
+      state: "end",
+      passed: checks.at(-1)!.passed,
+    }));
   };
 
   switch (context.options.example) {
@@ -353,14 +362,25 @@ async function fetchJson(context: ProbeContext, url: URL, init?: RequestInit) {
 async function fetchText(context: ProbeContext, url: URL, init?: RequestInit) {
   const started = performance.now();
   context.requests++;
-  const response = await fetch(url, {
-    ...init,
-    signal: AbortSignal.timeout(context.options.timeoutMs),
-  });
-  const body = await response.text();
-  context.latencies.push(performance.now() - started);
-  if (!response.ok) throw new Error(`${response.status} ${url}: ${body.slice(0, 300)}`);
-  return body;
+  try {
+    const response = await fetch(url, {
+      ...init,
+      signal: AbortSignal.timeout(context.options.timeoutMs),
+    });
+    const body = await response.text();
+    context.latencies.push(performance.now() - started);
+    if (!response.ok) throw new Error(`${response.status} ${url}: ${body.slice(0, 300)}`);
+    return body;
+  } finally {
+    context.completed++;
+    if (context.completed % 100 === 0) {
+      console.log(JSON.stringify({
+        type: "progress",
+        completed_requests: context.completed,
+        attempted_requests: context.requests,
+      }));
+    }
+  }
 }
 
 export function assertGapFree(values: number[], first: number, count: number, label: string) {
@@ -384,7 +404,7 @@ export async function mapLimit<T, R>(
   let firstError: unknown;
   const results = new Array<R>(values.length);
   await Promise.all(Array.from({ length: Math.min(limit, values.length) }, async () => {
-    while (next < values.length) {
+    while (next < values.length && firstError === undefined) {
       const index = next++;
       try {
         results[index] = await operation(values[index]);

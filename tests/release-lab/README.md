@@ -1036,6 +1036,11 @@ EXAMPLE_PROBE_REUSE_DEPLOYMENT=1 \
 This is deliberately opt-in and recorded in `driver.json`; never use it to claim that a newly
 changed example was deployed.
 
+Population phases print progress every 100 completed requests. Once any request fails, the driver
+stops scheduling new work, drains only the at-most-concurrency requests already in flight, and
+returns the first red result. A large corpus must not multiply one systemic timeout by every
+remaining cell.
+
 ## Evidence and cleanup
 
 Collected snapshots live under `.state/results/` and intentionally exclude credential files. Before

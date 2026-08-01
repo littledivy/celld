@@ -40,3 +40,18 @@ Deno.test("public example population is attempted with bounded fanout", async ()
   assert.equal(attempted.length, 100);
   assert.deepEqual(values, Array.from({ length: 100 }, (_, index) => index * 2));
 });
+
+Deno.test("public example population stops scheduling after the first red request", async () => {
+  const attempted: number[] = [];
+  await assert.rejects(
+    () =>
+      mapLimit(Array.from({ length: 100 }, (_, index) => index), 7, async (index) => {
+        attempted.push(index);
+        if (index === 3) throw new Error("systemic red");
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        return index;
+      }),
+    /systemic red/,
+  );
+  assert.deepEqual(attempted.sort((left, right) => left - right), [0, 1, 2, 3, 4, 5, 6]);
+});
