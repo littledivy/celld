@@ -8348,3 +8348,26 @@
   upgrade plumbing again. This is an example-wiring defect, not missing
   distributed-system behavior, so it does not create a `tests/dst` model
   wishlist item.
+
+- 2026-07-31 (The exact public router became the simplest independently
+  verifiable many-cell workload) Deployed `celld/examples/router` without a
+  lab-only copy and drove 100 named counters through all ten ingresses. The
+  baseline touch plus 1,000 concurrent updates completed in 1.31 seconds with
+  zero failures; every counter produced its own exact gap-free integer
+  sequence. Latency was p50 11 ms, p95 679 ms, p99 781 ms, max 1.06 s. This is
+  semantic evidence, not a clean latency baseline: the reused actor bucket had
+  183 node-session records, 173 expired. Raw driver evidence is
+  `.state/results/example-router-retry-20260801T063536Z`; bound fleet evidence
+  is `.state/results/20260801T063629Z-20260801T063605Z-public-router-100-green`.
+
+  The failed first attempt also exposed a harness control bug: `wait-ready 180`
+  could stay inside one unbounded remote `celld diagnose` call after its outer
+  deadline. Every diagnosis is now killed after 30 seconds or the shorter
+  remaining deadline, and harness-only retries can explicitly reuse a
+  caller-verified current deployment instead of restarting ten nodes again.
+  A healthy diagnosis of this unusually dirty bucket currently takes about 21
+  seconds. The router population ramp is now bounded by the declared
+  concurrency, so the same exact example can create 100,000 verified cells
+  under the fleet's 10,000-resident cap without launching 100,000 requests at
+  once. These were harness defects, not runtime transitions, so no DST wishlist
+  item was added.

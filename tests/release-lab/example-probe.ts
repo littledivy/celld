@@ -194,8 +194,10 @@ async function probeAsyncCounter(context: ProbeContext) {
 }
 
 async function probeBody(context: ProbeContext) {
-  const baselines = await Promise.all(
-    Array.from({ length: context.options.actors }, async (_, actor) => {
+  const baselines = await mapLimit(
+    Array.from({ length: context.options.actors }, (_, actor) => actor),
+    context.options.concurrency,
+    async (actor) => {
       const url = new URL(`/${context.options.prefix}-${actor}`, ingressFor(context, actor));
       const payload = await fetchJson(context, url, {
         method: "POST",
@@ -203,7 +205,7 @@ async function probeBody(context: ProbeContext) {
       }) as { echoed: { marker: string }; sum: number };
       if (payload.echoed.marker !== `baseline-${actor}`) throw new Error(`baseline echo ${actor}`);
       return payload.sum;
-    }),
+    },
   );
   const values = Array.from({ length: context.options.actors }, () => [] as number[]);
   await runLoad(context, async (index, ingress) => {
@@ -226,8 +228,10 @@ async function probeBody(context: ProbeContext) {
 }
 
 async function probeRouter(context: ProbeContext) {
-  const baselines = await Promise.all(
-    Array.from({ length: context.options.actors }, async (_, actor) => {
+  const baselines = await mapLimit(
+    Array.from({ length: context.options.actors }, (_, actor) => actor),
+    context.options.concurrency,
+    async (actor) => {
       const name = `${context.options.prefix}-${actor}`;
       const payload = await fetchJson(context, new URL(`/${name}`, ingressFor(context, actor))) as {
         name: string;
@@ -235,7 +239,7 @@ async function probeRouter(context: ProbeContext) {
       };
       if (payload.name !== name) throw new Error(`route mismatch for ${name}`);
       return payload.n;
-    }),
+    },
   );
   const values = Array.from({ length: context.options.actors }, () => [] as number[]);
   await runLoad(context, async (index, ingress) => {
@@ -371,7 +375,11 @@ export function assertGapFree(values: number[], first: number, count: number, la
   }
 }
 
-async function mapLimit<T, R>(values: T[], limit: number, operation: (value: T) => Promise<R>) {
+export async function mapLimit<T, R>(
+  values: T[],
+  limit: number,
+  operation: (value: T) => Promise<R>,
+) {
   let next = 0;
   let firstError: unknown;
   const results = new Array<R>(values.length);

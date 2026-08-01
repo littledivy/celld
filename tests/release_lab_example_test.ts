@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { assertGapFree } from "./release-lab/example-probe.ts";
+import { assertGapFree, mapLimit } from "./release-lab/example-probe.ts";
 
 Deno.test("public example probe accepts a gap-free concurrent sequence", () => {
   assert.doesNotThrow(() => assertGapFree([14, 12, 13, 11], 11, 4, "counter"));
@@ -18,4 +18,25 @@ Deno.test("public WebSocket example actually accepts the upgrade", async () => {
   assert.match(source, /new WebSocketPair\(\)/);
   assert.match(source, /this\.state\.acceptWebSocket\(server\)/);
   assert.match(source, /status:\s*101/);
+});
+
+Deno.test("public example population is attempted with bounded fanout", async () => {
+  let active = 0;
+  let maxActive = 0;
+  const attempted: number[] = [];
+  const values = await mapLimit(
+    Array.from({ length: 100 }, (_, index) => index),
+    7,
+    async (index) => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      attempted.push(index);
+      await Promise.resolve();
+      active--;
+      return index * 2;
+    },
+  );
+  assert.equal(maxActive, 7);
+  assert.equal(attempted.length, 100);
+  assert.deepEqual(values, Array.from({ length: 100 }, (_, index) => index * 2));
 });
