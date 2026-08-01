@@ -8788,3 +8788,21 @@
   batch compact without another restart, then use a fresh bucket for the next
   2,000-ring/20,000-cell hill so historical recovery pressure is measured as a
   separate coexistence axis rather than silently contaminating the baseline.
+
+- 2026-08-01 (Clean ring baseline isolated from the recovery soak) Wrangler
+  OAuth created `celld-ring-lab-20260801`; bucket info reports zero objects.
+  The active ten-node fleet remains on `celld-actor-lab-20260801` while its
+  113,616-cell deduplicated recovery batch compacts historical hints. The lab's
+  fleet and mint commands already accepted `LAB_CONFIG`, but every remote
+  workload wrapper silently sourced the canonical config. All wrappers now
+  honor the same override, so an alternate config and credential pair can be
+  selected end to end without renaming files or risking a cross-bucket run.
+  Repository checks and every shell parser pass.
+
+  A deliberately isolated credential probe showed that the actor-bucket parent
+  cannot expand authority: Cloudflare's temporary-credential endpoint returned
+  403 for the new bucket, and a locally derived child received `AccessDenied`
+  on `ListObjectsV2`. The clean run therefore requires a new Object Read &
+  Write parent scoped only to `celld-ring-lab-20260801`. No node was
+  reconfigured or restarted. The workload lease was renewed through 18:51Z and
+  the dedicated reaper through 19:52Z.

@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$ROOT/../.." && pwd)
 STATE="$ROOT/.state"
-CONFIG="$STATE/config.env"
+CONFIG=${LAB_CONFIG:-"$STATE/config.env"}
 CREDENTIALS=${LAB_R2_CREDENTIAL_ENV:-"$STATE/r2-credentials.env"}
 DENO_IMAGE=${DENO_IMAGE:-denoland/deno:2.9.4}
 

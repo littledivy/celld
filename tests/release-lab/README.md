@@ -95,12 +95,13 @@ mint the VM credential:
 ./mint-r2-credentials.sh
 ```
 
-`fleet.sh configure` and the remote workload wrappers both default to `.state/r2-credentials.env`.
-When switching `LAB_BUCKET`, mint that selected file again before configuring the fleet. An
-alternate credential file is not discovered by its filename; select it explicitly with
-`LAB_R2_CREDENTIAL_ENV=/absolute/path/to/file` for every configure and driver command, or keep the
-canonical default. Always run `./fleet.sh storage-check` after the switch and before restarting
-celld.
+`fleet.sh`, credential minting, and the workload wrappers default to `.state/config.env`; select an
+isolated experiment configuration with `LAB_CONFIG=/absolute/path/to/config.env`. The fleet
+configuration command and remote workload wrappers similarly default to `.state/r2-credentials.env`.
+When switching `LAB_BUCKET`, mint that selected file again before configuring the fleet. Alternate
+files are not discovered by filename: select the config with `LAB_CONFIG` and the credentials with
+`LAB_R2_CREDENTIAL_ENV` for every configure and driver command, or keep the canonical defaults.
+Always run `./fleet.sh storage-check` after the switch and before restarting celld.
 
 ## Ten-node cost-model fleet
 
