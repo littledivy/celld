@@ -710,103 +710,109 @@ async fn ensure_node_cell_marker(
     }
 }
 
-/// Conditionally create the epoch-one ownership record after an authoritative
-/// lookup observed that it was absent.
+/// Acquire a cell — create if absent, take over a dead owner, defer to a live
+/// one — by driving the sans-IO acquisition machine (`celld_coord::lifecycle`)
+/// and performing the effects it asks for. One executor for what used to split
+/// across create and takeover, so production runs the exact acquisition logic
+/// the deterministic simulator tests. Returns the owned epoch, or `None` when a
+/// live owner holds the cell or a racing node won the CAS.
 ///
-/// Returns epoch one if created or `None` if another node won the race.
-pub async fn create_cell(
+/// `fresh` = the routing lookup already observed the record absent; the machine
+/// then skips re-reading a known-missing key on the latency-critical first
+/// activation (a lost create race still 412s and retries).
+pub async fn acquire_via_core(
     c: &Client,
     bucket: &str,
     cell: &str,
     node: &str,
     ownership_index_generation: &str,
+    fresh: bool,
 ) -> anyhow::Result<Option<u64>> {
-    // The marker is intentionally written before the ownership CAS. A crash
-    // after winning the CAS can therefore never create an indexed node lease
-    // whose owned cell is absent from recovery. Losing the CAS only leaves a
-    // harmless hint that recovery revalidates through own.json.
-    ensure_node_cell_marker(
-        c,
-        bucket,
-        node,
-        ownership_index_generation,
-        cell,
-    ).await?;
-    let own = Own {
-        node: node.into(),
-        epoch: 1,
-    };
-    match c
-        .put_object()
-        .bucket(bucket)
-        .key(format!("cells/{cell}/own.json"))
-        .if_none_match("*")
-        .body(ByteStream::from(serde_json::to_vec(&own)?))
-        .send()
-        .await
-    {
-        Ok(_) => {
-            crate::advisory_activity().record_acquisition(1, false);
-            Ok(Some(1))
+    use celld_coord::cell::Owner;
+    use celld_coord::lifecycle::Cell;
+    use celld_coord::lifecycle::Effect;
+    use celld_coord::lifecycle::Event;
+    use celld_coord::lifecycle::Phase;
+    let key = format!("cells/{cell}/own.json");
+    let mut state = Cell::new(node);
+    let mut event = Event::Activate;
+    let mut took_over = false;
+    loop {
+        let mut next: Option<Event> = None;
+        for effect in state.on_event(0, now_ms(), event) {
+            match effect {
+                Effect::Get if fresh => next = Some(Event::GetMissing),
+                Effect::Get => {
+                    next = Some(match read::<Own>(c, bucket, &key).await? {
+                        Some((cur, etag)) => Event::GetOwner {
+                            owner: Owner { node: cur.node, epoch: cur.epoch },
+                            etag,
+                        },
+                        None => Event::GetMissing,
+                    });
+                }
+                Effect::GetOwnerLease { node: owner } => {
+                    let live = read::<NodeRec>(c, bucket, &format!("nodes/{owner}.json"))
+                        .await?
+                        .is_some_and(|(rec, _)| rec.expires_ms > now_ms());
+                    next = Some(Event::OwnerLive { live });
+                }
+                Effect::IndexCellMarker { .. } => {
+                    ensure_node_cell_marker(c, bucket, node, ownership_index_generation, cell)
+                        .await?;
+                }
+                Effect::CasCreate { epoch } => {
+                    next = Some(put_own(c, bucket, &key, node, epoch, None).await?);
+                }
+                Effect::CasWrite { etag, epoch, takeover } => {
+                    took_over = takeover;
+                    next = Some(put_own(c, bucket, &key, node, epoch, Some(&etag)).await?);
+                }
+                // `Owned` reached: serving + restore are the caller's next steps.
+                Effect::StartServing { .. } | Effect::RestoreTruth { .. } => {}
+                _ => {}
+            }
         }
-        Err(SdkError::ServiceError(error)) if error.raw().status().as_u16() == 412 => Ok(None),
-        Err(error) => Err(error.into()),
+        match &state.phase {
+            Phase::Owned { epoch, .. } => {
+                crate::advisory_activity().record_acquisition(*epoch, took_over);
+                return Ok(Some(*epoch));
+            }
+            Phase::Idle => return Ok(None), // gave up: live owner, or lost race
+            _ => event = next.expect("a non-terminal acquisition step yields an event"),
+        }
     }
 }
 
-/// Acquire a cell whose ownership record is known to exist.
-///
-/// Brand-new cells use `create_cell` after the routing lookup observed a
-/// missing record. Keeping that result avoids a second GET of the same missing
-/// key on the latency-critical first activation. Existing records always
-/// advance their fencing epoch before activation, including process restarts
-/// that reuse a node ID.
-pub async fn acquire_cell(
+/// Perform an ownership CAS — `if-none-match:*` to create, `if-match:etag` to
+/// take over — mapping the result to the event the machine expects. The marker
+/// is written before the CAS by the `IndexCellMarker` effect, so a crash after
+/// winning can never index a node lease whose owned cell is absent from
+/// recovery. Transient errors propagate; only a 412 is `CasRejected`.
+async fn put_own(
     c: &Client,
     bucket: &str,
-    cell: &str,
+    key: &str,
     node: &str,
-    ownership_index_generation: &str,
-) -> anyhow::Result<Option<u64>> {
-    use celld_coord::cell::{acquire, Acquire, Owner};
-    let key = format!("cells/{cell}/own.json");
-    let Some((cur, etag)) = read::<Own>(c, bucket, &key).await? else {
-        return Ok(None);
+    epoch: u64,
+    etag: Option<&str>,
+) -> anyhow::Result<celld_coord::lifecycle::Event> {
+    use celld_coord::lifecycle::Event;
+    let own = Own { node: node.into(), epoch };
+    let body = ByteStream::from(serde_json::to_vec(&own)?);
+    let req = c.put_object().bucket(bucket).key(key).body(body);
+    let req = match etag {
+        Some(etag) => req.if_match(etag),
+        None => req.if_none_match("*"),
     };
-    let owner = Owner { node: cur.node.clone(), epoch: cur.epoch };
-    // The decision is sans-IO; this fn is its executor, performing the owner
-    // liveness GET the `NeedLiveness` step asks for and then the CAS write.
-    let decision = match acquire(Some(&owner), node, None) {
-        Acquire::NeedLiveness => {
-            let live = match read::<NodeRec>(c, bucket, &format!("nodes/{}.json", cur.node)).await? {
-                Some((rec, _)) => rec.expires_ms > now_ms(),
-                None => false,
-            };
-            acquire(Some(&owner), node, Some(live))
+    match req.send().await {
+        Ok(resp) => Ok(Event::CasOk {
+            epoch,
+            etag: resp.e_tag().unwrap_or_default().to_string(),
+        }),
+        Err(SdkError::ServiceError(e)) if e.raw().status().as_u16() == 412 => {
+            Ok(Event::CasRejected)
         }
-        other => other,
-    };
-    let Acquire::Take { epoch, takeover } = decision else {
-        return Ok(None); // GiveUp or Defer
-    };
-    // Index this cell under the node's ownership generation before the CAS
-    // (origin/main: cells are indexed by node generation).
-    ensure_node_cell_marker(c, bucket, node, ownership_index_generation, cell).await?;
-    let next = Own { node: node.into(), epoch };
-    match c
-        .put_object()
-        .bucket(bucket)
-        .key(&key)
-        .if_match(&etag)
-        .body(ByteStream::from(serde_json::to_vec(&next)?))
-        .send()
-        .await
-    {
-        Ok(_) => {
-            crate::advisory_activity().record_acquisition(epoch, takeover);
-            Ok(Some(epoch))
-        }
-        Err(SdkError::ServiceError(e)) if e.raw().status().as_u16() == 412 => Ok(None),
         Err(e) => Err(e.into()),
     }
 }

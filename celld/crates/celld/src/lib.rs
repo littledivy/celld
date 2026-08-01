@@ -1901,23 +1901,16 @@ async fn ensure_cell_with_admission(
     timing.lease_permit_us = lease_started.elapsed().as_micros() as u64;
     let fresh = matches!(owner_lookup.lookup, OwnerLookup::Missing);
     let acquire_started = Instant::now();
-    let acquired_result = if fresh {
-        ownership::create_cell(
-            &cx.c,
-            &cx.bucket,
-            scope,
-            &cx.node,
-            &cx.ownership_index_generation,
-        ).await
-    } else {
-        ownership::acquire_cell(
-            &cx.c,
-            &cx.bucket,
-            scope,
-            &cx.node,
-            &cx.ownership_index_generation,
-        ).await
-    };
+    // One executor drives the sans-IO acquisition machine for both create and
+    // takeover — production runs the same logic the simulator tests.
+    let acquired_result = ownership::acquire_via_core(
+        &cx.c,
+        &cx.bucket,
+        scope,
+        &cx.node,
+        &cx.ownership_index_generation,
+        fresh,
+    ).await;
     let acquired = match acquired_result {
         Ok(acquired) => acquired,
         Err(error) => {
