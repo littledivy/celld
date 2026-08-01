@@ -8130,3 +8130,70 @@
   next lab point, not yet a product default; the next socket step must show
   whether extra hibernation concurrency eventually moves the bottleneck into
   R2/replica tails.
+
+- 2026-07-31 (Forty thousand sockets stayed available, while the open tail
+  remained the next hill) With the same 10,000 actors, ten 4-vCPU/8-GiB nodes,
+  128 Workers, 96 activation slots, and 16 hibernation slots, the next step
+  opened 40,000/40,000 hibernatable WebSockets and completed 363,226 echoes
+  with zero connection or echo failures. Ready latency was p50 12.2 ms, p95
+  274 ms, p99 5.63 s, max 14.20 s. Resident echo RTT was p50 4.13 ms, p95
+  11.66 ms, p99 31.6 ms, max 9.54 s. The capacity result is green; the open
+  tail is not. Driver output is
+  `.state/results/websocket-40000-h16-20260801T024707Z`; bound evidence is
+  `.state/results/20260801T024955Z-websocket-40000-h16-green`.
+
+- 2026-07-31 (A same-bucket deployment switch found a dead-resident lifecycle
+  bug before the alarm hill) Deployed the chat fixture over the actor fixture
+  in `celld-actor-lab-20260801`, restarted all ten nodes, and generated a fresh
+  1,000-room/2,000-client corpus through native `celld deploy`. All sockets
+  opened and the traffic shards completed, but the verifier's first history
+  request returned HTTP 500 `worker gone`. Old `BenchActor` ownership records
+  were being recovered under a deployment that exports only `ChatRoom`.
+  Actor-name restoration correctly failed, but `finish_activation` had already
+  inserted each isolate's channel into the resident registry. Those dead
+  senders consumed capacity and were also eligible to host unrelated top-level
+  Worker requests.
+
+  Commit `b57f928` gates registry insertion and ownership/resident accounting on
+  successful storage open, V8 load, actor-name restoration, alarm mirror setup,
+  and an explicit isolate-ready acknowledgement. Failed startup closes its
+  thread-local storage and remains an activation debt, never a route. The
+  canonical route event now reports `isolate_startup_us`. A private process
+  test blocks startup and proves route publication waits; a second injects a
+  startup failure and proves twenty subsequent Worker requests stay healthy.
+  This is V8/process lifecycle mechanism, outside the current sans-I/O DST
+  state, while the related pressure-floor decisions remain covered by the
+  widened `tests/dst` schedules. Engine tests, strict Clippy, all 28 DST tests,
+  the full 259-case private corpus, the runtime-mode matrix, static assets, and
+  native deploy are green.
+
+  The exact `b57f928` OCI image then replayed the dirty-bucket condition. The
+  original 67-message room restored with its checksum, 200 history requests
+  rotated across all ten ingresses returned 200/200, journals recorded zero
+  `worker_gone`, and host diagnostics counted one real resident rather than
+  thousands of failed old actors. The remaining inefficiency is explicit:
+  recovery still attempts classes absent from the active deployment. Use a
+  fresh bucket to isolate workload performance; keep same-bucket switches as a
+  deliberate migration/lifecycle test until recovery can park unsupported
+  classes without repeated R2 work.
+
+- 2026-07-31 (The first alarm staircase separated cold restore admission from
+  alarm correctness) A 64-way baseline over the 1,000 durable chat rooms had
+  18 requests hit the fixed 20-second timeout before any alarm was armed. All
+  18 rooms were subsequently readable in 0.23-0.77 s with their original
+  state, so the red result is an R2/activation-tail result, not corruption.
+  Preserved driver evidence is
+  `.state/results/alarm-resident-1000-20260801T032347Z`.
+
+  Repeating against the now-resident corpus armed every room before its due
+  window, then sent no room traffic until final verification. Three recurring
+  generations produced exactly 3,000/3,000 durable firings and matching chat
+  messages: zero early, missing, duplicate, room, pending-schedule, or ledger
+  errors. Lateness was p50 260 ms, p95 472 ms, p99 494 ms, max 500 ms, matching
+  the resident scheduler's 500-ms poll. Driver output is
+  `.state/results/alarm-resident-1000-warm-20260801T032845Z`; bound fleet
+  evidence is
+  `.state/results/20260801T033542Z-alarm-resident-1000-warm-green`. Next: repeat
+  with an idle threshold shorter than the first delay and
+  `LAB_ALARM_RESIDENT_MS=0`, verify the corpus actually hibernates, restart
+  nodes before arming, and measure waker-driven restore/lateness separately.
