@@ -9319,3 +9319,31 @@ availability after a fault or restoration of a local SQLite replica.
   distinguish a timed-out write from a lost one, and it does not have to,
   because the CAS decides the winner and the epoch prefix isolates the
   loser. 42 DST tests green.
+
+- 2026-08-01 (Nested actor-call scheduling: the Worker/cell isolate boundary)
+  DST wishlist item 8, both the model and the reification
+  (wiki/designs/dst-actor-call.md). A cell isolate runs one event at a time;
+  a top-level Worker fetch takes the resident-isolate fast path but must never
+  run nested — if it reaches an isolate already pumping an actor event it
+  reschedules to the stateless pool carrying its request identity (js.rs:1016,
+  the fix the 256-ring warm lab forced). The `actor_call` sim is the executable
+  spec: seeded schedules of arrivals, isolate activity, and pool completions
+  check WORKER-NEVER-NESTED, RESCHEDULE-IDENTITY, and PROGRESS (every request
+  answers exactly once), and a focused pool-fairness test asserts a strong
+  BOUNDED-STARVATION bound — a fast request completes within a fixed step bound
+  no matter how many stuck ones sit behind it. Four teeth (reject-on-collision,
+  dropped identity, nested worker, unfair LIFO pool) are all caught.
+
+  The reification is honestly thinner than lease/cell. Cell-isolate scheduling
+  is mostly runtime plumbing — mpsc channels, an idle-reservation semaphore,
+  the nested reentrant pump — not a pure (state,event)->effects decision. The
+  one load-bearing decision that IS pure is the routing invariant, now
+  `celld_coord::schedule::route_worker_fetch`: a busy isolate reschedules, an
+  idle one runs on-isolate. The engine's collision site asserts against it and
+  the DST drives it directly with the teeth as deviations from it — the same
+  reify-and-drive shape as the other coord decisions. The pool's FIFO fairness
+  is FIFO by construction (the shared mpsc queue), so there is nothing to reify
+  there; the DST asserts it as a property. Re-enabling the disabled
+  `actorFetchCyclesRemainReentrant` process test stays deferred: it was
+  disabled for load flakiness, not a scheduling logic gap, which the DST now
+  covers deterministically regardless. 45 DST tests green.
