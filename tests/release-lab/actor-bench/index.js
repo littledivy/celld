@@ -29,6 +29,8 @@ export class BenchActor {
         size,
         hops: completed,
         final_index: current,
+        actor_id: this.state.id.toString(),
+        actor_name: this.state.id.name,
       });
     }
 
@@ -72,20 +74,48 @@ export default {
           new Request("http://actor.invalid/_ws", request),
         );
       }
+      if (url.pathname === "/touch") {
+        const prefix = requiredName(url.searchParams.get("prefix"), "prefix");
+        const size = boundedInteger(
+          url.searchParams.get("size"),
+          "size",
+          1,
+          MAX_RING_SIZE,
+        );
+        const current = boundedInteger(
+          url.searchParams.get("current"),
+          "current",
+          0,
+          size - 1,
+        );
+        const actorUrl = chainUrl({ prefix, size, current, remaining: 0, completed: 0 });
+        return env.ACTOR.getByName(`${prefix}-${current}`).fetch(actorUrl);
+      }
 
       const plan = chainPlan(url);
-      const actorUrl = new URL("http://actor.invalid/_chain");
-      actorUrl.searchParams.set("prefix", plan.prefix);
-      actorUrl.searchParams.set("size", String(plan.size));
-      actorUrl.searchParams.set("current", String(plan.start));
-      actorUrl.searchParams.set("remaining", String(plan.hops));
-      actorUrl.searchParams.set("completed", "0");
+      const actorUrl = chainUrl({
+        prefix: plan.prefix,
+        size: plan.size,
+        current: plan.start,
+        remaining: plan.hops,
+        completed: 0,
+      });
       return env.ACTOR.getByName(`${plan.prefix}-${plan.start}`).fetch(actorUrl);
     } catch (error) {
       return Response.json({ error: String(error?.message ?? error) }, { status: 400 });
     }
   },
 };
+
+function chainUrl({ prefix, size, current, remaining, completed }) {
+  const actorUrl = new URL("http://actor.invalid/_chain");
+  actorUrl.searchParams.set("prefix", prefix);
+  actorUrl.searchParams.set("size", String(size));
+  actorUrl.searchParams.set("current", String(current));
+  actorUrl.searchParams.set("remaining", String(remaining));
+  actorUrl.searchParams.set("completed", String(completed));
+  return actorUrl;
+}
 
 function chainPlan(url) {
   const prefix = requiredName(url.searchParams.get("prefix") ?? "bench", "prefix");

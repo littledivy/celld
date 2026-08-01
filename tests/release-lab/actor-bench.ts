@@ -18,6 +18,8 @@ interface ChainPayload {
   size: number;
   hops: number;
   final_index: number;
+  actor_id: string;
+  actor_name: string;
 }
 
 interface Distribution {
@@ -49,8 +51,11 @@ async function smoke(options: Options) {
     { path: "/cycle", size: 2, hops: 2, finalIndex: 0 },
   ];
   const results: Record<string, unknown>[] = [];
+  const placements: Record<string, unknown>[] = [];
   for (let ingressIndex = 0; ingressIndex < options.ingresses.length; ingressIndex++) {
     const ingress = options.ingresses[ingressIndex];
+    const peerIngress = options.ingresses[(ingressIndex + 1) % options.ingresses.length];
+    const invokeIngress = options.ingresses[(ingressIndex + 2) % options.ingresses.length];
     const health = await fetchJson(
       new URL("/health", ingress),
       options.requestTimeoutMs,
@@ -60,23 +65,49 @@ async function smoke(options: Options) {
     }
     for (const testCase of cases) {
       const prefix = `${options.prefix}-s${ingressIndex}-${testCase.path.slice(1)}`;
-      const url = new URL(testCase.path, ingress);
+      if (testCase.size === 2) {
+        for (const [current, placementIngress] of [ingress, peerIngress].entries()) {
+          const payload = await touch(
+            placementIngress,
+            prefix,
+            testCase.size,
+            current,
+            options.requestTimeoutMs,
+          );
+          placements.push({
+            prefix,
+            current,
+            requested_ingress: placementIngress,
+            actor_id: payload.actor_id,
+            actor_name: payload.actor_name,
+          });
+        }
+      }
+      const url = new URL(testCase.path, invokeIngress);
       url.searchParams.set("prefix", prefix);
-      const started = performance.now();
-      const payload = await fetchJson(url, options.requestTimeoutMs) as ChainPayload;
-      const latencyMs = performance.now() - started;
-      assertChain(payload, {
-        prefix,
-        size: testCase.size,
-        hops: testCase.hops,
-        finalIndex: testCase.finalIndex,
-      });
-      results.push({
-        ingress,
-        case: testCase.path.slice(1),
-        latency_ms: round(latencyMs),
-        ...payload,
-      });
+      const phases = testCase.size === 1
+        ? ["cold", "hot"] as const
+        : ["warm_first", "warm_repeat"] as const;
+      for (const phase of phases) {
+        const started = performance.now();
+        const payload = await fetchJson(url, options.requestTimeoutMs) as ChainPayload;
+        const latencyMs = performance.now() - started;
+        assertChain(payload, {
+          prefix,
+          size: testCase.size,
+          hops: testCase.hops,
+          finalIndex: testCase.finalIndex,
+        });
+        results.push({
+          actor_a_ingress: ingress,
+          actor_b_ingress: testCase.size === 2 ? peerIngress : ingress,
+          invoke_ingress: invokeIngress,
+          case: testCase.path.slice(1),
+          phase,
+          latency_ms: round(latencyMs),
+          ...payload,
+        });
+      }
     }
   }
   return {
@@ -85,8 +116,25 @@ async function smoke(options: Options) {
     passed: true,
     ingresses: options.ingresses.length,
     checks: results.length,
+    placements,
     results,
   };
+}
+
+async function touch(
+  ingress: string,
+  prefix: string,
+  size: number,
+  current: number,
+  timeoutMs: number,
+) {
+  const url = new URL("/touch", ingress);
+  url.searchParams.set("prefix", prefix);
+  url.searchParams.set("size", String(size));
+  url.searchParams.set("current", String(current));
+  const payload = await fetchJson(url, timeoutMs) as ChainPayload;
+  assertChain(payload, { prefix, size, hops: 0, finalIndex: current });
+  return payload;
 }
 
 async function chainBenchmark(options: Options) {
@@ -271,7 +319,9 @@ function assertChain(
 ) {
   if (
     payload.ok !== true || payload.prefix !== expected.prefix || payload.size !== expected.size ||
-    payload.hops !== expected.hops || payload.final_index !== expected.finalIndex
+    payload.hops !== expected.hops || payload.final_index !== expected.finalIndex ||
+    payload.actor_name !== `${expected.prefix}-${expected.finalIndex}` ||
+    !/^[0-9a-f]{64}$/.test(payload.actor_id)
   ) {
     throw new Error(
       `chain mismatch: expected ${JSON.stringify(expected)}, received ${JSON.stringify(payload)}`,
