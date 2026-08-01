@@ -9224,3 +9224,22 @@ availability after a fault or restoration of a local SQLite replica.
   safety boundary. But an unfenced node holding capacity and serving stale
   reads for an unbounded time is a real operational defect, and "halts within
   TTL" is a published claim.
+
+- 2026-08-01 (GREEN: the watchdog fence verified on the same partition) Exact
+  commit `4fe67ef` was installed on all eleven nodes over the overlay, every
+  unit verified against the exact tag, and the ten serving nodes rolled. The
+  identical black-hole partition was repeated against n7 under the 1,000-room
+  fault probe: the node self-fenced at `elapsed_since_ok_ms=11696` against a
+  10,000 ms TTL, detected 14 seconds after injection, with the new
+  `node_lease_watchdog_fence` event naming the watchdog rather than the
+  renewal loop. The probe finished green — 3,629/3,649 successes, zero
+  integrity errors, zero unrecovered rooms, 20 transport blips — and recovery
+  p99 IMPROVED from 26.1 s (unfenced) to 6.1 s, because a prompt fence hands
+  the cells to a live peer instead of stranding them behind a node that still
+  claims them. Bound evidence is
+  `.state/results/20260801T221007Z-fault-partition-r2-fenced-green`, with the
+  fence journal line preserved beside it; the red counterpart is
+  `.state/results/20260801T214827Z-fault-partition-r2-unfenced-red`. The
+  known-green envelope gains a storage-partition row and the red-frontier
+  list gains the general lesson: a fault that HANGS is a different fault from
+  one that FAILS, and every celld test before today injected only the latter.

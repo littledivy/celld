@@ -96,6 +96,7 @@ These are measured results, not target claims:
 | actor rings | 1,000 independent ten-cell rings, 10,000 addressable cells; 151,993/151,993 hops, about 1,267 traversals/s, p99 6.04 s |
 | static deployment | `celld deploy`, A→B rolling switch, zero integrity/status mixing; expected transport interruption only when directly addressed nodes restart |
 | stateless Workers | ten local generators: about 55.7k fleet no-op RPS; CPU workload knee near concurrency 64 at about 40.3k RPS |
+| storage partition | one node black-holed from R2 under load: self-fence at 11.7 s against a 10 s TTL, zero integrity errors, all 1,000 ledgers exact, recovery p99 6.1 s |
 
 The N-2 result established a policy point: the configured hard resident ceiling
 is not a steady-state target. A failure claim needs explicit admission reserve.
@@ -152,6 +153,18 @@ while the active deployment exposes `BenchActor`. Reconciliation correctly
 restores durable truth and fails actor-name validation, retaining its markers,
 but the system has no class rename/delete migration contract. Backoff prevents
 a restore storm; it is not a migration policy.
+
+### Partition-shaped storage faults
+
+The first real partition (2026-08-01) found celld's data safety intact and
+its self-fence PROMISE broken: with R2 black-holed (packets dropped, not
+refused) the renewal future parked inside the lease lock and the fence
+decision behind it never ran, so a node served 124 seconds past a 10-second
+TTL. An independent watchdog thread now owns the fence and it verifies at
+11.7 seconds on the same fault. The general lesson outlives the fix: a fault
+that HANGS is a different fault from one that FAILS, and every celld test
+before this one injected the failing kind. Fault matrices should carry both
+shapes wherever a timeout or a lease is load-bearing.
 
 ### Object-store tails and diagnostics
 
