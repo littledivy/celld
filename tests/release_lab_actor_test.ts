@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { mapLimitSettled, runBoundedRoundRobin } from "./release-lab/actor-bench.ts";
+import {
+  mapLimitSettled,
+  runBoundedRoundRobin,
+  summarizeGroupObservations,
+} from "./release-lab/actor-bench.ts";
 
 Deno.test("actor WebSocket probes bound fanout and visit every open socket", async () => {
   const sockets = Array.from({ length: 10 }, (_, index) => index);
@@ -85,4 +89,45 @@ Deno.test("actor WebSocket connection ramp records failures without aborting", a
     results.flatMap((result) => result.status === "rejected" ? [result.reason.message] : []),
     ["rejected 3", "rejected 11"],
   );
+});
+
+Deno.test("actor chain summary exposes starved and overlapping groups", () => {
+  const summary = summarizeGroupObservations([
+    {
+      requests: 4,
+      successes: 3,
+      failures: 1,
+      inFlight: 0,
+      maxInFlight: 2,
+      latencies: [10, 20, 30],
+    },
+    {
+      requests: 2,
+      successes: 0,
+      failures: 2,
+      inFlight: 0,
+      maxInFlight: 1,
+      latencies: [],
+    },
+    {
+      requests: 0,
+      successes: 0,
+      failures: 0,
+      inFlight: 0,
+      maxInFlight: 0,
+      latencies: [],
+    },
+  ]);
+
+  assert.equal(summary.groups, 3);
+  assert.equal(summary.groups_attempted, 2);
+  assert.equal(summary.groups_succeeded, 1);
+  assert.equal(summary.groups_starved, 2);
+  assert.deepEqual(summary.starved_group_sample, [1, 2]);
+  assert.equal(summary.groups_overlapped, 1);
+  assert.deepEqual(summary.overlapped_group_sample, [0]);
+  assert.equal(summary.requests_per_group.max, 4);
+  assert.equal(summary.successes_per_group.max, 3);
+  assert.equal(summary.successful_latency_p99_ms.p99, 30);
+  assert.deepEqual(summary.least_progress_groups.map((group) => group.group), [2, 1, 0]);
 });

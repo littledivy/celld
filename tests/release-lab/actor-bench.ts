@@ -30,6 +30,15 @@ interface Distribution {
   max: number;
 }
 
+interface GroupObservation {
+  requests: number;
+  successes: number;
+  failures: number;
+  inFlight: number;
+  maxInFlight: number;
+  latencies: number[];
+}
+
 if (import.meta.main) {
   const options = parseOptions(Deno.args);
   const summary = options.mode === "smoke"
@@ -145,6 +154,17 @@ async function chainBenchmark(options: Options) {
   const deadline = benchmarkStarted + options.durationMs;
   const latencies: number[] = [];
   const errors: Record<string, number> = {};
+  const groups = Array.from(
+    { length: options.actors },
+    (): GroupObservation => ({
+      requests: 0,
+      successes: 0,
+      failures: 0,
+      inFlight: 0,
+      maxInFlight: 0,
+      latencies: [],
+    }),
+  );
   let requestIndex = 0;
   let successes = 0;
 
@@ -153,6 +173,10 @@ async function chainBenchmark(options: Options) {
       const index = requestIndex++;
       const ingress = options.ingresses[index % options.ingresses.length];
       const actorGroup = index % options.actors;
+      const group = groups[actorGroup];
+      group.requests++;
+      group.inFlight++;
+      group.maxInFlight = Math.max(group.maxInFlight, group.inFlight);
       const prefix = `${options.prefix}-${actorGroup}`;
       const url = new URL(`/${options.mode}`, ingress);
       url.searchParams.set("prefix", prefix);
@@ -169,22 +193,30 @@ async function chainBenchmark(options: Options) {
           hops: options.hops,
           finalIndex: options.hops % expectedSize,
         });
-        latencies.push(performance.now() - requestStarted);
+        const latency = performance.now() - requestStarted;
+        latencies.push(latency);
+        group.latencies.push(latency);
+        group.successes++;
         successes++;
       } catch (error) {
+        group.failures++;
         const key = failureKey(error);
         errors[key] = (errors[key] ?? 0) + 1;
+      } finally {
+        group.inFlight--;
       }
     }
   }));
 
-  const durationMs = performance.now() - benchmarkStarted;
+  const elapsedMs = performance.now() - benchmarkStarted;
   return {
-    schema: 1,
+    schema: 2,
     mode: options.mode,
     prefix: options.prefix,
     started_at: startedAt,
-    duration_ms: durationMs,
+    offered_duration_ms: options.durationMs,
+    elapsed_ms: elapsedMs,
+    drain_ms: Math.max(0, elapsedMs - options.durationMs),
     concurrency: options.concurrency,
     actors: options.actors,
     hops: options.hops,
@@ -193,8 +225,52 @@ async function chainBenchmark(options: Options) {
     successes,
     failures: requestIndex - successes,
     errors,
-    requests_per_second: round(successes / (durationMs / 1000)),
+    requests_per_second: round(successes / (options.durationMs / 1000)),
     latency_ms: distribution(latencies),
+    group_fairness: summarizeGroupObservations(groups),
+  };
+}
+
+export function summarizeGroupObservations(groups: GroupObservation[]) {
+  const attempted = groups.filter((group) => group.requests > 0);
+  const succeeded = groups.filter((group) => group.successes > 0);
+  const starved = groups.flatMap((group, index) => group.successes === 0 ? [index] : []);
+  const overlapped = groups.flatMap((group, index) => group.maxInFlight > 1 ? [index] : []);
+  const slowest = groups
+    .map((group, index) => ({
+      group: index,
+      requests: group.requests,
+      successes: group.successes,
+      failures: group.failures,
+      max_in_flight: group.maxInFlight,
+      latency_p99_ms: distribution([...group.latencies]).p99,
+    }))
+    .sort((left, right) =>
+      left.successes - right.successes ||
+      left.requests - right.requests ||
+      right.failures - left.failures ||
+      right.latency_p99_ms - left.latency_p99_ms ||
+      left.group - right.group
+    )
+    .slice(0, 20);
+  return {
+    groups: groups.length,
+    groups_attempted: attempted.length,
+    groups_succeeded: succeeded.length,
+    groups_starved: starved.length,
+    starved_group_sample: starved.slice(0, 100),
+    starved_group_sample_truncated: starved.length > 100,
+    groups_overlapped: overlapped.length,
+    overlapped_group_sample: overlapped.slice(0, 100),
+    overlapped_group_sample_truncated: overlapped.length > 100,
+    requests_per_group: distribution(groups.map((group) => group.requests)),
+    successes_per_group: distribution(groups.map((group) => group.successes)),
+    failures_per_group: distribution(groups.map((group) => group.failures)),
+    max_in_flight_per_group: distribution(groups.map((group) => group.maxInFlight)),
+    successful_latency_p99_ms: distribution(
+      succeeded.map((group) => distribution([...group.latencies]).p99),
+    ),
+    least_progress_groups: slowest,
   };
 }
 

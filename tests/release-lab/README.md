@@ -966,6 +966,14 @@ in-flight traversal per ring; 1,000 rings of size 100 defines a 100,000-cell pop
 exercise activation and residency turnover without requiring 100,000 simultaneous clients. Compare
 those shapes at fixed hops and concurrency before changing ring length.
 
+The closed-loop scheduler deliberately does not cap concurrency per ring: when a fast traversal
+finishes it can submit another request to a ring that still has an older traversal in flight. The
+summary records the observed maximum in-flight count for every ring, how many rings made any
+progress, an exact starvation count, and the twenty least-progressing rings. It also separates the
+fixed offered-load window from the time spent draining requests that were still in flight at its
+end. Use those teeth before interpreting aggregate RPS: a healthy ring run must attempt every ring,
+and a throughput comparison is not a fairness result if some rings report zero successes.
+
 WebSocket mode opens hibernatable sockets through independently selected ingress nodes and performs
 one outstanding echo at a time on each socket. It reports TCP/WebSocket-open time, actor-ready time,
 and steady-state echo RTT separately:
