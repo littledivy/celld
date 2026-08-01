@@ -116,6 +116,35 @@ sim. Make `ensure_cell` build an `Event`, call `on_event`, and run the `Effect`s
 through the existing tokio/S3 executor — the slice that makes production run the
 code dst actually tests. Large; the sweep slices are the on-ramp.
 
+The three structural divergences to reconcile (mapped against the code):
+`on_event` bundles **create + takeover** (`GetMissing → CasCreate`;
+`GetOwner → CasWrite`) where production splits `create_cell` / `acquire_cell`;
+it bundles **serve + restore** into the `Owned` transition where production
+splits `acquire_cell` (CAS) from `finish_activation` (`repl.activate` =
+restore, `spawn_cell` = serve); and it holds **alarm truth in `Cell`** where
+production holds it in SQLite. The flip is cutover-only — the CAS side effects
+cannot be shadowed.
+
+*First slice — acquisition cutover (mapped, ready to build):* replace both
+`create_cell` and `acquire_cell` with one executor `ownership::acquire_via_core`
+driving the machine from `Activate` to a terminal phase:
+
+| `on_event` effect | executor performs | feeds back |
+|---|---|---|
+| `Get` | read `cells/<c>/own.json` | `GetMissing` / `GetOwner{owner,etag}` |
+| `GetOwnerLease{node}` | read `nodes/<node>.json` | `OwnerLive{expires_ms > now}` |
+| `IndexCellMarker` | `ensure_node_cell_marker` | — |
+| `CasCreate` | PUT `if-none-match:*` | `CasOk{etag}` / `CasRejected` (412) |
+| `CasWrite{etag,takeover}` | PUT `if-match:etag` | `CasOk{etag}` / `CasRejected` |
+| `StartServing`/`RestoreTruth` | ignored — `Owned` reached | — |
+
+Loop until `Phase::Owned{epoch}` (return `Some(epoch)`, `record_acquisition`) or
+`Phase::Idle` (gave up — live owner or lost race — return `None`). Transient I/O
+errors PROPAGATE via `?` (matching `create_cell`/`acquire_cell` today);
+`on_event`'s `*Failed` events are the simulator's, not production's. Wire at
+`finish_activation`'s `if fresh { create_cell } else { acquire_cell }` site;
+retire both once the ownership conformance tests are green.
+
 **C. Adapter-faithfulness test** (orthogonal, cheap). A conformance test that
 the executor performs each `Effect` correctly: `Fence ⇒ process::exit`,
 `CasWrite ⇒ the conditional S3 call`, `ArmDurable ⇒ wake-entry write`,
