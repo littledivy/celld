@@ -36,6 +36,27 @@ Deno.test("actor WebSocket probe scheduler accepts an empty socket set", async (
   assert.equal(visited, false);
 });
 
+Deno.test("actor WebSocket probes never overlap echoes on one socket", async () => {
+  const sockets = ["slow", "fast"];
+  const active = new Set<string>();
+  let remaining = 20;
+
+  await runBoundedRoundRobin(
+    sockets,
+    2,
+    () => remaining > 0,
+    async (socket) => {
+      remaining--;
+      assert.equal(active.has(socket), false, `${socket} received overlapping echoes`);
+      active.add(socket);
+      await new Promise((resolve) => setTimeout(resolve, socket === "slow" ? 5 : 0));
+      active.delete(socket);
+    },
+  );
+
+  assert.equal(remaining, 0);
+});
+
 Deno.test("actor WebSocket connection ramp records failures without aborting", async () => {
   let active = 0;
   let maxActive = 0;

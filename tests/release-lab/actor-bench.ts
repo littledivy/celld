@@ -282,12 +282,15 @@ export async function runBoundedRoundRobin<T>(
   visit: (value: T, sequence: number) => Promise<void>,
 ) {
   if (values.length === 0) return;
-  let next = 0;
+  const workers = Math.min(concurrency, values.length);
+  let sequence = 0;
   await Promise.all(
-    Array.from({ length: Math.min(concurrency, values.length) }, async () => {
+    Array.from({ length: workers }, async (_, worker) => {
+      let index = worker;
       while (shouldContinue()) {
-        const sequence = next++;
-        await visit(values[sequence % values.length], sequence);
+        await visit(values[index], sequence++);
+        index += workers;
+        if (index >= values.length) index = worker;
       }
     }),
   );
