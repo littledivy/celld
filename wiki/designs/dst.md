@@ -95,6 +95,18 @@ not a reason to delay the fix.
   fault-injected process coverage, while DST currently checks the liveness
   decision and dead-owner takeover but not the storage/index protocol or its
   asymptotic fanout.
+- **Deployment-aware recovery eligibility.** The actor bucket repeatedly
+  restored old `BenchActor` sessions while the active deployment exported only
+  `Counter`; startup correctly rejected the missing class and published no dead
+  resident, but recovery still spent ownership epochs, R2 reads, activation
+  slots, CPU, and memory retrying work that could not become routable. Extend
+  the model with deployment generation, exported-class membership, and a
+  durable/derived parked state. Drive deployment A→B→A, dead-owner discovery,
+  partial class metadata, and concurrent explicit demand; unsupported classes
+  must not consume activation admission or spin, while a later compatible
+  deployment must make them recoverable without losing state. Current process
+  coverage proves failed startup is not published, not this recovery-selection
+  policy.
 - **Registry/latch transition mechanism.** `activation_transaction` now models
   restore → runtime-ready → registry-publication and forbids dead residents,
   but it does not run the production activation latch, `begin_close`, registry
