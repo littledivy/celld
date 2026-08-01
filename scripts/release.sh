@@ -29,7 +29,7 @@ PRE_ANNOUNCEMENT=1
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 
-version=$(sed -n 's/^version = "\(.*\)"$/\1/p' celld/Cargo.toml | head -1)
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' celld/crates/celld/Cargo.toml | head -1)
 tag="v$version"
 
 author_name="Ryan Dahl"

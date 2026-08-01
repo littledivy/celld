@@ -10,8 +10,8 @@ esbuild is an operator-installed deploy-time dependency and is not in the
 release payload.
 
 This is an engineering inventory, not legal advice. Repeat it whenever
-`celld/Cargo.lock`, the Litestream pins in `celld/Cargo.toml`, the V8 crate, or the
-release payload changes.
+`celld/Cargo.lock`, the Litestream pins in `celld/crates/celld/Cargo.toml`, the V8
+crate, or the release payload changes.
 
 ## celld
 
@@ -19,7 +19,7 @@ Command:
 
 ```sh
 cargo metadata --locked --format-version 1 \
-  --manifest-path celld/Cargo.toml
+  --manifest-path celld/crates/celld/Cargo.toml
 ```
 
 The conservative full lock graph contains 390 name/version entries, including

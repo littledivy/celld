@@ -36,8 +36,8 @@ for the current flow is [[github-releases-plan]].
   v0.0.1 continue to force-push a single synthetic root commit over `main`
   (and move the tag), keeping the repository at exactly one commit. The
   append-only chain and release immutability begin at the announcement.
-- Release identity is the public tag (`v0.0.1`); `celld/Cargo.toml` is the
-  version's source of truth. The tag→private-SHA mapping is recorded in
+- Release identity is the public tag (`v0.0.1`); `celld/crates/celld/Cargo.toml`
+  is the version's source of truth. The tag→private-SHA mapping is recorded in
   [[log]] after a successful publication only.
 - The release commit is SSH-signed so GitHub shows it **Verified**. This
   is separate from the binary attestations (the stronger guarantee).
