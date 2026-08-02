@@ -19,6 +19,10 @@ const SECRET_VERSION: u8 = 1;
 const DOMAIN: &str = "cells-peer-request-v1";
 const CLOCK_WINDOW_MS: u64 = 30_000;
 const REPLAY_RETENTION_MS: u64 = CLOCK_WINDOW_MS * 2;
+// A nonce must be retained at least as long as its signature stays acceptable,
+// or the replay cache forgets it while a replay is still in-window. Pinned at
+// compile time (see celld_logic::peer::replay_entry_expired).
+const _: () = assert!(REPLAY_RETENTION_MS >= CLOCK_WINDOW_MS);
 const MAX_REPLAY_ENTRIES: usize = 1_000_000;
 
 const HEADER_SOURCE: &str = "x-cells-peer-source";
@@ -176,7 +180,7 @@ impl PeerAuth {
             .and_then(|value| value.parse::<u64>().ok())
             .ok_or(VerifyError::Unauthorized)?;
         let now = now_ms().map_err(|_| VerifyError::Unauthorized)?;
-        if now.abs_diff(timestamp) > CLOCK_WINDOW_MS {
+        if !celld_logic::peer::within_clock_window(now, timestamp, CLOCK_WINDOW_MS) {
             return Err(VerifyError::Unauthorized);
         }
         let nonce_text = header(headers, HEADER_NONCE).ok_or(VerifyError::Unauthorized)?;
@@ -209,9 +213,9 @@ impl PeerAuth {
         let mut replay = self.replay.lock().unwrap();
         replay.checks = replay.checks.saturating_add(1);
         if replay.checks.is_multiple_of(1024) || replay.entries.len() >= MAX_REPLAY_ENTRIES {
-            replay
-                .entries
-                .retain(|_, seen_ms| now.saturating_sub(*seen_ms) <= REPLAY_RETENTION_MS);
+            replay.entries.retain(|_, seen_ms| {
+                !celld_logic::peer::replay_entry_expired(now, *seen_ms, REPLAY_RETENTION_MS)
+            });
         }
         if replay.entries.contains_key(&nonce) {
             return Err(VerifyError::Replay);
@@ -331,17 +335,13 @@ fn header<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str>
 }
 
 fn validate_identity(value: &str) -> anyhow::Result<()> {
-    if value.is_empty()
-        || value.len() > 128
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-    {
-        return Err(anyhow!(
+    if celld_logic::peer::valid_identity(value) {
+        Ok(())
+    } else {
+        Err(anyhow!(
             "identity must contain only ASCII letters, numbers, dot, dash, or underscore"
-        ));
+        ))
     }
-    Ok(())
 }
 
 fn now_ms() -> anyhow::Result<u64> {

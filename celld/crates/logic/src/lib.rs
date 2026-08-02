@@ -22,6 +22,7 @@ pub mod dead_node_reconciliation;
 pub mod evict;
 pub mod lease;
 pub mod lifecycle;
+pub mod peer;
 pub mod pressure;
 pub mod restore;
 pub mod routing;
