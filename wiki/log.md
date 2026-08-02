@@ -10772,3 +10772,50 @@ real handshake, and drops the transport.
 Same mistake twice in one sitting: trusting a green result without looking at
 the red one. The habit that saves it is cheap and I nearly skipped it because
 the change looked too simple to need it.
+
+## 2026-08-02 — closing outbound WebSocket compatibility
+
+Two shapes landed, and the second found the bug the first could not.
+
+**Workers.** Cloudflare's constructor needs only an `IoContext`, so it works
+from a Worker; celld threw outside a Durable Object event. The blocker was
+delivery, not identity. A DO socket is pushed `CellJob`s because it must
+survive between events and revive a hibernated cell. A Worker has no
+addressable isolate — the pool is a shared queue — and `asyncrt`'s region
+aborts every pending op when the request ends.
+
+That last part looked like the obstacle and turned out to be the answer. It is
+exactly the lifetime Cloudflare gives a Worker socket, which lives and dies
+with its `IoContext`. So the isolate pulls instead, through `__ws_next`, the
+same way it already pulls a streamed response body, and one host task now
+serves both deliveries behind a `WsSink`. `run_loop_then` closes whatever
+sockets its region opened on the way out, so a Worker socket cannot outlive
+its request even if the application forgets it.
+
+**`fetch()` upgrade.** The form most Cloudflare examples actually use.
+Answers 101 with the socket on `response.webSocket` and delivers nothing until
+`accept()`. A server that answers without upgrading is not an error: workerd
+returns that response through the ordinary path, so celld does too.
+
+That second form is what exposed the interesting defect. `send()` routed
+frames into `_pending` whenever a socket was accepted and unbound — a queue
+that belongs to an inbound pair socket waiting to be attached to a host
+transport. An outbound socket is already attached, so accepting one silently
+swallowed everything sent afterwards. The constructor form never calls
+`accept()`, so nothing had ever taken that path.
+
+Worth noting for the pattern: the bug was not in the new code. It was a
+pre-existing branch whose guard was written for the only caller that existed
+at the time, and the new caller satisfied the guard while meaning something
+completely different. Adding a second shape to a feature is a good way to find
+where the first one's assumptions were load-bearing without being stated.
+
+Also cleaned up on the way through: `_dispatchClose` is idempotent (a polled
+socket whose connect fails reports through the constructor rejection AND drops
+its queue, which closed it twice), the pull queue is registered on the JS
+thread so `__ws_next` cannot outrun it, and handshake-owned headers are
+filtered out of an application's `fetch` headers.
+
+Remaining for parity: move workerd's constructor cases from the runtime suite
+into the raw-V8 corpus (now possible, and the real proof), `accept()` should
+throw on a constructed socket, and `allowHalfOpen`.
