@@ -9982,3 +9982,39 @@ availability after a fault or restoration of a local SQLite replica.
   watches its own session. And `-timeout` does not accept a duration suffix
   in this build. Next step is simply to drive writes to a cell on the node
   being queried and sample the position pair under load.
+
+- 2026-08-02 (The control socket is live, but its CLI does not expose what
+  the RPO measurement needs) Following the plan to measure the replication
+  window directly. The socket exists on the fleet and the daemon created it,
+  but the tooling does not cooperate:
+
+  - `litestream sync -socket <s> -wait <db>` returns "database not found"
+    for a db that demonstrably sits inside the live session's watched
+    directory;
+  - `litestream list -socket <s>` reports "No databases configured";
+  - `litestream status` does not accept `-socket` at all in v0.5.15;
+  - `-timeout` takes no duration suffix.
+
+  Replication is plainly working — cells restore from R2 across node loss all
+  day — so the daemon is managing databases that its own CLI does not report
+  over the socket. Either these subcommands read a config rather than the
+  daemon, or directory-watch registrations are not visible through this
+  interface. That is a concrete strengthening of the case behind litestream
+  #1420 (a cheap cached-position read) and #1421 (a position event stream):
+  without them there is no supported way to observe the replicated position
+  short of forcing a sync, and forcing one perturbs the very quantity being
+  measured.
+
+  celld's own `sync_wait` speaks raw HTTP over the same socket and is what
+  gates consume-deletes in production, so it does not depend on these
+  subcommands. Its production behaviour is nevertheless UNVERIFIED: six hours
+  of journals across three nodes show no sync-wait warning of any kind, but
+  the deployed workloads (stream-probe, counter) contain no alarms, so the
+  consume path that calls it never ran. Absence of warnings is not evidence
+  here, and it should not be read as any.
+
+  Next, in order: deploy an alarm-bearing workload, confirm from journals
+  that `sync_wait` returns Durable rather than silently reporting
+  Unsupported, and only then attempt the window measurement — most likely by
+  instrumenting celld to report the position pair itself, since the CLI
+  cannot.
