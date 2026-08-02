@@ -23,6 +23,7 @@ pub mod evict;
 pub mod lease;
 pub mod lifecycle;
 pub mod pressure;
+pub mod restore;
 pub mod routing;
 pub mod schedule;
 pub mod sqlite;

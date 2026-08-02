@@ -531,7 +531,7 @@ dbs:
         // every wake paid a full remote restore (measured: 46 sequential
         // storage round trips, 0 local reuses in 910 activations).
         let same_epoch = dst.with_extension("hibernated");
-        let previous_epoch = (epoch > 1 && !took_over)
+        let previous_epoch = celld_logic::restore::previous_epoch_reusable(epoch, took_over)
             .then(|| self.db_path(cell, epoch - 1).with_extension("hibernated"));
         let is_file = |path: &PathBuf| {
             path.symlink_metadata()
@@ -581,7 +581,7 @@ dbs:
             }
             if let Some(local) = local
                 .as_ref()
-                .filter(|local| remote.is_none_or(|remote| local.epoch >= remote))
+                .filter(|local| celld_logic::restore::local_epoch_wins(local.epoch, remote))
             {
                 let _ = std::fs::remove_file(&tmp);
                 match sqlite_snapshot(&local.path, &tmp) {
@@ -761,7 +761,7 @@ fn newest_epoch_in(watch: &std::path::Path, cell: &str, before: u64) -> Option<(
         else {
             continue;
         };
-        if epoch >= before {
+        if !celld_logic::restore::recoverable(epoch, before) {
             continue;
         }
         let path = entry.path().join("db.sqlite");
