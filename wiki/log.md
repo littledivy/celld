@@ -9450,3 +9450,44 @@ availability after a fault or restoration of a local SQLite replica.
   strictly inside the TTL). Full gate green: engine tests, 74 coord tests, 42
   DST tests, strict Clippy, the complete private tier, and both new teeth
   verified in each direction.
+
+- 2026-08-02 (Local reuse measured on the fleet: cold start 5.8x faster, RTT
+  sensitivity 12x lower) Exact commit `7f6b600` rolled fleet-wide (resolving
+  a same-hour collision with `dca95d9`, slice 2 of the lifecycle
+  reification, which touched the same activation function; both changes were
+  kept and the merged result was re-gated rather than trusted).
+
+  First a measurement lesson worth recording: the naive repeat of the
+  original slope sweep reported `restore_median=0.00s` with wildly wrong
+  sample counts (n=1 at one point, n=1000 at another). That was
+  contamination, not success — the fleet-wide journal window caught
+  activations from unrelated background work. The clean design targets ONE
+  node, creates its own cells, hibernates them there, and times the wake:
+
+  | added RTT | same-node wake |
+  | --- | --- |
+  | 0 ms | 0.95 s |
+  | 400 ms | 2.33 s |
+  | 800 ms | 3.90 s |
+
+  Fit: `wake = 3.7 x RTT + 0.92 s`. The slope fell from 46 serial round trips
+  to 4, and at 800 ms of added latency a wake costs 3.9 s instead of 45.3 s
+  — 12x. At the fleet's native RTT the improvement is 5.8x (0.95 s versus
+  5.45 s). A direct single-cell check confirms the mechanism rather than
+  inferring it: the journal now reads `restored local hibernation snapshot +
+  activated` where it previously read `restored + activated`.
+
+  The residual 4 round trips are the ownership CAS and lease work that every
+  activation must do; the replica fetch is gone. Cross-node moves and real
+  takeovers still pay the full 46, correctly — those are the cases where the
+  local file is NOT authoritative, and the `took_over` gate is what
+  distinguishes them.
+
+  Disk is the cost to watch, and so far it is not moving: n1/n3/n5 read 8.6G
+  / 4.5G / 4.4G both before and after the rollout, with 6,366 preserved
+  `.hibernated` files on one node. That is expected at this corpus size but
+  the cache is unbounded by design today — a node accumulates a file per cell
+  it has ever hosted. The working-set experiment (100,000 cells against a
+  10,000 resident cap) is the shape that would expose it, and bounding the
+  cache (LRU, or eviction on pressure) should be settled before that runs
+  again.
