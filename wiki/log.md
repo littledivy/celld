@@ -9685,3 +9685,46 @@ availability after a fault or restoration of a local SQLite replica.
   recurs, produces a green suite that proves nothing about the interleaving
   that actually breaks. Every other async executor in celld has the same
   decide/apply gap; the wake sim is now the template for modelling it.
+
+- 2026-08-02 (A timed DST layer: three lab discoveries become millisecond
+  assertions) `tests/dst/src/timed.rs` is a discrete-event simulation over
+  VIRTUAL time, kept deliberately separate from the untimed sims. The split
+  is not a compromise: safety genuinely does not depend on duration —
+  epoch monotonicity, one-writer-per-epoch, prefix fencing and no-stranded-
+  alarm are all decided by CAS and epoch prefixes, which is why those models
+  stay small and run thousands of seeds in seconds. Timeliness is the
+  opposite, and every timing bug found on 2026-08-01/02 was structurally
+  INEXPRESSIBLE in an untimed model rather than merely missed.
+
+  It models the executor TOPOLOGY — which task waits on what, holding which
+  lock, for how long — not the decisions, which are already covered. Four
+  tasks mirror production: the lease renewal loop (holding the lease lock
+  across its PUT), the fence watchdog (atomics only), the maintenance cycle
+  (N sequential effects), and the dedicated wake tick. A black-holed endpoint
+  is simply an effect whose duration is unbounded.
+
+  Invariants: FENCE-TIMELY (once renewals stop succeeding the node halts
+  within TTL plus a tick, for ANY effect duration including unbounded),
+  DISPATCH-TIMELY (a due alarm dispatches promptly regardless of concurrent
+  maintenance), and the structural NO-UNBOUNDED-WAIT.
+
+  The acceptance criterion was that it reproduce the bugs already fixed.
+  Reverting the watchdog — putting the fence back behind the renewal's own
+  storage call — makes FENCE-TIMELY fail, and the model reports the
+  structural violation directly. Folding the wake batch back into the
+  maintenance cycle makes DISPATCH-TIMELY fail, with lateness that GROWS
+  with the work queued ahead of it: the queueing signature, not a fixed
+  offset. Both are the real 2026-08-01 bugs, found originally by a live
+  partition and a 1,000-room fleet probe costing ~40 minutes and real money,
+  now asserted in under a millisecond on every commit. A third check pins
+  the nuance that a coupled fence is not wrong in itself — only when the call
+  it waits on can outlive the TTL, which is what `lease::fence_is_timely`
+  states statically.
+
+  Two modelling lessons carried over from the day's earlier work. A single
+  alarm measured only phase luck against the cycle boundary, so the model
+  uses a COHORT spread across the cycle exactly as the alarm probe arms with
+  jitter. And the invariants had to be shown to read the topology rather than
+  constants: flipping the shipped topology to the broken one fails both
+  timeliness invariants while the revert tests still pass. 53 DST tests
+  green, strict Clippy clean.

@@ -56,6 +56,7 @@ mod actor_call;
 mod dead_node_reconciliation;
 mod lazy_shadow;
 mod pressure_floor;
+mod timed;
 mod wake_liveness;
 mod websocket_registration;
 
