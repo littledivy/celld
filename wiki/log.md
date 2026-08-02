@@ -10018,3 +10018,76 @@ availability after a fault or restoration of a local SQLite replica.
   Unsupported, and only then attempt the window measurement — most likely by
   instrumenting celld to report the position pair itself, since the CLI
   cannot.
+
+## 2026-08-02 — the peer forward that never left the building
+
+The 1,000-ring control that was supposed to be a clean baseline before the
+2,000-ring residency cliff came back with 83 failures, 57 of them
+`owner_unreachable`. The historical baseline for that configuration had zero.
+Rather than escalate to 2,000 rings on a dirty control, I read the journals.
+
+Every one of the 57 carried the same shape:
+
+    cause=client error (Connect) connect=true timeout=true
+
+TCP handshakes to peers stalling past the peer client's 3s connect timeout,
+in a 13-second burst about 30 seconds into the run, then nothing for the
+remaining 75 seconds. Not lease settling — that would sit at t=0 — but
+something saturating during the cold activation ramp.
+
+The interesting part is not the stall. It is what celld did with it. A
+connect-phase failure is the one dispatch failure that is provably
+side-effect-free: no request bytes reached the owner, so the cell's state is
+untouched and a re-send cannot double-apply. Every other failure — a timeout
+after the request was written, a truncated body, a decode error — leaves the
+outcome ambiguous. celld already knew the route was suspect (it drops the
+owner-cache entry on any dispatch error) and then failed the caller anyway.
+57 self-inflicted errors.
+
+`celld-logic::routing` now makes that distinction the decision, with an
+exhaustive at-most-once proof over every fault sequence up to length four and
+a tooth showing that the tempting "just retry, it probably didn't land"
+shortcut double-runs the request.
+
+Retrying alone did nothing, which is the part worth remembering. The first
+conformance run failed with the retry in place, because a node's address is
+cached until its *lease* expires — so the redispatch resolved the identical
+failed route and failed identically. A failed address is sticky for the whole
+lease window, and nothing in the request path had ever noticed. That is a
+second, deeper defect than the one the lab surfaced, and it is exercised by
+every connect failure, not just the burst. The unreachable path now drops the
+cached node record too.
+
+Both fixes are held by revert tests against a new `peer-retry` conformance
+suite: a budget of zero fails it, and keeping the retry while restoring the
+sticky node cache fails it. The fault is a one-shot unroutable address
+(TEST-NET-1) served only to the peer's own credentials, so the owner's
+lease-path reads of its own record cannot consume it.
+
+The budget is deliberately one. Each attempt costs a full connect timeout, so
+every retry is also latency a caller pays when an owner is genuinely down.
+
+**The fleet run did not validate any of this, and should not be read as
+having done so.** After installing the fix, the same cold-restart protocol
+produced 2 failures instead of 83 and zero `owner_unreachable` — but the
+journals show *zero* connect-phase warnings across all ten nodes for the
+entire run. The condition simply did not recur, so the fix was never
+exercised. The throughput and latency differences between the two runs
+(852 → 671 rings/s, p95 596 → 1232ms) are unattributed run-to-run variance,
+not a result. What proves the fix is the conformance suite and its two revert
+runs; the fleet contributed the bug report, not the verification.
+
+Reproducing the stall on demand is now its own open question. The burst
+correlated with peer names carrying Tailscale MagicDNS duplicate suffixes
+(`n5-1`, `n2-2`) from repeated re-registration, which is a plausible overlay
+pathology and worth a dedicated experiment rather than a guess.
+
+Two harness defects fell out of the same work. `deno task check` had been
+failing since 1687158 — my own stream-probe fixture shipped with a lint
+error, and nothing caught it because the commit that introduced it never ran
+the task. And `fleet.sh upload-image` aborted every node's install when
+`docker image rm` hit an image the running container still referenced: the
+cleanup runs under `set -e`, so a best-effort prune took the whole upload
+down with it. The first fast-candidate run of this session installed the new
+build on exactly zero nodes and reported success for the ones it never
+reached.
