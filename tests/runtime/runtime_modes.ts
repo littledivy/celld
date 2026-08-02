@@ -1861,7 +1861,9 @@ async function transientlyUnreachableOwnerIsRedispatched(): Promise<void> {
 ///
 /// The fake owner here declares more body than it sends and then closes, which
 /// is exactly what a peer dying mid-response looks like on the wire.
-async function truncatedPeerBodyIsNotReportedAsSuccess(): Promise<void> {
+async function truncatedPeerBodyIsNotReportedAsSuccess(
+  mode: "buffered" | "streamed" | "streamed-complete" = "buffered",
+): Promise<void> {
   const source = `
     export class TestObject {
       fetch() { return new Response("real-body"); }
@@ -1911,13 +1913,19 @@ async function truncatedPeerBodyIsNotReportedAsSuccess(): Promise<void> {
         try {
           const buffer = new Uint8Array(65536);
           await connection.read(buffer);
+          // "streamed-complete" is the positive control: the same streamed
+          // path, but the body is delivered in full. Without it, the
+          // truncated cases could pass for reasons unrelated to truncation.
+          const complete = mode === "streamed-complete";
+          const payload = complete ? "streamed-body-ok" : '{"status":200,"body';
           await connection.write(
             new TextEncoder().encode(
               "HTTP/1.1 200 OK\r\n" +
                 `x-cells-peer-version: ${PEER_PROTOCOL_VERSION_TEXT}\r\n` +
-                "content-type: application/json\r\n" +
-                "content-length: 4096\r\n\r\n" +
-                '{"status":200,"bodyBase64":"',
+                (mode === "buffered" ? "" : "x-celld-body-stream: 1\r\n") +
+                "content-type: text/plain\r\n" +
+                `content-length: ${complete ? payload.length : 4096}\r\n\r\n` +
+                payload,
             ),
           );
         } catch {
@@ -1932,7 +1940,9 @@ async function truncatedPeerBodyIsNotReportedAsSuccess(): Promise<void> {
     }
   })();
 
-  const runtimeDirectory = await Deno.makeTempDir({ prefix: "celld-truncated-" });
+  const runtimeDirectory = await Deno.makeTempDir({
+    prefix: `celld-truncated-${mode}-`,
+  });
   const port = availableLoopbackPort();
   const child = new Deno.Command(binary, {
     args: [
@@ -1948,7 +1958,7 @@ async function truncatedPeerBodyIsNotReportedAsSuccess(): Promise<void> {
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
-      CELLD_NODE: "truncated-proxy",
+      CELLD_NODE: `truncated-proxy-${mode}`,
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
       AWS_REGION: "auto",
@@ -2025,19 +2035,30 @@ async function truncatedPeerBodyIsNotReportedAsSuccess(): Promise<void> {
     truncatedRequests > 0,
     "the proxy must have reached the truncating owner",
   );
-  assert.equal(
-    payload.ok,
-    false,
-    `a truncated peer body must not be reported as success (got ${JSON.stringify(payload)})`,
-  );
-  // Recorded, and recorded as NOT a connect failure: the owner ran the
-  // request, so `classify_attempt` must call this ambiguous and never
-  // redispatch it. A truncated read that looked like a connect failure would
-  // be re-sent and could double-apply.
-  assert.ok(
-    /peer owner unreachable[^\n]*connect=false[^\n]*decode=true/.test(logText),
-    "a truncated body must be recorded as an ambiguous, non-connect failure",
-  );
+  if (mode === "streamed-complete") {
+    assert.equal(
+      payload.ok,
+      true,
+      `the streamed path must deliver a complete body (got ${JSON.stringify(payload)})`,
+    );
+    assert.equal(payload.body, "streamed-body-ok");
+  } else {
+    assert.equal(
+      payload.ok,
+      false,
+      `a truncated peer body must not be reported as success (got ${JSON.stringify(payload)})`,
+    );
+  }
+  if (mode === "buffered") {
+    // Recorded, and recorded as NOT a connect failure: the owner ran the
+    // request, so `classify_attempt` must call this ambiguous and never
+    // redispatch it. A truncated read that looked like a connect failure
+    // would be re-sent and could double-apply.
+    assert.ok(
+      /peer owner unreachable[^\n]*connect=false[^\n]*decode=true/.test(logText),
+      "a truncated body must be recorded as an ambiguous, non-connect failure",
+    );
+  }
 }
 
 async function nodeLeaseUsesDedicatedStorageTransport(): Promise<void> {
@@ -9733,7 +9754,9 @@ if (selectedSuite === "replication") {
 } else if (selectedSuite === "peer-retry") {
   await transientlyUnreachableOwnerIsRedispatched();
 } else if (selectedSuite === "truncated-body") {
-  await truncatedPeerBodyIsNotReportedAsSuccess();
+  await truncatedPeerBodyIsNotReportedAsSuccess("streamed-complete");
+  await truncatedPeerBodyIsNotReportedAsSuccess("buffered");
+  await truncatedPeerBodyIsNotReportedAsSuccess("streamed");
 } else if (selectedSuite === "replication-gate") {
   await replicationGateHoldsConsumeDelete("ok");
   await replicationGateHoldsConsumeDelete("reject");
