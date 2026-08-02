@@ -662,13 +662,16 @@ Object event and the workerd file constructs at Worker top level:
   non-101; worth porting, it pins how a rejected upgrade surfaces
 - [ ] `websocket-allow-half-open-test.js` — `allowHalfOpen` is unimplemented
 
-**Known divergence.** Cloudflare permits outbound WebSockets from plain
-Workers (workerd's constructor only needs `IoContext::current()`); celld
-requires a Durable Object event, because socket events need a cell to dispatch
-into and the stateless Worker pool has no persistent identity to deliver to.
-Every case in the workerd file constructs at Worker top level, which is why
-the port targets the runtime suite instead of the corpus. Closing this gap is
-a design question, not a porting one.
+**Divergence closed (2026-08-02).** Worker-context outbound sockets now work.
+The blocker was delivery, not identity: a DO socket is pushed `CellJob`s so it
+can revive a hibernated cell, while a Worker has no addressable isolate. The
+isolate polls instead, via `__ws_next`, the same way it already polls a
+streamed response body, and the socket's lifetime is the request's region —
+which is exactly what `IoContext` gives it on Cloudflare.
+
+Remaining: these cases still live in the `outbound-ws` runtime suite rather
+than the raw-V8 corpus. Moving them is now possible and is the real proof of
+parity; it wants the corpus runner to allow a live loopback peer.
 
 ### Status
 

@@ -26,10 +26,14 @@ for the entire Cloudflare Workers platform.
   propagation and reconnect edge cases across nodes have thinner coverage
   than same-node WebSockets; latency-sensitive deployments still benefit
   from owner-sticky ingress.
-- Outbound WebSockets are available from Durable Object events and keep their
-  owning cell resident for the life of the connection. They do not hibernate
-  or preserve a live transport across node migration. Applications that need
-  failover must persist connection intent and reconnect after activation.
+- Outbound WebSockets work from both Workers and Durable Objects. A Worker
+  socket lives and dies with its request, as it does on Cloudflare: when the
+  request and its `waitUntil` work finish, the socket is closed. A Durable
+  Object socket outlives individual events and keeps its cell resident for the
+  life of the connection; it does not hibernate or preserve a live transport
+  across node migration, so applications needing failover must persist
+  connection intent and reconnect after activation. A node bounds how much of
+  its residency outbound sockets may pin.
 - R2 Worker bindings are not implemented. The S3-compatible fleet bucket is
   celld infrastructure, not an application R2 binding.
 - Linux is the production target. See [support](support.md) for the macOS
