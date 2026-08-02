@@ -328,3 +328,49 @@ mod admission_tests {
         assert!(starved, "the racing model failed to starve anyone — teeth are gone");
     }
 }
+
+/// May one more cell be admitted to residency right now?
+///
+/// Two independent facts gate admission, and conflating them is what turned
+/// the 2,000-ring lab workload into a cliff rather than a plateau.
+///
+/// `sampled_pressure` is the hysteresis latch from [`PressureConfig::state`]:
+/// a periodic view of RSS, CPU, and residency, and the only thing entitled to
+/// say "this node is overloaded". The headroom test below is the other, and it
+/// is instantaneous.
+///
+/// A request that merely lost a race for the last slot has learned the second
+/// fact, not the first. If such a waiter is allowed to assert node-wide
+/// pressure, every other cell on the node is refused until the next sample —
+/// including cells that would fit — and the waiters keep the latch hot for one
+/// another. Capacity that exists then goes unused for a full sampling period.
+pub fn may_admit(
+    owned: usize,
+    pending: usize,
+    resident_high: Option<usize>,
+    sampled_pressure: bool,
+) -> bool {
+    if sampled_pressure {
+        return false;
+    }
+    resident_high.is_none_or(|high| owned.saturating_add(pending) < high)
+}
+
+#[cfg(test)]
+mod admit_tests {
+    use super::may_admit;
+
+    #[test]
+    fn headroom_admits_and_the_ceiling_refuses() {
+        assert!(may_admit(8, 1, Some(10), false));
+        assert!(!may_admit(9, 1, Some(10), false));
+        assert!(may_admit(usize::MAX, 1, None, false));
+    }
+
+    /// Sampled pressure refuses regardless of headroom — that is the whole
+    /// point of the latch, and removing it would defeat shedding.
+    #[test]
+    fn sampled_pressure_refuses_even_with_headroom() {
+        assert!(!may_admit(0, 0, Some(10), true));
+    }
+}

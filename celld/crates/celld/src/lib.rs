@@ -357,6 +357,9 @@ struct Ctx {
     lease_manager: Arc<ownership::NodeLeaseManager>,
     node_load: Arc<ownership::NodeLoadState>,
     admission_pressure: AtomicBool,
+    /// `pressure_config` with the residency ceiling removed, so the sampled
+    /// admission latch carries only what sampling is actually needed for.
+    admission_pressure_config: PressureConfig,
     shedding: AtomicBool,
     pressure_config: PressureConfig,
     pressure_ownership: PressureOwnership,
@@ -1579,14 +1582,18 @@ impl Drop for ResidentReservation {
 }
 
 fn reserve_resident(cx: &Ctx) -> Option<ResidentReservation> {
-    if cx.admission_pressure.load(Ordering::Acquire) {
-        return None;
-    }
+    // Sampled pressure is RSS/CPU only. Residency is counted exactly here, so
+    // admitting against a five-second-old view of it would refuse cells this
+    // node has already made room for.
+    let pressured = cx.admission_pressure.load(Ordering::Acquire);
     loop {
         let pending = cx.resident_reservations.load(Ordering::Acquire);
-        if cx.pressure_config.resident_high.is_some_and(|high| {
-            cx.owned_cells.load(Ordering::Acquire).saturating_add(pending) >= high
-        }) {
+        if !celld_logic::pressure::may_admit(
+            cx.owned_cells.load(Ordering::Acquire),
+            pending,
+            cx.pressure_config.resident_high,
+            pressured,
+        ) {
             return None;
         }
         if cx.resident_reservations.compare_exchange_weak(
@@ -1845,7 +1852,6 @@ async fn ensure_cell_with_admission(
             // here and ask the maintenance loop to free another cache batch;
             // leaking this transient state as HTTP 500 makes a healthy cache
             // look unavailable under churn.
-            cx.admission_pressure.store(true, Ordering::Release);
             cx.shedding.store(true, Ordering::Release);
             let elapsed = capacity_wait_started.elapsed();
             if elapsed >= RESIDENT_CAPACITY_WAIT_TIMEOUT {
@@ -2062,7 +2068,6 @@ async fn ensure_cell_with_admission(
             // completion notification instead of leaking cache churn as a
             // Worker-visible 500. A forced peer admission still rejects
             // immediately so the ingress can traverse another candidate.
-            cx.admission_pressure.store(true, Ordering::Release);
             cx.shedding.store(true, Ordering::Release);
             let elapsed = capacity_wait_started.elapsed();
             if elapsed >= RESIDENT_CAPACITY_WAIT_TIMEOUT {
@@ -4428,6 +4433,10 @@ async fn async_main() -> anyhow::Result<()> {
         lease_manager: lease_manager.clone(),
         node_load,
         admission_pressure: AtomicBool::new(false),
+        admission_pressure_config: PressureConfig {
+            resident_high: None,
+            ..pressure_config
+        },
         shedding: AtomicBool::new(false),
         pressure_config,
         pressure_ownership,
@@ -4711,8 +4720,15 @@ async fn async_main() -> anyhow::Result<()> {
                 Load { resident_cells, rss_bytes, cpu_percent_x100 },
                 was_shedding,
             );
+            // Residency is deliberately excluded: `reserve_resident` counts
+            // it exactly. Latching a sampled view of a number we already know
+            // only delays recovery by up to a full sampling period.
+            let admission = load_cx.admission_pressure_config.state(
+                Load { resident_cells: 0, rss_bytes, cpu_percent_x100 },
+                load_cx.admission_pressure.load(Ordering::Acquire),
+            );
             load_cx.admission_pressure
-                .store(pressure.admission_blocked, Ordering::Release);
+                .store(admission.admission_blocked, Ordering::Release);
             load_cx.shedding.store(pressure.shedding, Ordering::Release);
             load_cx.node_load.update(ownership::NodeLoadSample {
                 resident_cells,

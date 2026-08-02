@@ -51,6 +51,7 @@
 // The lazy-lease-shadow oracle, migrated out of the retired p0f driver — it
 // guards the live rollout's golden decision table against `lease::decide`.
 mod activation_transaction;
+mod admission;
 mod actor_call;
 #[cfg(test)]
 mod dead_node_reconciliation;
