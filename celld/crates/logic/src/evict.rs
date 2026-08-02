@@ -341,6 +341,51 @@ mod tests {
         assert_eq!(decide_post_close(100, 60, true, false), PostClose::Abort);
     }
 
+    /// A cell holding hibernatable sockets may be evicted, because hibernation
+    /// keeps the transport — but only while ownership stays on this node. A
+    /// lazy lease or a release-policy pressure handoff moves ownership, and a
+    /// live host transport cannot move with it: the socket would be left
+    /// attached to a node that no longer owns the cell, and every message on
+    /// it is then a message the owner never sees.
+    ///
+    /// This is the guard that makes `run_ws_message`'s non-owner branch
+    /// unreachable, and nothing covered it — every other case here sets
+    /// `websocket_count: 0`.
+    #[test]
+    fn a_hibernatable_socket_blocks_only_a_handoff() {
+        let cell = |sockets| CellState {
+            scope: "socketed".into(),
+            idle_s: 100,
+            has_regular_websocket: false,
+            websocket_count: sockets,
+            epoch: 1,
+        };
+        let nominated = |sockets, lazy_leases, pressure_release| {
+            let mut budget = Some(PressureBudget::new(10, 0, 4));
+            let plan = plan_candidates(
+                &[cell(sockets)],
+                60,
+                lazy_leases,
+                pressure_release,
+                &mut budget,
+            );
+            plan.pressure_candidates.contains("socketed")
+        };
+
+        // Sticky pressure keeps ownership here, so hibernating is safe.
+        assert!(nominated(2, false, false));
+        // A release-policy handoff would move ownership out from under the
+        // socket. Skip it.
+        assert!(!nominated(2, false, true));
+        // A lazy lease migrates ownership the same way.
+        assert!(!nominated(2, true, false));
+        // Both gates are about the sockets: with none attached, either policy
+        // may evict. Without this the assertions above would also hold for a
+        // planner that simply never nominates under handoff.
+        assert!(nominated(0, false, true));
+        assert!(nominated(0, true, false));
+    }
+
     #[test]
     fn plan_candidates_respects_idle_pressure_and_websocket_gates() {
         let cell = |scope: &str, idle_s, ws| CellState {

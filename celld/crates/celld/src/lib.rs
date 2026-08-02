@@ -5149,6 +5149,11 @@ async fn async_main() -> anyhow::Result<()> {
                 // move with ownership.
                 let pressure_handoff =
                     pressure_evict && scx.pressure_ownership == PressureOwnership::Release;
+                // Not redundant with the same condition in `plan_candidates`.
+                // The plan is built before `check_hibernation_replicas`, which
+                // is remote I/O, so a socket attached during that window would
+                // otherwise ride a stale plan into a handoff. This reads the
+                // live count at the moment of eviction.
                 if (scx.lazy_leases || pressure_handoff)
                     && scx
                         .websocket_counts
