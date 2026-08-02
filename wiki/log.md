@@ -10819,3 +10819,38 @@ filtered out of an application's `fetch` headers.
 Remaining for parity: move workerd's constructor cases from the runtime suite
 into the raw-V8 corpus (now possible, and the real proof), `accept()` should
 throw on a constructed socket, and `allowHalfOpen`.
+
+## 2026-08-02 — the corpus port that paid for itself immediately
+
+`websocket-constructor-test.js` now runs in the raw-V8 corpus with no known
+failures. That matters more than the count: it is workerd's own file rather
+than an adaptation of it, so the parity claim is the claim and not a
+paraphrase. It only became portable once Worker-context sockets landed, since
+every case in it constructs at Worker top level.
+
+It failed nine of twelve on the first run, in four groups, and every one was a
+real gap rather than a difference of opinion:
+
+- `WebSocketPair` was indexed but not iterable, so
+  `const [client, server] = new WebSocketPair()` — the form nearly every
+  Cloudflare example uses — threw `pair is not iterable`.
+- A pair used *directly*, rather than returned through a 101 response, never
+  carried frames at all. celld linked the two ends only on the upgrade path,
+  so an accepted pair queued into `_pending` forever and any await on delivery
+  hung. This is the second time in two days that `_pending` has swallowed
+  frames for a caller whose shape its guard did not anticipate.
+- `close()` accepted any code; WHATWG allows 1000 and 3000-4999.
+- `CloseEvent.reason` was a plain string, so a lone surrogate travelled
+  unpaired instead of becoming U+FFFD.
+- `binaryType` was a plain field, always `"arraybuffer"`, with no setter
+  validation. It is an accessor now, ignoring unrecognised values per spec,
+  and `websocket_standard_binary_type` selects the WHATWG `"blob"` default
+  with binary messages delivered as `Blob`. Opt-in only — flipping the default
+  would change what every existing binary handler receives.
+
+The general lesson is about what a corpus port is for. I had already written a
+runtime suite covering what I *believed* the constructor contract was, and it
+passed. The upstream file disagreed nine times. A test written from the same
+understanding as the implementation inherits that understanding's blind spots;
+an external corpus does not, which is the whole reason to pay the porting
+cost.

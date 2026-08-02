@@ -640,7 +640,7 @@ Surface Cells implements today (globals in `src/js.rs` plus the
 | Blob/forms | `Blob`, `File`, `FormData` | `blob-test.js`, `blob2-test.js`, `form-data-test.js`, `form-data-legacy-test.js` |
 | Events/abort | `Event`, `EventTarget`, `MessageEvent`, `CloseEvent`, `AbortController`, `AbortSignal`, `DOMException` | `events-test.js`, `abortsignal-test.js`, `abortable-fetch-test.js`, `reporterror-test.js` |
 | WebCrypto | `crypto`, `SubtleCrypto`, `CryptoKey` | `crypto-extras-test.js`, `crypto-impl-asymmetric-test.js`, `crypto-streams-test.js` (and WPT `WebCryptoAPI`) |
-| WebSocket | `WebSocket`, `WebSocketPair` | `websocket-constructor-test.js` (partially ported, see below), `websocket-client-error-test.js`, `websocket-allow-half-open-test.js` |
+| WebSocket | `WebSocket`, `WebSocketPair` | `websocket-constructor-test.js` **[x]**, `websocket-client-error-test.js`, `websocket-allow-half-open-test.js` |
 | Misc globals | `structuredClone`, `atob`/`btoa`, `performance`, `navigator`, `queueMicrotask`, `scheduler`, `setTimeout`/`setInterval` | `structuredclone-error-serialize-test.js`, `navigator-test.js`, `scheduler-test.js`, `settimeout-test.js` |
 
 #### Outbound WebSocket clients (2026-08-02)
@@ -662,6 +662,15 @@ Object event and the workerd file constructs at Worker top level:
   non-101; worth porting, it pins how a rejected upgrade surfaces
 - [ ] `websocket-allow-half-open-test.js` — `allowHalfOpen` is unimplemented
 
+**Ported in full (2026-08-02).** `websocket-constructor-test.js` runs in the
+raw-V8 corpus with no known failures — the upstream file, not an adaptation.
+It found nine gaps in four groups: `WebSocketPair` was not iterable, a pair
+used without a 101 response never carried frames, `close()` accepted codes
+outside 1000/3000-4999, `CloseEvent.reason` was not a USVString, and
+`binaryType` was a plain always-`arraybuffer` field with no setter validation
+(now an accessor, with the WHATWG `"blob"` default behind
+`websocket_standard_binary_type`).
+
 **Divergence closed (2026-08-02).** Worker-context outbound sockets now work.
 The blocker was delivery, not identity: a DO socket is pushed `CellJob`s so it
 can revive a hibernated cell, while a Worker has no addressable isolate. The
@@ -669,9 +678,11 @@ isolate polls instead, via `__ws_next`, the same way it already polls a
 streamed response body, and the socket's lifetime is the request's region —
 which is exactly what `IoContext` gives it on Cloudflare.
 
-Remaining: these cases still live in the `outbound-ws` runtime suite rather
-than the raw-V8 corpus. Moving them is now possible and is the real proof of
-parity; it wants the corpus runner to allow a live loopback peer.
+Remaining: `websocket-client-error-test.js` (needs a sidecar peer that sends
+an oversized frame; the error-on-abnormal-close half is covered in
+`outbound-ws`) and `websocket-allow-half-open-test.js` (`allowHalfOpen` is
+unimplemented). `accept()` should also throw on a constructed socket, which
+workerd enforces by keeping the accept path C++-only.
 
 ### Status
 
