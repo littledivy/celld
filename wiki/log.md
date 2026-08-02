@@ -9840,3 +9840,42 @@ availability after a fault or restoration of a local SQLite replica.
   same treatment as the fence: a runtime test that starves a waiter under
   load and fails on the racing implementation, so the fix is pinned to the
   binary rather than to the model.
+
+- 2026-08-02 (Admission wiring attempted and REVERTED — the tooth could not
+  distinguish starvation from overload) The FIFO decision landed in
+  `celld_logic::pressure::admit` with its property tests; wiring it into the
+  executor was attempted and backed out unmerged. Recording why, because the
+  reasoning matters more than the code.
+
+  The wiring itself was small: a ticket queue plus an RAII guard so a
+  departing waiter never blocks the line, replacing the `Notify` race at both
+  capacity-wait sites. It built clean and passed the engine tests. What could
+  not be produced was a runtime tooth that fails on the racing implementation
+  — and by the discipline established earlier today, an unverified fix is an
+  unpinned fix.
+
+  Three shapes were tried. A burst of never-resident cells on a single node
+  just gets correct backpressure — with no peer to forward to, requests error
+  immediately rather than waiting, so nothing starves. Warming the cells
+  first does reach the sticky-retained path that actually waits, but the
+  resulting failures were ambiguous: several waits landed at ~30,000 ms,
+  which is the STORAGE operation timeout added earlier today, not the
+  20-second capacity deadline. A test that cannot tell which deadline it
+  tripped cannot certify a fairness fix.
+
+  The deeper problem is that starvation and overload look identical from
+  outside. The fleet diagnosis only worked because a second number was
+  available — 117 evictions/s meant ~2,336 slots were freed around a waiter
+  that got none. A runtime tooth needs the same pairing: instrument
+  admissions-while-waiting, and assert that a waiter which observed many
+  admissions was itself admitted. Without that counter the test measures
+  offered load, not fairness.
+
+  Also unresolved and load-bearing for any FIFO design: strict ordering
+  introduces head-of-line blocking, so a stuck head waiter would convert a
+  partial failure into a total one. That risk was not tested either, and it
+  argues for admitting in arrival order among READY waiters rather than
+  strict FIFO.
+
+  Left as: decision + property tests landed, executor unchanged, and the
+  measured starvation still present in the working-set gate.
