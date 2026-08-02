@@ -9768,3 +9768,42 @@ availability after a fault or restoration of a local SQLite replica.
   crate it names is this one. Nothing else changed — the diff is a pure
   rename, and engine tests, 80 logic tests, 53 DST tests, strict Clippy on
   both workspaces, repository checks and the full private tier are green.
+
+- 2026-08-02 (The timed model's invariants now bind the real binary — the
+  acceptance criterion, met properly) The criterion set when the timed layer
+  was proposed was: revert the watchdog and FENCE-TIMELY fails; re-serialize
+  the wake batch and DISPATCH-TIMELY fails. What was built met that only for
+  reverts of the MODEL's own parameters. Reverting the real engine left all
+  seven timed tests green, so as a regression suite the layer was decorative;
+  the honest reaction was to meet the criterion, not to relabel the
+  deliverable.
+
+  A simulation cannot check that the engine obeys its own model — only
+  running the binary can. So the invariants are now conformance-checked, the
+  same pattern the Litestream work already uses: the model states the bound,
+  a runtime test verifies the real process against it.
+
+  `watchdogAloneFencesWithinTheModelledBound` stalls node-lease writes and
+  requires exit code 3 within TTL plus a renewal period, AND that the
+  `node_lease_watchdog_fence` event is what fired. That second assertion
+  matters because the watchdog and the bounded-renewal timeout are
+  independent layers of one rule: with both present, deleting either leaves
+  every test green. A new `CELLD_TEST_DISABLE_RENEWAL_FENCE` switch removes
+  the other layer so this one is individually pinned.
+  `dueAlarmsDispatchWhileMaintenanceIsLoaded` arms a hibernated cohort under
+  maintenance load and bounds the worst lateness.
+
+  Verified in the only way that counts. Reverting the watchdog in
+  `ownership.rs`: "celld did not exit". Re-serializing the wake tick:
+  "worst alarm fired 10279 ms after its due time". Both green when restored.
+
+  Three false starts on the dispatch test are worth recording, because each
+  was a way to write a test that proves nothing. It first fired the alarm
+  from the RESIDENT scheduler (due time too near, so the wake path never
+  ran); then its own polling loop kept the cell resident by touching it every
+  250 ms; then a single alarm measured only phase luck against the wake
+  cadence — lateness under a slow tick is uniform over the period, so one
+  sample passes or fails by coin flip. The fix was a staggered COHORT, which
+  is the same lesson the timed model had already forced for the same reason.
+  A test that exercises the wrong path, or samples one phase, is
+  indistinguishable from a passing one until you revert the fix.

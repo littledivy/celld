@@ -27,12 +27,13 @@ if (
     "wake-entries",
     "stall-fence",
     "local-reuse",
+    "dispatch",
   ].includes(
     selectedSuite,
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|dispatch]",
   );
 }
 
@@ -8186,6 +8187,241 @@ async function localCacheStaysBoundedAndPrunedCellsStillWake(): Promise<void> {
   }
 }
 
+// CONFORMANCE with the timed model (tests/dst/src/timed.rs). The model
+// asserts INV-FENCE-TIMELY: once renewals stop succeeding the node halts
+// within TTL plus one renewal period, for ANY effect duration including
+// unbounded. A simulation cannot check that the ENGINE obeys its own model —
+// only running the binary can — so this test verifies the real process
+// against the model's bound, computed by the same rule.
+//
+// It also pins the WATCHDOG specifically. The renewal loop and the watchdog
+// are independent layers of the same rule, so a test that merely asserts
+// "the process exited" stays green when either one is deleted. With the
+// renewal-loop fence disabled, only the watchdog can halt this node.
+async function watchdogAloneFencesWithinTheModelledBound(): Promise<void> {
+  const ttlMs = 1_000;
+  // The model's rule: TTL + one renewal period (ttl/5), plus generous slack
+  // for process scheduling. Deleting the watchdog does not make this slow —
+  // it makes it never happen.
+  const boundMs = ttlMs + ttlMs / 5;
+  const bucket = managedBucket(
+    `export class Agent { fetch() { return new Response("wd-agent"); } }
+     export default {
+       fetch(request, env) {
+         return new URL(request.url).pathname === "/cell"
+           ? env.AGENT.getByName("wd-cell").fetch(request)
+           : new Response("wd-ready");
+       }
+     };`,
+    {
+      doClasses: ["Agent"],
+      sqliteClasses: ["Agent"],
+      rawMetadata: {
+        bindings: [{
+          type: "durable_object_namespace",
+          name: "AGENT",
+          class_name: "Agent",
+        }],
+      },
+    },
+  );
+  const runtimeDirectory = await Deno.makeTempDir({ prefix: "celld-watchdog-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_NODE: "watchdog-conformance-node",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: String(ttlMs),
+      CELLD_IDLE_EVICT_S: "600",
+      // Only the watchdog may fence, so this test fails if it is removed.
+      CELLD_TEST_DISABLE_RENEWAL_FENCE: "1",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "warn",
+    },
+    // celld's tracing subscriber writes to STDOUT, so the fence event this
+    // test identifies by name arrives there, not on stderr.
+    stdout: "piped",
+    stderr: "null",
+  }).spawn();
+  try {
+    await waitForBody(port, "wd-ready");
+    // Own a cell: the fence is only due while the node has dependents.
+    await waitForBody(port, "wd-agent", "/cell");
+    // Black-hole the lease writes: the renewal future never returns, which
+    // is the 2026-08-01 partition's shape and what defeats a coupled fence.
+    bucket.setNodeLeaseWritesStalled(true);
+    const started = Date.now();
+    const status = await waitForExit(child, 30_000);
+    const elapsed = Date.now() - started;
+    const logs = await new Response(child.stdout).text();
+    assert.equal(
+      status.code,
+      3,
+      `the watchdog alone must fence the node (exit ${status.code})\n${logs}`,
+    );
+    assert.ok(
+      logs.includes("node_lease_watchdog_fence"),
+      `the WATCHDOG must be what fenced, not another path:\n${logs.slice(-1500)}`,
+    );
+    // Conformance with the model's bound. Slack covers process scheduling and
+    // the stall taking effect; the failure mode this guards is unbounded.
+    assert.ok(
+      elapsed < boundMs + 10_000,
+      `fenced ${elapsed} ms after the stall; the model bounds it at ${boundMs} ms`,
+    );
+  } finally {
+    bucket.releaseStalledRequests();
+    await stop([child], [bucket.server], [runtimeDirectory]);
+  }
+}
+
+// CONFORMANCE with the timed model's INV-DISPATCH-TIMELY: a due alarm is
+// dispatched promptly regardless of concurrent maintenance work. The model
+// asserts it structurally; only the running engine can show the wake path is
+// actually decoupled. Re-serializing the wake batch into the maintenance
+// cycle — the pre-2026-08-01 shape that produced a 52 s p99 on the fleet —
+// must make this fail.
+async function dueAlarmsDispatchWhileMaintenanceIsLoaded(): Promise<void> {
+  const source = `
+    export class Agent {
+      constructor(state) { this.state = state; }
+      async fetch(request) {
+        const url = new URL(request.url);
+        if (url.pathname === "/arm") {
+          const at = Date.now() + 20000;
+          await this.state.storage.setAlarm(at);
+          return new Response(String(at));
+        }
+        return new Response(JSON.stringify({
+          firedAt: (await this.state.storage.get("firedAt")) ?? null,
+          dueAt: (await this.state.storage.get("dueAt")) ?? null,
+        }));
+      }
+      async alarm() {
+        await this.state.storage.put("firedAt", Date.now());
+      }
+    }
+    export default {
+      fetch(request, env) {
+        const url = new URL(request.url);
+        const name = url.searchParams.get("n") ?? "a";
+        return url.pathname === "/"
+          ? new Response("dispatch-ready")
+          : env.AGENT.getByName(name).fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["Agent"],
+    sqliteClasses: ["Agent"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "AGENT",
+        class_name: "Agent",
+      }],
+    },
+  });
+  const runtimeDirectory = await Deno.makeTempDir({ prefix: "celld-dispatch-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_NODE: "dispatch-node",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "60000",
+      // Hibernate quickly so the alarm fires through the WAKE path — the one
+      // that must not queue behind maintenance — rather than resident polling.
+      CELLD_IDLE_EVICT_S: "2",
+      CELLD_ALARM_RESIDENT_MS: "0",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+  try {
+    await waitForBody(port, "dispatch-ready");
+    // Load the maintenance cycle with many resident cells so its sweep has
+    // real per-cell work to do — the queue a re-serialized wake batch would
+    // sit behind.
+    for (let i = 0; i < 24; i++) {
+      await waitForBody(port, "dispatch-ready", "/").catch(() => {});
+      await (await fetch(`http://127.0.0.1:${port}/x?n=load-${i}`)).text();
+    }
+    // A COHORT with staggered due times, not one alarm. A single alarm
+    // measures only where its due moment happens to fall inside the wake
+    // cadence — with a slow tick its lateness is uniform over the period, so
+    // a single sample passes or fails by coin flip. This is the same phase-luck
+    // lesson the timed model forced (see tests/dst/src/timed.rs).
+    const targets = ["t0", "t1", "t2", "t3"];
+    const armed: Record<string, number> = {};
+    for (const name of targets) {
+      armed[name] = Number(
+        await (await fetch(`http://127.0.0.1:${port}/arm?n=${name}`)).text(),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+    }
+    // The alarm is 20 s out against a 2 s idle threshold, so the cell REALLY
+    // hibernates first and its firing must come through the wake path. A
+    // nearer alarm would be fired by the resident scheduler and would prove
+    // nothing about wake decoupling — the first version of this test made
+    // exactly that mistake and passed against a reverted wake tick.
+    // Do NOT poll: every request to this cell resets its idle clock and
+    // keeps it resident, so the RESIDENT scheduler fires the alarm and the
+    // wake path is never exercised. (The first version of this test polled
+    // every 250 ms and passed against a reverted wake tick for exactly that
+    // reason.) Wait quietly past the due time, then read once.
+    await new Promise((resolve) => setTimeout(resolve, 60_000));
+    let worst = 0;
+    for (const name of targets) {
+      const body = await (await fetch(`http://127.0.0.1:${port}/get?n=${name}`)).text();
+      const firedAt: number | null = JSON.parse(body).firedAt;
+      assert.ok(firedAt !== null, `alarm ${name} must fire`);
+      worst = Math.max(worst, firedAt - armed[name]);
+    }
+
+    // The model bounds dispatch by its own tick (1 s) plus restore work. The
+    // pre-fix shape queued behind a whole maintenance cycle and measured 52 s
+    // p99 on the fleet, so this bound separates the two regimes decisively.
+    // The dedicated 1 s wake tick plus restore lands well inside this. A
+    // wake batch coupled to the maintenance cadence cannot: its lateness
+    // spans the whole cycle, and a staggered cohort always samples the bad
+    // end of that range.
+    assert.ok(
+      worst < 8_000,
+      `worst alarm fired ${worst} ms after its due time; a decoupled wake ` +
+        `tick must dispatch promptly even with maintenance loaded`,
+    );
+  } finally {
+    await stop([child], [bucket.server], [runtimeDirectory]);
+  }
+}
+
 async function wakeEntriesMirrorCommittedAlarms(): Promise<void> {
   const source = `
     export class Agent {
@@ -8962,11 +9198,15 @@ if (selectedSuite === "replication") {
   await byoEnrollmentColdStartsWithoutControlPlane();
 } else if (selectedSuite === "wake-entries") {
   await wakeEntriesMirrorCommittedAlarms();
+  await dueAlarmsDispatchWhileMaintenanceIsLoaded();
+} else if (selectedSuite === "dispatch") {
+  await dueAlarmsDispatchWhileMaintenanceIsLoaded();
 } else if (selectedSuite === "local-reuse") {
   await sameNodeWakeReusesLocalReplica();
   await localCacheStaysBoundedAndPrunedCellsStillWake();
 } else if (selectedSuite === "stall-fence") {
   await stalledLeaseRenewalStillSelfFences();
+  await watchdogAloneFencesWithinTheModelledBound();
   await stalledStorageFailsRequestsInBoundedTime();
 } else if (selectedSuite === "all") {
   await publicHelpListsConfigurationSurface();
@@ -9026,11 +9266,13 @@ if (selectedSuite === "all") {
   await markerGcRetiresOverlappingGenerationsWithoutOwnershipReads();
   await incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals();
   await wakeEntriesMirrorCommittedAlarms();
+  await dueAlarmsDispatchWhileMaintenanceIsLoaded();
   await sameNodeWakeReusesLocalReplica();
   await localCacheStaysBoundedAndPrunedCellsStillWake();
 }
 if (selectedSuite === "all" || selectedSuite === "origins") {
   await stalledLeaseRenewalStillSelfFences();
+  await watchdogAloneFencesWithinTheModelledBound();
   await stalledStorageFailsRequestsInBoundedTime();
   await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes("managed_r2");
   await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes("byo");

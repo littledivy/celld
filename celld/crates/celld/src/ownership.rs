@@ -720,8 +720,18 @@ impl NodeLeaseManager {
                     self.record_lease_end();
                 }
                 LeaseAction::Fence => {
-                    warn!("SELF-FENCE: node lease not renewed within TTL — halting");
-                    std::process::exit(3);
+                    // The renewal loop and the watchdog are INDEPENDENT layers
+                    // of the same rule, so either alone halts the node — which
+                    // means neither is pinned by a test that only asserts "the
+                    // process exited". This switch disables this layer so a
+                    // conformance test can prove the WATCHDOG alone fences
+                    // within the modelled bound.
+                    if std::env::var("CELLD_TEST_DISABLE_RENEWAL_FENCE").as_deref() == Ok("1") {
+                        warn!("renewal-loop fence disabled for conformance test");
+                    } else {
+                        warn!("SELF-FENCE: node lease not renewed within TTL — halting");
+                        std::process::exit(3);
+                    }
                 }
                 LeaseAction::Renew => {
                     since_renew = Instant::now();
