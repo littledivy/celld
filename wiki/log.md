@@ -10607,3 +10607,38 @@ is the only reason the branch is unreachable, and it is untested. The right
 test is the one protecting the invariant, not the one poking the branch the
 invariant makes dead — which is a distinction worth remembering, because the
 tempting test is the useless one.
+
+## 2026-08-02 — the guard was already pure, and already untested
+
+Task #37 turned out much smaller than budgeted, for a good reason: the
+condition that pins a socketed cell against a handoff already lives in
+`celld_logic::evict::plan_candidates`. No two-node runtime test needed — the
+decision was pure the whole time, it just had no case exercising it. Every
+existing test in that module sets `websocket_count: 0`.
+
+The proof that the gap was real: deleting the condition from the planner
+leaves the pre-existing `plan_candidates_respects_idle_pressure_and_websocket_gates`
+passing. It covers `has_regular_websocket`, which is a different gate. Only
+the new test fails. That is how a load-bearing branch sits uncovered next to a
+test that appears to be about exactly it.
+
+The new case pins both directions, which matters more than the blocking
+assertion. Sticky pressure must still evict a socketed cell, because ownership
+stays on this node and hibernation keeps the transport. A release handoff and
+a lazy lease must skip it. And with no sockets attached, either policy must
+evict — without that last pair, a planner that simply never nominates under
+handoff would satisfy everything else.
+
+One thing worth writing down rather than deleting: the executor repeats the
+same condition at `lib.rs:5137`, which reads as redundant. It is not. The plan
+is computed before `check_hibernation_replicas`, and that is remote I/O — a
+socket attached during that window would ride a stale plan straight into a
+handoff. The second check reads the live count at the moment of eviction. A
+future reader simplifying away the "duplicate" would reopen exactly the race
+the guard exists for, so the comment now says so.
+
+Two iterations ago this branch was a silent `Ok(())` with the comment "out of
+scope for now". It is now an error, observable in the journal, protected by a
+tested invariant, with the TOCTOU re-check explained. That is the whole
+progression from a code-reading question — where does an error become a
+non-error — to something that will survive contact with a future editor.
