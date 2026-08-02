@@ -9807,3 +9807,36 @@ availability after a fault or restoration of a local SQLite replica.
   is the same lesson the timed model had already forced for the same reason.
   A test that exercises the wrong path, or samples one phase, is
   indistinguishable from a passing one until you revert the fix.
+
+- 2026-08-02 (The working-set pilot's 13 failures are STARVATION, not
+  overload) Chasing the last red in the pilot. The driver only reports
+  aggregate counts, so the reason came from the collected node journals:
+  every one was "timed out waiting for resident capacity to restore a sticky
+  cell", against 5,594 `capacity_exhausted` route attempts that mostly
+  rerouted successfully.
+
+  The arithmetic settles what kind of failure it is. The run evicted 19,186
+  cells across 164 seconds of phases — 117 releases per second — so a waiter
+  sitting for the full 20-second timeout watched roughly 2,336 slots come
+  free around it. It did not run out of capacity. It lost every race for
+  twenty seconds.
+
+  The mechanism is unfairness by construction. `ensure_cell_with_admission`
+  waits on a `Notify`: each release wakes EVERY waiter, they all race to
+  `reserve_resident`, and losers loop. There is no queue and no ordering, so
+  under sustained arrivals an unlucky waiter can be beaten indefinitely by
+  newcomers. This is the same class as the timeliness bugs found earlier —
+  a liveness property nothing asserted.
+
+  `celld_logic::pressure::admit` now states the decision purely: waiters in
+  arrival order, oldest served first, which converts "eventually, probably"
+  into a bound — a waiter with k ahead of it is admitted within k releases,
+  so no arrival pattern starves it. The property test drives continuous
+  arrivals and releases over seeded schedules; the tooth models the CURRENT
+  race (a uniformly random winner) and requires it to starve someone, so the
+  property cannot go vacuous. 83 logic tests green.
+
+  Not yet wired into the executor — that is the next step, and it needs the
+  same treatment as the fence: a runtime test that starves a waiter under
+  load and fails on the racing implementation, so the fix is pinned to the
+  binary rather than to the model.

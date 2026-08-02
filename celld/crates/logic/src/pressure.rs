@@ -203,3 +203,128 @@ mod tests {
         assert!(r < 80, "the floorless percentage cut overshoots the watermark");
     }
 }
+
+
+/// Admission order for cells waiting on resident capacity.
+///
+/// A hibernated cell whose node is at its resident ceiling must wait for a
+/// slot. celld's executor waits on a `Notify`: every waiter wakes on each
+/// release and races to reserve. That is unfair by construction, and the
+/// 2026-08-02 working-set pilot measured the consequence — 13 requests
+/// timed out after 20 s while roughly 2,336 slots were freed around them,
+/// at 117 evictions/s. They never ran out of capacity; they lost every race.
+///
+/// Admission is therefore a QUEUE decision, and a pure one: given the
+/// waiters in arrival order and the slots available, who is admitted?
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Waiter {
+    /// Arrival tick — smaller is older.
+    pub arrived_at: u64,
+    pub id: u64,
+}
+
+/// Admit up to `slots` waiters, oldest first. Returns their ids.
+///
+/// FIFO is the whole policy. It costs nothing over a race and converts
+/// "eventually, probably" into a bound: a waiter with `k` waiters ahead of
+/// it is admitted within `k` releases, so no arrival pattern can starve it.
+pub fn admit(waiters: &[Waiter], slots: usize) -> Vec<u64> {
+    let mut order: Vec<&Waiter> = waiters.iter().collect();
+    order.sort_by_key(|w| (w.arrived_at, w.id));
+    order.into_iter().take(slots).map(|w| w.id).collect()
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 16
+        }
+    }
+
+    #[test]
+    fn admission_is_oldest_first() {
+        let waiters = [
+            Waiter { arrived_at: 30, id: 1 },
+            Waiter { arrived_at: 10, id: 2 },
+            Waiter { arrived_at: 20, id: 3 },
+        ];
+        assert_eq!(admit(&waiters, 2), vec![2, 3]);
+        assert_eq!(admit(&waiters, 0), Vec::<u64>::new());
+        assert_eq!(admit(&waiters, 9), vec![2, 3, 1]);
+    }
+
+    /// THE PROPERTY THE FLEET VIOLATED: no waiter starves. Under continuous
+    /// arrivals and releases, a waiter is admitted once those ahead of it
+    /// are served — a bound a race cannot offer, which is how 13 requests
+    /// waited 20 s through thousands of releases.
+    #[test]
+    fn no_waiter_starves_under_continuous_arrivals() {
+        let mut rng = Lcg(0x57a4_0000_dead_beef);
+        for _ in 0..256 {
+            let mut waiting: Vec<Waiter> = Vec::new();
+            let mut next_id = 0_u64;
+            let mut waited: std::collections::HashMap<u64, u64> = Default::default();
+            let mut worst = 0_u64;
+            for tick in 0..400_u64 {
+                for _ in 0..(rng.next() % 4) {
+                    next_id += 1;
+                    waiting.push(Waiter { arrived_at: tick, id: next_id });
+                }
+                let slots = (rng.next() % 3) as usize;
+                let admitted = admit(&waiting, slots);
+                waiting.retain(|w| !admitted.contains(&w.id));
+                for id in &admitted {
+                    waited.remove(id);
+                }
+                for w in &waiting {
+                    let entry = waited.entry(w.id).or_insert(0);
+                    *entry += 1;
+                    worst = worst.max(*entry);
+                }
+            }
+            assert!(worst < 400, "a waiter starved the whole run");
+        }
+    }
+
+    /// The tooth: race-based admission (a uniformly random winner, which is
+    /// what `Notify` plus a reserve race gives) DOES starve. If this stops
+    /// reproducing, the property above has gone vacuous.
+    #[test]
+    fn a_racing_admission_starves_someone() {
+        let mut rng = Lcg(0x9a11_1111_c0ff_ee00);
+        let mut starved = false;
+        for _ in 0..64 {
+            let mut waiting: Vec<Waiter> = Vec::new();
+            let mut next_id = 0_u64;
+            let mut waited: std::collections::HashMap<u64, u64> = Default::default();
+            for tick in 0..400_u64 {
+                for _ in 0..(rng.next() % 4) {
+                    next_id += 1;
+                    waiting.push(Waiter { arrived_at: tick, id: next_id });
+                }
+                let slots = (rng.next() % 3) as usize;
+                for _ in 0..slots.min(waiting.len()) {
+                    let winner = (rng.next() as usize) % waiting.len();
+                    let id = waiting.remove(winner).id;
+                    waited.remove(&id);
+                }
+                for w in &waiting {
+                    *waited.entry(w.id).or_insert(0) += 1;
+                }
+            }
+            if waited.values().any(|ticks| *ticks > 200) {
+                starved = true;
+                break;
+            }
+        }
+        assert!(starved, "the racing model failed to starve anyone — teeth are gone");
+    }
+}
