@@ -10463,3 +10463,42 @@ the number without being a fix. The cause of the knee's sharpness is still not
 established — a 10% capacity difference should not be worth 2x throughput
 either, which says the underlying sensitivity is still there and the floor
 merely changes where you sit on it.
+
+## 2026-08-02 — a truncated response delivered as a successful one
+
+Left the residency frontier after eight hypotheses and went looking for
+correctness rather than throughput. The first place worth checking was what
+happens to a response body when a peer dies mid-transfer, because that failure
+lands after the status line is already committed and there is no way to take
+it back.
+
+`proxy()` read peer bodies with:
+
+    r.bytes().await.map(|body| body.to_vec()).unwrap_or_default()
+
+A body that fails mid-read becomes an empty `Vec`, and the caller gets HTTP
+200 with no content. Nothing separates that from a cell that legitimately
+returned nothing. A truncated response was being delivered as a successful
+one, on the ordinary non-streamed proxy path — the common case, not an exotic
+streaming corner.
+
+This is the worst failure class in the session so far. The earlier ones cost
+availability: a request failed that need not have, a gate stopped gating. This
+one hands back wrong data and says it is fine.
+
+The read error now surfaces. reqwest classifies it `decode=true
+connect=false`, so the dispatcher calls it ambiguous and never re-sends it,
+which is right — the owner ran the request, and a retry could double-apply.
+That the routing classification already handles this correctly is a small
+payoff from lifting it into `celld_logic::routing` earlier today.
+
+The conformance fixture is a fake peer that speaks the celld protocol,
+declares 4,096 bytes, sends a couple of dozen, and hangs up. Reverting the fix
+fails the suite with `{"ok":true,"body":""}` — the corruption written out in
+full.
+
+Worth noting how this was found: not by a fleet experiment but by reading the
+proxy path asking "where does an error become a non-error". `unwrap_or_default`
+on an I/O result is that pattern in one line. The same question is worth
+asking of the streamed path, where `pump_http_stream` carries chunks after the
+headers are gone; that is the next thing to check, and it is not yet checked.
