@@ -8,7 +8,9 @@
 // response is an OUTPUT EDGE the sync gate does not cover, so a client can
 // observe bytes describing a write that is not yet replicated.
 export class Streamer {
-  constructor(state) { this.state = state; }
+  constructor(state) {
+    this.state = state;
+  }
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname.endsWith("/count")) {
@@ -43,7 +45,7 @@ export class Streamer {
   }
 }
 export default {
-  async fetch(request, env) {
+  fetch(request, env) {
     const url = new URL(request.url);
     const name = url.searchParams.get("n") ?? "stream-1";
     return env.STREAMER.get(env.STREAMER.idFromName(name)).fetch(request);

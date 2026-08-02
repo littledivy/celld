@@ -32,6 +32,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
 use crate::protocol::{DeployPointer, Manifest};
+use celld_logic::routing;
 use celld_logic::pressure::Load;
 use celld_logic::pressure::PressureConfig;
 use js::CellJob;
@@ -642,6 +643,33 @@ fn owner_unreachable(
     anyhow::Error::new(source).context(format!(
         "{DURABLE_OBJECT_ROUTING_ERROR_MARKER}{detail}",
     ))
+}
+
+/// Drop a cached node record so the next resolution re-reads it. A node's
+/// address is otherwise cached until its lease expires, which would make a
+/// failed route sticky for the whole lease window — including across the
+/// redispatch that is supposed to escape it.
+fn forget_node_route(cx: &Ctx, node: &str) {
+    cx.node_cache.lock().unwrap().remove(node);
+    cx.node_unavailable_cache.lock().unwrap().remove(node);
+}
+
+/// How far a failed peer dispatch got, which is what decides whether it may be
+/// re-sent. Only a connect-phase transport error is known to have put no bytes
+/// on the wire; anything else may have run on the owner already.
+fn classify_attempt(error: Option<&anyhow::Error>) -> Option<routing::Attempt> {
+    let error = error?;
+    if error.downcast_ref::<StaleRoute>().is_some() {
+        return Some(routing::Attempt::NotOwner);
+    }
+    let connect = error
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(reqwest::Error::is_connect);
+    Some(if connect {
+        routing::Attempt::NeverConnected
+    } else {
+        routing::Attempt::Ambiguous
+    })
 }
 
 fn stale_owner_unavailable(scope: &str, owner: &str) -> anyhow::Error {
@@ -2225,7 +2253,8 @@ async fn run_do_cancellable(
         dispatch_us: 0,
         attempts: 0,
     });
-    let mut retried_stale_owner = false;
+    let mut redispatched_stale = 0;
+    let mut redispatched_unreachable = 0;
     let mut rejected_capacity_peers = HashSet::new();
     loop {
         if let Some(timing) = websocket_timing.as_mut() {
@@ -2307,12 +2336,10 @@ async fn run_do_cancellable(
                 if result.is_err() {
                     cx.owner_cache.lock().unwrap().remove(request.scope);
                 }
-                let stale = result
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| error.downcast_ref::<StaleRoute>().is_some());
-                if stale {
-                    if owner.epoch == 0 {
+                if let Some(attempt) = classify_attempt(result.as_ref().err()) {
+                    // An admission rejection is not the owner failing: try the
+                    // next peer without spending the stale-route budget.
+                    if attempt == routing::Attempt::NotOwner && owner.epoch == 0 {
                         rejected_capacity_peers.insert(owner.node.clone());
                         ownership::reject_capacity_peer(
                             &mut *cx.capacity_peers.lock().await,
@@ -2320,8 +2347,15 @@ async fn run_do_cancellable(
                         );
                         continue;
                     }
-                    if !retried_stale_owner {
-                        retried_stale_owner = true;
+                    let spent = match attempt {
+                        routing::Attempt::NotOwner => &mut redispatched_stale,
+                        _ => &mut redispatched_unreachable,
+                    };
+                    if routing::may_redispatch(attempt, *spent) {
+                        *spent += 1;
+                        if attempt == routing::Attempt::NeverConnected {
+                            forget_node_route(cx, &owner.node);
+                        }
                         continue;
                     }
                 }
@@ -2599,7 +2633,8 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
     -> anyhow::Result<js::RpcData>
 {
     use base64::Engine;
-    let mut retried_stale_owner = false;
+    let mut redispatched_stale = 0;
+    let mut redispatched_unreachable = 0;
     let mut rejected_capacity_peers = HashSet::new();
     loop {
         match ensure_cell_for_request(cx, scope).await? {
@@ -2659,12 +2694,32 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
                     body.as_bytes(),
                     &owner.node,
                 )?;
-                let r = request
+                let sent = request
                     .header("content-type", "application/json")
                     .body(body)
                     .send()
-                    .await
-                    .map_err(|error| owner_unreachable(scope, &owner.addr, error))?;
+                    .await;
+                let r = match sent {
+                    Ok(r) => r,
+                    Err(error) => {
+                        let error = owner_unreachable(scope, &owner.addr, error);
+                        // A connection that was never established carried no
+                        // request bytes, so re-sending cannot double-apply.
+                        let retry = classify_attempt(Some(&error))
+                            == Some(routing::Attempt::NeverConnected)
+                            && routing::may_redispatch(
+                                routing::Attempt::NeverConnected,
+                                redispatched_unreachable,
+                            );
+                        if !retry {
+                            return Err(error);
+                        }
+                        redispatched_unreachable += 1;
+                        cx.owner_cache.lock().unwrap().remove(scope);
+                        forget_node_route(cx, &owner.node);
+                        continue;
+                    }
+                };
                 peer_auth::validate_response(r.headers())?;
                 if response_is_stale(r.headers()) {
                     cx.owner_cache.lock().unwrap().remove(scope);
@@ -2676,8 +2731,11 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
                         );
                         continue;
                     }
-                    if !retried_stale_owner {
-                        retried_stale_owner = true;
+                    if routing::may_redispatch(
+                        routing::Attempt::NotOwner,
+                        redispatched_stale,
+                    ) {
+                        redispatched_stale += 1;
                         continue;
                     }
                     return Err(stale_owner_unavailable(scope, &owner.addr));

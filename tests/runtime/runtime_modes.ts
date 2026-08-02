@@ -28,12 +28,13 @@ if (
     "stall-fence",
     "local-reuse",
     "dispatch",
+    "peer-retry",
   ].includes(
     selectedSuite,
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|dispatch]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|dispatch|peer-retry]",
   );
 }
 
@@ -1374,6 +1375,11 @@ function managedBucket(
   setAllRequestsStalled(stalled: boolean): void;
   releaseStalledRequests(): void;
   setDeleteFault(keyIncludes: string | null): void;
+  setUnroutableNode(
+    node: string | null,
+    reader: string | null,
+    reads: number,
+  ): void;
 } {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
@@ -1386,6 +1392,9 @@ function managedBucket(
   // in-flight requests, so a never-resolving handler would hang teardown.
   const stalledResolvers: Array<() => void> = [];
   let deleteFaultKeyIncludes: string | null = null;
+  let unroutableNodeKey: string | null = null;
+  let unroutableNodeReader: string | null = null;
+  let unroutableNodeReads = 0;
   let concurrentCellOwnershipRequests = 0;
   let maxConcurrentCellOwnershipRequests = 0;
   let concurrentReplicaLists = 0;
@@ -1563,7 +1572,20 @@ function managedBucket(
             },
           );
         }
-        return new Response(object.body, {
+        // Hand back an unroutable address for the first N reads of a node
+        // record. A peer that resolves it cannot complete a TCP handshake,
+        // which is the one dispatch failure that provably ran nothing.
+        let body: BodyInit = object.body;
+        if (
+          unroutableNodeReads > 0 && unroutableNodeKey !== null &&
+          key === unroutableNodeKey && accessKey === unroutableNodeReader
+        ) {
+          unroutableNodeReads--;
+          const record = JSON.parse(decoder.decode(object.body));
+          record.addr = UNROUTABLE_ADDR;
+          body = encoder.encode(JSON.stringify(record));
+        }
+        return new Response(body, {
           headers: {
             "Content-Type": "application/octet-stream",
             "ETag": object.etag,
@@ -1672,7 +1694,161 @@ function managedBucket(
     setDeleteFault(keyIncludes: string | null): void {
       deleteFaultKeyIncludes = keyIncludes;
     },
+    setUnroutableNode(
+      node: string | null,
+      reader: string | null,
+      reads: number,
+    ): void {
+      unroutableNodeKey = node === null ? null : `nodes/${node}.json`;
+      unroutableNodeReader = reader;
+      unroutableNodeReads = reads;
+    },
   };
+}
+
+// TEST-NET-1 (RFC 5737): never routable, so a peer that resolves it fails in
+// the connect phase — the one dispatch failure that provably put no request
+// bytes on the wire, and so the only one safe to re-send.
+const UNROUTABLE_ADDR = "192.0.2.1:9";
+
+/// A peer whose first resolution of the owner is unroutable must re-resolve
+/// and re-send rather than failing the caller. The 2026-08-02 1,000-ring lab
+/// run failed 57 requests this way: TCP handshakes to peers stalled past the
+/// 3s connect timeout during an activation burst, and celld surfaced every one
+/// as a routing error even though none of them had reached the owner.
+async function transientlyUnreachableOwnerIsRedispatched(): Promise<void> {
+  const objectBody = "peer-retry-body";
+  const source = `
+    export class TestObject {
+      async fetch() {
+        return new Response(${JSON.stringify(objectBody)});
+      }
+    }
+    export default {
+      async fetch(request, env) {
+        const id = env.OBJECT.idFromName("peer-retry");
+        if (new URL(request.url).pathname === "/scope") {
+          return new Response("TestObject:" + id.toString());
+        }
+        const response = await env.OBJECT.get(id).fetch("http://object/");
+        return new Response(await response.text());
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const ownerNode = "peer-retry-owner";
+  const peerNode = "peer-retry-peer";
+  const peerAccessKey = "peer-retry-access";
+  const runtimeOwner = await Deno.makeTempDir({ prefix: "cells-peer-retry-o-" });
+  const runtimePeer = await Deno.makeTempDir({ prefix: "cells-peer-retry-p-" });
+  const portOwner = availableLoopbackPort();
+  let portPeer = availableLoopbackPort();
+  while (portPeer === portOwner) portPeer = availableLoopbackPort();
+  const children: Deno.ChildProcess[] = [];
+  const logs: Promise<string>[] = [];
+  const startNode = (
+    port: number,
+    runtime: string,
+    node: string,
+    accessKey: string,
+  ) => {
+    const child = new Deno.Command(binary, {
+      args: [
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        `127.0.0.1:${port}`,
+        "--advertise",
+        `127.0.0.1:${port}`,
+      ],
+      env: {
+        LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+        CELLD_WORKERS: "1",
+        CELLD_TTL_MS: "10000",
+        CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+        AWS_ACCESS_KEY_ID: accessKey,
+        AWS_SECRET_ACCESS_KEY: "standalone-secret",
+        AWS_REGION: "auto",
+        AWS_EC2_METADATA_DISABLED: "true",
+        RUST_LOG: "celld=info",
+        TMPDIR: runtime,
+        CELLD_NODE: node,
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+    // celld's tracing subscriber writes to stdout, not stderr.
+    logs.push(new Response(child.stdout).text());
+    logs.push(new Response(child.stderr).text());
+    return child;
+  };
+
+  let logText = "";
+  try {
+    children.push(
+      startNode(portOwner, runtimeOwner, ownerNode, "owner-retry-access"),
+    );
+    // Activate the cell on the owner so the peer has someone to forward to.
+    await waitForBody(portOwner, objectBody);
+    const scope = await (
+      await fetch(`http://127.0.0.1:${portOwner}/scope`)
+    ).text();
+    children.push(startNode(portPeer, runtimePeer, peerNode, peerAccessKey));
+    // Ready the peer on a path that does not route to the cell: resolving the
+    // owner here would cache its address and the fault below would never fire.
+    await waitForBody(portPeer, scope, "/scope");
+
+    // Arm the fault only against the peer's credentials: the owner reads its
+    // own record on the lease path, and must not consume the one-shot.
+    bucket.setUnroutableNode(ownerNode, peerAccessKey, 1);
+    const response = await fetch(`http://127.0.0.1:${portPeer}/`, {
+      signal: AbortSignal.timeout(30_000),
+    });
+    const body = await response.text();
+    bucket.setUnroutableNode(null, null, 0);
+
+    assert.equal(
+      body,
+      objectBody,
+      "a peer must recover from an unroutable owner by re-resolving and re-sending",
+    );
+    assert.equal(response.status, 200);
+  } finally {
+    for (const child of children) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+      await child.status;
+    }
+    await bucket.server.shutdown();
+    logText = (await Promise.all(logs)).join("\n");
+    await Deno.remove(runtimeOwner, { recursive: true });
+    await Deno.remove(runtimePeer, { recursive: true });
+  }
+  // The fault must actually have fired: without this the test would pass just
+  // as well against a peer that never attempted the bad address. Asserted
+  // after cleanup so it cannot mask a failure raised inside the body.
+  assert.ok(
+    /peer owner unreachable[^\n]*connect=true/.test(logText),
+    "the peer must have recorded a connect-phase failure against the owner",
+  );
+  assert.ok(
+    logText.includes(UNROUTABLE_ADDR),
+    `the peer must have attempted ${UNROUTABLE_ADDR}`,
+  );
 }
 
 async function nodeLeaseUsesDedicatedStorageTransport(): Promise<void> {
@@ -9201,6 +9377,8 @@ if (selectedSuite === "replication") {
   await dueAlarmsDispatchWhileMaintenanceIsLoaded();
 } else if (selectedSuite === "dispatch") {
   await dueAlarmsDispatchWhileMaintenanceIsLoaded();
+} else if (selectedSuite === "peer-retry") {
+  await transientlyUnreachableOwnerIsRedispatched();
 } else if (selectedSuite === "local-reuse") {
   await sameNodeWakeReusesLocalReplica();
   await localCacheStaysBoundedAndPrunedCellsStillWake();
