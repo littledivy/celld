@@ -10179,3 +10179,67 @@ without ever dropping the dead route, and INV-BOUNDED is what stops it.
 
 Two of the four teeth are the two defects found in the lab earlier today.
 The simulator would now catch both independently.
+
+## 2026-08-02 — the 2,000-ring cliff has a mechanism
+
+The standing red frontier finally reproduced cleanly, and this time the
+journals explain it.
+
+Same build, same fleet, same 120s/c256 shape:
+
+  1,000 rings — 77,134 requests, 0 failures, 643 rps, p50 129ms
+  2,000 rings —  1,962 requests, 419 failures, 12.9 rps, p50 7.8s
+
+Doubling the working set costs ~50x the throughput. Not degradation, a cliff.
+
+The first 2,000-ring run of the session was confounded — it followed the
+1,000-ring run without a restart, so the previous run's cells had already
+consumed the residency cap, and it looked twice as bad (6.7 rps). Re-running
+from a freshly restarted fleet still collapses, so the cliff is real and not
+an artifact of accumulated state.
+
+Where the time goes, from 13,025 route records on one node: `capacity_wait`
+dominates at p99 5.18s against a total p99 of 6.19s. `restore_us` averages
+3.6ms, so the local-reuse work from earlier in the week is holding and cold
+storage is not the problem. Ten hops per traversal multiply a multi-second
+capacity wait into the 24s and 7.8s client latencies observed.
+
+The route outcomes say what is actually happening. On one node: 2,002
+`activated`, 1,867 `capacity_peer`, 1,191 `capacity_exhausted`, and only 121
+`remote_owner`. Those 2,002 activations are 2,002 *distinct* cells, each
+activated exactly once — no thrash. That node took ownership of the entire
+2,000-cell workload inside 120 seconds, and so did the others: every node
+ended pinned at `resident_cells=900`, the low-water mark, which is ~9,000
+residencies for a 2,000-cell working set. Requests are not being forwarded to
+owners, they are re-activating cells locally, and ownership migrates.
+
+The mechanism is a per-node global admission latch. `reserve_resident`
+(`lib.rs:1582`) returns `None` for *every* cell whenever `admission_pressure`
+is set. That flag is set by any single failed reservation
+(`lib.rs:1848`, `lib.rs:2065`) and cleared in exactly one place — the load
+sampler, on its five-second cadence (`lib.rs:4714`). Worse, the wait loop
+re-arms the flag on every iteration, so the waiters it blocks keep it hot for
+each other:
+
+    if let Some(r) = reserve_resident(cx) { break r }   // None while latched
+    cx.admission_pressure.store(true, ...)              // waiter re-arms it
+
+So one momentary capacity miss blocks admissions for the whole node until the
+next sampler tick, independent of whether capacity actually exists. That
+predicts a capacity wait clustered at the sampler period, and the measured
+p99 is 5.18s against a 5s sampler. It also explains why 1,000 rings is
+perfectly clean: it never trips the latch, so the pathology is invisible
+until the working set crosses it.
+
+This is a hypothesis with strong agreement rather than a proven cause — the
+proof is a fix that moves the number. But the shape is familiar from earlier
+today: a *latch that outlives the condition that set it*, which is the same
+defect family as the node-cache address that stayed sticky for a whole lease
+window. Something becomes true transiently, and nothing re-examines it until
+a timer says so.
+
+Not fixing it in this pass. The latch exists to shed load, and replacing it
+badly turns a throughput cliff into an overload collapse; it wants a proper
+admission design (per-cell rather than per-node refusal, and clearing driven
+by the capacity change that resolves it rather than by a sampler) plus the
+FIFO admission work already queued behind task #24.
