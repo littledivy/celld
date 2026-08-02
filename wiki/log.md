@@ -10502,3 +10502,32 @@ proxy path asking "where does an error become a non-error". `unwrap_or_default`
 on an I/O result is that pattern in one line. The same question is worth
 asking of the streamed path, where `pump_http_stream` carries chunks after the
 headers are gone; that is the next thing to check, and it is not yet checked.
+
+## 2026-08-02 — the streamed path audited, and it holds
+
+Follow-up to the truncated-body corruption. Two questions: does the streamed
+proxy path have the same defect, and is the shape anywhere else?
+
+**The streamed path is correct.** It is the more exposed one — chunks are
+carried long after the status line and headers are committed, so a mid-stream
+failure has no header left to signal with — but the plumbing does the right
+thing. `pump_http_stream` forwards the error as an `Err` chunk,
+`Body::from_stream` turns that into a body error rather than a clean end, and
+`content-length` and `transfer-encoding` are stripped upstream so the transfer
+is chunked and an abort is visible to the client as an incomplete message.
+
+Verified rather than read, because a plausible reading of the code is exactly
+what this session keeps getting wrong. The suite now runs three modes: a
+streamed positive control that must deliver its body in full, then buffered
+and streamed truncation that must both fail. The positive control is the part
+that matters — without it, "the truncated case errored" could be true for
+reasons having nothing to do with truncation, and the test would pass while
+proving nothing.
+
+**The shape is not elsewhere.** Swept the engine for `unwrap_or_default()` and
+friends applied to an I/O result. One other hit reads an error response's text
+for a diagnostic message, which is a legitimate use of the default. No other
+data path swallows a read failure.
+
+So the corruption found in the previous pass was a single site, and it is now
+closed with the neighbouring path covered against the same class.
