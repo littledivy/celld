@@ -45,6 +45,50 @@ pub fn may_redispatch(attempt: Attempt, spent: u32) -> bool {
     }
 }
 
+/// What the router does after a failed attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// Resolve the owner again and re-send. `forget_node` additionally drops
+    /// the cached node record, whose address is otherwise trusted until the
+    /// node's lease expires — re-resolving without it returns the identical
+    /// failed route, so the redispatch is wasted.
+    Redispatch { forget_node: bool },
+    /// Give up and answer the caller.
+    Fail,
+}
+
+/// Per-request redispatch state. Budgets are counted per failure class so a
+/// route that is both stale and unreachable still terminates.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Dispatcher {
+    spent_not_owner: u32,
+    spent_never_connected: u32,
+}
+
+impl Dispatcher {
+    /// Record a failed attempt and decide what happens next.
+    pub fn on_failure(&mut self, attempt: Attempt) -> Next {
+        let spent = match attempt {
+            Attempt::NotOwner => self.spent_not_owner,
+            _ => self.spent_never_connected,
+        };
+        if !may_redispatch(attempt, spent) {
+            return Next::Fail;
+        }
+        match attempt {
+            Attempt::NotOwner => {
+                self.spent_not_owner += 1;
+                // Ownership moved; the address is still good.
+                Next::Redispatch { forget_node: false }
+            }
+            _ => {
+                self.spent_never_connected += 1;
+                Next::Redispatch { forget_node: true }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Attempt;

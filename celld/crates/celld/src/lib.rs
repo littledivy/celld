@@ -2253,8 +2253,7 @@ async fn run_do_cancellable(
         dispatch_us: 0,
         attempts: 0,
     });
-    let mut redispatched_stale = 0;
-    let mut redispatched_unreachable = 0;
+    let mut dispatcher = routing::Dispatcher::default();
     let mut rejected_capacity_peers = HashSet::new();
     loop {
         if let Some(timing) = websocket_timing.as_mut() {
@@ -2347,13 +2346,10 @@ async fn run_do_cancellable(
                         );
                         continue;
                     }
-                    let spent = match attempt {
-                        routing::Attempt::NotOwner => &mut redispatched_stale,
-                        _ => &mut redispatched_unreachable,
-                    };
-                    if routing::may_redispatch(attempt, *spent) {
-                        *spent += 1;
-                        if attempt == routing::Attempt::NeverConnected {
+                    if let routing::Next::Redispatch { forget_node } =
+                        dispatcher.on_failure(attempt)
+                    {
+                        if forget_node {
                             forget_node_route(cx, &owner.node);
                         }
                         continue;
@@ -2633,8 +2629,7 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
     -> anyhow::Result<js::RpcData>
 {
     use base64::Engine;
-    let mut redispatched_stale = 0;
-    let mut redispatched_unreachable = 0;
+    let mut dispatcher = routing::Dispatcher::default();
     let mut rejected_capacity_peers = HashSet::new();
     loop {
         match ensure_cell_for_request(cx, scope).await? {
@@ -2705,18 +2700,17 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
                         let error = owner_unreachable(scope, &owner.addr, error);
                         // A connection that was never established carried no
                         // request bytes, so re-sending cannot double-apply.
-                        let retry = classify_attempt(Some(&error))
-                            == Some(routing::Attempt::NeverConnected)
-                            && routing::may_redispatch(
-                                routing::Attempt::NeverConnected,
-                                redispatched_unreachable,
-                            );
-                        if !retry {
+                        let attempt = classify_attempt(Some(&error))
+                            .unwrap_or(routing::Attempt::Ambiguous);
+                        let routing::Next::Redispatch { forget_node } =
+                            dispatcher.on_failure(attempt)
+                        else {
                             return Err(error);
-                        }
-                        redispatched_unreachable += 1;
+                        };
                         cx.owner_cache.lock().unwrap().remove(scope);
-                        forget_node_route(cx, &owner.node);
+                        if forget_node {
+                            forget_node_route(cx, &owner.node);
+                        }
                         continue;
                     }
                 };
@@ -2731,11 +2725,9 @@ async fn run_rpc(cx: &Arc<Ctx>, scope: &str, name: Option<&str>, method: &str,
                         );
                         continue;
                     }
-                    if routing::may_redispatch(
-                        routing::Attempt::NotOwner,
-                        redispatched_stale,
-                    ) {
-                        redispatched_stale += 1;
+                    if dispatcher.on_failure(routing::Attempt::NotOwner)
+                        != routing::Next::Fail
+                    {
                         continue;
                     }
                     return Err(stale_owner_unavailable(scope, &owner.addr));
