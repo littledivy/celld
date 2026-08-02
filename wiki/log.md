@@ -10091,3 +10091,53 @@ cleanup runs under `set -e`, so a best-effort prune took the whole upload
 down with it. The first fast-candidate run of this session installed the new
 build on exactly zero nodes and reported success for the ones it never
 reached.
+
+## 2026-08-02 — the replication gate, finally observed (and one way it disappears)
+
+`sync_wait` gates the consume-delete of a wake entry: deleting the durable
+hint while the commit that consumed the alarm is still local-only loses both
+the alarm and the thing that would have revived it. The mechanism had never
+once been observed working in production, and it degrades silently —
+`SyncWait::Unsupported` returns `true` and the delete proceeds ungated.
+
+Six hours of journals had shown no sync-wait warning of any kind, which
+proved nothing: `Durable` logs nothing, and the deployed workloads had no
+alarms, so the consume path never ran. Absence of warnings was never
+evidence.
+
+The instrument already existed — `maintenance_cycle_timing` emits
+`sync_waits` when nonzero — so the missing ingredient was only a workload.
+The alarm probe would not run (its manifest carries July 30 ingress addresses
+and the tailnet has since re-registered every node, so all 200 room baselines
+failed), so I armed 60 chatroom alarms directly across the fleet. 20 armed;
+the rest failed on peer reachability from n1.
+
+Result: `sync_waits=2` on nearly every node, zero `sync-wait
+rejected/failed/timed out`, zero `control socket absent`. `Failed` always
+warns and `Unsupported` warns once per process, so every one of those calls
+returned `Durable`. **The gate works in production.** First positive evidence.
+
+Then the interesting half. The gate had no test coverage whatsoever: the fake
+replicator never created a control socket, so every runtime test took the
+`Unsupported` fallback. The gate could have been deleted outright and nothing
+would have gone red. Teaching the fake replicator to serve `POST /sync`
+exposed a second problem immediately — the socket would not bind under the
+test's TMPDIR.
+
+celld derives the socket path from TMPDIR, and macOS caps unix socket paths
+at 104 bytes. The test's path was 110. The daemon's bind fails, `sync_wait`
+reports `Unsupported`, and every consume-delete proceeds ungated. That is not
+a test artifact: any operator with a long TMPDIR silently loses the
+replication gate, with one startup warning as the only trace. celld now falls
+back to a short absolute path rather than losing a durability guarantee to an
+environment variable.
+
+The new `replication-gate` suite asserts both directions — a healthy
+replicator deletes the consumed entry, a refusing one must not — and is held
+by reverting `SyncWait::Failed` to an ungated delete, which fails it.
+
+The pattern worth naming: both defects this session were *silent
+degradations*. A connect failure that was quietly surfaced as a routing
+error, and a socket that quietly stopped gating. Neither was detectable from
+the outside, and in both cases the fallback was the safe-looking branch. The
+fake replicator's bind failure now prints for exactly this reason.
