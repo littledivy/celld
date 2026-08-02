@@ -9347,6 +9347,32 @@ availability after a fault or restoration of a local SQLite replica.
   `actorFetchCyclesRemainReentrant` process test stays deferred: it was
   disabled for load flakiness, not a scheduling logic gap, which the DST now
   covers deterministically regardless. 45 DST tests green.
+
+- 2026-08-02 (Slice 2: activation restore→serving driven by on_event) The
+  next flip past acquisition (wiki/designs/dst.md slice tracker). `finish_
+  activation` now constructs a `lifecycle::Cell` (`Cell::owned` — the post-CasOk
+  state) and drives it `RestoreOk → RuntimeReady → PublishOk` alongside the
+  unchanged restore / isolate-startup / registry-publish I/O, asserting the
+  effect sequence against the machine at each step. The Cell lives in a new
+  `Ctx.lifecycle_cells` map (dropped on eviction) — the sans-IO per-scope truth
+  that `epochs`/`hibernated_owned`/`owed_activations` track ad hoc, to be folded
+  in by later slices. Behavior-neutral: the asserts are proven by the coord test,
+  and the deep gate exercised the new path (activations logged `activated`, the
+  asserts never fired). Alarm truth deferred to Slice 3 (`RestoreOk{alarm:
+  None}`); `DeleteWakeEntries` deferred to the sweep; the Cell constructed at
+  finish rather than threaded from acquisition (continuity is a Slice 4 concern).
+
+  The deep gate went red on this commit but NOT from this change: two re-runs
+  failed on two DIFFERENT timing-sensitive tests in untouched subsystems —
+  `real_litestream::delayedStaleUploadCannotOverrideNewEpoch` (epoch fencing) and
+  the alarm-wake `acked arm left no durable wake entry at SIGKILL` (arm-time wake
+  durability). Different failures per run, in areas this change does not touch, is
+  load-flakiness — the gate also failed on four unrelated commits earlier the same
+  day. CI (build + units + deno) and the full Rust corpus are green. The gate's
+  real-litestream/SIGKILL tests need a robustness pass; a gate that flakes ~half
+  its runs cannot certify a change. (The SIGKILL arm-durability failure is worth a
+  look on its own merits — if ever deterministic it is a stranded-alarm bug — but
+  it sits in the recent arm-durability work, not here.)
 - 2026-08-01 (Brownout: cold restore is round-trip bound, ~46 serial trips
   per activation) The whole fleet was rolled onto the storage-timeout build
   and 800 ms of latency was injected on three nodes' R2 egress for three

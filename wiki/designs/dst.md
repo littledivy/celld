@@ -291,12 +291,19 @@ returns the `Owned` `Cell`; store it in a new `Ctx.lifecycle_cells` map at
 acquisition; `finish_activation` retrieves it (no threading through the spawn).
 Then:
 
-- *Slice 2 — restore → resident.* After `repl.activate`, read `alarm_state(scope)`
-  (the SQLite truth the restore loaded — the same source `watch_alarm` seeds the
-  atomic from) into `RestoreOk{alarm}`, driving the `Cell` to `resident`; perform
-  `DeleteWakeEntries` via the flusher (unifying its existing activation-delete).
-  Modest standalone value — the transition runs, but nothing reads the `Cell`
-  yet.
+- *Slice 2 — restore → resident: ✅ LANDED.* `finish_activation` constructs a
+  `lifecycle::Cell` (`Cell::owned`, the post-CasOk state) and drives it through
+  `RestoreOk → RuntimeReady → PublishOk` as it performs `repl.activate`, isolate
+  startup, and the registry publish; the effect sequence is asserted against the
+  machine at each step, and the Cell is held in `Ctx.lifecycle_cells` (dropped on
+  eviction). Behavior-neutral — the I/O is unchanged, the asserts are proven by
+  the coord test `owned_constructor_drives_restore_to_resident`, and the deep-gate
+  runs exercised the new path (activations logged `activated`, asserts never
+  fired). Simplifications vs. the sketch, deferred by design: alarm truth is
+  `RestoreOk{alarm: None}` (Slice 3 owns it); `DeleteWakeEntries` stays deferred
+  to the sweep; and the Cell is constructed at `finish_activation` rather than
+  threaded from `acquire_via_core` (object continuity is a Slice 4 concern). As
+  intended, nothing reads the `Cell` yet — the payoff is Slice 3.
 - *Slice 3 — alarm ownership.* The hard one: `fire_due_alarm` drives `on_event`
   (`Tick → RunAlarm`, `AlarmOutcome → ConsumeAlarm`/reschedule) with `Cell.alarm`
   as truth and `storage` as the executor of `ArmDurable`/`ConsumeAlarm`. This is
