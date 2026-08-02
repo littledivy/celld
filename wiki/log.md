@@ -10141,3 +10141,41 @@ degradations*. A connect failure that was quietly surfaced as a routing
 error, and a socket that quietly stopped gating. Neither was detectable from
 the outside, and in both cases the fallback was the safe-looking branch. The
 fake replicator's bind failure now prints for exactly this reason.
+
+## 2026-08-02 — routing joins the simulator
+
+The peer forward is the most-executed path in celld and had no DST model at
+all. `may_redispatch` was proven exhaustively in isolation, but that only
+covers the decision, not the system: whether a request is actually executed
+at most once, and whether recoverable failures are actually recovered, across
+ownership moves and stale routes. Worse, half of this session's routing fix
+lived in imperative engine code — the node-cache eviction — where the
+simulator could not reach it.
+
+So the eviction moved into the pure layer. `celld_logic::routing::Dispatcher`
+now returns `Redispatch { forget_node }` rather than a bare yes/no, because
+which caches a redispatch drops is not an implementation detail: re-resolving
+without dropping the node record returns the identical failed route, and the
+retry is wasted. That is exactly the bug that made the first conformance run
+fail, and it is now expressible.
+
+The sim drives the shipping `Dispatcher`, which is the part that matters. To
+confirm that is real rather than architectural decoration, setting
+`MAX_NEVER_CONNECTED` to 0 fails INV-PROGRESS at seed 1 — the simulator sees
+regressions in the production constant, not in a copy of it.
+
+Invariants: AT-MOST-ONCE (holding on schedules where the owner ran the
+request and only the reply was lost), PROGRESS (a request that never hit an
+ambiguous failure always completes), BOUNDED (termination against a peer that
+fails forever).
+
+Teeth: retrying an ambiguous failure, keeping the cached node record across a
+connect failure, refusing to redispatch at all, and an unbudgeted retry loop.
+The last one exists because INV-BOUNDED was decorative without it — with
+budgets of one, nothing healthy comes near sixteen steps, and none of the
+other three teeth loop forever either. A bound that nothing can approach is
+not an invariant, it is a comment. `Bug::UnboundedRetry` retries forever
+without ever dropping the dead route, and INV-BOUNDED is what stops it.
+
+Two of the four teeth are the two defects found in the lab earlier today.
+The simulator would now catch both independently.
