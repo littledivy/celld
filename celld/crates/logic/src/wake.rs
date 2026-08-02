@@ -978,16 +978,6 @@ mod tests {
         assert_eq!(parse_entry_key("deploy/x"), None);
     }
 
-    // The exactly-expired boundary is load-bearing: `<=` keeps the singleton
-    // waker role live; `<` would stall it on a lease that expired this instant.
-    #[test]
-    fn waker_lease_claim_covers_the_expiry_boundary() {
-        assert!(waker_may_claim(true, i64::MAX, 0), "we already hold it");
-        assert!(waker_may_claim(false, 100, 100), "exactly expired must be claimable");
-        assert!(waker_may_claim(false, 99, 100), "expired: claimable");
-        assert!(!waker_may_claim(false, 101, 100), "still live and not ours: skip");
-    }
-
     #[test]
     fn entry_keys_sort_by_due_time() {
         let early = entry_key(1_784_896_496_789, "a/cell");

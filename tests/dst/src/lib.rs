@@ -51,11 +51,13 @@
 // The lazy-lease-shadow oracle, migrated out of the retired p0f driver — it
 // guards the live rollout's golden decision table against `lease::decide`.
 mod activation_transaction;
-mod admission;
 mod actor_call;
+mod admission;
 #[cfg(test)]
 mod dead_node_reconciliation;
 mod lazy_shadow;
+#[cfg(test)]
+mod logic_predicates;
 mod pressure_floor;
 mod routing;
 mod timed;
@@ -334,8 +336,7 @@ fn run_with_ambiguity(
                     // node is told it failed, so it does not refresh its own
                     // monotonic clock and will fence while the bucket still
                     // shows it live.
-                    let ambiguous_now =
-                        ambiguous && rng.below(AMBIGUOUS_ONE_IN) == 0;
+                    let ambiguous_now = ambiguous && rng.below(AMBIGUOUS_ONE_IN) == 0;
                     store.lease_expires[id] = wall + TTL_MS;
                     if ambiguous_now {
                         obs.saw_ambiguous_renew = true;
