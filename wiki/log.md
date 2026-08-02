@@ -9915,3 +9915,38 @@ availability after a fault or restoration of a local SQLite replica.
   a sharper design — a write rate well above the sync interval and a kill
   timed immediately after a burst — and remains unmeasured. Not claiming
   RPO=0 from this run.
+
+- 2026-08-02 (Streaming: it works, it really streams, and it is a new
+  fixture) The example matrix had no streaming case, and the sync-gate
+  research had flagged streamed bodies as an unresolved OUTPUT EDGE for the
+  durability gate, so `tests/lab/stream-probe` now exists: a Durable Object
+  returning a `ReadableStream` of timed, self-describing chunks, with a
+  durable write before the first byte.
+
+  It works end to end, and it genuinely streams rather than buffering. Ten
+  chunks generated 200 ms apart arrived spread over 1.41 s with correct
+  ordering, and identically whether the request entered at the owner or at a
+  peer that proxies to it — celld forwards DO response bodies as streams
+  (`x-celld-body-stream`) rather than materialising them, so the cross-node
+  hop preserves incremental delivery. Chunk order and content were exact in
+  every trial.
+
+  One number worth a second look later: first byte arrived at about 1.0-1.2 s
+  even though chunk zero is enqueued immediately, and the observed spread
+  (1.41 s) is shorter than the 1.8 s of generation that follows it, which
+  suggests a couple of chunks' worth of buffering somewhere in the path. Not
+  a correctness problem; possibly activation cost plus chunked-encoding
+  boundaries. Worth decomposing before any streaming claim is published.
+
+  The durability question this fixture exists to ask is still OPEN. Three
+  attempts failed to demonstrate the acked-write RPO: a SIGKILL of the true
+  owner under load lost nothing (60 observed writes, 60 durable), and so did
+  killing the owner and leaving it DOWN so the takeover had to restore
+  strictly from R2 — but that last run only got 8 writes in before the kill,
+  because the load was aimed solely at the node being killed, so it proves
+  nothing either. Two plausible reasons no loss appeared at these rates: tiny
+  writes against a 1-second sync interval, and celld's local crash-recovery
+  from the dead session directory preserving the tail on same-host restart.
+  A conclusive design needs a write rate well above the sync interval, load
+  spread across ingresses so it survives the kill, and the killed node left
+  down. RPO remains unmeasured; no claim either way.
