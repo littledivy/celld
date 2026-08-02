@@ -10572,3 +10572,38 @@ by test, and one guard that could not be observed failing. It is a cheaper
 technique than any fleet experiment run this session, and it works because the
 failure it looks for is invisible by construction: nothing in a metric, a
 journal, or a benchmark can show you a failure that was recorded as a success.
+
+## 2026-08-02 — full private suite green, and a test not written
+
+Checkpoint rather than a finding. The day landed a lot in the request path —
+connect-phase redispatch, node-cache eviction, the routing Dispatcher lifted
+into `celld-logic`, the admission predicate, the replication-gate socket
+fallback, the truncated-body fix, the websocket branch — and all of it had
+only been verified against targeted suites. `deno task test:private` passes
+end to end: engine, DST, the runtime matrix, the workerd conformance corpus,
+the CMCP paths, and native deploy.
+
+Two things were considered and deliberately not built.
+
+**The orphaned-socket conformance test.** The plan was to force
+`run_ws_message`'s `CellRoute::Remote` branch and assert the socket closes.
+Working through it, the branch needs ownership to move while a socket is
+attached, and the eviction guard exists precisely to stop that. Any test would
+have to fabricate a state the system does not produce — clearing local
+residency and rewriting ownership by hand — which proves the branch does what
+it is written to do and nothing about whether celld can reach it. Not worth
+writing.
+
+**The ws-density fleet run.** Intended to see whether the new warning ever
+fires under load. It needs a chat corpus manifest, and the manifests carry
+ingress addresses captured when they were generated; the tailnet has
+re-registered every node since, which is the same staleness that made the
+alarm probe fail earlier today (task #29). Fixing that is the prerequisite,
+not a detour to take mid-experiment.
+
+What the audit did surface is a real coverage gap, now task #37: nothing tests
+that an attached websocket pins its cell against pressure handoff. That guard
+is the only reason the branch is unreachable, and it is untested. The right
+test is the one protecting the invariant, not the one poking the branch the
+invariant makes dead — which is a distinction worth remembering, because the
+tempting test is the useless one.
