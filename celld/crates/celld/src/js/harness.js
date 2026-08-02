@@ -3985,10 +3985,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       __sockets.set(this._id, this);
       const connection = __ws_connect(this._id, scope, id, JSON.stringify(requested));
       __registerWaitUntil(connection);
-      if (this._polled) {
-        this._pumping = true;
-        __registerWaitUntil(this._pump());
-      }
+      if (this._polled) this._startPump();
       connection.then((protocol) => {
         if (this.readyState === WebSocket.READY_STATE_CLOSING) {
           if (this._pendingClose) {
@@ -4008,6 +4005,16 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         this._dispatchClose(1006, "", false);
       });
     }
+  }
+  // The pump ends only when the socket closes, so it must NOT be registered
+  // as waitUntil work: that would hold the request open for as long as the
+  // socket lives, and the region can only reclaim an abandoned socket by
+  // exiting. Its `__ws_next` ops still belong to the region and are driven
+  // while the request runs, then aborted with it.
+  _startPump() {
+    if (this._pumping) return;
+    this._pumping = true;
+    this._pump().catch(() => {});
   }
   // Drain the host queue for an isolate-polled socket. Each `__ws_next` is an
   // ordinary async op, so the request's region owns it and aborts it if the
@@ -4074,10 +4081,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     // delivers nothing until it is accepted; this is where it starts.
     if (this._outbound && this.readyState === WebSocket.READY_STATE_CONNECTING) {
       this.readyState = WebSocket.READY_STATE_OPEN;
-      if (this._polled && !this._pumping) {
-        this._pumping = true;
-        __registerWaitUntil(this._pump());
-      }
+      if (this._polled) this._startPump();
     }
   }
   send(data) {

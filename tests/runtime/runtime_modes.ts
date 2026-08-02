@@ -32,12 +32,13 @@ if (
     "replication-gate",
     "truncated-body",
     "outbound-ws",
+    "ws-stress",
   ].includes(
     selectedSuite,
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
   );
 }
 
@@ -2655,6 +2656,268 @@ async function outboundWebSocketClients(): Promise<void> {
       // Left for the OS.
     }
   }
+}
+
+/// Load through both outbound-WebSocket delivery paths at once.
+///
+/// The two paths have different machinery and different failure modes. A
+/// Durable Object socket is pushed events by the host and pins its cell
+/// resident; a Worker socket is polled by the isolate and is torn down by the
+/// request's region. Under concurrency the interesting question is not
+/// throughput but whether either path leaks: sockets that outlive their
+/// request, queues left in the registry, cells pinned by connections nobody
+/// holds any more.
+///
+/// The echo peer counts opens and closes, so a leak shows up as a gap.
+async function outboundWebSocketsSurviveConcurrentLoad(): Promise<void> {
+  const source = `
+    const TEXT = "y".repeat(32);
+    async function exchange(target, rounds) {
+      return await new Promise((resolve) => {
+        let socket;
+        try {
+          socket = new WebSocket(target, []);
+        } catch (error) {
+          resolve({ ok: false, stage: "construct" });
+          return;
+        }
+        let seen = 0;
+        const timer = setTimeout(() => resolve({ ok: false, stage: "stuck" }), 20000);
+        socket.addEventListener("open", () => socket.send(TEXT));
+        socket.addEventListener("message", () => {
+          seen++;
+          if (seen < rounds) { socket.send(TEXT); return; }
+          clearTimeout(timer);
+          resolve({ ok: true, seen });
+          socket.close(1000, "done");
+        });
+        socket.addEventListener("error", () => {
+          clearTimeout(timer);
+          resolve({ ok: false, stage: "error", seen });
+        });
+      });
+    }
+    export class WsClient {
+      constructor(state) { this.state = state; }
+      async fetch(request) {
+        const url = new URL(request.url);
+        const result = await exchange(
+          url.searchParams.get("target"),
+          Number(url.searchParams.get("rounds") ?? 3),
+        );
+        const runs = ((await this.state.storage.get("runs")) ?? 0) + 1;
+        await this.state.storage.put("runs", runs);
+        return Response.json({ ...result, path: "do", runs });
+      }
+    }
+    export default {
+      async fetch(request, env) {
+        const url = new URL(request.url);
+        if (url.pathname === "/abandon") {
+          // Open and walk away without closing. Nothing in the application
+          // will ever close this socket; only the request's region can.
+          const socket = new WebSocket(url.searchParams.get("target"), []);
+          await new Promise((resolve) => {
+            socket.addEventListener("open", resolve);
+            socket.addEventListener("error", resolve);
+          });
+          return Response.json({ ok: true, path: "abandon" });
+        }
+        if (url.pathname === "/worker") {
+          const result = await exchange(
+            url.searchParams.get("target"),
+            Number(url.searchParams.get("rounds") ?? 3),
+          );
+          return Response.json({ ...result, path: "worker" });
+        }
+        const name = url.searchParams.get("cell") ?? "c0";
+        return env.WS_CLIENT.get(env.WS_CLIENT.idFromName(name)).fetch(request);
+      },
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["WsClient"],
+    sqliteClasses: ["WsClient"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "WS_CLIENT",
+        class_name: "WsClient",
+      }],
+    },
+  });
+
+  let opened = 0;
+  let closed = 0;
+  const echo = Deno.serve({ hostname: "127.0.0.1", port: 0 }, (request) => {
+    const { socket, response } = Deno.upgradeWebSocket(request);
+    socket.binaryType = "arraybuffer";
+    opened++;
+    socket.onmessage = (event) => {
+      try {
+        socket.send(event.data);
+      } catch {
+        // Peer closed first.
+      }
+    };
+    socket.onclose = () => {
+      closed++;
+    };
+    socket.onerror = () => {};
+    return response;
+  });
+  const target = `ws://127.0.0.1:${(echo.addr as Deno.NetAddr).port}/`;
+
+  const runtimeDirectory = await Deno.makeTempDir({ prefix: "celld-ws-stress-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_WORKERS: "4",
+      CELLD_TTL_MS: "60000",
+      CELLD_NODE: "ws-stress",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "celld=warn",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+
+  const CONCURRENCY = 24;
+  const PER_PATH = 240;
+  const CELLS = 40;
+  const results = { do: { ok: 0, fail: 0 }, worker: { ok: 0, fail: 0 } };
+  const stages: Record<string, number> = {};
+  let liveOpened = -1;
+  let liveClosed = -1;
+
+  try {
+    // Wait for the deployment, then a warm round trip on each path.
+    const deadline = Date.now() + 30_000;
+    let ready = false;
+    while (Date.now() < deadline && !ready) {
+      try {
+        const probe = await fetch(
+          `http://127.0.0.1:${port}/worker?target=${encodeURIComponent(target)}&rounds=1`,
+          { signal: AbortSignal.timeout(3000) },
+        );
+        ready = ((await probe.json()) as { ok?: boolean }).ok === true;
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+    }
+    assert.ok(ready, "the probe must complete one outbound round trip");
+
+    // Abandoned sockets first: if the region does not reclaim them, the peer
+    // still holds them open when the leak check runs at the end.
+    const ABANDONED = 40;
+    for (let batch = 0; batch < ABANDONED; batch += 8) {
+      await Promise.all(
+        Array.from({ length: Math.min(8, ABANDONED - batch) }, async () => {
+          const url = new URL(`http://127.0.0.1:${port}/abandon`);
+          url.searchParams.set("target", target);
+          // The pump is registered as waitUntil work, so a socket nobody
+          // closes keeps the request open until the region reclaims it.
+          // Without that, this call never returns.
+          const response = await fetch(url, {
+            signal: AbortSignal.timeout(30_000),
+          }).catch((error) => {
+            throw new Error(
+              `an abandoned socket blocked its request: ${error}`,
+            );
+          });
+          assert.equal(
+            ((await response.json()) as { ok?: boolean }).ok,
+            true,
+            "an abandoned-socket request must still answer",
+          );
+        }),
+      );
+    }
+
+    let issued = 0;
+    const drive = async () => {
+      for (;;) {
+        const seq = issued++;
+        if (seq >= PER_PATH * 2) return;
+        const path = seq % 2 === 0 ? "do" : "worker";
+        const url = new URL(`http://127.0.0.1:${port}/${path}`);
+        url.searchParams.set("target", target);
+        url.searchParams.set("rounds", "3");
+        if (path === "do") url.searchParams.set("cell", `c${seq % CELLS}`);
+        try {
+          const response = await fetch(url, {
+            signal: AbortSignal.timeout(30_000),
+          });
+          const body = await response.json() as { ok?: boolean; stage?: string };
+          if (body.ok) results[path].ok++;
+          else {
+            results[path].fail++;
+            const key = `${path}:${body.stage ?? "unknown"}`;
+            stages[key] = (stages[key] ?? 0) + 1;
+          }
+        } catch (error) {
+          results[path].fail++;
+          const key = `${path}:${error instanceof Error ? error.name : "throw"}`;
+          stages[key] = (stages[key] ?? 0) + 1;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: CONCURRENCY }, () => drive()));
+
+    // Read the leak counters while celld is still ALIVE. Killing the process
+    // closes every socket, so a gap measured after teardown is always zero
+    // and the check would prove nothing.
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    liveOpened = opened;
+    liveClosed = closed;
+  } finally {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already exited.
+    }
+    await child.status;
+    await echo.shutdown().catch(() => {});
+    await bucket.server.shutdown();
+    try {
+      await Deno.remove(runtimeDirectory, { recursive: true });
+    } catch {
+      // The replicator child may still be writing.
+    }
+  }
+
+  assert.equal(
+    results.do.fail + results.worker.fail,
+    0,
+    `both paths must complete under load: ${JSON.stringify({ results, stages })}`,
+  );
+  assert.equal(results.do.ok, PER_PATH);
+  assert.equal(results.worker.ok, PER_PATH);
+  // Every socket opened must have been closed. A Worker socket the region
+  // forgot, or a cell socket left behind by a finished event, shows up here as
+  // a peer connection that never went away.
+  assert.ok(
+    liveOpened >= PER_PATH * 2 + 40,
+    `the peer must have seen every connection: opened ${liveOpened}`,
+  );
+  assert.equal(
+    liveOpened - liveClosed,
+    0,
+    `every outbound socket must be closed while the node is still running: ` +
+      `opened ${liveOpened}, closed ${liveClosed}`,
+  );
 }
 
 async function nodeLeaseUsesDedicatedStorageTransport(): Promise<void> {
@@ -10351,6 +10614,8 @@ if (selectedSuite === "replication") {
   await transientlyUnreachableOwnerIsRedispatched();
 } else if (selectedSuite === "outbound-ws") {
   await outboundWebSocketClients();
+} else if (selectedSuite === "ws-stress") {
+  await outboundWebSocketsSurviveConcurrentLoad();
 } else if (selectedSuite === "truncated-body") {
   await truncatedPeerBodyIsNotReportedAsSuccess("streamed-complete");
   await truncatedPeerBodyIsNotReportedAsSuccess("buffered");

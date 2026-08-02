@@ -522,10 +522,18 @@ thread_local! {
     /// exit; these are the host-side resources that abort cannot reach, so
     /// the region closes them itself.
     static WS_PULL_REGION: RefCell<Vec<Vec<u64>>> = const { RefCell::new(Vec::new()) };
+    /// Sockets opened before the region exists. A handler runs synchronously
+    /// up to its first await BEFORE its run loop is entered, so a socket
+    /// constructed at the top of a handler is created with no frame to belong
+    /// to. The loop adopts these when it starts.
+    static WS_PULL_PENDING: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn ws_region_enter() {
-    WS_PULL_REGION.with(|regions| regions.borrow_mut().push(Vec::new()));
+    let adopted = WS_PULL_PENDING.with(|pending| {
+        pending.borrow_mut().drain(..).collect::<Vec<_>>()
+    });
+    WS_PULL_REGION.with(|regions| regions.borrow_mut().push(adopted));
 }
 
 /// Close every isolate-polled socket the closing region opened. A Worker
@@ -545,7 +553,9 @@ fn ws_region_track(id: u64) {
     WS_PULL_REGION.with(|regions| {
         if let Some(current) = regions.borrow_mut().last_mut() {
             current.push(id);
+            return;
         }
+        WS_PULL_PENDING.with(|pending| pending.borrow_mut().push(id));
     });
 }
 pub enum WsIn { Text(String), Binary(Vec<u8>) }
