@@ -2833,6 +2833,7 @@ case "$command" in
     case "$command" in
       setup | overlay | overlay-status | upload | upload-celld | upload-image | \
         pull-image | configure | deploy | deploy-density | deploy-chat | deploy-actor-bench | \
+        deploy-stream-probe | \
         deploy-worker-bench | deploy-example | start-loaded | start-spare | start-all | \
         wait-ready | stop-all | \
         fresh-local-state | status | diagnose | collect)
@@ -2860,6 +2861,7 @@ case "$command" in
       deploy-density) deploy_fixture tests/p0/perf/density ;;
       deploy-chat) deploy_fixture tests/lab/chatroom ;;
       deploy-actor-bench) deploy_fixture tests/lab/actor-bench ;;
+      deploy-stream-probe) deploy_fixture tests/lab/stream-probe ;;
       deploy-worker-bench)
         if [[ $# -gt 1 || ($# -eq 1 && ! "$1" =~ ^(A|B)$) ]]; then
           echo "usage: ./fleet.sh deploy-worker-bench [A|B]" >&2
