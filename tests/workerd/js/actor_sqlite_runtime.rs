@@ -2634,10 +2634,16 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
     let (regular_sender, mut regular_receiver) = tokio::sync::mpsc::unbounded_channel();
     super::ws_register(regular.id, regular_sender);
     worker
-        .dispatch_ws(&scope, regular.id, "Hi from Worker!", &event_receiver)
+        .dispatch_ws(
+            &scope,
+            regular.id,
+            super::WsIn::Text("Hi from Worker!".into()),
+            &event_receiver,
+        )
         .expect("dispatch regular WebSocket message");
     match regular_receiver.try_recv().expect("regular message response") {
         super::WsOut::Text(message) => assert_eq!(message, "regular message from DO"),
+        super::WsOut::Binary(_) => panic!("regular message arrived as a binary frame"),
         super::WsOut::Close(_, _) => panic!("regular message unexpectedly closed the socket"),
     }
     worker
@@ -2655,7 +2661,9 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
             assert_eq!(code, 1000);
             assert_eq!(reason, "regular close from DO");
         }
-        super::WsOut::Text(_) => panic!("regular close unexpectedly sent a message"),
+        super::WsOut::Text(_) | super::WsOut::Binary(_) => {
+            panic!("regular close unexpectedly sent a message")
+        }
     }
     assert_eq!(
         rpc(&mut worker, &scope, "closeObservation"),
@@ -2704,7 +2712,7 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
         .dispatch_ws(
             &scope,
             hibernatable.id,
-            "Hi from Worker!",
+            super::WsIn::Text("Hi from Worker!".into()),
             &event_receiver,
         )
         .expect("dispatch hibernatable WebSocket message");
@@ -2714,6 +2722,9 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
     {
         super::WsOut::Text(message) => {
             assert_eq!(message, "Hibernatable message from DO.");
+        }
+        super::WsOut::Binary(_) => {
+            panic!("hibernatable message arrived as a binary frame");
         }
         super::WsOut::Close(_, _) => {
             panic!("hibernatable message unexpectedly closed the socket");
@@ -2737,7 +2748,7 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
             assert_eq!(code, 1000);
             assert_eq!(reason, "Hibernatable close from DO");
         }
-        super::WsOut::Text(_) => {
+        super::WsOut::Text(_) | super::WsOut::Binary(_) => {
             panic!("hibernatable close unexpectedly sent a message");
         }
     }

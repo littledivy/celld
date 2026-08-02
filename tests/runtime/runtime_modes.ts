@@ -31,12 +31,13 @@ if (
     "peer-retry",
     "replication-gate",
     "truncated-body",
+    "outbound-ws",
   ].includes(
     selectedSuite,
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|dispatch|peer-retry|replication-gate|truncated-body]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws]",
   );
 }
 
@@ -2058,6 +2059,373 @@ async function truncatedPeerBodyIsNotReportedAsSuccess(
       /peer owner unreachable[^\n]*connect=false[^\n]*decode=true/.test(logText),
       "a truncated body must be recorded as an ambiguous, non-connect failure",
     );
+  }
+}
+
+/// Outbound WebSocket clients from a Durable Object: `new WebSocket(url)`.
+///
+/// The socket lives in the host, decoupled from the isolate, and is NOT
+/// hibernatable — it pins its cell resident for the life of the connection.
+/// That makes two host-side bounds part of the contract rather than polish: a
+/// handshake that never completes must not hold the originating event open
+/// forever, and one cell must not be able to consume a node's residency budget
+/// by opening sockets in a loop.
+async function outboundWebSocketClients(): Promise<void> {
+  const source = `
+    export class Client {
+      constructor(state) { this.state = state; this.held = []; }
+      async fetch(request) {
+        const url = new URL(request.url);
+        const target = url.searchParams.get("url");
+        const mode = url.searchParams.get("mode") ?? "text";
+        const protocols = url.searchParams.get("proto")
+          ? [url.searchParams.get("proto")] : [];
+        if (url.pathname === "/spec") {
+          const failures = [];
+          const check = (name, fn) => {
+            try {
+              fn();
+            } catch (error) {
+              failures.push(name + ": " + String(error));
+            }
+          };
+          const expectThrow = (name, fn, expected) => {
+            try {
+              fn();
+              failures.push(name + ": expected " + expected);
+            } catch (error) {
+              if (error?.name !== expected) {
+                failures.push(name + ": got " + error?.name);
+              }
+            }
+          };
+          check("statics", () => {
+            if (WebSocket.CONNECTING !== 0 || WebSocket.OPEN !== 1 ||
+              WebSocket.CLOSING !== 2 || WebSocket.CLOSED !== 3) {
+              throw new Error("spec ready-state constants missing");
+            }
+          });
+          check("emptyProtocolsArray", () => {
+            const ws = new WebSocket("wss://example.invalid/", []);
+            if (ws.url !== "wss://example.invalid/") throw new Error("url " + ws.url);
+            if (ws.protocol !== "") throw new Error("protocol " + ws.protocol);
+            if (ws.readyState !== WebSocket.CONNECTING) {
+              throw new Error("readyState " + ws.readyState);
+            }
+            ws.close();
+          });
+          check("singleProtocolString", () => {
+            const ws = new WebSocket("wss://example.invalid/", "chat");
+            ws.close();
+          });
+          expectThrow(
+            "invalidProtocolToken",
+            () => new WebSocket("wss://example.invalid/", "has spaces"),
+            "SyntaxError",
+          );
+          expectThrow(
+            "duplicateProtocols",
+            () => new WebSocket("wss://example.invalid/", ["chat", "chat"]),
+            "SyntaxError",
+          );
+          expectThrow(
+            "closeReasonTooLong",
+            () => {
+              const ws = new WebSocket("wss://example.invalid/");
+              ws.close(1000, "x".repeat(124));
+            },
+            "SyntaxError",
+          );
+          expectThrow(
+            "closeReasonMultibyteExceeds",
+            () => {
+              const ws = new WebSocket("wss://example.invalid/");
+              ws.close(1000, "\u00e9".repeat(62));
+            },
+            "SyntaxError",
+          );
+          check("closeReasonExact123Bytes", () => {
+            const ws = new WebSocket("wss://example.invalid/");
+            ws.close(1000, "x".repeat(123));
+          });
+          return Response.json({ ok: failures.length === 0, failures });
+        }
+        const hold = url.pathname === "/hold";
+        const result = await new Promise((resolve) => {
+          let socket;
+          try {
+            socket = new WebSocket(target, protocols);
+          } catch (error) {
+            resolve({ ok: false, stage: "construct", message: String(error) });
+            return;
+          }
+          const timer = setTimeout(
+            () => resolve({ ok: false, stage: "stuck" }),
+            25000,
+          );
+          socket.addEventListener("open", () => {
+            if (hold) {
+              this.held.push(socket);
+              clearTimeout(timer);
+              resolve({ ok: true, held: true, protocol: socket.protocol });
+              return;
+            }
+            if (mode === "binary") socket.send(new Uint8Array([7, 8, 9]));
+            else socket.send("ping");
+          });
+          socket.addEventListener("message", (event) => {
+            clearTimeout(timer);
+            const binary = event.data instanceof ArrayBuffer;
+            resolve({
+              ok: true,
+              binary,
+              protocol: socket.protocol,
+              data: binary
+                ? Array.from(new Uint8Array(event.data))
+                : event.data,
+            });
+            socket.close(1000, "done");
+          });
+          socket.addEventListener("error", (event) => {
+            clearTimeout(timer);
+            resolve({
+              ok: false,
+              stage: "error",
+              message: String(event?.message ?? ""),
+            });
+          });
+        });
+        return Response.json(result);
+      }
+    }
+    export default {
+      fetch(request, env) {
+        const name = new URL(request.url).searchParams.get("cell") ?? "one";
+        return env.CLIENT.get(env.CLIENT.idFromName(name)).fetch(request);
+      },
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["Client"],
+    sqliteClasses: ["Client"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "CLIENT",
+        class_name: "Client",
+      }],
+    },
+  });
+
+  // An echo server that negotiates a subprotocol when one is offered.
+  const echo = Deno.serve({ hostname: "127.0.0.1", port: 0 }, (request) => {
+    const offered = request.headers.get("sec-websocket-protocol");
+    const protocol = offered?.split(",")[0]?.trim();
+    const { socket, response } = Deno.upgradeWebSocket(
+      request,
+      protocol ? { protocol } : {},
+    );
+    socket.binaryType = "arraybuffer";
+    socket.onmessage = (event) => {
+      try {
+        socket.send(event.data);
+      } catch {
+        // Peer closed first.
+      }
+    };
+    socket.onerror = () => {};
+    return response;
+  });
+  const echoPort = (echo.addr as Deno.NetAddr).port;
+
+  // A listener that completes the TCP connect and then says nothing, so the
+  // handshake hangs and only the host-side timeout can end it.
+  const blackhole = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  const blackholePort = (blackhole.addr as Deno.NetAddr).port;
+  const held: Deno.Conn[] = [];
+  const blackholeLoop = (async () => {
+    for await (const connection of blackhole) held.push(connection);
+  })();
+
+  const runtimeDirectory = await Deno.makeTempDir({ prefix: "celld-obws-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "60000",
+      CELLD_NODE: "outbound-ws",
+      // Short enough to assert on, long enough not to race a local handshake.
+      CELLD_OUTBOUND_WS_CONNECT_MS: "2000",
+      CELLD_MAX_OUTBOUND_WEBSOCKETS: "2",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "celld=warn",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+
+  const call = async (path: string, query: string) => {
+    const response = await fetch(
+      `http://127.0.0.1:${port}${path}?${query}`,
+      { signal: AbortSignal.timeout(30_000) },
+    );
+    return await response.json() as Record<string, unknown>;
+  };
+  const wsUrl = (path = "") => `ws://127.0.0.1:${echoPort}${path}`;
+
+  try {
+    // Wait for the deployment before the first outbound attempt.
+    const deadline = Date.now() + 20_000;
+    let ready = false;
+    while (Date.now() < deadline && !ready) {
+      try {
+        const probe = await call(
+          "/connect",
+          `url=${encodeURIComponent(wsUrl())}&cell=warmup`,
+        );
+        ready = probe.ok === true;
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      }
+    }
+    assert.ok(ready, "the fixture must complete one outbound round trip");
+
+    const text = await call(
+      "/connect",
+      `url=${encodeURIComponent(wsUrl())}&cell=text&proto=chat.v1`,
+    );
+    assert.equal(text.ok, true, `text round trip failed: ${JSON.stringify(text)}`);
+    assert.equal(text.binary, false, "a text frame must arrive as a string");
+    assert.equal(text.data, "ping");
+    assert.equal(
+      text.protocol,
+      "chat.v1",
+      "the negotiated subprotocol must reach the socket",
+    );
+
+    const binary = await call(
+      "/connect",
+      `url=${encodeURIComponent(wsUrl())}&cell=binary&mode=binary`,
+    );
+    assert.equal(binary.ok, true, `binary round trip failed: ${JSON.stringify(binary)}`);
+    assert.equal(
+      binary.binary,
+      true,
+      "a binary frame must arrive as an ArrayBuffer, not a lossy string",
+    );
+    assert.deepEqual(binary.data, [7, 8, 9]);
+
+    // A handshake that never completes must end at the host timeout, not hang
+    // the originating event. The fixture's own 25s guard would report "stuck".
+    const started = Date.now();
+    const stalled = await call(
+      "/connect",
+      `url=${encodeURIComponent(`ws://127.0.0.1:${blackholePort}/`)}&cell=stalled`,
+    );
+    const elapsed = Date.now() - started;
+    assert.equal(
+      stalled.stage,
+      "error",
+      `a stalled handshake must surface as an error: ${JSON.stringify(stalled)}`,
+    );
+    assert.ok(
+      elapsed < 15_000,
+      `the handshake timeout must bound the wait, took ${elapsed}ms`,
+    );
+
+    // The per-cell ceiling: two sockets held open, the third refused.
+    for (const index of [1, 2]) {
+      const holdResult = await call(
+        "/hold",
+        `url=${encodeURIComponent(wsUrl())}&cell=capped`,
+      );
+      assert.equal(
+        holdResult.ok,
+        true,
+        `hold ${index} must succeed: ${JSON.stringify(holdResult)}`,
+      );
+    }
+    const refused = await call(
+      "/connect",
+      `url=${encodeURIComponent(wsUrl())}&cell=capped`,
+    );
+    assert.equal(
+      refused.ok,
+      false,
+      `the third outbound socket must be refused: ${JSON.stringify(refused)}`,
+    );
+    assert.match(
+      String(refused.message),
+      /outbound WebSocket/i,
+      "the refusal must name the outbound socket ceiling",
+    );
+
+    // Constructor and close() validation, ported from workerd's
+    // `websocket-constructor-test.js` (the cases that need no live peer).
+    const spec = await call("/spec", "cell=spec");
+    assert.deepEqual(
+      spec,
+      { ok: true, failures: [] },
+      `WebSocket constructor conformance: ${JSON.stringify(spec)}`,
+    );
+
+    // workerd rejects a non-ws scheme in the constructor, synchronously.
+    const badScheme = await call(
+      "/connect",
+      `url=${encodeURIComponent("http://127.0.0.1:1/")}&cell=scheme`,
+    );
+    assert.equal(
+      badScheme.stage,
+      "construct",
+      `a non-ws scheme must throw from the constructor: ${JSON.stringify(badScheme)}`,
+    );
+    assert.match(String(badScheme.message), /ws or wss/);
+
+    // The cap is per cell, not per node: a different cell still connects.
+    const other = await call(
+      "/connect",
+      `url=${encodeURIComponent(wsUrl())}&cell=elsewhere`,
+    );
+    assert.equal(
+      other.ok,
+      true,
+      `the ceiling must be per-cell: ${JSON.stringify(other)}`,
+    );
+  } finally {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already exited.
+    }
+    await child.status;
+    for (const connection of held) {
+      try {
+        connection.close();
+      } catch {
+        // Already closed.
+      }
+    }
+    try {
+      blackhole.close();
+    } catch {
+      // Already closed.
+    }
+    await blackholeLoop.catch(() => {});
+    await echo.shutdown();
+    await bucket.server.shutdown();
+    await Deno.remove(runtimeDirectory, { recursive: true });
   }
 }
 
@@ -9753,6 +10121,8 @@ if (selectedSuite === "replication") {
   await dueAlarmsDispatchWhileMaintenanceIsLoaded();
 } else if (selectedSuite === "peer-retry") {
   await transientlyUnreachableOwnerIsRedispatched();
+} else if (selectedSuite === "outbound-ws") {
+  await outboundWebSocketClients();
 } else if (selectedSuite === "truncated-body") {
   await truncatedPeerBodyIsNotReportedAsSuccess("streamed-complete");
   await truncatedPeerBodyIsNotReportedAsSuccess("buffered");

@@ -10,6 +10,7 @@ Durable Object surface supported by `celld`:
 - `body/` — request and response bodies
 - `router/` — Worker-to-Durable-Object routing
 - `wsecho/` — WebSocket echo with hibernation
+- `wsclient/` — outbound WebSocket client from a Durable Object
 - `alarm/` — a Durable Object alarm handler
 
 Deploy an example from its directory to the same bucket the nodes use:

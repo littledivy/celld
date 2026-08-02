@@ -4,6 +4,7 @@ use std::sync::{Arc, Barrier, Mutex};
 fn text(out: WsOut) -> String {
     match out {
         WsOut::Text(value) => value,
+        WsOut::Binary(bytes) => panic!("unexpected binary frame of {} bytes", bytes.len()),
         WsOut::Close(code, reason) => panic!("unexpected close {code}: {reason}"),
     }
 }

@@ -365,6 +365,9 @@ struct Ctx {
     pressure_ownership: PressureOwnership,
     lazy_leases: bool,
     websocket_counts: Mutex<HashMap<String, usize>>,
+    /// Concurrent outbound WebSockets per cell, capped because each one pins
+    /// its cell resident for the life of the connection.
+    outbound_websockets: Mutex<HashMap<String, usize>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1154,13 +1157,26 @@ fn spawn_cell(
                                 .and_then(|()| w.dispatch_rpc_data(&scope, &method, args, &rx));
                             let _ = reply.send(result);
                         }
+                        CellJob::WsOpen {
+                            scope,
+                            ws_id,
+                            protocol,
+                            reply,
+                        } => {
+                            let _ = reply.send(w.dispatch_ws_open(
+                                &scope,
+                                ws_id,
+                                &protocol,
+                                &rx,
+                            ));
+                        }
                         CellJob::WsMessage {
                             scope,
                             ws_id,
-                            msg,
+                            data,
                             reply,
                         } => {
-                            let _ = reply.send(w.dispatch_ws(&scope, ws_id, &msg, &rx));
+                            let _ = reply.send(w.dispatch_ws(&scope, ws_id, data, &rx));
                         }
                         CellJob::WsClosed {
                             scope,
@@ -3973,6 +3989,262 @@ where
     Ok(())
 }
 
+/// Handshake budget for an outbound WebSocket.
+const DEFAULT_OUTBOUND_WS_CONNECT_MS: u64 = 10_000;
+
+fn outbound_ws_connect_timeout() -> Duration {
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        Duration::from_millis(
+            std::env::var("CELLD_OUTBOUND_WS_CONNECT_MS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(DEFAULT_OUTBOUND_WS_CONNECT_MS),
+        )
+    })
+}
+/// Default per-cell ceiling on concurrent outbound WebSockets.
+const DEFAULT_MAX_OUTBOUND_WEBSOCKETS: usize = 32;
+
+fn max_outbound_websockets() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("CELLD_MAX_OUTBOUND_WEBSOCKETS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_MAX_OUTBOUND_WEBSOCKETS)
+    })
+}
+
+/// One cell's claim on an outbound socket slot, released on drop so a failed
+/// handshake or a panicking task cannot leak the budget.
+struct OutboundWsSlot {
+    cx: Arc<Ctx>,
+    scope: String,
+}
+
+impl OutboundWsSlot {
+    fn claim(cx: &Arc<Ctx>, scope: &str) -> Option<Self> {
+        let mut counts = cx.outbound_websockets.lock().unwrap();
+        let count = counts.entry(scope.to_string()).or_default();
+        if *count >= max_outbound_websockets() {
+            return None;
+        }
+        *count += 1;
+        Some(Self { cx: cx.clone(), scope: scope.to_string() })
+    }
+}
+
+impl Drop for OutboundWsSlot {
+    fn drop(&mut self) {
+        let mut counts = self.cx.outbound_websockets.lock().unwrap();
+        let Some(count) = counts.get_mut(&self.scope) else { return };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            counts.remove(&self.scope);
+        }
+    }
+}
+
+async fn outbound_ws_task(
+    cx: Arc<Ctx>,
+    scope: String,
+    ws_id: u64,
+    url: String,
+    protocols: Vec<String>,
+    reply: tokio::sync::oneshot::Sender<anyhow::Result<Option<String>>>,
+) -> anyhow::Result<()> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::header::{HeaderValue, SEC_WEBSOCKET_PROTOCOL};
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let mut request = url.into_client_request().context("build outbound WebSocket request")?;
+    if !protocols.is_empty() {
+        request.headers_mut().insert(
+            SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_str(&protocols.join(", "))
+                .context("invalid WebSocket subprotocol")?,
+        );
+    }
+    // Bound the handshake. The JS promise is registered as a waitUntil, so an
+    // unbounded connect to a black-holed address holds the originating event
+    // open for as long as the peer stays silent.
+    let connect_timeout = outbound_ws_connect_timeout();
+    let connected = tokio::time::timeout(
+        connect_timeout,
+        tokio_tungstenite::connect_async(request),
+    ).await;
+    let (mut socket, response) = match connected {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => {
+            let _ = reply.send(Err(anyhow::anyhow!(error)));
+            return Ok(());
+        }
+        Err(_) => {
+            let _ = reply.send(Err(anyhow::anyhow!(
+                "outbound WebSocket handshake timed out after {}ms",
+                connect_timeout.as_millis(),
+            )));
+            return Ok(());
+        }
+    };
+    let protocol = response.headers().get(SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|value| value.to_str().ok()).map(str::to_string);
+    if protocol.as_ref().is_some_and(|selected| !protocols.iter().any(|p| p == selected)) {
+        let error = anyhow::anyhow!("server selected an unrequested WebSocket subprotocol");
+        let _ = reply.send(Err(error));
+        return Ok(());
+    }
+
+    let _host_websocket = HostWebSocketGuard::new(cx.clone(), &scope);
+    // An outbound socket is not hibernatable, so it pins its cell resident for
+    // as long as it is open. Without a cap, a loop of `new WebSocket(...)`
+    // consumes a node's residency budget from inside one cell.
+    let _outbound = match OutboundWsSlot::claim(&cx, &scope) {
+        Some(slot) => slot,
+        None => {
+            let _ = reply.send(Err(anyhow::anyhow!(
+                "cell already holds {} outbound WebSockets",
+                max_outbound_websockets(),
+            )));
+            return Ok(());
+        }
+    };
+    let (otx, mut orx) = tokio::sync::mpsc::unbounded_channel::<js::WsOut>();
+    js::ws_register_outbound(ws_id, &scope);
+    js::ws_register(ws_id, otx);
+    if let Err(error) = run_ws_open(
+        &cx,
+        &scope,
+        ws_id,
+        protocol.as_deref().unwrap_or_default().to_string(),
+    ).await {
+        js::ws_unregister(ws_id);
+        let _ = reply.send(Err(error));
+        return Ok(());
+    }
+    if reply.send(Ok(protocol)).is_err() {
+        js::ws_unregister(ws_id);
+        return Ok(());
+    }
+    info!(%scope, ws_id, "outbound WebSocket open");
+
+    let mut close_code = 1006;
+    let mut close_reason = String::new();
+    let mut close_was_clean = false;
+    loop {
+        tokio::select! {
+            incoming = socket.next() => match incoming {
+                Some(Ok(Message::Text(text))) => {
+                    if let Err(error) = run_ws(
+                        &cx,
+                        &scope,
+                        ws_id,
+                        js::WsIn::Text(text.to_string()),
+                    ).await {
+                        warn!(%error, %scope, ws_id, "outbound WebSocket message dispatch failed");
+                        break;
+                    }
+                }
+                Some(Ok(Message::Binary(bytes))) => {
+                    if let Err(error) = run_ws(
+                        &cx,
+                        &scope,
+                        ws_id,
+                        js::WsIn::Binary(bytes.to_vec()),
+                    ).await {
+                        warn!(%error, %scope, ws_id, "outbound WebSocket message dispatch failed");
+                        break;
+                    }
+                }
+                Some(Ok(Message::Ping(payload))) => {
+                    if socket.send(Message::Pong(payload)).await.is_err() { break; }
+                }
+                Some(Ok(Message::Close(frame))) => {
+                    if let Some(frame) = frame {
+                        close_code = u16::from(frame.code);
+                        close_reason = frame.reason.to_string();
+                    } else {
+                        close_code = 1005;
+                    }
+                    close_was_clean = true;
+                    break;
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => {
+                    warn!(%error, %scope, ws_id, "outbound WebSocket read failed");
+                    break;
+                }
+                None => break,
+            },
+            outgoing = orx.recv() => match outgoing {
+                Some(js::WsOut::Text(text)) => {
+                    if socket.send(Message::Text(text.into())).await.is_err() { break; }
+                }
+                Some(js::WsOut::Binary(data)) => {
+                    if socket.send(Message::Binary(data.into())).await.is_err() { break; }
+                }
+                Some(js::WsOut::Close(code, reason)) => {
+                    let frame = CloseFrame {
+                        code: CloseCode::from(code),
+                        reason: reason.clone().into(),
+                    };
+                    let _ = socket.send(Message::Close(Some(frame))).await;
+                    close_code = code;
+                    close_reason = reason;
+                    close_was_clean = true;
+                    break;
+                }
+                None => break,
+            }
+        }
+    }
+    if let Err(error) = run_ws_closed(
+        &cx,
+        &scope,
+        ws_id,
+        close_code,
+        close_reason,
+        close_was_clean,
+    ).await {
+        warn!(%error, %scope, ws_id, "outbound WebSocket close dispatch failed");
+    }
+    js::ws_unregister(ws_id);
+    info!(%scope, ws_id, "outbound WebSocket closed");
+    Ok(())
+}
+
+async fn run_ws_open(
+    cx: &Arc<Ctx>,
+    scope: &str,
+    ws_id: u64,
+    protocol: String,
+) -> anyhow::Result<()> {
+    match ensure_cell(cx, scope).await? {
+        CellRoute::Local { tx, _activity } => {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.send(CellJob::WsOpen {
+                scope: scope.into(),
+                ws_id,
+                protocol,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
+            rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
+        }
+        // An outbound socket is opened from an event running on this node, so
+        // its cell is local by construction. Reaching this arm means ownership
+        // moved between the connect and the open, and swallowing it would
+        // strand a live transport against a cell that cannot see it.
+        CellRoute::Remote(_) => {
+            anyhow::bail!("outbound websocket for a cell this node no longer owns")
+        }
+    }
+}
+
 async fn ws_task<S>(cx: Arc<Ctx>, scope: String, ws_id: u64, ws: fastwebsockets::WebSocket<S>)
 where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
 {
@@ -3995,15 +4267,42 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
             frame = ws.read_frame() => {
                 let frame = match frame { Ok(frame) => frame, Err(_) => break };
                 match frame.opcode {
-                    OpCode::Text | OpCode::Binary => {
+                    OpCode::Text => {
                         let msg = String::from_utf8_lossy(&frame.payload).into_owned();
-                        let dispatch = run_ws_message(&cx, &scope, ws_id, msg);
+                        let dispatch = run_ws(&cx, &scope, ws_id, js::WsIn::Text(msg));
                         tokio::pin!(dispatch);
                         loop {
                             tokio::select! {
                                 result = &mut dispatch => {
                                     if let Err(e) = result {
                                         warn!(%e, %scope, ws_id, "ws message dispatch failed");
+                                        closed = true;
+                                    }
+                                    break;
+                                }
+                                out = orx.recv() => {
+                                    let Some(out) = out else { closed = true; break };
+                                    if !write_ws_out(&mut ws, out).await {
+                                        closed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    OpCode::Binary => {
+                        let dispatch = run_ws(
+                            &cx,
+                            &scope,
+                            ws_id,
+                            js::WsIn::Binary(frame.payload.to_vec()),
+                        );
+                        tokio::pin!(dispatch);
+                        loop {
+                            tokio::select! {
+                                result = &mut dispatch => {
+                                    if let Err(e) = result {
+                                        warn!(%e, %scope, ws_id, "ws binary dispatch failed");
                                         closed = true;
                                     }
                                     break;
@@ -4083,21 +4382,32 @@ async fn write_ws_out<S>(
 where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
 {
     use fastwebsockets::Frame;
-    let keep_open = matches!(&out, js::WsOut::Text(_));
+    let keep_open = matches!(&out, js::WsOut::Text(_) | js::WsOut::Binary(_));
     let frame = match out {
         js::WsOut::Text(text) => Frame::text(text.into_bytes().into()),
+        js::WsOut::Binary(data) => Frame::binary(data.into()),
         js::WsOut::Close(code, reason) => Frame::close(code, reason.as_bytes()),
     };
     ws.write_frame(frame).await.is_ok() && keep_open
 }
 
 /// Route a WS message into the (re-activated if hibernated) cell isolate.
-async fn run_ws_message(cx: &Arc<Ctx>, scope: &str, ws_id: u64, msg: String) -> anyhow::Result<()> {
+async fn run_ws(
+    cx: &Arc<Ctx>,
+    scope: &str,
+    ws_id: u64,
+    data: js::WsIn,
+) -> anyhow::Result<()> {
     match ensure_cell(cx, scope).await? {
         CellRoute::Local { tx, _activity } => {
             let (reply, rx) = tokio::sync::oneshot::channel();
-            tx.send(CellJob::WsMessage { scope: scope.into(), ws_id, msg, reply })
-                .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
+            tx.send(CellJob::WsMessage {
+                scope: scope.into(),
+                ws_id,
+                data,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
             rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
         }
         // The socket outlived this node's ownership of the cell. Reporting
@@ -4470,6 +4780,7 @@ async fn async_main() -> anyhow::Result<()> {
         pressure_ownership,
         lazy_leases: lease_mode == ownership::LeaseLifecycleMode::Lazy,
         websocket_counts: Mutex::new(HashMap::new()),
+        outbound_websockets: Mutex::new(HashMap::new()),
     });
 
     // Worker pool (stateless tier — scale with CELLD_WORKERS).
@@ -4699,6 +5010,27 @@ async fn async_main() -> anyhow::Result<()> {
                     &cx_, &req.scope, req.name.as_deref(), &req.method, req.args,
                 ).await;
                 let _ = req.reply.send(res);
+            });
+        }
+    });
+
+    let (wtx, mut wrx) = tokio::sync::mpsc::unbounded_channel::<js::OutboundWsReq>();
+    js::set_outbound_ws_tx(wtx);
+    let wcx = cx.clone();
+    tokio::spawn(async move {
+        while let Some(req) = wrx.recv().await {
+            let cx = wcx.clone();
+            tokio::spawn(async move {
+                if let Err(error) = outbound_ws_task(
+                    cx,
+                    req.scope,
+                    req.id,
+                    req.url,
+                    req.protocols,
+                    req.reply,
+                ).await {
+                    warn!(%error, "outbound WebSocket failed");
+                }
             });
         }
     });

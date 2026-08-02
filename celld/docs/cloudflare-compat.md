@@ -14,7 +14,7 @@ compatibility gaps are bugs.
 
 | service | notes |
 | --- | --- |
-| **Durable Objects** | The core. SQLite storage, alarms, hibernatable WebSockets, single-writer semantics, addressed by name. |
+| **Durable Objects** | The core. SQLite storage, alarms, inbound hibernatable WebSockets, outbound `ws:`/`wss:` WebSocket clients, single-writer semantics, addressed by name. |
 | **Workers** | Module Workers: `fetch`, service bindings, Durable Object bindings. |
 | **Static assets** | Co-deployed immutable files, served from the fleet bucket: `assets.directory`, `binding`, `html_handling`, `not_found_handling`, `run_worker_first`, plus `_headers` and `_redirects`. Asset-only projects deploy without a Worker. |
 

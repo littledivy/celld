@@ -1211,8 +1211,21 @@ const __wrapServiceResponse = (res, url) => {
     client._loopback = server;
     server._loopback = client;
     for (const frame of server._pending.splice(0)) {
+      // "send-binary" joined this queue with outbound sockets; without a case
+      // of its own it fell through to the close branch and tore the pair down
+      // instead of delivering the frame.
       if (frame[0] === "send")
         queueMicrotask(() => client._dispatchMessage(frame[1]));
+      else if (frame[0] === "send-binary")
+        queueMicrotask(() => {
+          const data = frame[1];
+          client._dispatchMessage(
+            data instanceof ArrayBuffer ? data : data.buffer.slice(
+              data.byteOffset,
+              data.byteOffset + data.byteLength,
+            ),
+          );
+        });
       else
         queueMicrotask(
           () => client._dispatchClose(frame[1], frame[2], true));
@@ -3090,9 +3103,30 @@ globalThis.__dispatchEntrypointRpc =
 // by wsId — so the isolate can be hibernated between messages.
 globalThis.__wsStub = (wsId) => ({
   _hibernatable: true,
-  send: (d) => __ws_send(wsId, typeof d === "string" ? d : JSON.stringify(d)),
+  send: (data) => {
+    if (data instanceof ArrayBuffer)
+      __ws_send_binary(wsId, new Uint8Array(data));
+    else if (ArrayBuffer.isView(data))
+      __ws_send_binary(wsId,
+        new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+    else
+      __ws_send(wsId, String(data));
+  },
   close: (code = 1000, reason = "") => __ws_close(wsId, code, reason),
 });
+globalThis.__wsOpen = async (scope, wsId, protocol) => {
+  __actorEventStack.push(scope);
+  try {
+    const inst = await _readyInstance(scope);
+    const socket = inst.__celldState._socket(wsId);
+    socket.protocol = protocol;
+    socket.readyState = WebSocket.READY_STATE_OPEN;
+    socket.dispatchEvent(new Event("open"));
+  } finally {
+    if (__actorEventStack[__actorEventStack.length - 1] === scope)
+      __actorEventStack.pop();
+  }
+};
 globalThis.__wsMessage = async (scope, wsId, msg) => {
   __actorEventStack.push(scope);
   try {
@@ -3102,6 +3136,21 @@ globalThis.__wsMessage = async (scope, wsId, msg) => {
       socket._dispatchMessage(msg);
     else if (typeof inst.webSocketMessage === "function")
       await inst.webSocketMessage(socket, msg);
+  } finally {
+    if (__actorEventStack[__actorEventStack.length - 1] === scope)
+      __actorEventStack.pop();
+  }
+};
+globalThis.__wsBinary = async (scope, wsId, data) => {
+  __actorEventStack.push(scope);
+  try {
+    const inst = await _readyInstance(scope);
+    const socket = inst.__celldState._socket(wsId);
+    const bytes = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+    if (!socket._hibernatable && typeof socket._dispatchMessage === "function")
+      socket._dispatchMessage(bytes);
+    else if (typeof inst.webSocketMessage === "function")
+      await inst.webSocketMessage(socket, bytes);
   } finally {
     if (__actorEventStack[__actorEventStack.length - 1] === scope)
       __actorEventStack.pop();
@@ -3765,6 +3814,18 @@ globalThis.__parseFormData = (text, contentType) => {
 }
 // Node's Buffer lives in src/js/node_buffer.js, compiled
 // lazily (LAZY_GLOBALS / LAZY_MODULES) on first use.
+if (!globalThis.ErrorEvent) {
+  globalThis.ErrorEvent = class ErrorEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.message = String(init.message ?? "");
+      this.filename = String(init.filename ?? "");
+      this.lineno = Number(init.lineno ?? 0);
+      this.colno = Number(init.colno ?? 0);
+      this.error = init.error;
+    }
+  };
+}
 // Web API globals a real bundle references at module scope but that the
 // prelude doesn't provide. Stub as empty classes (guarded so we never
 // clobber a real prelude implementation). Enough to LOAD; runtime use of
@@ -3780,13 +3841,22 @@ for (const n of ["WebSocket", "EventTarget", "Event", "MessageEvent",
 }
 globalThis.__sockets = new Map();
 globalThis.WebSocket = class WebSocket extends EventTarget {
+  // The spec names, which workerd exposes and real bundles use. celld only
+  // had the READY_STATE_* aliases, which no other runtime defines.
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
   static READY_STATE_CONNECTING = 0;
   static READY_STATE_OPEN = 1;
   static READY_STATE_CLOSING = 2;
   static READY_STATE_CLOSED = 3;
-  constructor(id) {
+  constructor(id, protocols = []) {
     super();
-    this._id = Number(id);
+    const outbound = typeof id === "string";
+    this._outbound = outbound;
+    this._pendingClose = null;
+    this._id = outbound ? __ws_alloc() : Number(id);
     this._attachment = undefined;
     this._target = null;
     this._accepted = false;
@@ -3796,24 +3866,128 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     // over a same-script service binding); frames route to it
     // directly instead of through the host connection.
     this._loopback = null;
-    this.readyState = 1;
+    this.readyState = outbound ? 0 : 1;
     this.binaryType = "arraybuffer";
+    // A server-side socket has no URL, and reports null rather than an empty
+    // string -- workerd's inspect output pins this.
+    this.url = outbound ? id : null;
+    this.protocol = "";
+    this.extensions = "";
+    if (outbound) {
+      // workerd validates the URL in the constructor and throws
+      // synchronously; letting the connector reject later would surface a
+      // scheme mistake as a network failure instead of a TypeError.
+      let parsed;
+      try {
+        parsed = new URL(id);
+      } catch {
+        throw new DOMException(
+          "WebSocket Constructor: The url is invalid.",
+          "SyntaxError");
+      }
+      if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+        throw new DOMException(
+          "WebSocket Constructor: The url scheme must be ws or wss.",
+          "SyntaxError");
+      }
+      const scope = __actorEventStack[__actorEventStack.length - 1] || "";
+      if (!scope) throw new DOMException(
+        "Outbound WebSockets currently require a Durable Object event",
+        "InvalidStateError");
+      const requested = typeof protocols === "string"
+        ? [protocols]
+        : Array.from(protocols, String);
+      for (const value of requested) {
+        // RFC 6455 subprotocols are HTTP tokens; a space or separator would
+        // otherwise be smuggled into the Sec-WebSocket-Protocol header.
+        if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(value)) {
+          throw new DOMException(
+            `WebSocket Constructor: The subprotocol '${value}' is invalid.`,
+            "SyntaxError");
+        }
+      }
+      if (new Set(requested).size !== requested.length) {
+        throw new DOMException(
+          "WebSocket Constructor: The subprotocols must be unique.",
+          "SyntaxError");
+      }
+      __sockets.set(this._id, this);
+      const connection = __ws_connect(this._id, scope, id, JSON.stringify(requested));
+      __registerWaitUntil(connection);
+      connection.then((protocol) => {
+        if (this.readyState === WebSocket.READY_STATE_CLOSING) {
+          if (this._pendingClose) {
+            const [code, reason] = this._pendingClose;
+            __ws_close(this._id, code, reason);
+          }
+          return;
+        }
+        if (this.readyState !== WebSocket.READY_STATE_CONNECTING) return;
+        this.protocol = protocol;
+        this.readyState = WebSocket.READY_STATE_OPEN;
+        this.dispatchEvent(new Event("open"));
+      }, (error) => {
+        this.readyState = WebSocket.READY_STATE_CLOSED;
+        __sockets.delete(this._id);
+        this.dispatchEvent(new ErrorEvent("error", { message: String(error?.message || error), error }));
+        this._dispatchClose(1006, "", false);
+      });
+    }
   }
   accept() { this._accepted = true; }
   send(data) {
-    const text = typeof data === "string" ? data : JSON.stringify(data);
+    if (this.readyState !== WebSocket.READY_STATE_OPEN)
+      throw new DOMException("WebSocket is not open", "InvalidStateError");
+    const binary = data instanceof ArrayBuffer || ArrayBuffer.isView(data);
+    const text = binary ? null : String(data);
     if (this._loopback) {
       const peer = this._loopback;
-      queueMicrotask(() => peer._dispatchMessage(text));
+      const message = binary
+        ? (data instanceof ArrayBuffer ? data.slice(0) : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength))
+        : text;
+      queueMicrotask(() => peer._dispatchMessage(message));
       return;
     }
     if (this._accepted && !this._target) {
-      this._pending.push(["send", text]);
+      this._pending.push([binary ? "send-binary" : "send", binary ? data : text]);
       return;
     }
-    __ws_send(this._id, text);
+    if (binary) {
+      const bytes = data instanceof ArrayBuffer
+        ? new Uint8Array(data)
+        : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      __ws_send_binary(this._id, bytes);
+    } else {
+      __ws_send(this._id, text);
+    }
   }
   close(code = 1000, reason = "") {
+    // RFC 6455 5.5: the close frame body is at most 125 bytes, two of which
+    // are the code. Measured in UTF-8, so a multibyte reason can exceed the
+    // cap at well under 123 characters.
+    if (new TextEncoder().encode(String(reason)).length > 123) {
+      throw new DOMException(
+        "WebSocket close reason must not exceed 123 bytes",
+        "SyntaxError");
+    }
+    // Outbound sockets follow the WebSocket spec: closing a closed socket is a
+    // no-op. Inbound sockets must NOT take that shortcut -- a Durable Object
+    // answers a peer-initiated close from inside `webSocketClose`, by which
+    // point `_dispatchClose` has already marked this side closed, and its
+    // reply carries the reason the client is entitled to see.
+    if (this._outbound && this.readyState === WebSocket.READY_STATE_CLOSED) {
+      return;
+    }
+    const connecting = this.readyState === WebSocket.READY_STATE_CONNECTING;
+    this.readyState = WebSocket.READY_STATE_CLOSING;
+    if (this._outbound && connecting) {
+      this._pendingClose = [code, reason];
+      return;
+    }
+    if (this._outbound) {
+      __ws_close(this._id, code, reason);
+      return;
+    }
     this.readyState = 3;
     if (this._loopback) {
       const peer = this._loopback;
@@ -3830,6 +4004,13 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     const pending = this._pending.splice(0);
     for (const frame of pending) {
       if (frame[0] === "send") __ws_send(this._id, frame[1]);
+      else if (frame[0] === "send-binary") {
+        const data = frame[1];
+        const bytes = data instanceof ArrayBuffer
+          ? new Uint8Array(data)
+          : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        __ws_send_binary(this._id, bytes);
+      }
       else __ws_close(this._id, frame[1], frame[2]);
     }
   }
@@ -3845,6 +4026,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   }
   _dispatchClose(code, reason, wasClean) {
     this.readyState = WebSocket.READY_STATE_CLOSED;
+    __sockets.delete(this._id);
     const event = new CloseEvent("close", { code, reason, wasClean });
     event._trust();
     this.dispatchEvent(event);
