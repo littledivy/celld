@@ -161,6 +161,18 @@ impl Cell {
         }
     }
 
+    /// A cell whose ownership is already held at `epoch` — the acquisition CAS
+    /// won, or a sticky tier-2 restore of retained ownership — positioned
+    /// exactly as the post-`CasOk` state (`Owned`, restore pending) so the
+    /// executor can drive it restore→resident without re-running the CAS.
+    /// Ownership is not in question here; that is the node lease's concern.
+    pub fn owned(node: impl Into<String>, epoch: Epoch, etag: impl Into<Etag>) -> Self {
+        let mut c = Cell::new(node);
+        c.phase = Phase::Owned { epoch, etag: etag.into() };
+        c.restore_inflight = true;
+        c
+    }
+
     pub fn ready(&self) -> bool {
         matches!(self.phase, Phase::Owned { .. }) && self.resident
     }
@@ -530,6 +542,26 @@ mod tests {
         assert!(c.resident);
         // now resident and due: fires
         assert_eq!(c.on_event(0, 1_000, Event::Tick), vec![Effect::RunAlarm { gen: 8, retry: 0, epoch: 1 }]);
+    }
+
+    // `Cell::owned` reproduces the post-CasOk state, so an already-held epoch
+    // drives restore→resident through the same transitions as a fresh acquire.
+    #[test]
+    fn owned_constructor_drives_restore_to_resident() {
+        let mut c = Cell::owned("a", 4, "e");
+        assert_eq!(
+            c.on_event(0, 0, Event::RestoreOk { alarm: None }),
+            vec![Effect::StartRuntime { epoch: 4 }]
+        );
+        assert_eq!(
+            c.on_event(0, 0, Event::RuntimeReady),
+            vec![Effect::PublishResident { epoch: 4 }]
+        );
+        assert_eq!(
+            c.on_event(0, 0, Event::PublishOk),
+            vec![Effect::StartServing { epoch: 4 }, Effect::DeleteWakeEntries]
+        );
+        assert!(c.ready());
     }
 
     #[test]

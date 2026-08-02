@@ -298,6 +298,13 @@ struct Ctx {
     repl: Arc<replication::NodeRepl>,
     http: reqwest::Client,
     registry: Mutex<HashMap<String, Cell>>,
+    // The sans-IO per-scope coordination truth (`celld_coord::lifecycle::Cell`):
+    // phase, residency, serving. Activation drives it through `on_event`, so
+    // production runs the lifecycle the simulator tests. `registry` still holds
+    // the live isolate `tx` (which the pure Cell cannot own); this holds the
+    // decision state that `epochs`/`hibernated_owned`/`owed_activations` track
+    // ad hoc today, and later slices fold those in.
+    lifecycle_cells: Mutex<HashMap<String, celld_coord::lifecycle::Cell>>,
     epochs: Mutex<HashMap<String, u64>>,
     // Pressure-sticky hibernation keeps this process's fenced ownership and
     // can restore the same epoch without another bucket CAS while the
@@ -1570,6 +1577,14 @@ async fn finish_activation(
     _hold: ActivationHold,
     mut timing: CellRouteTiming,
 ) -> anyhow::Result<CellRoute> {
+    use celld_coord::lifecycle::Effect;
+    use celld_coord::lifecycle::Event;
+    // Drive the sans-IO lifecycle through restore→resident→serving alongside the
+    // I/O below, so production runs the transitions the simulator tests. The
+    // owned epoch is already held (acquisition, or a sticky restore); the etag
+    // is unused until a later slice wires fencing off this Cell. Alarm truth is
+    // deferred to the alarm-ownership slice (`RestoreOk{alarm: None}`).
+    let mut lc = celld_coord::lifecycle::Cell::owned(&cx.node, epoch, String::new());
     let activated = match cx
         .repl
         .activate(replication::ActivationOptions {
@@ -1601,6 +1616,12 @@ async fn finish_activation(
     timing.replica_discovery_us = activated.replica_discovery_us;
     timing.restore_us = activated.restore_us;
     let db = activated.path.to_string_lossy().into_owned();
+    // Restore is done; the machine calls for isolate startup next.
+    assert_eq!(
+        lc.on_event(0, 0, Event::RestoreOk { alarm: None }),
+        vec![Effect::StartRuntime { epoch }],
+        "activation lifecycle diverged from the sans-IO machine at restore",
+    );
     // A failed isolate must never become a resident route. In particular, a
     // deployment that removes a Durable Object class can encounter older
     // cells during alarm/dead-node reconciliation; registering before
@@ -1629,6 +1650,12 @@ async fn finish_activation(
         );
         return Err(error);
     }
+    // The isolate is up; the machine calls for publication (the commit point).
+    assert_eq!(
+        lc.on_event(0, 0, Event::RuntimeReady),
+        vec![Effect::PublishResident { epoch }],
+        "activation lifecycle diverged from the sans-IO machine at runtime startup",
+    );
     let registry_started = Instant::now();
     let mut reg = cx.registry.lock().unwrap();
     if let Some(existing) = reg.get(&scope) {
@@ -1653,6 +1680,13 @@ async fn finish_activation(
     reg.insert(scope.clone(), cell);
     timing.registry_insert_us = registry_started.elapsed().as_micros() as u64;
     drop(reg);
+    // Published: the registry insert is the commit point and fuses serve with
+    // publish. `DeleteWakeEntries` stays deferred to the sweep this slice.
+    assert_eq!(
+        lc.on_event(0, 0, Event::PublishOk),
+        vec![Effect::StartServing { epoch }, Effect::DeleteWakeEntries],
+        "activation lifecycle diverged from the sans-IO machine at publication",
+    );
     cx.owed_activations.lock().unwrap().remove(&scope);
     cx.owned_cell_inventory
         .lock()
@@ -1660,6 +1694,9 @@ async fn finish_activation(
         .insert(scope.clone(), epoch);
     lease_permit.commit();
     cx.owned_cells.fetch_add(1, Ordering::Relaxed);
+    // The cell is the per-scope truth now: Owned, resident, serving.
+    debug_assert!(lc.ready());
+    cx.lifecycle_cells.lock().unwrap().insert(scope.clone(), lc);
     timing.emit(
         &cx,
         &scope,
@@ -4283,7 +4320,9 @@ async fn async_main() -> anyhow::Result<()> {
             .connect_timeout(Duration::from_secs(3))
             .build()
             .context("build peer HTTP client")?,
-        registry: Mutex::new(HashMap::new()), epochs: Mutex::new(HashMap::new()),
+        registry: Mutex::new(HashMap::new()),
+        lifecycle_cells: Mutex::new(HashMap::new()),
+        epochs: Mutex::new(HashMap::new()),
         hibernated_owned: Mutex::new(HashMap::new()),
         owner_cache: Mutex::new(HashMap::new()),
         node_cache: Mutex::new(HashMap::new()),
@@ -5069,6 +5108,9 @@ async fn async_main() -> anyhow::Result<()> {
                 }
                 hibernations_in_flight.fetch_add(1, Ordering::Relaxed);
                 scx.owner_cache.lock().unwrap().remove(&scope);
+                // Leaving residency: drop the per-scope lifecycle truth so it
+                // never goes stale. Re-activation rebuilds it in finish_activation.
+                scx.lifecycle_cells.lock().unwrap().remove(&scope);
                 let _ = cell.tx.send(CellJob::Shutdown);
                 drop(cell);
                 let cleanup_cx = scx.clone();
