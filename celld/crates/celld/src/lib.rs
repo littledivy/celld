@@ -1633,9 +1633,19 @@ async fn finish_activation(
     timing.replica_discovery_us = activated.replica_discovery_us;
     timing.restore_us = activated.restore_us;
     let db = activated.path.to_string_lossy().into_owned();
-    // Restore is done; the machine calls for isolate startup next.
+    // Restore is done; seed the Cell's alarm mirror from the durable truth the
+    // restore loaded (read directly — the isolate has not opened `scope` yet),
+    // then the machine calls for isolate startup next.
+    let alarm = storage::persisted_alarm(&db, &scope).map(|(at_ms, generation, retry, counted_retry)| {
+        celld_logic::lifecycle::AlarmLocal {
+            gen: generation as u64,
+            due_wall_ms: at_ms.max(0) as u64,
+            retry,
+            counted_retry,
+        }
+    });
     assert_eq!(
-        lc.on_event(0, 0, Event::RestoreOk { alarm: None }),
+        lc.on_event(0, 0, Event::RestoreOk { alarm }),
         vec![Effect::StartRuntime { epoch }],
         "activation lifecycle diverged from the sans-IO machine at restore",
     );

@@ -2332,6 +2332,33 @@ fn alarm_state(scope: &str) -> Option<(i64, i64)> {
     })?
 }
 
+/// The persisted alarm in a restored cell DB, read directly by path — the
+/// activation executor seeds the lifecycle Cell's alarm mirror from this at
+/// restore time, before the isolate opens the scope's `with` connection. Read
+/// only; the connection is dropped before `spawn_cell` opens the same file.
+/// Returns (due_wall_ms, generation, retry, counted_retry); `None` if unarmed.
+pub fn persisted_alarm(db_path: &str, scope: &str) -> Option<(i64, i64, u32, u32)> {
+    let connection = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .ok()?;
+    connection
+        .query_row(
+            "SELECT at_ms,generation,retry,counted_retry FROM alarms WHERE scope=?1",
+            [scope],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get::<_, i64>(2)? as u32,
+                    row.get::<_, i64>(3)? as u32,
+                ))
+            },
+        )
+        .ok()
+}
+
 /// Enter an alarm handler. Until the handler changes the alarm, `getAlarm()`
 /// observes null as required by the Durable Object contract.
 pub fn begin_alarm_handler(scope: &str, fired_at_ms: i64) {
