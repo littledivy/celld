@@ -53,15 +53,25 @@
 mod activation_transaction;
 mod actor_call;
 mod admission;
+mod alarm_units;
+mod cache_units;
+mod cell_units;
 #[cfg(test)]
 mod dead_node_reconciliation;
+mod dead_node_reconciliation_units;
+mod evict_units;
 mod lazy_shadow;
+mod lease_units;
+mod lifecycle_units;
 #[cfg(test)]
 mod logic_predicates;
 mod pressure_floor;
+mod pressure_units;
 mod routing;
+mod routing_units;
 mod timed;
 mod wake_liveness;
+mod wake_units;
 mod websocket_registration;
 
 use celld_logic::cell::{acquire, Acquire, Owner};
