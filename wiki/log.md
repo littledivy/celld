@@ -10692,3 +10692,41 @@ socket events need a cell to dispatch into, and the stateless Worker pool has
 no persistent identity to deliver to. Documented rather than papered over.
 
 259 private tests, 62 DST, native deploy, clippy and `deno task check` clean.
+
+## 2026-08-02 — the hole in the feature I had just landed
+
+Reviewed the outbound WebSocket patch, completed it, landed it, then asked
+what it does to the residency system — and found a bound I had missed while
+adding a bound.
+
+An outbound socket is not hibernatable, so `plan_candidates` refuses to evict
+its cell while it is open. That is correct: a live host transport cannot
+survive hibernation. The consequence is that every pinned cell leaves the
+eviction pool for as long as the application keeps the socket.
+
+I had capped outbound sockets per cell at 32, which reads like a bound and
+is not one. Pinning is per *cell*, and one socket is enough to pin. A thousand
+cells holding a single socket each pin a thousand cells, and the per-cell
+ceiling never fires. At that point the sweep has nothing it may nominate,
+residency can never fall, and admission waits on capacity nothing can free:
+the node serves `capacity_exhausted` until an application closes something on
+its own. Not a stall or a livelock — a node that is simply, permanently full.
+
+`may_pin_outbound` bounds it node-wide at half the residency ceiling, counted
+in pinned cells rather than sockets, which is the unit that actually matters.
+A cell already holding a socket is not a new pin.
+
+The pure test that earned its place is not the arithmetic one. It builds a
+node where every cell is pinned, runs the real `plan_candidates`, and asserts
+two things at once: nothing is nominated, and the budget still wants
+evictions. That pair *is* the failure — a sweep that wants to free four cells
+and is allowed to free none — and it is the state the bound exists to keep
+the node out of. Removing the bound lets a third cell pin in the runtime
+suite, which fails it.
+
+Worth noting where this came from. It was not in the patch under review, and
+I did not catch it while reviewing. It came from asking what a newly landed
+feature does to the subsystem I had spent the day measuring — the same
+question that found the truncated body, pointed at a different seam. The
+residency work was not wasted even though the knee is still unexplained: it
+is why the interaction was obvious the moment I looked.
