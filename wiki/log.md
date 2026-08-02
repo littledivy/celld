@@ -9628,3 +9628,32 @@ availability after a fault or restoration of a local SQLite replica.
   error, and it is the next thing to chase. The prior run was also red, at
   167x the failure count, so this is a large improvement inside a
   still-failing gate, not a regression.
+
+- 2026-08-02 (The arm-durability stranded-alarm race, fixed properly) The
+  reproducer added in `e3bac07` was right on both counts: the deep gate's
+  "acked arm left no durable wake entry at SIGKILL" was a real race, not
+  flake, and the `<= -> ==` one-liner was not the fix — it orphans the old
+  entry on every postponement, because `arm` cannot express the
+  put-before-delete move.
+
+  The race, precisely: a consumed alarm makes the sweep DECIDE `Delete{K1}`,
+  and the delete is asynchronous. Inside that window a fetch re-arms at a
+  later minute; `arm` sees K1 still verified and covering (a stale-early
+  entry is normally fine), returns None, and acks. The delete then removes
+  K1 and the acked alarm is entryless.
+
+  The fix is consume/arm coordination rather than a comparison tweak.
+  `decide` marks the entry `delete_pending` when it issues a consume-delete;
+  an arm arriving in the window CANCELS that delete (and re-asserts at the
+  wanted key when the entry was stale-early, so a later postponement cannot
+  strand); and the executor calls `take_delete` immediately before issuing
+  the delete, skipping it if an arm cancelled it. Both executors go through
+  the guard — the sans-IO `reconcile` and the engine's async `WakeFlusher`,
+  which is where the real race lived, since only there is the delete
+  genuinely concurrent with an arm.
+
+  The reproducer is un-ignored and passing; coord has 80 tests with none
+  ignored. Sabotaging only the cancellation branch fails it, so the guard is
+  load-bearing rather than incidentally satisfied. Full gate green: engine
+  tests, strict Clippy, 48 DST tests, repository checks, and the complete
+  private tier including the SIGKILL wake-e2e phase that exposed this.

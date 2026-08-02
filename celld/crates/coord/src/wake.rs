@@ -77,6 +77,12 @@ struct Entry {
     /// is believed-present but unproven: it may be deleted when its alarm is
     /// consumed, but may never satisfy the fail-closed eviction gate.
     verified: bool,
+    /// A consume-delete for this exact key has been DECIDED but not yet
+    /// performed. The executor's delete is asynchronous, and in that window
+    /// an arm must not ride on an entry that is about to vanish — that race
+    /// acked alarms with no durable entry (the SIGKILL deep-gate failure).
+    /// An arm during the window cancels the delete instead.
+    delete_pending: bool,
 }
 
 /// The reified `WakeFlusher`: owned state, no lock, no I/O.
@@ -96,12 +102,26 @@ impl WakeCore {
     /// entry costs one spurious wake, never a lost one — so recurring re-arms
     /// within a covered minute and postponements are free; only tightening
     /// pays the synchronous PUT.
-    pub fn arm(&self, cell: &str, next_alarm_ms: Ms) -> Option<Op> {
+    pub fn arm(&mut self, cell: &str, next_alarm_ms: Ms) -> Option<Op> {
         if next_alarm_ms < 0 {
             return None; // deletes are never synchronous
         }
         let want = entry_key(next_alarm_ms, cell);
-        match self.flushed.get(cell) {
+        match self.flushed.get_mut(cell) {
+            // Riding on an entry a consume is about to delete would ack an
+            // alarm that ends up entryless. Cancel that delete instead: this
+            // arm now owns the entry, and `take_delete` will refuse it.
+            Some(e) if e.verified && e.key <= want && e.delete_pending => {
+                e.delete_pending = false;
+                if e.key == want {
+                    None
+                } else {
+                    // The entry is stale-early: keep it (it still covers) but
+                    // re-assert at the wanted key so coverage is exact and the
+                    // cancelled delete cannot strand a later postponement.
+                    Some(Op::Put { key: want, due_ms: next_alarm_ms })
+                }
+            }
             Some(e) if e.verified && e.key <= want => None,
             _ => Some(Op::Put { key: want, due_ms: next_alarm_ms }),
         }
@@ -121,18 +141,23 @@ impl WakeCore {
     /// commit to the replication lag would leave replicated truth armed with
     /// no entry, the one unrecoverable state.
     pub fn decide(
-        &self,
+        &mut self,
         cell: &str,
         next_alarm_ms: Ms,
         consume_durable: bool,
     ) -> Vec<Op> {
-        let held = self.flushed.get(cell);
         if next_alarm_ms < 0 {
-            return match held {
-                Some(e) if consume_durable => vec![Op::Delete { key: e.key.clone() }],
+            return match self.flushed.get_mut(cell) {
+                Some(e) if consume_durable => {
+                    // Arm the guard: an arm before this delete lands cancels
+                    // it, and `take_delete` re-checks at execution time.
+                    e.delete_pending = true;
+                    vec![Op::Delete { key: e.key.clone() }]
+                }
                 _ => vec![],
             };
         }
+        let held = self.flushed.get(cell);
         let want = entry_key(next_alarm_ms, cell);
         match held {
             None => vec![Op::Put { key: want, due_ms: next_alarm_ms }],
@@ -160,6 +185,7 @@ impl WakeCore {
             due_ms,
             key: entry_key(due_ms, cell),
             verified: false,
+            delete_pending: false,
         });
     }
 
@@ -193,8 +219,26 @@ impl WakeCore {
     /// binary's async executor (`WakeFlusher`) after a successful S3 PUT — a
     /// separate crate, so this is `pub`.
     pub fn confirm_put(&mut self, cell: &str, due_ms: Ms, key: String) {
-        self.flushed
-            .insert(cell.to_string(), Entry { due_ms, key, verified: true });
+        self.flushed.insert(
+            cell.to_string(),
+            Entry { due_ms, key, verified: true, delete_pending: false },
+        );
+    }
+
+    /// Immediately before performing a consume-delete: is it still wanted?
+    /// False when an arm rode in during the async window and cancelled it —
+    /// performing the delete then would strand that acked alarm.
+    pub fn take_delete(&mut self, cell: &str, key: &str) -> bool {
+        match self.flushed.get_mut(cell) {
+            Some(e) if e.key == key && e.delete_pending => {
+                e.delete_pending = false;
+                true
+            }
+            // No entry (already retired) or a different key: the move-delete
+            // path, which is always safe — a new entry was PUT first.
+            None => true,
+            Some(e) => e.key != key,
+        }
     }
 
     /// Stop tracking this cell — after a delete, or when a wake resolved to a
@@ -279,8 +323,12 @@ pub fn reconcile<S: ObjectStore>(
                 }
             }
             Op::Delete { key } => {
-                let _ = store.delete(&key);
-                core.retire(cell, &key);
+                // Re-check under the core's state: an arm may have cancelled
+                // this delete while it was queued.
+                if core.take_delete(cell, &key) {
+                    let _ = store.delete(&key);
+                    core.retire(cell, &key);
+                }
             }
         }
     }
@@ -453,7 +501,8 @@ mod tests {
         assert!(adopted.arm("c", 5_000).is_some(), "unproven never acks");
     }
 
-    // KNOWN BUG (repro, pending a careful fix): arm's same-or-earlier dedup
+    // FIXED 2026-08-02 (was a real deep-gate SIGKILL failure): arm's
+    // same-or-earlier dedup
     // (`e.key <= want`) can ride on an entry a concurrent consume is deleting,
     // leaving a re-armed alarm entryless — the deep-gate "acked arm left no
     // durable wake entry at SIGKILL" failure. A1 fires and is consumed with
@@ -461,12 +510,12 @@ mod tests {
     // before the delete lands, a fetch re-arms A2 at a LATER minute. `arm` sees
     // K1 still verified and covering, returns None (no PUT), and the delete then
     // removes K1 — A2 was acked but has no durable entry. The one-liner
-    // `<= -> ==` is NOT the fix: it orphans the old entry on every postponement
-    // (arm cannot express the put-before-delete move). The real fix reworks the
-    // consume/arm coordination (the sweep samples a stale `next=-1` while the
-    // fetch re-arms). See wiki/log.md.
+    // `<= -> ==` was NOT the fix: it orphans the old entry on every
+    // postponement (arm cannot express the put-before-delete move). The fix
+    // is consume/arm coordination — `decide` marks the entry delete-pending,
+    // an arm in the window CANCELS that delete, and the executor re-checks
+    // via `take_delete` immediately before performing it.
     #[test]
-    #[ignore = "known arm-durability race; fix needs consume/arm coordination, not <=->=="]
     fn arm_during_a_consume_delete_never_leaves_an_alarm_entryless() {
         use std::collections::HashSet;
         let mut core = WakeCore::new();
@@ -486,9 +535,12 @@ mod tests {
             bucket.insert(key.clone());
             core.confirm_put("c", m2, key);
         }
-        // The consume's delete + retire now run.
-        bucket.remove(&k1);
-        core.retire("c", &k1);
+        // The consume's delete + retire now run — through the same guard the
+        // real executor uses.
+        if core.take_delete("c", &k1) {
+            bucket.remove(&k1);
+            core.retire("c", &k1);
+        }
         // A2 was acknowledged to the app; a durable covering entry MUST remain.
         assert!(!bucket.is_empty(), "re-armed alarm left entryless (the SIGKILL failure)");
     }

@@ -169,6 +169,13 @@ impl WakeFlusher {
                     }
                 }
                 Op::Delete { key } => {
+                    // The delete is asynchronous; an arm may have ridden in
+                    // since `decide` and cancelled it. Re-check under the
+                    // lock immediately before issuing it — performing a
+                    // cancelled delete strands an acked alarm with no entry.
+                    if !self.core.lock().unwrap().take_delete(cell, &key) {
+                        continue;
+                    }
                     if let Err(e) = c.delete_object().bucket(bucket).key(&key).send().await {
                         warn!(%cell, %key, error = %e, "wake entry delete failed");
                     }
