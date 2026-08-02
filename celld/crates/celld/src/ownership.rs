@@ -772,6 +772,14 @@ impl Drop for ActivationPermit {
     }
 }
 
+/// A won acquisition. `took_over` false means the ownership record still
+/// named THIS node at the previous epoch, so no other process has written
+/// the cell since we last did — the precondition for reusing local state.
+pub struct Acquired {
+    pub epoch: u64,
+    pub took_over: bool,
+}
+
 /// Acquire a cell — create if absent, take over a dead owner, defer to a live
 /// one — by driving the sans-IO acquisition machine (`celld_coord::lifecycle`)
 /// and performing the effects it asks for. One executor for what used to split
@@ -788,7 +796,7 @@ pub async fn acquire_via_core(
     cell: &str,
     node: &str,
     fresh: bool,
-) -> anyhow::Result<Option<u64>> {
+) -> anyhow::Result<Option<Acquired>> {
     use celld_coord::cell::Owner;
     use celld_coord::lifecycle::Cell;
     use celld_coord::lifecycle::Effect;
@@ -834,7 +842,7 @@ pub async fn acquire_via_core(
         match &state.phase {
             Phase::Owned { epoch, .. } => {
                 crate::advisory_activity().record_acquisition(*epoch, took_over);
-                return Ok(Some(*epoch));
+                return Ok(Some(Acquired { epoch: *epoch, took_over }));
             }
             Phase::Idle => return Ok(None), // gave up: live owner, or lost race
             _ => event = next.expect("a non-terminal acquisition step yields an event"),

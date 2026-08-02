@@ -1568,17 +1568,26 @@ fn reserve_resident(cx: &Ctx) -> Option<ResidentReservation> {
     }
 }
 
+/// What the ownership acquisition established about this activation. These
+/// three always travel together: the fenced epoch, whether the record was
+/// created by us, and whether we seized the cell from another node.
+struct ActivationFacts {
+    epoch: u64,
+    fresh: bool,
+    took_over: bool,
+}
+
 async fn finish_activation(
     cx: Arc<Ctx>,
     scope: String,
-    epoch: u64,
-    fresh: bool,
+    facts: ActivationFacts,
     lease_permit: ownership::ActivationPermit,
     _hold: ActivationHold,
     mut timing: CellRouteTiming,
 ) -> anyhow::Result<CellRoute> {
     use celld_coord::lifecycle::Effect;
     use celld_coord::lifecycle::Event;
+    let ActivationFacts { epoch, fresh, took_over } = facts;
     // Drive the sans-IO lifecycle through restore→resident→serving alongside the
     // I/O below, so production runs the transitions the simulator tests. The
     // owned epoch is already held (acquisition, or a sticky restore); the etag
@@ -1594,6 +1603,7 @@ async fn finish_activation(
             cell: &scope,
             epoch,
             fresh,
+            took_over,
             endpoint: cx.endpoint.as_deref(),
             region: &cx.region,
             credentials: cx.storage_credentials.as_ref(),
@@ -1846,8 +1856,9 @@ async fn ensure_cell_with_admission(
         let activation = tokio::spawn(finish_activation(
             cx.clone(),
             scope.to_string(),
-            epoch,
-            false,
+            // Sticky retention: this node held its lease and its exact fenced
+            // epoch throughout, so it never seized the cell from anyone.
+            ActivationFacts { epoch, fresh: false, took_over: false },
             lease_permit,
             ActivationHold {
                 _guard: activation_guard,
@@ -2082,8 +2093,8 @@ async fn ensure_cell_with_admission(
         }
     };
     timing.ownership_acquire_us = acquire_started.elapsed().as_micros() as u64;
-    let epoch = match acquired {
-        Some(epoch) => epoch,
+    let (epoch, took_over) = match acquired {
+        Some(ownership::Acquired { epoch, took_over }) => (epoch, took_over),
         None => { // lost the create race; whoever won owns it (maybe us)
             cx.owner_cache.lock().unwrap().remove(scope);
             let owner = resolve_owner_cached(cx, scope)
@@ -2111,8 +2122,7 @@ async fn ensure_cell_with_admission(
     let activation = tokio::spawn(finish_activation(
         cx.clone(),
         scope.to_string(),
-        epoch,
-        fresh,
+        ActivationFacts { epoch, fresh, took_over },
         lease_permit,
         ActivationHold {
             _guard: activation_guard,
@@ -5118,8 +5128,13 @@ async fn async_main() -> anyhow::Result<()> {
                 tokio::spawn(async move {
                     let _slot = cleanup_slot;
                     let _activation_guard = activation_guard;
-                    let preserve_local = pressure_evict
-                        && cleanup_cx.pressure_ownership == PressureOwnership::Sticky;
+                    // Preserve the local replica unless this eviction hands
+                    // ownership away. Idle hibernation keeps ownership, so
+                    // the next activation on this node can rename the file
+                    // into place instead of paying a full remote restore —
+                    // measured at 46 sequential storage round trips.
+                    let preserve_local = !pressure_evict
+                        || cleanup_cx.pressure_ownership == PressureOwnership::Sticky;
                     cleanup_cx.repl.hibernate(&scope, epoch, preserve_local).await;
                     let released = if pressure_evict
                         && cleanup_cx.pressure_ownership == PressureOwnership::Release

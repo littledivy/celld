@@ -9413,3 +9413,40 @@ availability after a fault or restoration of a local SQLite replica.
   enumeration, metadata, snapshot lookup) so the fix targets the real
   sequence — reusing the already-enabled Litestream control socket, or its
   library, so restore stops rediscovering per activation.
+
+- 2026-08-02 (The 46-round-trip cold start was mostly OUR bug: the local
+  reuse path never fired) Chasing the brownout result to a fix, the first
+  check was whether celld even needs a remote restore. One node's journal:
+  910 remote restores, 0 local reuses, across 950 hibernations. celld already
+  has a fast path that reactivates by renaming a preserved local file — zero
+  storage round trips — and it was dead for two compounding reasons.
+  `preserve_local` was true only for PRESSURE evictions in sticky mode, so
+  ordinary idle hibernation deleted the replica outright; and the cache was
+  written under the hibernated epoch (`e45/db.hibernated`) while activation
+  looked under the advanced one (`e46/...`), so even a preserved file could
+  never be found across the epoch advance that every wake performs. Every
+  reactivation re-downloaded a file the same node had just deleted.
+
+  The fix preserves the local replica unless the eviction hands ownership
+  away, and lets activation fall back to the previous epoch's cache — gated
+  on a precise safety condition: reuse only when the acquisition did NOT take
+  over. `took_over == false` means the ownership record still named this node
+  at `epoch - 1`, which proves no other process wrote the cell while it was
+  hibernated, so the local file is authoritative. `acquire_via_core` now
+  returns `Acquired { epoch, took_over }` and the three acquisition facts
+  travel as one `ActivationFacts` struct. The runtime tooth requires a
+  same-node wake to fetch ZERO `/ltx/` objects; it reports "fetched 1 replica
+  objects" on the pre-fix build.
+
+  Also closed the DST gap admitted when the storage timeouts landed: nothing
+  asserted the relationship between those timeouts and the lease TTL.
+  `celld_coord::lease::fence_is_timely` now states it, and the test is
+  pointed — celld's shipped 15 s attempt / 30 s operation budgets EXCEED its
+  10 s TTL, so a fence coupled to the renewal call is late by construction.
+  The configuration is sound only because the watchdog is independent, and
+  that is now a property with a test rather than a fact in a log entry. Two
+  further cases pin the pre-fix world (unbounded call plus coupled fence is
+  never timely) and the alternative design (a coupled fence needs timeouts
+  strictly inside the TTL). Full gate green: engine tests, 74 coord tests, 42
+  DST tests, strict Clippy, the complete private tier, and both new teeth
+  verified in each direction.

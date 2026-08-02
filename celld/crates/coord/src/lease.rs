@@ -237,3 +237,94 @@ mod tests {
         );
     }
 }
+
+/// Storage-timeout budgets a node must satisfy for its self-fence to mean
+/// what it claims. Reified here because the relationship between celld's
+/// SDK timeouts and its lease TTL is a correctness property, not a tuning
+/// preference, and nothing asserted it before 2026-08-01.
+#[derive(Clone, Copy, Debug)]
+pub struct FenceBudget {
+    /// Longest a single storage attempt may run.
+    pub attempt_timeout_ms: u64,
+    /// Longest a storage call may run including retries.
+    pub operation_timeout_ms: u64,
+    /// The node lease TTL — the deadline the self-fence enforces.
+    pub ttl_ms: u64,
+    /// Does the fence run independently of the renewal's I/O (its own
+    /// watchdog), or only after the renewal call returns?
+    pub fence_is_independent: bool,
+}
+
+/// Can this configuration fence within its TTL, whatever storage does?
+///
+/// The 2026-08-01 lab partition is the case: a black-holed endpoint made a
+/// renewal wait unboundedly, and because the fence ran only after that call
+/// returned, a 10-second TTL was exceeded by 124 seconds. Either the fence
+/// is independent of the call (a watchdog), or every storage call must
+/// finish well inside the TTL. celld now does BOTH; this states why either
+/// alone is insufficient.
+pub fn fence_is_timely(b: &FenceBudget) -> bool {
+    if b.fence_is_independent {
+        return true;
+    }
+    // Without independence the fence inherits the call's worst case, and it
+    // must still leave room to act before the TTL expires.
+    b.operation_timeout_ms < b.ttl_ms && b.attempt_timeout_ms < b.ttl_ms
+}
+
+#[cfg(test)]
+mod fence_budget_tests {
+    use super::*;
+
+    fn celld_production() -> FenceBudget {
+        // Mirrors `s3()` in celld and CELLD_TTL_MS's lab value.
+        FenceBudget {
+            attempt_timeout_ms: 15_000,
+            operation_timeout_ms: 30_000,
+            ttl_ms: 10_000,
+            fence_is_independent: true,
+        }
+    }
+
+    // celld's shipped configuration fences in time — but ONLY because the
+    // watchdog is independent. Its timeouts alone are longer than the TTL,
+    // which is exactly the trap the lab fell into.
+    #[test]
+    fn shipped_configuration_fences_in_time_via_independence() {
+        let production = celld_production();
+        assert!(fence_is_timely(&production));
+        let coupled = FenceBudget { fence_is_independent: false, ..production };
+        assert!(
+            !fence_is_timely(&coupled),
+            "celld's timeouts exceed its TTL, so a coupled fence would be late \
+             — this is the 2026-08-01 partition, and the watchdog is what \
+             makes the configuration sound"
+        );
+    }
+
+    // The pre-2026-08-01 world: no timeouts at all (an unbounded call) and a
+    // fence that waits for the call. Unboundedly late.
+    #[test]
+    fn unbounded_storage_with_a_coupled_fence_is_never_timely() {
+        assert!(!fence_is_timely(&FenceBudget {
+            attempt_timeout_ms: u64::MAX,
+            operation_timeout_ms: u64::MAX,
+            ttl_ms: 10_000,
+            fence_is_independent: false,
+        }));
+    }
+
+    // A coupled fence is only sound when every storage call finishes inside
+    // the TTL with room to spare.
+    #[test]
+    fn coupled_fences_need_timeouts_inside_the_ttl() {
+        let tight = FenceBudget {
+            attempt_timeout_ms: 1_000,
+            operation_timeout_ms: 3_000,
+            ttl_ms: 10_000,
+            fence_is_independent: false,
+        };
+        assert!(fence_is_timely(&tight));
+        assert!(!fence_is_timely(&FenceBudget { operation_timeout_ms: 10_000, ..tight }));
+    }
+}

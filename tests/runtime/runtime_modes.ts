@@ -26,12 +26,13 @@ if (
     "waker-gc",
     "wake-entries",
     "stall-fence",
+    "local-reuse",
   ].includes(
     selectedSuite,
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse]",
   );
 }
 
@@ -7988,6 +7989,97 @@ async function stalledStorageFailsRequestsInBoundedTime(): Promise<void> {
   }
 }
 
+// A cell that hibernates and wakes on the SAME node must not re-download
+// its replica. Cold restore costs 46 sequential storage round trips
+// (measured 2026-08-01), and before this the local fast path was doubly
+// dead: idle hibernation deleted the file, and the cache was keyed by the
+// hibernated epoch while activation looked under the advanced one — 0
+// local reuses in 910 fleet activations.
+async function sameNodeWakeReusesLocalReplica(): Promise<void> {
+  const bucket = managedBucket(
+    `export class Agent {
+       constructor(state) { this.state = state; }
+       async fetch(request) {
+         const url = new URL(request.url);
+         if (url.searchParams.has("put")) {
+           await this.state.storage.put("k", url.searchParams.get("put"));
+           return new Response("stored");
+         }
+         return new Response(String(await this.state.storage.get("k")));
+       }
+     }
+     export default {
+       fetch(request, env) {
+         return new URL(request.url).pathname === "/cell"
+           ? env.AGENT.getByName("reuse-cell").fetch(request)
+           : new Response("reuse-ready");
+       }
+     };`,
+    {
+      doClasses: ["Agent"],
+      sqliteClasses: ["Agent"],
+      rawMetadata: {
+        bindings: [{
+          type: "durable_object_namespace",
+          name: "AGENT",
+          class_name: "Agent",
+        }],
+      },
+    },
+  );
+  const runtimeDirectory = await Deno.makeTempDir({ prefix: "celld-reuse-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_NODE: "reuse-node",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "60000",
+      CELLD_IDLE_EVICT_S: "3",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+  try {
+    await waitForBody(port, "reuse-ready");
+    await waitForBody(port, "stored", "/cell?put=v1");
+    // Past the 3 s idle threshold plus a 5 s sweep tick and the hibernation
+    // sync wait, so the cell has really left the watched tree.
+    await new Promise((resolve) => setTimeout(resolve, 14_000));
+    const before = bucket.requests.length;
+    const response = await (await fetch(`http://127.0.0.1:${port}/cell`, {
+      signal: AbortSignal.timeout(60_000),
+    })).text();
+    assert.equal(response, "v1", "the woken cell must retain its state");
+    // The reuse path renames a local file: it must fetch no replica objects.
+    const after = bucket.requests.slice(before);
+    const replicaFetches = after.filter((request) =>
+      request.method === "GET" && request.pathname.includes("/ltx/")
+    ).length;
+    assert.equal(
+      replicaFetches,
+      0,
+      `a same-node wake fetched ${replicaFetches} replica objects; it must reuse the local file`,
+    );
+  } finally {
+    await stop([child], [bucket.server], [runtimeDirectory]);
+  }
+}
+
 async function wakeEntriesMirrorCommittedAlarms(): Promise<void> {
   const source = `
     export class Agent {
@@ -8764,6 +8856,8 @@ if (selectedSuite === "replication") {
   await byoEnrollmentColdStartsWithoutControlPlane();
 } else if (selectedSuite === "wake-entries") {
   await wakeEntriesMirrorCommittedAlarms();
+} else if (selectedSuite === "local-reuse") {
+  await sameNodeWakeReusesLocalReplica();
 } else if (selectedSuite === "stall-fence") {
   await stalledLeaseRenewalStillSelfFences();
   await stalledStorageFailsRequestsInBoundedTime();
@@ -8825,6 +8919,7 @@ if (selectedSuite === "all") {
   await markerGcRetiresOverlappingGenerationsWithoutOwnershipReads();
   await incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals();
   await wakeEntriesMirrorCommittedAlarms();
+  await sameNodeWakeReusesLocalReplica();
 }
 if (selectedSuite === "all" || selectedSuite === "origins") {
   await stalledLeaseRenewalStillSelfFences();

@@ -92,6 +92,11 @@ pub struct ActivationOptions<'a> {
     /// The epoch-one ownership record was created conditionally by this
     /// activation. No earlier replica can exist for this cell.
     pub fresh: bool,
+    /// This activation seized the cell from a DIFFERENT node. When false the
+    /// ownership record still named us at `epoch - 1`, so no other process
+    /// has written the cell since we hibernated it and our preserved local
+    /// state is authoritative.
+    pub took_over: bool,
     pub endpoint: Option<&'a str>,
     pub region: &'a str,
     pub credentials: Option<&'a StorageCredentials>,
@@ -502,17 +507,38 @@ dbs:
             cell,
             epoch,
             fresh,
+            took_over,
             endpoint,
             region,
             credentials,
         } = options;
         let dst = self.db_path(cell, epoch);
         let tmp = dst.with_extension("restoring");
-        let hibernated = dst.with_extension("hibernated");
-        let local_hibernated = (!fresh && hibernated.symlink_metadata()
-            .map(|metadata| metadata.file_type().is_file())
-            .unwrap_or(false))
-            .then_some(hibernated);
+        // Sticky pressure re-wakes at the SAME epoch, so its cache sits under
+        // this epoch. Ordinary idle hibernation is followed by an epoch
+        // advance, so its cache sits under `epoch - 1` — and is only safe to
+        // reuse when we did not take the cell from another node, which
+        // proves nobody else wrote it while we were hibernated. Without the
+        // previous-epoch lookup the preserved file could never be found and
+        // every wake paid a full remote restore (measured: 46 sequential
+        // storage round trips, 0 local reuses in 910 activations).
+        let same_epoch = dst.with_extension("hibernated");
+        let previous_epoch = (epoch > 1 && !took_over)
+            .then(|| self.db_path(cell, epoch - 1).with_extension("hibernated"));
+        let is_file = |path: &PathBuf| {
+            path.symlink_metadata()
+                .map(|metadata| metadata.file_type().is_file())
+                .unwrap_or(false)
+        };
+        let local_hibernated = (!fresh)
+            .then(|| {
+                if is_file(&same_epoch) {
+                    Some(same_epoch)
+                } else {
+                    previous_epoch.filter(is_file)
+                }
+            })
+            .flatten();
         let discovery_started = Instant::now();
         let remote = if fresh || local_hibernated.is_some() {
             None
