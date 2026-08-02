@@ -1,6 +1,6 @@
 //! Dead-node reconciliation retry policy over the real sans-IO decision.
 
-use celld_coord::dead_node_reconciliation::retry_delay_ms;
+use celld_logic::dead_node_reconciliation::retry_delay_ms;
 
 #[test]
 fn incomplete_reconciliation_backs_off_and_saturates() {

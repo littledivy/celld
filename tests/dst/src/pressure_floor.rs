@@ -3,11 +3,11 @@
 //! DST boundary: partial sweeps and failed candidates must converge to the
 //! configured floor without crossing it.
 
-use celld_coord::evict::{
+use celld_logic::evict::{
     alarm_pin, decide_post_close, plan_candidates, replica_gate, AlarmPin, CellState, PostClose,
     PressureBudget, ReplicaGate,
 };
-use celld_coord::pressure::{Load, PressureConfig};
+use celld_logic::pressure::{Load, PressureConfig};
 use std::collections::HashSet;
 
 const NOW_MS: i64 = 100_000;

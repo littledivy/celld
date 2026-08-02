@@ -123,7 +123,7 @@ fn pending_arm_gates() -> &'static Mutex<HashMap<String, Vec<ArmGateRx>>> {
 /// already covers it or no gate is configured (unit tests).
 fn spawn_arm_gate(cell: &str, at_ms: i64) {
     let Some(gate) = ARM_GATE.get() else { return };
-    let Some(celld_coord::wake::Op::Put { key, due_ms }) =
+    let Some(celld_logic::wake::Op::Put { key, due_ms }) =
         gate.flusher.arm_op(cell, at_ms)
     else {
         return;
@@ -1032,8 +1032,8 @@ fn handle_reentrant_job(
             // so the sans-IO routing is fixed: a Worker event never runs nested
             // — reschedule to the pool carrying the request identity.
             debug_assert_eq!(
-                celld_coord::schedule::route_worker_fetch(true),
-                celld_coord::schedule::Route::RescheduleToPool,
+                celld_logic::schedule::route_worker_fetch(true),
+                celld_logic::schedule::Route::RescheduleToPool,
             );
             let _ = fallback_workers.send(crate::WorkerJob::Fetch {
                 queued_at: Instant::now(),

@@ -2,11 +2,11 @@
 
 > **CLOSED 2026-07-31 — `tests/p0/p0f` deleted.** Every row below reached ✓ (or
 > weakened-and-accepted with the weaker form asserted in dst), driving the real
-> `celld-coord` core. The final review found one live artifact p0f held that the
+> `celld-logic` core. The final review found one live artifact p0f held that the
 > alarm/ownership sim did not cover — the **lazy-lease-shadow oracle** (a golden
 > decision table the in-progress rollout validates against). Rather than lose it,
 > it was migrated to `tests/dst/src/lazy_shadow.rs`, where it now validates the
-> real `celld_coord::lease::decide` instead of p0f's model copy. Then p0f went.
+> real `celld_logic::lease::decide` instead of p0f's model copy. Then p0f went.
 
 The goal of the DST reification was a single, auditable outcome: **delete
 `tests/p0/p0f/` and lose nothing, because `tests/dst/` covers everything it does
@@ -17,7 +17,7 @@ Legend: ✓ covered (real code) · ~ partial / modeled-not-real · ✗ gap.
 ## Invariants
 
 p0f asserts these (`tests/p0/p0f/src/main.rs`). "Real?" = does `tests/dst` check
-it while driving `celld-coord`, not a model?
+it while driving `celld-logic`, not a model?
 
 | Inv | p0f asserts | tests/dst | Real? | Notes / plan |
 |---|---|---|---|---|
@@ -30,9 +30,9 @@ it while driving `celld-coord`, not a model?
 | I7 | a hibernated armed cell always has a wake entry | `mnexec` (real) | ✓ | fail-closed gate; `no_fail_closed` tooth (bypass) is caught |
 | RPO | every lost arm died young (within the lag window) | quantified + **bounded** | ✓ | the loss on a handoff never exceeds the replication lag window (`rpo_loss_is_bounded_by_the_lag_window`); replicated writes never lost (INV-DURABLE-MONO) |
 
-## State-machine scope (reified into `celld-coord`, driven real in `tests/dst`)
+## State-machine scope (reified into `celld-logic`, driven real in `tests/dst`)
 
-| Subsystem | Reified in celld-coord | Driven real in dst | Notes |
+| Subsystem | Reified in celld-logic | Driven real in dst | Notes |
 |---|---|---|---|
 | Ownership (Idle→Probing→Claiming→Owned→Fenced) | ✓ `lifecycle::on_event` | ~ `tests/dst::executor` drives on_event end-to-end (single-owner); the multi-node fault sim still drives `cell::acquire` | fold the executor into the multi-node sim |
 | Alarm (RUN-FIRST fire, attempt/backoff, retry ceiling, consume) | ✓ `lifecycle::on_event` | ✓ `mnexec` drives it multi-node under skew/partition/repl-lag (I5, no-resurrection, at-least-once) | I6 liveness still needs the wake/death-sweep slice |

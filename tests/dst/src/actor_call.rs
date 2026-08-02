@@ -5,7 +5,7 @@
 //! isolate already pumping an actor event, it is rescheduled to the stateless
 //! Worker pool carrying the same request identity (`js.rs:1016` — the fix the
 //! 256-ring warm lab forced). The correct routing comes straight from the
-//! shipping decision `celld_coord::schedule::route_worker_fetch`, which the
+//! shipping decision `celld_logic::schedule::route_worker_fetch`, which the
 //! engine's collision site also asserts against, so a regression there surfaces
 //! here and in the corpus. See
 //! [`designs/dst-actor-call.md`](../../../wiki/designs/dst-actor-call.md).
@@ -49,7 +49,7 @@ enum Bug {
 }
 
 /// The routing outcome the sim applies. The correct outcomes come straight from
-/// the shipping decision `celld_coord::schedule::route_worker_fetch`; the teeth
+/// the shipping decision `celld_logic::schedule::route_worker_fetch`; the teeth
 /// are deviations *from* it, so a regression in the coord function surfaces here.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Route {
@@ -63,9 +63,9 @@ fn route(isolate_active: bool, bug: Bug) -> Route {
     match bug {
         Bug::RejectOnCollision if isolate_active => Route::Reject,
         Bug::RunNested if isolate_active => Route::RunNested,
-        _ => match celld_coord::schedule::route_worker_fetch(isolate_active) {
-            celld_coord::schedule::Route::OnIsolate => Route::RunOnIsolate,
-            celld_coord::schedule::Route::RescheduleToPool => Route::RescheduleToPool,
+        _ => match celld_logic::schedule::route_worker_fetch(isolate_active) {
+            celld_logic::schedule::Route::OnIsolate => Route::RunOnIsolate,
+            celld_logic::schedule::Route::RescheduleToPool => Route::RescheduleToPool,
         },
     }
 }

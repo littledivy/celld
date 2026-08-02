@@ -11,7 +11,7 @@
 //! invariant behind the release-lab regression where a failed actor-name restore
 //! left a dead sender in the registry.
 
-use celld_coord::lifecycle::{Cell, Effect, Event, Phase};
+use celld_logic::lifecycle::{Cell, Effect, Event, Phase};
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

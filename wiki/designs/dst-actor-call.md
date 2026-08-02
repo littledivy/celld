@@ -2,7 +2,7 @@
 
 Status: accepted 2026-08-01 (ry). Implements DST wishlist item "Nested
 actor-call scheduling and fairness" from [`dst.md`](dst.md). Both the abstract
-model (B) and the reification into `celld-coord` driven by production (A).
+model (B) and the reification into `celld-logic` driven by production (A).
 
 ## The real mechanism being modeled
 
@@ -83,10 +83,10 @@ channels. The decision itself is pure and replayable.
   executable spec and de-risks A. Anti-vacuity coverage asserts the schedule
   actually exercises collisions, reschedules, nested reentrancy, and a slow ring
   among fast ones.
-- **A — reify + rewire.** Add `celld_coord::schedule` with the pure `decide`,
+- **A — reify + rewire.** Add `celld_logic::schedule` with the pure `decide`,
   matching B exactly. Rewire `js.rs`'s collision/fallback and `lib.rs`'s
   resident-isolate-vs-pool routing to drive it, so production applies the reified
-  decision. Then point the DST sim at `celld_coord::schedule` so it ratchets the
+  decision. Then point the DST sim at `celld_logic::schedule` so it ratchets the
   real code, not just the model. Corpus + deep gate must stay green; once A
   lands and the boundary is deterministic, re-enable `actorFetchCyclesRemain`
   `Reentrant` (the disabled process test) since its coverage now has a
@@ -96,7 +96,7 @@ channels. The decision itself is pure and replayable.
 
 0. This doc. ✓
 1. B: the model + invariants + teeth in `tests/dst`. ✓ (`actor_call`)
-2. A1: `celld_coord::schedule::route_worker_fetch` pure decision. ✓
+2. A1: `celld_logic::schedule::route_worker_fetch` pure decision. ✓
 3. A2: engine collision site (`js.rs`) asserts against the coord decision. ✓
 4. A3: the DST drives the shipping decision directly; teeth are deviations
    from it. ✓

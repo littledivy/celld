@@ -93,7 +93,7 @@ jobs:
             tests/dst/target/
           key: dst-${{ runner.os }}-${{ hashFiles('tests/dst/Cargo.lock') }}
           restore-keys: dst-${{ runner.os }}-
-      # The deterministic sim drives the REAL celld-coord core (ownership,
+      # The deterministic sim drives the REAL celld-logic core (ownership,
       # alarm, hibernation, pressure) under fault injection. The anti-vacuity
       # teeth — each sabotage must still violate an invariant — live in the
       # mnexec tests, so a sim whose checks have gone vacuous fails here.

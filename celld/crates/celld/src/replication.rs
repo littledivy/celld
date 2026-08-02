@@ -658,7 +658,7 @@ dbs:
     /// only cost is a future remote restore. Returns (kept, evicted, bytes
     /// remaining) for the caller to log.
     pub fn prune_local_cache(&self, max_bytes: u64) -> (usize, usize, u64) {
-        use celld_coord::cache::CacheEntry;
+        use celld_logic::cache::CacheEntry;
         let mut paths = Vec::new();
         let mut entries = Vec::new();
         let mut stack = vec![self.watch.clone()];
@@ -681,7 +681,7 @@ dbs:
                 }
             }
         }
-        let evict = celld_coord::cache::plan_eviction(&entries, max_bytes);
+        let evict = celld_logic::cache::plan_eviction(&entries, max_bytes);
         for &index in &evict {
             let _ = std::fs::remove_file(&paths[index]);
         }

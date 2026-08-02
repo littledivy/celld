@@ -2411,13 +2411,13 @@ pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bo
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap_or((0, 0));
-        // The schedule is sans-IO (`celld_coord::alarm::alarm_retry`); this fn
+        // The schedule is sans-IO (`celld_logic::alarm::alarm_retry`); this fn
         // is its executor, reading the counters and writing the new row.
-        match celld_coord::alarm::alarm_retry(now_ms, retry, counted_retry, counts_against_limit) {
-            celld_coord::alarm::AlarmRetry::GiveUp => {
+        match celld_logic::alarm::alarm_retry(now_ms, retry, counted_retry, counts_against_limit) {
+            celld_logic::alarm::AlarmRetry::GiveUp => {
                 let _ = c.execute("DELETE FROM alarms WHERE scope=?1", [scope]);
             }
-            celld_coord::alarm::AlarmRetry::Retry { at_ms } => {
+            celld_logic::alarm::AlarmRetry::Retry { at_ms } => {
                 let _ = c.execute(
                     "UPDATE alarms SET at_ms=?2, retry=retry+1, \
                        counted_retry=counted_retry+?3 WHERE scope=?1",

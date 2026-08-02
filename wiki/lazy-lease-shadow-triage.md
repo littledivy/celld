@@ -27,7 +27,7 @@ input and expected decision:
 
 The record shape intentionally matches the golden corpus in
 `tests/dst/src/lazy_shadow.rs` (migrated out of the retired p0f driver; the
-corpus now validates the real `celld_coord::lease::decide`). The runtime retains
+corpus now validates the real `celld_logic::lease::decide`). The runtime retains
 the latest eight decisions and repeats them over its authenticated presence socket.
 CMCP deduplicates by fleet, node session, and sequence. This makes reconnects
 and Durable Object restarts replay-safe without adding an acknowledgement or

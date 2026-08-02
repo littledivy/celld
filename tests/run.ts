@@ -48,7 +48,7 @@ async function conformance() {
     ["test", "-p", "celld", "--locked"],
     { cwd: celldRepo, env: conformanceBuildEnv },
   );
-  // The DST harness drives the real sans-IO core (`celld-coord`) as an ordinary
+  // The DST harness drives the real sans-IO core (`celld-logic`) as an ordinary
   // crate dependency — no corpus cfg, private to tests/.
   const dstManifest = `${runtimeRoot}/dst/Cargo.toml`;
   await run("cargo", ["test", "--manifest-path", dstManifest, "--locked"]);
@@ -181,7 +181,7 @@ if (mode === "real-litestream") {
   await realLitestream();
 } else if (mode === "conformance" || mode === "all") {
   // The DST harness (run inside `conformance`) subsumed the p0f simulator: it
-  // drives the real `celld-coord` core under the same fault model, reproduces
+  // drives the real `celld-logic` core under the same fault model, reproduces
   // every anti-vacuity tooth (`mnexec`), and holds the lazy-lease-shadow oracle
   // (`lazy_shadow`). `tests/p0/p0f` was deleted; nothing was lost.
   await conformance();

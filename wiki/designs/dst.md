@@ -1,7 +1,7 @@
 # DST: the real coordination core under simulation
 
 > **Status: LANDED, 2026-07-31.** The plan below is built. The sans-IO
-> coordination core ships as `celld-coord` (`celld/crates/coord/`); `tests/dst` drives
+> coordination core ships as `celld-logic` (`celld/crates/logic/`); `tests/dst` drives
 > it for real under the full fault model; `tests/p0/p0f` is deleted and its
 > coverage — every invariant, fault, tooth, and the lazy-lease-shadow oracle —
 > lives in `tests/dst` ([[p0f-coverage]]). The durability-path punt (in-process
@@ -47,7 +47,7 @@ about widening the seam so more shipping code runs under the same lens.
 ## Expansion roadmap (ranked by leverage)
 
 1. **Close the sans-IO seam.** Push more of `celld/src` to be a thin executor
-   over `celld-coord`, and add a conformance check that the adapter faithfully
+   over `celld-logic`, and add a conformance check that the adapter faithfully
    performs each `Effect` (Fence ⇒ exit, CasWrite ⇒ the right S3 call, …).
    Highest leverage: it makes dst's confidence *transfer* to production by
    shrinking the untested trust boundary. Step 3 of the design record (the
@@ -216,7 +216,7 @@ The seam state today: the *leaf* decisions run in production over the core
 `pressure::PressureConfig`, `evict::alarm_pin`). The *orchestration* —
 `ensure_cell`, the maintenance sweep, alarm firing — is still imperative in
 `celld/src`, and `lifecycle::on_event` (the unified state machine) runs only in
-the sim. Each slice below lifts one pure decision into `celld-coord` and makes
+the sim. Each slice below lifts one pure decision into `celld-logic` and makes
 production its executor; the pattern is `acquire_cell` (decision in core, I/O +
 interleaving in the caller). Easiest → highest-leverage:
 
@@ -241,7 +241,7 @@ the executor):
 
 **Bucket A is complete, and the sweep's decisions are fully reified** — Phase 1
 selection, the pre-close gates, the budget, and the post-close verdict all run
-in production over `celld-coord`. The line this drew: what stays inline is the
+in production over `celld-logic`. The line this drew: what stays inline is the
 concurrency PROTOCOL (activation latch, `begin_close`, registry lock, `spawn`) —
 mechanism, not decision-content, and where no bug in this class has lived.
 Modeling `begin_close` as an effect loop is possible but tests plumbing, not
@@ -612,18 +612,18 @@ extractions were the foundation; the remaining work is the lifecycle.
 Neither current bridge is right: `include!(env!(…))` is untidy (env-driven source
 injection into celld's test binary), and making the celld *binary* also a lib
 "just for tests" inverts the reason. **Recommendation: a third option — factor
-the sans-IO core into its own library crate, `celld/core/` (`celld-coord`).**
+the sans-IO core into its own library crate, `celld/core/` (`celld-logic`).**
 
 - It is a *real* library, not a test artifact: the celld binary depends on it in
-  production (`celld = { …, dependencies: celld-coord = { path = "core" } }`),
+  production (`celld = { …, dependencies: celld-logic = { path = "core" } }`),
   because the pure coordination state machine is its natural boundary — no I/O,
   no tokio, no V8. Tests merely *also* depend on it.
-- `tests/dst/` (the sim) and a repointed p0f driver depend on `celld-coord` by
+- `tests/dst/` (the sim) and a repointed p0f driver depend on `celld-logic` by
   path — ordinary crate deps, no `include!`. The moat stays private (the driver
   lives in `tests/`, never exported); the core is public (it is real MIT code and
   ships under `celld/` verbatim, `core/` included).
-- It satisfies the invariants of this repo: `celld-coord` references no private
-  path; `tests/` may reference `celld-coord`. No workspace is required (path deps
+- It satisfies the invariants of this repo: `celld-logic` references no private
+  path; `tests/` may reference `celld-logic`. No workspace is required (path deps
   work standalone), though `celld/Cargo.toml` may gain a `[workspace]` listing
   `core` for one-command builds.
 
@@ -661,8 +661,8 @@ latch, and semaphore stay in the executor, not the core.
 
 p0f keeps its value — the fault model (REPL_LAG, torn write, brownout, partition,
 skew), the invariant suite, BUGGIFY, and the deep seeded engine. It stops owning
-a *model*: delete `p0f/core.rs`, add `celld-coord` as a path dep, and drive
-`celld_coord::on_event` from the same driver. The `tests/dst/` sim and p0f
+a *model*: delete `p0f/core.rs`, add `celld-logic` as a path dep, and drive
+`celld_logic::on_event` from the same driver. The `tests/dst/` sim and p0f
 converge on one harness over the real core (fold the sim's epoch-prefix store and
 RPO/alarm models into p0f's, now checking real transitions).
 
@@ -699,7 +699,7 @@ decisions); reification extends them to the whole lifecycle.
 4. ✅ Delete p0f's model; its driver's lineage (faults, teeth, corpus) lives in
    `tests/dst` (`mnexec`, `lazy_shadow`) over the real core.
 5. ⬜ `Replicator` + `CellRuntime` traits for the residual I/O the core still
-   names — pinned in `celld-coord::lib`, wired when the sweep and durability
+   names — pinned in `celld-logic::lib`, wired when the sweep and durability
    slices land (roadmap #2).
 
 Steps 0–2 and 4 landed; each kept production green and became drivable by the

@@ -11,8 +11,8 @@
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client;
-use celld_coord::lease::LeaseAction;
-use celld_coord::lease::LeaseTick;
+use celld_logic::lease::LeaseAction;
+use celld_logic::lease::LeaseTick;
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -494,7 +494,7 @@ impl NodeLeaseManager {
         let elapsed = self
             .mono_ms()
             .saturating_sub(self.last_ok_mono_ms.load(Ordering::Acquire));
-        let decision = celld_coord::lease::decide(&LeaseTick {
+        let decision = celld_logic::lease::decide(&LeaseTick {
             lease_held: true,
             active_cells: self.active_cells.load(Ordering::SeqCst),
             idle_long_enough: false,
@@ -699,7 +699,7 @@ impl NodeLeaseManager {
             let lazy = self.mode == LeaseLifecycleMode::Lazy;
             // The decision is sans-IO; this loop is its executor — turning
             // Fence into the real halt and Renew into the CAS write.
-            let decision = celld_coord::lease::decide(&LeaseTick {
+            let decision = celld_logic::lease::decide(&LeaseTick {
                 lease_held: true,
                 active_cells: active,
                 idle_long_enough,
@@ -738,7 +738,7 @@ impl NodeLeaseManager {
                     });
                     match renewal {
                         Ok(true) => self.mark_lease_ok(),
-                        Ok(false) => match celld_coord::lease::on_renew_rejected(active, lazy) {
+                        Ok(false) => match celld_logic::lease::on_renew_rejected(active, lazy) {
                             LeaseAction::Fence => {
                                 warn!("node id taken by another process — halting");
                                 std::process::exit(3);
@@ -781,7 +781,7 @@ pub struct Acquired {
 }
 
 /// Acquire a cell — create if absent, take over a dead owner, defer to a live
-/// one — by driving the sans-IO acquisition machine (`celld_coord::lifecycle`)
+/// one — by driving the sans-IO acquisition machine (`celld_logic::lifecycle`)
 /// and performing the effects it asks for. One executor for what used to split
 /// across create and takeover, so production runs the exact acquisition logic
 /// the deterministic simulator tests. Returns the owned epoch, or `None` when a
@@ -797,11 +797,11 @@ pub async fn acquire_via_core(
     node: &str,
     fresh: bool,
 ) -> anyhow::Result<Option<Acquired>> {
-    use celld_coord::cell::Owner;
-    use celld_coord::lifecycle::Cell;
-    use celld_coord::lifecycle::Effect;
-    use celld_coord::lifecycle::Event;
-    use celld_coord::lifecycle::Phase;
+    use celld_logic::cell::Owner;
+    use celld_logic::lifecycle::Cell;
+    use celld_logic::lifecycle::Effect;
+    use celld_logic::lifecycle::Event;
+    use celld_logic::lifecycle::Phase;
     let key = format!("cells/{cell}/own.json");
     let mut state = Cell::new(node);
     let mut event = Event::Activate;
@@ -862,8 +862,8 @@ async fn put_own(
     node: &str,
     epoch: u64,
     etag: Option<&str>,
-) -> anyhow::Result<celld_coord::lifecycle::Event> {
-    use celld_coord::lifecycle::Event;
+) -> anyhow::Result<celld_logic::lifecycle::Event> {
+    use celld_logic::lifecycle::Event;
     let own = Own { node: node.into(), epoch };
     let body = ByteStream::from(serde_json::to_vec(&own)?);
     let req = c.put_object().bucket(bucket).key(key).body(body);
@@ -893,7 +893,7 @@ pub async fn relinquish_cell(
     node: &str,
     epoch: u64,
 ) -> anyhow::Result<bool> {
-    use celld_coord::cell::{relinquish, Owner};
+    use celld_logic::cell::{relinquish, Owner};
     let key = format!("cells/{cell}/own.json");
     let Some((current, etag)) = read::<Own>(c, bucket, &key).await? else {
         return Ok(false);
@@ -1238,8 +1238,8 @@ pub async fn dead_nodes(c: &Client, bucket: &str, now_ms: u64) -> Vec<DeadNode> 
                 }
             };
             // The classification is sans-IO; the scan is its executor.
-            let classified = celld_coord::lease::node_liveness(
-                record.as_ref().map(|(rec, _)| celld_coord::lease::NodeRecord {
+            let classified = celld_logic::lease::node_liveness(
+                record.as_ref().map(|(rec, _)| celld_logic::lease::NodeRecord {
                     expires_ms: rec.expires_ms,
                     node: &rec.node,
                     ownership_index_generation: &rec.ownership_index_generation,
@@ -1247,7 +1247,7 @@ pub async fn dead_nodes(c: &Client, bucket: &str, now_ms: u64) -> Vec<DeadNode> 
                 node,
                 now_ms,
             );
-            if let celld_coord::lease::NodeLiveness::Dead { ownership_index_generation } =
+            if let celld_logic::lease::NodeLiveness::Dead { ownership_index_generation } =
                 classified
             {
                 dead.push(DeadNode { node: node.to_string(), ownership_index_generation });
@@ -1274,7 +1274,7 @@ pub async fn retire_dead_node(
     let Some((record, etag)) = read::<NodeRec>(c, bucket, &key).await? else {
         return Ok(true);
     };
-    if celld_coord::lease::lease_live(record.expires_ms, now_ms) {
+    if celld_logic::lease::lease_live(record.expires_ms, now_ms) {
         return Ok(false);
     }
     match c
@@ -1330,7 +1330,7 @@ pub async fn cells_indexed_by_nodes(
             // Shared with the DST property test: candidacy depends only on
             // the node's deadness, never the record's current generation.
             let Some((node, cell)) =
-                celld_coord::dead_node_reconciliation::parse_marker_key(key)
+                celld_logic::dead_node_reconciliation::parse_marker_key(key)
             else {
                 continue;
             };

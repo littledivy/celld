@@ -3,10 +3,10 @@
 This repo is the single working repo (raw/cells-monorepo-design.md):
 
 - `celld/` — the MIT engine, a cargo workspace: `crates/celld` is the engine (a lib + a thin bin),
-  `crates/coord` is the pure, zero-dependency `celld-coord` coordination core (sans-IO decisions).
-  It exports verbatim to the public repo root when a public release happens; until then
-  `denoland/celld` is archived and receives no commits. Do not reference private paths — or the
-  private test suite — from inside `celld/`; it all ships.
+  `crates/logic` is the pure, zero-dependency `celld-logic` decision core (sans-IO). It exports
+  verbatim to the public repo root when a public release happens; until then `denoland/celld` is
+  archived and receives no commits. Do not reference private paths — or the private test suite —
+  from inside `celld/`; it all ships.
 - `control-plane/`, `provisioner/` — the closed-source Managed Control Plane (CMCP), on Cloudflare
   Workers.
 - `tests/` — the private Workerd-derived conformance corpus, deterministic ownership simulator, and

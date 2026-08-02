@@ -47,7 +47,7 @@ credibility (the FoundationDB effect).
   (per-cell lifecycle: inactive → acquiring → restoring → active → draining,
   plus hibernation, alarm truth with replication lag, and wake entries;
   per-node: lease renewal, takeover, and uncoordinated wakers — all driven in
-  the DST harness, tests/dst, against the real `celld-coord` core, [[alarms]])
+  the DST harness, tests/dst, against the real `celld-logic` core, [[alarms]])
   over traits for clock,
   CAS-store, cell-runtime events. Production impl = tokio + real S3. Sim
   impl = in-memory CAS store with injectable latency, 412/409 races, stale

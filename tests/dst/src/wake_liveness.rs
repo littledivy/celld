@@ -1,5 +1,5 @@
 // Wake-entry liveness under crash and hibernation, driving the REAL
-// `celld_coord::wake::WakeCore` — the deterministic proof that deleting the
+// `celld_logic::wake::WakeCore` — the deterministic proof that deleting the
 // dead-node activation sweep was safe.
 //
 // The modeled contract (arm-time durability, 2026-08-01):
@@ -24,12 +24,12 @@
 // Index loops here deliberately walk several parallel per-cell arrays.
 #![allow(clippy::needless_range_loop)]
 
-use celld_coord::wake::parse_entry_key;
-use celld_coord::wake::Op;
-use celld_coord::wake::WakeCore;
-use celld_coord::Etag;
-use celld_coord::ObjectStore;
-use celld_coord::StoreResult;
+use celld_logic::wake::parse_entry_key;
+use celld_logic::wake::Op;
+use celld_logic::wake::WakeCore;
+use celld_logic::Etag;
+use celld_logic::ObjectStore;
+use celld_logic::StoreResult;
 use std::collections::BTreeMap;
 
 const NODES: usize = 3;
@@ -230,7 +230,7 @@ pub fn run(seed: u64, bug: Buggify) -> Obs {
                     let due = t + 8_000 + (rng.below(4_000) as i64);
                     if bug != Buggify::NoArmTimePut {
                         // the arm-time gate: entry lands before the ack
-                        if let Some(celld_coord::wake::Op::Put { key, due_ms }) =
+                        if let Some(celld_logic::wake::Op::Put { key, due_ms }) =
                             nodes[id].core.arm(&s, due)
                         {
                             bucket.put(&key, b"").unwrap();

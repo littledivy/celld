@@ -9752,3 +9752,19 @@ availability after a fault or restoration of a local SQLite replica.
   other.
 
   55 DST tests green, strict Clippy clean.
+- 2026-08-02 (`celld-coord` is now `celld-logic`) The crate outgrew
+  "coordination": besides ownership and leases it now holds the wake-entry
+  state machine, eviction budgets, the local-cache LRU, alarm scheduling and
+  the fence timeliness budget. What unites them is that they are the
+  DECISIONS — sans-IO, with the engine supplying mechanism — so the name says
+  that instead. `crates/coord` became `crates/logic`, `celld_coord::` became
+  `celld_logic::`, and both lockfiles, the CI workflow, `tests/run.ts`,
+  `AGENTS.md` and the canonical wiki pages moved with it. Prose describing
+  the "coordination core" now says "decision core".
+
+  Historical pages were deliberately left alone: `log.md`'s earlier entries
+  and `p0/P0F-SIMULATION.md` still say `celld_coord`, per the standing rule
+  that dated evidence is not silently modernized. Reading an old entry, the
+  crate it names is this one. Nothing else changed — the diff is a pure
+  rename, and engine tests, 80 logic tests, 53 DST tests, strict Clippy on
+  both workspaces, repository checks and the full private tier are green.

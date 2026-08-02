@@ -12,9 +12,9 @@
 //!   stale entry costs one spurious wake, a missing entry costs a lost wake;
 //! - the flusher never touches the request path: it reads the lock-free
 //!   `next_alarm_ms` mirror on the existing 5 s sweep tick.
-use celld_coord::wake::parse_entry_key;
-use celld_coord::wake::Op;
-use celld_coord::wake::WakeCore;
+use celld_logic::wake::parse_entry_key;
+use celld_logic::wake::Op;
+use celld_logic::wake::WakeCore;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client;
 use std::collections::HashMap;
@@ -114,7 +114,7 @@ pub async fn try_hold_waker(
 /// Mirrors each resident cell's committed next-alarm into the bucket. One
 /// instance per node, driven from the eviction sweep tick. The pure transition
 /// (`decide` / `covered` / `due_cells` / `adopt`) is the sans-IO
-/// `celld_coord::wake::WakeCore`; this facade adds the lock, the async S3
+/// `celld_logic::wake::WakeCore`; this facade adds the lock, the async S3
 /// executor, and the shadow-pin log.
 pub struct WakeFlusher {
     core: Mutex<WakeCore>,

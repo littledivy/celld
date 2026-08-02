@@ -32,8 +32,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
 use crate::protocol::{DeployPointer, Manifest};
-use celld_coord::pressure::Load;
-use celld_coord::pressure::PressureConfig;
+use celld_logic::pressure::Load;
+use celld_logic::pressure::PressureConfig;
 use js::CellJob;
 use rand::RngCore;
 use std::collections::{HashMap, HashSet};
@@ -298,13 +298,13 @@ struct Ctx {
     repl: Arc<replication::NodeRepl>,
     http: reqwest::Client,
     registry: Mutex<HashMap<String, Cell>>,
-    // The sans-IO per-scope coordination truth (`celld_coord::lifecycle::Cell`):
+    // The sans-IO per-scope coordination truth (`celld_logic::lifecycle::Cell`):
     // phase, residency, serving. Activation drives it through `on_event`, so
     // production runs the lifecycle the simulator tests. `registry` still holds
     // the live isolate `tx` (which the pure Cell cannot own); this holds the
     // decision state that `epochs`/`hibernated_owned`/`owed_activations` track
     // ad hoc today, and later slices fold those in.
-    lifecycle_cells: Mutex<HashMap<String, celld_coord::lifecycle::Cell>>,
+    lifecycle_cells: Mutex<HashMap<String, celld_logic::lifecycle::Cell>>,
     epochs: Mutex<HashMap<String, u64>>,
     // Pressure-sticky hibernation keeps this process's fenced ownership and
     // can restore the same epoch without another bucket CAS while the
@@ -386,7 +386,7 @@ impl PressureOwnership {
     }
 }
 
-/// The sans-IO `PressureConfig` classifier lives in `celld_coord::pressure`;
+/// The sans-IO `PressureConfig` classifier lives in `celld_logic::pressure`;
 /// only its construction reads the environment, so that adapter stays here at
 /// the I/O edge as a free function (it cannot be an inherent method on a type
 /// from another crate).
@@ -1592,15 +1592,15 @@ async fn finish_activation(
     _hold: ActivationHold,
     mut timing: CellRouteTiming,
 ) -> anyhow::Result<CellRoute> {
-    use celld_coord::lifecycle::Effect;
-    use celld_coord::lifecycle::Event;
+    use celld_logic::lifecycle::Effect;
+    use celld_logic::lifecycle::Event;
     let ActivationFacts { epoch, fresh, took_over } = facts;
     // Drive the sans-IO lifecycle through restore→resident→serving alongside the
     // I/O below, so production runs the transitions the simulator tests. The
     // owned epoch is already held (acquisition, or a sticky restore); the etag
     // is unused until a later slice wires fencing off this Cell. Alarm truth is
     // deferred to the alarm-ownership slice (`RestoreOk{alarm: None}`).
-    let mut lc = celld_coord::lifecycle::Cell::owned(&cx.node, epoch, String::new());
+    let mut lc = celld_logic::lifecycle::Cell::owned(&cx.node, epoch, String::new());
     let activated = match cx
         .repl
         .activate(replication::ActivationOptions {
@@ -4838,8 +4838,8 @@ async fn async_main() -> anyhow::Result<()> {
                             // alarm the cell restored with, so a consume
                             // deletes it instead of leaving it to be
                             // re-LISTed and re-woken forever. The decision is
-                            // sans-IO (`celld_coord::wake::should_adopt_hint`).
-                            if celld_coord::wake::should_adopt_hint(
+                            // sans-IO (`celld_logic::wake::should_adopt_hint`).
+                            if celld_logic::wake::should_adopt_hint(
                                 sweep_flusher.tracks(&scope),
                                 activated_with,
                             ) {
@@ -4882,10 +4882,10 @@ async fn async_main() -> anyhow::Result<()> {
                             // phantom entry for this resident cell and
                             // re-consumes it — a sync-wait plus an R2 delete
                             // per cell per cycle, forever while resident. The
-                            // decision is sans-IO (`celld_coord::wake::
+                            // decision is sans-IO (`celld_logic::wake::
                             // hint_consumed`), pinned by the op-quiescence
                             // DST invariant.
-                            if celld_coord::wake::hint_consumed(
+                            if celld_logic::wake::hint_consumed(
                                 ms,
                                 sweep_flusher.tracks(&scope),
                             ) {
@@ -4978,23 +4978,23 @@ async fn async_main() -> anyhow::Result<()> {
                 .map(|scope| (scope.clone(), js::idle_secs(scope).unwrap_or(0)))
                 .collect();
             scopes.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-            // The eviction budget is sans-IO (`celld_coord::evict::PressureBudget`);
+            // The eviction budget is sans-IO (`celld_logic::evict::PressureBudget`);
             // this sweep is its executor. The reserve (hibernation concurrency)
             // lets a pinned, busy, or stale candidate be skipped without starving
             // the pass; the real cut is spent only when a cell is actually removed.
             let mut pressure_budget = pressure_target.map(|target| {
-                celld_coord::evict::PressureBudget::new(
+                celld_logic::evict::PressureBudget::new(
                     resident_cells,
                     target,
                     max_concurrent_hibernations,
                 )
             });
-            // Phase 1 is sans-IO (`celld_coord::evict::plan_candidates`); the
+            // Phase 1 is sans-IO (`celld_logic::evict::plan_candidates`); the
             // executor gathers the snapshot under its locks, and this selects
             // candidates and nominates against the budget.
-            let cells: Vec<celld_coord::evict::CellState> = scopes
+            let cells: Vec<celld_logic::evict::CellState> = scopes
                 .iter()
-                .map(|(scope, idle)| celld_coord::evict::CellState {
+                .map(|(scope, idle)| celld_logic::evict::CellState {
                     scope: scope.clone(),
                     idle_s: *idle,
                     has_regular_websocket: js::has_regular_websocket(scope),
@@ -5008,7 +5008,7 @@ async fn async_main() -> anyhow::Result<()> {
                     epoch: scx.epochs.lock().unwrap().get(scope).copied().unwrap_or(1),
                 })
                 .collect();
-            let plan = celld_coord::evict::plan_candidates(
+            let plan = celld_logic::evict::plan_candidates(
                 &cells,
                 idle_evict_s,
                 scx.lazy_leases,
@@ -5076,10 +5076,10 @@ async fn async_main() -> anyhow::Result<()> {
                 // healthy node this LIST always passes; when replication is
                 // broken (wedged litestream, credentials, mac sync defect)
                 // the cell stays resident instead of becoming unrestorable.
-                // The decision is sans-IO (`celld_coord::evict::replica_gate`);
+                // The decision is sans-IO (`celld_logic::evict::replica_gate`);
                 // this sweep is its executor, holding the per-epoch warn dedup.
-                use celld_coord::evict::ReplicaGate;
-                match celld_coord::evict::replica_gate(epoch, checked_epoch, replicated) {
+                use celld_logic::evict::ReplicaGate;
+                match celld_logic::evict::replica_gate(epoch, checked_epoch, replicated) {
                     ReplicaGate::StaleCheck => continue,
                     ReplicaGate::Unreplicated => {
                         if unreplicated_epochs.get(&scope) != Some(&epoch) {
@@ -5106,18 +5106,18 @@ async fn async_main() -> anyhow::Result<()> {
                     // (fail closed: no entry, no eviction). Shadow mode
                     // records what the pin costs instead.
                     let next_alarm_ms = cell.next_alarm_ms.load(Ordering::Acquire);
-                    // The decision is sans-IO (`celld_coord::evict::alarm_pin`);
+                    // The decision is sans-IO (`celld_logic::evict::alarm_pin`);
                     // this sweep is its executor, sampling the alarm clock and
                     // performing the durable-coverage GET the gate reads.
                     let covered =
                         next_alarm_ms >= 0 && sweep_flusher.covered(&scope, next_alarm_ms);
-                    let pin = celld_coord::evict::alarm_pin(
+                    let pin = celld_logic::evict::alarm_pin(
                         next_alarm_ms,
                         now_ms(),
                         wake::resident_ms(),
                         covered,
                     );
-                    if pin == celld_coord::evict::AlarmPin::Hold {
+                    if pin == celld_logic::evict::AlarmPin::Hold {
                         sweep_flusher.log_pinned(&scope, next_alarm_ms, idle);
                         continue;
                     }
@@ -5139,12 +5139,12 @@ async fn async_main() -> anyhow::Result<()> {
                     // evicting on stale coverage invites a stale-truth refire.
                     let alarm_unchanged =
                         cell.next_alarm_ms.load(Ordering::Acquire) == next_alarm_ms;
-                    if celld_coord::evict::decide_post_close(
+                    if celld_logic::evict::decide_post_close(
                         current_idle,
                         idle_evict_s,
                         pressure_evict,
                         alarm_unchanged,
-                    ) == celld_coord::evict::PostClose::Abort
+                    ) == celld_logic::evict::PostClose::Abort
                     {
                         cell.activity.abort_close();
                         continue;
@@ -5423,7 +5423,7 @@ async fn async_main() -> anyhow::Result<()> {
                             .get(&node)
                             .filter(|(retry_generation, _, _)| retry_generation == &generation)
                             .map_or(1, |(_, count, _)| count.saturating_add(1));
-                        let retry_ms = celld_coord::dead_node_reconciliation::retry_delay_ms(
+                        let retry_ms = celld_logic::dead_node_reconciliation::retry_delay_ms(
                             tick_ms,
                             failure_count,
                         );

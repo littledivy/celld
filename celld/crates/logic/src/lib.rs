@@ -1,4 +1,4 @@
-//! `celld-coord`: the sans-IO coordination core — a pure library the celld
+//! `celld-logic`: the sans-IO coordination core — a pure library the celld
 //! binary drives in production.
 //!
 //! Coordination logic is a pure function of `(state, event) -> effects`: no

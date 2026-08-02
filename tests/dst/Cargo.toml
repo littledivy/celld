@@ -4,8 +4,8 @@ version = "0.0.1"
 edition = "2021"
 publish = false
 
-# Private DST harness: drives the real sans-IO core (`celld-coord`) under
+# Private DST harness: drives the real sans-IO core (`celld-logic`) under
 # deterministic, fault-injected schedules. Lives in tests/ (the moat), never
 # exported with celld/, never a dependency of the celld binary.
 [dependencies]
-celld-coord = { path = "../../celld/crates/coord" }
+celld-logic = { path = "../../celld/crates/logic" }

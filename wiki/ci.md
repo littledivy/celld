@@ -152,7 +152,7 @@ opaque number.
 The first explicit non-seed corpus now lives privately as the golden table in
 `tests/dst/src/lazy_shadow.rs` (migrated out of the retired p0f driver). It
 holds named snapshots with the invariant and expected authority decision, and
-validates the REAL `celld_coord::lease::decide` — not a model copy. The same
+validates the REAL `celld_logic::lease::decide` — not a model copy. The same
 `conformance` gate runs the DST crate's unit tests and strict Clippy, 200,000
 seeded random decision snapshots, and seeded stateful lazy-lifecycle
 transitions, alongside the multi-node ownership and alarm schedules (`mnexec`).

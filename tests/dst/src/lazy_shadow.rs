@@ -1,5 +1,5 @@
 //! The lazy-lease-shadow oracle, migrated verbatim from `tests/p0/p0f/src/
-//! lazy.rs` — but driving the REAL decision (`celld_coord::lease`) instead of a
+//! lazy.rs` — but driving the REAL decision (`celld_logic::lease`) instead of a
 //! model copy. This is the golden decision table the live rollout validates
 //! against: `celld`'s `LeaseLifecycleShadow` emits these snapshots over its
 //! presence socket, and the record shape matches this corpus one-for-one
@@ -10,12 +10,12 @@
 //! acting, so CMCP can compare it against the still-authoritative continuous
 //! lease before lazy mode becomes the default. That proposal (`shadow_release`)
 //! and the lifecycle bookkeeping (`Machine`) are the only parts on top of the
-//! authority decision, which is now `celld_coord::lease::decide` verbatim.
+//! authority decision, which is now `celld_logic::lease::decide` verbatim.
 
-use celld_coord::lease::decide as lease_decide;
-use celld_coord::lease::on_renew_rejected;
-use celld_coord::lease::LeaseAction;
-use celld_coord::lease::LeaseTick;
+use celld_logic::lease::decide as lease_decide;
+use celld_logic::lease::on_renew_rejected;
+use celld_logic::lease::LeaseAction;
+use celld_logic::lease::LeaseTick;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {

@@ -60,8 +60,8 @@ mod timed;
 mod wake_liveness;
 mod websocket_registration;
 
-use celld_coord::cell::{acquire, Acquire, Owner};
-use celld_coord::lease::{decide, LeaseAction, LeaseTick};
+use celld_logic::cell::{acquire, Acquire, Owner};
+use celld_logic::lease::{decide, LeaseAction, LeaseTick};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -827,14 +827,14 @@ mod tests {
     }
 }
 
-/// An effect-executor over the REAL `celld_coord::lifecycle::on_event`: it
+/// An effect-executor over the REAL `celld_logic::lifecycle::on_event`: it
 /// performs each Effect against a modeled bucket and feeds the result back as
 /// an Event, pumping to quiescence. This is how `tests/dst` drives the shipping
 /// state machine (not a model) — the seed of the p0f-replacement driver.
 #[cfg(test)]
 mod executor {
-    use celld_coord::cell::Owner;
-    use celld_coord::lifecycle::{AlarmLocal, Cell, Effect, Event, Gen, Phase};
+    use celld_logic::cell::Owner;
+    use celld_logic::lifecycle::{AlarmLocal, Cell, Effect, Event, Gen, Phase};
 
     /// The single-owner bucket the executor performs effects against.
     struct Bucket {
@@ -1090,9 +1090,9 @@ mod executor {
 /// epoch's still-armed truth — makes the resurrection check bite.
 #[cfg(test)]
 mod mnexec {
-    use celld_coord::cell::Owner;
-    use celld_coord::lease::{decide, LeaseAction, LeaseTick};
-    use celld_coord::lifecycle::{AlarmLocal, Cell, Effect, Event, Gen};
+    use celld_logic::cell::Owner;
+    use celld_logic::lease::{decide, LeaseAction, LeaseTick};
+    use celld_logic::lifecycle::{AlarmLocal, Cell, Effect, Event, Gen};
     use std::collections::BTreeMap;
 
     const NODES: usize = 3;
@@ -1371,8 +1371,8 @@ mod mnexec {
         let mut queue = std::collections::VecDeque::from([ev]);
         while let Some(ev) = queue.pop_front() {
             let my_epoch = match n.cell.phase {
-                celld_coord::lifecycle::Phase::Owned { epoch, .. } => Some(epoch),
-                celld_coord::lifecycle::Phase::Claiming { epoch } => Some(epoch),
+                celld_logic::lifecycle::Phase::Owned { epoch, .. } => Some(epoch),
+                celld_logic::lifecycle::Phase::Claiming { epoch } => Some(epoch),
                 _ => None,
             };
             for eff in n.cell.on_event(env.mono as u64, env.wall.max(0) as u64, ev) {
@@ -1444,7 +1444,7 @@ mod mnexec {
                 // epoch (the crash window). The bucket records persist; the
                 // restarted node re-acquires on demand.
                 if rng.below(1000) < 4 {
-                    if let celld_coord::lifecycle::Phase::Owned { epoch, .. } = nodes[id].cell.phase
+                    if let celld_logic::lifecycle::Phase::Owned { epoch, .. } = nodes[id].cell.phase
                     {
                         w.repl.retain(|(e, _, _)| *e != epoch);
                     }
@@ -1477,7 +1477,7 @@ mod mnexec {
 
                 // node lease
                 let n = &mut nodes[id];
-                let owns_any = matches!(n.cell.phase, celld_coord::lifecycle::Phase::Owned { .. });
+                let owns_any = matches!(n.cell.phase, celld_logic::lifecycle::Phase::Owned { .. });
                 let tick = LeaseTick {
                     lease_held: n.lease_held,
                     active_cells: owns_any as usize,
@@ -1513,7 +1513,7 @@ mod mnexec {
                 }
 
                 if reachable && nodes[id].lease_held {
-                    if matches!(nodes[id].cell.phase, celld_coord::lifecycle::Phase::Idle) {
+                    if matches!(nodes[id].cell.phase, celld_logic::lifecycle::Phase::Idle) {
                         pump(id, &mut nodes[id], &mut w, env, Event::Activate);
                     }
                     pump(id, &mut nodes[id], &mut w, env, Event::Tick);
@@ -1539,7 +1539,7 @@ mod mnexec {
                     // it owns (WakeFlusher::reconcile — recovers a dropped entry).
                     if w.own.map(|o| o.0) == Some(id) {
                         let c = &nodes[id].cell;
-                        if matches!(c.phase, celld_coord::lifecycle::Phase::Owned { .. })
+                        if matches!(c.phase, celld_logic::lifecycle::Phase::Owned { .. })
                             && !c.resident
                             && c.alarm.is_some()
                         {
@@ -1578,7 +1578,7 @@ mod mnexec {
                 let owner_reachable = t >= nodes[owner].down_until;
                 let c = &nodes[owner].cell;
                 if owner_reachable
-                    && matches!(c.phase, celld_coord::lifecycle::Phase::Owned { .. })
+                    && matches!(c.phase, celld_logic::lifecycle::Phase::Owned { .. })
                     && !c.resident
                     && c.alarm.is_some()
                     && !w.wake_entry
@@ -1593,7 +1593,7 @@ mod mnexec {
             // reads the mono delta; a wall-clock fence would overshoot under the
             // backward-skew fault.)
             for (id, n) in nodes.iter().enumerate() {
-                let serving = matches!(n.cell.phase, celld_coord::lifecycle::Phase::Owned { .. })
+                let serving = matches!(n.cell.phase, celld_logic::lifecycle::Phase::Owned { .. })
                     && n.cell.serving;
                 if serving && (t - n.last_ok_mono) > TTL {
                     return Err(format!(
