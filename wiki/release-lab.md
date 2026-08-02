@@ -160,11 +160,33 @@ longer asserting node pressure) was written, shipped to the fleet, and moved
 nothing: 13.18 rps against 12.86. The waits are genuine, so the latch was not
 the binding constraint.
 
-What remains red is the *shape*: 2x oversubscription costing ~50x throughput,
-with ten hops multiplying each per-hop capacity wait into a 30s client timeout.
-A system at capacity should plateau. The open question is where the knee is —
-a knee at 1.05x is a design defect, a knee at 1.8x is a documented limit — and
-that wants a 1.0x/1.2x/1.5x/2.0x sweep, not more journal reading.
+The knee was then measured, and it is a defect rather than a limit. Sweeping
+oversubscription against the 10,000-cell ceiling, restarting the fleet between
+every point:
+
+| ratio | cells  | rps   | failures | p50     |
+|-------|--------|-------|----------|---------|
+| 1.00x | 10,000 | 692.7 | 1        | 134ms   |
+| 1.05x | 10,500 | 565.5 | 297      | 80ms    |
+| 1.10x | 11,000 | 108.3 | 336      | 150ms   |
+| 1.20x | 12,000 | 12.8  | 475      | 8,269ms |
+| 2.00x | 20,000 | 12.9  | 419      | 7,801ms |
+
+The knee sits between 1.05x and 1.10x, and 1.20x is already indistinguishable
+from 2.00x — past the knee the system is in a fixed-cost stall rather than
+doing proportionally more work.
+
+Two mechanism hypotheses have been tried and both are dead, each having
+survived a plausible story, a passing simulation, and a fleet deployment: the
+global admission latch (fix shipped, 13.18 rps against a 12.86 baseline — no
+effect, kept only as a correctness improvement) and strict-LRU eviction under
+cyclic access (sampled eviction shipped, 39.7 and 34.9 rps against 108.3 for
+LRU — actively worse, reverted). See `wiki/log.md` for both.
+
+The surviving lead is that a ring traversal re-touches its cells over several
+seconds, so recently-used cells are in flight and evicting one stalls a nearly
+finished traversal. That predicts a measurement before any fix: how often is
+an evicted cell re-activated within one traversal's lifetime?
 
 ### Historical deployment classes
 
