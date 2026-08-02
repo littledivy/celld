@@ -146,6 +146,23 @@ Workers and 96 concurrent activations, retaining 32,919 of 40,000 connections.
 This experiment is deliberately beyond the 10,000-resident v0.0.1 proof, but it
 is the next important eviction/residency hill.
 
+**2026-08-02 — mechanism located.** The cliff is sharp rather than gradual and
+reproduces from a freshly restarted fleet: 1,000 rings gives 643 rps with zero
+failures, 2,000 rings gives 12.9 rps with 419 client timeouts. `capacity_wait`
+dominates at p99 5.18s while `restore_us` averages 3.6ms, so this is admission,
+not cold storage. One node showed 2,002 *distinct* cells activated exactly once
+each against only 121 `remote_owner` routes, and every node ended pinned at the
+900-cell low-water mark — ownership migrates instead of requests being
+forwarded.
+
+The suspect is a per-node global admission latch: `reserve_resident`
+(`lib.rs:1582`) refuses every cell while `admission_pressure` is set, that flag
+is set by any single failed reservation, re-armed by each waiter on every
+iteration, and cleared only by the 5s load sampler (`lib.rs:4714`). The
+measured p99 matching the sampler period is the agreement that makes this the
+leading explanation. Tracked as task #31; wants a per-cell refusal cleared by
+the capacity-change notify rather than by a timer.
+
 ### Historical deployment classes
 
 The long-lived actor bucket contains replicas for `Counter` and `ChatRoom`
