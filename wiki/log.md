@@ -10730,3 +10730,45 @@ feature does to the subsystem I had spent the day measuring — the same
 question that found the truncated body, pointed at a different seam. The
 residency work was not wasted even though the knee is still unexplained: it
 is why the interaction was obvious the moment I looked.
+
+## 2026-08-02 — a green test that never ran
+
+Ported the intent of workerd's `websocket-client-error-test.js` and found two
+gaps, then made both of the mistakes the test was meant to prevent.
+
+The gaps first. `_dispatchClose` fired `close` and nothing else regardless of
+`wasClean`, so an abnormal closure never produced the `error` event the spec,
+browsers and workerd all produce. Any handler written against the standard
+`onerror` simply never ran. The hibernatable path had the matching hole: celld
+listed `webSocketError` among the Durable Object handler names and never
+called it, so a connection that broke was delivered to `webSocketClose` as
+though the peer had said goodbye.
+
+This lands hardest on the outbound sockets from earlier today. An inbound
+socket's peer is a client that usually closes politely. An outbound socket
+talks to a remote server that can vanish, and losing it was indistinguishable
+from a clean shutdown.
+
+Now the process part, which is the more useful lesson.
+
+The first version of the test never executed. A comment inside the fixture's
+template literal contained backticks, which ended the string; the file did not
+parse. I ran it, grepped for `AssertionError`, saw none, and called it
+passing. A parse failure reads exactly like a pass through that filter.
+
+The revert test caught it. Removing the fix and seeing the suite still "pass"
+is what exposed that nothing had run at all — which is the entire argument for
+doing the revert every time, including on the occasions when the fix is
+obviously correct and the test obviously exercises it.
+
+The second version parsed and ran, and still asserted nothing, because the
+fixture asked Deno's own WebSocket to close with 1006. Deno refuses that code
+and falls back to a clean close — precisely the case that must NOT report an
+error. The observed sequence was `['close']`, correct behaviour for what the
+peer actually did. Testing an abnormal close required a peer that can perform
+one: a raw listener that computes the Sec-WebSocket-Accept digest, completes a
+real handshake, and drops the transport.
+
+Same mistake twice in one sitting: trusting a green result without looking at
+the red one. The habit that saves it is cheap and I nearly skipped it because
+the change looked too simple to need it.
