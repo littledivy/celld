@@ -10531,3 +10531,44 @@ data path swallows a read failure.
 
 So the corruption found in the previous pass was a single site, and it is now
 closed with the neighbouring path covered against the same class.
+
+## 2026-08-02 — three more places an error became a non-error
+
+Pointed the same question at the WebSocket paths: where does a failure turn
+into a success? WebSocket hibernation has the same exposure as a streamed
+body — state that outlives the request that created it, with nothing left to
+signal through.
+
+**A message for a moved cell was reported as delivered.**
+`run_ws_message` answered `Ok(())` on `CellRoute::Remote`, carrying the
+comment "out of scope for now". The client is told its message arrived; the
+message is dropped.
+
+How reachable it is matters, and it is guarded: the maintenance sweep skips
+cells with attached sockets when pressure handoff (`Release` ownership) or
+lazy leases would move ownership away, so in the shipped configurations the
+branch should not be reached. Node death takes the sockets with it. A
+partitioned node self-fences and halts.
+
+That is an argument for it being unreachable, not for leaving it silent. A
+guard that reports success cannot be observed failing — if a future eviction
+path or configuration combination reaches it, messages vanish with nothing in
+the journal. It now returns an error, and the caller already does the right
+thing with one: warn, then close, so the client reconnects and lands on the
+current owner. A reconnect beats a swallowed message.
+
+The matching `run_ws_closed` branch genuinely is a no-op, since a close has
+nothing to deliver. It now says so rather than leaving a bare `Ok`.
+
+**A lost cancellation was invisible.** `send_remote_abort` discarded both a
+signing failure and the send result. Cancellation is best-effort by design, so
+this is not a correctness bug, but a lost abort leaves the owner running work
+nobody wants while holding that cell's single-threaded isolate, and it left no
+trace. It logs now.
+
+Three iterations of asking one question — where does an error become a
+non-error — have turned up one real data corruption, one clean path confirmed
+by test, and one guard that could not be observed failing. It is a cheaper
+technique than any fleet experiment run this session, and it works because the
+failure it looks for is invisible by construction: nothing in a metric, a
+journal, or a benchmark can show you a failure that was recorded as a success.
