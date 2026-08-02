@@ -9589,3 +9589,42 @@ availability after a fault or restoration of a local SQLite replica.
   work (03cc848/b53e962), not a rushed patch. Quarantined non-blocking meanwhile
   (real_litestream + wake-e2e), so the deterministic core gate stays reliable and
   this failure stays visible.
+- 2026-08-02 (Working-set pilot: same-node reuse cut failures 167x and
+  changed the overcommit economics) The 20,000-cell pilot against a
+  10,000-resident cap, sticky pressure, on the reuse+bounded-cache build.
+  Sticky rather than the README's `release` on purpose: under `release`,
+  pressure eviction hands ownership away and the local replica is correctly
+  NOT preserved, so the cache would barely be exercised; sticky is the
+  oversubscribed-fixed-fleet shape the cache exists for.
+
+  Like-for-like against the last sticky pilot (2026-07-31, no reuse):
+
+  | phase | RPS | p50 ms | p99 ms | failures |
+  | --- | --- | --- | --- | --- |
+  | stable_hotset | 91.6 -> 119.3 | 3,740 -> 328 | 6,558 -> 11,072 | 1,576 -> 1 |
+  | shifted_hotset | 111.1 -> 122.9 | 144 -> 242 | 4,711 -> 12,565 | 300 -> 7 |
+  | uniform_thrash | 89.5 -> 134.9 | 278 -> 239 | 4,636 -> 12,665 | 293 -> 5 |
+
+  Total request failures fell from 2,169/14,451 (15.0%) to 13/14,977
+  (0.087%) — 167x — while throughput rose 11-51% and the stable-hotset p50
+  improved 11x. The mechanism is confirmed directly on the nodes: 859 local
+  reuses and ZERO remote restores during the run. Under sticky pressure,
+  every evicted cell that came back was served from local disk.
+
+  The p99 regression is real and must not be read as a loss: 2x worse tails
+  accompany a 167x drop in failures, because requests that previously FAILED
+  fast now COMPLETE slowly. The old tail was flattered by counting its worst
+  cases as errors. A slow success beats a fast failure, but the two p99
+  figures are not measuring the same population and should not be compared
+  as though they were.
+
+  The bound behaved correctly by not firing: 7,386 preserved replicas is
+  about 370 MB against the 2 GiB ceiling, so `plan_eviction`'s
+  never-gratuitous property held in production exactly as its property test
+  requires. Disk was flat.
+
+  The run is still formally RED — the gate demands zero request failures and
+  13 remain. That is now the interesting number rather than a rounding
+  error, and it is the next thing to chase. The prior run was also red, at
+  167x the failure count, so this is a large improvement inside a
+  still-failing gate, not a regression.
