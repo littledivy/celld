@@ -652,6 +652,48 @@ dbs:
     /// classic footgun that loses the last writes. Cells hibernate only after
     /// idle_evict seconds, so the periodic sync (1s) has long since captured
     /// them; the wait below is belt-and-suspenders for a fresh write.
+    /// Delete least-recently-used hibernation caches until the tree fits
+    /// `max_bytes`. The cache is pure optimization — every entry duplicates
+    /// state the bucket already holds — so eviction is always safe and its
+    /// only cost is a future remote restore. Returns (kept, evicted, bytes
+    /// remaining) for the caller to log.
+    pub fn prune_local_cache(&self, max_bytes: u64) -> (usize, usize, u64) {
+        use celld_coord::cache::CacheEntry;
+        let mut paths = Vec::new();
+        let mut entries = Vec::new();
+        let mut stack = vec![self.watch.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(read) = std::fs::read_dir(&dir) else { continue };
+            for item in read.flatten() {
+                let path = item.path();
+                let Ok(meta) = item.metadata() else { continue };
+                if meta.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "hibernated") {
+                    let last_used_ms = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    entries.push(CacheEntry { last_used_ms, bytes: meta.len() });
+                    paths.push(path);
+                }
+            }
+        }
+        let evict = celld_coord::cache::plan_eviction(&entries, max_bytes);
+        for &index in &evict {
+            let _ = std::fs::remove_file(&paths[index]);
+        }
+        let remaining: u64 = entries
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !evict.contains(index))
+            .map(|(_, entry)| entry.bytes)
+            .sum();
+        (entries.len() - evict.len(), evict.len(), remaining)
+    }
+
     pub async fn hibernate(&self, cell: &str, epoch: u64, preserve_local: bool) {
         let db = self.db_path(cell, epoch);
         tokio::time::sleep(Duration::from_millis(1500)).await; // > sync-interval

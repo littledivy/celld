@@ -9537,3 +9537,31 @@ availability after a fault or restoration of a local SQLite replica.
   diff. When 0.78 publishes, the upgrade is a two-line change (the version
   and the `set_common_data_77` call site) plus a workerd conformance run,
   which is the gate that matters for any v8 move.
+
+- 2026-08-02 (The local cache is bounded before the experiment that would
+  have exposed it) Same-node wake reuse made cold starts 12x cheaper by
+  preserving a SQLite replica per hibernated cell, at the cost of a cache
+  that grew with every cell a node had ever hosted. Bounded now, ahead of the
+  100,000-cell working-set run rather than after it.
+
+  The design point that made this cheap: the cache is PURE OPTIMIZATION.
+  Every entry duplicates state the bucket already holds, so evicting any
+  entry is always correct and costs only a future restore — no fencing, no
+  durability, no ordering constraint. Least-recently-used is therefore the
+  entire policy, and the decision lives in `celld_coord::cache::plan_eviction`
+  as a pure function with property tests over seeded random caches:
+  sufficient (what remains fits the budget), never gratuitous (a cache
+  already under budget is untouched), and ordered (never evict a newer,
+  smaller entry while keeping an older one). An oversized single entry is
+  evicted rather than pinning the cache permanently over its limit. The
+  executor is a directory walk plus deletes, on a slow multiple (12) of the
+  maintenance tick because the walk is O(cached cells).
+
+  The runtime tooth asserts both halves, and both matter: the cache stays
+  within its budget, AND a cell whose cache was pruned still wakes with its
+  state intact by falling back to the bucket. With the bound disabled it
+  fails with "a 4 KiB budget must not retain 4 preserved replicas". Default
+  ceiling is 2 GiB; `CELLD_LOCAL_CACHE_MAX_BYTES=0` disables it for operators
+  who would rather spend disk than ever pay a remote restore. Full gate
+  green: engine tests, strict Clippy, 48 DST tests, repository checks, and
+  the complete private tier.

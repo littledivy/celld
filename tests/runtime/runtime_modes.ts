@@ -8080,6 +8080,112 @@ async function sameNodeWakeReusesLocalReplica(): Promise<void> {
   }
 }
 
+// The local hibernation cache must stay bounded, and a cell whose cache was
+// pruned must still wake correctly — the cache duplicates bucket state, so
+// eviction may only cost a restore, never data. Guards the disk cost the
+// same-node reuse optimization introduced.
+async function localCacheStaysBoundedAndPrunedCellsStillWake(): Promise<void> {
+  const bucket = managedBucket(
+    `export class Agent {
+       constructor(state) { this.state = state; }
+       async fetch(request) {
+         const url = new URL(request.url);
+         const name = url.searchParams.get("n") ?? "x";
+         if (url.searchParams.has("put")) {
+           await this.state.storage.put(name, url.searchParams.get("put"));
+           return new Response("stored");
+         }
+         return new Response(String(await this.state.storage.get(name)));
+       }
+     }
+     export default {
+       fetch(request, env) {
+         const url = new URL(request.url);
+         return url.pathname === "/cell"
+           ? env.AGENT.getByName(url.searchParams.get("n")).fetch(request)
+           : new Response("cache-ready");
+       }
+     };`,
+    {
+      doClasses: ["Agent"],
+      sqliteClasses: ["Agent"],
+      rawMetadata: {
+        bindings: [{
+          type: "durable_object_namespace",
+          name: "AGENT",
+          class_name: "Agent",
+        }],
+      },
+    },
+  );
+  const runtimeDirectory = await Deno.makeTempDir({ prefix: "celld-cache-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_NODE: "cache-node",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "60000",
+      CELLD_IDLE_EVICT_S: "3",
+      // One page-ish: every preserved replica exceeds it, so the cache is
+      // driven to its floor and the prune path is exercised for real.
+      CELLD_LOCAL_CACHE_MAX_BYTES: "4096",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+  const cacheFiles = async (): Promise<number> => {
+    let count = 0;
+    const walk = async (dir: string) => {
+      for await (const item of Deno.readDir(dir)) {
+        const path = `${dir}/${item.name}`;
+        if (item.isDirectory) await walk(path);
+        else if (item.name.endsWith(".hibernated")) count++;
+      }
+    };
+    try {
+      await walk(runtimeDirectory);
+    } catch { /* directory may vanish under teardown */ }
+    return count;
+  };
+  try {
+    await waitForBody(port, "cache-ready");
+    for (const name of ["a", "b", "c", "d"]) {
+      await waitForBody(port, "stored", `/cell?n=${name}&put=v-${name}`);
+    }
+    // Hibernate them all, then wait past the prune cadence (12 maintenance
+    // ticks at 5 s) so the bound is enforced at least once.
+    await new Promise((resolve) => setTimeout(resolve, 75_000));
+    const cached = await cacheFiles();
+    assert.ok(
+      cached <= 1,
+      `a 4 KiB budget must not retain ${cached} preserved replicas`,
+    );
+    // The load-bearing half: a cell whose cache was pruned still wakes with
+    // its state intact, by falling back to the bucket.
+    const value = await (await fetch(`http://127.0.0.1:${port}/cell?n=a`, {
+      signal: AbortSignal.timeout(60_000),
+    })).text();
+    assert.equal(value, "v-a", "a pruned cell must still restore its state");
+  } finally {
+    await stop([child], [bucket.server], [runtimeDirectory]);
+  }
+}
+
 async function wakeEntriesMirrorCommittedAlarms(): Promise<void> {
   const source = `
     export class Agent {
@@ -8858,6 +8964,7 @@ if (selectedSuite === "replication") {
   await wakeEntriesMirrorCommittedAlarms();
 } else if (selectedSuite === "local-reuse") {
   await sameNodeWakeReusesLocalReplica();
+  await localCacheStaysBoundedAndPrunedCellsStillWake();
 } else if (selectedSuite === "stall-fence") {
   await stalledLeaseRenewalStillSelfFences();
   await stalledStorageFailsRequestsInBoundedTime();
@@ -8920,6 +9027,7 @@ if (selectedSuite === "all") {
   await incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals();
   await wakeEntriesMirrorCommittedAlarms();
   await sameNodeWakeReusesLocalReplica();
+  await localCacheStaysBoundedAndPrunedCellsStillWake();
 }
 if (selectedSuite === "all" || selectedSuite === "origins") {
   await stalledLeaseRenewalStillSelfFences();

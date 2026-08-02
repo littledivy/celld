@@ -16,6 +16,7 @@
 #![allow(dead_code)] // interface module: ports and variants wire in per subsystem
 
 pub mod alarm;
+pub mod cache;
 pub mod cell;
 pub mod dead_node_reconciliation;
 pub mod evict;

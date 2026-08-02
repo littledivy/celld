@@ -1230,6 +1230,13 @@ struct CellRouteTiming {
 }
 
 const ALARM_WAKE_ACTIVATION_CONCURRENCY: usize = 16;
+/// Maintenance ticks (5 s each) between local-cache prunes. The walk is
+/// O(cached cells), so it must not run on every tick.
+const CACHE_PRUNE_EVERY_TICKS: u32 = 12;
+/// Default ceiling for preserved hibernation replicas. Generous enough that
+/// ordinary fleets never evict, small enough that an oversubscribed node
+/// cannot fill its disk with copies of cells it no longer serves.
+const DEFAULT_LOCAL_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const RESIDENT_CAPACITY_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// A cell's isolate startup (open storage, load the module, restore the actor
 /// name) must complete within this bound. An unbounded wait let a startup that
@@ -4769,6 +4776,13 @@ async fn async_main() -> anyhow::Result<()> {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut unreplicated_epochs = std::collections::HashMap::<String, u64>::new();
+        let mut cache_prune_ticks: u32 = 0;
+        // `0` disables the bound for operators who would rather spend disk
+        // than ever pay a remote restore.
+        let local_cache_max_bytes = match std::env::var("CELLD_LOCAL_CACHE_MAX_BYTES") {
+            Ok(value) => value.parse::<u64>().ok().filter(|bytes| *bytes > 0),
+            Err(_) => Some(DEFAULT_LOCAL_CACHE_MAX_BYTES),
+        };
         loop {
             tick.tick().await;
             let load = scx.node_load.snapshot();
@@ -4910,6 +4924,37 @@ async fn async_main() -> anyhow::Result<()> {
                 }
             }
             let owed_done_ms = cycle_started.elapsed().as_millis() as u64;
+            // Bound the local hibernation cache. Preserving a replica per
+            // hibernated cell is what makes a same-node wake a rename
+            // instead of 46 storage round trips, but it grows with every
+            // cell this node has ever hosted. Eviction is always safe: the
+            // cache duplicates bucket state, so its only cost is a future
+            // restore. Runs on a slow multiple of the maintenance tick —
+            // this walks the tree.
+            cache_prune_ticks = cache_prune_ticks.saturating_add(1);
+            if let Some(max_bytes) = local_cache_max_bytes {
+                if cache_prune_ticks >= CACHE_PRUNE_EVERY_TICKS {
+                    cache_prune_ticks = 0;
+                    let repl = scx.repl.clone();
+                    let pruned = tokio::task::spawn_blocking(move || {
+                        repl.prune_local_cache(max_bytes)
+                    })
+                    .await;
+                    if let Ok((kept, evicted, bytes)) = pruned {
+                        if evicted > 0 {
+                            info!(
+                                event = "local_cache_pruned",
+                                node = %scx.node,
+                                kept,
+                                evicted,
+                                bytes,
+                                max_bytes,
+                                "pruned least-recently-used hibernation caches"
+                            );
+                        }
+                    }
+                }
+            }
             // Attribution for maintenance stalls. Quiet cycles stay
             // silent; the tier-2 wake batch runs on its own fast tick and
             // reports its own timing.
