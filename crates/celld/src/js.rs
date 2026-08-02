@@ -166,6 +166,19 @@ pub struct RpcCallReq {
 static RPC_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<RpcCallReq>> = OnceLock::new();
 pub fn set_rpc_call_tx(tx: tokio::sync::mpsc::UnboundedSender<RpcCallReq>) { let _ = RPC_CALL_TX.set(tx); }
 
+pub struct OutboundWsReq {
+    pub scope: String,
+    pub id: u64,
+    pub url: String,
+    pub protocols: Vec<String>,
+    pub reply: tokio::sync::oneshot::Sender<Result<Option<String>>>,
+}
+static OUTBOUND_WS_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<OutboundWsReq>> =
+    OnceLock::new();
+pub fn set_outbound_ws_tx(tx: tokio::sync::mpsc::UnboundedSender<OutboundWsReq>) {
+    let _ = OUTBOUND_WS_TX.set(tx);
+}
+
 static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
 static TIMER_CANCELS: OnceLock<std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>> =
     OnceLock::new();
@@ -301,10 +314,16 @@ pub enum CellJob {
         args: RpcData,
         reply: tokio::sync::oneshot::Sender<Result<RpcData>>,
     },
+    WsOpen {
+        scope: String,
+        ws_id: u64,
+        protocol: String,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     WsMessage {
         scope: String,
         ws_id: u64,
-        msg: String,
+        data: WsIn,
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
     WsClosed {
@@ -324,7 +343,8 @@ pub enum CellJob {
 /// Outbound WebSocket traffic from a DO's `ws.send`/`ws.close`. The host holds
 /// the socket in a task decoupled from the isolate (so the cell can hibernate
 /// while the socket lives); `ws.send` routes here by wsId.
-pub enum WsOut { Text(String), Close(u16, String) }
+pub enum WsOut { Text(String), Binary(Vec<u8>), Close(u16, String) }
+pub enum WsIn { Text(String), Binary(Vec<u8>) }
 struct WsMeta {
     scope: String,
     hibernatable: bool,
@@ -396,6 +416,26 @@ pub fn has_regular_websocket(scope: &str) -> bool {
 pub fn ws_next_id() -> u64 { NEXT_WS_ID.fetch_add(1, Ordering::Relaxed) }
 pub fn ws_register(id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
     ws_registry().lock().unwrap().register(id, tx);
+}
+pub fn ws_register_outbound(id: u64, scope: &str) {
+    let inserted = {
+        let mut registry = ws_registry().lock().unwrap();
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            registry.metadata.entry(id)
+        {
+            entry.insert(WsMeta {
+                scope: scope.to_string(),
+                hibernatable: false,
+                tags: Vec::new(),
+                attachment: None,
+                pending: Vec::new(),
+            });
+            true
+        } else {
+            false
+        }
+    };
+    if inserted { increment_regular_ws(scope); }
 }
 pub fn ws_unregister(id: u64) {
     let meta = ws_registry().lock().unwrap().unregister(id);
@@ -918,8 +958,12 @@ fn handle_reentrant_job(
                 .and_then(|()| call_dispatch_rpc(tc, &scope, &method, args, rx));
             let _ = reply.send(result);
         }
-        CellJob::WsMessage { scope, ws_id, msg, reply } => {
-            let result = call_dispatch_ws(tc, &scope, ws_id, &msg, rx);
+        CellJob::WsOpen { scope, ws_id, protocol, reply } => {
+            let result = call_dispatch_ws_open(tc, &scope, ws_id, &protocol, rx);
+            let _ = reply.send(result);
+        }
+        CellJob::WsMessage { scope, ws_id, data, reply } => {
+            let result = call_dispatch_ws(tc, &scope, ws_id, data, rx);
             let _ = reply.send(result);
         }
         CellJob::WsClosed {
@@ -1165,27 +1209,52 @@ fn call_dispatch_rpc(tc: &mut v8::PinScope, scope: &str, method: &str,
     Ok(rpc_data_ret(tc, ret))
 }
 
-fn call_dispatch_ws(tc: &mut v8::PinScope, scope: &str, ws_id: u64, msg: &str,
+fn call_dispatch_ws(tc: &mut v8::PinScope, scope: &str, ws_id: u64, data: WsIn,
                     rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<()> {
     let context = tc.get_current_context();
     let global = context.global(tc);
-    let key = v8::String::new(tc, "__wsMessage").unwrap();
+    let (key, data) = match data {
+        WsIn::Text(text) => ("__wsMessage", v8::String::new(tc, &text).unwrap().into()),
+        WsIn::Binary(bytes) => ("__wsBinary", bytes_value(tc, bytes)),
+    };
+    let key = v8::String::new(tc, key).unwrap();
     let f: v8::Local<v8::Function> = global.get(tc, key.into())
-        .ok_or_else(|| anyhow!("no __wsMessage"))?.try_into().map_err(|_| anyhow!("not fn"))?;
+        .ok_or_else(|| anyhow!("no WebSocket message dispatcher"))?
+        .try_into().map_err(|_| anyhow!("not fn"))?;
     let sc = v8::String::new(tc, scope).unwrap();
     let id = v8::Number::new(tc, ws_id as f64);
-    let msg = v8::String::new(tc, msg).unwrap();
     let recv = v8::undefined(tc).into();
     begin_event_context(tc)?;
-    let Some(ret) = f.call(tc, recv, &[sc.into(), id.into(), msg.into()]) else {
+    let Some(ret) = f.call(tc, recv, &[sc.into(), id.into(), data]) else {
         let _ = end_event_context(tc);
-        return Err(anyhow!("wsMessage threw"));
+        return Err(anyhow!("WebSocket message dispatch threw"));
     };
     let result = run_event_value(tc, ret, Some(rx), Some(scope), None);
     if let Some(error) = storage::sql_critical_error(scope) {
         return Err(anyhow!(error));
     }
     result?;
+    Ok(())
+}
+
+fn call_dispatch_ws_open(tc: &mut v8::PinScope, scope: &str, ws_id: u64,
+                         protocol: &str,
+                         rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<()> {
+    let context = tc.get_current_context();
+    let global = context.global(tc);
+    let key = v8::String::new(tc, "__wsOpen").unwrap();
+    let f: v8::Local<v8::Function> = global.get(tc, key.into())
+        .ok_or_else(|| anyhow!("no __wsOpen"))?.try_into().map_err(|_| anyhow!("not fn"))?;
+    let sc = v8::String::new(tc, scope).unwrap();
+    let id = v8::Number::new(tc, ws_id as f64);
+    let protocol = v8::String::new(tc, protocol).unwrap();
+    let recv = v8::undefined(tc).into();
+    begin_event_context(tc)?;
+    let Some(ret) = f.call(tc, recv, &[sc.into(), id.into(), protocol.into()]) else {
+        let _ = end_event_context(tc);
+        return Err(anyhow!("wsOpen threw"));
+    };
+    run_event_value(tc, ret, Some(rx), Some(scope), None)?;
     Ok(())
 }
 
@@ -1905,11 +1974,23 @@ impl Worker {
             .ok_or_else(|| anyhow!("entrypoint RPC answered non-bytes"))
     }
 
+    pub fn dispatch_ws_open(&mut self, scope: &str, ws_id: u64, protocol: &str,
+                            rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<()> {
+        touch(scope);
+        let context_g = self.context.clone();
+        v8::scope!(let hs, &mut self.isolate);
+        let context = v8::Local::new(hs, context_g);
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        call_dispatch_ws_open(tc, scope, ws_id, protocol, rx)
+    }
+
     /// Deliver a WebSocket message to the cell's DO (`webSocketMessage`). The
     /// socket lives in the host; `ws.send` inside the handler routes back out by
     /// wsId. The isolate may have been hibernated between messages — the host
     /// re-activates before calling this.
-    pub fn dispatch_ws(&mut self, scope: &str, ws_id: u64, msg: &str,
+    pub fn dispatch_ws(&mut self, scope: &str, ws_id: u64, data: WsIn,
                        rx: &std::sync::mpsc::Receiver<CellJob>) -> Result<()> {
         touch(scope);
         let context_g = self.context.clone();
@@ -1918,25 +1999,7 @@ impl Worker {
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
-        let global = context.global(tc);
-        let key = v8::String::new(tc, "__wsMessage").unwrap();
-        let f: v8::Local<v8::Function> = global.get(tc, key.into())
-            .ok_or_else(|| anyhow!("no __wsMessage"))?.try_into().map_err(|_| anyhow!("not fn"))?;
-        let sc = v8::String::new(tc, scope).unwrap();
-        let id = v8::Number::new(tc, ws_id as f64);
-        let m = v8::String::new(tc, msg).unwrap();
-        let recv = v8::undefined(tc).into();
-        begin_event_context(tc)?;
-        let Some(ret) = f.call(tc, recv, &[sc.into(), id.into(), m.into()]) else {
-            let _ = end_event_context(tc);
-            return Err(anyhow!("wsMessage threw: {}", exc!(tc)));
-        };
-        let result = run_event_value(tc, ret, Some(rx), Some(scope), None);
-        if let Some(error) = storage::sql_critical_error(scope) {
-            return Err(anyhow!(error));
-        }
-        result?;
-        Ok(())
+        call_dispatch_ws(tc, scope, ws_id, data, rx)
     }
 
     pub fn dispatch_ws_closed(&mut self, scope: &str, ws_id: u64,
@@ -2203,12 +2266,14 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__heap_limit_excessively_exceeded" =>
             op_heap_limit_excessively_exceeded,
         "__ws_send" => op_ws_send,
+        "__ws_send_binary" => op_ws_send_binary,
         "__ws_close" => op_ws_close,
         "__ws_alloc" => op_ws_alloc,
         "__ws_accept" => op_ws_accept,
         "__ws_accept_regular" => op_ws_accept_regular,
         "__ws_list" => op_ws_list,
         "__ws_attachment_set" => op_ws_attachment_set,
+        "__ws_connect" => op_ws_connect,
         "__storage_get" => op_storage_get,
         "__storage_get_many" => op_storage_get_many,
         "__sql_exec" => op_sql_exec,
@@ -4140,6 +4205,12 @@ fn op_ws_send(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv
     let data = args.get(1).to_rust_string_lossy(scope);
     ws_emit(id, WsOut::Text(data));
 }
+fn op_ws_send_binary(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+                     _rv: v8::ReturnValue<v8::Value>) {
+    let id = args.get(0).to_integer(scope).map(|n| n.value() as u64).unwrap_or(0);
+    let data = view_bytes(args.get(1)).unwrap_or_default();
+    ws_emit(id, WsOut::Binary(data));
+}
 fn op_ws_close(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
     let id = args.get(0).to_integer(scope).map(|n| n.value() as u64).unwrap_or(0);
     let code = args.get(1).uint32_value(scope).unwrap_or(1000) as u16;
@@ -4149,6 +4220,33 @@ fn op_ws_close(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _r
 fn op_ws_alloc(scope: &mut v8::PinScope, _args: v8::FunctionCallbackArguments,
                mut rv: v8::ReturnValue<v8::Value>) {
     rv.set(v8::Number::new(scope, ws_next_id() as f64).into());
+}
+fn op_ws_connect(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+                 mut rv: v8::ReturnValue<v8::Value>) {
+    if actor_runtime_state(scope).egress == EgressPolicy::Deny {
+        return loader_throw(
+            scope,
+            "This worker is not permitted to access the internet via global functions.",
+        );
+    }
+    let id = args.get(0).to_integer(scope).map(|n| n.value() as u64).unwrap_or(0);
+    let cell = args.get(1).to_rust_string_lossy(scope);
+    let url = args.get(2).to_rust_string_lossy(scope);
+    let protocols: Vec<String> =
+        serde_json::from_str(&args.get(3).to_rust_string_lossy(scope)).unwrap_or_default();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sent = OUTBOUND_WS_TX.get().is_some_and(|sender| {
+        sender.send(OutboundWsReq { scope: cell, id, url, protocols, reply: tx }).is_ok()
+    });
+    let async_id = asyncrt::enqueue(async move {
+        if !sent { return Err("no outbound WebSocket channel".into()); }
+        match rx.await {
+            Ok(Ok(protocol)) => Ok(protocol.unwrap_or_default()),
+            Ok(Err(error)) => Err(format!("WebSocket connection failed: {error}")),
+            Err(error) => Err(format!("WebSocket connector dropped: {error}")),
+        }
+    });
+    rv.set(promise_for(scope, async_id));
 }
 fn op_ws_accept(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
                 _rv: v8::ReturnValue<v8::Value>) {
