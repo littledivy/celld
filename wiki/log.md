@@ -9879,3 +9879,39 @@ availability after a fault or restoration of a local SQLite replica.
 
   Left as: decision + property tests landed, executor unchanged, and the
   measured starvation still present in the working-set gate.
+
+- 2026-08-02 (Adversarial run against the public `counter` example: no
+  misbehaviour found) Deployed `celld/examples/counter` to the ten-node fleet
+  with a 5-second idle threshold, so the single cell hibernated and woke
+  continuously and every burst exercised the new local-reuse path. The
+  example is the sharpest oracle in the matrix: one cell, read-increment-write
+  per request, so returned values must form a gap-free interval with no
+  duplicates. A duplicate is a lost update; a backward value is resurrected
+  stale state, which is exactly how a wrong local-reuse gate would present.
+
+  | probe | responses | distinct | duplicates | gaps |
+  | --- | --- | --- | --- | --- |
+  | 300 concurrent, 60-way, all ten ingresses | 300 | 300 | 0 | 0 |
+  | continuous load across a graceful owner stop+start | 720 | 720 | 0 | 0 |
+  | continuous load across a SIGKILL of the owner | 488 | 488 | 0 | 0 |
+
+  The counter's final value (2,024) matches the increments observed, so
+  nothing was silently double-counted either. Same-cell serialization held
+  under 60-way concurrency across ten ingresses; ownership moved and returned
+  without resurrecting stale state, which is the `took_over` gate on local
+  reuse behaving correctly at the point where it could be wrong.
+
+  One methodological correction worth keeping: the first owner-kill probe
+  identified the owner by grepping journals for the class name, which matched
+  ALL TEN nodes — every node logs the class while proxying to the owner. The
+  real owner comes from `cells/<scope>/own.json` in the bucket, or from which
+  node logs `outcome="activated"`. The first SIGKILL therefore hit a proxy
+  and proved nothing; the corrected run targeted the true owner.
+
+  The SIGKILL run was also intended to measure the acked-write RPO, and did
+  not: zero increments were lost. At roughly 100 increments/second against a
+  1-second Litestream sync interval a loss window should exist, so either
+  replication kept up or the kill missed the window. A real RPO number needs
+  a sharper design — a write rate well above the sync interval and a kill
+  timed immediately after a burst — and remains unmeasured. Not claiming
+  RPO=0 from this run.
