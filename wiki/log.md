@@ -9950,3 +9950,35 @@ availability after a fault or restoration of a local SQLite replica.
   A conclusive design needs a write rate well above the sync interval, load
   spread across ingresses so it survives the kill, and the killed node left
   down. RPO remains unmeasured; no claim either way.
+
+- 2026-08-02 (RPO, attempt four: still zero loss, and the reason is the
+  instrument) The probe was rebuilt properly this time — the true owner
+  resolved from `nodes/<id>.json` in the bucket rather than guessed from
+  journals, load spread across all ten ingresses so it survived the kill,
+  the owner SIGKILLed and left permanently DOWN so takeover had to restore
+  strictly from R2, and duplicate acked values as the oracle. Result: 360
+  acked writes, 360 distinct, range 1..361, zero reissued.
+
+  That is not evidence of RPO=0. The achieved rate was ~1.5 writes/second
+  against a 1-second sync interval, so the expected unreplicated tail is
+  ~1.5 writes — a probe that loses none of 360 cannot distinguish a
+  1.5-write window from a zero-write one. Four attempts have now established
+  that catching the window by killing things is the wrong instrument at
+  rates a shell loop can generate.
+
+  The right instrument turns out to be a side effect of today's own work.
+  Enabling Litestream's control socket for the arm-time durability gate also
+  made the replication position readable, and it is confirmed live on the
+  fleet: `/var/lib/celld/sessions/celld-ls-1.sock`, created by the pinned
+  v0.5.15, with `socket: {enabled: true}` in the generated config. The CLI
+  path works over it (`litestream sync -socket ... -wait <db>`), and since
+  that call returns `{txid, replicated_txid}`, their difference IS the RPO
+  window — measurable continuously, without killing anything, at whatever
+  write rate the cell actually sees.
+
+  Two operational notes for whoever picks this up. The db path must be
+  inside the LIVE session's watch directory; a db under a dead session
+  returns "database not found", which is correct — the current process only
+  watches its own session. And `-timeout` does not accept a duration suffix
+  in this build. Next step is simply to drive writes to a cell on the node
+  being queried and sample the position pair under load.
