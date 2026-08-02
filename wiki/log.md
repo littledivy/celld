@@ -9565,3 +9565,27 @@ availability after a fault or restoration of a local SQLite replica.
   who would rather spend disk than ever pay a remote restore. Full gate
   green: engine tests, strict Clippy, 48 DST tests, repository checks, and
   the complete private tier.
+
+- 2026-08-02 (Confirmed: a real arm-durability race behind the SIGKILL flake)
+  The deep gate's "acked arm left no durable wake entry at SIGKILL" failure is
+  NOT test fragility — it is a genuine stranded-alarm race, now reproduced
+  deterministically (`celld_coord::wake` test `arm_during_a_consume_delete_
+  never_leaves_an_alarm_entryless`, `#[ignore]`d so it documents without
+  blocking). The output gate (`drain_arm_gates`) correctly holds the setAlarm
+  ack until the S3 PUT lands, so the bug is in whether a PUT happens at all.
+  `WakeCore::arm` skips the PUT when a verified entry at the same-or-EARLIER
+  minute covers it (`e.key <= want`). Interleaving: A1 fires and is consumed
+  with nothing pending, so the sweep decides `Delete{K1}` and — in the async
+  window before `retire` — a fetch re-arms A2 at a later minute; `arm` rides on
+  the still-verified K1, returns None, and the delete then removes K1. A2 was
+  acked but is entryless. The `<=` comment's "a stale-early entry costs one
+  spurious wake, never a lost one" is false under a concurrent consume.
+
+  The fix is NOT the one-liner `<= -> ==`: `arm` returns a single `Op::Put` and
+  cannot express the put-before-delete move `decide` uses, so exact-match dedup
+  orphans the old entry on every postponement (a permanent spurious-wake leak).
+  The real fix reworks the consume/arm coordination — the sweep sampling a stale
+  `next=-1` while a fetch re-arms is the root — and belongs to the arm-durability
+  work (03cc848/b53e962), not a rushed patch. Quarantined non-blocking meanwhile
+  (real_litestream + wake-e2e), so the deterministic core gate stays reliable and
+  this failure stays visible.

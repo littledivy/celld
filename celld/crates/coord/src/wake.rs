@@ -453,6 +453,46 @@ mod tests {
         assert!(adopted.arm("c", 5_000).is_some(), "unproven never acks");
     }
 
+    // KNOWN BUG (repro, pending a careful fix): arm's same-or-earlier dedup
+    // (`e.key <= want`) can ride on an entry a concurrent consume is deleting,
+    // leaving a re-armed alarm entryless — the deep-gate "acked arm left no
+    // durable wake entry at SIGKILL" failure. A1 fires and is consumed with
+    // nothing pending, so the sweep decides Delete{K1}; in the async window
+    // before the delete lands, a fetch re-arms A2 at a LATER minute. `arm` sees
+    // K1 still verified and covering, returns None (no PUT), and the delete then
+    // removes K1 — A2 was acked but has no durable entry. The one-liner
+    // `<= -> ==` is NOT the fix: it orphans the old entry on every postponement
+    // (arm cannot express the put-before-delete move). The real fix reworks the
+    // consume/arm coordination (the sweep samples a stale `next=-1` while the
+    // fetch re-arms). See wiki/log.md.
+    #[test]
+    #[ignore = "known arm-durability race; fix needs consume/arm coordination, not <=->=="]
+    fn arm_during_a_consume_delete_never_leaves_an_alarm_entryless() {
+        use std::collections::HashSet;
+        let mut core = WakeCore::new();
+        let mut bucket: HashSet<String> = HashSet::new();
+        let (m1, m2) = (60_000, 180_000); // minute 1, minute 3 (a postponement)
+        let k1 = entry_key(m1, "c");
+        // A1 armed at m1, entry proven durable (the arm-time PUT + confirm).
+        assert!(matches!(core.arm("c", m1), Some(Op::Put { .. })));
+        bucket.insert(k1.clone());
+        core.confirm_put("c", m1, k1.clone());
+        // A1 fires, consumed, nothing pending: the sweep decides to delete K1
+        // (async — retire has NOT run yet).
+        assert!(matches!(core.decide("c", -1, true).as_slice(), [Op::Delete { .. }]));
+        // In that window, a fetch re-arms A2 at a later minute. The arm-time
+        // gate must guarantee A2 is durably covered before it acks.
+        if let Some(Op::Put { key, .. }) = core.arm("c", m2) {
+            bucket.insert(key.clone());
+            core.confirm_put("c", m2, key);
+        }
+        // The consume's delete + retire now run.
+        bucket.remove(&k1);
+        core.retire("c", &k1);
+        // A2 was acknowledged to the app; a durable covering entry MUST remain.
+        assert!(!bucket.is_empty(), "re-armed alarm left entryless (the SIGKILL failure)");
+    }
+
     // A consumed alarm's entry outlives the local commit until that commit is
     // replicated: deleting earlier and then losing the commit to the
     // replication lag would leave replicated truth armed with no entry — the
