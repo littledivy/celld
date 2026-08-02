@@ -9657,3 +9657,31 @@ availability after a fault or restoration of a local SQLite replica.
   load-bearing rather than incidentally satisfied. Full gate green: engine
   tests, strict Clippy, 48 DST tests, repository checks, and the complete
   private tier including the SIGKILL wake-e2e phase that exposed this.
+
+- 2026-08-02 (Why DST missed the stranded-alarm race, and what it took to
+  catch it) The race was found by a SIGKILL process test, not by the sim that
+  exists to prove exactly this invariant. Two modelling gaps explain it, and
+  both are the kind that make a passing simulation misleading.
+
+  First, `wake_liveness` executed each decision ATOMICALLY: `reconcile`
+  decided and performed the store op in one step, so no arm could ever
+  interleave between them. Production's executor awaits a network round trip
+  in that gap. The sim now decides on one tick and applies on the next,
+  carrying the pending ops explicitly, with deletes re-checked through
+  `take_delete` exactly as the real executor does.
+
+  That alone was NOT enough: with the fix sabotaged the sim still passed,
+  because it armed each cell only ONCE. The race requires a re-arm while a
+  consume-delete is in flight, and a workload without recurring alarms can
+  never produce one — while the real chat and alarm-probe workloads re-arm
+  inside the handler as a matter of course. With recurrence modelled (an arm
+  supersedes an unreplicated consume, as re-writing the row actually does),
+  the sim reproduces the bug deterministically: sabotage the cancellation
+  branch and `INV-NO-STRANDED-ALARM` fails; restore it and 48 DST tests pass.
+
+  The general lesson is worth more than the fix: a simulation is only as
+  sharp as the concurrency AND the workload shape it models. Collapsing a
+  decide/apply window, or exercising a one-shot workload where production
+  recurs, produces a green suite that proves nothing about the interleaving
+  that actually breaks. Every other async executor in celld has the same
+  decide/apply gap; the wake sim is now the template for modelling it.

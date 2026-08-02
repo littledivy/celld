@@ -25,7 +25,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use celld_coord::wake::parse_entry_key;
-use celld_coord::wake::reconcile;
+use celld_coord::wake::Op;
 use celld_coord::wake::WakeCore;
 use celld_coord::Etag;
 use celld_coord::ObjectStore;
@@ -44,6 +44,10 @@ const TICKS: i64 = 700;
 const REPL_LAG_MS: i64 = 100;
 const FLUSH_EVERY: i64 = 10; // flusher cadence in ticks (500 ms)
 const WAKER_EVERY: i64 = 8; // due-scan cadence in ticks
+/// Ticks between a flusher DECISION and its store call landing. Production's
+/// gap is an awaited network round trip; one tick is enough for an arm to
+/// interleave, which is all the race needs.
+const APPLY_DELAY_TICKS: i64 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Buggify {
@@ -109,6 +113,12 @@ struct Node {
     armed_local: [Option<i64>; CELLS],
     consumed_pending_repl: [Option<i64>; CELLS], // consume commit time
     arm_pending_repl: [Option<(i64, i64)>; CELLS], // (commit time, due)
+    /// Ops the flusher DECIDED but has not performed yet, with the tick they
+    /// land on. Production's executor is async: `decide` returns, the store
+    /// call is awaited, and arms interleave in that window. Applying ops
+    /// atomically hid the 2026-08-02 stranded-alarm race entirely, so the
+    /// sim now carries the gap explicitly.
+    pending: Vec<(String, Op, i64)>,
 }
 
 impl Node {
@@ -121,6 +131,7 @@ impl Node {
             armed_local: [None; CELLS],
             consumed_pending_repl: [None; CELLS],
             arm_pending_repl: [None; CELLS],
+            pending: Vec::new(),
         }
     }
 }
@@ -207,10 +218,12 @@ pub fn run(seed: u64, bug: Buggify) -> Obs {
                 // attempt died young (crash inside the replication lag), so
                 // schedules actually reach the replicated-armed state the
                 // invariant is about — production alarms recur.
+                // Recurring alarms are the norm (the chat and alarm-probe
+                // workloads both re-arm inside the handler), and the
+                // consume/arm race NEEDS a re-arm while a consume-delete is
+                // in flight. Arming only once per cell hid it completely.
                 if nodes[id].resident[cell]
                     && t >= arm_at[cell]
-                    && obs.fires[cell] == 0
-                    && armed_durable[cell].is_none()
                     && nodes[id].armed_local[cell].is_none()
                     && nodes[id].arm_pending_repl[cell].is_none()
                 {
@@ -226,6 +239,9 @@ pub fn run(seed: u64, bug: Buggify) -> Obs {
                     }
                     nodes[id].armed_local[cell] = Some(due);
                     nodes[id].arm_pending_repl[cell] = Some((t, due));
+                    // The row has a value again, so an unreplicated consume
+                    // is superseded rather than racing this arm.
+                    nodes[id].consumed_pending_repl[cell] = None;
                     armed_by[cell] = Some(id);
                 }
                 // replication of the arm and of the consume (lagged)
@@ -251,6 +267,9 @@ pub fn run(seed: u64, bug: Buggify) -> Obs {
                             }
                             nodes[id].armed_local[cell] = None;
                             nodes[id].consumed_pending_repl[cell] = Some(t);
+                            // Re-arm soon: lands while the consume-delete
+                            // this fire triggered is still in flight.
+                            arm_at[cell] = t + TICK_MS * (1 + (rng.below(3) as i64));
                         }
                     }
                 }
@@ -282,7 +301,36 @@ pub fn run(seed: u64, bug: Buggify) -> Obs {
                                     && armed_durable[cell].is_none())
                         }
                     };
-                    reconcile(&mut nodes[id].core, &mut bucket, &s, mirror, consume_durable);
+                    // DECIDE now; the store work lands a tick later, so an
+                    // arm can ride into the window exactly as production.
+                    let ops = nodes[id].core.decide(&s, mirror, consume_durable);
+                    let land = t + TICK_MS * APPLY_DELAY_TICKS;
+                    for op in ops {
+                        nodes[id].pending.push((s.clone(), op, land));
+                    }
+                }
+            }
+            // APPLY whatever is now due. Deletes re-check `take_delete`, the
+            // guard an arm uses to cancel a consume-delete it rode past.
+            let due_now: Vec<(String, Op, i64)> = {
+                let (ready, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut nodes[id].pending)
+                    .into_iter()
+                    .partition(|(_, _, land)| *land <= t);
+                nodes[id].pending = keep;
+                ready
+            };
+            for (s, op, _) in due_now {
+                match op {
+                    Op::Put { key, due_ms } => {
+                        bucket.put(&key, b"").unwrap();
+                        nodes[id].core.confirm_put(&s, due_ms, key);
+                    }
+                    Op::Delete { key } => {
+                        if nodes[id].core.take_delete(&s, &key) {
+                            bucket.delete(&key).unwrap();
+                            nodes[id].core.retire(&s, &key);
+                        }
+                    }
                 }
             }
         }
