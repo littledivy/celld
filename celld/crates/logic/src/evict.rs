@@ -426,3 +426,47 @@ mod tests {
         assert_eq!(alive.len(), 27, "converged to exactly the low watermark");
     }
 }
+
+/// Pick one cell to evict from `candidates` (indices into `idle_s`).
+///
+/// Strict LRU — always the most idle cell — is pathological for a cyclic
+/// access pattern whose working set slightly exceeds residency. Under a scan,
+/// the least recently used cell is precisely the one about to be needed, so
+/// every eviction is exactly wrong and the hit rate collapses far faster than
+/// the overshoot. The 2026-08-02 lab curve is that collapse: 5% over capacity
+/// costs 5x throughput, and 20% over is already at the floor.
+///
+/// Sampling breaks the lock-step. Drawing `sample` candidates and evicting the
+/// most idle of those keeps the recency preference that serves skewed
+/// workloads while denying a scan the ability to steer eviction onto its own
+/// next access. `sample <= 1` degenerates to uniform random, and a `sample`
+/// at or above the candidate count degenerates to strict LRU.
+///
+/// Randomness is a parameter, not a source: the caller supplies `rand`, so
+/// this stays a pure function of its inputs.
+pub fn choose_victim(
+    idle_s: &[u64],
+    candidates: &[usize],
+    sample: usize,
+    mut rand: u64,
+) -> Option<usize> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let draws = sample.max(1).min(candidates.len());
+    let mut victim = None;
+    let mut victim_idle = 0;
+    for _ in 0..draws {
+        // xorshift the supplied word so one call needs one input.
+        rand ^= rand << 13;
+        rand ^= rand >> 7;
+        rand ^= rand << 17;
+        let candidate = candidates[(rand % candidates.len() as u64) as usize];
+        let idle = idle_s.get(candidate).copied().unwrap_or(0);
+        if victim.is_none() || idle > victim_idle {
+            victim = Some(candidate);
+            victim_idle = idle;
+        }
+    }
+    victim
+}
