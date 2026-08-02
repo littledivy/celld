@@ -78,6 +78,10 @@ pub enum Role {
     Watchdog,
     Maintenance,
     WakeTick,
+    /// One cell activation, serving a request. Its cost is dominated by
+    /// SEQUENTIAL storage round trips, which is why it is latency-sensitive
+    /// to RTT in a way throughput-shaped work is not.
+    Activation,
 }
 
 /// Knobs that let a test REVERT a real fix and prove the invariant catches
@@ -99,6 +103,18 @@ pub struct Topology {
     /// Sequential storage effects one maintenance cycle performs before it
     /// would reach a queued wake batch.
     pub maintenance_effects: u32,
+    /// Sequential storage round trips a COLD activation performs — ownership
+    /// CAS, lease lookup, replica discovery, then the restore's own
+    /// rediscovery. Measured at 46 on the fleet 2026-08-02 by sweeping the
+    /// injected RTT and reading the slope.
+    pub cold_activation_effects: u32,
+    /// Sequential effects a SAME-NODE wake performs. The local hibernation
+    /// cache makes the replica fetch a file rename, leaving only the
+    /// ownership work: measured slope 3.7 after the fix, 45.9 before.
+    pub warm_activation_effects: u32,
+    /// False reverts the 2026-08-02 local-reuse fix: every wake re-downloads
+    /// the replica it just deleted.
+    pub local_reuse: bool,
 }
 
 impl Default for Topology {
@@ -110,12 +126,17 @@ impl Default for Topology {
             fault_effect_ms: UNBOUNDED,
             fault_at_ms: 60_000,
             maintenance_effects: 16,
+            cold_activation_effects: 46,
+            warm_activation_effects: 4,
+            local_reuse: true,
         }
     }
 }
 
 struct Task {
     role: Role,
+    /// When this task first ran — activation measures its total from here.
+    started_ms: Ms,
     /// When this task next runs.
     at_ms: Ms,
     /// Set while an effect is in flight; the task is blocked until then.
@@ -140,17 +161,20 @@ pub struct Outcome {
     /// effect — the structural form of the partition bug.
     pub deadline_behind_unbounded_effect: bool,
     pub dispatches: u32,
+    /// Wall time one activation took, start to serving.
+    pub activation_ms: Option<Ms>,
 }
 
 /// Run one topology to the horizon.
 pub fn run(topology: Topology) -> Outcome {
     let mut tasks = vec![
-        Task { role: Role::Renewal, at_ms: 0, busy_until: -1, holding: None, step: 0 },
-        Task { role: Role::Maintenance, at_ms: 0, busy_until: -1, holding: None, step: 0 },
+        Task { role: Role::Renewal, started_ms: 0, at_ms: 0, busy_until: -1, holding: None, step: 0 },
+        Task { role: Role::Maintenance, started_ms: 0, at_ms: 0, busy_until: -1, holding: None, step: 0 },
     ];
     if topology.fence_is_independent {
         tasks.push(Task {
             role: Role::Watchdog,
+            started_ms: 0,
             at_ms: 0,
             busy_until: -1,
             holding: None,
@@ -160,12 +184,24 @@ pub fn run(topology: Topology) -> Outcome {
     if !topology.wake_inside_maintenance {
         tasks.push(Task {
             role: Role::WakeTick,
+            started_ms: 0,
             at_ms: 0,
             busy_until: -1,
             holding: None,
             step: 0,
         });
     }
+    // One activation, started well before any fault so it measures the
+    // healthy path's RTT sensitivity rather than fault behaviour.
+    let activation_start_ms: Ms = topology.fault_at_ms / 8;
+    tasks.push(Task {
+        role: Role::Activation,
+        started_ms: activation_start_ms,
+        at_ms: activation_start_ms,
+        busy_until: -1,
+        holding: None,
+        step: 0,
+    });
 
     let mut now: Ms = 0;
     let mut lease_held_by: Option<usize> = None;
@@ -177,7 +213,8 @@ pub fn run(topology: Topology) -> Outcome {
         max_dispatch_delay_ms: 0,
         deadline_behind_unbounded_effect: false,
         dispatches: 0,
-        };
+        activation_ms: None,
+    };
     // A cohort of alarms due at evenly spread offsets, so the worst case is
     // measured at every phase of the maintenance cycle rather than one.
     let cohort_start: Ms = topology.fault_at_ms / 4;
@@ -313,6 +350,24 @@ fn next_step(
             dispatch(now, cohort, out);
             Step::SleepUntil(now + WAKE_TICK_MS)
         }
+        Role::Activation => {
+            // A cold activation pays every round trip; a same-node wake with
+            // the local cache renames the file and pays only the ownership
+            // work. Reverting local reuse makes every wake cold again.
+            let depth = if topology.local_reuse {
+                topology.warm_activation_effects
+            } else {
+                topology.cold_activation_effects
+            };
+            if task.step < depth {
+                task.step += 1;
+                return Step::Effect { dur_ms: effect_ms, holding: None };
+            }
+            if out.activation_ms.is_none() {
+                out.activation_ms = Some(now - task.started_ms);
+            }
+            Step::SleepUntil(HORIZON_MS + 1)
+        }
     }
 }
 
@@ -414,6 +469,64 @@ mod tests {
                 out.max_dispatch_delay_ms
             );
         }
+    }
+
+    /// Activation latency at a given per-effect RTT.
+    fn activation_at(effect_ms: Ms, topology: Topology) -> Ms {
+        run(Topology { effect_ms, ..topology })
+            .activation_ms
+            .expect("the activation must complete")
+    }
+
+    /// Serial round trips, derived the way the lab derived 46: sweep the
+    /// injected RTT and read the slope. Latency that is linear in RTT with
+    /// slope N means N SEQUENTIAL round trips — concurrent ones do not move
+    /// it, which is exactly why the slope is the useful number.
+    fn measured_slope(topology: Topology) -> Ms {
+        let (lo, hi) = (100, 900);
+        (activation_at(hi, topology) - activation_at(lo, topology)) / (hi - lo)
+    }
+
+    // The shipped path: a same-node wake renames its local replica, so only
+    // the ownership work remains and activation barely notices storage RTT.
+    #[test]
+    fn same_node_wake_is_insensitive_to_storage_rtt() {
+        let slope = measured_slope(shipped());
+        assert_eq!(
+            slope, shipped().warm_activation_effects as Ms,
+            "a warm wake must cost exactly its ownership round trips"
+        );
+        // The fleet measured 3.7 after the fix; anything near the cold depth
+        // would mean the replica fetch crept back in.
+        assert!(slope < 10, "a same-node wake must not be RTT-dominated (slope {slope})");
+    }
+
+    // THE THIRD REVERT TEST. Undoing the 2026-08-02 local-reuse fix — every
+    // wake re-downloading the replica it just deleted — restores the 46x RTT
+    // amplification the brownout experiment measured. This guards the
+    // optimization against silent regression: reintroduce a remote fetch on
+    // the warm path and the slope moves.
+    #[test]
+    fn reverting_local_reuse_restores_the_rtt_amplification() {
+        let warm = measured_slope(shipped());
+        let cold = measured_slope(Topology { local_reuse: false, ..shipped() });
+        assert_eq!(
+            cold, shipped().cold_activation_effects as Ms,
+            "a cold restore must cost its full serial depth"
+        );
+        assert!(
+            cold > warm * 10,
+            "losing local reuse must restore an order-of-magnitude RTT              sensitivity (cold slope {cold} vs warm {warm})"
+        );
+        // And the consequence in wall time at a cross-region RTT, which is
+        // the number that decides multi-region viability.
+        let cross_region = 70;
+        let warm_ms = activation_at(cross_region, shipped());
+        let cold_ms = activation_at(cross_region, Topology { local_reuse: false, ..shipped() });
+        assert!(
+            cold_ms - warm_ms > 2_000,
+            "at a {cross_region} ms hop the difference must be seconds, not noise              (cold {cold_ms} ms vs warm {warm_ms} ms)"
+        );
     }
 
     // THE SECOND REVERT TEST. Folding the wake batch back into the

@@ -9728,3 +9728,27 @@ availability after a fault or restoration of a local SQLite replica.
   constants: flipping the shipped topology to the broken one fails both
   timeliness invariants while the revert tests still pass. 53 DST tests
   green, strict Clippy clean.
+
+- 2026-08-02 (Timed DST reaches the activation path — and what that test does
+  NOT guard) `timed.rs` gained an activation task: a cold restore walks its
+  sequential storage round trips, a same-node wake with the local cache walks
+  only the ownership work. Latency is derived the way the lab derived it —
+  sweep the injected RTT, read the slope — so the model reproduces the
+  measured shape: warm slope 4 versus cold 46, and at a 70 ms cross-region
+  hop a difference of seconds rather than noise, which is the number that
+  decides multi-region viability.
+
+  The honest limitation, stated because it would be easy to oversell: the
+  serial DEPTH is a parameter of the model, not something derived from the
+  code. The fence and dispatch invariants are stronger, because their
+  topology — which task holds which lock across which await, which batch runs
+  in which cycle — is modelled structurally, so reverting those fixes is a
+  topology change the model feels directly. The activation test asserts the
+  intended DESIGN (warm must be an order of magnitude below cold) and does
+  the arithmetic for what that means at a cross-region RTT; the thing that
+  actually guards the code against a regression is the runtime tooth
+  `sameNodeWakeReusesLocalReplica`, which fails if a same-node wake fetches
+  even one replica object. The two are complementary and neither replaces the
+  other.
+
+  55 DST tests green, strict Clippy clean.
