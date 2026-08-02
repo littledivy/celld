@@ -871,6 +871,9 @@ pub(crate) fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
             "fetcher_has_get_put_delete",
             "2024-03-26",
         ),
+        // Opt-in only for now: flipping the default would change what every
+        // existing binary handler receives.
+        websocket_standard_binary_type: has_flag("websocket_standard_binary_type"),
     }
 }
 

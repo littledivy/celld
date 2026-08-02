@@ -301,6 +301,7 @@ fn test_worker_for_script_with_owned(
                 // upstream's DurableObjectExample.
                 js_rpc: true,
                 fetcher_get_put_delete: false,
+                websocket_standard_binary_type: false,
             },
         },
         owned,

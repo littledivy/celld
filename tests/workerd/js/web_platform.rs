@@ -625,6 +625,27 @@ fn check_suite(
     );
 }
 
+/// Cases that need a live peer or a feature celld has not implemented. Each
+/// entry is a gap, not a difference of opinion.
+const WEBSOCKET_CONSTRUCTOR_KNOWN_FAILURES: &[&str] = &[];
+
+#[test]
+fn workerd_websocket_constructor_suite_runs_through_raw_v8() {
+    // workerd runs this file with `websocket_standard_binary_type`, which is
+    // what makes `binaryType` default to "blob".
+    let results = run_suite_with(
+        include_str!("websocket-constructor-test.js"),
+        SuiteBindings {
+            compat: crate::js::Compat {
+                websocket_standard_binary_type: true,
+                ..crate::js::Compat::default()
+            },
+            ..SuiteBindings::default()
+        },
+    );
+    check_suite(&results, WEBSOCKET_CONSTRUCTOR_KNOWN_FAILURES);
+}
+
 #[test]
 fn workerd_encoding_suite_runs_through_raw_v8() {
     let results = run_suite(include_str!("encoding-test.js"));
@@ -1180,7 +1201,8 @@ fn workerd_js_rpc_flag_suite_runs_through_raw_v8() {
                 delete_all_deletes_alarm: false,
                 js_rpc: true,
                 fetcher_get_put_delete: true,
-            },
+                        websocket_standard_binary_type: false,
+        },
             ..Default::default()
         },
     );
@@ -1270,7 +1292,8 @@ fn workerd_stub_storage_suite_runs_through_raw_v8() {
                 delete_all_deletes_alarm: false,
                 js_rpc: true,
                 fetcher_get_put_delete: false,
-            },
+                        websocket_standard_binary_type: false,
+        },
             ..Default::default()
         },
     );
@@ -1388,7 +1411,8 @@ fn stored_stubs_round_trip_through_do_kv() {
                 delete_all_deletes_alarm: false,
                 js_rpc: true,
                 fetcher_get_put_delete: false,
-            },
+                        websocket_standard_binary_type: false,
+        },
             ..Default::default()
         },
     );

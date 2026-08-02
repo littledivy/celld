@@ -1555,6 +1555,10 @@ pub struct Compat {
     /// default on for dates >= 2024-03-26): the deprecated `get()`/`put()`/
     /// `delete()` HTTP helpers on stubs (Workerd http.c++ Fetcher).
     pub fetcher_get_put_delete: bool,
+    /// `websocket_standard_binary_type`: `binaryType` defaults to `"blob"` and
+    /// a binary message arrives as a `Blob`, per the WHATWG default. Without
+    /// it celld keeps the historical `"arraybuffer"`.
+    pub websocket_standard_binary_type: bool,
 }
 
 pub struct WorkerConfig {
@@ -7006,10 +7010,12 @@ fn inject_storage_compatibility(
     let source = format!(
         "__cell.deleteAllDeletesAlarm = {};\n\
          __cell.compat.jsRpc = {};\n\
-         __cell.compat.fetcherGetPutDelete = {};",
+         __cell.compat.fetcherGetPutDelete = {};\n\
+         __cell.compat.websocketStandardBinaryType = {};",
         compat.delete_all_deletes_alarm,
         compat.js_rpc,
         compat.fetcher_get_put_delete,
+        compat.websocket_standard_binary_type,
     );
     let code = v8::String::new(scope, &source).unwrap();
     let script =

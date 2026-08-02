@@ -3505,7 +3505,22 @@ if (!globalThis.CloseEvent) {
     constructor(type, init = {}) {
       super(type, init);
       this.code = Number(init.code || 0);
-      this.reason = String(init.reason || "");
+      // `reason` is a USVString: a lone surrogate becomes U+FFFD rather than
+      // travelling as an unpaired code unit.
+      this.reason = String(init.reason || "").toWellFormed
+        ? String(init.reason || "").toWellFormed()
+        : String(init.reason || "").replace(
+          /[\uD800-\uDFFF]/g,
+          (unit, index, whole) => {
+            const code = unit.charCodeAt(0);
+            const next = whole.charCodeAt(index + 1);
+            const prev = whole.charCodeAt(index - 1);
+            const paired = code <= 0xDBFF
+              ? next >= 0xDC00 && next <= 0xDFFF
+              : prev >= 0xD800 && prev <= 0xDBFF;
+            return paired ? unit : "\uFFFD";
+          },
+        );
       this.wasClean = !!init.wasClean;
     }
   };
@@ -3919,7 +3934,9 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     // directly instead of through the host connection.
     this._loopback = null;
     this.readyState = outbound ? 0 : 1;
-    this.binaryType = "arraybuffer";
+    this._binaryType = __cell.compat?.websocketStandardBinaryType
+      ? "blob"
+      : "arraybuffer";
     // A server-side socket has no URL, and reports null rather than an empty
     // string -- workerd's inspect output pins this.
     this.url = outbound ? id : null;
@@ -4019,8 +4036,40 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       }
     }
   }
+  // Deliver whatever this end queued before it had somewhere to send.
+  _flushToPeer() {
+    const peer = this._loopback;
+    if (!peer) return;
+    for (const frame of this._pending.splice(0)) {
+      if (frame[0] === "send") {
+        queueMicrotask(() => peer._dispatchMessage(frame[1]));
+      } else if (frame[0] === "send-binary") {
+        const data = frame[1];
+        const bytes = data instanceof ArrayBuffer
+          ? data
+          : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+        queueMicrotask(() => peer._dispatchMessage(bytes));
+      } else {
+        queueMicrotask(() => peer._dispatchClose(frame[1], frame[2], true));
+      }
+    }
+  }
+  get binaryType() { return this._binaryType; }
+  // The spec ignores an unrecognised value rather than throwing.
+  set binaryType(value) {
+    if (value === "blob" || value === "arraybuffer") this._binaryType = value;
+  }
   accept() {
     this._accepted = true;
+    // A pair used directly, without being returned through a 101 response,
+    // still has to carry frames once both ends are accepted. celld only
+    // linked a pair on the upgrade path, so such a pair queued forever.
+    if (this._peer && this._peer._accepted && !this._loopback) {
+      this._loopback = this._peer;
+      this._peer._loopback = this;
+      this._flushToPeer();
+      this._peer._flushToPeer();
+    }
     // A socket obtained from a `fetch()` upgrade is already connected and
     // delivers nothing until it is accepted; this is where it starts.
     if (this._outbound && this.readyState === WebSocket.READY_STATE_CONNECTING) {
@@ -4061,6 +4110,14 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     }
   }
   close(code = 1000, reason = "") {
+    // WHATWG: an application may send 1000 or 3000-4999. Everything else is
+    // reserved for the protocol itself.
+    const wanted = Number(code);
+    if (wanted !== 1000 && !(wanted >= 3000 && wanted <= 4999)) {
+      throw new DOMException(
+        `WebSocket close code ${code} is not permitted`,
+        "InvalidAccessError");
+    }
     // RFC 6455 5.5: the close frame body is at most 125 bytes, two of which
     // are the code. Measured in UTF-8, so a multibyte reason can exceed the
     // cap at well under 123 characters.
@@ -4119,6 +4176,9 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   }
   deserializeAttachment() { return this._attachment; }
   _dispatchMessage(data) {
+    if (this._binaryType === "blob" && data instanceof ArrayBuffer) {
+      data = new Blob([data]);
+    }
     const event = new MessageEvent("message", { data });
     event._trust();
     this.dispatchEvent(event);
@@ -4168,7 +4228,16 @@ globalThis.WebSocketPair = function WebSocketPair() {
   const server = __makeSocket(id);
   client._peer = server;
   server._peer = client;
-  return { 0: client, 1: server };
+  // Indexed AND iterable: `const [client, server] = new WebSocketPair()` is
+  // the form most Cloudflare code uses.
+  return {
+    0: client,
+    1: server,
+    length: 2,
+    [Symbol.iterator]() {
+      return [client, server][Symbol.iterator]();
+    },
+  };
 };
 if (!globalThis.performance)
   globalThis.performance = { now: () => Date.now(), timeOrigin: 0, mark() {}, measure() {} };
