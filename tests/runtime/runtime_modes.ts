@@ -2080,6 +2080,31 @@ async function outboundWebSocketClients(): Promise<void> {
         const mode = url.searchParams.get("mode") ?? "text";
         const protocols = url.searchParams.get("proto")
           ? [url.searchParams.get("proto")] : [];
+        if (url.pathname === "/abrupt") {
+          // Open, ask the peer to vanish, and report what the socket saw. A
+          // remote peer disappearing is the ordinary failure for an outbound
+          // socket, and must surface as an error event then unclean close.
+          const seen = [];
+          const outcome = await new Promise((resolve) => {
+            const socket = new WebSocket(target, []);
+            const done = setTimeout(
+              () => resolve({ ok: false, stage: "stuck", seen }),
+              20000,
+            );
+            socket.addEventListener("error", () => seen.push("error"));
+            socket.addEventListener("close", (event) => {
+              seen.push("close");
+              clearTimeout(done);
+              resolve({
+                ok: true,
+                seen,
+                code: event.code,
+                wasClean: event.wasClean,
+              });
+            });
+          });
+          return Response.json(outcome);
+        }
         if (url.pathname === "/spec") {
           const failures = [];
           const check = (name, fn) => {
@@ -2237,6 +2262,48 @@ async function outboundWebSocketClients(): Promise<void> {
   });
   const echoPort = (echo.addr as Deno.NetAddr).port;
 
+  // A peer that completes a real handshake and then drops the transport with
+  // no close frame — a crashed or partitioned server. Deno's own socket
+  // cannot express this: it refuses to send 1006 and falls back to a clean
+  // close, which is precisely the case that must NOT be reported here.
+  const vanish = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  const vanishPort = (vanish.addr as Deno.NetAddr).port;
+  const vanishLoop = (async () => {
+    for await (const connection of vanish) {
+      (async () => {
+        try {
+          const buffer = new Uint8Array(4096);
+          const read = await connection.read(buffer);
+          const request = new TextDecoder().decode(
+            buffer.subarray(0, read ?? 0),
+          );
+          const key = /sec-websocket-key:\s*(\S+)/i.exec(request)?.[1] ?? "";
+          const digest = await crypto.subtle.digest(
+            "SHA-1",
+            new TextEncoder().encode(
+              key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
+            ),
+          );
+          const accept = btoa(String.fromCharCode(...new Uint8Array(digest)));
+          await connection.write(
+            new TextEncoder().encode(
+              "HTTP/1.1 101 Switching Protocols\r\n" +
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+                `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+            ),
+          );
+        } catch {
+          // The drop below is the point.
+        }
+        try {
+          connection.close();
+        } catch {
+          // Already closed.
+        }
+      })();
+    }
+  })();
+
   // A listener that completes the TCP connect and then says nothing, so the
   // handshake hangs and only the host-side timeout can end it.
   const blackhole = Deno.listen({ hostname: "127.0.0.1", port: 0 });
@@ -2376,6 +2443,24 @@ async function outboundWebSocketClients(): Promise<void> {
       "the refusal must name the outbound socket ceiling",
     );
 
+    // An abnormal close must fire `error` before `close`, per the spec and
+    // workerd. celld fired only `close`, so onerror never ran.
+    const abrupt = await call(
+      "/abrupt",
+      `url=${encodeURIComponent(`ws://127.0.0.1:${vanishPort}/`)}&cell=abrupt`,
+    );
+    assert.equal(
+      abrupt.ok,
+      true,
+      `the abrupt-close probe must finish: ${JSON.stringify(abrupt)}`,
+    );
+    assert.deepEqual(
+      abrupt.seen,
+      ["error", "close"],
+      `an abnormal close fires error then close: ${JSON.stringify(abrupt)}`,
+    );
+    assert.equal(abrupt.wasClean, false);
+
     // Constructor and close() validation, ported from workerd's
     // `websocket-constructor-test.js` (the cases that need no live peer).
     const spec = await call("/spec", "cell=spec");
@@ -2446,9 +2531,21 @@ async function outboundWebSocketClients(): Promise<void> {
       // Already closed.
     }
     await blackholeLoop.catch(() => {});
+    try {
+      vanish.close();
+    } catch {
+      // Already closed.
+    }
+    await vanishLoop.catch(() => {});
     await echo.shutdown();
     await bucket.server.shutdown();
-    await Deno.remove(runtimeDirectory, { recursive: true });
+    // The replicator child can still be writing as it dies; a failed cleanup
+    // must not mask the assertions above.
+    try {
+      await Deno.remove(runtimeDirectory, { recursive: true });
+    } catch {
+      // Left for the OS.
+    }
   }
 }
 

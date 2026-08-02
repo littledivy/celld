@@ -3163,6 +3163,14 @@ globalThis.__wsClosed = async (scope, wsId, code, reason, wasClean) => {
     const socket = inst.__celldState._socket(wsId);
     if (!socket._hibernatable && typeof socket._dispatchClose === "function")
       socket._dispatchClose(code, reason, wasClean);
+    else if (!wasClean && typeof inst.webSocketError === "function")
+      // A hibernatable socket reports an abnormal closure through
+      // webSocketError, which celld listed as a handler name and never
+      // called.
+      await inst.webSocketError(
+        socket,
+        new Error(reason ? `WebSocket closed abnormally: ${reason}` : "WebSocket closed abnormally"),
+      );
     else if (typeof inst.webSocketClose === "function")
       await inst.webSocketClose(socket, code, reason, wasClean);
   } finally {
@@ -4027,6 +4035,22 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   _dispatchClose(code, reason, wasClean) {
     this.readyState = WebSocket.READY_STATE_CLOSED;
     __sockets.delete(this._id);
+    // An abnormal closure fires `error` before `close`. Code written against
+    // the standard onerror never ran otherwise, which matters most for an
+    // outbound socket: its peer is a remote server that can simply vanish.
+    // An abnormal closure fires `error` before `close`. Code written against
+    // the standard onerror never ran otherwise, which matters most for an
+    // outbound socket: its peer is a remote server that can simply vanish.
+    // An abnormal closure fires `error` before `close`. Code written against
+    // the standard onerror never ran otherwise, which matters most for an
+    // outbound socket: its peer is a remote server that can simply vanish.
+    if (!wasClean) {
+      this.dispatchEvent(new ErrorEvent("error", {
+        message: reason
+          ? `WebSocket closed abnormally: ${reason}`
+          : "WebSocket closed abnormally",
+      }));
+    }
     const event = new CloseEvent("close", { code, reason, wasClean });
     event._trust();
     this.dispatchEvent(event);
