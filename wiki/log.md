@@ -10854,3 +10854,14 @@ passed. The upstream file disagreed nine times. A test written from the same
 understanding as the implementation inherits that understanding's blind spots;
 an external corpus does not, which is the whole reason to pay the porting
 cost.
+
+- 2026-08-02 (v0.0.1 refreshed in place) Re-cut the public v0.0.1 release from
+  private `e3a3ecf` (public candidate/root commit `44cec221`), replacing the
+  prior published tag per the pre-announcement practice (`scripts/release.sh`,
+  `PRE_ANNOUNCEMENT=1`). Pre-flight leak gate clean; the release binary passed
+  the black-box suites both locally and in `promote`'s verification of the exact
+  draft bytes (`assets_runtime`, `runtime_modes`, `native_deploy`, `--version`).
+  Published to denoland/celld, public main force-pushed to the candidate, the
+  candidate ref deleted. This is the first release cut AFTER the celld_logic
+  test-source sweep, so the public tree ships production only — zero test source
+  under `celld/crates/logic`.
