@@ -2461,7 +2461,12 @@ async fn send_remote_abort(
     ) else {
         return;
     };
-    let _ = request.body(Vec::new()).send().await;
+    // Cancellation is best-effort, but a lost abort leaves the owner running
+    // work nobody wants while holding that cell's single-threaded isolate.
+    // Worth a line in the journal rather than nothing at all.
+    if let Err(error) = request.body(Vec::new()).send().await {
+        debug!(%scope, owner = %owner.addr, %error, "remote abort not delivered");
+    }
 }
 
 async fn proxy(
@@ -4095,7 +4100,16 @@ async fn run_ws_message(cx: &Arc<Ctx>, scope: &str, ws_id: u64, msg: String) -> 
                 .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
             rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
         }
-        CellRoute::Remote(_) => Ok(()), // WS to a non-owner: out of scope for now
+        // The socket outlived this node's ownership of the cell. Reporting
+        // success here would tell the client its message was delivered while
+        // dropping it, which is silent data loss on a path with no response
+        // left to signal through. The caller warns and closes instead, so the
+        // client reconnects and lands on the current owner. Eviction skips
+        // cells with attached sockets, so this is a guard rather than a live
+        // path -- and a guard that claims success cannot be observed failing.
+        CellRoute::Remote(_) => {
+            anyhow::bail!("websocket message for a cell this node no longer owns")
+        }
     }
 }
 
@@ -4121,6 +4135,9 @@ async fn run_ws_closed(
                 .map_err(|_| anyhow::anyhow!("cell channel closed"))?;
             rx.await.map_err(|_| anyhow::anyhow!("cell dropped"))?
         }
+        // A close for a cell that moved: the owner will observe the socket's
+        // absence on its own. Nothing to deliver, so this one really is a
+        // no-op -- but say so, rather than leaving a bare Ok.
         CellRoute::Remote(_) => Ok(()),
     }
 }
