@@ -1865,7 +1865,10 @@ while IFS= read -r candidate_image; do
   candidate_commit=${candidate_image#celld-release-lab:}
   if [[ "$candidate_commit" != "$wanted_commit" &&
         "$candidate_commit" != "$installed_commit" ]]; then
-    sudo docker image rm "$candidate_image" >/dev/null
+    # Best-effort: a candidate still referenced by the running container
+    # cannot be removed, and that must not abort the upload. The free-space
+    # guard below is what actually enforces the bound.
+    sudo docker image rm "$candidate_image" >/dev/null 2>&1 || true
   fi
 done < <(sudo docker images --format '{{.Repository}}:{{.Tag}}' |
   grep '^celld-release-lab:[0-9a-f]\{40\}$' || true)
