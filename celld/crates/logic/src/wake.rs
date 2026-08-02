@@ -276,6 +276,15 @@ pub fn hint_consumed(mirror_ms: Ms, tracks_after: bool) -> bool {
     mirror_ms < 0 && !tracks_after
 }
 
+/// May this node take the singleton waker-role lease — because it already holds
+/// it, or the current holder's lease has expired? An exactly-expired lease MUST
+/// be claimable (`<=`, not `<`): the waker is a SINGLE role, so a claim that
+/// stalls on the boundary leaves every hibernated cell's alarm unwoken until
+/// some other node happens to reclaim.
+pub fn waker_may_claim(held_by_us: bool, expires_ms: Ms, now_ms: Ms) -> bool {
+    held_by_us || expires_ms <= now_ms
+}
+
 /// One maintenance cycle for one cell — the sans-IO twin of the production
 /// flush loop. Returns the updated activation hint (`-1` once consumed).
 pub fn sweep_cell<S: ObjectStore>(
@@ -967,6 +976,16 @@ mod tests {
         }
         assert_eq!(parse_entry_key("wake/garbage"), None);
         assert_eq!(parse_entry_key("deploy/x"), None);
+    }
+
+    // The exactly-expired boundary is load-bearing: `<=` keeps the singleton
+    // waker role live; `<` would stall it on a lease that expired this instant.
+    #[test]
+    fn waker_lease_claim_covers_the_expiry_boundary() {
+        assert!(waker_may_claim(true, i64::MAX, 0), "we already hold it");
+        assert!(waker_may_claim(false, 100, 100), "exactly expired must be claimable");
+        assert!(waker_may_claim(false, 99, 100), "expired: claimable");
+        assert!(!waker_may_claim(false, 101, 100), "still live and not ours: skip");
     }
 
     #[test]

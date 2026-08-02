@@ -100,7 +100,7 @@ pub async fn try_hold_waker(
             let expires = text.rsplit("\"expires_ms\":").next()
                 .and_then(|t| t.trim_end_matches('}').trim().parse::<i64>().ok())
                 .unwrap_or(0);
-            if held_by_us || expires <= now_ms {
+            if celld_logic::wake::waker_may_claim(held_by_us, expires, now_ms) {
                 c.put_object().bucket(bucket).key(KEY)
                     .if_match(etag)
                     .body(body(now_ms + ttl_ms)).send().await.is_ok()
