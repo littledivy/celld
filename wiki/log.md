@@ -10642,3 +10642,53 @@ scope for now". It is now an error, observable in the journal, protected by a
 tested invariant, with the TOCTOU re-check explained. That is the whole
 progression from a code-reading question — where does an error become a
 non-error — to something that will survive contact with a future editor.
+
+## 2026-08-02 — outbound WebSocket clients, completed and landed
+
+Divy's patch for `new WebSocket(url)` from a Durable Object. The design was
+right — host-side socket decoupled from the isolate, egress policy honoured,
+subprotocol negotiation validated, dependencies already present. What it
+needed was the parts only visible from inside the private tree.
+
+It conflicted with this morning's fix and would have reverted it: the patch
+kept `CellRoute::Remote(_) => Ok(())` in the websocket path, which reports an
+undelivered message as delivered. Kept the failing version, and gave
+`run_ws_open` the same treatment — an outbound socket's cell is local by
+construction, so that arm means ownership moved and the transport is stranded.
+
+Two host-side bounds were missing and both are the same shape as bugs found
+earlier this week. `connect_async` was unbounded while the promise is a
+waitUntil, so a black-holed peer holds the originating event open forever —
+the storage-hang bug wearing a different hat. And outbound sockets are not
+hibernatable, so each pins its cell resident for the life of the connection;
+with no ceiling, one cell drains a node's residency budget in a loop. Both now
+bounded and configurable.
+
+The corpus earned its keep. Three defects it caught that review did not:
+
+- `close()` returning early on an already-closed socket is correct for an
+  outbound socket and wrong for an inbound one. A DO answers a peer-initiated
+  close from inside `webSocketClose`, by which point `_dispatchClose` has
+  marked this side closed, and its reason is what the client sees. The
+  workerd suite failed with the client's own reason echoed back.
+- The loopback-linking flush had no case for the new `send-binary` frame, so a
+  binary frame queued before linking fell through to the close branch and tore
+  the pair down. Two places drain `_pending`; only one had been taught.
+- A server-side socket reports `url === null`, not `""`. Pinned by workerd's
+  inspect output, which is the kind of thing nobody would think to assert.
+
+Then the question of what workerd already tests. `websocket-constructor-test.js`
+exists and is directly on point, and celld failed most of it: no spec
+ready-state constants (only the `READY_STATE_*` aliases, which no other
+runtime defines), no subprotocol token or uniqueness validation, no 123-byte
+close-reason cap, no scheme validation. All now implemented and ported into
+the `outbound-ws` suite.
+
+They had to go there rather than the raw-V8 corpus because every case in the
+workerd file constructs at Worker top level, and celld requires a Durable
+Object event. That is the one real divergence left: Cloudflare's constructor
+needs only `IoContext::current()`, so it works from plain Workers. celld's
+socket events need a cell to dispatch into, and the stateless Worker pool has
+no persistent identity to deliver to. Documented rather than papered over.
+
+259 private tests, 62 DST, native deploy, clippy and `deno task check` clean.

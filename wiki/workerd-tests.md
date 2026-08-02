@@ -640,8 +640,35 @@ Surface Cells implements today (globals in `src/js.rs` plus the
 | Blob/forms | `Blob`, `File`, `FormData` | `blob-test.js`, `blob2-test.js`, `form-data-test.js`, `form-data-legacy-test.js` |
 | Events/abort | `Event`, `EventTarget`, `MessageEvent`, `CloseEvent`, `AbortController`, `AbortSignal`, `DOMException` | `events-test.js`, `abortsignal-test.js`, `abortable-fetch-test.js`, `reporterror-test.js` |
 | WebCrypto | `crypto`, `SubtleCrypto`, `CryptoKey` | `crypto-extras-test.js`, `crypto-impl-asymmetric-test.js`, `crypto-streams-test.js` (and WPT `WebCryptoAPI`) |
-| WebSocket | `WebSocket`, `WebSocketPair` | `websocket-constructor-test.js`, `websocket-client-error-test.js`, `websocket-allow-half-open-test.js` |
+| WebSocket | `WebSocket`, `WebSocketPair` | `websocket-constructor-test.js` (partially ported, see below), `websocket-client-error-test.js`, `websocket-allow-half-open-test.js` |
 | Misc globals | `structuredClone`, `atob`/`btoa`, `performance`, `navigator`, `queueMicrotask`, `scheduler`, `setTimeout`/`setInterval` | `structuredclone-error-serialize-test.js`, `navigator-test.js`, `scheduler-test.js`, `settimeout-test.js` |
+
+#### Outbound WebSocket clients (2026-08-02)
+
+`new WebSocket(url)` landed, so `websocket-constructor-test.js` became
+relevant. The cases needing no live peer are ported into the `outbound-ws`
+runtime suite rather than the raw-V8 corpus, because celld requires a Durable
+Object event and the workerd file constructs at Worker top level:
+
+- [x] spec ready-state constants — celld only had `READY_STATE_*` aliases,
+  which no other runtime defines; `WebSocket.CONNECTING` and friends now exist
+- [x] `emptyProtocolsArray`, `singleProtocolString`
+- [x] `invalidProtocolToken`, `duplicateProtocols` — both now `SyntaxError`
+- [x] `closeReasonTooLong`, `closeReasonMultibyteExceeds`,
+  `closeReasonExact123Bytes` — RFC 6455's 123-byte cap, measured in UTF-8
+- [x] ws/wss scheme validation, thrown from the constructor as workerd does
+- [ ] `closeReasonUSVString` — lone-surrogate handling, unexamined
+- [ ] `websocket-client-error-test.js` — needs the sidecar peer that returns a
+  non-101; worth porting, it pins how a rejected upgrade surfaces
+- [ ] `websocket-allow-half-open-test.js` — `allowHalfOpen` is unimplemented
+
+**Known divergence.** Cloudflare permits outbound WebSockets from plain
+Workers (workerd's constructor only needs `IoContext::current()`); celld
+requires a Durable Object event, because socket events need a cell to dispatch
+into and the stateless Worker pool has no persistent identity to deliver to.
+Every case in the workerd file constructs at Worker top level, which is why
+the port targets the runtime suite instead of the corpus. Closing this gap is
+a design question, not a porting one.
 
 ### Status
 
