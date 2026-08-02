@@ -10865,3 +10865,52 @@ cost.
   candidate ref deleted. This is the first release cut AFTER the celld_logic
   test-source sweep, so the public tree ships production only — zero test source
   under `celld/crates/logic`.
+
+## 2026-08-02 — stress testing the WebSocket client, and the guarantee that was not one
+
+Asked to stress the new outbound WebSocket client from both Durable Objects
+and stateless Workers. The fleet was gone — its reaper's own lease had expired
+and taken the VMs with it — so the load ran locally first, which is where it
+should have run anyway. It found two real defects before any fleet time.
+
+**The lifetime guarantee did not work.** A Worker socket is supposed to be
+closed by its request's region, and `run_loop_then` closed whatever its region
+opened. But a handler runs synchronously up to its first await BEFORE its run
+loop is entered, so a socket constructed at the top of a handler belonged to no
+frame and was never tracked. It leaked until the process exited.
+
+Every existing test passed, because every fixture closed its socket
+explicitly. Nothing exercised the one case the cleanup exists for: a socket the
+application simply abandons. Sockets opened before a region exists are now
+adopted by the loop when it starts.
+
+**And the cleanup could not run anyway.** The pump was registered as waitUntil
+work, and the pump ends only when the socket closes, so an abandoned socket
+held its request open forever — the region could not exit to run the cleanup
+that would have closed it. A deadlock where each half waits for the other. The
+pump is no longer waitUntil work; its ops still belong to the region and are
+aborted with it.
+
+Three attempts at the leak check were vacuous before one bit, and the sequence
+is worth recording because each failure looked like a pass:
+
+1. Every fixture closed its own socket, so the region cleanup never had to do
+   anything. Added abandoned sockets.
+2. The counters were read after SIGKILL — and killing the process closes every
+   socket, so the gap was always zero. The measurement was placed where the
+   failure it looks for cannot occur. Moved it before teardown.
+3. Only then did removing the cleanup produce a failure, and the failure was
+   not the leak but the deadlock, which is how the second bug surfaced.
+
+The diagnosis was also slowed by celld logging to stdout while the suite set
+`stdout: "null"`, so every instrumentation line I added was discarded and the
+code looked unreachable. Worth remembering the next time a `warn!` seems not
+to fire.
+
+The lab plumbing built along the way — a dual-path probe fixture and a driver
+that targets any ingress list — is committed and fleet-ready. Provisioning is
+blocked by design: `preregister.json` is the frozen v0.0.1 release-proof
+intent, and the lab config has since drifted to a different bucket and tuning.
+Unblocking it means either overwriting that record or reverting the config, and
+neither should happen quietly. The reaper provisioned during the attempt was
+destroyed rather than left billing against a fleet that no longer exists.
